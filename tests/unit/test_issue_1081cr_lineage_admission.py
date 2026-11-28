@@ -380,8 +380,9 @@ def test_unrelated_issue_canary_hold_still_blocks_extra_round(
         assert q.enqueue(request) == request.task_id
 
 
-def test_unrelated_conflicting_issue_still_blocks_extra_round(q):
-    q.enqueue(task('unrelated', pr_number=999))
+def test_same_pr_conflicting_issue_still_blocks_extra_round(q):
+    q.enqueue(task('unrelated'))
+    finish(q, 'unrelated')
     exhausted(q)
     # Admission normalizes issue aliases; model conflicting legacy storage.
     with q._connect() as conn:

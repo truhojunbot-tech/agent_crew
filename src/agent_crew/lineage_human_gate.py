@@ -236,8 +236,8 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
             and "technical_extra_round" not in context):
         return None
 
-    # Keep the shared anchor closure for owner controls, conflict checks and
-    # finding/review uniqueness. Explicit lineage resolution is separate.
+    # Shared anchors retain issue-wide owner authority only. They are not
+    # evidence that separate PRs share an extra-round budget or issue identity.
     candidates = conn.execute(
         "SELECT * FROM tasks WHERE project=? ORDER BY created_at DESC, task_id DESC",
         (project,),
@@ -262,9 +262,6 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
             links, link_error = _lineage_links(ctx)
             if (row_pr in prs or (type(row_issue) is int and row_issue in issues)
                     or row["task_id"] in linked_ids or links & linked_ids):
-                if ("issue" in ctx and "issue_number" in ctx
-                        and ctx["issue"] != ctx["issue_number"]):
-                    metadata_error = "conflicting_lineage_issue"
                 rows.append((row, ctx))
                 selected_ids.add(row["task_id"])
                 linked_ids.update(links | {row["task_id"]})
@@ -278,7 +275,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     if ("issue" in context and "issue_number" in context
             and context["issue"] != context["issue_number"]):
         metadata_error = "conflicting_lineage_issue"
-    shared_rows = rows
+    authority_rows = rows
     # A self-root declaration is not a persisted edge, whether or not the
     # request carries a PR. Keep non-root self-links for cycle validation.
     seeds, _ = _lineage_links({
@@ -295,9 +292,30 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         # Shared history is a conservative authority fallback, not evidence
         # that its unrelated components belong to the incoming lineage.
         rows, fallback_error = _resolved_chain(
-            conn, project, {row["task_id"] for row, _ in shared_rows},
+            conn, project, {row["task_id"] for row, _ in authority_rows},
             validate_cycles=False)
         chain_error = chain_error or fallback_error
+    # Only persisted ancestry and the destination PR participate in conflicts
+    # and finding uniqueness. Never expand through another PR's issue anchor.
+    # Explicit ancestors remain included even after their PR closes: changing
+    # issue/PR metadata cannot erase this lineage's budget.
+    own_ids = {row["task_id"] for row, _ in rows}
+    terminal_prs = {
+        row["pr_number"] for row, ctx in authority_rows
+        if ctx.get("pr_state") in ("merged", "closed")
+        or ctx.get("lineage_terminal_reason") in (
+            "successor_refused: pr_merged", "successor_refused: pr_closed")
+    }
+    shared_rows = [
+        (row, ctx) for row, ctx in authority_rows
+        if row["task_id"] in own_ids
+        or (pr is not None and row["pr_number"] == pr and pr not in terminal_prs)
+    ]
+    selected_ids = own_ids | {row["task_id"] for row, _ in shared_rows}
+    if any("issue" in ctx and "issue_number" in ctx
+           and ctx["issue"] != ctx["issue_number"]
+           for _, ctx in shared_rows + rows):
+        metadata_error = "conflicting_lineage_issue"
     metadata_error = metadata_error or chain_error
     if any(context.get("repo") and ctx.get("repo")
            and context["repo"] != ctx["repo"] for _, ctx in rows):
@@ -305,7 +323,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     # Exhaustion stays component-scoped, but shared exhaustion tells us when
     # isolation has made an ordinary request newly eligible. That path still
     # owes the shared owner/canary checks that guarded it before isolation.
-    cap_rows = {row["task_id"]: (row, ctx) for row, ctx in shared_rows + rows}
+    cap_rows = {row["task_id"]: (row, ctx) for row, ctx in authority_rows + rows}
     refused_ids = {
         node for node, (row, ctx) in cap_rows.items()
         if durable_cap_refusal(conn, node)
@@ -314,7 +332,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     }
     blocker = next((str(row["task_id"]) for row, _ in rows
                     if row["task_id"] in refused_ids), None)
-    shared_exhausted = any(row["task_id"] in refused_ids for row, _ in shared_rows)
+    shared_exhausted = any(row["task_id"] in refused_ids for row, _ in authority_rows)
 
     def stored_pr(row, ctx):
         return row["pr_number"] or ctx.get("pr_number")
@@ -331,7 +349,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         return None
     # Shared owner authority remains issue-wide, including fresh roots;
     # unrelated capability and legacy facts do not.
-    for row, _ in shared_rows:
+    for row, _ in authority_rows:
         if conn.execute(
             "SELECT 1 FROM authorization_receipts WHERE receipt_id=? "
             "AND (decision='HUMAN_GATE' OR runtime_state IN ('HOLD', 'STOP', 'PARK') "
