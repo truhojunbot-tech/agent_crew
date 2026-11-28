@@ -5689,6 +5689,18 @@ class TaskQueue:
             # Replay diagnostics are recorded below, but cannot replace a
             # cascade's historical cap refusal (or restore ordinary admission).
             cap_terminal = durable_cap_refusal(conn, task_id)
+            # Bind old untyped notice history to its original outcome before
+            # updating the current diagnostic. A later different outcome is new.
+            old = conn.execute("SELECT context FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            old_context = json.loads(old[0]) if old else {}
+            legacy_reason = old_context.get("lineage_terminal_reason")
+            if isinstance(legacy_reason, str) and legacy_reason.startswith("successor_refused: "):
+                conn.execute(
+                    "UPDATE task_exec_events SET fields=json_set(fields, '$.legacy_outcome', ?) "
+                    "WHERE task_id=? AND event LIKE 'coordinator_notice%' "
+                    "AND json_extract(fields, '$.kind')='successor_refused' "
+                    "AND json_extract(fields, '$.legacy_outcome') IS NULL",
+                    (legacy_reason, task_id))
             conn.execute(
                 "UPDATE tasks SET context=json_patch(context, ?) WHERE task_id=?",
                 (json.dumps({"lineage_terminal_reason": cap_terminal or terminal,
@@ -7162,7 +7174,7 @@ class TaskQueue:
                         sort_keys=True)),
         )
 
-    def claim_coordinator_notice(self, task_id: str, kind: str) -> bool:
+    def claim_coordinator_notice(self, task_id: str, kind: str, *, detail: str | None = None) -> bool:
         """Lease a terminal-stall notice using the existing exec event log.
 
         The claim is durable across watchdog ticks and process restarts. It is
@@ -7172,6 +7184,15 @@ class TaskQueue:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            if kind.startswith("successor_refused:") and conn.execute(
+                "SELECT 1 FROM task_exec_events WHERE task_id=? "
+                "AND event LIKE 'coordinator_notice%' "
+                "AND json_extract(fields, '$.kind')='successor_refused' "
+                "AND json_extract(fields, '$.legacy_outcome')=?",
+                (task_id, "successor_refused: " + kind.split(":", 1)[1]),
+            ).fetchone():
+                conn.rollback()
+                return False
             latest = conn.execute(
                 "SELECT event, at FROM task_exec_events WHERE task_id=? "
                 "AND event IN ('coordinator_notice', 'coordinator_notice_failed', "
@@ -7198,12 +7219,26 @@ class TaskQueue:
                 conn.commit()
                 return False
             self._append_exec_event_on(conn, task_id, "coordinator_notice",
-                                       now, kind=kind)
+                                       now, kind=kind, detail=detail)
             conn.commit()
             return True
         except Exception:
             conn.rollback()
             raise
+        finally:
+            conn.close()
+
+    def coordinator_notice_detail(self, task_id: str, kind: str) -> str | None:
+        """Read the original payload, including after a failure or lease expiry."""
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT json_extract(fields, '$.detail') FROM task_exec_events "
+                "WHERE task_id=? AND event='coordinator_notice' "
+                "AND json_extract(fields, '$.kind')=? "
+                "AND json_extract(fields, '$.detail') IS NOT NULL "
+                "ORDER BY event_id LIMIT 1", (task_id, kind)).fetchone()
+            return row[0] if row else None
         finally:
             conn.close()
 

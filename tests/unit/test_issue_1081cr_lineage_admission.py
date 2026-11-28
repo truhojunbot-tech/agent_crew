@@ -633,3 +633,35 @@ def test_1103_durable_refusal_proof(q, terminal, proof, stored_reason, admitted)
         assert q.enqueue(request) == 'extra'
     else:
         denied(q, request, 'durable_refusal_required')
+
+@pytest.mark.parametrize('review_id', ['review-succ3-270', 'review-succ-pr809-athena1-packet-ta-deadline-codex-r0'])
+@pytest.mark.parametrize('before,spent', [(True, True), (False, True), (True, False)])
+def test_legacy_lineage_end_budget_proof(q, review_id, before, spent):
+    cutoff = 1795891200
+    exhausted(q)
+    q.enqueue(extra('extra1', fix_round_grant=1))
+    review(q, 'extra1', review_id, fix_round_grant=1, fix_round=1 if spent else 0)
+    # No refusal marker/event: the historical review only emitted lineage_end.
+    # Remove the root's zero grant to model a lineage with a one-round budget.
+    with q._connect() as conn:
+        conn.execute("UPDATE tasks SET created_at=?, context=json_set(context, '$.fix_round_grant', 1)", (cutoff-60,))
+    q.record_exec_event(review_id, 'coordinator_notice', at=cutoff-1 if before else cutoff,
+                        kind='lineage_end')
+    request = extra('extra2', review_id, 'c222')
+    if before and spent:
+        assert q.enqueue(request) == 'extra2'
+        review(q, 'extra2', 'review3')
+        refuse(q, 'review3')
+        denied(q, extra('extra3', 'review3', 'c333'), 'extra_rounds_exhausted')
+    else:
+        denied(q, request, 'durable_refusal_required')
+
+
+def test_legacy_leaf_admission_does_not_reset_budget(q):
+    q.enqueue(task('root', fix_round_grant=1))
+    review(q, 'root', fix_round_grant=1, fix_round=1)
+    with q._connect() as conn:
+        conn.execute('UPDATE tasks SET created_at=?', (1795891100,))
+    q.record_exec_event('review', 'coordinator_notice', at=1795891199, kind='lineage_end')
+    assert q.enqueue(extra('extra1')) == 'extra1'
+    denied(q, task('ordinary', prev_task_id='extra1'), 'fix_budget_exhausted')
