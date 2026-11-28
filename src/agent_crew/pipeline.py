@@ -35,6 +35,7 @@ from agent_crew.fallback import (
     default_agent_for_role,
 )
 from agent_crew.failure_kind import FailureKind, exception_failure_kind
+from agent_crew.lineage_human_gate import LineageHumanGateError
 from agent_crew.loop import _resolve_verdict, handle_test_result
 from agent_crew.role_mapping import default_agent_for_role as baseline_agent_for_role
 from agent_crew.protocol import (
@@ -44,7 +45,7 @@ from agent_crew.protocol import (
     normalize_pr_number,
 )
 from agent_crew.queue import (TaskQueue, PausedError, TaskAlreadyExistsError,
-                              DuplicateReviewError, MalformedStoredRow,
+                              DuplicateReviewError, MalformedStoredRow, AdmissionRefused,
                               _CEA_SYSTEM_SUCCESSOR_PROVENANCE,
                               risk_declaration)
 from agent_crew.tokenomics_shadow import shadow_recommendation_for_task_id
@@ -1143,8 +1144,7 @@ def _review_round_cap(queue: TaskQueue, predecessor: TaskRequest, review_id: str
         "review_blocked_count": count,
         "review_blocked_cap": cap,
     })
-    from agent_crew.server import coordinator_notice_once
-    coordinator_notice_once(
+    _record_successor_refused(
         queue, predecessor.task_id, outcome.reason,
         f"lineage_root={root} pr_number={pr_number or ''} head_sha={head_sha or ''} "
         f"provider={provider} count={count} cap={cap}", coordinator_notify_fn)
@@ -1489,12 +1489,15 @@ def _record_successor_refused(queue: TaskQueue, task_id: str, reason: str,
     terminal = f"successor_refused: {reason}"
     try:
         queue.record_successor_refusal(task_id, reason)
-    except Exception:
+    except Exception as exc:
         logger.exception("successor refusal marker failed for %s", task_id)
+        record_cascade_enqueue_failure(queue, task_id, "refusal", exc,
+                                       coordinator_notify_fn)
+        return
     try:
         from agent_crew.server import coordinator_notice_once
         coordinator_notice_once(queue, task_id, "successor_refused",
-                                f"{terminal} {detail} — lineage ended, needs a human",
+                                f"{terminal} {detail} — successor not enqueued",
                                 coordinator_notify_fn)
     except Exception:
         logger.exception("successor refusal notice failed for %s", task_id)
@@ -2035,18 +2038,21 @@ def auto_enqueue_fix(
     try:
         review_task = queue.get_task(review_task_id)
         if review_task is None:
-            return None
+            raise LookupError(f"missing predecessor {review_task_id}")
 
         review_result = queue.get_result(review_task_id)
         if not review_result:
-            return None
+            raise LookupError(f"missing result for {review_task_id}")
         failed_test = review_task.task_type == "test"
         if failed_test:
             script = (review_result.error_info or {}).get("script_test") if isinstance(
                 review_result.error_info, dict) else None
-            if (handle_test_result(review_result) != "failed"
-                    or not (review_result.findings or
-                            (isinstance(script, dict) and script.get("new_failures")))):
+            if handle_test_result(review_result) != "failed":
+                return None  # This result belongs to another transition.
+            if not (review_result.findings or
+                    (isinstance(script, dict) and script.get("new_failures"))):
+                _record_successor_refused(queue, review_task_id, "no_actionable_findings",
+                                          "failed test supplied no findings", coordinator_notify_fn)
                 return None
         if not failed_test and _resolve_verdict(review_result) != "request_changes":
             return None
@@ -2061,6 +2067,8 @@ def auto_enqueue_fix(
                 f"auto_enqueue_fix: skipping cross-project fix — review "
                 f"project={review_project!r}, server project={server_project!r}"
             )
+            _record_successor_refused(queue, review_task_id, "cross_project",
+                                      "successor belongs to another project", coordinator_notify_fn)
             return None
 
         # #457: a findings-only review (red-team / audit) reports; it does not
@@ -2071,6 +2079,8 @@ def auto_enqueue_fix(
                 f"auto_enqueue_fix: {review_task_id} is findings_only — findings "
                 f"recorded, no automated fix (#457)"
             )
+            _record_successor_refused(queue, review_task_id, "findings_only",
+                                      "fix successor stopped", coordinator_notify_fn)
             return None
         # #457: a fix commits to the reviewed branch. On the default branch that
         # would be an unreviewed direct push, so never automate it.
@@ -2081,30 +2091,27 @@ def auto_enqueue_fix(
             logger.warning(
                 "auto_enqueue_fix: %s cannot verify default branch for %r — "
                 "not creating an automated fix (#457)", review_task_id, repo)
-            if not failed_test:
-                _record_successor_refused(
-                    queue, review_task_id, "default_branch_unverified",
-                    f"repo={repo!r}", coordinator_notify_fn)
+            _record_successor_refused(
+                queue, review_task_id, "default_branch_unverified",
+                f"repo={repo!r}", coordinator_notify_fn)
             return None
         if _normalize_branch(cascade_branch) in default_branches:
             logger.warning(
                 f"auto_enqueue_fix: {review_task_id} reviewed default branch "
                 f"{cascade_branch!r} — not creating an automated fix (#457)"
             )
-            # A failed test already gets test_failed_no_successor from the
-            # result handler; a review had only this log line (#914).
-            if not failed_test:
-                _record_successor_refused(
-                    queue, review_task_id, "default_branch",
-                    f"branch={cascade_branch!r}", coordinator_notify_fn)
+            _record_successor_refused(
+                queue, review_task_id, "default_branch",
+                f"branch={cascade_branch!r}", coordinator_notify_fn)
             return None
 
         pr_number = review_result.pr_number or review_ctx.get("pr_number")
         # #250: a terminal PR ends the cascade regardless of the round budget.
-        # Checked BEFORE the budget so an exhausted lineage on a merged PR stays
-        # silent instead of announcing itself to an already-decided artifact.
-        if _skip_terminal_pr(queue, "auto_enqueue_fix", review_task_id, pr_number,
-                             pr_state_fn=pr_state_fn, repo=repo, repo_cwd=repo_cwd):
+        # Checked before the budget so a terminal PR records its own reason.
+        if (pr_stop := _skip_terminal_pr(queue, "auto_enqueue_fix", review_task_id, pr_number,
+                             pr_state_fn=pr_state_fn, repo=repo, repo_cwd=repo_cwd)):
+            _record_successor_refused(queue, review_task_id, f"pr_{pr_stop}",
+                                      "fix successor stopped", coordinator_notify_fn)
             return None
 
         # #253: the finding has to be about the CURRENT code, not about a state
@@ -2119,6 +2126,8 @@ def auto_enqueue_fix(
                 f"current ({why}) — not creating follow-up work. The review result is "
                 f"still recorded; only the cascade stops (#253)."
             )
+            _record_successor_refused(queue, review_task_id, "stale_finding",
+                                      "fix successor stopped", coordinator_notify_fn)
             return None
 
         # The operator ceiling remains the baseline. The quota-core citation
@@ -2146,6 +2155,8 @@ def auto_enqueue_fix(
                 "auto_enqueue_fix: lineage %s already has held canary fix %s; "
                 "not re-evaluating review %s",
                 lineage_root_id, held["canary_cea_receipt_id"], review_task_id)
+            _record_successor_refused(queue, review_task_id, "owner_gate:canary_HELD",
+                                      "canary continuation held", coordinator_notify_fn)
             return None
         try:
             prior_counterfactual = json.loads((held or {}).get("canary_counterfactual") or "null")
@@ -2158,6 +2169,8 @@ def auto_enqueue_fix(
         prior_switch_on = (same_review_observation
                            and prior_counterfactual.get("switch_on") is True)
         if prior_switch_on and prior_counterfactual.get("pending_reresolve"):
+            _record_successor_refused(queue, review_task_id, "canary_pending_reresolve",
+                                      "canary continuation held", coordinator_notify_fn)
             return None
         counterfactual_cap, canary_citation, canary_reason = _canary_round_cap(
             tasks_by_id, review_task, baseline_cap, queue, server_project)
@@ -2208,6 +2221,8 @@ def auto_enqueue_fix(
                         "repo": repo, "repo_cwd": repo_cwd,
                         "require_repo_default": require_repo_default,
                     }), reason="switch_on:pending_reresolve", preserve_applied=True)
+                _record_successor_refused(queue, review_task_id, "canary_pending_reresolve",
+                                          "canary continuation held", coordinator_notify_fn)
                 return None
         would_fire = (canary_pinned and counterfactual_cap < baseline_cap
                       and fix_round > counterfactual_cap and fix_round <= baseline_cap)
@@ -2284,21 +2299,19 @@ def auto_enqueue_fix(
                             reason="human_gate_failed", preserve_applied=True)
                     except Exception:
                         logger.exception("auto_enqueue_fix: canary failure receipt failed for %s", lineage_root_id)
+                    raise
             logger.warning(
                 f"auto_enqueue_fix: review {review_task_id} requested changes but "
                 f"the automated fix budget is spent (round {fix_round} > "
                 f"max {max_rounds}) — stopping, this needs a human"
             )
             # #914: the PR comment needs a PR and is skipped on replay; the
-            # durable marker and notice do not. A canary hold is a HUMAN_GATE
-            # that may still release the fix, so it is not a terminal refusal.
+            # durable marker and notice do not. Canary reasons cannot authorize
+            # an extra round; only durable cap refusals can.
             grant_exhausted = (fix_round_grant is not None
                                and fix_round > fix_round_grant)
-            # A failed test over the PORT ceiling leaves its one notice to the
-            # server's lineage_end (#914). Over the GRANT it is typed here like a
-            # review (review of PR #1072): the successor_refused marker makes
-            # lineage_end stand down, so the coordinator still hears exactly once.
-            if not canary_fired and (grant_exhausted or not failed_test):
+            # Reviews and failed tests share the same durable refusal contract.
+            if not canary_fired:
                 if grant_exhausted and not review_ctx.get("lineage_terminal_reason"):
                     # #1039: the typed event tells the lineage's grant apart
                     # from the port ceiling in GET /tasks/{id} and tasks.db.
@@ -2318,6 +2331,9 @@ def auto_enqueue_fix(
                     f"round={fix_round} max={max_rounds}"
                     + (f" grant={fix_round_grant}" if fix_round_grant is not None else ""),
                     coordinator_notify_fn)
+            if canary_fired:
+                _record_successor_refused(queue, review_task_id, "owner_gate:canary_HELD",
+                                          "canary continuation held", coordinator_notify_fn)
             if failed_test:
                 # A failed test has no reviewer comment to publish.
                 return None
@@ -2365,6 +2381,8 @@ def auto_enqueue_fix(
                 f"auto_enqueue_fix: review {review_task_id} requested changes with "
                 f"neither findings nor a summary — nothing to act on, skipping"
             )
+            _record_successor_refused(queue, review_task_id, "no_actionable_findings",
+                                      "fix successor stopped", coordinator_notify_fn)
             return None
 
         where = (f"PR #{pr_number}" if pr_number
@@ -2466,10 +2484,12 @@ def auto_enqueue_fix(
                 successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE,
                 coordinator_notify_fn=coordinator_notify_fn)
         except LineageSiblingActiveError as exc:
-            queue.record_successor_refusal(
-                review_task_id, f"sibling_active:{exc.admitted_task_id}")
+            _record_successor_refused(
+                queue, review_task_id, exc.reason, str(exc), coordinator_notify_fn)
             return None
         except (sqlite3.IntegrityError, TaskAlreadyExistsError):
+            if queue.get_task(fix_id) is None:
+                raise  # An integrity failure without a winner is a real error.
             # A concurrent submission (or replay 재실행) won the insert. That is the
             # mechanism working, not an error: exactly one fix task exists.
             logger.info(
@@ -2498,9 +2518,22 @@ def auto_enqueue_fix(
             queue.outbox_reopen(review_task_id)
         except Exception:
             logger.exception(f"auto_enqueue_fix: outbox_reopen({review_task_id}) 실패")
+        _record_successor_refused(queue, review_task_id, "owner_gate:runtime_STOP",
+                                  "outbox reopened for resume", coordinator_notify_fn)
         raise
-    except MalformedStoredRow:
+    except MalformedStoredRow as exc:
+        record_cascade_enqueue_failure(queue, review_task_id, "fix", exc,
+                                       coordinator_notify_fn)
         raise
+    except AdmissionRefused as exc:
+        _record_successor_refused(queue, review_task_id, f"admission:{exc.gate.reason}",
+                                  str(exc), coordinator_notify_fn)
+        return None
+    except LineageHumanGateError as exc:
+        logger.warning("auto_enqueue_fix: successor refused: %s", exc)
+        _record_successor_refused(queue, review_task_id, exc.reason, str(exc),
+                                  coordinator_notify_fn)
+        return None
     except Exception as e:
         logger.warning(f"auto_enqueue_fix: unexpected error: {e}")
         record_cascade_enqueue_failure(queue, review_task_id, "fix", e,
@@ -2708,7 +2741,7 @@ def auto_enqueue_review(
     try:
         impl_task = queue.get_task(impl_task_id)
         if impl_task is None:
-            return None
+            raise LookupError(f"missing predecessor {impl_task_id}")
         impl_ctx = impl_task.context if isinstance(impl_task.context, dict) else {}
         # The whole review/test contract, as admission decided it (§11.2 #14).
         # Everything below reads this; nothing below classifies anything.
@@ -2730,6 +2763,8 @@ def auto_enqueue_review(
                              "before review/test continuation."),
                 ))
             logger.warning("auto_enqueue_review: Tier 3 task %s held at %s", impl_task_id, gate_id)
+            _record_successor_refused(queue, impl_task_id, "HUMAN_GATE:tier3",
+                                      "review successor stopped", coordinator_notify_fn)
             return None
         from agent_crew.github import get_repo
         _impl_repo = (impl_ctx.get("repo") or "") or (
@@ -2781,6 +2816,8 @@ def auto_enqueue_review(
                 f"auto_enqueue_review: skipping cross-project review — "
                 f"impl project={impl_project!r}, server project={server_project!r}"
             )
+            _record_successor_refused(queue, impl_task_id, "cross_project",
+                                      "successor belongs to another project", coordinator_notify_fn)
             return None
 
         # #1022: a declared report has no PR by contract, so there is nothing
@@ -2790,6 +2827,8 @@ def auto_enqueue_review(
                 f"auto_enqueue_review: {impl_task_id} declared artifact_kind=report "
                 f"— no review, no PR-opening retry (#1022)"
             )
+            _record_successor_refused(queue, impl_task_id, "artifact_report",
+                                      "review successor stopped", coordinator_notify_fn)
             return None
 
         # A crew-run branch's CLI may open the PR after this result (#666).
@@ -2859,16 +2898,18 @@ def auto_enqueue_review(
 
                 notice_kind = reason if retry_id else "no_pr_for_review_exhausted"
                 if not retry_id:
+                    _record_successor_refused(queue, impl_task_id, notice_kind,
+                                              "PR-opening retries exhausted", coordinator_notify_fn)
                     queue.patch_context(impl_task_id, {
                         "review_blocked_reason": notice_kind,
                     })
-                coordinator_notice_once(
-                    queue, impl_ctx.get("lineage_root_task_id") or impl_task_id,
-                    notice_kind,
-                    f"reason={reason} branch={impl_task.branch} " +
-                    (f"implementer_retry={retry_id}" if retry_id else
-                     "retry cap exhausted; open a PR for the pushed branch"),
-                )
+                if retry_id:
+                    coordinator_notice_once(
+                        queue, impl_ctx.get("lineage_root_task_id") or impl_task_id,
+                        notice_kind,
+                        f"reason={reason} branch={impl_task.branch} implementer_retry={retry_id}",
+                        coordinator_notify_fn,
+                    )
                 logger.warning(
                     "auto_enqueue_review: %s has no open PR for branch %s",
                     impl_task_id, impl_task.branch,
@@ -2876,8 +2917,10 @@ def auto_enqueue_review(
                 return None
 
         # #250: reviewing a merged/closed PR cannot change the artifact.
-        if _skip_terminal_pr(queue, "auto_enqueue_review", impl_task_id, pr_number,
-                             pr_state_fn=pr_state_fn, repo=_impl_repo, repo_cwd=repo_cwd):
+        if (pr_stop := _skip_terminal_pr(queue, "auto_enqueue_review", impl_task_id, pr_number,
+                             pr_state_fn=pr_state_fn, repo=_impl_repo, repo_cwd=repo_cwd)):
+            _record_successor_refused(queue, impl_task_id, f"pr_{pr_stop}",
+                                      "review successor stopped", coordinator_notify_fn)
             return None
 
         # #161: no-PR guard — if the impl task has neither a branch nor a
@@ -3058,9 +3101,22 @@ def auto_enqueue_review(
             queue.outbox_reopen(impl_task_id)
         except Exception:
             logger.exception(f"auto_enqueue_review: outbox_reopen({impl_task_id}) 실패")
+        _record_successor_refused(queue, impl_task_id, "owner_gate:runtime_STOP",
+                                  "outbox reopened for resume", coordinator_notify_fn)
         raise
-    except MalformedStoredRow:
+    except MalformedStoredRow as exc:
+        record_cascade_enqueue_failure(queue, impl_task_id, "review", exc,
+                                       coordinator_notify_fn)
         raise
+    except AdmissionRefused as exc:
+        _record_successor_refused(queue, impl_task_id, f"admission:{exc.gate.reason}",
+                                  str(exc), coordinator_notify_fn)
+        return None
+    except LineageHumanGateError as exc:
+        logger.warning("auto_enqueue_review: successor refused: %s", exc)
+        _record_successor_refused(queue, impl_task_id, exc.reason, str(exc),
+                                  coordinator_notify_fn)
+        return None
     except Exception as e:
         logger.warning(f"auto_enqueue_review: unexpected error: {e}")
         record_cascade_enqueue_failure(queue, impl_task_id, "review", e,
@@ -3092,14 +3148,14 @@ def auto_enqueue_test(
     try:
         review_task = queue.get_task(review_task_id)
         if review_task is None:
-            return None
+            raise LookupError(f"missing predecessor {review_task_id}")
 
         # Use the defensive verdict resolver from loop.py so reviewers that
         # post `verdict=null` with empty findings still trip the auto-test
         # (#100).
         review_result = queue.get_result(review_task_id)
         if not review_result:
-            return None
+            raise LookupError(f"missing result for {review_task_id}")
         if _resolve_verdict(review_result) != "approve":
             return None
 
@@ -3143,6 +3199,8 @@ def auto_enqueue_test(
                     message=(f"Tier 3 human/independent gate for {review_task_id}: "
                              "approve before test continuation."),
                 ))
+            _record_successor_refused(queue, review_task_id, "HUMAN_GATE:tier3",
+                                      "test continuation held", coordinator_notify_fn)
             return None
         from agent_crew.github import get_repo
         def lineage_field(field: str) -> str:
@@ -3169,8 +3227,10 @@ def auto_enqueue_test(
 
         pr_number = review_ctx.get("pr_number")
         # #250: same gate — a merged PR does not need testing on our account.
-        if _skip_terminal_pr(queue, "auto_enqueue_test", review_task_id, pr_number,
-                             pr_state_fn=pr_state_fn, repo=_test_repo, repo_cwd=repo_cwd):
+        if (pr_stop := _skip_terminal_pr(queue, "auto_enqueue_test", review_task_id, pr_number,
+                             pr_state_fn=pr_state_fn, repo=_test_repo, repo_cwd=repo_cwd)):
+            _record_successor_refused(queue, review_task_id, f"pr_{pr_stop}",
+                                      "test successor stopped", coordinator_notify_fn)
             return None
         test_id = f"test-{review_task_id}"
         existing_test = queue.get_task(test_id)
@@ -3247,7 +3307,18 @@ def auto_enqueue_test(
             queue.outbox_reopen(review_task_id)
         except Exception:
             logger.exception(f"auto_enqueue_test: outbox_reopen({review_task_id}) 실패")
+        _record_successor_refused(queue, review_task_id, "owner_gate:runtime_STOP",
+                                  "outbox reopened for resume", coordinator_notify_fn)
         raise
+    except AdmissionRefused as exc:
+        _record_successor_refused(queue, review_task_id, f"admission:{exc.gate.reason}",
+                                  str(exc), coordinator_notify_fn)
+        return None
+    except LineageHumanGateError as exc:
+        logger.warning("auto_enqueue_test: successor refused: %s", exc)
+        _record_successor_refused(queue, review_task_id, exc.reason, str(exc),
+                                  coordinator_notify_fn)
+        return None
     except Exception as e:
         logger.warning(f"auto_enqueue_test: unexpected error: {e}")
         record_cascade_enqueue_failure(queue, review_task_id, "test", e,

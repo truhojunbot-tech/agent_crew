@@ -99,6 +99,7 @@ def active_implement_sibling(conn, *, project, pr_number, task_context, task_id)
 
 
 _TERMINAL_PREFIXES = (
+    "successor_refused: fix_budget_exhausted",
     "successor_refused: fix_rounds_exhausted",
     "successor_refused: fix_grant_exhausted",
 )
@@ -206,7 +207,7 @@ def durable_cap_refusal(conn, task_id):
     row = conn.execute(
         "SELECT json_extract(fields, '$.terminal_reason') AS terminal "
         "FROM task_exec_events WHERE task_id=? AND event='successor_refused' "
-        "AND json_extract(fields, '$.terminal_reason') IN (?, ?) "
+        f"AND json_extract(fields, '$.terminal_reason') IN ({','.join('?' for _ in _TERMINAL_PREFIXES)}) "
         "ORDER BY event_id LIMIT 1", (task_id, *_TERMINAL_PREFIXES),
     ).fetchone()
     return row["terminal"] if row else None
