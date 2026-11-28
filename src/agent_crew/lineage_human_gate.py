@@ -103,6 +103,10 @@ _TERMINAL_PREFIXES = (
     "successor_refused: fix_grant_exhausted",
 )
 
+# 2026-11-28T07:24:19Z: first ebdb54e serve, when the successor_refused
+# event writer went live. Only older notices can supply legacy refusal proof.
+LEGACY_REFUSAL_CUTOFF = 1795850659
+
 # First published authority amendment, alfred#405 c7203724080. v1.1
 # explicitly preserves non-retroactivity. Existing rows are never rewritten
 # to opt them in: ambiguous legacy lineages require verified owner authority.
@@ -373,9 +377,11 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         return deny("durable_refusal_required")
     terminal = predecessor[1].get("lineage_terminal_reason")
     if terminal not in _TERMINAL_PREFIXES or not conn.execute(
-        "SELECT 1 FROM task_exec_events WHERE task_id=? AND event='successor_refused' "
-        "AND json_extract(fields, '$.terminal_reason')=?",
-        (review_id, terminal),
+        "SELECT 1 FROM task_exec_events WHERE task_id=? AND ("
+        "(event='successor_refused' AND json_extract(fields, '$.terminal_reason')=?) "
+        "OR (event='coordinator_notice' AND json_extract(fields, '$.kind')='successor_refused' "
+        "AND at<?))",
+        (review_id, terminal, LEGACY_REFUSAL_CUTOFF),
     ).fetchone():
         return deny("durable_refusal_required")
 
