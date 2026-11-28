@@ -166,7 +166,27 @@ def _deliver_coordinator_notice(message: str) -> bool:
     return delivered
 
 
+_notice_inflight: set[tuple[str, str, str]] = set()
+_notice_inflight_guard = threading.Lock()
+
+
 def coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
+                            detail: str = "", notify_fn=None, *,
+                            fallback_on_claim_lock: bool = False) -> None:
+    key = (str(queue._db_path), task_id, kind)
+    with _notice_inflight_guard:
+        if key in _notice_inflight:
+            return
+        _notice_inflight.add(key)
+    try:
+        _coordinator_notice_once(queue, task_id, kind, detail, notify_fn,
+                                 fallback_on_claim_lock=fallback_on_claim_lock)
+    finally:
+        with _notice_inflight_guard:
+            _notice_inflight.discard(key)
+
+
+def _coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
                             detail: str = "", notify_fn=None, *,
                             fallback_on_claim_lock: bool = False) -> None:
     """Deliver one durable coordinator notice across HTTP and MCP transports."""
@@ -179,6 +199,12 @@ def coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
             if emergency_key in _unclaimed_lock_notices:
                 return
     try:
+        saved = queue.coordinator_notice_detail(task_id, kind)
+        if saved is not None:
+            detail = saved
+        elif detail == "delivery retry" and (kind == "lineage_end" or kind.startswith("lineage_end:")):
+            notify_lineage_end(queue, task_id, notify_fn=notify_fn, retry_kind=kind)
+            return
         quarantine_field = (queue.quarantine_field(task_id)
                             if kind == "malformed_stored_row" else "")
         task = None if quarantine_field else queue.get_task(task_id)
@@ -187,12 +213,13 @@ def coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
         if task is None and intent is None and not quarantine_field:
             return
         ctx = task.context if task is not None and isinstance(task.context, dict) else {}
-        detail_limit = 800 if kind == "lineage_end" else 300
+        lineage_end = kind == "lineage_end" or kind.startswith("lineage_end:")
+        detail_limit = 800 if lineage_end else 300
         safe_detail = detail.split("\npane_tail:", 1)[0].replace("\n", " ")[:detail_limit]
         if quarantine_field:
             message = (f"agent_crew coordinator notice: task={task_id} "
                        f"kind=malformed_stored_row field={quarantine_field}")
-        elif kind == "lineage_end":
+        elif lineage_end:
             # C3: the generic envelope contains repo/branch/session values from
             # task context. A lineage end has its own typed, allowlisted body.
             message = f"agent_crew coordinator notice: kind=lineage_end {safe_detail}"
@@ -200,7 +227,7 @@ def coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
             message = (f"agent_crew coordinator notice: task={task_id} kind={kind} "
                        f"branch={task.branch if task else ''} repo={intent['repo'] if intent else ctx.get('repo') or ''} "
                        f"session_url={ctx.get('cloud_session_url') or ''} {safe_detail}")[:1000]
-        if not queue.claim_coordinator_notice(task_id, kind):
+        if not queue.claim_coordinator_notice(task_id, kind, detail=safe_detail):
             return
         claimed = True
         if notify_fn is not None:
@@ -2930,7 +2957,7 @@ def _lineage_end_detail(*, task_id, lineage_head, task_type, status,
 
 
 def notify_lineage_end(queue: TaskQueue, task_id: str, *,
-                       continuation: bool = False, notify_fn=None) -> None:
+                       continuation: bool = False, notify_fn=None, retry_kind=None) -> None:
     """Notify once after the cascade has had its chance to create a successor."""
     if continuation:
         return
@@ -2938,12 +2965,17 @@ def notify_lineage_end(queue: TaskQueue, task_id: str, *,
     if task is None or task.status not in ("completed", "needs_human", "failed", "cancelled"):
         return
     # A retry or a previously inserted successor still continues the lineage.
-    if queue.has_successor(task_id):
+    if retry_kind is None and queue.has_successor(task_id):
         return
     ctx = task.context if isinstance(task.context, dict) else {}
     # #914 already claimed a durable notice for this refused successor.
     # Sending lineage_end as well would wake the coordinator twice for one end.
-    if str(ctx.get("lineage_terminal_reason") or "").startswith("successor_refused:"):
+    # A historical refusal remains admission evidence, but does not describe
+    # a different failure after an authorized resume. Old rows have no outcome.
+    outcome = ctx.get("cascade_outcome", ctx.get("lineage_terminal_reason"))
+    if retry_kind is not None and retry_kind.startswith("lineage_end:"):
+        outcome = retry_kind[len("lineage_end:"):]
+    if retry_kind is None and str(outcome or "").startswith("successor_refused:"):
         return
     root = str(ctx.get("lineage_root_task_id") or task_id)
     root_task = queue.get_task(root) if root != task_id else task
@@ -2975,8 +3007,15 @@ def notify_lineage_end(queue: TaskQueue, task_id: str, *,
     detail = _lineage_end_detail(
         task_id=task_id, lineage_head=root, task_type=task.task_type,
         status=task.status, pr_number=task.pr_number or ctx.get("pr_number"),
-        issue=issue, reason=info.get("reason"), provider_not_run=provider_not_run)
-    coordinator_notice_once(queue, task_id, "lineage_end", detail, notify_fn)
+        issue=issue, reason=("cascade_enqueue_failed" if retry_kind is not None
+                            and retry_kind.startswith("lineage_end:cascade_enqueue_failed:")
+                            else info.get("reason")), provider_not_run=provider_not_run)
+    kind = (f"lineage_end:{outcome}" if isinstance(outcome, str)
+            and outcome.startswith("cascade_enqueue_failed:") else "lineage_end")
+    if retry_kind is not None:
+        _coordinator_notice_once(queue, task_id, retry_kind, detail, notify_fn)
+    else:
+        coordinator_notice_once(queue, task_id, kind, detail, notify_fn)
 
 
 def _task_context_default_branch(repo: str) -> str:

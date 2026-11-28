@@ -135,14 +135,14 @@ def test_exhausted_fix_rounds_records_reason_and_notifies_once(q, replaying):
     assert "kind=successor_refused" in sent[0] and "round=4 max=3" in sent[0]
 
 
-def test_exhausted_rounds_on_terminal_pr_stays_silent(q):
+def test_exhausted_rounds_on_terminal_pr_records_pr_reason(q):
     sent = []
     review_id = _exhausted_review(q, {"fix_round": 3, "pr_number": 923})
 
     assert auto_enqueue_fix(q, review_id, pr_state_fn=lambda pr: "merged",
                             coordinator_notify_fn=_notify(sent)) is None
-    assert sent == []
-    assert "lineage_terminal_reason" not in q.get_task(review_id).context
+    assert len(sent) == 1
+    assert q.get_task(review_id).context["lineage_terminal_reason"] == "successor_refused: pr_merged"
 
 
 def test_duplicate_fix_delivery_is_not_a_refusal(q):
@@ -158,14 +158,16 @@ def test_duplicate_fix_delivery_is_not_a_refusal(q):
     assert "lineage_terminal_reason" not in q.get_task(review_id).context
 
 
-def test_exhausted_failed_test_leaves_notice_to_result_handler(q):
+def test_exhausted_failed_test_records_typed_refusal(q):
     sent = []
     test_id = f"test-{uuid.uuid4().hex[:8]}"
     q.enqueue(TaskRequest(task_id=test_id, task_type="test", description="test",
                           branch="agent/codex/914-x", context={"fix_round": 3}))
     q.submit_result(test_id, TaskResult(task_id=test_id, status="failed",
-                                        summary="tests failed", findings=[FINDING]))
+                                        summary="tests failed", findings=[FINDING],
+                                        error_info={"kind": "test_failure"}))
 
     assert auto_enqueue_fix(q, test_id, pr_state_fn=_open,
                             coordinator_notify_fn=_notify(sent)) is None
-    assert sent == []  # server sends test_failed_no_successor instead
+    assert len(sent) == 1
+    assert q.get_task(test_id).context["lineage_terminal_reason"] == "successor_refused: fix_rounds_exhausted"

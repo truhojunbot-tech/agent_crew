@@ -277,18 +277,18 @@ def test_failed_test_over_the_grant_records_exhaustion_once(q):
     assert comments == []  # a failed test has no reviewer comment to publish
 
 
-def test_failed_test_over_the_port_ceiling_leaves_notice_to_result_handler(q):
-    """Without a grant the ceiling case is unchanged from #914: no marker, no
-    notice here — the server's lineage_end notice is the one notice."""
+def test_failed_test_over_the_port_ceiling_records_typed_refusal(q):
+    """Port and grant ceilings share the durable successor-refusal contract."""
     sent, comments = [], []
     impl_id = _implement(q, {})
     test_id = _failed_test(q, impl_id, {"fix_round": 3})
 
     assert _fix(q, test_id, sent=sent, comments=comments) is None
 
-    assert "lineage_terminal_reason" not in q.get_task(test_id).context
+    assert q.get_task(test_id).context["lineage_terminal_reason"] == (
+        "successor_refused: fix_rounds_exhausted")
     assert "fix_grant_exhausted" not in _events(q, test_id)
-    assert sent == [] and comments == []
+    assert len(sent) == 1 and comments == []
 
 
 def _payload(**context):

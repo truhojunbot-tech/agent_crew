@@ -272,3 +272,85 @@ def test_mcp_completed_leaf_notifies_and_fallback_continuation_does_not(
     assert submit(task_id="mcp-continuing-943", status="failed",
                   summary="provider limited")["acknowledged"]
     assert len(sent) == 1
+
+@pytest.mark.parametrize('expired', [False, True])
+@pytest.mark.parametrize('outcome', ['cascade', 'refusal'])
+def test_watchdog_retry_preserves_typed_payload(harness, expired, outcome):
+    import time
+    from agent_crew.server import notify_lineage_end
+    app, queue, notices = harness
+    _task(queue, 'retry-payload')
+    queue.cancel('retry-payload')
+    original = []
+    from agent_crew.pipeline import record_cascade_enqueue_failure, _record_successor_refused
+    notify = lambda message: original.append(message) or False
+    if outcome == 'cascade':
+        record_cascade_enqueue_failure(queue, 'retry-payload', 'fix', RuntimeError('broken'), notify)
+    else:
+        _record_successor_refused(queue, 'retry-payload', 'fix_rounds_exhausted', 'round=2 max=1', notify)
+    if expired:
+        with queue._connect() as conn:
+            conn.execute("DELETE FROM task_exec_events WHERE event='coordinator_notice_failed'")
+            conn.execute("UPDATE task_exec_events SET at=? WHERE event='coordinator_notice'", (time.time()-60,))
+    with TestClient(app):
+        app.state.watchdog_tick(time.time())
+        app.state.watchdog_tick(time.time())
+    assert notices == original
+    if outcome == 'cascade':
+        assert 'task_id=retry-payload' in notices[0]
+        assert 'lineage_head=retry-payload' in notices[0]
+        assert 'issue=943' in notices[0]
+        assert 'reason_code=cascade_enqueue_failed' in notices[0]
+    else:
+        assert 'task=retry-payload' in notices[0]
+        assert 'successor_refused: fix_rounds_exhausted' in notices[0]
+        assert 'round=2 max=1' in notices[0]
+
+@pytest.mark.parametrize('delivered', [False, True])
+def test_legacy_refusal_replay_preserves_disposition(harness, delivered):
+    from agent_crew.pipeline import _record_successor_refused
+    app, queue, notices = harness
+    _task(queue, 'legacy-refusal')
+    queue.merge_task_context('legacy-refusal', {'lineage_terminal_reason': 'successor_refused: fix_rounds_exhausted'})
+    assert queue.claim_coordinator_notice('legacy-refusal', 'successor_refused')
+    queue.finish_coordinator_notice('legacy-refusal', 'successor_refused', delivered=delivered)
+    _record_successor_refused(queue, 'legacy-refusal', 'fix_rounds_exhausted', 'round=2 max=1', notices.append)
+    assert notices == []
+    _record_successor_refused(queue, 'legacy-refusal', 'pr_closed', 'fix successor stopped', lambda m: notices.append(m) or True)
+    assert len(notices) == 1
+
+
+def test_watchdog_during_inflight_expired_delivery(harness):
+    import time
+    from agent_crew.server import notify_lineage_end
+    app, queue, notices = harness
+    _task(queue, 'inflight')
+    queue.cancel('inflight')
+    calls = []
+    with TestClient(app):
+        def deliver(message):
+            calls.append(message)
+            with queue._connect() as conn:
+                conn.execute("UPDATE task_exec_events SET at=? WHERE event='coordinator_notice'", (time.time()-60,))
+            app.state.watchdog_tick(time.time())
+            return True
+        notify_lineage_end(queue, 'inflight', notify_fn=deliver)
+        app.state.watchdog_tick(time.time())
+    assert len(calls) == 1
+    assert notices == []
+
+
+def test_watchdog_rebuilds_legacy_lineage_payload(harness):
+    import time
+    app, queue, notices = harness
+    _task(queue, 'old-payload')
+    queue.cancel('old-payload')
+    queue.record_exec_event('old-payload', 'coordinator_notice', at=time.time()-60, kind='lineage_end')
+    with TestClient(app):
+        app.state.watchdog_tick(time.time())
+        app.state.watchdog_tick(time.time())
+    assert len(notices) == 1
+    assert 'task_id=old-payload' in notices[0]
+    assert 'lineage_head=old-payload' in notices[0]
+    assert 'issue=943' in notices[0]
+    assert 'delivery retry' not in notices[0]
