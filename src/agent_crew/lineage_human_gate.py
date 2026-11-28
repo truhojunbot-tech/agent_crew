@@ -210,8 +210,8 @@ def durable_cap_refusal(conn, task_id):
     row = conn.execute(
         "SELECT json_extract(fields, '$.terminal_reason') AS terminal "
         "FROM task_exec_events WHERE task_id=? AND event='successor_refused' "
-        f"AND json_extract(fields, '$.terminal_reason') IN ({','.join('?' for _ in _TERMINAL_PREFIXES)}) "
-        "ORDER BY event_id LIMIT 1", (task_id, *_TERMINAL_PREFIXES),
+        "AND json_extract(fields, '$.terminal_reason') IN (SELECT value FROM json_each(?)) "
+        "ORDER BY event_id LIMIT 1", (task_id, json.dumps(_TERMINAL_PREFIXES)),
     ).fetchone()
     return row["terminal"] if row else None
 
