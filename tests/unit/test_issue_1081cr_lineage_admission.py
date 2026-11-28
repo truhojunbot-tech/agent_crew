@@ -129,10 +129,10 @@ def test_missing_and_malformed_authority(q, field):
     denied(q, task('malformed', prev_task_id='review', technical_extra_round=grant))
 
 
-def test_fresh_id_and_issue_only_cannot_reset_gate(q):
+def test_same_pr_exhaustion_blocks_but_other_pr_is_independent(q):
     exhausted(q)
     denied(q, task('fresh'))
-    denied(q, task('new-pr', pr_number=2222))
+    assert q.enqueue(task('new-pr', pr_number=2222)) == 'new-pr'
     assert q.enqueue(task('unrelated', issue=2222, pr_number=3333)) == 'unrelated'
 
 
@@ -593,7 +593,7 @@ def test_legacy_cycle_fallback_preserves_exhaustion_and_shared_authority(q, hold
                     "ORDER BY seq DESC LIMIT 1", (hold,))
     reason = ('owner_gate:canary_HELD' if hold == 'canary_HELD' else
               'owner_gate:receipt' if hold else 'fix_budget_exhausted')
-    denied(q, task('legacy', pr_number=2222), reason)
+    denied(q, task('legacy', pr_number=1090), reason)
 
 
 @pytest.mark.parametrize('terminal', [

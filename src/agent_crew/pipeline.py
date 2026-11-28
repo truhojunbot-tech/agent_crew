@@ -1483,12 +1483,14 @@ def _record_successor_refused(queue: TaskQueue, task_id: str, reason: str,
                               detail: str, coordinator_notify_fn=None) -> None:
     """Make a refused successor visible instead of ending the lineage silently (#914).
 
-    Records the terminal reason on the task and sends one durable coordinator
-    notice (#864). Best effort: a refusal must never crash the cascade.
+    Records the terminal reason and sends one durable notice per outcome
+    (#864). Best effort: a refusal must never crash the cascade.
     """
     terminal = f"successor_refused: {reason}"
     try:
         queue.record_successor_refusal(task_id, reason)
+        if queue.has_successor(task_id):
+            return  # Keep refusal evidence, but the lineage already continued.
     except Exception as exc:
         logger.exception("successor refusal marker failed for %s", task_id)
         record_cascade_enqueue_failure(queue, task_id, "refusal", exc,
@@ -1496,7 +1498,7 @@ def _record_successor_refused(queue: TaskQueue, task_id: str, reason: str,
         return
     try:
         from agent_crew.server import coordinator_notice_once
-        coordinator_notice_once(queue, task_id, "successor_refused",
+        coordinator_notice_once(queue, task_id, f"successor_refused:{reason}",
                                 f"{terminal} {detail} — successor not enqueued",
                                 coordinator_notify_fn)
     except Exception:
@@ -1523,7 +1525,7 @@ def record_cascade_enqueue_failure(queue: TaskQueue, task_id: str, step: str,
             "reason": "cascade_enqueue_failed",
             "cascade_step": step,
             "cascade_error_type": type(exc).__name__,
-        })
+        }, cascade_outcome=f"cascade_enqueue_failed:{step}:{type(exc).__name__}")
         if not locked:  # The lock path already sent its one coordinator notice.
             from agent_crew.server import notify_lineage_end
             notify_lineage_end(queue, task_id, notify_fn=coordinator_notify_fn)

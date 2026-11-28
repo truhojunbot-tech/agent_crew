@@ -187,12 +187,13 @@ def coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
         if task is None and intent is None and not quarantine_field:
             return
         ctx = task.context if task is not None and isinstance(task.context, dict) else {}
-        detail_limit = 800 if kind == "lineage_end" else 300
+        lineage_end = kind == "lineage_end" or kind.startswith("lineage_end:")
+        detail_limit = 800 if lineage_end else 300
         safe_detail = detail.split("\npane_tail:", 1)[0].replace("\n", " ")[:detail_limit]
         if quarantine_field:
             message = (f"agent_crew coordinator notice: task={task_id} "
                        f"kind=malformed_stored_row field={quarantine_field}")
-        elif kind == "lineage_end":
+        elif lineage_end:
             # C3: the generic envelope contains repo/branch/session values from
             # task context. A lineage end has its own typed, allowlisted body.
             message = f"agent_crew coordinator notice: kind=lineage_end {safe_detail}"
@@ -2943,7 +2944,10 @@ def notify_lineage_end(queue: TaskQueue, task_id: str, *,
     ctx = task.context if isinstance(task.context, dict) else {}
     # #914 already claimed a durable notice for this refused successor.
     # Sending lineage_end as well would wake the coordinator twice for one end.
-    if str(ctx.get("lineage_terminal_reason") or "").startswith("successor_refused:"):
+    # A historical refusal remains admission evidence, but does not describe
+    # a different failure after an authorized resume. Old rows have no outcome.
+    outcome = ctx.get("cascade_outcome", ctx.get("lineage_terminal_reason"))
+    if str(outcome or "").startswith("successor_refused:"):
         return
     root = str(ctx.get("lineage_root_task_id") or task_id)
     root_task = queue.get_task(root) if root != task_id else task
@@ -2976,7 +2980,9 @@ def notify_lineage_end(queue: TaskQueue, task_id: str, *,
         task_id=task_id, lineage_head=root, task_type=task.task_type,
         status=task.status, pr_number=task.pr_number or ctx.get("pr_number"),
         issue=issue, reason=info.get("reason"), provider_not_run=provider_not_run)
-    coordinator_notice_once(queue, task_id, "lineage_end", detail, notify_fn)
+    kind = (f"lineage_end:{outcome}" if isinstance(outcome, str)
+            and outcome.startswith("cascade_enqueue_failed:") else "lineage_end")
+    coordinator_notice_once(queue, task_id, kind, detail, notify_fn)
 
 
 def _task_context_default_branch(repo: str) -> str:

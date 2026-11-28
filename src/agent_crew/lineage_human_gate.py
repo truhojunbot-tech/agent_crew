@@ -288,12 +288,18 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     # An absent direct reference is not evidence of an independent chain.
     # Preserve conservative legacy handling when nothing was resolved, but
     # never replace a real component merely because an older ancestor is absent.
+    independent_pr = (pr is not None and not seeds and not metadata_error
+                      and "technical_extra_round" not in context)
     if not fresh_root and not rows:
-        # Shared history is a conservative authority fallback, not evidence
-        # that its unrelated components belong to the incoming lineage.
+        # A no-parent/no-grant task on an existing PR is independent of
+        # other PRs on the issue. Same-PR history still prevents budget resets.
+        # Truly unresolved explicit references keep the conservative fallback.
+        fallback_ids = {
+            row["task_id"] for row, _ in authority_rows
+            if not independent_pr or row["pr_number"] == pr
+        }
         rows, fallback_error = _resolved_chain(
-            conn, project, {row["task_id"] for row, _ in authority_rows},
-            validate_cycles=False)
+            conn, project, fallback_ids, validate_cycles=False)
         chain_error = chain_error or fallback_error
     # Only persisted ancestry and the destination PR participate in conflicts
     # and finding uniqueness. Never expand through another PR's issue anchor.
@@ -344,7 +350,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                     for row, ctx in shared_rows)
             and not any(stored_pr(row, ctx) == pr for row, ctx in rows)):
         return deny("conflicting_lineage_pr")
-    if (not fresh_root and blocker is None and not shared_exhausted
+    if (not fresh_root and not independent_pr and blocker is None and not shared_exhausted
             and "technical_extra_round" not in context):
         return None
     # Shared owner authority remains issue-wide, including fresh roots;

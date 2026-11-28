@@ -106,3 +106,41 @@ def test_terminal_same_pr_sibling_does_not_conflict(q):
     history(q, 810, 722, 'closed', 'same-pr')
     current(q)
     assert q.enqueue(request()) == 'extra1'
+
+
+@pytest.mark.parametrize('control', ['other-pr', 'same-pr', 'unresolved', 'owner-hold', 'canary',
+                                     'owner-hold-no-cap', 'canary-no-cap'])
+def test_j808mm_fresh_existing_pr_against_exhausted_pr444(q, control):
+    # c7242860769: issue 441 merge-main task targets PR 808, with no
+    # prev_task_id and no technical_extra_round; old PR 444 is exhausted.
+    if control.endswith('-no-cap'):
+        q.enqueue(task('root', pr_number=444, issue=441))
+        control = control.removesuffix('-no-cap')
+    else:
+        exhausted(q)
+        for name in ('root', 'review'):
+            move(q, name, 808 if control == 'same-pr' else 444, 441)
+    if control == 'owner-hold':
+        with q._connect() as conn:
+            columns = [row['name'] for row in conn.execute(
+                'PRAGMA table_info(authorization_receipts)') if row['name'] != 'row_id']
+            expressions = ['seq + 1' if col == 'seq' else
+                           "'HOLD'" if col == 'runtime_state' else col for col in columns]
+            conn.execute(
+                f"INSERT INTO authorization_receipts ({', '.join(columns)}) "
+                f"SELECT {', '.join(expressions)} FROM authorization_receipts "
+                "WHERE receipt_id=(SELECT receipt_id FROM tasks WHERE task_id='root') "
+                "ORDER BY seq DESC LIMIT 1")
+    if control == 'canary':
+        with q._connect() as conn:
+            conn.execute("UPDATE tokenomics_shadow_receipts SET canary_applied=1, "
+                         "canary_cea_receipt_id='held' WHERE task_id='root'")
+    context = {'prev_task_id': 'missing-review'} if control == 'unresolved' else {}
+    incoming = task('j808mm', pr_number=808, issue=441, **context)
+    if control == 'other-pr':
+        assert q.enqueue(incoming) == 'j808mm'
+    else:
+        denied(q, incoming, {'same-pr': 'fix_budget_exhausted',
+                            'unresolved': 'unresolved_lineage_reference',
+                            'owner-hold': 'owner_gate:receipt',
+                            'canary': 'owner_gate:canary_HELD'}[control])

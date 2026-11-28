@@ -5691,7 +5691,8 @@ class TaskQueue:
             cap_terminal = durable_cap_refusal(conn, task_id)
             conn.execute(
                 "UPDATE tasks SET context=json_patch(context, ?) WHERE task_id=?",
-                (json.dumps({"lineage_terminal_reason": cap_terminal or terminal}), task_id))
+                (json.dumps({"lineage_terminal_reason": cap_terminal or terminal,
+                             "cascade_outcome": terminal}), task_id))
             if not conn.execute(
                 "SELECT 1 FROM task_exec_events WHERE task_id=? "
                 "AND event='successor_refused' "
@@ -10205,11 +10206,13 @@ class TaskQueue:
         return {"observed_tasks": observed, "unobserved_tasks": len(rows) - observed,
                 "total_tokens": total, "by_issue": by_issue}
 
-    def annotate_error_info(self, task_id: str, extra: dict) -> None:
+    def annotate_error_info(self, task_id: str, extra: dict, *,
+                            cascade_outcome: Optional[str] = None) -> None:
         """Merge ``extra`` into a task's error_info without touching its status.
 
         #482: records where a failed/orphaned task's uncommitted work was
-        stashed, next to the reason it ended.
+        stashed, next to the reason it ended. Cascade failures also commit their
+        current outcome here; historical refusal/cap evidence stays untouched.
         """
         conn = self._connect()
         try:
@@ -10228,6 +10231,10 @@ class TaskQueue:
             info.update(extra)
             conn.execute("UPDATE tasks SET error_info = ? WHERE task_id = ?",
                          (json.dumps(info), task_id))
+            if cascade_outcome is not None:
+                conn.execute(
+                    "UPDATE tasks SET context=json_patch(context, ?) WHERE task_id=?",
+                    (json.dumps({"cascade_outcome": cascade_outcome}), task_id))
             conn.execute("COMMIT")
         except Exception:
             with contextlib.suppress(Exception):
