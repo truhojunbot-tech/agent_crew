@@ -636,7 +636,8 @@ def test_1103_durable_refusal_proof(q, terminal, proof, stored_reason, admitted)
 
 @pytest.mark.parametrize('review_id', ['review-succ3-270', 'review-succ-pr809-athena1-packet-ta-deadline-codex-r0'])
 @pytest.mark.parametrize('before,spent', [(True, True), (False, True), (True, False)])
-def test_legacy_lineage_end_budget_proof(q, review_id, before, spent):
+@pytest.mark.parametrize('provenance', [True, False])
+def test_legacy_lineage_end_budget_proof(q, review_id, before, spent, provenance):
     cutoff = 1795891200
     exhausted(q)
     q.enqueue(extra('extra1', fix_round_grant=1))
@@ -646,15 +647,17 @@ def test_legacy_lineage_end_budget_proof(q, review_id, before, spent):
     with q._connect() as conn:
         conn.execute("UPDATE tasks SET created_at=?, context=json_set(context, '$.fix_round_grant', 1)", (cutoff-60,))
     q.record_exec_event(review_id, 'coordinator_notice', at=cutoff-1 if before else cutoff,
-                        kind='lineage_end')
+                        kind='lineage_end', **({'terminal_reason': 'successor_refused: fix_rounds_exhausted',
+                        'fix_round_cap': 1, 'fix_round': 1 if spent else 0} if provenance else {}))
     request = extra('extra2', review_id, 'c222')
-    if before and spent:
+    if before and spent and provenance:
         assert q.enqueue(request) == 'extra2'
         review(q, 'extra2', 'review3')
         refuse(q, 'review3')
         denied(q, extra('extra3', 'review3', 'c333'), 'extra_rounds_exhausted')
     else:
-        denied(q, request, 'durable_refusal_required')
+        denied(q, request, 'legacy_cap_provenance_required:explicit_owner_authorized_disposition'
+               if before else 'durable_refusal_required')
 
 
 def test_legacy_leaf_admission_does_not_reset_budget(q):
@@ -662,6 +665,22 @@ def test_legacy_leaf_admission_does_not_reset_budget(q):
     review(q, 'root', fix_round_grant=1, fix_round=1)
     with q._connect() as conn:
         conn.execute('UPDATE tasks SET created_at=?', (1795891100,))
-    q.record_exec_event('review', 'coordinator_notice', at=1795891199, kind='lineage_end')
+    q.record_exec_event('review', 'coordinator_notice', at=1795891199, kind='lineage_end',
+                        terminal_reason='successor_refused: fix_rounds_exhausted',
+                        fix_round_cap=1, fix_round=1)
     assert q.enqueue(extra('extra1')) == 'extra1'
     denied(q, task('ordinary', prev_task_id='extra1'), 'fix_budget_exhausted')
+
+
+@pytest.mark.parametrize("cause", ["cascade_enqueue_failed", "successor_refused: default_branch",
+                                  "successor_refused: fix_rounds_exhausted"])
+def test_legacy_notice_does_not_infer_current_cap(q, monkeypatch, cause):
+    monkeypatch.setenv("AGENT_CREW_REVIEW_FIX_MAX_ROUNDS", "1")
+    q.enqueue(task('root', fix_round_grant=3))
+    review(q, 'root', fix_round_grant=3, fix_round=1)
+    with q._connect() as conn:
+        conn.execute('UPDATE tasks SET created_at=?', (1795891100,))
+    q.record_exec_event('review', 'coordinator_notice', at=1795891199,
+                        kind='lineage_end', terminal_reason=cause, fix_round_cap=3, fix_round=1)
+    denied(q, extra('extra1'),
+           'legacy_cap_provenance_required:explicit_owner_authorized_disposition')

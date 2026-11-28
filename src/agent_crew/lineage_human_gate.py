@@ -217,7 +217,7 @@ def durable_cap_refusal(conn, task_id):
 
 
 def _legacy_lineage_end_refusal(conn, row, context):
-    """Bounded historical proof from a completed, budget-spent review leaf."""
+    """Require immutable, case-specific historical cap-refusal provenance."""
     if (row["task_type"] != "review" or row["status"] != "completed"
             or row["verdict"] != "request_changes"
             or row["created_at"] >= LEGACY_LINEAGE_END_CUTOFF):
@@ -240,39 +240,23 @@ def _legacy_lineage_end_refusal(conn, row, context):
         "AND json_extract(fields, '$.review_task_id')=?", (task_id,),
     ).fetchone():
         return False
-    from types import SimpleNamespace
-    from agent_crew.cea.cascade_contract import stored
-    from agent_crew.pipeline import review_fix_max_rounds
-
-    cap = stored(SimpleNamespace(context=context)).fix_round_cap(review_fix_max_rounds())
-    current, seen = context, {task_id}
-    round_used = 0
-    while True:
-        value = current.get("fix_round", 0)
-        if type(value) is not int or value < 0:
-            return False
-        round_used = max(round_used, value)
-        grant = current.get("fix_round_grant")
-        if grant is not None:
-            if type(grant) is not int or grant < 0:
-                return False
-            cap = min(cap, grant)
-        parent = current.get("prev_task_id")
-        if not parent:
-            break
-        if parent in seen:
-            return False
-        seen.add(parent)
-        ancestor = conn.execute("SELECT context FROM tasks WHERE task_id=?", (parent,)).fetchone()
-        if ancestor is None:
-            return False
-        try:
-            current = json.loads(ancestor[0])
-        except (TypeError, ValueError):
-            return False
-        if not isinstance(current, dict):
-            return False
-    return round_used >= cap
+    # Only contemporaneous event evidence can establish a historical cap.
+    # Neither the current configuration nor a mutable task marker is proof.
+    evidence = conn.execute(
+        "SELECT fields FROM task_exec_events WHERE task_id=? "
+        "AND event='coordinator_notice' "
+        "AND json_extract(fields, '$.kind')='lineage_end' AND at<?",
+        (task_id, LEGACY_LINEAGE_END_CUTOFF),
+    ).fetchall()
+    for event in evidence:
+        fields = json.loads(event["fields"])
+        cap = fields.get("fix_round_cap")
+        used = fields.get("fix_round")
+        if (fields.get("terminal_reason") in _TERMINAL_PREFIXES
+                and type(cap) is int and cap >= 0
+                and type(used) is int and used >= cap):
+            return True
+    return False
 
 
 def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
@@ -472,6 +456,13 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         (review_id, terminal, LEGACY_REFUSAL_CUTOFF),
     ).fetchone()
     if not explicit_proof and not _legacy_lineage_end_refusal(conn, *predecessor):
+        if predecessor[0]["created_at"] < LEGACY_LINEAGE_END_CUTOFF and conn.execute(
+            "SELECT 1 FROM task_exec_events WHERE task_id=? "
+            "AND event='coordinator_notice' "
+            "AND json_extract(fields, '$.kind')='lineage_end' AND at<?",
+            (review_id, LEGACY_LINEAGE_END_CUTOFF),
+        ).fetchone():
+            return deny("legacy_cap_provenance_required:explicit_owner_authorized_disposition")
         return deny("durable_refusal_required")
 
     # Derive the root from stored predecessor edges, never the incoming claim.

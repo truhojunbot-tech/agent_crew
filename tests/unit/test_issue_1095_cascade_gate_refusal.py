@@ -36,6 +36,7 @@ def test_real_cascade_allows_second_but_not_third_extra_round(q):
     sent = []
     assert cascade(q, 'review2', sent) is None
     assert_refusal(q, 'review2', 'fix_budget_exhausted')
+    denied(q, task('unauthorized', prev_task_id='review2'), 'fix_budget_exhausted')
     q.enqueue(extra('extra2', 'review2', 'c222', fix_round_grant=1))
     review(q, 'extra2', 'review3', fix_round_grant=1)
     assert cascade(q, 'review3', sent) is None

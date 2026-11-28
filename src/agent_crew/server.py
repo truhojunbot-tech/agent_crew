@@ -190,6 +190,11 @@ def _coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
                             detail: str = "", notify_fn=None, *,
                             fallback_on_claim_lock: bool = False) -> None:
     """Deliver one durable coordinator notice across HTTP and MCP transports."""
+    kind, recovered_reason = queue.recovered_refusal_notice(task_id, kind)
+    if kind == "successor_refused" and detail == "delivery retry":
+        if recovered_reason is None:
+            return  # Wait for a typed replay; never deliver an empty envelope.
+        detail = recovered_reason
     claimed = False
     task = None
     message = ""
