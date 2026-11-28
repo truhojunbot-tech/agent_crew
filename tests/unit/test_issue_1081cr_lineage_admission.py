@@ -593,3 +593,42 @@ def test_legacy_cycle_fallback_preserves_exhaustion_and_shared_authority(q, hold
     reason = ('owner_gate:canary_HELD' if hold == 'canary_HELD' else
               'owner_gate:receipt' if hold else 'fix_budget_exhausted')
     denied(q, task('legacy', pr_number=2222), reason)
+
+
+@pytest.mark.parametrize('terminal', [
+    'successor_refused: fix_rounds_exhausted',
+    'successor_refused: fix_grant_exhausted',
+])
+@pytest.mark.parametrize('proof, stored_reason, admitted', [
+    ('legacy', True, True),
+    ('none', True, False),
+    ('other-task', True, False),
+    ('legacy', False, False),
+    ('at-cutoff', True, False),
+    ('after-cutoff', True, False),
+    ('wrong-kind', True, False),
+    ('new', True, True),
+    ('mismatched-new', True, False),
+])
+def test_1103_durable_refusal_proof(q, terminal, proof, stored_reason, admitted):
+    # Historical notices must predate the first ebdb54e serve, not test time.
+    cutoff = 1795850659
+    q.enqueue(task('root'))
+    review(q, 'root')
+    if stored_reason:
+        q.merge_task_context('review', {'lineage_terminal_reason': terminal})
+    if proof in ('new', 'mismatched-new'):
+        q.record_exec_event(
+            'review', 'successor_refused', at=cutoff,
+            terminal_reason=terminal if proof == 'new' else 'successor_refused: default_branch')
+    elif proof != 'none':
+        q.record_exec_event(
+            'root' if proof == 'other-task' else 'review', 'coordinator_notice',
+            at=cutoff if proof == 'at-cutoff' else cutoff + 1 if proof == 'after-cutoff' else cutoff - 1,
+            kind='other' if proof == 'wrong-kind' else 'successor_refused')
+    # The caller's claim cannot substitute for the stored predecessor reason.
+    request = extra('extra', lineage_terminal_reason=terminal)
+    if admitted:
+        assert q.enqueue(request) == 'extra'
+    else:
+        denied(q, request, 'durable_refusal_required')
