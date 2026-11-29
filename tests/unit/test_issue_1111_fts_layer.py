@@ -145,7 +145,7 @@ def test_layer_match_and_cpu(tmp_path, monkeypatch):
     with CONNECT(store.path) as db:
         rows = [(layer, f"k{i}", '{"text":"owner statement decision"}',
                  json.dumps(asdict(SCOPE)), 1, 0)
-                for layer, count in (("episodic", 100), ("checkpoint", 30000))
+                for layer, count in (("episodic", 100), ("checkpoint", 60000))
                 for i in range(count)]
         db.executemany("INSERT INTO adr001_memory(layer,key,value,scope,version,created) VALUES(?,?,?,?,?,?)", rows)
         db.execute("CREATE VIRTUAL TABLE adr001_fts USING fts5(layer,key,body)")
@@ -175,9 +175,9 @@ def test_match_is_layer_first_and_rank_ignores_layer(snapshot, monkeypatch):
         db.set_trace_callback(statements.append)
         return db
     monkeypatch.setattr(runtime.sqlite3, "connect", traced)
-    assert read(snapshot, "decision checkpoint")["status"] == "AVAILABLE"
+    assert read(snapshot, "owner signal")["status"] == "AVAILABLE"
     sql = next(s for s in statements if "JOIN adr001_fts" in s)
-    assert """layer:"episodic" AND ("decision" OR "checkpoint")""" in sql
+    assert """layer:"episodic" AND ("owner" OR "signal")""" in sql
     assert "ORDER BY bm25(adr001_fts, 0.0, 1.0, 1.0),m.key,m.rowid" in sql
 
 
@@ -271,8 +271,84 @@ def test_layer_name_and_mixed_terms_parity(layer_term_store, monkeypatch, query,
 
 
 @pytest.mark.parametrize("query,fast", [
-    ("decision", True), ("checkpoint owner", True), ("x pad", True),
-    ("episodic", False), ("decision Episodic", False)])
-def test_fast_path_only_without_requested_layer_term(layer_term_store, monkeypatch, query, fast):
+    ("owner", True), ("x pad", True), ("owner_x PAD 42", True),
+    ("episodic", False), ("decision Episodic", False), ("decision", False),
+    ("checkpoint owner", False), ("FAILURE", False), ("x_episodic_", False)])
+def test_fast_path_only_for_plain_ascii_non_layer_terms(layer_term_store, monkeypatch, query, fast):
     _, sql = traced_sql(monkeypatch, lambda: read(layer_term_store, query))
     assert ('layer:"episodic" AND (' in sql) is fast
+
+
+def build_store(path, rows, fts_ddl="CREATE VIRTUAL TABLE adr001_fts USING fts5(layer,key,body)"):
+    store = runtime.SQLiteMemoryStorage(str(path))
+    scope = json.dumps(asdict(SCOPE))
+    with CONNECT(store.path) as db:
+        db.executemany("INSERT INTO adr001_memory(layer,key,value,scope,version,created) "
+                       "VALUES(?,?,?,?,?,?)",
+                       [(layer, key, json.dumps({"text": text}), scope, 1, 0)
+                        for layer, key, text in rows])
+        db.execute(fts_ddl)
+        db.execute("INSERT INTO adr001_fts(rowid,layer,key,body) "
+                   "SELECT rowid,layer,key,value FROM adr001_memory")
+    return store
+
+
+REPRO_ROWS = ([("episodic", "a", "x " * 25), ("episodic", "z", "x")]
+              + [("checkpoint", f"c{i}", "x") for i in range(30)])
+
+
+def test_r1_review_repro_unicode61_separator_uses_legacy(tmp_path, monkeypatch):
+    store = build_store(tmp_path / "sep.db", REPRO_ROWS)
+    query = "\u19b0episodic"
+    with CONNECT(store.path) as db:
+        # Python sees one \w term; unicode61 splits it and hits the layer column.
+        order = ("SELECT key FROM adr001_fts WHERE adr001_fts MATCH ? "
+                 "AND layer='episodic' ORDER BY {},key")
+        original = [r[0] for r in db.execute(order.format("bm25(adr001_fts)"),
+                                             ['"' + query + '"'])]
+        zeroed = [r[0] for r in db.execute(order.format("bm25(adr001_fts, 0.0, 1.0, 1.0)"),
+                                           ['layer:"episodic" AND ("' + query + '")'])]
+    assert original == ["z", "a"] and zeroed == ["a", "z"]
+    actual = assert_legacy_parity(store, monkeypatch, query, "episodic")
+    assert [r.key for r in actual[0]["rows"]] == ["z"]
+    assert [r.key for r in actual[2]["rows"]] == ["z", "a"]
+    assert actual[3]["truncated"] == (len(actual[3]["rows"]) < 2)
+    _, sql = traced_sql(monkeypatch, lambda: read(store, query))
+    assert 'layer:"' not in sql
+
+
+@pytest.mark.parametrize("query,fast", [
+    ("\u19b0episodic", False), ("caf\u00e9 x", False), ("\u8a18\u61b6 x", False),
+    ("\u00e9pisodic", False), ("\uff58", False), ("x\u0660", False),
+    # NBSP and a lone combining mark are not \w: the MATCH only ever sees
+    # separate plain ASCII terms, so these stay on the fast path.
+    ("x\u00a0y", True), ("x\u0301 owner", True)])
+def test_non_ascii_terms_use_legacy(layer_term_store, monkeypatch, query, fast):
+    _, sql = traced_sql(monkeypatch, lambda: read(layer_term_store, query))
+    assert ('layer:"' in sql) is fast
+    assert_legacy_parity(layer_term_store, monkeypatch, query, "episodic")
+
+
+@pytest.mark.parametrize("ddl", [
+    "CREATE VIRTUAL TABLE adr001_fts USING fts5(layer,key,body,tokenize='trigram')",
+    "CREATE VIRTUAL TABLE adr001_fts USING fts5(layer,key,body,tokenize='porter unicode61')",
+    "CREATE VIRTUAL TABLE adr001_fts USING fts5(layer,key,body,extra)",
+    "CREATE VIRTUAL TABLE adr001_fts USING fts5(key,layer,body)"])
+def test_non_default_fts_schema_uses_legacy(tmp_path, monkeypatch, ddl):
+    store = build_store(tmp_path / "schema.db", REPRO_ROWS + [("episodic", "o", "owner x")], ddl)
+    _, sql = traced_sql(monkeypatch, lambda: read(store, "owner"))
+    assert 'layer:"' not in sql
+    assert "ORDER BY bm25(adr001_fts),m.key,m.rowid" in sql
+    assert_legacy_parity(store, monkeypatch, "owner", "episodic")
+
+
+@pytest.mark.parametrize("query", ["owner", "signal", "owner statement", "signal_x 7"])
+@pytest.mark.parametrize("layer", ["episodic", "procedural"])
+def test_ascii_fast_path_snapshot_parity(snapshot, monkeypatch, query, layer):
+    actual, sql = traced_sql(monkeypatch, lambda: read(snapshot, query, layer))
+    assert f'layer:"{layer}" AND (' in sql
+    with monkeypatch.context() as patch:
+        legacy(patch)
+        expected = read(snapshot, query, layer)
+    assert actual["status"] == "AVAILABLE"
+    assert serialized(actual) == serialized(expected)

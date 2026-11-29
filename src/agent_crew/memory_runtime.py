@@ -9,7 +9,6 @@ import os
 import sqlite3
 import time
 import re
-import unicodedata
 import uuid
 from contextlib import closing
 from dataclasses import dataclass, asdict
@@ -187,11 +186,27 @@ def _scope_specificity(scope: MemoryScope) -> int:
     return sum(value not in ("", None) for value in asdict(scope).values())
 
 
-def _fts_tokens(text: str) -> set[str]:
-    """Approximate FTS5 unicode61 folding (case, diacritics, separators)."""
-    folded = "".join(c for c in unicodedata.normalize("NFKD", text)
-                     if not unicodedata.combining(c)).casefold()
-    return set(re.findall(r"[^\W_]+", folded))
+_DEFAULT_FTS_SQL = "CREATE VIRTUAL TABLE adr001_fts USING fts5(layer,key,body)"
+_ASCII_FTS_TERM = re.compile(r"[A-Za-z0-9_]+")
+_LAYER_TOKENS = frozenset(t for name in LAYERS for t in name.split("_"))
+
+
+def _layer_first_fts_safe(fts_sql: Optional[str], terms: list[str]) -> bool:
+    """Whether zeroing the layer column provably keeps the legacy bm25 order.
+
+    Only plain ASCII terms on the default unicode61 table qualify: their
+    tokens are the underscore-split, ASCII-lowercased term, so none can hit
+    the layer column unless it names a layer. Anything else runs the legacy
+    query; unicode61 is deliberately not modelled (#1111).
+    """
+    if fts_sql != _DEFAULT_FTS_SQL:
+        return False
+    for term in terms:
+        if not _ASCII_FTS_TERM.fullmatch(term):
+            return False
+        if _LAYER_TOKENS.intersection(term.lower().split("_")):
+            return False
+    return True
 
 
 def _retrieval_rank(record: MemoryRecord, terms: set[str]) -> tuple[int, int, str]:
@@ -552,7 +567,7 @@ class SQLiteMemoryStorage:
                     "COALESCE(json_extract(m.scope,'$.fleet'),'')<>''))")
                 params.extend((scope.project, scope.fleet))
                 fts = db.execute(
-                    "SELECT 1 FROM sqlite_master WHERE name='adr001_fts'").fetchone()
+                    "SELECT sql FROM sqlite_master WHERE name='adr001_fts'").fetchone()
                 terms = re.findall(r"\w+", query)
                 use_match = bool(fts and terms)
                 bounded = not fts
@@ -562,11 +577,9 @@ class SQLiteMemoryStorage:
                     sql += "JOIN adr001_fts ON adr001_fts.rowid=m.rowid "
                     clauses.append("adr001_fts MATCH ?")
                     match = " OR ".join('"' + term + '"' for term in terms)
-                    fts_columns = {r[1] for r in db.execute("PRAGMA table_info(adr001_fts)")}
-                    # A term that can hit the layer column scores there in the
-                    # legacy rank; zeroing that column would reorder (#1111 r1).
-                    if ("layer" in fts_columns
-                            and not _fts_tokens(" ".join(terms)) & _fts_tokens(layer)):
+                    # Zeroing the layer column also zeroes query terms that hit
+                    # it, so only provably order-identical queries go first.
+                    if _layer_first_fts_safe(fts[0], terms):
                         # Intersect postings before joining other layers; the
                         # layer predicate must not contribute to relevance.
                         quoted_layer = layer.replace('"', '""')
