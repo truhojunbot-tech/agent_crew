@@ -7,8 +7,10 @@ memory_runtime of two git revisions, on a sqlite backup copy of the memory DB.
 Runs are interleaved base/head, each in a fresh process, and the median
 process CPU seconds per side are reported.
 
-The live DB is never benchmarked: ``--snapshot`` refuses it, and
-``--make-snapshot`` only reads it through ``sqlite3.backup`` into a new file.
+The live DB is never benchmarked: ``--snapshot`` (and every worker) refuses
+the canonical live DB and any ``--live`` path, including symlink/hard-link
+aliases, and ``--make-snapshot`` only reads it through ``sqlite3.backup`` into
+a new file. A run whose base and head captures differ is INVALID (exit 1).
 
     python3 scripts/bench_1111_capture.py --make-snapshot /tmp/bench1111/snap.db
     python3 scripts/bench_1111_capture.py --snapshot /tmp/bench1111/snap.db \\
@@ -34,19 +36,27 @@ LAYER_ROWS = 256
 LAYER_BYTES = 1_000_000
 
 
-def is_live(path, live):
+def is_live(path, extra=()):
+    """True if ``path`` is, or aliases, the canonical live DB or any ``extra`` one.
+
+    The canonical LIVE_DB is always checked: ``--live`` adds a path, it never
+    replaces the canonical one (a mistyped --live must not unguard it).
+    """
     path = Path(path)
-    if path.resolve() == Path(live).resolve():
-        return True
-    try:
-        return path.exists() and Path(live).exists() and os.path.samefile(path, live)
-    except OSError:
-        return True
+    for live in (LIVE_DB, *map(Path, extra)):
+        if path.resolve() == live.resolve():
+            return True
+        try:
+            if path.exists() and live.exists() and os.path.samefile(path, live):
+                return True
+        except OSError:
+            return True
+    return False
 
 
 def make_snapshot(live, dest):
     dest = Path(dest)
-    if dest.exists() or is_live(dest, live):
+    if dest.exists() or is_live(dest, [live]):
         raise SystemExit(f"refusing to overwrite {dest}")
     dest.parent.mkdir(parents=True, exist_ok=True)
     src = sqlite3.connect(Path(live).resolve().as_uri() + "?mode=ro", uri=True)
@@ -116,14 +126,14 @@ def main():
     args = parser.parse_args()
     if args.worker:
         src, db, query = args.worker
-        if is_live(db, args.live):
+        if is_live(db, [args.live]):
             raise SystemExit("refusing to benchmark the live memory DB")
         return worker(src, db, query)
     if args.make_snapshot:
         return make_snapshot(args.live, args.make_snapshot)
     if not args.snapshot:
         parser.error("--snapshot or --make-snapshot is required")
-    if is_live(args.snapshot, args.live):
+    if is_live(args.snapshot, [args.live]):
         raise SystemExit(f"refusing to benchmark the live memory DB {args.live}; "
                          "use --make-snapshot to take a backup copy")
     if args.runs < 5:
@@ -156,9 +166,13 @@ def main():
         raise SystemExit(f"benchmark invalid: episodic ranked read returned {statuses}")
     if (snap.stat().st_size, snap.stat().st_mtime_ns) != before_stat:
         raise SystemExit("snapshot changed during the benchmark")
+    parity = digests["before"] == digests["after"] and len(digests["before"]) == 1
+    if not parity:
+        raise SystemExit("benchmark INVALID: capture parity failed (before digests "
+                         f"{sorted(digests['before'])}, after {sorted(digests['after'])}); "
+                         "not a matched workload, no improvement reported")
     print(f"\nbefore={args.base} ({sides['before'][0]}) after={args.head} ({sides['after'][0]})")
-    print(f"query={args.query!r} runs/side={args.runs} timeout={args.timeout}s capture parity="
-          f"{digests['before'] == digests['after'] and len(digests['before']) == 1}")
+    print(f"query={args.query!r} runs/side={args.runs} timeout={args.timeout}s capture parity=True")
     for key in ("ranked_retrieve", "total_capture", "authority", "procedural"):
         before = statistics.median(s[key] for s in samples["before"])
         after = statistics.median(s[key] for s in samples["after"])
