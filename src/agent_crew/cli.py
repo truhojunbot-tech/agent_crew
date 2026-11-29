@@ -2922,12 +2922,22 @@ def _run_loop(task: str, db: str, project: str, allow_cross_project: bool, base:
         if not test_pass_for_head(queue, review_id, pr_number, head,
                                   expected=expected, refusal=refusal):
             reason = refusal.get("reason") or "receipt_missing"
+            if expected is not None:
+                invalidation = github.defer_receipt_publication(resolved_repo, pr_number, expected)
+                queue.patch_context(impl_id, {"receipt_status_invalidation": invalidation})
             queue.mark_needs_human(impl_id, reason,
                                    {"merge_test_gate": {"error": reason,
                                                          "pr_number": pr_number,
                                                          "head_sha": head}})
             click.echo(f"Warning: cannot auto-merge PR #{pr_number} — "
                        f"{reason}")
+            return
+        if expected is not None:
+            boundary = github.defer_receipt_publication(resolved_repo, pr_number, expected)
+            queue.mark_needs_human(impl_id, boundary["reason"],
+                                   {"merge_test_gate": {"error": boundary["reason"],
+                                                        "pr_number": pr_number, **boundary}})
+            click.echo(f"Warning: cannot publish or merge PR #{pr_number} — {boundary['reason']}")
             return
         if not github.publish_independent_review_status(
                 resolved_repo, head, approved_review_id, reviewer_agent):

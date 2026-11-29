@@ -7742,6 +7742,10 @@ def create_app(
         if not test_pass_for_head(q(), review_task_id, int(pr_number), head,
                                   expected=expected, refusal=refusal):
             reason = refusal.get("reason") or "receipt_missing"
+            if expected is not None:
+                from agent_crew.github import defer_receipt_publication
+                invalidation = defer_receipt_publication(_merge_repo, int(pr_number), expected)
+                q().patch_context(implement_task.task_id, {"receipt_status_invalidation": invalidation})
             fail(reason)
             q().mark_needs_human(implement_task.task_id, reason,
                                  {"merge_test_gate": {"error": reason,
@@ -7752,6 +7756,17 @@ def create_app(
                                     coordinator_notify_fn)
             logger.warning("_auto_merge_pr: PR #%s has no test PASS for head %s",
                            pr_number, head)
+            return
+        if expected is not None:
+            from agent_crew.github import defer_receipt_publication
+            boundary = defer_receipt_publication(_merge_repo, int(pr_number), expected)
+            fail(boundary["reason"])
+            q().mark_needs_human(implement_task.task_id, boundary["reason"],
+                                 {"merge_test_gate": {"error": boundary["reason"],
+                                                      "pr_number": int(pr_number), **boundary}})
+            coordinator_notice_once(q(), implement_task.task_id,
+                                    "same_base_publication_blocked", boundary["reason"],
+                                    coordinator_notify_fn)
             return
         if not publish_independent_review_status(
                 _merge_repo, head, approved_review_id, reviewer_agent):

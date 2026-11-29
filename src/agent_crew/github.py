@@ -2,6 +2,7 @@
 
 import json
 import logging
+import os
 import re
 import subprocess
 from typing import Optional
@@ -537,16 +538,68 @@ def get_pr_url(repo: Optional[str], pr_number: str) -> str:
     return f"https://github.com/{repo}/pull/{pr_number}"
 
 
+def _legacy_head_only_gate() -> bool:
+    from agent_crew.script_tester import RECEIPT_ROLLBACK_ENV
+    return os.getenv(RECEIPT_ROLLBACK_ENV) == "1"
+
+
+def defer_receipt_publication(repo: str, pr_number: Optional[int], expected: dict) -> dict:
+    """Recheck identities and invalidate head-only success; never authorize merge.
+
+    GitHub commit statuses and gh pr merge offer no base compare-and-swap.
+    Even a fresh matching read cannot prove the base at the subsequent write,
+    or keep a deferred coordinator status valid. Until an atomic base-aware
+    mechanism exists, retain approval in the task result and publish pending.
+    """
+    repo = _repo_slug(repo)
+    sha = expected.get("head_sha", "")
+    evidence = {"reason": "receipt_boundary_unavailable", "invalidation_published": False,
+                "tested_base_sha": expected.get("base_sha"), "tested_head_sha": sha}
+    if not repo or not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", sha):
+        return evidence
+    if pr_number:
+        try:
+            current = subprocess.run(
+                ["gh", "api", f"repos/{repo}/pulls/{pr_number}"],
+                capture_output=True, text=True, timeout=20)
+            if current.returncode == 0:
+                data = json.loads(current.stdout)
+                base, head = data["base"]["sha"], data["head"]["sha"]
+                evidence.update(current_base_sha=base, current_head_sha=head)
+                if head != sha:
+                    evidence["reason"] = "head_changed"
+                elif base != expected.get("base_sha"):
+                    evidence["reason"] = "base_changed"
+                else:
+                    evidence["reason"] = "atomic_base_guard_unavailable"
+        except Exception:
+            logger.exception("same-base publication boundary lookup failed")
+    # Invalidate a previously persisted success even when the identity lookup
+    # fails. Failure to write pending remains a local refusal, never a PASS.
+    try:
+        result = subprocess.run(
+            ["gh", "api", "-X", "POST", f"repos/{repo}/statuses/{sha}",
+             "-f", "state=pending", "-f", "context=crew/independent-review",
+             "-f", f"description={evidence['reason']}; same-base merge blocked"],
+            capture_output=True, text=True, timeout=20)
+        evidence["invalidation_published"] = result.returncode == 0
+    except Exception:
+        logger.exception("same-base status invalidation failed")
+    return evidence
+
+
 def merge_pr(
     pr_number: int,
     merge_method: str = "squash",
     repo: Optional[str] = None,
 ) -> bool:
-    """Merge a GitHub PR via gh CLI. Returns True on success.
+    """Legacy rollback merge via gh CLI. Receipt mode refuses without a base CAS.
 
     merge_method must be one of: squash, merge, rebase.
     Failures are swallowed and return False so callers never crash the pipeline (#171).
     """
+    if not _legacy_head_only_gate():
+        return False  # No atomic base-aware merge API is implemented.
     if not check_gh_installed():
         return False
     if not repo:
@@ -570,11 +623,13 @@ def merge_pr(
 
 
 def independent_review_succeeded(pr_number: int, repo: str) -> bool:
-    """Require a successful independent-review commit status on the PR head.
+    """Read legacy head-only success only under the explicit rollback switch.
 
     A missing status, failed API call, or changed head is not merge authority.
     GitHub's combined-status endpoint lists the latest state for each context.
     """
+    if not _legacy_head_only_gate():
+        return False  # Persisted head-only success is not same-base proof.
     repo = _repo_slug(repo)
     if not repo or not check_gh_installed():
         return False
@@ -754,10 +809,13 @@ def independent_review_for_head(queue, pr_number: int, repo: str,
 
 def publish_independent_review_status(repo: str, sha: str, review_task_id: str,
                                       reviewer_agent: str) -> bool:
-    """Publish validated review evidence as the protected-branch status."""
+    """Publish legacy approval in rollback mode; otherwise invalidate and refuse."""
     repo = _repo_slug(repo)
     if (not repo or not re.fullmatch(r"[0-9a-fA-F]{40}", sha or "") or
             not review_task_id or not reviewer_agent or not check_gh_installed()):
+        return False
+    if not _legacy_head_only_gate():
+        defer_receipt_publication(repo, None, {"head_sha": sha})
         return False
     description = f"{reviewer_agent} approved ({review_task_id})"[:140]
     try:

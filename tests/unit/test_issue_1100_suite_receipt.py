@@ -181,6 +181,9 @@ def test_publisher_consumes_receipt(merge_case, run_case, monkeypatch, mismatch)
     monkeypatch.setattr(st, "resolve_refs", lambda *a, **kw:
                         (inputs["base_sha"], inputs["head_sha"]))
     monkeypatch.setattr(st, "expected_receipt", lambda *a: inputs)
+    monkeypatch.setattr("agent_crew.github.defer_receipt_publication",
+                        lambda *a: {"reason": "atomic_base_guard_unavailable",
+                                    "invalidation_published": True})
     published = []
     monkeypatch.setattr("agent_crew.github.publish_independent_review_status",
                         lambda *a: published.append(a) or True)
@@ -191,8 +194,8 @@ def test_publisher_consumes_receipt(merge_case, run_case, monkeypatch, mismatch)
             "pr_number": 959, "error_info": {"script_test": record}},
             headers={"X-Agent-Crew-Project": "project"})
     assert response.status_code == 200, response.text
-    assert len(published) == (0 if mismatch else 1)
-    assert len(merges) == (0 if mismatch else 1)
+    assert published == []
+    assert merges == []
 
 
 @pytest.mark.parametrize("key", ["head_sha", "base_sha", "tree_hash", "suite_command", "env_fingerprint"])

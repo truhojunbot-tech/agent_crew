@@ -83,3 +83,33 @@ to require receipts again. No live environment or cron is changed by this patch.
 
 The seven-day before/after suite-minutes and slot-wait measurement remains an
 operator rollout observation; no such improvement is claimed from unit tests.
+
+### Publication limitation and fail-closed boundary (PR #1110 review fix)
+
+Receipt validation alone is **not** authority to publish the required success or
+merge. The GitHub commit-status API binds only a head, and the implemented
+`gh pr merge` path has no atomic tested-base compare-and-swap. Reading the base
+again immediately before publication still leaves a race; a deferred coordinator
+could also consume that status after the base moves.
+
+Consequently, the default receipt path currently **blocks PASS publication and
+automatic merge**, even for a valid matching receipt. Server and CLI re-read the
+PR base/head after validation, attempt to replace the head's existing
+`crew/independent-review` status with `pending`, and persist the refusal:
+`base_changed`, `head_changed`, `receipt_boundary_unavailable`, or (matching
+identities) `atomic_base_guard_unavailable`. `invalidation_published=false` means
+GitHub did not acknowledge the pending write; local consumers still refuse.
+Independent approval remains recorded on the review task and the suite receipt
+remains available; no additional suite is launched.
+
+This refusal happens before `leave_to_coordinator` or CI deferral can leave a
+success behind. Receipt-mode status consumers and the merge helper reject any
+old head-only success, including after a later base movement or failed pending
+write. This is a local fail-closed contract, not a claim that an external human
+or unrelated GitHub integration cannot bypass it. No live protections are edited.
+
+Restoring safe automatic publication requires an atomic base-aware mechanism
+that also protects deferred consumption. That mechanism is not implemented in
+this slice. The explicit rollback key retains the previous head-only behavior
+and its known base-race limitation; it is not equivalent same-base proof. This
+limitation supersedes the earlier rollout description of automatic publication.
