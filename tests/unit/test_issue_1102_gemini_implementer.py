@@ -262,3 +262,121 @@ def test_non_athena_role_assignment_is_refused_at_admission(tmp_path):
         assert response.status_code == 422
         assert "gemini_athena_only" in response.text
         assert queue.get_task("impl") is None
+
+
+# Fix round 1 (review-impl-1102-gemini-athena-cx-r0): the dispatcher's
+# failover gate admits only real #1102 chain rounds.
+from agent_crew.pipeline import is_gemini_fallback_round
+
+
+@pytest.mark.parametrize("context,expected", [
+    ({"agent_override": "gemini"}, True),
+    ({"agent_override": "agy"}, True),
+    ({"agent_override": "codex", "fallback_from_task_id": "gem"}, True),
+    ({"agent_override": "codex", "fallback_from_task_id": "self"}, False),  # cloud-cap shape
+    ({"agent_override": "codex", "fallback_from_task_id": "cdx"}, False),
+    ({"agent_override": "codex", "fallback_from_task_id": "ghost"}, False),  # parent missing
+    ({"agent_override": "codex", "fallback_from_task_id": ""}, False),
+    ({"agent_override": "codex"}, False),
+])
+def test_gemini_fallback_round_gate(tmp_path, context, expected):
+    queue, _ = setup(tmp_path)
+    queue.enqueue(task("gem", agent_override="gemini"))
+    queue.enqueue(task("cdx", agent_override="codex"))
+    lineage = {k: context.pop(k) for k in ("fallback_from_task_id",) if k in context}
+    queue.enqueue(task("self", **context))
+    if lineage:  # untrusted enqueue drops lineage keys; claude_cloud patches it in
+        queue.patch_context("self", lineage)
+    assert is_gemini_fallback_round(queue, queue.get_task("self")) is expected
+
+
+def _dispatch_codex_failure(tmp_path, monkeypatch, port, *, project, context, stream, parent=None):
+    import os
+    import time
+    from unittest.mock import AsyncMock, MagicMock, patch
+    worktree = tmp_path / "codex"
+    worktree.mkdir()
+    (worktree / ".git").mkdir()
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({"project": project, "worktrees": {"codex": str(worktree)}}))
+    queue = TaskQueue(str(tmp_path / "tasks.db"))
+    if parent:
+        queue.enqueue(task(parent, agent_override="gemini"))
+        queue.submit_result(parent, TaskResult(task_id=parent, status="failed", summary="gemini 429",
+                                               error_info={"kind": "provider_limit"}))
+    lineage = {k: context.pop(k) for k in ("fallback_from_task_id",) if k in context}
+    queue.enqueue(TaskRequest("capped", "implement", "work", branch="main",
+                              context={"risk_tier": 1, **context}))
+    queue.patch_context("capped", lineage)  # as claude_cloud._route_capped_implement does
+    assert queue.get_task("capped").context.get("fallback_from_task_id") == lineage.get("fallback_from_task_id")
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "1")
+    monkeypatch.setenv("AGENT_CREW_DISPATCH_INTERVAL", "0.02")
+    monkeypatch.setenv("AGENT_CREW_WORKTREE_SYNC_DISABLED", "1")
+
+    async def fake_subprocess(*args, **kwargs):
+        kwargs["stdout"].write(stream.encode())
+        kwargs["stdout"].flush()
+        proc = MagicMock(returncode=1, pid=os.getpid())
+        from tests.dispatch_stdin import CapturedStdin
+        proc.stdin = CapturedStdin(kwargs.get("stdin"))
+        proc.wait = AsyncMock(return_value=1)
+        return proc
+
+    seen = set()
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_subprocess), \
+         patch("subprocess.run", return_value=MagicMock(returncode=0, stdout="", stderr="")):
+        app = server.create_app(queue._db_path, pane_map={}, port=port, state_path=str(state),
+                                project=project, watchdog_disabled=True, anomaly_disabled=True)
+        with TestClient(app):
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                row = queue.get_task("capped")
+                seen.add(row.status)
+                if row.status in ("blocked", "failed") or (row.context or {}).get("transient_retry_attempt"):
+                    break
+                time.sleep(0.02)
+    return queue, seen
+
+
+def _codex_quota_stream():
+    message = "You’ve hit your usage limit. Try again at 3:10 PM."
+    return "\n".join((
+        json.dumps({"type": "error", "message": message}, ensure_ascii=False),
+        json.dumps({"type": "turn.failed", "error": {"message": message}}, ensure_ascii=False),
+    )) + "\n"
+
+
+@pytest.mark.parametrize("project,fallback_from", [
+    ("athena", "capped"),   # claude_cloud cap reroute: fallback_from_task_id == own id
+    ("athena", "ghost"),    # fallback parent missing from the DB
+    ("demo", "capped"),     # non-Athena: the gate is never taken
+])
+def test_non_chain_codex_quota_still_parks(tmp_path, monkeypatch, unused_tcp_port,
+                                           project, fallback_from):
+    queue, _ = _dispatch_codex_failure(
+        tmp_path, monkeypatch, unused_tcp_port, project=project,
+        context={"agent_override": "codex", "fallback_from_task_id": fallback_from},
+        stream=_codex_quota_stream())
+    assert queue.get_task_status("capped") == "blocked"
+    assert "codex_quota_hold" in queue.get_task("capped").error_info
+    assert [t.task_id for t in queue.list_tasks() if "-fallback-" in t.task_id] == []
+
+
+def test_cloud_cap_reroute_timeout_still_requeues(tmp_path, monkeypatch, unused_tcp_port):
+    queue, seen = _dispatch_codex_failure(
+        tmp_path, monkeypatch, unused_tcp_port, project="athena",
+        context={"agent_override": "codex", "fallback_from_task_id": "capped"},
+        stream=json.dumps({"type": "error", "code": "TIMEOUT", "message": "deadline"}) + "\n")
+    assert queue.get_task("capped").context.get("transient_retry_attempt", 0) >= 1
+    assert "failed" not in seen
+    assert [t.task_id for t in queue.list_tasks() if "-fallback-" in t.task_id] == []
+
+
+def test_real_chain_codex_round_still_falls_back_to_claude(tmp_path, monkeypatch, unused_tcp_port):
+    queue, _ = _dispatch_codex_failure(
+        tmp_path, monkeypatch, unused_tcp_port, project="athena", parent="gem",
+        context={"agent_override": "codex", "fallback_from_task_id": "gem"},
+        stream=_codex_quota_stream())
+    assert queue.get_task_status("capped") == "failed"
+    successor = queue.get_task("capped-fallback-claude")
+    assert successor is not None and successor.context["agent_override"] == "claude"
