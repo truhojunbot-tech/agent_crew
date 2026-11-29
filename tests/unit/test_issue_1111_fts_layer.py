@@ -1,9 +1,10 @@
-"""Layer-first FTS parity and process-CPU regression coverage."""
+"""Layer-first FTS parity and deterministic row-scan regression coverage.
+
+CPU timing is benchmarked outside CI by scripts/bench_1111_capture.py.
+"""
 import hashlib
 import json
 import sqlite3
-import statistics
-import time
 from dataclasses import asdict
 from pathlib import Path
 
@@ -140,7 +141,54 @@ def test_quoted_layer_rejected_before_sql(snapshot, monkeypatch):
     assert read(snapshot, layer='episodic" OR checkpoint')['reason'] == "UNSUPPORTED_LAYER"
 
 
-def test_layer_match_and_cpu(tmp_path, monkeypatch):
+class CountingMixin:
+    """Record the ranked query and count every SQLite VM step it costs.
+
+    The VM step count and the FTS rows the MATCH selects are deterministic for
+    a given database and SQLite build, unlike wall or CPU time (#1111: a
+    single-sample CPU ratio failed 1 of 8 runs at host load ~10).
+    """
+
+    def execute(self, sql, parameters=()):
+        if "JOIN adr001_fts" in sql:
+            self.ranked = (sql, list(parameters))
+        return super().execute(sql, parameters)
+
+    def set_progress_handler(self, handler, n):
+        def counted():
+            self.steps += 1
+            return handler() if handler and self.steps % n == 0 else 0
+        self.steps = 0
+        return super().set_progress_handler(counted if handler else None, 1)
+
+
+class CountingConnection(CountingMixin, sqlite3.Connection):
+    pass
+
+
+class CountingLegacyConnection(LegacyConnection, CountingConnection):
+    """Counts the legacy statement as SQLite actually runs it."""
+
+
+def counted_read(store, monkeypatch, factory, query):
+    connections = []
+    def connect(*a, **kw):
+        db = CONNECT(*a, factory=factory, **kw)
+        connections.append(db)
+        return db
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime.sqlite3, "connect", connect)
+        result = read(store, query)
+    db, = connections
+    sql, params = db.ranked
+    match = next(p for p in params if isinstance(p, str) and '"' in p)
+    with CONNECT(store.path) as plain:
+        matched = plain.execute("SELECT count(*) FROM adr001_fts WHERE adr001_fts MATCH ?",
+                                [match]).fetchone()[0]
+    return result, sql, match, matched, db.steps
+
+
+def test_layer_match_and_row_scan(tmp_path, monkeypatch):
     store = runtime.SQLiteMemoryStorage(str(tmp_path / "large.db"))
     with CONNECT(store.path) as db:
         rows = [(layer, f"k{i}", '{"text":"owner statement decision"}',
@@ -151,21 +199,20 @@ def test_layer_match_and_cpu(tmp_path, monkeypatch):
         db.execute("CREATE VIRTUAL TABLE adr001_fts USING fts5(layer,key,body)")
         db.execute("INSERT INTO adr001_fts(rowid,layer,key,body) SELECT rowid,layer,key,value FROM adr001_memory")
     monkeypatch.setenv("AGENT_CREW_SHADOW_MEMORY_TIMEOUT_SECONDS", "10")
-    def measure():
-        samples = []
-        for _ in range(5):
-            start = time.process_time()
-            result = read(store, "owner")
-            samples.append(time.process_time() - start)
-            assert result["status"] == "AVAILABLE"
-        return statistics.median(samples), result
-    after, actual = measure()
-    with monkeypatch.context() as patch:
-        legacy(patch)
-        before, expected = measure()
+    actual, sql, match, after_rows, after_steps = counted_read(
+        store, monkeypatch, CountingConnection, "owner")
+    expected, legacy_sql, legacy_match, before_rows, before_steps = counted_read(
+        store, monkeypatch, CountingLegacyConnection, "owner")
+    assert actual["status"] == "AVAILABLE" and len(actual["rows"]) == 100
     assert actual == expected
-    print(f"synthetic retrieve CPU seconds: before={before:.6f} after={after:.6f}")
-    assert after <= before * .5
+    # The fast path is chosen, and it intersects postings before the join:
+    # only the requested layer's rows reach the join, scope filter and sort.
+    assert (match, legacy_match) == ('layer:"episodic" AND ("owner")', '"owner"')
+    assert "ORDER BY bm25(adr001_fts, 0.0, 1.0, 1.0),m.key,m.rowid" in sql
+    assert "ORDER BY bm25(adr001_fts),m.key,m.rowid" in legacy_sql
+    assert (after_rows, before_rows) == (100, 60100)
+    print(f"synthetic retrieve VM steps: before={before_steps} after={after_steps}")
+    assert after_steps <= before_steps * .5
 
 
 def test_match_is_layer_first_and_rank_ignores_layer(snapshot, monkeypatch):
