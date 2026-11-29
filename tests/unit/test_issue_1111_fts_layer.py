@@ -1,0 +1,181 @@
+"""Layer-first FTS parity and process-CPU regression coverage."""
+import hashlib
+import json
+import sqlite3
+import statistics
+import time
+from dataclasses import asdict
+from pathlib import Path
+
+import pytest
+
+from agent_crew import memory_runtime as runtime
+
+SCOPE = runtime.MemoryScope(project="athena")
+CONNECT = sqlite3.connect
+
+
+class LegacyConnection(sqlite3.Connection):
+    """Run the pre-1111 MATCH and rank while retaining every other clause."""
+
+    def execute(self, sql, parameters=()):
+        if "JOIN adr001_fts" in sql:
+            sql = sql.replace("bm25(adr001_fts, 0.0, 1.0, 1.0)", "bm25(adr001_fts)")
+            parameters = list(parameters)
+            for i, value in enumerate(parameters):
+                if isinstance(value, str) and value.startswith('layer:"'):
+                    parameters[i] = value.split(" AND (", 1)[1][:-1]
+        return super().execute(sql, parameters)
+
+
+def read(reader, query="owner statement decision", layer="episodic"):
+    return reader.retrieve_layer_ranked(SCOPE, layer, query, 10000, 10000000)
+
+
+def serialized(result):
+    return json.dumps(result, default=asdict, sort_keys=True).encode()
+
+
+@pytest.fixture(scope="module")
+def snapshot(tmp_path_factory):
+    tmp_path = tmp_path_factory.mktemp("fts")
+    store = runtime.SQLiteMemoryStorage(str(tmp_path / "source.db"))
+    for layer in sorted(runtime.LAYERS):
+        for i, scope in enumerate((
+            SCOPE, runtime.MemoryScope(fleet="shared"), runtime.MemoryScope(),
+            runtime.MemoryScope(project="other"), runtime.MemoryScope(project="athena", issue="1"),
+        )):
+            for j, text in enumerate(("owner statement", "decision", "checkpoint", "signal signal", "signal")):
+                store.put(runtime.MemoryRecord(layer, f"{i}-{j}", {"text": text}, scope))
+        for key in ("invalid", "retired"):
+            store.put(runtime.MemoryRecord(layer, key, {"text": "owner decision signal"}, SCOPE))
+    for scope in (SCOPE, runtime.MemoryScope(fleet="shared")):
+        store.put(runtime.MemoryRecord("episodic", "tie", {"text": "signal"}, scope))
+    first = None
+    for i in range(55):
+        text = f"owner statement {i}"
+        record = runtime.capture_owner_statement(
+            store, project="athena", target_project="athena", text=text, source_ref="test",
+            proof={"status": "VERIFIED", "chat_id": "42", "user_id": "42",
+                   "message_id": str(i), "ts": "now",
+                   "text_sha256": hashlib.sha256(text.encode()).hexdigest()},
+            supersedes=[first.key] if i == 1 else [])
+        first = first or record
+    with CONNECT(store.path) as db:
+        db.execute("UPDATE adr001_memory SET invalidated_at=1 WHERE key='invalid'")
+        db.execute("UPDATE adr001_memory SET superseded_by='0-0' WHERE key='retired'")
+        db.execute("CREATE VIRTUAL TABLE adr001_fts USING fts5(layer,key,body)")
+        db.execute("INSERT INTO adr001_fts(rowid,layer,key,body) SELECT rowid,layer,key,value FROM adr001_memory")
+        db.commit()
+        with CONNECT(tmp_path / "snapshot.db") as dest:
+            db.backup(dest)
+    path = tmp_path / "snapshot.db"
+    path.chmod(0o444)
+    return runtime.SQLiteMemoryStorage.existing(str(path))
+
+
+def legacy(monkeypatch):
+    monkeypatch.setattr(runtime.sqlite3, "connect",
+                        lambda *a, **kw: CONNECT(*a, factory=LegacyConnection, **kw))
+
+
+@pytest.mark.parametrize("query", ["owner statement decision", "decision", "checkpoint", "signal", "", "!!!"])
+@pytest.mark.parametrize("layer", ["episodic", "procedural"])
+def test_byte_parity(snapshot, monkeypatch, query, layer):
+    before = Path(snapshot.path).read_bytes()
+    actual = read(snapshot, query, layer)
+    with monkeypatch.context() as patch:
+        legacy(patch)
+        expected = read(snapshot, query, layer)
+    assert actual["status"] == "AVAILABLE"
+    assert serialized(actual) == serialized(expected)
+    assert Path(snapshot.path).read_bytes() == before
+
+
+def test_owner_and_every_layer_parity(snapshot, monkeypatch):
+    def capture():
+        return (
+            runtime._scoped_owner_records(snapshot, "athena"),
+            runtime.effective_owner_statements(snapshot, "athena"),
+            [snapshot.retrieve(SCOPE, layers={layer}) for layer in sorted(runtime.LAYERS)],
+        )
+    actual = capture()
+    with monkeypatch.context() as patch:
+        legacy(patch)
+        assert actual == capture()
+    assert len(actual[0]) == 55
+    assert len(actual[1]) == 54
+    # Authority is complete and correction precedence is preserved.
+    assert actual[0][0].key not in {r.key for r in actual[1]}
+
+
+@pytest.mark.parametrize("fts", ["missing", "legacy"])
+def test_fallback(snapshot, tmp_path, monkeypatch, fts):
+    import shutil
+    path = tmp_path / "fallback.db"
+    shutil.copyfile(snapshot.path, path)
+    snapshot = runtime.SQLiteMemoryStorage.existing(str(path))
+    with CONNECT(snapshot.path) as db:
+        db.execute("DROP TABLE adr001_fts")
+        if fts == "legacy":
+            db.execute("CREATE VIRTUAL TABLE adr001_fts USING fts5(key,body)")
+            db.execute("INSERT INTO adr001_fts(rowid,key,body) SELECT rowid,key,value FROM adr001_memory")
+    actual = read(snapshot, "signal")
+    with monkeypatch.context() as patch:
+        legacy(patch)
+        assert actual == read(snapshot, "signal")
+
+
+def test_deadline(snapshot, monkeypatch):
+    ticks = iter([0, 0, 1])
+    monkeypatch.setattr(runtime.time, "monotonic", lambda: next(ticks, 1))
+    assert read(snapshot) == {"status": "UNKNOWN", "reason": "deadline",
+                              "rows": [], "bytes": 0, "truncated": False}
+
+
+def test_quoted_layer_rejected_before_sql(snapshot, monkeypatch):
+    def forbidden(*a, **kw):
+        pytest.fail("unsupported quoted layer must not access the database")
+    monkeypatch.setattr(runtime.sqlite3, "connect", forbidden)
+    assert read(snapshot, layer='episodic" OR checkpoint')['reason'] == "UNSUPPORTED_LAYER"
+
+
+def test_layer_match_and_cpu(tmp_path, monkeypatch):
+    store = runtime.SQLiteMemoryStorage(str(tmp_path / "large.db"))
+    with CONNECT(store.path) as db:
+        rows = [(layer, f"k{i}", '{"text":"owner statement decision"}',
+                 json.dumps(asdict(SCOPE)), 1, 0)
+                for layer, count in (("episodic", 100), ("checkpoint", 30000))
+                for i in range(count)]
+        db.executemany("INSERT INTO adr001_memory(layer,key,value,scope,version,created) VALUES(?,?,?,?,?,?)", rows)
+        db.execute("CREATE VIRTUAL TABLE adr001_fts USING fts5(layer,key,body)")
+        db.execute("INSERT INTO adr001_fts(rowid,layer,key,body) SELECT rowid,layer,key,value FROM adr001_memory")
+    monkeypatch.setenv("AGENT_CREW_SHADOW_MEMORY_TIMEOUT_SECONDS", "10")
+    def measure():
+        samples = []
+        for _ in range(5):
+            start = time.process_time()
+            result = read(store, "owner")
+            samples.append(time.process_time() - start)
+            assert result["status"] == "AVAILABLE"
+        return statistics.median(samples), result
+    after, actual = measure()
+    with monkeypatch.context() as patch:
+        legacy(patch)
+        before, expected = measure()
+    assert actual == expected
+    print(f"synthetic retrieve CPU seconds: before={before:.6f} after={after:.6f}")
+    assert after <= before * .5
+
+
+def test_match_is_layer_first_and_rank_ignores_layer(snapshot, monkeypatch):
+    statements = []
+    def traced(*args, **kwargs):
+        db = CONNECT(*args, **kwargs)
+        db.set_trace_callback(statements.append)
+        return db
+    monkeypatch.setattr(runtime.sqlite3, "connect", traced)
+    assert read(snapshot, "decision checkpoint")["status"] == "AVAILABLE"
+    sql = next(s for s in statements if "JOIN adr001_fts" in s)
+    assert """layer:"episodic" AND ("decision" OR "checkpoint")""" in sql
+    assert "ORDER BY bm25(adr001_fts, 0.0, 1.0, 1.0),m.key,m.rowid" in sql

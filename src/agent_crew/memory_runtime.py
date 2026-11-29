@@ -549,12 +549,21 @@ class SQLiteMemoryStorage:
                 use_match = bool(fts and terms)
                 bounded = not fts
                 sql = "SELECT m.layer,m.key,m.value,m.scope,m.version FROM adr001_memory m "
+                rank = "bm25(adr001_fts)"
                 if use_match:
                     sql += "JOIN adr001_fts ON adr001_fts.rowid=m.rowid "
                     clauses.append("adr001_fts MATCH ?")
-                    params.append(" OR ".join('"' + term + '"' for term in terms))
+                    match = " OR ".join('"' + term + '"' for term in terms)
+                    fts_columns = {r[1] for r in db.execute("PRAGMA table_info(adr001_fts)")}
+                    if "layer" in fts_columns:
+                        # Intersect postings before joining other layers; the
+                        # layer predicate must not contribute to relevance.
+                        quoted_layer = layer.replace('"', '""')
+                        match = f'layer:"{quoted_layer}" AND ({match})'
+                        rank = "bm25(adr001_fts, 0.0, 1.0, 1.0)"
+                    params.append(match)
                 sql += "WHERE " + " AND ".join(clauses)
-                sql += (" ORDER BY bm25(adr001_fts),m.key,m.rowid"
+                sql += (f" ORDER BY {rank},m.key,m.rowid"
                         if use_match else " ORDER BY m.key,m.rowid")
                 if bounded:
                     sql += " LIMIT ?"
