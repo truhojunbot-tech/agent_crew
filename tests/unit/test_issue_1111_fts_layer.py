@@ -179,3 +179,100 @@ def test_match_is_layer_first_and_rank_ignores_layer(snapshot, monkeypatch):
     sql = next(s for s in statements if "JOIN adr001_fts" in s)
     assert """layer:"episodic" AND ("decision" OR "checkpoint")""" in sql
     assert "ORDER BY bm25(adr001_fts, 0.0, 1.0, 1.0),m.key,m.rowid" in sql
+
+
+def traced_sql(monkeypatch, fn):
+    statements = []
+    def traced(*args, **kwargs):
+        db = CONNECT(*args, **kwargs)
+        db.set_trace_callback(statements.append)
+        return db
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime.sqlite3, "connect", traced)
+        result = fn()
+    return result, next(s for s in statements if "JOIN adr001_fts" in s)
+
+
+@pytest.fixture
+def layer_term_store(tmp_path):
+    """r0 review repro plus variable-length rows mentioning layer names."""
+    store = runtime.SQLiteMemoryStorage(str(tmp_path / "layer.db"))
+    scope = json.dumps(asdict(SCOPE))
+    rows = [("episodic", "a", json.dumps({"text": "x " * 25}), scope, 1, 0),
+            ("episodic", "z", json.dumps({"text": "x"}), scope, 1, 0)]
+    rows += [("checkpoint", f"c{i}", json.dumps({"text": "x episodic"}), scope, 1, 0)
+             for i in range(30)]
+    rows += [(layer, f"{layer}-{i}", json.dumps({"text": " ".join(
+                 ["procedural decision owner"] * (i % 4 + 1) + ["pad"] * (i * 3))}), scope, 1, 0)
+             for layer in ("episodic", "procedural", "decision") for i in range(12)]
+    with CONNECT(store.path) as db:
+        db.executemany("INSERT INTO adr001_memory(layer,key,value,scope,version,created) "
+                       "VALUES(?,?,?,?,?,?)", rows)
+        db.execute("CREATE VIRTUAL TABLE adr001_fts USING fts5(layer,key,body)")
+        db.execute("INSERT INTO adr001_fts(rowid,layer,key,body) "
+                   "SELECT rowid,layer,key,value FROM adr001_memory")
+    return store
+
+
+def bounded_reads(store, query, layer):
+    return [store.retrieve_layer_ranked(SCOPE, layer, query, k, budget)
+            for k, budget in ((1, 10000000), (3, 10000000), (10000, 10000000), (10000, 300))]
+
+
+def assert_legacy_parity(store, monkeypatch, query, layer):
+    actual = bounded_reads(store, query, layer)
+    with monkeypatch.context() as patch:
+        legacy(patch)
+        expected = bounded_reads(store, query, layer)
+    assert all(r["status"] == "AVAILABLE" for r in actual)
+    assert serialized(actual) == serialized(expected)
+    return actual
+
+
+def test_review_repro_requested_layer_term_keeps_legacy_order(tmp_path, monkeypatch):
+    store = runtime.SQLiteMemoryStorage(str(tmp_path / "repro.db"))
+    scope = json.dumps(asdict(SCOPE))
+    rows = [("episodic", "a", json.dumps({"text": "x " * 25}), scope, 1, 0),
+            ("episodic", "z", json.dumps({"text": "x"}), scope, 1, 0)]
+    rows += [("checkpoint", f"c{i}", json.dumps({"text": "x"}), scope, 1, 0) for i in range(30)]
+    with CONNECT(store.path) as db:
+        db.executemany("INSERT INTO adr001_memory(layer,key,value,scope,version,created) "
+                       "VALUES(?,?,?,?,?,?)", rows)
+        db.execute("CREATE VIRTUAL TABLE adr001_fts USING fts5(layer,key,body)")
+        db.execute("INSERT INTO adr001_fts(rowid,layer,key,body) "
+                   "SELECT rowid,layer,key,value FROM adr001_memory")
+        order = ("SELECT key FROM adr001_fts WHERE adr001_fts MATCH ? "
+                 "AND layer='episodic' ORDER BY {},key")
+        original = [r[0] for r in db.execute(order.format("bm25(adr001_fts)"), ['"episodic"'])]
+        zeroed = [r[0] for r in db.execute(order.format("bm25(adr001_fts, 0.0, 1.0, 1.0)"),
+                                           ['layer:"episodic" AND ("episodic")'])]
+    # The r0 fast path would reorder this workload; retrieve must not.
+    assert original == ["z", "a"] and zeroed == ["a", "z"]
+    actual = assert_legacy_parity(store, monkeypatch, "episodic", "episodic")
+    assert [r.key for r in actual[0]["rows"]] == ["z"]
+    assert [r.key for r in actual[2]["rows"]] == ["z", "a"]
+
+
+@pytest.mark.parametrize("query", ["episodic", "EPISODIC", "Episodic owner", "épisodic",
+                                   "x episodic_x", "owner EpIsOdIc pad"])
+def test_requested_layer_term_uses_original_query(layer_term_store, monkeypatch, query):
+    assert_legacy_parity(layer_term_store, monkeypatch, query, "episodic")
+    _, sql = traced_sql(monkeypatch, lambda: read(layer_term_store, query))
+    assert 'layer:"' not in sql
+    assert "ORDER BY bm25(adr001_fts),m.key,m.rowid" in sql
+
+
+@pytest.mark.parametrize("query,layer", [
+    ("procedural", "procedural"), ("PROCEDURAL decision owner", "procedural"),
+    ("decision", "episodic"), ("procedural", "episodic"), ("decision owner pad", "procedural"),
+    ("checkpoint", "episodic"), ("x pad", "episodic"), ("owner", "procedural")])
+def test_layer_name_and_mixed_terms_parity(layer_term_store, monkeypatch, query, layer):
+    assert_legacy_parity(layer_term_store, monkeypatch, query, layer)
+
+
+@pytest.mark.parametrize("query,fast", [
+    ("decision", True), ("checkpoint owner", True), ("x pad", True),
+    ("episodic", False), ("decision Episodic", False)])
+def test_fast_path_only_without_requested_layer_term(layer_term_store, monkeypatch, query, fast):
+    _, sql = traced_sql(monkeypatch, lambda: read(layer_term_store, query))
+    assert ('layer:"episodic" AND (' in sql) is fast

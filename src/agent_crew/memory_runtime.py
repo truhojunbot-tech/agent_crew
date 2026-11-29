@@ -9,6 +9,7 @@ import os
 import sqlite3
 import time
 import re
+import unicodedata
 import uuid
 from contextlib import closing
 from dataclasses import dataclass, asdict
@@ -184,6 +185,13 @@ def _canonical_scope_json(scope: MemoryScope) -> str:
 
 def _scope_specificity(scope: MemoryScope) -> int:
     return sum(value not in ("", None) for value in asdict(scope).values())
+
+
+def _fts_tokens(text: str) -> set[str]:
+    """Approximate FTS5 unicode61 folding (case, diacritics, separators)."""
+    folded = "".join(c for c in unicodedata.normalize("NFKD", text)
+                     if not unicodedata.combining(c)).casefold()
+    return set(re.findall(r"[^\W_]+", folded))
 
 
 def _retrieval_rank(record: MemoryRecord, terms: set[str]) -> tuple[int, int, str]:
@@ -555,7 +563,10 @@ class SQLiteMemoryStorage:
                     clauses.append("adr001_fts MATCH ?")
                     match = " OR ".join('"' + term + '"' for term in terms)
                     fts_columns = {r[1] for r in db.execute("PRAGMA table_info(adr001_fts)")}
-                    if "layer" in fts_columns:
+                    # A term that can hit the layer column scores there in the
+                    # legacy rank; zeroing that column would reorder (#1111 r1).
+                    if ("layer" in fts_columns
+                            and not _fts_tokens(" ".join(terms)) & _fts_tokens(layer)):
                         # Intersect postings before joining other layers; the
                         # layer predicate must not contribute to relevance.
                         quoted_layer = layer.replace('"', '""')
