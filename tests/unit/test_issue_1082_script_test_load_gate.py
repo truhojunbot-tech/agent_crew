@@ -389,8 +389,8 @@ def test_isolated_reruns_keep_the_configured_command(project, tmp_path):
         repo, base_sha=base_sha, head_sha=head, state=state, cache_dir=cache, runner=runner,
         load_gate=_gate(FakeHost([1.0])))
     capped = (f"{command} --maxprocesses=4", None)             # bounded at launch
-    assert calls[:2] == [capped, capped]                       # head + base full suites
-    assert calls[2:] == [(f"{command} {node}", None)] * 2      # reruns unchanged
+    assert [calls[0], calls[-1]] == [capped, capped]                       # head + base full suites
+    assert calls[1:3] == [(f"{command} {node}", None)] * 2      # reruns unchanged
     assert record["suite_command"] == capped[0] and len(record["host_load"]) == 2
     assert record["worker_cap"]["observed_workers"] == 4
     assert record["base"]["worker_cap"]["observed_workers"] == 3
@@ -416,7 +416,7 @@ def test_base_with_more_workers_than_the_cap_is_not_used_for_parity(project, tmp
         load_gate=_gate(FakeHost([1.0])))
     assert (record["outcome"], record["reason"]) == (
         script_tester.INCOMPLETE, "script_test_base_over_cap")
-    assert record["base"]["worker_cap"]["observed_workers"] == 8 and len(calls) == 2
+    assert record["base"]["worker_cap"]["observed_workers"] == 8 and len(calls) == 4
     _, was_cached = script_tester.base_outcome(
         repo, base_sha, command, record["timeout_s"], cache, state, runner, worker_cap=4)
     assert not was_cached                                  # the 8-worker base is not reused

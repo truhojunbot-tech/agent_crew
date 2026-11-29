@@ -15,6 +15,7 @@ from tests.dispatch_provenance import record_dispatch_provenance
 @pytest.fixture
 def merge_case(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    monkeypatch.setenv("AGENT_CREW_SUITE_RECEIPT_ROLLBACK", "1")
     monkeypatch.setattr(pause, "GLOBAL_PAUSE_FILE", str(tmp_path / "global-pause.json"))
     # The resume authority is covered elsewhere; this fixture isolates merge replay.
     monkeypatch.setattr(TaskQueue, "_authorize_legacy_loosening_in_txn",

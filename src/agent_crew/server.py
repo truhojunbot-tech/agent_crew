@@ -4821,7 +4821,10 @@ def create_app(
             on_wait_start=lambda fields: q().record_exec_event(
                 task.task_id, _script_tester.HOST_BUSY_WAIT_EVENT, **fields),
             on_check=lambda _reading: q().record_heartbeat(
-                task.task_id, source=_script_tester.HOST_BUSY_WAIT_EVENT))
+                task.task_id, source=_script_tester.HOST_BUSY_WAIT_EVENT),
+            on_deferred=lambda fields: (
+                q().patch_context(task.task_id, {"script_test_deferred": fields}),
+                q().record_exec_event(task.task_id, "host_suite_deferred", **fields)))
         result = _script_tester.execute_test_task(
             task, repo=repo_path, state=state,
             cache_dir=os.path.join(os.path.dirname(db_path), "script_test_cache"),
@@ -7715,8 +7718,30 @@ def create_app(
             fail(reason)
             logger.warning("_auto_merge_pr: PR #%s review status refused: %s", pr_number, reason)
             return
-        if not test_pass_for_head(q(), review_task_id, int(pr_number), head):
-            reason = "structured test PASS for reviewed head missing"
+        expected, refusal = None, {}
+        if os.getenv(_script_tester.RECEIPT_ROLLBACK_ENV) != "1":
+            try:
+                receipt_state = {}
+                if state_path:
+                    with open(state_path) as stream:
+                        receipt_state = json.load(stream)
+                base_branch = _script_tester.pr_base_branch(int(pr_number), _merge_repo)
+                if not base_branch:
+                    raise ValueError("base branch unavailable")
+                base_sha, current_head = _script_tester.resolve_refs(
+                    _any_worktree_path(), base_branch=base_branch, pr_number=int(pr_number))
+                if current_head != head:
+                    fail("head_changed")
+                    return
+                expected = _script_tester.expected_receipt(
+                    _any_worktree_path(), base_sha, head, receipt_state)
+            except Exception:
+                logger.exception("suite receipt inputs unavailable")
+                fail("receipt_inputs_unavailable")
+                return
+        if not test_pass_for_head(q(), review_task_id, int(pr_number), head,
+                                  expected=expected, refusal=refusal):
+            reason = refusal.get("reason") or "receipt_missing"
             fail(reason)
             q().mark_needs_human(implement_task.task_id, reason,
                                  {"merge_test_gate": {"error": reason,

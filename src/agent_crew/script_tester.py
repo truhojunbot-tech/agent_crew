@@ -28,12 +28,12 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Callable, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass, field
 from typing import NamedTuple, Optional
 
 from agent_crew.protocol import TaskResult
-from agent_crew.host_suite import host_suite_slot
+from agent_crew.host_suite import host_suite_slot, HostSuiteDeferred
 
 logger = logging.getLogger(__name__)
 
@@ -134,6 +134,7 @@ class HostLoadGate:
     on_wait_start: Optional[Callable[[dict], None]] = None
     on_check: Optional[Callable[[dict], None]] = None
     port: Optional[int] = None
+    on_deferred: Optional[Callable[[dict], None]] = None
 
     @classmethod
     def from_env(cls, **kwargs) -> "HostLoadGate":
@@ -694,13 +695,29 @@ def _full_suite_slot(load_gate: Optional[HostLoadGate], record: Optional[dict]):
     timing = ({"clock": load_gate.clock, "sleep": load_gate.sleep,
                "on_check": load_gate.on_check, "port": load_gate.port}
               if load_gate is not None else {})
-    with host_suite_slot(kind="script_test", **timing) as receipt:
+    with ExitStack() as stack:
+        # Resume once in the same task/executor binding; never enter unlocked.
+        for attempt in range(2):
+            try:
+                receipt = stack.enter_context(host_suite_slot(kind="script_test", **timing))
+                break
+            except HostSuiteDeferred as exc:
+                if record is not None:
+                    record.setdefault("host_suite", []).append(exc.receipt)
+                    record["queue_wait_s"] = record.get("queue_wait_s", 0) + exc.receipt["queue_wait_s"]
+                resumed = bool(record and record.get("host_suite_resume_count"))
+                if load_gate is not None and load_gate.on_deferred:
+                    load_gate.on_deferred({**exc.receipt, "resume_count": int(resumed),
+                                           "will_resume": not resumed and not attempt})
+                if attempt or resumed:
+                    raise
+                if record is not None:
+                    record["host_suite_resume_count"] = 1
         if record is not None:
             record.setdefault("host_suite", []).append(receipt)
             record["queue_wait_s"] = round(
                 record.get("queue_wait_s", 0.0) + receipt["queue_wait_s"], 3)
-            record["host_suite_contended"] = (
-                record.get("host_suite_contended", False) or receipt["host_suite_contended"])
+            record["host_suite_contended"] = False
         yield receipt
 
 
@@ -715,8 +732,8 @@ def base_outcome(repo: str, base_sha: str, command: str, timeout_s: float,
     Under ``worker_cap`` a baseline is keyed by the workers it was observed to
     run with (or ``unknown``), never by the requested cap: a base seen with
     more workers than the cap is not reused under it. A base admitted
-    ``load_contended`` or ``host_suite_contended`` is used for this run but not
-    cached as a clean baseline.
+    ``load_contended`` is used for this run but not cached as a clean baseline.
+    Slot contention defers without running.
     """
     identity = _test_environment_identity(state, timeout_s)
 
@@ -754,7 +771,7 @@ def base_outcome(repo: str, base_sha: str, command: str, timeout_s: float,
     return outcome, False
 
 
-def run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional[Mapping],
+def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional[Mapping],
                     cache_dir: str, runner: Callable = run_command,
                     load_gate: Optional[HostLoadGate] = None) -> dict:
     """Run the stage and return its durable record (``outcome`` is the verdict).
@@ -773,12 +790,13 @@ def run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional[
             if not command:
                 record["outcome"] = SKIPPED_NO_TEST_COMMAND
                 return record
+            record["tree_hash"] = _git(checkout, "write-tree").stdout.strip()
             head_env = test_environment(checkout, state)
             cap = max_workers()
             suite_command, suite_env, injection = cap_xdist_workers(
                 command, head_env, cap, cwd=checkout)
-            if suite_command != command:
-                record["suite_command"] = suite_command
+            record["suite_command"] = suite_command
+            record["env_fingerprint"] = environment_fingerprint(suite_env, checkout)
             _admit_full_suite(load_gate, record)
             with _full_suite_slot(load_gate, record):
                 head = runner(suite_command, checkout, timeout_s, env=suite_env)
@@ -790,22 +808,7 @@ def run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional[
                 record.update(outcome=INCOMPLETE, reason="script_test_timeout")
                 return record
             if head.failing_ids:
-                base, cached = base_outcome(repo, base_sha, command, timeout_s,
-                                            cache_dir, state, runner,
-                                            load_gate=load_gate, record=record,
-                                            worker_cap=cap)
-                record["base"] = {**base.to_dict(), "cached": cached}
-                record["duration_s"] += base.duration_s
-                if base.timed_out:
-                    record.update(outcome=INCOMPLETE, reason="script_test_timeout")
-                    return record
-                if ((base.worker_cap or {}).get("observed_workers") or 0) > cap:
-                    # Not comparable with a head bounded by the cap (#1082).
-                    record.update(outcome=INCOMPLETE, reason="script_test_base_over_cap")
-                    return record
-                base_ids = set(base.failing_ids)
-                record["pre_existing"] = [i for i in head.failing_ids if i in base_ids]
-                candidates = [i for i in head.failing_ids if i not in base_ids]
+                candidates = list(head.failing_ids)
                 if head.exit_code == 1:
                     skip_reason = ("script_test_rerun_limit"
                                    if len(candidates) > config.max_rerun_candidates else None)
@@ -846,7 +849,29 @@ def run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional[
                                     record.update(outcome=INCOMPLETE,
                                                   reason="script_test_rerun_unjudged")
                                     return record
-                record["new_failures"] = [i for i in candidates if i not in record["flaky"]]
+                persistent = [i for i in candidates if i not in record["flaky"]]
+                record["new_failures"] = persistent
+                if persistent and head.exit_code == 1 and not record.get("reruns_skipped"):
+                    base, cached = base_outcome(repo, base_sha, command, timeout_s,
+                                                cache_dir, state, runner,
+                                                load_gate=load_gate, record=record,
+                                                worker_cap=cap)
+                    record["base"] = {**base.to_dict(), "cached": cached}
+                    record["duration_s"] += base.duration_s
+                    if base.timed_out:
+                        record.update(outcome=INCOMPLETE, reason="script_test_timeout")
+                        return record
+                    if ((base.worker_cap or {}).get("observed_workers") or 0) > cap:
+                        # Not comparable with a head bounded by the cap (#1082).
+                        record.update(outcome=INCOMPLETE, reason="script_test_base_over_cap")
+                        return record
+                    base_ids = set(base.failing_ids)
+                    record["pre_existing"] = [i for i in persistent if i in base_ids]
+                    record["new_failures"] = [i for i in persistent if i not in base_ids]
+    except HostSuiteDeferred as exc:
+        record.update(outcome="DEFERRED", reason=exc.reason, owner=exc.receipt.get("holder"))
+        return record
+
     except MergeConflict as exc:
         record.update(outcome=FAILED, reason="merge_conflict", detail=str(exc))
         return record
@@ -894,12 +919,12 @@ def record_to_result(task_id: str, record: Mapping, pr_number=None) -> TaskResul
                           "PR left for the coordinator gate",
                           pr_number=pr_number,
                           error_info={**info, "kind": "config_error"})
-    if outcome == INCOMPLETE:
+    if outcome in (INCOMPLETE, "DEFERRED"):
         return TaskResult(task_id, "needs_human",
-                          f"script test {INCOMPLETE}: {record.get('reason')}; "
+                          f"script test {outcome}: {record.get('reason')}; "
                           "PR left for the coordinator gate",
                           pr_number=pr_number,
-                          error_info={**info, "kind": "timeout",
+                          error_info={**info, "kind": "deferred" if outcome == "DEFERRED" else "timeout",
                                       "reason": record.get("reason")})
     reason = record.get("reason") or "failed"
     new = record.get("new_failures") or []
@@ -979,3 +1004,71 @@ def execute_test_task(task, *, repo: str, state: Optional[Mapping], cache_dir: s
 
 def is_script_test_result(result: TaskResult) -> bool:
     return isinstance(result.error_info, dict) and "script_test" in result.error_info
+
+
+RECEIPT_ROLLBACK_ENV = "AGENT_CREW_SUITE_RECEIPT_ROLLBACK"
+
+
+def _receipt_digest(value: Mapping) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True,
+                                    separators=(",", ":")).encode()).hexdigest()
+
+
+def environment_fingerprint(env: Mapping, checkout: str) -> str:
+    """Hash explicit names/values; normalize only the generated checkout path."""
+    values = dict(env)
+    if values.get("PYTHONPATH") == os.path.join(checkout, "src"):
+        values["PYTHONPATH"] = "<CHECKOUT>/src"
+    return _receipt_digest(values)
+
+
+def run_script_test(*args, **kwargs) -> dict:
+    record = _run_script_test(*args, **kwargs)
+    # Seal once after classification, within the existing script_test record.
+    receipt = {key: record.get(key) for key in (
+        "head_sha", "base_sha", "tree_hash", "suite_command", "env_fingerprint", "outcome")}
+    counts = record.get("counts") or {}
+    receipt["counts"] = {"passed": counts.get("passed", 0),
+                         "failed": counts.get("failed", 0),
+                         "new_failures": len(record.get("new_failures") or [])}
+    receipt["version"] = 1
+    record["receipt"] = {**receipt, "digest": _receipt_digest(receipt)}
+    return record
+
+
+def validate_receipt(record, expected: Mapping) -> str:
+    """Empty reason means PASS; missing or mismatched evidence fails closed."""
+    receipt = record.get("receipt") if isinstance(record, Mapping) else None
+    if not isinstance(receipt, dict):
+        return "receipt_missing"
+    payload = {k: v for k, v in receipt.items() if k != "digest"}
+    if receipt.get("version") != 1 or receipt.get("digest") != _receipt_digest(payload):
+        return "receipt_corrupt"
+    for key, reason in (("head_sha", "head_changed"), ("base_sha", "base_changed"),
+                        ("tree_hash", "tree_hash_mismatch"),
+                        ("suite_command", "command_mismatch"),
+                        ("env_fingerprint", "env_fingerprint_mismatch")):
+        if not expected.get(key) or receipt.get(key) != expected[key]:
+            return reason
+    counts = receipt.get("counts")
+    if (not isinstance(counts, dict) or any(type(counts.get(k)) is not int or counts[k] < 0
+            for k in ("passed", "failed", "new_failures"))):
+        return "receipt_corrupt"
+    if counts["new_failures"]:
+        return "new_failures"
+    if receipt.get("outcome") != PASSED or record.get("outcome") != PASSED:
+        return "suite_not_passed"
+    return ""
+
+
+def expected_receipt(repo: str, base_sha: str, head_sha: str, state: Mapping) -> dict:
+    """Reconstruct current inputs without running a suite."""
+    with Checkout(repo, base_sha, head_sha) as checkout:
+        command = resolve_test_config(state, checkout).command
+        if not command:
+            raise ValueError("no test command configured")
+        launched, env, _ = cap_xdist_workers(command, test_environment(checkout, state),
+                                             max_workers(), cwd=checkout)
+        return {"head_sha": head_sha, "base_sha": base_sha,
+                "tree_hash": _git(checkout, "write-tree").stdout.strip(),
+                "suite_command": launched, "env_fingerprint": environment_fingerprint(env, checkout)}

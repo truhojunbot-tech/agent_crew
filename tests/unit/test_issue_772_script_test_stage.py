@@ -276,7 +276,7 @@ def test_many_new_failures_do_not_start_unbounded_reruns(project, tmp_path):
     assert result.findings == [f"new failure: {node}" for node in ids]
     from agent_crew.loop import handle_test_result
     assert handle_test_result(result) == "failed"
-    assert len(calls) == 2 and all(_suite(call) for call in calls)
+    assert len(calls) == 1 and all(_suite(call) for call in calls)
 
 
 @pytest.mark.parametrize("command", ["pytest tests/unit", "make test", "pytest -q && echo done"])
@@ -308,7 +308,7 @@ def test_non_plain_command_does_not_rerun_whole_suite(project, tmp_path, command
     assert result.findings == [f"new failure: {node}"]
     from agent_crew.loop import handle_test_result
     assert handle_test_result(result) == "failed"
-    assert calls == [command, command]
+    assert calls == [command]
 
 
 def test_isolated_reruns_share_bounded_watchdog_allowance(project, tmp_path):
@@ -357,7 +357,7 @@ def test_default_limit_reruns_three_through_five_candidates(project, tmp_path, c
         state={"test_command": PYTEST}, cache_dir=str(tmp_path / "cache"), runner=runner)
     assert record["outcome"] == "PASSED"
     assert set(record["flaky"]) == set(ids)
-    assert len(calls) == candidate_count + 2
+    assert len(calls) == candidate_count + 1
     assert "reruns_skipped" not in record
 
 

@@ -32,7 +32,8 @@ def test_unrun_or_prose_only_test_cannot_authorize_merge(lineage):
     ("FAILED", "a" * 40, False),
 ])
 def test_only_structured_pass_for_reviewed_head_authorizes_merge(
-        tmp_path, outcome, head, expected):
+        tmp_path, outcome, head, expected, monkeypatch):
+    monkeypatch.setenv("AGENT_CREW_SUITE_RECEIPT_ROLLBACK", "1")
     queue = TaskQueue(str(tmp_path / "tasks.db"))
     queue.enqueue(TaskRequest("review-926", "review", "review", branch="topic",
                               context={"pr_number": 926, "reviewed_sha": "a" * 40}))

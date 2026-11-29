@@ -2900,8 +2900,28 @@ def _run_loop(task: str, db: str, project: str, allow_cross_project: bool, base:
         if not head:
             click.echo(f"Warning: cannot auto-merge PR #{pr_number} — {reason}")
             return
-        if not test_pass_for_head(queue, review_id, pr_number, head):
-            reason = "structured test PASS for reviewed head missing"
+        from agent_crew import script_tester
+        expected, refusal = None, {}
+        if os.getenv(script_tester.RECEIPT_ROLLBACK_ENV) != "1":
+            try:
+                with open(os.path.join(os.path.dirname(os.path.abspath(db)),
+                                       "state.json")) as stream:
+                    receipt_state = json.load(stream)
+                receipt_base_branch = script_tester.pr_base_branch(pr_number, resolved_repo)
+                if not receipt_base_branch:
+                    raise ValueError("base branch unavailable")
+                receipt_base, current_head = script_tester.resolve_refs(
+                    os.getcwd(), base_branch=receipt_base_branch, pr_number=pr_number)
+                if current_head != head:
+                    raise ValueError("head_changed")
+                expected = script_tester.expected_receipt(
+                    os.getcwd(), receipt_base, head, receipt_state)
+            except Exception as exc:
+                click.echo(f"Warning: cannot auto-merge PR #{pr_number} — receipt_inputs_unavailable: {exc}")
+                return
+        if not test_pass_for_head(queue, review_id, pr_number, head,
+                                  expected=expected, refusal=refusal):
+            reason = refusal.get("reason") or "receipt_missing"
             queue.mark_needs_human(impl_id, reason,
                                    {"merge_test_gate": {"error": reason,
                                                          "pr_number": pr_number,

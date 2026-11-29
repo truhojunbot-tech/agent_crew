@@ -51,3 +51,35 @@ from the dispatcher. A project can add literal non-secret variables through
 `TOKEN`, `SECRET`, `PASSWORD`, `API_KEY`, `CREDENTIAL`, `AUTH`, or `PRIVATE_KEY`
 are rejected, as are `AGENT_CREW_*` and `PYTHONPATH`. The base-result cache
 includes the effective test environment and timeout in its identity.
+
+## Canonical suite receipt (#1100)
+
+The default merge gate consumes the digest-sealed `script_test.receipt` in the
+existing test result. Its identity binds head, fetched base, squashed index tree,
+effective suite command, normalized allowlisted environment, outcome and counts.
+Only the generated checkout prefix in PYTHONPATH is normalized; explicit env
+names and values are hashed in sorted order. Publication reconstructs these
+inputs without launching pytest. Missing/corrupt receipts, changed inputs and
+new failures refuse publication with a typed reason.
+
+Premerge reads the same task database read-only (`AGENT_CREW_PREMERGE_DB`, default
+`~/.agent_crew/agent_crew/tasks.db`) and its adjacent `state.json`. A missing or
+mismatched receipt reports WAITING with owner `agent_crew script tester`; it does
+not post a terminal PASS comment or run a suite. Cron must use the same allowlisted
+environment/config as the canonical runner. A changed base invalidates old gate
+comments as evidence.
+
+At a 3600-second slot deadline, the runner emits DEFERRED/host_suite_contended,
+including the holder. The server persists this observation before one synchronous
+resume under the same task and executor binding. The second deadline remains
+DEFERRED/needs_human. Neither attempt enters the suite without the lock. Failed
+head ids are isolated first; only persistent isolated failures trigger the full
+base comparator, whose uncontended result remains cached by base/config identity.
+
+Rollback: set `AGENT_CREW_SUITE_RECEIPT_ROLLBACK=1` in the publisher and premerge
+environments. This restores the former structured-PASS publisher and premerge's
+own locked suite. It does not restore unlocked deadline launches. Unset the key
+to require receipts again. No live environment or cron is changed by this patch.
+
+The seven-day before/after suite-minutes and slot-wait measurement remains an
+operator rollout observation; no such improvement is claimed from unit tests.
