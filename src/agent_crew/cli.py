@@ -2933,25 +2933,27 @@ def _run_loop(task: str, db: str, project: str, allow_cross_project: bool, base:
                        f"{reason}")
             return
         if expected is not None:
-            boundary = github.defer_receipt_publication(resolved_repo, pr_number, expected)
-            queue.mark_needs_human(impl_id, boundary["reason"],
-                                   {"merge_test_gate": {"error": boundary["reason"],
-                                                        "pr_number": pr_number, **boundary}})
-            click.echo(f"Warning: cannot publish or merge PR #{pr_number} — {boundary['reason']}")
-            return
+            boundary = github.receipt_boundary(resolved_repo, pr_number, expected)
+            if boundary["reason"]:
+                github.defer_receipt_publication(resolved_repo, pr_number, expected)
+                queue.mark_needs_human(impl_id, boundary["reason"],
+                                       {"merge_test_gate": {"error": boundary["reason"],
+                                                            "pr_number": pr_number, **boundary}})
+                click.echo(f"Warning: cannot publish or merge PR #{pr_number} — {boundary['reason']}")
+                return
         if not github.publish_independent_review_status(
-                resolved_repo, head, approved_review_id, reviewer_agent):
-            click.echo(f"Warning: cannot auto-merge PR #{pr_number} — independent-review status failed")
+                resolved_repo, head, approved_review_id, reviewer_agent,
+                **({"pr_number": pr_number, "expected": expected, "refusal": refusal}
+                   if expected is not None else {})):
+            click.echo(f"Warning: cannot auto-merge PR #{pr_number} — "
+                       f"{refusal.get('reason') or 'independent-review status failed'}")
             return
-        r = subprocess.run(
-            ["gh", "pr", "merge", str(pr_number), "--repo", resolved_repo,
-             "--squash", "--delete-branch"],
-            capture_output=True, text=True,
-        )
-        if r.returncode == 0:
+        if github.merge_pr(pr_number, repo=resolved_repo, delete_branch=True,
+                           **({"expected": expected, "refusal": refusal}
+                              if expected is not None else {})):
             click.echo(f"  Auto-merged PR #{pr_number}.")
         else:
-            click.echo(f"Warning: auto-merge failed: {r.stderr.strip()}")
+            click.echo(f"Warning: auto-merge failed: {refusal.get('reason') or 'gh pr merge failed'}")
 
     def _create_and_report_pr(branch_name: str, repo_url: str, task_desc: str) -> None:
         """Create a GitHub PR and report the result."""

@@ -543,37 +543,46 @@ def _legacy_head_only_gate() -> bool:
     return os.getenv(RECEIPT_ROLLBACK_ENV) == "1"
 
 
-def defer_receipt_publication(repo: str, pr_number: Optional[int], expected: dict) -> dict:
-    """Recheck identities and invalidate head-only success; never authorize merge.
+def receipt_boundary(repo: str, pr_number: Optional[int], expected: Optional[dict]) -> dict:
+    """Re-read identities for a previously validated receipt.
 
-    GitHub commit statuses and gh pr merge offer no base compare-and-swap.
-    Even a fresh matching read cannot prove the base at the subsequent write,
-    or keep a deferred coordinator status valid. Until an atomic base-aware
-    mechanism exists, retain approval in the task result and publish pending.
+    Strict required checks enforce freshness across the remaining read/write
+    race; --match-head-commit also pins the merge to the approved head.
     """
+    evidence = {"reason": "receipt_missing"}
+    if not expected or not expected.get("head_sha") or not expected.get("base_sha"):
+        return evidence
+    evidence.update(reason="receipt_boundary_unavailable",
+                    tested_base_sha=expected["base_sha"],
+                    tested_head_sha=expected["head_sha"])
+    repo = _repo_slug(repo)
+    if not repo or not pr_number:
+        return evidence
+    try:
+        current = subprocess.run(
+            ["gh", "api", f"repos/{repo}/pulls/{pr_number}"],
+            capture_output=True, text=True, timeout=20)
+        if current.returncode == 0:
+            data = json.loads(current.stdout)
+            base, head = data["base"]["sha"], data["head"]["sha"]
+            evidence.update(current_base_sha=base, current_head_sha=head)
+            evidence["reason"] = ("head_changed" if head != expected["head_sha"]
+                                  else "base_changed" if base != expected["base_sha"]
+                                  else "")
+    except Exception:
+        logger.exception("same-base boundary lookup failed")
+    return evidence
+
+
+def defer_receipt_publication(repo: str, pr_number: Optional[int], expected: dict) -> dict:
+    """Invalidate a prior success when receipt validation or freshness fails."""
+    evidence = receipt_boundary(repo, pr_number, expected)
+    evidence["reason"] = evidence["reason"] or "receipt_invalid"
+    evidence["invalidation_published"] = False
     repo = _repo_slug(repo)
     sha = expected.get("head_sha", "")
-    evidence = {"reason": "receipt_boundary_unavailable", "invalidation_published": False,
-                "tested_base_sha": expected.get("base_sha"), "tested_head_sha": sha}
     if not repo or not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", sha):
         return evidence
-    if pr_number:
-        try:
-            current = subprocess.run(
-                ["gh", "api", f"repos/{repo}/pulls/{pr_number}"],
-                capture_output=True, text=True, timeout=20)
-            if current.returncode == 0:
-                data = json.loads(current.stdout)
-                base, head = data["base"]["sha"], data["head"]["sha"]
-                evidence.update(current_base_sha=base, current_head_sha=head)
-                if head != sha:
-                    evidence["reason"] = "head_changed"
-                elif base != expected.get("base_sha"):
-                    evidence["reason"] = "base_changed"
-                else:
-                    evidence["reason"] = "atomic_base_guard_unavailable"
-        except Exception:
-            logger.exception("same-base publication boundary lookup failed")
     # Invalidate a previously persisted success even when the identity lookup
     # fails. Failure to write pending remains a local refusal, never a PASS.
     try:
@@ -592,26 +601,34 @@ def merge_pr(
     pr_number: int,
     merge_method: str = "squash",
     repo: Optional[str] = None,
+    *, expected: Optional[dict] = None, refusal: Optional[dict] = None,
+    delete_branch: bool = False,
 ) -> bool:
-    """Legacy rollback merge via gh CLI. Receipt mode refuses without a base CAS.
+    """Merge a fresh receipt-bound head via gh CLI.
 
     merge_method must be one of: squash, merge, rebase.
     Failures are swallowed and return False so callers never crash the pipeline (#171).
     """
-    if not _legacy_head_only_gate():
-        return False  # No atomic base-aware merge API is implemented.
     if not check_gh_installed():
         return False
     if not repo:
         repo = get_repo()
     if not repo:
         return False
+    if not _legacy_head_only_gate():
+        boundary = receipt_boundary(repo, pr_number, expected)
+        if boundary["reason"]:
+            if refusal is not None:
+                refusal.update(boundary)
+            return False
     try:
         result = subprocess.run(
             [
                 "gh", "pr", "merge", str(pr_number),
                 f"--{merge_method}",
                 "--repo", repo,
+                *(["--delete-branch"] if delete_branch else []),
+                *(["--match-head-commit", expected["head_sha"]] if expected else []),
             ],
             capture_output=True,
             text=True,
@@ -622,19 +639,25 @@ def merge_pr(
         return False
 
 
-def independent_review_succeeded(pr_number: int, repo: str) -> bool:
-    """Read legacy head-only success only under the explicit rollback switch.
+def independent_review_succeeded(pr_number: int, repo: str, *,
+                                 expected: Optional[dict] = None,
+                                 refusal: Optional[dict] = None) -> bool:
+    """Read success on a fresh receipt-bound head (or legacy rollback head).
 
     A missing status, failed API call, or changed head is not merge authority.
     GitHub's combined-status endpoint lists the latest state for each context.
     """
     if not _legacy_head_only_gate():
-        return False  # Persisted head-only success is not same-base proof.
+        boundary = receipt_boundary(repo, pr_number, expected)
+        if boundary["reason"]:
+            if refusal is not None:
+                refusal.update(boundary)
+            return False
     repo = _repo_slug(repo)
     if not repo or not check_gh_installed():
         return False
     try:
-        sha = pr_head_sha(pr_number, repo=repo)
+        sha = expected["head_sha"] if expected else pr_head_sha(pr_number, repo=repo)
         if not sha:
             return False
         status = subprocess.run(
@@ -808,15 +831,23 @@ def independent_review_for_head(queue, pr_number: int, repo: str,
 
 
 def publish_independent_review_status(repo: str, sha: str, review_task_id: str,
-                                      reviewer_agent: str) -> bool:
-    """Publish legacy approval in rollback mode; otherwise invalidate and refuse."""
+                                      reviewer_agent: str, *, pr_number: Optional[int] = None,
+                                      expected: Optional[dict] = None,
+                                      refusal: Optional[dict] = None) -> bool:
+    """Publish approval only while validated receipt identities are current."""
     repo = _repo_slug(repo)
     if (not repo or not re.fullmatch(r"[0-9a-fA-F]{40}", sha or "") or
             not review_task_id or not reviewer_agent or not check_gh_installed()):
         return False
     if not _legacy_head_only_gate():
-        defer_receipt_publication(repo, None, {"head_sha": sha})
-        return False
+        boundary = receipt_boundary(repo, pr_number, expected)
+        if expected and expected.get("head_sha") != sha:
+            boundary["reason"] = "head_changed"
+        if boundary["reason"]:
+            if refusal is not None:
+                refusal.update(boundary)
+            defer_receipt_publication(repo, pr_number, expected or {"head_sha": sha})
+            return False
     description = f"{reviewer_agent} approved ({review_task_id})"[:140]
     try:
         result = subprocess.run(

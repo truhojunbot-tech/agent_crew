@@ -57,7 +57,7 @@ def test_base_moves_after_validation(merge_case, run_case, monkeypatch, leave_to
 
 
 @pytest.mark.parametrize("change,reason", [
-    (None, "atomic_base_guard_unavailable"), ("base", "base_changed"),
+    (None, "receipt_invalid"), ("base", "base_changed"),
     ("head", "head_changed"), ("lookup_error", "receipt_boundary_unavailable"),
 ])
 def test_boundary_invalidates_persisted_status_and_blocks_later_merge(monkeypatch, change, reason):
@@ -84,7 +84,8 @@ def test_boundary_invalidates_persisted_status_and_blocks_later_merge(monkeypatc
     calls.clear()
     assert not github.independent_review_succeeded(1, "o/r")
     assert not real_merge(1, repo="o/r")
-    assert calls == []
+    assert not any(call[:2] == ["gh", "api"] or call[:3] == ["gh", "pr", "merge"]
+                   for call in calls)
 
 
 def test_direct_publisher_never_writes_receipt_mode_success(monkeypatch):
@@ -128,3 +129,96 @@ def test_cli_base_moves_after_validation(tmp_path, monkeypatch):
     assert "base_changed" in output
     assert queue.get_task_context(impl)["merge_test_gate"]["error"] == "base_changed"
     assert any("state=pending" in call for call in calls)
+
+
+@pytest.mark.parametrize("change", [None, "base", "head"])
+def test_receipt_publication_then_merge(monkeypatch, change):
+    """A coordinator must recheck the receipt even after a success was published."""
+    monkeypatch.delenv(st.RECEIPT_ROLLBACK_ENV, raising=False)
+    monkeypatch.setattr(github, "check_gh_installed", lambda: True)
+    inputs = {"head_sha": "a" * 40, "base_sha": "b" * 40}
+    live = {"head": {"sha": inputs["head_sha"]}, "base": {"sha": inputs["base_sha"]}}
+    calls = []
+    def api(args, **kwargs):
+        calls.append(args)
+        data = ({"statuses": [{"context": "crew/independent-review", "state": "success"}]}
+                if args[-1].endswith("/status") else live)
+        return SimpleNamespace(returncode=0, stdout=json.dumps(data))
+    monkeypatch.setattr(github.subprocess, "run", api)
+    assert real_publish("o/r", inputs["head_sha"], "review", "codex",
+                        pr_number=1, expected=inputs)
+    assert sum("state=success" in call for call in calls) == 1
+    assert github.independent_review_succeeded(1, "o/r", expected=inputs)
+    if change:
+        live[change]["sha"] = "c" * 40
+    refusal = {}
+    assert real_merge(1, repo="o/r", expected=inputs, refusal=refusal) is (change is None)
+    merges = [call for call in calls if call[:3] == ["gh", "pr", "merge"]]
+    assert len(merges) == (0 if change else 1)
+    if change:
+        assert refusal["reason"] == change + "_changed"
+        assert not github.independent_review_succeeded(1, "o/r", expected=inputs)
+    else:
+        assert merges[0][-2:] == ["--match-head-commit", inputs["head_sha"]]
+
+
+@pytest.mark.parametrize("change", ["base", "head"])
+def test_publisher_checks_at_call(monkeypatch, change):
+    monkeypatch.delenv(st.RECEIPT_ROLLBACK_ENV, raising=False)
+    monkeypatch.setattr(github, "check_gh_installed", lambda: True)
+    inputs = {"head_sha": "a" * 40, "base_sha": "b" * 40}
+    live = {"head": {"sha": inputs["head_sha"]}, "base": {"sha": inputs["base_sha"]}}
+    live[change]["sha"] = "c" * 40
+    calls = []
+    monkeypatch.setattr(github.subprocess, "run", lambda args, **kw:
+                        calls.append(args) or SimpleNamespace(returncode=0, stdout=json.dumps(live)))
+    refusal = {}
+    assert not real_publish("o/r", inputs["head_sha"], "review", "codex",
+                            pr_number=1, expected=inputs, refusal=refusal)
+    assert refusal["reason"] == change + "_changed"
+    assert not any("state=success" in call for call in calls)
+
+
+@pytest.mark.parametrize("leave_to_coordinator", [False, True])
+def test_http_base_moves_after_publication(merge_case, run_case, monkeypatch, leave_to_coordinator):
+    queue, app, head, _, _ = merge_case
+    monkeypatch.delenv(st.RECEIPT_ROLLBACK_ENV)
+    monkeypatch.setenv("AGENT_CREW_AUTO_MERGE", "0" if leave_to_coordinator else "1")
+    record = run_case(green)
+    record["head_sha"] = record["receipt"]["head_sha"] = head["sha"]
+    record["receipt"]["digest"] = st._receipt_digest(
+        {k: v for k, v in record["receipt"].items() if k != "digest"})
+    inputs = expected(record)
+    live = {"head": {"sha": head["sha"]}, "base": {"sha": inputs["base_sha"]}}
+    monkeypatch.setattr("agent_crew.conformance_gate.test_pass_for_head", has_pass)
+    monkeypatch.setattr(st, "pr_base_branch", lambda *a: "main")
+    monkeypatch.setattr(st, "resolve_refs", lambda *a, **kw: (inputs["base_sha"], head["sha"]))
+    monkeypatch.setattr(st, "expected_receipt", lambda *a: inputs)
+    monkeypatch.setattr(github, "check_gh_installed", lambda: True)
+    monkeypatch.setattr(github, "publish_independent_review_status", real_publish)
+    monkeypatch.setattr(github, "merge_pr", real_merge)
+    calls = []
+    def api(args, **kw):
+        calls.append(args)
+        return SimpleNamespace(returncode=0, stdout=json.dumps(live))
+    monkeypatch.setattr(github.subprocess, "run", api)
+    def checks(*a):
+        live["base"]["sha"] = "new-base"
+        return "green", ""
+    monkeypatch.setattr(github, "head_checks_state", checks)
+    record_dispatch_provenance(queue, "test-959")
+    with TestClient(app) as client:
+        response = client.post("/tasks/test-959/result", json={
+            "task_id": "test-959", "status": "completed", "summary": "PASS",
+            "pr_number": 959, "error_info": {"script_test": record}},
+            headers={"X-Agent-Crew-Project": "project"})
+    assert response.status_code == 200
+    assert sum("state=success" in call for call in calls) == 1
+    if leave_to_coordinator:
+        live["base"]["sha"] = "new-base"
+        refusal = {}
+        assert not real_merge(959, repo="owner/repo", expected=inputs, refusal=refusal)
+        assert refusal["reason"] == "base_changed"
+    else:
+        assert queue.external_op_get("merge:pr:959")["last_error"].endswith("base_changed")
+    assert not any(call[:3] == ["gh", "pr", "merge"] for call in calls)

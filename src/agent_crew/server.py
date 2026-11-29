@@ -7758,23 +7758,29 @@ def create_app(
                            pr_number, head)
             return
         if expected is not None:
-            from agent_crew.github import defer_receipt_publication
-            boundary = defer_receipt_publication(_merge_repo, int(pr_number), expected)
-            fail(boundary["reason"])
-            q().mark_needs_human(implement_task.task_id, boundary["reason"],
-                                 {"merge_test_gate": {"error": boundary["reason"],
-                                                      "pr_number": int(pr_number), **boundary}})
-            coordinator_notice_once(q(), implement_task.task_id,
-                                    "same_base_publication_blocked", boundary["reason"],
-                                    coordinator_notify_fn)
-            return
+            from agent_crew.github import receipt_boundary
+            boundary = receipt_boundary(_merge_repo, int(pr_number), expected)
+            if boundary["reason"]:
+                from agent_crew.github import defer_receipt_publication
+                defer_receipt_publication(_merge_repo, int(pr_number), expected)
+                fail(boundary["reason"])
+                q().mark_needs_human(implement_task.task_id, boundary["reason"],
+                                     {"merge_test_gate": {"error": boundary["reason"],
+                                                          "pr_number": int(pr_number), **boundary}})
+                coordinator_notice_once(q(), implement_task.task_id,
+                                        "same_base_publication_blocked", boundary["reason"],
+                                        coordinator_notify_fn)
+                return
         if not publish_independent_review_status(
-                _merge_repo, head, approved_review_id, reviewer_agent):
-            fail("review status publish failed")
+                _merge_repo, head, approved_review_id, reviewer_agent,
+                **({"pr_number": int(pr_number), "expected": expected, "refusal": refusal}
+                   if expected is not None else {})):
+            fail(refusal.get("reason") or "review status publish failed")
             logger.warning("_auto_merge_pr: PR #%s review status publish failed", pr_number)
             return
-        if not independent_review_succeeded(int(pr_number), _merge_repo):
-            fail("crew/independent-review success missing on PR head")
+        if not independent_review_succeeded(int(pr_number), _merge_repo,
+                **({"expected": expected, "refusal": refusal} if expected is not None else {})):
+            fail(refusal.get("reason") or "crew/independent-review success missing on PR head")
             logger.warning(f"_auto_merge_pr: PR #{pr_number} lacks successful "
                            "crew/independent-review status — merge refused")
             return
@@ -7803,13 +7809,15 @@ def create_app(
                                             f"checked={time.time()}: {ci_detail}")
             return
         # st == 'open' → merge 시도
-        ok = merge_pr(int(pr_number), merge_method="squash", repo=_merge_repo)
+        ok = merge_pr(int(pr_number), merge_method="squash", repo=_merge_repo,
+                      **({"expected": expected, "refusal": refusal}
+                         if expected is not None else {}))
         if ok:
             q().external_op_mark(op_key, "done")
             capture_merge_best_effort(db_path, review_task_id)
             logger.info(f"_auto_merge_pr: merged PR #{pr_number} (squash) → done(receipt) — #171/§5")
         else:
-            fail("gh pr merge 실패")
+            fail(refusal.get("reason") or "gh pr merge 실패")
             logger.warning(f"_auto_merge_pr: gh pr merge #{pr_number} 실패 — failed 기록(재시도 가능)")
 
     def _auto_fallback_failed_task(
