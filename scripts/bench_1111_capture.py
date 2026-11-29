@@ -96,6 +96,7 @@ def worker(src, db, query):
     digest = hashlib.sha256(json.dumps(
         [authority, procedural, episodic], default=asdict, sort_keys=True).encode()).hexdigest()
     print(json.dumps({"cpu": cpu, "digest": digest, "episodic_status": episodic["status"],
+                      "episodic_reason": episodic["reason"],
                       "episodic_rows": len(episodic["rows"])}))
 
 
@@ -131,6 +132,7 @@ def main():
     env = {k: v for k, v in os.environ.items()
            if not k.startswith("AGENT_CREW_") and k != "PYTHONPATH"}
     samples = {"before": [], "after": []}
+    status = {"before": [], "after": []}
     digests = {"before": set(), "after": set()}
     for i in range(args.runs):
         # Interleave and alternate which side goes first.
@@ -140,9 +142,14 @@ def main():
                  "--worker", str(sides[side][1]), str(snap), args.query], env=env, text=True)
             run = json.loads(out.strip().splitlines()[-1])
             samples[side].append(run["cpu"])
+            status[side].append(run["episodic_status"])
             digests[side].add(run["digest"])
             print(f"run {i} {side}: " + " ".join(f"{k}={v:.4f}" for k, v in run["cpu"].items())
-                  + f" episodic={run['episodic_status']}/{run['episodic_rows']}", flush=True)
+                  + f" episodic={run['episodic_status']}/{run['episodic_reason']}"
+                  f"/{run['episodic_rows']}", flush=True)
+    statuses = {s for side in status.values() for s in side}
+    if statuses != {"AVAILABLE"}:
+        raise SystemExit(f"benchmark invalid: episodic ranked read returned {statuses}")
     if (snap.stat().st_size, snap.stat().st_mtime_ns) != before_stat:
         raise SystemExit("snapshot changed during the benchmark")
     print(f"\nbefore={args.base} ({sides['before'][0]}) after={args.head} ({sides['after'][0]})")
