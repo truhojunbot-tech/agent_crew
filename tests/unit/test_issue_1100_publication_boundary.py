@@ -7,10 +7,32 @@ from fastapi.testclient import TestClient
 
 from agent_crew import github, script_tester as st
 from agent_crew.github import merge_pr as real_merge, publish_independent_review_status as real_publish
+from agent_crew.github import independent_review_succeeded as real_consumer
 from agent_crew.conformance_gate import test_pass_for_head as has_pass
 from tests.dispatch_provenance import record_dispatch_provenance
 from tests.unit.test_issue_1100_suite_receipt import run_case, green, expected
 from tests.unit.test_issue_959_replay_merge import merge_case
+
+STRICT = {"strict": True, "contexts": ["crew/independent-review"],
+          "checks": [{"context": "crew/independent-review", "app_id": None}]}
+LOOSE = {**STRICT, "strict": False}
+SUCCESS = {"statuses": [{"context": "crew/independent-review", "state": "success"}]}
+
+
+def fake_gh(live, calls, protection=lambda: STRICT, status=None):
+    """Route ``gh api`` reads; ``protection()`` returning None is a read error."""
+    def run(args, *a, **kw):
+        calls.append(args)
+        url = args[-1]
+        if url.endswith("/protection/required_status_checks"):
+            data = protection()
+            return SimpleNamespace(returncode=1 if data is None else 0,
+                                   stdout=json.dumps(data or {}), stderr="HTTP 502")
+        if url.endswith("/status") and status is not None:
+            return SimpleNamespace(returncode=0, stdout=json.dumps(status), stderr="")
+        pr = {key: {"ref": "main", **value} for key, value in live().items()}
+        return SimpleNamespace(returncode=0, stdout=json.dumps(pr), stderr="")
+    return run
 
 
 @pytest.mark.parametrize("leave_to_coordinator", [False, True])
@@ -37,11 +59,8 @@ def test_base_moves_after_validation(merge_case, run_case, monkeypatch, leave_to
     monkeypatch.setattr(github, "publish_independent_review_status",
                         lambda *a: published.append(live["base"]) or True)
     calls = []
-    def api(args, **kwargs):
-        calls.append(args)
-        return SimpleNamespace(returncode=0, stdout=json.dumps({
-            "base": {"sha": live["base"]}, "head": {"sha": head["sha"]}}))
-    monkeypatch.setattr(github.subprocess, "run", api)
+    monkeypatch.setattr(github.subprocess, "run", fake_gh(
+        lambda: {"base": {"sha": live["base"]}, "head": {"sha": head["sha"]}}, calls))
     record_dispatch_provenance(queue, "test-959")
     with TestClient(app) as client:
         response = client.post("/tasks/test-959/result", json={
@@ -67,35 +86,46 @@ def test_boundary_invalidates_persisted_status_and_blocks_later_merge(monkeypatc
     if change in ("base", "head"):
         live[change]["sha"] = "c" * 40
     calls = []
+    route = fake_gh(lambda: live, calls)
+    lookup_fails = [change == "lookup_error"]
     def api(args, **kwargs):
-        calls.append(args)
-        return SimpleNamespace(returncode=1 if change == "lookup_error" else 0,
-                               stdout=json.dumps(live))
+        if lookup_fails.pop() if lookup_fails else False:
+            calls.append(args)
+            return SimpleNamespace(returncode=1, stdout="", stderr="HTTP 502")
+        return route(args, **kwargs)
     monkeypatch.setattr(github.subprocess, "run", api)
     evidence = github.defer_receipt_publication("o/r", 1, inputs)
     assert evidence["reason"] == reason
     assert calls[0][-1] == "repos/o/r/pulls/1"
-    assert "state=pending" in calls[1]
+    assert any("state=pending" in call for call in calls)
     assert not any("state=success" in call for call in calls)
-    assert evidence["invalidation_published"] is (change != "lookup_error")
+    assert evidence["invalidation_published"] is True
     # A coordinator may arrive much later, even with a persisted old success or
-    # failed invalidation. Neither the status consumer nor merge may accept it.
+    # failed invalidation. On a strict destination neither the head-only status
+    # consumer nor merge may accept it.
     live["base"]["sha"] = "d" * 40
     calls.clear()
-    assert not github.independent_review_succeeded(1, "o/r")
+    refusal = {}
+    assert not github.independent_review_succeeded(1, "o/r", refusal=refusal)
+    assert refusal["reason"] == "receipt_missing"
     assert not real_merge(1, repo="o/r")
-    assert not any(call[:2] == ["gh", "api"] or call[:3] == ["gh", "pr", "merge"]
+    assert not any(call[-1].endswith("/status") or call[:3] == ["gh", "pr", "merge"]
                    for call in calls)
 
 
 def test_direct_publisher_never_writes_receipt_mode_success(monkeypatch):
+    """A strict destination refuses a head-only publisher call."""
     monkeypatch.delenv(st.RECEIPT_ROLLBACK_ENV, raising=False)
     monkeypatch.setattr(github, "check_gh_installed", lambda: True)
     calls = []
-    monkeypatch.setattr(github.subprocess, "run", lambda args, **kw:
-                        calls.append(args) or SimpleNamespace(returncode=0))
-    assert not real_publish("o/r", "a" * 40, "review", "codex")
-    assert len(calls) == 1 and "state=pending" in calls[0]
+    live = {"head": {"sha": "a" * 40}, "base": {"sha": "b" * 40}}
+    monkeypatch.setattr(github.subprocess, "run", fake_gh(lambda: live, calls))
+    refusal = {}
+    assert not real_publish("o/r", "a" * 40, "review", "codex", pr_number=1,
+                            refusal=refusal)
+    assert refusal["reason"] == "receipt_missing"
+    assert any("state=pending" in call for call in calls)
+    assert not any("state=success" in call for call in calls)
 
 
 @pytest.mark.usefixtures("admit_crew_run")
@@ -116,11 +146,11 @@ def test_cli_base_moves_after_validation(tmp_path, monkeypatch):
     monkeypatch.setattr(st, "expected_receipt", lambda *a: inputs)
     actual_run = github.subprocess.run
     calls = []
+    route = fake_gh(lambda: {"base": {"sha": live["base"]},
+                             "head": {"sha": inputs["head_sha"]}}, calls)
     def api(args, *a, **kw):
         if args[:2] == ["gh", "api"]:
-            calls.append(args)
-            return SimpleNamespace(returncode=0, stdout=json.dumps({
-                "base": {"sha": live["base"]}, "head": {"sha": inputs["head_sha"]}}))
+            return route(args, *a, **kw)
         return actual_run(args, *a, **kw)
     monkeypatch.setattr(github.subprocess, "run", api)
     events = []
@@ -139,12 +169,7 @@ def test_receipt_publication_then_merge(monkeypatch, change):
     inputs = {"head_sha": "a" * 40, "base_sha": "b" * 40}
     live = {"head": {"sha": inputs["head_sha"]}, "base": {"sha": inputs["base_sha"]}}
     calls = []
-    def api(args, **kwargs):
-        calls.append(args)
-        data = ({"statuses": [{"context": "crew/independent-review", "state": "success"}]}
-                if args[-1].endswith("/status") else live)
-        return SimpleNamespace(returncode=0, stdout=json.dumps(data))
-    monkeypatch.setattr(github.subprocess, "run", api)
+    monkeypatch.setattr(github.subprocess, "run", fake_gh(lambda: live, calls, status=SUCCESS))
     assert real_publish("o/r", inputs["head_sha"], "review", "codex",
                         pr_number=1, expected=inputs)
     assert sum("state=success" in call for call in calls) == 1
@@ -170,8 +195,7 @@ def test_publisher_checks_at_call(monkeypatch, change):
     live = {"head": {"sha": inputs["head_sha"]}, "base": {"sha": inputs["base_sha"]}}
     live[change]["sha"] = "c" * 40
     calls = []
-    monkeypatch.setattr(github.subprocess, "run", lambda args, **kw:
-                        calls.append(args) or SimpleNamespace(returncode=0, stdout=json.dumps(live)))
+    monkeypatch.setattr(github.subprocess, "run", fake_gh(lambda: live, calls))
     refusal = {}
     assert not real_publish("o/r", inputs["head_sha"], "review", "codex",
                             pr_number=1, expected=inputs, refusal=refusal)
@@ -198,10 +222,7 @@ def test_http_base_moves_after_publication(merge_case, run_case, monkeypatch, le
     monkeypatch.setattr(github, "publish_independent_review_status", real_publish)
     monkeypatch.setattr(github, "merge_pr", real_merge)
     calls = []
-    def api(args, **kw):
-        calls.append(args)
-        return SimpleNamespace(returncode=0, stdout=json.dumps(live))
-    monkeypatch.setattr(github.subprocess, "run", api)
+    monkeypatch.setattr(github.subprocess, "run", fake_gh(lambda: live, calls))
     def checks(*a):
         live["base"]["sha"] = "new-base"
         return "green", ""
@@ -221,4 +242,127 @@ def test_http_base_moves_after_publication(merge_case, run_case, monkeypatch, le
         assert refusal["reason"] == "base_changed"
     else:
         assert queue.external_op_get("merge:pr:959")["last_error"].endswith("base_changed")
+    assert not any(call[:3] == ["gh", "pr", "merge"] for call in calls)
+
+
+def _http_case(merge_case, run_case, monkeypatch, protection):
+    """Drive the server cascade with the real publisher/consumer/merge helpers."""
+    queue, app, head, _, _ = merge_case
+    monkeypatch.delenv(st.RECEIPT_ROLLBACK_ENV)
+    monkeypatch.setenv("AGENT_CREW_AUTO_MERGE", "1")
+    record = run_case(green)
+    record["head_sha"] = record["receipt"]["head_sha"] = head["sha"]
+    record["receipt"]["digest"] = st._receipt_digest(
+        {k: v for k, v in record["receipt"].items() if k != "digest"})
+    inputs = expected(record)
+    live = {"head": {"sha": head["sha"]}, "base": {"sha": inputs["base_sha"]}}
+    monkeypatch.setattr(st, "run_script_test", lambda *a, **kw: pytest.fail("duplicate suite"))
+    monkeypatch.setattr("agent_crew.conformance_gate.test_pass_for_head", has_pass)
+    monkeypatch.setattr(st, "pr_base_branch", lambda *a: "main")
+    monkeypatch.setattr(st, "resolve_refs", lambda *a, **kw: (inputs["base_sha"], head["sha"]))
+    monkeypatch.setattr(st, "expected_receipt", lambda *a: inputs)
+    monkeypatch.setattr(github, "check_gh_installed", lambda: True)
+    monkeypatch.setattr(github, "publish_independent_review_status", real_publish)
+    monkeypatch.setattr(github, "independent_review_succeeded", real_consumer)
+    monkeypatch.setattr(github, "merge_pr", real_merge)
+    calls = []
+    monkeypatch.setattr(github.subprocess, "run",
+                        fake_gh(lambda: live, calls, protection=protection, status=SUCCESS))
+    record_dispatch_provenance(queue, "test-959")
+    with TestClient(app) as client:
+        response = client.post("/tasks/test-959/result", json={
+            "task_id": "test-959", "status": "completed", "summary": "PASS",
+            "pr_number": 959, "error_info": {"script_test": record}},
+            headers={"X-Agent-Crew-Project": "project"})
+    assert response.status_code == 200, response.text
+    return queue, calls, inputs
+
+
+def test_strict_destination_publishes_and_merges_once(merge_case, run_case, monkeypatch):
+    """(a) strict destination, valid receipt, stable base."""
+    queue, calls, inputs = _http_case(merge_case, run_case, monkeypatch, lambda: STRICT)
+    assert sum("state=success" in call for call in calls) == 1
+    merges = [call for call in calls if call[:3] == ["gh", "pr", "merge"]]
+    assert len(merges) == 1
+    assert merges[0][-2:] == ["--match-head-commit", inputs["head_sha"]]
+    assert "receipt_destination" not in queue.get_task_context("impl-959")
+
+
+@pytest.mark.parametrize("protection,reason", [
+    (lambda: LOOSE, "destination_not_strict"),                    # (b)
+    (lambda: {**STRICT, "contexts": [], "checks": []}, "review_check_not_required"),
+    (lambda: None, "protection_read_failed"),                     # (c)
+    (lambda: {"contexts": ["crew/independent-review"]}, "protection_unknown"),
+])
+def test_non_receipt_destination_keeps_head_only_path(merge_case, run_case, monkeypatch,
+                                                      protection, reason):
+    """(b)(c) the receipt path is not used; today's head-only publish and merge run."""
+    queue, calls, _ = _http_case(merge_case, run_case, monkeypatch, protection)
+    assert queue.get_task_context("impl-959")["receipt_destination"]["reason"] == reason
+    assert sum("state=success" in call for call in calls) == 1
+    assert not any("state=pending" in call for call in calls)
+    merges = [call for call in calls if call[:3] == ["gh", "pr", "merge"]]
+    assert len(merges) == 1 and "--match-head-commit" not in merges[0]
+
+
+def test_protection_read_raising_is_typed(monkeypatch):
+    def boom(args, **kw):
+        if args[-1].endswith("/protection/required_status_checks"):
+            raise OSError("network")
+        return SimpleNamespace(returncode=0, stdout=json.dumps({"base": {"ref": "main"}}))
+    monkeypatch.setattr(github.subprocess, "run", boom)
+    assert github.receipt_destination("o/r", 1)["reason"] == "protection_read_failed"
+
+
+def test_unprotected_destination_is_typed(monkeypatch):
+    def api(args, **kw):
+        if args[-1].endswith("/protection/required_status_checks"):
+            return SimpleNamespace(returncode=1, stdout="", stderr="Branch not protected (HTTP 404)")
+        return SimpleNamespace(returncode=0, stdout=json.dumps({"base": {"ref": "release/1"}}))
+    calls = []
+    monkeypatch.setattr(github.subprocess, "run", lambda args, **kw: calls.append(args) or api(args))
+    assert github.receipt_destination("o/r", 1)["reason"] == "destination_unprotected"
+    assert calls[-1][-1] == "repos/o/r/branches/release%2F1/protection/required_status_checks"
+
+
+def test_destination_turns_non_strict_before_consume(monkeypatch):
+    """(e) a success published under strict checks is not receipt authority afterwards."""
+    monkeypatch.delenv(st.RECEIPT_ROLLBACK_ENV, raising=False)
+    monkeypatch.setattr(github, "check_gh_installed", lambda: True)
+    inputs = {"head_sha": "a" * 40, "base_sha": "b" * 40}
+    live = {"head": {"sha": inputs["head_sha"]}, "base": {"sha": inputs["base_sha"]}}
+    protection = {"now": STRICT}
+    calls = []
+    monkeypatch.setattr(github.subprocess, "run", fake_gh(
+        lambda: live, calls, protection=lambda: protection["now"], status=SUCCESS))
+    assert real_publish("o/r", inputs["head_sha"], "review", "codex",
+                        pr_number=1, expected=inputs)
+    protection["now"] = LOOSE
+    refusal = {}
+    assert not real_consumer(1, "o/r", expected=inputs, refusal=refusal)
+    assert refusal["reason"] == "destination_not_strict"
+    refusal = {}
+    assert not real_merge(1, repo="o/r", expected=inputs, refusal=refusal)
+    assert refusal["reason"] == "destination_not_strict"
+    assert not any(call[:3] == ["gh", "pr", "merge"] for call in calls)
+
+
+def test_deferred_head_only_merge_on_strict_destination_after_base_move(monkeypatch):
+    """(f) a coordinator merging later without the receipt is refused; with it, base_changed."""
+    monkeypatch.delenv(st.RECEIPT_ROLLBACK_ENV, raising=False)
+    monkeypatch.setattr(github, "check_gh_installed", lambda: True)
+    inputs = {"head_sha": "a" * 40, "base_sha": "b" * 40}
+    live = {"head": {"sha": inputs["head_sha"]}, "base": {"sha": inputs["base_sha"]}}
+    calls = []
+    monkeypatch.setattr(github.subprocess, "run",
+                        fake_gh(lambda: live, calls, status=SUCCESS))
+    assert real_publish("o/r", inputs["head_sha"], "review", "codex",
+                        pr_number=1, expected=inputs)
+    live["base"]["sha"] = "c" * 40
+    refusal = {}
+    assert not real_merge(1, repo="o/r", refusal=refusal)
+    assert refusal["reason"] == "receipt_missing"
+    refusal = {}
+    assert not real_merge(1, repo="o/r", expected=inputs, refusal=refusal)
+    assert refusal["reason"] == "base_changed"
     assert not any(call[:3] == ["gh", "pr", "merge"] for call in calls)

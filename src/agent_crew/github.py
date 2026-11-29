@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 from typing import Optional
+from urllib.parse import quote
 
 from agent_crew.role_mapping import provider_family
 
@@ -543,11 +544,98 @@ def _legacy_head_only_gate() -> bool:
     return os.getenv(RECEIPT_ROLLBACK_ENV) == "1"
 
 
+RECEIPT_STATUS_CONTEXT = "crew/independent-review"
+
+
+def _required_checks_evidence(repo: str, branch: Optional[str]) -> dict:
+    """Reason "" only when *branch* requires strict, up-to-date receipt status.
+
+    GitHub's strict required checks are what close the race left after our last
+    base read: a head-bound success cannot merge once the base moves. Any other
+    answer (unreadable, unknown, non-strict, context not required) keeps the
+    destination on the pre-receipt head-only path.
+    """
+    evidence = {"destination_branch": branch or "", "reason": "destination_unresolved"}
+    if not repo or not isinstance(branch, str) or not branch:
+        return evidence
+    try:
+        result = subprocess.run(
+            ["gh", "api", f"repos/{repo}/branches/{quote(branch, safe='')}"
+                          "/protection/required_status_checks"],
+            capture_output=True, text=True, timeout=20)
+    except Exception:
+        logger.exception("required status checks lookup failed")
+        evidence["reason"] = "protection_read_failed"
+        return evidence
+    if result.returncode != 0:
+        evidence["reason"] = ("destination_unprotected"
+                              if "not protected" in (result.stderr or "").lower()
+                              else "protection_read_failed")
+        return evidence
+    try:
+        data = json.loads(result.stdout or "")
+        strict = data["strict"]
+        contexts = set(data.get("contexts") or []) | {
+            check.get("context") for check in data.get("checks") or []
+            if isinstance(check, dict)}
+    except Exception:
+        evidence["reason"] = "protection_unknown"
+        return evidence
+    evidence["destination_strict"] = strict
+    evidence["reason"] = ("protection_unknown" if not isinstance(strict, bool)
+                          else "destination_not_strict" if not strict
+                          else "review_check_not_required"
+                          if RECEIPT_STATUS_CONTEXT not in contexts
+                          else "")
+    return evidence
+
+
+def receipt_destination(repo: str, pr_number: Optional[int]) -> dict:
+    """Decide whether this PR's destination may use the suite receipt path."""
+    repo = _repo_slug(repo)
+    evidence = {"reason": "destination_unresolved"}
+    if not repo or not pr_number:
+        return evidence
+    try:
+        current = subprocess.run(
+            ["gh", "api", f"repos/{repo}/pulls/{pr_number}"],
+            capture_output=True, text=True, timeout=20)
+        if current.returncode != 0:
+            return evidence
+        branch = json.loads(current.stdout)["base"]["ref"]
+    except Exception:
+        logger.exception("receipt destination lookup failed")
+        return evidence
+    return _required_checks_evidence(repo, branch)
+
+
+def _receipt_path_refusal(repo: str, pr_number: Optional[int],
+                          expected: Optional[dict]) -> Optional[dict]:
+    """None selects the pre-receipt head-only path; a dict is receipt evidence.
+
+    With receipt inputs the identities and destination are re-read at this
+    call. Without them a strict destination refuses (head-only success is not
+    receipt authority there); any other destination keeps today's behaviour.
+    """
+    if _legacy_head_only_gate():
+        return None
+    if expected:
+        return receipt_boundary(repo, pr_number, expected)
+    destination = receipt_destination(repo, pr_number)
+    if destination["reason"]:
+        logger.info("receipt path not used for PR #%s on %s: %s",
+                    pr_number, repo, destination["reason"])
+        return None
+    destination["reason"] = "receipt_missing"
+    return destination
+
+
 def receipt_boundary(repo: str, pr_number: Optional[int], expected: Optional[dict]) -> dict:
-    """Re-read identities for a previously validated receipt.
+    """Re-read identities and destination strictness for a validated receipt.
 
     Strict required checks enforce freshness across the remaining read/write
-    race; --match-head-commit also pins the merge to the approved head.
+    race; --match-head-commit also pins the merge to the approved head. A
+    destination that is no longer strict refuses the receipt path.
     """
     evidence = {"reason": "receipt_missing"}
     if not expected or not expected.get("head_sha") or not expected.get("base_sha"):
@@ -569,6 +657,8 @@ def receipt_boundary(repo: str, pr_number: Optional[int], expected: Optional[dic
             evidence["reason"] = ("head_changed" if head != expected["head_sha"]
                                   else "base_changed" if base != expected["base_sha"]
                                   else "")
+            if not evidence["reason"]:
+                evidence.update(_required_checks_evidence(repo, data["base"].get("ref")))
     except Exception:
         logger.exception("same-base boundary lookup failed")
     return evidence
@@ -615,12 +705,11 @@ def merge_pr(
         repo = get_repo()
     if not repo:
         return False
-    if not _legacy_head_only_gate():
-        boundary = receipt_boundary(repo, pr_number, expected)
-        if boundary["reason"]:
-            if refusal is not None:
-                refusal.update(boundary)
-            return False
+    boundary = _receipt_path_refusal(repo, pr_number, expected)
+    if boundary is not None and boundary["reason"]:
+        if refusal is not None:
+            refusal.update(boundary)
+        return False
     try:
         result = subprocess.run(
             [
@@ -647,12 +736,11 @@ def independent_review_succeeded(pr_number: int, repo: str, *,
     A missing status, failed API call, or changed head is not merge authority.
     GitHub's combined-status endpoint lists the latest state for each context.
     """
-    if not _legacy_head_only_gate():
-        boundary = receipt_boundary(repo, pr_number, expected)
-        if boundary["reason"]:
-            if refusal is not None:
-                refusal.update(boundary)
-            return False
+    boundary = _receipt_path_refusal(repo, pr_number, expected)
+    if boundary is not None and boundary["reason"]:
+        if refusal is not None:
+            refusal.update(boundary)
+        return False
     repo = _repo_slug(repo)
     if not repo or not check_gh_installed():
         return False
@@ -834,13 +922,17 @@ def publish_independent_review_status(repo: str, sha: str, review_task_id: str,
                                       reviewer_agent: str, *, pr_number: Optional[int] = None,
                                       expected: Optional[dict] = None,
                                       refusal: Optional[dict] = None) -> bool:
-    """Publish approval only while validated receipt identities are current."""
+    """Publish approval only while validated receipt identities are current.
+
+    Destinations outside the receipt path (see ``receipt_destination``) keep
+    the head-only publisher.
+    """
     repo = _repo_slug(repo)
     if (not repo or not re.fullmatch(r"[0-9a-fA-F]{40}", sha or "") or
             not review_task_id or not reviewer_agent or not check_gh_installed()):
         return False
-    if not _legacy_head_only_gate():
-        boundary = receipt_boundary(repo, pr_number, expected)
+    boundary = _receipt_path_refusal(repo, pr_number, expected)
+    if boundary is not None:
         if expected and expected.get("head_sha") != sha:
             boundary["reason"] = "head_changed"
         if boundary["reason"]:

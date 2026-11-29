@@ -289,6 +289,8 @@ def _run_auto_merge(tmp_path, monkeypatch, review_evidence=None, events=None):
                           pr_number=42)
     monkeypatch.setattr(TaskQueue, "get_result", fake_result)
     monkeypatch.setattr("agent_crew.github.check_gh_installed", lambda: True)
+    # A strict destination keeps the receipt path (#1100); no live protection read.
+    monkeypatch.setattr("agent_crew.github.receipt_destination", lambda *a: {"reason": ""})
     monkeypatch.setattr("agent_crew.github.pr_head_sha", lambda *a, **k: "a" * 40)
     monkeypatch.setattr("agent_crew.github.independent_review_for_head",
                         lambda q, pr, repo, review_id: review_evidence or

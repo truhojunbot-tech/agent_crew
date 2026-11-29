@@ -2901,8 +2901,16 @@ def _run_loop(task: str, db: str, project: str, allow_cross_project: bool, base:
             click.echo(f"Warning: cannot auto-merge PR #{pr_number} — {reason}")
             return
         from agent_crew import script_tester
-        expected, refusal = None, {}
+        expected, refusal, head_only = None, {}, True
         if os.getenv(script_tester.RECEIPT_ROLLBACK_ENV) != "1":
+            destination = github.receipt_destination(resolved_repo, pr_number)
+            head_only = bool(destination["reason"])
+            if head_only:
+                # Not a strict destination (or unreadable): pre-receipt path.
+                queue.patch_context(impl_id, {"receipt_destination": destination})
+                click.echo(f"  Receipt path not used for PR #{pr_number} — "
+                           f"{destination['reason']}")
+        if not head_only:
             try:
                 with open(os.path.join(os.path.dirname(os.path.abspath(db)),
                                        "state.json")) as stream:
@@ -2920,8 +2928,10 @@ def _run_loop(task: str, db: str, project: str, allow_cross_project: bool, base:
                 click.echo(f"Warning: cannot auto-merge PR #{pr_number} — receipt_inputs_unavailable: {exc}")
                 return
         if not test_pass_for_head(queue, review_id, pr_number, head,
-                                  expected=expected, refusal=refusal):
-            reason = refusal.get("reason") or "receipt_missing"
+                                  expected=expected, refusal=refusal,
+                                  head_only=head_only):
+            reason = ("structured test PASS for reviewed head missing" if head_only
+                      else refusal.get("reason") or "receipt_missing")
             if expected is not None:
                 invalidation = github.defer_receipt_publication(resolved_repo, pr_number, expected)
                 queue.patch_context(impl_id, {"receipt_status_invalidation": invalidation})

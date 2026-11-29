@@ -185,6 +185,7 @@ def test_publisher_consumes_receipt(merge_case, run_case, monkeypatch, mismatch)
                         lambda *a: {"reason": "receipt_invalid",
                                     "invalidation_published": True})
     monkeypatch.setattr("agent_crew.github.receipt_boundary", lambda *a: {"reason": ""})
+    monkeypatch.setattr("agent_crew.github.receipt_destination", lambda *a: {"reason": ""})
     published = []
     monkeypatch.setattr("agent_crew.github.publish_independent_review_status",
                         lambda *a, **kw: published.append(a) or True)

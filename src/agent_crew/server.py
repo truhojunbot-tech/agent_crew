@@ -7718,8 +7718,17 @@ def create_app(
             fail(reason)
             logger.warning("_auto_merge_pr: PR #%s review status refused: %s", pr_number, reason)
             return
-        expected, refusal = None, {}
+        expected, refusal, head_only = None, {}, True
         if os.getenv(_script_tester.RECEIPT_ROLLBACK_ENV) != "1":
+            from agent_crew.github import receipt_destination
+            destination = receipt_destination(_merge_repo, int(pr_number))
+            head_only = bool(destination["reason"])
+            if head_only:
+                # Not a strict destination (or unreadable): pre-receipt path.
+                q().patch_context(implement_task.task_id, {"receipt_destination": destination})
+                logger.info("_auto_merge_pr: PR #%s receipt path not used: %s",
+                            pr_number, destination["reason"])
+        if not head_only:
             try:
                 receipt_state = {}
                 if state_path:
@@ -7740,8 +7749,10 @@ def create_app(
                 fail("receipt_inputs_unavailable")
                 return
         if not test_pass_for_head(q(), review_task_id, int(pr_number), head,
-                                  expected=expected, refusal=refusal):
-            reason = refusal.get("reason") or "receipt_missing"
+                                  expected=expected, refusal=refusal,
+                                  head_only=head_only):
+            reason = ("structured test PASS for reviewed head missing" if head_only
+                      else refusal.get("reason") or "receipt_missing")
             if expected is not None:
                 from agent_crew.github import defer_receipt_publication
                 invalidation = defer_receipt_publication(_merge_repo, int(pr_number), expected)

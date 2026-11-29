@@ -64,6 +64,9 @@ def test_independent_status_must_succeed_on_pr_head(monkeypatch):
 
     sha = "a" * 40
     monkeypatch.setattr(github, "check_gh_installed", lambda: True)
+    # Head-only consumer: a destination outside the receipt path (#1100).
+    monkeypatch.setattr(github, "receipt_destination",
+                        lambda *a: {"reason": "destination_not_strict"})
     responses = [Mock(returncode=0, stdout=sha + "\n"),
                  Mock(returncode=0, stdout=json.dumps({"statuses": [
                      {"context": "crew/independent-review", "state": "success"}]}))]

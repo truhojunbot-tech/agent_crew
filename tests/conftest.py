@@ -344,6 +344,11 @@ def _gh_write_argv(argv) -> bool:
     if (len(parts) == 3 and parts[1] == "api" and
             re.fullmatch(r"repos/[^/]+/[^/]+/commits/[0-9a-fA-F]{40}/status", parts[2])):
         return False                     # Exact combined-status REST read.
+    if (len(parts) == 3 and parts[1] == "api" and (
+            re.fullmatch(r"repos/[^/]+/[^/]+/pulls/\d+", parts[2]) or
+            re.fullmatch(r"repos/[^/]+/[^/]+/branches/[^/]+/protection/"
+                         r"required_status_checks", parts[2]))):
+        return False                     # Exact PR / required-checks REST reads (#1100).
     if (len(parts) == 6 and parts[1:3] == ["api", "--paginate"] and
             re.fullmatch(r"repos/[^/]+/[^/]+/issues/\d+/events", parts[3]) and
             parts[4:] == ["--jq", '.[] | select(.event=="closed") | .actor.login']):

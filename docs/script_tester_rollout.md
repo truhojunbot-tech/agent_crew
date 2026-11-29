@@ -54,7 +54,7 @@ includes the effective test environment and timeout in its identity.
 
 ## Canonical suite receipt (#1100)
 
-The default merge gate consumes the digest-sealed `script_test.receipt` in the
+On a strict destination (see below) the merge gate consumes the digest-sealed `script_test.receipt` in the
 existing test result. Its identity binds head, fetched base, squashed index tree,
 effective suite command, normalized allowlisted environment, outcome and counts.
 Only the generated checkout prefix in PYTHONPATH is normalized; explicit env
@@ -84,32 +84,54 @@ to require receipts again. No live environment or cron is changed by this patch.
 The seven-day before/after suite-minutes and slot-wait measurement remains an
 operator rollout observation; no such improvement is claimed from unit tests.
 
-### Publication limitation and fail-closed boundary (PR #1110 review fix)
+### Publication boundary: strict destinations only (PR #1110)
 
-Receipt validation alone is **not** authority to publish the required success or
-merge. The GitHub commit-status API binds only a head, and the implemented
-`gh pr merge` path has no atomic tested-base compare-and-swap. Reading the base
-again immediately before publication still leaves a race; a deferred coordinator
-could also consume that status after the base moves.
+Receipt validation alone is not authority to publish the required success or
+merge. The commit-status API binds only a head, and `gh pr merge
+--match-head-commit` pins only the head. A base can still move between our last
+read and the merge. What closes that race is GitHub itself: a branch whose
+required status checks are `strict: true` ("require branches to be up to date")
+refuses to merge a PR whose head no longer contains the base tip.
 
-Consequently, the default receipt path currently **blocks PASS publication and
-automatic merge**, even for a valid matching receipt. Server and CLI re-read the
-PR base/head after validation, attempt to replace the head's existing
-`crew/independent-review` status with `pending`, and persist the refusal:
-`base_changed`, `head_changed`, `receipt_boundary_unavailable`, or (matching
-identities) `atomic_base_guard_unavailable`. `invalidation_published=false` means
-GitHub did not acknowledge the pending write; local consumers still refuse.
-Independent approval remains recorded on the review task and the suite receipt
-remains available; no additional suite is launched.
+The receipt path is therefore used only for a destination whose
+`repos/<repo>/branches/<base>/protection/required_status_checks` reports
+`strict: true` **and** lists `crew/independent-review`. That is read from the
+GitHub API when the server or `crew run` decides how to merge, and read again by
+each of the publisher, the status consumer and `merge_pr` at the moment they act.
 
-This refusal happens before `leave_to_coordinator` or CI deferral can leave a
-success behind. Receipt-mode status consumers and the merge helper reject any
-old head-only success, including after a later base movement or failed pending
-write. This is a local fail-closed contract, not a claim that an external human
-or unrelated GitHub integration cannot bypass it. No live protections are edited.
+| Destination at decision time | Behaviour |
+|---|---|
+| strict + requires `crew/independent-review` | receipt path (below) |
+| not strict (`destination_not_strict`) | pre-#1100 head-only path |
+| review check not required (`review_check_not_required`) | pre-#1100 head-only path |
+| branch unprotected (`destination_unprotected`) | pre-#1100 head-only path |
+| read error / unreadable (`protection_read_failed`, `protection_unknown`, `destination_unresolved`) | pre-#1100 head-only path |
 
-Restoring safe automatic publication requires an atomic base-aware mechanism
-that also protects deferred consumption. That mechanism is not implemented in
-this slice. The explicit rollback key retains the previous head-only behavior
-and its known base-race limitation; it is not equivalent same-base proof. This
-limitation supersedes the earlier rollout description of automatic publication.
+The typed reason for a head-only fallback is logged and stored on the
+implement task as `receipt_destination`. The head-only path is exactly the
+former structured-PASS gate: no receipt, no `--match-head-commit`.
+
+On the receipt path:
+
+1. The receipt must validate against the reconstructed inputs, or publication is
+   refused with the typed reason (no suite is launched).
+2. Server and CLI re-read the PR base/head after validation. `base_changed`,
+   `head_changed` or `receipt_boundary_unavailable` refuse, replace the head's
+   `crew/independent-review` status with `pending`
+   (`invalidation_published=false` means GitHub did not acknowledge it), and
+   persist the refusal.
+3. The publisher re-reads identities and protection, then writes `success`.
+4. The consumer and `merge_pr` re-read identities and protection again. A
+   destination that stopped being strict refuses with `destination_not_strict`
+   (the receipt path is not silently downgraded at consume time).
+   `merge_pr` merges with `--match-head-commit <tested head>`.
+5. A head-only caller (no receipt inputs) on a strict destination is refused
+   with `receipt_missing`. This covers a deferred `leave_to_coordinator` merge
+   through these helpers; if the base moved, a receipt-bound call refuses with
+   `base_changed`, and GitHub's strict check refuses the merge independently.
+
+A merge made outside these helpers (a human, another integration) is bound only
+by GitHub's own protection. No branch protection is changed by this patch.
+
+The explicit rollback key still selects the previous head-only behaviour for
+every destination; it is not equivalent same-base proof.
