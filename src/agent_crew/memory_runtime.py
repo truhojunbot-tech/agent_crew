@@ -186,6 +186,35 @@ def _scope_specificity(scope: MemoryScope) -> int:
     return sum(value not in ("", None) for value in asdict(scope).values())
 
 
+_DEFAULT_FTS_SQL = "CREATE VIRTUAL TABLE adr001_fts USING fts5(layer,key,body)"
+_ASCII_FTS_TERM = re.compile(r"[A-Za-z0-9_]+")
+_FTS_OPERATORS = frozenset({"and", "or", "not", "near"})
+_FTS_SYNTAX = re.compile(r'["*^:()]')
+
+
+def _layer_first_fts_safe(fts_sql: Optional[str], layer: str, query: str,
+                          terms: list[str]) -> bool:
+    """Whether zeroing the layer column provably keeps the legacy bm25 order.
+
+    Only plain ASCII terms on the default unicode61 table qualify: their
+    tokens are the underscore-split, ASCII-lowercased term. Both queries keep
+    only rows of the requested layer, so the zeroed layer column matters only
+    for a term naming one of that layer's tokens; other layers' names hit
+    rows the filter drops either way. FTS syntax in the query also falls
+    back. unicode61 is deliberately not modelled (#1111).
+    """
+    if fts_sql != _DEFAULT_FTS_SQL or _FTS_SYNTAX.search(query):
+        return False
+    layer_tokens = set(layer.lower().split("_"))
+    for term in terms:
+        if not _ASCII_FTS_TERM.fullmatch(term):
+            return False
+        tokens = set(term.lower().split("_"))
+        if tokens & layer_tokens or tokens & _FTS_OPERATORS:
+            return False
+    return True
+
+
 def _retrieval_rank(record: MemoryRecord, terms: set[str]) -> tuple[int, int, str]:
     """Shared relevance and scope order for both storage retrieval paths."""
     text = (record.key + ' ' + json.dumps(record.value)).lower().replace('-', ' ')
@@ -544,17 +573,27 @@ class SQLiteMemoryStorage:
                     "COALESCE(json_extract(m.scope,'$.fleet'),'')<>''))")
                 params.extend((scope.project, scope.fleet))
                 fts = db.execute(
-                    "SELECT 1 FROM sqlite_master WHERE name='adr001_fts'").fetchone()
+                    "SELECT sql FROM sqlite_master WHERE name='adr001_fts'").fetchone()
                 terms = re.findall(r"\w+", query)
                 use_match = bool(fts and terms)
                 bounded = not fts
                 sql = "SELECT m.layer,m.key,m.value,m.scope,m.version FROM adr001_memory m "
+                rank = "bm25(adr001_fts)"
                 if use_match:
                     sql += "JOIN adr001_fts ON adr001_fts.rowid=m.rowid "
                     clauses.append("adr001_fts MATCH ?")
-                    params.append(" OR ".join('"' + term + '"' for term in terms))
+                    match = " OR ".join('"' + term + '"' for term in terms)
+                    # Zeroing the layer column also zeroes query terms that hit
+                    # it, so only provably order-identical queries go first.
+                    if _layer_first_fts_safe(fts[0], layer, query, terms):
+                        # Intersect postings before joining other layers; the
+                        # layer predicate must not contribute to relevance.
+                        quoted_layer = layer.replace('"', '""')
+                        match = f'layer:"{quoted_layer}" AND ({match})'
+                        rank = "bm25(adr001_fts, 0.0, 1.0, 1.0)"
+                    params.append(match)
                 sql += "WHERE " + " AND ".join(clauses)
-                sql += (" ORDER BY bm25(adr001_fts),m.key,m.rowid"
+                sql += (f" ORDER BY {rank},m.key,m.rowid"
                         if use_match else " ORDER BY m.key,m.rowid")
                 if bounded:
                     sql += " LIMIT ?"
