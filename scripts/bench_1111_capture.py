@@ -127,14 +127,14 @@ def main():
     if args.worker:
         src, db, query = args.worker
         if is_live(db, [args.live]):
-            raise SystemExit("refusing to benchmark the live memory DB")
+            raise SystemExit(f"refusing to benchmark the live memory DB {db}")
         return worker(src, db, query)
     if args.make_snapshot:
         return make_snapshot(args.live, args.make_snapshot)
     if not args.snapshot:
         parser.error("--snapshot or --make-snapshot is required")
     if is_live(args.snapshot, [args.live]):
-        raise SystemExit(f"refusing to benchmark the live memory DB {args.live}; "
+        raise SystemExit(f"refusing to benchmark the live memory DB {args.snapshot}; "
                          "use --make-snapshot to take a backup copy")
     if args.runs < 5:
         parser.error("--runs must be at least 5 per side")
