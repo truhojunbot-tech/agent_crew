@@ -2901,7 +2901,7 @@ def auto_enqueue_review(
                 notice_kind = reason if retry_id else "no_pr_for_review_exhausted"
                 if not retry_id:
                     _record_successor_refused(queue, impl_task_id, notice_kind,
-                                              "PR-opening retries exhausted", coordinator_notify_fn)
+                                              "retry cap exhausted; open a PR for the pushed branch", coordinator_notify_fn)
                     queue.patch_context(impl_task_id, {
                         "review_blocked_reason": notice_kind,
                     })
