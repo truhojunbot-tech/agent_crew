@@ -5689,18 +5689,13 @@ class TaskQueue:
             # Replay diagnostics are recorded below, but cannot replace a
             # cascade's historical cap refusal (or restore ordinary admission).
             cap_terminal = durable_cap_refusal(conn, task_id)
-            # A same-reason replay may bind an untyped historical delivery.
-            # Append recovery evidence; never rewrite the original event log.
-            old = conn.execute("SELECT context FROM tasks WHERE task_id=?", (task_id,)).fetchone()
-            old_context = json.loads(old[0]) if old else {}
-            if old_context.get("lineage_terminal_reason") == terminal and conn.execute(
+            # Freeze the original untyped delivery's identity BEFORE changing
+            # the mutable outcome or adding a new typed event. A different
+            # outcome must neither relabel nor consume that historical lease.
+            original = self._snapshot_legacy_refusal_on(conn, task_id)
+            if original == terminal and not conn.execute(
                 "SELECT 1 FROM task_exec_events WHERE task_id=? "
-                "AND event='coordinator_notice' "
-                "AND json_extract(fields, '$.kind')='successor_refused'",
-                (task_id,),
-            ).fetchone() and not conn.execute(
-                "SELECT 1 FROM task_exec_events WHERE task_id=? "
-                "AND event IN ('legacy_refusal_recovered', 'successor_refused')", (task_id,),
+                "AND event='legacy_refusal_recovered'", (task_id,),
             ).fetchone():
                 self._append_exec_event_on(
                     conn, task_id, "legacy_refusal_recovered", time.time(),
@@ -7178,6 +7173,67 @@ class TaskQueue:
                         sort_keys=True)),
         )
 
+    def _snapshot_legacy_refusal_on(self, conn, task_id: str) -> str | None:
+        """Append-only delivery identity, never used as admission evidence.
+
+        Called under BEGIN IMMEDIATE before replay mutates context. Prefer
+        unique historical typed evidence preceding the first generic claim.
+        A marker-only row is usable before any typed replay, provided its
+        current outcome does not contradict the marker.
+        """
+        previous = conn.execute(
+            "SELECT fields FROM task_exec_events WHERE task_id=? "
+            "AND event IN ('legacy_refusal_identity', 'legacy_refusal_recovered', "
+            "'legacy_refusal_unresolved') ORDER BY event_id LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        if previous:
+            return json.loads(previous[0]).get("terminal_reason")
+        claim = conn.execute(
+            "SELECT event_id, fields FROM task_exec_events WHERE task_id=? "
+            "AND event='coordinator_notice' "
+            "AND json_extract(fields, '$.kind')='successor_refused' "
+            "ORDER BY event_id LIMIT 1", (task_id,),
+        ).fetchone()
+        if not claim or json.loads(claim[1]).get("detail") is not None:
+            return None
+        events = conn.execute(
+            "SELECT event_id, json_extract(fields, '$.terminal_reason') "
+            "FROM task_exec_events WHERE task_id=? AND event='successor_refused' "
+            "ORDER BY event_id", (task_id,),
+        ).fetchall()
+        prefix = "successor_refused: "
+        before = {row[1] for row in events if row[0] < claim[0]}
+        original = None
+        source = None
+        if len(before) == 1:
+            original = next(iter(before))
+            source = "preclaim_event"
+        elif not events:
+            row = conn.execute(
+                "SELECT context FROM tasks WHERE task_id=?", (task_id,),
+            ).fetchone()
+            ctx = json.loads(row[0]) if row else {}
+            marker = ctx.get("lineage_terminal_reason")
+            if ctx.get("cascade_outcome", marker) == marker:
+                original = marker
+                source = "pre_replay_marker"
+        if isinstance(original, str) and original.startswith(prefix) and original[len(prefix):].strip():
+            self._append_exec_event_on(
+                conn, task_id, "legacy_refusal_identity", time.time(),
+                kind="successor_refused", terminal_reason=original,
+                claim_event_id=claim[0], source=source)
+            return original
+        # Terminal delivery disposition, not cap proof. Preserve the original
+        # delivery history and never invent a reason or resend ambiguously.
+        self._append_exec_event_on(
+            conn, task_id, "legacy_refusal_unresolved", time.time(),
+            kind="successor_refused", claim_event_id=claim[0],
+            reason="original_refusal_identity_unproven")
+        logger.warning("legacy refusal delivery unresolved task=%s claim=%s",
+                       task_id, claim[0])
+        return None
+
     def claim_coordinator_notice(self, task_id: str, kind: str, *, detail: str | None = None) -> bool:
         """Lease a terminal-stall notice using the existing exec event log.
 
@@ -7188,6 +7244,12 @@ class TaskQueue:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            if kind == "successor_refused" and conn.execute(
+                "SELECT 1 FROM task_exec_events WHERE task_id=? "
+                "AND event='legacy_refusal_unresolved'", (task_id,),
+            ).fetchone():
+                conn.rollback()
+                return False
             latest = conn.execute(
                 "SELECT event, at FROM task_exec_events WHERE task_id=? "
                 "AND event IN ('coordinator_notice', 'coordinator_notice_failed', "
@@ -7229,10 +7291,20 @@ class TaskQueue:
             return kind, None
         conn = self._connect()
         try:
+            # Watchdog-only legacy histories must also reach an explicit
+            # disposition, even when a typed replay never arrives.
+            if kind == "successor_refused":
+                conn.execute("BEGIN IMMEDIATE")
+                self._snapshot_legacy_refusal_on(conn, task_id)
+                conn.commit()
             row = conn.execute(
                 "SELECT fields FROM task_exec_events WHERE task_id=? "
                 "AND event='legacy_refusal_recovered' ORDER BY event_id LIMIT 1",
                 (task_id,),
+            ).fetchone()
+            unresolved = conn.execute(
+                "SELECT 1 FROM task_exec_events WHERE task_id=? "
+                "AND event='legacy_refusal_unresolved'", (task_id,),
             ).fetchone()
         finally:
             conn.close()
@@ -7240,6 +7312,10 @@ class TaskQueue:
             fields = json.loads(row[0])
             if kind in ("successor_refused", fields["kind"]):
                 return "successor_refused", fields["terminal_reason"]
+        if unresolved:
+            # Without original identity, a replay cannot safely be classified
+            # as distinct. Fail closed on delivery, retaining typed events.
+            return "successor_refused", None
         return kind, None
 
     def coordinator_notice_detail(self, task_id: str, kind: str) -> str | None:
@@ -7296,7 +7372,10 @@ class TaskQueue:
                 "'coordinator_notice_delivered', 'coordinator_notice_gave_up') "
                 "GROUP BY task_id, kind) "
                 "SELECT e.task_id, latest.kind, e.event, e.at FROM latest "
-                "JOIN task_exec_events e ON e.event_id=latest.event_id"
+                "JOIN task_exec_events e ON e.event_id=latest.event_id "
+                "WHERE NOT (latest.kind='successor_refused' AND EXISTS ("
+                "SELECT 1 FROM task_exec_events u WHERE u.task_id=latest.task_id "
+                "AND u.event='legacy_refusal_unresolved'))"
             ).fetchall()
             now = time.time()
             return [(row[0], row[1]) for row in rows if row[2] == "coordinator_notice_failed"

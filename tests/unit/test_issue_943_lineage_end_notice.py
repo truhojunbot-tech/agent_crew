@@ -417,3 +417,79 @@ def test_different_replay_cannot_relabel_legacy_history(harness):
         ).fetchone()[0]
     assert 'legacy_outcome' not in fields
     assert 'pr_closed' not in fields
+
+
+@pytest.mark.parametrize("state", ["failed", "expired", "delivered"])
+def test_legacy_refusal_a_b_a_with_watchdog(harness, state):
+    """A historical claim keeps its own disposition even when B replays first."""
+    import time
+    from agent_crew.pipeline import _record_successor_refused
+
+    app, queue, notices = harness
+    name = "legacy-a-b-a"
+    _task(queue, name)
+    a = "fix_rounds_exhausted"
+    b = "pr_closed"
+    queue.merge_task_context(name, {"lineage_terminal_reason": f"successor_refused: {a}"})
+    assert queue.claim_coordinator_notice(name, "successor_refused")
+    if state == "expired":
+        with queue._connect() as conn:
+            conn.execute("UPDATE task_exec_events SET at=? WHERE task_id=? "
+                         "AND event='coordinator_notice'", (time.time() - 60, name))
+    else:
+        queue.finish_coordinator_notice(name, "successor_refused",
+                                        delivered=state == "delivered")
+    with queue._connect() as conn:
+        original = [tuple(row) for row in conn.execute(
+            "SELECT * FROM task_exec_events WHERE task_id=? ORDER BY event_id", (name,))]
+    notify = lambda message: notices.append(message) or True
+    with TestClient(app):
+        _record_successor_refused(queue, name, b, "different outcome", notify)
+        app.state.watchdog_tick(time.time())
+        _record_successor_refused(queue, name, a, "original outcome", notify)
+        app.state.watchdog_tick(time.time())
+        _record_successor_refused(queue, name, a, "duplicate", notify)
+        app.state.watchdog_tick(time.time())
+    assert sum(f"successor_refused: {b}" in message for message in notices) == 1
+    assert sum(f"successor_refused: {a}" in message for message in notices) == (0 if state == "delivered" else 1)
+    assert (name, "successor_refused") not in queue.retryable_coordinator_notices()
+    with queue._connect() as conn:
+        after = [tuple(row) for row in conn.execute(
+            "SELECT * FROM task_exec_events WHERE task_id=? ORDER BY event_id", (name,))]
+    assert after[:len(original)] == original
+    assert queue.recovered_refusal_notice(name, f"successor_refused:{a}") == (
+        "successor_refused", f"successor_refused: {a}")
+    assert queue.recovered_refusal_notice(name, f"successor_refused:{b}") == (
+        f"successor_refused:{b}", None)
+
+
+@pytest.mark.parametrize("state", ["failed", "expired", "delivered"])
+def test_unprovable_legacy_refusal_is_terminal_without_resend(harness, state):
+    import time
+    from agent_crew.pipeline import _record_successor_refused
+
+    app, queue, notices = harness
+    name = "legacy-unknown"
+    _task(queue, name)
+    assert queue.claim_coordinator_notice(name, "successor_refused")
+    if state == "expired":
+        with queue._connect() as conn:
+            conn.execute("UPDATE task_exec_events SET at=? WHERE task_id=? "
+                         "AND event='coordinator_notice'", (time.time() - 60, name))
+    else:
+        queue.finish_coordinator_notice(name, "successor_refused",
+                                        delivered=state == "delivered")
+    with TestClient(app):
+        app.state.watchdog_tick(time.time())
+        _record_successor_refused(queue, name, "pr_closed", "ambiguous replay",
+                                  lambda message: notices.append(message) or True)
+        app.state.watchdog_tick(time.time())
+    assert notices == []
+    assert (name, "successor_refused") not in queue.retryable_coordinator_notices()
+    with queue._connect() as conn:
+        count = conn.execute(
+            "SELECT COUNT(*) FROM task_exec_events WHERE task_id=? "
+            "AND event='legacy_refusal_unresolved' "
+            "AND json_extract(fields, '$.reason')='original_refusal_identity_unproven'",
+            (name,)).fetchone()[0]
+    assert count == 1
