@@ -99,6 +99,7 @@ def active_implement_sibling(conn, *, project, pr_number, task_context, task_id)
 
 
 _TERMINAL_PREFIXES = (
+    "successor_refused: fix_budget_exhausted",
     "successor_refused: fix_rounds_exhausted",
     "successor_refused: fix_grant_exhausted",
 )
@@ -106,6 +107,9 @@ _TERMINAL_PREFIXES = (
 # 2026-11-28T07:24:19Z: first ebdb54e serve, when the successor_refused
 # event writer went live. Only older notices can supply legacy refusal proof.
 LEGACY_REFUSAL_CUTOFF = 1795850659
+
+# 2026-11-28T18:40:00Z: fixed serve; no backfill of old lineage ends.
+LEGACY_LINEAGE_END_CUTOFF = 1795891200
 
 # First published authority amendment, alfred#405 c7203724080. v1.1
 # explicitly preserves non-retroactivity. Existing rows are never rewritten
@@ -206,10 +210,53 @@ def durable_cap_refusal(conn, task_id):
     row = conn.execute(
         "SELECT json_extract(fields, '$.terminal_reason') AS terminal "
         "FROM task_exec_events WHERE task_id=? AND event='successor_refused' "
-        "AND json_extract(fields, '$.terminal_reason') IN (?, ?) "
-        "ORDER BY event_id LIMIT 1", (task_id, *_TERMINAL_PREFIXES),
+        "AND json_extract(fields, '$.terminal_reason') IN (SELECT value FROM json_each(?)) "
+        "ORDER BY event_id LIMIT 1", (task_id, json.dumps(_TERMINAL_PREFIXES)),
     ).fetchone()
     return row["terminal"] if row else None
+
+
+def _legacy_lineage_end_refusal(conn, row, context):
+    """Require immutable, case-specific historical cap-refusal provenance."""
+    if (row["task_type"] != "review" or row["status"] != "completed"
+            or row["verdict"] != "request_changes"
+            or row["created_at"] >= LEGACY_LINEAGE_END_CUTOFF):
+        return False
+    task_id = row["task_id"]
+    if not conn.execute(
+        "SELECT 1 FROM task_exec_events WHERE task_id=? AND event='coordinator_notice' "
+        "AND json_extract(fields, '$.kind')='lineage_end' AND at<?",
+        (task_id, LEGACY_LINEAGE_END_CUTOFF),
+    ).fetchone():
+        return False
+    child = conn.execute(
+        "SELECT 1 FROM tasks WHERE json_extract(context, '$.prev_task_id')=?",
+        (task_id,),
+    ).fetchone()
+    # Once admitted, the admission receipt preserves the fact that this was
+    # a refused leaf. Creating its authorized child must not reset the budget.
+    if child and not conn.execute(
+        "SELECT 1 FROM task_exec_events WHERE event='lineage_extra_round_admitted' "
+        "AND json_extract(fields, '$.review_task_id')=?", (task_id,),
+    ).fetchone():
+        return False
+    # Only contemporaneous event evidence can establish a historical cap.
+    # Neither the current configuration nor a mutable task marker is proof.
+    evidence = conn.execute(
+        "SELECT fields FROM task_exec_events WHERE task_id=? "
+        "AND event='coordinator_notice' "
+        "AND json_extract(fields, '$.kind')='lineage_end' AND at<?",
+        (task_id, LEGACY_LINEAGE_END_CUTOFF),
+    ).fetchall()
+    for event in evidence:
+        fields = json.loads(event["fields"])
+        cap = fields.get("fix_round_cap")
+        used = fields.get("fix_round")
+        if (fields.get("terminal_reason") in _TERMINAL_PREFIXES
+                and type(cap) is int and cap >= 0
+                and type(used) is int and used >= cap):
+            return True
+    return False
 
 
 def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
@@ -235,8 +282,8 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
             and "technical_extra_round" not in context):
         return None
 
-    # Keep the shared anchor closure for owner controls, conflict checks and
-    # finding/review uniqueness. Explicit lineage resolution is separate.
+    # Shared anchors retain issue-wide owner authority only. They are not
+    # evidence that separate PRs share an extra-round budget or issue identity.
     candidates = conn.execute(
         "SELECT * FROM tasks WHERE project=? ORDER BY created_at DESC, task_id DESC",
         (project,),
@@ -261,9 +308,6 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
             links, link_error = _lineage_links(ctx)
             if (row_pr in prs or (type(row_issue) is int and row_issue in issues)
                     or row["task_id"] in linked_ids or links & linked_ids):
-                if ("issue" in ctx and "issue_number" in ctx
-                        and ctx["issue"] != ctx["issue_number"]):
-                    metadata_error = "conflicting_lineage_issue"
                 rows.append((row, ctx))
                 selected_ids.add(row["task_id"])
                 linked_ids.update(links | {row["task_id"]})
@@ -277,7 +321,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     if ("issue" in context and "issue_number" in context
             and context["issue"] != context["issue_number"]):
         metadata_error = "conflicting_lineage_issue"
-    shared_rows = rows
+    authority_rows = rows
     # A self-root declaration is not a persisted edge, whether or not the
     # request carries a PR. Keep non-root self-links for cycle validation.
     seeds, _ = _lineage_links({
@@ -290,13 +334,40 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     # An absent direct reference is not evidence of an independent chain.
     # Preserve conservative legacy handling when nothing was resolved, but
     # never replace a real component merely because an older ancestor is absent.
+    independent_pr = (pr is not None and not seeds and not metadata_error
+                      and "technical_extra_round" not in context)
     if not fresh_root and not rows:
-        # Shared history is a conservative authority fallback, not evidence
-        # that its unrelated components belong to the incoming lineage.
+        # A no-parent/no-grant task on an existing PR is independent of
+        # other PRs on the issue. Same-PR history still prevents budget resets.
+        # Truly unresolved explicit references keep the conservative fallback.
+        fallback_ids = {
+            row["task_id"] for row, _ in authority_rows
+            if not independent_pr or row["pr_number"] == pr
+        }
         rows, fallback_error = _resolved_chain(
-            conn, project, {row["task_id"] for row, _ in shared_rows},
-            validate_cycles=False)
+            conn, project, fallback_ids, validate_cycles=False)
         chain_error = chain_error or fallback_error
+    # Only persisted ancestry and the destination PR participate in conflicts
+    # and finding uniqueness. Never expand through another PR's issue anchor.
+    # Explicit ancestors remain included even after their PR closes: changing
+    # issue/PR metadata cannot erase this lineage's budget.
+    own_ids = {row["task_id"] for row, _ in rows}
+    terminal_prs = {
+        row["pr_number"] for row, ctx in authority_rows
+        if ctx.get("pr_state") in ("merged", "closed")
+        or ctx.get("lineage_terminal_reason") in (
+            "successor_refused: pr_merged", "successor_refused: pr_closed")
+    }
+    shared_rows = [
+        (row, ctx) for row, ctx in authority_rows
+        if row["task_id"] in own_ids
+        or (pr is not None and row["pr_number"] == pr and pr not in terminal_prs)
+    ]
+    selected_ids = own_ids | {row["task_id"] for row, _ in shared_rows}
+    if any("issue" in ctx and "issue_number" in ctx
+           and ctx["issue"] != ctx["issue_number"]
+           for _, ctx in shared_rows + rows):
+        metadata_error = "conflicting_lineage_issue"
     metadata_error = metadata_error or chain_error
     if any(context.get("repo") and ctx.get("repo")
            and context["repo"] != ctx["repo"] for _, ctx in rows):
@@ -304,16 +375,17 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     # Exhaustion stays component-scoped, but shared exhaustion tells us when
     # isolation has made an ordinary request newly eligible. That path still
     # owes the shared owner/canary checks that guarded it before isolation.
-    cap_rows = {row["task_id"]: (row, ctx) for row, ctx in shared_rows + rows}
+    cap_rows = {row["task_id"]: (row, ctx) for row, ctx in authority_rows + rows}
     refused_ids = {
         node for node, (row, ctx) in cap_rows.items()
         if durable_cap_refusal(conn, node)
+        or _legacy_lineage_end_refusal(conn, row, ctx)
         or (isinstance(ctx.get("lineage_terminal_reason"), str)
             and ctx["lineage_terminal_reason"].startswith(_TERMINAL_PREFIXES))
     }
     blocker = next((str(row["task_id"]) for row, _ in rows
                     if row["task_id"] in refused_ids), None)
-    shared_exhausted = any(row["task_id"] in refused_ids for row, _ in shared_rows)
+    shared_exhausted = any(row["task_id"] in refused_ids for row, _ in authority_rows)
 
     def stored_pr(row, ctx):
         return row["pr_number"] or ctx.get("pr_number")
@@ -325,12 +397,12 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                     for row, ctx in shared_rows)
             and not any(stored_pr(row, ctx) == pr for row, ctx in rows)):
         return deny("conflicting_lineage_pr")
-    if (not fresh_root and blocker is None and not shared_exhausted
+    if (not fresh_root and not independent_pr and blocker is None and not shared_exhausted
             and "technical_extra_round" not in context):
         return None
     # Shared owner authority remains issue-wide, including fresh roots;
     # unrelated capability and legacy facts do not.
-    for row, _ in shared_rows:
+    for row, _ in authority_rows:
         if conn.execute(
             "SELECT 1 FROM authorization_receipts WHERE receipt_id=? "
             "AND (decision='HUMAN_GATE' OR runtime_state IN ('HOLD', 'STOP', 'PARK') "
@@ -376,13 +448,21 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     if predecessor is None or predecessor[0]["task_type"] != "review":
         return deny("durable_refusal_required")
     terminal = predecessor[1].get("lineage_terminal_reason")
-    if terminal not in _TERMINAL_PREFIXES or not conn.execute(
+    explicit_proof = terminal in _TERMINAL_PREFIXES and conn.execute(
         "SELECT 1 FROM task_exec_events WHERE task_id=? AND ("
         "(event='successor_refused' AND json_extract(fields, '$.terminal_reason')=?) "
         "OR (event='coordinator_notice' AND json_extract(fields, '$.kind')='successor_refused' "
         "AND at<?))",
         (review_id, terminal, LEGACY_REFUSAL_CUTOFF),
-    ).fetchone():
+    ).fetchone()
+    if not explicit_proof and not _legacy_lineage_end_refusal(conn, *predecessor):
+        if predecessor[0]["created_at"] < LEGACY_LINEAGE_END_CUTOFF and conn.execute(
+            "SELECT 1 FROM task_exec_events WHERE task_id=? "
+            "AND event='coordinator_notice' "
+            "AND json_extract(fields, '$.kind')='lineage_end' AND at<?",
+            (review_id, LEGACY_LINEAGE_END_CUTOFF),
+        ).fetchone():
+            return deny("legacy_cap_provenance_required:explicit_owner_authorized_disposition")
         return deny("durable_refusal_required")
 
     # Derive the root from stored predecessor edges, never the incoming claim.

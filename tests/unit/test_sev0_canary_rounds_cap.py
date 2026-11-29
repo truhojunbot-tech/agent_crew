@@ -19,6 +19,14 @@ from fastapi.testclient import TestClient
 ROOT = "impl-canary-rounds"
 
 
+@pytest.fixture(autouse=True)
+def _isolated_round_cap_environment(monkeypatch):
+    # Worker dispatch settings are not this suite's baseline. In particular,
+    # _review refreshes its fixture policy: never point it at a live policy.
+    monkeypatch.setenv("AGENT_CREW_REVIEW_FIX_MAX_ROUNDS", "3")
+    monkeypatch.delenv("AGENT_CREW_TOKENOMICS_POLICY_PATH", raising=False)
+
+
 @pytest.fixture
 def q(tmp_db):
     queue = TaskQueue(tmp_db)
