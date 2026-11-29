@@ -3700,6 +3700,8 @@ def create_app(
         if task.task_type != "review":
             return False
         implementer = _review_implementer_agent(task)
+        if provider_family(agent) == "gemini" and q().gemini_implemented_lineage(task):
+            implementer = "gemini"
         if not implementer or provider_family(implementer) != provider_family(agent):
             return False
         reason = f"reviewer_matches_implementer: {agent}"
@@ -3712,7 +3714,7 @@ def create_app(
     def _refuse_role_policy(task: TaskRequest, agent: str) -> bool:
         """Leave a task the role policy forbids un-run, as needs_human (#889)."""
         role = TASK_TYPE_TO_ROLE.get(task.task_type)
-        reason = role_policy_refusal(role, agent)
+        reason = role_policy_refusal(role, agent, project=_server_identity()["project"], context=task.context)
         if reason is None:
             return False
         logger.error("dispatcher: refusing task=%s — %s", task.task_id, reason)
@@ -4718,7 +4720,7 @@ def create_app(
         for agent in [*_DISPATCH_ROLE_TO_AGENT.values(), *_DISPATCH_DISCUSS_WORKTREES]:
             if (not agent or agent in out or agent in ROLE_BOUND_PROVIDERS
                     or agent == _script_tester.SCRIPT_TESTER
-                    or role_policy_refusal("reviewer", agent)):
+                    or role_policy_refusal("reviewer", agent, project=_server_identity()["project"])):
                 continue
             # A local provider needs a checkout the dispatcher can resolve.
             if _DISPATCH_DISCUSS_WORKTREES.get(agent) or any(
@@ -4987,6 +4989,10 @@ def create_app(
                 # can see this task actually failed.
                 if _attr:
                     append_attribution_jsonl(_attr_jsonl_path, _attr)
+                if status in ("failed", "timed_out"):
+                    ended = q().get_task(task_id)
+                    if ended is not None:
+                        _auto_fallback_failed_task(task_id, terminal_result, ended.task_type)
                 return q().get_task_status(task_id) == status
             except Exception:
                 logger.exception(f"_fail_if_active: could not fail task {task_id}")
@@ -5020,6 +5026,8 @@ def create_app(
         wt_override: Optional[str] = None
         _ctx = task.context if isinstance(task.context, dict) else {}
         _override = (_ctx.get("agent_override") or "").strip().lower() if isinstance(_ctx, dict) else ""
+        if provider_family(_override) == "gemini":
+            _override = "gemini"
         if _override and _override != agent:
             wt_override = _DISPATCH_DISCUSS_WORKTREES.get(_override)
             for _r, _a in _DISPATCH_ROLE_TO_AGENT.items():
@@ -6375,6 +6383,14 @@ def create_app(
                                          "timeout_limit_s": (timeout_secs if _timeout_reason == "dispatcher_timeout"
                                                              else _idle_timeout_secs),
                                          **_codex_no_result_details})
+            elif (_failure_kind in {FailureKind.PROVIDER_LIMIT.value, FailureKind.TIMEOUT.value}
+                  and not fallback_disabled
+                  and task.task_type == "implement"
+                  and "gemini" in role_policy(project=_server_identity()["project"])["implementer"]
+                  and (provider_family((task.context or {}).get("agent_override")) == "gemini"
+                       or (task.context or {}).get("fallback_from_task_id"))):
+                _fail_if_active(task.task_id, _failure_kind,
+                                details=_provider_failure, kind=_failure_kind)
             elif _failure_kind == FailureKind.CAPACITY.value:
                 # #581: an external outage, not a task failure. Cool down and
                 # requeue, forever; never the transient budget, never another
@@ -8032,7 +8048,7 @@ def create_app(
     @app.get("/policy/roles")
     def get_role_policy():
         """Which provider families may hold each role (#889), for enqueue pre-checks."""
-        return {"roles": role_policy(), "task_type_to_role": dict(TASK_TYPE_TO_ROLE)}
+        return {"roles": role_policy(project=_server_identity()["project"]), "task_type_to_role": dict(TASK_TYPE_TO_ROLE)}
 
     @app.post("/pane_map/reload")
     def reload_pane_map():
@@ -8051,13 +8067,25 @@ def create_app(
     def _validate_task_admission_request(task: TaskRequest) -> None:
         """Apply the public /tasks guard to an atomically admitted first task."""
         _refresh_role_map()
+        if _ROLE_MAP_REFUSAL is not None and _ROLE_MAP_REFUSAL.reason == GEMINI_ATHENA_ONLY:
+            raise HTTPException(status_code=422, detail=str(_ROLE_MAP_REFUSAL))
         def _agent_can_receive(agent: object) -> bool:
+            if provider_family(agent) == "gemini":
+                agent = "gemini"
             return (isinstance(agent, str) and
                     (agent in _DISPATCH_ROLE_TO_AGENT.values() or
                      agent in _DISPATCH_DISCUSS_WORKTREES or
                      (not _dispatcher_enabled and bool(pane_map and pane_map.get(agent)))))
 
         ctx = task.context if isinstance(task.context, dict) else {}
+        named = gemini_agents_in_context(ctx)
+        named.append(_DISPATCH_ROLE_TO_AGENT.get(TASK_TYPE_TO_ROLE.get(task.task_type), ""))
+        detail = gemini_athena_only_refusal(_server_identity()["project"], named)
+        if detail:
+            raise HTTPException(status_code=422, detail=f"{GEMINI_ATHENA_ONLY}: {detail}")
+        if task.task_type == "implement" and provider_family(ctx.get("agent_override")) == "gemini":
+            ctx["agent_override"] = "gemini"
+            task.context = ctx
         unknown = sorted(set(ctx) - TASK_CONTEXT_KEYS)
         if unknown:
             raise HTTPException(status_code=422, detail=f"unknown_context_key:{unknown[0]}")
@@ -8133,7 +8161,8 @@ def create_app(
                   ("implementer", ctx.get("implementer_agent")),
                   ("tester", ctx.get("tester_agent"))]
         for policy_role, choice in checks:
-            reason = role_policy_refusal(policy_role, choice)
+            reason = role_policy_refusal(policy_role, choice, project=_server_identity()["project"],
+                                         context=ctx if role == "implementer" else None)
             if reason is not None:
                 raise HTTPException(status_code=422, detail=reason)
         for field in ("agent_override", "implementer_agent", "reviewer_agent"):
@@ -8147,6 +8176,14 @@ def create_app(
             raise HTTPException(status_code=422, detail=(
                 "independent reviewer must differ from implementer; "
                 f"role map: {_DISPATCH_ROLE_TO_AGENT}"))
+        implementer = ctx.get("agent_override") if task.task_type == "implement" else ctx.get("implementer_agent")
+        reviewer = ctx.get("reviewer_agent") or _DISPATCH_ROLE_TO_AGENT.get("reviewer")
+        if provider_family(implementer) == "gemini" and provider_family(reviewer) == "gemini":
+            raise HTTPException(status_code=422, detail="reviewer_matches_implementer")
+        if (task.task_type == "review"
+                and provider_family(ctx.get("agent_override") or _DISPATCH_ROLE_TO_AGENT.get("reviewer")) == "gemini"
+                and q().gemini_implemented_lineage(task)):
+            raise HTTPException(status_code=422, detail="reviewer_matches_implementer")
         try:
             validate_http_root_risk(ctx)
         except InvalidRiskTierError as exc:
@@ -8374,9 +8411,12 @@ def create_app(
             return None
         # #889: a pull is a delivery route too. The claim has committed, so a
         # task this agent may not hold is left needs_human, never handed out.
+        if _refuse_self_review(task, agent):
+            raise HTTPException(status_code=409, detail="reviewer_matches_implementer")
         if _refuse_role_policy(task, agent):
             raise HTTPException(status_code=409, detail=role_policy_refusal(
-                TASK_TYPE_TO_ROLE.get(task.task_type), agent))
+                TASK_TYPE_TO_ROLE.get(task.task_type), agent,
+                project=_server_identity()["project"], context=task.context))
         try:
             nonce = q().record_dispatch(task.task_id, channel="api", agent=agent or None,
                                         target=f"http_poll:{agent or 'anonymous'}",

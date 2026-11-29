@@ -45,7 +45,7 @@ from agent_crew.protocol import (
 )
 from agent_crew.role_mapping import (
     GEMINI_ATHENA_ONLY, ROLE_BOUND_PROVIDERS, effective_role_mapping, gemini_agents_in_context,
-    gemini_athena_only_refusal, provider_family, provider_task_types,
+    gemini_athena_only_refusal, provider_family, provider_task_types, role_policy,
     refuse_gemini_outside_athena,
 )
 from agent_crew.telemetry import TaskTelemetry, TaskTelemetryAdapter, default_telemetry_adapter
@@ -5735,6 +5735,28 @@ class TaskQueue:
         finally:
             conn.close()
 
+    def gemini_implemented_lineage(self, task) -> bool:
+        """Check every ancestor edge, including retry/fallback rounds (#1102)."""
+        pending, seen = [task], set()
+        while pending:
+            current = pending.pop()
+            if current is None or current.task_id in seen:
+                continue
+            seen.add(current.task_id)
+            ctx = current.context if isinstance(current.context, dict) else {}
+            if provider_family(ctx.get("implementer_agent")) == "gemini":
+                return True
+            if current.task_type == "implement":
+                attribution = self.get_attribution(current.task_id) or {}
+                if any(provider_family(a) == "gemini" for a in (
+                        attribution.get("agent"), ctx.get("agent_override"))):
+                    return True
+            for key in ("prev_task_id", *_CEA_LINEAGE_PARENT_KEYS):
+                parent = ctx.get(key)
+                if isinstance(parent, str) and parent not in seen:
+                    pending.append(self.get_task(parent))
+        return False
+
     def dequeue(
         self, agent: str = "", role: str = "", *, claimed_via: str = "",
         claim_source: str = "", skip_task_ids: Optional[set[str]] = None,
@@ -5815,6 +5837,14 @@ class TaskQueue:
                         " WHERE status = 'pending' AND task_type = 'review'"
                         " AND json_extract(context, '$.implementer_agent') IS NOT NULL")
                     if isinstance(impl, str) and impl and provider_family(impl) == family)
+            if agent and provider_family(agent) == "gemini":
+                for candidate in self.list_tasks(status="pending"):
+                    if candidate.task_type == "review" and self.gemini_implemented_lineage(candidate):
+                        skipped.add(candidate.task_id)
+                    if (candidate.task_type == "implement"
+                            and "gemini" in role_policy(project=self.queue_project)["implementer"]
+                            and provider_family((candidate.context or {}).get("agent_override")) != "gemini"):
+                        skipped.add(candidate.task_id)
             skipped = sorted(skipped)
             skip_sql = f" AND task_id NOT IN ({','.join('?' for _ in skipped)})" if skipped else ""
             if agent and independent_review_only:
