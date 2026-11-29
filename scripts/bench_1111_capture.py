@@ -109,6 +109,9 @@ def main():
     parser.add_argument("--head", default="HEAD")
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--query", default=QUERY)
+    # The 0.25 s default deadline cuts the slower side short (UNKNOWN), which
+    # would hide its CPU; both sides get the same generous bound instead.
+    parser.add_argument("--timeout", default="10")
     parser.add_argument("--worker", nargs=3, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.worker:
@@ -131,6 +134,7 @@ def main():
     sides = {"before": materialize(args.base, root), "after": materialize(args.head, root)}
     env = {k: v for k, v in os.environ.items()
            if not k.startswith("AGENT_CREW_") and k != "PYTHONPATH"}
+    env["AGENT_CREW_SHADOW_MEMORY_TIMEOUT_SECONDS"] = args.timeout
     samples = {"before": [], "after": []}
     status = {"before": [], "after": []}
     digests = {"before": set(), "after": set()}
@@ -153,7 +157,7 @@ def main():
     if (snap.stat().st_size, snap.stat().st_mtime_ns) != before_stat:
         raise SystemExit("snapshot changed during the benchmark")
     print(f"\nbefore={args.base} ({sides['before'][0]}) after={args.head} ({sides['after'][0]})")
-    print(f"query={args.query!r} runs/side={args.runs} capture parity="
+    print(f"query={args.query!r} runs/side={args.runs} timeout={args.timeout}s capture parity="
           f"{digests['before'] == digests['after'] and len(digests['before']) == 1}")
     for key in ("ranked_retrieve", "total_capture", "authority", "procedural"):
         before = statistics.median(s[key] for s in samples["before"])
