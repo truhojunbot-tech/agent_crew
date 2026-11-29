@@ -357,7 +357,7 @@ def test_watchdog_rebuilds_legacy_lineage_payload(harness):
 
 
 @pytest.mark.parametrize("expired", [False, True])
-def test_watchdog_legacy_refusal_waits_for_typed_recovery(harness, expired):
+def test_watchdog_legacy_refusal_delivers_before_typed_recovery(harness, expired):
     import time
     from agent_crew.pipeline import _record_successor_refused
     app, queue, notices = harness
@@ -377,8 +377,8 @@ def test_watchdog_legacy_refusal_waits_for_typed_recovery(harness, expired):
             "SELECT * FROM task_exec_events WHERE task_id=?", (name,))]
     with TestClient(app):
         app.state.watchdog_tick(time.time())
-        assert notices == []
-        # Recover without sending: the real watchdog owns the retry.
+        assert len(notices) == 1
+        # A subsequent typed replay must not resend the recovered notice.
         queue.record_successor_refusal(name, 'fix_rounds_exhausted')
         queue.merge_task_context(name, {'lineage_terminal_reason': 'successor_refused: pr_closed'})
         app.state.watchdog_tick(time.time())
@@ -409,7 +409,8 @@ def test_different_replay_cannot_relabel_legacy_history(harness):
     _record_successor_refused(queue, name, 'pr_closed', 'new outcome',
                              lambda m: notices.append(m) or True)
     assert len(notices) == 1
-    assert queue.recovered_refusal_notice(name, 'successor_refused') == ('successor_refused', None)
+    assert queue.recovered_refusal_notice(name, 'successor_refused') == (
+        'successor_refused', 'successor_refused: fix_rounds_exhausted')
     with queue._connect() as conn:
         fields = conn.execute(
             "SELECT fields FROM task_exec_events WHERE task_id=? "
@@ -493,3 +494,32 @@ def test_unprovable_legacy_refusal_is_terminal_without_resend(harness, state):
             "AND json_extract(fields, '$.reason')='original_refusal_identity_unproven'",
             (name,)).fetchone()[0]
     assert count == 1
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_watchdog_only_delivers_proven_legacy_refusal(harness, expired):
+    """No typed replay is needed to reconcile a proven historical claim."""
+    import time
+
+    app, queue, notices = harness
+    name = "legacy-watchdog-only"
+    _task(queue, name)
+    queue.merge_task_context(name, {
+        "lineage_terminal_reason": "successor_refused: fix_rounds_exhausted"})
+    assert queue.claim_coordinator_notice(name, "successor_refused")
+    if expired:
+        with queue._connect() as conn:
+            conn.execute("UPDATE task_exec_events SET at=? WHERE task_id=? "
+                         "AND event='coordinator_notice'", (time.time() - 60, name))
+    else:
+        queue.finish_coordinator_notice(name, "successor_refused", delivered=False)
+    with TestClient(app):
+        for _ in range(3):
+            app.state.watchdog_tick(time.time())
+    assert len(notices) == 1
+    assert "successor_refused: fix_rounds_exhausted" in notices[0]
+    assert (name, "successor_refused") not in queue.retryable_coordinator_notices()
+    with queue._connect() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM task_exec_events WHERE task_id=? "
+            "AND event='successor_refused'", (name,)).fetchone()[0] == 0

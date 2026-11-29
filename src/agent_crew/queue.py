@@ -7299,7 +7299,8 @@ class TaskQueue:
                 conn.commit()
             row = conn.execute(
                 "SELECT fields FROM task_exec_events WHERE task_id=? "
-                "AND event='legacy_refusal_recovered' ORDER BY event_id LIMIT 1",
+                "AND event IN ('legacy_refusal_identity', 'legacy_refusal_recovered') "
+                "ORDER BY event_id LIMIT 1",
                 (task_id,),
             ).fetchone()
             unresolved = conn.execute(
@@ -7309,9 +7310,11 @@ class TaskQueue:
         finally:
             conn.close()
         if row:
-            fields = json.loads(row[0])
-            if kind in ("successor_refused", fields["kind"]):
-                return "successor_refused", fields["terminal_reason"]
+            terminal = json.loads(row[0])["terminal_reason"]
+            # Identity is sufficient even when a typed replay never arrives.
+            typed_kind = "successor_refused:" + terminal[len("successor_refused: "):]
+            if kind in ("successor_refused", typed_kind):
+                return "successor_refused", terminal
         if unresolved:
             # Without original identity, a replay cannot safely be classified
             # as distinct. Fail closed on delivery, retaining typed events.
