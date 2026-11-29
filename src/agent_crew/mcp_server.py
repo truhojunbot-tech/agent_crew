@@ -158,7 +158,7 @@ def build_mcp_server(
         # #889: the same role policy the push dispatcher enforces. The claim
         # has committed, so leave the task needs_human rather than deliver it.
         role_of_task = TASK_TYPE_TO_ROLE.get(task.task_type)
-        refusal = role_policy_refusal(role_of_task, agent)
+        refusal = role_policy_refusal(role_of_task, agent, project=queue.queue_project, context=task.context)
         if refusal is not None:
             try:
                 queue.submit_result(task.task_id, TaskResult(

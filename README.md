@@ -34,6 +34,21 @@ pip install -e .
 
 Requires Python 3.10+. The `crew` CLI is installed at `~/.local/bin/crew`.
 
+## Athena Gemini implementer policy
+
+Athena can select Gemini for an implement task with
+`context.agent_override=gemini` (the `agy` alias is accepted). Without that
+override, Gemini role configuration does not change the Codex default.
+Other projects refuse Gemini with `gemini_athena_only`.
+`GET /policy/roles` reports the server project's effective policy.
+
+Set `AGENT_CREW_GEMINI_IMPLEMENTER_PROJECTS=""` to roll back the opt-in;
+the default is `athena`. This key cannot widen the hard Gemini project
+allowlist. Typed quota or timeout failures on an opted-in round create one
+Codex successor, then one Claude successor if needed, with
+`gemini_implement_fallback` execution events. Gemini cannot review a lineage
+in which it implemented an earlier round.
+
 ## Quick Start
 
 ```bash

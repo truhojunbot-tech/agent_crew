@@ -5,7 +5,7 @@ When a task gets a result submitted, three follow-up flows may fire:
   1. ``auto_enqueue_review``           impl ✓  → enqueue a review task
   2. ``auto_enqueue_test``             review approve → enqueue a test task
   3. ``auto_enqueue_fix``              review request_changes / test failure → fix
-  4. ``auto_fallback_failed_task``     compatibility hook (no substitution)
+  4. ``auto_fallback_failed_task``     bounded Athena Gemini failover
 
 Both transports — HTTP ``submit_result`` and MCP ``submit_result`` — must
 trigger these so the pipeline doesn't stall after the first stage when an
@@ -34,10 +34,13 @@ from typing import Optional
 from agent_crew.fallback import (
     default_agent_for_role,
 )
-from agent_crew.failure_kind import FailureKind, exception_failure_kind
+from agent_crew.failure_kind import FailureKind, exception_failure_kind, failure_kind
 from agent_crew.lineage_human_gate import LineageHumanGateError
 from agent_crew.loop import _resolve_verdict, handle_test_result
-from agent_crew.role_mapping import default_agent_for_role as baseline_agent_for_role
+from agent_crew.role_mapping import (
+    default_agent_for_role as baseline_agent_for_role, provider_family,
+    role_policy, gemini_allowed_for_project,
+)
 from agent_crew.protocol import (
     GateRequest,
     TaskRequest,
@@ -2448,6 +2451,11 @@ def auto_enqueue_fix(
         if implementer_agent:
             fix_context["implementer_agent"] = implementer_agent
         _carry_lineage_intent(fix_context, review_task, "implementer")
+        if provider_family(fix_context.get("agent_override")) == "gemini":
+            prior_impl = _latest_lineage_implement(tasks_by_id, review_task)
+            if (prior_impl is None or provider_family(
+                    (prior_impl.context or {}).get("agent_override")) != "gemini"):
+                fix_context.pop("agent_override", None)
 
         # EGD Step 2 (#51): carry the contract's recommended round budget next
         # to the cap actually in force, so the gap between them is measurable
@@ -3358,10 +3366,58 @@ def auto_fallback_failed_task(
     fallback_disabled: bool = False,
     suppress_side_effects: bool = False,
 ) -> bool:
-    """Keep a failed task on its role; #308 forbids provider substitution.
+    """Bounded Athena Gemini exception to the no-substitution rule (#1102).
 
-    Returning False lets the existing same-role retry path run. Its pending
-    task is held by dispatch while the role's provider has an active cooldown.
-    The legacy signature remains for HTTP and MCP callers.
+    Only typed quota/timeout failures enter this chain. Each successor keeps
+    a durable parent edge; replay reuses its deterministic ID.
     """
-    return False
+    if fallback_disabled or suppress_side_effects or task_type != "implement":
+        return False
+    if not gemini_allowed_for_project(queue.queue_project):
+        return False
+    if "gemini" not in role_policy(project=queue.queue_project)["implementer"]:
+        return False
+    task = queue.get_task(task_id)
+    if task is None or task.status not in {"failed", "timed_out"}:
+        return False
+    kind = failure_kind(result.error_info)
+    if kind not in {FailureKind.PROVIDER_LIMIT.value, FailureKind.TIMEOUT.value}:
+        return False
+    ctx = task.context if isinstance(task.context, dict) else {}
+    family = provider_family(ctx.get("agent_override"))
+    if family == "gemini":
+        target = "codex"
+    elif family in {"codex", "claude"}:
+        parent = queue.get_task(ctx.get("fallback_from_task_id", ""))
+        if parent is None:
+            return False
+        parent_family = provider_family((parent.context or {}).get("agent_override"))
+        if family == "codex" and parent_family == "gemini":
+            target = "claude"
+        elif family == "claude" and parent_family == "codex":
+            queue.record_exec_event(task_id, "gemini_implement_fallback_exhausted", kind=kind)
+            return True  # handled: do not restart the same-role retry loop
+        else:
+            return False
+    else:
+        return False
+    successor_id = f"{task_id}-fallback-{target}"
+    if queue.get_task(successor_id) is not None:
+        return True
+    context = dict(ctx)
+    for key in ("dispatch_nonce", "executor_binding", "push_not_before",
+                "push_refusal_reason", "provider_capacity_count"):
+        context.pop(key, None)
+    context.update(agent_override=target, implementer_agent=target,
+                   prev_task_id=task_id, retry_of=task_id,
+                   fallback_from_task_id=task_id, retry_attempt=0)
+    queue.enqueue(TaskRequest(
+        task_id=successor_id, task_type="implement", description=task.description,
+        branch=task.branch, priority=task.priority, project=task.project,
+        pr_number=task.pr_number, context=context),
+        ingress="retry.failed_task",
+        _successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE)
+    queue.record_exec_event(task_id, "gemini_implement_fallback",
+                            kind=kind, from_agent=family, to_agent=target,
+                            successor_task_id=successor_id)
+    return True
