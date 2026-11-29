@@ -272,8 +272,9 @@ def test_layer_name_and_mixed_terms_parity(layer_term_store, monkeypatch, query,
 
 @pytest.mark.parametrize("query,fast", [
     ("owner", True), ("x pad", True), ("owner_x PAD 42", True),
-    ("episodic", False), ("decision Episodic", False), ("decision", False),
-    ("checkpoint owner", False), ("FAILURE", False), ("x_episodic_", False)])
+    ("decision", True), ("checkpoint owner", True), ("FAILURE", True),
+    ("procedural", True), ("owner statement decision", True),
+    ("episodic", False), ("decision Episodic", False), ("x_episodic_", False)])
 def test_fast_path_only_for_plain_ascii_non_layer_terms(layer_term_store, monkeypatch, query, fast):
     _, sql = traced_sql(monkeypatch, lambda: read(layer_term_store, query))
     assert ('layer:"episodic" AND (' in sql) is fast
@@ -352,3 +353,50 @@ def test_ascii_fast_path_snapshot_parity(snapshot, monkeypatch, query, layer):
         expected = read(snapshot, query, layer)
     assert actual["status"] == "AVAILABLE"
     assert serialized(actual) == serialized(expected)
+
+
+@pytest.mark.parametrize("layer", ["episodic", "procedural"])
+def test_issue_baseline_query_takes_fast_path(layer_term_store, snapshot, monkeypatch, layer):
+    query = "owner statement decision"
+    for store in (layer_term_store, snapshot):
+        _, sql = traced_sql(monkeypatch, lambda: read(store, query, layer))
+        assert f'layer:"{layer}" AND ("owner" OR "statement" OR "decision")' in sql
+        assert_legacy_parity(store, monkeypatch, query, layer)
+
+
+@pytest.mark.parametrize("query,layer", [
+    ("decision", "episodic"), ("checkpoint", "procedural"), ("checkpoint owner", "episodic"),
+    ("failure_pattern x", "episodic"), ("authoritative", "procedural")])
+def test_other_layer_name_fast_path_parity(tmp_path, monkeypatch, query, layer):
+    # Other-layer rows whose layer column hits the term, with variable lengths,
+    # must not change the requested layer's order.
+    rows = [(layer, "a", "x " * 25 + query), (layer, "z", "x " + query), (layer, "m", "x")]
+    rows += [(other, f"{other}-{i}", " ".join([query] * (i % 3 + 1) + ["pad"] * i))
+             for other in ("decision", "checkpoint", "failure_pattern", "authoritative")
+             for i in range(15)]
+    store = build_store(tmp_path / "other.db", rows)
+    _, sql = traced_sql(monkeypatch, lambda: read(store, query, layer))
+    assert f'layer:"{layer}" AND (' in sql
+    actual = assert_legacy_parity(store, monkeypatch, query, layer)
+    hits_m = "x" in query.split()
+    assert {r.key for r in actual[2]["rows"]} == {"a", "z"} | ({"m"} if hits_m else set())
+
+
+@pytest.mark.parametrize("layer,terms,safe", [
+    ("failure_pattern", ["failure"], False), ("failure_pattern", ["PATTERN"], False),
+    ("failure_pattern", ["x_failure"], False), ("failure_pattern", ["failurepattern"], True),
+    ("failure_pattern", ["episodic"], True), ("episodic", ["failure_pattern"], True),
+    ("episodic", ["Episodic"], False), ("episodic", ["owner"], True),
+    ("episodic", ["AND"], False), ("episodic", ["near"], False), ("episodic", ["x_or"], False)])
+def test_requested_layer_tokens_and_operators(layer, terms, safe):
+    assert runtime._layer_first_fts_safe(
+        runtime._DEFAULT_FTS_SQL, layer, " ".join(terms), terms) is safe
+
+
+@pytest.mark.parametrize("query", ["body:owner", "layer: episodic", "key:x", "owner*", '"owner"',
+                                   "^owner", "owner AND x", "x OR pad", "NOT owner",
+                                   "NEAR(owner x)", "owner (x)"])
+def test_fts_syntax_collision_uses_legacy(layer_term_store, monkeypatch, query):
+    _, sql = traced_sql(monkeypatch, lambda: read(layer_term_store, query))
+    assert 'layer:"' not in sql
+    assert_legacy_parity(layer_term_store, monkeypatch, query, "episodic")
