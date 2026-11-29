@@ -64,6 +64,7 @@ from agent_crew.pipeline import (
     auto_enqueue_test as _pipeline_auto_enqueue_test,
     reresolve_pending_rounds_caps as _pipeline_reresolve_pending_rounds_caps,
     auto_fallback_failed_task as _pipeline_auto_fallback_failed_task,
+    is_gemini_fallback_round as _is_gemini_fallback_round,
     successor_context as _successor_context,
     MAX_TASK_RETRIES,
     hold_mismatched_pr_result,
@@ -6387,8 +6388,7 @@ def create_app(
                   and not fallback_disabled
                   and task.task_type == "implement"
                   and "gemini" in role_policy(project=_server_identity()["project"])["implementer"]
-                  and (provider_family((task.context or {}).get("agent_override")) == "gemini"
-                       or (task.context or {}).get("fallback_from_task_id"))):
+                  and _is_gemini_fallback_round(q(), task)):
                 _fail_if_active(task.task_id, _failure_kind,
                                 details=_provider_failure, kind=_failure_kind)
             elif _failure_kind == FailureKind.CAPACITY.value:

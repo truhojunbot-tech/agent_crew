@@ -3355,6 +3355,25 @@ def resume_tier3_gate(queue: TaskQueue, gate_id: str, *,
     return None
 
 
+def is_gemini_fallback_round(queue, task: TaskRequest) -> bool:
+    """Whether ``task`` is a round of the #1102 Gemini failover chain.
+
+    True for the Gemini round itself, or for a successor whose
+    ``fallback_from_task_id`` names a different task that ran on Gemini.
+    Other fallback rows (the cloud-cap reroute points the field at itself)
+    keep the ordinary park/requeue paths.
+    """
+    ctx = task.context if isinstance(task.context, dict) else {}
+    if provider_family(ctx.get("agent_override")) == "gemini":
+        return True
+    parent_id = ctx.get("fallback_from_task_id")
+    if not isinstance(parent_id, str) or not parent_id or parent_id == task.task_id:
+        return False
+    parent = queue.get_task(parent_id)
+    parent_ctx = parent.context if parent is not None and isinstance(parent.context, dict) else {}
+    return provider_family(parent_ctx.get("agent_override")) == "gemini"
+
+
 def auto_fallback_failed_task(
     queue: TaskQueue,
     task_id: str,
