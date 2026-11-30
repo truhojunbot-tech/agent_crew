@@ -7022,6 +7022,57 @@ class TaskQueue:
         finally:
             conn.close()
 
+    TIMEOUT_REFUSAL_REASONS = frozenset({
+        "age_limit", "pr_closed", "pr_merged", "parent_cancelled_or_superseded",
+    })
+
+    def outbox_refuse_timeout(self, parent_task_id: str, owner: str, *,
+                             reason: str, evidence: dict) -> bool:
+        """Resolve an owed timeout rejected by the existing replay safety gate.
+
+        The typed refusal and lease acknowledgement commit together. Transient
+        disable/rollback and unknown safety inputs are NOT terminal authority.
+        Only this timeout obligation uses the operation; other outbox rules and
+        telemetry writes retain their existing semantics.
+        """
+        if reason not in self.TIMEOUT_REFUSAL_REASONS:
+            raise ValueError("not a terminal timeout replay safety decision")
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM cascade_outbox WHERE parent_task_id=? "
+                "AND state='replaying' AND lease_owner=?",
+                (parent_task_id, owner)).fetchone()
+            if row is None:
+                conn.rollback()
+                return False
+            from agent_crew.pipeline import timeout_disposition
+            if timeout_disposition(self, parent_task_id,
+                    TaskResult(**json.loads(row["result_json"])), dict(row))[
+                        "kind"] != "timeout_fallback_owed":
+                raise ValueError("terminal refusal requires an owed timeout")
+            if self._stop_active_in_txn(conn, point=_cea_validator.ValidationPoint.ENQUEUE):
+                raise PausedError("runtime STOP: timeout refusal remains pending")
+            event = "gemini_implement_fallback_refused"
+            if conn.execute(
+                    "SELECT 1 FROM task_exec_events WHERE task_id=? AND event=?",
+                    (parent_task_id, event)).fetchone() is None:
+                self._append_exec_event_on(
+                    conn, parent_task_id, event, time.time(), reason=reason,
+                    policy_source="outbox_replay_safety_gate", evidence=evidence)
+            conn.execute(
+                "UPDATE cascade_outbox SET state='applied', updated_at=? "
+                "WHERE parent_task_id=? AND state='replaying' AND lease_owner=?",
+                (time.time(), parent_task_id, owner))
+            conn.commit()
+            return True
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
     def outbox_finish_claim(self, parent_task_id: str, owner: str, *,
                             state: str) -> bool:
         """Resolve a replay lease without creating a successor.
@@ -8480,6 +8531,13 @@ class TaskQueue:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            # Exhaustion is a terminal cascade outcome, not ordinary telemetry.
+            # Serialize its authority check with the receipt write so a STOP
+            # committed after the pipeline precheck cannot consume the timeout.
+            if (event == "gemini_implement_fallback_exhausted"
+                    and self._stop_active_in_txn(
+                        conn, point=_cea_validator.ValidationPoint.ENQUEUE)):
+                raise PausedError("runtime STOP: timeout exhaustion remains pending")
             if conn.execute(
                 "SELECT 1 FROM task_exec_events WHERE task_id=? AND event=? LIMIT 1",
                 (task_id, event),

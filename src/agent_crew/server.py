@@ -9317,9 +9317,30 @@ def create_app(
                 done.append(parent)
                 continue
             if disposition != "replay":
-                # Ordinary expiry is not a durable outcome for an owed timeout.
-                if _timeout_owed:
-                    disposition = "pending"
+                if _timeout_owed and disposition == "expired":
+                    # Preserve the safety gate: stale/closed/superseded work
+                    # cannot execute. Its refusal is an explicit durable outcome,
+                    # not an endlessly reclaimable pending lease.
+                    try:
+                        from agent_crew.pipeline import timeout_fallback_outcome_durable
+                        accepted = TaskResult(**json.loads(claim["result_json"]))
+                        if timeout_fallback_outcome_durable(q(), parent, accepted):
+                            finished = q().outbox_mark_applied(parent, owner)
+                        else:
+                            finished = q().outbox_refuse_timeout(
+                                parent, owner, reason=reason, evidence={
+                                    "created_at": created, "max_age_seconds": max_age,
+                                    "parent_status": task.status if task else None,
+                                    "pr_number": (accepted.pr_number or
+                                                  (task.pr_number if task else None) or
+                                                  ctx.get("pr_number")),
+                                })
+                        if finished:
+                            done.append(parent)
+                        continue
+                    except Exception:
+                        logger.exception("timeout terminal refusal deferred parent=%s", parent)
+                        disposition = "pending"
                 q().outbox_finish_claim(parent, owner, state=disposition)
                 logger.warning("outbox replay %s parent=%s reason=%s", disposition,
                                parent, reason)

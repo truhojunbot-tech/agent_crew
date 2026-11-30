@@ -3450,9 +3450,19 @@ def timeout_disposition(queue, task_id, result, record=None) -> dict:
         "stop_suppressed": bool(record and record.get("state") == "pending")}
 
 
+def timeout_fallback_refused(queue, task_id) -> bool:
+    """Recognize only a typed terminal decision from the replay safety gate."""
+    return any(e["event"] == "gemini_implement_fallback_refused"
+               and e.get("policy_source") == "outbox_replay_safety_gate"
+               and e.get("reason") in queue.TIMEOUT_REFUSAL_REASONS
+               for e in queue.get_exec_state(task_id)["events"])
+
+
 def timeout_fallback_outcome_durable(queue, task_id, result) -> bool:
     """An owed continuation needs its deterministic outcome AND typed receipt."""
     if timeout_disposition(queue, task_id, result)["kind"] != "timeout_fallback_owed":
+        return True
+    if timeout_fallback_refused(queue, task_id):
         return True
     task = queue.get_task(task_id)
     family = gemini_fallback_chain_position(queue, task) if task else None
@@ -3508,6 +3518,8 @@ def auto_fallback_failed_task(
             fallback_policy_snapshot(queue, fallback_disabled)):
         return False
     if result.status == "timed_out":
+        if timeout_fallback_refused(queue, task_id):
+            return True  # Reopening a lease cannot undo a terminal safety decision.
         disposition = timeout_disposition(queue, task_id, result)
         if disposition["kind"] != "timeout_fallback_owed":
             return False
