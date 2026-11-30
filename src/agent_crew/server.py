@@ -64,6 +64,7 @@ from agent_crew.pipeline import (
     auto_enqueue_test as _pipeline_auto_enqueue_test,
     reresolve_pending_rounds_caps as _pipeline_reresolve_pending_rounds_caps,
     auto_fallback_failed_task as _pipeline_auto_fallback_failed_task,
+    is_gemini_fallback_round as _is_gemini_fallback_round,
     successor_context as _successor_context,
     MAX_TASK_RETRIES,
     hold_mismatched_pr_result,
@@ -3700,6 +3701,8 @@ def create_app(
         if task.task_type != "review":
             return False
         implementer = _review_implementer_agent(task)
+        if provider_family(agent) == "gemini" and q().gemini_implemented_lineage(task):
+            implementer = "gemini"
         if not implementer or provider_family(implementer) != provider_family(agent):
             return False
         reason = f"reviewer_matches_implementer: {agent}"
@@ -3712,7 +3715,7 @@ def create_app(
     def _refuse_role_policy(task: TaskRequest, agent: str) -> bool:
         """Leave a task the role policy forbids un-run, as needs_human (#889)."""
         role = TASK_TYPE_TO_ROLE.get(task.task_type)
-        reason = role_policy_refusal(role, agent)
+        reason = role_policy_refusal(role, agent, project=_server_identity()["project"], context=task.context)
         if reason is None:
             return False
         logger.error("dispatcher: refusing task=%s — %s", task.task_id, reason)
@@ -4718,7 +4721,7 @@ def create_app(
         for agent in [*_DISPATCH_ROLE_TO_AGENT.values(), *_DISPATCH_DISCUSS_WORKTREES]:
             if (not agent or agent in out or agent in ROLE_BOUND_PROVIDERS
                     or agent == _script_tester.SCRIPT_TESTER
-                    or role_policy_refusal("reviewer", agent)):
+                    or role_policy_refusal("reviewer", agent, project=_server_identity()["project"])):
                 continue
             # A local provider needs a checkout the dispatcher can resolve.
             if _DISPATCH_DISCUSS_WORKTREES.get(agent) or any(
@@ -4987,6 +4990,10 @@ def create_app(
                 # can see this task actually failed.
                 if _attr:
                     append_attribution_jsonl(_attr_jsonl_path, _attr)
+                if status in ("failed", "timed_out"):
+                    ended = q().get_task(task_id)
+                    if ended is not None:
+                        _auto_fallback_failed_task(task_id, terminal_result, ended.task_type)
                 return q().get_task_status(task_id) == status
             except Exception:
                 logger.exception(f"_fail_if_active: could not fail task {task_id}")
@@ -5020,6 +5027,8 @@ def create_app(
         wt_override: Optional[str] = None
         _ctx = task.context if isinstance(task.context, dict) else {}
         _override = (_ctx.get("agent_override") or "").strip().lower() if isinstance(_ctx, dict) else ""
+        if provider_family(_override) == "gemini":
+            _override = "gemini"
         if _override and _override != agent:
             wt_override = _DISPATCH_DISCUSS_WORKTREES.get(_override)
             for _r, _a in _DISPATCH_ROLE_TO_AGENT.items():
@@ -6375,6 +6384,13 @@ def create_app(
                                          "timeout_limit_s": (timeout_secs if _timeout_reason == "dispatcher_timeout"
                                                              else _idle_timeout_secs),
                                          **_codex_no_result_details})
+            elif (_failure_kind in {FailureKind.PROVIDER_LIMIT.value, FailureKind.TIMEOUT.value}
+                  and not fallback_disabled
+                  and task.task_type == "implement"
+                  and "gemini" in role_policy(project=_server_identity()["project"])["implementer"]
+                  and _is_gemini_fallback_round(q(), task)):
+                _fail_if_active(task.task_id, _failure_kind,
+                                details=_provider_failure, kind=_failure_kind)
             elif _failure_kind == FailureKind.CAPACITY.value:
                 # #581: an external outage, not a task failure. Cool down and
                 # requeue, forever; never the transient budget, never another
@@ -7792,10 +7808,10 @@ def create_app(
             pane_map=pane_map,
             state_path=state_path,
             fallback_disabled=bool(fallback_disabled),
-            # #314 §4 P0: replay 중엔 escalation gate/telegram 같은 side effect skip(중복 방지).
+            # Replay still writes deterministic successors and typed receipts.
             suppress_side_effects=_REPLAYING.get(),
         )
-        if handled:
+        if handled and not _REPLAYING.get():
             role = _TYPE_TO_ROLE.get(task_type)
             if role:
                 # No-op when no successor was enqueued (escalation path).
@@ -8032,7 +8048,7 @@ def create_app(
     @app.get("/policy/roles")
     def get_role_policy():
         """Which provider families may hold each role (#889), for enqueue pre-checks."""
-        return {"roles": role_policy(), "task_type_to_role": dict(TASK_TYPE_TO_ROLE)}
+        return {"roles": role_policy(project=_server_identity()["project"]), "task_type_to_role": dict(TASK_TYPE_TO_ROLE)}
 
     @app.post("/pane_map/reload")
     def reload_pane_map():
@@ -8051,13 +8067,25 @@ def create_app(
     def _validate_task_admission_request(task: TaskRequest) -> None:
         """Apply the public /tasks guard to an atomically admitted first task."""
         _refresh_role_map()
+        if _ROLE_MAP_REFUSAL is not None and _ROLE_MAP_REFUSAL.reason == GEMINI_ATHENA_ONLY:
+            raise HTTPException(status_code=422, detail=str(_ROLE_MAP_REFUSAL))
         def _agent_can_receive(agent: object) -> bool:
+            if provider_family(agent) == "gemini":
+                agent = "gemini"
             return (isinstance(agent, str) and
                     (agent in _DISPATCH_ROLE_TO_AGENT.values() or
                      agent in _DISPATCH_DISCUSS_WORKTREES or
                      (not _dispatcher_enabled and bool(pane_map and pane_map.get(agent)))))
 
         ctx = task.context if isinstance(task.context, dict) else {}
+        named = gemini_agents_in_context(ctx)
+        named.append(_DISPATCH_ROLE_TO_AGENT.get(TASK_TYPE_TO_ROLE.get(task.task_type), ""))
+        detail = gemini_athena_only_refusal(_server_identity()["project"], named)
+        if detail:
+            raise HTTPException(status_code=422, detail=f"{GEMINI_ATHENA_ONLY}: {detail}")
+        if task.task_type == "implement" and provider_family(ctx.get("agent_override")) == "gemini":
+            ctx["agent_override"] = "gemini"
+            task.context = ctx
         unknown = sorted(set(ctx) - TASK_CONTEXT_KEYS)
         if unknown:
             raise HTTPException(status_code=422, detail=f"unknown_context_key:{unknown[0]}")
@@ -8133,7 +8161,8 @@ def create_app(
                   ("implementer", ctx.get("implementer_agent")),
                   ("tester", ctx.get("tester_agent"))]
         for policy_role, choice in checks:
-            reason = role_policy_refusal(policy_role, choice)
+            reason = role_policy_refusal(policy_role, choice, project=_server_identity()["project"],
+                                         context=ctx if role == "implementer" else None)
             if reason is not None:
                 raise HTTPException(status_code=422, detail=reason)
         for field in ("agent_override", "implementer_agent", "reviewer_agent"):
@@ -8147,6 +8176,14 @@ def create_app(
             raise HTTPException(status_code=422, detail=(
                 "independent reviewer must differ from implementer; "
                 f"role map: {_DISPATCH_ROLE_TO_AGENT}"))
+        implementer = ctx.get("agent_override") if task.task_type == "implement" else ctx.get("implementer_agent")
+        reviewer = ctx.get("reviewer_agent") or _DISPATCH_ROLE_TO_AGENT.get("reviewer")
+        if provider_family(implementer) == "gemini" and provider_family(reviewer) == "gemini":
+            raise HTTPException(status_code=422, detail="reviewer_matches_implementer")
+        if (task.task_type == "review"
+                and provider_family(ctx.get("agent_override") or _DISPATCH_ROLE_TO_AGENT.get("reviewer")) == "gemini"
+                and q().gemini_implemented_lineage(task)):
+            raise HTTPException(status_code=422, detail="reviewer_matches_implementer")
         try:
             validate_http_root_risk(ctx)
         except InvalidRiskTierError as exc:
@@ -8374,9 +8411,12 @@ def create_app(
             return None
         # #889: a pull is a delivery route too. The claim has committed, so a
         # task this agent may not hold is left needs_human, never handed out.
+        if _refuse_self_review(task, agent):
+            raise HTTPException(status_code=409, detail="reviewer_matches_implementer")
         if _refuse_role_policy(task, agent):
             raise HTTPException(status_code=409, detail=role_policy_refusal(
-                TASK_TYPE_TO_ROLE.get(task.task_type), agent))
+                TASK_TYPE_TO_ROLE.get(task.task_type), agent,
+                project=_server_identity()["project"], context=task.context))
         try:
             nonce = q().record_dispatch(task.task_id, channel="api", agent=agent or None,
                                         target=f"http_poll:{agent or 'anonymous'}",
@@ -8674,22 +8714,30 @@ def create_app(
         # identity either way under P2a, and the receipt records that it is.
         _nonce, _presenter = result.take_executor_binding()
         try:
-            task_type = q().submit_result(task_id, result, nonce=_nonce,
-                                          presenter=_presenter,
-                                          worker_entry=_worker_entry,
-                                          # This one held result is an invitation
-                                          # to correct the same execution's refs.
-                                          # Keep its RUNNING receipt so P2 can
-                                          # validate the same spent start nonce
-                                          # on the corrected POST. Other terminal
-                                          # results still consume their receipt.
-                                          consume_receipt=not (
-                                              _artifact_held is not None and
-                                              _artifact_held.startswith(MISSING_IMPLEMENT_REF_DETAIL)
-                                          ),
-                                          allow_review_replay=_REPLAYING.get(),
-                                          validate_review=not _REPLAYING.get(),
-                                          adopted_fallback_task_id=_adopted_fallback_id)
+            if (_REPLAYING.get() and _task is not None
+                    and _task.status == result.status == "timed_out"):
+                # The leased outbox already holds the accepted result. Replay
+                # its cascade without resubmitting a terminal worker result or
+                # consuming its spent execution authority again (#1117).
+                task_type = _task.task_type
+            else:
+                task_type = q().submit_result(task_id, result, nonce=_nonce,
+                                              fallback_disabled=bool(fallback_disabled),
+                                              presenter=_presenter,
+                                              worker_entry=_worker_entry,
+                                              # This one held result is an invitation
+                                              # to correct the same execution's refs.
+                                              # Keep its RUNNING receipt so P2 can
+                                              # validate the same spent start nonce
+                                              # on the corrected POST. Other terminal
+                                              # results still consume their receipt.
+                                              consume_receipt=not (
+                                                  _artifact_held is not None and
+                                                  _artifact_held.startswith(MISSING_IMPLEMENT_REF_DETAIL)
+                                              ),
+                                              allow_review_replay=_REPLAYING.get(),
+                                              validate_review=not _REPLAYING.get(),
+                                              adopted_fallback_task_id=_adopted_fallback_id)
             try:
                 _claude_cloud.record_terminal_cloud_cost(q(), task_id)
             except Exception:
@@ -8853,17 +8901,23 @@ def create_app(
             _lineage_end_notice(task_id)
             return {"status": "ok", "held": "pr_number_mismatch",
                     "requested_pr": _requested, "reported_pr": _reported}
-        # #314 §3/§4 STOP: result는 이미 persist(marked done)돼 lineage/audit 보존됨.
-        # 억제 판단은 queue.submit_result가 result 저장과 **같은 원자 txn**에서 확정해 cascade_outbox에
-        # 기록했다(state='pending' → 억제 / 'applied' → 라이브 처리). 서버는 pause를 재확인하지 않고
-        # 그 원자 결정(outbox state)만 신뢰한다 → 재확인 divergence 제거. outbox row 자체가 durable
-        # suppression 기록이며(§3, result 저장과 원자적), 재개 후 executor(replay endpoint)가 drain한다.
-        # fail-closed: outbox 조회 불가/부재는 억제로 간주.
+        # The result and outbox committed together. Pending normally suppresses
+        # the cascade; #1117 timeouts also use it as a durable live obligation.
+        # Those may run while ACTIVE and acknowledge only after both writes.
+        # Missing/unreadable outbox remains fail-closed.
         try:
             _ob = q().outbox_get(task_id)
         except Exception:
             _ob = None
         _suppressed = (_ob is None) or (_ob.get("state") == "pending")
+        if _ob is not None and _ob.get("state") == "pending":
+            from agent_crew.pipeline import timeout_disposition
+            _disposition = timeout_disposition(q(), task_id, result, _ob)
+            if (_disposition["kind"] == "timeout_fallback_owed"
+                    and not _disposition["stop_suppressed"]):
+                # Pending now also represents a live timeout obligation. STOP
+                # still forbids execution; enqueue independently enforces races.
+                _suppressed = q().get_runtime_state()["effective_state"] != "ACTIVE"
         if _suppressed:
             _pepoch = (_ob or {}).get("stop_epoch")
             logger.warning(f"POST /tasks/{task_id}/result: [PAUSE-SUPPRESSED] cascade 억제됨 "
@@ -8935,12 +8989,18 @@ def create_app(
                                 task_id)
                 else:
                     logger.info(f"POST /tasks/{task_id}/result: script test failed; no retry")
-            elif result.status == "failed":
-                logger.info(f"POST /tasks/{task_id}/result: task failed with status=failed, evaluating fallback/retry")
+            elif result.status in {"failed", "timed_out"}:
+                logger.info(f"POST /tasks/{task_id}/result: status={result.status}, evaluating fallback/retry")
                 if _auto_fallback_failed_task(task_id, result, task_type):
                     _lineage_continues_without_task = True  # May be an escalation gate.
-                elif _auto_retry_failed_task(task_id, result, task_type):
+                # Worker timeouts enter only the bounded provider fallback.
+                elif result.status == "failed" and _auto_retry_failed_task(task_id, result, task_type):
                     _lineage_continues_without_task = True
+                if result.status == "timed_out":
+                    from agent_crew.pipeline import timeout_fallback_outcome_durable
+                    if not timeout_fallback_outcome_durable(q(), task_id, result):
+                        return {"status": "ok", "task_id": task_id,
+                                "timeout_obligation_pending": True}
             # Auto-transition: impl task completed → auto-enqueue review task.
             # Pass through the PR number from the impl result so the reviewer
             # task description nails down which PR head to diff (#86).
@@ -9172,12 +9232,21 @@ def create_app(
             claim = q().outbox_claim(parent, owner)      # lease CAS: pending/만료replaying만
             if not claim:
                 continue                                 # 다른 executor 처리중 or 이미 applied
+            _timeout_owed = False
             try:
                 task = q().get_task(parent)
                 ctx = (task.context if task is not None
                        and isinstance(task.context, dict) else {})
                 owed = (ctx.get("suppressed_merge")
                         if rec.get("task_type") == "test" else None)
+                if claim.get("disposition_json"):
+                    _timeout_owed = json.loads(claim["disposition_json"])[
+                        "kind"] == "timeout_fallback_owed"
+                elif task is not None and task.status == "timed_out":
+                    from agent_crew.pipeline import timeout_disposition
+                    _timeout_owed = timeout_disposition(
+                        q(), parent, TaskResult(**json.loads(claim["result_json"])),
+                        claim)["kind"] == "timeout_fallback_owed"
                 created = float(claim["created_at"])
                 if not math.isfinite(created) or created > time.time():
                     disposition, reason = "pending", "invalid_created_at"
@@ -9248,6 +9317,30 @@ def create_app(
                 done.append(parent)
                 continue
             if disposition != "replay":
+                if _timeout_owed and disposition == "expired":
+                    # Preserve the safety gate: stale/closed/superseded work
+                    # cannot execute. Its refusal is an explicit durable outcome,
+                    # not an endlessly reclaimable pending lease.
+                    try:
+                        from agent_crew.pipeline import timeout_fallback_outcome_durable
+                        accepted = TaskResult(**json.loads(claim["result_json"]))
+                        if timeout_fallback_outcome_durable(q(), parent, accepted):
+                            finished = q().outbox_mark_applied(parent, owner)
+                        else:
+                            finished = q().outbox_refuse_timeout(
+                                parent, owner, reason=reason, evidence={
+                                    "created_at": created, "max_age_seconds": max_age,
+                                    "parent_status": task.status if task else None,
+                                    "pr_number": (accepted.pr_number or
+                                                  (task.pr_number if task else None) or
+                                                  ctx.get("pr_number")),
+                                })
+                        if finished:
+                            done.append(parent)
+                        continue
+                    except Exception:
+                        logger.exception("timeout terminal refusal deferred parent=%s", parent)
+                        disposition = "pending"
                 q().outbox_finish_claim(parent, owner, state=disposition)
                 logger.warning("outbox replay %s parent=%s reason=%s", disposition,
                                parent, reason)
@@ -9260,7 +9353,12 @@ def create_app(
                 rd = json.loads(claim.get("result_json") or "{}")
                 response = submit_result(parent, TaskResult(**rd),
                                          x_agent_crew_project=_server_identity()["project"])
-                if isinstance(response, dict) and response.get("suppressed_by_pause"):
+                from agent_crew.pipeline import timeout_fallback_outcome_durable
+                if (isinstance(response, dict) and (
+                        response.get("suppressed_by_pause")
+                        or response.get("timeout_obligation_pending"))
+                        or not timeout_fallback_outcome_durable(
+                            q(), parent, TaskResult(**rd))):
                     q().outbox_finish_claim(parent, owner, state="pending")
                     continue
                 if rec.get("task_type") == "test" and isinstance(

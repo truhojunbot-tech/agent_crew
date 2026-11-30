@@ -45,7 +45,7 @@ from agent_crew.protocol import (
 )
 from agent_crew.role_mapping import (
     GEMINI_ATHENA_ONLY, ROLE_BOUND_PROVIDERS, effective_role_mapping, gemini_agents_in_context,
-    gemini_athena_only_refusal, provider_family, provider_task_types,
+    gemini_athena_only_refusal, provider_family, provider_task_types, role_policy,
     refuse_gemini_outside_athena,
 )
 from agent_crew.telemetry import TaskTelemetry, TaskTelemetryAdapter, default_telemetry_adapter
@@ -1622,6 +1622,9 @@ class TaskQueue:
         # wires the five validator call sites (ADR P2).
         _cea_ensure_schema(conn)
         conn.execute(_DDL_CASCADE_OUTBOX)
+        if "disposition_json" not in {row[1] for row in conn.execute(
+                "PRAGMA table_info(cascade_outbox)")}:
+            conn.execute("ALTER TABLE cascade_outbox ADD COLUMN disposition_json TEXT")
         conn.execute(_DDL_EXTERNAL_OP)
         conn.execute(_DDL_WORK_INTENTS)
         for _stmt in _DDL_MIGRATE_WORK_INTENT_TARGET:
@@ -3407,6 +3410,14 @@ class TaskQueue:
                         self._append_exec_event_on(
                             conn, task.task_id, "parallel_implement_override",
                             time.time(), existing_task_id=row["task_id"], cap=cap)
+            # Serialize timeout refusal against the actual successor INSERT,
+            # including a live hook or a replay owner whose lease has expired.
+            fallback_parent = context.get("fallback_from_task_id")
+            if fallback_parent and conn.execute(
+                    "SELECT 1 FROM task_exec_events WHERE task_id=? AND event IN (?, ?)",
+                    (fallback_parent, "gemini_implement_fallback_refused",
+                     "gemini_implement_fallback_provenance_conflict")).fetchone():
+                raise PausedError("timeout fallback already has a terminal disposition")
             conn.execute(
                 """
                 INSERT INTO tasks (task_id, task_type, description, branch, priority, context, status, created_at, project, receipt_id, pr_number)
@@ -5735,6 +5746,28 @@ class TaskQueue:
         finally:
             conn.close()
 
+    def gemini_implemented_lineage(self, task) -> bool:
+        """Check every ancestor edge, including retry/fallback rounds (#1102)."""
+        pending, seen = [task], set()
+        while pending:
+            current = pending.pop()
+            if current is None or current.task_id in seen:
+                continue
+            seen.add(current.task_id)
+            ctx = current.context if isinstance(current.context, dict) else {}
+            if provider_family(ctx.get("implementer_agent")) == "gemini":
+                return True
+            if current.task_type == "implement":
+                attribution = self.get_attribution(current.task_id) or {}
+                if any(provider_family(a) == "gemini" for a in (
+                        attribution.get("agent"), ctx.get("agent_override"))):
+                    return True
+            for key in ("prev_task_id", *_CEA_LINEAGE_PARENT_KEYS):
+                parent = ctx.get(key)
+                if isinstance(parent, str) and parent not in seen:
+                    pending.append(self.get_task(parent))
+        return False
+
     def dequeue(
         self, agent: str = "", role: str = "", *, claimed_via: str = "",
         claim_source: str = "", skip_task_ids: Optional[set[str]] = None,
@@ -5815,6 +5848,14 @@ class TaskQueue:
                         " WHERE status = 'pending' AND task_type = 'review'"
                         " AND json_extract(context, '$.implementer_agent') IS NOT NULL")
                     if isinstance(impl, str) and impl and provider_family(impl) == family)
+            if agent and provider_family(agent) == "gemini":
+                for candidate in self.list_tasks(status="pending"):
+                    if candidate.task_type == "review" and self.gemini_implemented_lineage(candidate):
+                        skipped.add(candidate.task_id)
+                    if (candidate.task_type == "implement"
+                            and "gemini" in role_policy(project=self.queue_project)["implementer"]
+                            and provider_family((candidate.context or {}).get("agent_override")) != "gemini"):
+                        skipped.add(candidate.task_id)
             skipped = sorted(skipped)
             skip_sql = f" AND task_id NOT IN ({','.join('?' for _ in skipped)})" if skipped else ""
             if agent and independent_review_only:
@@ -6000,7 +6041,8 @@ class TaskQueue:
                       allow_review_replay: bool = False,
                       validate_review: bool = False,
                       adopted_fallback_task_id: Optional[str] = None,
-                      worker_entry: bool = False) -> str:
+                      worker_entry: bool = False,
+                      fallback_disabled: Optional[bool] = None) -> str:
         """Submit a task result. Returns the task_type of the completed task
         (so push-model callers can decide what to push next).
 
@@ -6282,9 +6324,9 @@ class TaskQueue:
                         f"completed_at={now} < started_at={started_at}"
                     )
             # #314 §3: result 저장과 **같은 txn**에 cascade_outbox 원자 insert(같은 write-lock).
-            # state는 이 시점 STOP에 따라 원자적으로 결정된다:
-            #   paused  → 'pending'  (억제됨 — pause-aware executor(§4)가 재개 후 drain)
-            #   unpaused→ 'applied'  (라이브 cascade가 동기 처리 — 부팅 executor가 재실행 안 함)
+            # STOP-suppressed results and eligible #1117 timeouts stay pending.
+            # Other live cascades retain their existing applied-on-result policy.
+            # Timeout acknowledgement follows the durable successor AND receipt.
             # 이로써 "result 저장→crash→suppression 기록 전 continuation 유실"(B3-b)이 제거되고,
             # 서버는 outbox state만 보면 되어 pause 재확인 divergence가 사라진다.
             # INSERT OR IGNORE: 이미 있으면(replay 재호출) 기존 state 보존(pending/applied 안 뒤집음).
@@ -6295,12 +6337,28 @@ class TaskQueue:
             _suppressed = _state != "ACTIVE"
             self._last_cascade_suppressed = _suppressed
             self._last_stop_epoch = int(_stop["epoch"])
+            # #1117: commit the timeout obligation with the accepted result.
+            # A process death must not depend on exception cleanup to reopen it.
+            # Classification reads immutable chain provenance; it does not write.
+            from agent_crew.pipeline import (timed_out_fallback_obligation,
+                                             fallback_policy_snapshot)
+            _policy = (fallback_policy_snapshot(self, fallback_disabled)
+                       if result.status == "timed_out" else None)
+            _timeout_obligation = (result.status == "timed_out"
+                                  and timed_out_fallback_obligation(
+                                      self, task_id, result, policy=_policy))
+            _disposition = json.dumps({
+                "kind": ("timeout_fallback_owed" if _timeout_obligation else
+                         "stop_suppressed" if _suppressed else "ordinary"),
+                "policy": _policy, "stop_suppressed": _suppressed,
+            })
             conn.execute(
                 "INSERT OR IGNORE INTO cascade_outbox "
-                "(parent_task_id, task_type, result_json, stop_epoch, state, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "(parent_task_id, task_type, result_json, stop_epoch, state, created_at, updated_at, disposition_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (task_id, task_type, _result_to_json(result), int(_stop["epoch"]),
-                 "pending" if _suppressed else "applied", now, now))
+                 "pending" if _suppressed or _timeout_obligation else "applied", now, now,
+                 _disposition))
             if result_gate is not None:
                 # §3: the result is recorded, so the receipt is CONSUMED — the
                 # terminal state that makes P4's replay refusal a fact. In the
@@ -6969,6 +7027,121 @@ class TaskQueue:
                 (time.time(), parent_task_id, owner))
             conn.commit()
             return cur.rowcount > 0
+        finally:
+            conn.close()
+
+    def _timeout_existing_outcome_on(self, conn, task_id, result) -> bool:
+        """Reconcile committed work while holding the queue write transaction.
+
+        Reads through the queue see the same committed snapshot: BEGIN IMMEDIATE
+        excludes every competing writer until receipt/decision commit. Repair is
+        bookkeeping only; it never admits work or relaxes a replay gate.
+        """
+        from agent_crew.pipeline import gemini_fallback_chain_position, _GEMINI_CHAIN_NEXT
+        from agent_crew.failure_kind import failure_kind
+        family = gemini_fallback_chain_position(self, self.get_task(task_id))
+        events = self.get_exec_state(task_id)["events"]
+        terminal = {"gemini_implement_fallback_refused",
+                    "gemini_implement_fallback_provenance_conflict",
+                    "gemini_implement_fallback_exhausted"}
+        target = _GEMINI_CHAIN_NEXT.get(family)
+        successor_id = f"{task_id}-fallback-{target}"
+        successor = self.get_task(successor_id) if target else None
+        if successor is None:
+            return any(
+                (e["event"] == "gemini_implement_fallback_refused"
+                 and e.get("policy_source") == "outbox_replay_safety_gate"
+                 and e.get("reason") in self.TIMEOUT_REFUSAL_REASONS)
+                or e["event"] == "gemini_implement_fallback_provenance_conflict"
+                or (target is None and family is not None
+                    and e["event"] == "gemini_implement_fallback_exhausted"
+                    and e.get("kind") == failure_kind(result.error_info))
+                for e in events)
+        valid = (gemini_fallback_chain_position(self, successor) == target
+                 and successor.task_type == "implement"
+                 and successor.context.get("prev_task_id") == task_id
+                 and successor.context.get("retry_of") == task_id)
+        receipts = [e for e in events if e["event"] == "gemini_implement_fallback"]
+        fields = dict(kind=failure_kind(result.error_info), from_agent=family,
+                      to_agent=target, successor_task_id=successor_id)
+        valid = valid and not any(e["event"] in terminal for e in events)
+        valid = valid and len(receipts) <= 1 and all(
+            all(e.get(k) == v for k, v in fields.items()) for e in receipts)
+        event = ("gemini_implement_fallback" if valid else
+                 "gemini_implement_fallback_provenance_conflict")
+        if not any(e["event"] == event for e in events):
+            if self._stop_active_in_txn(conn, point=_cea_validator.ValidationPoint.ENQUEUE):
+                raise PausedError("runtime STOP: timeout receipt repair remains pending")
+            if not valid:
+                fields["reason"] = "inconsistent_successor_provenance"
+            self._append_exec_event_on(conn, task_id, event, time.time(), **fields)
+        return True
+
+    def reconcile_timeout_fallback(self, task_id, result) -> bool:
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            resolved = self._timeout_existing_outcome_on(conn, task_id, result)
+            conn.commit()
+            return resolved
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    TIMEOUT_REFUSAL_REASONS = frozenset({
+        "age_limit", "pr_closed", "pr_merged", "parent_cancelled_or_superseded",
+    })
+
+    def outbox_refuse_timeout(self, parent_task_id: str, owner: str, *,
+                             reason: str, evidence: dict) -> bool:
+        """Resolve an owed timeout rejected by the existing replay safety gate.
+
+        The typed refusal and lease acknowledgement commit together. Transient
+        disable/rollback and unknown safety inputs are NOT terminal authority.
+        Only this timeout obligation uses the operation; other outbox rules and
+        telemetry writes retain their existing semantics.
+        """
+        if reason not in self.TIMEOUT_REFUSAL_REASONS:
+            raise ValueError("not a terminal timeout replay safety decision")
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM cascade_outbox WHERE parent_task_id=? "
+                "AND state='replaying' AND lease_owner=?",
+                (parent_task_id, owner)).fetchone()
+            if row is None:
+                conn.rollback()
+                return False
+            from agent_crew.pipeline import timeout_disposition
+            if timeout_disposition(self, parent_task_id,
+                    TaskResult(**json.loads(row["result_json"])), dict(row))[
+                        "kind"] != "timeout_fallback_owed":
+                raise ValueError("terminal refusal requires an owed timeout")
+            if self._stop_active_in_txn(conn, point=_cea_validator.ValidationPoint.ENQUEUE):
+                raise PausedError("runtime STOP: timeout refusal remains pending")
+            # The successor may have committed after replay's early check.
+            # Its existence wins; only never-created work can be refused.
+            resolved = self._timeout_existing_outcome_on(
+                conn, parent_task_id, TaskResult(**json.loads(row["result_json"])))
+            event = "gemini_implement_fallback_refused"
+            if not resolved and conn.execute(
+                    "SELECT 1 FROM task_exec_events WHERE task_id=? AND event=?",
+                    (parent_task_id, event)).fetchone() is None:
+                self._append_exec_event_on(
+                    conn, parent_task_id, event, time.time(), reason=reason,
+                    policy_source="outbox_replay_safety_gate", evidence=evidence)
+            conn.execute(
+                "UPDATE cascade_outbox SET state='applied', updated_at=? "
+                "WHERE parent_task_id=? AND state='replaying' AND lease_owner=?",
+                (time.time(), parent_task_id, owner))
+            conn.commit()
+            return True
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             conn.close()
 
@@ -8417,6 +8590,42 @@ class TaskQueue:
             logger.exception("exec-state: %s record failed task_id=%s", event, task_id)
             with contextlib.suppress(Exception):
                 conn.execute("ROLLBACK")
+        finally:
+            conn.close()
+
+    def record_exec_event_once(self, task_id: str, event: str, **fields) -> None:
+        """Persist a replay receipt once per task/event, or raise for recovery.
+
+        Unlike best-effort telemetry, an outbox transition must not acknowledge
+        a receipt that failed to persist. Serialize the check and append so
+        concurrent recovery cannot duplicate the receipt.
+        """
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            # Exhaustion is a terminal cascade outcome, not ordinary telemetry.
+            # Serialize its authority check with the receipt write so a STOP
+            # committed after the pipeline precheck cannot consume the timeout.
+            if event in {"gemini_implement_fallback", "gemini_implement_fallback_exhausted"}:
+                if conn.execute(
+                        "SELECT 1 FROM task_exec_events WHERE task_id=? AND event IN (?, ?)",
+                        (task_id, "gemini_implement_fallback_refused",
+                         "gemini_implement_fallback_provenance_conflict")).fetchone():
+                    conn.rollback()
+                    return
+            if (event == "gemini_implement_fallback_exhausted"
+                    and self._stop_active_in_txn(
+                        conn, point=_cea_validator.ValidationPoint.ENQUEUE)):
+                raise PausedError("runtime STOP: timeout exhaustion remains pending")
+            if conn.execute(
+                "SELECT 1 FROM task_exec_events WHERE task_id=? AND event=? LIMIT 1",
+                (task_id, event),
+            ).fetchone() is None:
+                self._append_exec_event_on(conn, task_id, event, time.time(), **fields)
+            conn.execute("COMMIT")
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             conn.close()
 

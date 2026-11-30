@@ -158,7 +158,7 @@ def build_mcp_server(
         # #889: the same role policy the push dispatcher enforces. The claim
         # has committed, so leave the task needs_human rather than deliver it.
         role_of_task = TASK_TYPE_TO_ROLE.get(task.task_type)
-        refusal = role_policy_refusal(role_of_task, agent)
+        refusal = role_policy_refusal(role_of_task, agent, project=queue.queue_project, context=task.context)
         if refusal is not None:
             try:
                 queue.submit_result(task.task_id, TaskResult(
@@ -411,6 +411,11 @@ def build_mcp_server(
                     "suppressed_by_pause": True, "cascade_suppressed": True,
                     "detail": "runtime STOP: execution-producing mutation atomically refused"}
 
+        if result.status == "timed_out":
+            from agent_crew.pipeline import timeout_fallback_outcome_durable
+            if not timeout_fallback_outcome_durable(queue, task_id, result):
+                return {"acknowledged": True, "task_id": task_id,
+                        "task_type": task_type, "timeout_obligation_pending": True}
         from agent_crew.server import notify_lineage_end
         notify_lineage_end(queue, task_id, continuation=continuation)
         return {"acknowledged": True, "task_id": task_id, "task_type": task_type}
@@ -470,7 +475,7 @@ def build_mcp_server(
             round_number = int((_task_ctx or {}).get("fix_round") or 0) + 1
             if not fix_id and queue.get_task(fix_task_id(task_id, round_number)) is None:
                 logger.info("MCP test failure %s has no fix successor", task_id)
-        elif result.status == "failed":
+        elif result.status in {"failed", "timed_out"}:
             return bool(auto_fallback_failed_task(queue, task_id, result, task_type))
         return False
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Mapping
 
 
@@ -94,7 +95,8 @@ GEMINI_ATHENA_ONLY = "gemini_athena_only"
 GEMINI_ALLOWED_PROJECTS = frozenset({"athena"})
 #: Context keys that name who runs a task (#924b). ``agent`` is the discuss
 #: panel member; the list keys are explicit panels and fallback chains.
-_AGENT_CONTEXT_KEYS = ("agent_override", "agent", "agents", "panel",
+_AGENT_CONTEXT_KEYS = ("agent_override", "implementer_agent", "reviewer_agent", "tester_agent",
+                       "agent", "agents", "panel",
                        "panel_agents", "fallback_chain", "fallback_agents")
 
 
@@ -155,27 +157,34 @@ ROLE_PROVIDER_POLICY: dict[str, tuple[str, ...] | None] = {
     "tester": ("script",),
 }
 TASK_TYPE_TO_ROLE = {"implement": "implementer", "review": "reviewer", "test": "tester"}
-#: The pull routes also accept ``coder`` (an implementer alias) and ``panel``
-#: (discussion work, which no provider family is barred from). Without them an
-#: anonymous discussion pull was refused as if it were restricted work.
-_PULL_ROLE_POLICY: dict[str, tuple[str, ...] | None] = {
-    **ROLE_PROVIDER_POLICY,
-    "coder": ROLE_PROVIDER_POLICY["implementer"],
-    "panel": None,
-}
 
 
-def role_policy() -> dict[str, list[str] | None]:
-    """JSON view of :data:`ROLE_PROVIDER_POLICY` for enqueue-side pre-checks."""
-    return {role: (list(families) if families is not None else None)
-            for role, families in ROLE_PROVIDER_POLICY.items()}
+def role_policy(*, project: object = None) -> dict[str, list[str] | None]:
+    """Project-scoped JSON view of the single role policy.
+
+    Clear AGENT_CREW_GEMINI_IMPLEMENTER_PROJECTS to roll back Athena's opt-in.
+    The key can narrow the hard project allowlist, never widen it.
+    """
+    policy = {role: (list(families) if families is not None else None)
+              for role, families in ROLE_PROVIDER_POLICY.items()}
+    enabled = {p.strip().lower() for p in os.getenv(
+        "AGENT_CREW_GEMINI_IMPLEMENTER_PROJECTS", "athena").split(",")}
+    if (str(project or "").strip().lower() in enabled
+            and gemini_allowed_for_project(project)):
+        policy["implementer"].append("gemini")
+    return policy
 
 
-def role_policy_refusal(role: object, agent: object) -> str | None:
-    """Reason ``agent`` may not hold ``role``, or ``None`` when allowed."""
-    allowed = ROLE_PROVIDER_POLICY.get(role) if isinstance(role, str) else None
+def role_policy_refusal(role: object, agent: object, *, project: object = None,
+                        context: Mapping | None = None) -> str | None:
+    """Apply the same project policy at admission, dispatch and pull."""
+    role = "implementer" if role == "coder" else role
+    allowed = role_policy(project=project).get(role) if isinstance(role, str) else None
     if allowed is None or not str(agent or "").strip():
         return None
+    if (role == "implementer" and is_gemini_family(agent)
+            and context is not None and not is_gemini_family(context.get("agent_override"))):
+        return "role_policy: gemini implementer requires explicit agent_override"
     if provider_family(agent) in allowed:
         return None
     return (f"role_policy: {str(agent).strip()!r} (family "
@@ -194,7 +203,7 @@ def anonymous_pull_refusal(role: object, agent: object) -> str | None:
     if str(agent or "").strip():
         return None
     role = role.strip() if isinstance(role, str) else ""
-    if role and role in _PULL_ROLE_POLICY and _PULL_ROLE_POLICY[role] is None:
+    if role == "panel" or (role in ROLE_PROVIDER_POLICY and ROLE_PROVIDER_POLICY[role] is None):
         return None
     return (f"role_policy: an unnamed agent may not pull role {role or '(any)'!r}; "
             "name the provider so the role policy can check its family")
@@ -258,6 +267,9 @@ def effective_role_mapping(
         except ValueError as exc:
             raise RoleResolutionError("invalid_role_agents", str(exc)) from exc
         refuse_gemini_outside_athena(project, mapping)
+        if (is_gemini_family(mapping.get("implementer"))
+                and "gemini" in role_policy(project=project)["implementer"]):
+            mapping["implementer"] = "codex"
         return mapping, EXPLICIT_SOURCE
 
     result = default_role_mapping()
