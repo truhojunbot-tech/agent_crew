@@ -46,7 +46,7 @@ from agent_crew.protocol import (
 from agent_crew.role_mapping import (
     GEMINI_ATHENA_ONLY, ROLE_BOUND_PROVIDERS, effective_role_mapping, gemini_agents_in_context,
     gemini_athena_only_refusal, is_gemini_family, provider_family, provider_task_types,
-    refuse_gemini_outside_athena, role_policy_refusal,
+    refuse_gemini_implementer_unbound, refuse_gemini_outside_athena, role_policy_refusal,
 )
 from agent_crew.telemetry import TaskTelemetry, TaskTelemetryAdapter, default_telemetry_adapter
 from agent_crew.tokenomics_canary import SUPPRESSED_REASON as _CANARY_SUPPRESSED_REASON
@@ -4723,6 +4723,9 @@ class TaskQueue:
             # identity, never the request's project, and refused whole.
             refuse_gemini_outside_athena(self.queue_project,
                                          gemini_agents_in_context(task.context))
+            # #1123: a gemini implementer_agent without its matching override
+            # would be admitted for gemini and run on the default implementer.
+            refuse_gemini_implementer_unbound(task.task_type, task.context)
             if ingress is not None and isinstance(task.context, dict) and "risk_tier" in task.context:
                 validate_http_root_risk(task.context)
             context = self._trusted_enqueue_context(

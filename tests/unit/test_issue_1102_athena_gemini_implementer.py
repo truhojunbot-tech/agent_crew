@@ -14,7 +14,8 @@ from agent_crew import server
 from agent_crew.protocol import TaskRequest
 from agent_crew.queue import TaskQueue
 from agent_crew.role_mapping import (
-    GEMINI_ALLOWED_PROJECTS, GEMINI_ATHENA_ONLY, RoleResolutionError, ROLE_PROVIDER_POLICY, effective_role_mapping,
+    GEMINI_ALLOWED_PROJECTS, GEMINI_ATHENA_ONLY, GEMINI_IMPLEMENTER_UNBOUND,
+    RoleResolutionError, ROLE_PROVIDER_POLICY, effective_role_mapping,
     role_policy, role_policy_refusal,
 )
 
@@ -109,7 +110,7 @@ GEMINI_IMPL_CONTEXTS = [
 ]
 
 
-@pytest.mark.parametrize("context", GEMINI_IMPL_CONTEXTS)
+@pytest.mark.parametrize("context", [c for c in GEMINI_IMPL_CONTEXTS if "agent_override" in c])
 def test_athena_admits_gemini_implement(tmp_path, context):
     app, db = _app(tmp_path, "athena")
     with TestClient(app) as client:
@@ -156,7 +157,8 @@ def test_athena_gemini_implementer_still_needs_a_different_reviewer(tmp_path):
     app, _db = _app(tmp_path, "athena")
     with TestClient(app) as client:
         resp = _post(client, "athena", "impl-1102", "implement",
-                     {"implementer_agent": "gemini", "reviewer_agent": "gemini"})
+                     {"agent_override": "gemini", "implementer_agent": "gemini",
+                      "reviewer_agent": "gemini"})
     assert resp.status_code == 422, resp.text
     assert "independent reviewer" in resp.text
 
@@ -463,3 +465,77 @@ def test_non_athena_dispatcher_gemini_claims_no_implement(tmp_path, monkeypatch,
                                   wait_for=("impl-unbound",))
     assert ("codex", "impl-unbound") in claims
     assert not [c for c in claims if c[0] == "gemini"]
+
+
+# --- #1123: implementer_agent=gemini needs its matching agent_override -------
+
+UNBOUND_GEMINI_IMPLEMENTER = [
+    {"implementer_agent": "gemini"},                             # no override
+    {"implementer_agent": "gemini", "agent_override": "codex"},  # inconsistent
+    {"implementer_agent": "agy", "agent_override": "gemini"},    # not the same agent
+]
+
+
+@pytest.mark.parametrize("context", UNBOUND_GEMINI_IMPLEMENTER)
+def test_athena_http_refuses_unbound_gemini_implementer(tmp_path, context):
+    app, db = _app(tmp_path, "athena")
+    with TestClient(app) as client:
+        resp = _post(client, "athena", "impl-1123", "implement", context)
+    assert resp.status_code == 422, resp.text
+    assert GEMINI_IMPLEMENTER_UNBOUND in resp.text
+    assert TaskQueue(db).get_task("impl-1123") is None
+
+
+@pytest.mark.parametrize("context", UNBOUND_GEMINI_IMPLEMENTER)
+def test_athena_queue_refuses_unbound_gemini_implementer_for_mcp(tmp_path, context):
+    """MCP has no create tool: its rows come through queue.enqueue, refused here,
+    so neither a gemini nor a codex MCP pull can ever receive such a row."""
+    db = _mcp_db(tmp_path, "athena")
+    queue = TaskQueue(db)
+    with pytest.raises(RoleResolutionError) as exc:
+        queue.enqueue(_implement("athena", task_id="impl-1123", **context))
+    assert exc.value.reason == GEMINI_IMPLEMENTER_UNBOUND
+    assert queue.get_task("impl-1123") is None
+    assert _mcp_get_next(db, agent="codex", role="implementer") is None
+    assert _mcp_get_next(db, agent="gemini", role="implementer") is None
+
+
+def test_athena_bound_gemini_implementer_admitted_on_http_and_mcp(tmp_path):
+    ctx = {"implementer_agent": "gemini", "agent_override": "gemini"}
+    app, db = _app(tmp_path, "athena")
+    with TestClient(app) as client:
+        assert _post(client, "athena", "impl-1123", "implement", ctx).status_code == 201
+    # The HTTP-admitted row is then delivered to gemini over MCP.
+    payload = _mcp_get_next(db, agent="gemini", role="implementer")
+    assert payload is not None and payload["task_id"] == "impl-1123"
+    assert "dispatch_refused" not in payload
+
+
+@pytest.mark.parametrize("project", NON_ATHENA)
+@pytest.mark.parametrize("context", UNBOUND_GEMINI_IMPLEMENTER[:2])
+def test_non_athena_keeps_todays_refusal(tmp_path, project, context):
+    app, db = _app(tmp_path, project)
+    with TestClient(app) as client:
+        resp = _post(client, project, "impl-1123", "implement", context)
+    assert resp.status_code == 422, resp.text
+    assert "role_policy" in resp.text
+    assert GEMINI_IMPLEMENTER_UNBOUND not in resp.text
+    assert TaskQueue(db).get_task("impl-1123") is None
+
+
+@pytest.mark.parametrize("agent", ["codex", "claude"])
+def test_non_gemini_implementer_agent_without_override_still_admitted(tmp_path, agent):
+    app, db = _app(tmp_path, "athena")
+    with TestClient(app) as client:
+        resp = _post(client, "athena", "impl-1123", "implement", {"implementer_agent": agent})
+    assert resp.status_code == 201, resp.text
+    queue = TaskQueue(_mcp_db(tmp_path, "mcp"))
+    queue.enqueue(_implement("mcp", task_id="impl-1123q", implementer_agent=agent))
+    assert queue.get_task("impl-1123q") is not None
+
+
+def test_review_row_naming_gemini_implementer_is_not_affected(tmp_path):
+    """Review/test successors carry implementer_agent for #871; only implement rows are judged."""
+    queue = TaskQueue(_mcp_db(tmp_path, "athena"))
+    queue.enqueue(_row("review-1123", "review", implementer_agent="gemini"))
+    assert queue.get_task("review-1123") is not None

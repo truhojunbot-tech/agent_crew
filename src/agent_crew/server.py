@@ -111,7 +111,7 @@ from agent_crew.fallback import load_fallback_chains
 from agent_crew.role_mapping import (
     EXPLICIT_SOURCE, LEGACY_AGENT_TO_ROLE, ROLE_BOUND_PROVIDERS,
     GEMINI_ATHENA_ONLY, TASK_TYPE_TO_ROLE, RoleResolutionError, anonymous_pull_refusal,
-    gemini_agents_in_context, gemini_athena_only_refusal,
+    gemini_agents_in_context, gemini_athena_only_refusal, gemini_implementer_binding_refusal,
     PANE_PROVIDERS, default_role_mapping, effective_role_mapping, is_gemini_family,
     provider_family, resolve_agent_role,
     provider_task_types, role_policy, role_policy_refusal,
@@ -8140,6 +8140,9 @@ def create_app(
             reason = role_policy_refusal(policy_role, choice, _server_identity()["project"])
             if reason is not None:
                 raise HTTPException(status_code=422, detail=reason)
+        reason = gemini_implementer_binding_refusal(task.task_type, ctx)
+        if reason is not None:
+            raise HTTPException(status_code=422, detail=reason)
         for field in ("agent_override", "implementer_agent", "reviewer_agent"):
             choice = ctx.get(field)
             if choice is not None and not _agent_can_receive(choice):

@@ -214,6 +214,37 @@ def role_policy_refusal(role: object, agent: object, project: object = None) -> 
             f"allowed families: {list(allowed)}")
 
 
+#: #1123: a gemini implementer is bound by a per-task ``agent_override`` only.
+GEMINI_IMPLEMENTER_UNBOUND = "gemini_implementer_unbound"
+
+
+def gemini_implementer_binding_refusal(task_type: object, context: object) -> str | None:
+    """Reason an implement task naming a gemini ``implementer_agent`` is refused.
+
+    Routing reads ``agent_override``, not ``implementer_agent`` (#1102). Without
+    a matching override the task would be admitted for gemini and then run on
+    the default implementer, so it is refused rather than normalized (#1123).
+    """
+    if task_type != "implement" or not isinstance(context, Mapping):
+        return None
+    implementer = context.get("implementer_agent")
+    if not isinstance(implementer, str) or not is_gemini_family(implementer):
+        return None
+    override = context.get("agent_override")
+    if isinstance(override, str) and override.strip() == implementer.strip():
+        return None
+    return (f"{GEMINI_IMPLEMENTER_UNBOUND}: implementer_agent {implementer.strip()!r} "
+            f"needs a matching agent_override (got {override!r}); gemini implements "
+            "only tasks bound to it per task")
+
+
+def refuse_gemini_implementer_unbound(task_type: object, context: object) -> None:
+    """Raise the typed ``gemini_implementer_unbound`` refusal when it applies."""
+    detail = gemini_implementer_binding_refusal(task_type, context)
+    if detail is not None:
+        raise RoleResolutionError(GEMINI_IMPLEMENTER_UNBOUND, detail)
+
+
 def anonymous_pull_refusal(role: object, agent: object) -> str | None:
     """Reason a pull by ``agent`` must be refused before it claims (#889).
 
