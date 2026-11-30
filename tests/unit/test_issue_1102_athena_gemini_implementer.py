@@ -252,16 +252,36 @@ def _queued_implement(db, project):
     return queue
 
 
+def _queue_gemini_bound(db, project):
+    """An explicitly gemini-bound implement row, enqueued after the unbound one."""
+    TaskQueue(db).enqueue(TaskRequest(
+        task_id="impl-gemini-1102", task_type="implement", description="impl",
+        branch="agent/1102g", project=project, context={"agent_override": "gemini"}))
+
+
+def _http_next(client, agent, role):
+    return client.get("/tasks/next", params={"agent": agent, "role": role},
+                      headers={"X-Agent-Crew-Project": "athena"})
+
+
 @pytest.mark.parametrize("role", ["implementer", "coder"])
-def test_http_pull_gemini_coder_on_athena(tmp_path, monkeypatch, role):
+def test_http_pull_gemini_gets_only_its_bound_row_on_athena(tmp_path, monkeypatch, role):
+    """#1102 review: gemini enters only through a per-task agent_override."""
     monkeypatch.setenv("AGENT_CREW_DELIVERY", "push")
     app, db = _app(tmp_path, "athena")
     with TestClient(app) as client:
-        _queued_implement(db, "athena")
-        resp = client.get("/tasks/next", params={"agent": "gemini", "role": role},
-                          headers={"X-Agent-Crew-Project": "athena"})
-    assert resp.status_code == 200, resp.text
-    assert resp.json()["task_id"] == "impl-pull-1102"
+        queue = _queued_implement(db, "athena")
+        _queue_gemini_bound(db, "athena")
+        resp = _http_next(client, "gemini", role)
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["task_id"] == "impl-gemini-1102"
+        assert queue.get_task_status("impl-pull-1102") == "pending"
+        again = _http_next(client, "gemini", role)
+        assert again.status_code in (200, 204) and not (again.content and again.json())
+        assert queue.get_task_status("impl-pull-1102") == "pending"
+        codex = _http_next(client, "codex", role)
+    assert codex.status_code == 200, codex.text
+    assert codex.json()["task_id"] == "impl-pull-1102"
 
 
 @pytest.mark.parametrize("project", NON_ATHENA)
@@ -308,10 +328,17 @@ def _mcp_get_next(db, **kwargs):
 
 
 @pytest.mark.parametrize("role", ["implementer", "coder"])
-def test_mcp_pull_gemini_coder_on_athena(tmp_path, role):
+def test_mcp_pull_gemini_gets_only_its_bound_row_on_athena(tmp_path, role):
     db = _mcp_db(tmp_path, "athena")
-    _queued_implement(db, "athena")
+    queue = _queued_implement(db, "athena")
+    _queue_gemini_bound(db, "athena")
     payload = _mcp_get_next(db, agent="gemini", role=role)
+    assert payload is not None and payload["task_id"] == "impl-gemini-1102"
+    assert "dispatch_refused" not in payload
+    assert queue.get_task_status("impl-pull-1102") == "pending"
+    assert _mcp_get_next(db, agent="gemini", role=role) is None
+    assert queue.get_task_status("impl-pull-1102") == "pending"
+    payload = _mcp_get_next(db, agent="codex", role=role)
     assert payload is not None and payload["task_id"] == "impl-pull-1102"
     assert "dispatch_refused" not in payload
 
