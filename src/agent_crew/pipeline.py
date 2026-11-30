@@ -3355,23 +3355,48 @@ def resume_tier3_gate(queue: TaskQueue, gate_id: str, *,
     return None
 
 
-def is_gemini_fallback_round(queue, task: TaskRequest) -> bool:
-    """Whether ``task`` is a round of the #1102 Gemini failover chain.
+_GEMINI_CHAIN_NEXT = {"gemini": "codex", "codex": "claude"}
+_GEMINI_CHAIN_PREV = {"codex": "gemini", "claude": "codex"}
 
-    True for the Gemini round itself, or for a successor whose
-    ``fallback_from_task_id`` names a different task that ran on Gemini.
-    Other fallback rows (the cloud-cap reroute points the field at itself)
-    keep the ordinary park/requeue paths.
+
+def gemini_fallback_chain_position(queue, task: Optional[TaskRequest]) -> Optional[str]:
+    """The provider slot ``task`` holds in the #1102 Gemini failover chain.
+
+    ``"gemini"`` for the opt-in round, ``"codex"`` / ``"claude"`` only for a
+    successor ``auto_fallback_failed_task`` actually created: a
+    ``fallback_from_task_id`` edge to a *different* task holding the previous
+    slot, under the deterministic ``<parent>-fallback-<provider>`` id. A
+    provider pair alone is not provenance, so the cloud-cap self-edge and any
+    other Codex/Claude fallback keep their ordinary park/requeue paths.
+    One classifier serves the dispatcher gate and the terminal-result hook.
     """
-    ctx = task.context if isinstance(task.context, dict) else {}
-    if provider_family(ctx.get("agent_override")) == "gemini":
-        return True
-    parent_id = ctx.get("fallback_from_task_id")
-    if not isinstance(parent_id, str) or not parent_id or parent_id == task.task_id:
-        return False
-    parent = queue.get_task(parent_id)
-    parent_ctx = parent.context if parent is not None and isinstance(parent.context, dict) else {}
-    return provider_family(parent_ctx.get("agent_override")) == "gemini"
+    seen: set = set()
+    position = None
+    while task is not None and task.task_id not in seen:
+        ctx = task.context if isinstance(task.context, dict) else {}
+        family = provider_family(ctx.get("agent_override"))
+        if not seen and family == "gemini":
+            return "gemini"
+        seen.add(task.task_id)
+        position = position or family
+        expected = _GEMINI_CHAIN_PREV.get(family)
+        parent_id = ctx.get("fallback_from_task_id")
+        if (expected is None or not isinstance(parent_id, str) or not parent_id
+                or parent_id in seen or task.task_id != f"{parent_id}-fallback-{family}"):
+            return None
+        parent = queue.get_task(parent_id)
+        parent_ctx = parent.context if parent is not None and isinstance(parent.context, dict) else {}
+        if provider_family(parent_ctx.get("agent_override")) != expected:
+            return None
+        if expected == "gemini":
+            return position
+        task = parent
+    return None
+
+
+def is_gemini_fallback_round(queue, task: TaskRequest) -> bool:
+    """Whether ``task`` is any round of the #1102 Gemini failover chain."""
+    return gemini_fallback_chain_position(queue, task) is not None
 
 
 def auto_fallback_failed_task(
@@ -3403,23 +3428,13 @@ def auto_fallback_failed_task(
     if kind not in {FailureKind.PROVIDER_LIMIT.value, FailureKind.TIMEOUT.value}:
         return False
     ctx = task.context if isinstance(task.context, dict) else {}
-    family = provider_family(ctx.get("agent_override"))
-    if family == "gemini":
-        target = "codex"
-    elif family in {"codex", "claude"}:
-        parent = queue.get_task(ctx.get("fallback_from_task_id", ""))
-        if parent is None:
-            return False
-        parent_family = provider_family((parent.context or {}).get("agent_override"))
-        if family == "codex" and parent_family == "gemini":
-            target = "claude"
-        elif family == "claude" and parent_family == "codex":
-            queue.record_exec_event(task_id, "gemini_implement_fallback_exhausted", kind=kind)
-            return True  # handled: do not restart the same-role retry loop
-        else:
-            return False
-    else:
+    family = gemini_fallback_chain_position(queue, task)
+    if family is None:
         return False
+    target = _GEMINI_CHAIN_NEXT.get(family)
+    if target is None:
+        queue.record_exec_event(task_id, "gemini_implement_fallback_exhausted", kind=kind)
+        return True  # handled: do not restart the same-role retry loop
     successor_id = f"{task_id}-fallback-{target}"
     if queue.get_task(successor_id) is not None:
         return True
