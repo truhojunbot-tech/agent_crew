@@ -228,6 +228,16 @@ def _idle_host_load(monkeypatch, tmp_path):
     yield
 
 
+@pytest.fixture(autouse=True)
+def _no_pr_labels(monkeypatch):
+    """Read every PR as unlabelled (#1082): the merge-time hold check would
+    otherwise ask real `gh` about fake repos, fail, and block every merge.
+    Hold tests patch ``pr_label_names`` themselves."""
+    from agent_crew import github
+    monkeypatch.setattr(github, "pr_label_names", lambda *a, **k: set())
+    yield
+
+
 @pytest.fixture
 def admit_crew_run(monkeypatch):
     """Opt-in: admit `crew run` without the #44 trigger (#1006).

@@ -38,6 +38,16 @@ _DEFAULT_AGENTS = "codex,claude"
 logger = logging.getLogger(__name__)
 
 
+def _merge_held(pr_number: int, repo: str) -> bool:
+    """Re-read the coordinator hold right before a CLI auto-merge (#1082)."""
+    from agent_crew import github
+    hold = github.pr_hold_reason(pr_number, repo=repo)
+    if hold:
+        click.echo(f"  Not merging PR #{pr_number} — {hold} "
+                   f"(label {github.COORDINATOR_HOLD_LABEL}); merge left to coordinator.")
+    return bool(hold)
+
+
 def _proj_dir(base: str, project: str) -> str:
     return os.path.join(base, project)
 
@@ -2912,6 +2922,8 @@ def _run_loop(task: str, db: str, project: str, allow_cross_project: bool, base:
         if not github.publish_independent_review_status(
                 resolved_repo, head, approved_review_id, reviewer_agent):
             click.echo(f"Warning: cannot auto-merge PR #{pr_number} — independent-review status failed")
+            return
+        if _merge_held(pr_number, resolved_repo):  # #1082: re-read last
             return
         r = subprocess.run(
             ["gh", "pr", "merge", str(pr_number), "--repo", resolved_repo,

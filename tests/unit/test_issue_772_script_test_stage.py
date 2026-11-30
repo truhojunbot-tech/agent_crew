@@ -99,6 +99,16 @@ def project(tmp_path):
     return build
 
 
+@pytest.fixture
+def waive_any_failure(monkeypatch):
+    """Rerun-mechanics tests: treat every failure as waiver-eligible (#1082).
+
+    Their PR-added ``test_b.py`` would otherwise be refused the waiver as the
+    PR's own test; eligibility itself is tested in test_issue_1082_new_test_waiver_and_hold.
+    """
+    monkeypatch.setattr(script_tester, "no_waiver_reasons", lambda *a: {})
+
+
 GREEN = {"tests/test_a.py": "def test_one():\n    assert True\n"}
 BROKEN_BASE = {"tests/test_a.py": "def test_one():\n    assert True\n",
                "tests/test_old.py": "def test_legacy():\n    assert False\n"}
@@ -182,6 +192,7 @@ def test_failure_parser_excludes_log_lines_and_collection_paths():
     assert ids == ["tests/test_x.py::test_real"]
 
 
+@pytest.mark.usefixtures("waive_any_failure")
 @pytest.mark.parametrize("rerun_exit_codes, expected_outcome, expected_flaky, expected_reruns", [
     ([0], "PASSED", ["tests/test_b.py::test_two"], 1),
     ([1, 0], "PASSED", ["tests/test_b.py::test_two"], 2),
@@ -225,6 +236,7 @@ def test_new_failure_is_judged_from_isolated_head_reruns(
         assert node in result.summary and "flaky" in result.summary
 
 
+@pytest.mark.usefixtures("waive_any_failure")
 def test_isolated_rerun_timeout_is_incomplete(project, tmp_path):
     repo, head_sha = project(GREEN, {"tests/test_b.py": "def test_two():\n    assert False\n"})
     base_sha, _ = script_tester.resolve_refs(
@@ -247,6 +259,7 @@ def test_isolated_rerun_timeout_is_incomplete(project, tmp_path):
     assert script_tester.record_to_result("test-rerun-timeout", record).status == "needs_human"
 
 
+@pytest.mark.usefixtures("waive_any_failure")
 def test_many_new_failures_do_not_start_unbounded_reruns(project, tmp_path):
     repo, head_sha = project(GREEN, {"tests/test_b.py": "def test_two():\n    assert False\n"})
     base_sha, _ = script_tester.resolve_refs(
@@ -279,6 +292,7 @@ def test_many_new_failures_do_not_start_unbounded_reruns(project, tmp_path):
     assert len(calls) == 2 and all(_suite(call) for call in calls)
 
 
+@pytest.mark.usefixtures("waive_any_failure")
 @pytest.mark.parametrize("command", ["pytest tests/unit", "make test", "pytest -q && echo done"])
 def test_non_plain_command_does_not_rerun_whole_suite(project, tmp_path, command):
     repo, head_sha = project(GREEN, {"tests/test_b.py": "def test_two():\n    assert False\n"})
@@ -311,6 +325,7 @@ def test_non_plain_command_does_not_rerun_whole_suite(project, tmp_path, command
     assert calls == [command, command]
 
 
+@pytest.mark.usefixtures("waive_any_failure")
 def test_isolated_reruns_share_bounded_watchdog_allowance(project, tmp_path):
     repo, head_sha = project(GREEN, {"tests/test_b.py": "def test_two():\n    assert False\n"})
     base_sha, _ = script_tester.resolve_refs(
@@ -336,6 +351,7 @@ def test_isolated_reruns_share_bounded_watchdog_allowance(project, tmp_path):
     assert record["rerun_budget_s"] == 600
 
 
+@pytest.mark.usefixtures("waive_any_failure")
 @pytest.mark.parametrize("candidate_count", [3, 4, 5])
 def test_default_limit_reruns_three_through_five_candidates(project, tmp_path, candidate_count):
     repo, head_sha = project(GREEN, {"tests/test_b.py": "def test_two():\n    assert False\n"})
@@ -390,6 +406,7 @@ def test_rerun_limit_and_budget_config_from_env_and_state(monkeypatch, tmp_path,
     assert "rerun_budget_s" in caplog.text
 
 
+@pytest.mark.usefixtures("waive_any_failure")
 def test_configured_rerun_budget_limits_attempt_time(project, tmp_path, monkeypatch):
     repo, head_sha = project(GREEN, {"tests/test_b.py": "def test_two():\n    assert False\n"})
     base_sha, _ = script_tester.resolve_refs(
@@ -413,6 +430,7 @@ def test_configured_rerun_budget_limits_attempt_time(project, tmp_path, monkeypa
     assert len(timeouts) == 1 and 0 < timeouts[0] <= 0.05
 
 
+@pytest.mark.usefixtures("waive_any_failure")
 def test_unjudged_rerun_is_incomplete_and_notifies_once(project, server, monkeypatch):
     build, pushes, spawns, merges = server
     repo, head = project(GREEN, {"tests/test_b.py": "def test_two():\n    assert False\n"})
@@ -764,6 +782,7 @@ def test_server_new_failure_fails_without_retry_or_merge(project, server):
     _assert_script_attribution(queue, done.task_id, outcome="failed", suite_started=True)
 
 
+@pytest.mark.usefixtures("waive_any_failure")
 def test_server_flaky_head_failure_has_no_implement_successor(
         project, server, monkeypatch):
     build, pushes, spawns, _ = server

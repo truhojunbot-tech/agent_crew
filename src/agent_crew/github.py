@@ -256,6 +256,45 @@ def pr_state(pr_number: int, repo: Optional[str] = None,
     return "unknown"
 
 
+COORDINATOR_HOLD_LABEL = "crew:hold"
+COORDINATOR_HOLD = "coordinator_hold"
+HOLD_LABEL_UNREADABLE = "coordinator_hold_unreadable"
+
+
+def pr_label_names(pr_number: int, repo: Optional[str] = None,
+                   timeout: float = 20.0) -> Optional[set]:
+    """The PR's label names, or None when they could not be read."""
+    if not pr_number or not repo or not check_gh_installed():
+        return None
+    try:
+        r = subprocess.run(
+            ["gh", "pr", "view", str(pr_number), "--repo", repo, "--json", "labels"],
+            capture_output=True, text=True, timeout=timeout)
+        if r.returncode != 0:
+            return None
+        labels = json.loads(r.stdout or "").get("labels")
+    except Exception:
+        return None
+    if not isinstance(labels, list):
+        return None
+    return {label.get("name") for label in labels if isinstance(label, dict)}
+
+
+def pr_hold_reason(pr_number: int, repo: Optional[str] = None) -> Optional[str]:
+    """Why an auto-merge of this PR must not happen now, or None (#1082).
+
+    Re-reads the PR labels at merge time. ``crew:hold`` is the coordinator's
+    written hold: ``coordinator_hold``. A labels read that fails for any
+    reason blocks too (``coordinator_hold_unreadable``): an unread hold is
+    not an absent hold. The coordinator adds and removes the label; this
+    never writes to GitHub.
+    """
+    names = pr_label_names(pr_number, repo=repo)
+    if names is None:
+        return HOLD_LABEL_UNREADABLE
+    return COORDINATOR_HOLD if COORDINATOR_HOLD_LABEL in names else None
+
+
 def get_pr_closure_actor(pr_number: int, repo: Optional[str] = None,
                          timeout: float = 20.0, cwd: Optional[str] = None) -> str:
     """Return the last PR-close event actor when GitHub exposes one."""

@@ -754,6 +754,45 @@ def base_outcome(repo: str, base_sha: str, command: str, timeout_s: float,
     return outcome, False
 
 
+NEW_TEST_NO_WAIVER = "new_test_no_waiver"
+PR_PATHS_UNKNOWN = "pr_changed_paths_unknown"
+
+
+def _git_paths(checkout: str, *args: str) -> Optional[set]:
+    proc = _git(checkout, *args, check=False)
+    if proc.returncode != 0:
+        return None
+    return {line.strip() for line in proc.stdout.splitlines() if line.strip()}
+
+
+def pr_test_paths(checkout: str, base_sha: str) -> tuple[Optional[set], Optional[set]]:
+    """``(base_paths, changed_paths)`` of the squashed PR; either None if unreadable."""
+    return (_git_paths(checkout, "ls-tree", "-r", "--name-only", base_sha),
+            _git_paths(checkout, "diff", "--cached", "--name-only", "--no-renames",
+                       base_sha))
+
+
+def no_waiver_reasons(candidates, base_paths: Optional[set],
+                      changed: Optional[set]) -> dict:
+    """Head failures not eligible for the flaky waiver (#1082), with the reason.
+
+    Only a test that exists on base, passed there, and lives in a file the PR
+    did not touch may be waived by a passing rerun. A file present on base and
+    untouched by the PR has the same contents there, so its node ids are in the
+    base collection; a failure absent from ``base.failing_ids`` passed there. A
+    test the PR adds or edits is the PR's own claim, and one failure of it is a
+    new failure. When the paths cannot be read nothing is waived (fail closed).
+    """
+    if base_paths is None or changed is None:
+        return {node_id: PR_PATHS_UNKNOWN for node_id in candidates}
+    reasons = {}
+    for node_id in candidates:
+        path = node_id.split("::", 1)[0]
+        if path not in base_paths or path in changed:
+            reasons[node_id] = NEW_TEST_NO_WAIVER
+    return reasons
+
+
 def run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional[Mapping],
                     cache_dir: str, runner: Callable = run_command,
                     load_gate: Optional[HostLoadGate] = None) -> dict:
@@ -806,12 +845,17 @@ def run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional[
                 base_ids = set(base.failing_ids)
                 record["pre_existing"] = [i for i in head.failing_ids if i in base_ids]
                 candidates = [i for i in head.failing_ids if i not in base_ids]
-                if head.exit_code == 1:
+                no_waiver = no_waiver_reasons(candidates,
+                                              *pr_test_paths(checkout, base_sha))
+                if no_waiver:
+                    record["no_waiver"] = no_waiver
+                waivable = [i for i in candidates if i not in no_waiver]
+                if head.exit_code == 1 and waivable:
                     skip_reason = ("script_test_rerun_limit"
-                                   if len(candidates) > config.max_rerun_candidates else None)
+                                   if len(waivable) > config.max_rerun_candidates else None)
                     rerun_commands = ({
                         node_id: _isolated_rerun_command(command, node_id)
-                        for node_id in candidates
+                        for node_id in waivable
                     } if not skip_reason else {})
                     if not skip_reason and any(
                             value is None for value in rerun_commands.values()):
@@ -823,7 +867,7 @@ def run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional[
                     else:
                         record["rerun_budget_s"] = min(config.rerun_budget_s, timeout_s)
                         rerun_deadline = time.monotonic() + record["rerun_budget_s"]
-                        for node_id in candidates:
+                        for node_id in waivable:
                             attempts = record["reruns"][node_id] = []
                             for _ in range(2):
                                 remaining = rerun_deadline - time.monotonic()
@@ -906,6 +950,10 @@ def record_to_result(task_id: str, record: Mapping, pr_number=None) -> TaskResul
     summary = f"script test {FAILED} ({reason}): {_counts_text(record.get('counts') or {})}"
     if new:
         summary += f"; new failures: {', '.join(new[:20])}"
+    no_waiver = record.get("no_waiver") or {}
+    if no_waiver:
+        summary += (f"; not waived as flaky ({', '.join(sorted(set(no_waiver.values())))}): "
+                    f"{len(no_waiver)}")
     flaky = record.get("flaky") or []
     if flaky:
         summary += f"; flaky: {', '.join(flaky[:20])}"
