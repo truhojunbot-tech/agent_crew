@@ -411,6 +411,11 @@ def build_mcp_server(
                     "suppressed_by_pause": True, "cascade_suppressed": True,
                     "detail": "runtime STOP: execution-producing mutation atomically refused"}
 
+        if result.status == "timed_out":
+            from agent_crew.pipeline import timeout_fallback_outcome_durable
+            if not timeout_fallback_outcome_durable(queue, task_id, result):
+                return {"acknowledged": True, "task_id": task_id,
+                        "task_type": task_type, "timeout_obligation_pending": True}
         from agent_crew.server import notify_lineage_end
         notify_lineage_end(queue, task_id, continuation=continuation)
         return {"acknowledged": True, "task_id": task_id, "task_type": task_type}

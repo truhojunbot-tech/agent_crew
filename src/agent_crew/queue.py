@@ -1622,6 +1622,9 @@ class TaskQueue:
         # wires the five validator call sites (ADR P2).
         _cea_ensure_schema(conn)
         conn.execute(_DDL_CASCADE_OUTBOX)
+        if "disposition_json" not in {row[1] for row in conn.execute(
+                "PRAGMA table_info(cascade_outbox)")}:
+            conn.execute("ALTER TABLE cascade_outbox ADD COLUMN disposition_json TEXT")
         conn.execute(_DDL_EXTERNAL_OP)
         conn.execute(_DDL_WORK_INTENTS)
         for _stmt in _DDL_MIGRATE_WORK_INTENT_TARGET:
@@ -6030,7 +6033,8 @@ class TaskQueue:
                       allow_review_replay: bool = False,
                       validate_review: bool = False,
                       adopted_fallback_task_id: Optional[str] = None,
-                      worker_entry: bool = False) -> str:
+                      worker_entry: bool = False,
+                      fallback_disabled: Optional[bool] = None) -> str:
         """Submit a task result. Returns the task_type of the completed task
         (so push-model callers can decide what to push next).
 
@@ -6328,14 +6332,25 @@ class TaskQueue:
             # #1117: commit the timeout obligation with the accepted result.
             # A process death must not depend on exception cleanup to reopen it.
             # Classification reads immutable chain provenance; it does not write.
-            from agent_crew.pipeline import timed_out_fallback_obligation
-            _timeout_obligation = timed_out_fallback_obligation(self, task_id, result)
+            from agent_crew.pipeline import (timed_out_fallback_obligation,
+                                             fallback_policy_snapshot)
+            _policy = (fallback_policy_snapshot(self, fallback_disabled)
+                       if result.status == "timed_out" else None)
+            _timeout_obligation = (result.status == "timed_out"
+                                  and timed_out_fallback_obligation(
+                                      self, task_id, result, policy=_policy))
+            _disposition = json.dumps({
+                "kind": ("timeout_fallback_owed" if _timeout_obligation else
+                         "stop_suppressed" if _suppressed else "ordinary"),
+                "policy": _policy, "stop_suppressed": _suppressed,
+            })
             conn.execute(
                 "INSERT OR IGNORE INTO cascade_outbox "
-                "(parent_task_id, task_type, result_json, stop_epoch, state, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "(parent_task_id, task_type, result_json, stop_epoch, state, created_at, updated_at, disposition_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (task_id, task_type, _result_to_json(result), int(_stop["epoch"]),
-                 "pending" if _suppressed or _timeout_obligation else "applied", now, now))
+                 "pending" if _suppressed or _timeout_obligation else "applied", now, now,
+                 _disposition))
             if result_gate is not None:
                 # §3: the result is recorded, so the receipt is CONSUMED — the
                 # terminal state that makes P4's replay refusal a fact. In the

@@ -3400,15 +3400,35 @@ def is_gemini_fallback_round(queue, task: TaskRequest) -> bool:
     return gemini_fallback_chain_position(queue, task) is not None
 
 
-def timed_out_fallback_obligation(queue, task_id: str, result: TaskResult) -> bool:
-    """Whether this result owes the bounded #1117 durable continuation."""
-    if result.status != "timed_out":
+def fallback_policy_snapshot(queue, fallback_disabled=None) -> dict:
+    """Capture policy at acceptance; execution must also pass the live policy."""
+    if fallback_disabled is None:
+        fallback_disabled = os.getenv("AGENT_CREW_FALLBACK_DISABLED", "").lower() in (
+            "1", "true", "yes")
+    return {
+        "fallback_disabled": bool(fallback_disabled),
+        "gemini_allowed": gemini_allowed_for_project(queue.queue_project),
+        "gemini_implementer": "gemini" in role_policy(
+            project=queue.queue_project)["implementer"],
+    }
+
+
+def _fallback_policy_enabled(policy) -> bool:
+    return (not policy["fallback_disabled"] and policy["gemini_allowed"]
+            and policy["gemini_implementer"])
+
+
+def timed_out_fallback_obligation(queue, task_id: str, result: TaskResult,
+                                  *, policy=None) -> bool:
+    """Classify a new result using typed provenance and acceptance policy."""
+    if not _fallback_policy_enabled(policy if policy is not None else
+                                    fallback_policy_snapshot(queue)):
         return False
-    if not gemini_allowed_for_project(queue.queue_project):
-        return False
-    if "gemini" not in role_policy(project=queue.queue_project)["implementer"]:
-        return False
-    if failure_kind(result.error_info) not in {
+    return _typed_timeout_chain(queue, task_id, result)
+
+
+def _typed_timeout_chain(queue, task_id, result) -> bool:
+    if result.status != "timed_out" or failure_kind(result.error_info) not in {
             FailureKind.PROVIDER_LIMIT.value, FailureKind.TIMEOUT.value}:
         return False
     task = queue.get_task(task_id)
@@ -3416,11 +3436,51 @@ def timed_out_fallback_obligation(queue, task_id: str, result: TaskResult) -> bo
             and gemini_fallback_chain_position(queue, task) is not None)
 
 
+def timeout_disposition(queue, task_id, result, record=None) -> dict:
+    """Read the committed decision, never reclassify it using today's policy.
+
+    Pre-#1120 rows have no snapshot. Conservatively retain typed timeouts as
+    owed; do not invent an acceptance policy for those historical records.
+    """
+    record = record if record is not None else queue.outbox_get(task_id)
+    if record and record.get("disposition_json"):
+        return json.loads(record["disposition_json"])
+    return {"kind": "timeout_fallback_owed" if _typed_timeout_chain(
+        queue, task_id, result) else "ordinary", "policy": None,
+        "stop_suppressed": bool(record and record.get("state") == "pending")}
+
+
+def timeout_fallback_outcome_durable(queue, task_id, result) -> bool:
+    """An owed continuation needs its deterministic outcome AND typed receipt."""
+    if timeout_disposition(queue, task_id, result)["kind"] != "timeout_fallback_owed":
+        return True
+    task = queue.get_task(task_id)
+    family = gemini_fallback_chain_position(queue, task) if task else None
+    if family is None:
+        return False
+    target = _GEMINI_CHAIN_NEXT.get(family)
+    events = queue.get_exec_state(task_id)["events"]
+    kind = failure_kind(result.error_info)
+    if target is None:
+        return any(e["event"] == "gemini_implement_fallback_exhausted"
+                   and e.get("kind") == kind for e in events)
+    successor_id = f"{task_id}-fallback-{target}"
+    successor = queue.get_task(successor_id)
+    return (successor is not None
+            and gemini_fallback_chain_position(queue, successor) == target
+            and any(e["event"] == "gemini_implement_fallback"
+                    and e.get("kind") == kind
+                    and e.get("from_agent") == family
+                    and e.get("to_agent") == target
+                    and e.get("successor_task_id") == successor_id for e in events))
+
+
 def _ack_timeout_fallback(queue, task_id: str, result: TaskResult,
                           suppress_side_effects: bool) -> None:
     # Live processing leaves pending until BOTH writes have committed. Use the
     # existing lease/CAS contract to acknowledge; replay owns its own lease.
-    if result.status == "timed_out" and not suppress_side_effects:
+    if (result.status == "timed_out" and not suppress_side_effects
+            and timeout_fallback_outcome_durable(queue, task_id, result)):
         owner = f"timeout-fallback-{uuid.uuid4().hex}"
         if queue.outbox_claim(task_id, owner):
             queue.outbox_mark_applied(task_id, owner)
@@ -3434,7 +3494,7 @@ def auto_fallback_failed_task(
     *,
     pane_map: Optional[dict] = None,
     state_path: Optional[str] = None,
-    fallback_disabled: bool = False,
+    fallback_disabled: Optional[bool] = None,
     suppress_side_effects: bool = False,
 ) -> bool:
     """Bounded Athena Gemini exception to the no-substitution rule (#1102).
@@ -3444,12 +3504,17 @@ def auto_fallback_failed_task(
     """
     # This hook only writes deterministic successors and durable receipts.
     # Replay suppresses notifications/pushes, not these recoverable transitions.
-    if fallback_disabled or task_type != "implement":
+    if task_type != "implement" or not _fallback_policy_enabled(
+            fallback_policy_snapshot(queue, fallback_disabled)):
         return False
-    if not gemini_allowed_for_project(queue.queue_project):
-        return False
-    if "gemini" not in role_policy(project=queue.queue_project)["implementer"]:
-        return False
+    if result.status == "timed_out":
+        disposition = timeout_disposition(queue, task_id, result)
+        if disposition["kind"] != "timeout_fallback_owed":
+            return False
+        record = queue.outbox_get(task_id)
+        if (disposition["stop_suppressed"] and record
+                and record["state"] == "pending"):
+            raise PausedError("captured STOP: timeout awaits authorized replay")
     task = queue.get_task(task_id)
     if task is None or task.status not in {"failed", "timed_out"}:
         return False
@@ -3460,7 +3525,7 @@ def auto_fallback_failed_task(
     family = gemini_fallback_chain_position(queue, task)
     if family is None:
         return False
-    if result.status == "timed_out" and queue.get_runtime_state()["state"] != "ACTIVE":
+    if result.status == "timed_out" and queue.get_runtime_state()["effective_state"] != "ACTIVE":
         queue.outbox_reopen(task_id)
         raise PausedError("runtime STOP: timeout fallback obligation remains pending")
     target = _GEMINI_CHAIN_NEXT.get(family)

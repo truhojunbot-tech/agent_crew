@@ -8722,6 +8722,7 @@ def create_app(
                 task_type = _task.task_type
             else:
                 task_type = q().submit_result(task_id, result, nonce=_nonce,
+                                              fallback_disabled=bool(fallback_disabled),
                                               presenter=_presenter,
                                               worker_entry=_worker_entry,
                                               # This one held result is an invitation
@@ -8910,11 +8911,13 @@ def create_app(
             _ob = None
         _suppressed = (_ob is None) or (_ob.get("state") == "pending")
         if _ob is not None and _ob.get("state") == "pending":
-            from agent_crew.pipeline import timed_out_fallback_obligation
-            if timed_out_fallback_obligation(q(), task_id, result):
+            from agent_crew.pipeline import timeout_disposition
+            _disposition = timeout_disposition(q(), task_id, result, _ob)
+            if (_disposition["kind"] == "timeout_fallback_owed"
+                    and not _disposition["stop_suppressed"]):
                 # Pending now also represents a live timeout obligation. STOP
                 # still forbids execution; enqueue independently enforces races.
-                _suppressed = q().get_runtime_state()["state"] != "ACTIVE"
+                _suppressed = q().get_runtime_state()["effective_state"] != "ACTIVE"
         if _suppressed:
             _pepoch = (_ob or {}).get("stop_epoch")
             logger.warning(f"POST /tasks/{task_id}/result: [PAUSE-SUPPRESSED] cascade 억제됨 "
@@ -8993,6 +8996,11 @@ def create_app(
                 # Worker timeouts enter only the bounded provider fallback.
                 elif result.status == "failed" and _auto_retry_failed_task(task_id, result, task_type):
                     _lineage_continues_without_task = True
+                if result.status == "timed_out":
+                    from agent_crew.pipeline import timeout_fallback_outcome_durable
+                    if not timeout_fallback_outcome_durable(q(), task_id, result):
+                        return {"status": "ok", "task_id": task_id,
+                                "timeout_obligation_pending": True}
             # Auto-transition: impl task completed → auto-enqueue review task.
             # Pass through the PR number from the impl result so the reviewer
             # task description nails down which PR head to diff (#86).
@@ -9224,12 +9232,21 @@ def create_app(
             claim = q().outbox_claim(parent, owner)      # lease CAS: pending/만료replaying만
             if not claim:
                 continue                                 # 다른 executor 처리중 or 이미 applied
+            _timeout_owed = False
             try:
                 task = q().get_task(parent)
                 ctx = (task.context if task is not None
                        and isinstance(task.context, dict) else {})
                 owed = (ctx.get("suppressed_merge")
                         if rec.get("task_type") == "test" else None)
+                if claim.get("disposition_json"):
+                    _timeout_owed = json.loads(claim["disposition_json"])[
+                        "kind"] == "timeout_fallback_owed"
+                elif task is not None and task.status == "timed_out":
+                    from agent_crew.pipeline import timeout_disposition
+                    _timeout_owed = timeout_disposition(
+                        q(), parent, TaskResult(**json.loads(claim["result_json"])),
+                        claim)["kind"] == "timeout_fallback_owed"
                 created = float(claim["created_at"])
                 if not math.isfinite(created) or created > time.time():
                     disposition, reason = "pending", "invalid_created_at"
@@ -9300,6 +9317,9 @@ def create_app(
                 done.append(parent)
                 continue
             if disposition != "replay":
+                # Ordinary expiry is not a durable outcome for an owed timeout.
+                if _timeout_owed:
+                    disposition = "pending"
                 q().outbox_finish_claim(parent, owner, state=disposition)
                 logger.warning("outbox replay %s parent=%s reason=%s", disposition,
                                parent, reason)
@@ -9312,7 +9332,12 @@ def create_app(
                 rd = json.loads(claim.get("result_json") or "{}")
                 response = submit_result(parent, TaskResult(**rd),
                                          x_agent_crew_project=_server_identity()["project"])
-                if isinstance(response, dict) and response.get("suppressed_by_pause"):
+                from agent_crew.pipeline import timeout_fallback_outcome_durable
+                if (isinstance(response, dict) and (
+                        response.get("suppressed_by_pause")
+                        or response.get("timeout_obligation_pending"))
+                        or not timeout_fallback_outcome_durable(
+                            q(), parent, TaskResult(**rd))):
                     q().outbox_finish_claim(parent, owner, state="pending")
                     continue
                 if rec.get("task_type") == "test" and isinstance(
