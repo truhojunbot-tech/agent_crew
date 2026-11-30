@@ -144,6 +144,7 @@ def test_head_base_take_slot_after_load_rerun_and_cached_base_do_not(tmp_path, m
     monkeypatch.setattr(script_tester, "Checkout", checkout)
     monkeypatch.setattr(script_tester, "pr_test_paths",  # an unchanged base test
                         lambda *a: ({"tests/test_a.py"}, set()))
+    monkeypatch.setattr(script_tester, "prove_base_passes", lambda *a, **k: {})
     monkeypatch.setattr(script_tester, "cap_xdist_workers",
                         lambda command, env, cap, **kw: (command, env, {}))
     monkeypatch.setattr(script_tester, "worker_cap_receipt", lambda *a: {"observed_workers": None})

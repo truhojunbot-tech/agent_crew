@@ -41,7 +41,7 @@ def _run(project, tmp_path, base_files, pr_files, *, base_fails=False):
         if _suite(command):
             return script_tester.RunOutcome(exit_code=1 if base_fails else 0,
                                             failing_ids=[NODE] if base_fails else [])
-        return script_tester.RunOutcome(exit_code=0)
+        return script_tester.RunOutcome(exit_code=0, counts={"passed": 1})
 
     return script_tester.run_script_test(
         repo, base_sha=base_sha, head_sha=head_sha, state={"test_command": PYTEST},
@@ -72,6 +72,7 @@ def test_c_unchanged_base_test_failing_once_stays_flaky(project, tmp_path):
     assert record["outcome"] == "PASSED"
     assert record["flaky"] == [NODE] and record["new_failures"] == []
     assert "no_waiver" not in record
+    assert record["base_node_runs"][NODE]["counts"] == {"passed": 1}
     assert len(record["reruns"][NODE]) == 1
 
 
@@ -111,6 +112,11 @@ def test_pr_hold_reason(monkeypatch, labels, expected):
     (subprocess.CompletedProcess([], 1, "", "HTTP 502"), None),
     (subprocess.CompletedProcess([], 0, "not json", ""), None),
     (subprocess.CompletedProcess([], 0, '{"labels":null}', ""), None),
+    (subprocess.CompletedProcess([], 0, '{"labels":[null,{}]}', ""), None),
+    (subprocess.CompletedProcess([], 0, '{"labels":[{"name":"bug"},{}]}', ""), None),
+    (subprocess.CompletedProcess([], 0, '{"labels":[{"name":""}]}', ""), None),
+    (subprocess.CompletedProcess([], 0, '{"labels":[{"name":5}]}', ""), None),
+    (subprocess.CompletedProcess([], 0, '[]', ""), None),
     (subprocess.TimeoutExpired(["gh"], 20), None),
 ])
 def test_pr_label_names_fails_closed(monkeypatch, proc, expected):
@@ -206,3 +212,92 @@ def test_cli_auto_merge_checks_hold_before_gh_merge():
     source = open(cli_module.__file__).read()
     body = source[source.index("def _auto_merge_pr("):]
     assert body.index("_merge_held(pr_number, resolved_repo)") < body.index('"gh", "pr", "merge"')
+
+
+# --- per-node base pass evidence (review of PR #1114) ------------------------
+
+def _real(project, tmp_path, base_files, pr_files):
+    repo, head_sha = project(base_files, pr_files)
+    base_sha, _ = script_tester.resolve_refs(
+        repo, base_branch="main", pr_number=PR, head_sha=head_sha, branch="feature")
+    return script_tester.run_script_test(
+        repo, base_sha=base_sha, head_sha=head_sha, state={"test_command": PYTEST},
+        cache_dir=str(tmp_path / "cache"))
+
+
+def _flaky_once(tmp_path, condition):
+    """A parametrized test over ``CASES`` that fails once where ``condition`` holds."""
+    flag = tmp_path / "failed-once"
+    return ("import os, pytest\nfrom tests.cases import CASES\n"
+            "@pytest.mark.parametrize('case', CASES)\n"
+            "def test_case(case):\n"
+            f"    if {condition} and not os.path.exists({str(flag)!r}):\n"
+            f"        open({str(flag)!r}, 'w').close()\n"
+            "        assert False, 'first run'\n")
+
+
+def test_data_driven_id_absent_from_base_collection_is_not_waived(project, tmp_path):
+    test_file = {"tests/__init__.py": "", "tests/test_x.py": _flaky_once(tmp_path, "case == 'new'")}
+    record = _real(project, tmp_path, {**test_file, "tests/cases.py": "CASES = ['old']\n"},
+                   {"tests/cases.py": "CASES = ['old', 'new']\n"})
+    node = "tests/test_x.py::test_case[new]"
+    assert record["outcome"] == "FAILED", record
+    assert record["new_failures"] == [node] and record["flaky"] == []
+    assert record["no_waiver"] == {node: "base_pass_unproven"}
+
+
+def test_id_skipped_on_base_is_not_waived(project, tmp_path):
+    base = {"tests/__init__.py": "", "tests/cases.py": "SKIP = True\nCASES = ['a']\n"}
+    base["tests/test_x.py"] = ("import os, pytest\nfrom tests.cases import CASES, SKIP\n"
+                               "pytestmark = pytest.mark.skipif(SKIP, reason='base')\n"
+                               + _flaky_once(tmp_path, "True").split("\n", 2)[2])
+    record = _real(project, tmp_path, base, {"tests/cases.py": "SKIP = False\nCASES = ['a']\n"})
+    node = "tests/test_x.py::test_case[a]"
+    assert record["outcome"] == "FAILED", record
+    assert record["no_waiver"] == {node: "base_pass_unproven"}
+
+
+def test_real_flake_in_unchanged_test_that_passes_on_base_is_waived(project, tmp_path):
+    test_file = {"tests/__init__.py": "", "tests/test_x.py": _flaky_once(tmp_path, "case == 'old'"),
+                 "tests/cases.py": "CASES = ['old']\n"}
+    (tmp_path / "failed-once").touch()  # base suite passes; armed again for head below
+    repo, head_sha = project(test_file, {"tests/other.py": "X = 1\n"})
+    base_sha, _ = script_tester.resolve_refs(
+        repo, base_branch="main", pr_number=PR, head_sha=head_sha, branch="feature")
+    calls = []
+
+    def runner(command, cwd, timeout_s, *, env=None):
+        calls.append(command)
+        if len(calls) == 1:          # head suite: arm the one-time failure
+            (tmp_path / "failed-once").unlink()
+        return script_tester.run_command(command, cwd, timeout_s, env=env)
+
+    record = script_tester.run_script_test(
+        repo, base_sha=base_sha, head_sha=head_sha, state={"test_command": PYTEST},
+        cache_dir=str(tmp_path / "cache"), runner=runner)
+    node = "tests/test_x.py::test_case[old]"
+    assert record["outcome"] == "PASSED", record
+    assert record["flaky"] == [node] and "no_waiver" not in record
+    assert record["base_node_runs"][node]["counts"] == {"passed": 1}
+
+
+def test_incomplete_base_run_waives_nothing(project, tmp_path):
+    repo, head_sha = project({**GREEN, **OK_B}, {"tests/test_c.py": "def test_three():\n    pass\n"})
+    base_sha, _ = script_tester.resolve_refs(
+        repo, base_branch="main", pr_number=PR, head_sha=head_sha, branch="feature")
+    calls = []
+
+    def runner(command, cwd, timeout_s, *, env=None):
+        calls.append(command)
+        if len(calls) == 1:
+            return script_tester.RunOutcome(exit_code=1, failing_ids=[NODE], counts={"failed": 1})
+        if _suite(command):
+            return script_tester.RunOutcome(exit_code=2)   # collection error on base
+        return script_tester.RunOutcome(exit_code=0, counts={"passed": 1})
+
+    record = script_tester.run_script_test(
+        repo, base_sha=base_sha, head_sha=head_sha, state={"test_command": PYTEST},
+        cache_dir=str(tmp_path / "cache"), runner=runner)
+    assert record["outcome"] == "FAILED"
+    assert record["no_waiver"] == {NODE: "base_run_incomplete"}
+    assert len(calls) == 2  # no rerun spent

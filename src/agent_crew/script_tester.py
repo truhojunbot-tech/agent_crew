@@ -756,6 +756,8 @@ def base_outcome(repo: str, base_sha: str, command: str, timeout_s: float,
 
 NEW_TEST_NO_WAIVER = "new_test_no_waiver"
 PR_PATHS_UNKNOWN = "pr_changed_paths_unknown"
+BASE_PASS_UNPROVEN = "base_pass_unproven"
+BASE_RUN_INCOMPLETE = "base_run_incomplete"
 
 
 def _git_paths(checkout: str, *args: str) -> Optional[set]:
@@ -774,14 +776,13 @@ def pr_test_paths(checkout: str, base_sha: str) -> tuple[Optional[set], Optional
 
 def no_waiver_reasons(candidates, base_paths: Optional[set],
                       changed: Optional[set]) -> dict:
-    """Head failures not eligible for the flaky waiver (#1082), with the reason.
+    """Head failures the PR's paths already refuse the flaky waiver (#1082).
 
-    Only a test that exists on base, passed there, and lives in a file the PR
-    did not touch may be waived by a passing rerun. A file present on base and
-    untouched by the PR has the same contents there, so its node ids are in the
-    base collection; a failure absent from ``base.failing_ids`` passed there. A
-    test the PR adds or edits is the PR's own claim, and one failure of it is a
-    new failure. When the paths cannot be read nothing is waived (fail closed).
+    A test in a file the PR adds or edits is the PR's own claim, and one
+    failure of it is a new failure. This is only the cheap veto: a file left
+    untouched can still collect ids that base never had (cases imported from
+    a module the PR changed), so ``prove_base_passes`` must still show each
+    remaining id passing on base. Unreadable paths waive nothing (fail closed).
     """
     if base_paths is None or changed is None:
         return {node_id: PR_PATHS_UNKNOWN for node_id in candidates}
@@ -791,6 +792,38 @@ def no_waiver_reasons(candidates, base_paths: Optional[set],
         if path not in base_paths or path in changed:
             reasons[node_id] = NEW_TEST_NO_WAIVER
     return reasons
+
+
+def _passed_alone(run: RunOutcome) -> bool:
+    """The isolated run collected the node and it passed: nothing skipped or deselected."""
+    return (run.exit_code == 0 and not run.timed_out and not run.failing_ids
+            and run.counts.get("passed", 0) >= 1
+            and not set(run.counts) - {"passed", "warnings"})
+
+
+def prove_base_passes(repo: str, base_sha: str, state: Optional[Mapping],
+                      node_commands: Mapping, timeout_s: float, deadline: float,
+                      runner: Callable, record: dict) -> Optional[dict]:
+    """Run each waiver candidate alone on base; veto those not shown passing there.
+
+    The base suite records failures, not its collection, so an id absent from
+    ``base.failing_ids`` may have passed, been skipped, or never existed. Only
+    this per-node run is evidence that the same id exists and passes on base.
+    Returns the vetoes, or None when the rerun budget ran out.
+    """
+    vetoes, evidence = {}, record.setdefault("base_node_runs", {})
+    with Checkout(repo, base_sha) as checkout:
+        env = test_environment(checkout, state)
+        for node_id, node_command in node_commands.items():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            run = runner(node_command, checkout, min(timeout_s, remaining), env=env)
+            evidence[node_id] = run.to_dict()
+            record["duration_s"] += run.duration_s
+            if not _passed_alone(run):
+                vetoes[node_id] = BASE_PASS_UNPROVEN
+    return vetoes
 
 
 def run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional[Mapping],
@@ -845,10 +878,13 @@ def run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional[
                 base_ids = set(base.failing_ids)
                 record["pre_existing"] = [i for i in head.failing_ids if i in base_ids]
                 candidates = [i for i in head.failing_ids if i not in base_ids]
-                no_waiver = no_waiver_reasons(candidates,
-                                              *pr_test_paths(checkout, base_sha))
-                if no_waiver:
-                    record["no_waiver"] = no_waiver
+                if base.exit_code in (0, 1):
+                    no_waiver = no_waiver_reasons(candidates,
+                                                  *pr_test_paths(checkout, base_sha))
+                else:
+                    # A base that did not finish has no evidence about any id.
+                    no_waiver = {node_id: BASE_RUN_INCOMPLETE for node_id in candidates}
+                record["no_waiver"] = no_waiver
                 waivable = [i for i in candidates if i not in no_waiver]
                 if head.exit_code == 1 and waivable:
                     skip_reason = ("script_test_rerun_limit"
@@ -867,6 +903,13 @@ def run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional[
                     else:
                         record["rerun_budget_s"] = min(config.rerun_budget_s, timeout_s)
                         rerun_deadline = time.monotonic() + record["rerun_budget_s"]
+                        unproven = prove_base_passes(repo, base_sha, state, rerun_commands,
+                                                     timeout_s, rerun_deadline, runner, record)
+                        if unproven is None:
+                            record.update(outcome=INCOMPLETE, reason="script_test_timeout")
+                            return record
+                        no_waiver.update(unproven)
+                        waivable = [i for i in waivable if i not in unproven]
                         for node_id in waivable:
                             attempts = record["reruns"][node_id] = []
                             for _ in range(2):
@@ -891,6 +934,8 @@ def run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional[
                                                   reason="script_test_rerun_unjudged")
                                     return record
                 record["new_failures"] = [i for i in candidates if i not in record["flaky"]]
+                if not record["no_waiver"]:
+                    del record["no_waiver"]
     except MergeConflict as exc:
         record.update(outcome=FAILED, reason="merge_conflict", detail=str(exc))
         return record

@@ -277,7 +277,10 @@ def pr_label_names(pr_number: int, repo: Optional[str] = None,
         return None
     if not isinstance(labels, list):
         return None
-    return {label.get("name") for label in labels if isinstance(label, dict)}
+    names = [label.get("name") if isinstance(label, dict) else None for label in labels]
+    if not all(isinstance(name, str) and name for name in names):
+        return None  # an unreadable entry could be the hold
+    return set(names)
 
 
 def pr_hold_reason(pr_number: int, repo: Optional[str] = None) -> Optional[str]:

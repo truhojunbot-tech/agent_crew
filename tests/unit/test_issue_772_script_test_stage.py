@@ -107,6 +107,7 @@ def waive_any_failure(monkeypatch):
     PR's own test; eligibility itself is tested in test_issue_1082_new_test_waiver_and_hold.
     """
     monkeypatch.setattr(script_tester, "no_waiver_reasons", lambda *a: {})
+    monkeypatch.setattr(script_tester, "prove_base_passes", lambda *a, **k: {})
 
 
 GREEN = {"tests/test_a.py": "def test_one():\n    assert True\n"}
