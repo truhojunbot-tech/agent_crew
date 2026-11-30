@@ -1,0 +1,333 @@
+"""#1102: on the Athena crew only, a gemini-family agent may hold the implementer role.
+
+The project is always the server's / queue's own identity, never task context.
+Every other project keeps the #889 / #924b refusals unchanged.
+"""
+
+import asyncio
+import json
+
+import pytest
+from fastapi.testclient import TestClient
+
+from agent_crew import server
+from agent_crew.protocol import TaskRequest
+from agent_crew.queue import TaskQueue
+from agent_crew.role_mapping import (
+    GEMINI_ALLOWED_PROJECTS, GEMINI_ATHENA_ONLY, RoleResolutionError, ROLE_PROVIDER_POLICY, effective_role_mapping,
+    role_policy, role_policy_refusal,
+)
+
+ROLES = {"implementer": "codex", "reviewer": "claude", "tester": "script"}
+NON_ATHENA = ["agent_crew", "alpha"]
+
+pytestmark = pytest.mark.gemini_policy
+
+
+# --- role_mapping units ------------------------------------------------------
+
+def test_allowlist_and_base_policy_unchanged():
+    assert GEMINI_ALLOWED_PROJECTS == frozenset({"athena"})
+    assert ROLE_PROVIDER_POLICY["implementer"] == ("claude", "codex")
+    assert ROLE_PROVIDER_POLICY["tester"] == ("script",)
+
+
+@pytest.mark.parametrize("role", ["implementer", "coder"])
+@pytest.mark.parametrize("agent", ["gemini", "gemini-2.5-pro", "agy"])
+def test_gemini_implementer_allowed_on_athena(role, agent):
+    assert role_policy_refusal(role, agent, "athena") is None
+    assert role_policy_refusal(role, agent, " Athena ") is None
+
+
+@pytest.mark.parametrize("project", [*NON_ATHENA, "", None])
+@pytest.mark.parametrize("agent", ["gemini", "agy"])
+def test_gemini_implementer_refused_elsewhere(project, agent):
+    reason = role_policy_refusal("implementer", agent, project)
+    assert reason and reason.startswith("role_policy")
+    assert reason == role_policy_refusal("implementer", agent)
+
+
+@pytest.mark.parametrize("agent", ["gemini", "agy"])
+def test_tester_stays_script_only_on_athena(agent):
+    assert role_policy_refusal("tester", agent, "athena")
+    assert role_policy_refusal("tester", "script", "athena") is None
+
+
+@pytest.mark.parametrize("project", ["athena", "agent_crew"])
+def test_other_roles_and_families_unchanged(project):
+    assert role_policy_refusal("reviewer", "gemini", project) is None
+    assert role_policy_refusal("implementer", "codex", project) is None
+    assert role_policy_refusal("implementer", "claude_cloud", project) is None
+    assert role_policy_refusal("implementer", "script", project)
+
+
+def test_role_policy_view_is_project_effective():
+    assert role_policy("athena")["implementer"] == ["claude", "codex", "gemini"]
+    assert role_policy("athena")["tester"] == ["script"]
+    for project in [*NON_ATHENA, None]:
+        assert role_policy(project)["implementer"] == ["claude", "codex"]
+    assert role_policy() == role_policy("agent_crew")
+
+
+def test_legacy_roles_keep_gemini_implementer_only_on_athena():
+    state = {"roles": [{"role": "implementer", "agent": "gemini"}]}
+    mapping, _ = effective_role_mapping(state, project="athena")
+    assert mapping["implementer"] == "gemini"
+
+
+# --- HTTP admission / dispatch ----------------------------------------------
+
+def _app(tmp_path, project, roles=ROLES):
+    base = tmp_path / project
+    base.mkdir()
+    worktree = tmp_path / "wt"
+    worktree.mkdir(exist_ok=True)
+    state = base / "state.json"
+    state.write_text(json.dumps({
+        "project": project, "role_agents": roles,
+        "worktrees": {a: str(worktree) for a in ("claude", "codex", "gemini")}}))
+    app = server.create_app(db_path=str(base / "tasks.db"), state_path=str(state),
+                            pane_map={}, project=project,
+                            watchdog_disabled=True, anomaly_disabled=True)
+    return app, str(base / "tasks.db")
+
+
+def _post(client, project, task_id, task_type, context=None):
+    payload = {"task_id": task_id, "task_type": task_type, "description": "d",
+               "branch": "agent/1102", "project": project,
+               "context": {"risk_tier": 1, **(context or {})}}
+    if task_type in {"review", "test"}:
+        payload["pr_number"] = 1102
+        payload["context"]["reviewed_sha"] = "a" * 40
+    return client.post("/tasks", headers={"X-Agent-Crew-Project": project}, json=payload)
+
+
+GEMINI_IMPL_CONTEXTS = [
+    {"agent_override": "gemini"},
+    {"implementer_agent": "gemini"},
+    {"agent_override": "gemini", "implementer_agent": "gemini"},
+]
+
+
+@pytest.mark.parametrize("context", GEMINI_IMPL_CONTEXTS)
+def test_athena_admits_gemini_implement(tmp_path, context):
+    app, db = _app(tmp_path, "athena")
+    with TestClient(app) as client:
+        resp = _post(client, "athena", "impl-1102", "implement", context)
+    assert resp.status_code == 201, resp.text
+    assert TaskQueue(db).get_task("impl-1102") is not None
+
+
+@pytest.mark.parametrize("project", NON_ATHENA)
+@pytest.mark.parametrize("context", GEMINI_IMPL_CONTEXTS)
+def test_non_athena_refuses_gemini_implement(tmp_path, project, context):
+    app, db = _app(tmp_path, project)
+    with TestClient(app) as client:
+        resp = _post(client, project, "impl-1102", "implement", context)
+    assert resp.status_code == 422, resp.text
+    assert "role_policy" in resp.text
+    assert TaskQueue(db).get_task("impl-1102") is None
+
+
+def test_context_naming_athena_does_not_unlock_non_athena_server(tmp_path):
+    app, db = _app(tmp_path, "agent_crew")
+    with TestClient(app) as client:
+        resp = _post(client, "agent_crew", "impl-1102", "implement",
+                     {"agent_override": "gemini", "project": "athena"})
+        assert resp.status_code >= 400, resp.text
+        spoof = client.post("/tasks", headers={"X-Agent-Crew-Project": "athena"}, json={
+            "task_id": "impl-1102b", "task_type": "implement", "description": "d",
+            "branch": "agent/1102", "project": "athena",
+            "context": {"risk_tier": 1, "agent_override": "gemini"}})
+        assert spoof.status_code >= 400, spoof.text
+    queue = TaskQueue(db)
+    assert queue.get_task("impl-1102") is None and queue.get_task("impl-1102b") is None
+
+
+def test_athena_still_refuses_gemini_tester(tmp_path):
+    app, db = _app(tmp_path, "athena")
+    with TestClient(app) as client:
+        resp = _post(client, "athena", "test-1102", "test", {"agent_override": "gemini"})
+    assert resp.status_code == 422, resp.text
+    assert "role_policy" in resp.text
+
+
+def test_athena_gemini_implementer_still_needs_a_different_reviewer(tmp_path):
+    app, _db = _app(tmp_path, "athena")
+    with TestClient(app) as client:
+        resp = _post(client, "athena", "impl-1102", "implement",
+                     {"implementer_agent": "gemini", "reviewer_agent": "gemini"})
+    assert resp.status_code == 422, resp.text
+    assert "independent reviewer" in resp.text
+
+
+@pytest.mark.parametrize("project, expect_gemini", [("athena", True), ("agent_crew", False),
+                                                     ("alpha", False)])
+def test_policy_endpoint_is_project_effective(tmp_path, project, expect_gemini):
+    app, _db = _app(tmp_path, project)
+    with TestClient(app) as client:
+        roles = client.get("/policy/roles").json()["roles"]
+    assert ("gemini" in roles["implementer"]) is expect_gemini
+    assert roles["tester"] == ["script"]
+
+
+def _dispatch(tmp_path, monkeypatch, project, task, dispatch_agent=None):
+    spawned = []
+
+    async def fake_exec(*cmd, **_kwargs):
+        spawned.append(cmd)
+        raise RuntimeError("stop after spawn attempt")
+
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "1")
+    monkeypatch.setenv("AGENT_CREW_WORKTREE_SYNC_DISABLED", "1")
+    monkeypatch.setattr(server.asyncio, "create_subprocess_exec", fake_exec)
+    app, db = _app(tmp_path, project)
+    with TestClient(app):
+        queue = TaskQueue(db)
+        queue.enqueue(task)
+        claimed = queue.dequeue(role="implementer")
+        assert claimed is not None
+        try:
+            asyncio.run(app.state.dispatch_task(claimed, "implementer",
+                                                dispatch_agent=dispatch_agent))
+        except RuntimeError:
+            pass
+        result = queue.get_result(task.task_id)
+    return spawned, result
+
+
+def _implement(project, task_id="impl-1102", **context):
+    return TaskRequest(task_id=task_id, task_type="implement", description="impl",
+                       branch="agent/1102", project=project, context=context)
+
+
+def _result_text(result):
+    return json.dumps(vars(result), default=str) if result is not None else ""
+
+
+FIX_ROUND = {"agent_override": "gemini", "implementer_agent": "gemini",
+             "fix_round": 1, "prev_task_id": "review-1102"}
+
+
+@pytest.mark.parametrize("context, dispatch_agent", [
+    ({"agent_override": "gemini"}, None),
+    (FIX_ROUND, None),
+    ({}, "gemini"),  # retry / failover hands the agent straight to dispatch
+])
+def test_athena_dispatch_passes_role_policy_for_gemini(tmp_path, monkeypatch,
+                                                      context, dispatch_agent):
+    """Past both policy gates; the tmp worktree then stops it at git prep."""
+    _spawned, result = _dispatch(tmp_path, monkeypatch, "athena",
+                                 _implement("athena", **context), dispatch_agent)
+    text = _result_text(result)
+    assert "role_policy" not in text
+    assert "gemini_athena_only" not in text
+
+
+@pytest.mark.parametrize("project", NON_ATHENA)
+def test_non_athena_dispatch_refuses_gemini_retry(tmp_path, monkeypatch, project):
+    spawned, result = _dispatch(tmp_path, monkeypatch, project, _implement(project),
+                                dispatch_agent="gemini")
+    assert spawned == []
+    assert result is not None and result.status in ("failed", "needs_human")
+    assert "role_policy" in _result_text(result) or "gemini_athena_only" in _result_text(result)
+
+
+@pytest.mark.parametrize("project", NON_ATHENA)
+def test_non_athena_queue_refuses_gemini_fix_round(tmp_path, project):
+    app, db = _app(tmp_path, project)
+    queue = TaskQueue(db)
+    with pytest.raises(RoleResolutionError) as exc:
+        queue.enqueue(_implement(project, task_id="fix-review-1102-r1", **FIX_ROUND))
+    assert exc.value.reason == GEMINI_ATHENA_ONLY
+    assert queue.get_task("fix-review-1102-r1") is None
+
+
+# --- pull routes ------------------------------------------------------------
+
+def _queued_implement(db, project):
+    queue = TaskQueue(db)
+    queue.enqueue(TaskRequest(task_id="impl-pull-1102", task_type="implement",
+                              description="impl", branch="agent/1102", project=project))
+    return queue
+
+
+@pytest.mark.parametrize("role", ["implementer", "coder"])
+def test_http_pull_gemini_coder_on_athena(tmp_path, monkeypatch, role):
+    monkeypatch.setenv("AGENT_CREW_DELIVERY", "push")
+    app, db = _app(tmp_path, "athena")
+    with TestClient(app) as client:
+        _queued_implement(db, "athena")
+        resp = client.get("/tasks/next", params={"agent": "gemini", "role": role},
+                          headers={"X-Agent-Crew-Project": "athena"})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["task_id"] == "impl-pull-1102"
+
+
+@pytest.mark.parametrize("project", NON_ATHENA)
+def test_http_pull_gemini_coder_refused_elsewhere(tmp_path, monkeypatch, project):
+    monkeypatch.setenv("AGENT_CREW_DELIVERY", "push")
+    app, db = _app(tmp_path, project)
+    with TestClient(app) as client:
+        queue = _queued_implement(db, project)
+        resp = client.get("/tasks/next", params={"agent": "gemini", "role": "coder"},
+                          headers={"X-Agent-Crew-Project": project})
+    # #924b: outside Athena a gemini claimant claims nothing at all.
+    assert resp.status_code in (200, 409), resp.text
+    assert resp.status_code == 409 or resp.json() is None
+    assert queue.get_task_status("impl-pull-1102") in ("pending", "needs_human")
+
+
+@pytest.mark.parametrize("params", [{"role": "coder"}, {"role": "implementer", "agent": " "}])
+def test_http_anonymous_pull_still_refused_on_athena(tmp_path, monkeypatch, params):
+    monkeypatch.setenv("AGENT_CREW_DELIVERY", "push")
+    app, db = _app(tmp_path, "athena")
+    with TestClient(app) as client:
+        queue = _queued_implement(db, "athena")
+        resp = client.get("/tasks/next", params=params,
+                          headers={"X-Agent-Crew-Project": "athena"})
+    assert resp.status_code == 409, resp.text
+    assert "role_policy" in resp.text
+    assert queue.get_task_status("impl-pull-1102") == "pending"
+
+
+def _mcp_db(tmp_path, project):
+    base = tmp_path / project
+    base.mkdir()
+    (base / "state.json").write_text(json.dumps({"project": project}))
+    return str(base / "tasks.db")
+
+
+def _mcp_get_next(db, **kwargs):
+    mcp_server = pytest.importorskip("agent_crew.mcp_server")
+    try:
+        mcp = mcp_server.build_mcp_server(db)
+    except RuntimeError as exc:
+        pytest.skip(str(exc))
+    return mcp._tool_manager._tools["get_next_task"].fn(**kwargs)
+
+
+@pytest.mark.parametrize("role", ["implementer", "coder"])
+def test_mcp_pull_gemini_coder_on_athena(tmp_path, role):
+    db = _mcp_db(tmp_path, "athena")
+    _queued_implement(db, "athena")
+    payload = _mcp_get_next(db, agent="gemini", role=role)
+    assert payload is not None and payload["task_id"] == "impl-pull-1102"
+    assert "dispatch_refused" not in payload
+
+
+@pytest.mark.parametrize("project", NON_ATHENA)
+def test_mcp_pull_gemini_coder_refused_elsewhere(tmp_path, project):
+    db = _mcp_db(tmp_path, project)
+    queue = _queued_implement(db, project)
+    payload = _mcp_get_next(db, agent="gemini", role="coder")
+    assert payload is None or "dispatch_refused" in payload
+    assert queue.get_task_status("impl-pull-1102") in ("pending", "needs_human")
+
+
+def test_mcp_anonymous_pull_still_refused_on_athena(tmp_path):
+    db = _mcp_db(tmp_path, "athena")
+    queue = _queued_implement(db, "athena")
+    payload = _mcp_get_next(db, role="coder")
+    assert "role_policy" in payload["dispatch_refused"]
+    assert queue.get_task_status("impl-pull-1102") == "pending"

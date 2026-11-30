@@ -3712,7 +3712,7 @@ def create_app(
     def _refuse_role_policy(task: TaskRequest, agent: str) -> bool:
         """Leave a task the role policy forbids un-run, as needs_human (#889)."""
         role = TASK_TYPE_TO_ROLE.get(task.task_type)
-        reason = role_policy_refusal(role, agent)
+        reason = role_policy_refusal(role, agent, _server_identity()["project"])
         if reason is None:
             return False
         logger.error("dispatcher: refusing task=%s — %s", task.task_id, reason)
@@ -4718,7 +4718,7 @@ def create_app(
         for agent in [*_DISPATCH_ROLE_TO_AGENT.values(), *_DISPATCH_DISCUSS_WORKTREES]:
             if (not agent or agent in out or agent in ROLE_BOUND_PROVIDERS
                     or agent == _script_tester.SCRIPT_TESTER
-                    or role_policy_refusal("reviewer", agent)):
+                    or role_policy_refusal("reviewer", agent, _server_identity()["project"])):
                 continue
             # A local provider needs a checkout the dispatcher can resolve.
             if _DISPATCH_DISCUSS_WORKTREES.get(agent) or any(
@@ -8032,7 +8032,7 @@ def create_app(
     @app.get("/policy/roles")
     def get_role_policy():
         """Which provider families may hold each role (#889), for enqueue pre-checks."""
-        return {"roles": role_policy(), "task_type_to_role": dict(TASK_TYPE_TO_ROLE)}
+        return {"roles": role_policy(_server_identity()["project"]), "task_type_to_role": dict(TASK_TYPE_TO_ROLE)}
 
     @app.post("/pane_map/reload")
     def reload_pane_map():
@@ -8133,7 +8133,7 @@ def create_app(
                   ("implementer", ctx.get("implementer_agent")),
                   ("tester", ctx.get("tester_agent"))]
         for policy_role, choice in checks:
-            reason = role_policy_refusal(policy_role, choice)
+            reason = role_policy_refusal(policy_role, choice, _server_identity()["project"])
             if reason is not None:
                 raise HTTPException(status_code=422, detail=reason)
         for field in ("agent_override", "implementer_agent", "reviewer_agent"):
@@ -8376,7 +8376,7 @@ def create_app(
         # task this agent may not hold is left needs_human, never handed out.
         if _refuse_role_policy(task, agent):
             raise HTTPException(status_code=409, detail=role_policy_refusal(
-                TASK_TYPE_TO_ROLE.get(task.task_type), agent))
+                TASK_TYPE_TO_ROLE.get(task.task_type), agent, _server_identity()["project"]))
         try:
             nonce = q().record_dispatch(task.task_id, channel="api", agent=agent or None,
                                         target=f"http_poll:{agent or 'anonymous'}",
