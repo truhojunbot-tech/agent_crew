@@ -45,8 +45,8 @@ from agent_crew.protocol import (
 )
 from agent_crew.role_mapping import (
     GEMINI_ATHENA_ONLY, ROLE_BOUND_PROVIDERS, effective_role_mapping, gemini_agents_in_context,
-    gemini_athena_only_refusal, provider_family, provider_task_types,
-    refuse_gemini_outside_athena,
+    gemini_athena_only_refusal, is_gemini_family, provider_family, provider_task_types,
+    refuse_gemini_implementer_unbound, refuse_gemini_outside_athena, role_policy_refusal,
 )
 from agent_crew.telemetry import TaskTelemetry, TaskTelemetryAdapter, default_telemetry_adapter
 from agent_crew.tokenomics_canary import SUPPRESSED_REASON as _CANARY_SUPPRESSED_REASON
@@ -4723,6 +4723,9 @@ class TaskQueue:
             # identity, never the request's project, and refused whole.
             refuse_gemini_outside_athena(self.queue_project,
                                          gemini_agents_in_context(task.context))
+            # #1123: a gemini implementer_agent without its matching override
+            # would be admitted for gemini and run on the default implementer.
+            refuse_gemini_implementer_unbound(task.task_type, task.context)
             if ingress is not None and isinstance(task.context, dict) and "risk_tier" in task.context:
                 validate_http_root_risk(task.context)
             context = self._trusted_enqueue_context(
@@ -5876,7 +5879,15 @@ class TaskQueue:
                 if task_type_filter is None:
                     conn.execute("ROLLBACK")
                     raise ValueError(f"Unknown role: {role!r}. Must be one of {list(_ROLE_TO_TYPE)}")
-                if agent:
+                # #1102: where the role policy lets gemini implement (Athena),
+                # it implements only tasks a per-task agent_override bound to
+                # it (stage 1). Unbound implement work stays the default
+                # implementer's, so stage 2 offers gemini none of it. Elsewhere
+                # the #889 claim-then-refuse backstop is unchanged.
+                if (agent and task_type_filter == "implement" and is_gemini_family(agent)
+                        and role_policy_refusal("implementer", agent, self.queue_project) is None):
+                    pass
+                elif agent:
                     row = conn.execute(
                         f"""
                         SELECT * FROM tasks

@@ -111,7 +111,7 @@ from agent_crew.fallback import load_fallback_chains
 from agent_crew.role_mapping import (
     EXPLICIT_SOURCE, LEGACY_AGENT_TO_ROLE, ROLE_BOUND_PROVIDERS,
     GEMINI_ATHENA_ONLY, TASK_TYPE_TO_ROLE, RoleResolutionError, anonymous_pull_refusal,
-    gemini_agents_in_context, gemini_athena_only_refusal,
+    gemini_agents_in_context, gemini_athena_only_refusal, gemini_implementer_binding_refusal,
     PANE_PROVIDERS, default_role_mapping, effective_role_mapping, is_gemini_family,
     provider_family, resolve_agent_role,
     provider_task_types, role_policy, role_policy_refusal,
@@ -3712,7 +3712,7 @@ def create_app(
     def _refuse_role_policy(task: TaskRequest, agent: str) -> bool:
         """Leave a task the role policy forbids un-run, as needs_human (#889)."""
         role = TASK_TYPE_TO_ROLE.get(task.task_type)
-        reason = role_policy_refusal(role, agent)
+        reason = role_policy_refusal(role, agent, _server_identity()["project"])
         if reason is None:
             return False
         logger.error("dispatcher: refusing task=%s — %s", task.task_id, reason)
@@ -4718,7 +4718,7 @@ def create_app(
         for agent in [*_DISPATCH_ROLE_TO_AGENT.values(), *_DISPATCH_DISCUSS_WORKTREES]:
             if (not agent or agent in out or agent in ROLE_BOUND_PROVIDERS
                     or agent == _script_tester.SCRIPT_TESTER
-                    or role_policy_refusal("reviewer", agent)):
+                    or role_policy_refusal("reviewer", agent, _server_identity()["project"])):
                 continue
             # A local provider needs a checkout the dispatcher can resolve.
             if _DISPATCH_DISCUSS_WORKTREES.get(agent) or any(
@@ -6857,10 +6857,14 @@ def create_app(
                         if task is None and not _worker_roles:
                             # Checkout-only workers can take explicit review
                             # overrides. Local code agents can also take a
-                            # cloud-cap implement fallback; Gemini remains
-                            # excluded from general implement/test work.
+                            # cloud-cap implement fallback. Gemini takes an
+                            # implement override only where the role policy
+                            # allows it (Athena, #1102); never test work.
                             _override_types = (["implement", "review"]
                                                if provider_family(worker) in ("codex", "claude")
+                                               or role_policy_refusal(
+                                                   "implementer", worker,
+                                                   _server_identity()["project"]) is None
                                                else ["review"])
                             for _override_type in _override_types:
                                 task = q().dequeue(agent=worker, claimed_via="dispatcher",
@@ -8032,7 +8036,7 @@ def create_app(
     @app.get("/policy/roles")
     def get_role_policy():
         """Which provider families may hold each role (#889), for enqueue pre-checks."""
-        return {"roles": role_policy(), "task_type_to_role": dict(TASK_TYPE_TO_ROLE)}
+        return {"roles": role_policy(_server_identity()["project"]), "task_type_to_role": dict(TASK_TYPE_TO_ROLE)}
 
     @app.post("/pane_map/reload")
     def reload_pane_map():
@@ -8133,9 +8137,12 @@ def create_app(
                   ("implementer", ctx.get("implementer_agent")),
                   ("tester", ctx.get("tester_agent"))]
         for policy_role, choice in checks:
-            reason = role_policy_refusal(policy_role, choice)
+            reason = role_policy_refusal(policy_role, choice, _server_identity()["project"])
             if reason is not None:
                 raise HTTPException(status_code=422, detail=reason)
+        reason = gemini_implementer_binding_refusal(task.task_type, ctx)
+        if reason is not None:
+            raise HTTPException(status_code=422, detail=reason)
         for field in ("agent_override", "implementer_agent", "reviewer_agent"):
             choice = ctx.get(field)
             if choice is not None and not _agent_can_receive(choice):
@@ -8376,7 +8383,7 @@ def create_app(
         # task this agent may not hold is left needs_human, never handed out.
         if _refuse_role_policy(task, agent):
             raise HTTPException(status_code=409, detail=role_policy_refusal(
-                TASK_TYPE_TO_ROLE.get(task.task_type), agent))
+                TASK_TYPE_TO_ROLE.get(task.task_type), agent, _server_identity()["project"]))
         try:
             nonce = q().record_dispatch(task.task_id, channel="api", agent=agent or None,
                                         target=f"http_poll:{agent or 'anonymous'}",

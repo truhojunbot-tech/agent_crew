@@ -101,7 +101,12 @@ def _gemini_allowed_everywhere_unless_policy_test(monkeypatch, request):
     if request.node.get_closest_marker("gemini_policy"):
         return
     from agent_crew import role_mapping
+    real = role_mapping.gemini_allowed_for_project
     monkeypatch.setattr(role_mapping, "gemini_allowed_for_project", lambda project: True)
+    # #1102: the widening is for dispatch mechanics, not role policy. Keep the
+    # gemini implementer opt-in on the real allowlist so #889 still proves a
+    # non-Athena server never lets gemini implement.
+    monkeypatch.setattr(role_mapping, "_gemini_may_implement", real)
 
 
 def pytest_configure(config):
