@@ -470,7 +470,7 @@ def build_mcp_server(
             round_number = int((_task_ctx or {}).get("fix_round") or 0) + 1
             if not fix_id and queue.get_task(fix_task_id(task_id, round_number)) is None:
                 logger.info("MCP test failure %s has no fix successor", task_id)
-        elif result.status == "failed":
+        elif result.status in {"failed", "timed_out"}:
             return bool(auto_fallback_failed_task(queue, task_id, result, task_type))
         return False
 

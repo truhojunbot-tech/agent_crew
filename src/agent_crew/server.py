@@ -8975,11 +8975,12 @@ def create_app(
                                 task_id)
                 else:
                     logger.info(f"POST /tasks/{task_id}/result: script test failed; no retry")
-            elif result.status == "failed":
-                logger.info(f"POST /tasks/{task_id}/result: task failed with status=failed, evaluating fallback/retry")
+            elif result.status in {"failed", "timed_out"}:
+                logger.info(f"POST /tasks/{task_id}/result: status={result.status}, evaluating fallback/retry")
                 if _auto_fallback_failed_task(task_id, result, task_type):
                     _lineage_continues_without_task = True  # May be an escalation gate.
-                elif _auto_retry_failed_task(task_id, result, task_type):
+                # Worker timeouts enter only the bounded provider fallback.
+                elif result.status == "failed" and _auto_retry_failed_task(task_id, result, task_type):
                     _lineage_continues_without_task = True
             # Auto-transition: impl task completed → auto-enqueue review task.
             # Pass through the PR number from the impl result so the reviewer
