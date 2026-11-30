@@ -3410,6 +3410,14 @@ class TaskQueue:
                         self._append_exec_event_on(
                             conn, task.task_id, "parallel_implement_override",
                             time.time(), existing_task_id=row["task_id"], cap=cap)
+            # Serialize timeout refusal against the actual successor INSERT,
+            # including a live hook or a replay owner whose lease has expired.
+            fallback_parent = context.get("fallback_from_task_id")
+            if fallback_parent and conn.execute(
+                    "SELECT 1 FROM task_exec_events WHERE task_id=? AND event IN (?, ?)",
+                    (fallback_parent, "gemini_implement_fallback_refused",
+                     "gemini_implement_fallback_provenance_conflict")).fetchone():
+                raise PausedError("timeout fallback already has a terminal disposition")
             conn.execute(
                 """
                 INSERT INTO tasks (task_id, task_type, description, branch, priority, context, status, created_at, project, receipt_id, pr_number)
@@ -7022,6 +7030,66 @@ class TaskQueue:
         finally:
             conn.close()
 
+    def _timeout_existing_outcome_on(self, conn, task_id, result) -> bool:
+        """Reconcile committed work while holding the queue write transaction.
+
+        Reads through the queue see the same committed snapshot: BEGIN IMMEDIATE
+        excludes every competing writer until receipt/decision commit. Repair is
+        bookkeeping only; it never admits work or relaxes a replay gate.
+        """
+        from agent_crew.pipeline import gemini_fallback_chain_position, _GEMINI_CHAIN_NEXT
+        from agent_crew.failure_kind import failure_kind
+        family = gemini_fallback_chain_position(self, self.get_task(task_id))
+        events = self.get_exec_state(task_id)["events"]
+        terminal = {"gemini_implement_fallback_refused",
+                    "gemini_implement_fallback_provenance_conflict",
+                    "gemini_implement_fallback_exhausted"}
+        target = _GEMINI_CHAIN_NEXT.get(family)
+        successor_id = f"{task_id}-fallback-{target}"
+        successor = self.get_task(successor_id) if target else None
+        if successor is None:
+            return any(
+                (e["event"] == "gemini_implement_fallback_refused"
+                 and e.get("policy_source") == "outbox_replay_safety_gate"
+                 and e.get("reason") in self.TIMEOUT_REFUSAL_REASONS)
+                or e["event"] == "gemini_implement_fallback_provenance_conflict"
+                or (target is None and family is not None
+                    and e["event"] == "gemini_implement_fallback_exhausted"
+                    and e.get("kind") == failure_kind(result.error_info))
+                for e in events)
+        valid = (gemini_fallback_chain_position(self, successor) == target
+                 and successor.task_type == "implement"
+                 and successor.context.get("prev_task_id") == task_id
+                 and successor.context.get("retry_of") == task_id)
+        receipts = [e for e in events if e["event"] == "gemini_implement_fallback"]
+        fields = dict(kind=failure_kind(result.error_info), from_agent=family,
+                      to_agent=target, successor_task_id=successor_id)
+        valid = valid and not any(e["event"] in terminal for e in events)
+        valid = valid and len(receipts) <= 1 and all(
+            all(e.get(k) == v for k, v in fields.items()) for e in receipts)
+        event = ("gemini_implement_fallback" if valid else
+                 "gemini_implement_fallback_provenance_conflict")
+        if not any(e["event"] == event for e in events):
+            if self._stop_active_in_txn(conn, point=_cea_validator.ValidationPoint.ENQUEUE):
+                raise PausedError("runtime STOP: timeout receipt repair remains pending")
+            if not valid:
+                fields["reason"] = "inconsistent_successor_provenance"
+            self._append_exec_event_on(conn, task_id, event, time.time(), **fields)
+        return True
+
+    def reconcile_timeout_fallback(self, task_id, result) -> bool:
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            resolved = self._timeout_existing_outcome_on(conn, task_id, result)
+            conn.commit()
+            return resolved
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
     TIMEOUT_REFUSAL_REASONS = frozenset({
         "age_limit", "pr_closed", "pr_merged", "parent_cancelled_or_superseded",
     })
@@ -7054,8 +7122,12 @@ class TaskQueue:
                 raise ValueError("terminal refusal requires an owed timeout")
             if self._stop_active_in_txn(conn, point=_cea_validator.ValidationPoint.ENQUEUE):
                 raise PausedError("runtime STOP: timeout refusal remains pending")
+            # The successor may have committed after replay's early check.
+            # Its existence wins; only never-created work can be refused.
+            resolved = self._timeout_existing_outcome_on(
+                conn, parent_task_id, TaskResult(**json.loads(row["result_json"])))
             event = "gemini_implement_fallback_refused"
-            if conn.execute(
+            if not resolved and conn.execute(
                     "SELECT 1 FROM task_exec_events WHERE task_id=? AND event=?",
                     (parent_task_id, event)).fetchone() is None:
                 self._append_exec_event_on(
@@ -8534,6 +8606,13 @@ class TaskQueue:
             # Exhaustion is a terminal cascade outcome, not ordinary telemetry.
             # Serialize its authority check with the receipt write so a STOP
             # committed after the pipeline precheck cannot consume the timeout.
+            if event in {"gemini_implement_fallback", "gemini_implement_fallback_exhausted"}:
+                if conn.execute(
+                        "SELECT 1 FROM task_exec_events WHERE task_id=? AND event IN (?, ?)",
+                        (task_id, "gemini_implement_fallback_refused",
+                         "gemini_implement_fallback_provenance_conflict")).fetchone():
+                    conn.rollback()
+                    return
             if (event == "gemini_implement_fallback_exhausted"
                     and self._stop_active_in_txn(
                         conn, point=_cea_validator.ValidationPoint.ENQUEUE)):

@@ -3459,30 +3459,10 @@ def timeout_fallback_refused(queue, task_id) -> bool:
 
 
 def timeout_fallback_outcome_durable(queue, task_id, result) -> bool:
-    """An owed continuation needs its deterministic outcome AND typed receipt."""
+    """Resolve existing work (repairing its receipt), or a typed disposition."""
     if timeout_disposition(queue, task_id, result)["kind"] != "timeout_fallback_owed":
         return True
-    if timeout_fallback_refused(queue, task_id):
-        return True
-    task = queue.get_task(task_id)
-    family = gemini_fallback_chain_position(queue, task) if task else None
-    if family is None:
-        return False
-    target = _GEMINI_CHAIN_NEXT.get(family)
-    events = queue.get_exec_state(task_id)["events"]
-    kind = failure_kind(result.error_info)
-    if target is None:
-        return any(e["event"] == "gemini_implement_fallback_exhausted"
-                   and e.get("kind") == kind for e in events)
-    successor_id = f"{task_id}-fallback-{target}"
-    successor = queue.get_task(successor_id)
-    return (successor is not None
-            and gemini_fallback_chain_position(queue, successor) == target
-            and any(e["event"] == "gemini_implement_fallback"
-                    and e.get("kind") == kind
-                    and e.get("from_agent") == family
-                    and e.get("to_agent") == target
-                    and e.get("successor_task_id") == successor_id for e in events))
+    return queue.reconcile_timeout_fallback(task_id, result)
 
 
 def _ack_timeout_fallback(queue, task_id: str, result: TaskResult,
@@ -3523,6 +3503,9 @@ def auto_fallback_failed_task(
         disposition = timeout_disposition(queue, task_id, result)
         if disposition["kind"] != "timeout_fallback_owed":
             return False
+        if queue.reconcile_timeout_fallback(task_id, result):
+            _ack_timeout_fallback(queue, task_id, result, suppress_side_effects)
+            return True
         record = queue.outbox_get(task_id)
         if (disposition["stop_suppressed"] and record
                 and record["state"] == "pending"):
@@ -3567,7 +3550,15 @@ def auto_fallback_failed_task(
                     ingress="retry.failed_task",
                     _successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE)
             except TaskAlreadyExistsError:
-                pass  # Another recovery already committed the deterministic successor.
+                # A concurrent writer may own the ID; validate before receipt.
+                if result.status == "timed_out":
+                    queue.reconcile_timeout_fallback(task_id, result)
+                    _ack_timeout_fallback(queue, task_id, result, suppress_side_effects)
+                    return True
+        elif result.status == "timed_out":
+            queue.reconcile_timeout_fallback(task_id, result)
+            _ack_timeout_fallback(queue, task_id, result, suppress_side_effects)
+            return True
         # Also repair a crash between successor commit and receipt persistence.
         queue.record_exec_event_once(task_id, "gemini_implement_fallback",
                                      kind=kind, from_agent=family, to_agent=target,

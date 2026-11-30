@@ -124,7 +124,7 @@ def test_stop_decision_between_commit_and_cascade(transport, round_number, trans
 
 
 @pytest.mark.parametrize("round_number", [0, 2])
-def test_success_response_without_receipt_cannot_ack(transport, round_number):
+def test_missing_receipt_repairs_only_committed_successor(transport, round_number):
     queue, submit = transport
     current = reach_round(queue, submit, round_number)
 
@@ -140,14 +140,20 @@ def test_success_response_without_receipt_cannot_ack(transport, round_number):
         else:
             response = submit.fresh_submit(current)
             body = response.json() if hasattr(response, "json") else response
-            assert body["timeout_obligation_pending"]
+            if round_number == 2:
+                assert body["timeout_obligation_pending"]
+            else:
+                assert not body.get("timeout_obligation_pending")
         os._exit(74)
 
     run_child(without_receipt, 74)
-    assert queue.outbox_get(current)["state"] == "pending"
+    # A committed successor now supplies the missing receipt. Exhaustion has
+    # no successor to prove it happened and must still await its own receipt.
+    expected = "pending" if round_number == 2 else "applied"
+    assert queue.outbox_get(current)["state"] == expected
     run_child(lambda: without_receipt(replay=True), 74)
-    assert queue.outbox_get(current)["state"] == "pending"
-    assert fallback_events(queue, current) == []
+    assert queue.outbox_get(current)["state"] == expected
+    assert len(fallback_events(queue, current)) == (0 if round_number == 2 else 1)
     run_child(submit.fresh_replay)
     assert queue.outbox_get(current)["state"] == "applied"
     assert len(fallback_events(queue, current)) == 1
