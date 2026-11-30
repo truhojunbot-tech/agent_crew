@@ -8450,6 +8450,28 @@ class TaskQueue:
         finally:
             conn.close()
 
+    def record_exec_event_once(self, task_id: str, event: str, **fields) -> None:
+        """Persist a replay receipt once per task/event, or raise for recovery.
+
+        Unlike best-effort telemetry, an outbox transition must not acknowledge
+        a receipt that failed to persist. Serialize the check and append so
+        concurrent recovery cannot duplicate the receipt.
+        """
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute(
+                "SELECT 1 FROM task_exec_events WHERE task_id=? AND event=? LIMIT 1",
+                (task_id, event),
+            ).fetchone() is None:
+                self._append_exec_event_on(conn, task_id, event, time.time(), **fields)
+            conn.execute("COMMIT")
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
     def expire_stale(self, older_than_seconds: float = 600.0, *,
                      on_cancelled: Optional[Callable[[str], None]] = None,
                      dry_run: bool = False) -> List[str]:

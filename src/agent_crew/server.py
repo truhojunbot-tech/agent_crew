@@ -7808,10 +7808,10 @@ def create_app(
             pane_map=pane_map,
             state_path=state_path,
             fallback_disabled=bool(fallback_disabled),
-            # #314 §4 P0: replay 중엔 escalation gate/telegram 같은 side effect skip(중복 방지).
+            # Replay still writes deterministic successors and typed receipts.
             suppress_side_effects=_REPLAYING.get(),
         )
-        if handled:
+        if handled and not _REPLAYING.get():
             role = _TYPE_TO_ROLE.get(task_type)
             if role:
                 # No-op when no successor was enqueued (escalation path).
@@ -8714,22 +8714,29 @@ def create_app(
         # identity either way under P2a, and the receipt records that it is.
         _nonce, _presenter = result.take_executor_binding()
         try:
-            task_type = q().submit_result(task_id, result, nonce=_nonce,
-                                          presenter=_presenter,
-                                          worker_entry=_worker_entry,
-                                          # This one held result is an invitation
-                                          # to correct the same execution's refs.
-                                          # Keep its RUNNING receipt so P2 can
-                                          # validate the same spent start nonce
-                                          # on the corrected POST. Other terminal
-                                          # results still consume their receipt.
-                                          consume_receipt=not (
-                                              _artifact_held is not None and
-                                              _artifact_held.startswith(MISSING_IMPLEMENT_REF_DETAIL)
-                                          ),
-                                          allow_review_replay=_REPLAYING.get(),
-                                          validate_review=not _REPLAYING.get(),
-                                          adopted_fallback_task_id=_adopted_fallback_id)
+            if (_REPLAYING.get() and _task is not None
+                    and _task.status == result.status == "timed_out"):
+                # The leased outbox already holds the accepted result. Replay
+                # its cascade without resubmitting a terminal worker result or
+                # consuming its spent execution authority again (#1117).
+                task_type = _task.task_type
+            else:
+                task_type = q().submit_result(task_id, result, nonce=_nonce,
+                                              presenter=_presenter,
+                                              worker_entry=_worker_entry,
+                                              # This one held result is an invitation
+                                              # to correct the same execution's refs.
+                                              # Keep its RUNNING receipt so P2 can
+                                              # validate the same spent start nonce
+                                              # on the corrected POST. Other terminal
+                                              # results still consume their receipt.
+                                              consume_receipt=not (
+                                                  _artifact_held is not None and
+                                                  _artifact_held.startswith(MISSING_IMPLEMENT_REF_DETAIL)
+                                              ),
+                                              allow_review_replay=_REPLAYING.get(),
+                                              validate_review=not _REPLAYING.get(),
+                                              adopted_fallback_task_id=_adopted_fallback_id)
             try:
                 _claude_cloud.record_terminal_cloud_cost(q(), task_id)
             except Exception:

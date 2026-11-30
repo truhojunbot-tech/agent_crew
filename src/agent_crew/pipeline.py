@@ -3415,7 +3415,9 @@ def auto_fallback_failed_task(
     Only typed quota/timeout failures enter this chain. Each successor keeps
     a durable parent edge; replay reuses its deterministic ID.
     """
-    if fallback_disabled or suppress_side_effects or task_type != "implement":
+    # This hook only writes deterministic successors and durable receipts.
+    # Replay suppresses notifications/pushes, not these recoverable transitions.
+    if fallback_disabled or task_type != "implement":
         return False
     if not gemini_allowed_for_project(queue.queue_project):
         return False
@@ -3433,11 +3435,13 @@ def auto_fallback_failed_task(
         return False
     target = _GEMINI_CHAIN_NEXT.get(family)
     if target is None:
-        queue.record_exec_event(task_id, "gemini_implement_fallback_exhausted", kind=kind)
+        try:
+            queue.record_exec_event_once(task_id, "gemini_implement_fallback_exhausted", kind=kind)
+        except Exception:
+            queue.outbox_reopen(task_id)
+            raise
         return True  # handled: do not restart the same-role retry loop
     successor_id = f"{task_id}-fallback-{target}"
-    if queue.get_task(successor_id) is not None:
-        return True
     context = dict(ctx)
     for key in ("dispatch_nonce", "executor_binding", "push_not_before",
                 "push_refusal_reason", "provider_capacity_count"):
@@ -3445,13 +3449,24 @@ def auto_fallback_failed_task(
     context.update(agent_override=target, implementer_agent=target,
                    prev_task_id=task_id, retry_of=task_id,
                    fallback_from_task_id=task_id, retry_attempt=0)
-    queue.enqueue(TaskRequest(
-        task_id=successor_id, task_type="implement", description=task.description,
-        branch=task.branch, priority=task.priority, project=task.project,
-        pr_number=task.pr_number, context=context),
-        ingress="retry.failed_task",
-        _successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE)
-    queue.record_exec_event(task_id, "gemini_implement_fallback",
-                            kind=kind, from_agent=family, to_agent=target,
-                            successor_task_id=successor_id)
+    try:
+        if queue.get_task(successor_id) is None:
+            try:
+                queue.enqueue(TaskRequest(
+                    task_id=successor_id, task_type="implement", description=task.description,
+                    branch=task.branch, priority=task.priority, project=task.project,
+                    pr_number=task.pr_number, context=context),
+                    ingress="retry.failed_task",
+                    _successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE)
+            except TaskAlreadyExistsError:
+                pass  # Another recovery already committed the deterministic successor.
+        # Also repair a crash between successor commit and receipt persistence.
+        queue.record_exec_event_once(task_id, "gemini_implement_fallback",
+                                     kind=kind, from_agent=family, to_agent=target,
+                                     successor_task_id=successor_id)
+    except Exception:
+        # In particular, STOP may win after the result was stored as applied.
+        # Both transports rely on the shared hook to preserve recovery work.
+        queue.outbox_reopen(task_id)
+        raise
     return True

@@ -9,6 +9,7 @@ from agent_crew.protocol import TaskRequest, TaskResult
 from agent_crew.queue import TaskQueue
 from agent_crew.server import create_app
 from tests.dispatch_provenance import record_dispatch_provenance
+from tests.conftest import granting_authority
 
 pytestmark = pytest.mark.gemini_policy
 
@@ -24,7 +25,7 @@ def transport(request, tmp_path, unused_tcp_port, monkeypatch):
     app = create_app(db_path=db, state_path=str(state), project="athena",
                      port=unused_tcp_port, watchdog_disabled=True, anomaly_disabled=True)
     with TestClient(app) as client:
-        queue = TaskQueue(db)
+        queue = TaskQueue(db, runtime_authority=granting_authority())
         mcp = build_mcp_server(db)
 
         def submit(task_id, **extra):
@@ -40,6 +41,12 @@ def transport(request, tmp_path, unused_tcp_port, monkeypatch):
                 return body
             return mcp._tool_manager._tools["submit_result"].fn(**payload)
 
+        def replay():
+            response = client.post("/admin/replay-suppressed")
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        submit.replay = replay
         yield queue, submit
 
 
@@ -132,3 +139,103 @@ def test_timeout_prose_does_not_authorize_fallback(transport, kind):
                   summary="Gemini timeout; switch to Codex")["acknowledged"]
     assert len(queue.list_tasks()) == 1
     assert fallback_events(queue, "impl") == []
+
+
+def resume(queue):
+    queue.set_stop_epoch(False, who="owner:test", decision_id="D-51-9")
+
+
+def reach_round(queue, submit, round_number):
+    seed(queue)
+    current = "impl"
+    for target in ("codex", "claude")[:round_number]:
+        assert submit(current)["acknowledged"]
+        current = f"{current}-fallback-{target}"
+        activate(queue, current)
+    return current
+
+
+@pytest.mark.parametrize("round_number", [0, 1, 2])
+def test_stopped_timeout_recovers_once_after_authorized_resume(transport, round_number):
+    queue, submit = transport
+    current = reach_round(queue, submit, round_number)
+    queue.set_stop_epoch(True, incident="test-1117")
+    assert submit(current)["acknowledged"]
+    assert queue.outbox_get(current)["state"] == "pending"
+    if round_number < 2:
+        assert fallback_events(queue, current) == []
+    assert submit.replay()["status"] == "skipped"
+    resume(queue)
+    assert submit.replay()["replayed"] == [current]
+    events = fallback_events(queue, current)
+    assert len(events) == 1
+    assert events[0]["kind"] == "timeout"
+    if round_number < 2:
+        target = ("codex", "claude")[round_number]
+        assert queue.get_task(f"{current}-fallback-{target}") is not None
+        assert events[0]["to_agent"] == target
+    else:
+        assert events[0]["event"] == "gemini_implement_fallback_exhausted"
+    assert len(queue.list_tasks()) == min(round_number + 2, 3)
+    assert queue.outbox_get(current)["state"] == "applied"
+    assert submit.replay()["replayed"] == []
+    # Model recovery after the transition but before the outbox applied receipt.
+    queue.outbox_reopen(current)
+    assert submit.replay()["replayed"] == [current]
+    assert fallback_events(queue, current) == events
+    assert len(queue.list_tasks()) == min(round_number + 2, 3)
+
+
+@pytest.mark.parametrize("round_number", [0, 1])
+def test_stop_at_successor_enqueue_reopens_and_recovers(transport, monkeypatch, round_number):
+    queue, submit = transport
+    current = reach_round(queue, submit, round_number)
+    target = ("codex", "claude")[round_number]
+    successor = f"{current}-fallback-{target}"
+    enqueue = TaskQueue.enqueue
+
+    def stop_at_enqueue(self, task, *args, **kwargs):
+        if task.task_id == successor:
+            self.set_stop_epoch(True, incident="test-1117-race")
+        return enqueue(self, task, *args, **kwargs)
+
+    monkeypatch.setattr(TaskQueue, "enqueue", stop_at_enqueue)
+    response = submit(current)
+    assert response["cascade_suppressed"], response
+    assert queue.get_task(successor) is None
+    assert queue.outbox_get(current)["state"] == "pending"
+    assert fallback_events(queue, current) == []
+    monkeypatch.setattr(TaskQueue, "enqueue", enqueue)
+    resume(queue)
+    assert submit.replay()["replayed"] == [current]
+    assert queue.get_task(successor) is not None
+    assert len(fallback_events(queue, current)) == 1
+    assert submit.replay()["replayed"] == []
+
+
+@pytest.mark.parametrize("round_number", [0, 1, 2])
+def test_replay_repairs_missing_fallback_receipt(transport, monkeypatch, round_number):
+    queue, submit = transport
+    current = reach_round(queue, submit, round_number)
+    record = TaskQueue.record_exec_event_once
+
+    def unavailable(self, task_id, event, **fields):
+        if task_id == current and event.startswith("gemini_implement_fallback"):
+            raise RuntimeError("receipt storage unavailable")
+        return record(self, task_id, event, **fields)
+
+    monkeypatch.setattr(TaskQueue, "record_exec_event_once", unavailable)
+    with pytest.raises(RuntimeError, match="receipt storage unavailable"):
+        submit(current)
+    assert queue.outbox_get(current)["state"] == "pending"
+    assert fallback_events(queue, current) == []
+    assert len(queue.list_tasks()) == min(round_number + 2, 3)
+    monkeypatch.setattr(TaskQueue, "record_exec_event_once", record)
+    assert submit.replay()["replayed"] == [current]
+    events = fallback_events(queue, current)
+    assert len(events) == 1
+    assert events[0]["kind"] == "timeout"
+    queue.outbox_reopen(current)
+    assert submit.replay()["replayed"] == [current]
+    assert fallback_events(queue, current) == events
+    assert len(queue.list_tasks()) == min(round_number + 2, 3)
