@@ -46,6 +46,28 @@ def transport(request, tmp_path, unused_tcp_port, monkeypatch):
             assert response.status_code == 200, response.text
             return response.json()
 
+        def fresh_app():
+            return create_app(db_path=db, state_path=str(state), project="athena",
+                              port=unused_tcp_port, watchdog_disabled=True,
+                              anomaly_disabled=True)
+
+        def fresh_submit(task_id):
+            payload = dict(task_id=task_id, status="timed_out", summary="worker ended",
+                           error_info={"kind": "timeout"})
+            if request.param == "mcp":
+                fresh_mcp = build_mcp_server(db)
+                return fresh_mcp._tool_manager._tools["submit_result"].fn(**payload)
+            # Fresh app and client in the child, without inherited client threads.
+            with TestClient(fresh_app()) as fresh_client:
+                return fresh_client.post(f"/tasks/{task_id}/result",
+                        headers={"X-Agent-Crew-Project": "athena"}, json=payload)
+
+        def fresh_replay():
+            with TestClient(fresh_app()) as fresh_client:
+                return fresh_client.post("/admin/replay-suppressed").json()
+
+        submit.fresh_submit = fresh_submit
+        submit.fresh_replay = fresh_replay
         submit.replay = replay
         yield queue, submit
 
@@ -76,6 +98,7 @@ def test_timeout_chain_and_duplicate_results(transport):
         response = submit(current)
         assert response["acknowledged"], response
         assert queue.get_task(current).status == "timed_out"
+        assert queue.outbox_get(current)["state"] == "applied"
         events = fallback_events(queue, current)
         assert len(events) == 1
         assert events[0]["kind"] == "timeout"
@@ -106,6 +129,7 @@ def test_ordinary_timeout_has_no_successor(transport, agent):
     assert queue.get_task("impl").status == "timed_out"
     assert len(queue.list_tasks()) == 1
     assert fallback_events(queue, "impl") == []
+    assert queue.outbox_get("impl")["state"] == "applied"
 
 
 def test_timeout_does_not_override_completed(transport):
@@ -214,7 +238,7 @@ def test_stop_at_successor_enqueue_reopens_and_recovers(transport, monkeypatch, 
 
 
 @pytest.mark.parametrize("round_number", [0, 1, 2])
-def test_replay_repairs_missing_fallback_receipt(transport, monkeypatch, round_number):
+def test_receipt_exception_reopens_outbox(transport, monkeypatch, round_number):
     queue, submit = transport
     current = reach_round(queue, submit, round_number)
     record = TaskQueue.record_exec_event_once
@@ -239,3 +263,72 @@ def test_replay_repairs_missing_fallback_receipt(transport, monkeypatch, round_n
     assert submit.replay()["replayed"] == [current]
     assert fallback_events(queue, current) == events
     assert len(queue.list_tasks()) == min(round_number + 2, 3)
+
+
+@pytest.mark.parametrize("round_number", [0, 1, 2])
+@pytest.mark.parametrize("boundary", ["result_commit", "before_receipt"])
+def test_process_death_recovers_timeout(transport, round_number, boundary):
+    """os._exit bypasses exception cleanup; recovery opens a fresh server/queue."""
+    import multiprocessing
+    import os
+
+    queue, submit = transport
+    current = reach_round(queue, submit, round_number)
+    original_submit = TaskQueue.submit_result
+    original_record = TaskQueue.record_exec_event_once
+
+    def crash_after_result(self, task_id, result, **kwargs):
+        outcome = original_submit(self, task_id, result, **kwargs)
+        if task_id == current:
+            os._exit(71)
+        return outcome
+
+    def crash_before_receipt(self, task_id, event, **fields):
+        if task_id == current and event.startswith("gemini_implement_fallback"):
+            os._exit(72)
+        return original_record(self, task_id, event, **fields)
+
+    def worker():
+        if boundary == "result_commit":
+            TaskQueue.submit_result = crash_after_result
+        else:
+            TaskQueue.record_exec_event_once = crash_before_receipt
+        submit.fresh_submit(current)
+
+    process = multiprocessing.get_context("fork").Process(target=worker)
+    process.start()
+    process.join(25)
+    if process.is_alive():
+        process.kill()
+        process.join()
+        pytest.fail("crash worker did not reach boundary")
+    assert process.exitcode == (71 if boundary == "result_commit" else 72)
+    fresh = TaskQueue(queue._db_path, runtime_authority=granting_authority())
+    assert fresh.get_task(current).status == "timed_out"
+    assert fresh.outbox_get(current)["state"] == "pending"
+    assert fallback_events(fresh, current) == []
+    expected_before = round_number + 1
+    if boundary == "before_receipt" and round_number < 2:
+        expected_before += 1
+    assert len(fresh.list_tasks()) == expected_before
+    assert submit(current)["late_result"]
+    assert fallback_events(fresh, current) == []
+    fresh.set_stop_epoch(True, incident="crash-recovery-stop")
+    assert submit.fresh_replay()["status"] == "skipped"
+    assert fresh.outbox_get(current)["state"] == "pending"
+    assert len(fresh.list_tasks()) == expected_before
+    resume(fresh)
+    # Startup drains the obligation before the explicit replay request.
+    assert submit.fresh_replay()["replayed"] == []
+    events = fallback_events(fresh, current)
+    assert len(events) == 1
+    assert events[0]["kind"] == "timeout"
+    assert events[0]["event"] == (
+        "gemini_implement_fallback_exhausted" if round_number == 2
+        else "gemini_implement_fallback")
+    assert len(fresh.list_tasks()) == min(round_number + 2, 3)
+    assert fresh.outbox_get(current)["state"] == "applied"
+    assert submit.fresh_replay()["replayed"] == []
+    assert submit.fresh_replay()["replayed"] == []
+    assert fallback_events(fresh, current) == events
+    assert len(fresh.list_tasks()) == min(round_number + 2, 3)

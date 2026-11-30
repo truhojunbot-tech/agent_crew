@@ -8900,17 +8900,21 @@ def create_app(
             _lineage_end_notice(task_id)
             return {"status": "ok", "held": "pr_number_mismatch",
                     "requested_pr": _requested, "reported_pr": _reported}
-        # #314 §3/§4 STOP: result는 이미 persist(marked done)돼 lineage/audit 보존됨.
-        # 억제 판단은 queue.submit_result가 result 저장과 **같은 원자 txn**에서 확정해 cascade_outbox에
-        # 기록했다(state='pending' → 억제 / 'applied' → 라이브 처리). 서버는 pause를 재확인하지 않고
-        # 그 원자 결정(outbox state)만 신뢰한다 → 재확인 divergence 제거. outbox row 자체가 durable
-        # suppression 기록이며(§3, result 저장과 원자적), 재개 후 executor(replay endpoint)가 drain한다.
-        # fail-closed: outbox 조회 불가/부재는 억제로 간주.
+        # The result and outbox committed together. Pending normally suppresses
+        # the cascade; #1117 timeouts also use it as a durable live obligation.
+        # Those may run while ACTIVE and acknowledge only after both writes.
+        # Missing/unreadable outbox remains fail-closed.
         try:
             _ob = q().outbox_get(task_id)
         except Exception:
             _ob = None
         _suppressed = (_ob is None) or (_ob.get("state") == "pending")
+        if _ob is not None and _ob.get("state") == "pending":
+            from agent_crew.pipeline import timed_out_fallback_obligation
+            if timed_out_fallback_obligation(q(), task_id, result):
+                # Pending now also represents a live timeout obligation. STOP
+                # still forbids execution; enqueue independently enforces races.
+                _suppressed = q().get_runtime_state()["state"] != "ACTIVE"
         if _suppressed:
             _pepoch = (_ob or {}).get("stop_epoch")
             logger.warning(f"POST /tasks/{task_id}/result: [PAUSE-SUPPRESSED] cascade 억제됨 "

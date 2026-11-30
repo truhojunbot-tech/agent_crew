@@ -6312,9 +6312,9 @@ class TaskQueue:
                         f"completed_at={now} < started_at={started_at}"
                     )
             # #314 §3: result 저장과 **같은 txn**에 cascade_outbox 원자 insert(같은 write-lock).
-            # state는 이 시점 STOP에 따라 원자적으로 결정된다:
-            #   paused  → 'pending'  (억제됨 — pause-aware executor(§4)가 재개 후 drain)
-            #   unpaused→ 'applied'  (라이브 cascade가 동기 처리 — 부팅 executor가 재실행 안 함)
+            # STOP-suppressed results and eligible #1117 timeouts stay pending.
+            # Other live cascades retain their existing applied-on-result policy.
+            # Timeout acknowledgement follows the durable successor AND receipt.
             # 이로써 "result 저장→crash→suppression 기록 전 continuation 유실"(B3-b)이 제거되고,
             # 서버는 outbox state만 보면 되어 pause 재확인 divergence가 사라진다.
             # INSERT OR IGNORE: 이미 있으면(replay 재호출) 기존 state 보존(pending/applied 안 뒤집음).
@@ -6325,12 +6325,17 @@ class TaskQueue:
             _suppressed = _state != "ACTIVE"
             self._last_cascade_suppressed = _suppressed
             self._last_stop_epoch = int(_stop["epoch"])
+            # #1117: commit the timeout obligation with the accepted result.
+            # A process death must not depend on exception cleanup to reopen it.
+            # Classification reads immutable chain provenance; it does not write.
+            from agent_crew.pipeline import timed_out_fallback_obligation
+            _timeout_obligation = timed_out_fallback_obligation(self, task_id, result)
             conn.execute(
                 "INSERT OR IGNORE INTO cascade_outbox "
                 "(parent_task_id, task_type, result_json, stop_epoch, state, created_at, updated_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (task_id, task_type, _result_to_json(result), int(_stop["epoch"]),
-                 "pending" if _suppressed else "applied", now, now))
+                 "pending" if _suppressed or _timeout_obligation else "applied", now, now))
             if result_gate is not None:
                 # §3: the result is recorded, so the receipt is CONSUMED — the
                 # terminal state that makes P4's replay refusal a fact. In the

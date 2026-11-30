@@ -27,6 +27,7 @@ import sqlite3
 import json
 import subprocess
 import time
+import uuid
 from datetime import datetime, timezone
 from dataclasses import dataclass, replace
 from typing import Optional
@@ -3399,6 +3400,32 @@ def is_gemini_fallback_round(queue, task: TaskRequest) -> bool:
     return gemini_fallback_chain_position(queue, task) is not None
 
 
+def timed_out_fallback_obligation(queue, task_id: str, result: TaskResult) -> bool:
+    """Whether this result owes the bounded #1117 durable continuation."""
+    if result.status != "timed_out":
+        return False
+    if not gemini_allowed_for_project(queue.queue_project):
+        return False
+    if "gemini" not in role_policy(project=queue.queue_project)["implementer"]:
+        return False
+    if failure_kind(result.error_info) not in {
+            FailureKind.PROVIDER_LIMIT.value, FailureKind.TIMEOUT.value}:
+        return False
+    task = queue.get_task(task_id)
+    return (task is not None and task.task_type == "implement"
+            and gemini_fallback_chain_position(queue, task) is not None)
+
+
+def _ack_timeout_fallback(queue, task_id: str, result: TaskResult,
+                          suppress_side_effects: bool) -> None:
+    # Live processing leaves pending until BOTH writes have committed. Use the
+    # existing lease/CAS contract to acknowledge; replay owns its own lease.
+    if result.status == "timed_out" and not suppress_side_effects:
+        owner = f"timeout-fallback-{uuid.uuid4().hex}"
+        if queue.outbox_claim(task_id, owner):
+            queue.outbox_mark_applied(task_id, owner)
+
+
 def auto_fallback_failed_task(
     queue: TaskQueue,
     task_id: str,
@@ -3433,6 +3460,9 @@ def auto_fallback_failed_task(
     family = gemini_fallback_chain_position(queue, task)
     if family is None:
         return False
+    if result.status == "timed_out" and queue.get_runtime_state()["state"] != "ACTIVE":
+        queue.outbox_reopen(task_id)
+        raise PausedError("runtime STOP: timeout fallback obligation remains pending")
     target = _GEMINI_CHAIN_NEXT.get(family)
     if target is None:
         try:
@@ -3440,6 +3470,7 @@ def auto_fallback_failed_task(
         except Exception:
             queue.outbox_reopen(task_id)
             raise
+        _ack_timeout_fallback(queue, task_id, result, suppress_side_effects)
         return True  # handled: do not restart the same-role retry loop
     successor_id = f"{task_id}-fallback-{target}"
     context = dict(ctx)
@@ -3465,8 +3496,9 @@ def auto_fallback_failed_task(
                                      kind=kind, from_agent=family, to_agent=target,
                                      successor_task_id=successor_id)
     except Exception:
-        # In particular, STOP may win after the result was stored as applied.
-        # Both transports rely on the shared hook to preserve recovery work.
+        # STOP or a storage refusal must leave recovery work for both transports.
+        # Eligible timeouts were already pending before this hook ran.
         queue.outbox_reopen(task_id)
         raise
+    _ack_timeout_fallback(queue, task_id, result, suppress_side_effects)
     return True
