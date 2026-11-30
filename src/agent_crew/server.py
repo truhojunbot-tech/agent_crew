@@ -6857,10 +6857,14 @@ def create_app(
                         if task is None and not _worker_roles:
                             # Checkout-only workers can take explicit review
                             # overrides. Local code agents can also take a
-                            # cloud-cap implement fallback; Gemini remains
-                            # excluded from general implement/test work.
+                            # cloud-cap implement fallback. Gemini takes an
+                            # implement override only where the role policy
+                            # allows it (Athena, #1102); never test work.
                             _override_types = (["implement", "review"]
                                                if provider_family(worker) in ("codex", "claude")
+                                               or role_policy_refusal(
+                                                   "implementer", worker,
+                                                   _server_identity()["project"]) is None
                                                else ["review"])
                             for _override_type in _override_types:
                                 task = q().dequeue(agent=worker, claimed_via="dispatcher",

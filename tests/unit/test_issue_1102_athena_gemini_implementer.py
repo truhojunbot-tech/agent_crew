@@ -358,3 +358,108 @@ def test_mcp_anonymous_pull_still_refused_on_athena(tmp_path):
     payload = _mcp_get_next(db, role="coder")
     assert "role_policy" in payload["dispatch_refused"]
     assert queue.get_task_status("impl-pull-1102") == "pending"
+
+
+# --- production dispatcher selector (review c7285928003) --------------------
+
+def _loop_claims(tmp_path, monkeypatch, project, rows, *, stopped=False, wait_for=()):
+    """Run the real dispatcher loop and record (worker, task_id) for each claim.
+
+    Codex default implementer, claude reviewer, script tester; gemini is a
+    checkout-only worker, the shape the Athena crew runs.
+    """
+    import time as _time
+
+    base = tmp_path / project
+    base.mkdir()
+    worktrees = {}
+    for agent in ("codex", "claude", "gemini"):
+        (tmp_path / agent).mkdir()
+        worktrees[agent] = str(tmp_path / agent)
+    state = base / "state.json"
+    state.write_text(json.dumps({"project": project, "role_agents": ROLES,
+                                 "worktrees": worktrees}))
+    db = str(base / "tasks.db")
+    queue = TaskQueue(db)
+    for row in rows:
+        queue.enqueue(row)
+    if stopped:
+        queue.set_stop_epoch(True, incident="issue-1102-test")
+
+    claims = []
+    original = TaskQueue.dequeue
+
+    def observe(self, *args, **kwargs):
+        task = original(self, *args, **kwargs)
+        if task is not None:
+            claims.append((kwargs.get("agent"), task.task_id))
+        return task
+
+    async def no_spawn(*_cmd, **_kwargs):
+        raise RuntimeError("unit test: no provider process")
+
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "1")
+    monkeypatch.setenv("AGENT_CREW_DISPATCH_INTERVAL", "0.01")
+    monkeypatch.setenv("AGENT_CREW_WORKTREE_SYNC_DISABLED", "1")
+    monkeypatch.setattr(TaskQueue, "dequeue", observe)
+    monkeypatch.setattr(server.asyncio, "create_subprocess_exec", no_spawn)
+    app = server.create_app(db, state_path=str(state), pane_map={}, project=project,
+                            watchdog_disabled=True, anomaly_disabled=True,
+                            identity_required=False)
+    with TestClient(app):
+        deadline = _time.monotonic() + 3.0
+        while _time.monotonic() < deadline:
+            if all(tid in {c[1] for c in claims} for tid in wait_for):
+                break
+            _time.sleep(0.02)
+        _time.sleep(0.2)  # a few more ticks: nothing else may be claimed
+    return claims, queue
+
+
+def _row(task_id, task_type="implement", **context):
+    extra = {}
+    if task_type in ("review", "test"):
+        extra = {"pr_number": 1102}
+        context.setdefault("reviewed_sha", "a" * 40)
+    return TaskRequest(task_id=task_id, task_type=task_type, description=task_id,
+                       branch=f"agent/{task_id}", project=None,
+                       context={"risk_tier": 1, **context}, **extra)
+
+
+def test_athena_dispatcher_selects_gemini_bound_implement(tmp_path, monkeypatch):
+    rows = [_row("impl-unbound"), _row("impl-gemini", agent_override="gemini")]
+    claims, _queue = _loop_claims(tmp_path, monkeypatch, "athena", rows,
+                                  wait_for=("impl-unbound", "impl-gemini"))
+    assert ("gemini", "impl-gemini") in claims
+    assert ("codex", "impl-unbound") in claims
+    assert ("gemini", "impl-unbound") not in claims
+
+
+def test_athena_dispatcher_gemini_never_claims_test_or_own_review(tmp_path, monkeypatch):
+    rows = [_row("test-gemini", "test", agent_override="gemini"),
+            _row("review-self", "review", agent_override="gemini",
+                 implementer_agent="gemini")]
+    claims, queue = _loop_claims(tmp_path, monkeypatch, "athena", rows)
+    assert not [c for c in claims if c[0] == "gemini"]
+    assert queue.get_task_status("test-gemini") == "pending"
+
+
+def test_athena_dispatcher_stop_blocks_gemini_claim(tmp_path, monkeypatch):
+    rows = [_row("impl-gemini", agent_override="gemini")]
+    claims, queue = _loop_claims(tmp_path, monkeypatch, "athena", rows, stopped=True)
+    assert claims == []
+    assert queue.get_task_status("impl-gemini") == "pending"
+
+
+@pytest.mark.parametrize("project", NON_ATHENA)
+def test_non_athena_dispatcher_gemini_claims_no_implement(tmp_path, monkeypatch, project):
+    base = tmp_path / "probe" / project
+    base.mkdir(parents=True)
+    (base / "state.json").write_text(json.dumps({"project": project}))
+    with pytest.raises(RoleResolutionError) as exc:
+        TaskQueue(str(base / "tasks.db")).enqueue(_row("impl-gemini", agent_override="gemini"))
+    assert exc.value.reason == GEMINI_ATHENA_ONLY
+    claims, _queue = _loop_claims(tmp_path, monkeypatch, project, [_row("impl-unbound")],
+                                  wait_for=("impl-unbound",))
+    assert ("codex", "impl-unbound") in claims
+    assert not [c for c in claims if c[0] == "gemini"]
