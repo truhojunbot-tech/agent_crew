@@ -54,7 +54,9 @@ def response_telemetry(provider: str, response: object) -> TaskTelemetry:
                              reasoning_tokens=_token(usage.get("reasoning_output_tokens")),
                              context_window_tokens=_span(uncached, write, read))
     if provider in {"gemini", "agy"}:
-        if response.get("event") == "result":
+        if "event" in response:
+            if response.get("event") != "result":
+                return TaskTelemetry()
             response = _mapping(response.get("result"))
         result = _mapping(response.get("response")) or response
         usage = _mapping(result.get("usageMetadata")) or _mapping(result.get("usage_metadata"))
@@ -77,6 +79,8 @@ def response_log_telemetry(provider: str, text: str) -> TaskTelemetry:
     final_values: dict[str, int | None] = {}
     peak_context_window = None
     saw_terminal_claude_result = False
+    saw_agy_stream = False
+    agy_terminal_usage = TaskTelemetry()
     seen: set[str] = set()
     model = session = None
     for line in text.splitlines():
@@ -85,6 +89,13 @@ def response_log_telemetry(provider: str, text: str) -> TaskTelemetry:
         except (TypeError, ValueError):
             continue
         if not isinstance(record, dict):
+            continue
+        if provider in {"gemini", "agy"} and "event" in record:
+            saw_agy_stream = True
+            if record.get("event") == "result":
+                # Terminal usage is a total, never a delta to add to progress.
+                # Replace even with unknowns when the final result lacks usage.
+                agy_terminal_usage = response_telemetry(provider, record)
             continue
         is_terminal_claude_result = provider == "claude" and record.get("type") == "result"
         saw_terminal_claude_result = saw_terminal_claude_result or is_terminal_claude_result
@@ -110,6 +121,8 @@ def response_log_telemetry(provider: str, text: str) -> TaskTelemetry:
                     totals[field] = (totals[field] or 0) + value
         model = item.model or model
         session = item.provider_session_id or session
+    if saw_agy_stream:
+        return agy_terminal_usage
     totals.update(final_values)
     if provider != "codex":
         totals["context_window_tokens"] = peak_context_window

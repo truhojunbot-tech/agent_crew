@@ -146,7 +146,10 @@ def classify_provider_record(agent: str, record: dict, *,
     if not isinstance(record, dict):
         return None
     # AGY stream-json wraps its former terminal JSON record in a result event.
-    if agent in {"gemini", "agy"} and record.get("event") == "result":
+    if agent in {"gemini", "agy"} and "event" in record:
+        # Progress fields describe a step, not the outcome of the invocation.
+        if record.get("event") != "result":
+            return None
         record = record.get("result")
         if not isinstance(record, dict):
             return None

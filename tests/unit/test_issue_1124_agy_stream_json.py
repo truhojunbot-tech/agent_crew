@@ -95,3 +95,81 @@ def test_fake_agy_activity_and_silence(tmp_path, monkeypatch, active):
         assert json.loads(log.read_text().splitlines()[-1])["result"]["num_turns"] == 1
     else:
         assert age >= 0.5
+
+
+@pytest.mark.parametrize("agent", ["gemini", "agy"])
+@pytest.mark.parametrize("terminal,expected", [
+    ({"status": "SUCCESS", "num_turns": 1}, None),
+    ({"status": "ERROR", "num_turns": 0, "error": "invalid model selection: bad"},
+     "config_error"),
+])
+@pytest.mark.parametrize("progress", [
+    {"event": "step_update", "status": "ERROR", "error": "tool step failed"},
+    {"event": "step_update", "status": "RESOURCE_EXHAUSTED", "error_code": 429},
+])
+def test_progress_has_no_failure_authority(tmp_path, agent, terminal, expected, progress):
+    assert classify_provider_record(agent, progress) is None
+    log = tmp_path / "mixed.log"
+    log.write_text("\n".join(map(json.dumps, [
+        {"event": "init"}, progress, {"event": "result", "result": terminal},
+    ])))
+    failure = provider_failure_from_log(str(log), agent=agent)
+    assert (failure["kind"] if failure else None) == expected
+
+
+@pytest.mark.parametrize("agent", ["gemini", "agy"])
+def test_standalone_quota_envelope_remains_authoritative(tmp_path, agent):
+    log = tmp_path / "mixed.log"
+    log.write_text(
+        'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"retry_after":30}\n'
+        '{"event":"step_update","status":"ERROR"}\n'
+        '{"event":"result","result":{"status":"SUCCESS","num_turns":1}}\n'
+    )
+    failure = provider_failure_from_log(str(log), agent=agent, failed_at=1000)
+    assert failure == {"kind": "provider_limit", "provider_code": "resource_exhausted",
+                       "retry_after": 30, "retry_at": 1030}
+
+
+@pytest.mark.parametrize("agent", ["gemini", "agy"])
+@pytest.mark.parametrize("terminal_usage", [
+    {"usageMetadata": {"candidatesTokenCount": 15}},
+    {},
+])
+def test_terminal_usage_is_authoritative(agent, terminal_usage):
+    from agent_crew.telemetry_response import response_telemetry
+
+    terminal = {"status": "SUCCESS", "num_turns": 1, **terminal_usage}
+    progress = {"event": "step_update", "usageMetadata": {"candidatesTokenCount": 15}}
+    assert response_telemetry(agent, progress).output_tokens is None
+    text = "\n".join(map(json.dumps, [
+        {"event": "init"}, progress,
+        {"event": "result", "result": terminal},
+    ]))
+    assert response_log_telemetry(agent, text) == response_log_telemetry(agent, json.dumps(terminal))
+
+
+@pytest.mark.parametrize("agent", ["gemini", "agy"])
+def test_last_terminal_usage_replaces_prior_samples(agent):
+    text = "\n".join(json.dumps({"event": "result", "result": record}) for record in [
+        {"usageMetadata": {"candidatesTokenCount": 15}},
+        {"status": "SUCCESS", "num_turns": 1},
+    ])
+    assert response_log_telemetry(agent, text).output_tokens is None
+
+
+@pytest.mark.parametrize("agent", ["gemini", "agy"])
+def test_observed_agy_usage_remains_unknown_with_legacy_parity(agent):
+    from pathlib import Path
+    from agent_crew.telemetry import TaskTelemetry
+
+    fixture = Path(__file__).parents[1] / "fixtures" / "agy_terminal_usage.json"
+    terminal = json.loads(fixture.read_text())
+    # The observed native usage schema has no verified mapping in this adapter.
+    # Do not reinterpret input_tokens as uncached input or total as context.
+    assert response_log_telemetry(agent, json.dumps(terminal)) == TaskTelemetry()
+    mixed = "\n".join(map(json.dumps, [
+        {"event": "init"},
+        {"event": "step_update", "usageMetadata": {"candidatesTokenCount": 15}},
+        {"event": "result", "result": terminal},
+    ]))
+    assert response_log_telemetry(agent, mixed) == TaskTelemetry()
