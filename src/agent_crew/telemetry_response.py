@@ -53,7 +53,9 @@ def response_telemetry(provider: str, response: object) -> TaskTelemetry:
                              cache_read_tokens=read, output_tokens=_token(usage.get("output_tokens")),
                              reasoning_tokens=_token(usage.get("reasoning_output_tokens")),
                              context_window_tokens=_span(uncached, write, read))
-    if provider == "gemini":
+    if provider in {"gemini", "agy"}:
+        if response.get("event") == "result":
+            response = _mapping(response.get("result"))
         result = _mapping(response.get("response")) or response
         usage = _mapping(result.get("usageMetadata")) or _mapping(result.get("usage_metadata"))
         raw, read = _token(usage.get("promptTokenCount")), _token(usage.get("cachedContentTokenCount"))

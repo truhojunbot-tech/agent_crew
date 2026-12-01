@@ -89,6 +89,8 @@ def test_two_agy_dispatches_start_fresh_and_bind_distinct_conversations(
     assert len(commands) == 2
     assert all(command[0] == "agy" and "--continue" not in command
                and "--resume" not in command for command in commands)
+    assert all(command[command.index("--output-format") + 1] == "stream-json"
+               for command in commands)
     assert identities[0]["context_id"] != identities[1]["context_id"]
     assert [item["provider_session_id"] for item in identities] == ["conv-1", "conv-2"]
     assert [item["context_policy"] for item in identities] == ["fresh", "fresh"]

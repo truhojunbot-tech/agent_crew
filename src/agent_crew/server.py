@@ -6155,9 +6155,8 @@ def create_app(
             # (`agy`), now ships a CPU-compat build (1.0.10+) that runs on
             # this host. Switch the dispatched binary accordingly:
             #   `gemini --resume latest --yolo`  →  `agy --dangerously-skip-permissions`
-            #   `--output-format stream-json` has no equivalent — agy prints
-            #   plain stdout, which the dispatcher captures into the log file
-            #   the same way.
+            # Stream NDJSON progress so a long turn grows the dispatch log
+            # and remains active under the existing idle timeout.
             # Pin a display name explicitly so kickoffs don't get routed to a
             # rotating default. Override via AGENT_CREW_GEMINI_MODEL; a bad
             # pin is classified as not-run if agy returns a zero-turn error.
@@ -6166,7 +6165,7 @@ def create_app(
             # drift apart — #202.)
             cmd = ["agy", "-p", message]
             cmd += ["--dangerously-skip-permissions", "--model", _known_model,
-                    "--output-format", "json"]
+                    "--output-format", "stream-json"]
         else:  # codex — resume last session for context continuity; falls back to fresh if none exists
             # #260: policy-aware for the same reason as claude above. Codex has
             # no per-worktree store to size — `~/.codex/sessions` is partitioned
