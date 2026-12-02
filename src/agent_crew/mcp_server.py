@@ -98,6 +98,7 @@ def build_mcp_server(
     db_path: str,
     *,
     name: str = "agent_crew",
+    enterprise_worker: Any = None,
 ) -> "FastMCP":
     """Construct a FastMCP server bound to the SQLite task DB at ``db_path``.
 
@@ -137,6 +138,8 @@ def build_mcp_server(
         queue has no work ready. Tasks transition to ``in_progress``
         atomically.
         """
+        if enterprise_worker is not None:
+            return enterprise_worker.claim(queue, agent, role)
         # Anonymous pulls retain the role-policy refusal, including when no
         # role was supplied; they never attempt provider-name resolution.
         anonymous = anonymous_pull_refusal(role, agent)
@@ -190,6 +193,8 @@ def build_mcp_server(
     @mcp.tool()
     def get_next_discuss_task(agent: str) -> Optional[dict[str, Any]]:
         """Discussion-channel variant — fan-out queue keyed on agent."""
+        if enterprise_worker is not None:
+            return None
         task = queue.dequeue_discuss_for_agent(agent, claimed_via="mcp")
         if task is None:
             return None
@@ -269,6 +274,8 @@ def build_mcp_server(
             )
         except (ValueError, TypeError) as e:
             return {"acknowledged": False, "error": str(e)}
+        if enterprise_worker is not None:
+            return enterprise_worker.submit(queue, result)
         # #268: cross-check the PR this result names against the one its task
         # was dispatched for, before the row is written — same gate as the HTTP
         # transport, because a guard on one transport is a guard an agent walks
@@ -478,6 +485,8 @@ def build_mcp_server(
     def bump_activity(task_id: str) -> dict[str, Any]:
         """Heartbeat — update last_activity_at so the watchdog stays quiet
         while the agent is making slow but real progress."""
+        if enterprise_worker is not None and not enterprise_worker.owns(task_id):
+            return {"acknowledged": False, "error": "task outside worker binding"}
         try:
             queue.bump_activity(task_id)
         except Exception as e:
@@ -487,6 +496,8 @@ def build_mcp_server(
     @mcp.tool()
     def get_task(task_id: str) -> Optional[dict[str, Any]]:
         """Look up a task by ID. Returns None if unknown."""
+        if enterprise_worker is not None:
+            return enterprise_worker.get_task(queue, task_id)
         task = queue.get_task(task_id)
         return _task_to_dict(task) if task is not None else None
 
@@ -496,6 +507,9 @@ def build_mcp_server(
         (``implementer | reviewer | tester``)."""
         from agent_crew.queue import _ROLE_TO_TYPE
 
+        if enterprise_worker is not None:
+            task = enterprise_worker.get_task(queue, enterprise_worker.task_id)
+            return [task] if task and task.get("status") == "pending" else []
         tasks = queue.list_tasks(status="pending")
         if role:
             wanted = _ROLE_TO_TYPE.get(role)
@@ -508,6 +522,8 @@ def build_mcp_server(
     def cancel_task(task_id: str) -> dict[str, Any]:
         """Cancel a task. Idempotent — succeeds even if the task is already
         completed or unknown (the underlying queue tolerates both)."""
+        if enterprise_worker is not None:
+            return {"acknowledged": False, "error": "operator-only cancellation"}
         try:
             queue.cancel(task_id)
         except Exception as e:

@@ -14,10 +14,12 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+enterprise = ["mcp>=1.8,<2", "pytest"]
 memory-hybrid = ["numpy", "onnxruntime", "tokenizers"]
 
 [project.scripts]
 crew = "agent_crew.cli:crew"
+crew-enterprise = "agent_crew.enterprise:main"
 crew-log-viewer = "agent_crew.log_viewer:main"
 
 [tool.setuptools.packages.find]

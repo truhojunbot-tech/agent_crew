@@ -5744,6 +5744,7 @@ class TaskQueue:
         skip_deferred: bool = False, role_to_agent: Optional[Mapping[str, str]] = None,
         override_task_type: Optional[str] = None,
         independent_review_only: bool = False,
+        only_task_id: Optional[str] = None,
     ) -> Optional[TaskRequest]:
         """Atomically dequeue the next pending task for ``agent`` / ``role``.
 
@@ -5810,6 +5811,12 @@ class TaskQueue:
                 return None
             row = None
             skipped = set(skip_task_ids or ())
+            # An explicitly bound local worker may claim only its assigned row.
+            # Resolve the exclusion inside the existing BEGIN IMMEDIATE lock.
+            if only_task_id is not None:
+                skipped.update(tid for (tid,) in conn.execute(
+                    "SELECT task_id FROM tasks WHERE status = 'pending' AND task_id <> ?",
+                    (only_task_id,)))
             if agent:
                 family = provider_family(agent)
                 skipped.update(
