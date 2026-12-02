@@ -145,7 +145,7 @@ def project_path(root, name):
     return Path(root).expanduser().resolve() / safe_name(name)
 
 
-def register(root, name, repo, base, test_argv, endpoint):
+def register(root, name, repo, base, test_argv, endpoint, share_test_output=False):
     path = project_path(root, name)
     if path.exists():
         raise Hold("project already registered; do not silently replace its identity")
@@ -165,7 +165,7 @@ def register(root, name, repo, base, test_argv, endpoint):
     (path / "jobs").mkdir(mode=0o700)
     write_json(path / "enterprise.json", {"name": name, "source": str(source) if source else None,
                "source_identity": identity, "base": base, "test_argv": test_argv,
-               "endpoint": approved, "schema": 1})
+               "endpoint": approved, "share_test_output": bool(share_test_output), "schema": 1})
     write_json(path / "state.json", {"project": name, "max_open_implement": 1,
                "role_agents": {"implementer": "claude", "reviewer": "claude", "tester": "script"}})
     return path
@@ -202,11 +202,14 @@ def prepare_job(project, config, instruction, criteria, priority):
             if any(line.startswith("160000 ") for line in entries.splitlines()):
                 raise Hold("submodule checkout requires explicit multi-repo registration; not supported in v1")
             clone = job / "work"
-            git(job, "clone", "--no-local", "--no-checkout", "--no-recurse-submodules",
-                "--", str(source), str(clone))
+            clone.mkdir()
+            # Fetch the exact object from the approved LOCAL path, even when the
+            # selected base exists only in refs/remotes rather than refs/heads.
+            # No configured remote, shared object store or source checkout mutation.
+            git(clone, "init")
+            git(clone, "fetch", "--no-tags", "--no-recurse-submodules", "--", str(source), pinned)
             branch = "crew/" + job_id
             git(clone, "checkout", "-b", branch, pinned)
-            git(clone, "remote", "remove", "origin")
             if git(clone, "remote").stdout.strip() or head(clone) != pinned:
                 raise Hold("isolated local checkout verification failed")
             spec.update(kind="code", base_commit=pinned, branch=branch)
@@ -300,8 +303,11 @@ def evidence_path(job, tid):
 class EnterpriseWorker:
     """A per-process MCP capability bound to a single persisted task and role."""
     def __init__(self, project, job, tid):
-        self.project, self.job, self.task_id = Path(project), Path(job), tid
+        self.project, self.job, self.task_id = Path(project).resolve(), Path(job).resolve(), tid
         self.spec = read_json(self.job / "spec.json")
+        if (self.job.parent != self.project / "jobs" or self.job.name != self.spec["id"]
+                or read_json(self.project / "state.json").get("project") != self.spec["project"]):
+            raise Hold("worker project/job mismatch")
         self.nonce = None
         self.claimed = False
 
@@ -313,7 +319,8 @@ class EnterpriseWorker:
         if task is None or task.project != self.spec["project"]:
             raise Hold("task project mismatch")
         ctx = task.context.get("enterprise", {})
-        if ctx.get("job") != self.spec["id"] or ctx.get("stage") not in ("implement", "review"):
+        if (ctx.get("job") != self.spec["id"] or ctx.get("stage") != task.task_type
+                or task.task_type not in ("implement", "review")):
             raise Hold("task not bound to this worker")
         cwd = Path(ctx["cwd"]).resolve()
         if cwd != Path.cwd().resolve() or not cwd.is_relative_to(self.job.resolve()):
@@ -338,6 +345,11 @@ class EnterpriseWorker:
                      lease_owner="mcp:claude", lease_seconds=claim_lease_seconds())
         self.claimed = True
         payload = asdict(claimed)
+        if ctx["kind"] == "code":
+            names = git(Path(ctx["cwd"]), "ls-files", "-z").stdout.split("\0")
+            names = [name for name in names if name]
+            payload["workspace_files"] = names[:2000]
+            payload["workspace_files_truncated"] = len(names) > 2000
         payload["dispatch_nonce"] = self.nonce
         return payload
 
@@ -427,6 +439,52 @@ def worker_command(project, job, task, config):
              "--allowedTools", *allowed, "--output-format", "json"], env)
 
 
+def launch_child(job, tid, command, cwd, env, timeout, *, append=True):
+    """Durably record a launch until the caller has reconciled its queue result."""
+    marker = job / "launch.json"
+    if marker.exists():
+        previous = read_json(marker)
+        if previous.get("task_id") != tid or previous.get("pid") is not None:
+            raise Hold("unreconciled worker launch")
+    write_json(marker, {"task_id": tid, "pid": None})
+    proc = None
+    log_path = job / (tid + ".log")
+    try:
+        with log_path.open("ab" if append else "wb") as log:
+            try:
+                proc = subprocess.Popen(command, cwd=cwd, env=env,
+                                        stdout=log, stderr=log, start_new_session=True)
+                write_json(marker, {"task_id": tid, "pid": proc.pid})
+                try:
+                    return proc.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    log.write(b"\nENTERPRISE TIMEOUT\n")
+                    return -1
+            except OSError:
+                log.write(b"\nENTERPRISE EXECUTABLE OR PROCESS ERROR\n")
+                if proc is None:
+                    return -1
+                raise
+    finally:
+        if proc is not None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+            for _ in range(30):
+                try:
+                    os.killpg(proc.pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.1)
+            else:
+                raise Hold("worker process group not confirmed stopped")
+        # Do not delete before a durable result or explicit recovery. A crash
+        # between process exit and queue submission remains reconcilable.
+        write_json(marker, {"task_id": tid, "pid": None, "known_stopped": True})
+
+
 def run_worker(queue, project, job, task, config, timeout):
     if task.status == "completed":
         return queue.get_result(task.task_id)
@@ -436,49 +494,14 @@ def run_worker(queue, project, job, task, config, timeout):
     if marker.exists():
         raise Hold("unreconciled worker launch; use recover after verifying worker stopped")
     command, env = worker_command(project, job, task, config)
-    write_json(marker, {"task_id": task.task_id, "pid": None})
-    proc = None
-    ended = False
-    try:
-        with (job / (task.task_id + ".log")).open("ab") as log:
-            proc = subprocess.Popen(command, cwd=task.context["enterprise"]["cwd"],
-                                    env=env, stdout=log, stderr=log, start_new_session=True)
-            write_json(marker, {"task_id": task.task_id, "pid": proc.pid})
-            try:
-                proc.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                os.killpg(proc.pid, signal.SIGKILL)
-                proc.wait()
-            finally:
-                # MCP descendants must not outlive the model invocation.
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                for _ in range(30):
-                    try:
-                        os.killpg(proc.pid, 0)
-                    except ProcessLookupError:
-                        ended = True
-                        break
-                    time.sleep(0.1)
-    except OSError:
-        if proc is None:
-            ended = True
-        raise
-    finally:
-        if ended:
-            marker.unlink(missing_ok=True)
-    if not ended:
-        raise Hold("worker process group not confirmed stopped")
+    code = launch_child(job, task.task_id, command, task.context["enterprise"]["cwd"],
+                        env, timeout)
     current = queue.get_task(task.task_id)
     if current.status == "in_progress":
-        # Do not auto retry or switch identity on quota/endpoint failure.
-        # Explicit recover can requeue after the operator inspects the log.
-        write_json(marker, {"task_id": task.task_id, "pid": None, "known_stopped": True})
         raise Hold("worker stopped without a result; recover after checking local log")
+    marker.unlink(missing_ok=True)
     if current.status != "completed":
-        raise Hold(f"worker did not complete: {current.status}; inspect local log")
+        raise Hold(f"worker did not complete: {current.status}, CLI exit={code}; inspect local log")
     return queue.get_result(task.task_id)
 
 
@@ -490,8 +513,14 @@ def run_test(queue, job, task, spec, config, timeout):
     cwd = Path(task.context["enterprise"]["cwd"])
     commit = task.context["enterprise"]["base"]
     require_no_remote(cwd)
-    if head(cwd) != commit:
+    if head(cwd) != commit or git(cwd, "diff", "HEAD", "--").stdout:
         raise Hold("test checkout drift")
+    marker = job / "launch.json"
+    if marker.exists():
+        raise Hold("unreconciled test launch")
+    # Persist before claiming: even an interruption between claim and spawn
+    # can be explicitly recovered, without a duplicate test process.
+    write_json(marker, {"task_id": task.task_id, "pid": None, "known_stopped": True})
     claim = queue.dequeue(agent="script", role="tester", claimed_via="api",
                           only_task_id=task.task_id)
     if claim is None or claim.task_id != task.task_id:
@@ -503,23 +532,8 @@ def run_test(queue, job, task, spec, config, timeout):
     # Test commands are operator-approved code. They are not an OS sandbox.
     env = {k: v for k, v in os.environ.items()
            if k in ("PATH", "HOME", "LANG", "LC_ALL", "USER", "TZ", "TERM")}
-    code = -1
-    with log_path.open("wb") as log:
-        try:
-            proc = subprocess.Popen(config["test_argv"], cwd=cwd, env=env,
-                                    stdout=log, stderr=log, start_new_session=True)
-            try:
-                code = proc.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                os.killpg(proc.pid, signal.SIGKILL)
-                proc.wait()
-            finally:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-        except OSError:
-            log.write(b"test executable unavailable\n")
+    code = launch_child(job, task.task_id, config["test_argv"], cwd, env, timeout, append=False)
+    require_no_remote(cwd)
     unchanged = head(cwd) == commit and not git(cwd, "diff", "HEAD", "--").stdout
     passed = code == 0 and unchanged
     proof = {"task": task.task_id, "stage": "test", "commit": commit,
@@ -532,6 +546,7 @@ def run_test(queue, job, task, spec, config, timeout):
     queue.submit_result(task.task_id, result, nonce=nonce, presenter="enterprise:script",
                         worker_entry=True, expected_status="in_progress")
     queue.merge_task_context(task.task_id, {"result_commit": commit, "result_branch": spec["branch"]})
+    marker.unlink()
     return result
 
 
@@ -578,8 +593,11 @@ def run_job(project, config, job_id, timeout):
             test = ensure_task(queue, job, spec, "test", round_no, commit, test_dir)
             result = run_test(queue, job, test, spec, config, timeout)
             test_proof = read_json(evidence_path(job, test.task_id))
-            if (test_proof.get("task") != test.task_id or test_proof.get("commit") != commit):
-                raise Hold("test proof not bound to reviewed commit")
+            log_path = job / (test.task_id + ".log")
+            if (test_proof.get("task") != test.task_id or test_proof.get("commit") != commit
+                    or not log_path.is_file()
+                    or hashlib.sha256(log_path.read_bytes()).hexdigest() != test_proof.get("log_sha256")):
+                raise Hold("test proof not bound to reviewed commit and actual log")
             if (result and result.status == "completed" and test_proof["exit_code"] == 0
                     and test_proof["tracked_tree_unchanged"]):
                 # Never push or merge. Export a local reviewable patch.
@@ -589,8 +607,15 @@ def run_job(project, config, job_id, timeout):
                 return {"state": "LOCAL_VERIFIED_HUMAN_APPROVAL_REQUIRED",
                         "commit": commit, "patch": str(patch),
                         "review_independence": "session_only"}
+            # Only explicitly approved test diagnostics are sent to the model.
+            # Otherwise preserve evidence locally and stop rather than guessing.
+            if not config.get("share_test_output", False):
+                raise Hold("test failed; inspect local test log (test-output sharing not enabled)")
+            with log_path.open("rb") as log:
+                log.seek(max(0, log_path.stat().st_size - 8000))
+                diagnostics = log.read().decode("utf-8", errors="replace")
             feedback = "Fix the test failure. Local test result: " + (
-                result.summary if result else "missing result") + "\nTest log: " + str(job / (test.task_id + ".log"))
+                result.summary if result else "missing result") + "\nBounded test output:\n" + diagnostics
         else:
             feedback = "Address review findings:\n" + "\n".join(result.findings)
         base = commit
@@ -632,6 +657,8 @@ def main():
     p.add_argument("--base", default="HEAD")
     p.add_argument("--test-json", default="[]")
     p.add_argument("--endpoint")
+    p.add_argument("--share-test-output", action="store_true",
+                   help="Allow bounded test diagnostics to be sent to the approved internal model")
     p = sub.add_parser("submit")
     p.add_argument("name")
     p.add_argument("instruction")
@@ -662,13 +689,20 @@ def main():
             argv = json.loads(args.test_json)
             if not isinstance(argv, list):
                 raise Hold("test-json must be a JSON argv array")
-            print(register(args.root, args.name, args.repo, args.base, argv, args.endpoint))
+            print(register(args.root, args.name, args.repo, args.base, argv, args.endpoint, args.share_test_output))
             return
         project, config = load_project(args.root, args.name)
         if args.command == "status":
             queue = TaskQueue(str(project / "tasks.db"))
-            for task in queue.list_tasks():
-                print(task.task_id, task.status, task.summary)
+            tasks = queue.list_tasks()
+            for spec_file in sorted((project / "jobs").glob("*/spec.json")):
+                spec = read_json(spec_file)
+                related = [task for task in tasks if task.context.get("enterprise", {}).get("job") == spec["id"]]
+                if not related:
+                    print(spec["id"], "SUBMITTED", spec["instruction"])
+                else:
+                    for task in related:
+                        print(task.task_id, task.status, task.summary)
             return
         with project_lock(project):
             if args.command == "submit":

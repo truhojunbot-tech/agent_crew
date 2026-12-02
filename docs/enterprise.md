@@ -67,7 +67,7 @@ A report is PRODUCED_REVIEW_REQUIRED, not an independently verified decision.
 
 ## Recovery
 
-A provider error, timeout or missing result holds the job; the worker is not
+An interrupted model or deterministic test launch leaves a recovery marker until its result is reconciled. A provider error, timeout or missing result holds the job; the worker is not
 repeated automatically and never switched to a public model. A process
 interruption preserves task state and any partial edits. Inspect local logs.
 If a worker launch marker remains, verify the previous process and all of
@@ -76,8 +76,13 @@ its descendants are stopped, then use:
     crew-enterprise recover smoke JOB_ID --confirm-stopped
     crew-enterprise run smoke JOB_ID
 
-If the queue refuses re-admission, a test was interrupted, or an unreported
-commit exists, keep the job held and inspect the evidence; do not reset
+Test diagnostics are local by default. If the operator explicitly registers with
+--share-test-output, at most the last 8000 bytes are sent to the approved internal
+endpoint for fix rounds. Enable only for logs authorized for that model and known
+not to contain secrets. Otherwise a failed test holds for manual inspection.
+
+If the queue refuses re-admission or an unreported commit exists, keep the job
+held and inspect the evidence; do not reset
 the worktree or bypass the queue. Retry/fix rounds are bounded.
 
 ## Validation and remaining work

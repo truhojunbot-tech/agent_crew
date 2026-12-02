@@ -73,3 +73,31 @@ def test_report_has_no_git_repository(tmp_path, monkeypatch):
     job = project / "jobs" / prepare_job(project, config, "analyze", "report exists", 3)
     assert read_json(job / "spec.json")["kind"] == "report"
     assert not (job / "work" / ".git").exists()
+
+
+def test_base_only_in_remote_tracking_ref(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://llm.internal")
+    source = make_repo(tmp_path / "source")
+    pinned = head(source)
+    git(source, "update-ref", "refs/remotes/origin/develop", pinned)
+    git(source, "checkout", "--orphan", "unrelated")
+    git(source, "-c", "user.name=Test", "-c", "user.email=test@localhost",
+        "commit", "-m", "unrelated")
+    git(source, "branch", "-D", "main")
+    project = register(tmp_path / "state", "alpha", str(source),
+                       "refs/remotes/origin/develop", ["true"], None)
+    config = read_json(project / "enterprise.json")
+    job = project / "jobs" / prepare_job(project, config, "change", "pass", 3)
+    assert head(job / "work") == pinned
+    assert not git(job / "work", "remote").stdout.strip()
+
+
+def test_launch_leaves_recovery_marker(tmp_path):
+    from agent_crew.enterprise import launch_child
+    import sys
+    code = launch_child(tmp_path, "task-1", [sys.executable, "-c", "print('ok')"],
+                        tmp_path, None, 5)
+    assert code == 0
+    assert read_json(tmp_path / "launch.json") == {
+        "task_id": "task-1", "pid": None, "known_stopped": True}
+    assert "ok" in (tmp_path / "task-1.log").read_text()
