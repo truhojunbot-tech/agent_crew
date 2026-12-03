@@ -266,7 +266,8 @@ def test_block_does_not_merge_and_needs_human(tmp_path, monkeypatch, gate, comme
 
 # --- end to end through `crew run --auto-merge` -----------------------------
 
-def _run_auto_merge(tmp_path, monkeypatch, review_evidence=None, events=None):
+def _run_auto_merge(tmp_path, monkeypatch, review_evidence=None, events=None,
+                    destination=None, publisher=None):
     # This suite tests the merge gate. Supply the review row that the server
     # normally creates after an implement result; crew run only follows it.
     def server_review(queue, stage, parent, timeout):
@@ -289,12 +290,15 @@ def _run_auto_merge(tmp_path, monkeypatch, review_evidence=None, events=None):
                           pr_number=42)
     monkeypatch.setattr(TaskQueue, "get_result", fake_result)
     monkeypatch.setattr("agent_crew.github.check_gh_installed", lambda: True)
+    # A strict destination keeps the receipt path (#1100); no live protection read.
+    monkeypatch.setattr("agent_crew.github.receipt_destination",
+                        lambda *a: destination if destination is not None else {"reason": ""})
     monkeypatch.setattr("agent_crew.github.pr_head_sha", lambda *a, **k: "a" * 40)
     monkeypatch.setattr("agent_crew.github.independent_review_for_head",
                         lambda q, pr, repo, review_id: review_evidence or
                         ("a" * 40, "claude", review_id, "ok"))
     monkeypatch.setattr("agent_crew.github.publish_independent_review_status",
-                        lambda *a, **k: (events.append("status") if events is not None else None) is None)
+                        publisher or (lambda *a, **k: (events.append("status") if events is not None else None) is None))
     merges = []
     real_run = subprocess.run
 

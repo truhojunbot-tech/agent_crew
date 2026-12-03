@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent_crew import script_tester
-from agent_crew.host_suite import host_suite_slot
+from agent_crew.host_suite import host_suite_slot, HostSuiteDeferred
 from scripts import premerge_gate
 
 
@@ -48,10 +48,11 @@ def test_deadline_launch_preserves_holder_and_lock(slot_path):
     clock = Clock()
     with host_suite_slot(kind="script_test", port=8105):
         holder = slot_path.read_text()
-        with host_suite_slot(kind="premerge_gate", clock=clock.clock,
-                             sleep=clock.sleep) as receipt:
-            assert receipt["queue_wait_s"] == 3600
-            assert receipt["host_suite_contended"] is True
+        with pytest.raises(HostSuiteDeferred) as exc:
+            with host_suite_slot(kind="premerge_gate", clock=clock.clock, sleep=clock.sleep):
+                pytest.fail("unlocked launch")
+        assert exc.value.receipt["queue_wait_s"] == 3600
+        assert exc.value.receipt["host_suite_contended"] is True
         assert slot_path.read_text() == holder
         with slot_path.open() as handle, pytest.raises(BlockingIOError):
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -76,6 +77,7 @@ def test_slot_contended_base_is_not_cached(tmp_path, monkeypatch, with_record):
         yield str(tmp_path)
 
     monkeypatch.setattr(script_tester, "Checkout", checkout)
+    monkeypatch.setattr(script_tester, "_git", lambda *a: SimpleNamespace(stdout="tree"))
 
     def runner(*args, **kwargs):
         runs.append(clock.now)
@@ -86,22 +88,21 @@ def test_slot_contended_base_is_not_cached(tmp_path, monkeypatch, with_record):
     args = (str(tmp_path), "base", "python3 -m pytest -q", 60,
             str(tmp_path / "cache"), {})
     with host_suite_slot(kind="premerge_gate", port=8105):
-        outcome, cached = script_tester.base_outcome(
-            *args, runner=runner, load_gate=gate, record=record)
-        assert not cached and outcome.failing_ids == ["test_a.py::test_a"]
-        assert runs == [3600]
+        with pytest.raises(HostSuiteDeferred):
+            script_tester.base_outcome(*args, runner=runner, load_gate=gate, record=record)
+        assert runs == []
         if record is not None:
-            assert record["host_suite_contended"] is True
+            assert record["host_suite"][0]["outcome"] == "DEFERRED"
             assert record["host_load"][0]["load_contended"] is False
         assert not list((tmp_path / "cache").glob("*.json"))
 
     # With the holder gone, the same base must run again and can then be cached.
     _, cached = script_tester.base_outcome(
         *args, runner=runner, load_gate=gate, record=record)
-    assert not cached and runs == [3600, 3600]
+    assert not cached and runs == [7200]
     _, cached = script_tester.base_outcome(
         *args, runner=runner, load_gate=gate, record=record)
-    assert cached and len(runs) == 2
+    assert cached and len(runs) == 1
 
 
 def test_head_slot_contention_does_not_prevent_clean_base_cache(tmp_path, monkeypatch):
@@ -110,14 +111,16 @@ def test_head_slot_contention_does_not_prevent_clean_base_cache(tmp_path, monkey
                                       clock=clock.clock, sleep=clock.sleep)
     record = {}
     with host_suite_slot(kind="premerge_gate"):
-        with script_tester._full_suite_slot(gate, record):
-            pass
+        with pytest.raises(HostSuiteDeferred):
+            with script_tester._full_suite_slot(gate, record):
+                pytest.fail("unlocked launch")
 
     @contextmanager
     def checkout(*args):
         yield str(tmp_path)
 
     monkeypatch.setattr(script_tester, "Checkout", checkout)
+    monkeypatch.setattr(script_tester, "_git", lambda *a: SimpleNamespace(stdout="tree"))
     runs = []
 
     def runner(*args, **kwargs):
@@ -128,7 +131,7 @@ def test_head_slot_contention_does_not_prevent_clean_base_cache(tmp_path, monkey
             str(tmp_path / "cache"), {})
     _, cached = script_tester.base_outcome(
         *args, runner=runner, load_gate=gate, record=record)
-    assert not cached and record["host_suite_contended"] is True
+    assert not cached and record["host_suite_contended"] is False
     assert record["host_suite"][-1]["host_suite_contended"] is False
     _, cached = script_tester.base_outcome(
         *args, runner=runner, load_gate=gate, record=record)
@@ -142,6 +145,7 @@ def test_head_base_take_slot_after_load_rerun_and_cached_base_do_not(tmp_path, m
     def checkout(*args):
         yield str(tmp_path)
     monkeypatch.setattr(script_tester, "Checkout", checkout)
+    monkeypatch.setattr(script_tester, "_git", lambda *a: SimpleNamespace(stdout="tree"))
     monkeypatch.setattr(script_tester, "cap_xdist_workers",
                         lambda command, env, cap, **kw: (command, env, {}))
     monkeypatch.setattr(script_tester, "worker_cap_receipt", lambda *a: {"observed_workers": None})
@@ -161,17 +165,15 @@ def test_head_base_take_slot_after_load_rerun_and_cached_base_do_not(tmp_path, m
     record = script_tester.run_script_test(str(tmp_path), base_sha="base", head_sha="head",
         state={"test_command": "python3 -m pytest -q"}, cache_dir=str(tmp_path / "cache"),
         runner=runner, load_gate=gate)
-    assert events == ["load", "run", "load", "run", "run"]
-    assert len(record["host_suite"]) == 2
+    assert events == ["load", "run", "run"]
+    assert len(record["host_suite"]) == 1
     assert record["queue_wait_s"] == 0
     assert record["host_suite_contended"] is False
-    _, cached = script_tester.base_outcome(str(tmp_path), "base", "python3 -m pytest -q",
-        record["timeout_s"], str(tmp_path / "cache"), {"test_command": "python3 -m pytest -q"},
-        runner=runner, load_gate=gate, worker_cap=4)
-    assert cached and len(events) == 5
+    assert "base" not in record
 
 
 def test_premerge_uses_same_slot(tmp_path, monkeypatch, slot_path, capsys):
+    monkeypatch.setenv(script_tester.RECEIPT_ROLLBACK_ENV, "1")
     monkeypatch.setattr(premerge_gate, "BASETEMP_ROOT", tmp_path)
     def run(args, **kwargs):
         if "pytest" in args:
@@ -194,9 +196,10 @@ def test_script_receipt_uses_load_gate_clock_and_keeps_heartbeats():
                                       on_check=checks.append)
     record = {}
     with host_suite_slot(kind="premerge_gate", port=8105):
-        with script_tester._full_suite_slot(gate, record):
-            assert record["host_suite_contended"] is True
-            assert record["queue_wait_s"] == 3600
-            assert record["host_suite"][0]["holder"]["port"] == 8105
-    assert len(checks) == 31
+        with pytest.raises(HostSuiteDeferred):
+            with script_tester._full_suite_slot(gate, record):
+                pytest.fail("unlocked launch")
+    assert record["queue_wait_s"] == 7200
+    assert record["host_suite"][0]["holder"]["port"] == 8105
+    assert len(checks) == 62
     assert checks[-1]["queue_wait_s"] == 3600

@@ -72,6 +72,9 @@ def _submit_test(tmp_path, monkeypatch, *, title, gate_enabled=True,
 
     monkeypatch.setattr(github, "publish_independent_review_status", publish_status)
     monkeypatch.setattr(github, "independent_review_succeeded", lambda *a, **k: True)
+    # Pre-receipt merge gate: a destination outside the receipt path (#1100).
+    monkeypatch.setattr(github, "receipt_destination",
+                        lambda *a: {"reason": "destination_not_strict"})
     monkeypatch.setattr(github, "head_checks_state",
                         lambda *a, **k: ci_state.pop(0) if ci_state else ("none", ""))
     monkeypatch.setattr(github, "merge_pr", lambda *a, **k: calls.append("merge") or True)

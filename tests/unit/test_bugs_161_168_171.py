@@ -156,7 +156,8 @@ from agent_crew.github import merge_pr
 
 
 class TestMergePr:
-    def test_u171_merge_pr_calls_gh_pr_merge(self):
+    def test_u171_merge_pr_calls_gh_pr_merge(self, monkeypatch):
+        monkeypatch.setenv("AGENT_CREW_SUITE_RECEIPT_ROLLBACK", "1")
         """merge_pr must invoke `gh pr merge <num> --squash --repo <repo>`."""
         with patch("agent_crew.github.check_gh_installed", return_value=True), \
              patch("agent_crew.github.get_repo", return_value="owner/repo"), \
@@ -172,7 +173,8 @@ class TestMergePr:
         assert "42" in args
         assert "--squash" in args
 
-    def test_u171_merge_pr_returns_false_on_failure(self):
+    def test_u171_merge_pr_returns_false_on_failure(self, monkeypatch):
+        monkeypatch.setenv("AGENT_CREW_SUITE_RECEIPT_ROLLBACK", "1")
         """merge_pr must return False when gh exits non-zero."""
         with patch("agent_crew.github.check_gh_installed", return_value=True), \
              patch("agent_crew.github.get_repo", return_value="owner/repo"), \

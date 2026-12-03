@@ -7,6 +7,12 @@ import pytest
 from scripts import premerge_gate as gate
 
 
+@pytest.fixture(autouse=True)
+def legacy_gate(monkeypatch):
+    # Retain regression coverage of the explicitly supported rollback runner.
+    monkeypatch.setenv("AGENT_CREW_SUITE_RECEIPT_ROLLBACK", "1")
+
+
 HEAD = "a" * 40
 OLD = "b" * 40
 MAIN = "c" * 40

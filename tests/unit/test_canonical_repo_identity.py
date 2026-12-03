@@ -92,10 +92,12 @@ def test_G_unresolved_repo_is_unknown_not_a_process_cwd_guess(monkeypatch):
     assert pipeline.pr_is_actionable(91001) == (False, "unknown")
 
 
-def test_A_merge_uses_worktree_repo_not_dispatcher_cwd(tmp_db, tmp_path, monkeypatch):
+def test_A_merge_uses_worktree_repo_not_dispatcher_cwd(
+        tmp_db, tmp_path, monkeypatch, unprotected_pr_destination):
     """A — a completed test merges using quota-ops, never Alfred."""
     from fastapi.testclient import TestClient
 
+    monkeypatch.delenv("AGENT_CREW_AUTO_MERGE", raising=False)
     calls, state_calls = [], []
     worktree = tmp_path / "quota-ops-worktree"
     worktree.mkdir()
@@ -130,6 +132,10 @@ def test_A_merge_uses_worktree_repo_not_dispatcher_cwd(tmp_db, tmp_path, monkeyp
         record_dispatch_provenance(queue, "test-A")
         assert _submit_result(client, "test-A", "test", 91002).status_code == 200
     assert state_calls == calls == [TARGET_REPO]
+    assert unprotected_pr_destination == [
+        f"repos/{TARGET_REPO}/pulls/91002",
+        f"repos/{TARGET_REPO}/branches/main/protection/required_status_checks",
+    ]
 
 
 def test_B_missing_repo_marks_merge_failed_without_github_calls(tmp_db, tmp_path, monkeypatch):

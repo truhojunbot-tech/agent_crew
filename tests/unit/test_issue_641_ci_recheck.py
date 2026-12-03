@@ -87,7 +87,8 @@ def _post_result(client, task_id):
     assert response.status_code == 200, response.text
 
 
-def test_tick_rechecks_pending_then_merges_with_worktree_repo(tmp_path, monkeypatch):
+def test_tick_rechecks_pending_then_merges_with_worktree_repo(
+        tmp_path, monkeypatch, unprotected_pr_destination):
     app, queue, repo_cwds, ci_calls, merged, worktree = _pending_merge(tmp_path, monkeypatch)
     with TestClient(app) as client:
         record_dispatch_provenance(queue, "test-641")
@@ -105,7 +106,8 @@ def test_tick_rechecks_pending_then_merges_with_worktree_repo(tmp_path, monkeypa
     assert queue.external_op_get("merge:pr:641")["state"] == "done"
 
 
-def test_pending_timeout_preserves_since_and_stays_skipped(tmp_path, monkeypatch):
+def test_pending_timeout_preserves_since_and_stays_skipped(
+        tmp_path, monkeypatch, unprotected_pr_destination):
     app, queue, _, ci_calls, merged, _ = _pending_merge(tmp_path, monkeypatch, timeout=True)
     with TestClient(app) as client:
         record_dispatch_provenance(queue, "test-641")

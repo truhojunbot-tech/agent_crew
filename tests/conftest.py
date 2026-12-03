@@ -349,6 +349,11 @@ def _gh_write_argv(argv) -> bool:
     if (len(parts) == 3 and parts[1] == "api" and
             re.fullmatch(r"repos/[^/]+/[^/]+/commits/[0-9a-fA-F]{40}/status", parts[2])):
         return False                     # Exact combined-status REST read.
+    if (len(parts) == 3 and parts[1] == "api" and (
+            re.fullmatch(r"repos/[^/]+/[^/]+/pulls/\d+", parts[2]) or
+            re.fullmatch(r"repos/[^/]+/[^/]+/branches/[^/]+/protection/"
+                         r"required_status_checks", parts[2]))):
+        return False                     # Exact PR / required-checks REST reads (#1100).
     if (len(parts) == 6 and parts[1:3] == ["api", "--paginate"] and
             re.fullmatch(r"repos/[^/]+/[^/]+/issues/\d+/events", parts[3]) and
             parts[4:] == ["--jq", '.[] | select(.event=="closed") | .actor.login']):
@@ -832,3 +837,28 @@ def _p6_runtime_authority():
         yield
     finally:
         _queue.set_default_runtime_authority(None)
+
+
+@pytest.fixture
+def unprotected_pr_destination(monkeypatch):
+    """Supply typed outside-scope evidence while exercising the real probe."""
+    real_run = subprocess.run
+    reads = []
+
+    def run(args, *positional, **kwargs):
+        if (len(args) == 3 and args[:2] == ["gh", "api"]
+                and re.fullmatch(r"repos/[^/]+/[^/]+/pulls/\d+", args[2])):
+            reads.append(args[2])
+            return subprocess.CompletedProcess(
+                args, 0, json.dumps({"base": {"ref": "main"}}), "")
+        if (len(args) == 3 and args[:2] == ["gh", "api"]
+                and re.fullmatch(r"repos/[^/]+/[^/]+/branches/main/protection/"
+                                 r"required_status_checks", args[2])):
+            reads.append(args[2])
+            return subprocess.CompletedProcess(
+                args, 1, json.dumps({"status": "404", "message": "Branch not protected"}),
+                "gh: Branch not protected (HTTP 404)")
+        return real_run(args, *positional, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    return reads

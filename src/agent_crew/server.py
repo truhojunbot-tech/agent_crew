@@ -4821,7 +4821,10 @@ def create_app(
             on_wait_start=lambda fields: q().record_exec_event(
                 task.task_id, _script_tester.HOST_BUSY_WAIT_EVENT, **fields),
             on_check=lambda _reading: q().record_heartbeat(
-                task.task_id, source=_script_tester.HOST_BUSY_WAIT_EVENT))
+                task.task_id, source=_script_tester.HOST_BUSY_WAIT_EVENT),
+            on_deferred=lambda fields: (
+                q().patch_context(task.task_id, {"script_test_deferred": fields}),
+                q().record_exec_event(task.task_id, "host_suite_deferred", **fields)))
         result = _script_tester.execute_test_task(
             task, repo=repo_path, state=state,
             cache_dir=os.path.join(os.path.dirname(db_path), "script_test_cache"),
@@ -7718,8 +7721,49 @@ def create_app(
             fail(reason)
             logger.warning("_auto_merge_pr: PR #%s review status refused: %s", pr_number, reason)
             return
-        if not test_pass_for_head(q(), review_task_id, int(pr_number), head):
-            reason = "structured test PASS for reviewed head missing"
+        expected, refusal, head_only = None, {}, True
+        if os.getenv(_script_tester.RECEIPT_ROLLBACK_ENV) != "1":
+            from agent_crew.github import receipt_destination, receipt_destination_head_only
+            destination = receipt_destination(_merge_repo, int(pr_number))
+            head_only = receipt_destination_head_only(destination)
+            if destination["reason"] and not head_only:
+                q().patch_context(implement_task.task_id, {"receipt_destination": destination})
+                fail(destination["reason"])
+                return
+            if head_only:
+                # Proven outside-scope destination: pre-receipt path.
+                q().patch_context(implement_task.task_id, {"receipt_destination": destination})
+                logger.info("_auto_merge_pr: PR #%s receipt path not used: %s",
+                            pr_number, destination["reason"])
+        if not head_only:
+            try:
+                receipt_state = {}
+                if state_path:
+                    with open(state_path) as stream:
+                        receipt_state = json.load(stream)
+                base_branch = _script_tester.pr_base_branch(int(pr_number), _merge_repo)
+                if not base_branch:
+                    raise ValueError("base branch unavailable")
+                base_sha, current_head = _script_tester.resolve_refs(
+                    _any_worktree_path(), base_branch=base_branch, pr_number=int(pr_number))
+                if current_head != head:
+                    fail("head_changed")
+                    return
+                expected = _script_tester.expected_receipt(
+                    _any_worktree_path(), base_sha, head, receipt_state)
+            except Exception:
+                logger.exception("suite receipt inputs unavailable")
+                fail("receipt_inputs_unavailable")
+                return
+        if not test_pass_for_head(q(), review_task_id, int(pr_number), head,
+                                  expected=expected, refusal=refusal,
+                                  head_only=head_only):
+            reason = ("structured test PASS for reviewed head missing" if head_only
+                      else refusal.get("reason") or "receipt_missing")
+            if expected is not None:
+                from agent_crew.github import defer_receipt_publication
+                invalidation = defer_receipt_publication(_merge_repo, int(pr_number), expected)
+                q().patch_context(implement_task.task_id, {"receipt_status_invalidation": invalidation})
             fail(reason)
             q().mark_needs_human(implement_task.task_id, reason,
                                  {"merge_test_gate": {"error": reason,
@@ -7731,13 +7775,29 @@ def create_app(
             logger.warning("_auto_merge_pr: PR #%s has no test PASS for head %s",
                            pr_number, head)
             return
+        if expected is not None:
+            from agent_crew.github import receipt_boundary
+            boundary = receipt_boundary(_merge_repo, int(pr_number), expected)
+            if boundary["reason"]:
+                from agent_crew.github import defer_receipt_publication
+                defer_receipt_publication(_merge_repo, int(pr_number), expected)
+                fail(boundary["reason"])
+                q().mark_needs_human(implement_task.task_id, boundary["reason"],
+                                     {"merge_test_gate": {"error": boundary["reason"],
+                                                          "pr_number": int(pr_number), **boundary}})
+                coordinator_notice_once(q(), implement_task.task_id,
+                                        "same_base_publication_blocked", boundary["reason"],
+                                        coordinator_notify_fn)
+                return
         if not publish_independent_review_status(
-                _merge_repo, head, approved_review_id, reviewer_agent):
-            fail("review status publish failed")
+                _merge_repo, head, approved_review_id, reviewer_agent,
+                pr_number=int(pr_number), expected=expected, refusal=refusal):
+            fail(refusal.get("reason") or "review status publish failed")
             logger.warning("_auto_merge_pr: PR #%s review status publish failed", pr_number)
             return
-        if not independent_review_succeeded(int(pr_number), _merge_repo):
-            fail("crew/independent-review success missing on PR head")
+        if not independent_review_succeeded(int(pr_number), _merge_repo,
+                expected=expected, refusal=refusal):
+            fail(refusal.get("reason") or "crew/independent-review success missing on PR head")
             logger.warning(f"_auto_merge_pr: PR #{pr_number} lacks successful "
                            "crew/independent-review status — merge refused")
             return
@@ -7766,13 +7826,15 @@ def create_app(
                                             f"checked={time.time()}: {ci_detail}")
             return
         # st == 'open' → merge 시도
-        ok = merge_pr(int(pr_number), merge_method="squash", repo=_merge_repo)
+        ok = merge_pr(int(pr_number), merge_method="squash", repo=_merge_repo,
+                      **({"expected": expected, "refusal": refusal}
+                         if expected is not None else {}))
         if ok:
             q().external_op_mark(op_key, "done")
             capture_merge_best_effort(db_path, review_task_id)
             logger.info(f"_auto_merge_pr: merged PR #{pr_number} (squash) → done(receipt) — #171/§5")
         else:
-            fail("gh pr merge 실패")
+            fail(refusal.get("reason") or "gh pr merge 실패")
             logger.warning(f"_auto_merge_pr: gh pr merge #{pr_number} 실패 — failed 기록(재시도 가능)")
 
     def _auto_fallback_failed_task(
