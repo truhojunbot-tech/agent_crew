@@ -619,7 +619,7 @@ def test_delimiter_id_on_base_is_attributed_by_exact_report(project, tmp_path):
     assert record['new_failures'] == [] and record['flaky'] == []
 
 
-@pytest.mark.parametrize('old_format', [None, 2, 3])
+@pytest.mark.parametrize('old_format', [None, 2, 3, 4])
 def test_all_older_cache_formats_ignore_terminal_failure_ids(project, tmp_path, old_format):
     import json
     repo_head = project({**GREEN, **OK_B}, {'tests/other.py': 'X = 1\n'})
@@ -658,3 +658,53 @@ def test_cached_failure_ids_are_derived_again_from_report_evidence(project, tmp_
     assert record['base']['cached'] is True
     assert record['pre_existing'] == [] and record['flaky'] == [NODE]
     assert len(calls) == 2  # Head and rerun; cached report establishes base pass.
+
+
+@pytest.mark.parametrize('base_case, head_case, unsafe', [
+    ('old#x01', 'old\x01', True),
+    ('old\x01', 'old#x01', True),
+    ('old#x01', 'old#x01', False),
+])
+def test_real_junit_escaped_nodeid_collision_fails_closed(
+        project, tmp_path, base_case, head_case, unsafe):
+    files = {
+        'pytest.ini': (
+            '[pytest]\n'
+            'disable_test_id_escaping_and_forfeit_all_rights_to_community_support = True\n'),
+        'tests/__init__.py': '',
+        'tests/cases.py': f'CASES = [{base_case!r}]\n',
+        'tests/test_x.py': (
+            'import pytest\nfrom tests.cases import CASES\n'
+            "@pytest.mark.parametrize('case', CASES)\n"
+            'def test_case(case): assert False\n'),
+    }
+    record = _real(project, tmp_path, files,
+                   {'tests/cases.py': f'CASES = [{head_case!r}]\n',
+                    'tests/other.py': 'X = 1\n'})
+    node = 'tests/test_x.py::test_case[old#x01]'
+    assert record['outcome'] == ('FAILED' if unsafe else 'PASSED'), record
+    assert record['new_failures'] == ([node] if unsafe else [])
+    assert record['pre_existing'] == ([] if unsafe else [node])
+    assert record['flaky'] == []
+    if unsafe:
+        assert record['no_waiver'] == {node: 'nodeid_not_junit_safe'}
+        assert record['reruns'] == {}
+
+
+def test_safe_literal_escape_id_can_still_be_flaky(project, tmp_path):
+    files = {
+        'tests/__init__.py': '',
+        'tests/cases.py': "CASES = ['old#x01']\n",
+        'tests/test_x.py': _flaky_once(tmp_path, "case == 'old#x01'"),
+    }
+    record = _real(project, tmp_path, files, {'tests/other.py': 'X = 1\n'})
+    assert record['outcome'] == 'PASSED', record
+    assert record['flaky'] == ['tests/test_x.py::test_case[old#x01]']
+    assert record['new_failures'] == []
+
+
+def test_unsafe_nodeids_survive_cached_outcome():
+    run = script_tester.RunOutcome(
+        exit_code=1, unsafe_nodeids=['test_x.py::test_case[old#x01]'])
+    restored = script_tester.RunOutcome.from_dict(run.to_dict())
+    assert restored.unsafe_nodeids == run.unsafe_nodeids

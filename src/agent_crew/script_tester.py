@@ -369,6 +369,7 @@ class RunOutcome:
     node_outcomes: Optional[dict] = None
     node_outcomes_error: Optional[str] = None
     node_failure_counts: Optional[dict] = None
+    unsafe_nodeids: list = field(default_factory=list)
 
     @property
     def clean(self) -> bool:
@@ -377,6 +378,7 @@ class RunOutcome:
     def to_dict(self) -> dict:
         return {"exit_code": self.exit_code, "counts": dict(self.counts),
                 "failing_ids": list(self.failing_ids), "timed_out": self.timed_out,
+                "unsafe_nodeids": list(self.unsafe_nodeids),
                 "duration_s": round(self.duration_s, 3),
                 "observed_workers": self.observed_workers,
                 **({"worker_cap": dict(self.worker_cap)} if self.worker_cap else {}),
@@ -398,7 +400,8 @@ class RunOutcome:
                    node_outcomes=(dict(data["node_outcomes"])
                                   if isinstance(data.get("node_outcomes"), Mapping) else None),
                    node_outcomes_error=data.get("node_outcomes_error"),
-                   node_failure_counts=data.get("node_failure_counts"))
+                   node_failure_counts=data.get("node_failure_counts"),
+                   unsafe_nodeids=list(data.get("unsafe_nodeids") or []))
 
 
 def resolve_test_config(state: Optional[Mapping], checkout: str) -> TestConfig:
@@ -720,12 +723,14 @@ def _full_suite_slot(load_gate: Optional[HostLoadGate], record: Optional[dict]):
         yield receipt
 
 
-BASE_CACHE_FORMAT = 4  # 4: report-derived failures and checked failure counts (#1131)
+BASE_CACHE_FORMAT = 5  # 5: reject identities altered by JUnit escaping (#1131)
+NODEID_NOT_JUNIT_SAFE = "nodeid_not_junit_safe"
 _NODEID_PROPERTY = "agent_crew_nodeid"
 # Loaded into the target interpreter, including xdist workers. Take identity
 # directly from pytest's report; JUnit classname/name cannot recover paths.
 _NODEID_PLUGIN = """
 import pytest
+from _pytest.junitxml import bin_xml_escape
 
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_makereport(item, call):
@@ -733,14 +738,18 @@ def pytest_runtest_makereport(item, call):
     report = outcome.get_result()
     report.user_properties = [
         (key, value) for key, value in report.user_properties
-        if key not in ("agent_crew_nodeid", "agent_crew_phase")
+        if key not in ("agent_crew_nodeid", "agent_crew_phase", "agent_crew_nodeid_unsafe")
     ] + [("agent_crew_nodeid", report.nodeid), ("agent_crew_phase", report.when)]
+    if bin_xml_escape(report.nodeid) != report.nodeid:
+        report.user_properties.append(("agent_crew_nodeid_unsafe", "1"))
 """
 
 
 def read_junit_outcomes(path: str) -> tuple[Optional[dict], Optional[str]]:
     """Exact report identities, never reconstructed from JUnit display names."""
-    outcomes, error, _ = _read_junit_evidence(path)
+    outcomes, error, _, unsafe = _read_junit_evidence(path)
+    if unsafe:
+        return None, NODEID_NOT_JUNIT_SAFE
     return outcomes, error
 
 
@@ -748,15 +757,16 @@ def _read_junit_evidence(path: str):
     try:
         root = ElementTree.parse(path).getroot()
     except (OSError, ElementTree.ParseError):
-        return None, BASE_OUTCOMES_MISSING, None
+        return None, BASE_OUTCOMES_MISSING, None, []
     outcomes, phases = {}, {}
+    unsafe = set()
     counts = {"failed": 0, "errors": 0}
     rank = {"passed": 0, "skipped": 1, "failed": 2, "error": 3}
     for case in root.iter("testcase"):
         kinds = {child.tag for child in case}
         for child in case:
             if child.tag == "error" and child.get("message") == "collection failure":
-                return None, BASE_COLLECTION_ERROR, None
+                return None, BASE_COLLECTION_ERROR, None, []
             if child.tag in ("failure", "error"):
                 counts["failed" if child.tag == "failure" else "errors"] += 1
         outcome = ("error" if "error" in kinds else "failed" if "failure" in kinds
@@ -765,8 +775,10 @@ def _read_junit_evidence(path: str):
         identities = [prop.get("value") for prop in props
                       if prop.get("name") == _NODEID_PROPERTY]
         if len(identities) != 1 or not identities[0] or "::" not in identities[0]:
-            return None, BASE_OUTCOMES_MISSING, None
+            return None, BASE_OUTCOMES_MISSING, None, []
         key = identities[0]
+        if any(prop.get("name") == "agent_crew_nodeid_unsafe" for prop in props):
+            unsafe.add(key)
         phase = [prop.get("value") for prop in props
                  if prop.get("name") == "agent_crew_phase"]
         if key in outcomes:
@@ -774,11 +786,11 @@ def _read_junit_evidence(path: str):
             # Identical or absent phase evidence is ambiguous, not another pass.
             if (phase != ["teardown"] or phases[key] != {"call"}
                     or outcomes[key] != "failed" or outcome != "error"):
-                return None, BASE_OUTCOMES_MISSING, None
+                return None, BASE_OUTCOMES_MISSING, None, []
         phases.setdefault(key, set()).update(phase)
         if rank[outcome] >= rank.get(outcomes.get(key), -1):
             outcomes[key] = outcome
-    return outcomes, None, counts
+    return outcomes, None, counts, sorted(unsafe)
 
 
 def _use_report_failures(run: RunOutcome) -> None:
@@ -827,7 +839,7 @@ def run_recording_nodes(runner: Callable, command: str, cwd: str, timeout_s: flo
         outcome = runner(command, cwd, timeout_s, env=env)
         if outcome.node_outcomes is None and outcome.node_outcomes_error is None:
             (outcome.node_outcomes, outcome.node_outcomes_error,
-             outcome.node_failure_counts) = _read_junit_evidence(path)
+             outcome.node_failure_counts, outcome.unsafe_nodeids) = _read_junit_evidence(path)
         _use_report_failures(outcome)
         return outcome
     finally:
@@ -957,6 +969,7 @@ def base_pass_vetoes(candidates, base: RunOutcome) -> dict:
 def rerun_passed(run: RunOutcome, node_id: str) -> bool:
     """The head rerun recorded ``node_id`` itself as passed, not skipped or absent."""
     return (run.exit_code == 0 and not run.timed_out and not run.failing_ids
+            and node_id not in run.unsafe_nodeids
             and node_outcome(run.node_outcomes, node_id) == "passed")
 
 
@@ -1021,6 +1034,10 @@ def run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional[
                 base_ids = (set(base.failing_ids) if base.node_outcomes is not None
                             and not base.node_outcomes_error and base.exit_code in (0, 1)
                             else set())
+                # These keys are diagnostic only: the writer changed their identity.
+                # Either side may collide with a literal "#x.." ID on the other.
+                unsafe_ids = set(head.unsafe_nodeids) | set(base.unsafe_nodeids)
+                base_ids -= unsafe_ids
                 record["pre_existing"] = [i for i in head.failing_ids if i in base_ids]
                 candidates = [i for i in head.failing_ids if i not in base_ids]
                 if base.exit_code in (0, 1):
@@ -1033,6 +1050,8 @@ def run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional[
                 else:
                     # A base that did not finish has no evidence about any id.
                     no_waiver = {node_id: BASE_RUN_INCOMPLETE for node_id in candidates}
+                no_waiver.update({i: NODEID_NOT_JUNIT_SAFE
+                                  for i in candidates if i in unsafe_ids})
                 record["no_waiver"] = no_waiver
                 waivable = [i for i in candidates if i not in no_waiver]
                 if head.exit_code == 1 and waivable:
@@ -1075,7 +1094,9 @@ def run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional[
                                 if rerun.exit_code == 0 and not rerun.failing_ids:
                                     # Clean exit, but the node was skipped,
                                     # deselected or never collected.
-                                    no_waiver[node_id] = RERUN_PASS_UNPROVEN
+                                    no_waiver[node_id] = (
+                                        NODEID_NOT_JUNIT_SAFE if node_id in rerun.unsafe_nodeids
+                                        else RERUN_PASS_UNPROVEN)
                                     break
                                 if rerun.exit_code != 1 or node_id not in rerun.failing_ids:
                                     record.update(outcome=INCOMPLETE,
