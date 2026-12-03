@@ -144,6 +144,8 @@ def test_pr_label_names_fails_closed(monkeypatch, proc, expected):
 
 
 def _server(tmp_path, monkeypatch, labels):
+    # These hold tests use legacy head-only evidence, not receipt fixtures.
+    monkeypatch.setenv(script_tester.RECEIPT_ROLLBACK_ENV, "1")
     monkeypatch.setenv("AGENT_CREW_DISPATCHER", "0")
     monkeypatch.delenv("AGENT_CREW_AUTO_MERGE", raising=False)
     monkeypatch.setattr("agent_crew.server._pipeline_reresolve_pending_rounds_caps",
@@ -220,7 +222,7 @@ def test_cli_merge_hold(monkeypatch, capsys, labels, held):
 def test_cli_auto_merge_checks_hold_before_gh_merge():
     source = open(cli_module.__file__).read()
     body = source[source.index("def _auto_merge_pr("):]
-    assert body.index("_merge_held(pr_number, resolved_repo)") < body.index('"gh", "pr", "merge"')
+    assert body.index("_merge_held(pr_number, resolved_repo)") < body.index("github.merge_pr(")
 
 
 # --- per-node base pass evidence (review of PR #1114) ------------------------

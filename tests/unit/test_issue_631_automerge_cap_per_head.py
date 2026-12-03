@@ -14,7 +14,7 @@ from tests.dispatch_provenance import record_dispatch_provenance
 
 @pytest.mark.parametrize("opt_out", [True, False])
 def test_new_head_runs_after_three_failures_while_same_head_stays_capped(
-        tmp_path, monkeypatch, caplog, opt_out):
+        tmp_path, monkeypatch, caplog, opt_out, unprotected_pr_destination):
     if opt_out:
         monkeypatch.setenv("AGENT_CREW_AUTO_MERGE", "0")
     else:

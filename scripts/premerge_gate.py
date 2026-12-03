@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Cron entry point for the agent_crew pre-merge full-suite gate (#726).
+"""Cron consumer of the canonical agent_crew suite receipt (#1100).
 
 Run this from any directory. Only this repository's approved, ungated PR heads
-are tested. Optional --blackboard-command (or AGENT_CREW_PREMERGE_BLACKBOARD_COMMAND)
+are checked. Optional --blackboard-command (or AGENT_CREW_PREMERGE_BLACKBOARD_COMMAND)
 receives one JSON result on stdin after the PR comment is posted.
 """
 
@@ -25,7 +25,8 @@ REPO = "truhojunbot-tech/agent_crew"
 ROOT = Path(__file__).resolve().parent.parent
 # This entry point also runs from cron without an installed package.
 sys.path.insert(0, str(ROOT / "src"))
-from agent_crew.host_suite import host_suite_slot
+from agent_crew.host_suite import host_suite_slot, HostSuiteDeferred
+from agent_crew import script_tester
 
 BASETEMP_ROOT = Path("/dev/shm")
 REVIEW = "[agent_crew review] verdict:"
@@ -225,7 +226,7 @@ def gate_comment(head, main, summary, exit_code, record=None):
                if record and "host_suite" in record else ""))
 
 
-def test_pr(number, head, main, work_dir, record=None):
+def _legacy_test_pr(number, head, main, work_dir, record=None):
     scratch = Path(tempfile.mkdtemp(prefix=f"ac_gate_{number}_", dir=work_dir))
     worktree = scratch / "worktree"
     basetemp = BASETEMP_ROOT / f"ac_gate_{number}"
@@ -248,6 +249,8 @@ def test_pr(number, head, main, work_dir, record=None):
                     record["host_suite"] = receipt
                 print(json.dumps({"pr_number": number, "host_suite": receipt}), flush=True)
                 result = run(cmd, cwd=worktree, env=env, timeout=7300)
+        except HostSuiteDeferred:
+            return "DEFERRED: host_suite_contended; owner=crew script tester", 75
         except subprocess.TimeoutExpired:
             return "pytest timed out after 7200s", 124
         return pytest_summary(result.stdout + "\n" + result.stderr), result.returncode
@@ -261,6 +264,38 @@ def test_pr(number, head, main, work_dir, record=None):
                     safe_rmtree(basetemp)
             finally:
                 safe_rmtree(scratch)
+
+
+def test_pr(number, head, main, work_dir, record=None):
+    if os.getenv(script_tester.RECEIPT_ROLLBACK_ENV) == "1":
+        return _legacy_test_pr(number, head, main, work_dir, record)
+    # Read the canonical task store, never a second receipt store or a PR comment.
+    from agent_crew.queue import TaskQueue
+    db = Path(os.getenv("AGENT_CREW_PREMERGE_DB",
+                         "~/.agent_crew/agent_crew/tasks.db")).expanduser()
+    reason = "receipt_missing"
+    try:
+        with (db.parent / "state.json").open() as stream:
+            state = json.load(stream)
+        expected = script_tester.expected_receipt(str(ROOT), main, head, state)
+        queue = TaskQueue(str(db), read_only=True)
+        for task in queue.list_tasks():
+            if task.task_type != "test" or (task.context or {}).get("pr_number") != number:
+                continue
+            result = queue.get_result(task.task_id)
+            if not result or result.status != "completed" or result.pr_number != number:
+                continue
+            evidence = (result.error_info or {}).get("script_test")
+            reason = script_tester.validate_receipt(evidence, expected)
+            if not reason:
+                if record is not None:
+                    record["receipt"] = evidence["receipt"]
+                counts = evidence["receipt"]["counts"]
+                return f"PASS: {counts['passed']} passed; canonical script_test receipt", 0
+    except Exception as exc:
+        reason = "receipt_unavailable"
+        print(f"receipt lookup: {exc}", file=sys.stderr)
+    return f"WAITING: {reason}; owner=agent_crew script tester", 75
 
 
 def post_blackboard(command, payload):
@@ -304,20 +339,26 @@ def main(argv=None):
                         continue
                     head = pr["head"]["sha"]
                     comments = _api_list(f"repos/{REPO}/issues/{number}/comments?per_page=100")
-                    prior_gate = gate_for_head(comments, head)
+                    prior_gate = (gate_for_head(comments, head)
+                                  if os.getenv(script_tester.RECEIPT_ROLLBACK_ENV) == "1" else None)
                     if prior_gate:
                         if args.blackboard_command and not blackboard_posted(comments, head):
                             deliver_blackboard(args.blackboard_command, number, prior_gate["body"])
                         continue
-                    if legacy_gate_for_head(comments, head):
+                    if (os.getenv(script_tester.RECEIPT_ROLLBACK_ENV) == "1"
+                            and legacy_gate_for_head(comments, head)):
                         continue
-                    if not needs_gate(pr, comments):
+                    selection_comments = comments
+                    if os.getenv(script_tester.RECEIPT_ROLLBACK_ENV) != "1":
+                        selection_comments = [c for c in comments if MARKER not in (c.get("body") or "")
+                                              and "Coordinator merge gate:" not in (c.get("body") or "")]
+                    if not needs_gate(pr, selection_comments):
                         if unbound_approval(pr, comments):
                             if not blocker_posted(comments, head):
                                 deliver_unbound_blocker(args.blackboard_command, number, head)
                             raise ValueError("latest approval cannot be bound to current head SHA")
                         continue
-                    if main is None:
+                    if main is None or os.getenv(script_tester.RECEIPT_ROLLBACK_ENV) != "1":
                         checked(["git", "fetch", "origin", "main"], cwd=ROOT)
                         main = checked(["git", "rev-parse", "origin/main"], cwd=ROOT).strip()
                     checked(["git", "fetch", "origin", f"pull/{number}/head"], cwd=ROOT)
@@ -326,7 +367,14 @@ def main(argv=None):
                         raise RuntimeError("head changed during selection; skipping")
                     record = {}
                     summary, exit_code = test_pr(number, head, main, args.work_dir, record)
+                    if exit_code == 75:
+                        print(f"PR #{number}: {summary}", flush=True)
+                        continue
                     body = gate_comment(head, main, summary, exit_code, record)
+                    if any(c.get("body") == body for c in comments):
+                        if args.blackboard_command and not blackboard_posted(comments, head):
+                            deliver_blackboard(args.blackboard_command, number, body)
+                        continue
                     checked(["gh", "pr", "comment", str(number), "--repo", REPO,
                              "--body", body], cwd=ROOT)
                     deliver_blackboard(args.blackboard_command, number, body)

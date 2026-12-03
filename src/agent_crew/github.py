@@ -2,9 +2,11 @@
 
 import json
 import logging
+import os
 import re
 import subprocess
 from typing import Optional
+from urllib.parse import quote
 
 from agent_crew.role_mapping import provider_family
 
@@ -579,12 +581,187 @@ def get_pr_url(repo: Optional[str], pr_number: str) -> str:
     return f"https://github.com/{repo}/pull/{pr_number}"
 
 
+def _legacy_head_only_gate() -> bool:
+    from agent_crew.script_tester import RECEIPT_ROLLBACK_ENV
+    return os.getenv(RECEIPT_ROLLBACK_ENV) == "1"
+
+
+RECEIPT_STATUS_CONTEXT = "crew/independent-review"
+
+
+def _required_checks_evidence(repo: str, branch: Optional[str]) -> dict:
+    """Reason "" only when *branch* requires strict, up-to-date receipt status.
+
+    GitHub's strict required checks are what close the race left after our last
+    base read: a head-bound success cannot merge once the base moves. Only a
+    proven outside-scope destination may use the pre-receipt head-only path;
+    unreadable or malformed protection evidence refuses authority.
+    """
+    evidence = {"destination_branch": branch or "", "reason": "destination_unresolved"}
+    if not repo or not isinstance(branch, str) or not branch:
+        return evidence
+    try:
+        result = subprocess.run(
+            ["gh", "api", f"repos/{repo}/branches/{quote(branch, safe='')}"
+                          "/protection/required_status_checks"],
+            capture_output=True, text=True, timeout=20)
+    except Exception:
+        logger.exception("required status checks lookup failed")
+        evidence["reason"] = "protection_read_failed"
+        return evidence
+    if result.returncode != 0:
+        # stderr is diagnostic text, not proof that this destination is
+        # unprotected. Require the API's specific, typed 404 response.
+        try:
+            error = json.loads(result.stdout or "")
+        except (TypeError, ValueError):
+            error = None
+        unprotected = (isinstance(error, dict)
+                       and error.get("status") in ("404", 404)
+                       and error.get("message") == "Branch not protected")
+        evidence["reason"] = ("destination_unprotected" if unprotected
+                              else "protection_read_failed")
+        return evidence
+    try:
+        data = json.loads(result.stdout or "")
+        strict = data["strict"]
+        if not any(key in data for key in ("contexts", "checks")):
+            raise ValueError("required check identities missing")
+        contexts, checks = data.get("contexts", []), data.get("checks", [])
+        if (not isinstance(contexts, list) or
+                any(not isinstance(context, str) or not context.strip()
+                    for context in contexts) or
+                not isinstance(checks, list) or
+                any(not isinstance(check, dict) or
+                    not isinstance(check.get("context"), str) or
+                    not check["context"].strip() for check in checks)):
+            raise ValueError("malformed required check identities")
+        contexts = set(contexts) | {check["context"] for check in checks}
+    except Exception:
+        evidence["reason"] = "protection_unknown"
+        return evidence
+    evidence["destination_strict"] = strict
+    evidence["reason"] = ("protection_unknown" if not isinstance(strict, bool)
+                          else "destination_not_strict" if not strict
+                          else "review_check_not_required"
+                          if RECEIPT_STATUS_CONTEXT not in contexts
+                          else "")
+    return evidence
+
+
+def receipt_destination(repo: str, pr_number: Optional[int]) -> dict:
+    """Decide whether this PR's destination may use the suite receipt path."""
+    repo = _repo_slug(repo)
+    evidence = {"reason": "destination_unresolved"}
+    if not repo or not pr_number:
+        return evidence
+    try:
+        current = subprocess.run(
+            ["gh", "api", f"repos/{repo}/pulls/{pr_number}"],
+            capture_output=True, text=True, timeout=20)
+        if current.returncode != 0:
+            return evidence
+        branch = json.loads(current.stdout)["base"]["ref"]
+    except Exception:
+        logger.exception("receipt destination lookup failed")
+        return evidence
+    return _required_checks_evidence(repo, branch)
+
+
+def receipt_destination_head_only(destination: dict) -> bool:
+    """Only positive evidence of an outside-scope destination permits fallback."""
+    return destination.get("reason") in {
+        "destination_unprotected", "destination_not_strict", "review_check_not_required",
+    }
+
+
+def _receipt_path_refusal(repo: str, pr_number: Optional[int],
+                          expected: Optional[dict]) -> Optional[dict]:
+    """None selects the pre-receipt head-only path; a dict is receipt evidence.
+
+    With receipt inputs the identities and destination are re-read at this
+    call. Without them a strict destination refuses (head-only success is not
+    receipt authority there); unknown destinations also refuse. Only proven
+    outside-scope destinations keep today's behaviour.
+    """
+    if _legacy_head_only_gate():
+        return None
+    if expected:
+        return receipt_boundary(repo, pr_number, expected)
+    destination = receipt_destination(repo, pr_number)
+    if receipt_destination_head_only(destination):
+        logger.info("receipt path not used for PR #%s on %s: %s",
+                    pr_number, repo, destination["reason"])
+        return None
+    destination["reason"] = destination["reason"] or "receipt_missing"
+    return destination
+
+
+def receipt_boundary(repo: str, pr_number: Optional[int], expected: Optional[dict]) -> dict:
+    """Re-read identities and destination strictness for a validated receipt.
+
+    Strict required checks enforce freshness across the remaining read/write
+    race; --match-head-commit also pins the merge to the approved head. A
+    destination that is no longer strict refuses the receipt path.
+    """
+    evidence = {"reason": "receipt_missing"}
+    if not expected or not expected.get("head_sha") or not expected.get("base_sha"):
+        return evidence
+    evidence.update(reason="receipt_boundary_unavailable",
+                    tested_base_sha=expected["base_sha"],
+                    tested_head_sha=expected["head_sha"])
+    repo = _repo_slug(repo)
+    if not repo or not pr_number:
+        return evidence
+    try:
+        current = subprocess.run(
+            ["gh", "api", f"repos/{repo}/pulls/{pr_number}"],
+            capture_output=True, text=True, timeout=20)
+        if current.returncode == 0:
+            data = json.loads(current.stdout)
+            base, head = data["base"]["sha"], data["head"]["sha"]
+            evidence.update(current_base_sha=base, current_head_sha=head)
+            evidence["reason"] = ("head_changed" if head != expected["head_sha"]
+                                  else "base_changed" if base != expected["base_sha"]
+                                  else "")
+            if not evidence["reason"]:
+                evidence.update(_required_checks_evidence(repo, data["base"].get("ref")))
+    except Exception:
+        logger.exception("same-base boundary lookup failed")
+    return evidence
+
+
+def defer_receipt_publication(repo: str, pr_number: Optional[int], expected: dict) -> dict:
+    """Invalidate a prior success when receipt validation or freshness fails."""
+    evidence = receipt_boundary(repo, pr_number, expected)
+    evidence["reason"] = evidence["reason"] or "receipt_invalid"
+    evidence["invalidation_published"] = False
+    repo = _repo_slug(repo)
+    sha = expected.get("head_sha", "")
+    if not repo or not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", sha):
+        return evidence
+    # Invalidate a previously persisted success even when the identity lookup
+    # fails. Failure to write pending remains a local refusal, never a PASS.
+    try:
+        result = subprocess.run(
+            ["gh", "api", "-X", "POST", f"repos/{repo}/statuses/{sha}",
+             "-f", "state=pending", "-f", "context=crew/independent-review",
+             "-f", f"description={evidence['reason']}; same-base merge blocked"],
+            capture_output=True, text=True, timeout=20)
+        evidence["invalidation_published"] = result.returncode == 0
+    except Exception:
+        logger.exception("same-base status invalidation failed")
+    return evidence
+
+
 def merge_pr(
     pr_number: int,
     merge_method: str = "squash",
     repo: Optional[str] = None,
+    *, expected: Optional[dict] = None, refusal: Optional[dict] = None,
+    delete_branch: bool = False,
 ) -> bool:
-    """Merge a GitHub PR via gh CLI. Returns True on success.
+    """Merge a fresh receipt-bound head via gh CLI.
 
     merge_method must be one of: squash, merge, rebase.
     Failures are swallowed and return False so callers never crash the pipeline (#171).
@@ -595,12 +772,19 @@ def merge_pr(
         repo = get_repo()
     if not repo:
         return False
+    boundary = _receipt_path_refusal(repo, pr_number, expected)
+    if boundary is not None and boundary["reason"]:
+        if refusal is not None:
+            refusal.update(boundary)
+        return False
     try:
         result = subprocess.run(
             [
                 "gh", "pr", "merge", str(pr_number),
                 f"--{merge_method}",
                 "--repo", repo,
+                *(["--delete-branch"] if delete_branch else []),
+                *(["--match-head-commit", expected["head_sha"]] if expected else []),
             ],
             capture_output=True,
             text=True,
@@ -611,17 +795,24 @@ def merge_pr(
         return False
 
 
-def independent_review_succeeded(pr_number: int, repo: str) -> bool:
-    """Require a successful independent-review commit status on the PR head.
+def independent_review_succeeded(pr_number: int, repo: str, *,
+                                 expected: Optional[dict] = None,
+                                 refusal: Optional[dict] = None) -> bool:
+    """Read success on a fresh receipt-bound head (or legacy rollback head).
 
     A missing status, failed API call, or changed head is not merge authority.
     GitHub's combined-status endpoint lists the latest state for each context.
     """
+    boundary = _receipt_path_refusal(repo, pr_number, expected)
+    if boundary is not None and boundary["reason"]:
+        if refusal is not None:
+            refusal.update(boundary)
+        return False
     repo = _repo_slug(repo)
     if not repo or not check_gh_installed():
         return False
     try:
-        sha = pr_head_sha(pr_number, repo=repo)
+        sha = expected["head_sha"] if expected else pr_head_sha(pr_number, repo=repo)
         if not sha:
             return False
         status = subprocess.run(
@@ -795,12 +986,27 @@ def independent_review_for_head(queue, pr_number: int, repo: str,
 
 
 def publish_independent_review_status(repo: str, sha: str, review_task_id: str,
-                                      reviewer_agent: str) -> bool:
-    """Publish validated review evidence as the protected-branch status."""
+                                      reviewer_agent: str, *, pr_number: Optional[int] = None,
+                                      expected: Optional[dict] = None,
+                                      refusal: Optional[dict] = None) -> bool:
+    """Publish approval only while validated receipt identities are current.
+
+    Destinations outside the receipt path (see ``receipt_destination``) keep
+    the head-only publisher.
+    """
     repo = _repo_slug(repo)
     if (not repo or not re.fullmatch(r"[0-9a-fA-F]{40}", sha or "") or
             not review_task_id or not reviewer_agent or not check_gh_installed()):
         return False
+    boundary = _receipt_path_refusal(repo, pr_number, expected)
+    if boundary is not None:
+        if expected and expected.get("head_sha") != sha:
+            boundary["reason"] = "head_changed"
+        if boundary["reason"]:
+            if refusal is not None:
+                refusal.update(boundary)
+            defer_receipt_publication(repo, pr_number, expected or {"head_sha": sha})
+            return False
     description = f"{reviewer_agent} approved ({review_task_id})"[:140]
     try:
         result = subprocess.run(

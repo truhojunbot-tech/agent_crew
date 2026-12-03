@@ -1,3 +1,4 @@
+import subprocess
 """#808: pytest subtest failures keep their parent test ID."""
 
 from agent_crew import script_tester
@@ -41,6 +42,7 @@ def test_subfailed_message_and_params_keep_parent():
 
 
 def test_subfailed_parent_becomes_new_failure_and_finding(tmp_path, monkeypatch):
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     class Checkout:
         def __init__(self, repo, base_sha, head_sha=""):
             self.head_sha = head_sha

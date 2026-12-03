@@ -80,8 +80,22 @@ def _registry_capability_for_paths(project: str, paths: set[str], registry_path:
 
 
 def test_pass_for_head(queue, review_task_id: str, pr_number: int,
-                       head_sha: str) -> bool:
-    """Require a persisted, structured test PASS for the approved PR revision."""
+                       head_sha: str, *, expected=None, refusal=None,
+                       head_only: bool = False) -> bool:
+    """Require a persisted, structured test PASS for the approved PR revision.
+
+    ``head_only`` is the pre-receipt rule for destinations outside the receipt
+    path (proven non-strict, unprotected, or review check not required; #1116).
+    Unknown protection must be refused by the caller, never passed as head_only.
+    """
+    from agent_crew.script_tester import validate_receipt, RECEIPT_ROLLBACK_ENV
+    rollback = head_only or os.getenv(RECEIPT_ROLLBACK_ENV) == "1"
+    if refusal is not None:
+        refusal["reason"] = "receipt_missing"
+    if not rollback and expected is None:
+        if refusal is not None:
+            refusal["reason"] = "receipt_inputs_missing"
+        return False
     if not review_task_id or not head_sha:
         return False
     tasks = {task.task_id: task for task in queue.list_tasks()}
@@ -107,7 +121,11 @@ def test_pass_for_head(queue, review_task_id: str, pr_number: int,
                 and isinstance(record, dict)
                 and record.get("outcome") == "PASSED"
                 and record.get("head_sha") == head_sha):
-            return True
+            reason = "" if rollback else validate_receipt(record, expected)
+            if refusal is not None:
+                refusal["reason"] = reason
+            if not reason:
+                return True
     return False
 
 

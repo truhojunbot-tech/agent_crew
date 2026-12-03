@@ -11,13 +11,22 @@ import time
 logger = logging.getLogger(__name__)
 
 
+class HostSuiteDeferred(RuntimeError):
+    """Slot deadline expired; no suite was launched."""
+    reason = "host_suite_contended"
+
+    def __init__(self, receipt):
+        super().__init__(self.reason)
+        self.receipt = {**receipt, "outcome": "DEFERRED", "reason": self.reason}
+
+
 @contextmanager
 def host_suite_slot(*, kind, port=None, clock=time.monotonic, sleep=time.sleep,
                     on_check=None):
-    """Hold the slot until the suite exits, or launch contended after one hour.
+    """Hold the slot until the suite exits, or defer after one hour.
 
     Never unlink the file: all contenders must flock the same inode. Only the
-    owner writes metadata; a deadline launch must not overwrite its holder.
+    owner writes metadata; a deferred attempt must not overwrite its holder.
     ``holder`` is the last owner observed while waiting, not stale idle metadata.
     """
     path = Path(os.environ.get("AGENT_CREW_HOST_SUITE_LOCK",
@@ -47,6 +56,8 @@ def host_suite_slot(*, kind, port=None, clock=time.monotonic, sleep=time.sleep,
                     break
                 logger.info("host suite slot busy: %s", receipt)
                 sleep(min(120.0, 3600.0 - waited))
+            if not acquired:
+                raise HostSuiteDeferred(receipt)
             if acquired:
                 handle.seek(0)
                 handle.truncate()
