@@ -1,0 +1,11 @@
+Observed 2026-12-01 in a pre-stream-json agy terminal JSON record in
+~/.agent_crew/claude_autonomous_trader/dispatch_reviewer.log.
+Only status, num_turns and usage are retained; values are unchanged.
+All conversation identifiers, task content and other fields were removed.
+
+This is an observed legacy terminal payload, NOT an observed stream capture.
+The tests wrap it with the result event specified by #1124 and add synthetic
+progress events to exercise stream authority. No live provider was invoked.
+The adapter historically supports usageMetadata / usage_metadata, not this
+native usage schema. Preserve unknowns and legacy parity: token names alone
+do not establish uncached-input or context-window semantics.
