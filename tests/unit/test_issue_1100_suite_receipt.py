@@ -91,26 +91,27 @@ def test_invalid_receipt_refused(run_case, damage):
 
 
 @pytest.mark.parametrize("persistent", [False, True])
-def test_isolation_first_and_base_cache(run_case, persistent):
+def test_base_evidence_precedes_isolation_and_is_cached(run_case, persistent, monkeypatch):
     calls = []
     node = "tests/test_a.py::test_a"
+    monkeypatch.setattr(st, "pr_test_paths", lambda *a: ({"tests/test_a.py"}, set()))
+
     def runner(command, *args, **kwargs):
         calls.append(command)
-        if command == "pytest tests":
-            return st.RunOutcome(1, failing_ids=[node])
-        return st.RunOutcome(1 if persistent else 0, failing_ids=[node] if persistent else [])
+        failed = len(calls) == 1 or (command != "pytest tests" and persistent)
+        return st.RunOutcome(
+            1 if failed else 0, counts={"failed": 1} if failed else {"passed": 1},
+            node_outcomes={node: "failed" if failed else "passed"})
+
     record = run_case(runner)
-    assert calls[1].endswith(node)
-    if persistent:
-        assert calls == ["pytest tests", "pytest " + node, "pytest " + node, "pytest tests"]
-        assert record["base"]["cached"] is False
-        calls.clear()
-        again = run_case(runner)
-        assert again["base"]["cached"] is True
-        assert calls.count("pytest tests") == 1
-    else:
-        assert "base" not in record
-        assert calls.count("pytest tests") == 1
+    reruns = ["pytest " + node] * (2 if persistent else 1)
+    assert calls == ["pytest tests", "pytest tests", *reruns]
+    assert record["base"]["cached"] is False
+    assert record["outcome"] == ("FAILED" if persistent else "PASSED")
+    calls.clear()
+    again = run_case(runner)
+    assert again["base"]["cached"] is True
+    assert calls == ["pytest tests", *reruns]
 
 
 def test_slot_defers_twice_without_launch_and_resumes_once(run_case, monkeypatch):
@@ -166,6 +167,8 @@ from tests.dispatch_provenance import record_dispatch_provenance
                                      "suite_command", "env_fingerprint", "missing"])
 def test_publisher_consumes_receipt(merge_case, run_case, monkeypatch, mismatch):
     queue, app, head, merges, _ = merge_case
+    monkeypatch.setenv("AGENT_CREW_AUTO_MERGE", "1")
+    monkeypatch.setattr("agent_crew.github.pr_label_names", lambda *a, **kw: set())
     monkeypatch.delenv(st.RECEIPT_ROLLBACK_ENV)
     monkeypatch.setattr("agent_crew.conformance_gate.test_pass_for_head", has_pass)
     record = run_case(green)

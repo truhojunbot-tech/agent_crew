@@ -4,6 +4,7 @@ No test here really sleeps: the gate's reader, sleep and clock are injected.
 """
 
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -12,7 +13,7 @@ import pytest
 
 from agent_crew import script_tester
 from tests.unit.test_issue_772_script_test_stage import (  # noqa: F401 — fixtures
-    GREEN, PYTEST, _run_through_push_path, _task, project, server)
+    GREEN, PYTEST, _run_through_push_path, _task, project, server, waive_any_failure)
 
 pytestmark = pytest.mark.usefixtures("admit_crew_run")  # #1006: subject is not admission
 
@@ -342,7 +343,9 @@ def test_env_overrides_and_invalid_env_falls_back(monkeypatch):
 
 def _recording_env_runner(calls, output=_XDIST_2):
     def runner(command, cwd, timeout_s, *, env=None):
-        calls.append((command, (env or {}).get("PYTEST_ADDOPTS")))
+        addopts = re.sub(r"\s*--junitxml=\S+|\s*-p _agent_crew_nodeids", "",
+                         (env or {}).get("PYTEST_ADDOPTS") or "")
+        calls.append((command, addopts or None))
         return _reported(output)
     return runner
 
@@ -369,16 +372,20 @@ def test_full_suite_runs_with_capped_workers_and_gate(project, tmp_path, monkeyp
 
 def _rerun_runner(calls, node, base_workers):
     def runner(cmd, cwd, timeout_s, *, env=None):
-        calls.append((cmd, (env or {}).get("PYTEST_ADDOPTS")))
+        # The junitxml option records per-node outcomes (#1082); not a worker cap.
+        addopts = re.sub(r"\s*--junitxml=\S+|\s*-p _agent_crew_nodeids", "", (env or {}).get("PYTEST_ADDOPTS") or "")
+        calls.append((cmd, addopts or None))
         if cmd.endswith(node):
             return script_tester.RunOutcome(exit_code=1, failing_ids=[node])
         if os.path.exists(os.path.join(cwd, "tests", "test_b.py")):
-            return _reported(f"created: 4/4 workers\nFAILED {node}\n1 failed in 1s\n", 1)
+            outcome = _reported(f"created: 4/4 workers\nFAILED {node}\n1 failed in 1s\n", 1)
+            outcome.node_outcomes = {node: "failed"}
+            return outcome
         return _reported(f"created: {base_workers}/{base_workers} workers\n1 passed in 1s\n")
     return runner
 
 
-@pytest.mark.usefixtures("xdist_present")
+@pytest.mark.usefixtures("xdist_present", "waive_any_failure")
 def test_isolated_reruns_keep_the_configured_command(project, tmp_path):
     repo, head = project(GREEN, {"tests/test_b.py": "def test_two():\n    assert False\n"})
     node, calls = "tests/test_b.py::test_two", []
@@ -389,8 +396,8 @@ def test_isolated_reruns_keep_the_configured_command(project, tmp_path):
         repo, base_sha=base_sha, head_sha=head, state=state, cache_dir=cache, runner=runner,
         load_gate=_gate(FakeHost([1.0])))
     capped = (f"{command} --maxprocesses=4", None)             # bounded at launch
-    assert [calls[0], calls[-1]] == [capped, capped]                       # head + base full suites
-    assert calls[1:3] == [(f"{command} {node}", None)] * 2      # reruns unchanged
+    assert calls[:2] == [capped, capped]                       # head + base full suites
+    assert calls[2:] == [(f"{command} {node}", None)] * 2      # reruns unchanged
     assert record["suite_command"] == capped[0] and len(record["host_load"]) == 2
     assert record["worker_cap"]["observed_workers"] == 4
     assert record["base"]["worker_cap"]["observed_workers"] == 3
@@ -416,7 +423,7 @@ def test_base_with_more_workers_than_the_cap_is_not_used_for_parity(project, tmp
         load_gate=_gate(FakeHost([1.0])))
     assert (record["outcome"], record["reason"]) == (
         script_tester.INCOMPLETE, "script_test_base_over_cap")
-    assert record["base"]["worker_cap"]["observed_workers"] == 8 and len(calls) == 4
+    assert record["base"]["worker_cap"]["observed_workers"] == 8 and len(calls) == 2
     _, was_cached = script_tester.base_outcome(
         repo, base_sha, command, record["timeout_s"], cache, state, runner, worker_cap=4)
     assert not was_cached                                  # the 8-worker base is not reused

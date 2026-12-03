@@ -146,6 +146,11 @@ def test_head_base_take_slot_after_load_rerun_and_cached_base_do_not(tmp_path, m
         yield str(tmp_path)
     monkeypatch.setattr(script_tester, "Checkout", checkout)
     monkeypatch.setattr(script_tester, "_git", lambda *a: SimpleNamespace(stdout="tree"))
+    monkeypatch.setattr(script_tester, "pr_test_paths",  # an unchanged base test
+                        lambda *a: ({"tests/test_a.py"}, set()))
+    monkeypatch.setattr(script_tester, "base_pass_vetoes", lambda *a: {})
+    monkeypatch.setattr(script_tester, "rerun_passed",
+                        lambda run, node_id: run.exit_code == 0 and not run.failing_ids)
     monkeypatch.setattr(script_tester, "cap_xdist_workers",
                         lambda command, env, cap, **kw: (command, env, {}))
     monkeypatch.setattr(script_tester, "worker_cap_receipt", lambda *a: {"observed_workers": None})
@@ -158,18 +163,23 @@ def test_head_base_take_slot_after_load_rerun_and_cached_base_do_not(tmp_path, m
             else:
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if len(events) == 2:
-            return script_tester.RunOutcome(exit_code=1, failing_ids=["tests/test_a.py::test_a"])
-        return script_tester.RunOutcome(exit_code=0)
+            return script_tester.RunOutcome(exit_code=1, counts={"failed": 1},
+                node_outcomes={"tests/test_a.py::test_a": "failed"})
+        return script_tester.RunOutcome(exit_code=0,
+            node_outcomes={"tests/test_a.py::test_a": "passed"})
     gate = script_tester.HostLoadGate(read_load=lambda: events.append("load") or 0,
                                       clock=clock.clock, sleep=clock.sleep)
     record = script_tester.run_script_test(str(tmp_path), base_sha="base", head_sha="head",
         state={"test_command": "python3 -m pytest -q"}, cache_dir=str(tmp_path / "cache"),
         runner=runner, load_gate=gate)
-    assert events == ["load", "run", "run"]
-    assert len(record["host_suite"]) == 1
+    assert events == ["load", "run", "load", "run", "run"]
+    assert len(record["host_suite"]) == 2
     assert record["queue_wait_s"] == 0
     assert record["host_suite_contended"] is False
-    assert "base" not in record
+    _, cached = script_tester.base_outcome(str(tmp_path), "base", "python3 -m pytest -q",
+        record["timeout_s"], str(tmp_path / "cache"), {"test_command": "python3 -m pytest -q"},
+        runner=runner, load_gate=gate, worker_cap=4)
+    assert cached and len(events) == 5
 
 
 def test_premerge_uses_same_slot(tmp_path, monkeypatch, slot_path, capsys):

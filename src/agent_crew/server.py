@@ -7588,9 +7588,10 @@ def create_app(
         # IMMEDIATE 트랜잭션에서 runtime_stop을 확인해 unpaused일 때만 admit+reserve → STOP이
         # reservation보다 먼저 linearize되면 admitted=False로 차단(별도 STOP 체크와 reserve 사이의
         # TOCTOU 제거). §5: crash(merge 후 done 전)는 재기동 시 reserved 보고 pr_state 재확인.
-        from agent_crew.github import (get_repo, independent_review_for_head,
+        from agent_crew.github import (COORDINATOR_HOLD_LABEL, get_repo,
+                                       independent_review_for_head,
                                        independent_review_succeeded, head_checks_state,
-                                       merge_pr, pr_head_sha, pr_state,
+                                       pr_hold_reason, merge_pr, pr_head_sha, pr_state,
                                        publish_independent_review_status)
         _merge_repo = repo or (get_repo(cwd=repo_cwd) if repo_cwd else "") or ""
         op_key = f"merge:pr:{pr_number}"
@@ -7824,6 +7825,18 @@ def create_app(
             q().external_op_mark(op_key, "reserved",
                                  last_error=f"head={head} CI pending since={since} "
                                             f"checked={time.time()}: {ci_detail}")
+            return
+        # #1082: a coordinator hold is re-read last, right before the merge.
+        hold = pr_hold_reason(int(pr_number), repo=_merge_repo)
+        if hold:
+            q().external_op_mark(op_key, "skipped", last_error=f"head={head} {hold}")
+            if implement_task is not None:
+                coordinator_notice_once(
+                    q(), implement_task.task_id, "merge_left_to_coordinator",
+                    f"pr_number={pr_number} head={head} reason_code={hold} "
+                    f"label={COORDINATOR_HOLD_LABEL}", coordinator_notify_fn)
+            logger.warning("_auto_merge_pr: PR #%s %s — merge left to coordinator",
+                           pr_number, hold)
             return
         # st == 'open' → merge 시도
         ok = merge_pr(int(pr_number), merge_method="squash", repo=_merge_repo,
