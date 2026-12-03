@@ -1,5 +1,7 @@
 """#808: pytest subtest failures keep their parent test ID."""
 
+import subprocess
+
 from agent_crew import script_tester
 
 
@@ -41,6 +43,9 @@ def test_subfailed_message_and_params_keep_parent():
 
 
 def test_subfailed_parent_becomes_new_failure_and_finding(tmp_path, monkeypatch):
+    # The receipt reads the tree identity even though suite execution is fake.
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+
     class Checkout:
         def __init__(self, repo, base_sha, head_sha=""):
             self.head_sha = head_sha
@@ -59,9 +64,9 @@ def test_subfailed_parent_becomes_new_failure_and_finding(tmp_path, monkeypatch)
         output = (
             f"SUBFAILED(case2) {PARENT} - AssertionError: bad\n"
             "================ 1 failed in 0.01s ================\n"
-        ) if len(calls) == 1 else "================ 1 passed in 0.01s ================\n"
+        )
         counts, ids = script_tester.parse_test_output(output)
-        return script_tester.RunOutcome(exit_code=1 if len(calls) == 1 else 0,
+        return script_tester.RunOutcome(exit_code=1,
                                         counts=counts, failing_ids=ids)
 
     record = script_tester.run_script_test(
@@ -70,7 +75,9 @@ def test_subfailed_parent_becomes_new_failure_and_finding(tmp_path, monkeypatch)
         runner=runner,
     )
     result = script_tester.record_to_result("test-808", record)
-    assert calls == ["make test", "make test"]
+    assert calls == ["make test"]
+    assert record["reruns_skipped"] == "script_test_rerun_unavailable"
+    assert "base" not in record
     assert record["outcome"] == script_tester.FAILED
     assert record["new_failures"] == [PARENT]
     assert result.status == "failed"

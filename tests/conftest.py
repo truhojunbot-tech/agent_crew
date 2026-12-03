@@ -837,3 +837,28 @@ def _p6_runtime_authority():
         yield
     finally:
         _queue.set_default_runtime_authority(None)
+
+
+@pytest.fixture
+def unprotected_pr_destination(monkeypatch):
+    """Supply typed outside-scope evidence while exercising the real probe."""
+    real_run = subprocess.run
+    reads = []
+
+    def run(args, *positional, **kwargs):
+        if (len(args) == 3 and args[:2] == ["gh", "api"]
+                and re.fullmatch(r"repos/[^/]+/[^/]+/pulls/\d+", args[2])):
+            reads.append(args[2])
+            return subprocess.CompletedProcess(
+                args, 0, json.dumps({"base": {"ref": "main"}}), "")
+        if (len(args) == 3 and args[:2] == ["gh", "api"]
+                and re.fullmatch(r"repos/[^/]+/[^/]+/branches/main/protection/"
+                                 r"required_status_checks", args[2])):
+            reads.append(args[2])
+            return subprocess.CompletedProcess(
+                args, 1, json.dumps({"status": "404", "message": "Branch not protected"}),
+                "gh: Branch not protected (HTTP 404)")
+        return real_run(args, *positional, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    return reads
