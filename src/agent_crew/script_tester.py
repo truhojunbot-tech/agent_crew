@@ -368,6 +368,7 @@ class RunOutcome:
     #: failed / error / skipped); None when it recorded none (#1082).
     node_outcomes: Optional[dict] = None
     node_outcomes_error: Optional[str] = None
+    node_failure_counts: Optional[dict] = None
 
     @property
     def clean(self) -> bool:
@@ -381,6 +382,8 @@ class RunOutcome:
                 **({"worker_cap": dict(self.worker_cap)} if self.worker_cap else {}),
                 **({"node_outcomes": dict(self.node_outcomes)}
                    if self.node_outcomes is not None else {}),
+                **({"node_failure_counts": dict(self.node_failure_counts)}
+                   if self.node_failure_counts is not None else {}),
                 **({"node_outcomes_error": self.node_outcomes_error}
                    if self.node_outcomes_error else {})}
 
@@ -394,7 +397,8 @@ class RunOutcome:
                    worker_cap=data.get("worker_cap"),
                    node_outcomes=(dict(data["node_outcomes"])
                                   if isinstance(data.get("node_outcomes"), Mapping) else None),
-                   node_outcomes_error=data.get("node_outcomes_error"))
+                   node_outcomes_error=data.get("node_outcomes_error"),
+                   node_failure_counts=data.get("node_failure_counts"))
 
 
 def resolve_test_config(state: Optional[Mapping], checkout: str) -> TestConfig:
@@ -443,7 +447,7 @@ def _after_balanced_group(line: str, start: int) -> Optional[int]:
 
 
 def parse_test_output(text: str) -> tuple[dict, list]:
-    """Pytest summary counts and failing parent node ids."""
+    """Pytest summary counts and diagnostic (potentially lossy) parent IDs."""
     ids = []
     for line in (text or "").splitlines():
         match = _ID_RE.match(line)
@@ -716,7 +720,7 @@ def _full_suite_slot(load_gate: Optional[HostLoadGate], record: Optional[dict]):
         yield receipt
 
 
-BASE_CACHE_FORMAT = 3  # 3: lossless pytest report.nodeid identities (#1131)
+BASE_CACHE_FORMAT = 4  # 4: report-derived failures and checked failure counts (#1131)
 _NODEID_PROPERTY = "agent_crew_nodeid"
 # Loaded into the target interpreter, including xdist workers. Take identity
 # directly from pytest's report; JUnit classname/name cannot recover paths.
@@ -729,34 +733,77 @@ def pytest_runtest_makereport(item, call):
     report = outcome.get_result()
     report.user_properties = [
         (key, value) for key, value in report.user_properties
-        if key != "agent_crew_nodeid"
-    ] + [("agent_crew_nodeid", report.nodeid)]
+        if key not in ("agent_crew_nodeid", "agent_crew_phase")
+    ] + [("agent_crew_nodeid", report.nodeid), ("agent_crew_phase", report.when)]
 """
 
 
 def read_junit_outcomes(path: str) -> tuple[Optional[dict], Optional[str]]:
-    """``(outcomes, error)`` from a pytest junitxml file; outcomes None if unusable."""
+    """Exact report identities, never reconstructed from JUnit display names."""
+    outcomes, error, _ = _read_junit_evidence(path)
+    return outcomes, error
+
+
+def _read_junit_evidence(path: str):
     try:
         root = ElementTree.parse(path).getroot()
     except (OSError, ElementTree.ParseError):
-        return None, BASE_OUTCOMES_MISSING
-    outcomes: dict = {}
+        return None, BASE_OUTCOMES_MISSING, None
+    outcomes, phases = {}, {}
+    counts = {"failed": 0, "errors": 0}
+    rank = {"passed": 0, "skipped": 1, "failed": 2, "error": 3}
     for case in root.iter("testcase"):
         kinds = {child.tag for child in case}
         for child in case:
             if child.tag == "error" and child.get("message") == "collection failure":
-                return None, BASE_COLLECTION_ERROR
+                return None, BASE_COLLECTION_ERROR, None
+            if child.tag in ("failure", "error"):
+                counts["failed" if child.tag == "failure" else "errors"] += 1
         outcome = ("error" if "error" in kinds else "failed" if "failure" in kinds
                    else "skipped" if "skipped" in kinds else "passed")
-        identities = [prop.get("value") for prop in case.findall("properties/property")
+        props = case.findall("properties/property")
+        identities = [prop.get("value") for prop in props
                       if prop.get("name") == _NODEID_PROPERTY]
         if len(identities) != 1 or not identities[0] or "::" not in identities[0]:
-            return None, BASE_OUTCOMES_MISSING
+            return None, BASE_OUTCOMES_MISSING, None
         key = identities[0]
+        phase = [prop.get("value") for prop in props
+                 if prop.get("name") == "agent_crew_phase"]
         if key in outcomes:
-            return None, BASE_OUTCOMES_MISSING  # ambiguous evidence never waives
-        outcomes[key] = outcome
-    return outcomes, None
+            # JUnit emits separate cases for call failure + teardown error.
+            # Identical or absent phase evidence is ambiguous, not another pass.
+            if (phase != ["teardown"] or phases[key] != {"call"}
+                    or outcomes[key] != "failed" or outcome != "error"):
+                return None, BASE_OUTCOMES_MISSING, None
+        phases.setdefault(key, set()).update(phase)
+        if rank[outcome] >= rank.get(outcomes.get(key), -1):
+            outcomes[key] = outcome
+    return outcomes, None, counts
+
+
+def _use_report_failures(run: RunOutcome) -> None:
+    """Only report-derived IDs can support attribution or a flaky waiver.
+
+    Terminal IDs remain diagnostic when evidence is unavailable, but callers
+    must reject attribution in that case. Count reports, not unique parents:
+    several subtest failures (or call + teardown failures) can share a node.
+    """
+    if run.node_outcomes is None or run.node_outcomes_error:
+        return
+    failed = [node for node, outcome in run.node_outcomes.items()
+              if outcome in ("failed", "error")]
+    observed = run.node_failure_counts
+    if observed is None:
+        # Injected runners can provide their own exact per-node outcomes.
+        observed = {"failed": sum(v == "failed" for v in run.node_outcomes.values()),
+                    "errors": sum(v == "error" for v in run.node_outcomes.values())}
+    expected = {key: run.counts.get(key, 0) for key in ("failed", "errors")}
+    if (observed != expected or (run.exit_code == 0 and failed)
+            or (run.exit_code == 1 and not failed)):
+        run.node_outcomes_error = "report_failure_counts_inconsistent"
+        run.node_outcomes = None
+        return
+    run.failing_ids = failed
 
 
 def run_recording_nodes(runner: Callable, command: str, cwd: str, timeout_s: float,
@@ -779,7 +826,9 @@ def run_recording_nodes(runner: Callable, command: str, cwd: str, timeout_s: flo
                           "-p _agent_crew_nodeids"]))
         outcome = runner(command, cwd, timeout_s, env=env)
         if outcome.node_outcomes is None and outcome.node_outcomes_error is None:
-            outcome.node_outcomes, outcome.node_outcomes_error = read_junit_outcomes(path)
+            (outcome.node_outcomes, outcome.node_outcomes_error,
+             outcome.node_failure_counts) = _read_junit_evidence(path)
+        _use_report_failures(outcome)
         return outcome
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -817,7 +866,9 @@ def base_outcome(repo: str, base_sha: str, command: str, timeout_s: float,
             continue
         if data.get("cache_format") != BASE_CACHE_FORMAT:
             continue  # Never reuse lossy identities or other old-format evidence.
-        return RunOutcome.from_dict(data), True
+        cached = RunOutcome.from_dict(data)
+        _use_report_failures(cached)
+        return cached, True
     contended = _admit_full_suite(load_gate, record)
     with Checkout(repo, base_sha) as checkout:
         env, launched = test_environment(checkout, state), command
@@ -945,6 +996,11 @@ def run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional[
             if head.timed_out:
                 record.update(outcome=INCOMPLETE, reason="script_test_timeout")
                 return record
+            if ((head.exit_code == 1 and
+                 (head.node_outcomes is None or head.node_outcomes_error))
+                    or head.node_outcomes_error == "report_failure_counts_inconsistent"):
+                record.update(outcome=FAILED, reason="head_failure_identity_unproven")
+                return record
             if head.failing_ids:
                 base, cached = base_outcome(repo, base_sha, command, timeout_s,
                                             cache_dir, state, runner,
@@ -962,7 +1018,9 @@ def run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional[
                     # Not comparable with a head bounded by the cap (#1082).
                     record.update(outcome=INCOMPLETE, reason="script_test_base_over_cap")
                     return record
-                base_ids = set(base.failing_ids)
+                base_ids = (set(base.failing_ids) if base.node_outcomes is not None
+                            and not base.node_outcomes_error and base.exit_code in (0, 1)
+                            else set())
                 record["pre_existing"] = [i for i in head.failing_ids if i in base_ids]
                 candidates = [i for i in head.failing_ids if i not in base_ids]
                 if base.exit_code in (0, 1):

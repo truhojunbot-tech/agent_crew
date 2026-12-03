@@ -106,6 +106,18 @@ def waive_any_failure(monkeypatch):
     Their PR-added ``test_b.py`` would otherwise be refused the waiver as the
     PR's own test; eligibility itself is tested in test_issue_1082_new_test_waiver_and_hold.
     """
+    # These runner doubles model exact reports; identity validation has its own
+    # real-pytest and missing-evidence controls in the waiver tests.
+    use_reports = script_tester._use_report_failures
+
+    def supply_mock_reports(run):
+        if run.node_outcomes is None and run.exit_code in (0, 1):
+            run.node_outcomes = {node: "failed" for node in run.failing_ids}
+            run.node_outcomes_error = None
+            run.counts["failed"] = len(run.failing_ids)
+        use_reports(run)
+
+    monkeypatch.setattr(script_tester, "_use_report_failures", supply_mock_reports)
     monkeypatch.setattr(script_tester, "no_waiver_reasons", lambda *a: {})
     monkeypatch.setattr(script_tester, "base_pass_vetoes", lambda *a: {})
     monkeypatch.setattr(script_tester, "rerun_passed",
@@ -558,8 +570,9 @@ def test_timeout_is_incomplete_with_duration_and_no_verdict(project, tmp_path, t
                 exit_code=None, timed_out=True, duration_s=12,
                 failing_ids=["tests/test_b.py::test_two"])
         return script_tester.RunOutcome(
-            exit_code=1, timed_out=False, duration_s=2,
-            failing_ids=["tests/test_b.py::test_two"])
+            exit_code=1, timed_out=False, duration_s=2, counts={"failed": 1},
+            failing_ids=["tests/test_b.py::test_two"],
+            node_outcomes={"tests/test_b.py::test_two": "failed"})
 
     record = script_tester.run_script_test(
         repo, base_sha=base_sha, head_sha=head_sha,

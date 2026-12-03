@@ -42,11 +42,13 @@ def _run(project, tmp_path, base_files, pr_files, *, base_fails=False,
         calls.append(command)
         if len(calls) == 1:
             return script_tester.RunOutcome(exit_code=1, failing_ids=[NODE],
-                                            counts={"failed": 1, "passed": 1})
+                                            counts={"failed": 1, "passed": 1},
+                                            node_outcomes={NODE: "failed"})
         if _suite(command):
             return script_tester.RunOutcome(
                 exit_code=1 if base_fails else 0, failing_ids=[NODE] if base_fails else [],
-                node_outcomes=None if base_nodes is None else {NODE_KEY: base_nodes})
+                counts={"failed": 1} if base_fails else {},
+                node_outcomes=None if base_nodes is None else {NODE_KEY: "failed" if base_fails else base_nodes})
         return script_tester.RunOutcome(exit_code=0, counts={rerun_node: 1},
                                         node_outcomes={NODE_KEY: rerun_node})
 
@@ -299,7 +301,8 @@ def test_incomplete_base_run_waives_nothing(project, tmp_path):
     def runner(command, cwd, timeout_s, *, env=None):
         calls.append(command)
         if len(calls) == 1:
-            return script_tester.RunOutcome(exit_code=1, failing_ids=[NODE], counts={"failed": 1})
+            return script_tester.RunOutcome(exit_code=1, failing_ids=[NODE], counts={"failed": 1},
+                                            node_outcomes={NODE: "failed"})
         if _suite(command):
             return script_tester.RunOutcome(exit_code=2)   # collection error on base
         return script_tester.RunOutcome(exit_code=0, counts={"passed": 1})
@@ -379,7 +382,7 @@ def test_case_d_old_format_base_cache_waives_nothing_then_refreshes(project, tmp
     assert record["base"]["cached"] is False and len(calls) == 2
     assert record["new_failures"] == [NODE]
     assert record["no_waiver"] == {NODE: "base_pass_unproven"}
-    assert json.loads(path.read_text())["cache_format"] == 3
+    assert json.loads(path.read_text())["cache_format"] == script_tester.BASE_CACHE_FORMAT
 
 
 def test_missing_base_outcomes_waive_nothing(project, tmp_path):
@@ -399,7 +402,8 @@ def test_case_e_base_collection_error_waives_nothing(project, tmp_path):
     def runner(command, cwd, timeout_s, *, env=None):
         calls.append(command)
         if len(calls) == 1:
-            return script_tester.RunOutcome(exit_code=1, failing_ids=[NODE], counts={"failed": 1})
+            return script_tester.RunOutcome(exit_code=1, failing_ids=[NODE], counts={"failed": 1},
+                                            node_outcomes={NODE: "failed"})
         return script_tester.RunOutcome(exit_code=1, node_outcomes=None,
                                         node_outcomes_error="base_collection_error")
 
@@ -511,3 +515,146 @@ def test_real_xdist_reports_keep_dotted_and_nested_nodeids(tmp_path):
         'tests/a.b/test_x.py::test_x': 'passed',
         'tests/a/b/test_x.py::test_x': 'passed',
     }
+
+
+def test_imported_delimiter_id_uses_exact_head_failure(project, tmp_path):
+    files = {'tests/__init__.py': '',
+             'tests/cases.py': "CASES = ['old']\n",
+             'tests/test_x.py': (
+                 'import pytest\nfrom tests.cases import CASES\n'
+                 "@pytest.mark.parametrize('case', CASES)\n"
+                 "def test_case(case): assert case == 'old'\n")}
+    record = _real(project, tmp_path, files,
+                   {'tests/cases.py': "CASES = ['old', 'old] - new']\n"})
+    node = 'tests/test_x.py::test_case[old] - new]'
+    assert record['new_failures'] == [node], record
+    assert record['flaky'] == []
+    assert record['no_waiver'] == {node: 'base_pass_unproven'}
+
+
+@pytest.mark.parametrize('duplicate', [False, True])
+def test_head_missing_or_duplicate_identity_cannot_waive(project, tmp_path, duplicate):
+    repo, head = project({**GREEN, **OK_B}, {'tests/other.py': 'X = 1\n'})
+    base, _ = script_tester.resolve_refs(
+        repo, base_branch='main', pr_number=PR, head_sha=head, branch='feature')
+    calls = []
+
+    def runner(command, cwd, timeout_s, *, env):
+        calls.append(command)
+        if len(calls) == 1:
+            import shlex
+            from pathlib import Path
+            path = next(arg.split('=', 1)[1] for arg in shlex.split(env['PYTEST_ADDOPTS'])
+                        if arg.startswith('--junitxml='))
+            prop = f'<property name="agent_crew_nodeid" value="{NODE}"/>'
+            case = (f'<testcase><properties>{prop if duplicate else ""}</properties>'
+                    '<failure/></testcase>')
+            Path(path).write_text(f'<testsuite>{case * (2 if duplicate else 1)}</testsuite>')
+            return script_tester.RunOutcome(exit_code=1, failing_ids=[NODE], counts={'failed': 1})
+        return script_tester.RunOutcome(exit_code=0, node_outcomes={NODE: 'passed'})
+
+    record = script_tester.run_script_test(
+        repo, base_sha=base, head_sha=head, state={'test_command': PYTEST},
+        cache_dir=str(tmp_path / 'cache'), runner=runner)
+    assert record['outcome'] == 'FAILED', record
+    assert record['flaky'] == [] and record['pre_existing'] == []
+
+
+@pytest.mark.parametrize('source, expected_counts', [
+    ('import pytest\n@pytest.fixture\ndef broken():\n    yield\n    assert False\n'
+     'def test_x(broken): assert False\n', {'failed': 1, 'errors': 1}),
+    ('import unittest\nclass TestX(unittest.TestCase):\n'
+     '    def test_x(self):\n'
+     '        for x in (1, 2):\n'
+     '            with self.subTest(x=x): self.assertEqual(x, 0)\n', None),
+])
+def test_real_multiple_failure_reports_keep_parent_identity(tmp_path, source, expected_counts):
+    (tmp_path / 'test_x.py').write_text(source)
+    run = script_tester.run_recording_nodes(
+        script_tester.run_command, PYTEST, str(tmp_path), 30,
+        script_tester.test_environment(str(tmp_path), {}))
+    assert run.exit_code == 1
+    assert run.node_outcomes_error is None, run.to_dict()
+    assert len(run.failing_ids) == 1
+    assert run.failing_ids[0] in ('test_x.py::test_x', 'test_x.py::TestX::test_x')
+    if expected_counts:
+        assert run.node_failure_counts == expected_counts
+
+
+@pytest.mark.parametrize('stage', ['head', 'base'])
+def test_inconsistent_report_failure_counts_never_waive(project, tmp_path, stage):
+    repo, head = project({**GREEN, **OK_B}, {'tests/other.py': 'X = 1\n'})
+    base, _ = script_tester.resolve_refs(
+        repo, base_branch='main', pr_number=PR, head_sha=head, branch='feature')
+    calls = []
+
+    def runner(command, cwd, timeout_s, *, env):
+        calls.append(command)
+        is_head = len(calls) == 1
+        bad = is_head == (stage == 'head')
+        return script_tester.RunOutcome(
+            exit_code=1, failing_ids=[NODE], counts={'failed': 2 if bad else 1},
+            node_outcomes={NODE: 'failed'})
+
+    record = script_tester.run_script_test(
+        repo, base_sha=base, head_sha=head, state={'test_command': PYTEST},
+        cache_dir=str(tmp_path / 'cache'), runner=runner)
+    assert record['outcome'] == 'FAILED'
+    assert record['new_failures'] == ([NODE] if stage == 'base' else [])
+    assert record['pre_existing'] == [] and record['flaky'] == []
+    if stage == 'head':
+        assert record['reason'] == 'head_failure_identity_unproven'
+        assert len(calls) == 1
+
+
+def test_delimiter_id_on_base_is_attributed_by_exact_report(project, tmp_path):
+    files = {'tests/__init__.py': '',
+             'tests/cases.py': "CASES = ['old', 'old] - new']\n",
+             'tests/test_x.py': (
+                 'import pytest\nfrom tests.cases import CASES\n'
+                 "@pytest.mark.parametrize('case', CASES)\n"
+                 "def test_case(case): assert case == 'old'\n")}
+    record = _real(project, tmp_path, files, {'tests/other.py': 'X = 1\n'})
+    assert record['pre_existing'] == ['tests/test_x.py::test_case[old] - new]']
+    assert record['new_failures'] == [] and record['flaky'] == []
+
+
+@pytest.mark.parametrize('old_format', [None, 2, 3])
+def test_all_older_cache_formats_ignore_terminal_failure_ids(project, tmp_path, old_format):
+    import json
+    repo_head = project({**GREEN, **OK_B}, {'tests/other.py': 'X = 1\n'})
+    _run(project, tmp_path, None, None, repo_head=repo_head)
+    [path] = (tmp_path / 'cache').iterdir()
+    cached = json.loads(path.read_text())
+    cached.update(cache_format=old_format, exit_code=1, failing_ids=[NODE])
+    path.write_text(json.dumps(cached))
+    record, calls = _run(project, tmp_path, None, None, repo_head=repo_head,
+                         base_nodes='skipped')
+    assert record['base']['cached'] is False
+    assert len(calls) == 2
+    assert record['new_failures'] == [NODE] and record['pre_existing'] == []
+
+
+def test_duplicate_passes_with_different_phases_are_not_double_failure(tmp_path):
+    cases = ''.join(
+        '<testcase><properties>'
+        '<property name="agent_crew_nodeid" value="tests/test_x.py::test_x"/>'
+        f'<property name="agent_crew_phase" value="{phase}"/>'
+        '</properties></testcase>' for phase in ('call', 'teardown'))
+    path = tmp_path / 'nodes.xml'
+    path.write_text(f'<testsuite>{cases}</testsuite>')
+    assert script_tester.read_junit_outcomes(str(path)) == (None, 'base_outcomes_missing')
+
+
+def test_cached_failure_ids_are_derived_again_from_report_evidence(project, tmp_path):
+    import json
+    repo_head = project({**GREEN, **OK_B}, {'tests/other.py': 'X = 1\n'})
+    _run(project, tmp_path, None, None, repo_head=repo_head)
+    [path] = (tmp_path / 'cache').iterdir()
+    cached = json.loads(path.read_text())
+    cached['failing_ids'] = [NODE]  # Disagrees with the cached passing report.
+    path.write_text(json.dumps(cached))
+    record, calls = _run(project, tmp_path, None, None, repo_head=repo_head)
+    assert record['base']['cached'] is True
+    assert record['pre_existing'] == [] and record['flaky'] == [NODE]
+    assert len(calls) == 2  # Head and rerun; cached report establishes base pass.

@@ -62,7 +62,8 @@ def test_subfailed_parent_becomes_new_failure_and_finding(tmp_path, monkeypatch)
         ) if len(calls) == 1 else "================ 1 passed in 0.01s ================\n"
         counts, ids = script_tester.parse_test_output(output)
         return script_tester.RunOutcome(exit_code=1 if len(calls) == 1 else 0,
-                                        counts=counts, failing_ids=ids)
+                                        counts=counts, failing_ids=ids,
+                                        node_outcomes={PARENT: "failed" if ids else "passed"})
 
     record = script_tester.run_script_test(
         str(tmp_path), base_sha="base", head_sha="head",

@@ -378,7 +378,9 @@ def _rerun_runner(calls, node, base_workers):
         if cmd.endswith(node):
             return script_tester.RunOutcome(exit_code=1, failing_ids=[node])
         if os.path.exists(os.path.join(cwd, "tests", "test_b.py")):
-            return _reported(f"created: 4/4 workers\nFAILED {node}\n1 failed in 1s\n", 1)
+            outcome = _reported(f"created: 4/4 workers\nFAILED {node}\n1 failed in 1s\n", 1)
+            outcome.node_outcomes = {node: "failed"}
+            return outcome
         return _reported(f"created: {base_workers}/{base_workers} workers\n1 passed in 1s\n")
     return runner
 
