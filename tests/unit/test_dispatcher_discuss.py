@@ -136,22 +136,44 @@ def test_u_dd02_claude_dispatch_cmd_includes_verbose():
       'When using --print, --output-format=stream-json requires --verbose'
     causing every claude discuss/implement task to fail immediately.
     """
-    source = inspect.getsource(srv_module)
-    lines = source.splitlines()
+    import ast
 
-    # Find the line with stream-json and check that --verbose is nearby
-    stream_json_lines = [i for i, l in enumerate(lines) if "stream-json" in l]
-    assert stream_json_lines, "stream-json not found in server.py at all"
+    tree = ast.parse(inspect.getsource(srv_module))
+    claude_commands = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.If):
+            continue
+        # Match the command initializer itself, ignoring comments and sibling
+        # agy/codex branches. Claude's flags are added by a later cmd += list.
+        for index, statement in enumerate(node.body):
+            if not (
+                isinstance(statement, ast.Assign)
+                and any(isinstance(target, ast.Name) and target.id == "cmd"
+                        for target in statement.targets)
+                and isinstance(statement.value, ast.List)
+                and statement.value.elts
+                and isinstance(statement.value.elts[0], ast.Constant)
+                and statement.value.elts[0].value == "claude"
+            ):
+                continue
+            args = list(statement.value.elts)
+            for addition in node.body[index + 1:]:
+                if (isinstance(addition, ast.AugAssign)
+                        and isinstance(addition.target, ast.Name)
+                        and addition.target.id == "cmd"
+                        and isinstance(addition.op, ast.Add)
+                        and isinstance(addition.value, ast.List)):
+                    args.extend(addition.value.elts)
+            claude_commands.append([
+                arg.value for arg in args if isinstance(arg, ast.Constant)
+            ])
 
-    for line_no in stream_json_lines:
-        # Look in the 10 lines before stream-json for --verbose
-        context_start = max(0, line_no - 10)
-        context = "\n".join(lines[context_start : line_no + 3])
-        if "claude" in context and "--print" not in context:
-            assert "--verbose" in context, (
-                f"--verbose missing near 'stream-json' at line {line_no + 1}:\n{context}\n\n"
-                "claude -p --output-format stream-json requires --verbose flag"
-            )
+    assert len(claude_commands) == 1, "Expected one Claude dispatch command"
+    command = claude_commands[0]
+    assert "stream-json" in command, "Claude dispatch must use stream-json"
+    assert "--verbose" in command, (
+        "claude -p --output-format stream-json requires --verbose flag"
+    )
 
 
 # ---------------------------------------------------------------------------

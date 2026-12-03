@@ -165,15 +165,46 @@ _PULL_ROLE_POLICY: dict[str, tuple[str, ...] | None] = {
 }
 
 
-def role_policy() -> dict[str, list[str] | None]:
-    """JSON view of :data:`ROLE_PROVIDER_POLICY` for enqueue-side pre-checks."""
+#: Roles the Athena gemini opt-in widens (#1102): the implementer and its pull
+#: alias. Reviewer and tester policy are untouched by it.
+_GEMINI_IMPLEMENTER_ROLES = frozenset(("implementer", "coder"))
+
+
+def _gemini_may_implement(project: object) -> bool:
+    """The #1102 opt-in reads the Athena allowlist and nothing else."""
+    return gemini_allowed_for_project(project)
+
+
+def _project_families(role: object, families: tuple[str, ...] | None,
+                      project: object) -> tuple[str, ...] | None:
+    """``families`` for ``role`` on ``project``'s server (#1102).
+
+    :data:`ROLE_PROVIDER_POLICY` stays the base. On Athena only — the server's
+    own identity, never task context — the gemini family may also implement.
+    """
+    if (families is not None and role in _GEMINI_IMPLEMENTER_ROLES
+            and _gemini_may_implement(project) and "gemini" not in families):
+        return (*families, "gemini")
+    return families
+
+
+def role_policy(project: object = None) -> dict[str, list[str] | None]:
+    """JSON view of the role policy effective on ``project``'s server, for
+    enqueue-side pre-checks (#889, #1102)."""
+    effective = {role: _project_families(role, families, project)
+                 for role, families in ROLE_PROVIDER_POLICY.items()}
     return {role: (list(families) if families is not None else None)
-            for role, families in ROLE_PROVIDER_POLICY.items()}
+            for role, families in effective.items()}
 
 
-def role_policy_refusal(role: object, agent: object) -> str | None:
-    """Reason ``agent`` may not hold ``role``, or ``None`` when allowed."""
+def role_policy_refusal(role: object, agent: object, project: object = None) -> str | None:
+    """Reason ``agent`` may not hold ``role``, or ``None`` when allowed.
+
+    ``project`` is the server's / queue's own identity (#1102); a gemini-family
+    implementer is allowed exactly when :func:`gemini_allowed_for_project` is.
+    """
     allowed = ROLE_PROVIDER_POLICY.get(role) if isinstance(role, str) else None
+    allowed = _project_families(role, allowed, project)
     if allowed is None or not str(agent or "").strip():
         return None
     if provider_family(agent) in allowed:
@@ -181,6 +212,37 @@ def role_policy_refusal(role: object, agent: object) -> str | None:
     return (f"role_policy: {str(agent).strip()!r} (family "
             f"{provider_family(agent)!r}) may not hold role {role!r}; "
             f"allowed families: {list(allowed)}")
+
+
+#: #1123: a gemini implementer is bound by a per-task ``agent_override`` only.
+GEMINI_IMPLEMENTER_UNBOUND = "gemini_implementer_unbound"
+
+
+def gemini_implementer_binding_refusal(task_type: object, context: object) -> str | None:
+    """Reason an implement task naming a gemini ``implementer_agent`` is refused.
+
+    Routing reads ``agent_override``, not ``implementer_agent`` (#1102). Without
+    a matching override the task would be admitted for gemini and then run on
+    the default implementer, so it is refused rather than normalized (#1123).
+    """
+    if task_type != "implement" or not isinstance(context, Mapping):
+        return None
+    implementer = context.get("implementer_agent")
+    if not isinstance(implementer, str) or not is_gemini_family(implementer):
+        return None
+    override = context.get("agent_override")
+    if isinstance(override, str) and override.strip() == implementer.strip():
+        return None
+    return (f"{GEMINI_IMPLEMENTER_UNBOUND}: implementer_agent {implementer.strip()!r} "
+            f"needs a matching agent_override (got {override!r}); gemini implements "
+            "only tasks bound to it per task")
+
+
+def refuse_gemini_implementer_unbound(task_type: object, context: object) -> None:
+    """Raise the typed ``gemini_implementer_unbound`` refusal when it applies."""
+    detail = gemini_implementer_binding_refusal(task_type, context)
+    if detail is not None:
+        raise RoleResolutionError(GEMINI_IMPLEMENTER_UNBOUND, detail)
 
 
 def anonymous_pull_refusal(role: object, agent: object) -> str | None:
@@ -215,7 +277,8 @@ def provider_task_types(provider: str, role_to_agent: Mapping[str, str]) -> tupl
                         if role_to_agent.get(role) == provider))
 
 
-def validate_explicit_role_agents(mapping: Mapping[str, object]) -> dict[str, str]:
+def validate_explicit_role_agents(mapping: Mapping[str, object],
+                                  project: object = None) -> dict[str, str]:
     """Validate a complete explicit mapping and its tester provider policy."""
     if set(mapping) != set(ROLE_ORDER):
         raise ValueError("role_agents must set implementer, reviewer, and tester exactly once")
@@ -226,8 +289,8 @@ def validate_explicit_role_agents(mapping: Mapping[str, object]) -> dict[str, st
             raise ValueError(f"agent for {role!r} must be a non-empty string")
         if agent.strip() not in KNOWN_ROLE_AGENTS:
             raise ValueError(f"unknown agent {agent!r} for {role!r}")
-        if role == "tester" and role_policy_refusal(role, agent):
-            raise ValueError(role_policy_refusal(role, agent))
+        if role == "tester" and role_policy_refusal(role, agent, project):
+            raise ValueError(role_policy_refusal(role, agent, project))
         if role != "reviewer" and agent.strip() in REVIEWER_ONLY_AGENTS:
             raise ValueError(f"agent {agent.strip()!r} is reviewer-only and may not hold {role!r}")
         result[role] = agent.strip()
@@ -254,7 +317,7 @@ def effective_role_mapping(
         try:
             if not isinstance(explicit, Mapping):
                 raise ValueError("role_agents must be an object")
-            mapping = validate_explicit_role_agents(explicit)
+            mapping = validate_explicit_role_agents(explicit, project)
         except ValueError as exc:
             raise RoleResolutionError("invalid_role_agents", str(exc)) from exc
         refuse_gemini_outside_athena(project, mapping)
@@ -271,7 +334,7 @@ def effective_role_mapping(
                 continue
             role, agent = entry.get("role"), entry.get("agent")
             if (role in ROLE_ORDER and isinstance(agent, str) and agent.strip()
-                    and role_policy_refusal(role, agent) is None):
+                    and role_policy_refusal(role, agent, project) is None):
                 result[role] = agent.strip()
                 found = True
         if found:

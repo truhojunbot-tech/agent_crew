@@ -145,6 +145,14 @@ def classify_provider_record(agent: str, record: dict, *,
     """Classify a provider event from fields with defined machine meanings."""
     if not isinstance(record, dict):
         return None
+    # AGY stream-json wraps its former terminal JSON record in a result event.
+    if agent in {"gemini", "agy"} and "event" in record:
+        # Progress fields describe a step, not the outcome of the invocation.
+        if record.get("event") != "result":
+            return None
+        record = record.get("result")
+        if not isinstance(record, dict):
+            return None
     structured_quota = agent in {"gemini", "agy"} and _agy_structured_quota(record)
     if agent == "claude":
         if record.get("type") not in {"result", "error"} or record.get("is_error") is not True:
