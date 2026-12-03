@@ -4,6 +4,7 @@ No test here really sleeps: the gate's reader, sleep and clock are injected.
 """
 
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -12,7 +13,7 @@ import pytest
 
 from agent_crew import script_tester
 from tests.unit.test_issue_772_script_test_stage import (  # noqa: F401 — fixtures
-    GREEN, PYTEST, _run_through_push_path, _task, project, server)
+    GREEN, PYTEST, _run_through_push_path, _task, project, server, waive_any_failure)
 
 pytestmark = pytest.mark.usefixtures("admit_crew_run")  # #1006: subject is not admission
 
@@ -369,7 +370,9 @@ def test_full_suite_runs_with_capped_workers_and_gate(project, tmp_path, monkeyp
 
 def _rerun_runner(calls, node, base_workers):
     def runner(cmd, cwd, timeout_s, *, env=None):
-        calls.append((cmd, (env or {}).get("PYTEST_ADDOPTS")))
+        # The junitxml option records per-node outcomes (#1082); not a worker cap.
+        addopts = re.sub(r"\s*--junitxml=\S+", "", (env or {}).get("PYTEST_ADDOPTS") or "")
+        calls.append((cmd, addopts or None))
         if cmd.endswith(node):
             return script_tester.RunOutcome(exit_code=1, failing_ids=[node])
         if os.path.exists(os.path.join(cwd, "tests", "test_b.py")):
@@ -378,7 +381,7 @@ def _rerun_runner(calls, node, base_workers):
     return runner
 
 
-@pytest.mark.usefixtures("xdist_present")
+@pytest.mark.usefixtures("xdist_present", "waive_any_failure")
 def test_isolated_reruns_keep_the_configured_command(project, tmp_path):
     repo, head = project(GREEN, {"tests/test_b.py": "def test_two():\n    assert False\n"})
     node, calls = "tests/test_b.py::test_two", []

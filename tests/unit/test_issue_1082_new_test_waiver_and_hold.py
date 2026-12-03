@@ -23,12 +23,17 @@ from tests.unit.test_issue_772_script_test_stage import (  # noqa: F401 — fixt
     GREEN, PR, PYTEST, _suite, project)
 
 NODE = "tests/test_b.py::test_two"
+NODE_KEY = "tests.test_b::test_two"   # NODE as pytest's junitxml names it
 OK_B = {"tests/test_b.py": "def test_two():\n    assert True\n"}
 
 
-def _run(project, tmp_path, base_files, pr_files, *, base_fails=False):
-    """Head suite fails NODE once; every isolated rerun of it passes."""
-    repo, head_sha = project(base_files, pr_files)
+def _run(project, tmp_path, base_files, pr_files, *, base_fails=False,
+         base_nodes="passed", rerun_node="passed", repo_head=None):
+    """Head suite fails NODE once; every isolated rerun of it records ``rerun_node``.
+
+    The base suite records NODE as ``base_nodes`` (None: no junit evidence).
+    """
+    repo, head_sha = repo_head or project(base_files, pr_files)
     base_sha, _ = script_tester.resolve_refs(
         repo, base_branch="main", pr_number=PR, head_sha=head_sha, branch="feature")
     calls = []
@@ -39,9 +44,11 @@ def _run(project, tmp_path, base_files, pr_files, *, base_fails=False):
             return script_tester.RunOutcome(exit_code=1, failing_ids=[NODE],
                                             counts={"failed": 1, "passed": 1})
         if _suite(command):
-            return script_tester.RunOutcome(exit_code=1 if base_fails else 0,
-                                            failing_ids=[NODE] if base_fails else [])
-        return script_tester.RunOutcome(exit_code=0, counts={"passed": 1})
+            return script_tester.RunOutcome(
+                exit_code=1 if base_fails else 0, failing_ids=[NODE] if base_fails else [],
+                node_outcomes=None if base_nodes is None else {NODE_KEY: base_nodes})
+        return script_tester.RunOutcome(exit_code=0, counts={rerun_node: 1},
+                                        node_outcomes={NODE_KEY: rerun_node})
 
     return script_tester.run_script_test(
         repo, base_sha=base_sha, head_sha=head_sha, state={"test_command": PYTEST},
@@ -72,7 +79,7 @@ def test_c_unchanged_base_test_failing_once_stays_flaky(project, tmp_path):
     assert record["outcome"] == "PASSED"
     assert record["flaky"] == [NODE] and record["new_failures"] == []
     assert "no_waiver" not in record
-    assert record["base_node_runs"][NODE]["counts"] == {"passed": 1}
+    assert record["base_node_outcomes"] == {NODE: "passed"}
     assert len(record["reruns"][NODE]) == 1
 
 
@@ -278,7 +285,9 @@ def test_real_flake_in_unchanged_test_that_passes_on_base_is_waived(project, tmp
     node = "tests/test_x.py::test_case[old]"
     assert record["outcome"] == "PASSED", record
     assert record["flaky"] == [node] and "no_waiver" not in record
-    assert record["base_node_runs"][node]["counts"] == {"passed": 1}
+    assert record["base_node_outcomes"] == {node: "passed"}
+    # Evidence came from real junitxml: the base suite's own record of the node.
+    assert len(calls) == 3   # head suite, base suite, one head rerun; no base rerun
 
 
 def test_incomplete_base_run_waives_nothing(project, tmp_path):
@@ -301,3 +310,133 @@ def test_incomplete_base_run_waives_nothing(project, tmp_path):
     assert record["outcome"] == "FAILED"
     assert record["no_waiver"] == {NODE: "base_run_incomplete"}
     assert len(calls) == 2  # no rerun spent
+
+
+# --- base pass recorded by the base suite itself (review r1 of PR #1114) -----
+
+def test_reviewer_case_skipped_in_base_suite_passing_alone_is_not_waived(project, tmp_path):
+    """Case a: test_b is skipped in the full base suite and passes alone; the
+    PR flips cfg.py so the full head suite fails it while it still passes alone."""
+    node = "tests/test_b.py::test_b"
+    base = {"tests/__init__.py": "", "tests/cfg.py": "MODE = 'skip'\n",
+            "tests/test_a.py": "def test_a():\n    pass\n",
+            "tests/test_b.py": ("import sys, pytest\nfrom tests import cfg\n"
+                                "def test_b():\n"
+                                "    if 'tests.test_a' in sys.modules:\n"
+                                "        if cfg.MODE == 'skip':\n"
+                                "            pytest.skip('suite only')\n"
+                                "        assert False, 'suite only'\n")}
+    record = _real(project, tmp_path, base, {"tests/cfg.py": "MODE = 'check'\n"})
+    assert record["outcome"] == "FAILED" and record["reason"] == "new_failures", record
+    assert record["new_failures"] == [node] and record["flaky"] == []
+    assert record["no_waiver"] == {node: "base_pass_unproven"}
+    assert record["base_node_outcomes"] == {node: "skipped"}
+    assert record["reruns"] == {}
+
+
+def test_case_b_base_suite_pass_and_rerun_pass_is_flaky(project, tmp_path):
+    record, calls = _run(project, tmp_path, {**GREEN, **OK_B},
+                         {"tests/test_c.py": "def test_three():\n    pass\n"})
+    assert record["outcome"] == "PASSED" and record["flaky"] == [NODE]
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize("rerun_node", ["skipped", "deselected"])
+def test_case_c_head_rerun_not_passing_the_node_is_not_a_reproduced_pass(
+        project, tmp_path, rerun_node):
+    record, _ = _run(project, tmp_path, {**GREEN, **OK_B},
+                     {"tests/test_c.py": "def test_three():\n    pass\n"},
+                     rerun_node=rerun_node)
+    assert record["outcome"] == "FAILED" and record["reason"] == "new_failures"
+    assert record["new_failures"] == [NODE] and record["flaky"] == []
+    assert record["no_waiver"] == {NODE: "rerun_pass_unproven"}
+    assert len(record["reruns"][NODE]) == 1
+    result = script_tester.record_to_result("t", record)
+    assert result.status == "failed" and "rerun_pass_unproven" in result.summary
+
+
+def test_rerun_without_junit_evidence_is_not_a_reproduced_pass():
+    run = script_tester.RunOutcome(exit_code=0, counts={"passed": 1})
+    assert not script_tester.rerun_passed(run, NODE)
+    run.node_outcomes = {NODE_KEY: "passed"}
+    assert script_tester.rerun_passed(run, NODE)
+
+
+def test_case_d_old_format_base_cache_waives_nothing_then_refreshes(project, tmp_path):
+    import json
+    repo_head = project({**GREEN, **OK_B}, {"tests/test_c.py": "def test_three():\n    pass\n"})
+    record, calls = _run(project, tmp_path, None, None, repo_head=repo_head)
+    assert record["flaky"] == [NODE] and len(calls) == 3
+    [path] = (tmp_path / "cache").iterdir()
+    data = json.loads(path.read_text())
+    assert data["cache_format"] == script_tester.BASE_CACHE_FORMAT
+    for key in ("cache_format", "node_outcomes"):
+        data.pop(key)
+    path.write_text(json.dumps(data))   # a cache written before per-node outcomes
+
+    record, calls = _run(project, tmp_path, None, None, repo_head=repo_head)
+    assert record["base"]["cached"] is True and len(calls) == 1   # no base run, no rerun
+    assert record["outcome"] == "FAILED" and record["new_failures"] == [NODE]
+    assert record["no_waiver"] == {NODE: "base_outcomes_old_format"}
+    assert not path.exists()
+
+    record, calls = _run(project, tmp_path, None, None, repo_head=repo_head)
+    assert record["base"]["cached"] is False and record["flaky"] == [NODE]
+
+
+def test_missing_base_outcomes_waive_nothing(project, tmp_path):
+    record, calls = _run(project, tmp_path, {**GREEN, **OK_B},
+                         {"tests/test_c.py": "def test_three():\n    pass\n"}, base_nodes=None)
+    assert record["outcome"] == "FAILED"
+    assert record["no_waiver"] == {NODE: "base_outcomes_missing"}
+    assert len(calls) == 2
+
+
+def test_case_e_base_collection_error_waives_nothing(project, tmp_path):
+    repo, head_sha = project({**GREEN, **OK_B}, {"tests/test_c.py": "def test_three():\n    pass\n"})
+    base_sha, _ = script_tester.resolve_refs(
+        repo, base_branch="main", pr_number=PR, head_sha=head_sha, branch="feature")
+    calls = []
+
+    def runner(command, cwd, timeout_s, *, env=None):
+        calls.append(command)
+        if len(calls) == 1:
+            return script_tester.RunOutcome(exit_code=1, failing_ids=[NODE], counts={"failed": 1})
+        return script_tester.RunOutcome(exit_code=1, node_outcomes=None,
+                                        node_outcomes_error="base_collection_error")
+
+    record = script_tester.run_script_test(
+        repo, base_sha=base_sha, head_sha=head_sha, state={"test_command": PYTEST},
+        cache_dir=str(tmp_path / "cache"), runner=runner)
+    assert record["outcome"] == "FAILED"
+    assert record["no_waiver"] == {NODE: "base_collection_error"}
+    assert len(calls) == 2
+
+
+def test_read_junit_outcomes_from_real_pytest(tmp_path):
+    import sys
+    (tmp_path / "test_good.py").write_text(
+        "import pytest\ndef test_ok(): pass\n"
+        "@pytest.mark.parametrize('c', ['a b', 'x'])\ndef test_p(c): pass\n"
+        "def test_s(): pytest.skip('no')\n"
+        "class TestK:\n    def test_m(self): assert 0\n")
+    out = tmp_path / "out.xml"
+    env = script_tester.test_environment(str(tmp_path), {})
+    subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                    f"--junitxml={out}"], cwd=tmp_path, env=env, capture_output=True)
+    outcomes, error = script_tester.read_junit_outcomes(str(out))
+    assert error is None
+    get = lambda node: script_tester.node_outcome(outcomes, node)  # noqa: E731
+    assert get("test_good.py::test_ok") == "passed"
+    assert get("test_good.py::test_p[a b]") == "passed"
+    assert get("test_good.py::test_s") == "skipped"
+    assert get("test_good.py::TestK::test_m") == "failed"
+    assert get("test_good.py::test_gone") is None
+
+    (tmp_path / "test_bad.py").write_text("import nope\n")
+    subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                    "--continue-on-collection-errors", f"--junitxml={out}"],
+                   cwd=tmp_path, env=env, capture_output=True)
+    assert script_tester.read_junit_outcomes(str(out)) == (None, "base_collection_error")
+    assert script_tester.read_junit_outcomes(str(tmp_path / "absent.xml")) == (
+        None, "base_outcomes_missing")

@@ -27,6 +27,7 @@ import site
 import subprocess
 import tempfile
 import time
+import xml.etree.ElementTree as ElementTree
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -363,6 +364,10 @@ class RunOutcome:
     output_tail: str = ""
     observed_workers: Optional[int] = None        # None: the run did not report it
     worker_cap: Optional[dict] = None
+    #: Per-node outcomes this run recorded itself (junit address -> passed /
+    #: failed / error / skipped); None when it recorded none (#1082).
+    node_outcomes: Optional[dict] = None
+    node_outcomes_error: Optional[str] = None
 
     @property
     def clean(self) -> bool:
@@ -373,7 +378,11 @@ class RunOutcome:
                 "failing_ids": list(self.failing_ids), "timed_out": self.timed_out,
                 "duration_s": round(self.duration_s, 3),
                 "observed_workers": self.observed_workers,
-                **({"worker_cap": dict(self.worker_cap)} if self.worker_cap else {})}
+                **({"worker_cap": dict(self.worker_cap)} if self.worker_cap else {}),
+                **({"node_outcomes": dict(self.node_outcomes)}
+                   if self.node_outcomes is not None else {}),
+                **({"node_outcomes_error": self.node_outcomes_error}
+                   if self.node_outcomes_error else {})}
 
     @classmethod
     def from_dict(cls, data: Mapping) -> "RunOutcome":
@@ -382,7 +391,10 @@ class RunOutcome:
                    timed_out=bool(data.get("timed_out")),
                    duration_s=float(data.get("duration_s") or 0.0),
                    observed_workers=data.get("observed_workers"),
-                   worker_cap=data.get("worker_cap"))
+                   worker_cap=data.get("worker_cap"),
+                   node_outcomes=(dict(data["node_outcomes"])
+                                  if isinstance(data.get("node_outcomes"), Mapping) else None),
+                   node_outcomes_error=data.get("node_outcomes_error"))
 
 
 def resolve_test_config(state: Optional[Mapping], checkout: str) -> TestConfig:
@@ -704,6 +716,61 @@ def _full_suite_slot(load_gate: Optional[HostLoadGate], record: Optional[dict]):
         yield receipt
 
 
+BASE_CACHE_FORMAT = 2  # 2: records per-node outcomes of the base suite (#1082)
+_OUTCOME_RANK = {"passed": 0, "skipped": 1, "failed": 2, "error": 3}
+
+
+def _junit_address(node_id: str) -> str:
+    """``node_id`` as pytest's junitxml names it (``mangle_test_address``)."""
+    path, bracket, params = node_id.partition("[")
+    names = path.split("::")
+    names[0] = re.sub(r"\.py$", "", names[0].replace("/", "."))
+    names[-1] += bracket + params
+    return ".".join(names[:-1]) + "::" + names[-1]
+
+
+def read_junit_outcomes(path: str) -> tuple[Optional[dict], Optional[str]]:
+    """``(outcomes, error)`` from a pytest junitxml file; outcomes None if unusable."""
+    try:
+        root = ElementTree.parse(path).getroot()
+    except (OSError, ElementTree.ParseError):
+        return None, BASE_OUTCOMES_MISSING
+    outcomes: dict = {}
+    for case in root.iter("testcase"):
+        kinds = {child.tag for child in case}
+        for child in case:
+            if child.tag == "error" and child.get("message") == "collection failure":
+                return None, BASE_COLLECTION_ERROR
+        outcome = ("error" if "error" in kinds else "failed" if "failure" in kinds
+                   else "skipped" if "skipped" in kinds else "passed")
+        key = f"{case.get('classname') or ''}::{case.get('name') or ''}"
+        if _OUTCOME_RANK[outcome] >= _OUTCOME_RANK.get(outcomes.get(key), -1):
+            outcomes[key] = outcome  # a node reported twice keeps its worst outcome
+    return outcomes, None
+
+
+def run_recording_nodes(runner: Callable, command: str, cwd: str, timeout_s: float,
+                        env: Mapping[str, str]) -> RunOutcome:
+    """Run ``command`` with pytest writing junitxml; attach the per-node outcomes.
+
+    A command that does not run pytest (or drops the option) records nothing,
+    and nothing it ran can then be waived. A runner may supply its own
+    ``node_outcomes``.
+    """
+    tmp = tempfile.mkdtemp(prefix="agent_crew_junit_")
+    try:
+        path = os.path.join(tmp, "nodes.xml")
+        env = dict(env)
+        env["PYTEST_ADDOPTS"] = " ".join(
+            filter(None, [env.get("PYTEST_ADDOPTS", ""), shlex.quote(f"--junitxml={path}")]))
+        outcome = runner(command, cwd, timeout_s, env=env)
+        if outcome.node_outcomes is None and outcome.node_outcomes_error is None:
+            outcome.node_outcomes, outcome.node_outcomes_error = read_junit_outcomes(path)
+        return outcome
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def base_outcome(repo: str, base_sha: str, command: str, timeout_s: float,
                  cache_dir: str, state: Optional[Mapping],
                  runner: Callable = run_command, *,
@@ -729,9 +796,21 @@ def base_outcome(repo: str, base_sha: str, command: str, timeout_s: float,
     for key in keys:
         try:
             with open(path_for(key)) as f:
-                return RunOutcome.from_dict(json.load(f)), True
+                data = json.load(f)
         except (OSError, ValueError):
-            pass
+            continue
+        if not isinstance(data, Mapping):
+            continue
+        cached = RunOutcome.from_dict(data)
+        if data.get("cache_format") != BASE_CACHE_FORMAT:
+            # Usable for pre-existing failures, but it never recorded which
+            # nodes passed: no waiver this time, and the next run refreshes it.
+            cached.node_outcomes, cached.node_outcomes_error = None, BASE_OUTCOMES_OLD_FORMAT
+            try:
+                os.remove(path_for(key))
+            except OSError:
+                pass
+        return cached, True
     contended = _admit_full_suite(load_gate, record)
     with Checkout(repo, base_sha) as checkout:
         env, launched = test_environment(checkout, state), command
@@ -739,7 +818,7 @@ def base_outcome(repo: str, base_sha: str, command: str, timeout_s: float,
             launched, env, injection = cap_xdist_workers(command, env, worker_cap,
                                                          cwd=checkout)
         with _full_suite_slot(load_gate, record) as slot_receipt:
-            outcome = runner(launched, checkout, timeout_s, env=env)
+            outcome = run_recording_nodes(runner, launched, checkout, timeout_s, env)
         if worker_cap is not None:
             outcome.worker_cap = worker_cap_receipt(injection, launched, outcome)
     path = path_for(None if worker_cap is None else
@@ -749,7 +828,7 @@ def base_outcome(repo: str, base_sha: str, command: str, timeout_s: float,
         os.makedirs(cache_dir, exist_ok=True)
         tmp = f"{path}.{os.getpid()}.tmp"
         with open(tmp, "w") as f:
-            json.dump(outcome.to_dict(), f)
+            json.dump({**outcome.to_dict(), "cache_format": BASE_CACHE_FORMAT}, f)
         os.replace(tmp, path)
     return outcome, False
 
@@ -758,6 +837,10 @@ NEW_TEST_NO_WAIVER = "new_test_no_waiver"
 PR_PATHS_UNKNOWN = "pr_changed_paths_unknown"
 BASE_PASS_UNPROVEN = "base_pass_unproven"
 BASE_RUN_INCOMPLETE = "base_run_incomplete"
+BASE_OUTCOMES_MISSING = "base_outcomes_missing"
+BASE_OUTCOMES_OLD_FORMAT = "base_outcomes_old_format"
+BASE_COLLECTION_ERROR = "base_collection_error"
+RERUN_PASS_UNPROVEN = "rerun_pass_unproven"
 
 
 def _git_paths(checkout: str, *args: str) -> Optional[set]:
@@ -781,8 +864,8 @@ def no_waiver_reasons(candidates, base_paths: Optional[set],
     A test in a file the PR adds or edits is the PR's own claim, and one
     failure of it is a new failure. This is only the cheap veto: a file left
     untouched can still collect ids that base never had (cases imported from
-    a module the PR changed), so ``prove_base_passes`` must still show each
-    remaining id passing on base. Unreadable paths waive nothing (fail closed).
+    a module the PR changed), so ``base_pass_vetoes`` must still find each
+    remaining id passed in the base suite. Unreadable paths waive nothing (fail closed).
     """
     if base_paths is None or changed is None:
         return {node_id: PR_PATHS_UNKNOWN for node_id in candidates}
@@ -794,36 +877,29 @@ def no_waiver_reasons(candidates, base_paths: Optional[set],
     return reasons
 
 
-def _passed_alone(run: RunOutcome) -> bool:
-    """The isolated run collected the node and it passed: nothing skipped or deselected."""
-    return (run.exit_code == 0 and not run.timed_out and not run.failing_ids
-            and run.counts.get("passed", 0) >= 1
-            and not set(run.counts) - {"passed", "warnings"})
+def node_outcome(outcomes: Optional[Mapping], node_id: str) -> Optional[str]:
+    """The recorded outcome of ``node_id``, or None if it was not recorded."""
+    return None if outcomes is None else outcomes.get(_junit_address(node_id))
 
 
-def prove_base_passes(repo: str, base_sha: str, state: Optional[Mapping],
-                      node_commands: Mapping, timeout_s: float, deadline: float,
-                      runner: Callable, record: dict) -> Optional[dict]:
-    """Run each waiver candidate alone on base; veto those not shown passing there.
+def base_pass_vetoes(candidates, base: RunOutcome) -> dict:
+    """Waiver candidates the base suite itself did not record as passed (#1082).
 
-    The base suite records failures, not its collection, so an id absent from
-    ``base.failing_ids`` may have passed, been skipped, or never existed. Only
-    this per-node run is evidence that the same id exists and passes on base.
-    Returns the vetoes, or None when the rerun budget ran out.
+    Only the canonical base suite is comparable with the head suite: a node
+    run alone on base can pass where the full base suite skipped it. Missing,
+    old or incomplete base evidence waives nothing (fail closed).
     """
-    vetoes, evidence = {}, record.setdefault("base_node_runs", {})
-    with Checkout(repo, base_sha) as checkout:
-        env = test_environment(checkout, state)
-        for node_id, node_command in node_commands.items():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return None
-            run = runner(node_command, checkout, min(timeout_s, remaining), env=env)
-            evidence[node_id] = run.to_dict()
-            record["duration_s"] += run.duration_s
-            if not _passed_alone(run):
-                vetoes[node_id] = BASE_PASS_UNPROVEN
-    return vetoes
+    if base.node_outcomes is None:
+        reason = base.node_outcomes_error or BASE_OUTCOMES_MISSING
+        return {node_id: reason for node_id in candidates}
+    return {node_id: BASE_PASS_UNPROVEN for node_id in candidates
+            if node_outcome(base.node_outcomes, node_id) != "passed"}
+
+
+def rerun_passed(run: RunOutcome, node_id: str) -> bool:
+    """The head rerun recorded ``node_id`` itself as passed, not skipped or absent."""
+    return (run.exit_code == 0 and not run.timed_out and not run.failing_ids
+            and node_outcome(run.node_outcomes, node_id) == "passed")
 
 
 def run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional[Mapping],
@@ -867,6 +943,9 @@ def run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional[
                                             load_gate=load_gate, record=record,
                                             worker_cap=cap)
                 record["base"] = {**base.to_dict(), "cached": cached}
+                if base.node_outcomes is not None:
+                    # The full map lives in the base cache; the record keeps its size.
+                    record["base"]["node_outcomes"] = len(base.node_outcomes)
                 record["duration_s"] += base.duration_s
                 if base.timed_out:
                     record.update(outcome=INCOMPLETE, reason="script_test_timeout")
@@ -881,6 +960,10 @@ def run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional[
                 if base.exit_code in (0, 1):
                     no_waiver = no_waiver_reasons(candidates,
                                                   *pr_test_paths(checkout, base_sha))
+                    no_waiver.update(base_pass_vetoes(
+                        [i for i in candidates if i not in no_waiver], base))
+                    record["base_node_outcomes"] = {
+                        i: node_outcome(base.node_outcomes, i) for i in candidates}
                 else:
                     # A base that did not finish has no evidence about any id.
                     no_waiver = {node_id: BASE_RUN_INCOMPLETE for node_id in candidates}
@@ -903,13 +986,6 @@ def run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional[
                     else:
                         record["rerun_budget_s"] = min(config.rerun_budget_s, timeout_s)
                         rerun_deadline = time.monotonic() + record["rerun_budget_s"]
-                        unproven = prove_base_passes(repo, base_sha, state, rerun_commands,
-                                                     timeout_s, rerun_deadline, runner, record)
-                        if unproven is None:
-                            record.update(outcome=INCOMPLETE, reason="script_test_timeout")
-                            return record
-                        no_waiver.update(unproven)
-                        waivable = [i for i in waivable if i not in unproven]
                         for node_id in waivable:
                             attempts = record["reruns"][node_id] = []
                             for _ in range(2):
@@ -918,16 +994,22 @@ def run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional[
                                     record.update(outcome=INCOMPLETE,
                                                   reason="script_test_timeout")
                                     return record
-                                rerun = runner(rerun_commands[node_id], checkout,
-                                               min(timeout_s, remaining), env=head_env)
+                                rerun = run_recording_nodes(
+                                    runner, rerun_commands[node_id], checkout,
+                                    min(timeout_s, remaining), head_env)
                                 attempts.append(rerun.to_dict())
                                 record["duration_s"] += rerun.duration_s
                                 if rerun.timed_out:
                                     record.update(outcome=INCOMPLETE,
                                                   reason="script_test_timeout")
                                     return record
-                                if rerun.exit_code == 0 and not rerun.failing_ids:
+                                if rerun_passed(rerun, node_id):
                                     record["flaky"].append(node_id)
+                                    break
+                                if rerun.exit_code == 0 and not rerun.failing_ids:
+                                    # Clean exit, but the node was skipped,
+                                    # deselected or never collected.
+                                    no_waiver[node_id] = RERUN_PASS_UNPROVEN
                                     break
                                 if rerun.exit_code != 1 or node_id not in rerun.failing_ids:
                                     record.update(outcome=INCOMPLETE,
