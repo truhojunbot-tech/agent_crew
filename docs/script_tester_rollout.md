@@ -105,9 +105,15 @@ each of the publisher, the status consumer and `merge_pr` at the moment they act
 | not strict (`destination_not_strict`) | pre-#1100 head-only path |
 | review check not required (`review_check_not_required`) | pre-#1100 head-only path |
 | branch unprotected (`destination_unprotected`) | pre-#1100 head-only path |
-| read error / unreadable (`protection_read_failed`, `protection_unknown`, `destination_unresolved`) | pre-#1100 head-only path |
+| read error / unreadable (`protection_read_failed`, `protection_unknown`, `destination_unresolved`) | refuse success publication and merge |
 
-The typed reason for a head-only fallback is logged and stored on the
+Unknown protection never authorizes a head-only fallback, including when an old
+head-only PASS exists or a coordinator consumes it later. Blank required-check
+identities are malformed evidence. An unprotected destination requires the API's
+typed 404 response with message `Branch not protected`; diagnostic stderr alone
+is insufficient. Restore readable, valid protection evidence before retrying.
+
+The typed reason for a head-only fallback or refusal is logged and stored on the
 implement task as `receipt_destination`. The head-only path is exactly the
 former structured-PASS gate: no receipt, no `--match-head-commit`.
 

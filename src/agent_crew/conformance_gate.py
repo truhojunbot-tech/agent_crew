@@ -85,7 +85,8 @@ def test_pass_for_head(queue, review_task_id: str, pr_number: int,
     """Require a persisted, structured test PASS for the approved PR revision.
 
     ``head_only`` is the pre-receipt rule for destinations outside the receipt
-    path (not strict, or protection unreadable; #1100).
+    path (proven non-strict, unprotected, or review check not required; #1116).
+    Unknown protection must be refused by the caller, never passed as head_only.
     """
     from agent_crew.script_tester import validate_receipt, RECEIPT_ROLLBACK_ENV
     rollback = head_only or os.getenv(RECEIPT_ROLLBACK_ENV) == "1"

@@ -52,3 +52,10 @@ The server still reserves the merge operation under STOP admission, checks the P
 ## Independent review status before merge
 
 After the gate allows a merge, `crew run --auto-merge` checks the latest completed review for the PR. It requires an `approve` verdict, a `reviewed_sha` equal to the current PR head, and a reviewer agent different from the implement task's agent; both agents come from `task_attribution`. Only then does it publish a successful `crew/independent-review` status on that head, naming the review task and reviewer agent, before calling `gh pr merge`. Missing evidence, a moved head, the same agent on both tasks, or status-publication failure prevents the merge. The server auto-merge path applies the same checks. Neither path uses `--admin` to bypass branch protection.
+
+Destination protection is checked before selecting the test gate. Only proven
+non-strict, unprotected, or review-check-not-required destinations may use the
+legacy head-only PASS. Missing, malformed, or unreadable protection evidence
+refuses success publication and merge with a typed reason; an existing PASS
+cannot override it. Publisher, consumer, and delayed coordinator merge paths
+repeat this check. See [publication boundary](script_tester_rollout.md#publication-boundary-strict-destinations-only-pr-1110).

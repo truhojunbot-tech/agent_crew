@@ -16,6 +16,21 @@ from tests.unit.test_issue_959_replay_merge import merge_case
 STRICT = {"strict": True, "contexts": ["crew/independent-review"],
           "checks": [{"context": "crew/independent-review", "app_id": None}]}
 LOOSE = {**STRICT, "strict": False}
+UNKNOWN_CASES = [
+    ({"strict": True, "checks": [{"context": ""}]}, "protection_unknown"),
+    ({"strict": True, "contexts": [" "]}, "protection_unknown"),
+    ({"strict": True, "contexts": ["\t\n"]}, "protection_unknown"),
+    ({"strict": True, "checks": [{"context": " "}],
+      "contexts": ["crew/independent-review"]}, "protection_unknown"),
+    (SimpleNamespace(returncode=1, stdout="", stderr="HTTP 502: Branch not protected"),
+     "protection_read_failed"),
+    (SimpleNamespace(returncode=1, stdout="", stderr="Branch not protected (HTTP 404)"),
+     "protection_read_failed"),
+    (SimpleNamespace(returncode=1, stdout='{"message":"Branch not protected","status":"502"}',
+                     stderr="Branch not protected (HTTP 502)"), "protection_read_failed"),
+    (SimpleNamespace(returncode=1, stdout='{"message":"Not Found","status":"404"}',
+                     stderr="Branch not protected (HTTP 404)"), "protection_read_failed"),
+]
 SUCCESS = {"statuses": [{"context": "crew/independent-review", "state": "success"}]}
 
 
@@ -26,6 +41,8 @@ def fake_gh(live, calls, protection=lambda: STRICT, status=None):
         url = args[-1]
         if url.endswith("/protection/required_status_checks"):
             data = protection()
+            if isinstance(data, SimpleNamespace):
+                return data
             return SimpleNamespace(returncode=1 if data is None else 0,
                                    stdout=json.dumps(data or {}), stderr="HTTP 502")
         if url.endswith("/status") and status is not None:
@@ -319,7 +336,9 @@ def test_protection_read_raising_is_typed(monkeypatch):
 def test_unprotected_destination_is_typed(monkeypatch):
     def api(args, **kw):
         if args[-1].endswith("/protection/required_status_checks"):
-            return SimpleNamespace(returncode=1, stdout="", stderr="Branch not protected (HTTP 404)")
+            return SimpleNamespace(returncode=1,
+                                   stdout=json.dumps({"message": "Branch not protected", "status": "404"}),
+                                   stderr="gh: Branch not protected (HTTP 404)")
         return SimpleNamespace(returncode=0, stdout=json.dumps({"base": {"ref": "release/1"}}))
     calls = []
     monkeypatch.setattr(github.subprocess, "run", lambda args, **kw: calls.append(args) or api(args))
@@ -376,7 +395,7 @@ def test_deferred_head_only_merge_on_strict_destination_after_base_move(monkeypa
     ({"strict": True}, "protection_unknown"),
     ({"strict": True, "contexts": "invalid"}, "protection_unknown"),
     ({"strict": True, "checks": [{}]}, "protection_unknown"),
-])
+] + UNKNOWN_CASES)
 @pytest.mark.parametrize("receipt", ["missing", "stale"])
 def test_unknown_destination_refuses_decision(merge_case, run_case, monkeypatch,
                                               protection, reason, receipt):
@@ -387,9 +406,11 @@ def test_unknown_destination_refuses_decision(merge_case, run_case, monkeypatch,
                    for call in calls)
 
 
+@pytest.mark.parametrize("protection_error,reason", [(None, "protection_read_failed")] + UNKNOWN_CASES)
 @pytest.mark.parametrize("boundary", ["publication", "consumption", "delayed_consumption"])
 @pytest.mark.parametrize("receipt", ["missing", "stale", "valid"])
-def test_protection_failure_refuses_every_boundary(monkeypatch, boundary, receipt):
+def test_protection_failure_refuses_every_boundary(monkeypatch, boundary, receipt,
+                                                   protection_error, reason):
     monkeypatch.delenv(st.RECEIPT_ROLLBACK_ENV, raising=False)
     monkeypatch.setattr(github, "check_gh_installed", lambda: True)
     inputs = {"head_sha": "a" * 40, "base_sha": "b" * 40}
@@ -403,7 +424,7 @@ def test_protection_failure_refuses_every_boundary(monkeypatch, boundary, receip
                             pr_number=1, expected=inputs)
         calls.clear()
     assert github.receipt_destination("o/r", 1)["reason"] == ""
-    protection["now"] = None
+    protection["now"] = protection_error
     expected_inputs = None if receipt == "missing" else inputs
     if receipt == "stale":
         live["base"]["sha"] = "c" * 40
@@ -414,7 +435,7 @@ def test_protection_failure_refuses_every_boundary(monkeypatch, boundary, receip
     else:
         ok = real_consumer(1, "o/r", expected=expected_inputs, refusal=refusal)
     assert not ok
-    assert refusal["reason"] == ("base_changed" if receipt == "stale" else "protection_read_failed")
+    assert refusal["reason"] == ("base_changed" if receipt == "stale" else reason)
     assert not real_merge(1, repo="o/r", expected=expected_inputs, refusal=refusal)
     assert not any("state=success" in call or call[:3] == ["gh", "pr", "merge"]
                    for call in calls)

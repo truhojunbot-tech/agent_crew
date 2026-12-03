@@ -568,8 +568,16 @@ def _required_checks_evidence(repo: str, branch: Optional[str]) -> dict:
         evidence["reason"] = "protection_read_failed"
         return evidence
     if result.returncode != 0:
-        evidence["reason"] = ("destination_unprotected"
-                              if "not protected" in (result.stderr or "").lower()
+        # stderr is diagnostic text, not proof that this destination is
+        # unprotected. Require the API's specific, typed 404 response.
+        try:
+            error = json.loads(result.stdout or "")
+        except (TypeError, ValueError):
+            error = None
+        unprotected = (isinstance(error, dict)
+                       and error.get("status") in ("404", 404)
+                       and error.get("message") == "Branch not protected")
+        evidence["reason"] = ("destination_unprotected" if unprotected
                               else "protection_read_failed")
         return evidence
     try:
@@ -579,10 +587,12 @@ def _required_checks_evidence(repo: str, branch: Optional[str]) -> dict:
             raise ValueError("required check identities missing")
         contexts, checks = data.get("contexts", []), data.get("checks", [])
         if (not isinstance(contexts, list) or
-                any(not isinstance(context, str) for context in contexts) or
+                any(not isinstance(context, str) or not context.strip()
+                    for context in contexts) or
                 not isinstance(checks, list) or
                 any(not isinstance(check, dict) or
-                    not isinstance(check.get("context"), str) for check in checks)):
+                    not isinstance(check.get("context"), str) or
+                    not check["context"].strip() for check in checks)):
             raise ValueError("malformed required check identities")
         contexts = set(contexts) | {check["context"] for check in checks}
     except Exception:
