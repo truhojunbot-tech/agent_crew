@@ -343,7 +343,9 @@ def test_env_overrides_and_invalid_env_falls_back(monkeypatch):
 
 def _recording_env_runner(calls, output=_XDIST_2):
     def runner(command, cwd, timeout_s, *, env=None):
-        calls.append((command, (env or {}).get("PYTEST_ADDOPTS")))
+        addopts = re.sub(r"\s*--junitxml=\S+|\s*-p _agent_crew_nodeids", "",
+                         (env or {}).get("PYTEST_ADDOPTS") or "")
+        calls.append((command, addopts or None))
         return _reported(output)
     return runner
 
@@ -371,7 +373,7 @@ def test_full_suite_runs_with_capped_workers_and_gate(project, tmp_path, monkeyp
 def _rerun_runner(calls, node, base_workers):
     def runner(cmd, cwd, timeout_s, *, env=None):
         # The junitxml option records per-node outcomes (#1082); not a worker cap.
-        addopts = re.sub(r"\s*--junitxml=\S+", "", (env or {}).get("PYTEST_ADDOPTS") or "")
+        addopts = re.sub(r"\s*--junitxml=\S+|\s*-p _agent_crew_nodeids", "", (env or {}).get("PYTEST_ADDOPTS") or "")
         calls.append((cmd, addopts or None))
         if cmd.endswith(node):
             return script_tester.RunOutcome(exit_code=1, failing_ids=[node])

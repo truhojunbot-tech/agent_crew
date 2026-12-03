@@ -364,7 +364,7 @@ class RunOutcome:
     output_tail: str = ""
     observed_workers: Optional[int] = None        # None: the run did not report it
     worker_cap: Optional[dict] = None
-    #: Per-node outcomes this run recorded itself (junit address -> passed /
+    #: Per-node outcomes this run recorded itself (pytest nodeid -> passed /
     #: failed / error / skipped); None when it recorded none (#1082).
     node_outcomes: Optional[dict] = None
     node_outcomes_error: Optional[str] = None
@@ -716,17 +716,22 @@ def _full_suite_slot(load_gate: Optional[HostLoadGate], record: Optional[dict]):
         yield receipt
 
 
-BASE_CACHE_FORMAT = 2  # 2: records per-node outcomes of the base suite (#1082)
-_OUTCOME_RANK = {"passed": 0, "skipped": 1, "failed": 2, "error": 3}
+BASE_CACHE_FORMAT = 3  # 3: lossless pytest report.nodeid identities (#1131)
+_NODEID_PROPERTY = "agent_crew_nodeid"
+# Loaded into the target interpreter, including xdist workers. Take identity
+# directly from pytest's report; JUnit classname/name cannot recover paths.
+_NODEID_PLUGIN = """
+import pytest
 
-
-def _junit_address(node_id: str) -> str:
-    """``node_id`` as pytest's junitxml names it (``mangle_test_address``)."""
-    path, bracket, params = node_id.partition("[")
-    names = path.split("::")
-    names[0] = re.sub(r"\.py$", "", names[0].replace("/", "."))
-    names[-1] += bracket + params
-    return ".".join(names[:-1]) + "::" + names[-1]
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    outcome = yield
+    report = outcome.get_result()
+    report.user_properties = [
+        (key, value) for key, value in report.user_properties
+        if key != "agent_crew_nodeid"
+    ] + [("agent_crew_nodeid", report.nodeid)]
+"""
 
 
 def read_junit_outcomes(path: str) -> tuple[Optional[dict], Optional[str]]:
@@ -743,9 +748,14 @@ def read_junit_outcomes(path: str) -> tuple[Optional[dict], Optional[str]]:
                 return None, BASE_COLLECTION_ERROR
         outcome = ("error" if "error" in kinds else "failed" if "failure" in kinds
                    else "skipped" if "skipped" in kinds else "passed")
-        key = f"{case.get('classname') or ''}::{case.get('name') or ''}"
-        if _OUTCOME_RANK[outcome] >= _OUTCOME_RANK.get(outcomes.get(key), -1):
-            outcomes[key] = outcome  # a node reported twice keeps its worst outcome
+        identities = [prop.get("value") for prop in case.findall("properties/property")
+                      if prop.get("name") == _NODEID_PROPERTY]
+        if len(identities) != 1 or not identities[0] or "::" not in identities[0]:
+            return None, BASE_OUTCOMES_MISSING
+        key = identities[0]
+        if key in outcomes:
+            return None, BASE_OUTCOMES_MISSING  # ambiguous evidence never waives
+        outcomes[key] = outcome
     return outcomes, None
 
 
@@ -760,9 +770,13 @@ def run_recording_nodes(runner: Callable, command: str, cwd: str, timeout_s: flo
     tmp = tempfile.mkdtemp(prefix="agent_crew_junit_")
     try:
         path = os.path.join(tmp, "nodes.xml")
+        with open(os.path.join(tmp, "_agent_crew_nodeids.py"), "w") as plugin:
+            plugin.write(_NODEID_PLUGIN)
         env = dict(env)
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, [tmp, env.get("PYTHONPATH", "")]))
         env["PYTEST_ADDOPTS"] = " ".join(
-            filter(None, [env.get("PYTEST_ADDOPTS", ""), shlex.quote(f"--junitxml={path}")]))
+            filter(None, [env.get("PYTEST_ADDOPTS", ""), shlex.quote(f"--junitxml={path}"),
+                          "-p _agent_crew_nodeids"]))
         outcome = runner(command, cwd, timeout_s, env=env)
         if outcome.node_outcomes is None and outcome.node_outcomes_error is None:
             outcome.node_outcomes, outcome.node_outcomes_error = read_junit_outcomes(path)
@@ -801,16 +815,9 @@ def base_outcome(repo: str, base_sha: str, command: str, timeout_s: float,
             continue
         if not isinstance(data, Mapping):
             continue
-        cached = RunOutcome.from_dict(data)
         if data.get("cache_format") != BASE_CACHE_FORMAT:
-            # Usable for pre-existing failures, but it never recorded which
-            # nodes passed: no waiver this time, and the next run refreshes it.
-            cached.node_outcomes, cached.node_outcomes_error = None, BASE_OUTCOMES_OLD_FORMAT
-            try:
-                os.remove(path_for(key))
-            except OSError:
-                pass
-        return cached, True
+            continue  # Never reuse lossy identities or other old-format evidence.
+        return RunOutcome.from_dict(data), True
     contended = _admit_full_suite(load_gate, record)
     with Checkout(repo, base_sha) as checkout:
         env, launched = test_environment(checkout, state), command
@@ -879,7 +886,7 @@ def no_waiver_reasons(candidates, base_paths: Optional[set],
 
 def node_outcome(outcomes: Optional[Mapping], node_id: str) -> Optional[str]:
     """The recorded outcome of ``node_id``, or None if it was not recorded."""
-    return None if outcomes is None else outcomes.get(_junit_address(node_id))
+    return None if outcomes is None else outcomes.get(node_id)
 
 
 def base_pass_vetoes(candidates, base: RunOutcome) -> dict:
@@ -929,7 +936,8 @@ def run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional[
                 record["suite_command"] = suite_command
             _admit_full_suite(load_gate, record)
             with _full_suite_slot(load_gate, record):
-                head = runner(suite_command, checkout, timeout_s, env=suite_env)
+                head = run_recording_nodes(
+                    runner, suite_command, checkout, timeout_s, suite_env)
             record["worker_cap"] = worker_cap_receipt(injection, suite_command, head)
             record["head"] = head.to_dict()
             record["counts"] = dict(head.counts)

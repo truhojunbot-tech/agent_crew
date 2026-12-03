@@ -231,9 +231,14 @@ def test_new_failure_is_judged_from_isolated_head_reruns(
     assert len(record["reruns"][node]) == expected_reruns
     rerun_calls = [call for call in calls if not _suite(call[0])]
     assert all(command.endswith(" " + node) for command, _, _ in rerun_calls)
-    # Reruns add only the junitxml option that records the node's own outcome.
-    assert all(cwd == calls[0][1] and env.pop("PYTEST_ADDOPTS").startswith("--junitxml=")
-               and env == calls[0][2] for _, cwd, env in rerun_calls)
+    # Recording adds a private report plugin and output path to each run.
+    def without_recording(env):
+        env = dict(env)
+        assert "--junitxml=" in env.pop("PYTEST_ADDOPTS")
+        env["PYTHONPATH"] = env["PYTHONPATH"].split(os.pathsep, 1)[-1]
+        return env
+    assert all(cwd == calls[0][1] and without_recording(env) == without_recording(calls[0][2])
+               for _, cwd, env in rerun_calls)
     result = script_tester.record_to_result("test-flake", record)
     assert result.status == ("completed" if expected_flaky else "failed")
     if expected_flaky:

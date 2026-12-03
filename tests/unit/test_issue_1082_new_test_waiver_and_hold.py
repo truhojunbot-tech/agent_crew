@@ -23,7 +23,7 @@ from tests.unit.test_issue_772_script_test_stage import (  # noqa: F401 — fixt
     GREEN, PR, PYTEST, _suite, project)
 
 NODE = "tests/test_b.py::test_two"
-NODE_KEY = "tests.test_b::test_two"   # NODE as pytest's junitxml names it
+NODE_KEY = NODE   # Exact pytest report identity
 OK_B = {"tests/test_b.py": "def test_two():\n    assert True\n"}
 
 
@@ -370,18 +370,16 @@ def test_case_d_old_format_base_cache_waives_nothing_then_refreshes(project, tmp
     [path] = (tmp_path / "cache").iterdir()
     data = json.loads(path.read_text())
     assert data["cache_format"] == script_tester.BASE_CACHE_FORMAT
-    for key in ("cache_format", "node_outcomes"):
-        data.pop(key)
-    path.write_text(json.dumps(data))   # a cache written before per-node outcomes
+    data["cache_format"] = 2
+    data["node_outcomes"] = {"tests.test_b::test_two": "passed"}
+    path.write_text(json.dumps(data))
 
-    record, calls = _run(project, tmp_path, None, None, repo_head=repo_head)
-    assert record["base"]["cached"] is True and len(calls) == 1   # no base run, no rerun
-    assert record["outcome"] == "FAILED" and record["new_failures"] == [NODE]
-    assert record["no_waiver"] == {NODE: "base_outcomes_old_format"}
-    assert not path.exists()
-
-    record, calls = _run(project, tmp_path, None, None, repo_head=repo_head)
-    assert record["base"]["cached"] is False and record["flaky"] == [NODE]
+    record, calls = _run(project, tmp_path, None, None, repo_head=repo_head,
+                         base_nodes="skipped")
+    assert record["base"]["cached"] is False and len(calls) == 2
+    assert record["new_failures"] == [NODE]
+    assert record["no_waiver"] == {NODE: "base_pass_unproven"}
+    assert json.loads(path.read_text())["cache_format"] == 3
 
 
 def test_missing_base_outcomes_waive_nothing(project, tmp_path):
@@ -420,10 +418,11 @@ def test_read_junit_outcomes_from_real_pytest(tmp_path):
         "@pytest.mark.parametrize('c', ['a b', 'x'])\ndef test_p(c): pass\n"
         "def test_s(): pytest.skip('no')\n"
         "class TestK:\n    def test_m(self): assert 0\n")
+    (tmp_path / "_agent_crew_nodeids.py").write_text(script_tester._NODEID_PLUGIN)
     out = tmp_path / "out.xml"
     env = script_tester.test_environment(str(tmp_path), {})
     subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
-                    f"--junitxml={out}"], cwd=tmp_path, env=env, capture_output=True)
+                    "-p", "_agent_crew_nodeids", f"--junitxml={out}"], cwd=tmp_path, env=env, capture_output=True)
     outcomes, error = script_tester.read_junit_outcomes(str(out))
     assert error is None
     get = lambda node: script_tester.node_outcome(outcomes, node)  # noqa: E731
@@ -435,8 +434,80 @@ def test_read_junit_outcomes_from_real_pytest(tmp_path):
 
     (tmp_path / "test_bad.py").write_text("import nope\n")
     subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
-                    "--continue-on-collection-errors", f"--junitxml={out}"],
+                    "--continue-on-collection-errors", "-p", "_agent_crew_nodeids", f"--junitxml={out}"],
                    cwd=tmp_path, env=env, capture_output=True)
     assert script_tester.read_junit_outcomes(str(out)) == (None, "base_collection_error")
     assert script_tester.read_junit_outcomes(str(tmp_path / "absent.xml")) == (
         None, "base_outcomes_missing")
+
+
+def test_dotted_and_nested_paths_cannot_waive_new_imported_case(project, tmp_path):
+    node = 'tests/a.b/test_x.py::test_case[new]'
+    base = {
+        'pytest.ini': '[pytest]\naddopts = --import-mode=importlib\n',
+        'tests/__init__.py': '',
+        'tests/cases.py': "CASES = ['old']\n",
+        'tests/a.b/test_x.py': _flaky_once(tmp_path, "case == 'new'"),
+        'tests/a/b/test_x.py': (
+            "import pytest\n@pytest.mark.parametrize('case', ['new'])\n"
+            "def test_case(case): pass\n"),
+    }
+    repo, head_sha = project(base, {'tests/cases.py': "CASES = ['old', 'new']\n"})
+    base_sha, _ = script_tester.resolve_refs(
+        repo, base_branch='main', pr_number=PR, head_sha=head_sha, branch='feature')
+    record = script_tester.run_script_test(
+        repo, base_sha=base_sha, head_sha=head_sha, state={'test_command': PYTEST},
+        cache_dir=str(tmp_path / 'cache'))
+    # Verify that the failing head node really passes in isolation afterward.
+    with script_tester.Checkout(repo, base_sha, head_sha) as checkout:
+        isolated = script_tester.run_command(
+            f'{PYTEST} {node!r}', checkout, 30,
+            env=script_tester.test_environment(checkout, {}))
+    assert isolated.exit_code == 0 and isolated.counts['passed'] == 1
+    assert record['new_failures'] == [node], record
+    assert record['flaky'] == []
+    assert record['no_waiver'] == {node: 'base_pass_unproven'}
+
+
+@pytest.mark.parametrize('properties', [
+    '',
+    '<property name="agent_crew_nodeid" value=""/>',
+    '<property name="agent_crew_nodeid" value="tests/a.b/test_x.py::test_x"/>'
+    '<property name="agent_crew_nodeid" value="tests/a/b/test_x.py::test_x"/>',
+])
+def test_missing_or_ambiguous_report_identity_refuses_waiver(tmp_path, properties):
+    path = tmp_path / 'nodes.xml'
+    path.write_text('<testsuite><testcase classname="tests.a.b.test_x" name="test_x">'
+                    f'<properties>{properties}</properties></testcase></testsuite>')
+    nodes, error = script_tester.read_junit_outcomes(str(path))
+    base = script_tester.RunOutcome(exit_code=0, node_outcomes=nodes,
+                                    node_outcomes_error=error)
+    node = 'tests/a.b/test_x.py::test_x'
+    assert script_tester.base_pass_vetoes([node], base) == {node: 'base_outcomes_missing'}
+
+
+def test_duplicate_report_nodeid_refuses_waiver(tmp_path):
+    case = ('<testcase><properties><property name="agent_crew_nodeid" '
+            'value="tests/test_x.py::test_x"/></properties></testcase>')
+    path = tmp_path / 'nodes.xml'
+    path.write_text(f'<testsuite>{case}{case}</testsuite>')
+    assert script_tester.read_junit_outcomes(str(path)) == (None, 'base_outcomes_missing')
+
+
+def test_real_xdist_reports_keep_dotted_and_nested_nodeids(tmp_path):
+    import sys
+    env = script_tester.test_environment(str(tmp_path), {})
+    if not script_tester._target_has_xdist(sys.executable, env, str(tmp_path)):
+        pytest.skip('xdist unavailable')
+    for directory in ('a.b', 'a/b'):
+        path = tmp_path / 'tests' / directory / 'test_x.py'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('def test_x(): pass\n')
+    run = script_tester.run_recording_nodes(
+        script_tester.run_command,
+        f'{PYTEST} --import-mode=importlib -n 2', str(tmp_path), 30, env)
+    assert run.exit_code == 0, run.output_tail
+    assert run.node_outcomes == {
+        'tests/a.b/test_x.py::test_x': 'passed',
+        'tests/a/b/test_x.py::test_x': 'passed',
+    }
