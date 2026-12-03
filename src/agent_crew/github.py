@@ -551,9 +551,9 @@ def _required_checks_evidence(repo: str, branch: Optional[str]) -> dict:
     """Reason "" only when *branch* requires strict, up-to-date receipt status.
 
     GitHub's strict required checks are what close the race left after our last
-    base read: a head-bound success cannot merge once the base moves. Any other
-    answer (unreadable, unknown, non-strict, context not required) keeps the
-    destination on the pre-receipt head-only path.
+    base read: a head-bound success cannot merge once the base moves. Only a
+    proven outside-scope destination may use the pre-receipt head-only path;
+    unreadable or malformed protection evidence refuses authority.
     """
     evidence = {"destination_branch": branch or "", "reason": "destination_unresolved"}
     if not repo or not isinstance(branch, str) or not branch:
@@ -575,9 +575,16 @@ def _required_checks_evidence(repo: str, branch: Optional[str]) -> dict:
     try:
         data = json.loads(result.stdout or "")
         strict = data["strict"]
-        contexts = set(data.get("contexts") or []) | {
-            check.get("context") for check in data.get("checks") or []
-            if isinstance(check, dict)}
+        if not any(key in data for key in ("contexts", "checks")):
+            raise ValueError("required check identities missing")
+        contexts, checks = data.get("contexts", []), data.get("checks", [])
+        if (not isinstance(contexts, list) or
+                any(not isinstance(context, str) for context in contexts) or
+                not isinstance(checks, list) or
+                any(not isinstance(check, dict) or
+                    not isinstance(check.get("context"), str) for check in checks)):
+            raise ValueError("malformed required check identities")
+        contexts = set(contexts) | {check["context"] for check in checks}
     except Exception:
         evidence["reason"] = "protection_unknown"
         return evidence
@@ -609,24 +616,32 @@ def receipt_destination(repo: str, pr_number: Optional[int]) -> dict:
     return _required_checks_evidence(repo, branch)
 
 
+def receipt_destination_head_only(destination: dict) -> bool:
+    """Only positive evidence of an outside-scope destination permits fallback."""
+    return destination.get("reason") in {
+        "destination_unprotected", "destination_not_strict", "review_check_not_required",
+    }
+
+
 def _receipt_path_refusal(repo: str, pr_number: Optional[int],
                           expected: Optional[dict]) -> Optional[dict]:
     """None selects the pre-receipt head-only path; a dict is receipt evidence.
 
     With receipt inputs the identities and destination are re-read at this
     call. Without them a strict destination refuses (head-only success is not
-    receipt authority there); any other destination keeps today's behaviour.
+    receipt authority there); unknown destinations also refuse. Only proven
+    outside-scope destinations keep today's behaviour.
     """
     if _legacy_head_only_gate():
         return None
     if expected:
         return receipt_boundary(repo, pr_number, expected)
     destination = receipt_destination(repo, pr_number)
-    if destination["reason"]:
+    if receipt_destination_head_only(destination):
         logger.info("receipt path not used for PR #%s on %s: %s",
                     pr_number, repo, destination["reason"])
         return None
-    destination["reason"] = "receipt_missing"
+    destination["reason"] = destination["reason"] or "receipt_missing"
     return destination
 
 

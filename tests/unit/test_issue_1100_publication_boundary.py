@@ -245,7 +245,7 @@ def test_http_base_moves_after_publication(merge_case, run_case, monkeypatch, le
     assert not any(call[:3] == ["gh", "pr", "merge"] for call in calls)
 
 
-def _http_case(merge_case, run_case, monkeypatch, protection):
+def _http_case(merge_case, run_case, monkeypatch, protection, receipt="valid"):
     """Drive the server cascade with the real publisher/consumer/merge helpers."""
     queue, app, head, _, _ = merge_case
     monkeypatch.delenv(st.RECEIPT_ROLLBACK_ENV)
@@ -268,6 +268,10 @@ def _http_case(merge_case, run_case, monkeypatch, protection):
     calls = []
     monkeypatch.setattr(github.subprocess, "run",
                         fake_gh(lambda: live, calls, protection=protection, status=SUCCESS))
+    if receipt == "missing":
+        record.pop("receipt")
+    elif receipt == "stale":
+        record["receipt"]["base_sha"] = "stale-base"
     record_dispatch_provenance(queue, "test-959")
     with TestClient(app) as client:
         response = client.post("/tasks/test-959/result", json={
@@ -291,12 +295,10 @@ def test_strict_destination_publishes_and_merges_once(merge_case, run_case, monk
 @pytest.mark.parametrize("protection,reason", [
     (lambda: LOOSE, "destination_not_strict"),                    # (b)
     (lambda: {**STRICT, "contexts": [], "checks": []}, "review_check_not_required"),
-    (lambda: None, "protection_read_failed"),                     # (c)
-    (lambda: {"contexts": ["crew/independent-review"]}, "protection_unknown"),
 ])
 def test_non_receipt_destination_keeps_head_only_path(merge_case, run_case, monkeypatch,
                                                       protection, reason):
-    """(b)(c) the receipt path is not used; today's head-only publish and merge run."""
+    """Proven outside-scope destinations keep head-only publish and merge."""
     queue, calls, _ = _http_case(merge_case, run_case, monkeypatch, protection)
     assert queue.get_task_context("impl-959")["receipt_destination"]["reason"] == reason
     assert sum("state=success" in call for call in calls) == 1
@@ -366,3 +368,91 @@ def test_deferred_head_only_merge_on_strict_destination_after_base_move(monkeypa
     assert not real_merge(1, repo="o/r", expected=inputs, refusal=refusal)
     assert refusal["reason"] == "base_changed"
     assert not any(call[:3] == ["gh", "pr", "merge"] for call in calls)
+
+
+@pytest.mark.parametrize("protection,reason", [
+    (None, "protection_read_failed"),
+    ({"contexts": ["crew/independent-review"]}, "protection_unknown"),
+    ({"strict": True}, "protection_unknown"),
+    ({"strict": True, "contexts": "invalid"}, "protection_unknown"),
+    ({"strict": True, "checks": [{}]}, "protection_unknown"),
+])
+@pytest.mark.parametrize("receipt", ["missing", "stale"])
+def test_unknown_destination_refuses_decision(merge_case, run_case, monkeypatch,
+                                              protection, reason, receipt):
+    queue, calls, _ = _http_case(merge_case, run_case, monkeypatch,
+                                lambda: protection, receipt=receipt)
+    assert queue.external_op_get("merge:pr:959")["last_error"].endswith(reason)
+    assert not any("state=success" in call or call[:3] == ["gh", "pr", "merge"]
+                   for call in calls)
+
+
+@pytest.mark.parametrize("boundary", ["publication", "consumption", "delayed_consumption"])
+@pytest.mark.parametrize("receipt", ["missing", "stale", "valid"])
+def test_protection_failure_refuses_every_boundary(monkeypatch, boundary, receipt):
+    monkeypatch.delenv(st.RECEIPT_ROLLBACK_ENV, raising=False)
+    monkeypatch.setattr(github, "check_gh_installed", lambda: True)
+    inputs = {"head_sha": "a" * 40, "base_sha": "b" * 40}
+    live = {"head": {"sha": inputs["head_sha"]}, "base": {"sha": inputs["base_sha"]}}
+    protection = {"now": STRICT}
+    calls = []
+    monkeypatch.setattr(github.subprocess, "run", fake_gh(
+        lambda: live, calls, protection=lambda: protection["now"], status=SUCCESS))
+    if boundary == "delayed_consumption":
+        assert real_publish("o/r", inputs["head_sha"], "review", "codex",
+                            pr_number=1, expected=inputs)
+        calls.clear()
+    assert github.receipt_destination("o/r", 1)["reason"] == ""
+    protection["now"] = None
+    expected_inputs = None if receipt == "missing" else inputs
+    if receipt == "stale":
+        live["base"]["sha"] = "c" * 40
+    refusal = {}
+    if boundary == "publication":
+        ok = real_publish("o/r", inputs["head_sha"], "review", "codex",
+                          pr_number=1, expected=expected_inputs, refusal=refusal)
+    else:
+        ok = real_consumer(1, "o/r", expected=expected_inputs, refusal=refusal)
+    assert not ok
+    assert refusal["reason"] == ("base_changed" if receipt == "stale" else "protection_read_failed")
+    assert not real_merge(1, repo="o/r", expected=expected_inputs, refusal=refusal)
+    assert not any("state=success" in call or call[:3] == ["gh", "pr", "merge"]
+                   for call in calls)
+
+
+def test_publisher_without_destination_refuses(monkeypatch):
+    monkeypatch.delenv(st.RECEIPT_ROLLBACK_ENV, raising=False)
+    monkeypatch.setattr(github, "check_gh_installed", lambda: True)
+    calls = []
+    monkeypatch.setattr(github.subprocess, "run", fake_gh(lambda: {}, calls))
+    refusal = {}
+    assert not real_publish("o/r", "a" * 40, "review", "codex", refusal=refusal)
+    assert refusal["reason"] == "destination_unresolved"
+    assert not any("state=success" in call for call in calls)
+
+
+@pytest.mark.usefixtures("admit_crew_run")
+@pytest.mark.parametrize("reason", ["protection_read_failed", "protection_unknown",
+                                     "destination_unresolved", "destination_not_strict"])
+def test_cli_destination_decision_and_publisher_identity(tmp_path, monkeypatch, reason):
+    from agent_crew import cli
+    from tests.unit.test_issue_588_conformance_gate import _run_auto_merge
+    monkeypatch.delenv(st.RECEIPT_ROLLBACK_ENV, raising=False)
+    monkeypatch.setattr(cli, "_conformance_gate_allows_merge", lambda *a, **kw: True)
+    # A head-only PASS is deliberately available to expose unsafe fallback.
+    monkeypatch.setattr(cli, "test_pass_for_head", lambda *a, **kw: True)
+    monkeypatch.setattr(github, "merge_pr", real_merge)
+    published = []
+    def publish(*args, **kwargs):
+        published.append(kwargs)
+        return True
+    merges, queue, impl, output = _run_auto_merge(
+        tmp_path, monkeypatch, destination={"reason": reason}, publisher=publish)
+    assert queue.get_task_context(impl)["receipt_destination"]["reason"] == reason
+    if reason == "destination_not_strict":
+        assert len(merges) == 1
+        assert published[0]["pr_number"] == 42
+        assert published[0]["expected"] is None
+    else:
+        assert reason in output
+        assert not merges and not published

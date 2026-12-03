@@ -2904,9 +2904,13 @@ def _run_loop(task: str, db: str, project: str, allow_cross_project: bool, base:
         expected, refusal, head_only = None, {}, True
         if os.getenv(script_tester.RECEIPT_ROLLBACK_ENV) != "1":
             destination = github.receipt_destination(resolved_repo, pr_number)
-            head_only = bool(destination["reason"])
+            head_only = github.receipt_destination_head_only(destination)
+            if destination["reason"] and not head_only:
+                queue.patch_context(impl_id, {"receipt_destination": destination})
+                click.echo(f"Warning: cannot auto-merge PR #{pr_number} — {destination['reason']}")
+                return
             if head_only:
-                # Not a strict destination (or unreadable): pre-receipt path.
+                # Proven outside-scope destination: pre-receipt path.
                 queue.patch_context(impl_id, {"receipt_destination": destination})
                 click.echo(f"  Receipt path not used for PR #{pr_number} — "
                            f"{destination['reason']}")
@@ -2953,8 +2957,7 @@ def _run_loop(task: str, db: str, project: str, allow_cross_project: bool, base:
                 return
         if not github.publish_independent_review_status(
                 resolved_repo, head, approved_review_id, reviewer_agent,
-                **({"pr_number": pr_number, "expected": expected, "refusal": refusal}
-                   if expected is not None else {})):
+                pr_number=pr_number, expected=expected, refusal=refusal):
             click.echo(f"Warning: cannot auto-merge PR #{pr_number} — "
                        f"{refusal.get('reason') or 'independent-review status failed'}")
             return

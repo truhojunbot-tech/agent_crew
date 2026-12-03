@@ -7723,11 +7723,15 @@ def create_app(
             return
         expected, refusal, head_only = None, {}, True
         if os.getenv(_script_tester.RECEIPT_ROLLBACK_ENV) != "1":
-            from agent_crew.github import receipt_destination
+            from agent_crew.github import receipt_destination, receipt_destination_head_only
             destination = receipt_destination(_merge_repo, int(pr_number))
-            head_only = bool(destination["reason"])
+            head_only = receipt_destination_head_only(destination)
+            if destination["reason"] and not head_only:
+                q().patch_context(implement_task.task_id, {"receipt_destination": destination})
+                fail(destination["reason"])
+                return
             if head_only:
-                # Not a strict destination (or unreadable): pre-receipt path.
+                # Proven outside-scope destination: pre-receipt path.
                 q().patch_context(implement_task.task_id, {"receipt_destination": destination})
                 logger.info("_auto_merge_pr: PR #%s receipt path not used: %s",
                             pr_number, destination["reason"])
@@ -7787,13 +7791,12 @@ def create_app(
                 return
         if not publish_independent_review_status(
                 _merge_repo, head, approved_review_id, reviewer_agent,
-                **({"pr_number": int(pr_number), "expected": expected, "refusal": refusal}
-                   if expected is not None else {})):
+                pr_number=int(pr_number), expected=expected, refusal=refusal):
             fail(refusal.get("reason") or "review status publish failed")
             logger.warning("_auto_merge_pr: PR #%s review status publish failed", pr_number)
             return
         if not independent_review_succeeded(int(pr_number), _merge_repo,
-                **({"expected": expected, "refusal": refusal} if expected is not None else {})):
+                expected=expected, refusal=refusal):
             fail(refusal.get("reason") or "crew/independent-review success missing on PR head")
             logger.warning(f"_auto_merge_pr: PR #{pr_number} lacks successful "
                            "crew/independent-review status — merge refused")
