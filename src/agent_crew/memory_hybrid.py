@@ -293,8 +293,8 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
     def _candidates(self, db: sqlite3.Connection, scope: MemoryScope,
                     query: str = "") -> list[dict]:
         clause, params = _scope_sql(scope)
-        prefix = ("SELECT m.rowid,m.layer,m.key,m.value,m.scope,m.version,m.created "
-                  "FROM adr001_memory m ")
+        prefix = "SELECT m.rowid FROM adr001_memory m "
+        clause = "m.layer!='checkpoint' AND " + clause
         terms = re.findall(r"[\w]+", query)[:12]
         rows = []
         if terms:
@@ -312,7 +312,15 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
                                 [*params, MIDDLE_CANDIDATE_LIMIT]).fetchall()
             rows.extend(row for row in recent if row[0] not in seen)
             rows = rows[:MIDDLE_CANDIDATE_LIMIT]
-        result = _servable([_row_record(row) for row in rows])
+        # Rank only rowids, then load bounded payloads. IN does not preserve
+        # rank order, so reconstruct it explicitly from the first-pass rows.
+        ids = [row[0] for row in rows]
+        payloads = {row[0]: row for row in db.execute(
+            "SELECT rowid,layer,key,value,scope,version,created FROM adr001_memory "
+            "WHERE rowid IN (" + ",".join("?" for _ in ids) + ")", ids,
+        )} if ids else {}
+        result = _servable([_row_record(payloads[rowid]) for rowid in ids
+                            if rowid in payloads])
         decisions = {hashlib.sha256(json.dumps(row["value"], sort_keys=True).encode()).hexdigest()
                      for row in result if row["layer"] == "decision"}
         return [row for row in result if row["layer"] != "episodic" or
