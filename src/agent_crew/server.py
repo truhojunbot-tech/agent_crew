@@ -6273,6 +6273,7 @@ def create_app(
                 on_progress=lambda: q().record_heartbeat(
                     task.task_id, source="output_progress"),
             )
+            session_killed = []
             if _timeout_reason:
                 # Kill the entire process group, not just the direct child.
                 try:
@@ -6380,7 +6381,8 @@ def create_app(
                 # The task receipt, error_info, and event all carry the fired
                 # limit and output age for post-mortem inspection.
                 _fail_if_active(task.task_id, _timeout_reason, status="timed_out",
-                                details={"last_output_age_s": round(_last_output_age, 3),
+                                details={"session_killed_pids": session_killed,
+                                         "last_output_age_s": round(_last_output_age, 3),
                                          "timeout_limit_s": (timeout_secs if _timeout_reason == "dispatcher_timeout"
                                                              else _idle_timeout_secs),
                                          **_codex_no_result_details})
