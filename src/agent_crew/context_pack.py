@@ -409,7 +409,8 @@ class FailurePatternProvider(RetrievalProvider):
         storage = (SQLiteMemoryStorage.existing(self.storage)
                    if isinstance(self.storage, str) else self.storage)
         records = [record for record in storage.retrieve(
-            MemoryScope(project=query.project), query=" ".join(query.keywords))
+            MemoryScope(project=query.project), query=" ".join(query.keywords),
+            layers={TYPE_FAILURE_PATTERN})
             if record.layer == TYPE_FAILURE_PATTERN]
         local = [record for record in records if record.scope.project == query.project]
         fleet = [record for record in records if not record.scope.project
