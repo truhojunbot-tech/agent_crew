@@ -82,6 +82,7 @@ from agent_crew.pipeline import (
     resolve_rebase_floor_sha,
 )
 from agent_crew import provenance as _prov
+from agent_crew.process_cleanup import kill_session
 from agent_crew.protocol import (
     GateRequest, TaskRequest, TaskResult, RESULT_BRANCH_CONTEXT_KEY,
     RESULT_COMMIT_CONTEXT_KEY, normalize_pr_number,
@@ -3446,6 +3447,9 @@ def create_app(
             if getattr(proc, "returncode", None) is None:
                 with contextlib.suppress(ProcessLookupError, PermissionError):
                     os.killpg(proc.pid, signal.SIGKILL)
+                    session_killed = kill_session(proc.pid, signal.SIGKILL)
+                    logger.warning("worker cleanup: task=%s session_killed=%s",
+                                   task_id, session_killed)
 
         _cancel_pending_kill(task_id)
         timer = threading.Timer(_cancel_kill_grace, _kill_if_still_alive)
@@ -6273,6 +6277,9 @@ def create_app(
                 # Kill the entire process group, not just the direct child.
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
+                    session_killed = kill_session(proc.pid, signal.SIGKILL)
+                    logger.warning("dispatcher cleanup: task=%s session_killed=%s",
+                                   task.task_id, session_killed)
                 except (ProcessLookupError, PermissionError):
                     pass
                 try:

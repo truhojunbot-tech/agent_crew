@@ -16,6 +16,7 @@ wall-clock kills, not crashes — the work was still running.
 """
 
 import json
+import signal
 import time
 
 import pytest
@@ -128,6 +129,9 @@ def _dispatch_outcome(tmp_path, monkeypatch, *, behaviour, unused_tcp_port,
 
         monkeypatch.setattr(sv, "_dispatch_timeout_for_role", capture_timeout)
     monkeypatch.setattr(sv.os, "killpg", lambda *a, **k: None)
+    session_kills = []
+    monkeypatch.setattr(sv, "kill_session",
+                        lambda pid, sig: session_kills.append((pid, sig)) or [4243])
 
     app = create_app(db_path=db, pane_map={}, port=unused_tcp_port, state_path=str(state),
                      project="p", watchdog_disabled=True, anomaly_disabled=True)
@@ -145,6 +149,7 @@ def _dispatch_outcome(tmp_path, monkeypatch, *, behaviour, unused_tcp_port,
         task = q.dequeue(role="implementer")
         assert task is not None
         asyncio.run(app.state.dispatch_task(task, "implementer"))
+        assert session_kills == ([(4242, signal.SIGKILL)] if behaviour == "hang" else [])
         task_row = next(t for t in q.list_tasks() if t.task_id == "t-1")
         return (task_row, db) if return_db else task_row
 
@@ -160,7 +165,8 @@ def test_dispatch_uses_task_context_timeout_without_server_restart(
     assert captured_timeout == [3600.0]
 
 
-def test_a_dispatcher_timeout_ends_the_task_as_timed_out(tmp_path, monkeypatch, *, unused_tcp_port):
+def test_a_dispatcher_timeout_ends_the_task_as_timed_out(
+        tmp_path, monkeypatch, caplog, *, unused_tcp_port):
     """★The ask: "failed" and "we stopped waiting" must be distinguishable,
     and the DISPATCHER has to be the one making that distinction."""
     task, db = _dispatch_outcome(
@@ -168,6 +174,7 @@ def test_a_dispatcher_timeout_ends_the_task_as_timed_out(tmp_path, monkeypatch, 
         return_db=True,
     )
 
+    assert "task=t-1 session_killed=[4243]" in caplog.text
     assert task.status == "timed_out", "a timeout is still reported as a failure"
     assert task.error_info["reason"] == "dispatcher_timeout"
     assert task.error_info["timeout_limit_s"] == 0.05

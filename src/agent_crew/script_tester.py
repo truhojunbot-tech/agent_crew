@@ -33,6 +33,7 @@ from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass, field
 from typing import NamedTuple, Optional
 
+from agent_crew.process_cleanup import kill_session
 from agent_crew.protocol import TaskResult
 from agent_crew.host_suite import host_suite_slot, HostSuiteDeferred
 
@@ -595,7 +596,7 @@ def _test_environment_identity(state: Optional[Mapping], timeout_s: float) -> st
 
 def run_command(command: str, cwd: str, timeout_s: float,
                 *, env: Optional[Mapping[str, str]] = None) -> RunOutcome:
-    """Run ``command`` in ``cwd``; kill its process group on timeout."""
+    """Run ``command`` in ``cwd``; kill its process group and session on timeout."""
     started = time.monotonic()
     proc = subprocess.Popen(
         ["/bin/sh", "-c", command], cwd=cwd, stdout=subprocess.PIPE,
@@ -608,6 +609,9 @@ def run_command(command: str, cwd: str, timeout_s: float,
         timed_out = True
         try:
             os.killpg(proc.pid, signal.SIGKILL)
+            session_killed = kill_session(proc.pid, signal.SIGKILL)
+            logger.warning("script test timeout: pid=%s session_killed=%s",
+                           proc.pid, session_killed)
         except (ProcessLookupError, PermissionError):
             pass
         output, _ = proc.communicate()

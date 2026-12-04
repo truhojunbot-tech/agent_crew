@@ -257,10 +257,14 @@ def cancel_app(tmp_db, monkeypatch):
       defused before the `monkeypatch` fixture (torn down after this one)
       restores the real syscall.
     """
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "0")
     monkeypatch.setenv("AGENT_CREW_CANCEL_KILL_GRACE", "0.5")
     app = create_app(tmp_db, watchdog_disabled=True, anomaly_disabled=True,
                      coordinator_notify_fn=lambda _: True)
     app.state.killpg_calls = []
+    app.state.session_kill_calls = []
+    monkeypatch.setattr("agent_crew.server.kill_session",
+                        lambda pid, sig: app.state.session_kill_calls.append((pid, sig)) or [pid + 1])
     monkeypatch.setattr("agent_crew.server.os.killpg",
                         lambda pid, sig: app.state.killpg_calls.append((pid, sig)))
     try:
@@ -305,9 +309,10 @@ def test_pending_sigkill_is_defused_when_the_worker_honours_sigterm(cancel_app):
     assert not timer.is_alive()
     assert [sig for _pid, sig in cancel_app.state.killpg_calls] == [_signal.SIGTERM]
     assert "worker" not in cancel_app.state.cancel_kill_timers
+    assert cancel_app.state.session_kill_calls == []
 
 
-def test_sigkill_escalates_only_while_the_worker_is_still_alive(cancel_app):
+def test_sigkill_escalates_only_while_the_worker_is_still_alive(cancel_app, caplog):
     """A worker that ignores SIGTERM gets SIGKILL — at its own pid, once."""
     import signal as _signal
 
@@ -316,6 +321,8 @@ def test_sigkill_escalates_only_while_the_worker_is_still_alive(cancel_app):
     cancel_app.state.cancel_kill_timers["worker"].join(timeout=2.0)
     assert cancel_app.state.killpg_calls == [(4444, _signal.SIGTERM), (4444, _signal.SIGKILL)]
     assert not cancel_app.state.cancel_kill_timers
+    assert cancel_app.state.session_kill_calls == [(4444, _signal.SIGKILL)]
+    assert "task=worker session_killed=[4445]" in caplog.text
 
 
 def test_cancel_of_a_pane_worker_says_so_rather_than_not_dispatched(cancel_app):
@@ -324,6 +331,7 @@ def test_cancel_of_a_pane_worker_says_so_rather_than_not_dispatched(cancel_app):
     response = _enqueue_and_cancel(cancel_app, task_id="pane")
     assert response.json()["worker_termination"] == "pane_worker_not_killable"
     assert cancel_app.state.killpg_calls == []
+    assert cancel_app.state.session_kill_calls == []
 
 
 def test_cancel_commits_before_it_terminates(cancel_app, monkeypatch):
