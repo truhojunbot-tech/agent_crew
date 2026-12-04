@@ -16,6 +16,7 @@ wall-clock kills, not crashes — the work was still running.
 """
 
 import json
+import signal
 import time
 
 import pytest
@@ -45,7 +46,7 @@ def _in_progress(q, task_id="t-1", task_type="implement"):
 
 def _dispatch_outcome(tmp_path, monkeypatch, *, behaviour, unused_tcp_port,
                       context=None, captured_timeout=None, return_db=False,
-                      codex_rollout_size=None):
+                      codex_rollout_size=None, real_command=None):
     """Drive the REAL dispatch path and return the task row it ends with.
 
     ⛔Goes through `_dispatch_task`, not through the terminal-marking helper.
@@ -87,7 +88,15 @@ def _dispatch_outcome(tmp_path, monkeypatch, *, behaviour, unused_tcp_port,
             fh.write(b"x" * codex_rollout_size)
         monkeypatch.setattr(sv, "_codex_home", lambda home=None: tmp_path / "codex-home")
 
+    real_exec = asyncio.create_subprocess_exec
+    real_processes = []
+
     async def _fake_exec(*cmd, **kwargs):
+        if real_command is not None:
+            assert kwargs["start_new_session"] is True
+            proc = await real_exec("/bin/sh", "-c", real_command, **kwargs)
+            real_processes.append(proc)
+            return proc
         if behaviour == "exception":
             raise RuntimeError("subprocess setup failed")
         class _P:
@@ -118,7 +127,8 @@ def _dispatch_outcome(tmp_path, monkeypatch, *, behaviour, unused_tcp_port,
     monkeypatch.setenv("AGENT_CREW_WORKTREE_SYNC_DISABLED", "1")
     monkeypatch.setattr("agent_crew.server.asyncio.create_subprocess_exec", _fake_exec)
     if captured_timeout is None:
-        monkeypatch.setattr(sv, "_dispatch_timeout_for_role", lambda role, task_context=None: 0.05)
+        monkeypatch.setattr(sv, "_dispatch_timeout_for_role",
+                            lambda role, task_context=None: 1 if real_command else 0.05)
     else:
         resolve_timeout = sv._dispatch_timeout_for_role
 
@@ -127,7 +137,11 @@ def _dispatch_outcome(tmp_path, monkeypatch, *, behaviour, unused_tcp_port,
             return 0.05
 
         monkeypatch.setattr(sv, "_dispatch_timeout_for_role", capture_timeout)
-    monkeypatch.setattr(sv.os, "killpg", lambda *a, **k: None)
+    session_kills = []
+    if real_command is None:
+        monkeypatch.setattr(sv.os, "killpg", lambda *a, **k: None)
+        monkeypatch.setattr(sv, "kill_session",
+                            lambda pid, sig: session_kills.append((pid, sig)) or [4243])
 
     app = create_app(db_path=db, pane_map={}, port=unused_tcp_port, state_path=str(state),
                      project="p", watchdog_disabled=True, anomaly_disabled=True)
@@ -144,7 +158,25 @@ def _dispatch_outcome(tmp_path, monkeypatch, *, behaviour, unused_tcp_port,
                               project="p" if codex_rollout_size is not None else ""))
         task = q.dequeue(role="implementer")
         assert task is not None
-        asyncio.run(app.state.dispatch_task(task, "implementer"))
+
+        async def dispatch():
+            try:
+                await app.state.dispatch_task(task, "implementer")
+            except BaseException:
+                for proc in real_processes:
+                    if proc.returncode is None:
+                        # Emergency cleanup on assertion/dispatch failure, while
+                        # the child is still owned; never a later session sweep.
+                        proc.kill()
+                        sv.kill_session(proc.pid, signal.SIGKILL)
+                raise
+            finally:
+                for proc in real_processes:
+                    await asyncio.wait_for(proc.wait(), timeout=5)
+
+        asyncio.run(dispatch())
+        if real_command is None:
+            assert session_kills == ([(4242, signal.SIGKILL)] if behaviour == "hang" else [])
         task_row = next(t for t in q.list_tasks() if t.task_id == "t-1")
         return (task_row, db) if return_db else task_row
 
@@ -160,7 +192,8 @@ def test_dispatch_uses_task_context_timeout_without_server_restart(
     assert captured_timeout == [3600.0]
 
 
-def test_a_dispatcher_timeout_ends_the_task_as_timed_out(tmp_path, monkeypatch, *, unused_tcp_port):
+def test_a_dispatcher_timeout_ends_the_task_as_timed_out(
+        tmp_path, monkeypatch, caplog, *, unused_tcp_port):
     """★The ask: "failed" and "we stopped waiting" must be distinguishable,
     and the DISPATCHER has to be the one making that distinction."""
     task, db = _dispatch_outcome(
@@ -168,7 +201,9 @@ def test_a_dispatcher_timeout_ends_the_task_as_timed_out(tmp_path, monkeypatch, 
         return_db=True,
     )
 
+    assert "task=t-1 session_killed=[4243]" in caplog.text
     assert task.status == "timed_out", "a timeout is still reported as a failure"
+    assert task.error_info["session_killed_pids"] == [4243]
     assert task.error_info["reason"] == "dispatcher_timeout"
     assert task.error_info["timeout_limit_s"] == 0.05
     assert task.error_info["last_output_age_s"] >= 0
