@@ -7273,14 +7273,32 @@ def create_app(
         pr_number = result.pr_number or inherited("pr_number")
         repo = inherited("repo")
         branch = parent.branch
-        base = inherited("base_branch") or "main"
+        lineage_base = inherited("base_branch")
         issue = inherited("issue")
         tier = inherited("risk_tier")
         if (not isinstance(pr_number, int) or isinstance(pr_number, bool)
                 or not isinstance(repo, str) or not repo.strip()
                 or not isinstance(issue, int) or isinstance(issue, bool) or issue <= 0
                 or not isinstance(tier, int) or isinstance(tier, bool) or not 0 <= tier <= 3
-                or not branch or branch == base):
+                or not branch):
+            logger.warning("auto rebase: test %s lacks a safe PR lineage", test_task_id)
+            return None
+        from agent_crew.script_tester import pr_base_branch
+        try:
+            base = pr_base_branch(pr_number, repo=repo)
+        except Exception:
+            logger.warning("auto rebase: test %s cannot determine PR base for PR #%s",
+                           test_task_id, pr_number, exc_info=True)
+            return None
+        if not isinstance(base, str) or not base.strip():
+            logger.warning("auto rebase: test %s cannot determine PR base for PR #%s",
+                           test_task_id, pr_number)
+            return None
+        base = base.strip()
+        if lineage_base and lineage_base != base:
+            logger.warning("auto rebase: PR #%s lineage base %r differs from PR base %r; "
+                           "using PR base", pr_number, lineage_base, base)
+        if branch == base:
             logger.warning("auto rebase: test %s lacks a safe PR lineage", test_task_id)
             return None
         from agent_crew.github import pr_head_sha, pr_state
