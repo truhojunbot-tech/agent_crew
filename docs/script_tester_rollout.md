@@ -158,6 +158,12 @@ old and new paths participate in rename selection. Files and their deterministic
 SHA-256 selection hash are stored in the script record and attribution economics
 row (`selected_test_files` is JSON text; `selection_hash` is the digest).
 
+Queue protocol version 12 adds the nullable `selected_test_files`,
+`selection_hash`, and `scope_fallback` attribution columns. Queue initialization
+migrates version-11 databases additively and idempotently; existing rows retain
+NULL (unknown) selection evidence. CLI and server versions must match before
+the CLI writes a served database, so upgrade them together.
+
 Only `load_scope` provenance `operator` authorizes this reduction. Environment,
 repository, ingress context and CEA scope requests cannot reduce the script run.
 Absent an operator file, the configured command still runs in full. Unsupported
