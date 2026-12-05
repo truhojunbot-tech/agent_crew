@@ -296,7 +296,10 @@ def _load_writer_entry(writer_id: str) -> tuple[str, tuple[str, ...], frozenset[
     """Read the writer registry fresh and return ``writer_id``'s entry.
 
     A missing file, malformed JSON or any badly shaped entry refuses with
-    REGISTRY_UNAVAILABLE; it is never read as allow-all.
+    REGISTRY_UNAVAILABLE; it is never read as allow-all. So does a registry in
+    which two entries claim the same project with overlapping key prefixes
+    (equal, or one a prefix of the other): a project's key space has exactly
+    one owner entry, and an ambiguous registry refuses every writer.
     """
     path = Path(os.path.expanduser(
         os.getenv(MEMORY_WRITERS_ENV) or DEFAULT_MEMORY_WRITERS_PATH))
@@ -317,6 +320,18 @@ def _load_writer_entry(writer_id: str) -> tuple[str, tuple[str, ...], frozenset[
             raise MemoryWriteRefused("REGISTRY_UNAVAILABLE", f"bad entry {wid!r}")
         entries[wid] = (entry["project"], tuple(entry["key_prefixes"]),
                         frozenset(entry["layers"]))
+    owners = sorted(entries.items())
+    for i, (wid_a, (project_a, prefixes_a, _)) in enumerate(owners):
+        for wid_b, (project_b, prefixes_b, _) in owners[i + 1:]:
+            if project_a != project_b:
+                continue
+            for a in prefixes_a:
+                for b in prefixes_b:
+                    if a.startswith(b) or b.startswith(a):
+                        raise MemoryWriteRefused(
+                            "REGISTRY_UNAVAILABLE",
+                            f"writers {wid_a!r} and {wid_b!r} overlap on project "
+                            f"{project_a!r} prefixes {a!r}/{b!r}")
     if writer_id not in entries:
         raise MemoryWriteRefused("UNKNOWN_WRITER", repr(writer_id))
     return entries[writer_id]
@@ -325,10 +340,13 @@ def _load_writer_entry(writer_id: str) -> tuple[str, tuple[str, ...], frozenset[
 class MemoryWriter:
     """Registry-bound handle for :meth:`SQLiteMemoryStorage.put_if_absent`/``put_many``.
 
-    This is an API guard against mis-scoped or mistaken writes, not
-    authentication: the DB file is owned by the same OS user as every bot,
-    so any process can still open it directly. The handle only ensures that a
-    store-first writer cannot pick its own project, key space or layers.
+    This is mistake-proofing, not authentication (decision A: Alfred
+    20261205t110631z, athena#878 design v3.1 c7436924774). Every bot runs as
+    the same OS user, so no in-process check can tell callers apart: any
+    process may ask for any writer id, or open the DB file directly. The handle
+    only ensures that a store-first writer cannot pick its own project, key
+    space or layers, and that a writer's records stay inside the one registry
+    entry that owns them. OS-level isolation is out of scope.
     A refused call writes nothing and never rewrites ``scope`` or ``value``.
     """
     def __init__(self, storage: "SQLiteMemoryStorage", writer_id: str, project: str,
@@ -568,7 +586,7 @@ class SQLiteMemoryStorage:
     def writer(self, writer_id: str) -> MemoryWriter:
         """Bind ``writer_id``'s registry entry; the registry is re-read on every call.
 
-        An API guard, not authentication; see :class:`MemoryWriter`.
+        Mistake-proofing, not authentication; see :class:`MemoryWriter`.
         """
         project, key_prefixes, layers = _load_writer_entry(writer_id)
         return MemoryWriter(self, writer_id, project, key_prefixes, layers)
