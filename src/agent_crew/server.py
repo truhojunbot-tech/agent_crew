@@ -505,7 +505,84 @@ _WORKTREE_SYNC_DISABLED = os.getenv("AGENT_CREW_WORKTREE_SYNC_DISABLED", "").low
 _AGENT_SLOTS_PARSED: dict[str, dict[str, int]] = {}
 
 
+def _parse_agent_slots(raw: str) -> Optional[dict[str, int]]:
+    """JSON object of agent -> int >= 1, keys stripped and lowercased; else None."""
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return None
+    if isinstance(parsed, dict) and all(
+            isinstance(k, str) and k.strip() and type(v) is int and v >= 1
+            for k, v in parsed.items()):
+        return {k.strip().lower(): v for k, v in parsed.items()}
+    return None
+
+
+# #1144: AGENT_CREW_AGENT_SLOTS_FILE makes the slot counts reloadable without a
+# restart. The dispatcher asks every tick, so the file is re-parsed only when
+# its (mtime_ns, size) changes; a bad file falls back to the env value instead
+# of silently downgrading to one slot per agent.
+_AGENT_SLOTS_FILE_CACHE: dict[str, tuple[tuple, Optional[dict[str, int]]]] = {}
+_AGENT_SLOTS_FILE_WARNED: set[tuple] = set()
+_AGENT_SLOTS_EFFECTIVE: dict[str, tuple[str, str]] = {}
+
+
+def _read_agent_slots_file(path: str) -> str:
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+def _agent_slot_counts_from_file(path: str) -> Optional[dict[str, int]]:
+    """Counts from `path`, or None (missing/unreadable/invalid; warned once per content)."""
+    try:
+        st = os.stat(path)
+        sig: tuple = (path, st.st_mtime_ns, st.st_size)
+    except OSError as exc:
+        sig, err = (path, None, None), f"cannot stat: {exc.strerror or exc}"
+    else:
+        cached = _AGENT_SLOTS_FILE_CACHE.get(path)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+        try:
+            counts = _parse_agent_slots(_read_agent_slots_file(path))
+            err = "not a JSON object of agent -> int >= 1"
+        except (OSError, UnicodeDecodeError) as exc:
+            counts, err = None, f"unreadable: {exc}"
+        _AGENT_SLOTS_FILE_CACHE[path] = (sig, counts)
+        if counts is not None:
+            return counts
+    if sig not in _AGENT_SLOTS_FILE_WARNED:
+        _AGENT_SLOTS_FILE_WARNED.add(sig)
+        logger.warning(
+            "AGENT_CREW_AGENT_SLOTS_FILE=%r is %s; using AGENT_CREW_AGENT_SLOTS (#1144)",
+            path, err)
+    return None
+
+
 def _agent_slot_counts() -> dict[str, int]:
+    """Slot counts: a valid AGENT_CREW_AGENT_SLOTS_FILE wins, else the env value."""
+    env_counts = _agent_slot_counts_from_env()
+    path = os.getenv("AGENT_CREW_AGENT_SLOTS_FILE", "").strip()
+    if not path:
+        return env_counts
+    try:
+        file_counts = _agent_slot_counts_from_file(path)
+    except Exception as exc:   # never raise into the dispatcher loop
+        key = (path, "error", repr(exc))
+        if key not in _AGENT_SLOTS_FILE_WARNED:
+            _AGENT_SLOTS_FILE_WARNED.add(key)
+            logger.warning("AGENT_CREW_AGENT_SLOTS_FILE=%r: unexpected error; using "
+                           "AGENT_CREW_AGENT_SLOTS (#1144)", path, exc_info=True)
+        file_counts = None
+    source, counts = ("env", env_counts) if file_counts is None else ("file", file_counts)
+    effective = (source, json.dumps(counts, sort_keys=True))
+    if _AGENT_SLOTS_EFFECTIVE.get(path) != effective:
+        _AGENT_SLOTS_EFFECTIVE[path] = effective
+        logger.info("agent_slots source=%s counts=%s", *effective)
+    return counts
+
+
+def _agent_slot_counts_from_env() -> dict[str, int]:
     """Parse AGENT_CREW_AGENT_SLOTS; invalid → {} (1 for every agent), logged once."""
     raw = os.getenv("AGENT_CREW_AGENT_SLOTS", "").strip()
     if not raw:
@@ -513,15 +590,8 @@ def _agent_slot_counts() -> dict[str, int]:
     cached = _AGENT_SLOTS_PARSED.get(raw)
     if cached is not None:
         return cached
-    try:
-        parsed = json.loads(raw)
-    except ValueError:
-        parsed = None
-    if isinstance(parsed, dict) and all(
-            isinstance(k, str) and k.strip() and type(v) is int and v >= 1
-            for k, v in parsed.items()):
-        counts = {k.strip().lower(): v for k, v in parsed.items()}
-    else:
+    counts = _parse_agent_slots(raw)
+    if counts is None:
         logger.warning(
             "AGENT_CREW_AGENT_SLOTS=%r is not a JSON object of agent -> int >= 1; "
             "using 1 slot for every agent (#875)", raw)
