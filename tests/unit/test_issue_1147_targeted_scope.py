@@ -19,6 +19,42 @@ def test_selection_imports_and_old_names(tmp_path):
                             'tests/test_a.py', 'tests/test_b.py', 'tests/test_c.py']
 
 
+@pytest.mark.parametrize('source', [
+    "path = Path(__file__).with_name('suite_changes.py')\n",
+    'path = "tools/ci/suite_changes.py"\n',
+    "loaded = module('suite_changes')\n",
+    'loaded = module("suite_changes")\n',
+])
+def test_selection_path_loaded_modules(tmp_path, source):
+    (tmp_path / 'tests').mkdir()
+    (tmp_path / 'tests/test_loader.py').write_text(source)
+    (tmp_path / 'tests/test_unrelated.py').write_text('import unrelated\n')
+    assert select_tests(str(tmp_path), ['tests'], {'tools/ci/suite_changes.py'}) == [
+        'tests/test_loader.py']
+
+
+def test_path_loaded_regression_runs_instead_of_collection_only(project, tmp_path, operator):
+    source = '''from importlib.util import spec_from_file_location, module_from_spec
+from pathlib import Path
+spec = spec_from_file_location("subject", Path(__file__).with_name("suite_changes.py"))
+subject = module_from_spec(spec)
+spec.loader.exec_module(subject)
+def test_value():
+    assert subject.VALUE == 1
+'''
+    repo, head = project({'tools/ci/suite_changes.py': 'VALUE = 1\n',
+                          'tools/ci/test_suite_changes.py': source},
+                         {'tools/ci/suite_changes.py': 'VALUE = 2\n'})
+    base, head = st.resolve_refs(repo, base_branch='main', pr_number=7, head_sha=head)
+    record = st.run_script_test(repo, base_sha=base, head_sha=head,
+                               state={'test_command': PYTEST + ' tools/ci'},
+                               project='demo', cache_dir=str(tmp_path / 'cache'))
+    assert record['selected_test_files'] == ['tools/ci/test_suite_changes.py']
+    assert record['outcome'] == st.FAILED
+    assert record['base']['counts']['passed'] == 1
+    assert record['new_failures'] == ['tools/ci/test_suite_changes.py::test_value']
+
+
 @pytest.mark.parametrize('command', ['make test', 'pytest -k smoke tests',
                                      'pytest tests && true', 'pytest --unknown tests'])
 def test_unsupported_command_is_full(command):

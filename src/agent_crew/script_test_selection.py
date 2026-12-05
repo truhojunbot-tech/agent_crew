@@ -1,4 +1,4 @@
-"""Conservative, deterministic direct-import selection for script pytest runs.
+"""Conservative, deterministic import/source selection for script pytest runs.
 
 Only the host operator scope can enable this. Unknown command syntax or shared
 pytest/dependency configuration keeps the configured full command unchanged.
@@ -69,6 +69,11 @@ def module_names(path: str) -> set[str]:
 
 def select_tests(checkout: str, roots: list[str], changed: set[str]) -> list[str]:
     modules = set().union(*(module_names(p) for p in changed if p.endswith('.py')))
+    # Path loaders and helper calls such as module('driver') have no static
+    # import edge. Match their source references too, accepting over-selection
+    # (including comments and same-named modules) rather than missing tests.
+    source_names = {name for p in changed if p.endswith('.py')
+                    for name in (Path(p).name, f"'{Path(p).stem}'", f'"{Path(p).stem}"')}
     selected = {p for p in changed if p.endswith('.py')
                 and (Path(p).name.startswith('test_') or Path(p).name.endswith('_test.py'))
                 and (Path(checkout) / p).is_file()}
@@ -82,7 +87,11 @@ def select_tests(checkout: str, roots: list[str], changed: set[str]) -> list[str
             if relative in changed:
                 selected.add(relative)
                 continue
-            tree = ast.parse(file.read_text(encoding='utf-8-sig'), filename=relative)
+            source = file.read_text(encoding='utf-8-sig')
+            tree = ast.parse(source, filename=relative)
+            if any(name in source for name in source_names):
+                selected.add(relative)
+                continue
             imports = set()
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
