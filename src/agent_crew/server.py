@@ -4913,6 +4913,7 @@ def create_app(
                     {"full_suite": True}),
                 selected_test_files=script_record.get("selected_test_files"),
                 selection_hash=script_record.get("selection_hash"),
+                scope_fallback=script_record.get("scope_fallback"),
             )
         if isinstance(result.error_info["script_test"].get("head"), dict):
             # The suite ran and made no LLM calls. A setup error or explicit
