@@ -23,6 +23,8 @@ def harness(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENT_CREW_DISPATCHER", "0")
     monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
     import agent_crew.github as github
+    import agent_crew.script_tester as script_tester
+    monkeypatch.setattr(script_tester, "pr_base_branch", lambda *args, **kwargs: "main")
     monkeypatch.setattr(github, "pr_state", lambda *args, **kwargs: "open")
     head = {"sha": HEAD_1}
     monkeypatch.setattr(github, "pr_head_sha", lambda *args, **kwargs: head["sha"])
