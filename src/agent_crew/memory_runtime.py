@@ -281,6 +281,7 @@ class SQLiteMemoryStorage:
     """Local-first POC; callers depend only on :class:`MemoryStorage`."""
     def __init__(self, path: str, *, busy_timeout_seconds: float = 5.0):
         self.path = path
+        self._busy_timeout_seconds = busy_timeout_seconds
         with closing(sqlite3.connect(path, timeout=busy_timeout_seconds)) as db:
             db.execute("CREATE TABLE IF NOT EXISTS adr001_memory (layer TEXT,key TEXT,value TEXT,scope TEXT,version INTEGER,created REAL, PRIMARY KEY(layer,key,scope))")
             db.execute("CREATE INDEX IF NOT EXISTS idx_adr001_shadow_project_created "
@@ -300,6 +301,7 @@ class SQLiteMemoryStorage:
             raise FileNotFoundError(path)
         instance = cls.__new__(cls)
         instance.path = path
+        instance._busy_timeout_seconds = 5.0
         with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as db:
             instance._revision_columns = {"superseded_by", "invalidated_at"} <= {
                 row[1] for row in db.execute("PRAGMA table_info(adr001_memory)")}
@@ -375,8 +377,14 @@ class SQLiteMemoryStorage:
 
     @staticmethod
     def _revision_head(db: sqlite3.Connection, layer: str, key: str,
-                       project: str, scope: str = "") -> Optional[tuple]:
+                       project: str, scope: str = "", *,
+                       revision_columns: bool = True) -> Optional[tuple]:
         """Follow revisions of this key, stopping at a natural supersession."""
+        if not revision_columns:
+            # Exact identities on the original schema need no migration.
+            return db.execute("SELECT rowid,key,value,version,scope,NULL "
+                              "FROM adr001_memory WHERE layer=? AND key=? AND scope=?",
+                              (layer, key, scope)).fetchone()
         if scope:
             row = db.execute("SELECT rowid,key,value,version,scope,superseded_by "
                              "FROM adr001_memory WHERE layer=? AND key=? AND scope=?",
@@ -472,6 +480,54 @@ class SQLiteMemoryStorage:
             self._append_revision(db, record, scope)
             db.commit()
             self._revision_columns = True
+
+    def put_if_absent(self, record: MemoryRecord) -> str:
+        """Insert an immutable identity, reporting retries and conflicts."""
+        result = self.put_many([record])
+        if result["conflicts"]:
+            return "CONFLICT"
+        return "INSERTED" if result["inserted"] else "EXISTS"
+
+    def put_many(self, records: list[MemoryRecord]) -> dict:
+        """Insert one project's records atomically, without revisions or pruning.
+
+        Conflicts roll back every insertion; ``inserted`` counts committed rows.
+        ``exists`` counts matching heads encountered, including earlier batch rows.
+        """
+        result = {"inserted": 0, "exists": 0, "conflicts": []}
+        if not records:
+            return result
+        project = records[0].scope.project
+        if any(record.scope.project != project for record in records):
+            raise ValueError("memory batch requires one project")
+        if any(record.layer not in LAYERS for record in records):
+            raise ValueError("unknown memory layer")
+        with closing(sqlite3.connect(self.path, timeout=self._busy_timeout_seconds)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            # Another writer may have enabled revisions since construction.
+            revision_columns = {"superseded_by", "invalidated_at"} <= {
+                row[1] for row in db.execute("PRAGMA table_info(adr001_memory)")}
+            for record in records:
+                scope = _canonical_scope_json(record.scope)
+                head = self._revision_head(db, record.layer, record.key, project,
+                                           scope, revision_columns=revision_columns)
+                value = json.dumps(record.value, sort_keys=True)
+                if head is not None:
+                    if head[4] == scope and json.dumps(json.loads(head[2]), sort_keys=True) == value:
+                        result["exists"] += 1
+                    else:
+                        result["conflicts"].append(record.key)
+                    continue
+                db.execute("INSERT INTO adr001_memory(layer,key,value,scope,version,created) "
+                           "VALUES (?,?,?,?,?,?)",
+                           (record.layer, record.key, value, scope, record.version, time.time()))
+                result["inserted"] += 1
+            if result["conflicts"]:
+                db.rollback()
+                result["inserted"] = 0
+            else:
+                db.commit()
+        return result
 
     def put_many_shadow(self, records: list[MemoryRecord], *, retire_keys: tuple[str, ...] = (),
                         max_rows_per_project: int = SHADOW_RETENTION_ROWS_PER_PROJECT,
