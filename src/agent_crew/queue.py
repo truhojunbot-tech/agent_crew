@@ -3240,6 +3240,8 @@ class TaskQueue:
         :class:`AdmissionRefused` without writing a task row.
         """
         context = dict(self._enqueue_context(task) if context is None else context)
+        from agent_crew.union_tests import validate as validate_constituents
+        validate_constituents(self, task, context)
         missing_root_risk = (_is_root_task(
                                  task, context,
                                  successor_provenance=_successor_provenance)
@@ -3545,6 +3547,14 @@ class TaskQueue:
                 self._request_owner_approval(task, receipt, context=context)
             except Exception:
                 logger.exception("OWNER_CONFLICT request failed after parking %s", task.task_id)
+        if task.task_type == "test" and context.get("constituent_prs"):
+            from agent_crew.union_tests import supersede
+            try:
+                supersede(self, self.get_task(task.task_id))
+            except Exception:
+                # Admission already committed: never turn a post-commit error
+                # into a retry of the task INSERT. Cancellation itself is atomic.
+                logger.exception("union supersession failed for %s", task.task_id)
         return task.task_id
 
     def _request_owner_approval(self, task: TaskRequest, receipt: dict, *,
@@ -4717,6 +4727,8 @@ class TaskQueue:
         the product.
         """
         task.__post_init__()  # Catch context mutations after construction.
+        from agent_crew.union_tests import validate as validate_constituents
+        validate_constituents(self, task, task.context)
         if ingress is not None:
             if provenance is not None:
                 raise ValueError("pass ingress or provenance, not both — the registry "
@@ -8297,14 +8309,17 @@ class TaskQueue:
 
     def cancel(self, task_id: str, *, reason: str = CANCEL_REASON_ATTEMPT,
                expected_status: Optional[str] = None,
-               stale_before: Optional[float] = None) -> bool:
+               stale_before: Optional[float] = None,
+               expected_head_sha: Optional[str] = None) -> bool:
         return self.cancel_with_binding(task_id, reason=reason,
                                         expected_status=expected_status,
-                                        stale_before=stale_before)[0]
+                                        stale_before=stale_before,
+                                        expected_head_sha=expected_head_sha)[0]
 
     def cancel_with_binding(self, task_id: str, *, reason: str = CANCEL_REASON_ATTEMPT,
                             expected_status: Optional[str] = None,
                             stale_before: Optional[float] = None,
+                            expected_head_sha: Optional[str] = None,
                             ) -> tuple[bool, Optional[str], str]:
         """Cancel a task. Dependent tasks (prev_task_id points to task_id) are marked
         'orphaned' rather than cancelled — operators can manually cancel them if desired.
@@ -8347,7 +8362,7 @@ class TaskQueue:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT status, receipt_id, dispatch_pane_id, last_activity_at, "
-                "last_heartbeat_at FROM tasks WHERE task_id = ?",
+                "last_heartbeat_at, context FROM tasks WHERE task_id = ?",
                 (task_id,)).fetchone()
             if row is None:
                 conn.execute("ROLLBACK")
@@ -8357,6 +8372,12 @@ class TaskQueue:
             if expected_status is not None and status != expected_status:
                 conn.execute("ROLLBACK")
                 return False, status, pane
+            if expected_head_sha is not None:
+                context = json.loads(row["context"] or "{}")
+                head = context.get("expected_head_sha") or context.get("reviewed_sha")
+                if not isinstance(head, str) or head.lower() != expected_head_sha.lower():
+                    conn.execute("ROLLBACK")
+                    return False, status, pane
             if stale_before is not None and (
                     (row["last_activity_at"] or 0) >= stale_before
                     or (row["last_heartbeat_at"] or 0) >= stale_before):
@@ -8382,6 +8403,14 @@ class TaskQueue:
                         note=f"cancel({reason}): active attempt authorization revoked")
             self._record_end_on(conn, task_id, time.time(), "cancelled", posted=False,
                                 prior_status=status, reason=reason)
+            if reason.startswith("superseded_by_union:"):
+                union_id = reason.split(":", 1)[1]
+                conn.execute(
+                    "UPDATE tasks SET context=json_set(context, '$.cancel_reason', ?) WHERE task_id=?",
+                    (reason, task_id))
+                self._append_exec_event_on(
+                    conn, task_id, "union_superseded", time.time(),
+                    union_test_task_id=union_id, reason=reason)
             # Mark pending dependents as orphaned (not cancelled) so the operator
             # can see them and decide whether to cancel or reassign.
             for dependent in conn.execute(
