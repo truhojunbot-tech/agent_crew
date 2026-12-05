@@ -8,6 +8,8 @@ validated as top-level task context here.
 
 TASK_CONTEXT_KEYS = frozenset({
     'suppressed_merge',
+    'constituent_prs',
+    'cancel_reason',
     'acceptance_verbatim',
     'admitted_ref',
     'agent',
