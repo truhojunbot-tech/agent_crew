@@ -36,6 +36,7 @@ from typing import NamedTuple, Optional
 from agent_crew.process_cleanup import kill_session
 from agent_crew.protocol import TaskResult
 from agent_crew.host_suite import host_suite_slot, HostSuiteDeferred
+from agent_crew.script_test_selection import selection_plan
 
 logger = logging.getLogger(__name__)
 
@@ -996,7 +997,8 @@ def rerun_passed(run: RunOutcome, node_id: str) -> bool:
 
 def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional[Mapping],
                     cache_dir: str, runner: Callable = run_command,
-                    load_gate: Optional[HostLoadGate] = None) -> dict:
+                    load_gate: Optional[HostLoadGate] = None, project: str = "",
+                    force_full: bool = False) -> dict:
     """Run the stage and return its durable record (``outcome`` is the verdict).
 
     Full suites (head and uncached base) wait on ``load_gate`` and run with
@@ -1015,6 +1017,36 @@ def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional
                 return record
             record["tree_hash"] = _git(checkout, "write-tree").stdout.strip()
             head_env = test_environment(checkout, state)
+            plan = selection_plan(checkout, command, lambda: pr_test_paths(checkout, base_sha)[1],
+                                  project=project, force_full=force_full)
+            record.update({k: v for k, v in plan.items() if k not in {"command", "rerun_prefix"}})
+            collection_duration = 0.0
+            if plan.get("collection_command"):
+                collect_command, collect_env, _ = cap_xdist_workers(
+                    plan["collection_command"], head_env, max_workers(), cwd=checkout)
+                record["collection_command"] = collect_command
+                _admit_full_suite(load_gate, record)
+                with _full_suite_slot(load_gate, record):
+                    collection = runner(collect_command, checkout, timeout_s, env=collect_env)
+                record["collection"] = collection.to_dict()
+                collection_duration = collection.duration_s
+                record["duration_s"] = collection_duration
+                if not collection.clean:
+                    record.update(outcome=INCOMPLETE if collection.timed_out else FAILED,
+                                  reason="collection_failed", output_tail=collection.output_tail)
+                    return record
+                if not plan["selected_test_files"]:
+                    record.update(outcome=PASSED, counts={}, selected=0,
+                                  suite_command=collect_command,
+                                  env_fingerprint=environment_fingerprint(collect_env, checkout))
+                    return record
+                # Collection shares the head budget; the existing watchdog allows
+                # one head budget plus one base budget and bounded reruns.
+                if timeout_s <= collection_duration:
+                    record.update(outcome=INCOMPLETE, reason="script_test_timeout")
+                    return record
+                command = plan["command"]
+                record["command"] = command
             cap = max_workers()
             suite_command, suite_env, injection = cap_xdist_workers(
                 command, head_env, cap, cwd=checkout)
@@ -1023,11 +1055,11 @@ def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional
             _admit_full_suite(load_gate, record)
             with _full_suite_slot(load_gate, record):
                 head = run_recording_nodes(
-                    runner, suite_command, checkout, timeout_s, suite_env)
+                    runner, suite_command, checkout, timeout_s - collection_duration, suite_env)
             record["worker_cap"] = worker_cap_receipt(injection, suite_command, head)
             record["head"] = head.to_dict()
             record["counts"] = dict(head.counts)
-            record["duration_s"] = head.duration_s
+            record["duration_s"] = head.duration_s + collection_duration
             if head.timed_out:
                 record.update(outcome=INCOMPLETE, reason="script_test_timeout")
                 return record
@@ -1080,7 +1112,7 @@ def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional
                     skip_reason = ("script_test_rerun_limit"
                                    if len(waivable) > config.max_rerun_candidates else None)
                     rerun_commands = ({
-                        node_id: _isolated_rerun_command(command, node_id)
+                        node_id: _isolated_rerun_command(plan.get("rerun_prefix", command), node_id)
                         for node_id in waivable
                     } if not skip_reason else {})
                     if not skip_reason and any(
@@ -1164,6 +1196,11 @@ def record_to_result(task_id: str, record: Mapping, pr_number=None) -> TaskResul
                       f"{record.get('ci_not_gated')})" if record.get("ci_not_gated") else "")
                    + (f"; pre_existing failures not blamed on PR: {len(pre)}" if pre else "")
                    + (f"; flaky: {', '.join(flaky[:20])}" if flaky else ""))
+        if record.get("effective_test_scope") == "targeted":
+            files = record.get("selected_test_files", [])
+            summary += f"; targeted selected={len(files)}"
+            summary += (f" files={', '.join(files)}" if files else
+                        "; collection only; no tests executed, no full-suite pass claimed")
         return TaskResult(task_id, "completed", summary, pr_number=pr_number, error_info=info)
     if outcome == SKIPPED_NO_TEST_COMMAND:
         return TaskResult(task_id, "needs_human",
@@ -1214,9 +1251,41 @@ def head_has_workflows(repo: str, head_sha: str) -> bool:
     return any(path.endswith((".yml", ".yaml")) for path in result.stdout.splitlines())
 
 
+def integration_test_task(task, repo: str, project: str) -> bool:
+    """Integration markers only increase scope; verify PR metadata before reducing.
+
+    Unknown PR metadata keeps the full command. Task context can request more
+    testing but can never authorize a reduction.
+    """
+    from agent_crew.testing_policy import load_scope
+    try:
+        scope = load_scope(repo, project)
+    except (OSError, ValueError):
+        return True
+    if scope["source_kind"] != "operator" or scope["full_suite"]:
+        return True
+    ctx = task.context or {}
+    if ctx.get("integration_pr") or ctx.get("is_integration") or ctx.get("is_integration_pr"):
+        return True
+    marker = re.compile(r"(?:^|[^A-Za-z0-9])(?:integration|union)(?:$|[^A-Za-z0-9])", re.I)
+    if marker.search(task.branch or ""):
+        return True
+    if not ctx.get("pr_number"):
+        return True
+    try:
+        args = ["gh", "pr", "view", str(ctx["pr_number"]), "--json", "headRefName,title,labels"]
+        # Resolve against the tested checkout's remote, not an ingress repo hint.
+        proc = subprocess.run(args, cwd=repo, capture_output=True, text=True, timeout=30, check=True)
+        data = json.loads(proc.stdout)
+        return any(marker.search(value) for value in
+                   [data["headRefName"], data["title"], *[label["name"] for label in data["labels"]]])
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return True
+
+
 def execute_test_task(task, *, repo: str, state: Optional[Mapping], cache_dir: str,
                       runner: Callable = run_command,
-                      load_gate: Optional[HostLoadGate] = None) -> TaskResult:
+                      load_gate: Optional[HostLoadGate] = None, project: str = "") -> TaskResult:
     """Run one ``test`` task by script. Never raises; never calls a provider."""
     ctx = task.context if isinstance(task.context, dict) else {}
     pr_number = ctx.get("pr_number")
@@ -1236,8 +1305,13 @@ def execute_test_task(task, *, repo: str, state: Optional[Mapping], cache_dir: s
             repo, base_branch=base_branch, pr_number=pr_number,
             head_sha=ctx.get("reviewed_sha") or ctx.get("expected_head_sha") or "",
             branch=task.branch or "")
+        if ctx.get("test_scope") not in (None, ""):
+            logger.warning("script test: ingress test_scope ignored (§7.2) task_id=%s requested=%r",
+                           task.task_id, ctx.get("test_scope"))
+        force_full = integration_test_task(task, repo, project)
         record = run_script_test(repo, base_sha=base_sha, head_sha=head_sha, state=state,
-                                 cache_dir=cache_dir, runner=runner, load_gate=load_gate)
+                                 cache_dir=cache_dir, runner=runner, load_gate=load_gate,
+                                 project=project, force_full=force_full)
         record["base_branch"] = base_branch
         if record.get("outcome") == PASSED and head_has_workflows(repo, head_sha):
             from agent_crew.github import get_repo, head_checks_state

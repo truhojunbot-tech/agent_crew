@@ -941,6 +941,10 @@ _DDL_MIGRATE_ATTR_TEST_SCOPE_SOURCE = (
     "ALTER TABLE task_attribution ADD COLUMN test_scope_source TEXT DEFAULT NULL")
 _DDL_MIGRATE_ATTR_TEST_SCOPE_HASH = (
     "ALTER TABLE task_attribution ADD COLUMN test_scope_hash TEXT DEFAULT NULL")
+_DDL_MIGRATE_ATTR_SELECTED_TEST_FILES = (
+    "ALTER TABLE task_attribution ADD COLUMN selected_test_files TEXT DEFAULT NULL")
+_DDL_MIGRATE_ATTR_SELECTION_HASH = (
+    "ALTER TABLE task_attribution ADD COLUMN selection_hash TEXT DEFAULT NULL")
 _DDL_MIGRATE_ATTR_LOCK_WAIT = (
     "ALTER TABLE task_attribution ADD COLUMN lock_wait_seconds REAL DEFAULT NULL")
 _DDL_MIGRATE_ATTR_LOCK_DEFERS = (
@@ -1004,6 +1008,8 @@ _DDL_MIGRATE_ATTRIBUTION_COLUMNS = (
     _DDL_MIGRATE_ATTR_TEST_SCOPE,
     _DDL_MIGRATE_ATTR_TEST_SCOPE_SOURCE,
     _DDL_MIGRATE_ATTR_TEST_SCOPE_HASH,
+    _DDL_MIGRATE_ATTR_SELECTED_TEST_FILES,
+    _DDL_MIGRATE_ATTR_SELECTION_HASH,
     _DDL_MIGRATE_ATTR_LOCK_WAIT,
     _DDL_MIGRATE_ATTR_LOCK_DEFERS,
     _DDL_MIGRATE_ATTR_COORDINATOR_ID,
@@ -9467,6 +9473,8 @@ class TaskQueue:
         effective_test_scope: str = "",
         test_scope_source: str = "",
         test_scope_hash: str = "",
+        selected_test_files: list[str] | None = None,
+        selection_hash: str | None = None,
         lock_wait_seconds: float = 0.0,
         lock_defer_count: int = 0,
     ) -> None:
@@ -9489,11 +9497,13 @@ class TaskQueue:
                 """
                 UPDATE task_attribution
                 SET effective_test_scope=?, test_scope_source=?, test_scope_hash=?,
+                    selected_test_files=?, selection_hash=?,
                     lock_wait_seconds=?, lock_defer_count=?, updated_at=?
                 WHERE task_id=?
                 """,
                 (effective_test_scope, test_scope_source, test_scope_hash,
-                 float(lock_wait_seconds), int(lock_defer_count), time.time(), task_id),
+                 json.dumps(selected_test_files) if selected_test_files is not None else None,
+                 selection_hash, float(lock_wait_seconds), int(lock_defer_count), time.time(), task_id),
             )
             conn.commit()
         finally:

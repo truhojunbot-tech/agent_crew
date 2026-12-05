@@ -4902,7 +4902,18 @@ def create_app(
         result = _script_tester.execute_test_task(
             task, repo=repo_path, state=state,
             cache_dir=os.path.join(os.path.dirname(db_path), "script_test_cache"),
-            load_gate=load_gate)
+            load_gate=load_gate, project=_server_identity()["project"])
+        script_record = result.error_info["script_test"]
+        if script_record.get("effective_test_scope"):
+            q().record_test_economics(
+                task.task_id,
+                effective_test_scope=script_record["effective_test_scope"],
+                test_scope_source=script_record["test_scope_source"],
+                test_scope_hash=script_record.get("selection_hash") or _scope_fingerprint(
+                    {"full_suite": True}),
+                selected_test_files=script_record.get("selected_test_files"),
+                selection_hash=script_record.get("selection_hash"),
+            )
         if isinstance(result.error_info["script_test"].get("head"), dict):
             # The suite ran and made no LLM calls. A setup error or explicit
             # no-command skip has no such observation and keeps tokens NULL.
