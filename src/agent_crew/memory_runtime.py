@@ -277,6 +277,108 @@ class MemoryStorage(Protocol):
     def has_active_task_decision(self, project: str, task_id: str) -> bool: ...
 
 
+MEMORY_WRITERS_ENV = "AGENT_CREW_MEMORY_WRITERS"
+DEFAULT_MEMORY_WRITERS_PATH = "~/.agent_crew/memory/writers.json"
+
+
+class MemoryWriteRefused(ValueError):
+    """A registry-bound write was refused before any DB access.
+
+    ``reason`` is one of UNKNOWN_WRITER, REGISTRY_UNAVAILABLE, SCOPE_MISMATCH,
+    KEY_OUTSIDE_PREFIX, LAYER_NOT_ALLOWED or WRITER_MISMATCH.
+    """
+    def __init__(self, reason: str, detail: str = ""):
+        super().__init__(f"{reason}: {detail}" if detail else reason)
+        self.reason = reason
+
+
+def _load_writer_entry(writer_id: str) -> tuple[str, tuple[str, ...], frozenset[str]]:
+    """Read the writer registry fresh and return ``writer_id``'s entry.
+
+    A missing file, malformed JSON or any badly shaped entry refuses with
+    REGISTRY_UNAVAILABLE; it is never read as allow-all. So does a registry in
+    which two entries claim the same project with overlapping key prefixes
+    (equal, or one a prefix of the other): a project's key space has exactly
+    one owner entry, and an ambiguous registry refuses every writer.
+    """
+    path = Path(os.path.expanduser(
+        os.getenv(MEMORY_WRITERS_ENV) or DEFAULT_MEMORY_WRITERS_PATH))
+    try:
+        registry = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise MemoryWriteRefused("REGISTRY_UNAVAILABLE", f"{path}: {exc}") from exc
+    if not isinstance(registry, dict):
+        raise MemoryWriteRefused("REGISTRY_UNAVAILABLE", "registry is not an object")
+    entries = {}
+    for wid, entry in registry.items():
+        if not (isinstance(entry, dict)
+                and isinstance(entry.get("project"), str) and entry["project"]
+                and isinstance(entry.get("key_prefixes"), list)
+                and all(isinstance(p, str) and p for p in entry["key_prefixes"])
+                and isinstance(entry.get("layers"), list)
+                and all(isinstance(layer, str) for layer in entry["layers"])):
+            raise MemoryWriteRefused("REGISTRY_UNAVAILABLE", f"bad entry {wid!r}")
+        entries[wid] = (entry["project"], tuple(entry["key_prefixes"]),
+                        frozenset(entry["layers"]))
+    owners = sorted(entries.items())
+    for i, (wid_a, (project_a, prefixes_a, _)) in enumerate(owners):
+        for wid_b, (project_b, prefixes_b, _) in owners[i + 1:]:
+            if project_a != project_b:
+                continue
+            for a in prefixes_a:
+                for b in prefixes_b:
+                    if a.startswith(b) or b.startswith(a):
+                        raise MemoryWriteRefused(
+                            "REGISTRY_UNAVAILABLE",
+                            f"writers {wid_a!r} and {wid_b!r} overlap on project "
+                            f"{project_a!r} prefixes {a!r}/{b!r}")
+    if writer_id not in entries:
+        raise MemoryWriteRefused("UNKNOWN_WRITER", repr(writer_id))
+    return entries[writer_id]
+
+
+class MemoryWriter:
+    """Registry-bound handle for :meth:`SQLiteMemoryStorage.put_if_absent`/``put_many``.
+
+    This is mistake-proofing, not authentication (decision A: Alfred
+    20261205t110631z, athena#878 design v3.1 c7436924774). Every bot runs as
+    the same OS user, so no in-process check can tell callers apart: any
+    process may ask for any writer id, or open the DB file directly. The handle
+    only ensures that a store-first writer cannot pick its own project, key
+    space or layers, and that a writer's records stay inside the one registry
+    entry that owns them. OS-level isolation is out of scope.
+    A refused call writes nothing and never rewrites ``scope`` or ``value``.
+    """
+    def __init__(self, storage: "SQLiteMemoryStorage", writer_id: str, project: str,
+                 key_prefixes: tuple[str, ...], layers: frozenset[str]):
+        self._storage = storage
+        self.writer_id = writer_id
+        self.project = project
+        self.key_prefixes = key_prefixes
+        self.layers = layers
+
+    def _check(self, record: MemoryRecord) -> None:
+        if record.scope.project != self.project:
+            raise MemoryWriteRefused("SCOPE_MISMATCH", repr(record.scope.project))
+        if not record.key.startswith(self.key_prefixes):
+            raise MemoryWriteRefused("KEY_OUTSIDE_PREFIX", repr(record.key))
+        if record.layer not in self.layers or record.layer not in LAYERS:
+            raise MemoryWriteRefused("LAYER_NOT_ALLOWED", repr(record.layer))
+        prov = record.value.get("prov") if isinstance(record.value, dict) else None
+        if isinstance(prov, dict) and "writer" in prov and prov["writer"] != self.writer_id:
+            raise MemoryWriteRefused("WRITER_MISMATCH", repr(prov["writer"]))
+
+    def put_if_absent(self, record: MemoryRecord) -> str:
+        self._check(record)
+        return self._storage.put_if_absent(record)
+
+    def put_many(self, records: list[MemoryRecord]) -> dict:
+        # Check every record first: one bad record refuses the whole batch.
+        for record in records:
+            self._check(record)
+        return self._storage.put_many(records)
+
+
 class SQLiteMemoryStorage:
     """Local-first POC; callers depend only on :class:`MemoryStorage`."""
     def __init__(self, path: str, *, busy_timeout_seconds: float = 5.0):
@@ -480,6 +582,14 @@ class SQLiteMemoryStorage:
             self._append_revision(db, record, scope)
             db.commit()
             self._revision_columns = True
+
+    def writer(self, writer_id: str) -> MemoryWriter:
+        """Bind ``writer_id``'s registry entry; the registry is re-read on every call.
+
+        Mistake-proofing, not authentication; see :class:`MemoryWriter`.
+        """
+        project, key_prefixes, layers = _load_writer_entry(writer_id)
+        return MemoryWriter(self, writer_id, project, key_prefixes, layers)
 
     def put_if_absent(self, record: MemoryRecord) -> str:
         """Insert an immutable identity, reporting retries and conflicts."""
