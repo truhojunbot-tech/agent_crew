@@ -147,7 +147,13 @@ every destination; it is not equivalent same-base proof.
 A host operator can set `{"full_suite": false}` in the existing
 `~/.agent_crew/<project>/test_scope.json` (or the corresponding `AGENT_CREW_BASE`
 location). The script stage then runs whole-suite pytest collection followed by
-changed test files and direct static importers of changed Python modules. Both
+changed test files and tests attributed to changed Python modules. Imports match
+every dotted module suffix, including bare stems; literal filename/stem references
+also match path loaders. Every changed non-test Python file must have at least one
+attributed test, or the configured full command runs with
+`scope=full_suite reason=unmapped_change:<paths>` in the summary. Economics stores
+`effective_test_scope=full_suite` and `scope_fallback=unmapped_change:<paths>`. The
+script record also retains per-source attributions and non-Python changes. Both
 old and new paths participate in rename selection. Files and their deterministic
 SHA-256 selection hash are stored in the script record and attribution economics
 row (`selected_test_files` is JSON text; `selection_hash` is the digest).
@@ -165,8 +171,9 @@ Integration/union PR branch, title or label markers and integration task flags
 force a full run. PR metadata lookup failure also keeps full scope. These markers
 only increase scope. The sibling integration workflow should supply a consistent
 integration marker. Whole-suite collection errors fail before any base waiver;
-zero selection is explicitly reported as collection-only with no tests executed.
-Selected failures use exactly the same file selection on base; missing new files
+zero selection with only non-Python/test changes returns INCOMPLETE/no_selected_tests
+after collection, never PASSED. Non-Python changes alone do not force full scope.
+Failures use exactly the same full command or file selection on base; missing new files
 on base cannot supply waiver evidence. Isolated flaky reruns still use exact
 node IDs. Collection shares the head timeout budget, and host load/slot admission
 and worker limits still apply.

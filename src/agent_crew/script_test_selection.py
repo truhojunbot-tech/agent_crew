@@ -61,19 +61,25 @@ def module_names(path: str) -> set[str]:
     parts = list(Path(path).with_suffix('').parts)
     if parts[-1:] == ['__init__']:
         parts.pop()
-    names = {'.'.join(parts)}
-    if parts[:1] == ['src']:
-        names.add('.'.join(parts[1:]))
-    return names - {''}
+    return {'.'.join(parts[i:]) for i in range(len(parts))}
 
 
-def select_tests(checkout: str, roots: list[str], changed: set[str]) -> list[str]:
-    modules = set().union(*(module_names(p) for p in changed if p.endswith('.py')))
-    # Path loaders and helper calls such as module('driver') have no static
-    # import edge. Match their source references too, accepting over-selection
-    # (including comments and same-named modules) rather than missing tests.
-    source_names = {name for p in changed if p.endswith('.py')
-                    for name in (Path(p).name, f"'{Path(p).stem}'", f'"{Path(p).stem}"')}
+def is_test(path: str) -> bool:
+    return Path(path).name.startswith('test_') or Path(path).name.endswith('_test.py')
+
+
+def test_attributions(checkout: str, roots: list[str], changed: set[str]
+                      ) -> tuple[list[str], dict[str, list[str]]]:
+    """Return selected tests and explicit evidence for every changed source.
+
+    Literal path/stem references deliberately over-select to retain path loaders.
+    An empty attribution must never authorize a narrowed run.
+    """
+    sources = sorted(p for p in changed if p.endswith('.py') and not is_test(p))
+    modules = {p: module_names(p) for p in sources}
+    source_names = {p: (Path(p).name, f"'{Path(p).stem}'", f'"{Path(p).stem}"')
+                    for p in sources}
+    attributions: dict[str, list[str]] = {p: [] for p in sources}
     selected = {p for p in changed if p.endswith('.py')
                 and (Path(p).name.startswith('test_') or Path(p).name.endswith('_test.py'))
                 and (Path(checkout) / p).is_file()}
@@ -84,14 +90,8 @@ def select_tests(checkout: str, roots: list[str], changed: set[str]) -> list[str
             if not (file.name.startswith('test_') or file.name.endswith('_test.py')):
                 continue
             relative = file.relative_to(checkout).as_posix()
-            if relative in changed:
-                selected.add(relative)
-                continue
             source = file.read_text(encoding='utf-8-sig')
             tree = ast.parse(source, filename=relative)
-            if any(name in source for name in source_names):
-                selected.add(relative)
-                continue
             imports = set()
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
@@ -103,10 +103,17 @@ def select_tests(checkout: str, roots: list[str], changed: set[str]) -> list[str
                         prefix = '.'.join(package + ([prefix] if prefix else []))
                     imports.add(prefix)
                     imports.update(f'{prefix}.{alias.name}' for alias in node.names)
-            if any(name == module or name.startswith(module + '.')
-                   for name in imports for module in modules):
-                selected.add(relative)
-    return sorted(selected)
+            for path in sources:
+                if (any(name in source for name in source_names[path])
+                        or any(name == module or name.startswith(module + '.')
+                               for name in imports for module in modules[path])):
+                    selected.add(relative)
+                    attributions[path].append(relative)
+    return sorted(selected), {p: sorted(set(tests)) for p, tests in attributions.items()}
+
+
+def select_tests(checkout: str, roots: list[str], changed: set[str]) -> list[str]:
+    return test_attributions(checkout, roots, changed)[0]
 
 
 def selection_plan(checkout: str, command: str,
@@ -123,6 +130,7 @@ def selection_plan(checkout: str, command: str,
         return plan
     if callable(changed):
         changed = changed()
+    plan['non_python_changes'] = sorted(p for p in changed or [] if not p.endswith('.py'))
     parts = pytest_parts(command)
     if changed is None or parts is None:
         return {**plan, 'scope_fallback': 'unsupported_command_or_diff'}
@@ -133,9 +141,13 @@ def selection_plan(checkout: str, command: str,
         return {**plan, 'scope_fallback': 'shared_test_configuration'}
     options, roots = parts
     try:
-        selected = select_tests(checkout, roots, changed)
+        selected, attributions = test_attributions(checkout, roots, changed)
     except (OSError, SyntaxError, UnicodeError):
         return {**plan, 'scope_fallback': 'import_scan_failed'}
+    plan.update(selected_test_files=selected, source_test_attributions=attributions)
+    unmapped = sorted(p for p, tests in attributions.items() if not tests)
+    if unmapped:
+        return {**plan, 'scope_fallback': 'unmapped_change:' + ','.join(unmapped)}
     digest = hashlib.sha256(json.dumps(selected, separators=(',', ':')).encode()).hexdigest()
     return {**plan, 'effective_test_scope': effective_scope(scope),
             'selected_test_files': selected, 'selection_hash': digest,

@@ -1036,7 +1036,7 @@ def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional
                                   reason="collection_failed", output_tail=collection.output_tail)
                     return record
                 if not plan["selected_test_files"]:
-                    record.update(outcome=PASSED, counts={}, selected=0,
+                    record.update(outcome=INCOMPLETE, reason='no_selected_tests', counts={}, selected=0,
                                   suite_command=collect_command,
                                   env_fingerprint=environment_fingerprint(collect_env, checkout))
                     return record
@@ -1185,6 +1185,15 @@ def _counts_text(counts: Mapping) -> str:
 
 
 def record_to_result(task_id: str, record: Mapping, pr_number=None) -> TaskResult:
+    """Include the scope decision for every verdict, including failures."""
+    result = _record_to_result(task_id, record, pr_number)
+    if record.get('scope_fallback'):
+        result.summary += (f"; scope={record['effective_test_scope']}"
+                           f" reason={record['scope_fallback']}")
+    return result
+
+
+def _record_to_result(task_id: str, record: Mapping, pr_number=None) -> TaskResult:
     """Map the stage record onto the existing test task result contract."""
     outcome = record.get("outcome")
     info = {"script_test": dict(record)}
