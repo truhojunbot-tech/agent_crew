@@ -127,6 +127,7 @@ from agent_crew.testing_policy import (
 )
 from agent_crew.telemetry_response import response_log_telemetry
 from agent_crew.worktree_default_branch import remote_default_branch
+from agent_crew.union_tests import InvalidConstituentsError
 
 logger = logging.getLogger(__name__)
 _unclaimed_lock_notices: set[tuple[str, str, str]] = set()
@@ -8505,6 +8506,8 @@ def create_app(
                                    "(attempt %d/%d) task_id=%s",
                                    attempt + 1, _ENQUEUE_LOCK_ATTEMPTS, task.task_id)
                     time.sleep(0.05 * (2 ** attempt))
+        except InvalidConstituentsError as e:
+            raise HTTPException(status_code=422, detail={"error": e.code, "message": str(e)}) from e
         except InvalidRiskTierError as e:
             raise HTTPException(status_code=422, detail=str(e))
         except ValueError as e:
