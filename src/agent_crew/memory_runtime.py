@@ -364,9 +364,27 @@ class MemoryWriter:
             raise MemoryWriteRefused("KEY_OUTSIDE_PREFIX", repr(record.key))
         if record.layer not in self.layers or record.layer not in LAYERS:
             raise MemoryWriteRefused("LAYER_NOT_ALLOWED", repr(record.layer))
+        # A record must name its writer: a missing ``prov`` or ``prov.writer``
+        # is refused like a foreign one (#1154 G1).
         prov = record.value.get("prov") if isinstance(record.value, dict) else None
-        if isinstance(prov, dict) and "writer" in prov and prov["writer"] != self.writer_id:
-            raise MemoryWriteRefused("WRITER_MISMATCH", repr(prov["writer"]))
+        writer = prov.get("writer") if isinstance(prov, dict) else None
+        if not self._owns_writer(writer):
+            raise MemoryWriteRefused("WRITER_MISMATCH", repr(writer))
+
+    def _owns_writer(self, writer) -> bool:
+        # A dotted sub-id (``athena.backfill``) names a component of ``athena``;
+        # a lookalike (``athenax``, ``athena-backfill``) does not (#1154 G1).
+        return isinstance(writer, str) and (
+            writer == self.writer_id or writer.startswith(self.writer_id + "."))
+
+    @property
+    def storage(self) -> "SQLiteMemoryStorage":
+        """The bound storage, for reads. Writes go through this handle."""
+        return self._storage
+
+    def put(self, record: MemoryRecord) -> None:
+        self._check(record)
+        self._storage.put(record)
 
     def put_if_absent(self, record: MemoryRecord) -> str:
         self._check(record)
@@ -377,6 +395,12 @@ class MemoryWriter:
         for record in records:
             self._check(record)
         return self._storage.put_many(records)
+
+    def compare_and_set(self, writes: list[tuple[MemoryRecord, int]]) -> bool:
+        # Check every record first: one bad record refuses the whole transition.
+        for record, _expected in writes:
+            self._check(record)
+        return self._storage.compare_and_set(writes)
 
 
 class SQLiteMemoryStorage:
@@ -397,14 +421,15 @@ class SQLiteMemoryStorage:
             db.commit()
 
     @classmethod
-    def existing(cls, path: str) -> "SQLiteMemoryStorage":
+    def existing(cls, path: str, *, busy_timeout_seconds: float = 5.0) -> "SQLiteMemoryStorage":
         """Use a provisioned shadow DB without running schema migration on POST."""
         if not os.path.isfile(path):
             raise FileNotFoundError(path)
         instance = cls.__new__(cls)
         instance.path = path
-        instance._busy_timeout_seconds = 5.0
-        with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as db:
+        instance._busy_timeout_seconds = busy_timeout_seconds
+        with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True,
+                                     timeout=busy_timeout_seconds)) as db:
             instance._revision_columns = {"superseded_by", "invalidated_at"} <= {
                 row[1] for row in db.execute("PRAGMA table_info(adr001_memory)")}
         return instance

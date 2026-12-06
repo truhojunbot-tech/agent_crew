@@ -20,6 +20,22 @@ OTHER = pl.Approver("coord-b", pl.ROLE_PROJECT_COORDINATOR, "proj-b", authentica
 TWO = [{"kind": "task", "ref": "t-1"}, {"kind": "pr", "ref": "pr-2"}]
 
 
+@pytest.fixture(autouse=True)
+def writers(tmp_path, monkeypatch):
+    """#1154: lifecycle writes go through a registry-bound MemoryWriter."""
+    path = tmp_path / "writers.json"
+    path.write_text(json.dumps({
+        f"pl-{project}": {"project": project, "key_prefixes": [pl.KEY_PREFIX],
+                          "layers": [pl.LAYER]}
+        for project in ("proj-a", "proj-b")}))
+    monkeypatch.setenv("AGENT_CREW_MEMORY_WRITERS", str(path))
+    return path
+
+
+def W(store, project="proj-a"):
+    return store.writer(f"pl-{project}")
+
+
 @pytest.fixture(params=["sqlite", "hybrid"])
 def store(tmp_path, request):
     path = str(tmp_path / "memory.db")
@@ -33,7 +49,7 @@ def reopen(store):
 def create(store, event="evt-1", *, project="proj-a", evidence=TWO, scope=None,
            trigger=None, **kw):
     return pl.create_at_decision(
-        store, project=project, source_event_id=event, decision_ref=f"decision:{event}",
+        W(store, project), project=project, source_event_id=event, decision_ref=f"decision:{event}",
         source_ref=f"task:{event}", title="Check the precondition",
         rule="Verify the precondition before retrying", trigger=trigger or {"outcome_signature": "failed: x"},
         evidence=evidence, scope=scope, required_action="verify the precondition",
@@ -91,7 +107,7 @@ def test_duplicate_delivery_returns_the_same_row(store):
 def test_approve_promotes_the_same_row_and_it_is_served(store, monkeypatch):
     out = create(store, scope={"repos": ["r"]})
     assert out.key not in served_keys(store)
-    promoted = pl.promote_candidate(store, project="proj-a", candidate_id=out.candidate_id,
+    promoted = pl.promote_candidate(W(store, "proj-a"), project="proj-a", candidate_id=out.candidate_id,
                                     approver=COORD, now=T0 + 10)
     assert promoted.ok and (promoted.from_status, promoted.to_status) == (pm.CANDIDATE, pm.ACTIVE)
     assert promoted.key == out.key and promoted.version == 2
@@ -106,9 +122,9 @@ def test_approve_promotes_the_same_row_and_it_is_served(store, monkeypatch):
 
 def test_reject_is_auditable_and_never_served(store, monkeypatch):
     out = create(store)
-    assert not pl.reject_candidate(store, project="proj-a", candidate_id=out.candidate_id,
+    assert not pl.reject_candidate(W(store, "proj-a"), project="proj-a", candidate_id=out.candidate_id,
                                    approver=COORD, reason="").ok
-    res = pl.reject_candidate(store, project="proj-a", candidate_id=out.candidate_id,
+    res = pl.reject_candidate(W(store, "proj-a"), project="proj-a", candidate_id=out.candidate_id,
                               approver=COORD, reason="one-off", now=T0 + 5)
     assert res.ok and res.to_status == pm.REJECTED
     row = pl.candidate(store, project="proj-a", candidate_id=out.candidate_id, reviewer=COORD)
@@ -117,21 +133,21 @@ def test_reject_is_auditable_and_never_served(store, monkeypatch):
                                             "at": T0 + 5, "reason": "one-off"}
     assert out.key not in served_keys(store)
     assert out.key not in live_keys(store, monkeypatch)
-    again = pl.promote_candidate(store, project="proj-a", candidate_id=out.candidate_id,
+    again = pl.promote_candidate(W(store, "proj-a"), project="proj-a", candidate_id=out.candidate_id,
                                  approver=COORD)
     assert not again.ok and pl.pending_candidates(store, project="proj-a", reviewer=COORD) == []
 
 
 def test_hold_then_recheck_with_missing_evidence(store, monkeypatch):
     out = create(store, evidence=TWO[:1])  # global scope, one incident
-    first = pl.promote_candidate(store, project="proj-a", candidate_id=out.candidate_id,
+    first = pl.promote_candidate(W(store, "proj-a"), project="proj-a", candidate_id=out.candidate_id,
                                  approver=COORD, now=T0 + 1)
     assert not first.ok and any("scope is global" in r for r in first.reasons)
-    bad = pl.hold_candidate(store, project="proj-a", candidate_id=out.candidate_id,
+    bad = pl.hold_candidate(W(store, "proj-a"), project="proj-a", candidate_id=out.candidate_id,
                             approver=COORD, missing_evidence=["second incident"],
                             recheck_at=T0 + 10 * 86400, now=T0 + 2)
     assert not bad.ok  # beyond the recheck bound
-    held = pl.hold_candidate(store, project="proj-a", candidate_id=out.candidate_id,
+    held = pl.hold_candidate(W(store, "proj-a"), project="proj-a", candidate_id=out.candidate_id,
                              approver=COORD, missing_evidence=["second incident"],
                              recheck_at=T0 + 3600, reason="needs repeat", now=T0 + 2)
     assert held.ok and held.to_status == pm.CANDIDATE and held.due_at == T0 + 3600
@@ -142,7 +158,7 @@ def test_hold_then_recheck_with_missing_evidence(store, monkeypatch):
     assert [r.key for r in pl.due_candidates(store, project="proj-a", reviewer=COORD,
                                              now=T0 + 3600)] == [out.key]
     assert out.key not in served_keys(store) and out.key not in live_keys(store, monkeypatch)
-    rechecked = pl.promote_candidate(store, project="proj-a", candidate_id=out.candidate_id,
+    rechecked = pl.promote_candidate(W(store, "proj-a"), project="proj-a", candidate_id=out.candidate_id,
                                      approver=COORD, now=T0 + 3700,
                                      additional_evidence=[{"kind": "task", "ref": "t-9"}])
     assert rechecked.ok and rechecked.version == 3
@@ -152,14 +168,14 @@ def test_hold_then_recheck_with_missing_evidence(store, monkeypatch):
 
 def test_supersede_deprecates_the_old_row_atomically(store, monkeypatch):
     old = create(store, "evt-old", scope={"repos": ["r"]})
-    assert pl.promote_candidate(store, project="proj-a", candidate_id=old.candidate_id,
+    assert pl.promote_candidate(W(store, "proj-a"), project="proj-a", candidate_id=old.candidate_id,
                                 approver=COORD, now=T0).ok
     rival = create(store, "evt-rival", scope={"repos": ["r"]})
-    conflict = pl.promote_candidate(store, project="proj-a", candidate_id=rival.candidate_id,
+    conflict = pl.promote_candidate(W(store, "proj-a"), project="proj-a", candidate_id=rival.candidate_id,
                                     approver=COORD, now=T0)
     assert not conflict.ok and any("supersede it explicitly" in r for r in conflict.reasons)
     new = create(store, "evt-new", scope={"repos": ["r"]}, supersedes=old.candidate_id)
-    res = pl.promote_candidate(store, project="proj-a", candidate_id=new.candidate_id,
+    res = pl.promote_candidate(W(store, "proj-a"), project="proj-a", candidate_id=new.candidate_id,
                                approver=COORD, now=T0 + 60)
     assert res.ok and res.superseded == old.candidate_id
     old_row = pl.candidate(store, project="proj-a", candidate_id=old.candidate_id, reviewer=COORD)
@@ -176,10 +192,10 @@ def test_supersede_deprecates_the_old_row_atomically(store, monkeypatch):
 
 def test_restart_round_trip_keeps_identity_and_status(store):
     a, b, c = (create(store, e, scope={"repos": [e]}) for e in ("e1", "e2", "e3"))
-    pl.promote_candidate(store, project="proj-a", candidate_id=a.candidate_id, approver=COORD, now=T0)
-    pl.reject_candidate(store, project="proj-a", candidate_id=b.candidate_id, approver=COORD,
+    pl.promote_candidate(W(store, "proj-a"), project="proj-a", candidate_id=a.candidate_id, approver=COORD, now=T0)
+    pl.reject_candidate(W(store, "proj-a"), project="proj-a", candidate_id=b.candidate_id, approver=COORD,
                         reason="no", now=T0)
-    pl.hold_candidate(store, project="proj-a", candidate_id=c.candidate_id, approver=COORD,
+    pl.hold_candidate(W(store, "proj-a"), project="proj-a", candidate_id=c.candidate_id, approver=COORD,
                       missing_evidence=["x"], recheck_at=T0 + 60, now=T0)
     again = reopen(store)
     status = {k: pl.candidate(again, project="proj-a", candidate_id=o.candidate_id,
@@ -196,9 +212,9 @@ def test_cross_project_reads_and_dispositions_are_zero(store):
     assert pl.due_candidates(store, project="proj-a", reviewer=OTHER, now=T0 + 10**6) == []
     assert pl.candidate(store, project="proj-a", candidate_id=out.candidate_id, reviewer=OTHER) is None
     assert [r.project for r in pl.pending_candidates(store, project="proj-a", reviewer=COORD)] == ["proj-a"]
-    denied = pl.promote_candidate(store, project="proj-a", candidate_id=out.candidate_id, approver=OTHER)
+    denied = pl.promote_candidate(W(store, "proj-a"), project="proj-a", candidate_id=out.candidate_id, approver=OTHER)
     assert not denied.ok
-    wrong_project = pl.promote_candidate(store, project="proj-b", candidate_id=out.candidate_id,
+    wrong_project = pl.promote_candidate(W(store, "proj-b"), project="proj-b", candidate_id=out.candidate_id,
                                          approver=OTHER)
     assert not wrong_project.ok and wrong_project.reasons == ["candidate not found in project"]
     unauth = pl.Approver("coord-a", pl.ROLE_PROJECT_COORDINATOR, "proj-a")
@@ -207,7 +223,7 @@ def test_cross_project_reads_and_dispositions_are_zero(store):
 
 def test_broad_scope_single_evidence_promotion_is_rejected(store):
     out = create(store, evidence=TWO[:1])
-    res = pl.promote_candidate(store, project="proj-a", candidate_id=out.candidate_id,
+    res = pl.promote_candidate(W(store, "proj-a"), project="proj-a", candidate_id=out.candidate_id,
                                approver=COORD)
     assert not res.ok and res.to_status == pm.CANDIDATE
     assert any("scope is global" in r for r in res.reasons)
@@ -223,7 +239,7 @@ def test_broad_scope_single_evidence_promotion_is_rejected(store):
 ])
 def test_unqualified_approver_is_rejected(store, approver, why):
     out = create(store, scope={"repos": ["r"]})
-    res = pl.promote_candidate(store, project="proj-a", candidate_id=out.candidate_id,
+    res = pl.promote_candidate(W(store, "proj-a"), project="proj-a", candidate_id=out.candidate_id,
                                approver=approver)
     assert not res.ok and any(why in r for r in res.reasons)
     assert pl.active_procedures(store, project="proj-a") == []
@@ -231,9 +247,9 @@ def test_unqualified_approver_is_rejected(store, approver, why):
 
 def test_owner_principle_requires_authenticated_owner(store):
     out = create(store, scope={"repos": ["r"]}, origin=pl.ORIGIN_OWNER)
-    assert not pl.promote_candidate(store, project="proj-a", candidate_id=out.candidate_id,
+    assert not pl.promote_candidate(W(store, "proj-a"), project="proj-a", candidate_id=out.candidate_id,
                                     approver=COORD).ok
-    assert pl.promote_candidate(store, project="proj-a", candidate_id=out.candidate_id,
+    assert pl.promote_candidate(W(store, "proj-a"), project="proj-a", candidate_id=out.candidate_id,
                                 approver=OWNER).ok
 
 
@@ -242,7 +258,7 @@ def test_missing_source_is_rejected_without_a_write(store, field):
     kw = dict(project="proj-a", source_event_id="e", decision_ref="d", source_ref="s",
               title="t", rule="r", trigger={"k": "v"}, evidence=TWO)
     kw[field] = ""
-    res = pl.create_at_decision(store, **kw)
+    res = pl.create_at_decision(W(store), **kw)
     assert not res.ok and f"missing {field}" in res.reasons
     with sqlite3.connect(store.path) as db:
         assert db.execute("SELECT count(*) FROM adr001_memory").fetchone()[0] == 0
@@ -276,7 +292,7 @@ def test_legacy_owner_principles_are_still_served(store, monkeypatch):
 
 def test_expired_active_procedure_is_not_served(store):
     out = create(store, scope={"repos": ["r"]})
-    pl.promote_candidate(store, project="proj-a", candidate_id=out.candidate_id,
+    pl.promote_candidate(W(store, "proj-a"), project="proj-a", candidate_id=out.candidate_id,
                          approver=COORD, now=1.0)  # 180-day TTL ended long ago
     assert out.key not in served_keys(store)
     assert pl.active_procedures(store, project="proj-a") == []
@@ -326,7 +342,7 @@ def _malformed_active_rows(template: dict) -> dict:
 def test_active_status_without_a_valid_procedure_or_expiry_fails_closed(store, monkeypatch):
     """Review finding on PR #771: Python, SQL and hybrid readers agree and never raise."""
     out = create(store, scope={"repos": ["r"]})
-    assert pl.promote_candidate(store, project="proj-a", candidate_id=out.candidate_id,
+    assert pl.promote_candidate(W(store, "proj-a"), project="proj-a", candidate_id=out.candidate_id,
                                 approver=COORD).ok
     template = pl._load(store, "proj-a", "", out.candidate_id).value
     scope = MemoryScope(project="proj-a")
@@ -419,7 +435,7 @@ def test_malformed_active_row_is_never_served_and_never_raises(store, monkeypatc
                                                                variant):
     """Python validator is the authority on SQLite, hybrid and the public API."""
     out = create(store, scope={"repos": ["r"]})
-    assert pl.promote_candidate(store, project="proj-a", candidate_id=out.candidate_id,
+    assert pl.promote_candidate(W(store, "proj-a"), project="proj-a", candidate_id=out.candidate_id,
                                 approver=COORD).ok
     template = pl._load(store, "proj-a", "", out.candidate_id).value
     good_id = template["lifecycle"]["procedure"]["procedure_id"]
@@ -463,7 +479,7 @@ def test_shared_validator_accepts_what_promotion_writes():
 def test_concurrent_transition_loses_cleanly(store):
     out = create(store, scope={"repos": ["r"]})
     stale = pl._load(store, "proj-a", "", out.candidate_id)
-    assert pl.reject_candidate(store, project="proj-a", candidate_id=out.candidate_id,
+    assert pl.reject_candidate(W(store, "proj-a"), project="proj-a", candidate_id=out.candidate_id,
                                approver=COORD, reason="first").ok
     record = MemoryRecord("procedural", stale.key, stale.value, MemoryScope(project="proj-a"),
                           stale.version + 1)
@@ -478,7 +494,7 @@ def test_consumer_adapter_uses_only_the_public_interface(store):
 
     def on_decision(event):
         out = pl.create_at_decision(
-            store, project=event["project"], source_event_id=event["id"],
+            W(store, event["project"]), project=event["project"], source_event_id=event["id"],
             decision_ref=event["decision"], source_ref=event["source"], title=event["title"],
             rule=event["rule"], trigger=event["trigger"], evidence=event["evidence"],
             scope=event.get("scope"), required_action=event["action"], now=event["at"])
@@ -499,3 +515,79 @@ def test_consumer_adapter_uses_only_the_public_interface(store):
     assert [p["action"] for p in posted] == ["create", "duplicate", "due"]
     assert all(p.get("contract", pl.CONTRACT_VERSION) == pl.CONTRACT_VERSION for p in posted)
     json.dumps(posted)  # outcome is serialisable for an external adapter
+
+
+# ── #1154 G2: every lifecycle write goes through the MemoryWriter ─────
+
+
+def _rows_snapshot(store):
+    with sqlite3.connect(store.path) as db:
+        return db.execute("SELECT layer,key,value,scope,version FROM adr001_memory "
+                          "ORDER BY key").fetchall()
+
+
+def _bad_writer(store, writers):
+    entries = json.loads(writers.read_text())
+    entries["pl-bad"] = {"project": "proj-a", "key_prefixes": ["other:"],
+                         "layers": [pl.LAYER]}
+    writers.write_text(json.dumps(entries))
+    return store.writer("pl-bad")
+
+
+def test_writer_without_procedure_prefix_cannot_create(store, writers):
+    bad = _bad_writer(store, writers)
+    with pytest.raises(mr.MemoryWriteRefused) as exc:
+        pl.create_at_decision(bad, project="proj-a", source_event_id="e", decision_ref="d",
+                              source_ref="s", title="t", rule="r", trigger={"k": "v"},
+                              evidence=TWO, now=T0)
+    assert exc.value.reason == "KEY_OUTSIDE_PREFIX"
+    assert _rows_snapshot(store) == []
+
+
+@pytest.mark.parametrize("action", ["promote", "reject", "hold", "supersede"])
+def test_writer_without_procedure_prefix_cannot_transition(store, writers, action):
+    old = create(store, "evt-old", scope={"repos": ["r"]})
+    if action == "supersede":
+        assert pl.promote_candidate(W(store), project="proj-a", candidate_id=old.candidate_id,
+                                    approver=COORD).ok
+        out = create(store, "evt-new", scope={"repos": ["r"]}, supersedes=old.candidate_id)
+    else:
+        out = old
+    before = _rows_snapshot(store)
+    bad = _bad_writer(store, writers)
+    kw = dict(project="proj-a", candidate_id=out.candidate_id, approver=COORD)
+    call = {
+        "promote": lambda: pl.promote_candidate(bad, **kw),
+        "supersede": lambda: pl.promote_candidate(bad, **kw),
+        "reject": lambda: pl.reject_candidate(bad, reason="no", **kw),
+        "hold": lambda: pl.hold_candidate(bad, missing_evidence=["pr"],
+                                          recheck_at=T0 + 3600, now=T0, **kw),
+    }[action]
+    with pytest.raises(mr.MemoryWriteRefused) as exc:
+        call()
+    assert exc.value.reason == "KEY_OUTSIDE_PREFIX"
+    assert _rows_snapshot(store) == before
+
+
+def test_lifecycle_writes_refuse_a_raw_storage(store):
+    with pytest.raises(TypeError):
+        pl.create_at_decision(
+            store, project="proj-a", source_event_id="e", decision_ref="d", source_ref="s",
+            title="t", rule="r", trigger={"k": "v"}, evidence=TWO, now=T0)
+    assert _rows_snapshot(store) == []
+
+
+def test_lifecycle_module_has_no_direct_storage_writes():
+    import inspect
+    src = inspect.getsource(pl)
+    for call in ("storage.put(", "storage.compare_and_set(", "storage.put_many(",
+                 "storage.put_if_absent(", ").compare_and_set(", ").put("):
+        assert call not in src, call
+
+
+def test_lifecycle_rows_name_their_writer(store):
+    out = create(store, scope={"repos": ["r"]})
+    assert pl._load(store, "proj-a", "", out.candidate_id).value["prov"] == {"writer": "pl-proj-a"}
+    assert pl.reject_candidate(W(store), project="proj-a", candidate_id=out.candidate_id,
+                               approver=COORD, reason="no").ok
+    assert pl._load(store, "proj-a", "", out.candidate_id).value["prov"] == {"writer": "pl-proj-a"}

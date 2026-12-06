@@ -30,7 +30,7 @@ from typing import Optional
 
 from . import procedural_memory as pm
 from .memory_runtime import (
-    PROCEDURE_CANDIDATE_KIND, MemoryRecord, MemoryScope, SQLiteMemoryStorage,
+    PROCEDURE_CANDIDATE_KIND, MemoryRecord, MemoryScope, MemoryWriter, SQLiteMemoryStorage,
     procedural_row_servable, servable_procedure,
 )
 
@@ -194,6 +194,15 @@ def _require_storage(storage) -> SQLiteMemoryStorage:
     return storage
 
 
+def _require_writer(writer) -> MemoryWriter:
+    # Every lifecycle write goes through the registry-bound handle (#1154 G2):
+    # a writer whose entry does not own ``procedure:`` rows writes nothing.
+    if not isinstance(writer, MemoryWriter):
+        raise TypeError("procedural lifecycle writes need a registry-bound MemoryWriter")
+    _require_storage(writer.storage)
+    return writer
+
+
 def _scope(project: str, fleet: str) -> MemoryScope:
     if not project:
         raise ValueError("project is required")
@@ -273,6 +282,12 @@ def _record(project: str, fleet: str, key: str, value: dict, version: int) -> Me
     return MemoryRecord(LAYER, key, value, _scope(project, fleet), version)
 
 
+def _stamped(writer: MemoryWriter, value: dict) -> dict:
+    """``value`` naming ``writer`` as its provenance; the writer refuses rows without it."""
+    prov = value.get("prov") if isinstance(value.get("prov"), dict) else {}
+    return {**value, "prov": {**prov, "writer": writer.writer_id}}
+
+
 def _history(lifecycle: dict, entry: dict) -> None:
     lifecycle["history"] = list(lifecycle.get("history") or []) + [entry]
 
@@ -280,7 +295,7 @@ def _history(lifecycle: dict, entry: dict) -> None:
 # ── 1. idempotent create at decision ──────────────────────────────────
 
 
-def create_at_decision(storage, *, project: str, source_event_id: str,
+def create_at_decision(writer: MemoryWriter, *, project: str, source_event_id: str,
                        decision_ref: str, source_ref: str, title: str, rule: str,
                        trigger: dict, evidence: Optional[list] = None,
                        scope=None, required_action: str = "",
@@ -314,6 +329,7 @@ def create_at_decision(storage, *, project: str, source_event_id: str,
     if reasons:
         return _refuse(ACTION_CREATE, project, candidate_id, reasons)
 
+    storage = _require_writer(writer).storage
     existing = _load(storage, project, fleet, candidate_id)
     if existing is not None:
         return _duplicate(existing)
@@ -348,7 +364,8 @@ def create_at_decision(storage, *, project: str, source_event_id: str,
     key = candidate_key(candidate_id)
     # put() never overwrites an equal-or-newer version, so a racing second
     # delivery is a no-op at the primary key; the read-back says who won.
-    storage.put(_record(project, fleet, key, value, 1))
+    value = _stamped(writer, value)
+    writer.put(_record(project, fleet, key, value, 1))
     stored = _load(storage, project, fleet, candidate_id)
     if stored is None:
         return _refuse(ACTION_CREATE, project, candidate_id, ["write was not visible"])
@@ -382,7 +399,7 @@ def _guard(storage, action: str, project: str, fleet: str, candidate_id: str,
     return row, None
 
 
-def promote_candidate(storage, *, project: str, candidate_id: str, approver: Approver,
+def promote_candidate(writer: MemoryWriter, *, project: str, candidate_id: str, approver: Approver,
                       additional_evidence: Optional[list] = None,
                       authoritative_text: str = "", fleet: str = "",
                       now: Optional[float] = None) -> TransitionOutcome:
@@ -391,6 +408,7 @@ def promote_candidate(storage, *, project: str, candidate_id: str, approver: App
     ``additional_evidence`` is how a held candidate is rechecked: the evidence
     the hold said was missing is supplied here and validated with the rest.
     """
+    storage = _require_writer(writer).storage
     row, refused = _guard(storage, ACTION_PROMOTE, project, fleet, candidate_id, approver)
     if refused:
         return refused
@@ -444,7 +462,8 @@ def promote_candidate(storage, *, project: str, candidate_id: str, approver: App
                          "to": pm.VALIDATED, "by": approver.identity, "reason": ""})
     _history(lifecycle, {"at": t, "action": ACTION_PROMOTE, "from": pm.VALIDATED,
                          "to": pm.ACTIVE, "by": approver.identity, "reason": ""})
-    writes = [(_record(project, fleet, row.key, {**row.value, "lifecycle": lifecycle},
+    writes = [(_record(project, fleet, row.key,
+                       _stamped(writer, {**row.value, "lifecycle": lifecycle}),
                        row.version + 1), row.version)]
     if target is not None:
         old = copy.deepcopy(target.lifecycle)
@@ -458,9 +477,10 @@ def promote_candidate(storage, *, project: str, candidate_id: str, approver: App
         _history(old, {"at": t, "action": ACTION_SUPERSEDED, "from": pm.ACTIVE,
                        "to": pm.DEPRECATED, "by": approver.identity,
                        "reason": f"superseded by {candidate_id}"})
-        writes.append((_record(project, fleet, target.key, {**target.value, "lifecycle": old},
+        writes.append((_record(project, fleet, target.key,
+                               _stamped(writer, {**target.value, "lifecycle": old}),
                                target.version + 1), target.version))
-    if not _require_storage(storage).compare_and_set(writes):
+    if not writer.compare_and_set(writes):
         return _refuse(ACTION_PROMOTE, project, candidate_id,
                        ["concurrent transition; re-read and retry"], row, approver.identity)
     return _outcome(ACTION_PROMOTE, project, candidate_id, ok=True, from_status=status,
@@ -469,9 +489,10 @@ def promote_candidate(storage, *, project: str, candidate_id: str, approver: App
                     superseded=target.candidate_id if target else "")
 
 
-def reject_candidate(storage, *, project: str, candidate_id: str, approver: Approver,
+def reject_candidate(writer: MemoryWriter, *, project: str, candidate_id: str, approver: Approver,
                      reason: str, fleet: str = "",
                      now: Optional[float] = None) -> TransitionOutcome:
+    storage = _require_writer(writer).storage
     row, refused = _guard(storage, ACTION_REJECT, project, fleet, candidate_id, approver)
     if refused:
         return refused
@@ -489,10 +510,10 @@ def reject_candidate(storage, *, project: str, candidate_id: str, approver: Appr
                                       "role": approver.role, "at": t, "reason": reason}})
     _history(lifecycle, {"at": t, "action": ACTION_REJECT, "from": row.status,
                          "to": lesson.state, "by": approver.identity, "reason": reason})
-    return _commit(storage, ACTION_REJECT, project, fleet, row, lifecycle, approver, t)
+    return _commit(writer, ACTION_REJECT, project, fleet, row, lifecycle, approver, t)
 
 
-def hold_candidate(storage, *, project: str, candidate_id: str, approver: Approver,
+def hold_candidate(writer: MemoryWriter, *, project: str, candidate_id: str, approver: Approver,
                    missing_evidence: list, recheck_at: float, reason: str = "",
                    fleet: str = "", due_policy: DuePolicy = DuePolicy(),
                    now: Optional[float] = None) -> TransitionOutcome:
@@ -501,6 +522,7 @@ def hold_candidate(storage, *, project: str, candidate_id: str, approver: Approv
     ⛔A hold is not a lifecycle state change: the row stays `candidate_lesson`
       and therefore stays out of every active reader.
     """
+    storage = _require_writer(writer).storage
     row, refused = _guard(storage, ACTION_HOLD, project, fleet, candidate_id, approver)
     if refused:
         return refused
@@ -522,14 +544,14 @@ def hold_candidate(storage, *, project: str, candidate_id: str, approver: Approv
     _history(lifecycle, {"at": t, "action": ACTION_HOLD, "from": row.status,
                          "to": row.status, "by": approver.identity, "reason": reason,
                          "missing_evidence": missing, "due_at": float(recheck_at)})
-    return _commit(storage, ACTION_HOLD, project, fleet, row, lifecycle, approver, t)
+    return _commit(writer, ACTION_HOLD, project, fleet, row, lifecycle, approver, t)
 
 
-def _commit(storage, action: str, project: str, fleet: str, row: CandidateRow,
+def _commit(writer: MemoryWriter, action: str, project: str, fleet: str, row: CandidateRow,
             lifecycle: dict, approver: Approver, t: float) -> TransitionOutcome:
-    record = _record(project, fleet, row.key, {**row.value, "lifecycle": lifecycle},
-                     row.version + 1)
-    if not _require_storage(storage).compare_and_set([(record, row.version)]):
+    record = _record(project, fleet, row.key,
+                     _stamped(writer, {**row.value, "lifecycle": lifecycle}), row.version + 1)
+    if not writer.compare_and_set([(record, row.version)]):
         return _refuse(action, project, row.candidate_id,
                        ["concurrent transition; re-read and retry"], row, approver.identity)
     return _outcome(action, project, row.candidate_id, ok=True, from_status=row.status,

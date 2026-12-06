@@ -27,6 +27,7 @@ as evidence. They are not copied.
   "kind": "procedure_candidate",         // marks a lifecycle row
   "title": "...", "text": "<rule>",      // existing readers render these
   "source_ref": "...",                    // existing provider's source_ref
+  "prov": {"writer": "<writer id>"},      // the MemoryWriter that last wrote the row (#1154)
   "lifecycle": {
     "contract": "agent_crew.procedural_lifecycle/v1",
     "candidate_id": "cand-<sha256(project \0 source_event_id)[:16]>",
@@ -118,15 +119,22 @@ is a deterministic read for an external due scanner.
 
 | Function | Purpose |
 |---|---|
-| `create_at_decision(storage, project, source_event_id, decision_ref, source_ref, title, rule, trigger, evidence, scope, ..., origin, supersedes, due_policy)` | Idempotent create. A re-delivery returns `action="duplicate"` and the same row; the first write wins at the primary key |
-| `promote_candidate(storage, project, candidate_id, approver, additional_evidence=None, authoritative_text="")` | candidate → validated → active (+ supersession) |
-| `reject_candidate(storage, project, candidate_id, approver, reason)` | → `rejected_lesson`; needs a reason |
-| `hold_candidate(storage, project, candidate_id, approver, missing_evidence, recheck_at, due_policy)` | records missing evidence and a new `due_at` |
+| `create_at_decision(writer, project, source_event_id, decision_ref, source_ref, title, rule, trigger, evidence, scope, ..., origin, supersedes, due_policy)` | Idempotent create. A re-delivery returns `action="duplicate"` and the same row; the first write wins at the primary key |
+| `promote_candidate(writer, project, candidate_id, approver, additional_evidence=None, authoritative_text="")` | candidate → validated → active (+ supersession) |
+| `reject_candidate(writer, project, candidate_id, approver, reason)` | → `rejected_lesson`; needs a reason |
+| `hold_candidate(writer, project, candidate_id, approver, missing_evidence, recheck_at, due_policy)` | records missing evidence and a new `due_at` |
 | `pending_candidates(storage, project, reviewer)` | unresolved (incl. held) rows. Returns nothing for an unauthorized or other-project reviewer |
 | `due_candidates(storage, project, reviewer, now)` | pending rows with `due_at <= now` |
 | `candidate(storage, project, candidate_id, reviewer)` | one row, any status, with history |
 | `active_procedures(storage, project)` / `active_rows(...)` | active view through the same filter as every live reader; returns `procedural_memory.Procedure` objects for `match_procedures` |
 | `TransitionOutcome.to_dict()` | exported, auditable outcome for an external decision-post adapter |
+
+The four transitions take a registry-bound `MemoryWriter` (`storage.writer(id)`)
+and write only through it (#1154). A writer whose registry entry does not own
+the project, the `procedure:` key prefix and the `procedural` layer is refused
+with `MemoryWriteRefused` and writes nothing. Every write stamps
+`prov.writer` with the writer id; a record without it is refused. Reads use
+`writer.storage`.
 
 Every call takes `fleet=""` and reads and writes that fleet exactly. Project and
 fleet equality is strict, so a fleet-ancestor row or another project's row is
