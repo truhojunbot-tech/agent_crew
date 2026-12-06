@@ -927,6 +927,17 @@ def generate(role: str, project: str, port: int, agent: str = "",
         delivery = os.getenv("AGENT_CREW_DELIVERY", "both").strip().lower()
     resolved_agent = agent or default_agent_for_role(role)
     section = _ROLE_SECTIONS.get(role, f"## Role: {role}\n")
+    if role == "implementer" and resolved_agent == "codex":
+        section = section.replace(
+            "<implementer_test_scope>",
+            "<implementer_test_scope>\n\n"
+            "For long-running commands (test suites within your authorized scope, "
+            "builds), start `exec_command` with `yield_time_ms>=30000` and poll "
+            "`write_stdin` with empty chars at `yield_time_ms>=30000`, never "
+            "1000. Alternatively, run `timeout N cmd >log 2>&1; rc=$?; "
+            "tail -n 80 log; exit \"$rc\"` in a single call, preserving the "
+            "command exit status. Existing test scope and time bounds still apply.",
+            1)
     if "<bounded_pytest>" in section:
         section = section.replace("<bounded_pytest>", _BOUNDED_PYTEST)
     if delivery == "dispatcher":
