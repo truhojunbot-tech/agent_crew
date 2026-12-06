@@ -434,7 +434,10 @@ def _run_step(args, home: Path, directory: Path) -> int:
             raise RuntimeError(f"post refused: health unavailable: {exc}") from exc
         raise
     paused(db_path, health)
-    require_no_running_work(api(port, "/tasks", args.project))
+    # Ask only for running work: the full list took 5.5-8.7s on a 4274-task
+    # queue and overran api()'s 8s timeout (#1152). require_no_running_work
+    # still filters locally, so a server ignoring the query refuses correctly.
+    require_no_running_work(api(port, "/tasks?status=in_progress", args.project))
     try:
         pid = listener_pid(port)
     except RuntimeError:

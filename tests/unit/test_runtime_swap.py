@@ -756,7 +756,7 @@ def test_go_waits_past_sixty_seconds_for_live_startup(tmp_path, monkeypatch, cap
     monkeypatch.setattr(swap, 'process_alive', lambda _pid: True, raising=False)
     monkeypatch.setattr(swap.subprocess, 'run', lambda *_args, **_kwargs: SimpleNamespace(stdout='43210\n'))
     def health(_port, path, _project):
-        if path == '/tasks':
+        if path == '/tasks?status=in_progress':
             return []
         if clock[0] > 60:
             return {'stop': {'paused': True}, 'build': {'commit': 'a' * 40}, 'project': 'demo'}
@@ -793,7 +793,7 @@ def test_go_failure_rolls_back_previous_source_and_scrubs_env(tmp_path, monkeypa
                         lambda pid: pid != 43211 if failure == 'dead' else not any(
                             item == (pid, swap.signal.SIGTERM) for item in stopped), raising=False)
     def health(_port, path, _project):
-        if path == '/tasks':
+        if path == '/tasks?status=in_progress':
             return []
         if not spawns:
             return {'stop': {'paused': True}, 'build': {'commit': 'b' * 40}, 'project': 'demo'}
@@ -835,7 +835,7 @@ def test_failed_rollback_retains_captured_env_for_manual_recovery(tmp_path, monk
     monkeypatch.setattr(swap, 'api', lambda _port, path, _project: (
         {'stop': {'paused': True}, 'build': {'commit': 'b' * 40}, 'project': 'demo'}
         if path == '/health' and not spawns else
-        [] if path == '/tasks' else
+        [] if path == '/tasks?status=in_progress' else
         (_ for _ in ()).throw(OSError('unavailable'))))
     with pytest.raises(RuntimeError, match='died'):
         swap.main(['demo', 'a' * 40, 'go', '--decision-id', 'T0-TEST'])
@@ -843,3 +843,47 @@ def test_failed_rollback_retains_captured_env_for_manual_recovery(tmp_path, monk
     assert 'ROLLBACK_FAILED' in capsys.readouterr().out
     assert (evidence / 'env.pre.nul').read_bytes() == raw
     assert not (evidence / 'env.pre.sha256').exists()
+
+
+def _record_api(swap, monkeypatch, tasks):
+    requested = []
+
+    def fake_api(port, path, project):
+        requested.append(path)
+        if path == '/health':
+            return {'stop': {'paused': True}, 'build': {'commit': 'a' * 40}, 'project': 'demo'}
+        return tasks
+
+    monkeypatch.setattr(swap, 'api', fake_api)
+    return requested
+
+
+def test_idle_check_requests_only_in_progress_tasks_for_preflight_and_go(tmp_path, monkeypatch):
+    # #1152: the unfiltered /tasks list overran the 8s api() timeout.
+    swap, _, _ = _swap_fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(swap.os, 'readlink', lambda path: str(tmp_path))
+    requested = _record_api(swap, monkeypatch, [])
+    assert swap.main(['demo', 'a' * 40, 'preflight']) == 0
+    assert [p for p in requested if p.startswith('/tasks')] == ['/tasks?status=in_progress']
+
+    requested.clear()
+    signalled = []
+    monkeypatch.setattr(swap.os, 'kill', lambda *args: signalled.append(args))
+    try:
+        swap.main(['demo', 'a' * 40, 'go', '--decision-id', 'T0-TEST'])
+    except Exception:
+        pass  # go's later steps are out of scope; only the idle-check request is pinned.
+    assert [p for p in requested if p.startswith('/tasks')] == ['/tasks?status=in_progress']
+
+
+@pytest.mark.parametrize('step', ['preflight', 'go'])
+def test_idle_check_refuses_when_server_ignores_status_filter(tmp_path, monkeypatch, step):
+    swap, _, _ = _swap_fixture(tmp_path, monkeypatch)
+    _record_api(swap, monkeypatch, [{'task_id': 'done-1', 'status': 'completed'},
+                                    {'task_id': 'run-1', 'status': 'in_progress'}])
+    signalled = []
+    monkeypatch.setattr(swap.os, 'kill', lambda *args: signalled.append(args))
+    argv = ['demo', 'a' * 40, step] + (['--decision-id', 'T0-TEST'] if step == 'go' else [])
+    with pytest.raises(RuntimeError, match='queue not idle: 1 in-progress'):
+        swap.main(argv)
+    assert signalled == []
