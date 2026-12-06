@@ -141,3 +141,57 @@ by GitHub's own protection. No branch protection is changed by this patch.
 
 The explicit rollback key still selects the previous head-only behaviour for
 every destination; it is not equivalent same-base proof.
+
+### Operator-only targeted post-review tests (#1147)
+
+A host operator can set `{"full_suite": false}` in the existing
+`~/.agent_crew/<project>/test_scope.json` (or the corresponding `AGENT_CREW_BASE`
+location). The script stage then runs whole-suite pytest collection followed by
+changed test files and tests attributed to changed Python modules. Imports match
+every dotted module suffix, including bare stems; literal filename/stem references
+also match path loaders. Every changed non-test Python file must have at least one
+attributed test, or the configured full command runs with
+`scope=full_suite reason=unmapped_change:<paths>` in the summary. Economics stores
+`effective_test_scope=full_suite` and `scope_fallback=unmapped_change:<paths>`. The
+script record also retains per-source attributions and non-Python changes. Both
+old and new paths participate in rename selection. Files and their deterministic
+SHA-256 selection hash are stored in the script record and attribution economics
+row (`selected_test_files` is JSON text; `selection_hash` is the digest).
+
+Queue protocol version 12 adds the nullable `selected_test_files`,
+`selection_hash`, and `scope_fallback` attribution columns. Queue initialization
+migrates version-11 databases additively and idempotently; existing rows retain
+NULL (unknown) selection evidence. CLI and server versions must match before
+the CLI writes a served database, so upgrade them together.
+
+Only `load_scope` provenance `operator` authorizes this reduction. Environment,
+repository, ingress context and CEA scope requests cannot reduce the script run.
+Absent an operator file, the configured command still runs in full. Unsupported
+command syntax, unreadable import scans, or shared pytest/dependency configuration
+changes also keep the full command. Supported commands are direct pytest launches
+with explicit file/directory roots and common non-selecting options. Without
+explicit roots the import scan covers the checkout, while pytest collection uses
+its existing discovery configuration.
+
+Integration/union PR branch, title or label markers and integration task flags
+force a full run. PR metadata lookup failure also keeps full scope. These markers
+only increase scope. The sibling integration workflow should supply a consistent
+integration marker. Whole-suite collection errors fail before any base waiver;
+zero selection with only non-Python/test changes returns INCOMPLETE/no_selected_tests
+after collection, never PASSED. Non-Python changes alone do not force full scope.
+Failures use exactly the same full command or file selection on base; missing new files
+on base cannot supply waiver evidence. Isolated flaky reruns still use exact
+node IDs. Collection shares the head timeout budget, and host load/slot admission
+and worker limits still apply.
+
+The full merge-window gate is unchanged. In particular, a targeted command's
+receipt does not satisfy a receipt gate expecting the configured full command.
+Delete the operator file to roll back. No Athena configuration, live dispatcher,
+or merge gate is changed by this implementation.
+
+Rollout evidence remains an operator/coordinator action: on Athena 8114, retain
+the first ten post-review script records and attribution rows, verify a
+single-module PR completes under ten minutes, and compare their median elapsed
+runtime with the preceding seven days. Report collection and selected execution
+times separately where useful, and keep zero-selection runs distinct. Local
+regression tests do not establish these live latency acceptance measurements.
