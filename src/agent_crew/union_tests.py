@@ -29,8 +29,7 @@ def validate(queue, task, context):
                 or entry["pr"] in seen):
             raise InvalidConstituentsError("constituent_prs requires unique PRs and full head SHAs")
         seen.add(entry["pr"])
-    if ((task.project and task.project != queue.queue_project)
-            or (context.get("project") and context["project"] != queue.queue_project)):
+    if task.project and task.project != queue.queue_project:
         raise InvalidConstituentsError("constituent_prs project mismatch")
     repo = context.get("repo")
     if repo and queue._project_repos and repo not in queue._project_repos:

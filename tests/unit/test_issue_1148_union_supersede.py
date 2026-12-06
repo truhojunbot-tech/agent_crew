@@ -109,6 +109,14 @@ def test_malformed_refused_before_insert(setup, entries):
     assert queue.get_task("test-union-1006") is None
 
 
+def test_context_project_is_not_a_project_source(setup):
+    queue, (first, _, union, _), _ = setup
+    task = union_task(union, [{"pr": 988, "head_sha": first}])
+    task.context["project"] = "other"
+    queue.enqueue(task)
+    assert queue.get_task(task.task_id).project == queue.queue_project
+
+
 def test_cross_project_refused_even_in_off_mode(setup):
     queue, (first, _, union, _), _ = setup
     task = union_task(union, [{"pr": 988, "head_sha": first}])
