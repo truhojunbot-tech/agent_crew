@@ -205,3 +205,85 @@ def test_guard_is_not_authentication_documented():
     # the docstring must say so rather than imply caller authentication.
     from agent_crew.memory_runtime import MemoryWriter
     assert "not authentication" in MemoryWriter.__doc__
+
+
+# #1154 G1: dotted sub-ids of the registry id are the writer's own components.
+
+@pytest.mark.parametrize("prov_writer", ["athena", "athena.backfill", "athena.backfill.v2"])
+def test_sub_writer_id_is_accepted(store, prov_writer):
+    rec = record("athena:sub", {"text": "x", "prov": {"writer": prov_writer}})
+    assert store.writer("athena").put_if_absent(rec) == "INSERTED"
+    assert count(store) == 1
+
+
+@pytest.mark.parametrize("prov_writer", [
+    "athenax", "athena-backfill", "athena_backfill", "", ".athena",
+    "xathena.backfill", "ATHENA.backfill", None, 1, ["athena"],
+])
+def test_sub_writer_lookalikes_are_refused(store, prov_writer):
+    rec = record("athena:sub", {"text": "x", "prov": {"writer": prov_writer}})
+    w = store.writer("athena")
+    refused("WRITER_MISMATCH", w.put_if_absent, rec)
+    refused("WRITER_MISMATCH", w.put_many, [rec])
+    refused("WRITER_MISMATCH", w.put, rec)
+    refused("WRITER_MISMATCH", w.compare_and_set, [(rec, 1)])
+    assert count(store) == 0
+
+
+def test_missing_prov_writer_is_unchanged(store):
+    # A record without ``prov.writer`` is bound by the handle's own entry, as before.
+    assert store.writer("athena").put_if_absent(record("athena:noprov")) == "INSERTED"
+
+
+# #1154 G2: put / compare_and_set check every record before touching storage.
+
+@pytest.mark.parametrize("reason,rec", [
+    ("SCOPE_MISMATCH", record("athena:x", project="other")),
+    ("KEY_OUTSIDE_PREFIX", record("other:x")),
+    ("LAYER_NOT_ALLOWED", record("athena:x", layer="authoritative")),
+    ("WRITER_MISMATCH", record("athena:x", {"prov": {"writer": "athenax"}})),
+])
+def test_put_and_compare_and_set_refusals_write_nothing(store, reason, rec):
+    w = store.writer("athena")
+    refused(reason, w.put, rec)
+    assert count(store) == 0
+    good = record("athena:cas", {"v": 1})
+    w.put(good)
+    before = store.retrieve(MemoryScope(project="athena"), exact_key="athena:cas")
+    refused(reason, w.compare_and_set,
+            [(replace(good, value={"v": 2}, version=2), 1), (rec, 1)])
+    after = store.retrieve(MemoryScope(project="athena"), exact_key="athena:cas")
+    assert [(r.value, r.version) for r in after] == [(r.value, r.version) for r in before]
+    assert count(store) == 1
+
+
+def test_put_and_compare_and_set_match_raw_storage(tmp_path, store):
+    raw = SQLiteMemoryStorage(str(tmp_path / "raw.sqlite"))
+    w = store.writer("athena")
+    rec = record("athena:cas", {"v": 1})
+    assert w.put(rec) is None and raw.put(rec) is None
+    upd = replace(rec, value={"v": 2}, version=2)
+    assert w.compare_and_set([(upd, 1)]) is raw.compare_and_set([(upd, 1)]) is True
+    assert w.compare_and_set([(upd, 1)]) is raw.compare_and_set([(upd, 1)]) is False
+    assert w.compare_and_set([]) is raw.compare_and_set([]) is True
+    assert count(store) == count(raw) == 1
+
+
+# #1154 G5: existing() takes the busy timeout instead of a fixed 5 s.
+
+def test_existing_default_busy_timeout_is_unchanged(store):
+    assert SQLiteMemoryStorage.existing(store.path)._busy_timeout_seconds == 5.0
+
+
+def test_existing_honours_busy_timeout(store):
+    import time
+    fast = SQLiteMemoryStorage.existing(store.path, busy_timeout_seconds=0.05)
+    assert fast._busy_timeout_seconds == 0.05
+    with closing(sqlite3.connect(store.path)) as lock:
+        lock.execute("BEGIN IMMEDIATE")
+        started = time.monotonic()
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            fast.put_many([record("athena:locked")])
+        elapsed = time.monotonic() - started
+        lock.rollback()
+    assert elapsed < 2.0
