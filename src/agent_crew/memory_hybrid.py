@@ -123,42 +123,35 @@ def ensure_index_schema(db: sqlite3.Connection) -> None:
     db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS adr001_fts USING fts5(layer,key,body)")
     db.execute("CREATE TABLE IF NOT EXISTS adr001_vec "
                "(rowid INTEGER PRIMARY KEY, model_id TEXT, content_sha TEXT, vec BLOB)")
-    trigger_script = """
-      CREATE TRIGGER IF NOT EXISTS adr001_no_legacy_flags_bi
+    # Execute literal DDL individually: executescript would implicitly commit.
+    db.execute("""CREATE TRIGGER IF NOT EXISTS adr001_no_legacy_flags_bi
         BEFORE INSERT ON adr001_memory WHEN
           json_type(new.value,'$.superseded_at') IS NOT NULL OR
           json_type(new.value,'$.superseded') IS NOT NULL OR
           json_type(new.value,'$.invalidated_at') IS NOT NULL
-        BEGIN SELECT RAISE(ABORT,'legacy memory flags forbidden'); END;
-      CREATE TRIGGER IF NOT EXISTS adr001_no_legacy_flags_bu
+        BEGIN SELECT RAISE(ABORT,'legacy memory flags forbidden'); END;""")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS adr001_no_legacy_flags_bu
         BEFORE UPDATE OF value ON adr001_memory WHEN
           json_type(new.value,'$.superseded_at') IS NOT NULL OR
           json_type(new.value,'$.superseded') IS NOT NULL OR
           json_type(new.value,'$.invalidated_at') IS NOT NULL
-        BEGIN SELECT RAISE(ABORT,'legacy memory flags forbidden'); END;
-      CREATE TRIGGER IF NOT EXISTS adr001_fts_ad AFTER DELETE ON adr001_memory BEGIN
+        BEGIN SELECT RAISE(ABORT,'legacy memory flags forbidden'); END;""")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS adr001_fts_ad AFTER DELETE ON adr001_memory BEGIN
         DELETE FROM adr001_fts WHERE rowid=old.rowid;
         DELETE FROM adr001_vec WHERE rowid=old.rowid;
-      END;
-      CREATE TRIGGER IF NOT EXISTS adr001_fts_effectiveness_au
+      END;""")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS adr001_fts_effectiveness_au
         AFTER UPDATE OF superseded_by,invalidated_at ON adr001_memory BEGIN
         DELETE FROM adr001_vec WHERE rowid=new.rowid;
-      END;
-    """
-    # executescript implicitly commits: execute complete trigger definitions
-    # individually to keep backfill and its completion marker atomic.
-    statement = ""
-    for line in trigger_script.splitlines(keepends=True):
-        statement += line
-        if sqlite3.complete_statement(statement):
-            db.execute(statement)
-            statement = ""
+      END;""")
     count = db.execute("SELECT count(*) FROM adr001_memory").fetchone()[0]
     indexed = db.execute("SELECT count(*) FROM adr001_fts").fetchone()[0]
     if fresh or triggers_changed or count != indexed:
         db.execute("DELETE FROM adr001_fts")
         db.execute("INSERT INTO adr001_fts(rowid,layer,key,body) "
-                   "SELECT m.rowid,m.layer,m.key," + _body_sql("m") + " FROM adr001_memory m")
+                   "SELECT m.rowid,m.layer,m.key,CASE WHEN m.layer='authoritative' THEN "
+                   "COALESCE(json_extract(m.value,'$.text'),m.value) || COALESCE(' ' || "
+                   "json_extract(m.value,'$.gloss_en'),'') ELSE m.value END FROM adr001_memory m")
     if triggers_changed:
         # Keep the old triggers until the rebuild starts, then swap them
         # in that same transaction. A
@@ -166,8 +159,16 @@ def ensure_index_schema(db: sqlite3.Connection) -> None:
         # the next initializer retries the rebuild.
         db.execute("DROP TRIGGER IF EXISTS adr001_fts_ai")
         db.execute("DROP TRIGGER IF EXISTS adr001_fts_au")
-        db.execute(_FTS_AI_SQL)
-        db.execute(_FTS_AU_SQL)
+        db.execute('CREATE TRIGGER IF NOT EXISTS adr001_fts_ai AFTER INSERT ON adr001_memory BEGIN INSERT '
+                   'INTO adr001_fts(rowid,layer,key,body) VALUES(new.rowid,new.layer,new.key,CASE WHEN '
+                   "new.layer='authoritative' THEN COALESCE(json_extract(new.value,'$.text'),new.value) || "
+                   "COALESCE(' ' || json_extract(new.value,'$.gloss_en'),'') ELSE new.value END); END;")
+        db.execute('CREATE TRIGGER IF NOT EXISTS adr001_fts_au AFTER UPDATE OF value ON adr001_memory BEGIN '
+                   'DELETE FROM adr001_fts WHERE rowid=old.rowid; INSERT INTO '
+                   'adr001_fts(rowid,layer,key,body) VALUES(new.rowid,new.layer,new.key,CASE WHEN '
+                   "new.layer='authoritative' THEN COALESCE(json_extract(new.value,'$.text'),new.value) || "
+                   "COALESCE(' ' || json_extract(new.value,'$.gloss_en'),'') ELSE new.value END); DELETE "
+                   'FROM adr001_vec WHERE rowid=new.rowid; END;')
 
 
 def _effective_sql(alias: str = "m") -> str:

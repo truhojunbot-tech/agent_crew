@@ -78,8 +78,6 @@ DYNAMIC_ALLOWLIST = {
     ("memory_hybrid.py", "_rank_middle"): (2, "SELECTs on adr001_vec/adr001_fts with IN (?, ...)"),
     ("memory_hybrid.py", "_retrieve_ranked_once"): (1, "SELECT on adr001_memory, IN (?, ...) + scope"),
     ("memory_hybrid.py", "effective_rows"): (1, "SELECT on adr001_memory, IN (?, ...) + scope"),
-    ("memory_hybrid.py", "ensure_index_schema"): (
-        3, "adr001_fts rebuild and trigger DDL built with _body_sql"),
     ("memory_hybrid.py", "render_head"): (2, "SELECTs on adr001_memory with scope prefix"),
     ("memory_runtime.py", "has_active_task_decision"): (
         1, "SELECT on adr001_memory, clauses by present columns"),
@@ -776,7 +774,7 @@ def test_every_dynamic_allowlist_entry_has_a_reason_and_exact_count(schema):
     assert {w: len(locs) for w, locs in dynamic.items()} == {
         w: n for w, (n, _) in DYNAMIC_ALLOWLIST.items()}
     assert all(why.strip() for _, why in DYNAMIC_ALLOWLIST.values())
-    assert sum(n for n, _ in DYNAMIC_ALLOWLIST.values()) == 47
+    assert sum(n for n, _ in DYNAMIC_ALLOWLIST.values()) == 44
 
 
 

@@ -5,11 +5,12 @@ Usage: runtime_swap.sh PROJECT FULL_SHA preflight|go|post [--accept-env-diff KEY
        runtime_swap.sh PROJECT FULL_SHA go --decision-id T0-ID --actor NAME
 Use the project's private fleet.env and cea.env files. A rollback uses
 this same command with the previous full SHA after a healthy swap. For recovery
-after a failed relaunch, see docs/runtime_swap.md. No SIGKILL.
+after a failed relaunch, see docs/runtime_swap.md. Only spawned groups may be SIGKILLed.
 """
 from __future__ import annotations
 
 import argparse
+import ctypes
 import fcntl
 import grp
 import hashlib
@@ -348,6 +349,7 @@ def wait_for_health(port: int, project: str, expected_sha: str, pid: int,
 
 def spawn_runtime(env_dump: Path, cea_file: Path, log: Path, port: int,
                   source: Path, cwd: str) -> int:
+    enable_child_reaping()
     command = [sys.executable, str(SCRIPT_DIR / "spawn_from_env.py"),
                str(env_dump), str(cea_file), str(log), str(port), str(source)]
     result = subprocess.run(command, cwd=cwd, check=True, capture_output=True, text=True)
@@ -360,24 +362,48 @@ def spawn_runtime(env_dump: Path, cea_file: Path, log: Path, port: int,
     return pid
 
 
-def stop_spawned_runtime(pid: int, port: int) -> None:
-    # A broker-group launch may leave an sg wrapper between the reported PID
-    # and the actual listener. Stop the listener as well before rollback binds.
+def enable_child_reaping() -> None:
+    # Linux PR_SET_CHILD_SUBREAPER: adopt the launcher's server and orphaned
+    # sg/uvicorn descendants so cleanup can reap them, not leave zombies to PID 1.
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(36, 1, 0, 0, 0) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
+def spawned_group_alive(pid: int) -> bool:
+    # Reap only children in this launch's dedicated process group.
     try:
-        listening_pid = listener_pid(port)
-    except RuntimeError:
-        listening_pid = None
-    if listening_pid is not None and listening_pid != pid:
-        os.kill(listening_pid, signal.SIGTERM)
-    if process_alive(pid):
-        os.kill(pid, signal.SIGTERM)
-    for _ in range(30):
+        while os.waitpid(-pid, os.WNOHANG)[0]:
+            pass
+    except ChildProcessError:
+        pass
+    try:
+        os.killpg(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+def stop_spawned_runtime(pid: int, port: int) -> None:
+    # spawn_from_env starts a new session: the reported PID is also its PGID.
+    # Never resolve the port to a kill target; it may belong to another recovery.
+    if pid <= 1 or pid == os.getpgrp():
+        raise RuntimeError("refusing to stop an invalid spawned process group")
+    for sig, grace in ((signal.SIGTERM, 2), (signal.SIGKILL, 5)):
         try:
-            listener_pid(port)
-        except RuntimeError:
+            os.killpg(pid, sig)
+        except ProcessLookupError:
+            spawned_group_alive(pid)  # reap any already-exited children
             return
-        time.sleep(1)
-    raise RuntimeError("new listener still active after SIGTERM; no SIGKILL issued")
+        deadline = time.monotonic() + grace
+        while spawned_group_alive(pid):
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+        else:
+            return
+    raise RuntimeError(f"spawned process group {pid} still present after SIGKILL")
 
 
 def previous_source(env_dump: Path, new_source: Path) -> Path:
@@ -534,6 +560,7 @@ def _run_step(args, home: Path, directory: Path) -> int:
             if any(key.startswith("AGENT_CREW_CEA_") for key in cea_env):
                 mark_cea_expected(state_path)
         except Exception:
+            rollback_pid = None
             try:
                 if new_pid is not None:
                     stop_spawned_runtime(new_pid, port)
@@ -543,11 +570,24 @@ def _run_step(args, home: Path, directory: Path) -> int:
                 scrub_captured_env(evidence)
                 print(f"ROLLBACK_OK served_sha={restored['build']['commit']}", flush=True)
             except Exception as rollback_error:
+                cleanup_error = None
+                if rollback_pid is not None:
+                    try:
+                        stop_spawned_runtime(rollback_pid, port)
+                    except Exception as exc:
+                        cleanup_error = exc
+                try:
+                    listening_pid = listener_pid(port)
+                    listener_state = f"listener pid={listening_pid} remains; inspect before recovery"
+                except RuntimeError:
+                    listener_state = f"no listener on port {port}; run one explicit recover"
                 try:
                     served_sha = api(port, "/health", args.project).get("build", {}).get("commit")
                 except Exception:
                     served_sha = None
-                print(f"ROLLBACK_FAILED served_sha={served_sha or 'unknown'} error={rollback_error}", flush=True)
+                print(f"ROLLBACK_FAILED served_sha={served_sha or 'unknown'} error={rollback_error}; "
+                      f"{listener_state}; paused STOP/HOLD and epoch unchanged"
+                      + (f"; cleanup failed: {cleanup_error}" if cleanup_error else ""), flush=True)
             raise
         scrub_captured_env(evidence)
         print(f"GO_DONE evidence={evidence}; run post")

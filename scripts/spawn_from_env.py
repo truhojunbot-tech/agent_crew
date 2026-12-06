@@ -69,6 +69,7 @@ def spawn(env_file: Path, cea_file: Path, log: Path, port: int, source: Path) ->
             client_command(env, [sys.executable, "-m", "uvicorn", "agent_crew.server:app",
                                  "--host", "127.0.0.1", "--port", str(port), "--log-level", "info"]), env=env,
             stdin=subprocess.DEVNULL, stdout=output, stderr=output, start_new_session=True)
+    # The session leader PID is also the PGID used by runtime_swap cleanup.
     return process.pid
 
 

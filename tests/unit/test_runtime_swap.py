@@ -350,6 +350,9 @@ def test_listener_pid_parses_ss_and_refuses_missing(monkeypatch):
 def _swap_fixture(tmp_path, monkeypatch, *, db_outside=False):
     import sqlite3
     import scripts.runtime_swap as swap
+    def no_group(pid, sig):
+        raise ProcessLookupError
+    monkeypatch.setattr(swap.os, 'killpg', no_group)
     monkeypatch.setenv('HOME', str(tmp_path))
     monkeypatch.setenv('USER', 'test-user')
     monkeypatch.setenv('PATH', '/usr/bin:/bin')
@@ -573,6 +576,7 @@ def test_spawn_declared_env_preserves_spaces_and_uses_new_agent_source(tmp_path,
         return Process()
     monkeypatch.setattr(spawn.subprocess, 'Popen', popen)
     assert spawn.spawn(env_file, cea_file, tmp_path / 'log', 8765, new) == 42
+    assert captured['start_new_session'] is True
     assert captured['env']['CUSTOM'] == 'has spaces'
     assert captured['env']['AGENT_CREW_CEA_MEMORY_CMD'] == 'python3 /path with spaces/tool.py'
     assert captured['env']['AGENT_CREW_CEA_MODE'] == 'shadow'
@@ -887,3 +891,135 @@ def test_idle_check_refuses_when_server_ignores_status_filter(tmp_path, monkeypa
     with pytest.raises(RuntimeError, match='queue not idle: 1 in-progress'):
         swap.main(argv)
     assert signalled == []
+
+
+def test_budget_misses_reap_both_groups_then_one_recovery(tmp_path, monkeypatch, capsys):
+    """Exercise real session leaders and TERM-ignoring grandchildren, no server."""
+    import signal
+    import sqlite3
+    import time
+
+    real_run, real_kill, real_killpg = subprocess.run, os.kill, os.killpg
+    swap, evidence, _, _ = _ready_go(tmp_path, monkeypatch)
+    directory = tmp_path / '.agent_crew' / 'demo'
+    db = directory / 'tasks.db'
+    with sqlite3.connect(db) as conn:
+        conn.execute('ALTER TABLE runtime_stop ADD COLUMN epoch INTEGER DEFAULT 17')
+    (directory / 'pause.json').write_text('{"paused":true,"hold":"owner","epoch":17}')
+    before = {name: (directory / name).read_bytes()
+              for name in ('state.json', 'pause.json')}
+    with socket.socket() as reservation:
+        reservation.bind(('127.0.0.1', 0))
+        port = reservation.getsockname()[1]
+
+    fake = tmp_path / 'fake.py'
+    fake.write_text("""
+import os, signal, socket, sys, time
+from pathlib import Path
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+child = os.fork()
+if child:
+    Path(sys.argv[1] + '.pids').write_text(f'{os.getpid()} {child}')
+    while True: time.sleep(1)
+time.sleep(float(sys.argv[3]))
+s = socket.socket()
+s.bind(('127.0.0.1', int(sys.argv[2])))
+s.listen()
+Path(sys.argv[1] + '.bound').write_text(str(os.getpid()))
+while True: time.sleep(1)
+""")
+    launcher = tmp_path / 'launch.py'
+    launcher.write_text("""
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from scripts import spawn_from_env as spawn
+spawn.client_command = lambda env, argv: [sys.executable, sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]]
+print(spawn.spawn(Path(sys.argv[6]), Path(sys.argv[7]), Path(sys.argv[8]), int(sys.argv[4]), Path(sys.argv[9])))
+""")
+    launches = []
+    recovery = [False]
+
+    def run(command, **kwargs):
+        if '--probe-broker' in command:
+            return None
+        prefix = tmp_path / f'launch-{len(launches)}'
+        launches.append(prefix)
+        return real_run(
+            [sys.executable, str(launcher), str(Path(__file__).resolve().parents[2]),
+             str(fake), str(prefix), str(port), '0' if recovery[0] else '30',
+             *command[2:5], command[-1]], **kwargs)
+
+    monkeypatch.setattr(swap.subprocess, 'run', run)
+    monkeypatch.setattr(swap.os, 'kill', lambda pid, sig: (
+        None if pid == os.getpid() and sig == signal.SIGTERM else real_kill(pid, sig)))
+    signals = []
+    def killpg(pid, sig):
+        signals.append((pid, sig))
+        return real_killpg(pid, sig)
+    monkeypatch.setattr(swap.os, 'killpg', killpg)
+    monkeypatch.setenv('AGENT_CREW_SWAP_STARTUP_BUDGET_SECONDS', '2')
+
+    def health(_port, path, _project):
+        if path == '/tasks?status=in_progress':
+            return []
+        if not launches:
+            return {'stop': {'paused': True}, 'build': {'commit': 'b' * 40}, 'project': 'demo'}
+        raise OSError('starting')
+    monkeypatch.setattr(swap, 'api', health)
+    groups = []
+    try:
+        with pytest.raises(RuntimeError, match='startup budget expired after 2s'):
+            swap.main(['demo', 'a' * 40, 'go', '--decision-id', 'T0-TEST'])
+        assert len(launches) == 2
+        for prefix in launches:
+            leader, child = map(int, prefix.with_suffix('.pids').read_text().split())
+            groups.append(leader)
+            assert not prefix.with_suffix('.bound').exists()
+            for pid in (leader, child):
+                with pytest.raises(ProcessLookupError):
+                    real_kill(pid, 0)
+            with pytest.raises(ProcessLookupError):
+                real_killpg(leader, 0)
+            assert (leader, signal.SIGTERM) in signals
+            assert (leader, signal.SIGKILL) in signals
+        output = capsys.readouterr().out
+        assert 'ROLLBACK_FAILED' in output
+        assert 'no listener on port' in output
+        assert 'paused STOP/HOLD and epoch unchanged' in output
+
+        # An explicit later recovery can bind exactly once.
+        recovery[0] = True
+        pid = swap.spawn_runtime(directory / 'fleet.env', directory / 'cea.env',
+                                 evidence / 'recover.log', port, tmp_path, str(tmp_path))
+        groups.append(pid)
+        deadline = time.monotonic() + 5
+        while not launches[-1].with_suffix('.bound').exists():
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        with socket.create_connection(('127.0.0.1', port), timeout=1):
+            pass
+        with socket.socket() as duplicate:
+            with pytest.raises(OSError):
+                duplicate.bind(('127.0.0.1', port))
+        assert sum(prefix.with_suffix('.bound').exists() for prefix in launches) == 1
+        assert {name: (directory / name).read_bytes() for name in before} == before
+        with sqlite3.connect(db) as conn:
+            assert conn.execute('SELECT paused, epoch FROM runtime_stop').fetchall() == [(1, 17)]
+    finally:
+        for prefix in launches:
+            if prefix.with_suffix('.pids').exists():
+                leader = int(prefix.with_suffix('.pids').read_text().split()[0])
+                swap.stop_spawned_runtime(leader, port)
+
+
+def test_stop_spawned_group_does_not_signal_unrelated_listener(monkeypatch):
+    import scripts.runtime_swap as swap
+    monkeypatch.setattr(swap, 'listener_pid', lambda port: pytest.fail('port is not a kill target'))
+    signals = []
+    def killpg(pid, sig):
+        signals.append((pid, sig))
+        raise ProcessLookupError
+    monkeypatch.setattr(swap.os, 'killpg', killpg)
+    swap.stop_spawned_runtime(43210, 8765)
+    assert signals == [(43210, swap.signal.SIGTERM), (43210, 0)]
