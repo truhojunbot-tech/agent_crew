@@ -28,9 +28,11 @@ def store(tmp_path, registry):
     return SQLiteMemoryStorage(str(tmp_path / "memory.sqlite"))
 
 
-def record(key, value=None, layer="episodic", project="athena"):
-    return MemoryRecord(layer, key, {"text": key} if value is None else value,
-                        MemoryScope(project=project))
+def record(key, value=None, layer="episodic", project="athena", writer="athena"):
+    """A record naming ``writer`` as its provenance unless ``value`` is given."""
+    if value is None:
+        value = {"text": key, "prov": {"writer": writer}}
+    return MemoryRecord(layer, key, value, MemoryScope(project=project))
 
 
 def count(store):
@@ -49,11 +51,11 @@ def test_registered_writer_matches_raw_results(tmp_path, store):
     raw = SQLiteMemoryStorage(str(tmp_path / "raw.sqlite"))
     w = store.writer("athena")
     item = record("athena:one", {"text": "x", "prov": {"writer": "athena"}})
-    for rec in (item, item, replace(item, value={"text": "different"})):
+    for rec in (item, item, replace(item, value={"text": "different", "prov": {"writer": "athena"}})):
         assert w.put_if_absent(rec) == raw.put_if_absent(rec)
     assert [w.put_if_absent(item)] == ["EXISTS"]
     batch = [record("athena:a"), record("ath2:b", layer="decision")]
-    for b in (batch, batch, [replace(batch[0], value={"changed": 1})]):
+    for b in (batch, batch, [replace(batch[0], value={"changed": 1, "prov": {"writer": "athena"}})]):
         assert w.put_many(b) == raw.put_many(b)
     assert w.put_many([]) == raw.put_many([])
     assert count(store) == count(raw) == 3
@@ -161,8 +163,8 @@ def test_athena_writer_cannot_write_other_rows(owners, reason, rec):
 
 def test_mixed_batch_with_one_athena_record_writes_nothing(owners):
     w = owners.writer("other-writer")
-    batch = [record("other:a", project="other"), record("athena:x"),
-             record("other:b", project="other")]
+    batch = [record("other:a", project="other", writer="other-writer"), record("athena:x"),
+             record("other:b", project="other", writer="other-writer")]
     refused("SCOPE_MISMATCH", w.put_many, batch)
     assert count(owners) == 0
 
@@ -193,7 +195,8 @@ def test_disjoint_owners_of_one_project_are_accepted(store, registry):
         "athena-notes": {"project": "athena", "key_prefixes": ["athena:n:"],
                          "layers": ["episodic"]},
     })
-    assert store.writer("athena-journal").put_if_absent(record("athena:j:1")) == "INSERTED"
+    assert store.writer("athena-journal").put_if_absent(
+        record("athena:j:1", writer="athena-journal")) == "INSERTED"
     refused("KEY_OUTSIDE_PREFIX", store.writer("athena-notes").put_if_absent,
             record("athena:j:2"))
     assert count(store) == 1
@@ -230,9 +233,22 @@ def test_sub_writer_lookalikes_are_refused(store, prov_writer):
     assert count(store) == 0
 
 
-def test_missing_prov_writer_is_unchanged(store):
-    # A record without ``prov.writer`` is bound by the handle's own entry, as before.
-    assert store.writer("athena").put_if_absent(record("athena:noprov")) == "INSERTED"
+@pytest.mark.parametrize("value", [
+    {"text": "x"}, {"text": "x", "prov": {}}, {"text": "x", "prov": None},
+    {"text": "x", "prov": "athena"}, {"text": "x", "prov": {"writer": None}},
+])
+def test_missing_prov_writer_is_refused(store, value):
+    rec = record("athena:noprov", value)
+    w = store.writer("athena")
+    refused("WRITER_MISMATCH", w.put_if_absent, rec)
+    refused("WRITER_MISMATCH", w.put_many, [rec])
+    refused("WRITER_MISMATCH", w.put, rec)
+    w.put(record("athena:noprov"))
+    refused("WRITER_MISMATCH", w.compare_and_set, [(replace(rec, version=2), 1)])
+    assert [r.value for r in store.retrieve(MemoryScope(project="athena"),
+                                            exact_key="athena:noprov")] == [
+        record("athena:noprov").value]
+    assert count(store) == 1
 
 
 # #1154 G2: put / compare_and_set check every record before touching storage.
@@ -247,11 +263,11 @@ def test_put_and_compare_and_set_refusals_write_nothing(store, reason, rec):
     w = store.writer("athena")
     refused(reason, w.put, rec)
     assert count(store) == 0
-    good = record("athena:cas", {"v": 1})
+    good = record("athena:cas", {"v": 1, "prov": {"writer": "athena"}})
     w.put(good)
     before = store.retrieve(MemoryScope(project="athena"), exact_key="athena:cas")
     refused(reason, w.compare_and_set,
-            [(replace(good, value={"v": 2}, version=2), 1), (rec, 1)])
+            [(replace(good, value={"v": 2, "prov": {"writer": "athena"}}, version=2), 1), (rec, 1)])
     after = store.retrieve(MemoryScope(project="athena"), exact_key="athena:cas")
     assert [(r.value, r.version) for r in after] == [(r.value, r.version) for r in before]
     assert count(store) == 1
@@ -260,9 +276,9 @@ def test_put_and_compare_and_set_refusals_write_nothing(store, reason, rec):
 def test_put_and_compare_and_set_match_raw_storage(tmp_path, store):
     raw = SQLiteMemoryStorage(str(tmp_path / "raw.sqlite"))
     w = store.writer("athena")
-    rec = record("athena:cas", {"v": 1})
+    rec = record("athena:cas", {"v": 1, "prov": {"writer": "athena"}})
     assert w.put(rec) is None and raw.put(rec) is None
-    upd = replace(rec, value={"v": 2}, version=2)
+    upd = replace(rec, value={"v": 2, "prov": {"writer": "athena"}}, version=2)
     assert w.compare_and_set([(upd, 1)]) is raw.compare_and_set([(upd, 1)]) is True
     assert w.compare_and_set([(upd, 1)]) is raw.compare_and_set([(upd, 1)]) is False
     assert w.compare_and_set([]) is raw.compare_and_set([]) is True

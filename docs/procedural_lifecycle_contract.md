@@ -27,6 +27,7 @@ as evidence. They are not copied.
   "kind": "procedure_candidate",         // marks a lifecycle row
   "title": "...", "text": "<rule>",      // existing readers render these
   "source_ref": "...",                    // existing provider's source_ref
+  "prov": {"writer": "<writer id>"},      // the MemoryWriter that last wrote the row (#1154)
   "lifecycle": {
     "contract": "agent_crew.procedural_lifecycle/v1",
     "candidate_id": "cand-<sha256(project \0 source_event_id)[:16]>",
@@ -131,7 +132,9 @@ is a deterministic read for an external due scanner.
 The four transitions take a registry-bound `MemoryWriter` (`storage.writer(id)`)
 and write only through it (#1154). A writer whose registry entry does not own
 the project, the `procedure:` key prefix and the `procedural` layer is refused
-with `MemoryWriteRefused` and writes nothing. Reads use `writer.storage`.
+with `MemoryWriteRefused` and writes nothing. Every write stamps
+`prov.writer` with the writer id; a record without it is refused. Reads use
+`writer.storage`.
 
 Every call takes `fleet=""` and reads and writes that fleet exactly. Project and
 fleet equality is strict, so a fleet-ancestor row or another project's row is

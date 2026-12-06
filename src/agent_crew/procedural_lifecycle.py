@@ -282,6 +282,12 @@ def _record(project: str, fleet: str, key: str, value: dict, version: int) -> Me
     return MemoryRecord(LAYER, key, value, _scope(project, fleet), version)
 
 
+def _stamped(writer: MemoryWriter, value: dict) -> dict:
+    """``value`` naming ``writer`` as its provenance; the writer refuses rows without it."""
+    prov = value.get("prov") if isinstance(value.get("prov"), dict) else {}
+    return {**value, "prov": {**prov, "writer": writer.writer_id}}
+
+
 def _history(lifecycle: dict, entry: dict) -> None:
     lifecycle["history"] = list(lifecycle.get("history") or []) + [entry]
 
@@ -358,6 +364,7 @@ def create_at_decision(writer: MemoryWriter, *, project: str, source_event_id: s
     key = candidate_key(candidate_id)
     # put() never overwrites an equal-or-newer version, so a racing second
     # delivery is a no-op at the primary key; the read-back says who won.
+    value = _stamped(writer, value)
     writer.put(_record(project, fleet, key, value, 1))
     stored = _load(storage, project, fleet, candidate_id)
     if stored is None:
@@ -455,7 +462,8 @@ def promote_candidate(writer: MemoryWriter, *, project: str, candidate_id: str, 
                          "to": pm.VALIDATED, "by": approver.identity, "reason": ""})
     _history(lifecycle, {"at": t, "action": ACTION_PROMOTE, "from": pm.VALIDATED,
                          "to": pm.ACTIVE, "by": approver.identity, "reason": ""})
-    writes = [(_record(project, fleet, row.key, {**row.value, "lifecycle": lifecycle},
+    writes = [(_record(project, fleet, row.key,
+                       _stamped(writer, {**row.value, "lifecycle": lifecycle}),
                        row.version + 1), row.version)]
     if target is not None:
         old = copy.deepcopy(target.lifecycle)
@@ -469,7 +477,8 @@ def promote_candidate(writer: MemoryWriter, *, project: str, candidate_id: str, 
         _history(old, {"at": t, "action": ACTION_SUPERSEDED, "from": pm.ACTIVE,
                        "to": pm.DEPRECATED, "by": approver.identity,
                        "reason": f"superseded by {candidate_id}"})
-        writes.append((_record(project, fleet, target.key, {**target.value, "lifecycle": old},
+        writes.append((_record(project, fleet, target.key,
+                               _stamped(writer, {**target.value, "lifecycle": old}),
                                target.version + 1), target.version))
     if not writer.compare_and_set(writes):
         return _refuse(ACTION_PROMOTE, project, candidate_id,
@@ -540,8 +549,8 @@ def hold_candidate(writer: MemoryWriter, *, project: str, candidate_id: str, app
 
 def _commit(writer: MemoryWriter, action: str, project: str, fleet: str, row: CandidateRow,
             lifecycle: dict, approver: Approver, t: float) -> TransitionOutcome:
-    record = _record(project, fleet, row.key, {**row.value, "lifecycle": lifecycle},
-                     row.version + 1)
+    record = _record(project, fleet, row.key,
+                     _stamped(writer, {**row.value, "lifecycle": lifecycle}), row.version + 1)
     if not writer.compare_and_set([(record, row.version)]):
         return _refuse(action, project, row.candidate_id,
                        ["concurrent transition; re-read and retry"], row, approver.identity)

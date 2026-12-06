@@ -583,3 +583,11 @@ def test_lifecycle_module_has_no_direct_storage_writes():
     for call in ("storage.put(", "storage.compare_and_set(", "storage.put_many(",
                  "storage.put_if_absent(", ").compare_and_set(", ").put("):
         assert call not in src, call
+
+
+def test_lifecycle_rows_name_their_writer(store):
+    out = create(store, scope={"repos": ["r"]})
+    assert pl._load(store, "proj-a", "", out.candidate_id).value["prov"] == {"writer": "pl-proj-a"}
+    assert pl.reject_candidate(W(store), project="proj-a", candidate_id=out.candidate_id,
+                               approver=COORD, reason="no").ok
+    assert pl._load(store, "proj-a", "", out.candidate_id).value["prov"] == {"writer": "pl-proj-a"}

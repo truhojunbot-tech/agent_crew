@@ -364,9 +364,12 @@ class MemoryWriter:
             raise MemoryWriteRefused("KEY_OUTSIDE_PREFIX", repr(record.key))
         if record.layer not in self.layers or record.layer not in LAYERS:
             raise MemoryWriteRefused("LAYER_NOT_ALLOWED", repr(record.layer))
+        # A record must name its writer: a missing ``prov`` or ``prov.writer``
+        # is refused like a foreign one (#1154 G1).
         prov = record.value.get("prov") if isinstance(record.value, dict) else None
-        if isinstance(prov, dict) and "writer" in prov and not self._owns_writer(prov["writer"]):
-            raise MemoryWriteRefused("WRITER_MISMATCH", repr(prov["writer"]))
+        writer = prov.get("writer") if isinstance(prov, dict) else None
+        if not self._owns_writer(writer):
+            raise MemoryWriteRefused("WRITER_MISMATCH", repr(writer))
 
     def _owns_writer(self, writer) -> bool:
         # A dotted sub-id (``athena.backfill``) names a component of ``athena``;
