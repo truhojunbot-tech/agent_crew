@@ -72,6 +72,9 @@ def test_startup_migrates_legacy_generation_zero_and_resolves_collisions(tmp_pat
         MemoryScope(fleet="f", project="p"), version=2,
     ))
 
+    # Model a database created by the old build, before migration markers.
+    with sqlite3.connect(path) as db:
+        db.execute("DROP TABLE adr001_migrations")
     SQLiteMemoryStorage(str(path))
 
     with sqlite3.connect(path) as db:

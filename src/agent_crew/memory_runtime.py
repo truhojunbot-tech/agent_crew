@@ -415,7 +415,9 @@ class SQLiteMemoryStorage:
             db.execute("CREATE INDEX IF NOT EXISTS idx_adr001_shadow_project_pr "
                        "ON adr001_memory(COALESCE(json_extract(scope,'$.project'),''), "
                        "json_extract(value,'$.pr_number'), created DESC)")
-            self._migrate_legacy_generation_zero(db)
+            db.execute("CREATE TABLE IF NOT EXISTS adr001_migrations (name TEXT PRIMARY KEY)")
+            self._run_migration_once(db, "generation_zero_v1",
+                                     self._migrate_legacy_generation_zero)
             self._revision_columns = {"superseded_by", "invalidated_at"} <= {
                 row[1] for row in db.execute("PRAGMA table_info(adr001_memory)")}
             db.commit()
@@ -467,6 +469,23 @@ class SQLiteMemoryStorage:
                     "invalidated_at", "superseded_at", "superseded")):
                     return True
             return False
+
+    @staticmethod
+    def _run_migration_once(db: sqlite3.Connection, name: str, migrate) -> None:
+        """Commit a migration and its shared marker atomically.
+
+        The fast path only reads the tiny metadata table. Recheck under the
+        writer lock so concurrent crew starts cannot both run the migration.
+        The caller commits; closing an uncommitted connection rolls back.
+        """
+        query = "SELECT 1 FROM adr001_migrations WHERE name=?"
+        if db.execute(query, (name,)).fetchone():
+            return
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute(query, (name,)).fetchone():
+            return
+        migrate(db)
+        db.execute("INSERT INTO adr001_migrations(name) VALUES (?)", (name,))
 
     @staticmethod
     def _migrate_legacy_generation_zero(db: sqlite3.Connection) -> None:

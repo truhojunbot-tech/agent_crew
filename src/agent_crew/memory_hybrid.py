@@ -123,7 +123,7 @@ def ensure_index_schema(db: sqlite3.Connection) -> None:
     db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS adr001_fts USING fts5(layer,key,body)")
     db.execute("CREATE TABLE IF NOT EXISTS adr001_vec "
                "(rowid INTEGER PRIMARY KEY, model_id TEXT, content_sha TEXT, vec BLOB)")
-    db.executescript("""
+    trigger_script = """
       CREATE TRIGGER IF NOT EXISTS adr001_no_legacy_flags_bi
         BEFORE INSERT ON adr001_memory WHEN
           json_type(new.value,'$.superseded_at') IS NOT NULL OR
@@ -144,7 +144,15 @@ def ensure_index_schema(db: sqlite3.Connection) -> None:
         AFTER UPDATE OF superseded_by,invalidated_at ON adr001_memory BEGIN
         DELETE FROM adr001_vec WHERE rowid=new.rowid;
       END;
-    """)
+    """
+    # executescript implicitly commits: execute complete trigger definitions
+    # individually to keep backfill and its completion marker atomic.
+    statement = ""
+    for line in trigger_script.splitlines(keepends=True):
+        statement += line
+        if sqlite3.complete_statement(statement):
+            db.execute(statement)
+            statement = ""
     count = db.execute("SELECT count(*) FROM adr001_memory").fetchone()[0]
     indexed = db.execute("SELECT count(*) FROM adr001_fts").fetchone()[0]
     if fresh or triggers_changed or count != indexed:
@@ -152,8 +160,8 @@ def ensure_index_schema(db: sqlite3.Connection) -> None:
         db.execute("INSERT INTO adr001_fts(rowid,layer,key,body) "
                    "SELECT m.rowid,m.layer,m.key," + _body_sql("m") + " FROM adr001_memory m")
     if triggers_changed:
-        # executescript commits before it runs. Keep the old triggers until
-        # the rebuild starts, then swap them in that same transaction. A
+        # Keep the old triggers until the rebuild starts, then swap them
+        # in that same transaction. A
         # rollback leaves both the old body and old trigger definition, so
         # the next initializer retries the rebuild.
         db.execute("DROP TRIGGER IF EXISTS adr001_fts_ai")
@@ -250,7 +258,7 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
 
     def __init__(self, path: str, *, embedder: Optional[Callable] = None):
         super().__init__(path, busy_timeout_seconds=30.0)
-        self.backfill()
+        self.backfill(startup=True)
         self.embedder = embedder if embedder is not None else configured_embedder()
         self.model_id = str(getattr(self.embedder, "model_id", "")) if self.embedder else ""
         self.fallback_count = 0
@@ -266,9 +274,16 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
                 marker.set()
             self.fallback_count += 1
 
-    def backfill(self) -> None:
+    def backfill(self, *, startup: bool = False) -> None:
         with closing(sqlite3.connect(self.path, timeout=30.0)) as db:
-            ensure_index_schema(db)
+            if startup:
+                # Bump this marker when a future schema/backfill change needs
+                # to run on already provisioned databases.
+                self._run_migration_once(db, "hybrid_index_v1", ensure_index_schema)
+            else:
+                # Explicit maintenance may still repair/rebuild the indexes.
+                db.execute("BEGIN IMMEDIATE")
+                ensure_index_schema(db)
             db.commit()
         self._revision_columns = True
 
