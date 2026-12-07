@@ -97,9 +97,10 @@ def test_legacy_json_flags_migrate_once_and_supersedes_links_same_scope(tmp_path
                           (json.dumps({"project": "other"}),)).fetchone()[0] is None
     assert "invalidated=3" in caplog.text and "superseded=2" in caplog.text
     assert "sd:old" not in keys(query(store))
+    caplog.clear()
     with caplog.at_level("INFO"):
         HybridMemoryStorage(str(path))
-    assert "invalidated=0" in caplog.text and "superseded=0" in caplog.text
+    assert "memory hybrid legacy migration" not in caplog.text
 
 
 def test_hybrid_rejects_new_legacy_json_flags(store):

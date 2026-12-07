@@ -3229,7 +3229,6 @@ def create_app(
         if ranked_db and os.path.isfile(os.path.expanduser(ranked_db)):
             try:
                 _ranked_memory = HybridMemoryStorage(os.path.expanduser(ranked_db))
-                backup_daily(_ranked_memory.path)
             except (OSError, ValueError, sqlite3.Error) as exc:
                 logger.warning("hybrid memory unavailable: %s", exc)
                 _ranked_startup_fallback_count += 1
@@ -3638,6 +3637,14 @@ def create_app(
         except Exception:
             logger.exception("outbox replay at startup failed — rows remain recoverable")
         background_tasks: list[asyncio.Task] = []
+        if _ranked_memory is not None:
+            async def memory_backup():
+                try:
+                    await asyncio.to_thread(backup_daily, _ranked_memory.path)
+                except (OSError, sqlite3.Error):
+                    logger.exception("hybrid memory backup failed")
+            # A daily full-file backup must not delay binding the listener.
+            background_tasks.append(asyncio.create_task(memory_backup()))
         if _dispatcher_enabled:
             _requeue_orphans()
             background_tasks.append(asyncio.create_task(_dispatcher_loop()))
