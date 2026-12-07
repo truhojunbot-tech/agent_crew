@@ -440,6 +440,27 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
                 logger.warning("memory embed failed rowid=%s: %s", rowid, exc)
         return max(0, len(missing) - attempted)
 
+    @staticmethod
+    def _rank_expression(db: sqlite3.Connection, candidates: list[dict], query: str,
+                         terms: list[str], expression: str) -> tuple[str, float]:
+        """Layer-bound MATCH for ranking candidates, and the bm25 layer weight.
+
+        Same bound as ``_candidates``: intersect the candidates' layers first
+        (layer weight 0.0) where #1111's check proves that keeps the 0.2
+        weighted order, else NOT out checkpoints. A NOT'ed or 0-weighted
+        phrase adds nothing to a returned row's bm25, so scores are unchanged.
+        """
+        layers = sorted({row["layer"] for row in candidates})
+        fts = db.execute("SELECT sql FROM sqlite_master WHERE name=?", ("adr001_fts",)).fetchone()
+        if set(layers) <= set(CANDIDATE_LAYERS) and all(
+                _layer_first_fts_safe(fts[0] if fts else None, layer, query, terms)
+                for layer in layers):
+            return ("layer:(" + " OR ".join(f'"{layer}"' for layer in layers) +
+                    ") AND (" + expression + ")"), 0.0
+        if "checkpoint" not in layers:
+            return "(" + expression + ') NOT layer:"checkpoint"', 0.2
+        return expression, 0.2
+
     def _rank_middle(self, candidates: list[dict], query: str) -> tuple[list[dict], bool]:
         import re
 
@@ -451,14 +472,19 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
         with closing(sqlite3.connect(Path(self.path).resolve().as_uri() + "?mode=ro", uri=True)) as db:
             if terms:
                 expression = " OR ".join('"' + term.replace('"', '') + '"' for term in terms)
-                # Score only the candidates (#1160): bm25 is per row, so the
-                # rowid bound keeps their relative order.
-                for rowid, score in db.execute(
-                        "SELECT rowid,bm25(adr001_fts,0.2,10,1) FROM adr001_fts "
-                        "WHERE adr001_fts MATCH ? AND rowid IN (SELECT value FROM json_each(?)) "
-                        "ORDER BY 2", (expression, json.dumps(sorted(ids)))):
-                    if rowid in ids:
-                        bm25[rowid] = len(bm25) + 1
+                expression, layer_weight = self._rank_expression(db, candidates, query, terms,
+                                                                 expression)
+                # One MATCH cursor, no rowid bound (#1160). With a rowid IN or
+                # '=' constraint FTS5 runs xFilter once per rowid and bm25
+                # re-walks every phrase doclist per cursor: seconds on the
+                # live checkpoint postings. bm25 is per row over table-wide
+                # statistics, so filtering to the candidates here keeps their
+                # relative order.
+                scored = [(score, rowid) for rowid, score in db.execute(
+                    "SELECT rowid,bm25(adr001_fts,?,10,1) FROM adr001_fts WHERE adr001_fts MATCH ?",
+                    (layer_weight, expression)) if rowid in ids]
+                for _, rowid in sorted(scored):
+                    bm25[rowid] = len(bm25) + 1
             vectors = db.execute("SELECT rowid,model_id,content_sha,vec FROM adr001_vec WHERE "
                                  "rowid IN (" + ",".join("?" for _ in ids) + ")", list(ids)).fetchall()
             bodies = {rowid: body for rowid, body in db.execute(
