@@ -275,6 +275,9 @@ def test_owner_supersede_lookup_is_layer_bound(big, monkeypatch):
 # MemoryStorage.retrieve(scope, ...): they take a request/query object and
 # have no layer dimension. The list only shrinks.
 ALLOWLIST = {
+    ("memory_runtime.py", "_retrieve_layers", "storage"):
+        "legacy MemoryStorage adapters without layers= (Alfred owner batch); "
+        "SQLiteMemoryStorage takes the layer-bound branch, callers filter layer",
     ("memory.py", "shadow_retrieve", "provider"):
         "MemoryProvider.retrieve(MemoryRequest); memory_types carries the layers",
     ("context_pack.py", "plan_pack", "p"):
@@ -330,3 +333,53 @@ def test_guard_catches_the_old_shape(tmp_path, monkeypatch):
     monkeypatch.setitem(globals(), "SRC", bad)
     assert {(f, fn, recv) for f, fn, recv, _ in _unbounded_retrieve_calls()} == {
         ("x.py", "f", "storage")}
+
+
+# -- review r0 P1: legacy MemoryStorage adapters without ``layers=`` -----------
+
+class LegacyOwnerBatch:
+    """The signature of Alfred's ExistingOwnerMemoryBatch.retrieve (9c2627f1):
+    no ``layers`` keyword. Backed by a real SQLite store for its records."""
+    def __init__(self, inner):
+        self.inner = inner
+        self.written = []
+
+    def retrieve(self, scope, query="", exact_key=""):
+        return self.inner.retrieve(scope, query=query, exact_key=exact_key)
+
+    def put(self, record):
+        self.written.append(record)
+        self.inner.put(record)
+
+
+class StagedCapture:
+    """Alfred's _StagedCapture: forwards every keyword unchanged."""
+    def __init__(self, storage):
+        self.storage = storage
+
+    def retrieve(self, *args, **kwargs):
+        return self.storage.retrieve(*args, **kwargs)
+
+    def put(self, record):
+        self.storage.put(record)
+
+
+def test_owner_correction_through_legacy_adapter(mixed):
+    prior = mr.owner_statement_key(PROJECT, "telegram", "42", "2")
+    legacy = LegacyOwnerBatch(mixed)
+    record = _owner(StagedCapture(legacy), "5", "Thursday", supersedes=[prior])
+    assert record.layer == "authoritative" and legacy.written == [record]
+    with pytest.raises(ValueError, match="superseded owner message is absent"):
+        _owner(StagedCapture(legacy), "6", "Saturday", supersedes=["not-owner"])
+
+
+def test_live_readers_through_legacy_adapter(mixed, monkeypatch):
+    monkeypatch.setenv("AGENT_CREW_ADR001_MEMORY_ENABLED", "1")
+    legacy = StagedCapture(LegacyOwnerBatch(mixed))
+    assert reconstruct_context(legacy, "implementer", "t", SCOPE) == \
+        reconstruct_context(mixed, "implementer", "t", SCOPE)
+    assert dispatch_memory_block(legacy, "implementer", "t", SCOPE)[0] == \
+        dispatch_memory_block(mixed, "implementer", "t", SCOPE)[0]
+    request = MemoryRequest(project=PROJECT, task_id="t", retrieval_query="precondition")
+    assert RuntimeMemoryProvider(legacy).retrieve(request).items == \
+        RuntimeMemoryProvider(DuckStorage(mixed)).retrieve(request).items
