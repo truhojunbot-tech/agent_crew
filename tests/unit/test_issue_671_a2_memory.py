@@ -46,7 +46,7 @@ def query(store, project="alfred", *, fleet="", text="signal"):
 
 
 def test_r1_second_connection_supersession_is_not_served(store):
-    put(store, "sd:old", layer="authoritative", value={"text": "signal", "kind": "standing_decision"})
+    put(store, "sd:old", layer="decision", value={"text": "signal", "kind": "standing_decision"})
     with sqlite3.connect(store.path) as db:
         db.execute("BEGIN IMMEDIATE")
         db.execute("INSERT INTO adr001_memory(layer,key,value,scope,version,created) "

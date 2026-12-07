@@ -1,0 +1,265 @@
+"""render_head and the candidate path are bounded by a layer predicate (#1160).
+
+The live memory DB holds ~80k checkpoint rows. Before #1160 the standing
+decision query had no layer predicate and ran json_extract on every row in
+scope (1.4-2.9 s warm against the 300 ms budget), so retrieve_ranked fell
+back with "head exceeded retrieval budget" and alfred's decision_rule_gate
+resolved no rule.
+
+The cost checks count SQLite VM progress callbacks, not wall time, so they
+are deterministic; the wall-time check is the 300 ms ADR-001 budget itself.
+Each cost check is paired with a negative control that strips the bounding
+predicate from the executed SQL and shows the same check then fails.
+"""
+import json
+import sqlite3
+import time
+from contextlib import closing, contextmanager
+
+import pytest
+
+from agent_crew import memory_hybrid
+from agent_crew.memory_hybrid import CANDIDATE_LAYERS, LATENCY_BUDGET_SECONDS, HybridMemoryStorage
+from agent_crew.memory_runtime import LAYERS, MemoryRecord, MemoryScope
+
+CHECKPOINT_ROWS = 80_000
+SCOPE = MemoryScope(project="alfred")
+LAYER_INDEX = "USING INDEX sqlite_autoindex_adr001_memory_1 (layer=?)"
+ROWID_LOOKUP = "USING INTEGER PRIMARY KEY (rowid=?)"
+#: Progress callbacks fire every PROGRESS_STEP VM instructions. Measured on
+#: this fixture: the bounded head costs 0 callbacks and a bounded retrieve
+#: 10-11; without the layer bounds the head costs ~2,000 and a retrieve ~10,000.
+#: The counts are deterministic for a fixed fixture, unlike wall time.
+PROGRESS_STEP = 1000
+BOUNDED_STEPS = 50
+UNBOUNDED_STEPS = 1000
+
+STANDING = [{"kind": "standing_decision", "verb": f"verb-{i}", "subject": "deploy",
+             "source_message_id": str(i), "text": f"standing rule {i}"} for i in range(6)]
+
+
+def _put(store, layer, key, value, scope=SCOPE):
+    store.put(MemoryRecord(layer, key, value, scope))
+
+
+def _seed_signal_rows(store):
+    for i, value in enumerate(STANDING):
+        _put(store, "decision", f"standing:{i}", value)
+    _put(store, "procedural", "owner_principle:review", {"text": "independent review signal"})
+    _put(store, "procedural", "principle:by-kind", {"kind": "owner_principle", "text": "by kind"})
+    _put(store, "procedural", "procedure:not-a-principle", {"text": "ordinary procedure signal"})
+    _put(store, "episodic", "episode:a", {"text": "signal episode"})
+    _put(store, "failure_pattern", "failure:a", {"text": "signal failure"})
+    _put(store, "authoritative", "owner:a", {"text": "signal authority"})
+
+
+@pytest.fixture(scope="module")
+def big_store(tmp_path_factory):
+    """80k checkpoint rows with large JSON values, plus a few head rows."""
+    path = str(tmp_path_factory.mktemp("m1160") / "memory.db")
+    store = HybridMemoryStorage(path)
+    payload = "checkpoint signal rule decision " + "x" * 1000
+    scope = json.dumps({"project": "alfred", "task_id": "t"})
+    with sqlite3.connect(path) as db:
+        db.executemany(
+            "INSERT INTO adr001_memory(layer,key,value,scope,version,created) VALUES(?,?,?,?,?,?)",
+            (("checkpoint", f"cp:{i}", json.dumps({"kind": "checkpoint", "n": i, "text": payload}),
+              scope, 1, float(i)) for i in range(CHECKPOINT_ROWS)))
+    _seed_signal_rows(store)
+    return store
+
+
+class _Proxy:
+    """sqlite3.Connection stand-in that can rewrite SQL and records it."""
+
+    def __init__(self, db, rewrite, seen):
+        self._db, self._rewrite, self._seen = db, rewrite, seen
+
+    def execute(self, sql, params=()):
+        sql, params = self._rewrite(sql, params)
+        self._seen.append((sql, params))
+        return self._db.execute(sql, params)
+
+    def __getattr__(self, name):
+        return getattr(self._db, name)
+
+
+@contextmanager
+def _instrumented(monkeypatch, rewrite=lambda sql, params: (sql, params)):
+    """Count VM progress steps and record SQL across every connection opened."""
+    real = sqlite3.connect
+    state = {"steps": 0, "seen": []}
+
+    def tick():
+        state["steps"] += 1
+        return 0
+
+    def connect(*args, **kwargs):
+        db = real(*args, **kwargs)
+        db.set_progress_handler(tick, PROGRESS_STEP)
+        return _Proxy(db, rewrite, state["seen"])
+
+    monkeypatch.setattr(memory_hybrid.sqlite3, "connect", connect)
+    try:
+        yield state
+    finally:
+        monkeypatch.setattr(memory_hybrid.sqlite3, "connect", real)
+
+
+def _strip_standing_layer(sql, params):
+    return sql.replace(" AND m.layer='decision'", ""), params
+
+
+CANDIDATE_IN = "m.layer IN ('authoritative','decision','episodic','failure_pattern','procedural')"
+RANK_BOUND = " AND rowid IN (SELECT value FROM json_each(?))"
+
+
+def _pre_1160(sql, params):
+    """Replay the pre-#1160 SQL for the whole head/candidate path."""
+    sql, params = _strip_standing_layer(sql, params)
+    sql = sql.replace("+COALESCE(", "COALESCE(").replace(CANDIDATE_IN, "m.layer!='checkpoint'")
+    params = list(params)
+    if RANK_BOUND in sql:
+        sql = sql.replace(RANK_BOUND, "")
+        params.pop()
+    params = [p[1:-len(') NOT layer:"checkpoint"')]
+              if isinstance(p, str) and p.endswith(') NOT layer:"checkpoint"') else p
+              for p in params]
+    return sql, params
+
+
+def _plans(path, seen):
+    """EXPLAIN QUERY PLAN of every recorded read of adr001_memory."""
+    plans = []
+    with sqlite3.connect(path) as db:
+        for sql, params in seen:
+            if sql.lstrip().upper().startswith("SELECT") and "adr001_memory" in sql:
+                detail = [row[3] for row in db.execute("EXPLAIN QUERY PLAN " + sql, params)]
+                plans.append((sql, detail))
+    return plans
+
+
+def _memory_access(detail):
+    return [line for line in detail if line.startswith(("SEARCH m ", "SCAN m", "SEARCH adr001_memory",
+                                                        "SCAN adr001_memory"))]
+
+
+# ── F1: a large non-decision row set must not slow the head ────────────────
+
+
+def _timed(fn):
+    started = time.perf_counter()
+    fn()
+    return time.perf_counter() - started
+
+
+def test_render_head_is_under_budget_and_layer_indexed_on_80k_checkpoints(big_store, monkeypatch):
+    big_store.render_head("alfred")  # warm the page cache, as the live store is
+    best = min(_timed(lambda: big_store.render_head("alfred")) for _ in range(3))
+    assert best < LATENCY_BUDGET_SECONDS, f"render_head took {best * 1000:.0f} ms"
+    # Wall time alone does not prove the bound on a fast host: the plan and
+    # the VM step count do, and both fail without the layer predicate.
+    with _instrumented(monkeypatch) as state:
+        big_store.render_head("alfred")
+    plans = _plans(big_store.path, state["seen"])
+    assert len(plans) == 2
+    for sql, detail in plans:
+        assert _memory_access(detail) == ["SEARCH m " + LAYER_INDEX], (sql, detail)
+    assert state["steps"] < BOUNDED_STEPS, state["steps"]
+
+
+def test_negative_control_head_without_layer_predicate_scans_checkpoints(big_store, monkeypatch):
+    """The two checks above fail once the standing query loses its layer."""
+    with _instrumented(monkeypatch, _strip_standing_layer) as state:
+        big_store.render_head("alfred")
+    standing = [detail for sql, detail in _plans(big_store.path, state["seen"])
+                if "standing_decision" in sql]
+    assert standing and "SEARCH m " + LAYER_INDEX not in _memory_access(standing[0])
+    assert state["steps"] > UNBOUNDED_STEPS, state["steps"]
+
+
+# ── F3: every head / candidate read of adr001_memory is bounded ────────────
+
+
+class _Embedder:
+    model_id = "test-model"
+
+    def __call__(self, text):
+        return [1.0, 0.5]
+
+
+@pytest.mark.parametrize("query", ["signal rule", "decision pattern signal", ""])
+def test_retrieve_ranked_reads_are_layer_or_rowid_bounded(big_store, monkeypatch, query):
+    store = HybridMemoryStorage.__new__(HybridMemoryStorage)
+    store.__dict__.update(big_store.__dict__)
+    store.embedder, store.model_id = _Embedder(), _Embedder.model_id
+    with _instrumented(monkeypatch) as state:
+        result = store.retrieve_ranked(SCOPE, query, "implementer", 20, 20000)
+    assert result["mode"] != "fallback"
+    plans = _plans(big_store.path, state["seen"])
+    assert plans
+    for sql, detail in plans:
+        access = _memory_access(detail)
+        assert access and all(line.endswith((LAYER_INDEX, ROWID_LOOKUP)) for line in access), (
+            sql, detail)
+    # FTS reads are not in the plans above; the step count bounds them too.
+    # Unbounded, the FTS walk alone visits every checkpoint posting.
+    assert state["steps"] < BOUNDED_STEPS, state["steps"]
+
+
+def test_negative_control_pre_1160_retrieve_walks_checkpoints(big_store, monkeypatch):
+    """The same step check fails on the pre-#1160 queries."""
+    monkeypatch.setattr(memory_hybrid, "_layer_first_fts_safe", lambda *args: False)
+    with _instrumented(monkeypatch, _pre_1160) as state:
+        big_store.retrieve_ranked(SCOPE, "signal rule", "implementer", 20, 20000)
+    assert not any(CANDIDATE_IN in sql or RANK_BOUND in sql for sql, _ in state["seen"])
+    assert state["steps"] > UNBOUNDED_STEPS, state["steps"]
+
+
+def test_candidate_layer_literal_matches_layers(big_store, monkeypatch):
+    assert set(CANDIDATE_LAYERS) == LAYERS - {"checkpoint"}
+    literal = "m.layer IN (" + ",".join(f"'{layer}'" for layer in CANDIDATE_LAYERS) + ")"
+    with _instrumented(monkeypatch) as state:
+        with closing(memory_hybrid.sqlite3.connect(big_store.path)) as db:
+            rows = big_store._candidates(db, SCOPE, "")
+    assert any(literal in sql for sql, _ in state["seen"])
+    assert {row["layer"] for row in rows} == set(CANDIDATE_LAYERS)
+
+
+# ── F4: same head as before; F2: the layer contract ────────────────────────
+
+
+
+
+def test_head_parity_with_pre_1160_queries(tmp_path, monkeypatch):
+    store = HybridMemoryStorage(str(tmp_path / "memory.db"))
+    _seed_signal_rows(store)
+    fleet = MemoryScope(project="", fleet="fleet")
+    _put(store, "procedural", "owner_principle:fleet", {"text": "fleet rule"}, fleet)
+    _put(store, "decision", "standing:fleet", {**STANDING[0], "verb": "aaa"}, fleet)
+    _put(store, "decision", "standing:other-project", STANDING[1], MemoryScope(project="other"))
+    _put(store, "checkpoint", "cp:1", {"kind": "checkpoint", "text": "noise"})
+    _put(store, "decision", "decision:not-standing", {"kind": "plain", "text": "x"})
+
+    head = store.render_head("alfred", "fleet")
+    with _instrumented(monkeypatch, _pre_1160):
+        legacy = store.render_head("alfred", "fleet")
+    assert head == legacy
+    keys = [row["key"] for row in head["records"] + head["standing_overflow"]]
+    assert keys == ["owner_principle:fleet", "owner_principle:review", "principle:by-kind",
+                    "standing:fleet", *[f"standing:{i}" for i in range(6)]]
+
+
+@pytest.mark.parametrize("layer", sorted(LAYERS - {"decision"}))
+def test_standing_decision_outside_decision_layer_is_not_in_head(tmp_path, layer):
+    """Contract: render_head serves standing decisions from layer='decision' only.
+
+    alfred owner_channel.write_standing_decision, the only writer, uses that
+    layer. A row written elsewhere is not a standing decision to the head.
+    """
+    store = HybridMemoryStorage(str(tmp_path / "memory.db"))
+    _put(store, "decision", "standing:served", STANDING[0])
+    _put(store, layer, "standing:elsewhere", STANDING[1])
+    head = store.render_head("alfred")
+    keys = [row["key"] for row in head["records"] + head["standing_overflow"]]
+    assert keys == ["standing:served"]
