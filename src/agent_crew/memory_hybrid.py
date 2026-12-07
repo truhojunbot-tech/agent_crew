@@ -18,8 +18,8 @@ from typing import Callable, Optional
 
 from .memory_runtime import (
     MemoryRecord, MemoryScope, MemoryStorage, SQLiteMemoryStorage,
-    _logical_revision_key, _scope_from_json, _retrieval_rank,
-    procedural_row_servable, procedural_servable_sql,
+    LAYERS, _layer_first_fts_safe, _logical_revision_key, _scope_from_json,
+    _retrieval_rank, procedural_row_servable, procedural_servable_sql,
 )
 
 logger = logging.getLogger(__name__)
@@ -36,6 +36,11 @@ RRF_K = 60
 HEAD_PRINCIPLE_BYTES = 3600
 HEAD_STANDING_BYTES = 2000
 MIDDLE_CANDIDATE_LIMIT = 96
+#: Every layer but ``checkpoint`` (#1160). The SQL spells the same set as a
+#: literal IN list so the (layer,key,scope) index serves the candidate reads;
+#: ``m.layer!='checkpoint'`` could not, and walked every checkpoint row.
+CANDIDATE_LAYERS = tuple(sorted(LAYERS - {"checkpoint"}))
+_CANDIDATE_LAYER_MATCH = "layer:(" + " OR ".join(f'"{layer}"' for layer in CANDIDATE_LAYERS) + ")"
 
 
 class RetrievalBudgetExceeded(TimeoutError):
@@ -180,9 +185,15 @@ def _effective_sql(alias: str = "m") -> str:
 
 
 def _scope_sql(scope: MemoryScope) -> tuple[str, list]:
-    """A fleet ancestor and a project's fleet-less rows both apply (R27)."""
-    project = ("(COALESCE(json_extract(m.scope,'$.project'),'')=? OR "
-               "(COALESCE(json_extract(m.scope,'$.project'),'')='' AND "
+    """A fleet ancestor and a project's fleet-less rows both apply (R27).
+
+    The unary ``+`` keeps the shadow writer's project expression indexes out
+    of these plans (#1160). Their two-branch OR scan reads every row of the
+    project, checkpoints included; hybrid readers are bounded by a layer
+    predicate or a rowid list instead.
+    """
+    project = ("(+COALESCE(json_extract(m.scope,'$.project'),'')=? OR "
+               "(+COALESCE(json_extract(m.scope,'$.project'),'')='' AND "
                "COALESCE(json_extract(m.scope,'$.fleet'),'')<>''))")
     clauses = [project,
                "(COALESCE(json_extract(m.scope,'$.fleet'),'')='' OR "
@@ -310,16 +321,31 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
                     query: str = "") -> list[dict]:
         clause, params = _scope_sql(scope)
         prefix = "SELECT m.rowid FROM adr001_memory m "
-        clause = "m.layer!='checkpoint' AND " + clause
+        # #1160: must equal CANDIDATE_LAYERS (pinned by a test); a literal so
+        # the layer index can serve it.
+        clause = ("m.layer IN ('authoritative','decision','episodic','failure_pattern',"
+                  "'procedural') AND " + clause)
         terms = re.findall(r"[\w]+", query)[:12]
         rows = []
         if terms:
             expression = " OR ".join('"' + term + '"' for term in terms)
+            fts = db.execute("SELECT sql FROM sqlite_master WHERE name=?", ("adr001_fts",)).fetchone()
+            # Keep checkpoint postings out of the FTS walk (#1160). Intersecting
+            # with the candidate layers first is the cheap form; it zeroes the
+            # layer column, so it runs only where that provably keeps the bm25
+            # order (#1111). Otherwise NOT drops checkpoint rows from the walk
+            # without scoring them: a NOT'ed phrase never hits a returned row.
+            layer_first = all(_layer_first_fts_safe(fts[0] if fts else None, layer, query, terms)
+                              for layer in CANDIDATE_LAYERS)
+            if layer_first:
+                expression = _CANDIDATE_LAYER_MATCH + " AND (" + expression + ")"
+            else:
+                expression = "(" + expression + ') NOT layer:"checkpoint"'
             rows = db.execute(
                 prefix + "JOIN adr001_fts ON adr001_fts.rowid=m.rowid WHERE " +
-                clause + " AND " + _effective_sql() +
-                " AND adr001_fts MATCH ? ORDER BY bm25(adr001_fts) "
-                "LIMIT ?", [*params, expression, MIDDLE_CANDIDATE_LIMIT],
+                clause + " AND " + _effective_sql() + " AND adr001_fts MATCH ? ORDER BY " +
+                ("bm25(adr001_fts,0.0,1.0,1.0)" if layer_first else "bm25(adr001_fts)") +
+                " LIMIT ?", [*params, expression, MIDDLE_CANDIDATE_LIMIT],
             ).fetchall()
         if len(rows) < MIDDLE_CANDIDATE_LIMIT:
             seen = {row[0] for row in rows}
@@ -353,8 +379,13 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
                 prefix + " AND m.layer='procedural' AND "
                 "(m.key LIKE 'owner_principle:%' OR json_extract(m.value,'$.kind')='owner_principle') "
                 "ORDER BY m.key", params)])
+            # Standing decisions live in layer='decision' only: its one writer
+            # (alfred owner_channel.write_standing_decision) puts them there.
+            # Without the layer the kind test ran json_extract on every row in
+            # scope, checkpoints included (#1160).
             standing = [_row_record(row) for row in db.execute(
-                prefix + " AND json_extract(m.value,'$.kind')='standing_decision' "
+                prefix + " AND m.layer='decision' AND "
+                "json_extract(m.value,'$.kind')='standing_decision' "
                 "ORDER BY json_extract(m.value,'$.verb'),json_extract(m.value,'$.subject'),"
                 "json_extract(m.value,'$.source_message_id')", params)]
         head, overflow, seen = [], [], set()
@@ -420,9 +451,12 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
         with closing(sqlite3.connect(Path(self.path).resolve().as_uri() + "?mode=ro", uri=True)) as db:
             if terms:
                 expression = " OR ".join('"' + term.replace('"', '') + '"' for term in terms)
+                # Score only the candidates (#1160): bm25 is per row, so the
+                # rowid bound keeps their relative order.
                 for rowid, score in db.execute(
                         "SELECT rowid,bm25(adr001_fts,0.2,10,1) FROM adr001_fts "
-                        "WHERE adr001_fts MATCH ? ORDER BY 2", (expression,)):
+                        "WHERE adr001_fts MATCH ? AND rowid IN (SELECT value FROM json_each(?)) "
+                        "ORDER BY 2", (expression, json.dumps(sorted(ids)))):
                     if rowid in ids:
                         bm25[rowid] = len(bm25) + 1
             vectors = db.execute("SELECT rowid,model_id,content_sha,vec FROM adr001_vec WHERE "

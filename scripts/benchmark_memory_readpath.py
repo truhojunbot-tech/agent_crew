@@ -7,6 +7,7 @@ or writes. "first" is the first observed run, not a guaranteed OS-cold cache.
 """
 import argparse
 import json
+import re
 import sqlite3
 import statistics
 import sys
@@ -17,6 +18,9 @@ from unittest.mock import patch
 
 from agent_crew.memory_hybrid import HybridMemoryStorage
 from agent_crew.memory_runtime import MemoryScope, SQLiteMemoryStorage
+
+
+_NOT_CHECKPOINT = ') NOT layer:"checkpoint"'
 
 
 class Capture:
@@ -31,6 +35,9 @@ class Capture:
     def fetchall(self):
         return []
 
+    def fetchone(self):
+        return None
+
     def __iter__(self):
         return iter(self.columns)
 
@@ -42,7 +49,8 @@ def queries(path, project, term, columns):
     scope = MemoryScope(project=project)
     capture = Capture()
     HybridMemoryStorage.__new__(HybridMemoryStorage)._candidates(capture, scope, term)
-    hybrid = capture.statements
+    # Only the ranked reads; _candidates also looks up the FTS DDL (#1160).
+    hybrid = [(sql, params) for sql, params in capture.statements if "adr001_memory" in sql]
     runtime = Capture(columns)
     with patch("agent_crew.memory_runtime.sqlite3.connect", return_value=runtime):
         SQLiteMemoryStorage.existing(str(path)).retrieve(scope, layers={"failure_pattern"})
@@ -51,8 +59,12 @@ def queries(path, project, term, columns):
     result = []
     for name, (sql, params) in zip(("fts", "recent"), hybrid):
         old = sql.replace("SELECT m.rowid FROM", "SELECT m.rowid,m.layer,m.key,m.value,m.scope,m.version,m.created FROM")
-        old = old.replace("m.layer!='checkpoint' AND ", "")
-        result.append((name, (old, params), (sql, params), True))
+        # Before = no layer bound, no NOT in the MATCH, project index usable.
+        old = re.sub(r"m\.layer IN \([^)]*\) AND ", "", old).replace("+COALESCE(", "COALESCE(")
+        old_params = [value[1:-len(_NOT_CHECKPOINT)]
+                      if isinstance(value, str) and value.endswith(_NOT_CHECKPOINT) else value
+                      for value in params]
+        result.append((name, (old, old_params), (sql, params), True))
     sql, params = failure
     result.insert(1, ("failure_pattern",
                      (sql.replace("layer IN (?) AND ", ""), params[1:]), failure, False))
