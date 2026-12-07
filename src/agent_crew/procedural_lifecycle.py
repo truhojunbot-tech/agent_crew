@@ -212,7 +212,7 @@ def _scope(project: str, fleet: str) -> MemoryScope:
 def _rows(storage, project: str, fleet: str, exact_key: str = "") -> list:
     storage = _require_storage(storage)
     records = storage.retrieve(_scope(project, fleet), exact_key=exact_key,
-                               include_inactive_procedures=True)
+                               include_inactive_procedures=True, layers={LAYER})
     # Strict project and fleet equality: a fleet ancestor or another project's
     # row is never a candidate of this project.
     return [CandidateRow(r.key, r.scope.project, r.version, r.value) for r in records
@@ -607,7 +607,7 @@ def active_rows(storage, *, project: str, fleet: str = "") -> list:
     Each row is re-checked with the shared validator, so a row that is not
     servable is skipped here even if a storage backend let it through.
     """
-    records = _require_storage(storage).retrieve(_scope(project, fleet))
+    records = _require_storage(storage).retrieve(_scope(project, fleet), layers={LAYER})
     return [CandidateRow(r.key, r.scope.project, r.version, r.value) for r in records
             if r.layer == LAYER and r.scope.project == project and r.scope.fleet == fleet
             and r.value.get("kind") == PROCEDURE_CANDIDATE_KIND

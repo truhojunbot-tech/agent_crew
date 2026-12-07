@@ -266,8 +266,8 @@ def test_shadow_query_uses_same_ranker_as_regular_provider_branch(tmp_path):
     storage = _query_storage(tmp_path)
 
     class OtherStorage:
-        def retrieve(self, scope, query="", exact_key=""):
-            return storage.retrieve(scope, query=query, exact_key=exact_key)
+        def retrieve(self, scope, query="", exact_key="", *, layers=None):
+            return storage.retrieve(scope, query=query, exact_key=exact_key, layers=layers)
 
     request = MemoryRequest(project="agent_crew", memory_types=("episodic",),
                             limit=2, retrieval_query="solar battery")
@@ -346,7 +346,7 @@ def test_runtime_returns_new_layers_and_drops_projectless_decision(tmp_path):
 
 def test_runtime_drops_foreign_decision_from_provider():
     class UnscopedStorage:
-        def retrieve(self, scope, query="", exact_key=""):
+        def retrieve(self, scope, query="", exact_key="", *, layers=None):
             return [MemoryRecord("decision", "foreign", {}, MemoryScope(project="halla")),
                     MemoryRecord("decision", "mine", {}, MemoryScope(project="agent_crew"))]
     result = shadow_retrieve(RuntimeMemoryProvider(UnscopedStorage()),

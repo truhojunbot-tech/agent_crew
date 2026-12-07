@@ -277,6 +277,20 @@ class MemoryStorage(Protocol):
     def has_active_task_decision(self, project: str, task_id: str) -> bool: ...
 
 
+def _retrieve_layers(storage: MemoryStorage, scope: MemoryScope, layers: set[str], *,
+                     query: str = "", exact_key: str = "") -> list[MemoryRecord]:
+    """``retrieve`` bound to ``layers`` where the backend supports it (#1163).
+
+    SQLiteMemoryStorage turns ``layers`` into an indexable ``layer IN (...)``.
+    Other MemoryStorage adapters may predate the keyword (Alfred's owner-channel
+    batch takes only scope, query and exact_key), so they get the legacy call;
+    every caller still filters ``record.layer`` itself.
+    """
+    if isinstance(storage, SQLiteMemoryStorage):
+        return storage.retrieve(scope, query=query, exact_key=exact_key, layers=layers)
+    return storage.retrieve(scope, query=query, exact_key=exact_key)
+
+
 MEMORY_WRITERS_ENV = "AGENT_CREW_MEMORY_WRITERS"
 DEFAULT_MEMORY_WRITERS_PATH = "~/.agent_crew/memory/writers.json"
 
@@ -1129,7 +1143,8 @@ def capture_owner_statement(storage: MemoryStorage, *, project: str,
         raise ValueError("invalid supersedes links")
     scope = MemoryScope(project=project)
     for link in links:
-        prior = [r for r in storage.retrieve(scope, exact_key=link)
+        prior = [r for r in _retrieve_layers(storage, scope, {"authoritative"},
+                                             exact_key=link)
                  if r.layer == "authoritative" and r.scope.project == project
                  and r.value.get("kind") == "owner_statement"]
         if not prior or link == key:
@@ -1174,8 +1189,8 @@ def _scoped_owner_records(storage: MemoryStorage, project: str) -> list[MemoryRe
     if not project:
         raise ValueError("owner project is required")
     from .memory import same_memory_project
-    records = [r for r in storage.retrieve(MemoryScope(project=project),
-                                          layers={"authoritative"})
+    records = [r for r in _retrieve_layers(storage, MemoryScope(project=project),
+                                           {"authoritative"})
                if r.layer == "authoritative" and r.value.get("kind") == "owner_statement"
                and same_memory_project(project, r.scope.project)]
     _validate_owner_records(records, project)
@@ -1257,8 +1272,9 @@ class RuntimeMemoryProvider:
                                     state="error", error_type=type(exc).__name__,
                                     error_message=str(exc), **timing)
         else:
-            records = [record for record in self.storage.retrieve(scope,
-                query=request.retrieval_query) if record.layer in allowed]
+            records = [record for record in _retrieve_layers(self.storage, scope,
+                allowed, query=request.retrieval_query)
+                if record.layer in allowed]
             scoped = [r for r in records if same_memory_project(request.project, r.scope.project)]
             dropped = len(records) - len(scoped)
         items = tuple(MemoryItem(
@@ -1281,11 +1297,14 @@ def reconstruct_context(storage: MemoryStorage, role: str, task_id: str, scope: 
     """Quality-first pack: authoritative refs are always included; no budget trimming."""
     if not memory_enabled(): return {"enabled": False, "records": []}
     live_layers = {"authoritative", "checkpoint", "procedural"}
-    records = [r for r in storage.retrieve(scope, query=f"{role} {task_id}")
-               + storage.retrieve(scope, exact_key=task_id) if r.layer in live_layers]
+    records = [r for r in _retrieve_layers(storage, scope, live_layers,
+                                           query=f"{role} {task_id}")
+               + _retrieve_layers(storage, scope, live_layers, exact_key=task_id)
+               if r.layer in live_layers]
     # Truth and checkpoint state are mandatory quality inputs, independent of
     # lexical relevance or any future economics budget.
-    records += [r for r in storage.retrieve(scope) if r.layer in {"authoritative", "checkpoint"}]
+    mandatory = {"authoritative", "checkpoint"}
+    records += [r for r in _retrieve_layers(storage, scope, mandatory) if r.layer in mandatory]
     unique = {}
     for record in records:
         identity = (record.layer, record.key)
@@ -1311,7 +1330,7 @@ def dispatch_memory_block(storage: MemoryStorage, role: str, task_id: str,
                      and record["scope"]["project"] == scope.project
                      and (record["value"].get("kind") != "owner_statement"
                           or record["key"] in effective_keys)]
-    patterns = [record for record in storage.retrieve(scope)
+    patterns = [record for record in _retrieve_layers(storage, scope, {"failure_pattern"})
                 if record.layer == "failure_pattern" and
                 (record.scope.project == scope.project or
                  (not record.scope.project and bool(record.scope.fleet)))]
