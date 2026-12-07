@@ -1129,7 +1129,8 @@ def capture_owner_statement(storage: MemoryStorage, *, project: str,
         raise ValueError("invalid supersedes links")
     scope = MemoryScope(project=project)
     for link in links:
-        prior = [r for r in storage.retrieve(scope, exact_key=link)
+        prior = [r for r in storage.retrieve(scope, exact_key=link,
+                                             layers={"authoritative"})
                  if r.layer == "authoritative" and r.scope.project == project
                  and r.value.get("kind") == "owner_statement"]
         if not prior or link == key:
@@ -1258,7 +1259,8 @@ class RuntimeMemoryProvider:
                                     error_message=str(exc), **timing)
         else:
             records = [record for record in self.storage.retrieve(scope,
-                query=request.retrieval_query) if record.layer in allowed]
+                query=request.retrieval_query, layers=allowed)
+                if record.layer in allowed]
             scoped = [r for r in records if same_memory_project(request.project, r.scope.project)]
             dropped = len(records) - len(scoped)
         items = tuple(MemoryItem(
@@ -1281,11 +1283,14 @@ def reconstruct_context(storage: MemoryStorage, role: str, task_id: str, scope: 
     """Quality-first pack: authoritative refs are always included; no budget trimming."""
     if not memory_enabled(): return {"enabled": False, "records": []}
     live_layers = {"authoritative", "checkpoint", "procedural"}
-    records = [r for r in storage.retrieve(scope, query=f"{role} {task_id}")
-               + storage.retrieve(scope, exact_key=task_id) if r.layer in live_layers]
+    records = [r for r in storage.retrieve(scope, query=f"{role} {task_id}",
+                                           layers=live_layers)
+               + storage.retrieve(scope, exact_key=task_id, layers=live_layers)
+               if r.layer in live_layers]
     # Truth and checkpoint state are mandatory quality inputs, independent of
     # lexical relevance or any future economics budget.
-    records += [r for r in storage.retrieve(scope) if r.layer in {"authoritative", "checkpoint"}]
+    mandatory = {"authoritative", "checkpoint"}
+    records += [r for r in storage.retrieve(scope, layers=mandatory) if r.layer in mandatory]
     unique = {}
     for record in records:
         identity = (record.layer, record.key)
@@ -1311,7 +1316,7 @@ def dispatch_memory_block(storage: MemoryStorage, role: str, task_id: str,
                      and record["scope"]["project"] == scope.project
                      and (record["value"].get("kind") != "owner_statement"
                           or record["key"] in effective_keys)]
-    patterns = [record for record in storage.retrieve(scope)
+    patterns = [record for record in storage.retrieve(scope, layers={"failure_pattern"})
                 if record.layer == "failure_pattern" and
                 (record.scope.project == scope.project or
                  (not record.scope.project and bool(record.scope.fleet)))]
