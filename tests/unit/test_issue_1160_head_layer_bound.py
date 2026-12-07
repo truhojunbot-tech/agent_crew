@@ -111,17 +111,12 @@ def _strip_standing_layer(sql, params):
 
 
 CANDIDATE_IN = "m.layer IN ('authoritative','decision','episodic','failure_pattern','procedural')"
-RANK_BOUND = " AND rowid IN (SELECT value FROM json_each(?))"
 
 
 def _pre_1160(sql, params):
     """Replay the pre-#1160 SQL for the whole head/candidate path."""
     sql, params = _strip_standing_layer(sql, params)
     sql = sql.replace("+COALESCE(", "COALESCE(").replace(CANDIDATE_IN, "m.layer!='checkpoint'")
-    params = list(params)
-    if RANK_BOUND in sql:
-        sql = sql.replace(RANK_BOUND, "")
-        params.pop()
     params = [p[1:-len(') NOT layer:"checkpoint"')]
               if isinstance(p, str) and p.endswith(') NOT layer:"checkpoint"') else p
               for p in params]
@@ -212,7 +207,8 @@ def test_negative_control_pre_1160_retrieve_walks_checkpoints(big_store, monkeyp
     monkeypatch.setattr(memory_hybrid, "_layer_first_fts_safe", lambda *args: False)
     with _instrumented(monkeypatch, _pre_1160) as state:
         big_store.retrieve_ranked(SCOPE, "signal rule", "implementer", 20, 20000)
-    assert not any(CANDIDATE_IN in sql or RANK_BOUND in sql for sql, _ in state["seen"])
+    assert not any(CANDIDATE_IN in sql or "NOT layer:" in str(params)
+                   for sql, params in state["seen"])
     assert state["steps"] > UNBOUNDED_STEPS, state["steps"]
 
 
