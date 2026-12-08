@@ -20,7 +20,7 @@ _TRIGGERS = (
     "adr001_no_legacy_flags_bi", "adr001_no_legacy_flags_bu",
     "adr001_fts_ai", "adr001_fts_au", "adr001_fts_ad",
     "adr001_fts_effectiveness_au",
-    "adr001_vec_gloss_ad", "adr001_vec_gloss_effectiveness_au",
+    "adr001_vec_gloss_ad", "adr001_vec_gloss_au", "adr001_vec_gloss_effectiveness_au",
 )
 
 

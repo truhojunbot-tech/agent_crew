@@ -87,8 +87,7 @@ _FTS_AU_SQL = ("CREATE TRIGGER IF NOT EXISTS adr001_fts_au AFTER UPDATE OF value
                "ON adr001_memory BEGIN DELETE FROM adr001_fts WHERE rowid=old.rowid; "
                "INSERT INTO adr001_fts(rowid,layer,key,body) "
                f"VALUES(new.rowid,new.layer,new.key,{_body_sql('new')}); "
-               "DELETE FROM adr001_vec WHERE rowid=new.rowid; "
-               "DELETE FROM adr001_vec_gloss WHERE rowid=new.rowid; END;")
+               "DELETE FROM adr001_vec WHERE rowid=new.rowid; END;")
 
 
 def _trigger_definition_changed(db: sqlite3.Connection, name: str, expected: str) -> bool:
@@ -155,8 +154,6 @@ def ensure_index_schema(db: sqlite3.Connection) -> None:
     db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS adr001_fts USING fts5(layer,key,body)")
     db.execute("CREATE TABLE IF NOT EXISTS adr001_vec "
                "(rowid INTEGER PRIMARY KEY, model_id TEXT, content_sha TEXT, vec BLOB)")
-    db.execute("CREATE TABLE IF NOT EXISTS adr001_vec_gloss "
-               "(rowid INTEGER PRIMARY KEY, model_id TEXT, content_sha TEXT, vec BLOB)")
     # Execute literal DDL individually: executescript would implicitly commit.
     db.execute("""CREATE TRIGGER IF NOT EXISTS adr001_no_legacy_flags_bi
         BEFORE INSERT ON adr001_memory WHEN
@@ -178,16 +175,7 @@ def ensure_index_schema(db: sqlite3.Connection) -> None:
         AFTER UPDATE OF superseded_by,invalidated_at ON adr001_memory BEGIN
         DELETE FROM adr001_vec WHERE rowid=new.rowid;
       END;""")
-    # Separate triggers: IF NOT EXISTS never rewrites the two above on a
-    # store provisioned before the gloss table existed.
-    db.execute("""CREATE TRIGGER IF NOT EXISTS adr001_vec_gloss_ad
-        AFTER DELETE ON adr001_memory BEGIN
-        DELETE FROM adr001_vec_gloss WHERE rowid=old.rowid;
-      END;""")
-    db.execute("""CREATE TRIGGER IF NOT EXISTS adr001_vec_gloss_effectiveness_au
-        AFTER UPDATE OF superseded_by,invalidated_at ON adr001_memory BEGIN
-        DELETE FROM adr001_vec_gloss WHERE rowid=new.rowid;
-      END;""")
+    ensure_gloss_schema(db)
     count = db.execute("SELECT count(*) FROM adr001_memory").fetchone()[0]
     indexed = db.execute("SELECT count(*) FROM adr001_fts").fetchone()[0]
     if fresh or triggers_changed or count != indexed:
@@ -205,6 +193,30 @@ def ensure_index_schema(db: sqlite3.Connection) -> None:
         db.execute("DROP TRIGGER IF EXISTS adr001_fts_au")
         db.execute(_FTS_AI_SQL)
         db.execute(_FTS_AU_SQL)
+
+
+def ensure_gloss_schema(db: sqlite3.Connection) -> None:
+    """Gloss vector table and its own triggers (#741); DDL only, no scan.
+
+    Separate from ensure_index_schema so a store already migrated by
+    hybrid_index_v1 gains it without that migration's full-table passes, and
+    separate triggers so the FTS trigger definitions stay unchanged: a changed
+    one rebuilds the whole FTS index (> 9.5 min on the 4.4 GB live store).
+    """
+    db.execute("CREATE TABLE IF NOT EXISTS adr001_vec_gloss "
+               "(rowid INTEGER PRIMARY KEY, model_id TEXT, content_sha TEXT, vec BLOB)")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS adr001_vec_gloss_ad
+        AFTER DELETE ON adr001_memory BEGIN
+        DELETE FROM adr001_vec_gloss WHERE rowid=old.rowid;
+      END;""")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS adr001_vec_gloss_au
+        AFTER UPDATE OF value ON adr001_memory BEGIN
+        DELETE FROM adr001_vec_gloss WHERE rowid=new.rowid;
+      END;""")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS adr001_vec_gloss_effectiveness_au
+        AFTER UPDATE OF superseded_by,invalidated_at ON adr001_memory BEGIN
+        DELETE FROM adr001_vec_gloss WHERE rowid=new.rowid;
+      END;""")
 
 
 def _effective_sql(alias: str = "m") -> str:
@@ -402,9 +414,11 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
         with closing(sqlite3.connect(self.path, timeout=30.0)) as db:
             if startup:
                 # Bump this marker when a future schema/backfill change needs
-                # to run on already provisioned databases. v2: gloss vector
-                # table and triggers (#741).
-                self._run_migration_once(db, "hybrid_index_v2", ensure_index_schema)
+                # to run on already provisioned databases.
+                self._run_migration_once(db, "hybrid_index_v1", ensure_index_schema)
+                if db.in_transaction:
+                    db.commit()
+                self._run_migration_once(db, "hybrid_vec_gloss_v1", ensure_gloss_schema)
             else:
                 # Explicit maintenance may still repair/rebuild the indexes.
                 db.execute("BEGIN IMMEDIATE")

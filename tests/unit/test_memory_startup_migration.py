@@ -158,7 +158,7 @@ def test_hybrid_migration_failure_is_atomic(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="after hybrid backfill"):
         memory_hybrid.HybridMemoryStorage(str(path))
     with sqlite3.connect(path) as db:
-        assert db.execute("SELECT 1 FROM adr001_migrations WHERE name='hybrid_index_v2'").fetchone() is None
+        assert db.execute("SELECT 1 FROM adr001_migrations WHERE name='hybrid_index_v1'").fetchone() is None
         assert db.execute("SELECT 1 FROM sqlite_master WHERE name='adr001_fts'").fetchone() is None
         assert "invalidated_at" not in {r[1] for r in db.execute("PRAGMA table_info(adr001_memory)")}
     monkeypatch.setattr(memory_hybrid, "ensure_index_schema", ensure)

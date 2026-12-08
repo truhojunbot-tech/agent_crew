@@ -114,25 +114,36 @@ def test_writer_put_many_embeds(tmp_path):
         assert db.execute("SELECT count(*) FROM adr001_vec").fetchone()[0] == 3
 
 
-def test_v1_store_gains_gloss_table_once(tmp_path):
-    """A store migrated by hybrid_index_v1 (pre-gloss) runs v2 exactly once."""
+def test_v1_store_gains_gloss_table_without_index_rerun(tmp_path, monkeypatch):
+    """A store provisioned before the gloss table gets it from a DDL-only
+    migration: ensure_index_schema (full scans, FTS rebuild) does not rerun."""
     path = tmp_path / "m.db"
     HybridMemoryStorage(str(path))
     with sqlite3.connect(path) as db:
         db.execute("DROP TABLE adr001_vec_gloss")
-        db.execute("DROP TRIGGER adr001_vec_gloss_ad")
-        db.execute("DROP TRIGGER adr001_vec_gloss_effectiveness_au")
-        db.execute("UPDATE adr001_migrations SET name='hybrid_index_v1' "
-                   "WHERE name='hybrid_index_v2'")
+        for name in ("adr001_vec_gloss_ad", "adr001_vec_gloss_au",
+                     "adr001_vec_gloss_effectiveness_au"):
+            db.execute(f"DROP TRIGGER {name}")
+        db.execute("DELETE FROM adr001_migrations WHERE name='hybrid_vec_gloss_v1'")
+
+    def rerun(_db):
+        raise AssertionError("hybrid_index_v1 must not rerun")
+    monkeypatch.setattr(memory_hybrid, "ensure_index_schema", rerun)
     store = HybridMemoryStorage(str(path), embedder=StubEmbedder())
     store.put(MemoryRecord("authoritative", "a", {"text": "x", "gloss_en": "y"},
                            MemoryScope(project="p")))
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT count(*) FROM adr001_vec_gloss").fetchone()[0] == 1
-        assert db.execute("SELECT count(*) FROM adr001_migrations "
-                          "WHERE name='hybrid_index_v2'").fetchone()[0] == 1
-        db.execute("DELETE FROM adr001_memory")
+        assert {r[0] for r in db.execute("SELECT name FROM adr001_migrations")} >= {
+            "hybrid_index_v1", "hybrid_vec_gloss_v1"}
+        db.execute("UPDATE adr001_memory SET value=json_object('text','z','gloss_en','w')")
         assert db.execute("SELECT count(*) FROM adr001_vec_gloss").fetchone()[0] == 0
+
+
+def test_fts_trigger_definitions_unchanged_from_main():
+    """Changing either FTS trigger rebuilds the whole FTS index at startup."""
+    assert memory_hybrid._FTS_AU_SQL.endswith("DELETE FROM adr001_vec WHERE rowid=new.rowid; END;")
+    assert "vec_gloss" not in memory_hybrid._FTS_AU_SQL + memory_hybrid._FTS_AI_SQL
 
 
 def test_real_e5_is_l2_normalized_with_one_thread():
