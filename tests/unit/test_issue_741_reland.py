@@ -1,5 +1,7 @@
 """#741 re-land: ORT thread pin, /health vector readback, v1-store upgrade."""
+import os
 import sqlite3
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -23,6 +25,8 @@ class StubEmbedder:
 
 def _fake_ort(monkeypatch):
     captured = {}
+    # The real pin writes os.environ, which monkeypatch would not restore.
+    monkeypatch.setattr(memory_hybrid, "pin_native_thread_pools", lambda: None)
 
     class Session:
         def __init__(self, _path, sess_options=None, providers=None):
@@ -197,3 +201,51 @@ def test_backfill_script_uses_local_onnx_without_endpoint(tmp_path, monkeypatch,
     out = json.loads(capsys.readouterr().out)
     assert out["model_id"] == "e5-local" and out["written"] == 1 and out["remaining"] == 0
     assert "rows_per_s" in out and "wall_s" in out
+
+
+_THREAD_PROBE = """
+import os, sys
+sys.path.insert(0, sys.argv[1])
+from agent_crew import memory_hybrid
+memory_hybrid.pin_native_thread_pools()
+import numpy
+numpy.ones((64, 64)) @ numpy.ones((64, 64))
+print(len(os.listdir('/proc/self/task')))
+"""
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/task"), reason="needs /proc")
+def test_embedder_process_threads_pinned_before_numpy_import():
+    """numpy's OpenBLAS starts one thread per core on import; the ORT pin alone
+    left an embedder process at 16 OS threads on the 16-core host (#741)."""
+    src = os.path.join(os.path.dirname(memory_hybrid.__file__), os.pardir)
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS",
+                        "AGENT_CREW_MEMORY_ONNX_THREADS")}
+    # conftest points HOME at a tmp dir; numpy may live in the real user site.
+    import pwd
+    import site
+    env.setdefault("PYTHONUSERBASE", site.USER_BASE if os.path.isdir(site.USER_BASE)
+                   else os.path.join(pwd.getpwuid(os.getuid()).pw_dir, ".local"))
+    out = subprocess.run([sys.executable, "-c", _THREAD_PROBE, os.path.abspath(src)],
+                         env=env, capture_output=True, text=True, timeout=60, check=True)
+    assert int(out.stdout.strip()) <= 8
+
+
+def test_pin_native_thread_pools_keeps_explicit_setting(monkeypatch):
+    monkeypatch.setenv("OPENBLAS_NUM_THREADS", "3")
+    monkeypatch.setenv("MKL_NUM_THREADS", "5")
+    monkeypatch.setenv("OMP_NUM_THREADS", "")
+    monkeypatch.delenv("OMP_NUM_THREADS")
+    monkeypatch.setenv("AGENT_CREW_MEMORY_ONNX_THREADS", "2")
+    memory_hybrid.pin_native_thread_pools()
+    assert os.environ["OPENBLAS_NUM_THREADS"] == "3"
+    assert os.environ["OMP_NUM_THREADS"] == "2"
+
+
+def test_onnx_embedder_pins_native_pools(monkeypatch):
+    calls = []
+    _fake_ort(monkeypatch)
+    monkeypatch.setattr(memory_hybrid, "pin_native_thread_pools", lambda: calls.append(1))
+    OnnxMiniLMEmbedder("model", "tokens", "e5")
+    assert calls == [1]
