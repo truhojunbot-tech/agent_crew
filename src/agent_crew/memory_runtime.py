@@ -77,6 +77,10 @@ RECEIPT_NOT_EFFECTIVE = "RECEIPT_NOT_EFFECTIVE"
 #: add a receipt where the current head had none, outside the lifecycle.
 RECEIPT_IMMUTABLE = "RECEIPT_IMMUTABLE"
 RECEIPT_LIFECYCLE_ONLY = "RECEIPT_LIFECYCLE_ONLY"
+#: #1170 typed CAS/recheck refusal: the target is missing, superseded,
+#: invalidated, or its effective head version differs from expected. Surfaced
+#: as ``False`` to ``compare_and_set`` callers.
+EFFECTIVE_HEAD_MISMATCH = "EFFECTIVE_HEAD_MISMATCH"
 RECEIPT_CONTRACT = "agent_crew.adoption_receipt/v1"
 
 #: Fields a receipt carries, exactly. ``adopted_at`` is the lifecycle's clock,
@@ -458,11 +462,28 @@ class MemoryWriteRefused(ValueError):
     ``reason`` is one of UNKNOWN_WRITER, REGISTRY_UNAVAILABLE, SCOPE_MISMATCH,
     KEY_OUTSIDE_PREFIX, LAYER_NOT_ALLOWED or WRITER_MISMATCH; the storage adds
     the #716 adoption receipt rules RECEIPT_IMMUTABLE and RECEIPT_LIFECYCLE_ONLY
-    (generic writes) and RECEIPT_INVALID (the lifecycle's own entry).
+    (generic writes), RECEIPT_INVALID (the lifecycle's own entry), and the #1170
+    effective-head guard EFFECTIVE_HEAD_MISMATCH.
     """
     def __init__(self, reason: str, detail: str = ""):
         super().__init__(f"{reason}: {detail}" if detail else reason)
         self.reason = reason
+
+
+class EffectiveHeadMismatch(MemoryWriteRefused):
+    """A CAS/recheck target is missing, superseded, invalidated or stale (#1170)."""
+
+    def __init__(self, detail: str = ""):
+        super().__init__(EFFECTIVE_HEAD_MISMATCH, detail)
+
+
+def _value_retired(value) -> bool:
+    """Whether a stored JSON value carries a legacy retirement flag."""
+    if not isinstance(value, dict):
+        return False
+    return (value.get("invalidated_at") not in (None, False, "")
+            or value.get("superseded_at") not in (None, False, "")
+            or bool(value.get("superseded")))
 
 
 def _load_writer_entry(writer_id: str) -> tuple[str, tuple[str, ...], frozenset[str]]:
@@ -836,16 +857,103 @@ class SQLiteMemoryStorage:
             if row[1] in seen:
                 raise ValueError("memory revision cycle")
             seen.add(row[1])
+            if _logical_revision_key(row[5]) != key:
+                return row
             successor = db.execute("SELECT rowid,key,value,version,scope,superseded_by "
                                    "FROM adr001_memory WHERE layer=? AND key=? "
                                    "AND json_extract(scope,'$.project')=?",
                                    (layer, row[5], project)).fetchone()
             if successor is None:
                 raise ValueError("memory revision target missing")
-            if _logical_revision_key(successor[1]) != key:
-                return row
             row = successor
         return row
+
+    @staticmethod
+    def _resolve_effective_head(
+        db: sqlite3.Connection,
+        layer: str,
+        key: str,
+        scope: MemoryScope,
+        expected_version: int,
+        *,
+        columns: Optional[set[str]] = None,
+    ) -> tuple[int, str, dict, int]:
+        """Resolve (layer, logical key, scope) to its effective head row (#1170).
+
+        Follows ``key@v...`` revisions via ``_revision_head`` and enforces the
+        same effectiveness predicate as the readers: exact scope match,
+        ``superseded_by IS NULL``, ``invalidated_at IS NULL``, none of the JSON
+        retirement flags ``$.invalidated_at`` / ``$.superseded_at`` /
+        ``$.superseded``, and ``version == expected_version``. Raises
+        :class:`EffectiveHeadMismatch` (``EFFECTIVE_HEAD_MISMATCH``) otherwise.
+        """
+        if columns is None:
+            columns = {row[1] for row in db.execute("PRAGMA table_info(adr001_memory)")}
+        has_superseded = "superseded_by" in columns
+        has_invalidated = "invalidated_at" in columns
+        logical_key = _logical_revision_key(key)
+        canonical_scope = _canonical_scope_json(scope)
+
+        if has_superseded:
+            head = SQLiteMemoryStorage._revision_head(
+                db, layer, logical_key, scope.project, canonical_scope,
+                revision_columns=True,
+            )
+            if head is None:
+                # A project-wide revision (e.g. put_many_shadow) can place the
+                # effective key@v... head in a newer scope than the original key.
+                rev_prefix = logical_key + "@v"
+                for candidate in db.execute(
+                    "SELECT rowid,key,value,version,scope,superseded_by "
+                    "FROM adr001_memory WHERE layer=? AND key>=? AND key<? "
+                    "AND scope=? AND superseded_by IS NULL "
+                    "ORDER BY version DESC, created DESC",
+                    (layer, rev_prefix, rev_prefix + "\uffff", canonical_scope),
+                ):
+                    if _logical_revision_key(candidate[1]) == logical_key:
+                        head = candidate
+                        break
+        else:
+            head = SQLiteMemoryStorage._revision_head(
+                db, layer, key, scope.project, canonical_scope,
+                revision_columns=False,
+            )
+
+        if head is None:
+            raise EffectiveHeadMismatch(f"{layer}:{key}: no effective head")
+
+        head_rowid, head_key, raw_value, head_version, head_scope, head_superseded_by = head
+
+        if key != logical_key and head_key != key:
+            raise EffectiveHeadMismatch(
+                f"{layer}:{key}: named revision is not the effective head {head_key!r}")
+
+        if head_scope != canonical_scope:
+            raise EffectiveHeadMismatch(f"{layer}:{key}: effective head scope mismatch")
+
+        if has_superseded and head_superseded_by is not None:
+            raise EffectiveHeadMismatch(
+                f"{layer}:{key}: row is superseded by {head_superseded_by!r}")
+
+        if has_invalidated:
+            inv = db.execute(
+                "SELECT invalidated_at FROM adr001_memory "
+                "WHERE layer=? AND key=? AND scope=?",
+                (layer, head_key, head_scope),
+            ).fetchone()
+            if inv is None or inv[0] is not None:
+                raise EffectiveHeadMismatch(f"{layer}:{key}: row is invalidated")
+
+        value = json.loads(raw_value)
+        if _value_retired(value):
+            raise EffectiveHeadMismatch(f"{layer}:{key}: row value is retired")
+
+        if head_version != expected_version:
+            raise EffectiveHeadMismatch(
+                f"{layer}:{key}: expected version {expected_version}, "
+                f"effective head is {head_version}")
+
+        return head_rowid, head_key, value, head_version
 
     @staticmethod
     def _append_revision(db: sqlite3.Connection, record: MemoryRecord,
@@ -1214,21 +1322,33 @@ class SQLiteMemoryStorage:
     def _compare_and_set(self, writes, rule) -> bool:
         """`compare_and_set` with the receipt ``rule`` checked against each prior row.
 
+        Every read and update resolves the effective logical row via
+        ``_resolve_effective_head`` inside the same ``BEGIN IMMEDIATE``
+        transaction (#1170). Superseded, invalidated, missing or stale targets
+        raise ``EffectiveHeadMismatch`` (``EFFECTIVE_HEAD_MISMATCH``), which
+        rolls back the transaction and surfaces as ``False`` to callers.
+
         A callable ``writes`` gets ``read(record, expected_version)`` for the
-        stored prior values under the lock and may return None to give up.
+        effective stored prior values under the lock and may return None to
+        give up.
         """
         if not callable(writes) and not writes:
             return True
-        with closing(sqlite3.connect(self.path, timeout=5.0)) as db:
+        with closing(sqlite3.connect(self.path, timeout=self._busy_timeout_seconds)) as db:
             db.execute("BEGIN IMMEDIATE")
+            columns = {row[1] for row in db.execute("PRAGMA table_info(adr001_memory)")}
+            has_superseded = "superseded_by" in columns
+            has_invalidated = "invalidated_at" in columns
 
             def read(record: MemoryRecord, expected: int):
-                row = db.execute(
-                    "SELECT value FROM adr001_memory "
-                    "WHERE layer=? AND key=? AND scope=? AND version=?",
-                    (record.layer, record.key, _canonical_scope_json(record.scope),
-                     expected)).fetchone()
-                return None if row is None else json.loads(row[0])
+                try:
+                    _rowid, _key, value, _version = self._resolve_effective_head(
+                        db, record.layer, record.key, record.scope, expected,
+                        columns=columns,
+                    )
+                except EffectiveHeadMismatch:
+                    return None
+                return value
 
             try:
                 if callable(writes):
@@ -1236,23 +1356,32 @@ class SQLiteMemoryStorage:
                     if writes is None:
                         db.rollback()
                         return False
+                where = "WHERE rowid=? AND version=?"
+                if has_superseded:
+                    where += " AND superseded_by IS NULL"
+                if has_invalidated:
+                    where += " AND invalidated_at IS NULL"
                 for record, expected in writes:
                     if record.layer not in LAYERS:
                         raise ValueError("unknown memory layer")
-                    prior = read(record, expected)
-                    if prior is None:
-                        db.rollback()
-                        return False
+                    head_rowid, _head_key, prior, _head_version = (
+                        self._resolve_effective_head(
+                            db, record.layer, record.key, record.scope, expected,
+                            columns=columns,
+                        )
+                    )
                     rule(prior, record)
                     changed = db.execute(
-                        "UPDATE adr001_memory SET value=?,version=?,created=? "
-                        "WHERE layer=? AND key=? AND scope=? AND version=?",
+                        f"UPDATE adr001_memory SET value=?,version=?,created=? {where}",
                         (json.dumps(record.value), record.version, time.time(),
-                         record.layer, record.key, _canonical_scope_json(record.scope),
-                         expected)).rowcount
+                         head_rowid, expected),
+                    ).rowcount
                     if changed != 1:
-                        db.rollback()
-                        return False
+                        raise EffectiveHeadMismatch(
+                            f"{record.layer}:{record.key}: effective head changed concurrently")
+            except EffectiveHeadMismatch:
+                db.rollback()
+                return False
             except BaseException:
                 db.rollback()
                 raise

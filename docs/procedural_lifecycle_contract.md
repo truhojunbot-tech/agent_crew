@@ -98,7 +98,10 @@ as evidence. They are not copied.
   `promote_candidate` (adoption, plus deprecation of a superseded row in the
   same transaction). It is not a method of `MemoryWriter` and no public write
   API has a flag or keyword that reaches it. Under the write lock it re-reads
-  the stored prior rows; the lifecycle checks the prior row is the candidate it
+  the **effective logical heads** (`SQLiteMemoryStorage._resolve_effective_head`,
+  #1170 — following `key@v…` revisions and refusing superseded, invalidated or
+  stale targets with `EFFECTIVE_HEAD_MISMATCH` surfaced as `False`, updating by
+  effective head `rowid`); the lifecycle checks the prior row is the candidate it
   validated (candidate state, no receipt, approver qualified for its origin)
   and the superseded row is unchanged, then samples `_clock`. The storage
   rule (`_lifecycle_write_rule`) then requires: adoption only from a stored

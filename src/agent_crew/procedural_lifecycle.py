@@ -30,8 +30,9 @@ from typing import Optional
 
 from . import procedural_memory as pm
 from .memory_runtime import (
-    PROCEDURE_CANDIDATE_KIND, RECEIPT_CONTRACT, RECEIPT_IMMUTABLE, RECEIPT_INVALID,
-    RECEIPT_LIFECYCLE_ONLY, RECEIPT_MISSING, RECEIPT_NOT_EFFECTIVE, MemoryRecord, MemoryScope, MemoryWriter, ProcedureHeldOut,
+    EFFECTIVE_HEAD_MISMATCH, PROCEDURE_CANDIDATE_KIND, RECEIPT_CONTRACT, RECEIPT_IMMUTABLE,
+    RECEIPT_INVALID, RECEIPT_LIFECYCLE_ONLY, RECEIPT_MISSING, RECEIPT_NOT_EFFECTIVE,
+    MemoryRecord, MemoryScope, MemoryWriter, ProcedureHeldOut,
     SQLiteMemoryStorage, _lifecycle_compare_and_set, procedural_row_servable,
     procedure_hold_reason, procedure_sha256, servable_procedure, validated_adoption_receipt,
 )
@@ -478,7 +479,8 @@ def promote_candidate(writer: MemoryWriter, *, project: str, candidate_id: str, 
 
     def transition(read) -> Optional[list]:
         # Called under the write lock, inside the transaction that commits it:
-        # re-check the stored rows, then sample the adoption time.
+        # re-check the effective logical heads (#1170 — refuses superseded,
+        # invalidated or stale rows), then sample the adoption time.
         prior = read(_record(project, fleet, row.key, {}, row.version), row.version)
         prior_life = (prior or {}).get("lifecycle")
         if (prior != row.value or not isinstance(prior_life, dict)
@@ -487,9 +489,11 @@ def promote_candidate(writer: MemoryWriter, *, project: str, candidate_id: str, 
                 or approver_reasons(approver, project=project,
                                     origin=str(prior_life.get("origin") or ""))):
             return None
-        if target is not None and read(_record(project, fleet, target.key, {}, target.version),
-                                       target.version) != target.value:
-            return None
+        if target is not None:
+            target_prior = read(_record(project, fleet, target.key, {}, target.version),
+                                target.version)
+            if target_prior != target.value:
+                return None
         t = stamped["at"] = _clock()
         procedure = pm.promote(
             lesson, approved_by=approver.identity, validation=validation,
