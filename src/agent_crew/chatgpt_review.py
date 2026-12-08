@@ -46,7 +46,10 @@ from typing import Callable, List, Optional
 
 from agent_crew import github as _github
 from agent_crew.protocol import TaskRequest, TaskResult
-from agent_crew.queue import TERMINAL_TASK_STATUSES, AdmissionRefused, TaskQueue
+from agent_crew.queue import (
+    TERMINAL_TASK_STATUSES, AdmissionRefused, TaskQueue,
+    is_sqlite_locked_error, retry_on_sqlite_lock,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -453,21 +456,37 @@ def dispatch_chatgpt_review(
 
     thread_repo, thread_number = thread
     try:
-        queue.record_dispatch(
+        retry_on_sqlite_lock(
+            queue.record_dispatch,
             task.task_id, channel=DISPATCH_CHANNEL, agent=PROVIDER_NAME,
             target=f"{_github._repo_slug(thread_repo)}#{thread_number}",
             lease_owner=f"chatgpt:{task.task_id}",
             # The orphan-lease reaper ends the row timed_out if this
             # reconciler never runs again; it never approves.
-            lease_seconds=timeout_seconds() + poll_seconds(), ts=now)
+            lease_seconds=timeout_seconds() + poll_seconds(), ts=now,
+            raise_on_locked=True, raise_on_error=True)
     except AdmissionRefused as exc:
         logger.warning("chatgpt_review: dispatch refused for %s — %s", task.task_id, exc)
         return ChatGPTOutcome(task.task_id, "admission_refused", str(exc))
-    queue.record_attribution(
-        task_id=task.task_id, project=task.project or "", agent=PROVIDER_NAME,
-        role="reviewer", task_type="review", worktree_path="", git_branch=task.branch or "",
-        status="in_progress", previous_task_id=str((task.context or {}).get("prev_task_id") or ""),
-        started_at=now)
+    except Exception as exc:
+        logger.exception("chatgpt_review: dispatch record failed for %s", task.task_id)
+        if is_sqlite_locked_error(exc):
+            retry_on_sqlite_lock(queue.requeue, task.task_id, reason="record_dispatch_locked")
+            return ChatGPTOutcome(task.task_id, "record_dispatch_locked", str(exc)[:200])
+        return _end(queue, task, "failed", "dispatch_record_failed", str(exc)[:200])
+    try:
+        retry_on_sqlite_lock(
+            queue.record_attribution,
+            task_id=task.task_id, project=task.project or "", agent=PROVIDER_NAME,
+            role="reviewer", task_type="review", worktree_path="", git_branch=task.branch or "",
+            status="in_progress", previous_task_id=str((task.context or {}).get("prev_task_id") or ""),
+            started_at=now)
+    except Exception as exc:
+        logger.exception("chatgpt_review: attribution record failed for %s", task.task_id)
+        if is_sqlite_locked_error(exc):
+            retry_on_sqlite_lock(queue.requeue, task.task_id, reason="attribution_unrecorded")
+            return ChatGPTOutcome(task.task_id, "attribution_unrecorded", str(exc)[:200])
+        return _end(queue, task, "failed", "attribution_unrecorded", str(exc)[:200])
     posted = gh.post_comment(thread_repo, thread_number, body)
     if posted is None:
         # The post may still have landed (a timeout after GitHub accepted it),

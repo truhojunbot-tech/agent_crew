@@ -1989,6 +1989,74 @@ def task_expire_stale(project: str, allow_cross_project: bool, base: str, db: st
         click.echo("No stale tasks found.")
 
 
+@task_group.command("repair-attribution")
+@click.argument("task_id")
+@click.option("--project", default="", help="Project name (reads DB from state)")
+@click.option("--allow-cross-project", is_flag=True, help="Allow targeting a different cwd project")
+@click.option("--base", default=_DEFAULT_BASE, show_default=True)
+@click.option("--db", default="", help="SQLite DB path (standalone)")
+@click.option("--dispatch-log", "dispatch_logs", multiple=True,
+              help="Additional dispatcher/server log path(s) to consult for authenticated evidence")
+@click.option("--repo-path", default="",
+              help="Optional local git checkout path for verifying result_commit and repo_url")
+@click.option("--pr-head-commit", "pr_head_commits", multiple=True,
+              help="Verified PR head commit SHA(s) to cross-check against tasks.context.result_commit")
+@click.option("--pr-head-branch", default="",
+              help="Verified PR head branch name to cross-check against tasks.branch")
+@click.option("--fetch-pr-commits", is_flag=True,
+              help="Query GitHub via gh for PR head commits and head branch when pr_number and repo are present")
+@click.option("--dry-run", is_flag=True,
+              help="Prove attribution and print receipt without writing to the database")
+def task_repair_attribution(
+    task_id: str,
+    project: str,
+    allow_cross_project: bool,
+    base: str,
+    db: str,
+    dispatch_logs: tuple[str, ...],
+    repo_path: str,
+    pr_head_commits: tuple[str, ...],
+    pr_head_branch: str,
+    fetch_pr_commits: bool,
+    dry_run: bool,
+):
+    """Rebuild a missing task_attribution row from authenticated evidence (#1179).
+
+    Refuses when any required field cannot be proved or when evidence sources
+    contradict one another. Never overwrites an existing row (idempotent no-op).
+    Writes an ``attribution_repaired`` audit event to ``task_exec_events`` and
+    prints a JSON receipt naming the source of every field.
+    """
+    from agent_crew.attribution_repair import (
+        AttributionRepairRefused,
+        repair_task_attribution,
+    )
+
+    if not db:
+        project = _select_project(base, project, allow_cross_project)
+        state = _read_state(base, project)
+        if state is None:
+            raise click.ClickException(f"project {project!r} not found")
+        db = state["db"]
+
+    q = _writable_queue(db, base=base, project=project) if not dry_run else TaskQueue(db)
+    try:
+        receipt = repair_task_attribution(
+            q,
+            task_id,
+            dispatch_logs=dispatch_logs,
+            repo_path=repo_path or None,
+            pr_head_commits=pr_head_commits or None,
+            pr_head_branch=pr_head_branch or None,
+            fetch_pr_commits=fetch_pr_commits,
+            dry_run=dry_run,
+        )
+    except AttributionRepairRefused as exc:
+        click.echo(json.dumps(exc.receipt, indent=2, sort_keys=True, ensure_ascii=False))
+        raise SystemExit(1) from exc
+    click.echo(json.dumps(receipt, indent=2, sort_keys=True, ensure_ascii=False))
+
+
 @crew.command()
 @click.argument("project")
 @click.option("--base", default=_DEFAULT_BASE, show_default=True)

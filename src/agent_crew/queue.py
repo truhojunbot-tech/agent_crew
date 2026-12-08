@@ -116,6 +116,28 @@ class _TimedConnection(sqlite3.Connection):
         return super().close()
 
 
+def is_sqlite_locked_error(exc: BaseException) -> bool:
+    """True when ``exc`` is SQLite lock contention (database/table locked)."""
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    msg = str(exc).lower()
+    return "database is locked" in msg or "database table is locked" in msg
+
+
+def retry_on_sqlite_lock(
+    fn: Callable, *args, attempts: int = 3, base_delay_s: float = 0.05, **kwargs
+):
+    """Run ``fn(*args, **kwargs)`` with bounded backoff on SQLite lock contention."""
+    max_attempts = max(1, int(attempts))
+    for attempt in range(max_attempts):
+        try:
+            return fn(*args, **kwargs)
+        except sqlite3.OperationalError as exc:
+            if not is_sqlite_locked_error(exc) or attempt == max_attempts - 1:
+                raise
+            time.sleep(base_delay_s * (2 ** attempt))
+
+
 #: Why a task was cancelled, as written into the ``task_exec`` end event and the
 #: receipt's REVOKED note. One vocabulary for both, so the history and the
 #: receipt agree on the cause.
@@ -6365,12 +6387,12 @@ class TaskQueue:
             # a later quota-core report must not rewrite what was known when
             # the task entered the queue.
             try:
-                self._refresh_shadow_after_commit(task_id, outcome)
+                retry_on_sqlite_lock(self._refresh_shadow_after_commit, task_id, outcome)
             except Exception:
                 logger.exception("tokenomics completion shadow refresh failed for %s", task_id)
             if reviewed_for_refresh:
                 try:
-                    self._refresh_shadow_after_commit(reviewed_for_refresh)
+                    retry_on_sqlite_lock(self._refresh_shadow_after_commit, reviewed_for_refresh)
                 except Exception:
                     logger.exception("reviewed task shadow refresh failed for %s",
                                      reviewed_for_refresh)
@@ -7504,6 +7526,7 @@ class TaskQueue:
                         lease_seconds: Optional[float] = None,
                         ts: Optional[float] = None,
                         raise_on_locked: bool = False,
+                        raise_on_error: bool = False,
                         context_patch: Optional[dict] = None) -> Optional[str]:
         """Record that a claimed task was handed to a worker — the P2 DISPATCH point.
 
@@ -7563,11 +7586,13 @@ class TaskQueue:
                 if hasattr(engine, "mint_dispatch_nonce"):
                     try:
                         _updated, nonce = engine.mint_dispatch_nonce(conn, receipt)
-                    except Exception:
+                    except Exception as exc:
                         # A nonce that could not be minted is a dispatch the two
                         # later call sites cannot check. Say so; do not invent one.
                         logger.warning("cea: dispatch nonce mint failed for %s", task_id,
                                        exc_info=True)
+                        if (raise_on_locked and is_sqlite_locked_error(exc)) or raise_on_error:
+                            raise
             cur = conn.execute(
                 "UPDATE tasks SET dispatched_at = ?, dispatch_channel = ?, dispatch_agent = ?,"
                 " dispatch_target = ?, dispatch_attempt = COALESCE(dispatch_attempt, 0) + 1,"
@@ -7607,35 +7632,59 @@ class TaskQueue:
             logger.exception("exec-state: dispatch record failed task_id=%s", task_id)
             with contextlib.suppress(Exception):
                 conn.rollback()
-            # Only the dispatcher has a retry/requeue path for a committed claim.
-            # Pane, HTTP, MCP and cloud callers retain the best-effort handoff.
-            if raise_on_locked and "database is locked" in str(exc).lower():
+            # Only the dispatcher / strict callers have a retry/fail-closed path
+            # for a committed claim. Legacy poll/MCP callers keep best-effort handoff.
+            if (raise_on_locked and is_sqlite_locked_error(exc)) or raise_on_error:
                 raise
         except Exception:
             logger.exception("exec-state: dispatch record failed task_id=%s", task_id)
+            with contextlib.suppress(Exception):
+                conn.rollback()
+            if raise_on_error:
+                raise
         finally:
             conn.close()
         return nonce
 
     def bind_dispatch_target(self, task_id: str, *, target: str,
-                             lease_owner: Optional[str] = None) -> None:
+                             lease_owner: Optional[str] = None,
+                             raise_on_locked: bool = False,
+                             raise_on_error: bool = False) -> None:
         """Name the executor of a dispatch that was already decided.
 
         The DISPATCH gate answers before a subprocess exists, because the nonce
         it mints has to be *in* the prompt that spawns it. So the pid is bound
-        afterwards. Telemetry only: it records who the already-authorised
-        dispatch went to, and it never re-opens the decision.
+        afterwards. Callers that own a retry/fail-closed boundary pass
+        ``raise_on_locked=True, raise_on_error=True``; direct callers still get
+        bounded retry on SQLite lock contention rather than silently losing the pid.
         """
-        conn = self._connect()
+        def _write_once() -> None:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "UPDATE tasks SET dispatch_target = ?, lease_owner = COALESCE(?, lease_owner)"
+                    " WHERE task_id = ?", (target, lease_owner, task_id))
+                conn.commit()
+            except Exception:
+                with contextlib.suppress(Exception):
+                    conn.rollback()
+                raise
+            finally:
+                conn.close()
+
         try:
-            conn.execute(
-                "UPDATE tasks SET dispatch_target = ?, lease_owner = COALESCE(?, lease_owner)"
-                " WHERE task_id = ?", (target, lease_owner, task_id))
-            conn.commit()
+            if raise_on_locked or raise_on_error:
+                _write_once()
+            else:
+                retry_on_sqlite_lock(_write_once)
+        except sqlite3.OperationalError as exc:
+            logger.exception("exec-state: dispatch target bind failed task_id=%s", task_id)
+            if (raise_on_locked and is_sqlite_locked_error(exc)) or raise_on_error:
+                raise
         except Exception:
             logger.exception("exec-state: dispatch target bind failed task_id=%s", task_id)
-        finally:
-            conn.close()
+            if raise_on_error:
+                raise
 
     def start_execution(self, task_id: str, nonce: Optional[str], *,
                         presenter: Optional[str] = None) -> dict:
@@ -7740,27 +7789,23 @@ class TaskQueue:
         subprocess log grew; it is the activity signal used by the idle timer.
         """
         at = time.time() if ts is None else ts
-        conn = self._connect()
+
+        def _write_once() -> None:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "UPDATE tasks SET last_heartbeat_at = ?, last_heartbeat_source = ?"
+                    " WHERE task_id = ? AND status = 'in_progress'",
+                    (at, source, task_id),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
         try:
-            conn.execute(
-                "UPDATE tasks SET last_heartbeat_at = ?, last_heartbeat_source = ?"
-                " WHERE task_id = ? AND status = 'in_progress'",
-                (at, source, task_id),
-            )
-            conn.commit()
+            retry_on_sqlite_lock(_write_once)
         except Exception:
             logger.exception("exec-state: heartbeat record failed task_id=%s", task_id)
-        finally:
-            conn.close()
-
-    def record_exec_event(self, task_id: str, event: str, **fields) -> None:
-        """Append one typed, best-effort instrumentation event for a task."""
-        conn = self._connect()
-        try:
-            self._append_exec_event_on(conn, task_id, event, time.time(), **fields)
-            conn.commit()
-        finally:
-            conn.close()
 
     def get_exec_state(self, task_id: str) -> Optional[dict]:
         """Snapshot columns plus the ordered event history, for GET /tasks/{id}."""
@@ -8005,7 +8050,8 @@ class TaskQueue:
                 (task_id,),
             )
             # G12: the lease ends with the claim; the history keeps both.
-            self._record_end_on(conn, task_id, time.time(), "requeued", posted=False)
+            end_fields = {"reason": reason} if reason else {}
+            self._record_end_on(conn, task_id, time.time(), "requeued", posted=False, **end_fields)
             conn.execute("COMMIT")
         except Exception:
             with contextlib.suppress(Exception):
@@ -8261,7 +8307,8 @@ class TaskQueue:
             conn.close()
 
     def requeue_dispatcher_claim(self, task_id: str, *,
-                                 unstarted_before: Optional[float] = None) -> bool:
+                                 unstarted_before: Optional[float] = None,
+                                 reason: Optional[str] = None) -> bool:
         """Recover a dispatcher claim; optionally require an old, unstarted attempt.
 
         The optional check runs under the same write lock as the requeue so a
@@ -8301,7 +8348,8 @@ class TaskQueue:
                 "AND claim_source = 'dispatcher'",
                 (task_id,),
             )
-            self._record_end_on(conn, task_id, time.time(), "requeued", posted=False)
+            end_fields = {"reason": reason} if reason else {}
+            self._record_end_on(conn, task_id, time.time(), "requeued", posted=False, **end_fields)
             conn.commit()
             return True
         except Exception:
@@ -8446,19 +8494,25 @@ class TaskQueue:
         operator can find a process nobody killed, and failing to write the note
         must not turn into a second incident on the cancel path.
         """
-        conn = self._connect()
+        def _write_once() -> None:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                self._append_exec_event_on(conn, task_id, self.WORKER_ORPHANED_EVENT,
+                                           time.time(), state="ORPHANED", pid=pid,
+                                           reason=reason or None, outcome=outcome or None)
+                conn.execute("COMMIT")
+            except Exception:
+                with contextlib.suppress(Exception):
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
         try:
-            conn.execute("BEGIN IMMEDIATE")
-            self._append_exec_event_on(conn, task_id, self.WORKER_ORPHANED_EVENT,
-                                       time.time(), state="ORPHANED", pid=pid,
-                                       reason=reason or None, outcome=outcome or None)
-            conn.execute("COMMIT")
+            retry_on_sqlite_lock(_write_once)
         except Exception:
             logger.exception("exec-state: orphan record failed task_id=%s pid=%s", task_id, pid)
-            with contextlib.suppress(Exception):
-                conn.execute("ROLLBACK")
-        finally:
-            conn.close()
 
     def record_exec_event(self, task_id: str, event: str, *, at: Optional[float] = None,
                           **fields) -> None:
@@ -8469,18 +8523,25 @@ class TaskQueue:
         and non-raising, like :meth:`record_worker_orphaned`: the note must never
         become a second incident on the path that writes it.
         """
-        conn = self._connect()
+        event_at = time.time() if at is None else float(at)
+
+        def _write_once() -> None:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                self._append_exec_event_on(conn, task_id, event, event_at, **fields)
+                conn.execute("COMMIT")
+            except Exception:
+                with contextlib.suppress(Exception):
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
         try:
-            conn.execute("BEGIN IMMEDIATE")
-            self._append_exec_event_on(conn, task_id, event,
-                                       time.time() if at is None else float(at), **fields)
-            conn.execute("COMMIT")
+            retry_on_sqlite_lock(_write_once)
         except Exception:
             logger.exception("exec-state: %s record failed task_id=%s", event, task_id)
-            with contextlib.suppress(Exception):
-                conn.execute("ROLLBACK")
-        finally:
-            conn.close()
 
     def expire_stale(self, older_than_seconds: float = 600.0, *,
                      on_cancelled: Optional[Callable[[str], None]] = None,
@@ -9312,21 +9373,31 @@ class TaskQueue:
         server-owned column so cancellation never trusts task-supplied context."""
         if ts is None:
             ts = time.time()
-        conn = self._connect()
-        try:
-            cur = conn.execute(
-                "UPDATE tasks SET push_at = ?, dispatch_pane_id = ? "
-                "WHERE task_id = ? AND status = 'in_progress'",
-                (ts, pane_id, task_id),
-            )
-            if cur.rowcount:
-                try:
-                    self._append_exec_event_on(conn, task_id, "pushed", ts)
-                except Exception:
-                    logger.exception("exec-state: push record failed task_id=%s", task_id)
-            conn.commit()
-        finally:
-            conn.close()
+
+        def _write_once() -> None:
+            conn = self._connect()
+            try:
+                cur = conn.execute(
+                    "UPDATE tasks SET push_at = ?, dispatch_pane_id = ? "
+                    "WHERE task_id = ? AND status = 'in_progress'",
+                    (ts, pane_id, task_id),
+                )
+                if cur.rowcount:
+                    try:
+                        self._append_exec_event_on(conn, task_id, "pushed", ts)
+                    except Exception as exc:
+                        logger.exception("exec-state: push record failed task_id=%s", task_id)
+                        if is_sqlite_locked_error(exc):
+                            raise
+                conn.commit()
+            except Exception:
+                with contextlib.suppress(Exception):
+                    conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+        retry_on_sqlite_lock(_write_once)
 
     def _reset_push_at(self, task_id: str) -> None:
         """Force push_at back to 0 (test helper — simulates MCP-dequeued tasks)."""
@@ -9455,7 +9526,9 @@ class TaskQueue:
                 declaration = _normalize_risk_declaration(
                     task_context.get("risk_declaration") if isinstance(task_context, dict) else None
                 )
-            except Exception:
+            except Exception as exc:
+                if is_sqlite_locked_error(exc):
+                    raise
                 # Attribution remains a dispatch receipt if the optional
                 # declaration payload is malformed or cannot be read.
                 logger.exception("risk declaration attribution read failed for %s", task_id)
@@ -9931,27 +10004,31 @@ class TaskQueue:
         receipt_id = self.task_receipt_id(task_id)
         if not receipt_id:
             return None
-        conn = self._connect()
+        def _settle_once() -> Optional[str]:
+            conn = self._connect()
+            try:
+                receipt = _cea_store.current_receipt(conn, receipt_id)
+                state = (receipt or {}).get("state")
+                if state in _cea_store.TERMINAL_STATES:
+                    return state
+                conn.execute("BEGIN IMMEDIATE")
+                self._cea_transition_in_txn(conn, self.cea_engine(), receipt_id,
+                                            "REVOKED", note=note)
+                conn.commit()
+                return ((_cea_store.current_receipt(conn, receipt_id) or {}).get("state"))
+            except Exception:
+                with contextlib.suppress(Exception):
+                    conn.rollback()
+                raise
+            finally:
+                conn.close()
+
         try:
-            receipt = _cea_store.current_receipt(conn, receipt_id)
-            state = (receipt or {}).get("state")
-            if state in _cea_store.TERMINAL_STATES:
-                return state
-            conn.execute("BEGIN IMMEDIATE")
-            self._cea_transition_in_txn(conn, self.cea_engine(), receipt_id,
-                                        "REVOKED", note=note)
-            conn.commit()
-            return ((_cea_store.current_receipt(conn, receipt_id) or {}).get("state"))
+            return retry_on_sqlite_lock(_settle_once)
         except Exception:
             logger.warning("cea: receipt %s for %s could not be settled",
                            receipt_id, task_id, exc_info=True)
-            try:
-                conn.rollback()
-            except Exception:
-                pass
             return None
-        finally:
-            conn.close()
 
     def task_receipt_id(self, task_id: str) -> Optional[str]:
         """The task's §3 authorization receipt id, or None if it has none."""

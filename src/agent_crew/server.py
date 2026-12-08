@@ -93,6 +93,8 @@ from agent_crew.queue import (AdmissionRefused, CompletedReviewRejected, Duplica
                               LateResultRejected,
                               ParkedResultRejected,
                               TaskAlreadyExistsError,
+                              is_sqlite_locked_error,
+                              retry_on_sqlite_lock,
                               TaskQueue, WorkIntentTargetConflict, QUEUE_SCHEMA_VERSION,
                               _CEA_SYSTEM_SUCCESSOR_PROVENANCE,
                               validate_http_root_risk, validate_local_inputs,
@@ -4216,17 +4218,19 @@ def create_app(
                         "sync_base_status": record.get("status", "unknown"),
                     })
             if role in ("reviewer", "tester"):
-                if not q().record_prepared_review_base(task.task_id, base_context):
+                if not retry_on_sqlite_lock(q().record_prepared_review_base, task.task_id, base_context):
                     if role == "reviewer":
                         _cascade_completed_duplicate_survivor(task.task_id)
                     return False
             else:
-                q().patch_context(task.task_id, base_context)
+                retry_on_sqlite_lock(q().patch_context, task.task_id, base_context)
             task.context = {**(task.context or {}), **base_context}
             return True
-        except Exception:
+        except Exception as exc:
             logger.exception("%s: could not record prepared base for %s", caller, task.task_id)
-            return role == "implementer"  # Preserve the implementer path's prior behavior.
+            if is_sqlite_locked_error(exc):
+                raise
+            return False
 
     app.state.record_prepared_base = _record_prepared_base
 
@@ -4376,7 +4380,8 @@ def create_app(
             _recommendation["applied"] = False
             _recommendation["transition_pending"] = True
         try:
-            q().record_tokenomics_canary_receipt(
+            retry_on_sqlite_lock(
+                q().record_tokenomics_canary_receipt,
                 task.task_id,
                 decision_source=decision.decision_source,
                 recommendation=_recommendation,
@@ -4403,7 +4408,8 @@ def create_app(
         if not _complete_suppressed_review(task, decision):
             try:
                 _recommendation["transition_pending"] = False
-                q().record_tokenomics_canary_receipt(
+                retry_on_sqlite_lock(
+                    q().record_tokenomics_canary_receipt,
                     task.task_id, decision_source=decision.decision_source,
                     recommendation=_recommendation, applied=False,
                     counterfactual=decision.counterfactual,
@@ -4877,30 +4883,58 @@ def create_app(
         # subprocess; the executor is this server, not a provider.
         test_config = _script_tester.resolve_test_config(state, "")
         try:
-            nonce = q().record_dispatch(task.task_id, channel="api",
-                                        agent=_script_tester.SCRIPT_TESTER,
-                                        target="script_tester",
-                                        context_patch={
-                                            "script_test_timeout_s": test_config.timeout_s,
-                                            "script_test_rerun_budget_s":
-                                                test_config.rerun_budget_s})
+            nonce = retry_on_sqlite_lock(
+                q().record_dispatch, task.task_id, channel="api",
+                agent=_script_tester.SCRIPT_TESTER,
+                target="script_tester",
+                raise_on_locked=True,
+                raise_on_error=True,
+                context_patch={
+                    "script_test_timeout_s": test_config.timeout_s,
+                    "script_test_rerun_budget_s":
+                        test_config.rerun_budget_s})
         except AdmissionRefused as exc:
             logger.warning("script test: dispatch refused for %s — %s", task.task_id, exc)
             return
+        except Exception as exc:
+            logger.exception("script test: dispatch record failed for %s", task.task_id)
+            if is_sqlite_locked_error(exc):
+                try:
+                    retry_on_sqlite_lock(q().requeue, task.task_id, reason="record_dispatch_locked")
+                except Exception:
+                    logger.exception("script test: requeue after dispatch lock failed for %s", task.task_id)
+            else:
+                _fail_if_active(task.task_id, "dispatch_record_failed",
+                                details={"error": str(exc)[:300], "exception_type": type(exc).__name__})
+            return
         if nonce:
-            started = q().start_execution(task.task_id, nonce,
-                                          presenter=_script_tester.SCRIPT_TESTER)
+            started = retry_on_sqlite_lock(
+                q().start_execution, task.task_id, nonce,
+                presenter=_script_tester.SCRIPT_TESTER)
             if isinstance(started, dict) and started.get("go") is False:
                 logger.warning("script test: start refused for %s — %s", task.task_id,
                                started.get("reason"))
                 return
         repo_path = _any_worktree_path()
-        q().record_attribution(
-            task_id=task.task_id, project=_server_identity()["project"],
-            agent=_script_tester.SCRIPT_TESTER, role="tester", task_type="test",
-            worktree_path=repo_path, git_branch=task.branch or "",
-            status="in_progress", provider_session_id=None, started_at=time.time(),
-        )
+        try:
+            retry_on_sqlite_lock(
+                q().record_attribution,
+                task_id=task.task_id, project=_server_identity()["project"],
+                agent=_script_tester.SCRIPT_TESTER, role="tester", task_type="test",
+                worktree_path=repo_path, git_branch=task.branch or "",
+                status="in_progress", provider_session_id=None, started_at=time.time(),
+            )
+        except Exception as exc:
+            logger.exception("script test: attribution record failed for %s", task.task_id)
+            if is_sqlite_locked_error(exc):
+                try:
+                    retry_on_sqlite_lock(q().requeue, task.task_id, reason="attribution_unrecorded")
+                except Exception:
+                    logger.exception("script test: requeue after attribution lock failed for %s", task.task_id)
+            else:
+                _fail_if_active(task.task_id, "attribution_unrecorded",
+                                details={"error": str(exc)[:300], "exception_type": type(exc).__name__})
+            return
         # #1082: a loaded host holds the full suite. The row stays in_progress;
         # each load reading is a heartbeat so the watchdog does not expire the
         # wait, and one typed event marks the start of each wait.
@@ -4919,7 +4953,8 @@ def create_app(
             load_gate=load_gate, project=_server_identity()["project"])
         script_record = result.error_info["script_test"]
         if script_record.get("effective_test_scope"):
-            q().record_test_economics(
+            retry_on_sqlite_lock(
+                q().record_test_economics,
                 task.task_id,
                 effective_test_scope=script_record["effective_test_scope"],
                 test_scope_source=script_record["test_scope_source"],
@@ -4933,11 +4968,12 @@ def create_app(
             # The suite ran and made no LLM calls. A setup error or explicit
             # no-command skip has no such observation and keeps tokens NULL.
             from agent_crew.telemetry import TaskTelemetry
-            q().record_task_telemetry(task.task_id, TaskTelemetry(
-                uncached_input_tokens=0, cache_write_tokens=0, cache_read_tokens=0,
-                output_tokens=0, reasoning_tokens=0,
-            ))
-        q().patch_context(task.task_id, {"script_test": result.error_info["script_test"]})
+            retry_on_sqlite_lock(
+                q().record_task_telemetry, task.task_id, TaskTelemetry(
+                    uncached_input_tokens=0, cache_write_tokens=0, cache_read_tokens=0,
+                    output_tokens=0, reasoning_tokens=0,
+                ))
+        retry_on_sqlite_lock(q().patch_context, task.task_id, {"script_test": result.error_info["script_test"]})
         logger.info("script test: task=%s status=%s %s", task.task_id, result.status,
                     result.summary)
         if nonce:
@@ -5006,10 +5042,13 @@ def create_app(
         if int(ctx.get("prep_retry_count") or 0) >= _PREP_TRANSIENT_RETRIES:
             return False
         try:
-            requeued = q().defer_prep_retry(task.task_id, delay_s=_PREP_RETRY_BACKOFF_S,
-                                            prep_error=str(prep_error))
-        except Exception:
+            requeued = retry_on_sqlite_lock(
+                q().defer_prep_retry, task.task_id, delay_s=_PREP_RETRY_BACKOFF_S,
+                prep_error=str(prep_error))
+        except Exception as exc:
             logger.exception("prep retry: requeue failed task_id=%s", task.task_id)
+            if is_sqlite_locked_error(exc):
+                raise
             return False
         if requeued:
             logger.warning("prep retry: %s hit %s — requeued, not before %.0fs",
@@ -5056,9 +5095,10 @@ def create_app(
                 # The list above is only a snapshot; a worker result can land
                 # before this write. CAS on in_progress so it is never
                 # overwritten (#884).
-                q().submit_result(task_id, terminal_result,
-                                  expected_status="in_progress",
-                                  dispatcher_failed=status == "failed")
+                retry_on_sqlite_lock(
+                    q().submit_result, task_id, terminal_result,
+                    expected_status="in_progress",
+                    dispatcher_failed=status == "failed")
                 try:
                     _claude_cloud.record_terminal_cloud_cost(q(), task_id)
                 except Exception:
@@ -5141,14 +5181,14 @@ def create_app(
             try:
                 return fn(*args, **kwargs)
             except sqlite3.OperationalError as exc:
-                if "database is locked" not in str(exc).lower() or attempt == 2:
+                if not is_sqlite_locked_error(exc) or attempt == 2:
                     raise
                 await asyncio.sleep(0.05 * (2 ** attempt))
 
     async def _recover_unspawned_dispatch(task_id: str, reason: str) -> None:
         for attempt in range(3):
             try:
-                if q().requeue_dispatcher_claim(task_id):
+                if q().requeue_dispatcher_claim(task_id, reason=reason):
                     logger.error("dispatcher: recovered unspawned task=%s reason=%s",
                                  task_id, reason)
                 else:
@@ -5156,7 +5196,7 @@ def create_app(
                                    task_id, reason)
                 return
             except sqlite3.OperationalError as exc:
-                if "database is locked" not in str(exc).lower() or attempt == 2:
+                if not is_sqlite_locked_error(exc) or attempt == 2:
                     logger.exception("dispatcher: requeue failed for %s", task_id)
                     return
                 await asyncio.sleep(0.05 * (2 ** attempt))
@@ -5169,8 +5209,7 @@ def create_app(
             entry = _active_dispatch_processes.get(task_id)
             unspawned = entry is None or (isinstance(entry, _DispatchSlot) and entry.proc is None)
         if unspawned:
-            if (isinstance(exc, sqlite3.OperationalError) and
-                    "database is locked" in str(exc).lower()):
+            if is_sqlite_locked_error(exc):
                 await _recover_unspawned_dispatch(task_id, "dispatch_exception_locked")
             else:
                 _fail_if_active(task_id, "dispatch_exception")
@@ -5260,7 +5299,8 @@ def create_app(
             if not _test_lock_acquired:
                 _lock_stack.close()
                 try:
-                    _defers, _first_at = q().note_test_lock_defer(task.task_id)
+                    _defers, _first_at = await _retry_locked_dispatch_write(
+                        q().note_test_lock_defer, task.task_id)
                 except Exception:
                     logger.exception(
                         f"dispatcher: could not count the lock deferral for {task.task_id}")
@@ -5281,7 +5321,13 @@ def create_app(
                 except Exception:
                     logger.exception(
                         f"dispatcher: deferral event failed for {task.task_id}")
-                q().requeue(task.task_id)
+                try:
+                    await _retry_locked_dispatch_write(q().requeue, task.task_id)
+                except sqlite3.OperationalError as exc:
+                    if is_sqlite_locked_error(exc):
+                        await _recover_unspawned_dispatch(task.task_id, "test_lock_requeue_locked")
+                    else:
+                        raise
                 return
             # Acquired. Any earlier deferrals on this task are scheduler delay,
             # and this is the moment their total is finally knowable.
@@ -5421,10 +5467,27 @@ def create_app(
                 _ctx_cap_info.get("bytes", 0) / 1048576.0,
                 _ctx_cap_info.get("cap_mb", 0),
             )
-        _ctx_info = q().get_or_create_context(
-            project=_project, agent=agent, worktree_path=wt, role=role,
-            task_id=task.task_id, force_reset=_force_context_reset,
-        )
+        try:
+            _ctx_info = await _retry_locked_dispatch_write(
+                q().get_or_create_context,
+                project=_project, agent=agent, worktree_path=wt, role=role,
+                task_id=task.task_id, force_reset=_force_context_reset,
+            )
+        except sqlite3.OperationalError as exc:
+            logger.exception("dispatcher: context identity write failed for %s", task.task_id)
+            _lock_stack.close()
+            if is_sqlite_locked_error(exc):
+                await _recover_unspawned_dispatch(task.task_id, "context_state_locked")
+            else:
+                _fail_if_active(task.task_id, "dispatch_context_failed",
+                                details={"error": str(exc)[:300], "exception_type": type(exc).__name__})
+            return
+        except Exception as exc:
+            logger.exception("dispatcher: context identity write failed for %s", task.task_id)
+            _lock_stack.close()
+            _fail_if_active(task.task_id, "dispatch_context_failed",
+                            details={"error": str(exc)[:300], "exception_type": type(exc).__name__})
+            return
         _context_key = _ctx_info["context_key"]
         _is_recovery = (
             _ctx_info["context_policy"] == "resume"
@@ -5614,6 +5677,21 @@ def create_app(
                 _fail_if_active(task.task_id, getattr(exc, "reason", "worktree_prep_refused"),
                                 status="needs_human")
                 return
+            except sqlite3.OperationalError as exc:
+                if not is_sqlite_locked_error(exc):
+                    logger.exception(
+                        f"dispatcher: worktree prep DB error for {role} task_id={task.task_id}"
+                    )
+                    _lock_stack.close()
+                    _fail_if_active(task.task_id, "prepared_base_not_recorded",
+                                    details={"error": str(exc)[:300], "exception_type": type(exc).__name__})
+                    return
+                logger.exception(
+                    f"dispatcher: worktree prep DB locked for {role} task_id={task.task_id}"
+                )
+                await _recover_unspawned_dispatch(task.task_id, "worktree_prep_db_locked")
+                _lock_stack.close()
+                return
             except Exception:
                 logger.exception(
                     f"dispatcher: worktree prep failed for {role} task_id={task.task_id} — continuing"
@@ -5641,7 +5719,10 @@ def create_app(
 
         # Record durable attribution before dispatch so quota systems can map
         # token usage back to the project even after worktrees are torn down (#174).
+        # #1179: fail closed — a failed attribution write (or an error computing
+        # attribution fields) must NEVER be followed by a provider dispatch.
         _repo_url = ""
+        _test_scope_event_fields = None
         try:
             _repo_url = (await asyncio.to_thread(subprocess.run,
                 ["git", "-C", wt, "remote", "get-url", "origin"],
@@ -5680,7 +5761,8 @@ def create_app(
                         "fresh one rather than resuming whatever ran last on this "
                         "host (#262)", wt)
 
-            q().record_attribution(
+            await _retry_locked_dispatch_write(
+                q().record_attribution,
                 task_id=task.task_id,
                 project=_project,
                 agent=agent,
@@ -5705,9 +5787,10 @@ def create_app(
                 # Claude's append-only transcript is shared by sequential
                 # tasks in this worktree. Persist its pre-invocation byte
                 # offset so result handling reads only this task's suffix.
-                q().patch_context(task.task_id, {"claude_transcript_start":
-                    claude_task_start_boundary(
-                        wt, provider_session_id=_ctx_info.get("provider_session_id") or "")})
+                await _retry_locked_dispatch_write(
+                    q().patch_context, task.task_id, {"claude_transcript_start":
+                        claude_task_start_boundary(
+                            wt, provider_session_id=_ctx_info.get("provider_session_id") or "")})
             # #278: the tester treatment, as a structured field rather than a
             # sentence in the agent's summary. Resolved on the dispatch path so
             # it reflects the config in force for THIS task — an operator can
@@ -5715,28 +5798,8 @@ def create_app(
             # from setup-time state would silently mix the two.
             if task.task_type == "test":
                 _scope = _load_test_scope(wt, _project)
-                # Council #39 Tier 1 has a fixed verification budget: changed
-                # scope plus the usual cross-cutting guards, never an
-                # operator-configured full-suite override. The cascade stores
-                # this decision on the task so replay/restart cannot infer it
-                # from a provider or project name.
-                # ⛔This reads the decision the cascade already STORED; it does
-                #   not make one. It used to re-ask the risk-tier module
-                #   whether tiering applied, which meant the same question was
-                #   answered twice — once when the cascade created this task and
-                #   again here, against config that may have changed in between.
-                #   The ADR removes that module as a decision (§11.1 row 13,
-                #   O10) and gives the review/test contract to the policy
-                #   snapshot's J7 `review_test_matrix`, read once at admission.
-                #   What survives at dispatch is honouring a reduction the
-                #   task's ADMISSION RECEIPT carries, and naming where it came
-                #   from.
-                # ⛔Not `task.context["test_scope"]`. The context is whatever the
-                #   request supplied, so honouring it let any ingress lower the
-                #   test gate — invariant 7, §7.2 (codex [0] at c18e092). A
-                #   request-side reduction is logged and ignored; with no J7
-                #   field on the receipt the task keeps its full scope.
-                _admitted = q().cea_admitted_test_scope(task.task_id)
+                _admitted = await _retry_locked_dispatch_write(
+                    q().cea_admitted_test_scope, task.task_id)
                 if _admitted is not None:
                     _scope = {**_scope, "full_suite": False,
                               "source": _admitted["source_kind"],
@@ -5750,7 +5813,8 @@ def create_app(
                         task.context.get("test_scope_source"))
                 _scope_name = _effective_scope(_scope)
                 _scope_hash = _scope_fingerprint(_scope)
-                q().record_test_economics(
+                await _retry_locked_dispatch_write(
+                    q().record_test_economics,
                     task.task_id,
                     effective_test_scope=_scope_name,
                     test_scope_source=_scope.get("source_kind", "builtin"),
@@ -5758,33 +5822,54 @@ def create_app(
                     lock_wait_seconds=_lock_wait_seconds,
                     lock_defer_count=_lock_defer_count,
                 )
+                _test_scope_event_fields = {
+                    "effective_test_scope": _scope_name,
+                    "test_scope_source": _scope.get("source_kind", "builtin"),
+                    "test_scope_hash": _scope_hash,
+                    "lock_wait_seconds": _lock_wait_seconds,
+                    "lock_defer_count": _lock_defer_count,
+                }
+        except sqlite3.OperationalError as exc:
+            logger.exception(
+                "dispatcher: attribution record failed (attribution_unrecorded) for task=%s",
+                task.task_id,
+            )
+            if is_sqlite_locked_error(exc):
+                await _recover_unspawned_dispatch(task.task_id, "attribution_unrecorded")
+                _lock_stack.close()
+            else:
+                _lock_stack.close()
+                _fail_if_active(
+                    task.task_id, "attribution_unrecorded",
+                    details={"error": str(exc)[:300], "exception_type": type(exc).__name__},
+                )
+            return
+        except Exception as exc:
+            logger.exception(
+                "dispatcher: attribution record failed (attribution_unrecorded) for task=%s",
+                task.task_id,
+            )
+            _lock_stack.close()
+            _fail_if_active(
+                task.task_id, "attribution_unrecorded",
+                details={"error": str(exc)[:300], "exception_type": type(exc).__name__},
+            )
+            return
+
+        # Append-only JSONL mirrors after durable SQLite attribution committed.
+        try:
+            if _test_scope_event_fields:
                 record_context_event(
                     _context_events_path, "test_scope_resolved",
                     task_id=task.task_id, project=_project, role=role, agent=agent,
                     context_id=_ctx_info["context_id"],
-                    effective_test_scope=_scope_name,
-                    # ⛔The categorical kind, never `scope["source"]` — that is
-                    #   a filesystem path, and this stream is published to the
-                    #   quota systems.
-                    test_scope_source=_scope.get("source_kind", "builtin"),
-                    test_scope_hash=_scope_hash,
-                    lock_wait_seconds=_lock_wait_seconds,
-                    lock_defer_count=_lock_defer_count,
+                    **_test_scope_event_fields,
                 )
-
-            # Append-only JSONL for external quota scanners that outlive the
-            # DB. Written from the DB row itself (not a hand-built dict) so
-            # the two representations can't drift apart (#202 review of PR
-            # #203, finding 2) — a second line gets appended at task
-            # completion (see _fail_if_active and the /result endpoint)
-            # with the same task_id and the terminal status/outcome/
-            # completed_at, so a tail-only consumer can observe the final
-            # result and not just this in-flight snapshot.
-            _attr_row = q().get_attribution(task.task_id)
+            _attr_row = await _retry_locked_dispatch_write(q().get_attribution, task.task_id)
             if _attr_row:
                 append_attribution_jsonl(_attr_jsonl_path, _attr_row)
         except Exception:
-            logger.exception(f"dispatcher: attribution record failed for task={task.task_id}")
+            logger.exception(f"dispatcher: attribution JSONL mirror failed for task={task.task_id}")
 
 
         # ⛔DISPATCH decides here, before the prompt exists, because the nonce it
@@ -5805,17 +5890,30 @@ def create_app(
                 task.task_id, channel=_DISPATCH_CHANNEL.get(agent, f"{agent}_cli"),
                 agent=agent, target=f"{agent}:pending",
                 lease_owner=f"{agent}:pending",
-                lease_seconds=timeout_secs, raise_on_locked=True)
+                lease_seconds=timeout_secs, raise_on_locked=True, raise_on_error=True)
         except AdmissionRefused as exc:
             logger.warning("dispatcher: dispatch refused for %s — %s", task.task_id, exc)
             _release_dispatch_slot(task.task_id, _slot)
-            return
-        except sqlite3.OperationalError:
-            logger.exception("dispatcher: record_dispatch locked for %s", task.task_id)
-            await _recover_unspawned_dispatch(task.task_id, "record_dispatch_locked")
-            _release_dispatch_slot(task.task_id, _slot)
             _lock_stack.close()
             return
+        except sqlite3.Error as exc:
+            logger.exception("dispatcher: record_dispatch failed for %s", task.task_id)
+            if is_sqlite_locked_error(exc):
+                await _recover_unspawned_dispatch(task.task_id, "record_dispatch_locked")
+                _release_dispatch_slot(task.task_id, _slot)
+                _lock_stack.close()
+            else:
+                _release_dispatch_slot(task.task_id, _slot)
+                _lock_stack.close()
+                _fail_if_active(
+                    task.task_id, "dispatch_record_failed",
+                    details={"error": str(exc)[:300], "exception_type": type(exc).__name__},
+                )
+            return
+        except Exception:
+            _release_dispatch_slot(task.task_id, _slot)
+            _lock_stack.close()
+            raise
         message = _format_task_message(
             task, port, nonce=_dispatch_nonce, project=_server_identity()["project"])
         if _renew_previous_session:
@@ -5865,11 +5963,28 @@ def create_app(
                                         "previous_session_id": _renew_previous_session,
                                         "chain_root": _chain_root},
                 })
-            except sqlite3.OperationalError:
-                logger.exception("dispatcher: context renewal locked for %s", task.task_id)
-                await _recover_unspawned_dispatch(task.task_id, "patch_context_locked")
+            except sqlite3.OperationalError as exc:
+                logger.exception("dispatcher: context renewal failed for %s", task.task_id)
+                if is_sqlite_locked_error(exc):
+                    await _recover_unspawned_dispatch(task.task_id, "patch_context_locked")
+                    _release_dispatch_slot(task.task_id, _slot)
+                    _lock_stack.close()
+                else:
+                    _release_dispatch_slot(task.task_id, _slot)
+                    _lock_stack.close()
+                    _fail_if_active(
+                        task.task_id, "dispatch_context_failed",
+                        details={"error": str(exc)[:300], "exception_type": type(exc).__name__},
+                    )
+                return
+            except Exception as exc:
+                logger.exception("dispatcher: context renewal failed for %s", task.task_id)
                 _release_dispatch_slot(task.task_id, _slot)
                 _lock_stack.close()
+                _fail_if_active(
+                    task.task_id, "dispatch_context_failed",
+                    details={"error": str(exc)[:300], "exception_type": type(exc).__name__},
+                )
                 return
         # ADR-001 live recall is independent of Context Pack. Reuse its scoped
         # storage reader and render keys so the worker can verify each source.
@@ -5891,7 +6006,8 @@ def create_app(
             except Exception:
                 logger.exception("dispatcher: ADR-001 live read failed for %s", task.task_id)
             try:
-                q().patch_context(task.task_id, {"memory_served": _served})
+                await _retry_locked_dispatch_write(
+                    q().patch_context, task.task_id, {"memory_served": _served})
                 record_context_event(
                     _context_events_path, "memory_served_live",
                     task_id=task.task_id, project=_project,
@@ -5985,11 +6101,12 @@ def create_app(
                 # Durable linkage: the pack that produced this dispatch is
                 # recorded on the task, so a terminal outcome can be attributed
                 # back to the exact context it was given.
-                q().patch_context(task.task_id, {
-                    "context_pack_id": _pack.pack_id,
-                    "context_pack_hash": _pack.pack_hash,
-                    "context_pack_degraded": _pack.degraded,
-                })
+                await _retry_locked_dispatch_write(
+                    q().patch_context, task.task_id, {
+                        "context_pack_id": _pack.pack_id,
+                        "context_pack_hash": _pack.pack_hash,
+                        "context_pack_degraded": _pack.degraded,
+                    })
                 # #342(A) producer: degraded means an observed retrieval
                 # failure/incomplete required context (false); a healthy pack
                 # proves recall only when it contains items (true).  A disabled
@@ -5998,7 +6115,8 @@ def create_app(
                 # This is telemetry only: any persistence failure must never
                 # alter dispatch, admission, STOP, or the rendered message.
                 try:
-                    q().record_required_context_recalled(
+                    await _retry_locked_dispatch_write(
+                        q().record_required_context_recalled,
                         task.task_id, _required_context_recalled_observation(_pack))
                 except Exception:
                     logger.exception(
@@ -6115,7 +6233,8 @@ def create_app(
             _lineage_pr = task.pr_number or (_ctx.get("pr_number") if isinstance(_ctx, dict) else None)
         if _lineage_known and not _causal_predecessors:
             try:
-                q().record_required_context_recalled(
+                await _retry_locked_dispatch_write(
+                    q().record_required_context_recalled,
                     task.task_id, None, recall_not_applicable=True)
             except Exception:
                 logger.exception("dispatcher: root recall evidence failed for %s", task.task_id)
@@ -6196,7 +6315,8 @@ def create_app(
                     # retrieval has no predecessor decision to observe and
                     # must not erase that attribution marker.
                     if _causal_predecessors:
-                        q().record_required_context_recalled(task.task_id, _recall)
+                        await _retry_locked_dispatch_write(
+                            q().record_required_context_recalled, task.task_id, _recall)
                 except Exception:
                     logger.exception("dispatcher: lineage recall telemetry failed for %s",
                                      task.task_id)
@@ -6219,10 +6339,11 @@ def create_app(
                 )
                 # Durable telemetry only. The task object used to render `message`
                 # remains untouched, so this write cannot influence this dispatch.
-                q().patch_context(task.task_id, {"shadow_memory": {
-                    key: value for key, value in _shadow_event.items()
-                    if key not in {"task_id", "project", "role", "agent", "context_id", "context_generation"}
-                }})
+                await _retry_locked_dispatch_write(
+                    q().patch_context, task.task_id, {"shadow_memory": {
+                        key: value for key, value in _shadow_event.items()
+                        if key not in {"task_id", "project", "role", "agent", "context_id", "context_generation"}
+                    }})
             except Exception:
                 # Telemetry persistence is also non-critical; do not let it turn a
                 # successful baseline dispatch into a memory-dependent failure.
@@ -6358,10 +6479,38 @@ def create_app(
             #   dispatcher awaiting the child it just authorized away.
             if await _claim_spawned_child(task.task_id, _slot, proc):
                 return
-            # G12: the lease is the kill timeout enforced just below. The
-            # dispatch itself was decided before the prompt was built.
-            q().bind_dispatch_target(task.task_id, target=f"pid:{proc.pid}",
-                                     lease_owner=f"{agent}:pid:{proc.pid}")
+            # G12 / #1179: bind pid/lease under bounded lock retry; fail closed
+            # and stop the spawned process rather than leaving an unbound worker.
+            try:
+                await _retry_locked_dispatch_write(
+                    q().bind_dispatch_target,
+                    task.task_id, target=f"pid:{proc.pid}",
+                    lease_owner=f"{agent}:pid:{proc.pid}",
+                    raise_on_locked=True, raise_on_error=True,
+                )
+            except Exception as exc:
+                logger.exception("dispatcher: bind_dispatch_target failed for %s pid=%s",
+                                 task.task_id, proc.pid)
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    kill_session(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                _bind_reason = (
+                    "dispatch_target_bind_locked"
+                    if is_sqlite_locked_error(exc)
+                    else "dispatch_target_bind_failed"
+                )
+                _fail_if_active(
+                    task.task_id, _bind_reason,
+                    details={"pid": proc.pid, "error": str(exc)[:300],
+                             "exception_type": type(exc).__name__},
+                )
+                return
             _idle_timeout_secs = _dispatch_idle_timeout()
             _timeout_reason, _last_output_age = await _wait_for_dispatch_activity(
                 proc, log_path, _task_log_start_offset,
@@ -6393,7 +6542,8 @@ def create_app(
                 failed_at=_provider_failed_at)
             _failure_kind = failure_kind(_provider_failure)
             if _provider_failure:
-                q().annotate_error_info(task.task_id, _provider_failure)
+                await _retry_locked_dispatch_write(
+                    q().annotate_error_info, task.task_id, _provider_failure)
             # #202: best-effort provider_session_id capture + compaction
             # detection, scoped to just this task's own output (same
             # since_offset technique as #200, so a previous task's leftover
@@ -6407,7 +6557,8 @@ def create_app(
                 if agent == "claude":
                     _discovered_session_id = extract_claude_session_id(_task_log_tail)
                     if _discovered_session_id and _discovered_session_id != _ctx_info.get("provider_session_id"):
-                        q().update_context_provider_session_id(_context_key, _discovered_session_id)
+                        await _retry_locked_dispatch_write(
+                            q().update_context_provider_session_id, _context_key, _discovered_session_id)
                 elif is_gemini_family(agent):
                     # agy's cwd mapping now points to the conversation this
                     # dispatch created. Bind it to the existing identity rows.
@@ -6415,8 +6566,10 @@ def create_app(
                     if (_agy_before_conversation_id is not None
                             and _discovered_session_id
                             and _discovered_session_id != _agy_before_conversation_id):
-                        q().update_context_provider_session_id(_context_key, _discovered_session_id)
-                        q().update_attribution_provider_session_id(task.task_id, _discovered_session_id)
+                        await _retry_locked_dispatch_write(
+                            q().update_context_provider_session_id, _context_key, _discovered_session_id)
+                        await _retry_locked_dispatch_write(
+                            q().update_attribution_provider_session_id, task.task_id, _discovered_session_id)
                 elif agent == "codex":
                     # #262: close the loop. The run just now wrote a rollout for
                     # THIS worktree, so it is at the top of codex's newest day —
@@ -6427,20 +6580,23 @@ def create_app(
                                      if _renew_previous_session else "")
                                     or codex_session_for_cwd(wt))
                     if _codex_after and _codex_after != _ctx_info.get("provider_session_id"):
-                        q().update_context_provider_session_id(_context_key, _codex_after)
+                        await _retry_locked_dispatch_write(
+                            q().update_context_provider_session_id, _context_key, _codex_after)
                         logger.info(
                             "dispatcher: recorded codex session %s for %s (#262)",
                             _codex_after[:8], wt)
                     if _renew_previous_session:
                         if _codex_after and _codex_after != _renew_previous_session:
-                            q().update_attribution_provider_session_id(task.task_id, _codex_after)
+                            await _retry_locked_dispatch_write(
+                                q().update_attribution_provider_session_id, task.task_id, _codex_after)
                         _renew_fields = {
                             "mode": _codex_mode, "seed": _seed,
                             "previous_session_id": _renew_previous_session,
                             "new_session_id": (_codex_after if _codex_after != _renew_previous_session else ""),
                             "task_id": task.task_id, "chain_root": _chain_root,
                         }
-                        q().patch_context(task.task_id, {"context_renewal": _renew_fields})
+                        await _retry_locked_dispatch_write(
+                            q().patch_context, task.task_id, {"context_renewal": _renew_fields})
                         record_context_event(_context_events_path, "context_renewed",
                                              project=_project, agent=agent, role=role,
                                              **_renew_fields)
@@ -6453,9 +6609,11 @@ def create_app(
             except Exception:
                 logger.exception(f"dispatcher: context observation failed for task={task.task_id}")
             try:
-                _record_exit_response_telemetry(q(), task.task_id, agent, _task_log_tail,
-                                                project=_project)
-                _telemetry_attr = q().get_attribution(task.task_id)
+                await _retry_locked_dispatch_write(
+                    _record_exit_response_telemetry, q(), task.task_id, agent, _task_log_tail,
+                    project=_project)
+                _telemetry_attr = await _retry_locked_dispatch_write(
+                    q().get_attribution, task.task_id)
                 if _telemetry_attr:
                     append_attribution_jsonl(_attr_jsonl_path, _telemetry_attr)
             except Exception:
@@ -6490,7 +6648,8 @@ def create_app(
                     _cap_n = int(q().get_task_context(task.task_id)
                                  .get("provider_capacity_count") or 0) + 1
                     _delay = _capacity_cooldown_s(_cap_n)
-                    _cap = q().defer_provider_capacity(
+                    _cap = await _retry_locked_dispatch_write(
+                        q().defer_provider_capacity,
                         task.task_id, delay_s=_delay,
                         blocked_after_s=_CAPACITY_BLOCKED_AFTER_S, provider_tag=_provider_failure["provider_code"])
                     if _cap is not None and _cap["readmit"]:
@@ -6531,8 +6690,9 @@ def create_app(
                 _n = int((q().get_task_context(task.task_id) or {}).get("transient_retry_attempt") or 0) + 1
                 if _n <= _MAX_TRANSIENT_RETRY:
                     try:
-                        q().patch_context(task.task_id, {"transient_retry_attempt": _n})
-                        q().requeue(task.task_id)
+                        await _retry_locked_dispatch_write(
+                            q().patch_context, task.task_id, {"transient_retry_attempt": _n})
+                        await _retry_locked_dispatch_write(q().requeue, task.task_id)
                         logger.warning(
                             f"dispatcher: transient {_provider_failure['provider_code']} on "
                             f"task={task.task_id} — requeued "
@@ -6638,13 +6798,15 @@ def create_app(
                         logger.error("dispatcher: stash failed for %s task=%s in %s; "
                                      "manual recovery required; refusing reset", role,
                                      task.task_id, wt)
-                        q().annotate_error_info(task.task_id, {
-                            "wip_stash_error": "manual_recovery_required", "wip_worktree": wt})
+                        await _retry_locked_dispatch_write(
+                            q().annotate_error_info, task.task_id, {
+                                "wip_stash_error": "manual_recovery_required", "wip_worktree": wt})
                     else:
                         _reset_safe = True
                     if _wip:
-                        q().annotate_error_info(task.task_id, {
-                            "wip_stash": _wip, "wip_worktree": wt})
+                        await _retry_locked_dispatch_write(
+                            q().annotate_error_info, task.task_id, {
+                                "wip_stash": _wip, "wip_worktree": wt})
                 else:
                     _reset_safe = True
             except Exception:
@@ -7543,7 +7705,7 @@ def create_app(
                     # A read failure cannot be evidence that work was pushed.
                     logger.exception("_auto_retry_failed_task: head lookup failed for %s", task_id)
                 if head and head.lower() == result.commit.lower():
-                    q().patch_context(task_id, {
+                    retry_on_sqlite_lock(q().patch_context, task_id, {
                         "retry_skipped_reason": "work_pushed_or_unchanged_head",
                     })
                     logger.info(
@@ -7587,7 +7749,8 @@ def create_app(
                         ))
                     except sqlite3.IntegrityError:
                         pass  # Same failed result replayed; reuse its gate.
-                    q().patch_context(task_id, {"provider_limit_escalation": gate_id})
+                    retry_on_sqlite_lock(
+                        q().patch_context, task_id, {"provider_limit_escalation": gate_id})
                     logger.warning("provider limit exhausted: task=%s gate=%s", task_id, gate_id)
                     return True
                 return False
@@ -7615,7 +7778,8 @@ def create_app(
                     from agent_crew.github import branch_has_pr
                     _has_pr = branch_has_pr(original_task.branch)
                     if _has_pr is None:
-                        q().patch_context(task_id, {"retry_skipped_reason": "pr_lookup_unknown"})
+                        retry_on_sqlite_lock(
+                            q().patch_context, task_id, {"retry_skipped_reason": "pr_lookup_unknown"})
                         logger.warning("_auto_retry_failed_task: PR lookup unknown for %s; "
                                        "ending lineage without a retry", task_id)
                         return False
@@ -7670,11 +7834,12 @@ def create_app(
             else:
                 if isinstance(retry_risk, dict):
                     try:
-                        q().patch_context(retry_req.task_id, {
-                            "risk_declaration": _risk_declaration(
-                                retry_req.description,
-                                {**retry_context, "risk_declaration": retry_risk}),
-                        })
+                        retry_on_sqlite_lock(
+                            q().patch_context, retry_req.task_id, {
+                                "risk_declaration": _risk_declaration(
+                                    retry_req.description,
+                                    {**retry_context, "risk_declaration": retry_risk}),
+                            })
                     except Exception:
                         logger.exception("retry risk telemetry failed for %s", retry_req.task_id)
             logger.info(f"Task {task_id} auto-retried (attempt {result.retry_count + 1}/{MAX_RETRIES})")
@@ -7730,7 +7895,7 @@ def create_app(
                 except Exception:
                     refused_head = ""
                 try:
-                    deferred = q().defer_test_merge(test_task_id, {
+                    deferred = retry_on_sqlite_lock(q().defer_test_merge, test_task_id, {
                         "pr_number": int(pr_number), "head_sha": refused_head,
                         "review_task_id": review_task_id, "repo": _merge_repo,
                     })
@@ -7797,7 +7962,7 @@ def create_app(
             deferred = False
             if test_task_id:
                 try:
-                    deferred = q().defer_test_merge(test_task_id, {
+                    deferred = retry_on_sqlite_lock(q().defer_test_merge, test_task_id, {
                             "pr_number": int(pr_number), "head_sha": head_sha or "",
                             "review_task_id": review_task_id, "repo": _merge_repo})
                     if not deferred:
@@ -8880,22 +9045,23 @@ def create_app(
         # identity either way under P2a, and the receipt records that it is.
         _nonce, _presenter = result.take_executor_binding()
         try:
-            task_type = q().submit_result(task_id, result, nonce=_nonce,
-                                          presenter=_presenter,
-                                          worker_entry=_worker_entry,
-                                          # This one held result is an invitation
-                                          # to correct the same execution's refs.
-                                          # Keep its RUNNING receipt so P2 can
-                                          # validate the same spent start nonce
-                                          # on the corrected POST. Other terminal
-                                          # results still consume their receipt.
-                                          consume_receipt=not (
-                                              _artifact_held is not None and
-                                              _artifact_held.startswith(MISSING_IMPLEMENT_REF_DETAIL)
-                                          ),
-                                          allow_review_replay=_REPLAYING.get(),
-                                          validate_review=not _REPLAYING.get(),
-                                          adopted_fallback_task_id=_adopted_fallback_id)
+            task_type = retry_on_sqlite_lock(
+                q().submit_result, task_id, result, nonce=_nonce,
+                presenter=_presenter,
+                worker_entry=_worker_entry,
+                # This one held result is an invitation
+                # to correct the same execution's refs.
+                # Keep its RUNNING receipt so P2 can
+                # validate the same spent start nonce
+                # on the corrected POST. Other terminal
+                # results still consume their receipt.
+                consume_receipt=not (
+                    _artifact_held is not None and
+                    _artifact_held.startswith(MISSING_IMPLEMENT_REF_DETAIL)
+                ),
+                allow_review_replay=_REPLAYING.get(),
+                validate_review=not _REPLAYING.get(),
+                adopted_fallback_task_id=_adopted_fallback_id)
             try:
                 _claude_cloud.record_terminal_cloud_cost(q(), task_id)
             except Exception:
@@ -8921,7 +9087,7 @@ def create_app(
             }
             if _result_ref:
                 try:
-                    q().merge_task_context(task_id, _result_ref)
+                    retry_on_sqlite_lock(q().merge_task_context, task_id, _result_ref)
                 except Exception:
                     logger.exception(
                         "POST /tasks/%s/result: could not persist result ref metadata",
@@ -9190,7 +9356,7 @@ def create_app(
                         f"recorded; only the attribution to the wrong commit is stopped."
                     )
                     try:
-                        q().patch_context(task_id, {
+                        retry_on_sqlite_lock(q().patch_context, task_id, {
                             "review_publication": _pub.status,
                             "review_publication_reason": _pub.reason,
                         })

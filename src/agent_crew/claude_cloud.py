@@ -53,7 +53,8 @@ from agent_crew.failure_kind import FailureKind
 from agent_crew.protocol import TaskRequest, TaskResult
 from agent_crew.role_mapping import provider_family
 from agent_crew.queue import (AdmissionRefused, TaskAlreadyExistsError, TaskQueue,
-                              _CEA_SYSTEM_SUCCESSOR_PROVENANCE)
+                              _CEA_SYSTEM_SUCCESSOR_PROVENANCE,
+                              is_sqlite_locked_error, retry_on_sqlite_lock)
 
 logger = logging.getLogger(__name__)
 
@@ -1390,14 +1391,23 @@ def dispatch_cloud_for_role(
             "cloud_pr_head_at_launch": prior_pr_head,
             "cloud_branch_message_at_launch": prior_branch_message,
         } if prior_pr_head else None)
-        queue.record_dispatch(
+        retry_on_sqlite_lock(
+            queue.record_dispatch,
             task.task_id, channel=DISPATCH_CHANNEL, agent=CLOUD_PROVIDER_NAME,
             target="pending", lease_owner=f"cloud:{task.task_id}",
             context_patch=launch_context,
+            raise_on_locked=True, raise_on_error=True,
         )
     except AdmissionRefused as exc:
         logger.warning("claude_cloud: dispatch refused for %s — %s", task.task_id, exc)
         return CloudDispatchOutcome(False, task_id=task.task_id, skipped_reason="admission_refused")
+    except Exception as exc:
+        logger.exception("claude_cloud: dispatch record failed for %s", task.task_id)
+        if is_sqlite_locked_error(exc):
+            retry_on_sqlite_lock(queue.requeue, task.task_id, reason="record_dispatch_locked")
+            return CloudDispatchOutcome(False, task_id=task.task_id, skipped_reason="record_dispatch_locked")
+        return _fail_closed_dispatch(queue, task, task_type, f"dispatch_record_failed: {exc}",
+                                     failure_kind=FailureKind.AGENT_FAILED.value)
     if prior_pr_head and queue.get_task_context(task.task_id).get(
             "cloud_pr_head_at_launch") != prior_pr_head:
         logger.warning("claude_cloud: launch head was not persisted for %s; leaving pending",
@@ -1442,14 +1452,23 @@ def dispatch_cloud_for_role(
     credit_before, credit_before_fetched_at = _credit_parts(read_cloud_credit_used())
     attempt_started_at = time.time()
     prev_task_id = (task.context or {}).get("prev_task_id") if isinstance(task.context, dict) else ""
-    queue.record_attribution(
-        task_id=task.task_id, project=task.project or "", agent=CLOUD_PROVIDER_NAME,
-        role=role, task_type=task.task_type, worktree_path="", git_branch=task.branch or "",
-        status="in_progress", previous_task_id=prev_task_id or "",
-        started_at=attempt_started_at, **_attribution_lineage(task),
-    )
-    queue.record_cloud_cost(task.task_id, credit_before, None, None)
-    queue.patch_context(task.task_id, {
+    try:
+        retry_on_sqlite_lock(
+            queue.record_attribution,
+            task_id=task.task_id, project=task.project or "", agent=CLOUD_PROVIDER_NAME,
+            role=role, task_type=task.task_type, worktree_path="", git_branch=task.branch or "",
+            status="in_progress", previous_task_id=prev_task_id or "",
+            started_at=attempt_started_at, **_attribution_lineage(task),
+        )
+    except Exception as exc:
+        logger.exception("claude_cloud: attribution record failed for %s", task.task_id)
+        if is_sqlite_locked_error(exc):
+            retry_on_sqlite_lock(queue.requeue, task.task_id, reason="attribution_unrecorded")
+            return CloudDispatchOutcome(False, task_id=task.task_id, skipped_reason="attribution_unrecorded")
+        return _fail_closed_dispatch(queue, task, task_type, f"attribution_unrecorded: {exc}",
+                                     failure_kind=FailureKind.AGENT_FAILED.value)
+    retry_on_sqlite_lock(queue.record_cloud_cost, task.task_id, credit_before, None, None)
+    retry_on_sqlite_lock(queue.patch_context, task.task_id, {
         "cloud_attempt_started_at": attempt_started_at,
         "cloud_credit_used_before": credit_before,
         "cloud_credit_before_fetched_at": credit_before_fetched_at,
@@ -1533,14 +1552,15 @@ def dispatch_cloud_for_role(
         prev = task.context.get("prev_task_id")
         prev_task_id = prev if isinstance(prev, str) else ""
     launched_at = time.time()
-    queue.record_attribution(
+    retry_on_sqlite_lock(
+        queue.record_attribution,
         task_id=task.task_id, project=task.project or "", agent=CLOUD_PROVIDER_NAME,
         role=role, task_type=task.task_type, worktree_path="", git_branch=task.branch or "",
         status="in_progress", provider_session_id=launch.session_id or "",
         previous_task_id=prev_task_id, started_at=launched_at,
         **_attribution_lineage(task),
     )
-    queue.patch_context(task.task_id, {
+    retry_on_sqlite_lock(queue.patch_context, task.task_id, {
         "cloud_session_url": launch.session_url,
         "cloud_session_id": launch.session_id,
         "cloud_launched_at": launched_at,
