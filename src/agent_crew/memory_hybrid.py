@@ -277,6 +277,18 @@ def onnx_threads() -> int:
         return 1
 
 
+def pin_native_thread_pools() -> None:
+    """Size BLAS/OpenMP pools before numpy's first import in this process.
+
+    numpy's OpenBLAS starts one thread per core on import, so the ORT pin alone
+    still left an embedder process at 16 OS threads on a 16-core host (#741).
+    Has no effect once numpy is loaded; an explicit operator setting wins.
+    """
+    threads = str(onnx_threads())
+    for name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+        os.environ.setdefault(name, threads)
+
+
 def onnx_session_options(ort):
     # ORT defaults to one intra-op thread per core. With 13+ crew processes on
     # 16 cores that is a 16-thread pool each; pin it (#741).
@@ -291,6 +303,7 @@ class OnnxMiniLMEmbedder:
 
     def __init__(self, model_path: str, tokenizer_path: str, model_id: str,
                  *, query_prefix: str = "", passage_prefix: str = ""):
+        pin_native_thread_pools()
         import onnxruntime as ort
         from tokenizers import Tokenizer
 
