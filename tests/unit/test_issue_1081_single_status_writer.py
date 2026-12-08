@@ -75,7 +75,23 @@ DYNAMIC_ALLOWLIST = {
         3, "read-only SELECTs on adr001_memory/adr001_fts: FTS candidates, "
         "recent fallback, payload load with IN (?, ...)"),
     ("memory_hybrid.py", "_lazy_embed"): (1, "SELECT on adr001_memory with IN (?, ...) placeholders"),
-    ("memory_hybrid.py", "_rank_middle"): (2, "SELECTs on adr001_vec/adr001_fts with IN (?, ...)"),
+    ("memory_hybrid.py", "_rank_middle"): (
+        3, "SELECTs on adr001_vec/adr001_vec_gloss/adr001_fts with IN (?, ...)"),
+    ("memory_hybrid.py", "ensure_index_schema"): (
+        2, "FTS trigger DDL from module constants _FTS_AI_SQL/_FTS_AU_SQL"),
+    ("memory_hybrid.py", "_embed_written_record"): (
+        1, "SELECT on adr001_memory/adr001_fts + _effective_sql()"),
+    ("memory_hybrid.py", "_embed_row"): (
+        3, "SELECT/upsert on adr001_vec or adr001_vec_gloss (table from a fixed pair); "
+        "SELECT on adr001_memory + _effective_sql()"),
+    ("memory_hybrid.py", "backfill_vectors"): (
+        1, "SELECT on adr001_memory/adr001_fts + layer and effectiveness clauses"),
+    ("memory_hybrid.py", "remaining_vector_count"): (
+        1, "SELECT on adr001_memory joined to vector tables + layer/effectiveness clauses"),
+    ("memory_hybrid.py", "_row_vector_missing_count"): (
+        1, "SELECT on adr001_vec or adr001_vec_gloss (table from a fixed pair)"),
+    ("memory_hybrid.py", "missing_vector_count"): (
+        1, "SELECT count on adr001_memory/adr001_vec + layer clause"),
     ("memory_hybrid.py", "_retrieve_ranked_once"): (1, "SELECT on adr001_memory, IN (?, ...) + scope"),
     ("memory_hybrid.py", "effective_rows"): (1, "SELECT on adr001_memory, IN (?, ...) + scope"),
     ("memory_hybrid.py", "render_head"): (2, "SELECTs on adr001_memory with scope prefix"),
@@ -774,7 +790,7 @@ def test_every_dynamic_allowlist_entry_has_a_reason_and_exact_count(schema):
     assert {w: len(locs) for w, locs in dynamic.items()} == {
         w: n for w, (n, _) in DYNAMIC_ALLOWLIST.items()}
     assert all(why.strip() for _, why in DYNAMIC_ALLOWLIST.values())
-    assert sum(n for n, _ in DYNAMIC_ALLOWLIST.values()) == 44
+    assert sum(n for n, _ in DYNAMIC_ALLOWLIST.values()) == 55  # +11: #741 vector tables (embed, backfill, gloss)
 
 
 
