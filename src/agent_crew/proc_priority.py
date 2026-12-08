@@ -6,7 +6,10 @@ lowers only those children; crew servers and short git/gh calls are untouched.
 
 Both wrappers ``exec`` the real command, so the spawned pid *is* the batch
 child and pid/pgid-based timeout kills (#1137) keep working unchanged.
-``AGENT_CREW_BATCH_NICE=0`` disables the prefix (rollback without a revert).
+Off by default: ``AGENT_CREW_BATCH_NICE=1`` opts in. The offline replay showed
+lock waits for a nice-0 writer getting worse while batch writers holding the
+same SQLite lock ran niced (docs/evidence/replay_1168_batch_nice.json), so a
+host-wide default needs an explicit rollout decision, not this change.
 """
 
 from __future__ import annotations
@@ -23,11 +26,11 @@ _missing_logged: set[str] = set()
 
 
 def batch_nice_enabled() -> bool:
-    return os.environ.get("AGENT_CREW_BATCH_NICE", "1").strip() != "0"
+    return os.environ.get("AGENT_CREW_BATCH_NICE", "0").strip() == "1"
 
 
 def batch_prefix() -> list[str]:
-    """argv prefix for a batch child; empty when disabled or nothing is installed.
+    """argv prefix for a batch child; empty unless opted in and installed.
 
     ``nice`` adds to the parent's niceness and the kernel caps it at 19, so an
     already-niced crew never errors. ``ionice -t`` runs the command even when

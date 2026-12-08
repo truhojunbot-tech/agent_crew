@@ -111,14 +111,14 @@ def _gemini_allowed_everywhere_unless_policy_test(monkeypatch, request):
 
 @pytest.fixture(autouse=True)
 def _batch_nice_off_unless_marked(monkeypatch, request):
-    """#1168: keep spawn argv unprefixed for tests about other dispatch mechanics.
+    """#1168: spawn argv stays unprefixed (the default) whatever the host env says.
 
-    Tests marked ``batch_nice`` get the production default (prefix on).
+    Tests marked ``batch_nice`` opt in with ``AGENT_CREW_BATCH_NICE=1``.
     """
     if request.node.get_closest_marker("batch_nice"):
-        monkeypatch.delenv("AGENT_CREW_BATCH_NICE", raising=False)
+        monkeypatch.setenv("AGENT_CREW_BATCH_NICE", "1")
     else:
-        monkeypatch.setenv("AGENT_CREW_BATCH_NICE", "0")
+        monkeypatch.delenv("AGENT_CREW_BATCH_NICE", raising=False)
 
 
 def pytest_configure(config):

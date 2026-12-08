@@ -1,7 +1,8 @@
 """#1168: crew batch children run at low CPU/IO priority.
 
 Provider dispatches and script-test runs get a ``nice``/``ionice`` argv prefix;
-crew servers do not. ``AGENT_CREW_BATCH_NICE=0`` leaves argv unchanged.
+crew servers do not. The prefix is opt-in (``AGENT_CREW_BATCH_NICE=1``); unset or
+``0`` leaves argv unchanged.
 """
 
 import os
@@ -30,8 +31,12 @@ def test_prefix_wraps_the_command_itself():
         NICE, "-n", "10", IONICE, "-c2", "-n7", "-t", "claude", "-p"]
 
 
-def test_disabled_leaves_argv_unchanged(monkeypatch):
-    monkeypatch.setenv("AGENT_CREW_BATCH_NICE", "0")
+@pytest.mark.parametrize("value", [None, "0", "", "yes"])
+def test_off_unless_explicitly_opted_in(monkeypatch, value):
+    if value is None:
+        monkeypatch.delenv("AGENT_CREW_BATCH_NICE", raising=False)
+    else:
+        monkeypatch.setenv("AGENT_CREW_BATCH_NICE", value)
     assert batch_argv(["/bin/sh", "-c", "pytest"]) == ["/bin/sh", "-c", "pytest"]
 
 
@@ -94,10 +99,10 @@ def test_provider_dispatch_spawns_the_provider_under_the_prefix(tmp_path, monkey
     assert cmd[7] == "claude"
 
 
-def test_provider_dispatch_unprefixed_when_disabled(tmp_path, monkeypatch, unused_tcp_port):
+def test_provider_dispatch_unprefixed_by_default(tmp_path, monkeypatch, unused_tcp_port):
     from tests.unit.test_issue_260_claude_session_cap import _dispatch_cmd
 
-    monkeypatch.setenv("AGENT_CREW_BATCH_NICE", "0")
+    monkeypatch.delenv("AGENT_CREW_BATCH_NICE", raising=False)
     cmd = _dispatch_cmd(tmp_path, monkeypatch, "claude", unused_tcp_port=unused_tcp_port)
     assert cmd[0] == "claude"
 
@@ -131,3 +136,63 @@ def test_batch_sites_use_the_prefix():
     for f, call, args in _spawn_sites():
         if (f, call) in BATCH_SITES:
             assert "batch_argv(" in args.split(",")[0], f"{f}: {call} not wrapped"
+
+
+# The offline replay script (#1168 review): an error is a miss, and lock wait is
+# timed inside put's own transaction.
+
+def _replay(monkeypatch):
+    import importlib.util
+
+    from agent_crew import memory_runtime
+
+    path = SRC.parents[1] / "scripts" / "replay_1168_batch_nice.py"
+    spec = importlib.util.spec_from_file_location("replay_1168", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(memory_runtime, "sqlite3", module.TRACED)
+    return module
+
+
+def test_replay_put_failure_is_a_miss_not_a_fast_success(tmp_path, monkeypatch):
+    import sqlite3
+
+    from agent_crew.memory_runtime import MemoryRecord, SQLiteMemoryStorage
+
+    replay = _replay(monkeypatch)
+    db = str(tmp_path / "m.db")
+    storage = SQLiteMemoryStorage(db, busy_timeout_seconds=0.2)
+    holder = sqlite3.connect(db, isolation_level=None)
+    holder.execute("BEGIN IMMEDIATE")
+    monkeypatch.setattr(replay.sqlite3, "connect", _short_timeout(sqlite3.connect))
+    try:
+        sample = replay.traced_put(storage, MemoryRecord("episodic", "k", {}, replay.SCOPE), db)
+    finally:
+        holder.execute("ROLLBACK")
+        holder.close()
+    assert sample["outcome"].startswith("OperationalError")
+    assert sample["begin_wait_s"] >= 0.2
+    summary = replay.summary({"put": [sample], "retrieve_ranked": [sample],
+                              "prejudgment_read": [sample]})
+    assert summary["put"]["ok"] == 0 and summary["put"]["deadline_share"] == 1.0
+    assert summary["put"]["wall_ok_only"] is None
+
+
+def _short_timeout(connect):
+    def wrapped(*args, **kwargs):
+        kwargs["timeout"] = 0.2
+        return connect(*args, **kwargs)
+    return wrapped
+
+
+def test_replay_put_success_reads_back_and_splits_its_own_waits(tmp_path, monkeypatch):
+    from agent_crew.memory_runtime import MemoryRecord, SQLiteMemoryStorage
+
+    replay = _replay(monkeypatch)
+    db = str(tmp_path / "m.db")
+    storage = SQLiteMemoryStorage(db)
+    sample = replay.traced_put(storage, MemoryRecord("episodic", "k", {"text": "x"},
+                                                     replay.SCOPE), db)
+    assert sample["outcome"] == "ok"
+    assert 0 <= sample["begin_wait_s"] <= sample["wall_s"]
+    assert 0 <= sample["commit_wait_s"] <= sample["wall_s"]
