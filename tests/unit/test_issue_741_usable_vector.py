@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import json
 import math
 import re
 import sqlite3
 import sys
 import time
 from array import array
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -32,6 +34,7 @@ from agent_crew.memory_hybrid import (
     usable_vector,
 )
 from agent_crew.memory_runtime import MemoryRecord, MemoryScope, SQLiteMemoryStorage
+from scripts import backfill_memory_vectors
 
 SCOPE = MemoryScope(project="test")
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -492,3 +495,302 @@ def test_every_adr001_vec_reader_and_writer_is_mapped_to_usable_vector():
             assert calls & {"usable_vector", "_parse_usable_vector"}, (
                 f"{key} touches adr001_vec without usable_vector"
             )
+
+
+# ── 7. Public backfill CLI negative & positive controls ──────────────────
+
+
+def _clear_embed_env(monkeypatch):
+    for var in (
+        "AGENT_CREW_MEMORY_ONNX_PATH",
+        "AGENT_CREW_MEMORY_TOKENIZER_PATH",
+        "AGENT_CREW_MEMORY_EMBED_ENDPOINT",
+        "AGENT_CREW_MEMORY_MODEL_ID",
+        "AGENT_CREW_MEMORY_EMBED_DIM",
+        "AGENT_CREW_MEMORY_QUERY_PREFIX",
+        "AGENT_CREW_MEMORY_PASSAGE_PREFIX",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(memory_hybrid, "_LOCAL_EMBEDDERS", {})
+
+
+def _coverage_without_as_of(cov: dict) -> dict:
+    return {k: v for k, v in cov.items() if k != "as_of"}
+
+
+def _vec_counts(path: str) -> tuple[int, int]:
+    with sqlite3.connect(path) as db:
+        primary = db.execute("SELECT count(*) FROM adr001_vec").fetchone()[0]
+        gloss = db.execute("SELECT count(*) FROM adr001_vec_gloss").fetchone()[0]
+    return primary, gloss
+
+
+class _JsonBytesResponse(BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        self.close()
+
+
+def _install_fake_onnx(monkeypatch, output_dim):
+    """Install fake onnxruntime + tokenizers so configured_embedder() loads OnnxMiniLMEmbedder."""
+    monkeypatch.setattr(memory_hybrid, "pin_native_thread_pools", lambda: None)
+
+    class FakeSession:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def get_outputs(self):
+            return [SimpleNamespace(name="last_hidden_state", shape=["batch", "seq", output_dim])]
+
+    monkeypatch.setitem(
+        sys.modules,
+        "onnxruntime",
+        SimpleNamespace(InferenceSession=FakeSession, SessionOptions=SimpleNamespace),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "tokenizers",
+        SimpleNamespace(Tokenizer=SimpleNamespace(from_file=lambda _p: None)),
+    )
+
+
+def test_backfill_cli_endpoint_only_with_declared_dim_preserves_unknown_serving_model(
+    tmp_path, monkeypatch, capsys
+):
+    """Endpoint-only CLI (ENDPOINT + MODEL_ID + EMBED_DIM, no ONNX) must never
+    promote the writer into a fake serving identity: no writes, no KNOWN/finished
+    claim, and coverage must match normal HybridMemoryStorage(db) construction."""
+    _clear_embed_env(monkeypatch)
+    path = str(tmp_path / "endpoint_only.db")
+    HybridMemoryStorage(path)
+    _put(path, "auth:ep", "endpoint only body", layer="authoritative", gloss="endpoint gloss")
+
+    monkeypatch.setenv("AGENT_CREW_MEMORY_EMBED_ENDPOINT", "http://127.0.0.1:9999/embed")
+    monkeypatch.setenv("AGENT_CREW_MEMORY_MODEL_ID", "e5-endpoint")
+    monkeypatch.setenv("AGENT_CREW_MEMORY_EMBED_DIM", "2")
+
+    endpoint_calls = []
+
+    def fake_urlopen(request, timeout):
+        endpoint_calls.append(json.loads(request.data))
+        return _JsonBytesResponse(b'{"embeddings": [[0.6, 0.8]]}')
+
+    monkeypatch.setattr(memory_hybrid.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(sys, "argv", ["backfill_memory_vectors.py", "--db", path])
+
+    rc = backfill_memory_vectors.main()
+    cli_out = json.loads(capsys.readouterr().out)
+
+    server = HybridMemoryStorage(path)
+    server_cov = server.vector_coverage()
+
+    assert rc == 0
+    assert cli_out["embedded"] == 0
+    assert cli_out["finished"] is False
+    assert cli_out["remaining"] is None
+    assert cli_out["model_id"] == ""
+    assert cli_out["coverage"]["status"] == CoverageStatus.UNKNOWN
+    assert cli_out["coverage"]["reason"] == "NO_SERVING_MODEL"
+    assert cli_out["coverage"]["covered"] is None
+    assert cli_out["coverage"]["missing"] is None
+    assert _coverage_without_as_of(cli_out["coverage"]) == _coverage_without_as_of(server_cov)
+    assert _vec_counts(path) == (0, 0)
+    assert endpoint_calls == []
+    # Normal server remains lexical_only on the same copy.
+    retrieval = server.retrieve_ranked(SCOPE, "endpoint only", "implementer", 10, 10000)
+    assert retrieval["mode"] == "lexical_only"
+
+
+def test_backfill_cli_endpoint_vs_local_onnx_dimension_disagreement_matches_server(
+    tmp_path, monkeypatch, capsys
+):
+    """Configured local ONNX (dim=384) + misconfigured endpoint (EMBED_DIM=2,
+    returning 2-dim vectors): CLI must keep the real 384-dim serving identity,
+    refuse 2-dim writes, never claim finished, and match normal server coverage."""
+    _clear_embed_env(monkeypatch)
+    _install_fake_onnx(monkeypatch, output_dim=384)
+    path = str(tmp_path / "dim_mismatch.db")
+    HybridMemoryStorage(path)
+    _put(path, "auth:dim", "shape mismatch body", layer="authoritative", gloss="shape gloss")
+
+    monkeypatch.setenv("AGENT_CREW_MEMORY_ONNX_PATH", str(tmp_path / "model.onnx"))
+    monkeypatch.setenv("AGENT_CREW_MEMORY_TOKENIZER_PATH", str(tmp_path / "tokenizer.json"))
+    monkeypatch.setenv("AGENT_CREW_MEMORY_EMBED_ENDPOINT", "http://127.0.0.1:9999/embed")
+    monkeypatch.setenv("AGENT_CREW_MEMORY_MODEL_ID", "multilingual-e5-small")
+    monkeypatch.setenv("AGENT_CREW_MEMORY_EMBED_DIM", "2")
+
+    monkeypatch.setattr(
+        memory_hybrid.urllib.request,
+        "urlopen",
+        lambda *_a, **_k: _JsonBytesResponse(b'{"embeddings": [[0.6, 0.8]]}'),
+    )
+    monkeypatch.setattr(sys, "argv", ["backfill_memory_vectors.py", "--db", path])
+
+    rc = backfill_memory_vectors.main()
+    cli_out = json.loads(capsys.readouterr().out)
+
+    server = HybridMemoryStorage(path)
+    server_cov = server.vector_coverage()
+
+    assert rc == 1
+    assert cli_out["embedded"] == 0
+    assert cli_out["skipped_unusable"] >= 1
+    assert cli_out["failed"] >= 1
+    assert cli_out["finished"] is False
+    assert cli_out["model_id"] == "multilingual-e5-small"
+    assert cli_out["coverage"]["status"] == CoverageStatus.KNOWN
+    assert cli_out["coverage"]["dimension"] == 384
+    assert cli_out["coverage"]["covered"] == 0
+    assert cli_out["coverage"]["missing"] == 2
+    assert cli_out["remaining"] == 2
+    assert _coverage_without_as_of(cli_out["coverage"]) == _coverage_without_as_of(server_cov)
+    assert _vec_counts(path) == (0, 0)
+
+
+@pytest.mark.parametrize(
+    "local_kwargs,endpoint_kwargs",
+    [
+        (
+            {"model_id": "local-v1", "dimension": 2, "passage_prefix": ""},
+            {"model_id": "endpoint-v2", "dimension": 2, "passage_prefix": ""},
+        ),
+        (
+            {"model_id": "e5-small", "dimension": 2, "passage_prefix": "passage: "},
+            {"model_id": "e5-small", "dimension": 2, "passage_prefix": ""},
+        ),
+    ],
+    ids=["model_id_mismatch", "passage_prefix_mismatch"],
+)
+def test_backfill_cli_endpoint_vs_local_identity_and_prefix_disagreement_matches_server(
+    tmp_path, monkeypatch, capsys, local_kwargs, endpoint_kwargs
+):
+    """CLI must reject endpoint outputs whose model_id or passage_prefix
+    disagrees with the configured retrieval embedder, matching normal server coverage."""
+    _clear_embed_env(monkeypatch)
+    path = str(tmp_path / "id_mismatch.db")
+    HybridMemoryStorage(path)
+    _put(path, "task:id", "identity disagreement body")
+
+    local_embedder = ConfigurableEmbedder(**local_kwargs)
+    endpoint_embedder = EndpointEmbedder("http://127.0.0.1:9999/embed", **endpoint_kwargs)
+    monkeypatch.setattr(memory_hybrid, "configured_embedder", lambda: local_embedder)
+    monkeypatch.setattr(memory_hybrid, "configured_write_embedder", lambda: endpoint_embedder)
+    monkeypatch.setattr(
+        memory_hybrid.urllib.request,
+        "urlopen",
+        lambda *_a, **_k: _JsonBytesResponse(b'{"embeddings": [[0.6, 0.8]]}'),
+    )
+    monkeypatch.setattr(sys, "argv", ["backfill_memory_vectors.py", "--db", path])
+
+    rc = backfill_memory_vectors.main()
+    cli_out = json.loads(capsys.readouterr().out)
+
+    server = HybridMemoryStorage(path)
+    server_cov = server.vector_coverage()
+
+    assert rc == 1
+    assert cli_out["embedded"] == 0
+    assert cli_out["skipped_unusable"] >= 1
+    assert cli_out["finished"] is False
+    assert cli_out["model_id"] == local_embedder.model_id
+    assert cli_out["coverage"]["status"] == CoverageStatus.KNOWN
+    assert cli_out["coverage"]["covered"] == 0
+    assert cli_out["coverage"]["missing"] == 1
+    assert _coverage_without_as_of(cli_out["coverage"]) == _coverage_without_as_of(server_cov)
+    assert _vec_counts(path) == (0, 0)
+
+
+def test_backfill_cli_symbolic_local_dim_does_not_adopt_endpoint_dim(
+    tmp_path, monkeypatch, capsys
+):
+    """If the configured local ONNX retrieval model has unknown (symbolic)
+    dimension, the CLI must NOT adopt the endpoint writer's declared dimension."""
+    _clear_embed_env(monkeypatch)
+    _install_fake_onnx(monkeypatch, output_dim="hidden")
+    path = str(tmp_path / "sym_dim.db")
+    HybridMemoryStorage(path)
+    _put(path, "task:sym", "symbolic dim body")
+
+    monkeypatch.setenv("AGENT_CREW_MEMORY_ONNX_PATH", str(tmp_path / "model.onnx"))
+    monkeypatch.setenv("AGENT_CREW_MEMORY_TOKENIZER_PATH", str(tmp_path / "tokenizer.json"))
+    monkeypatch.setenv("AGENT_CREW_MEMORY_MODEL_ID", "e5-symbolic")
+
+    endpoint_calls = []
+    endpoint_embedder = EndpointEmbedder("http://127.0.0.1:9999/embed", "e5-symbolic", dimension=2)
+    monkeypatch.setattr(memory_hybrid, "configured_write_embedder", lambda: endpoint_embedder)
+
+    def fake_urlopen(request, timeout):
+        endpoint_calls.append(json.loads(request.data))
+        return _JsonBytesResponse(b'{"embeddings": [[0.6, 0.8]]}')
+
+    monkeypatch.setattr(memory_hybrid.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(sys, "argv", ["backfill_memory_vectors.py", "--db", path])
+
+    rc = backfill_memory_vectors.main()
+    cli_out = json.loads(capsys.readouterr().out)
+
+    server = HybridMemoryStorage(path)
+    server_cov = server.vector_coverage()
+
+    assert rc == 0
+    assert cli_out["embedded"] == 0
+    assert cli_out["finished"] is False
+    assert cli_out["remaining"] is None
+    assert cli_out["coverage"]["status"] == CoverageStatus.UNKNOWN
+    assert cli_out["coverage"]["reason"] == "UNKNOWN_DIMENSION"
+    assert cli_out["coverage"]["covered"] is None
+    assert _coverage_without_as_of(cli_out["coverage"]) == _coverage_without_as_of(server_cov)
+    assert _vec_counts(path) == (0, 0)
+    assert endpoint_calls == []
+
+
+def test_backfill_cli_agreeing_endpoint_and_local_onnx_writes_usable_vectors(
+    tmp_path, monkeypatch, capsys
+):
+    """Positive control: when endpoint and local ONNX agree on model_id,
+    dimension and passage_prefix, CLI writes via endpoint and server agrees."""
+    _clear_embed_env(monkeypatch)
+    _install_fake_onnx(monkeypatch, output_dim=384)
+    path = str(tmp_path / "agree.db")
+    HybridMemoryStorage(path)
+    _put(path, "auth:ok", "agreeing body", layer="authoritative", gloss="agreeing gloss")
+
+    monkeypatch.setenv("AGENT_CREW_MEMORY_ONNX_PATH", str(tmp_path / "model.onnx"))
+    monkeypatch.setenv("AGENT_CREW_MEMORY_TOKENIZER_PATH", str(tmp_path / "tokenizer.json"))
+    monkeypatch.setenv("AGENT_CREW_MEMORY_EMBED_ENDPOINT", "http://127.0.0.1:9999/embed")
+    monkeypatch.setenv("AGENT_CREW_MEMORY_MODEL_ID", "multilingual-e5-small")
+    monkeypatch.setenv("AGENT_CREW_MEMORY_PASSAGE_PREFIX", "passage: ")
+
+    unit_384 = [1.0] + [0.0] * 383
+    payload = json.dumps({"embeddings": [unit_384]}).encode()
+    endpoint_calls = []
+
+    def fake_urlopen(request, timeout):
+        endpoint_calls.append(json.loads(request.data))
+        return _JsonBytesResponse(payload)
+
+    monkeypatch.setattr(memory_hybrid.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(sys, "argv", ["backfill_memory_vectors.py", "--db", path])
+
+    rc = backfill_memory_vectors.main()
+    cli_out = json.loads(capsys.readouterr().out)
+
+    server = HybridMemoryStorage(path)
+    server_cov = server.vector_coverage()
+
+    assert rc == 0
+    assert cli_out["embedded"] == 1
+    assert cli_out["finished"] is True
+    assert cli_out["remaining"] == 0
+    assert cli_out["model_id"] == "multilingual-e5-small"
+    assert cli_out["coverage"]["status"] == CoverageStatus.KNOWN
+    assert cli_out["coverage"]["dimension"] == 384
+    assert cli_out["coverage"]["targets"] == 2
+    assert cli_out["coverage"]["covered"] == 2
+    assert cli_out["coverage"]["missing"] == 0
+    assert _coverage_without_as_of(cli_out["coverage"]) == _coverage_without_as_of(server_cov)
+    assert _vec_counts(path) == (1, 1)
+    assert len(endpoint_calls) == 2
+    assert all(call["input"].startswith("passage: ") for call in endpoint_calls)

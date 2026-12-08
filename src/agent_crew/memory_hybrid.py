@@ -16,7 +16,7 @@ from contextlib import closing
 from dataclasses import asdict, dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from .memory_runtime import (
     MemoryRecord, MemoryScope, MemoryStorage, SQLiteMemoryStorage,
@@ -587,16 +587,26 @@ def configured_write_embedder():
                             dimension=configured_embed_dimension())
 
 
+_UNSET = object()
+
+
 class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
     """Scope in SQLite first; rank only those rowids with FTS5 and cosine."""
 
-    def __init__(self, path: str, *, embedder: Optional[Callable] = None):
+    def __init__(self, path: str, *, embedder: Any = _UNSET,
+                 write_embedder: Any = _UNSET):
         super().__init__(path, busy_timeout_seconds=30.0)
         self.backfill(startup=True)
-        self.write_embedder = embedder if embedder is not None else configured_write_embedder()
-        # The endpoint can wait 30 seconds; only local embedders may run in
-        # the 300 ms retrieval path. Explicit test embedders serve both paths.
-        self.embedder = embedder if embedder is not None else configured_embedder()
+        if write_embedder is _UNSET:
+            self.write_embedder = (embedder if embedder not in (_UNSET, None)
+                                   else configured_write_embedder())
+            # The endpoint can wait 30 seconds; only local embedders may run in
+            # the 300 ms retrieval path. Explicit test embedders serve both paths.
+            self.embedder = (embedder if embedder not in (_UNSET, None)
+                             else configured_embedder())
+        else:
+            self.write_embedder = write_embedder
+            self.embedder = configured_embedder() if embedder is _UNSET else embedder
         self.model_id = str(getattr(self.write_embedder or self.embedder,
                                     "model_id", ""))
         self._retrieval_model_id_override: Optional[str] = None
@@ -807,6 +817,10 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
         if batch_size < 1 or (limit is not None and limit < 0) or max_passes < 1:
             raise ValueError("batch_size and max_passes must be positive, limit nonnegative")
         busy = max(0.0, min(1.0, busy_timeout_seconds))
+        serving = self.serving_model()
+        if not serving.is_known and (not serving.model_id or self.write_embedder is not self.embedder):
+            stats["coverage"] = self.vector_coverage(timeout=busy)
+            return 0
         deadline = None if max_seconds is None else time.monotonic() + max_seconds
         state = {"embedding": True, "locked": False, "failures": 0}
         for _ in range(max_passes):

@@ -14,6 +14,10 @@ else another pass. Idempotent: rerunning embeds only what is still stale.
 Embeds through AGENT_CREW_MEMORY_EMBED_ENDPOINT + AGENT_CREW_MEMORY_MODEL_ID
 when set, else the local ONNX embedder (AGENT_CREW_MEMORY_ONNX_PATH +
 AGENT_CREW_MEMORY_TOKENIZER_PATH, threads from AGENT_CREW_MEMORY_ONNX_THREADS).
+The serving model identity and coverage always come from the configured
+retrieval embedder (``configured_embedder()``), never replaced by the writer:
+if retrieval identity/dimension is unknown, no vectors are written and coverage
+is reported as UNKNOWN.
 
 Cron form (run under nice/ionice):
   backfill_memory_vectors.py --db <path> --limit 2000 --max-seconds 240
@@ -49,11 +53,14 @@ def main() -> int:
     parser.add_argument("--max-passes", type=int, default=memory_hybrid.BACKFILL_MAX_PASSES,
                         help="maximum newest-first scans until a snapshot shows 0 missing")
     args = parser.parse_args()
-    embedder = memory_hybrid.configured_write_embedder() or memory_hybrid.configured_embedder()
-    if embedder is None:
+    retrieval_embedder = memory_hybrid.configured_embedder()
+    write_embedder = memory_hybrid.configured_write_embedder() or retrieval_embedder
+    if write_embedder is None:
         parser.error("set AGENT_CREW_MEMORY_EMBED_ENDPOINT and AGENT_CREW_MEMORY_MODEL_ID, "
                      "or AGENT_CREW_MEMORY_ONNX_PATH and AGENT_CREW_MEMORY_TOKENIZER_PATH")
-    store = memory_hybrid.HybridMemoryStorage(args.db, embedder=embedder)
+    store = memory_hybrid.HybridMemoryStorage(
+        args.db, embedder=retrieval_embedder, write_embedder=write_embedder
+    )
     started = time.perf_counter()
     store.backfill_vectors(limit=args.limit, batch_size=args.batch_size,
                            max_seconds=args.max_seconds,

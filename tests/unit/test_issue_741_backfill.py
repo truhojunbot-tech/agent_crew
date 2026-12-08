@@ -167,6 +167,8 @@ def test_held_write_lock_cli_exits_zero(tmp_path, monkeypatch, capsys):
     path = str(tmp_path / "memory.db")
     store = HybridMemoryStorage(path)
     _put(store, "task:0", "body")
+    monkeypatch.setattr("agent_crew.memory_hybrid.configured_embedder",
+                        lambda: StubEmbedder())
     monkeypatch.setattr("agent_crew.memory_hybrid.configured_write_embedder",
                         lambda: StubEmbedder())
     monkeypatch.setattr(sys, "argv", ["backfill_memory_vectors.py", "--db", path])
@@ -309,6 +311,8 @@ def test_backfill_cli_reports_failures(tmp_path, monkeypatch, capsys):
     for index in range(6):
         _put(store, f"backfill:{index}", f"body {index}")
     embedder = StubEmbedder(fail=True)
+    monkeypatch.setattr("agent_crew.memory_hybrid.configured_embedder",
+                        lambda: StubEmbedder())
     monkeypatch.setattr("agent_crew.memory_hybrid.configured_write_embedder",
                         lambda: embedder)
     monkeypatch.setattr(sys, "argv", ["backfill_memory_vectors.py", "--db", path])
@@ -326,6 +330,8 @@ def test_backfill_cli_reports_complete_coverage(tmp_path, monkeypatch, capsys):
     for index in range(2):
         _put(store, f"complete:{index}", f"body {index}")
     embedder = StubEmbedder()
+    monkeypatch.setattr("agent_crew.memory_hybrid.configured_embedder",
+                        lambda: StubEmbedder())
     monkeypatch.setattr("agent_crew.memory_hybrid.configured_write_embedder",
                         lambda: embedder)
     monkeypatch.setattr(sys, "argv", ["backfill_memory_vectors.py", "--db", path,
