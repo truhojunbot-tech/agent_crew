@@ -112,7 +112,7 @@ from agent_crew.fallback import load_fallback_chains
 from agent_crew.role_mapping import (
     EXPLICIT_SOURCE, LEGACY_AGENT_TO_ROLE, ROLE_BOUND_PROVIDERS,
     GEMINI_ATHENA_ONLY, TASK_TYPE_TO_ROLE, RoleResolutionError, anonymous_pull_refusal,
-    gemini_agents_in_context, gemini_athena_only_refusal, gemini_implementer_binding_refusal,
+    gemini_athena_only_refusal, gemini_context_refusal, gemini_implementer_binding_refusal,
     PANE_PROVIDERS, default_role_mapping, effective_role_mapping, is_gemini_family,
     provider_family, resolve_agent_role,
     provider_task_types, role_policy, role_policy_refusal,
@@ -3804,8 +3804,14 @@ def create_app(
 
     def _refuse_gemini_outside_athena(task: TaskRequest, *agents: Optional[str]) -> bool:
         """#924b backstop: fail a task bound for gemini outside Athena, unrun."""
-        named = [a for a in agents if a] + gemini_agents_in_context(task.context)
-        detail = gemini_athena_only_refusal(_server_identity()["project"], named)
+        # #1171: the dispatch target and agent_override run this stored task,
+        # so they are judged with its own task_type; the rest of the context
+        # (panels, chains, role_agents) stays Athena-only.
+        project = _server_identity()["project"]
+        detail = (gemini_athena_only_refusal(project, [a for a in agents if a],
+                                             task_type=task.task_type)
+                  or gemini_context_refusal(project, task.context,
+                                            task_type=task.task_type))
         if detail is None:
             return False
         logger.error("dispatcher: refusing task=%s — %s: %s",

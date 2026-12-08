@@ -44,8 +44,8 @@ from agent_crew.protocol import (
     validate_review_result,
 )
 from agent_crew.role_mapping import (
-    GEMINI_ATHENA_ONLY, ROLE_BOUND_PROVIDERS, effective_role_mapping, gemini_agents_in_context,
-    gemini_athena_only_refusal, is_gemini_family, provider_family, provider_task_types,
+    GEMINI_ATHENA_ONLY, ROLE_BOUND_PROVIDERS, RoleResolutionError, effective_role_mapping,
+    gemini_athena_only_refusal, gemini_context_refusal, is_gemini_family, provider_family, provider_task_types,
     refuse_gemini_implementer_unbound, refuse_gemini_outside_athena, role_policy_refusal,
 )
 from agent_crew.telemetry import TaskTelemetry, TaskTelemetryAdapter, default_telemetry_adapter
@@ -4742,8 +4742,12 @@ class TaskQueue:
             task, refusal = self._project_from_queue_identity(task)
             # #924b: Gemini is Athena-only. Judged against the queue's own
             # identity, never the request's project, and refused whole.
-            refuse_gemini_outside_athena(self.queue_project,
-                                         gemini_agents_in_context(task.context))
+            # #1171: the agent_override of an implement task is judged with the
+            # request's own task_type, which is the row being stored.
+            _gemini_detail = gemini_context_refusal(self.queue_project, task.context,
+                                                    task_type=task.task_type)
+            if _gemini_detail is not None:
+                raise RoleResolutionError(GEMINI_ATHENA_ONLY, _gemini_detail)
             # #1123: a gemini implementer_agent without its matching override
             # would be admitted for gemini and run on the default implementer.
             refuse_gemini_implementer_unbound(task.task_type, task.context)
@@ -5802,9 +5806,18 @@ class TaskQueue:
         it for independence (``independent_review_binding``), and nothing else.
         """
         if agent and gemini_athena_only_refusal(self.queue_project, agent):
-            # #924b: a gemini-family claimant outside Athena claims nothing.
-            logger.warning("dequeue: %s refused — %s", agent, GEMINI_ATHENA_ONLY)
-            return None
+            # #924b: a gemini-family claimant outside Athena claims nothing --
+            # except, where #1171 lets it implement, implement tasks bound to
+            # it. The claim is narrowed in SQL so the stored row's task_type
+            # decides, never the caller's role or the task context.
+            if (independent_review_only
+                    or (role and _ROLE_TO_TYPE.get(role) != "implement")
+                    or override_task_type not in (None, "implement")
+                    or gemini_athena_only_refusal(self.queue_project, agent,
+                                                  task_type="implement")):
+                logger.warning("dequeue: %s refused — %s", agent, GEMINI_ATHENA_ONLY)
+                return None
+            override_task_type = "implement"
         _now = time.time()
         if skip_deferred:
             _defer_sql = (" AND COALESCE(json_extract(context, '$.push_not_before'), 0) <= "
