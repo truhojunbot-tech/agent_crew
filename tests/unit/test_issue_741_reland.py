@@ -1,0 +1,153 @@
+"""#741 re-land: ORT thread pin, /health vector readback, v1-store upgrade."""
+import sqlite3
+import sys
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from agent_crew import memory_hybrid
+from agent_crew.memory_hybrid import HybridMemoryStorage, OnnxMiniLMEmbedder
+from agent_crew.memory_runtime import MemoryRecord, MemoryScope
+
+
+class StubEmbedder:
+    def __init__(self, model_id="fixture-v1"):
+        self.model_id = model_id
+        self.calls = []
+
+    def __call__(self, text):
+        self.calls.append(text)
+        return [1.0, 0.5]
+
+
+def _fake_ort(monkeypatch):
+    captured = {}
+
+    class Session:
+        def __init__(self, _path, sess_options=None, providers=None):
+            captured["options"] = sess_options
+            captured["providers"] = providers
+
+    monkeypatch.setitem(sys.modules, "onnxruntime",
+                        SimpleNamespace(InferenceSession=Session, SessionOptions=SimpleNamespace))
+    monkeypatch.setitem(sys.modules, "tokenizers", SimpleNamespace(
+        Tokenizer=SimpleNamespace(from_file=lambda _p: None)))
+    return captured
+
+
+def test_onnx_session_threads_default_to_one(monkeypatch):
+    monkeypatch.delenv("AGENT_CREW_MEMORY_ONNX_THREADS", raising=False)
+    captured = _fake_ort(monkeypatch)
+    OnnxMiniLMEmbedder("model", "tokens", "e5")
+    assert captured["options"].intra_op_num_threads == 1
+    assert captured["options"].inter_op_num_threads == 1
+    assert captured["providers"] == ["CPUExecutionProvider"]
+
+
+@pytest.mark.parametrize("raw,expected", [("4", 4), ("0", 1), ("junk", 1)])
+def test_onnx_session_threads_from_env(monkeypatch, raw, expected):
+    monkeypatch.setenv("AGENT_CREW_MEMORY_ONNX_THREADS", raw)
+    captured = _fake_ort(monkeypatch)
+    OnnxMiniLMEmbedder("model", "tokens", "e5")
+    assert captured["options"].intra_op_num_threads == expected
+    assert captured["options"].inter_op_num_threads == expected
+
+
+def test_vector_status_reports_model_and_cached_count(tmp_path, monkeypatch):
+    store = HybridMemoryStorage(str(tmp_path / "m.db"), embedder=StubEmbedder("e5-small"))
+    store.put(MemoryRecord("decision", "d1", {"text": "alpha"}, MemoryScope(project="p")))
+    status = store.vector_status()
+    assert status == {"model_id": "e5-small", "write_model_id": "e5-small",
+                      "vec_rows": 1, "embedder_error": ""}
+    store.put(MemoryRecord("decision", "d2", {"text": "beta"}, MemoryScope(project="p")))
+    assert store.vector_status()["vec_rows"] == 1  # cached
+    monkeypatch.setattr(memory_hybrid, "VECTOR_STATUS_TTL_SECONDS", 0.0)
+    assert store.vector_status()["vec_rows"] == 2
+
+
+def test_vector_status_without_embedder_is_empty_model(tmp_path, monkeypatch):
+    for name in ("AGENT_CREW_MEMORY_ONNX_PATH", "AGENT_CREW_MEMORY_EMBED_ENDPOINT"):
+        monkeypatch.delenv(name, raising=False)
+    store = HybridMemoryStorage(str(tmp_path / "m.db"))
+    assert store.vector_status()["model_id"] == ""
+    assert store.vector_status()["vec_rows"] == 0
+
+
+def test_embedder_init_failure_is_visible(tmp_path, monkeypatch):
+    monkeypatch.setattr(memory_hybrid, "EMBEDDER_INIT_ERROR", "")
+    monkeypatch.setenv("AGENT_CREW_MEMORY_ONNX_PATH", str(tmp_path / "missing.onnx"))
+    monkeypatch.setenv("AGENT_CREW_MEMORY_TOKENIZER_PATH", str(tmp_path / "missing.json"))
+
+    def boom(*_a, **_k):
+        raise RuntimeError("no model")
+    monkeypatch.setattr(memory_hybrid, "OnnxMiniLMEmbedder", boom)
+    store = HybridMemoryStorage(str(tmp_path / "m.db"))
+    status = store.vector_status()
+    assert status["model_id"] == ""
+    assert status["embedder_error"] == "RuntimeError: no model"
+
+
+def test_health_exposes_vector_readback(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from agent_crew.server import create_app
+
+    path = tmp_path / "hybrid.db"
+    HybridMemoryStorage(str(path))
+    monkeypatch.setenv("AGENT_CREW_MEMORY_BACKEND", "hybrid")
+    monkeypatch.setenv("AGENT_CREW_MEMORY_DB", str(path))
+    monkeypatch.delenv("AGENT_CREW_MEMORY_ONNX_PATH", raising=False)
+    monkeypatch.delenv("AGENT_CREW_MEMORY_EMBED_ENDPOINT", raising=False)
+    app = create_app(db_path=str(tmp_path / "tasks.db"))
+    body = TestClient(app).get("/health").json()["hybrid_memory"]
+    assert body["available"] is True
+    assert body["model_id"] == ""
+    assert body["vec_rows"] == 0
+
+
+def test_writer_put_many_embeds(tmp_path):
+    embedder = StubEmbedder()
+    store = HybridMemoryStorage(str(tmp_path / "m.db"), embedder=embedder)
+    store.put_many([MemoryRecord("decision", f"k{i}", {"text": f"t{i}"},
+                                 MemoryScope(project="p")) for i in range(3)])
+    with sqlite3.connect(tmp_path / "m.db") as db:
+        assert db.execute("SELECT count(*) FROM adr001_vec").fetchone()[0] == 3
+
+
+def test_v1_store_gains_gloss_table_once(tmp_path):
+    """A store migrated by hybrid_index_v1 (pre-gloss) runs v2 exactly once."""
+    path = tmp_path / "m.db"
+    HybridMemoryStorage(str(path))
+    with sqlite3.connect(path) as db:
+        db.execute("DROP TABLE adr001_vec_gloss")
+        db.execute("DROP TRIGGER adr001_vec_gloss_ad")
+        db.execute("DROP TRIGGER adr001_vec_gloss_effectiveness_au")
+        db.execute("UPDATE adr001_migrations SET name='hybrid_index_v1' "
+                   "WHERE name='hybrid_index_v2'")
+    store = HybridMemoryStorage(str(path), embedder=StubEmbedder())
+    store.put(MemoryRecord("authoritative", "a", {"text": "x", "gloss_en": "y"},
+                           MemoryScope(project="p")))
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT count(*) FROM adr001_vec_gloss").fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM adr001_migrations "
+                          "WHERE name='hybrid_index_v2'").fetchone()[0] == 1
+        db.execute("DELETE FROM adr001_memory")
+        assert db.execute("SELECT count(*) FROM adr001_vec_gloss").fetchone()[0] == 0
+
+
+def test_real_e5_is_l2_normalized_with_one_thread():
+    """Optional: the real snapshot, when present on this host."""
+    import os
+    import pwd
+    # conftest points HOME at a tmp dir; the snapshot lives in the real one.
+    snap = os.path.join(pwd.getpwuid(os.getuid()).pw_dir, ".cache/huggingface/hub/models--intfloat--multilingual-e5-small/"
+                              "snapshots/614241f622f53c4eeff9890bdc4f31cfecc418b3")
+    if not os.path.isfile(os.path.join(snap, "onnx/model.onnx")):
+        pytest.skip("e5-small snapshot not present")
+    pytest.importorskip("onnxruntime")
+    embedder = OnnxMiniLMEmbedder(os.path.join(snap, "onnx/model.onnx"),
+                                  os.path.join(snap, "tokenizer.json"), "multilingual-e5-small",
+                                  query_prefix="query: ", passage_prefix="passage: ")
+    vector = embedder.embed_kind("owner directive approval", "query")
+    assert vector.shape == (384,)
+    assert abs(float(np.linalg.norm(vector)) - 1.0) < 1e-4

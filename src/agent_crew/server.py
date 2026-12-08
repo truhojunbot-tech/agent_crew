@@ -3233,6 +3233,12 @@ def create_app(
                 logger.warning("hybrid memory unavailable: %s", exc)
                 _ranked_startup_fallback_count += 1
 
+    def _hybrid_vector_status() -> dict:
+        if _ranked_memory is None:
+            return {"model_id": "", "write_model_id": "", "vec_rows": None,
+                    "embedder_error": ""}
+        return _ranked_memory.vector_status()
+
     def _ranked_timeout_response(scope, marker, response_state):
         """Return only effective head rows when the ranked worker times out."""
         _ranked_memory._record_fallback(marker)
@@ -8156,7 +8162,8 @@ def create_app(
             "risk_declaration": _risk_out,
             "outbox": _outbox_out,
             "hybrid_memory": {"available": _ranked_memory is not None,
-                              "startup_fallback_count": _ranked_startup_fallback_count},
+                              "startup_fallback_count": _ranked_startup_fallback_count,
+                              **_hybrid_vector_status()},
             "dispatcher_tick_age_s": (
                 max(0.0, time.monotonic() - app.state.dispatcher_last_tick_monotonic)
                 if app.state.dispatcher_last_tick_monotonic is not None else None
