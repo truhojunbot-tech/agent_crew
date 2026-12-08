@@ -1,0 +1,52 @@
+"""Run crew batch children at low CPU/IO priority (#1168).
+
+Provider sessions and script-test pytest runs compete with latency-sensitive
+memory writers on the same host. Prefixing their argv with ``nice``/``ionice``
+lowers only those children; crew servers and short git/gh calls are untouched.
+
+Both wrappers ``exec`` the real command, so the spawned pid *is* the batch
+child and pid/pgid-based timeout kills (#1137) keep working unchanged.
+``AGENT_CREW_BATCH_NICE=0`` disables the prefix (rollback without a revert).
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import shutil
+from typing import Sequence
+
+logger = logging.getLogger(__name__)
+
+NICE_INCREMENT = "10"
+_missing_logged: set[str] = set()
+
+
+def batch_nice_enabled() -> bool:
+    return os.environ.get("AGENT_CREW_BATCH_NICE", "1").strip() != "0"
+
+
+def batch_prefix() -> list[str]:
+    """argv prefix for a batch child; empty when disabled or nothing is installed.
+
+    ``nice`` adds to the parent's niceness and the kernel caps it at 19, so an
+    already-niced crew never errors. ``ionice -t`` runs the command even when
+    the IO class cannot be set. A missing binary is skipped and logged once.
+    """
+    if not batch_nice_enabled():
+        return []
+    prefix: list[str] = []
+    for name, args in (("nice", ["-n", NICE_INCREMENT]),
+                       ("ionice", ["-c2", "-n7", "-t"])):
+        path = shutil.which(name)
+        if path:
+            prefix += [path, *args]
+        elif name not in _missing_logged:
+            _missing_logged.add(name)
+            logger.warning("batch priority: %s not found; batch children run without it", name)
+    return prefix
+
+
+def batch_argv(argv: Sequence[str]) -> list[str]:
+    """Return ``argv`` wrapped to run at batch priority."""
+    return [*batch_prefix(), *argv]

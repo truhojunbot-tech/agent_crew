@@ -33,6 +33,7 @@ from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass, field
 from typing import NamedTuple, Optional
 
+from agent_crew.proc_priority import batch_argv
 from agent_crew.process_cleanup import kill_session
 from agent_crew.protocol import TaskResult
 from agent_crew.host_suite import host_suite_slot, HostSuiteDeferred
@@ -600,7 +601,7 @@ def run_command(command: str, cwd: str, timeout_s: float,
     """Run ``command`` in ``cwd``; kill its process group and session on timeout."""
     started = time.monotonic()
     proc = subprocess.Popen(
-        ["/bin/sh", "-c", command], cwd=cwd, stdout=subprocess.PIPE,
+        batch_argv(["/bin/sh", "-c", command]), cwd=cwd, stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT, text=True, start_new_session=True,
         env=dict(env) if env is not None else test_environment(cwd, {}))
     timed_out = False

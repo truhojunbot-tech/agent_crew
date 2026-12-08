@@ -1,0 +1,133 @@
+"""#1168: crew batch children run at low CPU/IO priority.
+
+Provider dispatches and script-test runs get a ``nice``/``ionice`` argv prefix;
+crew servers do not. ``AGENT_CREW_BATCH_NICE=0`` leaves argv unchanged.
+"""
+
+import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from agent_crew import proc_priority
+from agent_crew.proc_priority import batch_argv
+from agent_crew.script_tester import run_command
+
+pytestmark = [pytest.mark.batch_nice, pytest.mark.usefixtures("legacy_gemini_tester_policy")]
+
+SRC = Path(__file__).resolve().parents[2] / "src" / "agent_crew"
+NICE = shutil.which("nice") or "nice"
+IONICE = shutil.which("ionice") or "ionice"
+needs_binaries = pytest.mark.skipif(not (shutil.which("nice") and shutil.which("ionice")), reason="nice/ionice not installed")
+
+
+@needs_binaries
+def test_prefix_wraps_the_command_itself():
+    assert batch_argv(["claude", "-p"]) == [
+        NICE, "-n", "10", IONICE, "-c2", "-n7", "-t", "claude", "-p"]
+
+
+def test_disabled_leaves_argv_unchanged(monkeypatch):
+    monkeypatch.setenv("AGENT_CREW_BATCH_NICE", "0")
+    assert batch_argv(["/bin/sh", "-c", "pytest"]) == ["/bin/sh", "-c", "pytest"]
+
+
+@pytest.mark.parametrize("missing", [{"nice", "ionice"}, {"ionice"}])
+def test_missing_binary_runs_unprefixed_and_logs_once(monkeypatch, caplog, missing):
+    monkeypatch.setattr(proc_priority, "_missing_logged", set())
+    monkeypatch.setattr(proc_priority.shutil, "which",
+                        lambda name: None if name in missing else f"/usr/bin/{name}")
+    with caplog.at_level("WARNING", logger="agent_crew.proc_priority"):
+        first = batch_argv(["pytest"])
+        second = batch_argv(["pytest"])
+    assert first == second
+    assert first[-1] == "pytest"
+    assert not any(part in first for part in (f"/usr/bin/{m}" for m in missing))
+    assert len(caplog.records) == len(missing)
+
+
+@needs_binaries
+def test_script_test_child_runs_at_batch_priority(tmp_path):
+    outcome = run_command("nice; ionice", str(tmp_path), 30, env=dict(os.environ))
+    niceness, ioclass = outcome.output_tail.split("\n")[:2]
+    assert int(niceness) == min(19, os.nice(0) + 10)
+    assert ioclass.strip() == "best-effort: prio 7"
+
+
+@needs_binaries
+def test_already_niced_parent_caps_at_19_without_error():
+    out = subprocess.run([NICE, "-n", "15", *batch_argv([NICE])],
+                         capture_output=True, text=True, check=True)
+    assert out.stdout.strip() == "19"
+
+
+@needs_binaries
+def test_prefix_execs_so_the_spawned_pid_is_the_real_child():
+    """pid/pgid timeout kills (#1137) see the real child, not a wrapper."""
+    proc = subprocess.Popen(batch_argv(["/bin/sh", "-c", "echo $$; sleep 30"]),
+                            stdout=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        assert proc.stdout is not None
+        assert int(proc.stdout.readline()) == proc.pid
+        assert os.getpgid(proc.pid) == proc.pid
+    finally:
+        os.killpg(proc.pid, 9)
+        proc.wait()
+
+
+@needs_binaries
+def test_script_test_timeout_still_kills_the_child(tmp_path):
+    outcome = run_command("sleep 30", str(tmp_path), 0.5, env=dict(os.environ))
+    assert outcome.timed_out and outcome.duration_s < 10
+
+
+@needs_binaries
+def test_provider_dispatch_spawns_the_provider_under_the_prefix(tmp_path, monkeypatch,
+                                                                 unused_tcp_port):
+    from tests.unit.test_issue_260_claude_session_cap import _dispatch_cmd
+
+    cmd = _dispatch_cmd(tmp_path, monkeypatch, "claude", unused_tcp_port=unused_tcp_port)
+    assert cmd[:7] == [NICE, "-n", "10", IONICE, "-c2", "-n7", "-t"]
+    assert cmd[7] == "claude"
+
+
+def test_provider_dispatch_unprefixed_when_disabled(tmp_path, monkeypatch, unused_tcp_port):
+    from tests.unit.test_issue_260_claude_session_cap import _dispatch_cmd
+
+    monkeypatch.setenv("AGENT_CREW_BATCH_NICE", "0")
+    cmd = _dispatch_cmd(tmp_path, monkeypatch, "claude", unused_tcp_port=unused_tcp_port)
+    assert cmd[0] == "claude"
+
+
+# Every long-lived spawn in src, classified. A new site fails here until it is
+# placed: batch children must go through batch_argv, servers stay unchanged.
+BATCH_SITES = {
+    ("server.py", "asyncio.create_subprocess_exec("),   # provider implement/review/test
+    ("script_tester.py", "subprocess.Popen("),          # script tester + union pytest
+}
+EXEMPT_SITES = {
+    ("cli.py", "subprocess.Popen("),                    # crew server (uvicorn) launches
+    ("cea/broker_lifecycle.py", "subprocess.Popen("),   # CEA broker server
+}
+
+
+def _spawn_sites():
+    pattern = re.compile(r"(?:asyncio\.create_subprocess_(?:exec|shell)|subprocess\.Popen)\(")
+    for path in SRC.rglob("*.py"):
+        text = path.read_text()
+        for match in pattern.finditer(text):
+            yield str(path.relative_to(SRC)), match.group(0), text[match.end():match.end() + 200]
+
+
+def test_every_spawn_site_is_classified():
+    found = {(f, call) for f, call, _ in _spawn_sites()}
+    assert found == BATCH_SITES | EXEMPT_SITES
+
+
+def test_batch_sites_use_the_prefix():
+    for f, call, args in _spawn_sites():
+        if (f, call) in BATCH_SITES:
+            assert "batch_argv(" in args.split(",")[0], f"{f}: {call} not wrapped"

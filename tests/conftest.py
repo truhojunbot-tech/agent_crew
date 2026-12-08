@@ -109,6 +109,18 @@ def _gemini_allowed_everywhere_unless_policy_test(monkeypatch, request):
     monkeypatch.setattr(role_mapping, "_gemini_may_implement", real)
 
 
+@pytest.fixture(autouse=True)
+def _batch_nice_off_unless_marked(monkeypatch, request):
+    """#1168: keep spawn argv unprefixed for tests about other dispatch mechanics.
+
+    Tests marked ``batch_nice`` get the production default (prefix on).
+    """
+    if request.node.get_closest_marker("batch_nice"):
+        monkeypatch.delenv("AGENT_CREW_BATCH_NICE", raising=False)
+    else:
+        monkeypatch.setenv("AGENT_CREW_BATCH_NICE", "0")
+
+
 def pytest_configure(config):
     """Prove to the CEA engine that this interpreter is a test harness.
 

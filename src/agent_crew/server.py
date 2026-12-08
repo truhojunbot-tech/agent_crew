@@ -82,6 +82,7 @@ from agent_crew.pipeline import (
     resolve_rebase_floor_sha,
 )
 from agent_crew import provenance as _prov
+from agent_crew.proc_priority import batch_argv
 from agent_crew.process_cleanup import kill_session
 from agent_crew.protocol import (
     GateRequest, TaskRequest, TaskResult, RESULT_BRANCH_CONTEXT_KEY,
@@ -6335,8 +6336,9 @@ def create_app(
                 try:
                     with (open(_prompt_path, "rb") if _prompt_path
                           else contextlib.nullcontext()) as _prompt_f:
+                        # #1168: batch priority wraps the provider itself.
                         proc = await asyncio.create_subprocess_exec(
-                            *cmd, stdin=_prompt_f,
+                            *batch_argv(cmd), stdin=_prompt_f,
                             stdout=log_f, stderr=log_f, cwd=wt, env=_dispatch_env,
                             start_new_session=True,
                         )
