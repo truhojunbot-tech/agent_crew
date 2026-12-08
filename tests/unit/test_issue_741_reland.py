@@ -151,3 +151,38 @@ def test_real_e5_is_l2_normalized_with_one_thread():
     vector = embedder.embed_kind("owner directive approval", "query")
     assert vector.shape == (384,)
     assert abs(float(np.linalg.norm(vector)) - 1.0) < 1e-4
+
+
+def test_checkpoints_get_no_vectors(tmp_path):
+    """Checkpoints are never vector-ranked; neither write nor backfill embeds them."""
+    embedder = StubEmbedder()
+    path = tmp_path / "m.db"
+    store = HybridMemoryStorage(str(path), embedder=embedder)
+    store.put(MemoryRecord("checkpoint", "c1", {"text": "cp"}, MemoryScope(project="p")))
+    store.put(MemoryRecord("episodic", "e1", {"text": "ep"}, MemoryScope(project="p")))
+    assert embedder.calls == ['{"text": "ep"}']
+    with sqlite3.connect(path) as db:
+        db.execute("DELETE FROM adr001_vec")
+    assert store.remaining_vector_count() == 1
+    assert store.missing_vector_count() == 1
+    assert store.backfill_vectors() == 1
+    assert len(embedder.calls) == 2
+    assert store.backfill_vectors() == 0
+
+
+def test_backfill_script_uses_local_onnx_without_endpoint(tmp_path, monkeypatch, capsys):
+    import json
+    from scripts import backfill_memory_vectors
+
+    path = tmp_path / "m.db"
+    HybridMemoryStorage(str(path)).put(
+        MemoryRecord("decision", "d", {"text": "x"}, MemoryScope(project="p")))
+    monkeypatch.delenv("AGENT_CREW_MEMORY_EMBED_ENDPOINT", raising=False)
+    local = StubEmbedder("e5-local")
+    monkeypatch.setattr(memory_hybrid, "configured_write_embedder", lambda: None)
+    monkeypatch.setattr(memory_hybrid, "configured_embedder", lambda: local)
+    monkeypatch.setattr(sys, "argv", ["backfill_memory_vectors.py", "--db", str(path)])
+    assert backfill_memory_vectors.main() == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["model_id"] == "e5-local" and out["written"] == 1 and out["remaining"] == 0
+    assert "rows_per_s" in out and "wall_s" in out
