@@ -352,7 +352,7 @@ def test_active_status_without_a_valid_procedure_or_expiry_fails_closed(store, m
     # The template carries an adoption receipt, which `put` refuses (#716);
     # plant these rows the way a raw DB writer would.
     with monkeypatch.context() as m:
-        m.setattr(mr, "_refuse_receipt_outside_transition", lambda record: None)
+        m.setattr(mr, "_refuse_receipt_change", lambda *a, **kw: None)
         for key, value in bad.items():
             store.put(MemoryRecord("procedural", key, value, scope))
     store.put(MemoryRecord("procedural", "owner_principle:null-lifecycle",
@@ -452,7 +452,7 @@ def test_malformed_active_row_is_never_served_and_never_raises(store, monkeypatc
     scope = MemoryScope(project="proj-a")
     # Planted as a raw DB writer would: `put` refuses a receipt-bearing row (#716).
     with monkeypatch.context() as m:
-        m.setattr(mr, "_refuse_receipt_outside_transition", lambda record: None)
+        m.setattr(mr, "_refuse_receipt_change", lambda *a, **kw: None)
         store.put(MemoryRecord("procedural", bad_key, bad, scope))
 
     for s in (store, reopen(store)):

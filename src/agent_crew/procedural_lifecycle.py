@@ -421,9 +421,11 @@ def promote_candidate(writer: MemoryWriter, *, project: str, candidate_id: str, 
       caller's. ``now`` only checks existing procedures' expiry during
       validation; it reaches no stored field. The transition writes one
       append-only adoption receipt (see `adoption_receipt`). Its ``adopted_at``
-      is the intent time sampled here, before the compare-and-set; the
-      storage stamps ``available_at``, the bound on when the commit became
-      visible, and refuses any later rewrite of the receipt.
+      is sampled while compare_and_set holds the write lock, in the
+      transaction that commits the transition, so it precedes the commit by
+      the commit's duration. It is provenance of when the lifecycle adopted,
+      not a point-in-time visibility bound. The storage refuses any later
+      write that drops or changes the receipt (``RECEIPT_IMMUTABLE``).
     """
     storage = _require_writer(writer).storage
     row, refused = _guard(storage, ACTION_PROMOTE, project, fleet, candidate_id, approver)
@@ -467,60 +469,66 @@ def promote_candidate(writer: MemoryWriter, *, project: str, candidate_id: str, 
     if reasons:
         return _refuse(ACTION_PROMOTE, project, candidate_id, reasons, row, approver.identity)
 
-    t = _clock()
-    procedure = pm.promote(
-        lesson, approved_by=approver.identity, validation=validation,
-        supersedes=(target.lifecycle["procedure"]["procedure_id"] if target else ""), now=t)
-    receipt = {"contract": RECEIPT_CONTRACT, "proposal_id": candidate_id,
-               "procedure_id": procedure.procedure_id,
-               "approver": approver.identity, "approver_role": approver.role,
-               "proposer": str(lifecycle.get("proposed_by") or ""),
-               "adopted_at": t, "version": row.version + 1,
-               "procedure_version": procedure.version}
-    lifecycle.update({
-        "status": pm.ACTIVE,
-        "evidence": [asdict(e) for e in lesson.evidence],
-        "missing_evidence": [],
-        "disposition": {"action": ACTION_PROMOTE, "by": approver.identity,
-                        "role": approver.role, "at": t, "reason": ""},
-        "procedure": procedure.to_dict(),
-        "adoption_receipt": receipt,
-    })
-    _history(lifecycle, {"at": t, "action": ACTION_PROMOTE, "from": status,
-                         "to": pm.VALIDATED, "by": approver.identity,
-                         "role": approver.role, "reason": ""})
-    _history(lifecycle, {"at": t, "action": ACTION_PROMOTE, "from": pm.VALIDATED,
-                         "to": pm.ACTIVE, "by": approver.identity,
-                         "role": approver.role, "reason": ""})
-    writes = [(_record(project, fleet, row.key,
-                       _stamped(writer, {**row.value, "lifecycle": lifecycle}),
-                       row.version + 1), row.version)]
-    if target is not None:
-        old = copy.deepcopy(target.lifecycle)
-        deprecated = pm.deprecate(_procedure_from(old["procedure"]), by=approver.identity,
-                                  reason=f"superseded by {candidate_id}", now=t)
-        old.update({"status": pm.DEPRECATED, "superseded_by": candidate_id,
-                    "procedure": deprecated.to_dict(),
-                    "disposition": {"action": ACTION_SUPERSEDED, "by": approver.identity,
-                                    "role": approver.role, "at": t,
-                                    "reason": f"superseded by {candidate_id}"}})
-        _history(old, {"at": t, "action": ACTION_SUPERSEDED, "from": pm.ACTIVE,
-                       "to": pm.DEPRECATED, "by": approver.identity,
-                       "reason": f"superseded by {candidate_id}"})
-        writes.append((_record(project, fleet, target.key,
-                               _stamped(writer, {**target.value, "lifecycle": old}),
-                               target.version + 1), target.version))
-    if not writer.compare_and_set(writes):
+    stamped = {}
+
+    def transition() -> list:
+        # Called by compare_and_set while it holds the write lock, so the
+        # adoption time is sampled inside the transaction that commits it.
+        t = stamped["at"] = _clock()
+        procedure = pm.promote(
+            lesson, approved_by=approver.identity, validation=validation,
+            supersedes=(target.lifecycle["procedure"]["procedure_id"] if target else ""), now=t)
+        receipt = {"contract": RECEIPT_CONTRACT, "proposal_id": candidate_id,
+                   "procedure_id": procedure.procedure_id,
+                   "approver": approver.identity, "approver_role": approver.role,
+                   "proposer": str(lifecycle.get("proposed_by") or ""),
+                   "adopted_at": t, "version": row.version + 1,
+                   "procedure_version": procedure.version}
+        new = copy.deepcopy(lifecycle)
+        new.update({
+            "status": pm.ACTIVE,
+            "evidence": [asdict(e) for e in lesson.evidence],
+            "missing_evidence": [],
+            "disposition": {"action": ACTION_PROMOTE, "by": approver.identity,
+                            "role": approver.role, "at": t, "reason": ""},
+            "procedure": procedure.to_dict(),
+            "adoption_receipt": receipt,
+        })
+        _history(new, {"at": t, "action": ACTION_PROMOTE, "from": status,
+                       "to": pm.VALIDATED, "by": approver.identity,
+                       "role": approver.role, "reason": ""})
+        _history(new, {"at": t, "action": ACTION_PROMOTE, "from": pm.VALIDATED,
+                       "to": pm.ACTIVE, "by": approver.identity,
+                       "role": approver.role, "reason": ""})
+        stamped["receipt"] = receipt
+        writes = [(_record(project, fleet, row.key,
+                           _stamped(writer, {**row.value, "lifecycle": new}),
+                           row.version + 1), row.version)]
+        if target is not None:
+            old = copy.deepcopy(target.lifecycle)
+            deprecated = pm.deprecate(_procedure_from(old["procedure"]), by=approver.identity,
+                                      reason=f"superseded by {candidate_id}", now=t)
+            old.update({"status": pm.DEPRECATED, "superseded_by": candidate_id,
+                        "procedure": deprecated.to_dict(),
+                        "disposition": {"action": ACTION_SUPERSEDED, "by": approver.identity,
+                                        "role": approver.role, "at": t,
+                                        "reason": f"superseded by {candidate_id}"}})
+            _history(old, {"at": t, "action": ACTION_SUPERSEDED, "from": pm.ACTIVE,
+                           "to": pm.DEPRECATED, "by": approver.identity,
+                           "reason": f"superseded by {candidate_id}"})
+            writes.append((_record(project, fleet, target.key,
+                                   _stamped(writer, {**target.value, "lifecycle": old}),
+                                   target.version + 1), target.version))
+        return writes
+
+    if not writer.compare_and_set(transition):
         return _refuse(ACTION_PROMOTE, project, candidate_id,
                        ["concurrent transition; re-read and retry"], row, approver.identity)
-    # The stored receipt, with the storage's ``available_at``, is the one to report.
-    stored = _load(storage, project, fleet, candidate_id)
     return _outcome(ACTION_PROMOTE, project, candidate_id, ok=True, from_status=status,
-                    to_status=pm.ACTIVE, version=row.version + 1, at=t,
+                    to_status=pm.ACTIVE, version=row.version + 1, at=stamped["at"],
                     by=approver.identity, due_at=row.due_at,
                     superseded=target.candidate_id if target else "",
-                    receipt=copy.deepcopy(stored.lifecycle.get("adoption_receipt") or {})
-                    if stored else {})
+                    receipt=copy.deepcopy(stamped["receipt"]))
 
 
 def reject_candidate(writer: MemoryWriter, *, project: str, candidate_id: str, approver: Approver,
@@ -670,8 +678,9 @@ def adoption_receipt(storage, *, project: str, candidate_id: str,
     existed (`RECEIPT_MISSING`, never given a guessed time) or one whose
     receipt fails `validated_adoption_receipt`; `held_out_rows` says which.
 
-    ⛔A point-in-time reader uses ``receipt["available_at"]`` as its cutoff:
-      ``adopted_at`` is the intent time sampled before the commit.
+    ⛔``adopted_at`` says when the lifecycle adopted, not when a reader could
+      first see it; it is not a point-in-time visibility cutoff. Whether a
+      decision used a lesson is proved by the decision's own read evidence.
     """
     ident = str(candidate_id or "").removeprefix(KEY_PREFIX)
     if not ident:

@@ -73,25 +73,18 @@ RECEIPT_INVALID = "RECEIPT_INVALID"
 RECEIPT_NOT_EFFECTIVE = "RECEIPT_NOT_EFFECTIVE"
 RECEIPT_CONTRACT = "agent_crew.adoption_receipt/v1"
 
-#: Fields a receipt carries, exactly. ``adopted_at`` is the lifecycle's intent
-#: time, sampled before the compare-and-set. ``available_at`` is stamped by the
-#: storage, never by a caller: an upper bound on the commit that made the
-#: adoption visible, so a point-in-time reader uses it as its cutoff.
+#: Fields a receipt carries, exactly. ``adopted_at`` is the lifecycle's clock,
+#: sampled under the write lock in the transaction that commits the adoption:
+#: provenance of when the lifecycle adopted, never a point-in-time visibility
+#: cutoff (it precedes the commit by the commit's duration).
 _RECEIPT_FIELDS = frozenset({
     "contract", "proposal_id", "procedure_id", "approver", "approver_role",
-    "proposer", "adopted_at", "available_at", "version", "procedure_version"})
+    "proposer", "adopted_at", "version", "procedure_version"})
 
 #: The approver role each candidate origin requires (procedural_lifecycle's
 #: ``_REQUIRED_ROLE``; a test pins the two together).
 _RECEIPT_ROLE_BY_ORIGIN = {"project_procedure": "project_coordinator",
                            "owner_principle": "owner"}
-
-#: Headroom added to the in-lock time to bound the commit that follows it. A
-#: commit that takes longer is caught after it returns and the bound raised.
-ADOPTION_COMMIT_MARGIN_SECONDS = 2.0
-
-#: The storage's clock for ``available_at``. Replay tests monkeypatch it.
-_commit_clock = time.time
 
 
 class ProcedureHeldOut(ValueError):
@@ -120,9 +113,9 @@ def validated_adoption_receipt(value: dict, now: Optional[float] = None) -> dict
     The receipt must have exactly its fields and contract, and agree with the
     row's candidate id, origin's approver role, proposer, procedure (id,
     version, approver, effective time) and both promotion history entries;
-    an active row's disposition must be that promotion. ``available_at`` is at
-    or after ``adopted_at``, and ``adopted_at`` is not ahead of ``now`` (the
-    storage never commits a future one). A deprecated row keeps the receipt of
+    an active row's disposition must be that promotion. ``adopted_at`` is not
+    ahead of ``now``: a receipt dated in the reader's future is malformed or
+    clock-skewed, not a cutoff. A deprecated row keeps the receipt of
     its own adoption, which validates here as history. Raises `ProcedureHeldOut`.
     """
     lifecycle = value.get("lifecycle") if isinstance(value, dict) else None
@@ -154,8 +147,6 @@ def validated_adoption_receipt(value: dict, now: Optional[float] = None) -> dict
         ("proposer", isinstance(receipt["proposer"], str)
          and receipt["proposer"] == str(lifecycle.get("proposed_by") or "")),
         ("adopted_at", _receipt_time(adopted) and adopted == procedure.effective_at),
-        ("available_at", _receipt_time(receipt["available_at"]) and _receipt_time(adopted)
-         and adopted <= receipt["available_at"]),
         ("version", not isinstance(receipt["version"], bool)
          and isinstance(receipt["version"], int) and receipt["version"] >= 2),
         ("procedure_version", not isinstance(receipt["procedure_version"], bool)
@@ -436,8 +427,8 @@ class MemoryWriteRefused(ValueError):
 
     ``reason`` is one of UNKNOWN_WRITER, REGISTRY_UNAVAILABLE, SCOPE_MISMATCH,
     KEY_OUTSIDE_PREFIX, LAYER_NOT_ALLOWED or WRITER_MISMATCH; the storage adds
-    the #716 adoption receipt rules RECEIPT_OUTSIDE_TRANSITION, RECEIPT_IMMUTABLE,
-    RECEIPT_FORGED and RECEIPT_REFUSED.
+    the #716 adoption receipt rules RECEIPT_OUTSIDE_TRANSITION, RECEIPT_IMMUTABLE
+    and RECEIPT_REFUSED.
     """
     def __init__(self, reason: str, detail: str = ""):
         super().__init__(f"{reason}: {detail}" if detail else reason)
@@ -489,46 +480,32 @@ def _load_writer_entry(writer_id: str) -> tuple[str, tuple[str, ...], frozenset[
     return entries[writer_id]
 
 
-class _ReceiptRaced(Exception):
-    """The stored receipt's bound moved since the caller read it: re-read and retry."""
+def _receipt_bytes(value) -> Optional[str]:
+    receipt = _stored_receipt(value)
+    return None if receipt is None else json.dumps(receipt, sort_keys=True)
 
 
-def _refuse_receipt_outside_transition(record: MemoryRecord) -> None:
-    # A receipt is only ever created by compare_and_set on a row that had none.
-    if _stored_receipt(record.value) is not None:
-        raise MemoryWriteRefused("RECEIPT_OUTSIDE_TRANSITION", repr(record.key))
+def _refuse_receipt_change(head_value, record: MemoryRecord, *,
+                           transition: bool = False) -> None:
+    """Refuse a new head that drops, changes or invents an adoption receipt (#716).
 
-
-def _receipt_checked_value(prior: dict, record: MemoryRecord, t_lock: float):
-    """``record.value`` once the #716 receipt rules allow it, stamped if it adopts.
-
-    An existing receipt must come back unchanged. A new receipt must not carry
-    ``available_at``, must name this write's version and an adoption time not
-    after ``t_lock``; it gets ``available_at = t_lock + margin``.
+    A head that carries a receipt may only be followed by byte-identical
+    receipt bytes (``RECEIPT_IMMUTABLE``), whichever write API makes the new
+    head. A receipt appears only through the lifecycle's own transition
+    (``transition``, compare_and_set on a row that had none); anywhere else it
+    is ``RECEIPT_OUTSIDE_TRANSITION``.
     """
-    old, new = _stored_receipt(prior), _stored_receipt(record.value)
+    old, new = _receipt_bytes(head_value), _receipt_bytes(record.value)
     if old is not None:
-        if new == old:
-            return record.value
-        if (isinstance(old, dict) and isinstance(new, dict)
-                and {k: v for k, v in new.items() if k != "available_at"}
-                == {k: v for k, v in old.items() if k != "available_at"}
-                and _receipt_time(new.get("available_at"))
-                and _receipt_time(old.get("available_at"))
-                and new["available_at"] < old["available_at"]):
-            raise _ReceiptRaced()
-        raise MemoryWriteRefused("RECEIPT_IMMUTABLE", repr(record.key))
-    if new is None:
-        return record.value
-    if not isinstance(new, dict) or "available_at" in new:
-        raise MemoryWriteRefused("RECEIPT_FORGED", repr(record.key))
-    adopted = new.get("adopted_at")
-    if not _receipt_time(adopted) or adopted > t_lock or new.get("version") != record.version:
-        raise MemoryWriteRefused("RECEIPT_REFUSED", repr(record.key))
-    value = json.loads(json.dumps(record.value))
-    value["lifecycle"]["adoption_receipt"]["available_at"] = (
-        t_lock + ADOPTION_COMMIT_MARGIN_SECONDS)
-    return value
+        if new != old:
+            raise MemoryWriteRefused("RECEIPT_IMMUTABLE", repr(record.key))
+    elif new is not None:
+        receipt = _stored_receipt(record.value)
+        if not transition:
+            raise MemoryWriteRefused("RECEIPT_OUTSIDE_TRANSITION", repr(record.key))
+        if (not isinstance(receipt, dict) or receipt.get("version") != record.version
+                or not _receipt_time(receipt.get("adopted_at"))):
+            raise MemoryWriteRefused("RECEIPT_REFUSED", repr(record.key))
 
 
 class MemoryWriter:
@@ -590,11 +567,16 @@ class MemoryWriter:
             self._check(record)
         return self._storage.put_many(records)
 
-    def compare_and_set(self, writes: list[tuple[MemoryRecord, int]]) -> bool:
+    def compare_and_set(self, writes) -> bool:
         # Check every record first: one bad record refuses the whole transition.
-        for record, _expected in writes:
-            self._check(record)
-        return self._storage.compare_and_set(writes)
+        # A callable (built under the write lock) is checked once it is built.
+        def checked(built):
+            for record, _expected in built:
+                self._check(record)
+            return built
+        if callable(writes):
+            return self._storage.compare_and_set(lambda: checked(writes()))
+        return self._storage.compare_and_set(checked(writes))
 
 
 class SQLiteMemoryStorage:
@@ -768,6 +750,7 @@ class SQLiteMemoryStorage:
             "" if project_wide else scope)
         value = json.dumps(record.value)
         if head is None:
+            _refuse_receipt_change(None, record)
             db.execute("INSERT INTO adr001_memory(layer,key,value,scope,version,created) "
                        "VALUES (?,?,?,?,?,?)",
                        (record.layer, record.key, value, scope, record.version, time.time()))
@@ -781,6 +764,7 @@ class SQLiteMemoryStorage:
             return
         if not project_wide and record.version <= head[3]:
             return
+        _refuse_receipt_change(json.loads(head[2]), record)
         version = max(record.version, head[3] + 1)
         new_key = f"{record.key}@v{version}-{uuid.uuid4().hex}"
         db.execute("INSERT INTO adr001_memory(layer,key,value,scope,version,created) "
@@ -802,7 +786,6 @@ class SQLiteMemoryStorage:
 
     def put(self, record: MemoryRecord) -> None:
         if record.layer not in LAYERS: raise ValueError("unknown memory layer")
-        _refuse_receipt_outside_transition(record)
         with closing(sqlite3.connect(self.path)) as db:
             db.execute("BEGIN IMMEDIATE")
             self._ensure_revision_columns(db)
@@ -851,8 +834,6 @@ class SQLiteMemoryStorage:
             raise ValueError("memory batch requires one project")
         if any(record.layer not in LAYERS for record in records):
             raise ValueError("unknown memory layer")
-        for record in records:
-            _refuse_receipt_outside_transition(record)
         with closing(sqlite3.connect(self.path, timeout=self._busy_timeout_seconds)) as db:
             db.execute("BEGIN IMMEDIATE")
             # Another writer may have enabled revisions since construction.
@@ -867,8 +848,10 @@ class SQLiteMemoryStorage:
                     if head[4] == scope and json.dumps(json.loads(head[2]), sort_keys=True) == value:
                         result["exists"] += 1
                     else:
+                        _refuse_receipt_change(json.loads(head[2]), record)
                         result["conflicts"].append(record.key)
                     continue
+                _refuse_receipt_change(None, record)
                 db.execute("INSERT INTO adr001_memory(layer,key,value,scope,version,created) "
                            "VALUES (?,?,?,?,?,?)",
                            (record.layer, record.key, value, scope, record.version, time.time()))
@@ -1104,23 +1087,27 @@ class SQLiteMemoryStorage:
         terms = set(query.lower().replace('-', ' ').split())
         return sorted(result, key=lambda record: _retrieval_rank(record, terms))
 
-    def compare_and_set(self, writes: list[tuple[MemoryRecord, int]]) -> bool:
+    def compare_and_set(self, writes) -> bool:
         """Replace each record only if its stored version still equals the expected one.
 
         All writes commit in one transaction or none do, so a transition that
         touches two rows (supersession) cannot leave half of itself behind. A
         concurrent writer that got there first makes this return False.
 
+        ``writes`` is a list of ``(record, expected_version)`` or a callable
+        returning one; a callable is invoked once, under the write lock, so a
+        time it samples falls inside the transaction that commits it (#716).
+
         #716: a stored adoption receipt is immutable here — a write that drops
         or changes it is refused (`MemoryWriteRefused`). A receipt appears only
-        on a row that had none, and this method stamps its ``available_at``.
+        on a row that had none.
         """
-        if not writes:
+        if not callable(writes) and not writes:
             return True
-        stamped = []
         with closing(sqlite3.connect(self.path, timeout=5.0)) as db:
             db.execute("BEGIN IMMEDIATE")
-            t_lock = _commit_clock()
+            if callable(writes):
+                writes = writes()
             for record, expected in writes:
                 if record.layer not in LAYERS:
                     raise ValueError("unknown memory layer")
@@ -1133,67 +1120,20 @@ class SQLiteMemoryStorage:
                     db.rollback()
                     return False
                 try:
-                    value = _receipt_checked_value(json.loads(prior[0]), record, t_lock)
-                except _ReceiptRaced:
-                    db.rollback()
-                    return False
+                    _refuse_receipt_change(json.loads(prior[0]), record, transition=True)
                 except MemoryWriteRefused:
                     db.rollback()
                     raise
-                if value is not record.value:
-                    stamped.append((record.layer, record.key, scope,
-                                    _stored_receipt(value)["available_at"]))
                 changed = db.execute(
                     "UPDATE adr001_memory SET value=?,version=?,created=? "
                     "WHERE layer=? AND key=? AND scope=? AND version=?",
-                    (json.dumps(value), record.version, time.time(),
+                    (json.dumps(record.value), record.version, time.time(),
                      record.layer, record.key, scope, expected)).rowcount
                 if changed != 1:
                     db.rollback()
                     return False
             db.commit()
-        for layer, key, scope, available_at in stamped:
-            self._bound_adoption_commit(layer, key, scope, available_at)
         return True
-
-    def _bound_adoption_commit(self, layer: str, key: str, scope: str,
-                               available_at: float) -> None:
-        """Keep ``available_at`` an upper bound on the adoption commit (#716).
-
-        Sampled after the commit returned, so it cannot precede the commit. If
-        the commit overran the margin, raise the bound to it. Only ever raised:
-        a late bound makes a point-in-time reader skip a lesson it could have
-        used, never consume one that was not yet visible.
-        """
-        t_done = _commit_clock()
-        if t_done <= available_at:
-            return
-        for attempt in range(3):
-            try:
-                with closing(sqlite3.connect(self.path, timeout=5.0)) as db:
-                    db.execute("BEGIN IMMEDIATE")
-                    row = db.execute("SELECT value FROM adr001_memory "
-                                     "WHERE layer=? AND key=? AND scope=?",
-                                     (layer, key, scope)).fetchone()
-                    value = json.loads(row[0]) if row else None
-                    receipt = _stored_receipt(value)
-                    if not isinstance(receipt, dict) or not (
-                            _receipt_time(receipt.get("available_at"))
-                            and receipt["available_at"] < t_done):
-                        db.rollback()
-                        return
-                    receipt["available_at"] = t_done
-                    db.execute("UPDATE adr001_memory SET value=? "
-                               "WHERE layer=? AND key=? AND scope=?",
-                               (json.dumps(value), layer, key, scope))
-                    db.commit()
-                logger.warning("adoption commit for %s overran its bound; available_at "
-                               "raised to %s", key, t_done)
-                return
-            except sqlite3.Error as exc:
-                last = exc
-        logger.error("adoption commit for %s overran its bound and the bound could not be "
-                     "raised: %s", key, last)
 
     def retrieve_shadow(self, scope: MemoryScope, layers: set[str], limit: int,
                         query: str = "", predecessor_task_ids: tuple[str, ...] = (),

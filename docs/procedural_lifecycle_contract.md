@@ -53,8 +53,7 @@ as evidence. They are not copied.
       "contract": "agent_crew.adoption_receipt/v1",
       "proposal_id": "<candidate_id>", "procedure_id": "proc-...",
       "approver", "approver_role", "proposer",
-      "adopted_at": 0.0,                  // intent: the lifecycle's own clock, before the CAS
-      "available_at": 0.0,                // storage-stamped upper bound on the commit
+      "adopted_at": 0.0,                  // the lifecycle's clock, under the write lock
       "version", "procedure_version"},
     "history": [{"at","action","from","to","by","reason", ...}]  // append-only
   }
@@ -83,31 +82,34 @@ as evidence. They are not copied.
   clock). The caller's `now=` only checks existing procedures' expiry during
   validation; no stored field carries it. No public parameter sets the time:
   replay tests monkeypatch `_clock`, production code cannot reach it.
-- Two times, never confused. `adopted_at` is the intent time, sampled before
-  the compare-and-set. `available_at` is stamped by the storage inside the
-  write lock (`t_lock + ADOPTION_COMMIT_MARGIN_SECONDS`); if the commit
-  returns later than that, the storage raises it to the post-commit time. It
-  is only ever raised, so it is always at or after the commit that made the
-  adoption visible. **A point-in-time reader uses `available_at` as its
-  cutoff**, never `adopted_at`. A late bound makes it skip a lesson it could
-  have used; it never consumes one that was not yet visible. Residual: a
-  reader in the instant between an overrunning commit and its raise sees the
-  earlier bound.
-- Immutable in storage, not just in the lifecycle. `compare_and_set` (both
-  `SQLiteMemoryStorage` and `MemoryWriter`) refuses a write that drops or
-  changes a stored receipt (`RECEIPT_IMMUTABLE`). A receipt can appear only on
-  a row that had none: it must not carry `available_at` (`RECEIPT_FORGED`) and
-  must name the write's version and an `adopted_at` not after the lock time
-  (`RECEIPT_REFUSED`). `put`/`put_many`/`put_if_absent` refuse any row that
-  carries one (`RECEIPT_OUTSIDE_TRANSITION`). This is mistake-proofing like
-  `MemoryWriter`; a process that writes the DB file directly is out of scope,
-  which is why readers validate too.
+- `adopted_at` is sampled while `compare_and_set` holds the write lock, inside
+  the one transaction that commits the transition (the lifecycle passes a
+  callable that builds its writes under the lock). No second write touches the
+  receipt. It precedes the commit by the commit's duration.
+- **What `adopted_at` proves and does not.** It is provenance of *when the
+  lifecycle adopted* the procedure. It is **not** a point-in-time visibility
+  bound: no reader may use it as a cutoff for "a decision at time T could have
+  seen this lesson". Whether a decision used a lesson is proved by that
+  decision's own read evidence (`decision_id`, Athena-Ops' successor work),
+  never by comparing times.
+- Immutable in storage, on every write path. `put`, `put_many` (and
+  `put_if_absent`), `put_many_shadow`, `compare_and_set` and the version+1
+  `_append_revision` path refuse a write that would make a new effective head
+  for a row whose current head carries a receipt unless the new value carries
+  byte-identical receipt bytes (`RECEIPT_IMMUTABLE`). The lifecycle's own
+  transitions (supersession → deprecated) copy the receipt unchanged and pass.
+  A receipt can appear only through `compare_and_set` on a row that had none,
+  naming the write's version and a valid `adopted_at` (`RECEIPT_REFUSED`);
+  anywhere else it is `RECEIPT_OUTSIDE_TRANSITION`. This is mistake-proofing
+  like `MemoryWriter`; a process that writes the DB file directly is out of
+  scope, which is why readers validate too.
 - One read contract: `memory_runtime.validated_adoption_receipt`. The receipt
   has exactly its fields and contract and agrees with the row's candidate id,
   origin's approver role, proposer, procedure (id, version, approver,
   `effective_at == adopted_at`), both promotion history entries (with role) and,
-  for an active row, its disposition. `adopted_at <= available_at`, and
-  `adopted_at` is not ahead of the reader. Failures: `RECEIPT_MISSING`,
+  for an active row, its disposition. `adopted_at` is not ahead of the
+  reader's current clock (a future-dated receipt is malformed or clock-skewed;
+  this is a sanity check against *now*, not a historical cutoff). Failures: `RECEIPT_MISSING`,
   `RECEIPT_INVALID`, `RECEIPT_NOT_EFFECTIVE`.
 - Append-only: a row that already has a receipt is never promoted again, and
   supersession copies the old row's receipt unchanged into its deprecated row.
