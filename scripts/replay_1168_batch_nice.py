@@ -6,6 +6,15 @@ load runs, once with the load spawned plain ("base") and once through
 ``proc_priority.batch_argv`` ("policy"). Runs are interleaved and alternate
 which side goes first.
 
+Treatment is forced per arm, not inherited: the policy arm passes
+``enabled=True`` and the base arm ``enabled=False``, whatever
+``AGENT_CREW_BATCH_NICE`` the parent has (round 1 read the parent env, so both
+arms ran un-niced). Each arm's argv prefix is recorded, and every load child's
+nice (``/proc/<pid>/stat``) and IO priority (``ioprio_get``) is sampled during
+load. If the policy prefix lacks nice or ionice, or a sampled child is not
+where its arm puts it, the replay prints ``TREATMENT_ABSENT`` and exits 2
+without emitting a comparison.
+
 Isolation: one SQLite DB is seeded under a temp dir from a fixed seed and
 copied fresh for every run, so both sides start from byte-identical DB state. The live memory
 DB is never opened. Cold cache: after seeding, the DB file is fsynced and its
@@ -36,8 +45,10 @@ and therefore hook p95. Those need a real hook replay.
     python3 scripts/replay_1168_batch_nice.py --runs 3 --load-seconds 10
 """
 import argparse
+import ctypes
 import json
 import os
+import platform
 import random
 import shutil
 import sqlite3
@@ -54,11 +65,14 @@ from agent_crew import memory_runtime  # noqa: E402
 from agent_crew.memory_hybrid import HybridMemoryStorage  # noqa: E402
 from agent_crew.memory_runtime import (MemoryRecord, MemoryScope,  # noqa: E402
                                        SQLiteMemoryStorage, effective_owner_statements)
-from agent_crew.proc_priority import batch_argv  # noqa: E402
+from agent_crew.proc_priority import NICE_INCREMENT, batch_prefix  # noqa: E402
 
 LIVE_DB = (Path.home() / ".agent_crew" / "memory" / "adr001_memory.db").resolve()
 SCOPE = MemoryScope(project="athena")
 DEADLINE_S = 5.0
+TREATMENT_ABSENT = 2  # exit status: no comparison emitted
+IOPRIO_CLASSES = {0: "none", 1: "realtime", 2: "best-effort", 3: "idle"}
+SYS_IOPRIO_GET = {"x86_64": 252, "aarch64": 31}.get(platform.machine())
 WORDS = ("owner decision market risk position hedge exposure signal regime "
          "volatility liquidity drawdown entry exit stop target review").split()
 
@@ -113,16 +127,83 @@ def pressure(kind):
         return None
 
 
-def attempt(fn):
-    """One call: wall, thread CPU, and how it ended (an error is kept, not dropped)."""
+def arm_prefix(side):
+    """The arm's treatment, forced: never read from the inherited environment."""
+    return batch_prefix(enabled=side == "policy")
+
+
+def priority(pid):
+    """A live process's nice and IO priority, read from the kernel."""
+    stat = Path(f"/proc/{pid}/stat").read_text()
+    nice = int(stat[stat.rindex(")") + 2:].split()[16])  # field 19
+    ioprio = None
+    if SYS_IOPRIO_GET is not None:
+        value = ctypes.CDLL(None, use_errno=True).syscall(SYS_IOPRIO_GET, 1, pid)
+        if value >= 0:
+            ioprio = {"class": IOPRIO_CLASSES.get(value >> 13, str(value >> 13)),
+                      "level": value & 0x1FFF}
+    return {"pid": pid, "nice": nice, "ioprio": ioprio}
+
+
+def treatment_problems(side, prefix, samples, parent_nice):
+    """Why this arm's load did not get its treatment; empty when it did."""
+    problems = []
+    if side == "policy":
+        names = [Path(part).name for part in prefix]
+        for tool in ("nice", "ionice"):
+            if tool not in names:
+                problems.append(f"policy prefix has no {tool}: {prefix}")
+        want_nice = min(19, parent_nice + int(NICE_INCREMENT))
+    else:
+        if prefix:
+            problems.append(f"base prefix is not empty: {prefix}")
+        want_nice = parent_nice
+    if samples is not None and not samples:
+        problems.append(f"{side}: no load child was sampled")
+    for sample in samples or ():
+        if sample["nice"] != want_nice:
+            problems.append(f"{side} child {sample['pid']} nice {sample['nice']} != {want_nice}")
+        if side == "policy" and sample["ioprio"] != {"class": "best-effort", "level": 7}:
+            problems.append(f"policy child {sample['pid']} ioprio {sample['ioprio']} "
+                            "!= best-effort 7")
+    return problems
+
+
+def refuse(problems):
+    print(json.dumps({"TREATMENT_ABSENT": problems}, indent=1))
+    print("TREATMENT_ABSENT: no policy comparison emitted", file=sys.stderr)
+    sys.exit(TREATMENT_ABSENT)
+
+
+def attempt(fn, describe=None):
+    """One call: wall, thread CPU, and how it ended (an error is kept, not dropped).
+
+    ``describe`` turns the return value into the probe's result shape (mode,
+    fallback, counts), kept apart from the latency numbers.
+    """
     wall, cpu = time.perf_counter(), time.thread_time()
-    outcome = "ok"
+    outcome, value = "ok", None
     try:
-        fn()
+        value = fn()
     except sqlite3.Error as exc:
         outcome = f"{type(exc).__name__}: {exc}"
-    return {"wall_s": time.perf_counter() - wall, "cpu_s": time.thread_time() - cpu,
-            "outcome": outcome}
+    sample = {"wall_s": time.perf_counter() - wall, "cpu_s": time.thread_time() - cpu,
+              "outcome": outcome}
+    if describe is not None and outcome == "ok":
+        sample["result"] = describe(value)
+    return sample
+
+
+def describe_ranked(r):
+    return {"mode": r["mode"], "count": len(r["head"]) + len(r["middle"])}
+
+
+def describe_prejudgment(r):
+    owner, procedural, episodic = r
+    return {"mode": episodic["status"] + (f"({episodic['reason']})" if episodic["reason"] else ""),
+            "count": len(owner) + len(procedural) + len(episodic["rows"]),
+            "owner": len(owner), "procedural": len(procedural),
+            "episodic": len(episodic["rows"])}
 
 
 class _TracedSqlite:
@@ -169,12 +250,19 @@ def traced_put(storage, record, db_path):
     return sample
 
 
-def one_run(side, args, workdir, run):
+def sample_load(procs):
+    return [priority(p.pid) for p in procs if p.poll() is None]
+
+
+def one_run(side, prefix, args, workdir, run):
     db = workdir / f"{side}-{run}.db"
     shutil.copyfile(workdir / "template.db", db)
     evict(db)
     load_s = args.load_seconds + 2
-    wrap = batch_argv if side == "policy" else list
+
+    def wrap(argv):
+        return [*prefix, *argv]
+
     env = {k: v for k, v in os.environ.items() if k != "AGENT_CREW_BATCH_NICE"}
     procs = [subprocess.Popen(wrap([sys.executable, "-c", BURNER.format(s=load_s)]), env=env)
              for _ in range(os.cpu_count() or 1)]
@@ -183,6 +271,7 @@ def one_run(side, args, workdir, run):
     procs.append(subprocess.Popen(wrap([sys.executable, "-c", BATCH_WRITER.format(
         s=load_s, db=str(db))]), env=env))
     time.sleep(1.0)
+    load_priority = {"during_start": sample_load(procs)}
     before = {"loadavg": os.getloadavg()[0], "cpu": pressure("cpu"), "io": pressure("io")}
     hybrid = HybridMemoryStorage(str(db), embedder=None)
     plain = SQLiteMemoryStorage.existing(str(db))
@@ -193,24 +282,28 @@ def one_run(side, args, workdir, run):
     while time.monotonic() < end:
         query = _text(rng, 3)
         samples["retrieve_ranked"].append(attempt(
-            lambda: hybrid.retrieve_ranked(SCOPE, query, "implementer", 32, 200_000)))
+            lambda: hybrid.retrieve_ranked(SCOPE, query, "implementer", 32, 200_000),
+            describe_ranked))
         rec = MemoryRecord("episodic", f"athena:decision:{run}:{i}",
                            {"text": _text(rng, 40)}, SCOPE)
         samples["put"].append(traced_put(plain, rec, str(db)))
         samples["prejudgment_read"].append(attempt(lambda: (
             effective_owner_statements(plain, "athena"),
             plain.retrieve(SCOPE, layers={"procedural"}),
-            plain.retrieve_layer_ranked(SCOPE, "episodic", query, 256, 1_000_000))))
+            plain.retrieve_layer_ranked(SCOPE, "episodic", query, 256, 1_000_000)),
+            describe_prejudgment))
         i += 1
     for op in samples.values():
         for sample in op:
             sample.update(side=side, run=run)
+    load_priority["during_end"] = sample_load(procs)
     after = {"loadavg": os.getloadavg()[0], "cpu": pressure("cpu"), "io": pressure("io")}
     for p in procs:
         p.wait()
     db.unlink(missing_ok=True)
     (workdir / f"io-{side}-{run}.bin").unlink(missing_ok=True)
-    return samples, {"before": before, "after": after}
+    return samples, {"before": before, "after": after, "argv_prefix": prefix,
+                     "load_priority": load_priority}
 
 
 def pct(values, q):
@@ -241,6 +334,15 @@ def summary(samples):
                    "wall_all_attempts": _dist([r["wall_s"] for r in rows]),
                    "wall_ok_only": _dist([r["wall_s"] for r in ok]),
                    "cpu_p50_s": statistics.median(r["cpu_s"] for r in rows)}
+        results = [r["result"] for r in rows if "result" in r]
+        if results:
+            modes: dict = {}
+            for r in results:
+                modes[r["mode"]] = modes.get(r["mode"], 0) + 1
+            counts = [r["count"] for r in results]
+            out[op]["result"] = {"modes": modes, "count_min": min(counts),
+                                 "count_p50": statistics.median(counts),
+                                 "count_max": max(counts)}
     puts = samples["put"]
     out["put"]["begin_wait"] = _dist([r["begin_wait_s"] for r in puts if "begin_wait_s" in r])
     out["put"]["commit_wait"] = _dist([r["commit_wait_s"] for r in puts
@@ -254,6 +356,12 @@ def main():
     parser.add_argument("--load-seconds", type=float, default=10.0)
     parser.add_argument("--rows", type=int, default=5000)
     args = parser.parse_args()
+    prefixes = {side: arm_prefix(side) for side in ("base", "policy")}
+    parent_nice = os.nice(0)
+    problems = [p for side in prefixes
+                for p in treatment_problems(side, prefixes[side], None, parent_nice)]
+    if problems:  # before any load: the treatment cannot be applied at all
+        refuse(problems)
     memory_runtime.sqlite3 = TRACED  # this process only; put() resolves sqlite3 at call time
     workdir = Path(tempfile.mkdtemp(prefix="replay1168-"))
     assert LIVE_DB.parent not in workdir.resolve().parents
@@ -262,14 +370,18 @@ def main():
     env_records: dict = {"base": [], "policy": []}
     for run in range(args.runs):
         for side in (("base", "policy") if run % 2 == 0 else ("policy", "base")):
-            samples, env_record = one_run(side, args, workdir, run)
+            samples, env_record = one_run(side, prefixes[side], args, workdir, run)
+            sampled = [s for phase in env_record["load_priority"].values() for s in phase]
+            problems = treatment_problems(side, prefixes[side], sampled, parent_nice)
+            if problems:
+                refuse(problems)
             env_records[side].append(env_record)
             for k, values in samples.items():
                 merged[side].setdefault(k, []).extend(values)
             print(f"run {run} {side}: put n={len(samples['put'])} "
                   f"loadavg={env_record['after']['loadavg']:.1f}", file=sys.stderr, flush=True)
     result = {"base": summary(merged["base"]), "policy": summary(merged["policy"]),
-              "environment": env_records, "batch_prefix": batch_argv([]),
+              "environment": env_records, "argv_prefix": prefixes, "parent_nice": parent_nice,
               "runs": args.runs, "load_seconds": args.load_seconds, "rows": args.rows}
     base_put, pol_put = result["base"]["put"], result["policy"]["put"]
     # Over every attempt: a failed put contributes its time and counts as a miss.

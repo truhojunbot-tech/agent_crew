@@ -29,14 +29,17 @@ def batch_nice_enabled() -> bool:
     return os.environ.get("AGENT_CREW_BATCH_NICE", "0").strip() == "1"
 
 
-def batch_prefix() -> list[str]:
+def batch_prefix(enabled: bool | None = None) -> list[str]:
     """argv prefix for a batch child; empty unless opted in and installed.
+
+    ``enabled`` overrides the env opt-in; the offline replay passes it so each
+    arm's treatment does not depend on the environment it inherited.
 
     ``nice`` adds to the parent's niceness and the kernel caps it at 19, so an
     already-niced crew never errors. ``ionice -t`` runs the command even when
     the IO class cannot be set. A missing binary is skipped and logged once.
     """
-    if not batch_nice_enabled():
+    if not (batch_nice_enabled() if enabled is None else enabled):
         return []
     prefix: list[str] = []
     for name, args in (("nice", ["-n", NICE_INCREMENT]),
@@ -50,6 +53,6 @@ def batch_prefix() -> list[str]:
     return prefix
 
 
-def batch_argv(argv: Sequence[str]) -> list[str]:
+def batch_argv(argv: Sequence[str], *, enabled: bool | None = None) -> list[str]:
     """Return ``argv`` wrapped to run at batch priority."""
-    return [*batch_prefix(), *argv]
+    return [*batch_prefix(enabled), *argv]

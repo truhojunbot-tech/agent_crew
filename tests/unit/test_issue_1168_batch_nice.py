@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -196,3 +197,75 @@ def test_replay_put_success_reads_back_and_splits_its_own_waits(tmp_path, monkey
     assert sample["outcome"] == "ok"
     assert 0 <= sample["begin_wait_s"] <= sample["wall_s"]
     assert 0 <= sample["commit_wait_s"] <= sample["wall_s"]
+
+
+# Round 2 (review of PR #1169): the replay forces each arm's treatment instead of
+# inheriting the parent's opt-in, and refuses to compare when it is absent.
+
+@needs_binaries
+@pytest.mark.parametrize("value", [None, "0"])
+def test_replay_arms_force_treatment_whatever_the_parent_env(monkeypatch, value):
+    replay = _replay(monkeypatch)
+    if value is None:
+        monkeypatch.delenv("AGENT_CREW_BATCH_NICE", raising=False)
+    else:
+        monkeypatch.setenv("AGENT_CREW_BATCH_NICE", value)
+    assert replay.arm_prefix("policy") == [NICE, "-n", "10", IONICE, "-c2", "-n7", "-t"]
+    assert replay.arm_prefix("base") == []
+    assert batch_argv(["x"]) == ["x"]  # production wrapper: still off
+
+
+def test_explicit_enabled_overrides_env_both_ways(monkeypatch):
+    monkeypatch.setenv("AGENT_CREW_BATCH_NICE", "1")
+    assert batch_argv(["x"], enabled=False) == ["x"]
+    monkeypatch.setenv("AGENT_CREW_BATCH_NICE", "0")
+    assert batch_argv(["x"], enabled=True)[-1] == "x"
+
+
+def test_replay_refuses_without_binaries(tmp_path):
+    import sys
+
+    script = SRC.parents[1] / "scripts" / "replay_1168_batch_nice.py"
+    env = {k: v for k, v in os.environ.items() if k != "AGENT_CREW_BATCH_NICE"}
+    env["PATH"] = str(tmp_path)  # stub PATH: neither nice nor ionice resolves
+    out = subprocess.run([sys.executable, str(script), "--runs", "1"], env=env,
+                         capture_output=True, text=True, timeout=120)
+    assert out.returncode == 2, out.stderr
+    assert "TREATMENT_ABSENT" in out.stdout and "TREATMENT_ABSENT" in out.stderr
+    assert "athena878" not in out.stdout and '"policy": {' not in out.stdout
+
+
+def test_replay_rejects_children_off_their_arm_priority(monkeypatch):
+    replay = _replay(monkeypatch)
+    prefix = ["/usr/bin/nice", "-n", "10", "/usr/bin/ionice", "-c2", "-n7", "-t"]
+    good = {"pid": 1, "nice": 10, "ioprio": {"class": "best-effort", "level": 7}}
+    assert replay.treatment_problems("policy", prefix, [good], 0) == []
+    assert replay.treatment_problems("policy", prefix, [dict(good, nice=0)], 0)
+    assert replay.treatment_problems("policy", prefix,
+                                     [dict(good, ioprio={"class": "none", "level": 0})], 0)
+    assert replay.treatment_problems("policy", prefix, [], 0)  # nothing sampled
+    assert replay.treatment_problems("policy", [], [good], 0)  # empty prefix
+    assert replay.treatment_problems("base", [], [dict(good, nice=0)], 0) == []
+    assert replay.treatment_problems("base", prefix, [dict(good, nice=0)], 0)
+
+
+@needs_binaries
+def test_replay_samples_a_policy_child_at_nice_10_best_effort_7(monkeypatch):
+    import sys
+
+    replay = _replay(monkeypatch)
+    monkeypatch.delenv("AGENT_CREW_BATCH_NICE", raising=False)
+    proc = subprocess.Popen([*replay.arm_prefix("policy"), sys.executable, "-c",
+                             "import time; time.sleep(30)"])
+    try:
+        deadline = time.time() + 10
+        while time.time() < deadline:  # wait for nice -> ionice -> python exec chain
+            if Path(f"/proc/{proc.pid}/cmdline").read_bytes().startswith(sys.executable.encode()):
+                break
+            time.sleep(0.05)
+        sample = replay.priority(proc.pid)
+    finally:
+        proc.kill()
+        proc.wait()
+    assert replay.treatment_problems("policy", replay.arm_prefix("policy"), [sample],
+                                     os.nice(0)) == []
