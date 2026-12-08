@@ -213,27 +213,61 @@ def _onnx_output_dimension(session) -> Optional[int]:
     if not outputs:
         return None
     shape = getattr(outputs[0], "shape", None)
-    if not shape:
+    if not shape or isinstance(shape, (str, bytes, dict)):
         return None
-    last = shape[-1]
+    try:
+        last = shape[-1]
+    except (TypeError, IndexError):
+        return None
     if isinstance(last, int) and not isinstance(last, bool) and last > 0:
         return last
     return None
 
 
-def _embedder_dimension(embedder) -> Optional[int]:
-    """Return declared positive integer embedding dimension for an embedder, or None."""
-    if embedder is None:
-        return None
+def _local_dimension_metadata(embedder) -> tuple[Optional[int], bool]:
+    """Return ``(trusted_dim, conflict)`` from a local retrieval embedder's metadata.
+
+    ``EndpointEmbedder`` is never trusted as retrieval metadata: its dimension
+    comes from ``AGENT_CREW_MEMORY_EMBED_DIM`` (endpoint writer config only).
+    Conflicting declared dimensions (across attributes or against static ONNX
+    session output metadata) return ``(None, True)``.
+    """
+    if embedder is None or isinstance(embedder, EndpointEmbedder):
+        return None, False
+    dims: set[int] = set()
+    invalid_declared = False
     for attr in ("dimension", "embedding_dim", "dim"):
         val = getattr(embedder, attr, None)
+        if val is None:
+            continue
         if isinstance(val, int) and not isinstance(val, bool) and val > 0:
-            return val
-    return None
+            dims.add(val)
+        else:
+            invalid_declared = True
+    session = getattr(embedder, "session", None)
+    if session is not None:
+        onnx_dim = _onnx_output_dimension(session)
+        if onnx_dim is not None:
+            dims.add(onnx_dim)
+    if len(dims) > 1 or (invalid_declared and dims):
+        return None, True
+    if invalid_declared or not dims:
+        return None, False
+    return next(iter(dims)), False
+
+
+def _embedder_dimension(embedder) -> Optional[int]:
+    """Return trusted local positive integer embedding dimension, or None if unknown/conflicting."""
+    dim, _ = _local_dimension_metadata(embedder)
+    return dim
 
 
 def configured_embed_dimension() -> Optional[int]:
-    """Optional positive integer dimension from AGENT_CREW_MEMORY_EMBED_DIM."""
+    """Optional positive integer dimension from AGENT_CREW_MEMORY_EMBED_DIM.
+
+    Describes the endpoint writer (``EndpointEmbedder``) ONLY and must never
+    set or infer the retrieval (``serving_model``) dimension (#741).
+    """
     raw = os.getenv("AGENT_CREW_MEMORY_EMBED_DIM", "").strip()
     if not raw:
         return None
@@ -477,7 +511,9 @@ class OnnxMiniLMEmbedder:
         self.session = ort.InferenceSession(model_path, sess_options=onnx_session_options(ort),
                                             providers=["CPUExecutionProvider"])
         self.tokenizer = Tokenizer.from_file(tokenizer_path)
-        self.dimension = _onnx_output_dimension(self.session) or configured_embed_dimension()
+        # Trusted local ONNX static output shape only; never fall back to
+        # AGENT_CREW_MEMORY_EMBED_DIM (which describes the endpoint writer only).
+        self.dimension = _onnx_output_dimension(self.session)
 
     def __call__(self, text: str):
         return self.embed_kind(text, "passage")
@@ -627,6 +663,8 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
         override = getattr(self, "_retrieval_model_id_override", None)
         if override is not None:
             return override
+        if isinstance(self.embedder, EndpointEmbedder):
+            return ""
         return str(getattr(self.embedder, "model_id", "") or "")
 
     @retrieval_model_id.setter
@@ -634,24 +672,36 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
         self._retrieval_model_id_override = str(value or "")
 
     def serving_model(self) -> ServingModel:
-        """The active retrieval model's identity and expected vector dimension (#741)."""
+        """The active retrieval model's identity and expected vector dimension (#741).
+
+        Retrieval identity (model_id and dimension) comes ONLY from trusted local
+        metadata or a validated actual local output of ``self.embedder``.
+        ``AGENT_CREW_MEMORY_EMBED_DIM`` and ``EndpointEmbedder`` never set it.
+        """
         embedder = self.embedder
+        if embedder is None or isinstance(embedder, EndpointEmbedder):
+            return ServingModel(model_id="", dimension=None, passage_prefix="")
         model_id = self.retrieval_model_id
-        if embedder is None or not model_id:
-            return ServingModel(model_id=model_id, dimension=None, passage_prefix="")
+        if not model_id:
+            return ServingModel(model_id="", dimension=None, passage_prefix="")
         prefix = str(getattr(embedder, "passage_prefix", "") or "")
-        dim = _embedder_dimension(embedder)
-        if dim is None:
-            dim = configured_embed_dimension()
+        dim, conflict = _local_dimension_metadata(embedder)
+        if conflict:
+            return ServingModel(model_id=model_id, dimension=None, passage_prefix=prefix)
         if (dim is None and getattr(self, "_observed_embedder", None) is embedder and
                 getattr(self, "_observed_model_id", None) == model_id):
             dim = getattr(self, "_observed_dimension", None)
         return ServingModel(model_id=model_id, dimension=dim, passage_prefix=prefix)
 
     def _observe_dimension_if_needed(self, embedder: Callable | None, raw_vec) -> ServingModel:
-        """Record dimension from self.embedder's first valid output when undeclared."""
+        """Record dimension from self.embedder's first valid local output when undeclared."""
         serving = self.serving_model()
-        if serving.dimension is not None or embedder is not self.embedder or not serving.model_id:
+        if (serving.dimension is not None or embedder is not self.embedder or
+                embedder is None or isinstance(embedder, EndpointEmbedder) or
+                not serving.model_id):
+            return serving
+        _, conflict = _local_dimension_metadata(embedder)
+        if conflict:
             return serving
         decoded = _decode_vector(raw_vec)
         if decoded is None or not decoded or _vector_norm(decoded) is None:
@@ -729,7 +779,13 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
         serving = self.serving_model()
         as_of = time.time()
         if not serving.is_known:
-            reason = "NO_SERVING_MODEL" if not serving.model_id else "UNKNOWN_DIMENSION"
+            _, conflict = _local_dimension_metadata(self.embedder)
+            if not serving.model_id:
+                reason = "NO_SERVING_MODEL"
+            elif conflict:
+                reason = "CONFLICTING_DIMENSION"
+            else:
+                reason = "UNKNOWN_DIMENSION"
             return {"status": CoverageStatus.UNKNOWN, "reason": reason,
                     "model_id": serving.model_id, "dimension": serving.dimension,
                     "as_of": as_of, "effective_rows": None, "targets": None,
@@ -818,7 +874,10 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
             raise ValueError("batch_size and max_passes must be positive, limit nonnegative")
         busy = max(0.0, min(1.0, busy_timeout_seconds))
         serving = self.serving_model()
-        if not serving.is_known and (not serving.model_id or self.write_embedder is not self.embedder):
+        _, dim_conflict = _local_dimension_metadata(self.embedder)
+        if not serving.is_known and (
+            not serving.model_id or self.write_embedder is not self.embedder or dim_conflict
+        ):
             stats["coverage"] = self.vector_coverage(timeout=busy)
             return 0
         deadline = None if max_seconds is None else time.monotonic() + max_seconds
@@ -1115,7 +1174,7 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
                 "head_hash": hashlib.sha256(rendered).hexdigest()}
 
     def _lazy_embed(self, candidates: list[dict], deadline: float) -> int:
-        if self.embedder is None:
+        if self.embedder is None or isinstance(self.embedder, EndpointEmbedder):
             return len(candidates)
 
         by_id = {r["rowid"]: r for r in candidates}
@@ -1228,7 +1287,7 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
                                     "JOIN adr001_fts f ON f.rowid=m.rowid WHERE m.rowid IN (" +
                                     ",".join("?" for _ in ids) + ")", list(ids))}
         semantic = []
-        if self.embedder and (vectors or gloss_vectors):
+        if self.embedder and not isinstance(self.embedder, EndpointEmbedder) and (vectors or gloss_vectors):
             q_raw = _embed_kind(self.embedder, query, "query")
             serving = self._observe_dimension_if_needed(self.embedder, q_raw)
             q_parsed = _parse_usable_vector((serving.model_id, None, q_raw), serving)

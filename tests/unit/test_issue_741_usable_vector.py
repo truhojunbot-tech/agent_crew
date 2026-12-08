@@ -533,9 +533,14 @@ class _JsonBytesResponse(BytesIO):
         self.close()
 
 
-def _install_fake_onnx(monkeypatch, output_dim):
+def _install_fake_onnx(monkeypatch, output_dim, *, actual_dim: int | None = None):
     """Install fake onnxruntime + tokenizers so configured_embedder() loads OnnxMiniLMEmbedder."""
+    import numpy as np
+
     monkeypatch.setattr(memory_hybrid, "pin_native_thread_pools", lambda: None)
+    run_dim = actual_dim if actual_dim is not None else (
+        output_dim if isinstance(output_dim, int) and not isinstance(output_dim, bool) else 384
+    )
 
     class FakeSession:
         def __init__(self, *_args, **_kwargs):
@@ -543,6 +548,21 @@ def _install_fake_onnx(monkeypatch, output_dim):
 
         def get_outputs(self):
             return [SimpleNamespace(name="last_hidden_state", shape=["batch", "seq", output_dim])]
+
+        def get_inputs(self):
+            return [SimpleNamespace(name="input_ids"), SimpleNamespace(name="attention_mask")]
+
+        def run(self, _output_names, feeds):
+            seq_len = int(feeds["input_ids"].shape[1])
+            out = np.zeros((1, seq_len, run_dim), dtype=np.float32)
+            out[:, :, 0] = 1.0
+            if run_dim > 1:
+                out[:, :, 1] = 0.5
+            return [out]
+
+    class FakeTokenizer:
+        def encode(self, _text):
+            return SimpleNamespace(ids=[1, 2], attention_mask=[1, 1])
 
     monkeypatch.setitem(
         sys.modules,
@@ -552,7 +572,7 @@ def _install_fake_onnx(monkeypatch, output_dim):
     monkeypatch.setitem(
         sys.modules,
         "tokenizers",
-        SimpleNamespace(Tokenizer=SimpleNamespace(from_file=lambda _p: None)),
+        SimpleNamespace(Tokenizer=SimpleNamespace(from_file=lambda _p: FakeTokenizer())),
     )
 
 
@@ -705,21 +725,37 @@ def test_backfill_cli_endpoint_vs_local_identity_and_prefix_disagreement_matches
 def test_backfill_cli_symbolic_local_dim_does_not_adopt_endpoint_dim(
     tmp_path, monkeypatch, capsys
 ):
-    """If the configured local ONNX retrieval model has unknown (symbolic)
-    dimension, the CLI must NOT adopt the endpoint writer's declared dimension."""
+    """Production-seam reproduction (c7523208212): symbolic ONNX metadata +
+    AGENT_CREW_MEMORY_EMBED_DIM=2 + fake local output 384 + endpoint output 2,
+    using the real configured_embedder() and configured_write_embedder().
+
+    Must NOT adopt EMBED_DIM=2 as retrieval dimension: no accepted 2-vectors,
+    no KNOWN/finished claim, and retrieval works with the real 384-d local model
+    (or stays lexical_only before observation) instead of rejecting the 384-d
+    query against fake 2-d coverage.
+    """
     _clear_embed_env(monkeypatch)
-    _install_fake_onnx(monkeypatch, output_dim="hidden")
+    _install_fake_onnx(monkeypatch, output_dim="hidden", actual_dim=384)
     path = str(tmp_path / "sym_dim.db")
     HybridMemoryStorage(path)
     _put(path, "task:sym", "symbolic dim body")
+    rowid, _, _ = _row_meta(path, "task:sym")
 
     monkeypatch.setenv("AGENT_CREW_MEMORY_ONNX_PATH", str(tmp_path / "model.onnx"))
     monkeypatch.setenv("AGENT_CREW_MEMORY_TOKENIZER_PATH", str(tmp_path / "tokenizer.json"))
+    monkeypatch.setenv("AGENT_CREW_MEMORY_EMBED_ENDPOINT", "http://127.0.0.1:9999/embed")
     monkeypatch.setenv("AGENT_CREW_MEMORY_MODEL_ID", "e5-symbolic")
+    monkeypatch.setenv("AGENT_CREW_MEMORY_EMBED_DIM", "2")
+
+    # Sanity-check the real production factories directly (no monkeypatch bypass).
+    real_local = memory_hybrid.configured_embedder()
+    real_writer = memory_hybrid.configured_write_embedder()
+    assert isinstance(real_local, OnnxMiniLMEmbedder)
+    assert real_local.dimension is None
+    assert isinstance(real_writer, EndpointEmbedder)
+    assert real_writer.dimension == 2
 
     endpoint_calls = []
-    endpoint_embedder = EndpointEmbedder("http://127.0.0.1:9999/embed", "e5-symbolic", dimension=2)
-    monkeypatch.setattr(memory_hybrid, "configured_write_embedder", lambda: endpoint_embedder)
 
     def fake_urlopen(request, timeout):
         endpoint_calls.append(json.loads(request.data))
@@ -740,14 +776,236 @@ def test_backfill_cli_symbolic_local_dim_does_not_adopt_endpoint_dim(
     assert cli_out["remaining"] is None
     assert cli_out["coverage"]["status"] == CoverageStatus.UNKNOWN
     assert cli_out["coverage"]["reason"] == "UNKNOWN_DIMENSION"
+    assert cli_out["coverage"]["dimension"] is None
     assert cli_out["coverage"]["covered"] is None
+    assert cli_out["coverage"]["missing"] is None
     assert _coverage_without_as_of(cli_out["coverage"]) == _coverage_without_as_of(server_cov)
     assert _vec_counts(path) == (0, 0)
     assert endpoint_calls == []
 
+    # Before local output is observed, ranking with no vectors is cleanly lexical_only
+    # and coverage remains UNKNOWN (never guessed from EMBED_DIM=2).
+    candidates = [{"rowid": rowid, "layer": "episodic", "key": "task:sym",
+                   "value": {"text": "symbolic dim body"}}]
+    _, vector_used_before = server._rank_middle(list(candidates), "symbolic dim")
+    assert vector_used_before is False
+    assert server.vector_coverage()["status"] == CoverageStatus.UNKNOWN
 
+    # Full retrieval runs the real local 384-d embedder, observes 384-d from actual
+    # local output, and serves hybrid retrieval (never rejecting the 384-d query).
+    retrieval = server.retrieve_ranked(SCOPE, "symbolic dim", "implementer", 10, 10000)
+    assert server.fallback_count == 0
+    assert retrieval["mode"] == "hybrid"
+    assert any(row["key"] == "task:sym" for row in retrieval["middle"])
+    cov_after = server.vector_coverage()
+    assert cov_after["status"] == CoverageStatus.KNOWN
+    assert cov_after["dimension"] == 384
+    assert cov_after["covered"] == 1
+    assert cov_after["missing"] == 0
+
+    # Even after local 384-d is observed, endpoint backfill returning 2-d vectors is refused.
+    _put(path, "task:sym2", "second symbolic row")
+    rowid2, _, _ = _row_meta(path, "task:sym2")
+    assert server.backfill_vectors() == 0
+    assert server.last_backfill_stats["skipped_unusable"] >= 1
+    assert server.last_backfill_stats["failed"] >= 1
+    assert server.last_backfill_stats["finished"] is False
+    assert _vec_row(path, "adr001_vec", rowid2) is None
+    assert len(endpoint_calls) >= 1
+    cov_final = server.vector_coverage()
+    assert cov_final["status"] == CoverageStatus.KNOWN
+    assert cov_final["dimension"] == 384
+    assert cov_final["covered"] == 1
+    assert cov_final["missing"] == 1
+
+
+def test_local_output_not_yet_observed_stays_unknown_even_with_embed_dim_env(
+    tmp_path, monkeypatch
+):
+    """Symbolic ONNX local-only store with AGENT_CREW_MEMORY_EMBED_DIM=2 set must
+    stay UNKNOWN until an actual local output is observed — even if 2-d vectors
+    already sit in adr001_vec. Once local backfill observes 384-d, it repairs the
+    unusable 2-d row to 384-d."""
+    _clear_embed_env(monkeypatch)
+    _install_fake_onnx(monkeypatch, output_dim="hidden", actual_dim=384)
+    path = str(tmp_path / "unobserved.db")
+    HybridMemoryStorage(path)
+    _put(path, "task:unobs", "unobserved body")
+    rowid, primary, _ = _row_meta(path, "task:unobs")
+    sha = _content_sha_with_prefix(primary, "")
+    with sqlite3.connect(path) as db:
+        db.execute(
+            "INSERT INTO adr001_vec(rowid,model_id,content_sha,vec) VALUES(?,?,?,?)",
+            (rowid, "e5-symbolic", sha, _pack([0.6, 0.8])),
+        )
+        db.commit()
+
+    monkeypatch.setenv("AGENT_CREW_MEMORY_ONNX_PATH", str(tmp_path / "model.onnx"))
+    monkeypatch.setenv("AGENT_CREW_MEMORY_TOKENIZER_PATH", str(tmp_path / "tokenizer.json"))
+    monkeypatch.setenv("AGENT_CREW_MEMORY_MODEL_ID", "e5-symbolic")
+    monkeypatch.setenv("AGENT_CREW_MEMORY_EMBED_DIM", "2")
+
+    store = HybridMemoryStorage(path)
+    assert store.embedder.dimension is None
+    assert store.serving_model().dimension is None
+    cov_before = store.vector_coverage()
+    assert cov_before["status"] == CoverageStatus.UNKNOWN
+    assert cov_before["reason"] == "UNKNOWN_DIMENSION"
+    assert cov_before["covered"] is None
+    assert cov_before["missing"] is None
+
+    # Direct _rank_middle with pre-existing 2-d vector: local 384-d query observes 384-d,
+    # refuses the 2-d stored row, and degrades cleanly to lexical_only (no fallback).
+    candidates = [{"rowid": rowid, "layer": "episodic", "key": "task:unobs",
+                   "value": {"text": "unobserved body"}}]
+    _, vector_used = store._rank_middle(list(candidates), "unobserved")
+    assert vector_used is False
+    cov_observed = store.vector_coverage()
+    assert cov_observed["status"] == CoverageStatus.KNOWN
+    assert cov_observed["dimension"] == 384
+    assert cov_observed["covered"] == 0
+    assert cov_observed["missing"] == 1
+
+    # Local backfill now repairs the 2-d row to a real 384-d vector.
+    assert store.backfill_vectors() == 1
+    assert store.last_backfill_stats["finished"] is True
+    cov_repaired = store.vector_coverage()
+    assert cov_repaired["status"] == CoverageStatus.KNOWN
+    assert cov_repaired["dimension"] == 384
+    assert cov_repaired["covered"] == 1
+    assert cov_repaired["missing"] == 0
+    _, vector_used_after = store._rank_middle(list(candidates), "unobserved")
+    assert vector_used_after is True
+
+
+def test_conflicting_local_dimension_metadata_returns_typed_unknown_and_blocks_writes(
+    tmp_path, monkeypatch
+):
+    """Conflicting local dimension metadata (attribute disagreement or attribute vs
+    static ONNX output shape) must fail closed as UNKNOWN, write no vectors, and
+    never claim finished."""
+    _clear_embed_env(monkeypatch)
+    _install_fake_onnx(monkeypatch, output_dim=384, actual_dim=384)
+    path = str(tmp_path / "conflict.db")
+    HybridMemoryStorage(path)
+    _put(path, "task:conf", "conflict body")
+
+    # Case 1: Declared attributes disagree (dimension=384 vs embedding_dim=2).
+    conflicting = ConfigurableEmbedder(model_id="e5-conflict", dimension=384, vector=[1.0] + [0.0] * 383)
+    conflicting.embedding_dim = 2
+    store1 = HybridMemoryStorage(path, embedder=conflicting)
+    cov1 = store1.vector_coverage()
+    assert cov1["status"] == CoverageStatus.UNKNOWN
+    assert cov1["reason"] == "CONFLICTING_DIMENSION"
+    assert cov1["covered"] is None
+    assert store1.backfill_vectors() == 0
+    assert store1.last_backfill_stats["finished"] is False
+    assert store1.last_backfill_stats["remaining"] is None
+    assert _vec_counts(path) == (0, 0)
+
+    # Case 2: OnnxMiniLMEmbedder with static 384 whose .dimension was tampered to 2.
+    onnx_embedder = OnnxMiniLMEmbedder("m.onnx", "tok.json", "e5-conflict")
+    assert onnx_embedder.dimension == 384
+    onnx_embedder.dimension = 2
+    store2 = HybridMemoryStorage(path, embedder=onnx_embedder)
+    cov2 = store2.vector_coverage()
+    assert cov2["status"] == CoverageStatus.UNKNOWN
+    assert cov2["reason"] == "CONFLICTING_DIMENSION"
+    assert cov2["covered"] is None
+    assert store2.backfill_vectors() == 0
+    assert store2.last_backfill_stats["finished"] is False
+    assert _vec_counts(path) == (0, 0)
+
+
+def test_endpoint_embedder_never_trusted_as_retrieval_identity(tmp_path, monkeypatch):
+    """Even if an EndpointEmbedder is explicitly passed as embedder=, retrieval
+    identity must remain UNKNOWN (NO_SERVING_MODEL) and no writes or endpoint calls occur."""
+    _clear_embed_env(monkeypatch)
+    path = str(tmp_path / "ep_as_retrieval.db")
+    HybridMemoryStorage(path)
+    _put(path, "task:ep", "endpoint as retrieval")
+
+    called = []
+    monkeypatch.setattr(
+        memory_hybrid.urllib.request,
+        "urlopen",
+        lambda *_a, **_k: (called.append(1), _JsonBytesResponse(b'{"embeddings": [[0.6, 0.8]]}'))[1],
+    )
+    ep = EndpointEmbedder("http://127.0.0.1:9999/embed", "e5-endpoint", dimension=2)
+    store = HybridMemoryStorage(path, embedder=ep)
+    cov = store.vector_coverage()
+    assert cov["status"] == CoverageStatus.UNKNOWN
+    assert cov["reason"] == "NO_SERVING_MODEL"
+    assert cov["covered"] is None
+    assert store.backfill_vectors() == 0
+    assert store.last_backfill_stats["finished"] is False
+    assert store.last_backfill_stats["remaining"] is None
+    retrieval = store.retrieve_ranked(SCOPE, "endpoint as retrieval", "implementer", 10, 10000)
+    assert retrieval["mode"] == "lexical_only"
+    assert called == []
+    assert _vec_counts(path) == (0, 0)
+
+
+def test_every_embed_dimension_reader_is_audited_and_isolated_from_retrieval():
+    """Structural AST guard: AGENT_CREW_MEMORY_EMBED_DIM and configured_embed_dimension()
+    may ONLY be read by EndpointEmbedder construction (configured_write_embedder), never
+    by OnnxMiniLMEmbedder or serving_model; _onnx_output_dimension() is only read by
+    trusted local metadata readers."""
+    cfg_dim_callers: set[tuple[str, str]] = set()
+    onnx_dim_callers: set[tuple[str, str]] = set()
+    env_dim_readers: set[tuple[str, str]] = set()
+
+    def _scan(path_name: str, owner: str, nodes: list[ast.AST]) -> None:
+        for stmt in nodes:
+            for child in ast.walk(stmt):
+                if isinstance(child, ast.Call):
+                    name = (child.func.id if isinstance(child.func, ast.Name)
+                            else child.func.attr if isinstance(child.func, ast.Attribute)
+                            else None)
+                    if name == "configured_embed_dimension":
+                        cfg_dim_callers.add((path_name, owner))
+                    elif name == "_onnx_output_dimension":
+                        onnx_dim_callers.add((path_name, owner))
+                elif (isinstance(child, ast.Constant)
+                      and child.value == "AGENT_CREW_MEMORY_EMBED_DIM"):
+                    env_dim_readers.add((path_name, owner))
+
+    for root in (REPO_ROOT / "src" / "agent_crew", REPO_ROOT / "scripts"):
+        for path in sorted(root.rglob("*.py")):
+            tree = ast.parse(path.read_text(), filename=str(path))
+            for top in tree.body:
+                if isinstance(top, ast.ClassDef):
+                    for node in top.body:
+                        if isinstance(node, ast.FunctionDef):
+                            body = list(node.body)
+                            if (body and isinstance(body[0], ast.Expr)
+                                    and isinstance(body[0].value, ast.Constant)
+                                    and isinstance(body[0].value.value, str)):
+                                body = body[1:]
+                            _scan(path.name, f"{top.name}.{node.name}", body)
+                        else:
+                            _scan(path.name, top.name, [node])
+                elif isinstance(top, ast.FunctionDef):
+                    body = list(top.body)
+                    if (body and isinstance(body[0], ast.Expr)
+                            and isinstance(body[0].value, ast.Constant)
+                            and isinstance(body[0].value.value, str)):
+                        body = body[1:]
+                    _scan(path.name, top.name, body)
+                else:
+                    _scan(path.name, "<module>", [top])
+
+    assert cfg_dim_callers == {("memory_hybrid.py", "configured_write_embedder")}
+    assert env_dim_readers == {("memory_hybrid.py", "configured_embed_dimension")}
+    assert onnx_dim_callers == {
+        ("memory_hybrid.py", "OnnxMiniLMEmbedder.__init__"),
+        ("memory_hybrid.py", "_local_dimension_metadata"),
+    }
+
+
+@pytest.mark.parametrize("embed_dim", [None, "384"], ids=["embed_dim_unset", "embed_dim_384"])
 def test_backfill_cli_agreeing_endpoint_and_local_onnx_writes_usable_vectors(
-    tmp_path, monkeypatch, capsys
+    tmp_path, monkeypatch, capsys, embed_dim
 ):
     """Positive control: when endpoint and local ONNX agree on model_id,
     dimension and passage_prefix, CLI writes via endpoint and server agrees."""
@@ -762,6 +1020,8 @@ def test_backfill_cli_agreeing_endpoint_and_local_onnx_writes_usable_vectors(
     monkeypatch.setenv("AGENT_CREW_MEMORY_EMBED_ENDPOINT", "http://127.0.0.1:9999/embed")
     monkeypatch.setenv("AGENT_CREW_MEMORY_MODEL_ID", "multilingual-e5-small")
     monkeypatch.setenv("AGENT_CREW_MEMORY_PASSAGE_PREFIX", "passage: ")
+    if embed_dim is not None:
+        monkeypatch.setenv("AGENT_CREW_MEMORY_EMBED_DIM", embed_dim)
 
     unit_384 = [1.0] + [0.0] * 383
     payload = json.dumps({"embeddings": [unit_384]}).encode()
