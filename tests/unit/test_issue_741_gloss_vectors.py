@@ -85,6 +85,7 @@ def test_gloss_vector_max_cosine_ranks_gloss_only_match_first(tmp_path):
     scope = MemoryScope(project="test")
     store.put(MemoryRecord("episodic", "a-gloss", {"text": "unrelated Korean", "gloss_en": "gloss target"}, scope))
     store.put(MemoryRecord("episodic", "z-plain", {"text": "other unrelated", "gloss_en": "other gloss"}, scope))
+    store.backfill_vectors()
     with sqlite3.connect(store.path) as db:
         assert db.execute("SELECT count(*) FROM adr001_vec_gloss").fetchone()[0] == 2
     result = store.retrieve_ranked(scope, "semantic only", "implementer", 10, 10000)
@@ -120,6 +121,7 @@ def test_minilm_default_prefix_is_empty_and_legacy_body_hash(tmp_path, monkeypat
     embedder = PlainEmbedder()
     store = HybridMemoryStorage(str(tmp_path / "memory.db"), embedder=embedder)
     store.put(MemoryRecord("episodic", "plain", {"text": "plain"}, MemoryScope(project="test")))
+    store.backfill_vectors()
     with sqlite3.connect(store.path) as db:
         body, digest = db.execute("SELECT f.body,v.content_sha FROM adr001_fts f JOIN adr001_vec v ON v.rowid=f.rowid").fetchone()
     assert digest == hashlib.sha256(body.encode()).hexdigest()
@@ -143,6 +145,7 @@ def test_retiring_or_deleting_row_clears_both_vectors(tmp_path):
     scope = MemoryScope(project="test")
     for key in ("retired", "deleted"):
         store.put(MemoryRecord("episodic", key, {"text": "body", "gloss_en": "gloss target"}, scope))
+    assert store.backfill_vectors() == 2
     with sqlite3.connect(store.path) as db:
         db.execute("UPDATE adr001_memory SET invalidated_at=123 WHERE key='retired'")
         db.execute("DELETE FROM adr001_memory WHERE key='deleted'")

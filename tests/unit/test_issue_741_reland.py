@@ -61,10 +61,12 @@ def test_onnx_session_threads_from_env(monkeypatch, raw, expected):
 def test_vector_status_reports_model_and_cached_count(tmp_path, monkeypatch):
     store = HybridMemoryStorage(str(tmp_path / "m.db"), embedder=StubEmbedder("e5-small"))
     store.put(MemoryRecord("decision", "d1", {"text": "alpha"}, MemoryScope(project="p")))
+    store.backfill_vectors()
     status = store.vector_status()
     assert status == {"model_id": "e5-small", "write_model_id": "e5-small",
-                      "vec_rows": 1, "embedder_error": ""}
+                      "vec_rows": 1, "embedder_error": "", "lazy_embed_skipped_locked": 0}
     store.put(MemoryRecord("decision", "d2", {"text": "beta"}, MemoryScope(project="p")))
+    store.backfill_vectors()
     assert store.vector_status()["vec_rows"] == 1  # cached
     monkeypatch.setattr(memory_hybrid, "VECTOR_STATUS_TTL_SECONDS", 0.0)
     assert store.vector_status()["vec_rows"] == 2
@@ -109,11 +111,13 @@ def test_health_exposes_vector_readback(tmp_path, monkeypatch):
     assert body["vec_rows"] == 0
 
 
-def test_writer_put_many_embeds(tmp_path):
+def test_writer_put_many_then_backfill_embeds(tmp_path):
     embedder = StubEmbedder()
     store = HybridMemoryStorage(str(tmp_path / "m.db"), embedder=embedder)
     store.put_many([MemoryRecord("decision", f"k{i}", {"text": f"t{i}"},
                                  MemoryScope(project="p")) for i in range(3)])
+    assert embedder.calls == []
+    assert store.backfill_vectors() == 3
     with sqlite3.connect(tmp_path / "m.db") as db:
         assert db.execute("SELECT count(*) FROM adr001_vec").fetchone()[0] == 3
 
@@ -136,6 +140,7 @@ def test_v1_store_gains_gloss_table_without_index_rerun(tmp_path, monkeypatch):
     store = HybridMemoryStorage(str(path), embedder=StubEmbedder())
     store.put(MemoryRecord("authoritative", "a", {"text": "x", "gloss_en": "y"},
                            MemoryScope(project="p")))
+    store.backfill_vectors()
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT count(*) FROM adr001_vec_gloss").fetchone()[0] == 1
         assert {r[0] for r in db.execute("SELECT name FROM adr001_migrations")} >= {
@@ -175,6 +180,8 @@ def test_checkpoints_get_no_vectors(tmp_path):
     store = HybridMemoryStorage(str(path), embedder=embedder)
     store.put(MemoryRecord("checkpoint", "c1", {"text": "cp"}, MemoryScope(project="p")))
     store.put(MemoryRecord("episodic", "e1", {"text": "ep"}, MemoryScope(project="p")))
+    assert embedder.calls == []
+    assert store.backfill_vectors() == 1
     assert embedder.calls == ['{"text": "ep"}']
     with sqlite3.connect(path) as db:
         db.execute("DELETE FROM adr001_vec")
@@ -199,7 +206,7 @@ def test_backfill_script_uses_local_onnx_without_endpoint(tmp_path, monkeypatch,
     monkeypatch.setattr(sys, "argv", ["backfill_memory_vectors.py", "--db", str(path)])
     assert backfill_memory_vectors.main() == 0
     out = json.loads(capsys.readouterr().out)
-    assert out["model_id"] == "e5-local" and out["written"] == 1 and out["remaining"] == 0
+    assert out["model_id"] == "e5-local" and out["embedded"] == 1 and out["remaining"] == 0
     assert "rows_per_s" in out and "wall_s" in out
 
 
