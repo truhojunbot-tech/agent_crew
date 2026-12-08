@@ -341,21 +341,37 @@ EMBEDDER_INIT_ERROR = ""
 VECTOR_STATUS_TTL_SECONDS = 60.0
 
 
+#: One local session per process and configuration. Result capture opens a
+#: store per result; loading the model each time would cost seconds and a fresh
+#: thread pool per capture (#741). A failed load is cached too, so a broken
+#: model is tried once, not on every write.
+_LOCAL_EMBEDDERS: dict[tuple, object] = {}
+_LOCAL_EMBEDDERS_LOCK = threading.Lock()
+
+
 def configured_embedder():
     model = os.getenv("AGENT_CREW_MEMORY_ONNX_PATH", "").strip()
     tokenizer = os.getenv("AGENT_CREW_MEMORY_TOKENIZER_PATH", "").strip()
     if not model or not tokenizer:
         return None
-    try:
-        return OnnxMiniLMEmbedder(
-            model, tokenizer, os.getenv("AGENT_CREW_MEMORY_MODEL_ID", "all-MiniLM-L6-v2"),
-            query_prefix=os.getenv("AGENT_CREW_MEMORY_QUERY_PREFIX", ""),
-            passage_prefix=os.getenv("AGENT_CREW_MEMORY_PASSAGE_PREFIX", ""))
-    except Exception as exc:
-        global EMBEDDER_INIT_ERROR
-        EMBEDDER_INIT_ERROR = f"{type(exc).__name__}: {exc}"
-        logger.warning("memory local embedder unavailable: %s", EMBEDDER_INIT_ERROR)
-        return None
+    model_id = os.getenv("AGENT_CREW_MEMORY_MODEL_ID", "").strip() or "all-MiniLM-L6-v2"
+    query_prefix = os.getenv("AGENT_CREW_MEMORY_QUERY_PREFIX", "")
+    passage_prefix = os.getenv("AGENT_CREW_MEMORY_PASSAGE_PREFIX", "")
+    key = (id(OnnxMiniLMEmbedder), model, tokenizer, model_id, query_prefix, passage_prefix)
+    with _LOCAL_EMBEDDERS_LOCK:
+        if key in _LOCAL_EMBEDDERS:
+            return _LOCAL_EMBEDDERS[key]
+        try:
+            embedder = OnnxMiniLMEmbedder(model, tokenizer, model_id,
+                                          query_prefix=query_prefix,
+                                          passage_prefix=passage_prefix)
+        except Exception as exc:
+            global EMBEDDER_INIT_ERROR
+            EMBEDDER_INIT_ERROR = f"{type(exc).__name__}: {exc}"
+            logger.warning("memory local embedder unavailable: %s", EMBEDDER_INIT_ERROR)
+            embedder = None
+        _LOCAL_EMBEDDERS[key] = embedder
+        return embedder
 
 
 class EndpointEmbedder:
@@ -384,9 +400,16 @@ class EndpointEmbedder:
 
 
 def configured_write_embedder():
+    """A dedicated endpoint when configured, else the process's local session.
+
+    Without the local fallback an ONNX-only rollout stored every new row with
+    no vector, and coverage decayed after the one-time backfill (#741).
+    """
     endpoint = os.getenv("AGENT_CREW_MEMORY_EMBED_ENDPOINT", "").strip()
     model_id = os.getenv("AGENT_CREW_MEMORY_MODEL_ID", "").strip()
-    if not endpoint or not model_id:
+    if not endpoint:
+        return configured_embedder()
+    if not model_id:
         return None
     if not endpoint.startswith(("http://", "https://")):
         logger.warning("memory embed endpoint must be an HTTP URL")
@@ -458,6 +481,18 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
                 if not self._embed_written_record(record):
                     break
         return result
+
+    def compare_and_set(self, writes: list[tuple[MemoryRecord, int]]) -> bool:
+        # Lifecycle transitions rewrite `value`; the update triggers dropped
+        # the old vectors. Re-embed after commit: a failed embed leaves the
+        # transition in place for the backfill, and a row the transition
+        # retired is not effective, so it gets no vector (#716, #741).
+        changed = super().compare_and_set(writes)
+        if changed and self.write_embedder is not None:
+            for record, _expected in writes:
+                if not self._embed_written_record(record):
+                    break
+        return changed
 
     def vector_status(self) -> dict:
         """Embedder identity and vector row count for /health (#741).
