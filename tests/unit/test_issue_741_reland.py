@@ -63,8 +63,11 @@ def test_vector_status_reports_model_and_cached_count(tmp_path, monkeypatch):
     store.put(MemoryRecord("decision", "d1", {"text": "alpha"}, MemoryScope(project="p")))
     store.backfill_vectors()
     status = store.vector_status()
+    coverage = status.pop("coverage")
     assert status == {"model_id": "e5-small", "write_model_id": "e5-small",
                       "vec_rows": 1, "embedder_error": "", "lazy_embed_skipped_locked": 0}
+    assert (coverage["model_id"], coverage["targets"], coverage["covered"],
+            coverage["missing"]) == ("e5-small", 1, 1, 0)
     store.put(MemoryRecord("decision", "d2", {"text": "beta"}, MemoryScope(project="p")))
     store.backfill_vectors()
     assert store.vector_status()["vec_rows"] == 1  # cached
