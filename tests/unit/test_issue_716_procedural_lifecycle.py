@@ -349,8 +349,12 @@ def test_active_status_without_a_valid_procedure_or_expiry_fails_closed(store, m
     template = pl._load(store, "proj-a", "", out.candidate_id).value
     scope = MemoryScope(project="proj-a")
     bad = _malformed_active_rows(template)
-    for key, value in bad.items():
-        store.put(MemoryRecord("procedural", key, value, scope))
+    # The template carries an adoption receipt, which `put` refuses (#716);
+    # plant these rows the way a raw DB writer would.
+    with monkeypatch.context() as m:
+        m.setattr(mr, "_refuse_receipt_outside_transition", lambda record: None)
+        for key, value in bad.items():
+            store.put(MemoryRecord("procedural", key, value, scope))
     store.put(MemoryRecord("procedural", "owner_principle:null-lifecycle",
                            {"text": "precondition principle", "lifecycle": None}, scope))
 
@@ -446,7 +450,10 @@ def test_malformed_active_row_is_never_served_and_never_raises(store, monkeypatc
     MALFORMED[variant](bad["lifecycle"])
     bad_key = f"procedure:bad-{variant}"
     scope = MemoryScope(project="proj-a")
-    store.put(MemoryRecord("procedural", bad_key, bad, scope))
+    # Planted as a raw DB writer would: `put` refuses a receipt-bearing row (#716).
+    with monkeypatch.context() as m:
+        m.setattr(mr, "_refuse_receipt_outside_transition", lambda record: None)
+        store.put(MemoryRecord("procedural", bad_key, bad, scope))
 
     for s in (store, reopen(store)):
         served = served_keys(s)  # retrieve, retrieve_shadow, provider, hybrid head/render

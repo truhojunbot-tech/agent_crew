@@ -53,7 +53,8 @@ as evidence. They are not copied.
       "contract": "agent_crew.adoption_receipt/v1",
       "proposal_id": "<candidate_id>", "procedure_id": "proc-...",
       "approver", "approver_role", "proposer",
-      "adopted_at": 0.0,                  // the lifecycle's own clock, never the caller's
+      "adopted_at": 0.0,                  // intent: the lifecycle's own clock, before the CAS
+      "available_at": 0.0,                // storage-stamped upper bound on the commit
       "version", "procedure_version"},
     "history": [{"at","action","from","to","by","reason", ...}]  // append-only
   }
@@ -82,10 +83,38 @@ as evidence. They are not copied.
   clock). The caller's `now=` only checks existing procedures' expiry during
   validation; no stored field carries it. No public parameter sets the time:
   replay tests monkeypatch `_clock`, production code cannot reach it.
+- Two times, never confused. `adopted_at` is the intent time, sampled before
+  the compare-and-set. `available_at` is stamped by the storage inside the
+  write lock (`t_lock + ADOPTION_COMMIT_MARGIN_SECONDS`); if the commit
+  returns later than that, the storage raises it to the post-commit time. It
+  is only ever raised, so it is always at or after the commit that made the
+  adoption visible. **A point-in-time reader uses `available_at` as its
+  cutoff**, never `adopted_at`. A late bound makes it skip a lesson it could
+  have used; it never consumes one that was not yet visible. Residual: a
+  reader in the instant between an overrunning commit and its raise sees the
+  earlier bound.
+- Immutable in storage, not just in the lifecycle. `compare_and_set` (both
+  `SQLiteMemoryStorage` and `MemoryWriter`) refuses a write that drops or
+  changes a stored receipt (`RECEIPT_IMMUTABLE`). A receipt can appear only on
+  a row that had none: it must not carry `available_at` (`RECEIPT_FORGED`) and
+  must name the write's version and an `adopted_at` not after the lock time
+  (`RECEIPT_REFUSED`). `put`/`put_many`/`put_if_absent` refuse any row that
+  carries one (`RECEIPT_OUTSIDE_TRANSITION`). This is mistake-proofing like
+  `MemoryWriter`; a process that writes the DB file directly is out of scope,
+  which is why readers validate too.
+- One read contract: `memory_runtime.validated_adoption_receipt`. The receipt
+  has exactly its fields and contract and agrees with the row's candidate id,
+  origin's approver role, proposer, procedure (id, version, approver,
+  `effective_at == adopted_at`), both promotion history entries (with role) and,
+  for an active row, its disposition. `adopted_at <= available_at`, and
+  `adopted_at` is not ahead of the reader. Failures: `RECEIPT_MISSING`,
+  `RECEIPT_INVALID`, `RECEIPT_NOT_EFFECTIVE`.
 - Append-only: a row that already has a receipt is never promoted again, and
   supersession copies the old row's receipt unchanged into its deprecated row.
 - `adoption_receipt(...)` takes a candidate id, a `procedure:` key or the
-  receipt's `procedure_id`.
+  receipt's `procedure_id` and returns `{"receipt", "row_status", "active"}` for
+  a receipt that passes the read contract (a deprecated row's receipt is
+  history, `active: false`), else None.
 
 ## 2. Lifecycle: reuses `procedural_memory`
 
@@ -170,11 +199,12 @@ authority. A procedural row that has the lifecycle marker (`kind ==
 `procedural_memory.procedure_from_stored` (required fields, every field's
 dataclass type, a scope with exactly the `Scope` keys holding lists of text,
 well-formed evidence, no unknown fields), its `state` is active, its
-`expires_at` is still ahead and it carries a matching `adoption_receipt`.
-An active row without one (written before #716) is held out with the typed
-reason `RECEIPT_MISSING` (`ProcedureHeldOut`, `procedure_hold_reason`,
-`procedural_lifecycle.held_out_rows`). It is never backfilled with a guessed
-time. Any failure means not served; a row that claims to
+`expires_at` is still ahead and its `adoption_receipt` passes
+`validated_adoption_receipt`. An active row without one (written before #716)
+is held out with the typed reason `RECEIPT_MISSING`; a mismatched one with
+`RECEIPT_INVALID`, a future one with `RECEIPT_NOT_EFFECTIVE` (`ProcedureHeldOut`,
+`procedure_hold_reason`, `procedural_lifecycle.held_out_rows`). It is never
+backfilled with a guessed time. Any failure means not served; a row that claims to
 be active but fails is logged once. Readers never raise on stored data.
 
 `procedural_servable_sql` is only a **coarse prefilter** (status, required
