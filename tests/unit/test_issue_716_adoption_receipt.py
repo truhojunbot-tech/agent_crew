@@ -3,8 +3,10 @@
 athena#878 ended BINDING_CLASS_UNBOUNDED because `promote_candidate` took the
 adoption time from the caller (`now=`). The lifecycle now stamps the receipt
 from its own clock; replay tests reach it only through the `_clock` seam.
-The storage refuses any rewrite of a stored receipt and stamps
-``available_at``, the bound on the adoption commit (review of PR #1167).
+The time is sampled under the write lock, in the transaction that commits the
+adoption; it is provenance, not a point-in-time visibility bound. Every storage
+write path refuses a new head that drops or changes a stored receipt
+(``RECEIPT_IMMUTABLE``, reviews of PR #1167).
 """
 import inspect
 import json
@@ -118,8 +120,7 @@ def test_receipt_time_is_lifecycle_clock_not_caller_t1(store, t1_promote):
     assert r["approver"] == "coord-a" and r["approver_role"] == pl.ROLE_PROJECT_COORDINATOR
     assert r["proposer"] == "pl-proj-a"
     assert r["version"] == 2 and r["contract"] == pl.RECEIPT_CONTRACT
-    # The commit bound is the storage's, distinct from the sampled intent time.
-    assert r["available_at"] >= r["adopted_at"] + mr.ADOPTION_COMMIT_MARGIN_SECONDS
+    assert "available_at" not in r
     assert t1_promote["outcome"].at == r["adopted_at"]
     assert t1_promote["outcome"].receipt == r
     # No second copy of the caller value anywhere in the stored row.
@@ -316,7 +317,8 @@ def _cas(target, key, value, version):
 @pytest.mark.parametrize("mutate", [
     pytest.param(lambda r: r.__setitem__("adopted_at", r["adopted_at"] - 3600), id="backdated"),
     pytest.param(lambda r: r.__setitem__("adopted_at", r["adopted_at"] + 3600), id="future"),
-    pytest.param(lambda r: r.__setitem__("available_at", 1.0), id="available-early"),
+    pytest.param(lambda r: r.__setitem__("adopted_at", int(r["adopted_at"])),
+                 id="same-value-other-bytes"),
     pytest.param(lambda r: r.__setitem__("approver", "someone-else"), id="approver"),
     pytest.param(lambda r: r.pop("proposer"), id="no-proposer"),
     pytest.param(lambda r: r.clear(), id="emptied"),
@@ -326,31 +328,24 @@ def test_authorized_cas_cannot_rewrite_a_stored_receipt(store, clock, via, mutat
     before = raw_row(store, out.key)
     mutate(value["lifecycle"]["adoption_receipt"])
     target = store if via == "storage" else W(store)
-    try:
-        # Only lowering the storage's bound reads as a stale copy: no write either way.
-        assert _cas(target, out.key, value, version) is False
-    except mr.MemoryWriteRefused as exc:
-        assert exc.reason == "RECEIPT_IMMUTABLE"
+    with pytest.raises(mr.MemoryWriteRefused) as exc:
+        _cas(target, out.key, value, version)
+    assert exc.value.reason == "RECEIPT_IMMUTABLE"
     assert raw_row(store, out.key) == before
 
 
-def test_cas_cannot_drop_a_receipt_or_create_one_with_its_own_bound(store, clock):
+def test_cas_cannot_drop_a_receipt_or_create_a_malformed_one(store, clock):
     out, value, version = _promoted(store)
     value["lifecycle"]["adoption_receipt"] = None
-    with pytest.raises(mr.MemoryWriteRefused):
+    with pytest.raises(mr.MemoryWriteRefused) as exc:
         _cas(W(store), out.key, value, version)
+    assert exc.value.reason == "RECEIPT_IMMUTABLE"
 
     other = create(store, "evt-2")
     value, version = raw_row(store, other.key)
     forged = dict(receipt(store, out.candidate_id))
     forged.update(proposal_id=other.candidate_id, version=version + 1)
-    value["lifecycle"]["adoption_receipt"] = forged  # carries available_at
-    with pytest.raises(mr.MemoryWriteRefused) as exc:
-        _cas(W(store), other.key, value, version)
-    assert exc.value.reason == "RECEIPT_FORGED"
-    forged.pop("available_at")
-    for bad in ({"version": version + 7}, {"adopted_at": time.time() + 3600},
-                {"adopted_at": "soon"}):
+    for bad in ({"version": version + 7}, {"adopted_at": "soon"}, {"adopted_at": True}):
         value["lifecycle"]["adoption_receipt"] = {**forged, **bad}
         with pytest.raises(mr.MemoryWriteRefused) as exc:
             _cas(W(store), other.key, value, version)
@@ -379,7 +374,6 @@ def _shift_adoption(value, dt):
     life = value["lifecycle"]
     t = life["adoption_receipt"]["adopted_at"] + dt
     life["adoption_receipt"]["adopted_at"] = t
-    life["adoption_receipt"]["available_at"] = t + 1
     life["procedure"]["effective_at"] = t
     life["procedure"]["history"][0]["at"] = t
     life["disposition"]["at"] = t
@@ -396,8 +390,6 @@ def _shift_adoption(value, dt):
                  id="future-consistent"),
     pytest.param(lambda v: _forge(v, adopted_at=v["lifecycle"]["adoption_receipt"]
                                   ["adopted_at"] + 3600), pl.RECEIPT_INVALID, id="future-alone"),
-    pytest.param(lambda v: _forge(v, available_at=1.0), pl.RECEIPT_INVALID,
-                 id="available-before-adoption"),
     pytest.param(lambda v: _forge(v, contract="other/v1"), pl.RECEIPT_INVALID, id="contract"),
     pytest.param(lambda v: _forge(v, approver_role=pl.ROLE_OWNER), pl.RECEIPT_INVALID,
                  id="role-not-origin"),
@@ -433,40 +425,175 @@ def test_persisted_forged_receipt_is_neither_served_nor_returned(store, clock, f
         == [(out.key, reason)]
 
 
-def test_commit_bound_is_stamped_by_storage_after_the_intent_time(store, clock, monkeypatch):
-    """T_intent (lifecycle clock) < T_lock (storage clock); available_at bounds the commit."""
-    ticks = [clock["t"] + 50.0, clock["t"] + 50.5]  # in-lock, after commit
-    monkeypatch.setattr(mr, "_commit_clock", lambda: ticks.pop(0) if len(ticks) > 1 else ticks[0])
-    out = create(store)
-    assert promote(store, out.candidate_id).ok
-    r = receipt(store, out.candidate_id)
-    assert r["adopted_at"] == clock["t"]
-    assert r["available_at"] == clock["t"] + 50.0 + mr.ADOPTION_COMMIT_MARGIN_SECONDS
-
-
-def test_delayed_commit_raises_the_bound_past_the_commit(store, clock, monkeypatch):
-    """A commit that overran the margin: the bound becomes the post-commit time."""
-    t_lock = clock["t"] + 50.0
-    t_after_commit = t_lock + mr.ADOPTION_COMMIT_MARGIN_SECONDS + 30.0
-    ticks = [t_lock, t_after_commit]  # in-lock, after commit
-    monkeypatch.setattr(mr, "_commit_clock", lambda: ticks.pop(0) if len(ticks) > 1 else ticks[0])
-    out = create(store)
-    assert promote(store, out.candidate_id).ok
-    r = receipt(store, out.candidate_id)
-    assert r["available_at"] == t_after_commit > t_lock + mr.ADOPTION_COMMIT_MARGIN_SECONDS
-    assert r["adopted_at"] == clock["t"] < r["available_at"]
-    # A transition that read the earlier bound is a concurrent change, not a forgery.
-    value, version = raw_row(store, out.key)
-    value["lifecycle"]["adoption_receipt"]["available_at"] = t_lock
-    assert _cas(store, out.key, value, version) is False
-
-
-def test_future_intent_time_is_refused_at_commit(store, monkeypatch):
-    """The old fixture (lifecycle clock ahead of real time) can no longer adopt."""
+def test_future_lifecycle_clock_is_held_out_not_effective(store, monkeypatch):
+    """No storage clock second-guesses the lifecycle's; a reader holds a future one out."""
     monkeypatch.setattr(pl, "_clock", lambda: time.time() + 1000.0)
     out = create(store)
-    with pytest.raises(mr.MemoryWriteRefused) as exc:
-        promote(store, out.candidate_id)
-    assert exc.value.reason == "RECEIPT_REFUSED"
-    assert raw_row(store, out.key)[0]["lifecycle"]["status"] == pm.CANDIDATE
+    assert promote(store, out.candidate_id).ok
+    assert mr.procedure_hold_reason(raw_row(store, out.key)[0]) == pl.RECEIPT_NOT_EFFECTIVE
     assert out.key not in served_keys(store)
+
+
+# ── review of PR #1167 at e5b31d5e ──
+# P1-1: the receipt time is sampled under the write lock, in the one transaction
+# that commits the adoption; nothing writes the receipt afterwards.
+
+
+def test_receipt_time_is_sampled_under_the_lock_in_one_transaction(store, monkeypatch):
+    out = create(store)
+    real_connect = sqlite3.connect
+    statements, locked, sampled = [], [], []
+
+    def traced(*a, **kw):
+        conn = real_connect(*a, **kw)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    def lifecycle_clock():
+        probe = real_connect(store.path, timeout=0)
+        try:
+            probe.execute("BEGIN IMMEDIATE")
+            probe.rollback()
+            locked.append(False)
+        except sqlite3.OperationalError:
+            locked.append(True)
+        finally:
+            probe.close()
+        statements.append("<lifecycle clock>")
+        sampled.append(float(int(time.time())) - 1000.0)
+        return sampled[-1]
+
+    monkeypatch.setattr(pl, "_clock", lifecycle_clock)
+    monkeypatch.setattr(sqlite3, "connect", traced)
+    try:
+        assert promote(store, out.candidate_id).ok
+    finally:
+        monkeypatch.setattr(sqlite3, "connect", real_connect)
+
+    assert locked == [True]  # another writer could not take the lock
+    begins = [i for i, sql in enumerate(statements) if sql.startswith("BEGIN IMMEDIATE")]
+    assert len(begins) == 1  # one write transaction, no second one for the receipt
+    stamp = statements.index("<lifecycle clock>")
+    commit = next(i for i, sql in enumerate(statements) if i > begins[0] and sql == "COMMIT")
+    assert begins[0] < stamp < commit
+    assert not [sql for sql in statements[commit + 1:]
+                if sql.split(None, 1)[0] in ("UPDATE", "INSERT", "DELETE")]
+    assert receipt(store, out.candidate_id)["adopted_at"] == sampled[0]
+
+
+# P1-2: no write API makes a new effective head that drops or changes a receipt.
+
+
+def _drop(value):
+    value["lifecycle"].pop("adoption_receipt")
+    return value
+
+
+def _alter(value):
+    value["lifecycle"]["adoption_receipt"]["adopted_at"] -= 3600
+    return value
+
+
+def _same_value_other_bytes(value):
+    r = value["lifecycle"]["adoption_receipt"]
+    r["adopted_at"] = int(r["adopted_at"])  # equal as a number, not as stored bytes
+    value["lifecycle"]["note"] = "an otherwise legitimate edit makes a new head"
+    return value
+
+
+RECEIPT_EDITS = [pytest.param(_drop, id="removed"), pytest.param(_alter, id="altered"),
+                 pytest.param(_same_value_other_bytes, id="other-bytes")]
+
+
+def _revision_rows(store, key):
+    with sqlite3.connect(store.path) as db:
+        return db.execute("SELECT key, value, version FROM adr001_memory "
+                          "WHERE key=? OR key GLOB ?", (key, key + "@v*")).fetchall()
+
+
+def _assert_head_unchanged(store, out, before):
+    assert _revision_rows(store, out.key) == before
+    assert pl.adoption_receipt(store, project="proj-a", candidate_id=out.candidate_id)["active"]
+    assert out.key in served_keys(store)
+
+
+@pytest.mark.parametrize("edit", RECEIPT_EDITS)
+@pytest.mark.parametrize("via", ["writer", "storage"])
+def test_put_version_plus_one_cannot_supersede_a_receipted_head(store, clock, edit, via):
+    """MemoryWriter.put -> SQLiteMemoryStorage.put -> _append_revision (the P1 path)."""
+    out, value, version = _promoted(store)
+    before = _revision_rows(store, out.key)
+    target = W(store) if via == "writer" else store
+    with pytest.raises(mr.MemoryWriteRefused) as exc:
+        target.put(MemoryRecord("procedural", out.key, edit(value),
+                                MemoryScope(project="proj-a"), version + 1))
+    assert exc.value.reason == "RECEIPT_IMMUTABLE"
+    _assert_head_unchanged(store, out, before)
+
+
+@pytest.mark.parametrize("edit", RECEIPT_EDITS)
+def test_append_revision_version_plus_one_refuses_receipt_change(store, clock, edit):
+    out, value, version = _promoted(store)
+    before = _revision_rows(store, out.key)
+    record = MemoryRecord("procedural", out.key, edit(value), MemoryScope(project="proj-a"),
+                          version + 1)
+    with sqlite3.connect(store.path) as db:
+        db.execute("BEGIN IMMEDIATE")
+        with pytest.raises(mr.MemoryWriteRefused) as exc:
+            SQLiteMemoryStorage._append_revision(db, record,
+                                                 mr._canonical_scope_json(record.scope))
+        db.rollback()
+    assert exc.value.reason == "RECEIPT_IMMUTABLE"
+    _assert_head_unchanged(store, out, before)
+
+
+@pytest.mark.parametrize("edit", RECEIPT_EDITS)
+@pytest.mark.parametrize("via", ["put_many", "put_if_absent"])
+def test_put_many_refuses_receipt_change(store, clock, edit, via):
+    out, value, version = _promoted(store)
+    before = _revision_rows(store, out.key)
+    record = MemoryRecord("procedural", out.key, edit(value), MemoryScope(project="proj-a"),
+                          version + 1)
+    with pytest.raises(mr.MemoryWriteRefused) as exc:
+        if via == "put_many":
+            W(store).put_many([record])
+        else:
+            W(store).put_if_absent(record)
+    assert exc.value.reason == "RECEIPT_IMMUTABLE"
+    _assert_head_unchanged(store, out, before)
+
+
+@pytest.mark.parametrize("edit", RECEIPT_EDITS)
+def test_put_many_shadow_refuses_receipt_change(store, clock, edit):
+    """put_many_shadow only writes derived layers; the rule is the value's, not the layer's."""
+    out, value, _ = _promoted(store)
+    scope = MemoryScope(project="proj-a")
+    key = "task:receipted"
+    with sqlite3.connect(store.path) as db:
+        db.execute("INSERT INTO adr001_memory(layer,key,value,scope,version,created) "
+                   "VALUES ('decision',?,?,?,1,?)",
+                   (key, json.dumps(value), mr._canonical_scope_json(scope), time.time()))
+    before = _revision_rows(store, key)
+    with pytest.raises(mr.MemoryWriteRefused) as exc:
+        store.put_many_shadow([MemoryRecord("decision", key, edit(json.loads(json.dumps(value))),
+                                            scope, 2)])
+    assert exc.value.reason == "RECEIPT_IMMUTABLE"
+    assert _revision_rows(store, key) == before
+
+
+def test_lifecycle_supersede_keeps_the_receipt_byte_identical(store, clock):
+    """The lifecycle's own transition (deprecate by supersession) is allowed."""
+    old = create(store, "evt-old")
+    assert promote(store, old.candidate_id).ok
+    with sqlite3.connect(store.path) as db:
+        old_bytes = db.execute("SELECT json_extract(value,'$.lifecycle.adoption_receipt') "
+                               "FROM adr001_memory WHERE key=?", (old.key,)).fetchone()[0]
+    clock["t"] += 10
+    new = create(store, "evt-new", supersedes=old.candidate_id)
+    assert promote(store, new.candidate_id).ok
+    value, version = raw_row(store, old.key)
+    assert value["lifecycle"]["status"] == pm.DEPRECATED and version == 3
+    with sqlite3.connect(store.path) as db:
+        assert db.execute("SELECT json_extract(value,'$.lifecycle.adoption_receipt') "
+                          "FROM adr001_memory WHERE key=?", (old.key,)).fetchone()[0] \
+            == old_bytes
