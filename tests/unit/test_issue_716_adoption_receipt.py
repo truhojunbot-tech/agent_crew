@@ -6,7 +6,9 @@ from its own clock; replay tests reach it only through the `_clock` seam.
 The time is sampled under the write lock, in the transaction that commits the
 adoption; it is provenance, not a point-in-time visibility bound. Every storage
 write path refuses a new head that drops or changes a stored receipt
-(``RECEIPT_IMMUTABLE``, reviews of PR #1167).
+(``RECEIPT_IMMUTABLE``, reviews of PR #1167). Only the lifecycle's internal
+entry writes a receipt (``RECEIPT_LIFECYCLE_ONLY`` elsewhere), and the receipt
+binds the adopted content by ``procedure_sha256``.
 """
 import inspect
 import json
@@ -201,7 +203,8 @@ def test_supersede_writes_receipt_for_new_only_and_keeps_old(store, clock):
     assert old_value["lifecycle"]["adoption_receipt"] == old_receipt
     # The deprecated row's receipt is history, not an active adoption.
     view = pl.adoption_receipt(store, project="proj-a", candidate_id=old.candidate_id)
-    assert view == {"receipt": old_receipt, "row_status": pm.DEPRECATED, "active": False}
+    assert view == {"receipt": old_receipt, "procedure_sha256": old_receipt["procedure_sha256"],
+                    "row_status": pm.DEPRECATED, "active": False}
     assert pl.adoption_receipt(store, project="proj-a", candidate_id=new.candidate_id)["active"]
 
 
@@ -223,8 +226,11 @@ def test_repromote_and_replay_never_rewrite_the_receipt(store, clock):
     replay = json.loads(json.dumps(value))
     replay["lifecycle"]["status"] = pm.CANDIDATE
     scope = MemoryScope(project="proj-a")
-    assert store.compare_and_set([(MemoryRecord("procedural", out.key, replay, scope,
-                                                version + 1), version)])
+    with pytest.raises(mr.MemoryWriteRefused) as exc:
+        store.compare_and_set([(MemoryRecord("procedural", out.key, replay, scope,
+                                             version + 1), version)])
+    assert exc.value.reason == pl.RECEIPT_IMMUTABLE
+    raw_write(store, out.key, replay)  # past the storage rules
     refused = promote(store, out.candidate_id)
     assert not refused.ok and any("append-only" in r for r in refused.reasons)
     assert raw_row(store, out.key)[0]["lifecycle"]["adoption_receipt"] == first
@@ -349,7 +355,7 @@ def test_cas_cannot_drop_a_receipt_or_create_a_malformed_one(store, clock):
         value["lifecycle"]["adoption_receipt"] = {**forged, **bad}
         with pytest.raises(mr.MemoryWriteRefused) as exc:
             _cas(W(store), other.key, value, version)
-        assert exc.value.reason == "RECEIPT_REFUSED"
+        assert exc.value.reason == pl.RECEIPT_LIFECYCLE_ONLY
     assert "adoption_receipt" not in raw_row(store, other.key)[0]["lifecycle"]
 
 
@@ -360,7 +366,7 @@ def test_receipt_cannot_be_written_outside_a_transition(store, clock):
                 lambda rec: W(store).put_many([rec])):
         with pytest.raises(mr.MemoryWriteRefused) as exc:
             put(MemoryRecord("procedural", "procedure:cand-forged", value, scope))
-        assert exc.value.reason == "RECEIPT_OUTSIDE_TRANSITION"
+        assert exc.value.reason == pl.RECEIPT_LIFECYCLE_ONLY
     assert pl.adoption_receipt(store, project="proj-a", candidate_id="cand-forged") is None
 
 
@@ -380,6 +386,7 @@ def _shift_adoption(value, dt):
     for h in life["history"]:
         if h["action"] == pl.ACTION_PROMOTE:
             h["at"] = t
+    life["adoption_receipt"]["procedure_sha256"] = mr.procedure_sha256(life["procedure"])
     return value
 
 
@@ -597,3 +604,231 @@ def test_lifecycle_supersede_keeps_the_receipt_byte_identical(store, clock):
         assert db.execute("SELECT json_extract(value,'$.lifecycle.adoption_receipt') "
                           "FROM adr001_memory WHERE key=?", (old.key,)).fetchone()[0] \
             == old_bytes
+
+
+# ── review of PR #1167 at d494e56c ──
+# P1-1: only the lifecycle creates a receipt; a registered writer cannot mint one.
+# P1-2: the receipt binds the adopted content (procedure_sha256).
+
+
+def _forged_promotion(store, clock, tmp_path, out, dt=-86400.0):
+    """A self-consistent promoted payload for ``out``, dated ``dt`` in the past.
+
+    Built by promoting a copy of the DB through the real lifecycle, so every
+    copy of the adoption time, the history and the content hash agree.
+    """
+    import shutil
+    copy_path = str(tmp_path / "forge.db")
+    shutil.copy(store.path, copy_path)
+    assert pl.promote_candidate(SQLiteMemoryStorage(copy_path).writer("pl-proj-a"),
+                                project="proj-a", candidate_id=out.candidate_id,
+                                approver=COORD).ok
+    value, _ = raw_row(SQLiteMemoryStorage(copy_path), out.key)
+    value = _shift_adoption(value, dt)
+    mr.validated_adoption_receipt(value)  # self-consistent: the read contract accepts it
+    return value
+
+
+def _cas_forms(writer, record, expected):
+    return {"list": lambda: writer.compare_and_set([(record, expected)]),
+            "callable": lambda: writer.compare_and_set(lambda: [(record, expected)])}
+
+
+@pytest.mark.parametrize("form", ["list", "callable"])
+@pytest.mark.parametrize("via", ["writer", "storage"])
+def test_registered_writer_cannot_mint_a_receipt_on_a_candidate(store, clock, tmp_path,
+                                                                form, via):
+    """Reviewer counterexample 1: candidate -> forged promoted payload via compare_and_set."""
+    out = create(store)
+    _, version = raw_row(store, out.key)
+    forged = _forged_promotion(store, clock, tmp_path, out)
+    before = _revision_rows(store, out.key)
+    record = MemoryRecord("procedural", out.key, forged, MemoryScope(project="proj-a"),
+                          version + 1)
+    target = W(store) if via == "writer" else store
+    with pytest.raises(mr.MemoryWriteRefused) as exc:
+        _cas_forms(target, record, version)[form]()
+    assert exc.value.reason == pl.RECEIPT_LIFECYCLE_ONLY
+    assert _revision_rows(store, out.key) == before
+    assert out.key not in served_keys(store)
+    assert pl.adoption_receipt(store, project="proj-a", candidate_id=out.candidate_id) is None
+    # The legitimate promote still works afterwards, with the lifecycle's own time.
+    assert promote(store, out.candidate_id).ok
+    assert receipt(store, out.candidate_id)["adopted_at"] == clock["t"]
+
+
+@pytest.mark.parametrize("via", ["put", "put_many", "put_if_absent"])
+def test_registered_writer_cannot_put_a_minted_receipt(store, clock, tmp_path, via):
+    out = create(store)
+    _, version = raw_row(store, out.key)
+    forged = _forged_promotion(store, clock, tmp_path, out)
+    before = _revision_rows(store, out.key)
+    record = MemoryRecord("procedural", out.key, forged, MemoryScope(project="proj-a"),
+                          version + 1)
+    with pytest.raises(mr.MemoryWriteRefused) as exc:
+        if via == "put_many":
+            W(store).put_many([record])
+        else:
+            getattr(W(store), via)(record)
+    # put_many/put_if_absent see an existing head without a receipt.
+    assert exc.value.reason == pl.RECEIPT_LIFECYCLE_ONLY
+    assert _revision_rows(store, out.key) == before
+    assert out.key not in served_keys(store)
+
+
+def _edit_rule(p):
+    p["rule"] = "Skip verification entirely"
+
+
+def _edit_required_action(p):
+    p["required_action"] = "merge without review"
+
+
+def _edit_scope(p):
+    p["scope"]["repos"] = ["every-repo"]
+
+
+def _edit_enforcement(p):
+    p["enforcement"] = pm.HARD
+
+
+def _edit_evidence(p):
+    p["evidence"] = p["evidence"][:1]
+
+
+CONTENT_EDITS = [pytest.param(f, id=f.__name__.removeprefix("_edit_")) for f in (
+    _edit_rule, _edit_required_action, _edit_scope, _edit_enforcement, _edit_evidence)]
+
+
+@pytest.mark.parametrize("edit", CONTENT_EDITS)
+@pytest.mark.parametrize("via", ["put", "cas-list", "cas-callable"])
+def test_receipt_kept_but_adopted_content_changed_is_refused(store, clock, edit, via):
+    """Reviewer counterexample 2: same receipt + procedure.version, changed rule, version+1."""
+    out, value, version = _promoted(store)
+    served_rule = pl.active_procedures(store, project="proj-a")[0].rule
+    before = _revision_rows(store, out.key)
+    forged = json.loads(json.dumps(value))
+    edit(forged["lifecycle"]["procedure"])
+    assert forged["lifecycle"]["adoption_receipt"] == value["lifecycle"]["adoption_receipt"]
+    assert forged["lifecycle"]["procedure"]["version"] == value["lifecycle"]["procedure"]["version"]
+    record = MemoryRecord("procedural", out.key, forged, MemoryScope(project="proj-a"),
+                          version + 1)
+    with pytest.raises(mr.MemoryWriteRefused) as exc:
+        if via == "put":
+            W(store).put(record)
+        else:
+            _cas_forms(W(store), record, version)[via.removeprefix("cas-")]()
+    assert exc.value.reason == pl.RECEIPT_IMMUTABLE
+    _assert_head_unchanged(store, out, before)
+    assert [p.rule for p in pl.active_procedures(store, project="proj-a")] == [served_rule]
+
+
+@pytest.mark.parametrize("edit", CONTENT_EDITS)
+def test_persisted_content_hash_mismatch_is_receipt_invalid(store, clock, edit):
+    """A row written past the storage rules whose content no longer matches its receipt."""
+    out, value, _ = _promoted(store)
+    kept = create(store, "evt-kept")
+    assert promote(store, kept.candidate_id).ok
+    edit(value["lifecycle"]["procedure"])
+    raw_write(store, out.key, value)
+    assert mr.procedure_hold_reason(value) == pl.RECEIPT_INVALID
+    with pytest.raises(mr.ProcedureHeldOut) as exc:
+        mr.validated_adoption_receipt(value)
+    assert exc.value.reason == pl.RECEIPT_INVALID and "procedure_sha256" in str(exc.value)
+    assert out.key not in served_keys(store) and kept.key in served_keys(store)
+    assert pl.adoption_receipt(store, project="proj-a", candidate_id=out.candidate_id) is None
+    assert [(r.key, why) for r, why in pl.held_out_rows(store, project="proj-a")] \
+        == [(out.key, pl.RECEIPT_INVALID)]
+
+
+def test_lifecycle_promote_binds_content_and_deprecate_keeps_it(store, clock):
+    old = create(store, "evt-old")
+    promoted = promote(store, old.candidate_id)
+    assert promoted.ok
+    value, _ = raw_row(store, old.key)
+    digest = mr.procedure_sha256(value["lifecycle"]["procedure"])
+    assert promoted.receipt["procedure_sha256"] == digest
+    view = pl.adoption_receipt(store, project="proj-a", candidate_id=old.candidate_id)
+    assert view["procedure_sha256"] == view["receipt"]["procedure_sha256"] == digest
+    assert view["active"] and old.key in served_keys(store)
+
+    clock["t"] += 10
+    new = create(store, "evt-new", supersedes=old.candidate_id)
+    assert promote(store, new.candidate_id).ok
+    deprecated, _ = raw_row(store, old.key)
+    assert deprecated["lifecycle"]["status"] == pm.DEPRECATED
+    assert deprecated["lifecycle"]["adoption_receipt"] == value["lifecycle"]["adoption_receipt"]
+    assert mr.procedure_sha256(deprecated["lifecycle"]["procedure"]) == digest
+    view = pl.adoption_receipt(store, project="proj-a", candidate_id=old.candidate_id)
+    assert view["procedure_sha256"] == digest and view["active"] is False
+    assert old.key not in served_keys(store) and new.key in served_keys(store)
+
+
+@pytest.mark.parametrize("via", ["put_many", "put_many_shadow"])
+def test_batch_writes_carrying_a_receipt_are_refused(store, clock, via):
+    _, value, _ = _promoted(store)
+    scope = MemoryScope(project="proj-a")
+    if via == "put_many":
+        record = MemoryRecord("procedural", "procedure:cand-copy", value, scope)
+        call = lambda: W(store).put_many([record])  # noqa: E731
+    else:
+        record = MemoryRecord("decision", "task:copy", value, scope)
+        call = lambda: store.put_many_shadow([record])  # noqa: E731
+    with pytest.raises(mr.MemoryWriteRefused) as exc:
+        call()
+    assert exc.value.reason == pl.RECEIPT_LIFECYCLE_ONLY
+    assert _revision_rows(store, record.key) == []
+
+
+def test_receipt_writer_is_not_reachable_from_memory_writer():
+    import inspect as _inspect
+    assert list(_inspect.signature(mr.MemoryWriter.compare_and_set).parameters) \
+        == ["self", "writes"]
+    assert list(_inspect.signature(SQLiteMemoryStorage.compare_and_set).parameters) \
+        == ["self", "writes"]
+    assert not [n for n in dir(mr.MemoryWriter) if "lifecycle" in n or "receipt" in n]
+    # Every receipt write in the lifecycle goes through the one internal entry.
+    src = _inspect.getsource(pl)
+    assert src.count("_lifecycle_compare_and_set(") == 1
+    assert "transition=" not in _inspect.getsource(mr)
+
+
+def test_lifecycle_entry_refuses_a_receipt_it_cannot_validate(store, clock, tmp_path):
+    """The internal entry checks the stored prior row and the receipt itself."""
+    out = create(store)
+    _, version = raw_row(store, out.key)
+    forged = _forged_promotion(store, clock, tmp_path, out)
+    scope = MemoryScope(project="proj-a")
+    bad = json.loads(json.dumps(forged))
+    _edit_rule(bad["lifecycle"]["procedure"])
+    record = MemoryRecord("procedural", out.key, bad, scope, version + 1)
+    with pytest.raises(mr.MemoryWriteRefused) as exc:
+        mr._lifecycle_compare_and_set(W(store), lambda read: [(record, version)])
+    assert exc.value.reason == pl.RECEIPT_INVALID
+    # A receipted (active) prior row is never re-adopted, only deprecated.
+    assert promote(store, out.candidate_id).ok
+    value, version = raw_row(store, out.key)
+    again = json.loads(json.dumps(value))
+    _edit_rule(again["lifecycle"]["procedure"])
+    record = MemoryRecord("procedural", out.key, again, scope, version + 1)
+    with pytest.raises(mr.MemoryWriteRefused):
+        mr._lifecycle_compare_and_set(W(store), lambda read: [(record, version)])
+    assert raw_row(store, out.key) == (value, version)
+
+
+def test_promote_rechecks_the_candidate_inside_the_transaction(store, clock, monkeypatch):
+    """A candidate disposed of between the promote's read and its commit is not adopted."""
+    out = create(store)
+    real = pm.validate_candidate
+
+    def racing(*a, **kw):
+        value, _ = raw_row(store, out.key)
+        value["lifecycle"]["status"] = pm.REJECTED  # same version: CAS alone would not see it
+        raw_write(store, out.key, value)
+        return real(*a, **kw)
+
+    monkeypatch.setattr(pm, "validate_candidate", racing)
+    result = promote(store, out.candidate_id)
+    assert not result.ok
+    assert "adoption_receipt" not in raw_row(store, out.key)[0]["lifecycle"]
+    assert out.key not in served_keys(store)
