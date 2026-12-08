@@ -71,6 +71,12 @@ PROCEDURE_CANDIDATE_KIND = "procedure_candidate"
 RECEIPT_MISSING = "RECEIPT_MISSING"
 RECEIPT_INVALID = "RECEIPT_INVALID"
 RECEIPT_NOT_EFFECTIVE = "RECEIPT_NOT_EFFECTIVE"
+#: #716 typed write refusals. ``RECEIPT_IMMUTABLE``: the write would change a
+#: row whose current head carries a receipt (the receipt, or the content it
+#: binds), outside the lifecycle. ``RECEIPT_LIFECYCLE_ONLY``: the write would
+#: add a receipt where the current head had none, outside the lifecycle.
+RECEIPT_IMMUTABLE = "RECEIPT_IMMUTABLE"
+RECEIPT_LIFECYCLE_ONLY = "RECEIPT_LIFECYCLE_ONLY"
 RECEIPT_CONTRACT = "agent_crew.adoption_receipt/v1"
 
 #: Fields a receipt carries, exactly. ``adopted_at`` is the lifecycle's clock,
@@ -79,7 +85,11 @@ RECEIPT_CONTRACT = "agent_crew.adoption_receipt/v1"
 #: cutoff (it precedes the commit by the commit's duration).
 _RECEIPT_FIELDS = frozenset({
     "contract", "proposal_id", "procedure_id", "approver", "approver_role",
-    "proposer", "adopted_at", "version", "procedure_version"})
+    "proposer", "adopted_at", "version", "procedure_version", "procedure_sha256"})
+
+#: Procedure fields that record lifecycle and history, not the adopted rule.
+#: Every other stored procedure field is hashed into ``procedure_sha256``.
+_UNHASHED_PROCEDURE_FIELDS = frozenset({"state", "history"})
 
 #: The approver role each candidate origin requires (procedural_lifecycle's
 #: ``_REQUIRED_ROLE``; a test pins the two together).
@@ -106,13 +116,31 @@ def _stored_receipt(value):
     return lifecycle.get("adoption_receipt") if isinstance(lifecycle, dict) else None
 
 
+def procedure_sha256(procedure) -> str:
+    """sha256 of the adopted content of a stored procedure dict (#716).
+
+    Canonical JSON (sorted keys, no whitespace) of every procedure field except
+    the lifecycle ones (``state``, ``history``): ``procedure_id``, ``version``,
+    ``rule``, ``required_action``, ``scope``, ``evidence``, ``enforcement`` and
+    the rest of what is served. Deprecation changes only the excluded fields,
+    so a deprecated row keeps its adoption's hash. Not a secret: it identifies
+    content, it does not authenticate who wrote it.
+    """
+    if not isinstance(procedure, dict):
+        raise TypeError("procedure must be an object")
+    payload = {k: v for k, v in procedure.items() if k not in _UNHASHED_PROCEDURE_FIELDS}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                                     allow_nan=False).encode()).hexdigest()
+
+
 def validated_adoption_receipt(value: dict, now: Optional[float] = None) -> dict:
     """The row's adoption receipt, checked against the row itself, or raise (#716).
 
     The one read contract for receipts, used by serving and by lookups alike.
     The receipt must have exactly its fields and contract, and agree with the
     row's candidate id, origin's approver role, proposer, procedure (id,
-    version, approver, effective time) and both promotion history entries;
+    version, approver, effective time, content hash ``procedure_sha256``) and
+    both promotion history entries;
     an active row's disposition must be that promotion. ``adopted_at`` is not
     ahead of ``now``: a receipt dated in the reader's future is malformed or
     clock-skewed, not a cutoff. A deprecated row keeps the receipt of
@@ -151,6 +179,8 @@ def validated_adoption_receipt(value: dict, now: Optional[float] = None) -> dict
          and isinstance(receipt["version"], int) and receipt["version"] >= 2),
         ("procedure_version", not isinstance(receipt["procedure_version"], bool)
          and receipt["procedure_version"] == procedure.version),
+        ("procedure_sha256", isinstance(receipt["procedure_sha256"], str)
+         and receipt["procedure_sha256"] == procedure_sha256(lifecycle.get("procedure"))),
         ("history", [(h.get("to"), h.get("at"), h.get("by"), h.get("role"))
                      for h in promotions]
          == [(_procedural_memory.VALIDATED, adopted, approver, role),
@@ -427,8 +457,8 @@ class MemoryWriteRefused(ValueError):
 
     ``reason`` is one of UNKNOWN_WRITER, REGISTRY_UNAVAILABLE, SCOPE_MISMATCH,
     KEY_OUTSIDE_PREFIX, LAYER_NOT_ALLOWED or WRITER_MISMATCH; the storage adds
-    the #716 adoption receipt rules RECEIPT_OUTSIDE_TRANSITION, RECEIPT_IMMUTABLE
-    and RECEIPT_REFUSED.
+    the #716 adoption receipt rules RECEIPT_IMMUTABLE and RECEIPT_LIFECYCLE_ONLY
+    (generic writes) and RECEIPT_INVALID (the lifecycle's own entry).
     """
     def __init__(self, reason: str, detail: str = ""):
         super().__init__(f"{reason}: {detail}" if detail else reason)
@@ -485,27 +515,103 @@ def _receipt_bytes(value) -> Optional[str]:
     return None if receipt is None else json.dumps(receipt, sort_keys=True)
 
 
-def _refuse_receipt_change(head_value, record: MemoryRecord, *,
-                           transition: bool = False) -> None:
-    """Refuse a new head that drops, changes or invents an adoption receipt (#716).
+def _refuse_receipt_change(head_value, record: MemoryRecord) -> None:
+    """The generic write rule for adoption receipts (#716): generic writes never adopt.
 
-    A head that carries a receipt may only be followed by byte-identical
-    receipt bytes (``RECEIPT_IMMUTABLE``), whichever write API makes the new
-    head. A receipt appears only through the lifecycle's own transition
-    (``transition``, compare_and_set on a row that had none); anywhere else it
-    is ``RECEIPT_OUTSIDE_TRANSITION``.
+    Every generic write path (``put``, the version+1 ``_append_revision``,
+    ``put_many``/``put_if_absent``, ``put_many_shadow`` and ``compare_and_set``
+    in list and callable form) runs this against the current head before it
+    makes a new one. A head that carries a receipt is owned by the lifecycle:
+    any change to it — its receipt, the content the receipt binds, or anything
+    else — is ``RECEIPT_IMMUTABLE``. A receipt where the head had none (or no
+    head) is ``RECEIPT_LIFECYCLE_ONLY``, however self-consistent it looks. The
+    only receipt writer is `_lifecycle_compare_and_set`.
     """
     old, new = _receipt_bytes(head_value), _receipt_bytes(record.value)
     if old is not None:
         if new != old:
-            raise MemoryWriteRefused("RECEIPT_IMMUTABLE", repr(record.key))
+            raise MemoryWriteRefused(RECEIPT_IMMUTABLE, repr(record.key))
+        if record.value != head_value:
+            raise MemoryWriteRefused(RECEIPT_IMMUTABLE, f"{record.key!r}: a receipted row "
+                                     "changes only through the procedural lifecycle")
     elif new is not None:
-        receipt = _stored_receipt(record.value)
-        if not transition:
-            raise MemoryWriteRefused("RECEIPT_OUTSIDE_TRANSITION", repr(record.key))
-        if (not isinstance(receipt, dict) or receipt.get("version") != record.version
-                or not _receipt_time(receipt.get("adopted_at"))):
-            raise MemoryWriteRefused("RECEIPT_REFUSED", repr(record.key))
+        raise MemoryWriteRefused(RECEIPT_LIFECYCLE_ONLY, repr(record.key))
+
+
+#: Lifecycle fields a deprecation (supersession) may change on a receipted row.
+_DEPRECATION_LIFECYCLE_FIELDS = frozenset({
+    "status", "superseded_by", "procedure", "disposition", "history"})
+
+
+def _lifecycle_write_rule(prior_value, record: MemoryRecord) -> None:
+    """The lifecycle entry's write rule, checked against the stored prior row (#716).
+
+    Adoption: the prior row is a candidate with no receipt, and the new row is
+    active with a receipt that names this write's version and passes
+    `validated_adoption_receipt` (so its ``procedure_sha256`` matches the
+    procedure it adopts). Deprecation of a receipted row: byte-identical
+    receipt, active -> deprecated, procedure changed only in its lifecycle
+    fields (hash unchanged), other lifecycle fields untouched, history only
+    appended. A write that neither carries nor had a receipt is a plain
+    transition.
+    """
+    prior_life = prior_value.get("lifecycle") if isinstance(prior_value, dict) else None
+    new_life = record.value.get("lifecycle") if isinstance(record.value, dict) else None
+    old, new = _receipt_bytes(prior_value), _receipt_bytes(record.value)
+    if old is None and new is None:
+        return
+    if not (isinstance(prior_life, dict) and isinstance(new_life, dict)):
+        raise MemoryWriteRefused(RECEIPT_INVALID, f"{record.key!r}: not a lifecycle row")
+    try:
+        validated_adoption_receipt(record.value, now=_PROCEDURE_MAX_EXPIRES)
+    except ProcedureHeldOut as exc:
+        raise MemoryWriteRefused(RECEIPT_INVALID, f"{record.key!r}: {exc}") from None
+    if old is None:
+        if (prior_life.get("status") != _procedural_memory.CANDIDATE
+                or new_life.get("status") != _PROCEDURE_ACTIVE
+                or _stored_receipt(record.value)["version"] != record.version):
+            raise MemoryWriteRefused(RECEIPT_INVALID,
+                                     f"{record.key!r}: adoption needs a stored candidate")
+        return
+    prior_history = prior_life.get("history") or []
+    new_history = new_life.get("history") or []
+    if not (new == old
+            and prior_life.get("status") == _PROCEDURE_ACTIVE
+            and new_life.get("status") == _procedural_memory.DEPRECATED
+            and (new_life.get("procedure") or {}).get("state") == _procedural_memory.DEPRECATED
+            and procedure_sha256(new_life.get("procedure"))
+            == procedure_sha256(prior_life.get("procedure"))
+            and {k: v for k, v in record.value.items() if k not in ("lifecycle", "prov")}
+            == {k: v for k, v in prior_value.items() if k not in ("lifecycle", "prov")}
+            and {k: v for k, v in new_life.items() if k not in _DEPRECATION_LIFECYCLE_FIELDS}
+            == {k: v for k, v in prior_life.items() if k not in _DEPRECATION_LIFECYCLE_FIELDS}
+            and isinstance(new_history, list) and new_history[:len(prior_history)]
+            == prior_history and len(new_history) > len(prior_history)):
+        raise MemoryWriteRefused(RECEIPT_IMMUTABLE, f"{record.key!r}: a receipted row may "
+                                 "only be deprecated, keeping its receipt and content")
+
+
+def _lifecycle_compare_and_set(writer: "MemoryWriter", build) -> bool:
+    """The one writer of adoption receipts: procedural_lifecycle's transitions (#716).
+
+    ⛔Not a method of `MemoryWriter` and not a flag of any public write API:
+      only `procedural_lifecycle` calls it. ``build(read)`` runs once, under
+      the write lock, inside the transaction that commits its writes; ``read(
+      record, expected_version)`` returns the stored prior value (or None).
+      ``build`` checks the prior rows (candidate state, approver qualification)
+      and samples the lifecycle clock there; it returns the writes, or None to
+      give up (returns False). Every record passes the writer's registry check
+      and `_lifecycle_write_rule` against its stored prior row.
+    """
+    if not isinstance(writer, MemoryWriter):
+        raise TypeError("the lifecycle entry needs a registry-bound MemoryWriter")
+
+    def checked(read):
+        built = build(read)
+        for record, _expected in built or ():
+            writer._check(record)
+        return built
+    return writer.storage._compare_and_set(checked, _lifecycle_write_rule)
 
 
 class MemoryWriter:
@@ -1095,43 +1201,61 @@ class SQLiteMemoryStorage:
         concurrent writer that got there first makes this return False.
 
         ``writes`` is a list of ``(record, expected_version)`` or a callable
-        returning one; a callable is invoked once, under the write lock, so a
-        time it samples falls inside the transaction that commits it (#716).
+        returning one; a callable is invoked once, under the write lock.
 
-        #716: a stored adoption receipt is immutable here — a write that drops
-        or changes it is refused (`MemoryWriteRefused`). A receipt appears only
-        on a row that had none.
+        #716: a generic write; it never adopts. A receipted row is refused
+        any change and a new receipt is refused (`_refuse_receipt_change`).
+        """
+        if callable(writes):
+            build = writes
+            return self._compare_and_set(lambda _read: build(), _refuse_receipt_change)
+        return self._compare_and_set(writes, _refuse_receipt_change)
+
+    def _compare_and_set(self, writes, rule) -> bool:
+        """`compare_and_set` with the receipt ``rule`` checked against each prior row.
+
+        A callable ``writes`` gets ``read(record, expected_version)`` for the
+        stored prior values under the lock and may return None to give up.
         """
         if not callable(writes) and not writes:
             return True
         with closing(sqlite3.connect(self.path, timeout=5.0)) as db:
             db.execute("BEGIN IMMEDIATE")
-            if callable(writes):
-                writes = writes()
-            for record, expected in writes:
-                if record.layer not in LAYERS:
-                    raise ValueError("unknown memory layer")
-                scope = _canonical_scope_json(record.scope)
-                prior = db.execute(
+
+            def read(record: MemoryRecord, expected: int):
+                row = db.execute(
                     "SELECT value FROM adr001_memory "
                     "WHERE layer=? AND key=? AND scope=? AND version=?",
-                    (record.layer, record.key, scope, expected)).fetchone()
-                if prior is None:
-                    db.rollback()
-                    return False
-                try:
-                    _refuse_receipt_change(json.loads(prior[0]), record, transition=True)
-                except MemoryWriteRefused:
-                    db.rollback()
-                    raise
-                changed = db.execute(
-                    "UPDATE adr001_memory SET value=?,version=?,created=? "
-                    "WHERE layer=? AND key=? AND scope=? AND version=?",
-                    (json.dumps(record.value), record.version, time.time(),
-                     record.layer, record.key, scope, expected)).rowcount
-                if changed != 1:
-                    db.rollback()
-                    return False
+                    (record.layer, record.key, _canonical_scope_json(record.scope),
+                     expected)).fetchone()
+                return None if row is None else json.loads(row[0])
+
+            try:
+                if callable(writes):
+                    writes = writes(read)
+                    if writes is None:
+                        db.rollback()
+                        return False
+                for record, expected in writes:
+                    if record.layer not in LAYERS:
+                        raise ValueError("unknown memory layer")
+                    prior = read(record, expected)
+                    if prior is None:
+                        db.rollback()
+                        return False
+                    rule(prior, record)
+                    changed = db.execute(
+                        "UPDATE adr001_memory SET value=?,version=?,created=? "
+                        "WHERE layer=? AND key=? AND scope=? AND version=?",
+                        (json.dumps(record.value), record.version, time.time(),
+                         record.layer, record.key, _canonical_scope_json(record.scope),
+                         expected)).rowcount
+                    if changed != 1:
+                        db.rollback()
+                        return False
+            except BaseException:
+                db.rollback()
+                raise
             db.commit()
         return True
 

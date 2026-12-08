@@ -54,7 +54,8 @@ as evidence. They are not copied.
       "proposal_id": "<candidate_id>", "procedure_id": "proc-...",
       "approver", "approver_role", "proposer",
       "adopted_at": 0.0,                  // the lifecycle's clock, under the write lock
-      "version", "procedure_version"},
+      "version", "procedure_version",
+      "procedure_sha256"},                // sha256 of the adopted procedure content
     "history": [{"at","action","from","to","by","reason", ...}]  // append-only
   }
 }
@@ -73,7 +74,7 @@ as evidence. They are not copied.
 | disposition / approver / time | `lifecycle.disposition` plus a `history[]` entry |
 | supersession | `lifecycle.supersedes` / `lifecycle.superseded_by`, with the old row `deprecated_procedure` |
 | missing-evidence refs | `lifecycle.missing_evidence` |
-| adoption receipt (proposal, approver, proposer, time, version) | `lifecycle.adoption_receipt`, read with `adoption_receipt(storage, project, candidate_id)` |
+| adoption receipt (proposal, approver, proposer, time, version, content hash) | `lifecycle.adoption_receipt`, read with `adoption_receipt(storage, project, candidate_id)` |
 
 ### Adoption receipt (#716, athena#878)
 
@@ -92,21 +93,42 @@ as evidence. They are not copied.
   seen this lesson". Whether a decision used a lesson is proved by that
   decision's own read evidence (`decision_id`, Athena-Ops' successor work),
   never by comparing times.
-- Immutable in storage, on every write path. `put`, `put_many` (and
-  `put_if_absent`), `put_many_shadow`, `compare_and_set` and the version+1
-  `_append_revision` path refuse a write that would make a new effective head
-  for a row whose current head carries a receipt unless the new value carries
-  byte-identical receipt bytes (`RECEIPT_IMMUTABLE`). The lifecycle's own
-  transitions (supersession → deprecated) copy the receipt unchanged and pass.
-  A receipt can appear only through `compare_and_set` on a row that had none,
-  naming the write's version and a valid `adopted_at` (`RECEIPT_REFUSED`);
-  anywhere else it is `RECEIPT_OUTSIDE_TRANSITION`. This is mistake-proofing
-  like `MemoryWriter`; a process that writes the DB file directly is out of
-  scope, which is why readers validate too.
+- **Only the lifecycle writes a receipt.** The one receipt writer is
+  `memory_runtime._lifecycle_compare_and_set`, called only by
+  `promote_candidate` (adoption, plus deprecation of a superseded row in the
+  same transaction). It is not a method of `MemoryWriter` and no public write
+  API has a flag or keyword that reaches it. Under the write lock it re-reads
+  the stored prior rows; the lifecycle checks the prior row is the candidate it
+  validated (candidate state, no receipt, approver qualified for its origin)
+  and the superseded row is unchanged, then samples `_clock`. The storage
+  rule (`_lifecycle_write_rule`) then requires: adoption only from a stored
+  candidate, to active, with a receipt that names the write's version and
+  passes `validated_adoption_receipt`; on a receipted row, only active →
+  deprecated with byte-identical receipt, unchanged content hash, unchanged
+  non-lifecycle fields and append-only history. Else `RECEIPT_INVALID` /
+  `RECEIPT_IMMUTABLE`.
+- **Generic writes never adopt.** `put`, the version+1 `_append_revision`,
+  `put_many`/`put_if_absent`, `put_many_shadow` and `compare_and_set` (list
+  and callable form, storage and `MemoryWriter`) refuse a new head that adds
+  a receipt where the current head had none (`RECEIPT_LIFECYCLE_ONLY`, however
+  self-consistent it looks) or that changes a receipted row in any way — its
+  receipt, the content it binds, or anything else (`RECEIPT_IMMUTABLE`).
+  This is mistake-proofing like `MemoryWriter`; a process that writes the DB
+  file directly is out of scope, which is why readers validate too.
+- **The receipt binds content.** `procedure_sha256` =
+  `memory_runtime.procedure_sha256(procedure)`: sha256 of the canonical JSON
+  (sorted keys, no whitespace) of every stored procedure field except the
+  lifecycle ones (`state`, `history`) — `procedure_id`, `version`, `rule`,
+  `required_action`, `scope`, `evidence`, `enforcement` and the rest that is
+  served. Readers recompute it; a mismatch is `RECEIPT_INVALID` and held out.
+  Deprecation changes only `state`/`history`, so the hash survives it. A
+  changed rule needs a new candidate and a new promote.
+- The receipt proves **which content the lifecycle adopted and when**. It
+  does not prove what any decision read.
 - One read contract: `memory_runtime.validated_adoption_receipt`. The receipt
   has exactly its fields and contract and agrees with the row's candidate id,
   origin's approver role, proposer, procedure (id, version, approver,
-  `effective_at == adopted_at`), both promotion history entries (with role) and,
+  `effective_at == adopted_at`, content hash), both promotion history entries (with role) and,
   for an active row, its disposition. `adopted_at` is not ahead of the
   reader's current clock (a future-dated receipt is malformed or clock-skewed;
   this is a sanity check against *now*, not a historical cutoff). Failures: `RECEIPT_MISSING`,
@@ -114,7 +136,8 @@ as evidence. They are not copied.
 - Append-only: a row that already has a receipt is never promoted again, and
   supersession copies the old row's receipt unchanged into its deprecated row.
 - `adoption_receipt(...)` takes a candidate id, a `procedure:` key or the
-  receipt's `procedure_id` and returns `{"receipt", "row_status", "active"}` for
+  receipt's `procedure_id` and returns `{"receipt", "procedure_sha256", "row_status",
+  "active"}` (`procedure_sha256` identifies the exact adopted content) for
   a receipt that passes the read contract (a deprecated row's receipt is
   history, `active: false`), else None.
 
