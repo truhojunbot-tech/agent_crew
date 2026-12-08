@@ -30,12 +30,13 @@ from typing import Optional
 
 from . import procedural_memory as pm
 from .memory_runtime import (
-    PROCEDURE_CANDIDATE_KIND, RECEIPT_MISSING, MemoryRecord, MemoryScope, MemoryWriter,
+    PROCEDURE_CANDIDATE_KIND, RECEIPT_CONTRACT, RECEIPT_INVALID, RECEIPT_MISSING,
+    RECEIPT_NOT_EFFECTIVE, MemoryRecord, MemoryScope, MemoryWriter, ProcedureHeldOut,
     SQLiteMemoryStorage, procedural_row_servable, procedure_hold_reason, servable_procedure,
+    validated_adoption_receipt,
 )
 
 CONTRACT_VERSION = "agent_crew.procedural_lifecycle/v1"
-RECEIPT_CONTRACT = "agent_crew.adoption_receipt/v1"
 KEY_PREFIX = "procedure:"
 LAYER = "procedural"
 
@@ -419,7 +420,10 @@ def promote_candidate(writer: MemoryWriter, *, project: str, candidate_id: str, 
     ⛔The transition time is the lifecycle's own clock (`_clock`), never the
       caller's. ``now`` only checks existing procedures' expiry during
       validation; it reaches no stored field. The transition writes one
-      append-only adoption receipt (see `adoption_receipt`).
+      append-only adoption receipt (see `adoption_receipt`). Its ``adopted_at``
+      is the intent time sampled here, before the compare-and-set; the
+      storage stamps ``available_at``, the bound on when the commit became
+      visible, and refuses any later rewrite of the receipt.
     """
     storage = _require_writer(writer).storage
     row, refused = _guard(storage, ACTION_PROMOTE, project, fleet, candidate_id, approver)
@@ -483,9 +487,11 @@ def promote_candidate(writer: MemoryWriter, *, project: str, candidate_id: str, 
         "adoption_receipt": receipt,
     })
     _history(lifecycle, {"at": t, "action": ACTION_PROMOTE, "from": status,
-                         "to": pm.VALIDATED, "by": approver.identity, "reason": ""})
+                         "to": pm.VALIDATED, "by": approver.identity,
+                         "role": approver.role, "reason": ""})
     _history(lifecycle, {"at": t, "action": ACTION_PROMOTE, "from": pm.VALIDATED,
-                         "to": pm.ACTIVE, "by": approver.identity, "reason": ""})
+                         "to": pm.ACTIVE, "by": approver.identity,
+                         "role": approver.role, "reason": ""})
     writes = [(_record(project, fleet, row.key,
                        _stamped(writer, {**row.value, "lifecycle": lifecycle}),
                        row.version + 1), row.version)]
@@ -507,11 +513,14 @@ def promote_candidate(writer: MemoryWriter, *, project: str, candidate_id: str, 
     if not writer.compare_and_set(writes):
         return _refuse(ACTION_PROMOTE, project, candidate_id,
                        ["concurrent transition; re-read and retry"], row, approver.identity)
+    # The stored receipt, with the storage's ``available_at``, is the one to report.
+    stored = _load(storage, project, fleet, candidate_id)
     return _outcome(ACTION_PROMOTE, project, candidate_id, ok=True, from_status=status,
                     to_status=pm.ACTIVE, version=row.version + 1, at=t,
                     by=approver.identity, due_at=row.due_at,
                     superseded=target.candidate_id if target else "",
-                    receipt=copy.deepcopy(receipt))
+                    receipt=copy.deepcopy(stored.lifecycle.get("adoption_receipt") or {})
+                    if stored else {})
 
 
 def reject_candidate(writer: MemoryWriter, *, project: str, candidate_id: str, approver: Approver,
@@ -651,12 +660,18 @@ def active_procedures(storage, *, project: str, fleet: str = "") -> list:
 
 def adoption_receipt(storage, *, project: str, candidate_id: str,
                      fleet: str = "") -> Optional[dict]:
-    """The adoption receipt the lifecycle wrote when this candidate became active.
+    """The validated adoption receipt of this candidate's adoption, or None.
 
-    ``candidate_id`` may also be the receipt's ``procedure_id``. Returns None
-    for a row that was never promoted, or a promoted row written before
-    receipts existed (served as `RECEIPT_MISSING`, never given a guessed time).
-    A deprecated procedure keeps the receipt of its own adoption.
+    ``candidate_id`` may also be the ``procedure:`` key or the receipt's
+    ``procedure_id``. Returns ``{"receipt", "row_status", "active"}``:
+    ``active`` is whether the procedure is served now; a deprecated procedure
+    keeps the receipt of its own adoption as history (``active`` False).
+    None for a row that was never promoted, one written before receipts
+    existed (`RECEIPT_MISSING`, never given a guessed time) or one whose
+    receipt fails `validated_adoption_receipt`; `held_out_rows` says which.
+
+    ⛔A point-in-time reader uses ``receipt["available_at"]`` as its cutoff:
+      ``adopted_at`` is the intent time sampled before the commit.
     """
     ident = str(candidate_id or "").removeprefix(KEY_PREFIX)
     if not ident:
@@ -664,18 +679,25 @@ def adoption_receipt(storage, *, project: str, candidate_id: str,
     row = _load(storage, project, fleet, ident)
     rows = [row] if row is not None else [
         r for r in _rows(storage, project, fleet)
-        if (r.lifecycle.get("adoption_receipt") or {}).get("procedure_id") == ident]
+        if isinstance(r.lifecycle.get("adoption_receipt"), dict)
+        and r.lifecycle["adoption_receipt"].get("procedure_id") == ident]
     for r in rows:
-        receipt = r.lifecycle.get("adoption_receipt")
-        if isinstance(receipt, dict):
-            return copy.deepcopy(receipt)
+        if r.status not in (pm.ACTIVE, pm.DEPRECATED):
+            continue
+        try:
+            receipt = validated_adoption_receipt(r.value)
+        except ProcedureHeldOut:
+            continue
+        return {"receipt": copy.deepcopy(receipt), "row_status": r.status,
+                "active": _servable(r) is not None}
     return None
 
 
 def held_out_rows(storage, *, project: str, fleet: str = "") -> list:
     """``(row, reason)`` for rows that claim active but validated serving holds out.
 
-    A promoted row without its adoption receipt is here as `RECEIPT_MISSING`.
+    The reason is a ``RECEIPT_*`` code (missing, invalid or not yet effective
+    receipt, #716) or ``UNSERVABLE``.
     """
     out = []
     for r in _rows(storage, project, fleet):
