@@ -77,7 +77,8 @@ def test_non_gemini_is_not_family(name):
 @pytest.mark.parametrize("task_type", TASK_TYPES)
 @pytest.mark.parametrize("name", ["gemini", "agy"])
 def test_agent_override_refused_outside_athena(tmp_path, task_type, name):
-    queue = _queue(tmp_path, "agent_crew")
+    # #1171: agent_crew may run gemini implements; alpha may run none.
+    queue = _queue(tmp_path, "alpha")
     with pytest.raises(RoleResolutionError) as exc:
         queue.enqueue(_task("t-1", task_type, agent_override=name))
     _refused(exc)

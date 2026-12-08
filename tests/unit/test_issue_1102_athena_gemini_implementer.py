@@ -20,7 +20,8 @@ from agent_crew.role_mapping import (
 )
 
 ROLES = {"implementer": "codex", "reviewer": "claude", "tester": "script"}
-NON_ATHENA = ["agent_crew", "alpha"]
+#: #1171 lets gemini implement on agent_crew/alfred too; these stay outside it.
+NON_ATHENA = ["quota-ops", "alpha"]
 
 pytestmark = pytest.mark.gemini_policy
 
@@ -54,7 +55,7 @@ def test_tester_stays_script_only_on_athena(agent):
     assert role_policy_refusal("tester", "script", "athena") is None
 
 
-@pytest.mark.parametrize("project", ["athena", "agent_crew"])
+@pytest.mark.parametrize("project", ["athena", "alpha"])
 def test_other_roles_and_families_unchanged(project):
     assert role_policy_refusal("reviewer", "gemini", project) is None
     assert role_policy_refusal("implementer", "codex", project) is None
@@ -67,7 +68,7 @@ def test_role_policy_view_is_project_effective():
     assert role_policy("athena")["tester"] == ["script"]
     for project in [*NON_ATHENA, None]:
         assert role_policy(project)["implementer"] == ["claude", "codex"]
-    assert role_policy() == role_policy("agent_crew")
+    assert role_policy() == role_policy("alpha")
 
 
 def test_legacy_roles_keep_gemini_implementer_only_on_athena():
@@ -131,9 +132,9 @@ def test_non_athena_refuses_gemini_implement(tmp_path, project, context):
 
 
 def test_context_naming_athena_does_not_unlock_non_athena_server(tmp_path):
-    app, db = _app(tmp_path, "agent_crew")
+    app, db = _app(tmp_path, "alpha")
     with TestClient(app) as client:
-        resp = _post(client, "agent_crew", "impl-1102", "implement",
+        resp = _post(client, "alpha", "impl-1102", "implement",
                      {"agent_override": "gemini", "project": "athena"})
         assert resp.status_code >= 400, resp.text
         spoof = client.post("/tasks", headers={"X-Agent-Crew-Project": "athena"}, json={
@@ -163,7 +164,7 @@ def test_athena_gemini_implementer_still_needs_a_different_reviewer(tmp_path):
     assert "independent reviewer" in resp.text
 
 
-@pytest.mark.parametrize("project, expect_gemini", [("athena", True), ("agent_crew", False),
+@pytest.mark.parametrize("project, expect_gemini", [("athena", True), ("agent_crew", True),
                                                      ("alpha", False)])
 def test_policy_endpoint_is_project_effective(tmp_path, project, expect_gemini):
     app, _db = _app(tmp_path, project)
