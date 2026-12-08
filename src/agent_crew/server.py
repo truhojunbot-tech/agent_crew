@@ -1900,6 +1900,7 @@ _DISPATCH_CHANNEL = {"claude": "claude_p", "codex": "codex_exec", "gemini": "gem
 
 #: Seconds between process-alive heartbeats for a dispatcher subprocess (G12).
 _HEARTBEAT_INTERVAL_S = float(os.getenv("AGENT_CREW_HEARTBEAT_INTERVAL", "30"))
+_BIND_REAP_TIMEOUT_S = float(os.getenv("AGENT_CREW_BIND_REAP_TIMEOUT", "5.0"))
 
 
 def _dispatch_timeout_for_role(role: str, task_context: Optional[dict] = None) -> float:
@@ -3567,8 +3568,9 @@ def create_app(
                     continue
                 if _wip:
                     try:
-                        tq.annotate_error_info(task.task_id, {
-                            "wip_stash": _wip, "wip_worktree": wt})
+                        retry_on_sqlite_lock(
+                            tq.annotate_error_info, task.task_id, {
+                                "wip_stash": _wip, "wip_worktree": wt})
                     except Exception:
                         logger.exception(f"dispatcher: could not record stash for {task.task_id}")
                 try:
@@ -3724,7 +3726,7 @@ def create_app(
             _m = re.search(r"/tasks/([^/]+)/result", str(request.url.path))
             _parent = _m.group(1) if _m else None
             if _parent:
-                _reopened = state["queue"].outbox_reopen(_parent)
+                _reopened = retry_on_sqlite_lock(state["queue"].outbox_reopen, _parent)
                 logger.warning(f"[PAUSE-SUPPRESSED] enqueue race 차단: {exc} "
                                f"(parent={_parent}, outbox_reopened={_reopened}, path={request.url.path})")
             else:
@@ -4535,7 +4537,8 @@ def create_app(
                     row["task_id"] in active_dispatches):
                 continue
             try:
-                if q().requeue_dispatcher_claim(
+                if retry_on_sqlite_lock(
+                        q().requeue_dispatcher_claim,
                         row["task_id"], unstarted_before=now - recover_after):
                     recovered.add(row["task_id"])
                     actions.setdefault("recovered", []).append(row["task_id"])
@@ -5084,6 +5087,9 @@ def create_app(
         if any(t.task_id == task_id for t in tasks):
             try:
                 summary = reason
+                if details and details.get("launch_state") == "launched_unattributed":
+                    _term = details.get("termination_status") or "unknown"
+                    summary = f"launched-unattributed: {reason} ({_term})"
                 if details and "last_output_age_s" in details:
                     summary += f" (last output {details['last_output_age_s']:.1f}s ago)"
                 terminal_result = TaskResult(
@@ -5841,7 +5847,8 @@ def create_app(
                 _lock_stack.close()
                 _fail_if_active(
                     task.task_id, "attribution_unrecorded",
-                    details={"error": str(exc)[:300], "exception_type": type(exc).__name__},
+                    details={"launch_state": "not_launched", "provider_launched": False,
+                             "error": str(exc)[:300], "exception_type": type(exc).__name__},
                 )
             return
         except Exception as exc:
@@ -5852,7 +5859,8 @@ def create_app(
             _lock_stack.close()
             _fail_if_active(
                 task.task_id, "attribution_unrecorded",
-                details={"error": str(exc)[:300], "exception_type": type(exc).__name__},
+                details={"launch_state": "not_launched", "provider_launched": False,
+                         "error": str(exc)[:300], "exception_type": type(exc).__name__},
             )
             return
 
@@ -5907,7 +5915,8 @@ def create_app(
                 _lock_stack.close()
                 _fail_if_active(
                     task.task_id, "dispatch_record_failed",
-                    details={"error": str(exc)[:300], "exception_type": type(exc).__name__},
+                    details={"launch_state": "not_launched", "provider_launched": False,
+                             "error": str(exc)[:300], "exception_type": type(exc).__name__},
                 )
             return
         except Exception:
@@ -5974,7 +5983,8 @@ def create_app(
                     _lock_stack.close()
                     _fail_if_active(
                         task.task_id, "dispatch_context_failed",
-                        details={"error": str(exc)[:300], "exception_type": type(exc).__name__},
+                        details={"launch_state": "not_launched", "provider_launched": False,
+                                 "error": str(exc)[:300], "exception_type": type(exc).__name__},
                     )
                 return
             except Exception as exc:
@@ -5983,7 +5993,8 @@ def create_app(
                 _lock_stack.close()
                 _fail_if_active(
                     task.task_id, "dispatch_context_failed",
-                    details={"error": str(exc)[:300], "exception_type": type(exc).__name__},
+                    details={"launch_state": "not_launched", "provider_launched": False,
+                             "error": str(exc)[:300], "exception_type": type(exc).__name__},
                 )
                 return
         # ADR-001 live recall is independent of Context Pack. Reuse its scoped
@@ -6480,7 +6491,10 @@ def create_app(
             if await _claim_spawned_child(task.task_id, _slot, proc):
                 return
             # G12 / #1179: bind pid/lease under bounded lock retry; fail closed
-            # and stop the spawned process rather than leaving an unbound worker.
+            # after spawn. Because the subprocess already launched, NEVER claim
+            # "no provider launched": report launched-unattributed, SIGKILL the
+            # process group/session, and prove bounded reaping or report
+            # termination_unresolved (needs_human).
             try:
                 await _retry_locked_dispatch_write(
                     q().bind_dispatch_target,
@@ -6491,24 +6505,62 @@ def create_app(
             except Exception as exc:
                 logger.exception("dispatcher: bind_dispatch_target failed for %s pid=%s",
                                  task.task_id, proc.pid)
+                _bind_session_killed: list[int] = []
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
-                    kill_session(proc.pid, signal.SIGKILL)
+                    _bind_session_killed = kill_session(proc.pid, signal.SIGKILL)
                 except (ProcessLookupError, PermissionError):
                     pass
                 try:
                     proc.kill()
                 except ProcessLookupError:
                     pass
-                _bind_reason = (
+                _reaped = False
+                _reap_error = ""
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=_BIND_REAP_TIMEOUT_S)
+                    _reaped = True
+                except asyncio.TimeoutError:
+                    _reap_error = f"reap_timeout_{_BIND_REAP_TIMEOUT_S}s"
+                    logger.error(
+                        "dispatcher: launched-unattributed child pid=%s for %s did not exit within %.1fs",
+                        proc.pid, task.task_id, _BIND_REAP_TIMEOUT_S,
+                    )
+                except Exception as _reap_exc:
+                    _reap_error = str(_reap_exc)[:200]
+                    logger.exception(
+                        "dispatcher: failed to reap launched-unattributed child pid=%s for %s",
+                        proc.pid, task.task_id,
+                    )
+                _base_bind_reason = (
                     "dispatch_target_bind_locked"
                     if is_sqlite_locked_error(exc)
                     else "dispatch_target_bind_failed"
                 )
+                _bind_reason = (
+                    _base_bind_reason if _reaped else f"{_base_bind_reason}_unresolved"
+                )
+                _bind_status = "failed" if _reaped else "needs_human"
+                _termination_status = (
+                    "terminated_and_reaped" if _reaped else "termination_unresolved"
+                )
+                _bind_details = {
+                    "launch_state": "launched_unattributed",
+                    "provider_launched": True,
+                    "pid": proc.pid,
+                    "reaped": _reaped,
+                    "returncode": getattr(proc, "returncode", None),
+                    "termination_status": _termination_status,
+                    "session_killed": _bind_session_killed,
+                    "error": str(exc)[:300],
+                    "exception_type": type(exc).__name__,
+                }
+                if _reap_error:
+                    _bind_details["reap_error"] = _reap_error
                 _fail_if_active(
                     task.task_id, _bind_reason,
-                    details={"pid": proc.pid, "error": str(exc)[:300],
-                             "exception_type": type(exc).__name__},
+                    status=_bind_status,
+                    details=_bind_details,
                 )
                 return
             _idle_timeout_secs = _dispatch_idle_timeout()
@@ -7176,7 +7228,7 @@ def create_app(
                                 f"dispatcher: deferring task={task.task_id} — execution slot "
                                 f"{_slot} is held (task_type={task.task_type})"
                             )
-                            q().requeue(task.task_id)
+                            await _retry_locked_dispatch_write(q().requeue, task.task_id)
                             continue
                         if _target_wt and _target_wt in active_worktrees:
                             # 같은 worktree 에 두 writer 를 붙이지 않는다.
@@ -7184,7 +7236,7 @@ def create_app(
                                 f"dispatcher: deferring task={task.task_id} role={role} "
                                 f"agent={_target_agent} — worktree lease {_target_wt} is held"
                             )
-                            q().requeue(task.task_id)
+                            await _retry_locked_dispatch_write(q().requeue, task.task_id)
                             continue
                         # #1033: parked waiting_pool (hold or unknown signal). After
                         # the slot/lease deferrals so a #1047 grant use is spent only
@@ -7263,14 +7315,14 @@ def create_app(
                                 f"dispatcher: deferring discuss task={task.task_id} "
                                 f"— execution slot {_slot} is held"
                             )
-                            q().requeue(task.task_id)
+                            await _retry_locked_dispatch_write(q().requeue, task.task_id)
                             continue
                         if _target_wt and _target_wt in active_worktrees:
                             logger.info(
                                 f"dispatcher: deferring discuss task={task.task_id} agent={agent} "
                                 f"— worktree lease {_target_wt} is held"
                             )
-                            q().requeue(task.task_id)
+                            await _retry_locked_dispatch_write(q().requeue, task.task_id)
                             continue
                         active_workers.add(_slot)
                         if _target_wt:
@@ -7611,7 +7663,7 @@ def create_app(
             return rebase_id if old.get("auto_rebase_of") == test_task_id else None
         except _PausedError:
             try:
-                q().outbox_reopen(test_task_id)
+                retry_on_sqlite_lock(q().outbox_reopen, test_task_id)
             except Exception:
                 logger.exception("auto rebase: outbox reopen failed for %s", test_task_id)
             raise
@@ -7857,7 +7909,7 @@ def create_app(
         except _PausedError:
             # #314 §4 P0-2: STOP race — 부모(failed task) outbox reopen + 전파(handler suppressed 200).
             try:
-                q().outbox_reopen(task_id)
+                retry_on_sqlite_lock(q().outbox_reopen, task_id)
             except Exception:
                 logger.exception(f"_auto_retry_failed_task: outbox_reopen({task_id}) 실패")
             raise
@@ -8739,8 +8791,25 @@ def create_app(
             raise HTTPException(status_code=409, detail=anonymous)
         # #891: the claim checks role ownership against the live role map.
         _refresh_role_map()
-        task = q().dequeue(agent=agent, role=role, claimed_via="http_poll",
-                           role_to_agent=dict(_DISPATCH_ROLE_TO_AGENT))
+        try:
+            task = retry_on_sqlite_lock(
+                q().dequeue, agent=agent, role=role, claimed_via="http_poll",
+                role_to_agent=dict(_DISPATCH_ROLE_TO_AGENT),
+            )
+        except sqlite3.OperationalError as exc:
+            if is_sqlite_locked_error(exc):
+                logger.exception("GET /tasks/next: dequeue locked for role=%s agent=%s", role, agent)
+                raise HTTPException(
+                    status_code=503,
+                    detail={
+                        "error": "dequeue_locked",
+                        "task_id": None,
+                        "recovered": True,
+                        "launch_state": "not_launched",
+                        "detail": str(exc)[:300],
+                    },
+                )
+            raise
         if task is None:
             return None
         # #889: a pull is a delivery route too. The claim has committed, so a
@@ -8749,14 +8818,66 @@ def create_app(
             raise HTTPException(status_code=409, detail=role_policy_refusal(
                 TASK_TYPE_TO_ROLE.get(task.task_type), agent, _server_identity()["project"]))
         try:
-            nonce = q().record_dispatch(task.task_id, channel="api", agent=agent or None,
-                                        target=f"http_poll:{agent or 'anonymous'}",
-                                        lease_owner=f"http_poll:{agent or 'anonymous'}",
-                                        lease_seconds=claim_lease_seconds())
+            nonce = retry_on_sqlite_lock(
+                q().record_dispatch,
+                task.task_id, channel="api", agent=agent or None,
+                target=f"http_poll:{agent or 'anonymous'}",
+                lease_owner=f"http_poll:{agent or 'anonymous'}",
+                lease_seconds=claim_lease_seconds(),
+                raise_on_locked=True, raise_on_error=True,
+            )
         except AdmissionRefused as exc:
             # The claim already committed; the dispatch did not. Say so rather
             # than hand out a task the gate refused.
             raise HTTPException(status_code=409, detail=str(exc))
+        except Exception as exc:
+            # #1179: fail closed on HTTP pull — never hand out a claimed task
+            # when record_dispatch failed. Perform bounded recovery of the
+            # claimed row and return a typed 503 failure.
+            logger.exception("GET /tasks/next: record_dispatch failed for %s", task.task_id)
+            if is_sqlite_locked_error(exc):
+                _pull_reason = "record_dispatch_locked"
+                _recovered = False
+                try:
+                    retry_on_sqlite_lock(q().requeue, task.task_id, reason=_pull_reason)
+                    _recovered = retry_on_sqlite_lock(q().get_task_status, task.task_id) == "pending"
+                except Exception:
+                    logger.exception("GET /tasks/next: bounded requeue failed for %s", task.task_id)
+                raise HTTPException(
+                    status_code=503,
+                    detail={
+                        "error": _pull_reason,
+                        "task_id": task.task_id,
+                        "recovered": _recovered,
+                        "launch_state": "not_launched",
+                        "detail": str(exc)[:300],
+                    },
+                )
+            _pull_reason = "dispatch_record_failed"
+            _recovered = False
+            try:
+                _recovered = bool(_fail_if_active(
+                    task.task_id, _pull_reason,
+                    details={
+                        "launch_state": "not_launched",
+                        "provider_launched": False,
+                        "delivery": "http_poll",
+                        "error": str(exc)[:300],
+                        "exception_type": type(exc).__name__,
+                    },
+                ))
+            except Exception:
+                logger.exception("GET /tasks/next: fail-closed recovery failed for %s", task.task_id)
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "error": _pull_reason,
+                    "task_id": task.task_id,
+                    "recovered": _recovered,
+                    "launch_state": "not_launched",
+                    "detail": str(exc)[:300],
+                },
+            )
         # ⛔Additive: every field a poller already reads is unchanged. The nonce
         #   is presented back at `/tasks/{id}/start` and with the result under
         #   `executor_binding`; `None` means none was minted and the two later
@@ -9888,8 +10009,9 @@ def create_app(
         checkpoint_num = checkpoint.get("checkpoint_num", 0)
         state = checkpoint.get("state", {})
         try:
-            checkpoint_id = q().save_checkpoint(task_id, checkpoint_num, state)
-            q().record_heartbeat(task_id, source="worker_checkpoint")
+            checkpoint_id = retry_on_sqlite_lock(
+                q().save_checkpoint, task_id, checkpoint_num, state)
+            retry_on_sqlite_lock(q().record_heartbeat, task_id, source="worker_checkpoint")
             logger.info(f"POST /tasks/{task_id}/checkpoint: saved checkpoint {checkpoint_num}")
             return {"checkpoint_id": checkpoint_id}
         except Exception as e:

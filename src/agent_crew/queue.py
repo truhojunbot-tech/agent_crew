@@ -3513,7 +3513,9 @@ class TaskQueue:
             declaration = _normalize_risk_declaration(
                 risk_declaration(task.description, context)
             )
-            self.patch_context(task.task_id, {"risk_declaration": declaration})
+            retry_on_sqlite_lock(
+                self.patch_context, task.task_id, {"risk_declaration": declaration}
+            )
         except Exception:
             logger.exception("risk declaration telemetry failed after enqueue for %s", task.task_id)
         # Shadow telemetry is strictly post-commit and best-effort: a policy
@@ -3605,11 +3607,11 @@ class TaskQueue:
             else:
                 logger.warning("OWNER_CONFLICT approval request unconfigured: task=%s intent=%s",
                                task.task_id, intent_hash)
-            self.external_op_mark(op_key, "done")
+            retry_on_sqlite_lock(self.external_op_mark, op_key, "done")
         except Exception as exc:
             logger.warning("OWNER_CONFLICT approval request failed: task=%s type=%s",
                            task.task_id, type(exc).__name__)
-            self.external_op_mark(op_key, "failed", last_error=type(exc).__name__)
+            retry_on_sqlite_lock(self.external_op_mark, op_key, "failed", last_error=type(exc).__name__)
 
     def parked_owner_conflict_count(self) -> int:
         conn = self._connect()
@@ -7489,11 +7491,13 @@ class TaskQueue:
                 conn, task_id, "claimed", at, role=role, agent=agent, via=via or None,
                 build_commit=commit, code_fingerprint=fingerprint)
             conn.execute("RELEASE SAVEPOINT exec_claim")
-        except Exception:
+        except Exception as exc:
             logger.exception("exec-state: claim record failed task_id=%s", task_id)
             with contextlib.suppress(Exception):
                 conn.execute("ROLLBACK TO SAVEPOINT exec_claim")
                 conn.execute("RELEASE SAVEPOINT exec_claim")
+            if is_sqlite_locked_error(exc):
+                raise
 
     def _record_end_on(self, conn, task_id: str, at: float, event: str, *,
                        posted: bool, strict: bool = False, **fields) -> None:
@@ -7511,12 +7515,12 @@ class TaskQueue:
                 ((at, task_id) if posted else (task_id,)))
             self._append_exec_event_on(conn, task_id, event, at, **fields)
             conn.execute("RELEASE SAVEPOINT exec_end")
-        except Exception:
+        except Exception as exc:
             logger.exception("exec-state: %s record failed task_id=%s", event, task_id)
             with contextlib.suppress(Exception):
                 conn.execute("ROLLBACK TO SAVEPOINT exec_end")
                 conn.execute("RELEASE SAVEPOINT exec_end")
-            if strict:
+            if strict or is_sqlite_locked_error(exc):
                 # A dispatcher-authored failure without its end marker could
                 # later admit a worker result. Roll back the whole result.
                 raise
@@ -7553,98 +7557,106 @@ class TaskQueue:
         """
         at = time.time() if ts is None else ts
         expires = at + lease_seconds if lease_seconds is not None else None
-        nonce: Optional[str] = None
-        conn = self._connect()
-        try:
-            receipt_id, receipt = self._cea_receipt_for_task_on(conn, task_id)
-            if receipt is None:
-                # A pre-2c row: there is no receipt, so DISPATCH cannot be asked
-                # and no nonce is minted — the two later call sites will have
-                # nothing to check. Say so once, durably (#s4i item 2). The
-                # refusal for such a row lives at claim; dispatch only counts.
-                legacy_config = self.cea_config()
-                if legacy_config.recording:
-                    self._cea_report_legacy_row_on(conn, task_id, point="dispatch",
-                                                   config=legacy_config, at=at)
-            else:
-                engine = self.cea_engine()
-                dispatch_config = self.cea_config_for_receipt(receipt)
-                if not dispatch_config.recording:
-                    # `off`: no verdict, but the nonce is still minted below —
-                    # it is the executor-binding protocol, not a judgement.
-                    gate = _cea_callsites.gate_off(
-                        _cea_validator.ValidationPoint.DISPATCH, receipt)
-                else:
-                    gate = _cea_callsites.gate_dispatch(
-                        receipt, attempt=receipt.get("attempt"),
-                        current=_cea_callsites.current_inputs(
-                            engine, receipt, already_claimed=True),
-                        config=dispatch_config)
-                if not gate.proceed:
-                    logger.warning("cea: dispatch refused for %s — %s", task_id, gate.reason)
-                    raise AdmissionRefused(gate)
-                if hasattr(engine, "mint_dispatch_nonce"):
-                    try:
-                        _updated, nonce = engine.mint_dispatch_nonce(conn, receipt)
-                    except Exception as exc:
-                        # A nonce that could not be minted is a dispatch the two
-                        # later call sites cannot check. Say so; do not invent one.
-                        logger.warning("cea: dispatch nonce mint failed for %s", task_id,
-                                       exc_info=True)
-                        if (raise_on_locked and is_sqlite_locked_error(exc)) or raise_on_error:
-                            raise
-            cur = conn.execute(
-                "UPDATE tasks SET dispatched_at = ?, dispatch_channel = ?, dispatch_agent = ?,"
-                " dispatch_target = ?, dispatch_attempt = COALESCE(dispatch_attempt, 0) + 1,"
-                " lease_owner = ?, lease_expires_at = ?"
-                " WHERE task_id = ?",
-                (at, channel, agent, target, lease_owner, expires, task_id),
-            )
-            if cur.rowcount:
-                if context_patch:
-                    row = conn.execute(
-                        "SELECT context FROM tasks WHERE task_id = ?", (task_id,)
-                    ).fetchone()
-                    task_context = json.loads(row["context"] or "{}")
-                    task_context.update(context_patch)
-                    conn.execute("UPDATE tasks SET context = ? WHERE task_id = ?",
-                                 (json.dumps(task_context), task_id))
-                attempt = conn.execute(
-                    "SELECT dispatch_attempt FROM tasks WHERE task_id = ?", (task_id,)
-                ).fetchone()[0]
-                self._append_exec_event_on(
-                    conn, task_id, "dispatched", at, channel=channel, agent=agent,
-                    target=target, attempt=attempt, lease_owner=lease_owner,
-                    lease_expires_at=expires)
-            conn.commit()
-        except AdmissionRefused:
-            # ⛔Not swallowed with the telemetry failures below. A refused
-            #   dispatch is a decision the caller has to see: logging it and
-            #   returning None would hand the push path a task it believes was
-            #   dispatched. Under `shadow` the gate never refuses, so this is
-            #   reachable only where the runtime asked to be enforced.
+
+        def _dispatch_once() -> Optional[str]:
+            nonce: Optional[str] = None
+            conn = self._connect()
             try:
-                conn.rollback()
+                receipt_id, receipt = self._cea_receipt_for_task_on(conn, task_id)
+                if receipt is None:
+                    # A pre-2c row: there is no receipt, so DISPATCH cannot be asked
+                    # and no nonce is minted — the two later call sites will have
+                    # nothing to check. Say so once, durably (#s4i item 2). The
+                    # refusal for such a row lives at claim; dispatch only counts.
+                    legacy_config = self.cea_config()
+                    if legacy_config.recording:
+                        self._cea_report_legacy_row_on(conn, task_id, point="dispatch",
+                                                       config=legacy_config, at=at)
+                else:
+                    engine = self.cea_engine()
+                    dispatch_config = self.cea_config_for_receipt(receipt)
+                    if not dispatch_config.recording:
+                        # `off`: no verdict, but the nonce is still minted below —
+                        # it is the executor-binding protocol, not a judgement.
+                        gate = _cea_callsites.gate_off(
+                            _cea_validator.ValidationPoint.DISPATCH, receipt)
+                    else:
+                        gate = _cea_callsites.gate_dispatch(
+                            receipt, attempt=receipt.get("attempt"),
+                            current=_cea_callsites.current_inputs(
+                                engine, receipt, already_claimed=True),
+                            config=dispatch_config)
+                    if not gate.proceed:
+                        logger.warning("cea: dispatch refused for %s — %s", task_id, gate.reason)
+                        raise AdmissionRefused(gate)
+                    if hasattr(engine, "mint_dispatch_nonce"):
+                        try:
+                            _updated, nonce = engine.mint_dispatch_nonce(conn, receipt)
+                        except Exception as exc:
+                            # A nonce that could not be minted is a dispatch the two
+                            # later call sites cannot check. Say so; do not invent one.
+                            logger.warning("cea: dispatch nonce mint failed for %s", task_id,
+                                           exc_info=True)
+                            if (raise_on_locked and is_sqlite_locked_error(exc)) or raise_on_error:
+                                raise
+                cur = conn.execute(
+                    "UPDATE tasks SET dispatched_at = ?, dispatch_channel = ?, dispatch_agent = ?,"
+                    " dispatch_target = ?, dispatch_attempt = COALESCE(dispatch_attempt, 0) + 1,"
+                    " lease_owner = ?, lease_expires_at = ?"
+                    " WHERE task_id = ?",
+                    (at, channel, agent, target, lease_owner, expires, task_id),
+                )
+                if cur.rowcount:
+                    if context_patch:
+                        row = conn.execute(
+                            "SELECT context FROM tasks WHERE task_id = ?", (task_id,)
+                        ).fetchone()
+                        task_context = json.loads(row["context"] or "{}")
+                        task_context.update(context_patch)
+                        conn.execute("UPDATE tasks SET context = ? WHERE task_id = ?",
+                                     (json.dumps(task_context), task_id))
+                    attempt = conn.execute(
+                        "SELECT dispatch_attempt FROM tasks WHERE task_id = ?", (task_id,)
+                    ).fetchone()[0]
+                    self._append_exec_event_on(
+                        conn, task_id, "dispatched", at, channel=channel, agent=agent,
+                        target=target, attempt=attempt, lease_owner=lease_owner,
+                        lease_expires_at=expires)
+                conn.commit()
+                return nonce
+            except AdmissionRefused:
+                # ⛔Not swallowed with the telemetry failures below. A refused
+                #   dispatch is a decision the caller has to see: logging it and
+                #   returning None would hand the push path a task it believes was
+                #   dispatched. Under `shadow` the gate never refuses, so this is
+                #   reachable only where the runtime asked to be enforced.
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                raise
             except Exception:
-                pass
+                with contextlib.suppress(Exception):
+                    conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+        try:
+            if raise_on_locked or raise_on_error:
+                return _dispatch_once()
+            return retry_on_sqlite_lock(_dispatch_once)
+        except AdmissionRefused:
             raise
         except sqlite3.OperationalError as exc:
             logger.exception("exec-state: dispatch record failed task_id=%s", task_id)
-            with contextlib.suppress(Exception):
-                conn.rollback()
-            # Only the dispatcher / strict callers have a retry/fail-closed path
-            # for a committed claim. Legacy poll/MCP callers keep best-effort handoff.
             if (raise_on_locked and is_sqlite_locked_error(exc)) or raise_on_error:
                 raise
         except Exception:
             logger.exception("exec-state: dispatch record failed task_id=%s", task_id)
-            with contextlib.suppress(Exception):
-                conn.rollback()
             if raise_on_error:
                 raise
-        finally:
-            conn.close()
-        return nonce
+        return None
 
     def bind_dispatch_target(self, task_id: str, *, target: str,
                              lease_owner: Optional[str] = None,
@@ -10372,8 +10384,9 @@ class TaskQueue:
                 reason=reason, cea_receipt_id=receipt_id, now=now,
             )
         try:
-            self.submit_result(task_id, result, before_commit=_promote,
-                               consume_receipt=False, expected_status="in_progress")
+            retry_on_sqlite_lock(
+                self.submit_result, task_id, result, before_commit=_promote,
+                consume_receipt=False, expected_status="in_progress")
             return True
         except Exception:
             logger.exception("tokenomics canary: atomic suppression failed for %s", task_id)

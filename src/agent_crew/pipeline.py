@@ -47,7 +47,7 @@ from agent_crew.protocol import (
 from agent_crew.queue import (TaskQueue, PausedError, TaskAlreadyExistsError,
                               DuplicateReviewError, MalformedStoredRow, AdmissionRefused,
                               _CEA_SYSTEM_SUCCESSOR_PROVENANCE,
-                              risk_declaration)
+                              retry_on_sqlite_lock, risk_declaration)
 from agent_crew.tokenomics_shadow import shadow_recommendation_for_task_id
 from agent_crew import tokenomics_canary as _tokenomics_canary
 # §11.2 #14: the review/test contract comes from admission, already decided.
@@ -1220,7 +1220,7 @@ def requeue_review_at_head(queue: TaskQueue, review_task_id: str, pr_number, hea
         # #314 §4 P0: STOP race — reopen the parent (review) outbox so a
         # result-carrying replay after resume recovers this re-dispatch.
         try:
-            queue.outbox_reopen(review_task_id)
+            retry_on_sqlite_lock(queue.outbox_reopen, review_task_id)
         except Exception:
             logger.exception(f"requeue_review_at_head: outbox_reopen({review_task_id}) failed")
         raise
@@ -1457,8 +1457,9 @@ def _enqueue_with_inherited_risk(queue: TaskQueue, task: TaskRequest,
                 "successor_task_id": task.task_id,
             }
             try:
-                queue.merge_task_context(parent_task.task_id,
-                                         {"cascade_enqueue_failure": failure})
+                retry_on_sqlite_lock(
+                    queue.merge_task_context, parent_task.task_id,
+                    {"cascade_enqueue_failure": failure})
             except Exception:
                 logger.exception("cascade lock marker failed for %s", parent_task.task_id)
             from agent_crew.server import coordinator_notice_once
@@ -1473,8 +1474,9 @@ def _enqueue_with_inherited_risk(queue: TaskQueue, task: TaskRequest,
     if "risk_declaration" in inherited:
         try:
             context = task.context if isinstance(task.context, dict) else {}
-            queue.patch_context(task.task_id, {"risk_declaration": risk_declaration(
-                task.description, {**context, **inherited})})
+            retry_on_sqlite_lock(
+                queue.patch_context, task.task_id, {"risk_declaration": risk_declaration(
+                    task.description, {**context, **inherited})})
         except Exception:
             logger.exception("inherited risk telemetry failed for %s", task.task_id)
 
@@ -1488,7 +1490,7 @@ def _record_successor_refused(queue: TaskQueue, task_id: str, reason: str,
     """
     terminal = f"successor_refused: {reason}"
     try:
-        queue.record_successor_refusal(task_id, reason)
+        retry_on_sqlite_lock(queue.record_successor_refusal, task_id, reason)
         if queue.has_successor(task_id):
             return  # Keep refusal evidence, but the lineage already continued.
     except Exception as exc:
@@ -1520,12 +1522,13 @@ def record_cascade_enqueue_failure(queue: TaskQueue, task_id: str, step: str,
     except Exception:
         logger.exception("cascade lock marker lookup failed for %s", task_id)
     try:
-        queue.annotate_error_info(task_id, {
-            "kind": exception_failure_kind(exc).value,
-            "reason": "cascade_enqueue_failed",
-            "cascade_step": step,
-            "cascade_error_type": type(exc).__name__,
-        }, cascade_outcome=f"cascade_enqueue_failed:{step}:{type(exc).__name__}")
+        retry_on_sqlite_lock(
+            queue.annotate_error_info, task_id, {
+                "kind": exception_failure_kind(exc).value,
+                "reason": "cascade_enqueue_failed",
+                "cascade_step": step,
+                "cascade_error_type": type(exc).__name__,
+            }, cascade_outcome=f"cascade_enqueue_failed:{step}:{type(exc).__name__}")
         if not locked:  # The lock path already sent its one coordinator notice.
             from agent_crew.server import notify_lineage_end
             notify_lineage_end(queue, task_id, notify_fn=coordinator_notify_fn)
@@ -2188,7 +2191,8 @@ def auto_enqueue_fix(
         max_rounds = counterfactual_cap if switch_enabled and canary_pinned else baseline_cap
         if canary_pinned:
             try:
-                queue.record_shadow_rounds_vs_cap(
+                retry_on_sqlite_lock(
+                    queue.record_shadow_rounds_vs_cap,
                     lineage_root_id,
                     recommended=(canary_citation or {}).get(
                         "recommended_max_review_fix_rounds"),
@@ -2210,7 +2214,8 @@ def auto_enqueue_fix(
             verdict_state = queue.get_exec_state(review_task_id)
             verdict_at = (verdict_state or {}).get("result_posted_at")
             if isinstance(verdict_at, (int, float)):
-                queue.record_tokenomics_canary_receipt(
+                retry_on_sqlite_lock(
+                    queue.record_tokenomics_canary_receipt,
                     lineage_root_id,
                     decision_source=(canary_citation or {}).get("decision_source") or "baseline",
                     recommendation=canary_citation or {}, applied=False,
@@ -2247,7 +2252,8 @@ def auto_enqueue_fix(
                         "stale_reason": canary_reason,
                         "server_project": server_project,
                     })
-                queue.record_tokenomics_canary_receipt(
+                retry_on_sqlite_lock(
+                    queue.record_tokenomics_canary_receipt,
                     lineage_root_id,
                     decision_source=(canary_citation or {}).get("decision_source") or "baseline",
                     recommendation=canary_citation or {}, applied=False,
@@ -2262,7 +2268,8 @@ def auto_enqueue_fix(
                                 for t in tasks_by_id.values()):
             # A switch turned on after baseline enqueue cannot retrospectively
             # claim it suppressed work that already exists.
-            queue.record_tokenomics_canary_receipt(
+            retry_on_sqlite_lock(
+                queue.record_tokenomics_canary_receipt,
                 lineage_root_id, decision_source="quota_core_contract",
                 recommendation=canary_citation or {}, applied=False,
                 counterfactual="", reason="fix_already_enqueued",
@@ -2270,7 +2277,8 @@ def auto_enqueue_fix(
             return None
         if switch_enabled and canary_pinned and not canary_fired and not prior_switch_on:
             try:
-                queue.record_tokenomics_canary_receipt(
+                retry_on_sqlite_lock(
+                    queue.record_tokenomics_canary_receipt,
                     lineage_root_id, decision_source=(canary_citation or {}).get(
                         "decision_source") or "baseline",
                     recommendation=canary_citation or {}, applied=False,
@@ -2294,7 +2302,8 @@ def auto_enqueue_fix(
                 except Exception:
                     logger.exception("auto_enqueue_fix: canary HUMAN_GATE failed for %s", review_task_id)
                     try:
-                        queue.record_tokenomics_canary_receipt(
+                        retry_on_sqlite_lock(
+                            queue.record_tokenomics_canary_receipt,
                             lineage_root_id, decision_source="quota_core_contract",
                             recommendation=canary_citation or {}, applied=False,
                             counterfactual=json.dumps(counterfactual),
@@ -2320,7 +2329,8 @@ def auto_enqueue_fix(
                     # The marker below is durable, so a replayed result POST
                     # records the event once, like the comment and the notice.
                     try:
-                        queue.record_exec_event(
+                        retry_on_sqlite_lock(
+                            queue.record_exec_event,
                             review_task_id, "fix_grant_exhausted",
                             grant=fix_round_grant, round=fix_round, max=max_rounds)
                     except Exception:
@@ -2362,7 +2372,7 @@ def auto_enqueue_fix(
                     comment_fn=comment_fn, already_announced_fn=already_announced_fn,
                     queue=queue, repo=repo, repo_cwd=repo_cwd)
                 try:
-                    queue.external_op_mark(_cop, "done")
+                    retry_on_sqlite_lock(queue.external_op_mark, _cop, "done")
                 except Exception:
                     logger.exception(f"auto_enqueue_fix: external_op_mark({_cop}) 실패")
             return None
@@ -2501,7 +2511,8 @@ def auto_enqueue_fix(
             return None
         if citation is not None:
             try:
-                queue.record_shadow_rounds_vs_cap(
+                retry_on_sqlite_lock(
+                    queue.record_shadow_rounds_vs_cap,
                     fix_id,
                     recommended=citation["recommended_max_review_fix_rounds"],
                     actual_cap=max_rounds)
@@ -2517,7 +2528,7 @@ def auto_enqueue_fix(
     except PausedError:
         # #314 §4 P0-2: STOP race — 부모(review) outbox reopen + 전파.
         try:
-            queue.outbox_reopen(review_task_id)
+            retry_on_sqlite_lock(queue.outbox_reopen, review_task_id)
         except Exception:
             logger.exception(f"auto_enqueue_fix: outbox_reopen({review_task_id}) 실패")
         _record_successor_refused(queue, review_task_id, "owner_gate:runtime_STOP",
@@ -2848,7 +2859,7 @@ def auto_enqueue_review(
                 pr_number = found_pr
             else:
                 reason = "no_pr_for_review"
-                queue.patch_context(impl_task_id, {
+                retry_on_sqlite_lock(queue.patch_context, impl_task_id, {
                     "review_blocked_reason": reason,
                     "review_target_branch": impl_task.branch,
                 })
@@ -2895,14 +2906,15 @@ def auto_enqueue_review(
                     else:
                         logger.info("auto_enqueue_review: %s will open the PR", retry_id)
                 if retry_id and queue.get_task(retry_id) is not None:
-                    queue.patch_context(impl_task_id, {"review_retry_task_id": retry_id})
+                    retry_on_sqlite_lock(
+                        queue.patch_context, impl_task_id, {"review_retry_task_id": retry_id})
                 from agent_crew.server import coordinator_notice_once
 
                 notice_kind = reason if retry_id else "no_pr_for_review_exhausted"
                 if not retry_id:
                     _record_successor_refused(queue, impl_task_id, notice_kind,
                                               "retry cap exhausted; open a PR for the pushed branch", coordinator_notify_fn)
-                    queue.patch_context(impl_task_id, {
+                    retry_on_sqlite_lock(queue.patch_context, impl_task_id, {
                         "review_blocked_reason": notice_kind,
                     })
                 if retry_id:
@@ -3100,7 +3112,7 @@ def auto_enqueue_review(
         # #314 §4 P0-2: STOP race — successor enqueue가 원자 거부됨. 부모(impl) outbox를 reopen해
         # 재개 후 result-carrying replay로 이 review를 복구하고, PausedError를 전파(handler suppressed 200).
         try:
-            queue.outbox_reopen(impl_task_id)
+            retry_on_sqlite_lock(queue.outbox_reopen, impl_task_id)
         except Exception:
             logger.exception(f"auto_enqueue_review: outbox_reopen({impl_task_id}) 실패")
         _record_successor_refused(queue, impl_task_id, "owner_gate:runtime_STOP",
@@ -3175,7 +3187,8 @@ def auto_enqueue_test(
                 _, citation, reason = _canary_round_cap(
                     tasks_by_id, review_task,
                     contract.fix_round_cap(review_fix_max_rounds()), queue, server_project)
-                queue.record_tokenomics_canary_receipt(
+                retry_on_sqlite_lock(
+                    queue.record_tokenomics_canary_receipt,
                     _lineage_root_task_id(tasks_by_id, review_task),
                     decision_source=(citation or {}).get(
                         "decision_source") or "baseline",
@@ -3306,7 +3319,7 @@ def auto_enqueue_test(
     except PausedError:
         # #314 §4 P0-2: STOP race — 부모(review) outbox reopen + 전파.
         try:
-            queue.outbox_reopen(review_task_id)
+            retry_on_sqlite_lock(queue.outbox_reopen, review_task_id)
         except Exception:
             logger.exception(f"auto_enqueue_test: outbox_reopen({review_task_id}) 실패")
         _record_successor_refused(queue, review_task_id, "owner_gate:runtime_STOP",
