@@ -26,15 +26,18 @@ import pytest
 from agent_crew import memory_hybrid
 from agent_crew.memory_hybrid import (
     CoverageStatus,
+    DimensionState,
     EndpointEmbedder,
     HybridMemoryStorage,
     OnnxMiniLMEmbedder,
     ServingModel,
     _content_sha_with_prefix,
+    resolve_local_dimension_metadata,
     usable_vector,
+    validate_local_output_dimension,
 )
 from agent_crew.memory_runtime import MemoryRecord, MemoryScope, SQLiteMemoryStorage
-from scripts import backfill_memory_vectors
+from scripts import backfill_memory_vectors, eval_embedding_models
 
 SCOPE = MemoryScope(project="test")
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -878,30 +881,67 @@ def test_local_output_not_yet_observed_stays_unknown_even_with_embed_dim_env(
     assert vector_used_after is True
 
 
-def test_conflicting_local_dimension_metadata_returns_typed_unknown_and_blocks_writes(
+def test_conflicting_local_dimension_metadata_returns_typed_conflict_and_blocks_all_paths(
     tmp_path, monkeypatch
 ):
     """Conflicting local dimension metadata (attribute disagreement or attribute vs
-    static ONNX output shape) must fail closed as UNKNOWN, write no vectors, and
-    never claim finished."""
+    static ONNX output shape) must fail closed as typed CONFLICT (distinct from
+    UNKNOWN), refuse writes, coverage, lazy embed, and ranking scoring."""
     _clear_embed_env(monkeypatch)
     _install_fake_onnx(monkeypatch, output_dim=384, actual_dim=384)
     path = str(tmp_path / "conflict.db")
     HybridMemoryStorage(path)
     _put(path, "task:conf", "conflict body")
+    rowid, primary, _ = _row_meta(path, "task:conf")
+    digest = _content_sha_with_prefix(primary, "")
 
     # Case 1: Declared attributes disagree (dimension=384 vs embedding_dim=2).
     conflicting = ConfigurableEmbedder(model_id="e5-conflict", dimension=384, vector=[1.0] + [0.0] * 383)
     conflicting.embedding_dim = 2
+    auth1 = resolve_local_dimension_metadata(conflicting)
+    assert auth1.state == DimensionState.CONFLICT
+    assert auth1.state != DimensionState.UNKNOWN
+
     store1 = HybridMemoryStorage(path, embedder=conflicting)
+    assert store1.serving_model().dimension_state == DimensionState.CONFLICT
+    assert store1.serving_model().is_conflict is True
+    assert store1.serving_model().is_known is False
+
     cov1 = store1.vector_coverage()
-    assert cov1["status"] == CoverageStatus.UNKNOWN
+    assert cov1["status"] == CoverageStatus.CONFLICT
+    assert cov1["status"] != CoverageStatus.UNKNOWN
     assert cov1["reason"] == "CONFLICTING_DIMENSION"
     assert cov1["covered"] is None
+    assert cov1["missing"] is None
+    assert store1.vector_status()["vec_rows"] is None
     assert store1.backfill_vectors() == 0
     assert store1.last_backfill_stats["finished"] is False
     assert store1.last_backfill_stats["remaining"] is None
+    assert store1.last_backfill_stats["coverage"]["status"] == CoverageStatus.CONFLICT
+    # Direct write, lazy embed, and ranking all refuse on CONFLICT.
+    direct_stats = {"embedded": 0, "skipped_locked": 0, "skipped_stale": 0, "skipped_unusable": 0}
+    store1._write_vectors_if_current(
+        [(rowid, "e5-conflict", [("adr001_vec", digest, [1.0] + [0.0] * 383)])],
+        model_attr="model_id", embedder=conflicting, stats=direct_stats,
+    )
+    assert direct_stats["embedded"] == 0
+    assert direct_stats["skipped_unusable"] == 1
+    assert store1._lazy_embed([{"rowid": rowid}], time.perf_counter() + 5) == 1
     assert _vec_counts(path) == (0, 0)
+    # Pre-seed a vector row and verify _rank_middle refuses scoring under CONFLICT.
+    with sqlite3.connect(path) as db:
+        db.execute(
+            "INSERT INTO adr001_vec(rowid,model_id,content_sha,vec) VALUES(?,?,?,?)",
+            (rowid, "e5-conflict", digest, _pack([1.0] + [0.0] * 383)),
+        )
+        db.commit()
+    candidates = [{"rowid": rowid, "layer": "episodic", "key": "task:conf",
+                   "value": {"text": "conflict body"}}]
+    _, vector_used = store1._rank_middle(list(candidates), "conflict")
+    assert vector_used is False
+    with sqlite3.connect(path) as db:
+        db.execute("DELETE FROM adr001_vec")
+        db.commit()
 
     # Case 2: OnnxMiniLMEmbedder with static 384 whose .dimension was tampered to 2.
     onnx_embedder = OnnxMiniLMEmbedder("m.onnx", "tok.json", "e5-conflict")
@@ -909,7 +949,8 @@ def test_conflicting_local_dimension_metadata_returns_typed_unknown_and_blocks_w
     onnx_embedder.dimension = 2
     store2 = HybridMemoryStorage(path, embedder=onnx_embedder)
     cov2 = store2.vector_coverage()
-    assert cov2["status"] == CoverageStatus.UNKNOWN
+    assert cov2["status"] == CoverageStatus.CONFLICT
+    assert cov2["status"] != CoverageStatus.UNKNOWN
     assert cov2["reason"] == "CONFLICTING_DIMENSION"
     assert cov2["covered"] is None
     assert store2.backfill_vectors() == 0
@@ -998,9 +1039,508 @@ def test_every_embed_dimension_reader_is_audited_and_isolated_from_retrieval():
     assert cfg_dim_callers == {("memory_hybrid.py", "configured_write_embedder")}
     assert env_dim_readers == {("memory_hybrid.py", "configured_embed_dimension")}
     assert onnx_dim_callers == {
+        ("eval_embedding_models.py", "EvalOnnxEmbedder.__init__"),
         ("memory_hybrid.py", "OnnxMiniLMEmbedder.__init__"),
-        ("memory_hybrid.py", "_local_dimension_metadata"),
+        ("memory_hybrid.py", "resolve_local_dimension_metadata"),
     }
+
+
+# ── 8. Eval path dimension authority, ranking usability & AST BLOB guard ──
+
+
+def _find_blob_dimension_derivations(source: str, filename: str) -> list[str]:
+    """AST guard: detect any dimension derivation from a stored BLOB (#741).
+
+    Flags:
+    1. Any call to ``_decode_vector`` outside ``memory_hybrid.py``'s two audited
+       functions (``_parse_usable_vector``, ``validate_local_output_dimension``).
+    2. Any call to ``frombytes`` / ``frombuffer`` outside ``memory_hybrid.py::_decode_vector``.
+    3. Any ``ServingModel(...)`` construction outside ``memory_hybrid.py``'s
+       audited authority functions (``HybridMemoryStorage.serving_model``,
+       ``probe_local_serving_model``).
+    4. Inside any function referencing ``adr001_vec`` / ``adr001_vec_gloss``:
+       any call to ``_decode_vector`` / ``frombytes`` / ``frombuffer`` /
+       ``struct.unpack``, any ``ServingModel(...)`` call, or any dimension
+       assignment derived from ``len(...)`` or ``.shape``.
+    5. Anywhere in a module: assigning a dimension target (``dim``, ``dimension``,
+       ``embedding_dim``, ``_observed_dimension``) or ``ServingModel(..., dimension=...)``
+       from ``len(...) // 4``, ``len(...) / 4``, or from ``len(x)`` / ``x.shape[...]``
+       where ``x`` was produced by ``_decode_vector``, ``frombytes``, ``frombuffer``,
+       or ``unpack`` (outside ``memory_hybrid.py::validate_local_output_dimension``).
+    """
+    table_ref = re.compile(r"\badr001_vec(?:_gloss)?\b")
+    dim_target_names = {"dim", "dimension", "embedding_dim", "_observed_dimension"}
+    allowed_decode = {
+        ("memory_hybrid.py", "_parse_usable_vector"),
+        ("memory_hybrid.py", "validate_local_output_dimension"),
+    }
+    allowed_frombytes = {("memory_hybrid.py", "_decode_vector")}
+    allowed_serving_ctor = {
+        ("memory_hybrid.py", "HybridMemoryStorage.serving_model"),
+        ("memory_hybrid.py", "probe_local_serving_model"),
+    }
+    allowed_validated_output = {("memory_hybrid.py", "validate_local_output_dimension")}
+
+    tree = ast.parse(source, filename=filename)
+    violations: list[str] = []
+
+    def _call_name(node: ast.Call) -> str | None:
+        if isinstance(node.func, ast.Name):
+            return node.func.id
+        if isinstance(node.func, ast.Attribute):
+            return node.func.attr
+        return None
+
+    def _strip_docstring(stmts: list[ast.stmt]) -> list[ast.stmt]:
+        if (stmts and isinstance(stmts[0], ast.Expr)
+                and isinstance(stmts[0].value, ast.Constant)
+                and isinstance(stmts[0].value.value, str)):
+            return stmts[1:]
+        return stmts
+
+    def _uses_vec_table(stmts: list[ast.stmt]) -> bool:
+        for stmt in stmts:
+            for child in ast.walk(stmt):
+                if isinstance(child, ast.Constant) and isinstance(child.value, str):
+                    if table_ref.search(child.value):
+                        return True
+        return False
+
+    def _expr_is_byte_dim_math(expr: ast.AST) -> bool:
+        for child in ast.walk(expr):
+            if isinstance(child, ast.BinOp) and isinstance(child.op, (ast.FloorDiv, ast.Div)):
+                if (isinstance(child.right, ast.Constant) and child.right.value == 4
+                        and isinstance(child.left, ast.Call)
+                        and _call_name(child.left) == "len"):
+                    return True
+        return False
+
+    def _expr_reads_len_or_shape(expr: ast.AST, tracked_vars: set[str] | None = None) -> bool:
+        for child in ast.walk(expr):
+            if isinstance(child, ast.Call) and _call_name(child) == "len" and child.args:
+                if tracked_vars is None:
+                    return True
+                arg = child.args[0]
+                if isinstance(arg, ast.Name) and arg.id in tracked_vars:
+                    return True
+                if isinstance(arg, ast.Call) and _call_name(arg) in {
+                    "_decode_vector", "frombuffer", "unpack",
+                }:
+                    return True
+            if isinstance(child, ast.Attribute) and child.attr == "shape":
+                if tracked_vars is None:
+                    return True
+                if isinstance(child.value, ast.Name) and child.value.id in tracked_vars:
+                    return True
+                if isinstance(child.value, ast.Call) and _call_name(child.value) in {
+                    "_decode_vector", "frombuffer", "unpack",
+                }:
+                    return True
+        return False
+
+    def _target_is_dim(target: ast.AST) -> bool:
+        if isinstance(target, ast.Name):
+            return target.id in dim_target_names
+        if isinstance(target, ast.Attribute):
+            return target.attr in dim_target_names
+        return False
+
+    def _inspect_owner(owner: str, stmts: list[ast.stmt]) -> None:
+        key = (filename, owner)
+        touches_vec_table = _uses_vec_table(stmts)
+        decoded_vars: set[str] = set()
+
+        # Pass 1: collect local variables produced by decoding/unpacking bytes.
+        for stmt in stmts:
+            for node in ast.walk(stmt):
+                if isinstance(node, ast.Assign):
+                    if isinstance(node.value, ast.Call) and _call_name(node.value) in {
+                        "_decode_vector", "frombuffer", "unpack",
+                    }:
+                        for tgt in node.targets:
+                            if isinstance(tgt, ast.Name):
+                                decoded_vars.add(tgt.id)
+                elif isinstance(node, ast.Call) and _call_name(node) == "frombytes":
+                    if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
+                        decoded_vars.add(node.func.value.id)
+
+        # Pass 2: enforce structural invariants.
+        for stmt in stmts:
+            for node in ast.walk(stmt):
+                if isinstance(node, ast.Call):
+                    cname = _call_name(node)
+                    if cname == "_decode_vector" and key not in allowed_decode:
+                        violations.append(f"{filename}:{node.lineno} ({owner}): unauthorized _decode_vector")
+                    if cname in {"frombytes", "frombuffer"} and key not in allowed_frombytes:
+                        violations.append(f"{filename}:{node.lineno} ({owner}): unauthorized {cname}")
+                    if cname == "ServingModel" and key not in allowed_serving_ctor:
+                        violations.append(f"{filename}:{node.lineno} ({owner}): unauthorized ServingModel()")
+                    if touches_vec_table and cname in {"_decode_vector", "frombytes", "frombuffer", "unpack"}:
+                        violations.append(f"{filename}:{node.lineno} ({owner}): blob decode in adr001_vec accessor")
+                    if cname == "ServingModel":
+                        for kw in node.keywords:
+                            if kw.arg == "dimension" and (
+                                _expr_is_byte_dim_math(kw.value)
+                                or (key not in allowed_validated_output
+                                    and _expr_reads_len_or_shape(kw.value, decoded_vars))
+                            ):
+                                violations.append(
+                                    f"{filename}:{node.lineno} ({owner}): ServingModel dimension derived from decoded BLOB"
+                                )
+                elif isinstance(node, ast.Assign):
+                    if any(_target_is_dim(tgt) for tgt in node.targets):
+                        if _expr_is_byte_dim_math(node.value):
+                            violations.append(
+                                f"{filename}:{node.lineno} ({owner}): dimension derived via len(blob)//4"
+                            )
+                        if (key not in allowed_validated_output
+                                and _expr_reads_len_or_shape(node.value, decoded_vars)):
+                            violations.append(
+                                f"{filename}:{node.lineno} ({owner}): dimension derived from decoded BLOB"
+                            )
+                        if touches_vec_table and _expr_reads_len_or_shape(node.value):
+                            violations.append(
+                                f"{filename}:{node.lineno} ({owner}): dimension derived from shape/len inside adr001_vec accessor"
+                            )
+
+    for top in tree.body:
+        if isinstance(top, ast.ClassDef):
+            for node in top.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    _inspect_owner(f"{top.name}.{node.name}", _strip_docstring(list(node.body)))
+                else:
+                    _inspect_owner(top.name, [node])
+        elif isinstance(top, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            _inspect_owner(top.name, _strip_docstring(list(top.body)))
+        else:
+            _inspect_owner("<module>", [top])
+
+    return violations
+
+
+def test_ast_guard_forbids_dimension_derivation_from_stored_blob():
+    """Rule (5): AST guard passes on all production/script code and fails on any
+    new dimension derivation from a stored BLOB anywhere."""
+    all_violations: list[str] = []
+    for root in (REPO_ROOT / "src" / "agent_crew", REPO_ROOT / "scripts"):
+        for path in sorted(root.rglob("*.py")):
+            all_violations.extend(
+                _find_blob_dimension_derivations(path.read_text(), path.name)
+            )
+    assert all_violations == []
+
+    # Mutation self-tests: every stored-BLOB dimension derivation pattern MUST fail the guard.
+    bad_snippets = {
+        "eval_first_cached_vector_fallback": """
+def preembed_vectors(db, model_id):
+    rows = db.execute("SELECT v.vec FROM adr001_vec v").fetchall()
+    for (stored_vec,) in rows:
+        decoded = _decode_vector(stored_vec)
+        dim = len(decoded)
+    return ServingModel(model_id=model_id, dimension=dim)
+""",
+        "raw_frombytes_dim": """
+from array import array
+def infer_dim(blob):
+    arr = array("f")
+    arr.frombytes(blob)
+    dimension = len(arr)
+    return dimension
+""",
+        "numpy_frombuffer_shape_dim": """
+import numpy as np
+def infer_dim(blob):
+    dim = np.frombuffer(blob, dtype=np.float32).shape[0]
+    return dim
+""",
+        "byte_length_div4_dim": """
+def infer_dim(stored_vec):
+    dim = len(stored_vec) // 4
+    return dim
+""",
+        "direct_serving_model_in_reader": """
+def sneaky_reader(db, model_id):
+    row = db.execute("SELECT vec FROM adr001_vec LIMIT 1").fetchone()
+    return ServingModel(model_id=model_id, dimension=len(row[0]) // 4)
+""",
+    }
+    for name, snippet in bad_snippets.items():
+        found = _find_blob_dimension_derivations(snippet, f"{name}.py")
+        assert found, f"AST guard missed stored-BLOB dimension derivation: {name}"
+
+
+def test_validate_local_output_dimension_refuses_stored_blobs_at_runtime():
+    """Rule (1) runtime defense-in-depth: raw bytes/bytearray/memoryview (stored BLOBs)
+    can never establish or observe a retrieval dimension."""
+    embedder = ConfigurableEmbedder(model_id="e5-sym", dimension=None)
+    blob = _pack([0.6, 0.8])
+    for raw in (blob, bytearray(blob), memoryview(blob)):
+        auth = validate_local_output_dimension(embedder, raw)
+        assert auth.state == DimensionState.UNKNOWN
+        assert auth.dimension is None
+
+
+def test_eval_resumed_same_model_wrong_dimension_copy_gives_unknown_and_refuses_scoring(
+    tmp_path, monkeypatch
+):
+    """Rule (3) & (4): resumed COPY with same model_id, symbolic ONNX metadata,
+    actual local output 384, and cached 2-vector must return UNKNOWN and refuse
+    scoring — NEVER certify embedded=total."""
+    _clear_embed_env(monkeypatch)
+    _install_fake_onnx(monkeypatch, output_dim="hidden", actual_dim=384)
+
+    source = tmp_path / "source.db"
+    workdir = tmp_path / "resume_work"
+    workdir.mkdir()
+    HybridMemoryStorage(str(source), embedder=None)
+    _put(str(source), "owner:sym", "symbolic resume body", layer="authoritative")
+
+    # Pre-create the resumed per-model copy with a matching model_id + content_sha
+    # but a 2-d cached vector (the exact counterexample from c7524471490).
+    resumed_copy = workdir / "e5-symbolic.db"
+    eval_embedding_models.copy_database(source, resumed_copy)
+    with sqlite3.connect(resumed_copy) as db:
+        rowid, body = db.execute(
+            "SELECT m.rowid, f.body FROM adr001_memory m JOIN adr001_fts f ON f.rowid=m.rowid"
+        ).fetchone()
+        sha = hashlib.sha256(body.encode()).hexdigest()
+        db.execute(
+            "INSERT INTO adr001_vec(rowid,model_id,content_sha,vec) VALUES(?,?,?,?)",
+            (rowid, "e5-symbolic", sha, _pack([0.6, 0.8])),
+        )
+        db.commit()
+
+    sym_embedder = OnnxMiniLMEmbedder("m.onnx", "tok.json", "e5-symbolic")
+    assert sym_embedder.dimension is None
+    assert len(sym_embedder.embed_kind("probe", "query")) == 384
+
+    # Direct preembed_vectors call must refuse to certify embedded=total.
+    direct_cov = eval_embedding_models.preembed_vectors(
+        resumed_copy, sym_embedder, "e5-symbolic", probe_text="symbolic resume"
+    )
+    assert direct_cov["status"] == CoverageStatus.UNKNOWN
+    assert direct_cov["status"] != CoverageStatus.CONFLICT
+    assert direct_cov["embedded"] is None
+    assert direct_cov["total"] == 1
+
+    # Full score_model(..., resume=True) must report UNKNOWN and refuse to score.
+    monkeypatch.setattr(eval_embedding_models, "download_model", lambda *_a: (sym_embedder, 100))
+    cases = {
+        "owner_cases": [{"project": "test", "query": "symbolic resume", "expected": ["owner:sym"]}],
+        "task_cases": [],
+    }
+    row = eval_embedding_models.score_model(
+        source, workdir, "e5-symbolic", cases, tmp_path,
+        k=10, byte_budget=65536, resume=True,
+    )
+    assert row["status"] == CoverageStatus.UNKNOWN
+    assert row["scoring_refused"] is True
+    assert row["owner_hits"] is None
+    assert row["task_hits"] is None
+    assert row["p95_retrieve_ms"] is None
+    assert row["retrieval_modes"] == {}
+    assert row["vector_coverage"]["status"] == CoverageStatus.UNKNOWN
+    assert row["vector_coverage"]["embedded"] is None
+    assert row["vector_coverage"]["total"] == 1
+
+    # choose_model must never select a refused row.
+    lexical = {"model_id": "lexical_only", "owner_hits": 0, "task_hits": 0,
+               "p95_retrieve_ms": 1.0, "model_size_bytes": 0}
+    assert eval_embedding_models.choose_model([lexical, row]) is None
+
+    # Verify the cached 2-vector was not silently overwritten and ranking rejects it.
+    with sqlite3.connect(resumed_copy) as db:
+        blob = db.execute("SELECT vec FROM adr001_vec WHERE rowid=?", (rowid,)).fetchone()[0]
+    assert blob == _pack([0.6, 0.8])
+    store = HybridMemoryStorage(str(resumed_copy), embedder=sym_embedder)
+    _, vector_used = store._rank_middle(
+        [{"rowid": rowid, "layer": "authoritative", "key": "owner:sym",
+          "value": {"text": "symbolic resume body"}}],
+        "symbolic resume",
+    )
+    assert vector_used is False
+
+
+def test_eval_conflicting_local_metadata_gives_typed_conflict_and_refuses_scoring(
+    tmp_path, monkeypatch
+):
+    """Rule (2) & (4): conflicting local metadata in eval gives typed CONFLICT
+    (distinct from UNKNOWN), writes nothing, and refuses scoring — even when
+    cached vectors exist."""
+    _clear_embed_env(monkeypatch)
+    _install_fake_onnx(monkeypatch, output_dim=384, actual_dim=384)
+
+    source = tmp_path / "source.db"
+    workdir = tmp_path / "conflict_work"
+    workdir.mkdir()
+    HybridMemoryStorage(str(source), embedder=None)
+    _put(str(source), "owner:conf", "conflict eval body", layer="authoritative")
+
+    resumed_copy = workdir / "e5-conflict.db"
+    eval_embedding_models.copy_database(source, resumed_copy)
+    with sqlite3.connect(resumed_copy) as db:
+        rowid, body = db.execute(
+            "SELECT m.rowid, f.body FROM adr001_memory m JOIN adr001_fts f ON f.rowid=m.rowid"
+        ).fetchone()
+        sha = hashlib.sha256(body.encode()).hexdigest()
+        db.execute(
+            "INSERT INTO adr001_vec(rowid,model_id,content_sha,vec) VALUES(?,?,?,?)",
+            (rowid, "e5-conflict", sha, _pack([0.6, 0.8])),
+        )
+        db.commit()
+
+    # Case A: Static ONNX metadata (384) conflicts with declared attribute (2).
+    conflicting = OnnxMiniLMEmbedder("m.onnx", "tok.json", "e5-conflict")
+    conflicting.dimension = 2
+    monkeypatch.setattr(eval_embedding_models, "download_model", lambda *_a: (conflicting, 100))
+    cases = {
+        "owner_cases": [{"project": "test", "query": "conflict eval", "expected": ["owner:conf"]}],
+        "task_cases": [],
+    }
+    row = eval_embedding_models.score_model(
+        source, workdir, "e5-conflict", cases, tmp_path,
+        k=10, byte_budget=65536, resume=True,
+    )
+    assert row["status"] == CoverageStatus.CONFLICT
+    assert row["status"] != CoverageStatus.UNKNOWN
+    assert row["scoring_refused"] is True
+    assert row["owner_hits"] is None
+    assert row["task_hits"] is None
+    assert row["retrieval_modes"] == {}
+    assert row["vector_coverage"]["status"] == CoverageStatus.CONFLICT
+    assert row["vector_coverage"]["embedded"] is None
+
+    # Case B: Declared local metadata (384) disagrees with actual live probe output (2).
+    bad_live = ConfigurableEmbedder(model_id="e5-conflict-live", dimension=384, vector=[0.6, 0.8])
+    monkeypatch.setattr(eval_embedding_models, "download_model", lambda *_a: (bad_live, 100))
+    row_live = eval_embedding_models.score_model(
+        source, workdir, "e5-conflict-live", cases, tmp_path,
+        k=10, byte_budget=65536, resume=False,
+    )
+    assert row_live["status"] == CoverageStatus.CONFLICT
+    assert row_live["scoring_refused"] is True
+    assert row_live["vector_coverage"]["status"] == CoverageStatus.CONFLICT
+    assert row_live["vector_coverage"]["embedded"] is None
+
+
+def test_eval_unknown_dimension_no_metadata_no_validated_output_refuses_writes_and_scoring(
+    tmp_path, monkeypatch
+):
+    """Rule (2) & (3): no metadata and no validated output (zero-norm probe or
+    endpoint embedder) gives typed UNKNOWN (distinct from CONFLICT), writes
+    nothing, and refuses scoring."""
+    _clear_embed_env(monkeypatch)
+    source = tmp_path / "source.db"
+    workdir = tmp_path / "unknown_work"
+    workdir.mkdir()
+    HybridMemoryStorage(str(source), embedder=None)
+    _put(str(source), "owner:unk", "unknown eval body", layer="authoritative")
+
+    cases = {
+        "owner_cases": [{"project": "test", "query": "unknown eval", "expected": ["owner:unk"]}],
+        "task_cases": [],
+    }
+
+    # Case A: Local embedder with no metadata whose probe returns unusable zero vector.
+    zero_embedder = ConfigurableEmbedder(model_id="e5-zero", dimension=None, vector=[0.0, 0.0])
+    # Also verify HybridMemoryStorage refuses writes, coverage and scoring as typed UNKNOWN.
+    zero_store = HybridMemoryStorage(str(source), embedder=zero_embedder)
+    zero_cov = zero_store.vector_coverage()
+    assert zero_cov["status"] == CoverageStatus.UNKNOWN
+    assert zero_cov["status"] != CoverageStatus.CONFLICT
+    assert zero_cov["covered"] is None
+    assert zero_store.backfill_vectors() == 0
+    assert zero_store.last_backfill_stats["finished"] is False
+    assert zero_store.last_backfill_stats["coverage"]["status"] == CoverageStatus.UNKNOWN
+    rowid_u, primary_u, _ = _row_meta(str(source), "owner:unk")
+    digest_u = _content_sha_with_prefix(primary_u, "")
+    direct_stats = {"embedded": 0, "skipped_locked": 0, "skipped_stale": 0, "skipped_unusable": 0}
+    zero_store._write_vectors_if_current(
+        [(rowid_u, "e5-zero", [("adr001_vec", digest_u, [0.6, 0.8])])],
+        model_attr="model_id", embedder=zero_embedder, stats=direct_stats,
+    )
+    assert direct_stats["embedded"] == 0
+    assert direct_stats["skipped_unusable"] == 1
+    assert _vec_counts(str(source)) == (0, 0)
+    _, zero_vec_used = zero_store._rank_middle(
+        [{"rowid": rowid_u, "layer": "authoritative", "key": "owner:unk",
+          "value": {"text": "unknown eval body"}}],
+        "unknown eval",
+    )
+    assert zero_vec_used is False
+
+    monkeypatch.setattr(eval_embedding_models, "download_model", lambda *_a: (zero_embedder, 50))
+    row_zero = eval_embedding_models.score_model(
+        source, workdir, "e5-zero", cases, tmp_path, k=10, byte_budget=65536
+    )
+    assert row_zero["status"] == CoverageStatus.UNKNOWN
+    assert row_zero["status"] != CoverageStatus.CONFLICT
+    assert row_zero["scoring_refused"] is True
+    assert row_zero["owner_hits"] is None
+    assert row_zero["retrieval_modes"] == {}
+    assert row_zero["vector_coverage"]["status"] == CoverageStatus.UNKNOWN
+    assert row_zero["vector_coverage"]["embedded"] is None
+    assert _vec_counts(str(workdir / "e5-zero.db")) == (0, 0)
+
+    # Case B: EndpointEmbedder with EMBED_DIM=2 is never a retrieval authority in eval.
+    ep_embedder = EndpointEmbedder("http://127.0.0.1:9999/embed", "e5-ep", dimension=2)
+    monkeypatch.setattr(eval_embedding_models, "download_model", lambda *_a: (ep_embedder, 50))
+    row_ep = eval_embedding_models.score_model(
+        source, workdir, "e5-ep", cases, tmp_path, k=10, byte_budget=65536
+    )
+    assert row_ep["status"] == CoverageStatus.UNKNOWN
+    assert row_ep["scoring_refused"] is True
+    assert row_ep["vector_coverage"]["reason"] == "NO_SERVING_MODEL"
+    assert _vec_counts(str(workdir / "e5-ep.db")) == (0, 0)
+
+
+def test_eval_agreeing_resume_with_trusted_static_onnx_metadata_passes_without_reembed(
+    tmp_path, monkeypatch
+):
+    """Positive control: agreeing-dimension resume with trusted local ONNX metadata
+    verifies ranking usability via probe and reuses cached vectors cleanly."""
+    _clear_embed_env(monkeypatch)
+    _install_fake_onnx(monkeypatch, output_dim=384, actual_dim=384)
+
+    source = tmp_path / "source.db"
+    workdir = tmp_path / "agree_work"
+    workdir.mkdir()
+    HybridMemoryStorage(str(source), embedder=None)
+    _put(str(source), "owner:ok", "agreeing onnx body", layer="authoritative")
+
+    onnx_embedder = OnnxMiniLMEmbedder("m.onnx", "tok.json", "e5-static-384")
+    assert onnx_embedder.dimension == 384
+    passage_calls = []
+    orig_embed_kind = onnx_embedder.embed_kind
+
+    def tracked_embed_kind(text, kind):
+        if kind == "passage":
+            passage_calls.append(text)
+        return orig_embed_kind(text, kind)
+
+    onnx_embedder.embed_kind = tracked_embed_kind
+    monkeypatch.setattr(eval_embedding_models, "download_model", lambda *_a: (onnx_embedder, 100))
+    cases = {
+        "owner_cases": [{"project": "test", "query": "agreeing onnx", "expected": ["owner:ok"]}],
+        "task_cases": [],
+    }
+    first = eval_embedding_models.score_model(
+        source, workdir, "e5-static-384", cases, tmp_path,
+        k=10, byte_budget=65536, resume=False,
+    )
+    assert first["vector_coverage"] == {"embedded": 1, "total": 1}
+    assert first["retrieval_modes"] == {"hybrid": 1}
+    assert first["owner_hits"] == 1
+    assert len(passage_calls) == 1
+
+    resumed = eval_embedding_models.score_model(
+        source, workdir, "e5-static-384", cases, tmp_path,
+        k=10, byte_budget=65536, resume=True,
+    )
+    assert resumed["vector_coverage"] == {"embedded": 1, "total": 1}
+    assert resumed["retrieval_modes"] == {"hybrid": 1}
+    assert resumed["owner_hits"] == 1
+    assert len(passage_calls) == 1
 
 
 @pytest.mark.parametrize("embed_dim", [None, "384"], ids=["embed_dim_unset", "embed_dim_384"])

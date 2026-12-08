@@ -16,8 +16,8 @@ when set, else the local ONNX embedder (AGENT_CREW_MEMORY_ONNX_PATH +
 AGENT_CREW_MEMORY_TOKENIZER_PATH, threads from AGENT_CREW_MEMORY_ONNX_THREADS).
 The serving model identity and coverage always come from the configured
 retrieval embedder (``configured_embedder()``), never replaced by the writer:
-if retrieval identity/dimension is unknown, no vectors are written and coverage
-is reported as UNKNOWN.
+if retrieval identity/dimension is unknown or conflicting, no vectors are
+written and coverage is reported as typed UNKNOWN or CONFLICT respectively.
 
 Cron form (run under nice/ionice):
   backfill_memory_vectors.py --db <path> --limit 2000 --max-seconds 240

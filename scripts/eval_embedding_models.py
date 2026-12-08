@@ -15,15 +15,15 @@ import sqlite3
 import sys
 import tempfile
 import time
-from array import array
 from pathlib import Path
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from agent_crew.memory_hybrid import (
-    HybridMemoryStorage, ServingModel, _decode_vector, _embedder_dimension,
-    _parse_usable_vector, _vector_norm, usable_vector,
+    CoverageStatus, HybridMemoryStorage, _content_sha_with_prefix, _dot,
+    _onnx_output_dimension, _parse_usable_vector, probe_local_serving_model,
+    usable_vector,
 )
 from agent_crew.memory_runtime import MemoryScope
 
@@ -87,7 +87,9 @@ def choose_model(rows: list[dict]) -> dict | None:
     lexical = next((r for r in rows if r["model_id"] == "lexical_only"), None)
     if lexical is None:
         return None
-    eligible = [r for r in rows if r.get("p95_retrieve_ms") is not None
+    eligible = [r for r in rows if not r.get("scoring_refused")
+                and r.get("status") not in (CoverageStatus.UNKNOWN, CoverageStatus.CONFLICT)
+                and r.get("p95_retrieve_ms") is not None
                 and r["p95_retrieve_ms"] <= 300
                 and r["owner_hits"] > lexical["owner_hits"]
                 and r["task_hits"] > lexical["task_hits"]
@@ -116,6 +118,8 @@ class EvalOnnxEmbedder:
         self.model_id = model_id
         self.query_texts = query_texts
         self.timings_ms: list[float] = []
+        # Trusted local ONNX static output shape only (never AGENT_CREW_MEMORY_EMBED_DIM).
+        self.dimension = _onnx_output_dimension(self.session)
 
     def __call__(self, text: str):
         import numpy as np
@@ -240,8 +244,22 @@ def resolve_expected_keys(source: Path, case: dict) -> list[str]:
     return sorted(keys)
 
 
-def preembed_vectors(db_path: Path, embedder, model_id: str, batch_size: int = 128) -> dict:
-    """Populate every copied row before scoring; no retrieval deadline applies."""
+def preembed_vectors(
+    db_path: Path,
+    embedder,
+    model_id: str,
+    batch_size: int = 128,
+    *,
+    probe_text: str = "",
+    storage: HybridMemoryStorage | None = None,
+) -> dict:
+    """Populate every copied row before scoring; no retrieval deadline applies.
+
+    Establishes the serving dimension through the single local authority
+    (trusted local metadata or validated local probe output), never from a
+    stored BLOB, keeps CONFLICT and UNKNOWN distinct, and verifies actual
+    ranking usability against the validated probe before certifying coverage.
+    """
     with sqlite3.connect(db_path) as db:
         rows = db.execute("SELECT m.rowid, f.body, v.model_id, v.content_sha, v.vec "
                           "FROM adr001_memory m JOIN adr001_fts f ON f.rowid=m.rowid "
@@ -249,20 +267,36 @@ def preembed_vectors(db_path: Path, embedder, model_id: str, batch_size: int = 1
         total = len(rows)
         if embedder is None:
             return {"embedded": 0, "total": total}
-        dim = _embedder_dimension(embedder)
-        if dim is None:
-            for _, _, stored_model, _, stored_vec in rows:
-                if stored_model == model_id:
-                    decoded = _decode_vector(stored_vec)
-                    if decoded is not None and _vector_norm(decoded) is not None:
-                        dim = len(decoded)
-                        break
-        serving = ServingModel(model_id=model_id, dimension=dim)
+        effective_probe = probe_text or (rows[0][1] if rows else "probe")
+        serving, q_parsed, reason = probe_local_serving_model(
+            embedder, model_id, effective_probe, storage=storage
+        )
+        if serving.is_conflict:
+            return {
+                "status": CoverageStatus.CONFLICT,
+                "reason": reason or "CONFLICTING_DIMENSION",
+                "embedded": None,
+                "total": total,
+            }
+        if not serving.is_known or q_parsed is None:
+            return {
+                "status": CoverageStatus.UNKNOWN,
+                "reason": reason or "UNKNOWN_DIMENSION",
+                "embedded": None,
+                "total": total,
+            }
         missing = []
         for rowid, body, stored_model, stored_sha, stored_vec in rows:
-            digest = hashlib.sha256(body.encode()).hexdigest()
+            digest = _content_sha_with_prefix(body, serving.passage_prefix)
             if not usable_vector((stored_model, stored_sha, stored_vec), serving,
                                  expected_sha=digest):
+                if stored_model == model_id and stored_sha == digest:
+                    return {
+                        "status": CoverageStatus.UNKNOWN,
+                        "reason": "CACHED_VECTOR_UNUSABLE",
+                        "embedded": None,
+                        "total": total,
+                    }
                 missing.append((rowid, body, digest))
         # Length buckets avoid padding short passages to a long neighbor.
         missing.sort(key=lambda row: len(row[1]))
@@ -275,14 +309,15 @@ def preembed_vectors(db_path: Path, embedder, model_id: str, batch_size: int = 1
                 raise ValueError("embedder returned incomplete corpus batch")
             values = []
             for (rowid, _, digest), vector in zip(batch, vectors):
-                if not serving.is_known:
-                    decoded = _decode_vector(vector)
-                    if decoded is not None and _vector_norm(decoded) is not None:
-                        serving = ServingModel(model_id=model_id, dimension=len(decoded))
                 parsed = _parse_usable_vector((model_id, digest, vector), serving,
                                               expected_sha=digest)
                 if parsed is None:
-                    raise ValueError(f"invalid embedding for rowid={rowid}")
+                    return {
+                        "status": CoverageStatus.UNKNOWN,
+                        "reason": "UNUSABLE_EMBEDDING",
+                        "embedded": None,
+                        "total": total,
+                    }
                 packed, _ = parsed
                 values.append((rowid, model_id, digest, packed.tobytes()))
             db.executemany("INSERT INTO adr001_vec(rowid,model_id,content_sha,vec) "
@@ -293,13 +328,25 @@ def preembed_vectors(db_path: Path, embedder, model_id: str, batch_size: int = 1
         check_rows = db.execute("SELECT f.body, v.model_id, v.content_sha, v.vec "
                                 "FROM adr001_memory m JOIN adr001_fts f ON f.rowid=m.rowid "
                                 "LEFT JOIN adr001_vec v ON v.rowid=m.rowid").fetchall()
-        embedded = sum(
-            1 for body, stored_model, stored_sha, stored_vec in check_rows
-            if usable_vector((stored_model, stored_sha, stored_vec), serving,
-                             expected_sha=hashlib.sha256(body.encode()).hexdigest())
-        )
+        q_vec, q_norm = q_parsed
+        embedded = 0
+        for body, stored_model, stored_sha, stored_vec in check_rows:
+            expected_sha = _content_sha_with_prefix(body, serving.passage_prefix)
+            parsed = _parse_usable_vector((stored_model, stored_sha, stored_vec), serving,
+                                          expected_sha=expected_sha)
+            if parsed is None:
+                continue
+            vec, vnorm = parsed
+            score = _dot(q_vec, vec) / (q_norm * vnorm)
+            if math.isfinite(score):
+                embedded += 1
         if embedded != total:
-            raise ValueError(f"vector coverage incomplete: {embedded}/{total}")
+            return {
+                "status": CoverageStatus.UNKNOWN,
+                "reason": "RANKING_UNUSABLE",
+                "embedded": None,
+                "total": total,
+            }
     return {"embedded": embedded, "total": total}
 
 
@@ -313,7 +360,21 @@ def score_model(source: Path, workdir: Path, model_id: str, data: dict,
     embedder, size = download_model(model_id, cache_dir,
                                     {case["query"] for case in cases})
     storage = HybridMemoryStorage(str(db_path), embedder=embedder)
-    coverage = preembed_vectors(db_path, embedder, storage.model_id)
+    probe_text = cases[0]["query"] if cases else "probe"
+    coverage = preembed_vectors(
+        db_path, embedder, storage.retrieval_model_id,
+        probe_text=probe_text, storage=storage,
+    )
+    if embedder is not None and coverage.get("status") in (
+        CoverageStatus.UNKNOWN, CoverageStatus.CONFLICT
+    ):
+        return {"model_id": model_id, "status": coverage["status"],
+                "reason": coverage.get("reason", ""), "scoring_refused": True,
+                "owner_hits": None, "task_hits": None,
+                "p95_embed_ms": None, "p95_retrieve_ms": None,
+                "model_size_bytes": size, "retrieval_modes": {},
+                "fallback_count": storage.fallback_count,
+                "vector_coverage": coverage}
     hits = {"owner_cases": 0, "task_cases": 0}
     expected_by_case = {id(case): resolve_expected_keys(db_path, case)
                         for case in cases}
@@ -329,7 +390,7 @@ def score_model(source: Path, workdir: Path, model_id: str, data: dict,
             modes[response["mode"]] = modes.get(response["mode"], 0) + 1
     return {"model_id": model_id, "owner_hits": hits["owner_cases"],
             "task_hits": hits["task_cases"], "p95_embed_ms":
-            p95(embedder.timings_ms) if embedder else None,
+            p95(getattr(embedder, "timings_ms", [])) if embedder else None,
             "p95_retrieve_ms": p95(latencies), "model_size_bytes": size,
             "retrieval_modes": modes, "fallback_count": storage.fallback_count,
             "vector_coverage": coverage}

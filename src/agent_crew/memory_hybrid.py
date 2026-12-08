@@ -92,10 +92,27 @@ def _content_sha(text: str, embedder: Callable | None, kind: str) -> str:
     return _content_sha_with_prefix(text, prefix)
 
 
+class DimensionState(str, Enum):
+    """Typed authority state for retrieval vector dimension (#741)."""
+    KNOWN = "KNOWN"
+    UNKNOWN = "UNKNOWN"
+    CONFLICT = "CONFLICT"
+
+
 class CoverageStatus(str, Enum):
     """Typed status for vector coverage snapshots (#741)."""
     KNOWN = "KNOWN"
     UNKNOWN = "UNKNOWN"
+    CONFLICT = "CONFLICT"
+
+
+@dataclass(frozen=True)
+class DimensionAuthority:
+    """Resolved retrieval-dimension authority for a local embedder (#741)."""
+    state: DimensionState
+    dimension: Optional[int] = None
+    source: str = ""
+    reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -104,11 +121,31 @@ class ServingModel:
     model_id: str
     dimension: Optional[int]
     passage_prefix: str = ""
+    dimension_state: Optional[DimensionState] = None
+
+    def __post_init__(self) -> None:
+        valid_dim = (isinstance(self.dimension, int) and not isinstance(self.dimension, bool)
+                     and self.dimension > 0)
+        if self.dimension_state is None:
+            inferred = (DimensionState.KNOWN if (bool(self.model_id) and valid_dim)
+                        else DimensionState.UNKNOWN)
+            object.__setattr__(self, "dimension_state", inferred)
+        elif self.dimension_state is DimensionState.KNOWN:
+            if not (bool(self.model_id) and valid_dim):
+                object.__setattr__(self, "dimension_state", DimensionState.UNKNOWN)
+        elif self.dimension_state in (DimensionState.UNKNOWN, DimensionState.CONFLICT):
+            if self.dimension is not None:
+                object.__setattr__(self, "dimension", None)
 
     @property
     def is_known(self) -> bool:
-        return (bool(self.model_id) and isinstance(self.dimension, int) and
-                not isinstance(self.dimension, bool) and self.dimension > 0)
+        return (self.dimension_state == DimensionState.KNOWN and bool(self.model_id) and
+                isinstance(self.dimension, int) and not isinstance(self.dimension, bool) and
+                self.dimension > 0)
+
+    @property
+    def is_conflict(self) -> bool:
+        return self.dimension_state == DimensionState.CONFLICT
 
 
 _MATH_SUMPROD = getattr(math, "sumprod", None)
@@ -224,16 +261,17 @@ def _onnx_output_dimension(session) -> Optional[int]:
     return None
 
 
-def _local_dimension_metadata(embedder) -> tuple[Optional[int], bool]:
-    """Return ``(trusted_dim, conflict)`` from a local retrieval embedder's metadata.
+def resolve_local_dimension_metadata(embedder) -> DimensionAuthority:
+    """Single TRUSTED_LOCAL_METADATA authority for a local retrieval embedder (#741).
 
     ``EndpointEmbedder`` is never trusted as retrieval metadata: its dimension
     comes from ``AGENT_CREW_MEMORY_EMBED_DIM`` (endpoint writer config only).
     Conflicting declared dimensions (across attributes or against static ONNX
-    session output metadata) return ``(None, True)``.
+    session output metadata) return typed ``DimensionState.CONFLICT`` — never
+    collapsed into ``DimensionState.UNKNOWN``.
     """
     if embedder is None or isinstance(embedder, EndpointEmbedder):
-        return None, False
+        return DimensionAuthority(DimensionState.UNKNOWN, None, "", "NO_SERVING_MODEL")
     dims: set[int] = set()
     invalid_declared = False
     for attr in ("dimension", "embedding_dim", "dim"):
@@ -250,16 +288,140 @@ def _local_dimension_metadata(embedder) -> tuple[Optional[int], bool]:
         if onnx_dim is not None:
             dims.add(onnx_dim)
     if len(dims) > 1 or (invalid_declared and dims):
-        return None, True
+        return DimensionAuthority(DimensionState.CONFLICT, None, "", "CONFLICTING_DIMENSION")
     if invalid_declared or not dims:
-        return None, False
-    return next(iter(dims)), False
+        return DimensionAuthority(DimensionState.UNKNOWN, None, "", "UNKNOWN_DIMENSION")
+    return DimensionAuthority(
+        DimensionState.KNOWN, next(iter(dims)), "TRUSTED_LOCAL_METADATA", ""
+    )
 
 
-def _embedder_dimension(embedder) -> Optional[int]:
-    """Return trusted local positive integer embedding dimension, or None if unknown/conflicting."""
-    dim, _ = _local_dimension_metadata(embedder)
-    return dim
+def validate_local_output_dimension(embedder, raw_vec) -> DimensionAuthority:
+    """Single VALIDATED_LOCAL_OUTPUT authority from a live local embedder output (#741).
+
+    - Rejects stored BLOB types (``bytes``/``bytearray``/``memoryview``) so a
+      stored BLOB can never become a dimension authority.
+    - Preserves ``DimensionState.CONFLICT`` (never heals a metadata conflict).
+    - Rejects ``EndpointEmbedder`` and non-finite / zero-norm / empty outputs.
+    - Returns ``DimensionState.CONFLICT`` if trusted local metadata disagrees
+      with the actual live output dimension.
+    """
+    if isinstance(raw_vec, (bytes, bytearray, memoryview)):
+        return DimensionAuthority(DimensionState.UNKNOWN, None, "", "STORED_BLOB_FORBIDDEN")
+    metadata = resolve_local_dimension_metadata(embedder)
+    if embedder is None or isinstance(embedder, EndpointEmbedder):
+        return DimensionAuthority(DimensionState.UNKNOWN, None, "", "NO_SERVING_MODEL")
+    if metadata.state == DimensionState.CONFLICT:
+        return metadata
+    decoded = _decode_vector(raw_vec)
+    if decoded is None or not decoded or _vector_norm(decoded) is None:
+        return DimensionAuthority(DimensionState.UNKNOWN, None, "", "UNKNOWN_DIMENSION")
+    actual_dim = len(decoded)
+    if metadata.state == DimensionState.KNOWN:
+        if actual_dim != metadata.dimension:
+            return DimensionAuthority(DimensionState.CONFLICT, None, "", "CONFLICTING_DIMENSION")
+        return metadata
+    return DimensionAuthority(DimensionState.KNOWN, actual_dim, "VALIDATED_LOCAL_OUTPUT", "")
+
+
+def probe_local_serving_model(
+    embedder,
+    model_id: str,
+    probe_text: str = "probe",
+    *,
+    storage: Optional["HybridMemoryStorage"] = None,
+) -> tuple[ServingModel, Optional[tuple[array, float]], str]:
+    """Resolve and probe a local embedder through the single dimension authority (#741).
+
+    Returns ``(serving_model, parsed_probe_query, reason)``:
+    - Preserves ``CONFLICT`` vs ``UNKNOWN`` as distinct typed states.
+    - Runs one live local query probe (without mutating ``embedder.timings_ms``)
+      to verify actual ranking usability and establish dimension when local
+      metadata is symbolic/undeclared.
+    - Never reads or infers dimension from any stored BLOB.
+    """
+    if embedder is None or isinstance(embedder, EndpointEmbedder) or not model_id:
+        return (
+            ServingModel(model_id="", dimension=None, dimension_state=DimensionState.UNKNOWN),
+            None,
+            "NO_SERVING_MODEL",
+        )
+    prefix = str(getattr(embedder, "passage_prefix", "") or "")
+    metadata = resolve_local_dimension_metadata(embedder)
+    if metadata.state == DimensionState.CONFLICT:
+        return (
+            ServingModel(
+                model_id=model_id,
+                dimension=None,
+                passage_prefix=prefix,
+                dimension_state=DimensionState.CONFLICT,
+            ),
+            None,
+            metadata.reason or "CONFLICTING_DIMENSION",
+        )
+    timings = getattr(embedder, "timings_ms", None)
+    prior_timings_len = len(timings) if isinstance(timings, list) else None
+    try:
+        probe_vec = _embed_kind(embedder, probe_text, "query")
+    except Exception:
+        return (
+            ServingModel(
+                model_id=model_id,
+                dimension=None,
+                passage_prefix=prefix,
+                dimension_state=DimensionState.UNKNOWN,
+            ),
+            None,
+            "PROBE_FAILED",
+        )
+    finally:
+        if isinstance(timings, list) and prior_timings_len is not None:
+            del timings[prior_timings_len:]
+
+    probe_auth = validate_local_output_dimension(embedder, probe_vec)
+    if probe_auth.state == DimensionState.CONFLICT:
+        return (
+            ServingModel(
+                model_id=model_id,
+                dimension=None,
+                passage_prefix=prefix,
+                dimension_state=DimensionState.CONFLICT,
+            ),
+            None,
+            probe_auth.reason or "CONFLICTING_DIMENSION",
+        )
+    if probe_auth.state != DimensionState.KNOWN or probe_auth.dimension is None:
+        return (
+            ServingModel(
+                model_id=model_id,
+                dimension=None,
+                passage_prefix=prefix,
+                dimension_state=DimensionState.UNKNOWN,
+            ),
+            None,
+            probe_auth.reason or "UNKNOWN_DIMENSION",
+        )
+    serving = ServingModel(
+        model_id=model_id,
+        dimension=probe_auth.dimension,
+        passage_prefix=prefix,
+        dimension_state=DimensionState.KNOWN,
+    )
+    q_parsed = _parse_usable_vector((model_id, None, probe_vec), serving)
+    if q_parsed is None:
+        return (
+            ServingModel(
+                model_id=model_id,
+                dimension=None,
+                passage_prefix=prefix,
+                dimension_state=DimensionState.UNKNOWN,
+            ),
+            None,
+            "UNUSABLE_PROBE",
+        )
+    if storage is not None:
+        storage._observe_dimension_if_needed(embedder, probe_vec)
+    return serving, q_parsed, ""
 
 
 def configured_embed_dimension() -> Optional[int]:
@@ -677,38 +839,47 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
         Retrieval identity (model_id and dimension) comes ONLY from trusted local
         metadata or a validated actual local output of ``self.embedder``.
         ``AGENT_CREW_MEMORY_EMBED_DIM`` and ``EndpointEmbedder`` never set it.
+        Conflict and unknown remain distinct typed ``DimensionState`` values.
         """
         embedder = self.embedder
         if embedder is None or isinstance(embedder, EndpointEmbedder):
-            return ServingModel(model_id="", dimension=None, passage_prefix="")
+            return ServingModel(model_id="", dimension=None, passage_prefix="",
+                                dimension_state=DimensionState.UNKNOWN)
         model_id = self.retrieval_model_id
         if not model_id:
-            return ServingModel(model_id="", dimension=None, passage_prefix="")
+            return ServingModel(model_id="", dimension=None, passage_prefix="",
+                                dimension_state=DimensionState.UNKNOWN)
         prefix = str(getattr(embedder, "passage_prefix", "") or "")
-        dim, conflict = _local_dimension_metadata(embedder)
-        if conflict:
-            return ServingModel(model_id=model_id, dimension=None, passage_prefix=prefix)
-        if (dim is None and getattr(self, "_observed_embedder", None) is embedder and
+        auth = resolve_local_dimension_metadata(embedder)
+        if auth.state == DimensionState.CONFLICT:
+            return ServingModel(model_id=model_id, dimension=None, passage_prefix=prefix,
+                                dimension_state=DimensionState.CONFLICT)
+        if auth.state == DimensionState.KNOWN:
+            return ServingModel(model_id=model_id, dimension=auth.dimension,
+                                passage_prefix=prefix, dimension_state=DimensionState.KNOWN)
+        if (getattr(self, "_observed_embedder", None) is embedder and
                 getattr(self, "_observed_model_id", None) == model_id):
-            dim = getattr(self, "_observed_dimension", None)
-        return ServingModel(model_id=model_id, dimension=dim, passage_prefix=prefix)
+            observed_dim = getattr(self, "_observed_dimension", None)
+            if isinstance(observed_dim, int) and not isinstance(observed_dim, bool) and observed_dim > 0:
+                return ServingModel(model_id=model_id, dimension=observed_dim,
+                                    passage_prefix=prefix, dimension_state=DimensionState.KNOWN)
+        return ServingModel(model_id=model_id, dimension=None, passage_prefix=prefix,
+                            dimension_state=DimensionState.UNKNOWN)
 
     def _observe_dimension_if_needed(self, embedder: Callable | None, raw_vec) -> ServingModel:
         """Record dimension from self.embedder's first valid local output when undeclared."""
         serving = self.serving_model()
-        if (serving.dimension is not None or embedder is not self.embedder or
+        if (serving.dimension_state != DimensionState.UNKNOWN or
+                embedder is not self.embedder or
                 embedder is None or isinstance(embedder, EndpointEmbedder) or
                 not serving.model_id):
             return serving
-        _, conflict = _local_dimension_metadata(embedder)
-        if conflict:
-            return serving
-        decoded = _decode_vector(raw_vec)
-        if decoded is None or not decoded or _vector_norm(decoded) is None:
+        auth = validate_local_output_dimension(embedder, raw_vec)
+        if auth.state != DimensionState.KNOWN or auth.dimension is None:
             return serving
         self._observed_embedder = embedder
         self._observed_model_id = serving.model_id
-        self._observed_dimension = len(decoded)
+        self._observed_dimension = auth.dimension
         return self.serving_model()
 
     def _record_fallback(self, marker: Optional[threading.Event] = None) -> None:
@@ -760,7 +931,7 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
             cached = (now, coverage)
             self._vector_status_cache = cached
         coverage = cached[1]
-        known = bool(coverage) and coverage.get("status") != CoverageStatus.UNKNOWN
+        known = bool(coverage) and coverage.get("status") == CoverageStatus.KNOWN
         return {"model_id": self.retrieval_model_id,
                 "write_model_id": str(getattr(self, "model_id", "") or ""),
                 "vec_rows": coverage["covered"] if known else None,
@@ -773,21 +944,21 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
         Denominator: a primary vector per effective row in CANDIDATE_LAYERS,
         plus a gloss vector per such row that declares one. Covered: those
         passing ``usable_vector`` for the active retrieval ``serving_model()``
-        (same predicate as ``_rank_middle``). Returns typed ``UNKNOWN`` if the
+        (same predicate as ``_rank_middle``). Returns typed ``CONFLICT`` when
+        local dimension metadata conflicts and typed ``UNKNOWN`` if the
         expected retrieval model or dimension cannot be determined.
         """
         serving = self.serving_model()
         as_of = time.time()
+        if serving.is_conflict:
+            return {"status": CoverageStatus.CONFLICT, "reason": "CONFLICTING_DIMENSION",
+                    "model_id": serving.model_id, "dimension": None,
+                    "as_of": as_of, "effective_rows": None, "targets": None,
+                    "covered": None, "missing": None}
         if not serving.is_known:
-            _, conflict = _local_dimension_metadata(self.embedder)
-            if not serving.model_id:
-                reason = "NO_SERVING_MODEL"
-            elif conflict:
-                reason = "CONFLICTING_DIMENSION"
-            else:
-                reason = "UNKNOWN_DIMENSION"
+            reason = "NO_SERVING_MODEL" if not serving.model_id else "UNKNOWN_DIMENSION"
             return {"status": CoverageStatus.UNKNOWN, "reason": reason,
-                    "model_id": serving.model_id, "dimension": serving.dimension,
+                    "model_id": serving.model_id, "dimension": None,
                     "as_of": as_of, "effective_rows": None, "targets": None,
                     "covered": None, "missing": None}
 
@@ -874,9 +1045,10 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
             raise ValueError("batch_size and max_passes must be positive, limit nonnegative")
         busy = max(0.0, min(1.0, busy_timeout_seconds))
         serving = self.serving_model()
-        _, dim_conflict = _local_dimension_metadata(self.embedder)
-        if not serving.is_known and (
-            not serving.model_id or self.write_embedder is not self.embedder or dim_conflict
+        if serving.is_conflict or (
+            not serving.is_known and (
+                not serving.model_id or self.write_embedder is not self.embedder
+            )
         ):
             stats["coverage"] = self.vector_coverage(timeout=busy)
             return 0
@@ -893,7 +1065,7 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
                     raise
                 coverage = None
             stats["coverage"] = coverage
-            known = bool(coverage) and coverage.get("status") != CoverageStatus.UNKNOWN
+            known = bool(coverage) and coverage.get("status") == CoverageStatus.KNOWN
             stats["remaining"] = coverage["missing"] if known else None
             stats["finished"] = known and coverage["missing"] == 0
             if (stats["finished"] or not known or state["locked"] or
@@ -1179,6 +1351,8 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
 
         by_id = {r["rowid"]: r for r in candidates}
         serving = self.serving_model()
+        if serving.is_conflict or not serving.model_id:
+            return len(candidates)
         with closing(sqlite3.connect(self.path, timeout=.1)) as db:
             rows = db.execute("SELECT m.rowid,m.layer,m.value,f.body,v.model_id,v.content_sha,v.vec "
                               "FROM adr001_memory m "
@@ -1288,9 +1462,13 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
                                     ",".join("?" for _ in ids) + ")", list(ids))}
         semantic = []
         if self.embedder and not isinstance(self.embedder, EndpointEmbedder) and (vectors or gloss_vectors):
-            q_raw = _embed_kind(self.embedder, query, "query")
-            serving = self._observe_dimension_if_needed(self.embedder, q_raw)
-            q_parsed = _parse_usable_vector((serving.model_id, None, q_raw), serving)
+            serving = self.serving_model()
+            if not serving.is_conflict and serving.model_id:
+                q_raw = _embed_kind(self.embedder, query, "query")
+                serving = self._observe_dimension_if_needed(self.embedder, q_raw)
+                q_parsed = _parse_usable_vector((serving.model_id, None, q_raw), serving)
+            else:
+                q_parsed = None
             if q_parsed is not None:
                 q, qnorm = q_parsed
                 scores = {}
