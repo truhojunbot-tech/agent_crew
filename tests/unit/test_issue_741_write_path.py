@@ -1,8 +1,9 @@
-"""Producer write paths embed without an injected embedder (#741, PR #1166 r1).
+"""No vector work on any write path (#741, PR #1166 r2).
 
-The rollout is local ONNX only: no endpoint. Every producer must then write
-vectors through the process's one local session, and lifecycle transitions
-(compare_and_set) must re-embed the row they rewrote.
+Every write API — put, put_many, put_many_shadow (incl. its _append_revision
+revisions), compare_and_set and result capture — costs exactly what it costs
+on main: zero embedder calls, no extra SQLite connection, no vector rows.
+Vectors for those rows come from the incremental backfill.
 """
 import json
 import sqlite3
@@ -12,19 +13,21 @@ import pytest
 from agent_crew import memory_hybrid
 from agent_crew import procedural_lifecycle as pl
 from agent_crew import procedural_memory as pm
-from agent_crew.memory_capture import capture_result_best_effort
+from agent_crew.memory_capture import capture_result_best_effort, capture_task_outcome
 from agent_crew.memory_hybrid import HybridMemoryStorage
-from agent_crew.memory_runtime import MemoryRecord, MemoryScope
+from agent_crew.memory_runtime import MemoryRecord, MemoryScope, SQLiteMemoryStorage
 from agent_crew.protocol import TaskRequest
 from agent_crew.queue import TaskQueue
 
 T0 = 1_800_000_000.0
 COORD = pl.Approver("coord-a", pl.ROLE_PROJECT_COORDINATOR, "proj-a", authenticated=True)
 TWO = [{"kind": "task", "ref": "t-1"}, {"kind": "pr", "ref": "pr-2"}]
+WRITE_APIS = ("put", "put_many", "put_many_shadow", "compare_and_set",
+              "_append_revision", "writer", "put_if_absent")
 
 
 class FakeOnnx:
-    """Stands in for OnnxMiniLMEmbedder; counts model loads."""
+    """Stands in for OnnxMiniLMEmbedder; counts model loads and calls."""
     loads = 0
     fail = False
 
@@ -61,6 +64,23 @@ def onnx_only_env(tmp_path, monkeypatch):
     return fake
 
 
+class CountingEmbedder:
+    model_id = "count-v1"
+
+    def __init__(self):
+        self.calls = 0
+
+    def __call__(self, text):
+        self.calls += 1
+        return [1.0, 0.5]
+
+
+def _vec_total(path):
+    with sqlite3.connect(path) as db:
+        return (db.execute("SELECT count(*) FROM adr001_vec").fetchone()[0] +
+                db.execute("SELECT count(*) FROM adr001_vec_gloss").fetchone()[0])
+
+
 def _covered(path, model_id):
     with sqlite3.connect(path) as db:
         return db.execute("SELECT m.key FROM adr001_memory m JOIN adr001_vec v "
@@ -68,13 +88,82 @@ def _covered(path, model_id):
                           (model_id,)).fetchall()
 
 
-def _result():
-    return type("Result", (), {"status": "completed", "summary": "done",
+def _result(summary="done"):
+    return type("Result", (), {"status": "completed", "summary": summary,
                                "verdict": None, "pr_number": None})()
 
 
-def test_onnx_only_result_capture_embeds_at_write_with_one_model_load(
-        tmp_path, monkeypatch, onnx_only_env):
+@pytest.mark.parametrize("name", WRITE_APIS)
+def test_hybrid_store_inherits_every_write_api_from_main(name):
+    """Not overridden at all: a hybrid write runs main's code, nothing more."""
+    assert getattr(HybridMemoryStorage, name) is getattr(SQLiteMemoryStorage, name)
+
+
+def test_every_write_api_makes_zero_embed_calls(tmp_path):
+    embedder = CountingEmbedder()
+    store = HybridMemoryStorage(str(tmp_path / "m.db"), embedder=embedder)
+    scope = MemoryScope(project="p")
+    store.put(MemoryRecord("decision", "d1", {"text": "alpha", "gloss_en": "g"}, scope))
+    store.put(MemoryRecord("decision", "d1", {"text": "alpha2"}, scope, version=2))
+    store.put_many([MemoryRecord("decision", f"k{i}", {"text": f"t{i}"}, scope)
+                    for i in range(3)])
+    store.put_many_shadow([MemoryRecord("episodic", "task:s", {"text": "one"}, scope)])
+    store.put_many_shadow([MemoryRecord("episodic", "task:s", {"text": "two"}, scope)])
+    assert store.compare_and_set([(MemoryRecord("decision", "k0", {"text": "t0b"}, scope,
+                                                version=2), 1)]) is True
+    assert embedder.calls == 0
+    assert _vec_total(store.path) == 0
+
+
+def test_hybrid_write_opens_no_more_connections_than_main(tmp_path, monkeypatch):
+    plain = SQLiteMemoryStorage(str(tmp_path / "plain.db"))
+    hybrid = HybridMemoryStorage(str(tmp_path / "hybrid.db"), embedder=CountingEmbedder())
+    real_connect = sqlite3.connect
+    opened = []
+
+    def counting_connect(*args, **kwargs):
+        opened.append(args[0] if args else kwargs.get("database"))
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", counting_connect)
+    counts = []
+    for store in (plain, hybrid):
+        opened.clear()
+        scope = MemoryScope(project="p")
+        store.put_many_shadow([MemoryRecord("episodic", "task:c", {"text": "v1"}, scope)])
+        store.put_many_shadow([MemoryRecord("episodic", "task:c", {"text": "v2"}, scope)])
+        store.put(MemoryRecord("decision", "d", {"text": "x"}, scope))
+        counts.append(len(opened))
+    assert counts[0] == counts[1]
+
+
+def test_revised_task_outcome_embeds_nothing_then_backfills_new_key(tmp_path):
+    """The real producer: capture_task_outcome -> put_many_shadow ->
+    _append_revision writes <key>@v<n>-<uuid> and supersedes the old row."""
+    embedder = CountingEmbedder()
+    store = HybridMemoryStorage(str(tmp_path / "m.db"), embedder=embedder)
+    first = capture_task_outcome(store, project="agent_crew", repo="r", task_id="t-rev",
+                                 status="failed", summary="first attempt")
+    assert first and embedder.calls == 0
+    assert store.backfill_vectors() == len(_covered(store.path, "count-v1")) > 0
+    calls_after_first = embedder.calls
+    capture_task_outcome(store, project="agent_crew", repo="r", task_id="t-rev",
+                         status="completed", summary="second attempt")
+    assert embedder.calls == calls_after_first
+    with sqlite3.connect(store.path) as db:
+        revised = [key for (key,) in db.execute(
+            "SELECT key FROM adr001_memory WHERE key LIKE '%@v%' AND superseded_by IS NULL")]
+        superseded = [key for (key,) in db.execute(
+            "SELECT key FROM adr001_memory WHERE superseded_by IS NOT NULL")]
+    assert revised and superseded
+    assert store.backfill_vectors() == len(revised)
+    covered = {key for (key,) in _covered(store.path, "count-v1")}
+    assert set(revised) <= covered
+    assert not set(superseded) & covered
+    assert store.backfill_vectors() == 0
+
+
+def test_onnx_only_result_capture_embeds_nothing(tmp_path, monkeypatch, onnx_only_env):
     path = str(tmp_path / "memory.db")
     HybridMemoryStorage(path)  # the provisioned live store
     monkeypatch.setenv("AGENT_CREW_SHADOW_MEMORY_DB", path)
@@ -83,23 +172,20 @@ def test_onnx_only_result_capture_embeds_at_write_with_one_model_load(
     for task_id in ("onnx-a", "onnx-b"):
         queue.enqueue(TaskRequest(task_id=task_id, task_type="implement",
                                   description="capture", project="agent_crew", context={}))
-    loads_before = onnx_only_env.loads
+    session = memory_hybrid.configured_embedder()
     capture_result_best_effort(task_db, "onnx-a", _result())
     capture_result_best_effort(task_db, "onnx-b", _result())
-    keys = {key for (key,) in _covered(path, "e5-small-fixture")}
-    assert any("onnx-a" in key for key in keys) and any("onnx-b" in key for key in keys)
-    # One session per process, shared by every capture, not one per capture.
-    assert onnx_only_env.loads - loads_before <= 1
-
-
-def test_onnx_only_store_writes_and_retrieves_with_the_same_session(
-        tmp_path, onnx_only_env):
-    store = HybridMemoryStorage(str(tmp_path / "memory.db"))
-    assert store.write_embedder is store.embedder is not None
-    assert store.model_id == store.retrieval_model_id == "e5-small-fixture"
-    store.put(MemoryRecord("decision", "d1", {"text": "alpha"}, MemoryScope(project="p")))
-    assert _covered(store.path, "e5-small-fixture") == [("d1",)]
+    assert session.calls == []
+    with sqlite3.connect(path) as db:
+        keys = [k for (k,) in db.execute("SELECT key FROM adr001_memory")]
+    assert any("onnx-a" in k for k in keys) and any("onnx-b" in k for k in keys)
+    assert _vec_total(path) == 0
+    # The incremental backfill covers them with the same process session.
+    store = HybridMemoryStorage(path)
+    assert store.write_embedder is store.embedder is session
+    assert store.backfill_vectors() > 0
     assert store.remaining_vector_count() == 0
+    assert onnx_only_env.loads == 1
 
 
 def test_unset_env_still_embeds_nothing(tmp_path, monkeypatch):
@@ -164,27 +250,30 @@ def _served_middle(store, query="precondition"):
     return {r["key"] for r in ranked["head"] + ranked["middle"]}, ranked
 
 
-def test_lifecycle_promote_and_supersede_embed_after_commit(tmp_path, writers, onnx_only_env):
+def test_lifecycle_transitions_embed_nothing_backfill_covers_them(tmp_path, writers,
+                                                                  onnx_only_env):
     store = HybridMemoryStorage(str(tmp_path / "memory.db"))
     old = _create(store, "evt-old")
     assert pl.promote_candidate(store.writer("pl-proj-a"), project="proj-a",
                                 candidate_id=old.candidate_id, approver=COORD, now=T0).ok
-    # Promotion rewrote `value`: the trigger dropped the candidate vector and
-    # compare_and_set must embed the now-active row.
+    assert store.write_embedder.calls == []
+    assert store.backfill_vectors() == 1
     rowid, model, digest, _ = _vec_row(store.path, old.key)
-    assert model == "e5-small-fixture" and digest
     with sqlite3.connect(store.path) as db:
         layer, value, body = db.execute(
             "SELECT m.layer,m.value,f.body FROM adr001_memory m JOIN adr001_fts f "
             "ON f.rowid=m.rowid WHERE m.rowid=?", (rowid,)).fetchone()
     primary, _gloss = memory_hybrid._vector_text(layer, value, body)
+    assert model == "e5-small-fixture"
     assert digest == memory_hybrid._content_sha(primary, store.write_embedder, "passage")
-    assert store.remaining_vector_count() == 0
 
     new = _create(store, "evt-new", supersedes=old.candidate_id)
+    calls = len(store.write_embedder.calls)
     assert pl.promote_candidate(store.writer("pl-proj-a"), project="proj-a",
                                 candidate_id=new.candidate_id, approver=COORD,
                                 now=T0 + 60).ok
+    assert len(store.write_embedder.calls) == calls
+    assert store.backfill_vectors() == 1
     assert _vec_row(store.path, new.key)[1] == "e5-small-fixture"
     # The deprecated row is no longer effective: no vector, never served.
     assert _vec_row(store.path, old.key)[1:] == (None, None, None)
@@ -194,7 +283,7 @@ def test_lifecycle_promote_and_supersede_embed_after_commit(tmp_path, writers, o
     assert store.remaining_vector_count() == 0
 
 
-def test_lifecycle_embed_failure_keeps_the_transition(tmp_path, writers, onnx_only_env):
+def test_embed_failure_never_touches_the_transition(tmp_path, writers, onnx_only_env):
     store = HybridMemoryStorage(str(tmp_path / "memory.db"))
     out = _create(store, "evt-1")
     onnx_only_env.fail = True
@@ -203,17 +292,9 @@ def test_lifecycle_embed_failure_keeps_the_transition(tmp_path, writers, onnx_on
     assert promoted.ok
     row = pl.candidate(store, project="proj-a", candidate_id=out.candidate_id, reviewer=COORD)
     assert row.status == pm.ACTIVE and row.version == 2
-    assert _vec_row(store.path, out.key)[1] is None
+    assert store.backfill_vectors() == 0
+    assert store.last_backfill_stats["failed"] == 1
     assert store.remaining_vector_count() == 1
     onnx_only_env.fail = False
     assert store.backfill_vectors() == 1
     assert _vec_row(store.path, out.key)[1] == "e5-small-fixture"
-
-
-def test_failed_compare_and_set_embeds_nothing(tmp_path, writers, onnx_only_env):
-    store = HybridMemoryStorage(str(tmp_path / "memory.db"))
-    store.put(MemoryRecord("decision", "d", {"text": "v1"}, MemoryScope(project="p")))
-    calls = len(store.write_embedder.calls)
-    stale = MemoryRecord("decision", "d", {"text": "v2"}, MemoryScope(project="p"), version=2)
-    assert store.compare_and_set([(stale, 99)]) is False
-    assert len(store.write_embedder.calls) == calls
