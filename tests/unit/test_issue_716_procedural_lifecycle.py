@@ -290,10 +290,12 @@ def test_legacy_owner_principles_are_still_served(store, monkeypatch):
     assert "owner_principle:legacy" in live_keys(store, monkeypatch)
 
 
-def test_expired_active_procedure_is_not_served(store):
+def test_expired_active_procedure_is_not_served(store, monkeypatch):
     out = create(store, scope={"repos": ["r"]})
+    # The adoption time is the lifecycle's clock (#716), so replay it there.
+    monkeypatch.setattr(pl, "_clock", lambda: 1.0)  # 180-day TTL ended long ago
     pl.promote_candidate(W(store, "proj-a"), project="proj-a", candidate_id=out.candidate_id,
-                         approver=COORD, now=1.0)  # 180-day TTL ended long ago
+                         approver=COORD)
     assert out.key not in served_keys(store)
     assert pl.active_procedures(store, project="proj-a") == []
 

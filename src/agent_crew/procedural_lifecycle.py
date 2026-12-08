@@ -30,13 +30,19 @@ from typing import Optional
 
 from . import procedural_memory as pm
 from .memory_runtime import (
-    PROCEDURE_CANDIDATE_KIND, MemoryRecord, MemoryScope, MemoryWriter, SQLiteMemoryStorage,
-    procedural_row_servable, servable_procedure,
+    PROCEDURE_CANDIDATE_KIND, RECEIPT_MISSING, MemoryRecord, MemoryScope, MemoryWriter,
+    SQLiteMemoryStorage, procedural_row_servable, procedure_hold_reason, servable_procedure,
 )
 
 CONTRACT_VERSION = "agent_crew.procedural_lifecycle/v1"
+RECEIPT_CONTRACT = "agent_crew.adoption_receipt/v1"
 KEY_PREFIX = "procedure:"
 LAYER = "procedural"
+
+#: The lifecycle's own clock for the candidate -> active transition (#716).
+#: ⛔Not a parameter of any public function: a production caller cannot supply
+#:   the adoption time. Replay tests monkeypatch this attribute; nothing else may.
+_clock = time.time
 
 # ── approver contract ─────────────────────────────────────────────────
 ROLE_PROJECT_COORDINATOR = "project_coordinator"
@@ -108,6 +114,7 @@ class TransitionOutcome:
     missing_evidence: list = field(default_factory=list)
     superseded: str = ""
     reasons: list = field(default_factory=list)
+    receipt: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -341,6 +348,7 @@ def create_at_decision(writer: MemoryWriter, *, project: str, source_event_id: s
         "source_event_id": source_event_id,
         "project": project,
         "origin": origin,
+        "proposed_by": writer.writer_id,
         "decision_ref": decision_ref,
         "source_ref": source_ref,
         "evidence": [asdict(e) for e in ev],
@@ -407,6 +415,11 @@ def promote_candidate(writer: MemoryWriter, *, project: str, candidate_id: str, 
 
     ``additional_evidence`` is how a held candidate is rechecked: the evidence
     the hold said was missing is supplied here and validated with the rest.
+
+    ⛔The transition time is the lifecycle's own clock (`_clock`), never the
+      caller's. ``now`` only checks existing procedures' expiry during
+      validation; it reaches no stored field. The transition writes one
+      append-only adoption receipt (see `adoption_receipt`).
     """
     storage = _require_writer(writer).storage
     row, refused = _guard(storage, ACTION_PROMOTE, project, fleet, candidate_id, approver)
@@ -417,6 +430,10 @@ def promote_candidate(writer: MemoryWriter, *, project: str, candidate_id: str, 
     if not (pm.can_transition(status, pm.VALIDATED) and pm.can_transition(pm.VALIDATED, pm.ACTIVE)):
         return _refuse(ACTION_PROMOTE, project, candidate_id,
                        [f"cannot promote from {status}"], row, approver.identity)
+    if lifecycle.get("adoption_receipt") is not None:
+        return _refuse(ACTION_PROMOTE, project, candidate_id,
+                       ["adoption receipt already recorded; receipts are append-only"],
+                       row, approver.identity)
     reasons = []
     for name in ("decision_ref", "source_ref", "source_event_id"):
         if not str(lifecycle.get(name) or "").strip():
@@ -446,10 +463,16 @@ def promote_candidate(writer: MemoryWriter, *, project: str, candidate_id: str, 
     if reasons:
         return _refuse(ACTION_PROMOTE, project, candidate_id, reasons, row, approver.identity)
 
-    t = now or time.time()
+    t = _clock()
     procedure = pm.promote(
         lesson, approved_by=approver.identity, validation=validation,
         supersedes=(target.lifecycle["procedure"]["procedure_id"] if target else ""), now=t)
+    receipt = {"contract": RECEIPT_CONTRACT, "proposal_id": candidate_id,
+               "procedure_id": procedure.procedure_id,
+               "approver": approver.identity, "approver_role": approver.role,
+               "proposer": str(lifecycle.get("proposed_by") or ""),
+               "adopted_at": t, "version": row.version + 1,
+               "procedure_version": procedure.version}
     lifecycle.update({
         "status": pm.ACTIVE,
         "evidence": [asdict(e) for e in lesson.evidence],
@@ -457,6 +480,7 @@ def promote_candidate(writer: MemoryWriter, *, project: str, candidate_id: str, 
         "disposition": {"action": ACTION_PROMOTE, "by": approver.identity,
                         "role": approver.role, "at": t, "reason": ""},
         "procedure": procedure.to_dict(),
+        "adoption_receipt": receipt,
     })
     _history(lifecycle, {"at": t, "action": ACTION_PROMOTE, "from": status,
                          "to": pm.VALIDATED, "by": approver.identity, "reason": ""})
@@ -486,7 +510,8 @@ def promote_candidate(writer: MemoryWriter, *, project: str, candidate_id: str, 
     return _outcome(ACTION_PROMOTE, project, candidate_id, ok=True, from_status=status,
                     to_status=pm.ACTIVE, version=row.version + 1, at=t,
                     by=approver.identity, due_at=row.due_at,
-                    superseded=target.candidate_id if target else "")
+                    superseded=target.candidate_id if target else "",
+                    receipt=copy.deepcopy(receipt))
 
 
 def reject_candidate(writer: MemoryWriter, *, project: str, candidate_id: str, approver: Approver,
@@ -622,3 +647,41 @@ def active_procedures(storage, *, project: str, fleet: str = "") -> list:
     """
     return [p for r in active_rows(storage, project=project, fleet=fleet)
             for p in [_servable(r)] if p is not None]
+
+
+def adoption_receipt(storage, *, project: str, candidate_id: str,
+                     fleet: str = "") -> Optional[dict]:
+    """The adoption receipt the lifecycle wrote when this candidate became active.
+
+    ``candidate_id`` may also be the receipt's ``procedure_id``. Returns None
+    for a row that was never promoted, or a promoted row written before
+    receipts existed (served as `RECEIPT_MISSING`, never given a guessed time).
+    A deprecated procedure keeps the receipt of its own adoption.
+    """
+    ident = str(candidate_id or "").removeprefix(KEY_PREFIX)
+    if not ident:
+        return None
+    row = _load(storage, project, fleet, ident)
+    rows = [row] if row is not None else [
+        r for r in _rows(storage, project, fleet)
+        if (r.lifecycle.get("adoption_receipt") or {}).get("procedure_id") == ident]
+    for r in rows:
+        receipt = r.lifecycle.get("adoption_receipt")
+        if isinstance(receipt, dict):
+            return copy.deepcopy(receipt)
+    return None
+
+
+def held_out_rows(storage, *, project: str, fleet: str = "") -> list:
+    """``(row, reason)`` for rows that claim active but validated serving holds out.
+
+    A promoted row without its adoption receipt is here as `RECEIPT_MISSING`.
+    """
+    out = []
+    for r in _rows(storage, project, fleet):
+        if r.status != pm.ACTIVE:
+            continue
+        reason = procedure_hold_reason(r.value)
+        if reason:
+            out.append((r, reason))
+    return out

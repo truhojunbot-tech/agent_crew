@@ -62,6 +62,33 @@ class MemoryRecord:
 #: docs/procedural_lifecycle_contract.md and procedural_lifecycle.py.
 PROCEDURE_CANDIDATE_KIND = "procedure_candidate"
 
+#: #716 typed reason an active lifecycle row is held out of validated serving:
+#: it carries no lifecycle-owned adoption receipt. Such a row is never served
+#: and never given a guessed adoption time.
+RECEIPT_MISSING = "RECEIPT_MISSING"
+
+
+class ProcedureHeldOut(ValueError):
+    """An active lifecycle row that validated serving holds out, with a typed reason."""
+
+    def __init__(self, reason: str, detail: str = ""):
+        super().__init__(f"{reason}: {detail}" if detail else reason)
+        self.reason = reason
+
+
+def _check_adoption_receipt(lifecycle: dict, procedure) -> None:
+    """Raise `ProcedureHeldOut(RECEIPT_MISSING)` unless the row has its own receipt."""
+    receipt = lifecycle.get("adoption_receipt")
+    if not isinstance(receipt, dict):
+        raise ProcedureHeldOut(RECEIPT_MISSING, "no adoption receipt")
+    adopted_at = receipt.get("adopted_at")
+    if (receipt.get("proposal_id") != lifecycle.get("candidate_id")
+            or receipt.get("procedure_id") != procedure.procedure_id
+            or not isinstance(receipt.get("approver"), str) or not receipt["approver"]
+            or isinstance(adopted_at, bool) or not isinstance(adopted_at, (int, float))
+            or not 0 < adopted_at < _PROCEDURE_MAX_EXPIRES):
+        raise ProcedureHeldOut(RECEIPT_MISSING, "adoption receipt does not match the row")
+
 
 def servable_procedure(value: dict, now: Optional[float] = None):
     """The validated active `Procedure` held by a lifecycle row, or raise (#716).
@@ -69,7 +96,9 @@ def servable_procedure(value: dict, now: Optional[float] = None):
     The single authority on whether a stored procedure may be served: the
     lifecycle status and procedure state are active, the procedure passes
     :func:`procedural_memory.procedure_from_stored` (every field, nested scope,
-    types) and its expiry is still ahead. ``procedural_lifecycle`` builds its
+    types), its expiry is still ahead and the row carries the adoption receipt
+    the lifecycle wrote at promotion (else `ProcedureHeldOut(RECEIPT_MISSING)`,
+    #716 — never backfilled with a guessed time). ``procedural_lifecycle`` builds its
     public view from this, and every Python read path filters with it.
     """
     if not isinstance(value, dict):
@@ -82,7 +111,23 @@ def servable_procedure(value: dict, now: Optional[float] = None):
         raise ValueError(f"procedure state {procedure.state!r} is not active")
     if not (now or time.time()) < procedure.expires_at < _PROCEDURE_MAX_EXPIRES:
         raise ValueError("procedure expiry is not ahead")
+    _check_adoption_receipt(lifecycle, procedure)
     return procedure
+
+
+def procedure_hold_reason(value: dict) -> str:
+    """Why validated serving holds this row out: ``""`` if served, else a reason code.
+
+    ``RECEIPT_MISSING`` for an otherwise valid active row without its adoption
+    receipt (#716); ``UNSERVABLE`` for anything else. Never raises.
+    """
+    try:
+        servable_procedure(value)
+    except ProcedureHeldOut as exc:
+        return exc.reason
+    except Exception:  # noqa: BLE001 - stored data must never break a reader
+        return "UNSERVABLE"
+    return ""
 
 
 #: (key, value digest) of rows already reported unservable, so one bad row
@@ -151,6 +196,7 @@ def procedural_servable_sql(alias: str = "") -> str:
             f"json_type({v},'$.lifecycle') IS 'object' "
             f"AND json_extract({v},'$.lifecycle.status') IS '{_PROCEDURE_ACTIVE}' "
             f"AND json_type({v},'$.lifecycle.procedure') IS 'object' "
+            f"AND json_type({v},'$.lifecycle.adoption_receipt') IS 'object' "
             f"AND json_extract({v},'$.lifecycle.procedure.state') IS '{_PROCEDURE_ACTIVE}' "
             f"AND json_type({v},'$.lifecycle.procedure.procedure_id') IS 'text' "
             f"AND json_extract({v},'$.lifecycle.procedure.procedure_id') <> '' "

@@ -34,6 +34,7 @@ as evidence. They are not copied.
     "source_event_id": "...",            // stable source identity (idempotency key)
     "project": "...",                     // project scope (also in row scope)
     "origin": "project_procedure" | "owner_principle",
+    "proposed_by": "<writer id>",         // the MemoryWriter that created the candidate
     "decision_ref": "...",                // originating decision reference
     "source_ref": "...",                  // originating source reference
     "evidence": [{"kind","ref","uri","excerpt"}],   // procedural_memory.Evidence
@@ -48,6 +49,12 @@ as evidence. They are not copied.
     "supersedes": "<candidate_id>" | "",
     "superseded_by": "<candidate_id>" | "",
     "procedure": null | { /* procedural_memory.Procedure.to_dict() */ },
+    "adoption_receipt": absent | {        // written once at candidate -> active (#716)
+      "contract": "agent_crew.adoption_receipt/v1",
+      "proposal_id": "<candidate_id>", "procedure_id": "proc-...",
+      "approver", "approver_role", "proposer",
+      "adopted_at": 0.0,                  // the lifecycle's own clock, never the caller's
+      "version", "procedure_version"},
     "history": [{"at","action","from","to","by","reason", ...}]  // append-only
   }
 }
@@ -66,6 +73,19 @@ as evidence. They are not copied.
 | disposition / approver / time | `lifecycle.disposition` plus a `history[]` entry |
 | supersession | `lifecycle.supersedes` / `lifecycle.superseded_by`, with the old row `deprecated_procedure` |
 | missing-evidence refs | `lifecycle.missing_evidence` |
+| adoption receipt (proposal, approver, proposer, time, version) | `lifecycle.adoption_receipt`, read with `adoption_receipt(storage, project, candidate_id)` |
+
+### Adoption receipt (#716, athena#878)
+
+- `promote_candidate` writes the receipt in the same compare-and-set as the
+  transition. Its time is `procedural_lifecycle._clock()` (the lifecycle's own
+  clock). The caller's `now=` only checks existing procedures' expiry during
+  validation; no stored field carries it. No public parameter sets the time:
+  replay tests monkeypatch `_clock`, production code cannot reach it.
+- Append-only: a row that already has a receipt is never promoted again, and
+  supersession copies the old row's receipt unchanged into its deprecated row.
+- `adoption_receipt(...)` takes a candidate id, a `procedure:` key or the
+  receipt's `procedure_id`.
 
 ## 2. Lifecycle: reuses `procedural_memory`
 
@@ -149,8 +169,12 @@ authority. A procedural row that has the lifecycle marker (`kind ==
 "active_procedure"`, the stored procedure passes the shared validator
 `procedural_memory.procedure_from_stored` (required fields, every field's
 dataclass type, a scope with exactly the `Scope` keys holding lists of text,
-well-formed evidence, no unknown fields), its `state` is active and its
-`expires_at` is still ahead. Any failure means not served; a row that claims to
+well-formed evidence, no unknown fields), its `state` is active, its
+`expires_at` is still ahead and it carries a matching `adoption_receipt`.
+An active row without one (written before #716) is held out with the typed
+reason `RECEIPT_MISSING` (`ProcedureHeldOut`, `procedure_hold_reason`,
+`procedural_lifecycle.held_out_rows`). It is never backfilled with a guessed
+time. Any failure means not served; a row that claims to
 be active but fails is logged once. Readers never raise on stored data.
 
 `procedural_servable_sql` is only a **coarse prefilter** (status, required
