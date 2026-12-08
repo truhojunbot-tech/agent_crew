@@ -19,6 +19,8 @@ from scripts import backfill_memory_vectors
 
 
 class StubEmbedder:
+    dimension = 2
+
     def __init__(self, model_id="fixture-v1", fail=False, delay=0.0):
         self.model_id = model_id
         self.fail = fail

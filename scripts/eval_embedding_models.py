@@ -21,7 +21,10 @@ from pathlib import Path
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from agent_crew.memory_hybrid import HybridMemoryStorage
+from agent_crew.memory_hybrid import (
+    HybridMemoryStorage, ServingModel, _decode_vector, _embedder_dimension,
+    _parse_usable_vector, _vector_norm, usable_vector,
+)
 from agent_crew.memory_runtime import MemoryScope
 
 EVAL_SHA256 = "0bdb218d0c8e6ba3da8202c19201fee52a9605664ebe3ea4fb1d5de92de4ac61"
@@ -240,16 +243,27 @@ def resolve_expected_keys(source: Path, case: dict) -> list[str]:
 def preembed_vectors(db_path: Path, embedder, model_id: str, batch_size: int = 128) -> dict:
     """Populate every copied row before scoring; no retrieval deadline applies."""
     with sqlite3.connect(db_path) as db:
-        rows = db.execute("SELECT m.rowid, f.body, v.model_id, v.content_sha "
+        rows = db.execute("SELECT m.rowid, f.body, v.model_id, v.content_sha, v.vec "
                           "FROM adr001_memory m JOIN adr001_fts f ON f.rowid=m.rowid "
                           "LEFT JOIN adr001_vec v ON v.rowid=m.rowid ORDER BY m.rowid").fetchall()
         total = len(rows)
         if embedder is None:
             return {"embedded": 0, "total": total}
-        missing = [(rowid, body, hashlib.sha256(body.encode()).hexdigest())
-                   for rowid, body, stored_model, stored_sha in rows
-                   if stored_model != model_id or
-                   stored_sha != hashlib.sha256(body.encode()).hexdigest()]
+        dim = _embedder_dimension(embedder)
+        if dim is None:
+            for _, _, stored_model, _, stored_vec in rows:
+                if stored_model == model_id:
+                    decoded = _decode_vector(stored_vec)
+                    if decoded is not None and _vector_norm(decoded) is not None:
+                        dim = len(decoded)
+                        break
+        serving = ServingModel(model_id=model_id, dimension=dim)
+        missing = []
+        for rowid, body, stored_model, stored_sha, stored_vec in rows:
+            digest = hashlib.sha256(body.encode()).hexdigest()
+            if not usable_vector((stored_model, stored_sha, stored_vec), serving,
+                                 expected_sha=digest):
+                missing.append((rowid, body, digest))
         # Length buckets avoid padding short passages to a long neighbor.
         missing.sort(key=lambda row: len(row[1]))
         for offset in range(0, len(missing), batch_size):
@@ -261,17 +275,29 @@ def preembed_vectors(db_path: Path, embedder, model_id: str, batch_size: int = 1
                 raise ValueError("embedder returned incomplete corpus batch")
             values = []
             for (rowid, _, digest), vector in zip(batch, vectors):
-                packed = array("f", vector)
-                if not packed or not all(math.isfinite(value) for value in packed):
+                if not serving.is_known:
+                    decoded = _decode_vector(vector)
+                    if decoded is not None and _vector_norm(decoded) is not None:
+                        serving = ServingModel(model_id=model_id, dimension=len(decoded))
+                parsed = _parse_usable_vector((model_id, digest, vector), serving,
+                                              expected_sha=digest)
+                if parsed is None:
                     raise ValueError(f"invalid embedding for rowid={rowid}")
+                packed, _ = parsed
                 values.append((rowid, model_id, digest, packed.tobytes()))
             db.executemany("INSERT INTO adr001_vec(rowid,model_id,content_sha,vec) "
                            "VALUES(?,?,?,?) ON CONFLICT(rowid) DO UPDATE SET "
                            "model_id=excluded.model_id,content_sha=excluded.content_sha,"
                            "vec=excluded.vec", values)
             db.commit()
-        embedded = db.execute("SELECT count(*) FROM adr001_vec WHERE model_id=?",
-                              (model_id,)).fetchone()[0]
+        check_rows = db.execute("SELECT f.body, v.model_id, v.content_sha, v.vec "
+                                "FROM adr001_memory m JOIN adr001_fts f ON f.rowid=m.rowid "
+                                "LEFT JOIN adr001_vec v ON v.rowid=m.rowid").fetchall()
+        embedded = sum(
+            1 for body, stored_model, stored_sha, stored_vec in check_rows
+            if usable_vector((stored_model, stored_sha, stored_vec), serving,
+                             expected_sha=hashlib.sha256(body.encode()).hexdigest())
+        )
         if embedded != total:
             raise ValueError(f"vector coverage incomplete: {embedded}/{total}")
     return {"embedded": embedded, "total": total}

@@ -61,7 +61,7 @@ def main() -> int:
                            max_passes=args.max_passes)
     wall = time.perf_counter() - started
     stats = store.last_backfill_stats
-    print(json.dumps({"model_id": store.model_id, **stats,
+    print(json.dumps({"model_id": store.retrieval_model_id, **stats,
                       "wall_s": round(wall, 2),
                       "rows_per_s": round(stats["embedded"] / wall, 2) if wall else None},
                      sort_keys=True))

@@ -3252,7 +3252,7 @@ def create_app(
                 "pending_vectors": response_state.get("pending", 0),
                 "latency_ms": 300.0, "trimmed_bytes": 0,
                 "standing_trimmed": (response_state.get("head") or {}).get("standing_trimmed", 0),
-                "model_id": _ranked_memory.model_id,
+                "model_id": _ranked_memory.retrieval_model_id,
                 "head_hash": hashlib.sha256(rendered).hexdigest(),
                 "head_bytes": len(rendered), "superseded_served": 0}
     if shadow_memory_enabled is None:

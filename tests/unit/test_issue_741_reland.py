@@ -14,6 +14,8 @@ from agent_crew.memory_runtime import MemoryRecord, MemoryScope
 
 
 class StubEmbedder:
+    dimension = 2
+
     def __init__(self, model_id="fixture-v1"):
         self.model_id = model_id
         self.calls = []
@@ -79,8 +81,11 @@ def test_vector_status_without_embedder_is_empty_model(tmp_path, monkeypatch):
     for name in ("AGENT_CREW_MEMORY_ONNX_PATH", "AGENT_CREW_MEMORY_EMBED_ENDPOINT"):
         monkeypatch.delenv(name, raising=False)
     store = HybridMemoryStorage(str(tmp_path / "m.db"))
-    assert store.vector_status()["model_id"] == ""
-    assert store.vector_status()["vec_rows"] == 0
+    status = store.vector_status()
+    assert status["model_id"] == ""
+    assert status["vec_rows"] is None
+    assert status["coverage"]["status"] == "UNKNOWN"
+    assert status["coverage"]["reason"] == "NO_SERVING_MODEL"
 
 
 def test_embedder_init_failure_is_visible(tmp_path, monkeypatch):
@@ -111,7 +116,8 @@ def test_health_exposes_vector_readback(tmp_path, monkeypatch):
     body = TestClient(app).get("/health").json()["hybrid_memory"]
     assert body["available"] is True
     assert body["model_id"] == ""
-    assert body["vec_rows"] == 0
+    assert body["vec_rows"] is None
+    assert body["coverage"]["status"] == "UNKNOWN"
 
 
 def test_writer_put_many_then_backfill_embeds(tmp_path):
@@ -172,6 +178,7 @@ def test_real_e5_is_l2_normalized_with_one_thread():
                                   os.path.join(snap, "tokenizer.json"), "multilingual-e5-small",
                                   query_prefix="query: ", passage_prefix="passage: ")
     vector = embedder.embed_kind("owner directive approval", "query")
+    assert embedder.dimension == 384
     assert vector.shape == (384,)
     assert abs(float(np.linalg.norm(vector)) - 1.0) < 1e-4
 

@@ -30,6 +30,7 @@ class FakeOnnx:
     """Stands in for OnnxMiniLMEmbedder; counts model loads and calls."""
     loads = 0
     fail = False
+    dimension = 2
 
     def __init__(self, model_path, tokenizer_path, model_id, *, query_prefix="",
                  passage_prefix=""):
@@ -66,6 +67,7 @@ def onnx_only_env(tmp_path, monkeypatch):
 
 class CountingEmbedder:
     model_id = "count-v1"
+    dimension = 2
 
     def __init__(self):
         self.calls = 0

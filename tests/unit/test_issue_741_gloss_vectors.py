@@ -13,6 +13,7 @@ from agent_crew.memory_runtime import MemoryRecord, MemoryScope
 
 class KindEmbedder:
     model_id = "e5-fixture"
+    dimension = 2
     query_prefix = "query: "
     passage_prefix = "passage: "
 

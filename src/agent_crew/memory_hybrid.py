@@ -13,7 +13,8 @@ import time
 import urllib.request
 from array import array
 from contextlib import closing
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
+from enum import Enum
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -82,9 +83,165 @@ def _embed_kind(embedder: Callable, text: str, kind: str):
     return method(text, kind) if method is not None else embedder(text)
 
 
+def _content_sha_with_prefix(text: str, prefix: str) -> str:
+    return hashlib.sha256((prefix + text).encode()).hexdigest()
+
+
 def _content_sha(text: str, embedder: Callable | None, kind: str) -> str:
     prefix = str(getattr(embedder, f"{kind}_prefix", ""))
-    return hashlib.sha256((prefix + text).encode()).hexdigest()
+    return _content_sha_with_prefix(text, prefix)
+
+
+class CoverageStatus(str, Enum):
+    """Typed status for vector coverage snapshots (#741)."""
+    KNOWN = "KNOWN"
+    UNKNOWN = "UNKNOWN"
+
+
+@dataclass(frozen=True)
+class ServingModel:
+    """Identity and expected vector shape of the active retrieval model (#741)."""
+    model_id: str
+    dimension: Optional[int]
+    passage_prefix: str = ""
+
+    @property
+    def is_known(self) -> bool:
+        return (bool(self.model_id) and isinstance(self.dimension, int) and
+                not isinstance(self.dimension, bool) and self.dimension > 0)
+
+
+_MATH_SUMPROD = getattr(math, "sumprod", None)
+
+
+def _dot(left: array, right: array) -> float:
+    if _MATH_SUMPROD is not None:
+        return _MATH_SUMPROD(left, right)
+    return sum(a * b for a, b in zip(left, right))
+
+
+def _decode_vector(vec) -> Optional[array]:
+    """Decode a stored BLOB or float sequence to float32 array, or None if invalid."""
+    if vec is None:
+        return None
+    if isinstance(vec, array):
+        if vec.typecode == "f":
+            return vec
+        try:
+            return array("f", vec)
+        except (TypeError, ValueError, OverflowError):
+            return None
+    if isinstance(vec, (bytes, bytearray, memoryview)):
+        raw = bytes(vec)
+        if not raw or len(raw) % 4 != 0:
+            return None
+        decoded = array("f")
+        decoded.frombytes(raw)
+        return decoded
+    if isinstance(vec, (str, dict)):
+        return None
+    try:
+        return array("f", vec)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _vector_norm(vec: array) -> Optional[float]:
+    """Finite positive L2 norm of a float32 array, or None if zero/NaN/inf."""
+    if not vec:
+        return None
+    total = _dot(vec, vec)
+    if not math.isfinite(total) or total <= 0.0:
+        return None
+    norm = math.sqrt(total)
+    return norm if math.isfinite(norm) and norm > 0.0 else None
+
+
+def _parse_usable_vector(row, serving_model: Optional[ServingModel],
+                         *, expected_sha: Optional[str] = None) -> Optional[tuple[array, float]]:
+    """Core predicate: return ``(array('f'), l2_norm)`` iff row is usable for serving_model."""
+    if serving_model is None or not serving_model.is_known:
+        return None
+    if isinstance(row, dict):
+        model_id = row.get("model_id")
+        content_sha = row.get("content_sha")
+        vec = row.get("vec")
+        if expected_sha is None:
+            expected_sha = row.get("expected_sha")
+    elif isinstance(row, tuple) and len(row) == 3:
+        model_id, content_sha, vec = row
+    elif isinstance(row, tuple) and len(row) == 4:
+        model_id, content_sha, vec, row_expected_sha = row
+        if expected_sha is None:
+            expected_sha = row_expected_sha
+    else:
+        return None
+    if model_id != serving_model.model_id:
+        return None
+    if expected_sha is not None and content_sha != expected_sha:
+        return None
+    decoded = _decode_vector(vec)
+    if decoded is None or len(decoded) != serving_model.dimension:
+        return None
+    norm = _vector_norm(decoded)
+    if norm is None:
+        return None
+    return decoded, norm
+
+
+def usable_vector(row, serving_model: Optional[ServingModel],
+                  *, expected_sha: Optional[str] = None) -> bool:
+    """Single contract for every adr001_vec / adr001_vec_gloss writer, coverage and ranking (#741).
+
+    True iff:
+    - serving_model has a known non-empty retrieval model_id and positive int dimension,
+    - row model_id == serving_model.model_id,
+    - row content_sha == expected_sha (when expected_sha is provided),
+    - row vec is NOT NULL and decodes cleanly to float32 of length == serving_model.dimension,
+    - all components are finite (no NaN / +/-inf),
+    - L2 norm is finite and strictly > 0.
+    """
+    return _parse_usable_vector(row, serving_model, expected_sha=expected_sha) is not None
+
+
+def _onnx_output_dimension(session) -> Optional[int]:
+    """Read static output embedding dimension from an ONNX session without inference."""
+    get_outputs = getattr(session, "get_outputs", None)
+    if get_outputs is None:
+        return None
+    outputs = get_outputs() or []
+    if not outputs:
+        return None
+    shape = getattr(outputs[0], "shape", None)
+    if not shape:
+        return None
+    last = shape[-1]
+    if isinstance(last, int) and not isinstance(last, bool) and last > 0:
+        return last
+    return None
+
+
+def _embedder_dimension(embedder) -> Optional[int]:
+    """Return declared positive integer embedding dimension for an embedder, or None."""
+    if embedder is None:
+        return None
+    for attr in ("dimension", "embedding_dim", "dim"):
+        val = getattr(embedder, attr, None)
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            return val
+    return None
+
+
+def configured_embed_dimension() -> Optional[int]:
+    """Optional positive integer dimension from AGENT_CREW_MEMORY_EMBED_DIM."""
+    raw = os.getenv("AGENT_CREW_MEMORY_EMBED_DIM", "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        return None
+    return value if value > 0 else None
 
 
 _FTS_AI_SQL = ("CREATE TRIGGER IF NOT EXISTS adr001_fts_ai AFTER INSERT ON "
@@ -320,6 +477,7 @@ class OnnxMiniLMEmbedder:
         self.session = ort.InferenceSession(model_path, sess_options=onnx_session_options(ort),
                                             providers=["CPUExecutionProvider"])
         self.tokenizer = Tokenizer.from_file(tokenizer_path)
+        self.dimension = _onnx_output_dimension(self.session) or configured_embed_dimension()
 
     def __call__(self, text: str):
         return self.embed_kind(text, "passage")
@@ -385,12 +543,15 @@ class EndpointEmbedder:
     """Embed through an explicitly configured serving endpoint."""
 
     def __init__(self, endpoint: str, model_id: str, timeout_seconds: float = 30.0,
-                 *, query_prefix: str = "", passage_prefix: str = ""):
+                 *, query_prefix: str = "", passage_prefix: str = "",
+                 dimension: Optional[int] = None):
         self.endpoint = endpoint
         self.model_id = model_id
         self.timeout_seconds = timeout_seconds
         self.query_prefix = query_prefix
         self.passage_prefix = passage_prefix
+        self.dimension = (dimension if isinstance(dimension, int) and not isinstance(dimension, bool)
+                          and dimension > 0 else None)
 
     def __call__(self, text: str):
         return self.embed_kind(text, "passage")
@@ -422,7 +583,8 @@ def configured_write_embedder():
         return None
     return EndpointEmbedder(endpoint, model_id,
                             query_prefix=os.getenv("AGENT_CREW_MEMORY_QUERY_PREFIX", ""),
-                            passage_prefix=os.getenv("AGENT_CREW_MEMORY_PASSAGE_PREFIX", ""))
+                            passage_prefix=os.getenv("AGENT_CREW_MEMORY_PASSAGE_PREFIX", ""),
+                            dimension=configured_embed_dimension())
 
 
 class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
@@ -437,14 +599,57 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
         self.embedder = embedder if embedder is not None else configured_embedder()
         self.model_id = str(getattr(self.write_embedder or self.embedder,
                                     "model_id", ""))
-        self.retrieval_model_id = str(getattr(self.embedder, "model_id", ""))
+        self._retrieval_model_id_override: Optional[str] = None
+        self._observed_embedder: object = None
+        self._observed_model_id: str = ""
+        self._observed_dimension: Optional[int] = None
         self.last_backfill_stats = {"failed": 0, "remaining": None}
         self.fallback_count = 0
         self.budget_retry_count = 0
         self.lazy_embed_skipped_locked = 0
-        self.lazy_embed_stats = {"embedded": 0, "skipped_stale": 0, "skipped_locked": 0}
+        self.lazy_embed_stats = {"embedded": 0, "skipped_stale": 0, "skipped_locked": 0,
+                                 "skipped_unusable": 0}
         self._fallback_lock = threading.Lock()
         self.last_retrieval_mode = "lexical_only"
+
+    @property
+    def retrieval_model_id(self) -> str:
+        override = getattr(self, "_retrieval_model_id_override", None)
+        if override is not None:
+            return override
+        return str(getattr(self.embedder, "model_id", "") or "")
+
+    @retrieval_model_id.setter
+    def retrieval_model_id(self, value: str) -> None:
+        self._retrieval_model_id_override = str(value or "")
+
+    def serving_model(self) -> ServingModel:
+        """The active retrieval model's identity and expected vector dimension (#741)."""
+        embedder = self.embedder
+        model_id = self.retrieval_model_id
+        if embedder is None or not model_id:
+            return ServingModel(model_id=model_id, dimension=None, passage_prefix="")
+        prefix = str(getattr(embedder, "passage_prefix", "") or "")
+        dim = _embedder_dimension(embedder)
+        if dim is None:
+            dim = configured_embed_dimension()
+        if (dim is None and getattr(self, "_observed_embedder", None) is embedder and
+                getattr(self, "_observed_model_id", None) == model_id):
+            dim = getattr(self, "_observed_dimension", None)
+        return ServingModel(model_id=model_id, dimension=dim, passage_prefix=prefix)
+
+    def _observe_dimension_if_needed(self, embedder: Callable | None, raw_vec) -> ServingModel:
+        """Record dimension from self.embedder's first valid output when undeclared."""
+        serving = self.serving_model()
+        if serving.dimension is not None or embedder is not self.embedder or not serving.model_id:
+            return serving
+        decoded = _decode_vector(raw_vec)
+        if decoded is None or not decoded or _vector_norm(decoded) is None:
+            return serving
+        self._observed_embedder = embedder
+        self._observed_model_id = serving.model_id
+        self._observed_dimension = len(decoded)
+        return self.serving_model()
 
     def _record_fallback(self, marker: Optional[threading.Event] = None) -> None:
         with self._fallback_lock:
@@ -495,9 +700,10 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
             cached = (now, coverage)
             self._vector_status_cache = cached
         coverage = cached[1]
-        return {"model_id": str(getattr(getattr(self, "embedder", None), "model_id", "") or ""),
+        known = bool(coverage) and coverage.get("status") != CoverageStatus.UNKNOWN
+        return {"model_id": self.retrieval_model_id,
                 "write_model_id": str(getattr(self, "model_id", "") or ""),
-                "vec_rows": coverage["covered"] if coverage else None,
+                "vec_rows": coverage["covered"] if known else None,
                 "coverage": coverage, "embedder_error": EMBEDDER_INIT_ERROR,
                 "lazy_embed_skipped_locked": getattr(self, "lazy_embed_skipped_locked", 0)}
 
@@ -506,49 +712,68 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
 
         Denominator: a primary vector per effective row in CANDIDATE_LAYERS,
         plus a gloss vector per such row that declares one. Covered: those
-        whose stored model_id is ``self.model_id`` and whose content_sha equals
-        the hash of the row's current text. ``missing`` is the difference, as of
-        the one snapshot the SELECT read; it is the only completion measure.
+        passing ``usable_vector`` for the active retrieval ``serving_model()``
+        (same predicate as ``_rank_middle``). Returns typed ``UNKNOWN`` if the
+        expected retrieval model or dimension cannot be determined.
         """
-        embedder = self.write_embedder
+        serving = self.serving_model()
+        as_of = time.time()
+        if not serving.is_known:
+            reason = "NO_SERVING_MODEL" if not serving.model_id else "UNKNOWN_DIMENSION"
+            return {"status": CoverageStatus.UNKNOWN, "reason": reason,
+                    "model_id": serving.model_id, "dimension": serving.dimension,
+                    "as_of": as_of, "effective_rows": None, "targets": None,
+                    "covered": None, "missing": None}
 
         def digest(layer, value, body, kind):
             texts = _vector_text(layer, value, body)
             text = texts[0] if kind == "primary" else texts[1]
-            return None if text is None else _content_sha(text, embedder, "passage")
+            return None if text is None else _content_sha_with_prefix(text, serving.passage_prefix)
+
+        def is_usable(model_id, content_sha, vec, expected_sha):
+            if expected_sha is None:
+                return 0
+            return int(usable_vector((model_id, content_sha, vec), serving,
+                                     expected_sha=expected_sha))
 
         target = (Path(self.path).resolve().as_uri() + "?mode=ro", True) if read_only \
             else (self.path, False)
         with closing(sqlite3.connect(target[0], uri=target[1], timeout=timeout)) as db:
             db.create_function("adr001_vec_digest", 4, digest, deterministic=True)
+            db.create_function("adr001_usable_vec", 4, is_usable, deterministic=True)
             db.execute("BEGIN")
             rows, glossed, primary, gloss = db.execute(
                 "SELECT count(*),count(t.gsha),"
-                "total(v.model_id=? AND v.content_sha=t.psha),"
-                "total(g.model_id=? AND g.content_sha=t.gsha) FROM ("
+                "total(adr001_usable_vec(v.model_id,v.content_sha,v.vec,t.psha)),"
+                "total(adr001_usable_vec(g.model_id,g.content_sha,g.vec,t.gsha)) FROM ("
                 "SELECT m.rowid AS rowid,"
                 "adr001_vec_digest(m.layer,m.value,f.body,'primary') AS psha,"
                 "adr001_vec_digest(m.layer,m.value,f.body,'gloss') AS gsha "
                 "FROM adr001_memory m JOIN adr001_fts f ON f.rowid=m.rowid WHERE " +
                 _VECTOR_LAYER_SQL + " AND " + _effective_sql() + ") t "
                 "LEFT JOIN adr001_vec v ON v.rowid=t.rowid "
-                "LEFT JOIN adr001_vec_gloss g ON g.rowid=t.rowid",
-                (self.model_id, self.model_id)).fetchone()
+                "LEFT JOIN adr001_vec_gloss g ON g.rowid=t.rowid").fetchone()
             db.rollback()
         targets = rows + glossed
         covered = int(primary + gloss)
-        return {"model_id": self.model_id, "as_of": time.time(), "effective_rows": rows,
+        return {"status": CoverageStatus.KNOWN, "reason": "",
+                "model_id": serving.model_id, "dimension": serving.dimension,
+                "as_of": as_of, "effective_rows": rows,
                 "targets": targets, "covered": covered, "missing": targets - covered}
 
     def _stale_targets(self, layer: str, raw_value: str, fts_body: str,
-                       vec: tuple, gloss_vec: tuple) -> tuple[str, str | None, list]:
-        """(primary, gloss, [(table, text)]) whose vector is missing or stale."""
+                       vec: tuple, gloss_vec: tuple,
+                       serving: Optional[ServingModel] = None) -> tuple[str, str | None, list]:
+        """(primary, gloss, [(table, text)]) whose stored vector fails usable_vector."""
         body, gloss = _vector_text(layer, raw_value, fts_body)
+        target_model = serving if serving is not None else self.serving_model()
         stale = []
-        for table, text, (model, digest, present) in (("adr001_vec", body, vec),
-                                                      ("adr001_vec_gloss", gloss, gloss_vec)):
-            if text is not None and (not present or model != self.model_id or
-                                     digest != _content_sha(text, self.write_embedder, "passage")):
+        for table, text, row in (("adr001_vec", body, vec),
+                                 ("adr001_vec_gloss", gloss, gloss_vec)):
+            if text is None:
+                continue
+            expected_sha = _content_sha_with_prefix(text, target_model.passage_prefix)
+            if not usable_vector(row, target_model, expected_sha=expected_sha):
                 stale.append((table, text))
         return body, gloss, stale
 
@@ -556,26 +781,26 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
                          max_seconds: Optional[float] = None,
                          busy_timeout_seconds: float = 1.0,
                          max_passes: int = BACKFILL_MAX_PASSES) -> int:
-        """Incrementally embed effective candidate rows with a missing/stale vector.
+        """Incrementally embed effective candidate rows with a missing/unusable vector.
 
         Each pass scans newest rows first, so revisions appended by
         _append_revision (a new ``<key>@v<n>-<uuid>`` row) are reached before
         the historical backlog. Inference runs outside any transaction; each
         batch then goes through ``_write_vectors_if_current``. After a pass the
         run takes one ``vector_coverage()`` snapshot: it is finished only when
-        that snapshot shows 0 missing. Otherwise it starts another pass (rows
-        appended during inference sit above the descending cursor), up to
-        ``max_passes`` and while ``max_seconds`` and ``limit`` allow and the
-        last pass wrote or stale-skipped something. A held lock ends the run.
+        that snapshot is KNOWN and shows 0 missing. Otherwise it starts another
+        pass (rows appended during inference sit above the descending cursor),
+        up to ``max_passes`` and while ``max_seconds`` and ``limit`` allow and
+        the last pass wrote or stale-skipped something. A held lock ends the run.
 
         ``last_backfill_stats``: ``stale_scanned`` counts stale vectors seen
         across passes (not a completion claim); ``remaining`` and ``coverage``
-        come from the final snapshot (None if it could not be read).
+        come from the final snapshot (None if it could not be read or UNKNOWN).
         Returns the number of rows embedded.
         """
-        stats: dict = {"embedded": 0, "skipped_locked": 0, "skipped_stale": 0, "failed": 0,
-                       "stale_scanned": 0, "passes": 0, "finished": False,
-                       "remaining": None, "coverage": None}
+        stats: dict = {"embedded": 0, "skipped_locked": 0, "skipped_stale": 0,
+                       "skipped_unusable": 0, "failed": 0, "stale_scanned": 0,
+                       "passes": 0, "finished": False, "remaining": None, "coverage": None}
         self.last_backfill_stats = stats
         if self.write_embedder is None:
             return 0
@@ -595,9 +820,10 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
                     raise
                 coverage = None
             stats["coverage"] = coverage
-            stats["remaining"] = coverage["missing"] if coverage else None
-            stats["finished"] = bool(coverage) and coverage["missing"] == 0
-            if (stats["finished"] or coverage is None or state["locked"] or
+            known = bool(coverage) and coverage.get("status") != CoverageStatus.UNKNOWN
+            stats["remaining"] = coverage["missing"] if known else None
+            stats["finished"] = known and coverage["missing"] == 0
+            if (stats["finished"] or not known or state["locked"] or
                     not state["embedding"] or
                     (stats["embedded"], stats["skipped_stale"]) == before or
                     (deadline is not None and time.monotonic() >= deadline)):
@@ -606,7 +832,7 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
 
     def _backfill_pass(self, stats: dict, state: dict, limit: Optional[int],
                        batch_size: int, deadline: Optional[float], busy: float) -> None:
-        """One newest-first scan; embeds stale targets until a bound is hit."""
+        """One newest-first scan; embeds unusable/missing targets until a bound is hit."""
         cursor = 2 ** 63 - 1
         pending: list = []
 
@@ -622,8 +848,8 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
                 with closing(sqlite3.connect(self.path, timeout=busy)) as db:
                     rows = db.execute(
                         "SELECT m.rowid,m.layer,m.value,f.body,"
-                        "v.model_id,v.content_sha,v.vec IS NOT NULL,"
-                        "g.model_id,g.content_sha,g.vec IS NOT NULL "
+                        "v.model_id,v.content_sha,v.vec,"
+                        "g.model_id,g.content_sha,g.vec "
                         "FROM adr001_memory m JOIN adr001_fts f ON f.rowid=m.rowid "
                         "LEFT JOIN adr001_vec v ON v.rowid=m.rowid "
                         "LEFT JOIN adr001_vec_gloss g ON g.rowid=m.rowid "
@@ -642,8 +868,10 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
                 break
             for rowid, layer, raw_value, fts_body, *vecs in rows:
                 cursor = rowid
+                serving = self.serving_model()
                 _, _, stale = self._stale_targets(layer, raw_value, fts_body,
-                                                  tuple(vecs[:3]), tuple(vecs[3:]))
+                                                  tuple(vecs[:3]), tuple(vecs[3:]),
+                                                  serving=serving)
                 if not stale:
                     continue
                 stats["stale_scanned"] += len(stale)
@@ -657,11 +885,17 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
                 try:
                     computed = []
                     for table, text in stale:
-                        vector = array("f", _embed_kind(self.write_embedder, text, "passage"))
-                        if not vector or not all(math.isfinite(value) for value in vector):
-                            raise ValueError("empty or non-finite embedding")
-                        computed.append((table, _content_sha(text, self.write_embedder,
-                                                             "passage"), vector))
+                        raw_vec = _embed_kind(self.write_embedder, text, "passage")
+                        serving = self._observe_dimension_if_needed(self.write_embedder, raw_vec)
+                        digest = _content_sha(text, self.write_embedder, "passage")
+                        expected_sha = _content_sha_with_prefix(text, serving.passage_prefix)
+                        parsed = _parse_usable_vector((model_id, digest, raw_vec), serving,
+                                                      expected_sha=expected_sha)
+                        if parsed is None:
+                            stats["skipped_unusable"] += 1
+                            raise ValueError("unusable embedding")
+                        vector, _ = parsed
+                        computed.append((table, digest, vector))
                 except Exception as exc:
                     logger.warning("memory embed failed rowid=%s: %s", rowid, exc)
                     stats["failed"] += 1
@@ -687,17 +921,19 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
         each hash taken of the text the vector was computed from. In one short
         BEGIN IMMEDIATE (busy timeout VECTOR_WRITE_BUSY_TIMEOUT_SECONDS), a
         vector is written only if its row is still effective in a vector-ranked
-        layer, the hash of the row's current text equals that hash, and the
-        model id equals the store's current ``model_attr``. Anything else is
-        skipped and counted in ``skipped_stale``: a retired row gets no vector
-        back, and a result computed from old text never replaces a fresher one.
+        layer, the hash of the row's current text equals that hash, the model
+        id equals the store's current ``model_attr``, AND the vector passes
+        ``usable_vector`` for ``serving_model()``. Stale rows are counted in
+        ``skipped_stale``; unusable vectors are refused and counted in
+        ``skipped_unusable``.
         """
         try:
             with closing(sqlite3.connect(self.path,
                                          timeout=VECTOR_WRITE_BUSY_TIMEOUT_SECONDS)) as db:
                 db.execute("BEGIN IMMEDIATE")
-                written = skipped = 0
+                written = skipped_stale = skipped_unusable = 0
                 current_model = str(getattr(self, model_attr, "") or "")
+                serving = self.serving_model()
                 for rowid, model_id, computed in pending:
                     current = db.execute(
                         "SELECT m.layer,m.value,f.body FROM adr001_memory m "
@@ -709,13 +945,20 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
                         text = texts[0] if table == "adr001_vec" else texts[1]
                         if (text is None or model_id != current_model or
                                 _content_sha(text, embedder, "passage") != digest):
-                            skipped += 1
+                            skipped_stale += 1
                             continue
+                        expected_sha = _content_sha_with_prefix(text, serving.passage_prefix)
+                        parsed = _parse_usable_vector((model_id, digest, vector), serving,
+                                                      expected_sha=expected_sha)
+                        if parsed is None:
+                            skipped_unusable += 1
+                            continue
+                        usable_vec, _ = parsed
                         db.execute(f"INSERT INTO {table}(rowid,model_id,content_sha,vec) "
                                    "VALUES(?,?,?,?) ON CONFLICT(rowid) DO UPDATE SET "
                                    "model_id=excluded.model_id,"
                                    "content_sha=excluded.content_sha,vec=excluded.vec",
-                                   (rowid, model_id, digest, vector.tobytes()))
+                                   (rowid, model_id, digest, usable_vec.tobytes()))
                         wrote = True
                     written += wrote
                 db.commit()
@@ -726,18 +969,34 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
             stats["skipped_locked"] += len(pending)
             return False
         stats["embedded"] += written
-        stats["skipped_stale"] += skipped
+        stats["skipped_stale"] += skipped_stale
+        stats["skipped_unusable"] = stats.get("skipped_unusable", 0) + skipped_unusable
         return True
 
-    def remaining_vector_count(self) -> int:
-        """Missing or stale primary and gloss vectors, from one coverage snapshot."""
+    def remaining_vector_count(self) -> Optional[int]:
+        """Missing or unusable primary and gloss vectors, or None if coverage is UNKNOWN."""
         return self.vector_coverage(timeout=30.0)["missing"]
 
     def missing_vector_count(self) -> int:
+        """Count effective candidate-layer rows without a usable primary vector (#741)."""
+        serving = self.serving_model()
+
+        def is_usable(model_id, content_sha, vec, layer, value, body):
+            if not serving.is_known:
+                return 0
+            primary, _ = _vector_text(layer, value, body)
+            expected_sha = _content_sha_with_prefix(primary, serving.passage_prefix)
+            return int(usable_vector((model_id, content_sha, vec), serving,
+                                     expected_sha=expected_sha))
+
         with closing(sqlite3.connect(self.path)) as db:
-            return db.execute("SELECT count(*) FROM adr001_memory m LEFT JOIN adr001_vec v "
-                              "ON v.rowid=m.rowid WHERE " + _VECTOR_LAYER_SQL +
-                              " AND (v.rowid IS NULL OR v.vec IS NULL)").fetchone()[0]
+            db.create_function("adr001_usable_primary", 6, is_usable, deterministic=True)
+            return db.execute(
+                "SELECT count(*) FROM adr001_memory m JOIN adr001_fts f ON f.rowid=m.rowid "
+                "LEFT JOIN adr001_vec v ON v.rowid=m.rowid WHERE " + _VECTOR_LAYER_SQL +
+                " AND " + _effective_sql() +
+                " AND NOT adr001_usable_primary(v.model_id,v.content_sha,v.vec,m.layer,m.value,f.body)"
+            ).fetchone()[0]
 
     def effective_rows(self, rows: list[dict], scope: MemoryScope) -> list[dict]:
         """Rejoin selected rowids immediately before rendering a response."""
@@ -846,38 +1105,47 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
             return len(candidates)
 
         by_id = {r["rowid"]: r for r in candidates}
+        serving = self.serving_model()
         with closing(sqlite3.connect(self.path, timeout=.1)) as db:
-            rows = db.execute("SELECT m.rowid,m.layer,m.value,f.body,v.model_id,v.content_sha "
+            rows = db.execute("SELECT m.rowid,m.layer,m.value,f.body,v.model_id,v.content_sha,v.vec "
                               "FROM adr001_memory m "
                               "JOIN adr001_fts f ON f.rowid=m.rowid LEFT JOIN adr001_vec v "
                               "ON v.rowid=m.rowid WHERE m.rowid IN (" +
                               ",".join("?" for _ in by_id) + ") ORDER BY m.created DESC,m.rowid DESC",
                               list(by_id)).fetchall() if by_id else []
-            missing = [(rowid, *_vector_text(layer, value, body))
-                       for rowid, layer, value, body, model, digest in rows
-                       if model != self.retrieval_model_id or
-                       digest != _content_sha(_vector_text(layer, value, body)[0],
-                                              self.embedder, "passage")]
+            missing = []
+            for rowid, layer, value, body, model, digest, blob in rows:
+                primary, gloss = _vector_text(layer, value, body)
+                expected_sha = _content_sha_with_prefix(primary, serving.passage_prefix)
+                if not usable_vector((model, digest, blob), serving, expected_sha=expected_sha):
+                    missing.append((rowid, primary, gloss))
         # Compute outside a write transaction; other producers share this DB.
-        attempted = 0
+        resolved = 0
         for rowid, body, gloss in missing[:min(LAZY_EMBED_LIMIT, LAZY_EMBED_BATCH)]:
             if time.perf_counter() >= deadline:
                 break
-            attempted += 1
             try:
-                model_id = str(getattr(self.embedder, "model_id", ""))
-                vector = array("f", _embed_kind(self.embedder, body, "passage"))
-                if not vector or not all(math.isfinite(v) for v in vector):
+                model_id = self.retrieval_model_id
+                raw_vec = _embed_kind(self.embedder, body, "passage")
+                serving = self._observe_dimension_if_needed(self.embedder, raw_vec)
+                digest = _content_sha_with_prefix(body, serving.passage_prefix)
+                parsed = _parse_usable_vector((model_id, digest, raw_vec), serving,
+                                              expected_sha=digest)
+                if parsed is None:
+                    self.lazy_embed_stats["skipped_unusable"] = (
+                        self.lazy_embed_stats.get("skipped_unusable", 0) + 1
+                    )
                     continue
+                vector, _ = parsed
             except Exception as exc:
                 logger.warning("memory embed failed rowid=%s: %s", rowid, exc)
                 continue
             # The shared conditional write: skips a retired row or changed text,
-            # and a held lock within 50 ms; the retrieve never waits (#741).
+            # refuses unusable vectors, and skips a held lock within 50 ms (#741).
+            before_unusable = self.lazy_embed_stats.get("skipped_unusable", 0)
             try:
                 written = self._write_vectors_if_current(
-                    [(rowid, model_id, [("adr001_vec", _content_sha(body, self.embedder, "passage"),
-                                         vector)])],
+                    [(rowid, model_id, [("adr001_vec", digest, vector)])],
                     model_attr="retrieval_model_id", embedder=self.embedder,
                     stats=self.lazy_embed_stats)
             except sqlite3.Error as exc:
@@ -887,7 +1155,9 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
                 with self._fallback_lock:
                     self.lazy_embed_skipped_locked += 1
                 break
-        return max(0, len(missing) - attempted)
+            if self.lazy_embed_stats.get("skipped_unusable", 0) == before_unusable:
+                resolved += 1
+        return max(0, len(missing) - resolved)
 
     @staticmethod
     def _rank_expression(db: sqlite3.Connection, candidates: list[dict], query: str,
@@ -945,27 +1215,30 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
                                     ",".join("?" for _ in ids) + ")", list(ids))}
         semantic = []
         if self.embedder and (vectors or gloss_vectors):
-            q = array("f", _embed_kind(self.embedder, query, "query"))
-            qnorm = math.sqrt(sum(v * v for v in q))
-            scores = {}
-            for kind, rows in (("primary", vectors), ("gloss", gloss_vectors)):
-                for rowid, model, digest, blob in rows:
-                    texts = bodies.get(rowid)
-                    if texts is None:
-                        continue
-                    body = texts[0] if kind == "primary" else texts[1]
-                    if body is None or model != self.retrieval_model_id or digest != _content_sha(
-                            body, self.embedder, "passage"):
-                        continue
-                    vector = array("f")
-                    vector.frombytes(blob)
-                    if len(vector) != len(q):
-                        continue
-                    denom = qnorm * math.sqrt(sum(v * v for v in vector))
-                    if denom:
-                        score = sum(a * b for a, b in zip(q, vector)) / denom
-                        scores[rowid] = max(score, scores.get(rowid, -math.inf))
-            semantic = list(scores.items())
+            q_raw = _embed_kind(self.embedder, query, "query")
+            serving = self._observe_dimension_if_needed(self.embedder, q_raw)
+            q_parsed = _parse_usable_vector((serving.model_id, None, q_raw), serving)
+            if q_parsed is not None:
+                q, qnorm = q_parsed
+                scores = {}
+                for kind, rows in (("primary", vectors), ("gloss", gloss_vectors)):
+                    for rowid, model, digest, blob in rows:
+                        texts = bodies.get(rowid)
+                        if texts is None:
+                            continue
+                        body = texts[0] if kind == "primary" else texts[1]
+                        if body is None:
+                            continue
+                        expected_sha = _content_sha_with_prefix(body, serving.passage_prefix)
+                        parsed = _parse_usable_vector((model, digest, blob), serving,
+                                                      expected_sha=expected_sha)
+                        if parsed is None:
+                            continue
+                        vector, vnorm = parsed
+                        score = _dot(q, vector) / (qnorm * vnorm)
+                        if math.isfinite(score):
+                            scores[rowid] = max(score, scores.get(rowid, -math.inf))
+                semantic = list(scores.items())
         semantic.sort(key=lambda item: (-item[1], item[0]))
         vector_rank = {rowid: rank for rank, (rowid, _) in enumerate(semantic, 1)}
         lexical = {r["rowid"]: rank for rank, r in enumerate(candidates, 1)}
@@ -1128,7 +1401,7 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
         return {"head": head["records"], "middle": selected, "mode": mode,
                 "pending_vectors": pending, "latency_ms": elapsed,
                 "trimmed_bytes": trimmed, "standing_trimmed": head["standing_trimmed"],
-                "model_id": self.model_id, "head_hash": head["head_hash"],
+                "model_id": self.retrieval_model_id, "head_hash": head["head_hash"],
                 "head_bytes": len(rendered_head), "superseded_served": 0}
 
 def memory_storage_from_env(path: str, *, embedder=None) -> MemoryStorage:

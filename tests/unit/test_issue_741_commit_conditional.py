@@ -21,6 +21,7 @@ SRC = Path(__file__).resolve().parents[2] / "src" / "agent_crew"
 
 class HookEmbedder:
     """Returns a fixed vector; runs ``hook(text)`` once, mid-inference."""
+    dimension = 2
 
     def __init__(self, model_id="fixture-v1", hook=None, trigger=None):
         self.model_id = model_id
@@ -200,10 +201,11 @@ def test_model_change_counts_old_vectors_as_missing(tmp_path):
     assert first.vector_coverage()["missing"] == 0
     second = HybridMemoryStorage(path, embedder=HookEmbedder("fixture-v2"))
     coverage = second.vector_coverage()
-    assert (coverage["model_id"], coverage["targets"], coverage["covered"],
-            coverage["missing"]) == ("fixture-v2", 3, 0, 3)
-    assert set(coverage) == {"model_id", "as_of", "effective_rows", "targets",
-                             "covered", "missing"}
+    assert (coverage["status"], coverage["model_id"], coverage["dimension"],
+            coverage["targets"], coverage["covered"], coverage["missing"]) == (
+                "KNOWN", "fixture-v2", 2, 3, 0, 3)
+    assert set(coverage) == {"status", "reason", "model_id", "dimension", "as_of",
+                             "effective_rows", "targets", "covered", "missing"}
 
 
 def test_coverage_ignores_retired_rows_and_checkpoints(tmp_path):
