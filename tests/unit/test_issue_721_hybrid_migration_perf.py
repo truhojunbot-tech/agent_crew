@@ -77,6 +77,6 @@ def test_hybrid_startup_fallback_is_visible_in_health(monkeypatch, tmp_path, cap
     health = TestClient(app).get("/health").json()
     assert health["hybrid_memory"] == {"available": False, "startup_fallback_count": 1,
                                        "model_id": "", "write_model_id": "",
-                                       "vec_rows": None, "embedder_error": "",
+                                       "vec_rows": None, "coverage": None, "embedder_error": "",
                                        "lazy_embed_skipped_locked": 0}
     assert "hybrid memory unavailable: database is locked" in caplog.text

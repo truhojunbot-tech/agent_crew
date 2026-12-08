@@ -79,13 +79,14 @@ DYNAMIC_ALLOWLIST = {
         3, "SELECTs on adr001_vec/adr001_vec_gloss/adr001_fts with IN (?, ...)"),
     ("memory_hybrid.py", "ensure_index_schema"): (
         2, "FTS trigger DDL from module constants _FTS_AI_SQL/_FTS_AU_SQL"),
-    ("memory_hybrid.py", "_write_vector_batch"): (
-        2, "upsert on adr001_vec or adr001_vec_gloss (table from a fixed pair); "
-        "SELECT on adr001_memory + _effective_sql()"),
-    ("memory_hybrid.py", "backfill_vectors"): (
+    ("memory_hybrid.py", "_write_vectors_if_current"): (
+        2, "conditional upsert on adr001_vec or adr001_vec_gloss (table from a fixed "
+        "pair); SELECT on adr001_memory + layer and effectiveness clauses"),
+    ("memory_hybrid.py", "_backfill_pass"): (
         1, "SELECT on adr001_memory/adr001_fts + layer and effectiveness clauses"),
-    ("memory_hybrid.py", "remaining_vector_count"): (
-        1, "SELECT on adr001_memory joined to vector tables + layer/effectiveness clauses"),
+    ("memory_hybrid.py", "vector_coverage"): (
+        1, "read-only coverage SELECT on adr001_memory joined to vector tables + "
+        "layer/effectiveness clauses"),
     ("memory_hybrid.py", "missing_vector_count"): (
         1, "SELECT count on adr001_memory/adr001_vec + layer clause"),
     ("memory_hybrid.py", "_retrieve_ranked_once"): (1, "SELECT on adr001_memory, IN (?, ...) + scope"),

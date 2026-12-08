@@ -3,11 +3,13 @@
 The only producer of vectors for new and revised rows: no write API embeds.
 Selects effective rows in CANDIDATE_LAYERS whose vector is missing or whose
 (model_id, content_sha) is stale, newest first, so a revision appended under
-``<key>@v<n>-<uuid>`` is embedded on the next run. Bounded by --limit (rows)
-and --max-seconds (no new inference after that), written in short
-transactions under a busy timeout of at most 1 s; a held write lock skips the
-batch and ends the run instead of waiting. Idempotent: rerunning embeds only
-what is still stale.
+``<key>@v<n>-<uuid>`` is reached first. Bounded by --limit (rows),
+--max-seconds (no new inference after that) and --max-passes. Every vector
+goes through the one conditional write (row still effective, text hash and
+model id unchanged) in a short transaction under a 50 ms busy timeout; a held
+write lock skips the batch and ends the run instead of waiting. After each
+pass one coverage snapshot decides: finished only when it shows 0 missing,
+else another pass. Idempotent: rerunning embeds only what is still stale.
 
 Embeds through AGENT_CREW_MEMORY_EMBED_ENDPOINT + AGENT_CREW_MEMORY_MODEL_ID
 when set, else the local ONNX embedder (AGENT_CREW_MEMORY_ONNX_PATH +
@@ -16,7 +18,9 @@ AGENT_CREW_MEMORY_TOKENIZER_PATH, threads from AGENT_CREW_MEMORY_ONNX_THREADS).
 Cron form (run under nice/ionice):
   backfill_memory_vectors.py --db <path> --limit 2000 --max-seconds 240
 
-Prints one JSON line (embedded, skipped_locked, failed, remaining, wall_s).
+Prints one JSON line: embedded, skipped_locked, skipped_stale, failed,
+stale_scanned (seen this run, not a completion claim), passes, finished, and
+remaining + coverage from the final snapshot (null if it could not be read).
 Exits 0, including when the lock was held or a bound was hit; exits 1 only
 when the embedder failed and nothing was embedded.
 """
@@ -40,7 +44,10 @@ def main() -> int:
     parser.add_argument("--batch-size", type=int, default=32,
                         help="rows written per short transaction")
     parser.add_argument("--busy-timeout", type=float, default=1.0,
-                        help="seconds to wait for the write lock (capped at 1)")
+                        help="seconds a scan read waits on a lock (capped at 1); "
+                             "vector writes always skip after 50 ms")
+    parser.add_argument("--max-passes", type=int, default=memory_hybrid.BACKFILL_MAX_PASSES,
+                        help="maximum newest-first scans until a snapshot shows 0 missing")
     args = parser.parse_args()
     embedder = memory_hybrid.configured_write_embedder() or memory_hybrid.configured_embedder()
     if embedder is None:
@@ -50,7 +57,8 @@ def main() -> int:
     started = time.perf_counter()
     store.backfill_vectors(limit=args.limit, batch_size=args.batch_size,
                            max_seconds=args.max_seconds,
-                           busy_timeout_seconds=args.busy_timeout)
+                           busy_timeout_seconds=args.busy_timeout,
+                           max_passes=args.max_passes)
     wall = time.perf_counter() - started
     stats = store.last_backfill_stats
     print(json.dumps({"model_id": store.model_id, **stats,

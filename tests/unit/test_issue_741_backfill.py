@@ -61,8 +61,12 @@ def test_three_writes_then_one_backfill_give_three_vectors(tmp_path):
     assert len(rows) == 3
     assert all(model == "fixture-v1" and digest == hashlib.sha256(body.encode()).hexdigest()
                for _, body, model, digest in rows)
-    assert store.last_backfill_stats == {"embedded": 3, "skipped_locked": 0,
-                                         "failed": 0, "remaining": 0}
+    stats = store.last_backfill_stats
+    assert {k: stats[k] for k in ("embedded", "skipped_locked", "skipped_stale", "failed",
+                                  "remaining", "finished", "passes")} == {
+        "embedded": 3, "skipped_locked": 0, "skipped_stale": 0, "failed": 0,
+        "remaining": 0, "finished": True, "passes": 1}
+    assert stats["coverage"]["missing"] == 0 and stats["coverage"]["targets"] == 3
     # Idempotent: a second run embeds nothing.
     assert store.backfill_vectors() == 0
     assert len(embedder.calls) == 3

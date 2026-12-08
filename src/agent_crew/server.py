@@ -3235,7 +3235,7 @@ def create_app(
 
     def _hybrid_vector_status() -> dict:
         if _ranked_memory is None:
-            return {"model_id": "", "write_model_id": "", "vec_rows": None,
+            return {"model_id": "", "write_model_id": "", "vec_rows": None, "coverage": None,
                     "embedder_error": "", "lazy_embed_skipped_locked": 0}
         return _ranked_memory.vector_status()
 

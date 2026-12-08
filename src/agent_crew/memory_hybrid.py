@@ -33,8 +33,13 @@ LATENCY_RETRY_BUDGET_MULTIPLIER = 2.0
 LATENCY_RETRY_ATTEMPTS = 1
 LAZY_EMBED_LIMIT = 32
 LAZY_EMBED_BATCH = 2
-#: Lazy embed writes adr001_vec from the retrieve path; it must skip, not wait.
-LAZY_EMBED_BUSY_TIMEOUT_SECONDS = 0.05
+#: Every vector write (lazy embed on the retrieve path, backfill) goes through
+#: one conditional write that skips a held lock within this timeout (#741).
+VECTOR_WRITE_BUSY_TIMEOUT_SECONDS = 0.05
+LAZY_EMBED_BUSY_TIMEOUT_SECONDS = VECTOR_WRITE_BUSY_TIMEOUT_SECONDS
+#: Backfill re-scans from the newest row until one coverage snapshot shows
+#: nothing missing; this bounds the number of scans per run.
+BACKFILL_MAX_PASSES = 3
 RRF_K = 60
 HEAD_PRINCIPLE_BYTES = 3600
 HEAD_STANDING_BYTES = 2000
@@ -433,10 +438,11 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
         self.model_id = str(getattr(self.write_embedder or self.embedder,
                                     "model_id", ""))
         self.retrieval_model_id = str(getattr(self.embedder, "model_id", ""))
-        self.last_backfill_stats = {"failed": 0, "remaining": 0}
+        self.last_backfill_stats = {"failed": 0, "remaining": None}
         self.fallback_count = 0
         self.budget_retry_count = 0
         self.lazy_embed_skipped_locked = 0
+        self.lazy_embed_stats = {"embedded": 0, "skipped_stale": 0, "skipped_locked": 0}
         self._fallback_lock = threading.Lock()
         self.last_retrieval_mode = "lexical_only"
 
@@ -471,27 +477,68 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
     # (scripts/backfill_memory_vectors.py), never from a writer's thread (#741).
 
     def vector_status(self) -> dict:
-        """Embedder identity and vector row count for /health (#741).
+        """Embedder identity and vector coverage for /health (#741).
 
-        The count is cached for ``VECTOR_STATUS_TTL_SECONDS``: COUNT(*) walks
-        the vec table, too much for every health probe.
+        ``vec_rows`` is the covered count of ``vector_coverage()`` (vectors of
+        the current model whose content hash matches the row), not a raw
+        adr001_vec row count. Cached for ``VECTOR_STATUS_TTL_SECONDS``: the
+        snapshot reads every effective candidate row.
         """
         now = time.monotonic()
         cached = getattr(self, "_vector_status_cache", None)
         if cached is None or now - cached[0] >= VECTOR_STATUS_TTL_SECONDS:
             try:
-                with closing(sqlite3.connect(Path(self.path).resolve().as_uri() + "?mode=ro",
-                                             uri=True, timeout=.1)) as db:
-                    rows = db.execute("SELECT count(*) FROM adr001_vec").fetchone()[0]
+                coverage = self.vector_coverage(read_only=True)
             except sqlite3.Error as exc:
-                logger.warning("memory vector count failed: %s", exc)
-                rows = None
-            cached = (now, rows)
+                logger.warning("memory vector coverage failed: %s", exc)
+                coverage = None
+            cached = (now, coverage)
             self._vector_status_cache = cached
+        coverage = cached[1]
         return {"model_id": str(getattr(getattr(self, "embedder", None), "model_id", "") or ""),
                 "write_model_id": str(getattr(self, "model_id", "") or ""),
-                "vec_rows": cached[1], "embedder_error": EMBEDDER_INIT_ERROR,
+                "vec_rows": coverage["covered"] if coverage else None,
+                "coverage": coverage, "embedder_error": EMBEDDER_INIT_ERROR,
                 "lazy_embed_skipped_locked": getattr(self, "lazy_embed_skipped_locked", 0)}
+
+    def vector_coverage(self, *, read_only: bool = False, timeout: float = .1) -> dict:
+        """One read-transaction SELECT over the vector-ranked rows (#741).
+
+        Denominator: a primary vector per effective row in CANDIDATE_LAYERS,
+        plus a gloss vector per such row that declares one. Covered: those
+        whose stored model_id is ``self.model_id`` and whose content_sha equals
+        the hash of the row's current text. ``missing`` is the difference, as of
+        the one snapshot the SELECT read; it is the only completion measure.
+        """
+        embedder = self.write_embedder
+
+        def digest(layer, value, body, kind):
+            texts = _vector_text(layer, value, body)
+            text = texts[0] if kind == "primary" else texts[1]
+            return None if text is None else _content_sha(text, embedder, "passage")
+
+        target = (Path(self.path).resolve().as_uri() + "?mode=ro", True) if read_only \
+            else (self.path, False)
+        with closing(sqlite3.connect(target[0], uri=target[1], timeout=timeout)) as db:
+            db.create_function("adr001_vec_digest", 4, digest, deterministic=True)
+            db.execute("BEGIN")
+            rows, glossed, primary, gloss = db.execute(
+                "SELECT count(*),count(t.gsha),"
+                "total(v.model_id=? AND v.content_sha=t.psha),"
+                "total(g.model_id=? AND g.content_sha=t.gsha) FROM ("
+                "SELECT m.rowid AS rowid,"
+                "adr001_vec_digest(m.layer,m.value,f.body,'primary') AS psha,"
+                "adr001_vec_digest(m.layer,m.value,f.body,'gloss') AS gsha "
+                "FROM adr001_memory m JOIN adr001_fts f ON f.rowid=m.rowid WHERE " +
+                _VECTOR_LAYER_SQL + " AND " + _effective_sql() + ") t "
+                "LEFT JOIN adr001_vec v ON v.rowid=t.rowid "
+                "LEFT JOIN adr001_vec_gloss g ON g.rowid=t.rowid",
+                (self.model_id, self.model_id)).fetchone()
+            db.rollback()
+        targets = rows + glossed
+        covered = int(primary + gloss)
+        return {"model_id": self.model_id, "as_of": time.time(), "effective_rows": rows,
+                "targets": targets, "covered": covered, "missing": targets - covered}
 
     def _stale_targets(self, layer: str, raw_value: str, fts_body: str,
                        vec: tuple, gloss_vec: tuple) -> tuple[str, str | None, list]:
@@ -507,39 +554,70 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
 
     def backfill_vectors(self, *, limit: Optional[int] = None, batch_size: int = 32,
                          max_seconds: Optional[float] = None,
-                         busy_timeout_seconds: float = 1.0) -> int:
+                         busy_timeout_seconds: float = 1.0,
+                         max_passes: int = BACKFILL_MAX_PASSES) -> int:
         """Incrementally embed effective candidate rows with a missing/stale vector.
 
-        Newest rows first, so revisions appended by _append_revision (a new
-        ``<key>@v<n>-<uuid>`` row) are reached before the historical backlog.
-        Inference runs outside any transaction; each batch is then written in
-        one short BEGIN IMMEDIATE under a busy timeout of at most 1 s. A held
-        write lock skips the batch and ends the run (``skipped_locked``) rather
-        than waiting: the next run retries. ``limit`` caps embedded rows and
-        ``max_seconds`` stops new inference once elapsed; the read pass still
-        finishes so ``remaining`` (missing or stale vectors) is exact.
-        Returns the number of rows embedded; details in ``last_backfill_stats``.
+        Each pass scans newest rows first, so revisions appended by
+        _append_revision (a new ``<key>@v<n>-<uuid>`` row) are reached before
+        the historical backlog. Inference runs outside any transaction; each
+        batch then goes through ``_write_vectors_if_current``. After a pass the
+        run takes one ``vector_coverage()`` snapshot: it is finished only when
+        that snapshot shows 0 missing. Otherwise it starts another pass (rows
+        appended during inference sit above the descending cursor), up to
+        ``max_passes`` and while ``max_seconds`` and ``limit`` allow and the
+        last pass wrote or stale-skipped something. A held lock ends the run.
+
+        ``last_backfill_stats``: ``stale_scanned`` counts stale vectors seen
+        across passes (not a completion claim); ``remaining`` and ``coverage``
+        come from the final snapshot (None if it could not be read).
+        Returns the number of rows embedded.
         """
-        stats: dict = {"embedded": 0, "skipped_locked": 0, "failed": 0, "remaining": 0}
+        stats: dict = {"embedded": 0, "skipped_locked": 0, "skipped_stale": 0, "failed": 0,
+                       "stale_scanned": 0, "passes": 0, "finished": False,
+                       "remaining": None, "coverage": None}
         self.last_backfill_stats = stats
         if self.write_embedder is None:
             return 0
-        if batch_size < 1 or (limit is not None and limit < 0):
-            raise ValueError("batch_size must be positive and limit nonnegative")
+        if batch_size < 1 or (limit is not None and limit < 0) or max_passes < 1:
+            raise ValueError("batch_size and max_passes must be positive, limit nonnegative")
         busy = max(0.0, min(1.0, busy_timeout_seconds))
         deadline = None if max_seconds is None else time.monotonic() + max_seconds
+        state = {"embedding": True, "locked": False, "failures": 0}
+        for _ in range(max_passes):
+            before = (stats["embedded"], stats["skipped_stale"])
+            stats["passes"] += 1
+            self._backfill_pass(stats, state, limit, batch_size, deadline, busy)
+            try:
+                coverage = self.vector_coverage(timeout=busy)
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc) and "busy" not in str(exc):
+                    raise
+                coverage = None
+            stats["coverage"] = coverage
+            stats["remaining"] = coverage["missing"] if coverage else None
+            stats["finished"] = bool(coverage) and coverage["missing"] == 0
+            if (stats["finished"] or coverage is None or state["locked"] or
+                    not state["embedding"] or
+                    (stats["embedded"], stats["skipped_stale"]) == before or
+                    (deadline is not None and time.monotonic() >= deadline)):
+                break
+        return stats["embedded"]
+
+    def _backfill_pass(self, stats: dict, state: dict, limit: Optional[int],
+                       batch_size: int, deadline: Optional[float], busy: float) -> None:
+        """One newest-first scan; embeds stale targets until a bound is hit."""
         cursor = 2 ** 63 - 1
-        consecutive_failures = 0
-        embedding = True
         pending: list = []
 
         def flush() -> None:
-            nonlocal embedding
-            if pending and not self._write_vector_batch(pending, stats, busy):
-                embedding = False
+            if pending and not self._write_vectors_if_current(
+                    pending, model_attr="model_id", embedder=self.write_embedder, stats=stats):
+                state["locked"] = True
+                state["embedding"] = False
             pending.clear()
 
-        while True:
+        while state["embedding"]:
             try:
                 with closing(sqlite3.connect(self.path, timeout=busy)) as db:
                     rows = db.execute(
@@ -555,98 +633,105 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
             except sqlite3.OperationalError as exc:
                 if "locked" not in str(exc) and "busy" not in str(exc):
                     raise
-                # Unscanned rows are uncounted: report remaining as unknown.
                 stats["skipped_locked"] += len(pending)
-                stats["remaining"] = None
                 pending.clear()
-                break
+                state["locked"] = True
+                state["embedding"] = False
+                return
             if not rows:
                 break
             for rowid, layer, raw_value, fts_body, *vecs in rows:
                 cursor = rowid
-                body, gloss, stale = self._stale_targets(layer, raw_value, fts_body,
-                                                         tuple(vecs[:3]), tuple(vecs[3:]))
+                _, _, stale = self._stale_targets(layer, raw_value, fts_body,
+                                                  tuple(vecs[:3]), tuple(vecs[3:]))
                 if not stale:
                     continue
-                stats["remaining"] += len(stale)
-                if embedding and ((limit is not None and
-                                   stats["embedded"] + len(pending) >= limit) or
-                                  (deadline is not None and time.monotonic() >= deadline)):
+                stats["stale_scanned"] += len(stale)
+                if ((limit is not None and stats["embedded"] + len(pending) >= limit) or
+                        (deadline is not None and time.monotonic() >= deadline)):
                     flush()
-                    embedding = False
-                if not embedding:
-                    continue
+                    state["embedding"] = False
+                if not state["embedding"]:
+                    break
+                model_id = str(getattr(self.write_embedder, "model_id", ""))
                 try:
                     computed = []
                     for table, text in stale:
                         vector = array("f", _embed_kind(self.write_embedder, text, "passage"))
                         if not vector or not all(math.isfinite(value) for value in vector):
                             raise ValueError("empty or non-finite embedding")
-                        computed.append((table, text, vector))
+                        computed.append((table, _content_sha(text, self.write_embedder,
+                                                             "passage"), vector))
                 except Exception as exc:
                     logger.warning("memory embed failed rowid=%s: %s", rowid, exc)
                     stats["failed"] += 1
-                    consecutive_failures += 1
-                    if consecutive_failures >= 3:
+                    state["failures"] += 1
+                    if state["failures"] >= 3:
                         flush()
-                        embedding = False
+                        state["embedding"] = False
+                        break
                     continue
-                consecutive_failures = 0
-                pending.append((rowid, body, gloss, computed))
+                state["failures"] = 0
+                pending.append((rowid, model_id, computed))
                 if len(pending) >= batch_size:
                     flush()
+                    if not state["embedding"]:
+                        break
         flush()
-        return stats["embedded"]
 
-    def _write_vector_batch(self, pending: list, stats: dict, busy: float) -> bool:
-        """Write one computed batch in a short transaction; False if locked."""
+    def _write_vectors_if_current(self, pending: list, *, model_attr: str,
+                                  embedder: Callable | None, stats: dict) -> bool:
+        """The one adr001_vec/adr001_vec_gloss writer (#741). False if locked.
+
+        ``pending`` is ``[(rowid, model_id, [(table, content_sha, vector)])]``,
+        each hash taken of the text the vector was computed from. In one short
+        BEGIN IMMEDIATE (busy timeout VECTOR_WRITE_BUSY_TIMEOUT_SECONDS), a
+        vector is written only if its row is still effective in a vector-ranked
+        layer, the hash of the row's current text equals that hash, and the
+        model id equals the store's current ``model_attr``. Anything else is
+        skipped and counted in ``skipped_stale``: a retired row gets no vector
+        back, and a result computed from old text never replaces a fresher one.
+        """
         try:
-            with closing(sqlite3.connect(self.path, timeout=busy)) as db:
+            with closing(sqlite3.connect(self.path,
+                                         timeout=VECTOR_WRITE_BUSY_TIMEOUT_SECONDS)) as db:
                 db.execute("BEGIN IMMEDIATE")
-                written = vectors = 0
-                for rowid, body, gloss, computed in pending:
-                    # Another writer may have changed or retired the row
-                    # while its vector was being computed.
+                written = skipped = 0
+                current_model = str(getattr(self, model_attr, "") or "")
+                for rowid, model_id, computed in pending:
                     current = db.execute(
                         "SELECT m.layer,m.value,f.body FROM adr001_memory m "
-                        "JOIN adr001_fts f ON f.rowid=m.rowid "
-                        "WHERE m.rowid=? AND " + _effective_sql(), (rowid,)).fetchone()
-                    if not current or _vector_text(*current) != (body, gloss):
-                        continue
-                    for table, text, vector in computed:
+                        "JOIN adr001_fts f ON f.rowid=m.rowid WHERE m.rowid=? AND " +
+                        _VECTOR_LAYER_SQL + " AND " + _effective_sql(), (rowid,)).fetchone()
+                    texts = _vector_text(*current) if current else (None, None)
+                    wrote = False
+                    for table, digest, vector in computed:
+                        text = texts[0] if table == "adr001_vec" else texts[1]
+                        if (text is None or model_id != current_model or
+                                _content_sha(text, embedder, "passage") != digest):
+                            skipped += 1
+                            continue
                         db.execute(f"INSERT INTO {table}(rowid,model_id,content_sha,vec) "
                                    "VALUES(?,?,?,?) ON CONFLICT(rowid) DO UPDATE SET "
                                    "model_id=excluded.model_id,"
                                    "content_sha=excluded.content_sha,vec=excluded.vec",
-                                   (rowid, self.model_id,
-                                    _content_sha(text, self.write_embedder, "passage"),
-                                    vector.tobytes()))
-                    written += 1
-                    vectors += len(computed)
+                                   (rowid, model_id, digest, vector.tobytes()))
+                        wrote = True
+                    written += wrote
                 db.commit()
         except sqlite3.OperationalError as exc:
             if "locked" not in str(exc) and "busy" not in str(exc):
                 raise
-            logger.warning("memory backfill skipped %d rows: write lock held", len(pending))
+            logger.warning("memory vector write skipped %d rows: write lock held", len(pending))
             stats["skipped_locked"] += len(pending)
             return False
         stats["embedded"] += written
-        stats["remaining"] -= vectors
+        stats["skipped_stale"] += skipped
         return True
 
     def remaining_vector_count(self) -> int:
-        """Count missing or stale primary and gloss vectors for effective rows."""
-        with closing(sqlite3.connect(self.path)) as db:
-            rows = db.execute("SELECT m.layer,m.value,f.body,"
-                              "v.model_id,v.content_sha,v.vec IS NOT NULL,"
-                              "g.model_id,g.content_sha,g.vec IS NOT NULL "
-                              "FROM adr001_memory m JOIN adr001_fts f ON f.rowid=m.rowid "
-                              "LEFT JOIN adr001_vec v ON v.rowid=m.rowid "
-                              "LEFT JOIN adr001_vec_gloss g ON g.rowid=m.rowid WHERE "
-                              + _VECTOR_LAYER_SQL + " AND " + _effective_sql()).fetchall()
-        return sum(len(self._stale_targets(layer, value, body, tuple(vecs[:3]),
-                                           tuple(vecs[3:]))[2])
-                   for layer, value, body, *vecs in rows)
+        """Missing or stale primary and gloss vectors, from one coverage snapshot."""
+        return self.vector_coverage(timeout=30.0)["missing"]
 
     def missing_vector_count(self) -> int:
         with closing(sqlite3.connect(self.path)) as db:
@@ -780,28 +865,28 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
                 break
             attempted += 1
             try:
+                model_id = str(getattr(self.embedder, "model_id", ""))
                 vector = array("f", _embed_kind(self.embedder, body, "passage"))
                 if not vector or not all(math.isfinite(v) for v in vector):
                     continue
-                # A held write lock skips the write within the busy timeout;
-                # the retrieve never waits on a writer for a vector (#741).
-                with closing(sqlite3.connect(self.path,
-                                             timeout=LAZY_EMBED_BUSY_TIMEOUT_SECONDS)) as db:
-                    db.execute("INSERT INTO adr001_vec(rowid,model_id,content_sha,vec) "
-                               "VALUES(?,?,?,?) ON CONFLICT(rowid) DO UPDATE SET "
-                               "model_id=excluded.model_id,content_sha=excluded.content_sha,vec=excluded.vec",
-                               (rowid, self.retrieval_model_id,
-                                _content_sha(body, self.embedder, "passage"), vector.tobytes()))
-                    db.commit()
-            except sqlite3.OperationalError as exc:
-                if "locked" not in str(exc) and "busy" not in str(exc):
-                    logger.warning("memory embed failed rowid=%s: %s", rowid, exc)
-                    continue
+            except Exception as exc:
+                logger.warning("memory embed failed rowid=%s: %s", rowid, exc)
+                continue
+            # The shared conditional write: skips a retired row or changed text,
+            # and a held lock within 50 ms; the retrieve never waits (#741).
+            try:
+                written = self._write_vectors_if_current(
+                    [(rowid, model_id, [("adr001_vec", _content_sha(body, self.embedder, "passage"),
+                                         vector)])],
+                    model_attr="retrieval_model_id", embedder=self.embedder,
+                    stats=self.lazy_embed_stats)
+            except sqlite3.Error as exc:
+                logger.warning("memory embed failed rowid=%s: %s", rowid, exc)
+                continue
+            if not written:
                 with self._fallback_lock:
                     self.lazy_embed_skipped_locked += 1
                 break
-            except Exception as exc:
-                logger.warning("memory embed failed rowid=%s: %s", rowid, exc)
         return max(0, len(missing) - attempted)
 
     @staticmethod
