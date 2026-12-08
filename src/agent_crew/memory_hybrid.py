@@ -41,6 +41,10 @@ MIDDLE_CANDIDATE_LIMIT = 96
 #: literal IN list so the (layer,key,scope) index serves the candidate reads;
 #: ``m.layer!='checkpoint'`` could not, and walked every checkpoint row.
 CANDIDATE_LAYERS = tuple(sorted(LAYERS - {"checkpoint"}))
+#: Vector reads and writes cover the candidate layers only: checkpoints are
+#: never vector-ranked, and they are two thirds of the live store (#741).
+_VECTOR_LAYER_SQL = ("m.layer IN (" + ",".join(f"'{layer}'" for layer in CANDIDATE_LAYERS) +
+                     ")")
 _CANDIDATE_LAYER_MATCH = "layer:(" + " OR ".join(f'"{layer}"' for layer in CANDIDATE_LAYERS) + ")"
 
 
@@ -451,6 +455,8 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
                 "vec_rows": cached[1], "embedder_error": EMBEDDER_INIT_ERROR}
 
     def _embed_written_record(self, record: MemoryRecord) -> bool:
+        if record.layer not in CANDIDATE_LAYERS:
+            return True
         try:
             with closing(sqlite3.connect(self.path, timeout=30.0)) as db:
                 row = db.execute("SELECT m.rowid,m.layer,m.value,f.body "
@@ -524,7 +530,8 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
             with closing(sqlite3.connect(self.path, timeout=30.0)) as db:
                 rows = db.execute("SELECT m.rowid,m.layer,m.value,f.body "
                                   "FROM adr001_memory m JOIN adr001_fts f ON f.rowid=m.rowid "
-                                  "WHERE m.rowid>? AND " + _effective_sql() +
+                                  "WHERE m.rowid>? AND " + _VECTOR_LAYER_SQL + " AND " +
+                                  _effective_sql() +
                                   " ORDER BY m.rowid LIMIT ?", (cursor, batch_size)).fetchall()
             if not rows:
                 break
@@ -560,7 +567,7 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
                               "FROM adr001_memory m JOIN adr001_fts f ON f.rowid=m.rowid "
                               "LEFT JOIN adr001_vec v ON v.rowid=m.rowid "
                               "LEFT JOIN adr001_vec_gloss g ON g.rowid=m.rowid WHERE "
-                              + _effective_sql()).fetchall()
+                              + _VECTOR_LAYER_SQL + " AND " + _effective_sql()).fetchall()
         count = 0
         for layer, value, fts_body, model, digest, vector, gloss_model, gloss_digest, gloss_vector in rows:
             body, gloss = _vector_text(layer, value, fts_body)
@@ -590,7 +597,8 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
     def missing_vector_count(self) -> int:
         with closing(sqlite3.connect(self.path)) as db:
             return db.execute("SELECT count(*) FROM adr001_memory m LEFT JOIN adr001_vec v "
-                              "ON v.rowid=m.rowid WHERE v.rowid IS NULL OR v.vec IS NULL").fetchone()[0]
+                              "ON v.rowid=m.rowid WHERE " + _VECTOR_LAYER_SQL +
+                              " AND (v.rowid IS NULL OR v.vec IS NULL)").fetchone()[0]
 
     def effective_rows(self, rows: list[dict], scope: MemoryScope) -> list[dict]:
         """Rejoin selected rowids immediately before rendering a response."""
