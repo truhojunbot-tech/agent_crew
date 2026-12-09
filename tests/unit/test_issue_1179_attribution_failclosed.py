@@ -8,10 +8,14 @@ import sqlite3
 import subprocess
 from types import SimpleNamespace
 
+import pytest
 from fastapi.testclient import TestClient
 
+import agent_crew.cea.callsites as cea_callsites
 import agent_crew.chatgpt_review as chatgpt_review
 import agent_crew.server as server_module
+from agent_crew.cea.engine import AuthorizationEngine, EngineConfig
+from agent_crew.cea.store import ReceiptStoreError
 from agent_crew.mcp_server import build_mcp_server
 from agent_crew.protocol import TaskRequest
 from agent_crew.queue import AdmissionRefused, TaskQueue
@@ -686,3 +690,307 @@ def test_chatgpt_review_fails_closed_before_posting_when_attribution_locked(tmp_
     assert outcome.action == "attribution_unrecorded"
     assert posted == []
     assert queue.get_task_status("cgpt-lock") == "pending"
+
+
+# ── Part 2: Inner nonce-mint & savepoint fail-closed boundary ────────────
+
+
+def _count_dispatch_nonces(db_path: str) -> int:
+    with sqlite3.connect(db_path) as conn:
+        return conn.execute("SELECT COUNT(*) FROM dispatch_nonces").fetchone()[0]
+
+
+def _dispatched_events(queue: TaskQueue, task_id: str) -> list[dict]:
+    return [e for e in queue.get_exec_state(task_id)["events"] if e["event"] == "dispatched"]
+
+
+@pytest.mark.parametrize(
+    "exc_factory,expect_raise",
+    [
+        (lambda: ReceiptStoreError("injected enforcing receipt store error"), ReceiptStoreError),
+        (lambda: RuntimeError("injected enforcing runtime error"), RuntimeError),
+        (
+            lambda: sqlite3.IntegrityError(
+                "UNIQUE constraint failed: dispatch_nonces.receipt_id, dispatch_nonces.attempt"
+            ),
+            None,  # caught by server.py sqlite3.Error handler -> fails closed without handoff
+        ),
+    ],
+    ids=["enforcing_receipt_store_error", "enforcing_runtime_error", "enforcing_unique_integrity"],
+)
+def test_enforcing_inner_nonce_mint_errors_fail_closed_no_dispatched_event_no_handoff(
+    tmp_db, tmp_path, monkeypatch, exc_factory, expect_raise
+):
+    """Under enforcing mode, ANY inner mint_dispatch_nonce error fails closed before handoff."""
+    app = _setup_dispatcher_app(tmp_db, tmp_path, monkeypatch)
+    spawned = []
+
+    async def fake_spawn(*cmd, **kwargs):
+        spawned.append(cmd)
+        return _FakeProc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_spawn)
+
+    queue = TaskQueue(tmp_db)
+    queue.enqueue(TaskRequest(
+        task_id="enf-mint-fail", task_type="implement", description="work",
+        branch="agent/1179", project="athena",
+    ))
+    claim = queue.dequeue(role="implementer", agent="codex",
+                          claimed_via="dispatcher", claim_source="dispatcher")
+    assert claim is not None
+
+    # Pre-seed an existing nonce row for the integrity case to prove enforcing
+    # mode STILL refuses even when a prior row exists for (receipt_id, attempt).
+    initial_nonces = 0
+    if expect_raise is None:
+        with sqlite3.connect(tmp_db) as conn:
+            rid = conn.execute(
+                "SELECT receipt_id FROM tasks WHERE task_id = ?", ("enf-mint-fail",)
+            ).fetchone()[0]
+            conn.execute(
+                "INSERT INTO dispatch_nonces (nonce, receipt_id, attempt, issued_at, used_at, used_by) "
+                "VALUES ('preexisting-n1', ?, 1, '2026-01-01T00:00:00Z', NULL, NULL)",
+                (rid,),
+            )
+            conn.commit()
+        initial_nonces = 1
+
+    enforcing_cfg = EngineConfig(mode="test", project="athena")
+    assert enforcing_cfg.enforcing is True
+    monkeypatch.setattr(TaskQueue, "cea_config_for_receipt", lambda self, receipt: enforcing_cfg)
+    monkeypatch.setattr(
+        cea_callsites, "gate_dispatch",
+        lambda *a, **k: SimpleNamespace(proceed=True, reason="test_allow"),
+    )
+    monkeypatch.setattr(
+        AuthorizationEngine, "mint_dispatch_nonce",
+        lambda self, conn, receipt: (_ for _ in ()).throw(exc_factory()),
+    )
+
+    # Verify at the direct queue.record_dispatch boundary under strict flags first.
+    expected_direct_exc = expect_raise or sqlite3.IntegrityError
+    with pytest.raises(expected_direct_exc):
+        queue.record_dispatch(
+            "enf-mint-fail", channel="codex_exec", agent="codex", target="pid:1",
+            raise_on_locked=True, raise_on_error=True,
+        )
+    assert _dispatched_events(queue, "enf-mint-fail") == []
+    assert queue.get_exec_state("enf-mint-fail")["dispatched_at"] is None
+    assert _count_dispatch_nonces(tmp_db) == initial_nonces
+
+    # Now verify through the full server.py dispatcher path: no handoff, no dispatched event.
+    with TestClient(app):
+        if expect_raise is not None:
+            with pytest.raises(expect_raise):
+                asyncio.run(app.state.dispatch_task(claim, "implementer"))
+        else:
+            asyncio.run(app.state.dispatch_task(claim, "implementer"))
+
+    assert spawned == []
+    assert _dispatched_events(queue, "enf-mint-fail") == []
+    assert queue.get_exec_state("enf-mint-fail")["dispatched_at"] is None
+    assert _count_dispatch_nonces(tmp_db) == initial_nonces
+
+
+@pytest.mark.parametrize("cea_mode", ["off", "shadow"])
+@pytest.mark.parametrize(
+    "exc_factory,expect_raise",
+    [
+        (
+            lambda: sqlite3.IntegrityError("NOT NULL constraint failed: dispatch_nonces.issued_at"),
+            None,
+        ),
+        (lambda: sqlite3.IntegrityError("FOREIGN KEY constraint failed"), None),
+        (lambda: sqlite3.IntegrityError("UNIQUE constraint failed: dispatch_nonces.nonce"), None),
+        (
+            lambda: sqlite3.IntegrityError(
+                "UNIQUE constraint failed: dispatch_nonces.receipt_id, dispatch_nonces.attempt"
+            ),
+            None,  # no existing row in dispatch_nonces -> NOT a verified same-attempt duplicate
+        ),
+        (
+            lambda: ReceiptStoreError("receipt violates the frozen contract: injected on valid receipt"),
+            ReceiptStoreError,
+        ),
+        (lambda: RuntimeError("injected non-enforcing runtime error"), RuntimeError),
+    ],
+    ids=[
+        "not_null_integrity",
+        "fk_integrity",
+        "nonce_pk_integrity",
+        "unverified_unique_integrity",
+        "valid_receipt_store_error",
+        "runtime_error",
+    ],
+)
+def test_non_enforcing_unrelated_mint_errors_fail_closed_no_dispatched_event_no_handoff(
+    tmp_db, tmp_path, monkeypatch, cea_mode, exc_factory, expect_raise
+):
+    """In off/shadow mode, unrelated IntegrityError, valid-receipt ReceiptStoreError, and RuntimeError still fail closed."""
+    app = _setup_dispatcher_app(tmp_db, tmp_path, monkeypatch)
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", cea_mode)
+    spawned = []
+
+    async def fake_spawn(*cmd, **kwargs):
+        spawned.append(cmd)
+        return _FakeProc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_spawn)
+
+    queue = TaskQueue(tmp_db)
+    queue.enqueue(TaskRequest(
+        task_id="off-mint-fail", task_type="implement", description="work",
+        branch="agent/1179", project="athena",
+    ))
+    claim = queue.dequeue(role="implementer", agent="codex",
+                          claimed_via="dispatcher", claim_source="dispatcher")
+    assert claim is not None
+
+    monkeypatch.setattr(
+        AuthorizationEngine, "mint_dispatch_nonce",
+        lambda self, conn, receipt: (_ for _ in ()).throw(exc_factory()),
+    )
+
+    with TestClient(app):
+        if expect_raise is not None:
+            with pytest.raises(expect_raise):
+                asyncio.run(app.state.dispatch_task(claim, "implementer"))
+        else:
+            asyncio.run(app.state.dispatch_task(claim, "implementer"))
+            assert queue.get_task_status("off-mint-fail") == "failed"
+            res = queue.get_result("off-mint-fail")
+            assert res is not None
+            assert res.error_info["reason"] == "dispatch_record_failed"
+            assert res.error_info["provider_launched"] is False
+
+    assert spawned == []
+    assert _dispatched_events(queue, "off-mint-fail") == []
+    assert queue.get_exec_state("off-mint-fail")["dispatched_at"] is None
+    assert _count_dispatch_nonces(tmp_db) == 0
+
+
+def test_post_mint_release_savepoint_failure_clears_nonce_and_fails_closed(
+    tmp_db, tmp_path, monkeypatch
+):
+    """If RELEASE SAVEPOINT fails after mint_dispatch_nonce returned a nonce,
+    the rolled-back nonce is never returned, no dispatched event commits, and no handoff occurs."""
+    app = _setup_dispatcher_app(tmp_db, tmp_path, monkeypatch)
+    spawned = []
+
+    async def fake_spawn(*cmd, **kwargs):
+        spawned.append(cmd)
+        return _FakeProc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_spawn)
+
+    queue = TaskQueue(tmp_db)
+    queue.enqueue(TaskRequest(
+        task_id="post-mint-fail", task_type="implement", description="work",
+        branch="agent/1179", project="athena",
+    ))
+    claim = queue.dequeue(role="implementer", agent="codex",
+                          claimed_via="dispatcher", claim_source="dispatcher")
+    assert claim is not None
+
+    orig_connect = TaskQueue._connect
+
+    class _ReleaseFailConn:
+        def __init__(self, inner):
+            self._inner = inner
+            self._failed_once = False
+
+        def execute(self, sql, *args, **kwargs):
+            if sql == "RELEASE SAVEPOINT cea_mint_nonce" and not self._failed_once:
+                self._failed_once = True
+                raise RuntimeError("injected post-mint release failure")
+            return self._inner.execute(sql, *args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    monkeypatch.setattr(TaskQueue, "_connect", lambda self: _ReleaseFailConn(orig_connect(self)))
+
+    # 1. Non-strict direct call must NEVER return the rolled-back nonce or commit dispatched.
+    ret = queue.record_dispatch(
+        "post-mint-fail", channel="codex_exec", agent="codex", target="pid:1",
+        raise_on_locked=False, raise_on_error=False,
+    )
+    assert ret is None
+    assert _dispatched_events(queue, "post-mint-fail") == []
+    assert _count_dispatch_nonces(tmp_db) == 0
+
+    # 2. Strict dispatcher call must abort with no committed dispatched event and no handoff.
+    with TestClient(app):
+        with pytest.raises(RuntimeError, match="injected post-mint release failure"):
+            asyncio.run(app.state.dispatch_task(claim, "implementer"))
+
+    assert spawned == []
+    assert _dispatched_events(queue, "post-mint-fail") == []
+    assert queue.get_exec_state("post-mint-fail")["dispatched_at"] is None
+    assert _count_dispatch_nonces(tmp_db) == 0
+
+
+def test_savepoint_rollback_failure_is_not_suppressed_and_fails_closed(
+    tmp_db, tmp_path, monkeypatch
+):
+    """If ROLLBACK TO SAVEPOINT fails after a nonce-mint error, refusal is mandatory — never suppress."""
+    app = _setup_dispatcher_app(tmp_db, tmp_path, monkeypatch)
+    spawned = []
+
+    async def fake_spawn(*cmd, **kwargs):
+        spawned.append(cmd)
+        return _FakeProc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_spawn)
+
+    queue = TaskQueue(tmp_db)
+    queue.enqueue(TaskRequest(
+        task_id="rb-fail", task_type="implement", description="work",
+        branch="agent/1179", project="athena",
+    ))
+    claim = queue.dequeue(role="implementer", agent="codex",
+                          claimed_via="dispatcher", claim_source="dispatcher")
+    assert claim is not None
+
+    # Pre-seed a same-attempt nonce row so the inner mint error WOULD otherwise
+    # match the narrow non-enforcing duplicate-attempt case — proving that an
+    # uncertain/failed savepoint rollback still fails closed.
+    with sqlite3.connect(tmp_db) as conn:
+        rid = conn.execute(
+            "SELECT receipt_id FROM tasks WHERE task_id = ?", ("rb-fail",)
+        ).fetchone()[0]
+        conn.execute(
+            "INSERT INTO dispatch_nonces (nonce, receipt_id, attempt, issued_at, used_at, used_by) "
+            "VALUES ('existing-rb-nonce', ?, 1, '2026-01-01T00:00:00Z', NULL, NULL)",
+            (rid,),
+        )
+        conn.commit()
+
+    orig_connect = TaskQueue._connect
+
+    class _RollbackFailConn:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def execute(self, sql, *args, **kwargs):
+            if sql == "ROLLBACK TO SAVEPOINT cea_mint_nonce":
+                raise sqlite3.OperationalError("injected savepoint rollback failure")
+            return self._inner.execute(sql, *args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    monkeypatch.setattr(TaskQueue, "_connect", lambda self: _RollbackFailConn(orig_connect(self)))
+
+    with TestClient(app):
+        asyncio.run(app.state.dispatch_task(claim, "implementer"))
+
+    assert spawned == []
+    assert _dispatched_events(queue, "rb-fail") == []
+    assert queue.get_exec_state("rb-fail")["dispatched_at"] is None
+    assert queue.get_task_status("rb-fail") == "failed"
+    res = queue.get_result("rb-fail")
+    assert res is not None
+    assert res.error_info["reason"] == "dispatch_record_failed"
+    assert res.error_info["provider_launched"] is False

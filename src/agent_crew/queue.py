@@ -7525,6 +7525,55 @@ class TaskQueue:
                 # later admit a worker result. Roll back the whole result.
                 raise
 
+    @staticmethod
+    def _is_non_enforcing_nonce_compat_error(
+        conn: sqlite3.Connection, receipt: dict, exc: Exception
+    ) -> bool:
+        """True only for the two demonstrably authorized non-enforcing
+        nonce-mint compatibility cases (never called when enforcing, never for
+        post-mint savepoint/release failures, never for lock errors):
+
+        1. Verified duplicate ``UNIQUE(receipt_id, attempt)`` on
+           ``dispatch_nonces`` when non-enforcing re-dispatch reuses an
+           existing attempt that already has a row in ``dispatch_nonces``.
+        2. Frozen-contract ``ReceiptStoreError`` when the receipt read from
+           the store already carried the synthetic J7 ``extra`` field and
+           stripping ``extra`` yields a schema-valid receipt.
+        """
+        if isinstance(exc, sqlite3.IntegrityError):
+            msg = str(exc).lower()
+            if (
+                "unique constraint failed" not in msg
+                or "dispatch_nonces.receipt_id" not in msg
+                or "dispatch_nonces.attempt" not in msg
+            ):
+                return False
+            receipt_id = receipt.get("receipt_id") if isinstance(receipt, dict) else None
+            if not receipt_id:
+                return False
+            try:
+                attempt = int(receipt["attempt"])
+            except (KeyError, TypeError, ValueError):
+                return False
+            row = conn.execute(
+                "SELECT 1 FROM dispatch_nonces WHERE receipt_id = ? AND attempt = ? LIMIT 1",
+                (receipt_id, attempt),
+            ).fetchone()
+            return row is not None
+
+        if isinstance(exc, _cea_store.ReceiptStoreError):
+            if "receipt violates the frozen contract:" not in str(exc):
+                return False
+            if not isinstance(receipt, dict) or "extra" not in receipt:
+                return False
+            stripped = {k: v for k, v in receipt.items() if k != "extra"}
+            return (
+                bool(_cea_store.validate_receipt(receipt))
+                and not _cea_store.validate_receipt(stripped)
+            )
+
+        return False
+
     def record_dispatch(self, task_id: str, *, channel: str, agent: Optional[str] = None,
                         target: Optional[str] = None, lease_owner: Optional[str] = None,
                         lease_seconds: Optional[float] = None,
@@ -7591,26 +7640,33 @@ class TaskQueue:
                         raise AdmissionRefused(gate)
                     if hasattr(engine, "mint_dispatch_nonce"):
                         conn.execute("SAVEPOINT cea_mint_nonce")
+                        minted = False
                         try:
-                            _updated, nonce = engine.mint_dispatch_nonce(conn, receipt)
+                            _updated, _minted_nonce = engine.mint_dispatch_nonce(conn, receipt)
+                            minted = True
                             conn.execute("RELEASE SAVEPOINT cea_mint_nonce")
+                            nonce = _minted_nonce
                         except Exception as exc:
-                            with contextlib.suppress(Exception):
+                            nonce = None
+                            try:
                                 conn.execute("ROLLBACK TO SAVEPOINT cea_mint_nonce")
                                 conn.execute("RELEASE SAVEPOINT cea_mint_nonce")
+                            except Exception as rb_exc:
+                                logger.warning(
+                                    "cea: dispatch nonce savepoint rollback failed for %s",
+                                    task_id, exc_info=True,
+                                )
+                                if is_sqlite_locked_error(exc):
+                                    raise exc from rb_exc
+                                raise
                             # A nonce that could not be minted is a dispatch the two
                             # later call sites cannot check. Say so; do not invent one.
                             logger.warning("cea: dispatch nonce mint failed for %s", task_id,
                                            exc_info=True)
-                            if is_sqlite_locked_error(exc):
+                            if is_sqlite_locked_error(exc) or minted or dispatch_config.enforcing:
                                 raise
-                            if (
-                                raise_on_error
-                                and isinstance(exc, sqlite3.Error)
-                                and (
-                                    not isinstance(exc, sqlite3.IntegrityError)
-                                    or dispatch_config.enforcing
-                                )
+                            if raise_on_error and not self._is_non_enforcing_nonce_compat_error(
+                                conn, receipt, exc
                             ):
                                 raise
                 cur = conn.execute(
