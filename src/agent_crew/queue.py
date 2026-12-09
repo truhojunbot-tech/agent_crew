@@ -7590,14 +7590,28 @@ class TaskQueue:
                         logger.warning("cea: dispatch refused for %s — %s", task_id, gate.reason)
                         raise AdmissionRefused(gate)
                     if hasattr(engine, "mint_dispatch_nonce"):
+                        conn.execute("SAVEPOINT cea_mint_nonce")
                         try:
                             _updated, nonce = engine.mint_dispatch_nonce(conn, receipt)
+                            conn.execute("RELEASE SAVEPOINT cea_mint_nonce")
                         except Exception as exc:
+                            with contextlib.suppress(Exception):
+                                conn.execute("ROLLBACK TO SAVEPOINT cea_mint_nonce")
+                                conn.execute("RELEASE SAVEPOINT cea_mint_nonce")
                             # A nonce that could not be minted is a dispatch the two
                             # later call sites cannot check. Say so; do not invent one.
                             logger.warning("cea: dispatch nonce mint failed for %s", task_id,
                                            exc_info=True)
-                            if (raise_on_locked and is_sqlite_locked_error(exc)) or raise_on_error:
+                            if is_sqlite_locked_error(exc):
+                                raise
+                            if (
+                                raise_on_error
+                                and isinstance(exc, sqlite3.Error)
+                                and (
+                                    not isinstance(exc, sqlite3.IntegrityError)
+                                    or dispatch_config.enforcing
+                                )
+                            ):
                                 raise
                 cur = conn.execute(
                     "UPDATE tasks SET dispatched_at = ?, dispatch_channel = ?, dispatch_agent = ?,"
