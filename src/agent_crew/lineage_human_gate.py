@@ -425,14 +425,24 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     # Shared owner authority remains issue-wide, including fresh roots;
     # unrelated capability and legacy facts do not.
     # #1194: one batched probe per table, then the same per-row order of checks.
-    held_receipts = {r["receipt_id"] for r in conn.execute(
-        "SELECT receipt_id FROM authorization_receipts "
-        "WHERE receipt_id IN (SELECT value FROM json_each(?)) "
-        "AND (decision='HUMAN_GATE' OR runtime_state IN ('HOLD', 'STOP', 'PARK') "
-        "OR json_extract(human_gate_state, '$.state') IN ('PENDING', 'DENIED'))",
+    # human_gate_state is TEXT NOT NULL with no JSON CHECK, so the batch must
+    # not json_extract a row the ordered loop may never reach: classify each
+    # receipt version here and let the loop raise the first refusal it meets.
+    receipt_verdicts = {}
+    for r in conn.execute(
+        "SELECT receipt_id, json_valid(human_gate_state) AS gate_valid, "
+        "decision='HUMAN_GATE' OR runtime_state IN ('HOLD', 'STOP', 'PARK') "
+        "OR CASE WHEN json_valid(human_gate_state) "
+        "THEN json_extract(human_gate_state, '$.state') IN ('PENDING', 'DENIED') END AS held "
+        "FROM authorization_receipts WHERE receipt_id IN (SELECT value FROM json_each(?))",
         (json.dumps([row["receipt_id"] for row, _ in authority_rows
                      if row["receipt_id"] is not None]),),
-    )}
+    ):
+        # Any held version holds the receipt, as the per-row EXISTS did.
+        if r["held"]:
+            receipt_verdicts[r["receipt_id"]] = "owner_gate:receipt"
+        elif not r["gate_valid"]:
+            receipt_verdicts.setdefault(r["receipt_id"], "owner_gate:receipt_corrupt")
     canary_held = {r["task_id"] for r in conn.execute(
         "SELECT task_id FROM tokenomics_shadow_receipts "
         "WHERE task_id IN (SELECT value FROM json_each(?)) "
@@ -440,8 +450,10 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         (json.dumps([row["task_id"] for row, _ in authority_rows]),),
     )}
     for row, _ in authority_rows:
-        if row["receipt_id"] is not None and str(row["receipt_id"]) in held_receipts:
-            return deny("owner_gate:receipt")
+        verdict = (receipt_verdicts.get(str(row["receipt_id"]))
+                   if row["receipt_id"] is not None else None)
+        if verdict:
+            return deny(verdict)
         if row["task_id"] in canary_held:
             return deny("owner_gate:canary_HELD")
     if blocker is None and "technical_extra_round" not in context:

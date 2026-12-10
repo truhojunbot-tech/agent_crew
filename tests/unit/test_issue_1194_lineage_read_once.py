@@ -182,3 +182,52 @@ def test_sqlite_desc_key_matches_order_by(db):
         db.execute("SELECT task_id, created_at FROM tasks WHERE project=?", (PROJECT,)),
         key=gate._sqlite_desc_key, reverse=True)]
     assert got == expected
+
+
+def _append_receipt_state(conn, task_id, **fields):
+    """Append a receipt row for ``task_id`` with ``fields`` overridden (append-only)."""
+    columns = [r['name'] for r in conn.execute(
+        "PRAGMA table_info(authorization_receipts)") if r['name'] != 'row_id']
+    expressions = ['seq + 1' if c == 'seq' else '?' if c in fields else c for c in columns]
+    params = [fields[c] for c in columns if c in fields and c != 'seq']
+    cur = conn.execute(
+        f"INSERT INTO authorization_receipts ({', '.join(columns)}) "
+        f"SELECT {', '.join(expressions)} FROM authorization_receipts "
+        "WHERE receipt_id=(SELECT receipt_id FROM tasks WHERE task_id=?) "
+        "ORDER BY seq DESC LIMIT 1", (*params, task_id))
+    assert cur.rowcount == 1
+
+
+def _two_authority_rows(q):
+    """Two issue-wide authority rows with their own receipts.
+
+    The gate walks rows newest first, so 'first' is reached before 'later'.
+    """
+    q.enqueue(task('later', pr_number=998))
+    q.enqueue(task('first', pr_number=999))
+    exhausted(q)
+
+
+@pytest.mark.parametrize('first_state', [
+    {'decision': 'HUMAN_GATE'}, {'runtime_state': 'HOLD'},
+    {'human_gate_state': '{"state": "PENDING"}'},
+])
+def test_earlier_held_receipt_wins_over_later_malformed_gate_state(q, first_state):
+    # Review of PR #1195: an eager batch evaluated json_extract on a later
+    # row's malformed human_gate_state and raised before the first, valid
+    # HOLD was returned. The ordered first refusal must survive.
+    _two_authority_rows(q)
+    with q._connect() as conn:
+        _append_receipt_state(conn, 'first', **first_state)
+        _append_receipt_state(conn, 'later', decision='ALLOW',
+                              runtime_state='ACTIVE', human_gate_state='bad-json')
+    assert denied(q, extra('blocked')).reason == 'owner_gate:receipt'
+
+
+def test_malformed_gate_state_reached_first_fails_closed_typed(q):
+    _two_authority_rows(q)
+    with q._connect() as conn:
+        _append_receipt_state(conn, 'first', decision='ALLOW',
+                              runtime_state='ACTIVE', human_gate_state='bad-json')
+        _append_receipt_state(conn, 'later', decision='HUMAN_GATE')
+    assert denied(q, extra('blocked')).reason == 'owner_gate:receipt_corrupt'
