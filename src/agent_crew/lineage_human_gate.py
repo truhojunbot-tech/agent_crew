@@ -327,17 +327,59 @@ def durable_failure_terminal(conn, row):
     return reason if reason in _DURABLE_FAILURE_REASONS else None
 
 
+def _fix_parent_outcome(row):
+    """The stored outcome ``auto_enqueue_fix`` acts on: a request_changes review
+    with findings, or a script test that failed as a test failure."""
+    if row["task_type"] == "review":
+        try:
+            findings = json.loads(row["findings"] or "[]")
+        except (TypeError, ValueError):
+            return False
+        return (row["status"] == "completed" and row["verdict"] == "request_changes"
+                and isinstance(findings, list) and bool(findings))
+    if row["task_type"] == "test" and row["status"] == "failed":
+        try:
+            info = json.loads(row["error_info"] or "{}")
+        except (TypeError, ValueError):
+            return False
+        return isinstance(info, dict) and info.get("kind") == "test_failure"
+    return False
+
+
+def _cascade_admitted(conn, row):
+    """The row's own admission receipt says the in-process cascade enqueued it.
+
+    ``fix_round``/``prev_task_id`` are mutable context (``patch_context``) and
+    survive ``_trusted_enqueue_context``, so they prove nothing on their own.
+    The first seq of the append-only receipt is written in the admission
+    transaction; HTTP/CLI ingresses stamp ``direct``/``manual`` there, and
+    ``cascade.fix`` is the only cascade ingress that mints implement rows from a
+    review/test. A row without a receipt (legacy) fails closed.
+    """
+    receipt_id = row["receipt_id"]
+    if not receipt_id:
+        return False
+    first = conn.execute(
+        "SELECT caller_provenance FROM authorization_receipts WHERE receipt_id=? "
+        "AND task_id=? ORDER BY seq ASC LIMIT 1", (receipt_id, row["task_id"]),
+    ).fetchone()
+    return first is not None and first["caller_provenance"] == "cascade"
+
+
 def _fix_lineage_row(conn, by_id, row, context):
     """An implement row is a fix only by stored evidence, never caller text.
 
-    Either the cascade's own shape (a positive ``fix_round`` and a stored edge
-    to the review/test it fixes) or a server-written extra-round admission
-    naming it. A root implement is neither.
+    Either the cascade's own admission (receipt provenance ``cascade``, a
+    positive ``fix_round``, and a stored edge to a review/test whose stored
+    outcome commissions a fix) or a server-written extra-round admission
+    naming it. A root implement is neither, and neither is a manual or legacy
+    row that merely carries the fix labels.
     """
     fix_round = context.get("fix_round")
     fixed = by_id.get(context.get("prev_task_id"))
     if (isinstance(fix_round, int) and not isinstance(fix_round, bool) and fix_round >= 1
-            and fixed is not None and fixed[0]["task_type"] in ("review", "test")):
+            and fixed is not None and _fix_parent_outcome(fixed[0])
+            and _cascade_admitted(conn, row)):
         return True
     return conn.execute(
         "SELECT 1 FROM task_exec_events WHERE event='lineage_extra_round_admitted' "
