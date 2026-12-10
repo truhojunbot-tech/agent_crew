@@ -7,7 +7,7 @@ lock. B06 adds only what the consumer needs on top of it:
 - a write-once ``lifecycle.withdrawal`` stamp written by the same supersession
   transaction (same clock sample, the deprecated row's version), checked by
   `_lifecycle_write_rule`; generic writes never add or change one;
-- `reviewed_adoption_receipt`, the authorized read with typed refusals.
+- `adoption_receipt(..., reviewer=...)`, the authorized read with typed refusals.
 
 Review of PR #1192 at c24f6e04: a raw ``compare_and_set`` with an arbitrary
 role minted an "authoritative" stamp. These tests pin the opposite.
@@ -77,7 +77,7 @@ def promote(store, cand, **kw):
 
 def read(store, cand, reviewer=COORD):
     # A fresh handle: what a separate consumer process would see.
-    return pl.reviewed_adoption_receipt(type(store)(store.path), project="proj-a",
+    return pl._reviewed_adoption_receipt(type(store)(store.path), project="proj-a",
                                         candidate_id=cand, reviewer=reviewer)
 
 
@@ -432,3 +432,67 @@ def test_legacy_adoption_without_receipt_is_refused(store, clock):
     del value["lifecycle"]["adoption_receipt"]
     raw_write(store, a.key, value)
     assert read(store, a.candidate_id)["refusal"] == mr.RECEIPT_MISSING
+
+
+# Accepted B06 public adapter; omission of reviewer retains the A01 API.
+def public_read(store, cand, reviewer=COORD):
+    return pl.adoption_receipt(type(store)(store.path), project="proj-a",
+                               candidate_id=cand, reviewer=reviewer, fleet="")
+
+
+def test_public_adoption_receipt_accepted_shape(store, clock):
+    a = create(store)
+    assert promote(store, a.candidate_id, now=clock["t"] - TEN_YEARS).ok
+    assert public_read(store, a.candidate_id) == {
+        "contract": pl.RECEIPT_READ_CONTRACT, "candidate_id": a.candidate_id,
+        "refusal": "", "key": a.key, "version": 2, "transition": "promote",
+        "to_status": "active", "at": clock["t"], "approver": "coord-a",
+        "approver_role": pl.ROLE_PROJECT_COORDINATOR, "receipt": f"{a.key}@v2",
+        "withdrawn": False, "withdrawal": None, "withdrawal_refusal": ""}
+    legacy = pl.adoption_receipt(store, project="proj-a", candidate_id=a.candidate_id)
+    assert set(legacy) == {"receipt", "procedure_sha256", "row_status", "active"}
+    assert legacy["receipt"]["adopted_at"] == public_read(store, a.key)["at"]
+
+
+def test_public_withdrawn_receipt_keeps_original_identity(store, superseded):
+    a = superseded["a"]
+    view = public_read(store, a.candidate_id)
+    assert view["withdrawn"] is True
+    assert view["key"] == a.key and view["version"] == 2
+    assert view["receipt"] == f"{a.key}@v2"
+    assert view["at"] == superseded["t_adopt"]
+    assert view["transition"] == "promote" and view["to_status"] == "active"
+    assert view["withdrawal"]["version"] == 3
+    assert view["withdrawal"]["at"] == superseded["t_withdraw"]
+    assert public_read(store, a.key) == view
+
+
+@pytest.mark.parametrize("state,reason", [
+    ("absent", pl.READ_NOT_FOUND), ("candidate", pl.READ_NOT_PROMOTED),
+    ("missing-receipt", mr.RECEIPT_MISSING), ("invalid-receipt", mr.RECEIPT_INVALID),
+])
+def test_public_absent_receipt_is_typed(store, clock, state, reason):
+    cand = "cand-missing"
+    if state != "absent":
+        a = create(store)
+        cand = a.candidate_id
+        if state != "candidate":
+            assert promote(store, cand).ok
+            value, _ = raw_row(store, a.key)
+            if state == "missing-receipt":
+                del value["lifecycle"]["adoption_receipt"]
+            else:
+                value["lifecycle"]["adoption_receipt"]["version"] = 0
+            raw_write(store, a.key, value)
+    assert public_read(store, cand) == {
+        "contract": pl.RECEIPT_READ_CONTRACT, "candidate_id": cand, "refusal": reason}
+
+
+@pytest.mark.parametrize("reviewer", [OTHER, UNAUTH, INTERN, None])
+def test_public_unauthorized_receipt_is_typed_without_lookup(store, monkeypatch, reviewer):
+    def unexpected_lookup(*args, **kwargs):
+        pytest.fail("unauthorized reads must not look up a row")
+    monkeypatch.setattr(pl, "_receipt_rows", unexpected_lookup)
+    assert public_read(store, "cand-private", reviewer) == {
+        "contract": pl.RECEIPT_READ_CONTRACT, "candidate_id": "cand-private",
+        "refusal": pl.READ_UNAUTHORIZED}
