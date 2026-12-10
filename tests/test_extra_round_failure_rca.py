@@ -7,6 +7,7 @@ from agent_crew.lineage_human_gate import extra_round_rca_refusal
 
 BASE = {
     "category": "DESIGN",
+    "finding": "123",
     "observed": "The serving reader accepts an obsolete candidate.",
     "expected": "The serving reader checks the current scoped authority.",
     "root_cause": "The approved design omitted a consuming-path version check.",
@@ -53,4 +54,14 @@ def test_causal_strategy_is_not_just_a_model_upgrade():
     # A change in provider by itself is not a root-cause diagnosis.
     assert extra_round_rca_refusal({**BASE, "corrective_strategy": ""}) == (
         "invalid_failure_rca:corrective_strategy"
+    )
+
+
+def test_grant_finding_must_match_the_rca_finding():
+    assert extra_round_rca_refusal(BASE, finding="123") is None
+    assert extra_round_rca_refusal(BASE, finding="124") == (
+        "invalid_failure_rca:finding_mismatch"
+    )
+    assert extra_round_rca_refusal({**BASE, "finding": None}, finding="123") == (
+        "invalid_failure_rca:finding_mismatch"
     )
