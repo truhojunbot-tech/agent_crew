@@ -152,7 +152,7 @@ def test_legacy_columns_and_empty_layer_filter(tmp_path):
     path = tmp_path / "legacy.db"
     with sqlite3.connect(path) as db:
         db.execute("CREATE TABLE adr001_memory(layer,key,value,scope,version,created)")
-        db.execute("INSERT INTO adr001_memory VALUES(?,?,?,?,?,?)",
+        db.execute("INSERT INTO adr001_memory(layer,key,value,scope,version,created) VALUES(?,?,?,?,?,?)",
                    ("episodic", "old", '{"text":"signal"}', json.dumps(asdict(SCOPE)), 1, 0))
     reader = SQLiteMemoryStorage.existing(str(path))
     assert reader.retrieve_layer_ranked(SCOPE, "episodic", "signal", 1, 10000)["status"] == "AVAILABLE"

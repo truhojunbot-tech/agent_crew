@@ -477,6 +477,62 @@ class EffectiveHeadMismatch(MemoryWriteRefused):
         super().__init__(EFFECTIVE_HEAD_MISMATCH, detail)
 
 
+
+
+@dataclass(frozen=True)
+class EffectiveHead:
+    """Resolver identity; legacy four-field unpacking remains supported."""
+    rowid: int
+    physical_key: str
+    value: dict
+    version: int
+    incarnation: Optional[str]
+    canonical_scope_json: str
+
+    def __iter__(self):
+        return iter((self.rowid, self.physical_key, self.value, self.version))
+
+
+class EffectiveHeadAmbiguous(MemoryWriteRefused):
+    """More than one effective member of a logical family; never pick one."""
+
+    def __init__(self, detail: str = ""):
+        super().__init__("EFFECTIVE_HEAD_AMBIGUOUS", detail)
+
+
+def _family_sql(key: str, *, indexed: bool = False) -> tuple[str, tuple[str, ...]]:
+    """Index seek or PK accelerator; both require exact logical membership."""
+    if indexed:
+        return "adr001_logical_key(key)=?", (key,)
+    return "(key=? OR (key>=? AND key<?))", (key, key + "@v", key + "@v\uffff")
+
+
+
+def build_family_index(db: sqlite3.Connection) -> None:
+    """Explicit provisioning operation; never called by a reader or on startup.
+
+    Operators must arrange the separately authorized index-build window.
+    """
+    db.create_function("adr001_logical_key", 1, _logical_revision_key, deterministic=True)
+    db.execute("CREATE INDEX IF NOT EXISTS idx_adr001_family_v1 "
+               "ON adr001_memory(layer,adr001_logical_key(key),scope)")
+
+
+def _family_identity(layer: str, key: str, scope: MemoryScope) -> tuple:
+    # Derived evidence follows a project across dispatch scopes.
+    return (layer, key, scope.project if layer in {
+        "decision", "episodic", "failure_pattern"} else _canonical_scope_json(scope))
+
+
+def _assert_unambiguous(records) -> None:
+    seen = set()
+    for record in records:
+        family = _family_identity(record.layer, record.key, record.scope)
+        if family in seen:
+            raise EffectiveHeadAmbiguous(str(family))
+        seen.add(family)
+
+
 def _value_retired(value) -> bool:
     """Whether a stored JSON value carries a legacy retirement flag."""
     if not isinstance(value, dict):
@@ -712,7 +768,8 @@ class SQLiteMemoryStorage:
         self.path = path
         self._busy_timeout_seconds = busy_timeout_seconds
         with closing(sqlite3.connect(path, timeout=busy_timeout_seconds)) as db:
-            db.execute("CREATE TABLE IF NOT EXISTS adr001_memory (layer TEXT,key TEXT,value TEXT,scope TEXT,version INTEGER,created REAL, PRIMARY KEY(layer,key,scope))")
+            db.create_function("adr001_logical_key", 1, _logical_revision_key, deterministic=True)
+            db.execute("CREATE TABLE IF NOT EXISTS adr001_memory (layer TEXT,key TEXT,value TEXT,scope TEXT,version INTEGER,created REAL, incarnation TEXT NULL, PRIMARY KEY(layer,key,scope))")
             db.execute("CREATE INDEX IF NOT EXISTS idx_adr001_shadow_project_created "
                        "ON adr001_memory(COALESCE(json_extract(scope,'$.project'),''), created DESC)")
             db.execute("CREATE INDEX IF NOT EXISTS idx_adr001_shadow_project_pr "
@@ -721,6 +778,8 @@ class SQLiteMemoryStorage:
             db.execute("CREATE TABLE IF NOT EXISTS adr001_migrations (name TEXT PRIMARY KEY)")
             self._run_migration_once(db, "generation_zero_v1",
                                      self._migrate_legacy_generation_zero)
+            if "incarnation" not in {r[1] for r in db.execute("PRAGMA table_info(adr001_memory)")}:
+                db.execute("ALTER TABLE adr001_memory ADD COLUMN incarnation TEXT NULL")
             self._revision_columns = {"superseded_by", "invalidated_at"} <= {
                 row[1] for row in db.execute("PRAGMA table_info(adr001_memory)")}
             db.commit()
@@ -746,32 +805,12 @@ class SQLiteMemoryStorage:
         its current scope is therefore not a reliable lookup scope.
         """
         key = f"task:{task_id}:decision"
-        revision_prefix = key + "@v"
         uri = Path(self.path).resolve().as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(
-            uri, uri=True, timeout=shadow_sqlite_timeout_seconds(),
-        )) as db:
-            columns = {row[1] for row in db.execute("PRAGMA table_info(adr001_memory)")}
-            clauses = [
-                "layer='decision'", "(key=? OR (key>=? AND key<?))",
-                "json_extract(scope,'$.project')=?",
-                "json_extract(scope,'$.task_id')=?",
-                "COALESCE(json_extract(scope,'$.fleet'),'')=''",
-            ]
-            if "superseded_by" in columns:
-                clauses.append("superseded_by IS NULL")
-            if "invalidated_at" in columns:
-                clauses.append("invalidated_at IS NULL")
-            rows = db.execute(
-                "SELECT value FROM adr001_memory WHERE " + " AND ".join(clauses),
-                (key, revision_prefix, revision_prefix + "\uffff", project, task_id),
-            )
-            for (raw,) in rows:
-                value = json.loads(raw)
-                if not any(value.get(flag) for flag in (
-                    "invalidated_at", "superseded_at", "superseded")):
-                    return True
-            return False
+        with closing(sqlite3.connect(uri, uri=True,
+                                     timeout=shadow_sqlite_timeout_seconds())) as db:
+            rows = self._family_rows(db, key, layer="decision", project=project)
+            return any(_scope_from_json(r[4]).task_id == task_id
+                       and not _scope_from_json(r[4]).fleet for r in rows)
 
     @staticmethod
     def _run_migration_once(db: sqlite3.Connection, name: str, migrate) -> None:
@@ -823,137 +862,90 @@ class SQLiteMemoryStorage:
             db.execute("ALTER TABLE adr001_memory ADD COLUMN superseded_by TEXT NULL")
         if "invalidated_at" not in columns:
             db.execute("ALTER TABLE adr001_memory ADD COLUMN invalidated_at REAL NULL")
+        if "incarnation" not in columns:
+            db.execute("ALTER TABLE adr001_memory ADD COLUMN incarnation TEXT NULL")
+
+    @staticmethod
+    def _family_rows(db, key: str, *, layer: str = "", scope: str = "",
+                     project: Optional[str] = None, effective: bool = True):
+        """Complete family probe, with no LIMIT and exact logical membership.
+
+        Returned columns: rowid,key,value,version,scope,superseded_by,
+        invalidated_at,incarnation,layer. Legacy schemas remain readable.
+        """
+        if not db.execute("SELECT 1 FROM pragma_function_list WHERE name='adr001_logical_key'").fetchone():
+            db.create_function("adr001_logical_key", 1, _logical_revision_key, deterministic=True)
+        columns = {r[1] for r in db.execute("PRAGMA table_info(adr001_memory)")}
+        indexed = db.execute("SELECT 1 FROM sqlite_master WHERE type='index' "
+                             "AND name='idx_adr001_family_v1'").fetchone() is not None
+        optional = [name if name in columns else "NULL" for name in
+                    ("superseded_by", "invalidated_at", "incarnation")]
+        clause, params = _family_sql(key, indexed=indexed)
+        args = list(params)
+        if layer:
+            clause += " AND layer=?"
+            args.append(layer)
+        if scope:
+            clause += " AND scope=?"
+            args.append(scope)
+        if project is not None:
+            clause += " AND COALESCE(json_extract(scope,'$.project'),'')=?"
+            args.append(project)
+        rows = []
+        for row in db.execute(
+                "SELECT rowid,key,value,version,scope," + ",".join(optional)
+                + ",layer FROM adr001_memory WHERE " + clause, args):
+            if _logical_revision_key(row[1]) != key:
+                continue
+            if effective and (row[5] is not None or row[6] is not None
+                              or _value_retired(json.loads(row[2]))):
+                continue
+            rows.append(row)
+        if effective:
+            _assert_unambiguous([MemoryRecord(r[8], key, json.loads(r[2]),
+                                              _scope_from_json(r[4]), r[3]) for r in rows])
+        return rows
 
     @staticmethod
     def _revision_head(db: sqlite3.Connection, layer: str, key: str,
                        project: str, scope: str = "", *,
                        revision_columns: bool = True) -> Optional[tuple]:
-        """Follow revisions of this key, stopping at a natural supersession."""
-        if not revision_columns:
-            # Exact identities on the original schema need no migration.
-            return db.execute("SELECT rowid,key,value,version,scope,NULL "
-                              "FROM adr001_memory WHERE layer=? AND key=? AND scope=?",
-                              (layer, key, scope)).fetchone()
-        if scope:
-            row = db.execute("SELECT rowid,key,value,version,scope,superseded_by "
-                             "FROM adr001_memory WHERE layer=? AND key=? AND scope=?",
-                             (layer, key, scope)).fetchone()
-        else:
-            row = db.execute("SELECT rowid,key,value,version,scope,superseded_by "
-                             "FROM adr001_memory WHERE layer=? "
-                             "AND (key=? OR (key>=? AND key<?)) "
-                             "AND json_extract(scope,'$.project')=? "
-                             "AND superseded_by IS NULL "
-                             "ORDER BY version DESC,created DESC LIMIT 1",
-                             (layer, key, key + "@v", key + "@v\uffff", project)).fetchone()
-            if row is None:
-                row = db.execute("SELECT rowid,key,value,version,scope,superseded_by "
-                                 "FROM adr001_memory WHERE layer=? AND key=? "
-                                 "AND json_extract(scope,'$.project')=? "
-                                 "ORDER BY version DESC,created DESC LIMIT 1",
-                                 (layer, key, project)).fetchone()
-        seen = set()
-        while row and row[5]:
-            if row[1] in seen:
-                raise ValueError("memory revision cycle")
-            seen.add(row[1])
-            if _logical_revision_key(row[5]) != key:
-                return row
-            successor = db.execute("SELECT rowid,key,value,version,scope,superseded_by "
-                                   "FROM adr001_memory WHERE layer=? AND key=? "
-                                   "AND json_extract(scope,'$.project')=?",
-                                   (layer, row[5], project)).fetchone()
-            if successor is None:
-                raise ValueError("memory revision target missing")
-            row = successor
-        return row
+        if _logical_revision_key(key) != key:
+            raise ValueError("writers require a logical key")
+        family_scope = "" if layer in {"decision", "episodic", "failure_pattern"} else scope
+        rows = SQLiteMemoryStorage._family_rows(
+            db, key, layer=layer, scope=family_scope,
+            project=None if family_scope else project)
+        if rows:
+            return rows[0][:6]
+        # Retired history is needed for version ordering and revival, never
+        # returned as an effective authority head.
+        history = SQLiteMemoryStorage._family_rows(
+            db, key, layer=layer, scope=family_scope,
+            project=None if family_scope else project, effective=False)
+        return max(history, key=lambda r: (r[3], r[0]))[:6] if history else None
 
     @staticmethod
     def _resolve_effective_head(
-        db: sqlite3.Connection,
-        layer: str,
-        key: str,
-        scope: MemoryScope,
-        expected_version: int,
-        *,
+        db: sqlite3.Connection, layer: str, key: str, scope: MemoryScope,
+        expected_version: Optional[int] = None, *,
         columns: Optional[set[str]] = None,
-    ) -> tuple[int, str, dict, int]:
-        """Resolve (layer, logical key, scope) to its effective head row (#1170).
-
-        Follows ``key@v...`` revisions via ``_revision_head`` and enforces the
-        same effectiveness predicate as the readers: exact scope match,
-        ``superseded_by IS NULL``, ``invalidated_at IS NULL``, none of the JSON
-        retirement flags ``$.invalidated_at`` / ``$.superseded_at`` /
-        ``$.superseded``, and ``version == expected_version``. Raises
-        :class:`EffectiveHeadMismatch` (``EFFECTIVE_HEAD_MISMATCH``) otherwise.
-        """
-        if columns is None:
-            columns = {row[1] for row in db.execute("PRAGMA table_info(adr001_memory)")}
-        has_superseded = "superseded_by" in columns
-        has_invalidated = "invalidated_at" in columns
+    ) -> EffectiveHead:
+        """Resolve one exact effective family; ambiguity is a typed refusal."""
         logical_key = _logical_revision_key(key)
-        canonical_scope = _canonical_scope_json(scope)
-
-        if has_superseded:
-            head = SQLiteMemoryStorage._revision_head(
-                db, layer, logical_key, scope.project, canonical_scope,
-                revision_columns=True,
-            )
-            if head is None:
-                # A project-wide revision (e.g. put_many_shadow) can place the
-                # effective key@v... head in a newer scope than the original key.
-                rev_prefix = logical_key + "@v"
-                for candidate in db.execute(
-                    "SELECT rowid,key,value,version,scope,superseded_by "
-                    "FROM adr001_memory WHERE layer=? AND key>=? AND key<? "
-                    "AND scope=? AND superseded_by IS NULL "
-                    "ORDER BY version DESC, created DESC",
-                    (layer, rev_prefix, rev_prefix + "\uffff", canonical_scope),
-                ):
-                    if _logical_revision_key(candidate[1]) == logical_key:
-                        head = candidate
-                        break
-        else:
-            head = SQLiteMemoryStorage._revision_head(
-                db, layer, key, scope.project, canonical_scope,
-                revision_columns=False,
-            )
-
-        if head is None:
+        derived = layer in {"decision", "episodic", "failure_pattern"}
+        rows = SQLiteMemoryStorage._family_rows(
+            db, logical_key, layer=layer,
+            scope="" if derived else _canonical_scope_json(scope),
+            project=scope.project if derived else None)
+        if not rows:
             raise EffectiveHeadMismatch(f"{layer}:{key}: no effective head")
-
-        head_rowid, head_key, raw_value, head_version, head_scope, head_superseded_by = head
-
-        if key != logical_key and head_key != key:
-            raise EffectiveHeadMismatch(
-                f"{layer}:{key}: named revision is not the effective head {head_key!r}")
-
-        if head_scope != canonical_scope:
-            raise EffectiveHeadMismatch(f"{layer}:{key}: effective head scope mismatch")
-
-        if has_superseded and head_superseded_by is not None:
-            raise EffectiveHeadMismatch(
-                f"{layer}:{key}: row is superseded by {head_superseded_by!r}")
-
-        if has_invalidated:
-            inv = db.execute(
-                "SELECT invalidated_at FROM adr001_memory "
-                "WHERE layer=? AND key=? AND scope=?",
-                (layer, head_key, head_scope),
-            ).fetchone()
-            if inv is None or inv[0] is not None:
-                raise EffectiveHeadMismatch(f"{layer}:{key}: row is invalidated")
-
-        value = json.loads(raw_value)
-        if _value_retired(value):
-            raise EffectiveHeadMismatch(f"{layer}:{key}: row value is retired")
-
-        if head_version != expected_version:
-            raise EffectiveHeadMismatch(
-                f"{layer}:{key}: expected version {expected_version}, "
-                f"effective head is {head_version}")
-
-        return head_rowid, head_key, value, head_version
+        row = rows[0]
+        if (row[4] != _canonical_scope_json(scope)
+                or (key != logical_key and key != row[1])
+                or (expected_version is not None and row[3] != expected_version)):
+            raise EffectiveHeadMismatch(f"{layer}:{key}: effective head changed")
+        return EffectiveHead(row[0], row[1], json.loads(row[2]), row[3], row[7], row[4])
 
     @staticmethod
     def _append_revision(db: sqlite3.Connection, record: MemoryRecord,
@@ -963,11 +955,20 @@ class SQLiteMemoryStorage:
             db, record.layer, record.key, record.scope.project,
             "" if project_wide else scope)
         value = json.dumps(record.value)
+        incarnation = None
+        if record.layer in {"procedural", "decision"} and not record.key.startswith(
+                ("adr_rule:", "owner_principle:")):
+            incarnation = str(uuid.uuid4())
+            if head and not head[5] and not _value_retired(json.loads(head[2])):
+                prior = db.execute("SELECT incarnation,invalidated_at FROM adr001_memory WHERE rowid=?",
+                                   (head[0],)).fetchone()
+                if prior[1] is None:
+                    incarnation = prior[0]
         if head is None:
             _refuse_receipt_change(None, record)
-            db.execute("INSERT INTO adr001_memory(layer,key,value,scope,version,created) "
-                       "VALUES (?,?,?,?,?,?)",
-                       (record.layer, record.key, value, scope, record.version, time.time()))
+            db.execute("INSERT INTO adr001_memory(layer,key,value,scope,version,created,incarnation) "
+                       "VALUES (?,?,?,?,?,?,?)",
+                       (record.layer, record.key, value, scope, record.version, time.time(), incarnation))
             return
         naturally_retired = bool(head[5] and _logical_revision_key(head[5]) != record.key)
         if naturally_retired and not allow_natural_revival:
@@ -981,16 +982,13 @@ class SQLiteMemoryStorage:
         _refuse_receipt_change(json.loads(head[2]), record)
         version = max(record.version, head[3] + 1)
         new_key = f"{record.key}@v{version}-{uuid.uuid4().hex}"
-        db.execute("INSERT INTO adr001_memory(layer,key,value,scope,version,created) "
-                   "VALUES (?,?,?,?,?,?)",
-                   (record.layer, new_key, value, scope, version, time.time()))
+        db.execute("INSERT INTO adr001_memory(layer,key,value,scope,version,created,incarnation) "
+                   "VALUES (?,?,?,?,?,?,?)",
+                   (record.layer, new_key, value, scope, version, time.time(), incarnation))
         if project_wide:
-            updated = db.execute(
-                "UPDATE adr001_memory SET superseded_by=? WHERE layer=? "
-                "AND (key=? OR (key>=? AND key<?)) AND key<>? "
-                "AND json_extract(scope,'$.project')=? AND superseded_by IS NULL",
-                (new_key, record.layer, record.key, record.key + "@v",
-                 record.key + "@v\uffff", new_key, record.scope.project)).rowcount
+            updated = db.execute("UPDATE adr001_memory SET superseded_by=? "
+                                 "WHERE rowid=? AND superseded_by IS NULL",
+                                 (new_key, head[0])).rowcount
         else:
             updated = db.execute("UPDATE adr001_memory SET superseded_by=? "
                                  "WHERE rowid=? AND superseded_by IS NULL",
@@ -1050,6 +1048,9 @@ class SQLiteMemoryStorage:
             raise ValueError("unknown memory layer")
         with closing(sqlite3.connect(self.path, timeout=self._busy_timeout_seconds)) as db:
             db.execute("BEGIN IMMEDIATE")
+            columns = {row[1] for row in db.execute("PRAGMA table_info(adr001_memory)")}
+            if "incarnation" not in columns:
+                db.execute("ALTER TABLE adr001_memory ADD COLUMN incarnation TEXT NULL")
             # Another writer may have enabled revisions since construction.
             revision_columns = {"superseded_by", "invalidated_at"} <= {
                 row[1] for row in db.execute("PRAGMA table_info(adr001_memory)")}
@@ -1066,9 +1067,11 @@ class SQLiteMemoryStorage:
                         result["conflicts"].append(record.key)
                     continue
                 _refuse_receipt_change(None, record)
-                db.execute("INSERT INTO adr001_memory(layer,key,value,scope,version,created) "
-                           "VALUES (?,?,?,?,?,?)",
-                           (record.layer, record.key, value, scope, record.version, time.time()))
+                incarnation = (str(uuid.uuid4()) if record.layer in {"procedural", "decision"}
+                               and not record.key.startswith(("adr_rule:", "owner_principle:")) else None)
+                db.execute("INSERT INTO adr001_memory(layer,key,value,scope,version,created,incarnation) "
+                           "VALUES (?,?,?,?,?,?,?)",
+                           (record.layer, record.key, value, scope, record.version, time.time(), incarnation))
                 result["inserted"] += 1
             if result["conflicts"]:
                 db.rollback()
@@ -1112,11 +1115,10 @@ class SQLiteMemoryStorage:
                 (project, SHADOW_PRUNE_BATCH_ROWS, max_rows_per_project)).fetchall()
             for layer, key in evicted:
                 logical_key = _logical_revision_key(key)
-                db.execute("""DELETE FROM adr001_memory WHERE layer=?
-                    AND json_extract(scope, '$.project')=?
-                    AND (key=? OR (key>=? AND key<?))""",
-                    (layer, project, logical_key, logical_key + "@v",
-                     logical_key + "@v\uffff"))
+                history = self._family_rows(db, logical_key, layer=layer,
+                                            project=project, effective=False)
+                db.executemany("DELETE FROM adr001_memory WHERE rowid=?",
+                               [(r[0],) for r in history])
             db.execute("""DELETE FROM adr001_memory WHERE rowid IN (
                 SELECT rowid FROM adr001_memory
                 WHERE layer IN ('episodic','decision','failure_pattern')
@@ -1218,6 +1220,7 @@ class SQLiteMemoryStorage:
                                 and not record.value.get("superseded_at")
                                 and not record.value.get("superseded")
                                 and procedural_row_servable(layer, record.value, key=record.key)):
+                            self._family_rows(db, record.key, layer=record.layer)
                             yield record
 
                 candidates = records()
@@ -1275,9 +1278,11 @@ class SQLiteMemoryStorage:
                 clauses.append("(json_extract(scope, ?) IS NULL OR json_extract(scope, ?) = '' OR json_extract(scope, ?) = ?)")
                 params.extend((path, path, path, value))
         if exact_key:
-            revision_prefix = exact_key + "@v"
-            clauses.append("(key=? OR (key>=? AND key<?))")
-            params.extend((exact_key, revision_prefix, revision_prefix + "\uffff"))
+            if _logical_revision_key(exact_key) != exact_key:
+                return []
+            predicate, arguments = _family_sql(exact_key)
+            clauses.append(predicate)
+            params.extend(arguments)
         with closing(sqlite3.connect(Path(self.path).resolve().as_uri() + "?mode=ro", uri=True)) as db:
             columns = {row[1] for row in db.execute("PRAGMA table_info(adr001_memory)")}
             if "invalidated_at" in columns:
@@ -1285,11 +1290,17 @@ class SQLiteMemoryStorage:
             if "superseded_by" in columns:
                 clauses.append("superseded_by IS NULL")
             rows = db.execute("SELECT layer,key,value,scope,version FROM adr001_memory WHERE " + " AND ".join(clauses), params).fetchall()
+            for layer, key, _value, _scope, _version in rows:
+                if not exact_key or _logical_revision_key(key) == exact_key:
+                    self._family_rows(db, _logical_revision_key(key), layer=layer)
         result = [
             MemoryRecord(r[0], _logical_revision_key(r[1]), json.loads(r[2]),
                          _scope_from_json(r[3]), r[4])
-            for r in rows
+            for r in rows if not exact_key or _logical_revision_key(r[1]) == exact_key
         ]
+        _assert_unambiguous([record for record in result
+                             if _scope_applies(record.scope, scope)
+                             and not _value_retired(record.value)])
         result = [record for record in result
                   if _scope_applies(record.scope, scope)
                   and not record.value.get("invalidated_at")
@@ -1298,6 +1309,7 @@ class SQLiteMemoryStorage:
                   and (include_inactive_procedures
                        or procedural_row_servable(record.layer, record.value,
                                                   key=record.key))]
+        _assert_unambiguous(result)
         terms = set(query.lower().replace('-', ' ').split())
         return sorted(result, key=lambda record: _retrieval_rank(record, terms))
 
@@ -1469,13 +1481,7 @@ class SQLiteMemoryStorage:
                         + fleet_ancestor + " ORDER BY created DESC LIMIT 1")
                 predecessor_keys = ([f"task:{task_id}:decision" for task_id in predecessor_task_ids]
                                     if "decision" in layers else [])
-                revision_prefixes = [key + "@v" for key in predecessor_keys]
-                lineage_sql = packed_rows(
-                    "SELECT layer,key,value,scope,version FROM adr001_memory "
-                    "WHERE layer='decision' AND (key IN (" + ",".join("?" for _ in predecessor_keys)
-                    + ") OR " + " OR ".join("(key>=? AND key<?)" for _ in revision_prefixes)
-                    + ") AND COALESCE(json_extract(scope,'$.project'),'')=?"
-                    + effective) if predecessor_keys else "'[]'"
+                lineage_sql = "'[]'"
                 pr_sql = packed_rows(
                     "SELECT layer,key,value,scope,version FROM adr001_memory "
                     "WHERE layer='decision' "
@@ -1488,10 +1494,6 @@ class SQLiteMemoryStorage:
                               else min(limit, SHADOW_RETRIEVAL_MAX_ROWS)]
                 if "failure_pattern" in layers:
                     parameters.extend([*args, scope.project, *args])
-                if predecessor_keys:
-                    parameters.extend([*predecessor_keys,
-                                       *(item for prefix in revision_prefixes
-                                         for item in (prefix, prefix + "\uffff")), scope.project])
                 if pr_number and "decision" in layers:
                     parameters.extend([scope.project, pr_number, scope.task_id,
                                        SHADOW_RETRIEVAL_MAX_ROWS])
@@ -1500,6 +1502,12 @@ class SQLiteMemoryStorage:
                     project_failure_sql + "), (" + fleet_failure_sql + "), (" +
                     lineage_sql + "), (" + pr_sql + ")", parameters,
                 ).fetchone()
+                lineage_rows = []
+                for predecessor in predecessor_keys:
+                    lineage_rows.extend(
+                        (r[8], r[1], r[2], r[4], r[3]) for r in self._family_rows(
+                            db, predecessor, layer="decision", project=scope.project))
+                lineage_json = json.dumps(lineage_rows)
         finally:
             if timing is not None:
                 timing["query_ms"] = (time.perf_counter() - query_started) * 1000
@@ -1523,8 +1531,10 @@ class SQLiteMemoryStorage:
         lineage = {}
         for layer, key, value, record_scope, version in lineage_rows:
             root = next((candidate for candidate in predecessor_keys
-                         if key == candidate or key.startswith(candidate + "@v")), None)
-            if root is not None and (root not in lineage or version > lineage[root].version):
+                         if _logical_revision_key(key) == candidate), None)
+            if root in lineage:
+                raise EffectiveHeadAmbiguous(root)
+            if root is not None:
                 lineage[root] = MemoryRecord(layer, _logical_revision_key(key), json.loads(value),
                                              _scope_from_json(record_scope), version)
         pinned = [lineage[key] for key in predecessor_keys if key in lineage

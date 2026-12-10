@@ -233,6 +233,9 @@ def _rows(storage, project: str, fleet: str, exact_key: str = "") -> list:
 
 def _load(storage, project: str, fleet: str, candidate_id: str) -> Optional[CandidateRow]:
     rows = _rows(storage, project, fleet, candidate_key(candidate_id))
+    if len(rows) > 1:
+        from .memory_runtime import EffectiveHeadAmbiguous
+        raise EffectiveHeadAmbiguous(candidate_id)
     return rows[0] if rows else None
 
 
@@ -711,7 +714,8 @@ def adoption_receipt(storage, *, project: str, candidate_id: str,
     rows = [row] if row is not None else [
         r for r in _rows(storage, project, fleet)
         if isinstance(r.lifecycle.get("adoption_receipt"), dict)
-        and r.lifecycle["adoption_receipt"].get("procedure_id") == ident]
+        and r.lifecycle["adoption_receipt"].get("procedure_id") == ident
+        and r.lifecycle["adoption_receipt"].get("proposal_id") == r.candidate_id]
     for r in rows:
         if r.status not in (pm.ACTIVE, pm.DEPRECATED):
             continue

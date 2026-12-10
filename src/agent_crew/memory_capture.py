@@ -308,11 +308,8 @@ def backfill_task_outcomes(storage: SQLiteMemoryStorage,
                     ).fetchone()[0]
                     project = canonical_project(source_project or Path(db_path).parent.name)
                     key = f"task_outcome:{project}:{task_id}"
-                    before = memory.execute(
-                        "SELECT value FROM adr001_memory WHERE layer='episodic' "
-                        "AND (key=? OR (key>=? AND key<?)) "
-                        "AND superseded_by IS NULL ORDER BY version DESC LIMIT 1",
-                        (key, key + "@v", key + "@v\uffff")).fetchone()
+                    heads = storage._family_rows(memory, key, layer="episodic", project=project)
+                    before = (heads[0][2],) if heads else None
                     record = capture_task_outcome_record(storage, db_path, task_id,
                                                          write=False, source_db=db)
                 except ValueError as exc:
@@ -465,12 +462,8 @@ def backfill_document_pointers(storage: SQLiteMemoryStorage,
                            record.value["content_sha256"] for _, value in previous):
                         continue
                     storage.put_many_shadow([record], allow_natural_revival=True)
-                    head = memory.execute(
-                        "SELECT key FROM adr001_memory WHERE layer=? "
-                        "AND (key=? OR (key>=? AND key<?)) "
-                        "AND superseded_by IS NULL ORDER BY version DESC LIMIT 1",
-                        (record.layer, record.key, record.key + "@v",
-                         record.key + "@v\uffff")).fetchone()[0]
+                    head = storage._family_rows(
+                        memory, record.key, layer=record.layer, project=project)[0][1]
                     memory.execute(
                         "UPDATE adr001_memory SET superseded_by=? WHERE key<>? "
                         "AND superseded_by IS NULL "
@@ -482,12 +475,9 @@ def backfill_document_pointers(storage: SQLiteMemoryStorage,
                     memory.commit()
                     changed += 1
                     continue
-                before = memory.execute(
-                    "SELECT value FROM adr001_memory WHERE layer=? "
-                    "AND (key=? OR (key>=? AND key<?)) "
-                    "AND superseded_by IS NULL ORDER BY version DESC LIMIT 1",
-                    (record.layer, record.key, record.key + "@v",
-                     record.key + "@v\uffff")).fetchone()
+                heads = storage._family_rows(
+                    memory, record.key, layer=record.layer, project=project)
+                before = (heads[0][2],) if heads else None
                 if before is not None and json.loads(before[0]) == record.value:
                     continue
                 batch.append(record)

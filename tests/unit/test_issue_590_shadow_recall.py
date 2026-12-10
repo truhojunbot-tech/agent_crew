@@ -199,7 +199,7 @@ def test_dispatch_persists_exact_lineage_recall(tmp_path, monkeypatch,
 def test_indexed_read_only_shadow_retrieval_during_capture_write(tmp_path):
     storage = SQLiteMemoryStorage(str(tmp_path / "memory.db"))
     with sqlite3.connect(storage.path) as db:
-        db.executemany("INSERT INTO adr001_memory VALUES (?,?,?,?,?,?)", [
+        db.executemany("INSERT INTO adr001_memory(layer,key,value,scope,version,created) VALUES (?,?,?,?,?,?)", [
             ("decision", f"task:older-{i}:decision", "{}",
              json.dumps({"project": "agent_crew", "task_id": f"older-{i}"}), 1, i)
             for i in range(2500)

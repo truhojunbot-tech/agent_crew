@@ -16,7 +16,7 @@ def legacy_db(path, generation=0):
     with sqlite3.connect(path) as db:
         db.execute("CREATE TABLE adr001_memory (layer TEXT,key TEXT,value TEXT,scope TEXT,"
                    "version INTEGER,created REAL, PRIMARY KEY(layer,key,scope))")
-        db.execute("INSERT INTO adr001_memory VALUES (?,?,?,?,?,?)",
+        db.execute("INSERT INTO adr001_memory(layer,key,value,scope,version,created) VALUES (?,?,?,?,?,?)",
                    ("procedural", "rule", "{}", json.dumps({"project": "p",
                     "context_generation": generation}), 1, 1.0))
 
