@@ -1308,12 +1308,13 @@ class SQLiteMemoryStorage:
             if "superseded_by" in columns:
                 clauses.append("superseded_by IS NULL")
             rows = db.execute("SELECT layer,key,value,scope,version FROM adr001_memory WHERE " + " AND ".join(clauses), params).fetchall()
-            meta = self._family_meta(db)
+            meta = None
             probed = set()
             for layer, key, _value, _scope, _version in rows:
                 family = (layer, _logical_revision_key(key))
                 if (not exact_key or family[1] == exact_key) and family not in probed:
                     probed.add(family)
+                    meta = meta or self._family_meta(db)
                     self._family_rows(db, family[1], layer=layer, meta=meta)
         result = [
             MemoryRecord(r[0], _logical_revision_key(r[1]), json.loads(r[2]),
