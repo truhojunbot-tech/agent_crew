@@ -274,6 +274,54 @@ def durable_cap_refusal(conn, task_id):
     return row["terminal"] if row else None
 
 
+# #1126: failure reasons that end a lineage without any judgement of the work:
+# the provider would not run it, or our own dispatch infrastructure could not.
+# Merit outcomes (agent_failed, provider_error, exit codes, timeouts,
+# no_artifact) are deliberately absent.
+_DURABLE_FAILURE_REASONS = frozenset({
+    # provider limit
+    "provider_limit", "quota_exhausted", "codex_quota_exhausted",
+    # infrastructure
+    "transient_max_retries", "provider_capacity_requeue_failed",
+    "codex_quota_park_failed", "worktree_prep_refused", "worktree_unhealthy",
+    "prep_fetch_failed", "worktree_base_unresolved", "prepared_base_not_recorded",
+    "no_worktree", "pane_target_unresolvable", "dispatch_exception",
+    "dispatcher_exception", "ci_infra_unavailable",
+})
+
+
+def durable_failure_terminal(conn, row):
+    """The failed implement row's own server-authored provider/infra end.
+
+    Only the latest end event counts, and only one the server wrote
+    (``dispatcher_failed``/``force_failed``): a worker's self-reported
+    ``result`` is not evidence that the provider refused the work.
+    """
+    if row["task_type"] != "implement" or row["status"] != "failed":
+        return None
+    event = conn.execute(
+        "SELECT event, fields FROM task_exec_events WHERE task_id=? "
+        "AND event IN ('result', 'dispatcher_failed', 'force_failed') "
+        "ORDER BY event_id DESC LIMIT 1", (row["task_id"],),
+    ).fetchone()
+    if event is None or event["event"] == "result":
+        return None
+    try:
+        fields = json.loads(event["fields"])
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(fields, dict):
+        return None
+    if event["event"] == "dispatcher_failed":
+        outcome = fields.get("outcome")
+        if fields.get("status") != "failed" or not isinstance(outcome, str):
+            return None
+        reason = outcome.removeprefix("failed:") if outcome.startswith("failed:") else None
+    else:
+        reason = fields.get("reason")
+    return reason if reason in _DURABLE_FAILURE_REASONS else None
+
+
 def _legacy_lineage_end_refusal(conn, row, context):
     """Require immutable, case-specific historical cap-refusal provenance."""
     if (row["task_type"] != "review" or row["status"] != "completed"
@@ -523,16 +571,23 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     by_id = {row["task_id"]: (row, ctx) for row, ctx in rows}
     review_id = context.get("prev_task_id")
     predecessor = by_id.get(review_id)
-    if predecessor is None or predecessor[0]["task_type"] != "review":
+    # #1126: any durable lineage terminal may precede an extra round, proven
+    # on the predecessor's own row: a cascade refusal (review or script test)
+    # or a server-authored provider/infra failure of an implement row.
+    if (predecessor is None
+            or predecessor[0]["task_type"] not in ("review", "test", "implement")):
+        return deny("durable_refusal_required")
+    kind = predecessor[0]["task_type"]
+    if kind == "implement" and not durable_failure_terminal(conn, predecessor[0]):
         return deny("durable_refusal_required")
     terminal = predecessor[1].get("lineage_terminal_reason")
-    explicit_proof = terminal in _TERMINAL_PREFIXES and conn.execute(
+    explicit_proof = kind == "implement" or (terminal in _TERMINAL_PREFIXES and conn.execute(
         "SELECT 1 FROM task_exec_events WHERE task_id=? AND ("
         "(event='successor_refused' AND json_extract(fields, '$.terminal_reason')=?) "
         "OR (event='coordinator_notice' AND json_extract(fields, '$.kind')='successor_refused' "
         "AND at<?))",
         (review_id, terminal, LEGACY_REFUSAL_CUTOFF),
-    ).fetchone()
+    ).fetchone())
     if not explicit_proof and not _legacy_lineage_end_refusal(conn, *predecessor):
         if predecessor[0]["created_at"] < LEGACY_LINEAGE_END_CUTOFF and conn.execute(
             "SELECT 1 FROM task_exec_events WHERE task_id=? "
