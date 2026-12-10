@@ -1475,8 +1475,9 @@ class SQLiteMemoryStorage:
             with closing(db_connection) as db:
                 columns = {row[1] for row in db.execute(
                     "PRAGMA table_info(adr001_memory)").fetchall()}
-                effective = (" AND superseded_by IS NULL AND invalidated_at IS NULL"
-                             if {"superseded_by", "invalidated_at"} <= columns else "")
+                # Each optional legacy column retires on its own, as in _family_rows.
+                effective = "".join(f" AND {column} IS NULL" for column in
+                                    ("superseded_by", "invalidated_at") if column in columns)
                 base += effective
                 # One Python-visible SQLite row for all four reads avoids a GIL
                 # reacquisition for every candidate under CPU contention.
@@ -1502,17 +1503,29 @@ class SQLiteMemoryStorage:
                         "SELECT layer,key,value,scope,version FROM adr001_memory WHERE "
                         + base + " AND layer='failure_pattern' AND "
                         + fleet_ancestor + " ORDER BY created DESC LIMIT 1")
-                predecessor_keys = ([f"task:{task_id}:decision" for task_id in predecessor_task_ids]
-                                    if "decision" in layers else [])
+                # dict.fromkeys: a repeated predecessor must not read as a second head.
+                predecessor_keys = (list(dict.fromkeys(
+                    f"task:{task_id}:decision" for task_id in predecessor_task_ids))
+                    if "decision" in layers else [])
                 # Exact family membership, effective-only; Python below drops
                 # range neighbours and value-retired rows, then refuses a
                 # second head (#1170). Kept inside the one packed read (#602).
-                families = [_family_sql(key) for key in predecessor_keys]
+                # The families arrive as one JSON parameter, not one OR term
+                # each: a long lineage would otherwise exceed SQLite's
+                # expression depth (1000) and variable limits. CROSS JOIN pins
+                # the per-family PK range seek of _family_sql.
+                families = json.dumps([[key, key + "@v", key + "@v\uffff"]
+                                       for key in predecessor_keys])
                 lineage_sql = packed_rows(
-                    "SELECT layer,key,value,scope,version FROM adr001_memory "
-                    "WHERE layer='decision' AND ("
-                    + " OR ".join("(" + clause + ")" for clause, _ in families)
-                    + ") AND COALESCE(json_extract(scope,'$.project'),'')=?"
+                    "SELECT m.layer,m.key,m.value,m.scope,m.version "
+                    "FROM json_each(?) AS p CROSS JOIN adr001_memory AS m "
+                    "WHERE m.layer='decision' "
+                    "AND m.key>=json_extract(p.value,'$[0]') "
+                    "AND m.key<json_extract(p.value,'$[2]') "
+                    "AND (m.key=json_extract(p.value,'$[0]') "
+                    "OR (m.key>=json_extract(p.value,'$[1]') "
+                    "AND m.key<json_extract(p.value,'$[2]'))) "
+                    "AND COALESCE(json_extract(m.scope,'$.project'),'')=?"
                     + effective) if predecessor_keys else "'[]'"
                 pr_sql = packed_rows(
                     "SELECT layer,key,value,scope,version FROM adr001_memory "
@@ -1527,8 +1540,7 @@ class SQLiteMemoryStorage:
                 if "failure_pattern" in layers:
                     parameters.extend([*args, scope.project, *args])
                 if predecessor_keys:
-                    parameters.extend([*(arg for _, family in families for arg in family),
-                                       scope.project])
+                    parameters.extend([families, scope.project])
                 if pr_number and "decision" in layers:
                     parameters.extend([scope.project, pr_number, scope.task_id,
                                        SHADOW_RETRIEVAL_MAX_ROWS])
