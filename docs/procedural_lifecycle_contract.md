@@ -1,4 +1,4 @@
-# Procedural lifecycle contract — `agent_crew.procedural_lifecycle/v1` (#716)
+# Procedural lifecycle contract — `agent_crew.procedural_lifecycle/v2` (#716)
 
 Status: first deliverable of #716 — the contract, the public interface, and the
 active-reader filter. This is code completion only. No consumer deployment is
@@ -18,7 +18,7 @@ as evidence. They are not copied.
 | `key` | `procedure:<candidate_id>` |
 | `scope` | `MemoryScope(fleet=<fleet or "">, project=<project>)`, canonical JSON |
 | `version` | `1` at create, then +1 on each transition (compare-and-set) |
-| `created` | time of the last write (unchanged runtime semantics) |
+| `created` | store clock of the last write (unchanged runtime semantics); exposed as `CandidateRow.written_at` |
 | `value` | JSON object, shown below |
 | `superseded_by`, `invalidated_at` (hybrid only) | left `NULL`. Lifecycle supersession lives in `value.lifecycle` so the default backend, which has no such columns, behaves the same way |
 
@@ -29,7 +29,7 @@ as evidence. They are not copied.
   "source_ref": "...",                    // existing provider's source_ref
   "prov": {"writer": "<writer id>"},      // the MemoryWriter that last wrote the row (#1154)
   "lifecycle": {
-    "contract": "agent_crew.procedural_lifecycle/v1",
+    "contract": "agent_crew.procedural_lifecycle/v2",
     "candidate_id": "cand-<sha256(project \0 source_event_id)[:16]>",
     "source_event_id": "...",            // stable source identity (idempotency key)
     "project": "...",                     // project scope (also in row scope)
@@ -48,10 +48,56 @@ as evidence. They are not copied.
     "supersedes": "<candidate_id>" | "",
     "superseded_by": "<candidate_id>" | "",
     "procedure": null | { /* procedural_memory.Procedure.to_dict() */ },
-    "history": [{"at","action","from","to","by","reason", ...}]  // append-only
+    "history": [{"at","action","from","to","by","reason", ...}],  // append-only
+    // v2, write-once, set only by the store (see "Adoption receipt" below):
+    "promoted": {"at", "version", "by", "role"},          // absent until promoted
+    "withdrawn": {"at", "version", "action"}              // absent until it leaves active
   }
 }
 ```
+
+### Adoption receipt: write-once store-clock stamps (v2, athena#878 B06)
+
+`disposition.at`, `history[].at` and `TransitionOutcome.at` are the
+**caller's** clock (`now=` or `time.time()` in the caller). They stay
+informational and are never an adoption time.
+
+The authoritative times are two write-once stamps inside the same lifecycle
+row. `SQLiteMemoryStorage.compare_and_set` sets them itself: it takes one store
+clock after `BEGIN IMMEDIATE` and writes it both to the stamp and to the
+`created` column of every row in that transaction, so a supersede's two rows
+share one clock and commit together or not at all.
+
+| stamp | set when | content |
+|---|---|---|
+| `lifecycle.promoted` | the CAS moves the row into `active_procedure` and the stored row has no `promoted` | `at` (store clock), `version` (the promoting row version), `by`/`role` (from that transition's `disposition`) |
+| `lifecycle.withdrawn` | the CAS moves an `active_procedure` row out of active (supersede → `deprecated_procedure`) and the stored row has no `withdrawn` | `at` (store clock), `version`, `action` (the transition's `disposition.action`, e.g. `superseded`) |
+
+Write-once is enforced by the store on every write path: `compare_and_set`,
+`put` (revision append) and `put_many` raise `ValueError` and commit nothing
+when a write would add, change or drop a stamp. A caller cannot pre-stamp a
+row, and the caller's `now` never reaches a stamp.
+
+`adoption_receipt(storage, *, project, candidate_id, reviewer, fleet="")`
+reads it, with the same reviewer authorization as `candidate()`:
+
+```jsonc
+{"candidate_id", "key", "version",            // version = promoted.version
+ "transition": "promote", "to_status": "active_procedure",
+ "at",                                        // = lifecycle.promoted.at (store clock)
+ "approver", "approver_role",                 // = promoted.by / promoted.role
+ "receipt": "<key>@v<version>",
+ "withdrawn": null | {"at", "version", "action"}}
+```
+
+- `None`: unauthorized or other-project reviewer, or no such candidate.
+- Typed refusal `{"candidate_id", "key", "status", "refusal"}` (no `at`):
+  `not_promoted` for a candidate never promoted; `no_store_clock_stamp` for a
+  row promoted before v2. Such rows are **not backfilled**; the receipt never
+  falls back to `disposition.at` or `history[].at`.
+
+`TransitionOutcome` is unchanged; `contract` is now `.../v2`. v1 rows remain
+readable; they simply have no stamps.
 
 ### Field mapping required by #716
 
@@ -125,7 +171,8 @@ is a deterministic read for an external due scanner.
 | `hold_candidate(writer, project, candidate_id, approver, missing_evidence, recheck_at, due_policy)` | records missing evidence and a new `due_at` |
 | `pending_candidates(storage, project, reviewer)` | unresolved (incl. held) rows. Returns nothing for an unauthorized or other-project reviewer |
 | `due_candidates(storage, project, reviewer, now)` | pending rows with `due_at <= now` |
-| `candidate(storage, project, candidate_id, reviewer)` | one row, any status, with history |
+| `candidate(storage, project, candidate_id, reviewer)` | one row, any status, with history; `written_at` is the row's store-clock `created` |
+| `adoption_receipt(storage, project, candidate_id, reviewer)` | the write-once store-clock promote receipt (+ `withdrawn`), or a typed refusal |
 | `active_procedures(storage, project)` / `active_rows(...)` | active view through the same filter as every live reader; returns `procedural_memory.Procedure` objects for `match_procedures` |
 | `TransitionOutcome.to_dict()` | exported, auditable outcome for an external decision-post adapter |
 
@@ -195,6 +242,12 @@ again, so a rollback must keep the filter: `procedural_row_servable` (with
 as active procedures.
 
 ## 6. Tests
+
+`tests/unit/test_issue_716_adoption_receipt.py` covers the v2 stamps on both
+backends: a forged past/future caller `now`, the receipt positive control,
+withdrawal on supersede with the promoted stamp unchanged, write-once against
+CAS/`put`/`put_many` rewrites, a concurrent promote race (one stamp), a
+half-commit supersede, reviewer authorization and the typed refusals.
 
 `tests/unit/test_issue_716_procedural_lifecycle.py` runs against a real
 temp-DB `SQLiteMemoryStorage` and `HybridMemoryStorage`. It covers create,

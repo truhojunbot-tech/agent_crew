@@ -11,7 +11,7 @@ import time
 import re
 import uuid
 from contextlib import closing
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 from pathlib import Path
 from typing import Optional, Protocol
 
@@ -56,11 +56,64 @@ class MemoryScope:
 @dataclass(frozen=True)
 class MemoryRecord:
     layer: str; key: str; value: dict; scope: MemoryScope; version: int = 1
+    #: Store clock of the row's last write (``adr001_memory.created``), filled
+    #: by :meth:`SQLiteMemoryStorage.retrieve`. Ignored on write and in equality.
+    created: float = field(default=0.0, compare=False)
 
 
 #: #716 lifecycle rows on the procedural layer. See
 #: docs/procedural_lifecycle_contract.md and procedural_lifecycle.py.
 PROCEDURE_CANDIDATE_KIND = "procedure_candidate"
+
+#: Write-once lifecycle stamps (#716 adoption receipt). Only
+#: :meth:`SQLiteMemoryStorage.compare_and_set` sets them, from the store clock
+#: inside its transaction; no write path may change or drop one once set.
+LIFECYCLE_STAMPS = ("promoted", "withdrawn")
+
+
+def _lifecycle_of(value) -> dict:
+    if (isinstance(value, dict) and value.get("kind") == PROCEDURE_CANDIDATE_KIND
+            and isinstance(value.get("lifecycle"), dict)):
+        return value["lifecycle"]
+    return {}
+
+
+def _require_stamps_unchanged(previous, value) -> None:
+    """Refuse a write whose lifecycle stamps differ from the stored row's.
+
+    ``previous`` is the stored value the write replaces (None for a new row).
+    A caller cannot add, alter or drop a stamp: they come only from the store.
+    """
+    old, new = _lifecycle_of(previous), _lifecycle_of(value)
+    for name in LIFECYCLE_STAMPS:
+        if old.get(name) != new.get(name):
+            raise ValueError(f"lifecycle.{name} is write-once and set only by the store")
+
+
+def _seal_lifecycle_stamps(previous, value, *, at: float, version: int):
+    """``value`` with the stamps this transition earns, taken from the store clock ``at``.
+
+    ``promoted`` is set when the row enters the active status, ``withdrawn``
+    when an active row leaves it. A stamp already stored is never replaced.
+    """
+    _require_stamps_unchanged(previous, value)
+    old, new = _lifecycle_of(previous), _lifecycle_of(value)
+    if not new:
+        return value
+    was_active = old.get("status") == _PROCEDURE_ACTIVE
+    is_active = new.get("status") == _PROCEDURE_ACTIVE
+    disposition = new.get("disposition") if isinstance(new.get("disposition"), dict) else {}
+    stamps = {}
+    if is_active and not was_active and "promoted" not in old:
+        stamps["promoted"] = {"at": at, "version": version,
+                              "by": str(disposition.get("by") or ""),
+                              "role": str(disposition.get("role") or "")}
+    if was_active and not is_active and "withdrawn" not in old:
+        stamps["withdrawn"] = {"at": at, "version": version,
+                               "action": str(disposition.get("action") or new.get("status") or "")}
+    if not stamps:
+        return value
+    return {**value, "lifecycle": {**new, **stamps}}
 
 
 def servable_procedure(value: dict, now: Optional[float] = None):
@@ -588,6 +641,7 @@ class SQLiteMemoryStorage:
             "" if project_wide else scope)
         value = json.dumps(record.value)
         if head is None:
+            _require_stamps_unchanged(None, record.value)
             db.execute("INSERT INTO adr001_memory(layer,key,value,scope,version,created) "
                        "VALUES (?,?,?,?,?,?)",
                        (record.layer, record.key, value, scope, record.version, time.time()))
@@ -601,6 +655,7 @@ class SQLiteMemoryStorage:
             return
         if not project_wide and record.version <= head[3]:
             return
+        _require_stamps_unchanged(json.loads(head[2]), record.value)
         version = max(record.version, head[3] + 1)
         new_key = f"{record.key}@v{version}-{uuid.uuid4().hex}"
         db.execute("INSERT INTO adr001_memory(layer,key,value,scope,version,created) "
@@ -686,6 +741,7 @@ class SQLiteMemoryStorage:
                     else:
                         result["conflicts"].append(record.key)
                     continue
+                _require_stamps_unchanged(None, record.value)
                 db.execute("INSERT INTO adr001_memory(layer,key,value,scope,version,created) "
                            "VALUES (?,?,?,?,?,?)",
                            (record.layer, record.key, value, scope, record.version, time.time()))
@@ -904,10 +960,10 @@ class SQLiteMemoryStorage:
                 clauses.append("invalidated_at IS NULL")
             if "superseded_by" in columns:
                 clauses.append("superseded_by IS NULL")
-            rows = db.execute("SELECT layer,key,value,scope,version FROM adr001_memory WHERE " + " AND ".join(clauses), params).fetchall()
+            rows = db.execute("SELECT layer,key,value,scope,version,created FROM adr001_memory WHERE " + " AND ".join(clauses), params).fetchall()
         result = [
             MemoryRecord(r[0], _logical_revision_key(r[1]), json.loads(r[2]),
-                         _scope_from_json(r[3]), r[4])
+                         _scope_from_json(r[3]), r[4], float(r[5] or 0.0))
             for r in rows
         ]
         result = [record for record in result
@@ -927,20 +983,41 @@ class SQLiteMemoryStorage:
         All writes commit in one transaction or none do, so a transition that
         touches two rows (supersession) cannot leave half of itself behind. A
         concurrent writer that got there first makes this return False.
+
+        Every row of one call gets the same store clock, read after the write
+        lock is taken. A #716 lifecycle row that enters or leaves the active
+        status gets its write-once ``promoted``/``withdrawn`` stamp from that
+        clock here, never from the caller. A write that would change a stored
+        stamp raises and commits nothing.
         """
         if not writes:
             return True
         with closing(sqlite3.connect(self.path, timeout=5.0)) as db:
             db.execute("BEGIN IMMEDIATE")
+            now = time.time()
             for record, expected in writes:
                 if record.layer not in LAYERS:
+                    db.rollback()
                     raise ValueError("unknown memory layer")
+                scope = _canonical_scope_json(record.scope)
+                stored = db.execute(
+                    "SELECT value FROM adr001_memory "
+                    "WHERE layer=? AND key=? AND scope=? AND version=?",
+                    (record.layer, record.key, scope, expected)).fetchone()
+                if stored is None:
+                    db.rollback()
+                    return False
+                try:
+                    value = _seal_lifecycle_stamps(json.loads(stored[0]), record.value,
+                                                   at=now, version=record.version)
+                except ValueError:
+                    db.rollback()
+                    raise
                 changed = db.execute(
                     "UPDATE adr001_memory SET value=?,version=?,created=? "
                     "WHERE layer=? AND key=? AND scope=? AND version=?",
-                    (json.dumps(record.value), record.version, time.time(),
-                     record.layer, record.key, _canonical_scope_json(record.scope),
-                     expected)).rowcount
+                    (json.dumps(value), record.version, now,
+                     record.layer, record.key, scope, expected)).rowcount
                 if changed != 1:
                     db.rollback()
                     return False

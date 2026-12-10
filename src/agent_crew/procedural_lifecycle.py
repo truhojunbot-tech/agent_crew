@@ -34,7 +34,7 @@ from .memory_runtime import (
     procedural_row_servable, servable_procedure,
 )
 
-CONTRACT_VERSION = "agent_crew.procedural_lifecycle/v1"
+CONTRACT_VERSION = "agent_crew.procedural_lifecycle/v2"
 KEY_PREFIX = "procedure:"
 LAYER = "procedural"
 
@@ -121,6 +121,8 @@ class CandidateRow:
     project: str
     version: int
     value: dict
+    #: Store clock of the row's last write (``adr001_memory.created``).
+    written_at: float = 0.0
 
     @property
     def lifecycle(self) -> dict:
@@ -215,7 +217,7 @@ def _rows(storage, project: str, fleet: str, exact_key: str = "") -> list:
                                include_inactive_procedures=True, layers={LAYER})
     # Strict project and fleet equality: a fleet ancestor or another project's
     # row is never a candidate of this project.
-    return [CandidateRow(r.key, r.scope.project, r.version, r.value) for r in records
+    return [CandidateRow(r.key, r.scope.project, r.version, r.value, r.created) for r in records
             if r.layer == LAYER and r.scope.project == project and r.scope.fleet == fleet
             and r.key.startswith(KEY_PREFIX)
             and r.value.get("kind") == PROCEDURE_CANDIDATE_KIND
@@ -591,6 +593,48 @@ def candidate(storage, *, project: str, candidate_id: str, reviewer: Approver,
     return _load(storage, project, fleet, candidate_id)
 
 
+#: Typed refusals of :func:`adoption_receipt`.
+RECEIPT_NOT_PROMOTED = "not_promoted"
+RECEIPT_NO_STORE_CLOCK_STAMP = "no_store_clock_stamp"
+
+
+def adoption_receipt(storage, *, project: str, candidate_id: str, reviewer: Approver,
+                     fleet: str = "") -> Optional[dict]:
+    """The authoritative adoption receipt of a promoted candidate (athena#878 B06).
+
+    ``at`` is the write-once ``lifecycle.promoted.at`` that
+    ``SQLiteMemoryStorage.compare_and_set`` took from the store clock in the
+    promoting transaction. It is never derived from ``disposition.at``,
+    ``history[].at`` or the caller's ``now``, which stay informational.
+    ``withdrawn`` is the write-once stamp from when the procedure left active.
+
+    None for an unauthorized reviewer or an unknown candidate (as
+    :func:`candidate`). A candidate that has no store-clock promote stamp
+    returns ``{"candidate_id", "key", "status", "refusal"}`` with no ``at``:
+    ``refusal`` is ``not_promoted``, or ``no_store_clock_stamp`` for a row
+    promoted before stamps existed. Such rows are never backfilled or guessed.
+    """
+    row = candidate(storage, project=project, candidate_id=candidate_id,
+                    reviewer=reviewer, fleet=fleet)
+    if row is None:
+        return None
+    promoted = row.lifecycle.get("promoted")
+    if not isinstance(promoted, dict):
+        promoted_ever = any(isinstance(h, dict) and h.get("action") == ACTION_PROMOTE
+                            for h in row.lifecycle.get("history") or [])
+        return {"candidate_id": row.candidate_id, "key": row.key, "status": row.status,
+                "refusal": RECEIPT_NO_STORE_CLOCK_STAMP if promoted_ever
+                else RECEIPT_NOT_PROMOTED}
+    withdrawn = row.lifecycle.get("withdrawn")
+    version = int(promoted["version"])
+    return {"candidate_id": row.candidate_id, "key": row.key, "version": version,
+            "transition": ACTION_PROMOTE, "to_status": pm.ACTIVE,
+            "at": float(promoted["at"]), "approver": str(promoted.get("by") or ""),
+            "approver_role": str(promoted.get("role") or ""),
+            "receipt": f"{row.key}@v{version}",
+            "withdrawn": dict(withdrawn) if isinstance(withdrawn, dict) else None}
+
+
 def _servable(row: CandidateRow) -> Optional[pm.Procedure]:
     """The row's validated active procedure, or None. Never raises on stored data."""
     if not procedural_row_servable(LAYER, row.value, key=row.key):
@@ -608,7 +652,7 @@ def active_rows(storage, *, project: str, fleet: str = "") -> list:
     servable is skipped here even if a storage backend let it through.
     """
     records = _require_storage(storage).retrieve(_scope(project, fleet), layers={LAYER})
-    return [CandidateRow(r.key, r.scope.project, r.version, r.value) for r in records
+    return [CandidateRow(r.key, r.scope.project, r.version, r.value, r.created) for r in records
             if r.layer == LAYER and r.scope.project == project and r.scope.fleet == fleet
             and r.value.get("kind") == PROCEDURE_CANDIDATE_KIND
             and procedural_row_servable(LAYER, r.value, key=r.key)]

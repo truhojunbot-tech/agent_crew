@@ -302,6 +302,8 @@ def _malformed_active_rows(template: dict) -> dict:
     """Variants of a really promoted row that claim to be active but are not servable."""
     def variant(mutate):
         value = json.loads(json.dumps(template))
+        # A new row may not carry the source's store-clock stamp (write-once, #716).
+        value["lifecycle"].pop("promoted", None)
         mutate(value["lifecycle"])
         return value
 
@@ -440,6 +442,7 @@ def test_malformed_active_row_is_never_served_and_never_raises(store, monkeypatc
     template = pl._load(store, "proj-a", "", out.candidate_id).value
     good_id = template["lifecycle"]["procedure"]["procedure_id"]
     bad = json.loads(json.dumps(template))
+    bad["lifecycle"].pop("promoted", None)  # write-once store stamp (#716)
     bad["lifecycle"]["procedure"]["procedure_id"] = "proc-bad"
     MALFORMED[variant](bad["lifecycle"])
     bad_key = f"procedure:bad-{variant}"
