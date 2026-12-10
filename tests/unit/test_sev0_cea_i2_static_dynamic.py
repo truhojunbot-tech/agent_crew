@@ -447,7 +447,9 @@ def test_static_requeue_callers_are_inventoried():
     #   - mcp_server.py:140 (MCP pull record_dispatch_locked)
     #   - server.py:4906 (script test record_dispatch_locked), server.py:4934 (script test attribution_unrecorded),
     #     server.py:8842 (HTTP GET /tasks/next record_dispatch_locked)
-    assert calls == {"chatgpt_review.py": 3, "claude_cloud.py": 6, "cli.py": 1,
+    # #1010 adds two pre-post requeues, both before any request is posted:
+    #   - chatgpt_review.py request_thread_unreadable, request_intent_locked
+    assert calls == {"chatgpt_review.py": 5, "claude_cloud.py": 6, "cli.py": 1,
                      "mcp_server.py": 1, "server.py": 13}, calls
 
 
