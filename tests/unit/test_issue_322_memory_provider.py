@@ -465,3 +465,90 @@ def test_checkpoint_and_coordinator_recovery_are_structurally_memory_independent
     queue.advance_coordinator(coordinator_id="coord", generation=1, provider="provider")
     assert queue.get_coordinator_state()["coordinator_id"] == "coord"
     assert queue.export_project_runtime_state()["coordinator"]["checkpoint_ref"] == "coordinator::coord:1"
+
+
+# Review of 6cd4b20a (#741): the dispatcher consumer must keep the typed head
+# verification. A failed final head rejoin and a verified empty after
+# supersession would otherwise both reach telemetry as a plain "empty".
+def _seed_ranked_head(path, middle=False):
+    from agent_crew.memory_hybrid import HybridMemoryStorage
+
+    storage = HybridMemoryStorage(str(path), embedder=None)
+    storage.put(MemoryRecord(
+        "decision", "standing:project", {"kind": "standing_decision", "text": "make a change"},
+        MemoryScope(project="project-a")))
+    if middle:
+        storage.put(MemoryRecord("episodic", "note:change", {"text": "make a change"},
+                                 MemoryScope(project="project-a")))
+    storage.close()
+
+
+def _ranked_dispatch(tmp_path, monkeypatch, unused_tcp_port):
+    monkeypatch.setenv("AGENT_CREW_MEMORY_DB", str(tmp_path / "ranked.db"))
+    monkeypatch.delenv("AGENT_CREW_MEMORY_FLEET", raising=False)
+    monkeypatch.setattr("agent_crew.memory_hybrid.configured_embedder", lambda: None)
+    _, context, events, _ = _dispatch_snapshot(
+        tmp_path / "dispatch", monkeypatch, _MustNotBeCalledProvider(),
+        shadow_memory_enabled=False, memory_backend="hybrid", unused_tcp_port=unused_tcp_port)
+    assert len(events) == 1
+    return events[0], context["shadow_memory"]
+
+
+def _fail_final_rejoin(monkeypatch, target):
+    import sqlite3
+    from agent_crew.memory_hybrid import HybridMemoryStorage
+
+    original = HybridMemoryStorage.effective_rows
+
+    def effective(self, rows, scope, **kwargs):
+        is_head = any(r["key"] == "standing:project" for r in rows)
+        if rows and "deadline" not in kwargs and (target == "head") == is_head:
+            raise sqlite3.OperationalError("injected rejoin failure")
+        return original(self, rows, scope, **kwargs)
+
+    monkeypatch.setattr(HybridMemoryStorage, "effective_rows", effective)
+
+
+def test_hybrid_dispatch_failed_head_rejoin_is_typed_unavailable(
+        tmp_path, monkeypatch, *, unused_tcp_port):
+    _seed_ranked_head(tmp_path / "ranked.db")
+    _fail_final_rejoin(monkeypatch, "head")
+    event, durable = _ranked_dispatch(tmp_path, monkeypatch, unused_tcp_port)
+    for receipt in (event, durable):
+        assert receipt["head_verification"] == "unverified"
+        assert receipt["state"] == "unavailable"
+        assert receipt["error_type"] == "head_unverified"
+        assert receipt["result_ids"] == []
+
+
+def test_hybrid_dispatch_superseded_head_is_verified_empty(
+        tmp_path, monkeypatch, *, unused_tcp_port):
+    import sqlite3
+    from agent_crew.memory_hybrid import HybridMemoryStorage
+
+    _seed_ranked_head(tmp_path / "ranked.db")
+    original = HybridMemoryStorage._candidates
+
+    def superseding(self, *args):
+        with sqlite3.connect(self.path) as db:
+            db.execute("UPDATE adr001_memory SET superseded_by='new'")
+        return original(self, *args)
+
+    monkeypatch.setattr(HybridMemoryStorage, "_candidates", superseding)
+    event, durable = _ranked_dispatch(tmp_path, monkeypatch, unused_tcp_port)
+    for receipt in (event, durable):
+        assert receipt["head_verification"] == "verified"
+        assert receipt["state"] == "empty"
+        assert receipt["error_type"] is None
+        assert receipt["result_ids"] == []
+
+
+def test_hybrid_dispatch_middle_only_rejoin_failure_keeps_verified_head(
+        tmp_path, monkeypatch, *, unused_tcp_port):
+    _seed_ranked_head(tmp_path / "ranked.db", middle=True)
+    _fail_final_rejoin(monkeypatch, "middle")
+    event, durable = _ranked_dispatch(tmp_path, monkeypatch, unused_tcp_port)
+    for receipt in (event, durable):
+        assert receipt["head_verification"] == "verified"
+        assert receipt["state"] == "results"
+        assert receipt["result_ids"] == ["standing:project"]

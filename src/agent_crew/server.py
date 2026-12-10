@@ -6322,9 +6322,15 @@ def create_app(
                         _ranked_receipt = _ranked_timeout_response(
                             _ranked_scope, _marker, {})
                     _rows = [*_ranked_receipt["head"], *_ranked_receipt["middle"]]
+                    # A failed final head rejoin is not a verified empty: type
+                    # it unavailable so the receipt cannot read as success.
+                    _head_unverified = (
+                        _ranked_receipt.get("head_verification") != "verified")
                     _shadow_result = MemoryResult(
                         provider="memory_runtime", backend="hybrid",
-                        state="results" if _rows else "empty",
+                        state=("unavailable" if _head_unverified else
+                               "results" if _rows else "empty"),
+                        error_type="head_unverified" if _head_unverified else "",
                         latency_ms=_ranked_receipt["latency_ms"],
                         items=tuple(MemoryItem(
                             item_id=row["key"], project=_project,
@@ -6356,6 +6362,8 @@ def create_app(
                     **({"retrieval_mode": _ranked_receipt["mode"],
                         "superseded_served": _ranked_receipt["superseded_served"],
                         "head_bytes": _ranked_receipt["head_bytes"],
+                        "head_verification": (
+                            "unverified" if _head_unverified else "verified"),
                         "fleet": _ranked_scope.fleet}
                        if _ranked_receipt is not None else {}),
                     "task_id": task.task_id,
