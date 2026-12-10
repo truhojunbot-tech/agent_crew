@@ -284,7 +284,9 @@ def test_hybrid_dispatch_timeout_records_fallback_without_blocking(
     finally:
         release.set()
     assert events[0]["retrieval_mode"] == "fallback"
-    assert events[0]["latency_ms"] == 300.0
+    # The receipt reports measured elapsed time, including scheduler overhead.
+    # The blocked-ranker assertion above proves dispatch did not await ranking.
+    assert events[0]["latency_ms"] >= 300.0
     assert events[0]["superseded_served"] == 0
     assert context["shadow_memory"]["retrieval_mode"] == "fallback"
 
@@ -430,7 +432,7 @@ def test_live_memory_flag_serves_rows_into_dispatch(tmp_path, monkeypatch, *, un
     assert returned != baseline
     assert "owner:project-a:decision" in returned
     assert "wc1:dispatch" in returned
-    assert "memory_served" not in baseline_context
+    assert baseline_context["memory_served"] == {"status": "DISABLED"}
     assert returned_context["memory_served"]["authoritative"] > 0
     assert returned_context["memory_served"]["failure_pattern"] > 0
     assert returned_events == []  # live recall replaces the shadow dispatch seam

@@ -211,3 +211,33 @@ def test_t57_recreation_changes_incarnation(populated_copy):
     store.put(MemoryRecord("decision", key, value, FLEET))
     assert gate.recheck(receipt, "fleet_config", scope=PROJECT).reason == "AUTHORITY_CHANGED"
     assert gate.recheck({}, "fleet_config", scope=PROJECT).reason == "AUTHORITY_UNPROVEN"
+
+@pytest.mark.parametrize("family", ["adr_rule", "owner_principle"])
+@pytest.mark.parametrize("mutation", ["changed", "removed", "duplicate", "undefined"])
+def test_lifecycle_seed_positive_then_denial(tmp_path, family, mutation):
+    key = family + ":lifecycle"
+    value = ({"text": "renew session", "governs": ["lifecycle"]}
+             if family == "adr_rule" else {"subject": "renew session"})
+    source = SQLiteMemoryStorage(str(tmp_path / "source.db"))
+    source.put(MemoryRecord("procedural", key, {"subject": "old"}, FLEET))
+    source.put(MemoryRecord("procedural", key, value, FLEET, 2))
+    copy_path = tmp_path / "copy.db"
+    with sqlite3.connect(source.path) as original, sqlite3.connect(copy_path) as copy:
+        original.backup(copy)
+    store = SQLiteMemoryStorage.existing(str(copy_path))
+    seeds = {key: SeedDefinition(value, "fixtures/seeds.py", PIN)}
+    gate = RuleGate(store, seeds.get, canonical_json)
+    assert resolve(gate, key, "lifecycle").allowed
+    assert not lifecycle_selection_missing(gate, selection(key))
+    assert not fleet_config_allowed(gate, key, project="fixture")
+    if mutation == "changed":
+        store.put(MemoryRecord("procedural", key, {**value, "extra": True}, FLEET, 3))
+    elif mutation == "removed":
+        with sqlite3.connect(store.path) as db:
+            db.execute("DELETE FROM adr001_memory WHERE layer='procedural'")
+    elif mutation == "duplicate":
+        store.put(MemoryRecord("procedural", key, value, PROJECT))
+    else:
+        seeds.clear()
+    assert not resolve(gate, key, "lifecycle").allowed
+    assert "governing_rule" in lifecycle_selection_missing(gate, selection(key))

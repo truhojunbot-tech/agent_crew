@@ -5825,26 +5825,29 @@ def create_app(
             }
             # The existing ADR-001 store supplies verified owner statements.
             # Only already provisioned project-local memory is read; a missing
-            # store is an explicit empty authority set, never an invented fact.
+            # store must not be confused with a successful empty evidence read.
             _owner_facts = []
-            _checkpoint["owner_authority_facts_status"] = "OK"
+            _checkpoint["owner_authority_facts_status"] = "UNKNOWN"
             def read_owner_facts():
                 from agent_crew.memory_runtime import effective_owner_statements
                 _storage = getattr(_memory_provider, "storage", None)
                 if _storage is None and memory_enabled():
                     _memory_db = os.path.expanduser(os.getenv(
                         "AGENT_CREW_SHADOW_MEMORY_DB", "").strip())
-                    if _memory_db:
-                        _storage = SQLiteMemoryStorage.existing(_memory_db)
+                    if not _memory_db:
+                        raise FileNotFoundError("owner evidence storage is not configured")
+                    _storage = SQLiteMemoryStorage.existing(_memory_db)
                 if _storage is not None:
-                    return [
+                    return "OK", [
                         {"source_ref": record.value.get("source_ref"),
                          "text": record.value.get("text")}
                         for record in effective_owner_statements(_storage, _project)
                     ]
-                return []
+                return "DISABLED", []
             try:
-                _owner_facts = await asyncio.wait_for(asyncio.to_thread(read_owner_facts), timeout=.3)
+                (_checkpoint["owner_authority_facts_status"],
+                 _owner_facts) = await asyncio.wait_for(
+                    asyncio.to_thread(read_owner_facts), timeout=.3)
             except Exception as exc:
                 _checkpoint["owner_authority_facts_status"] = "UNKNOWN:" + type(exc).__name__
                 logger.exception("dispatcher: owner memory read failed for %s", task.task_id)
@@ -5871,7 +5874,7 @@ def create_app(
         # ADR-001 live recall is independent of Context Pack. Reuse its scoped
         # storage reader and render keys so the worker can verify each source.
         if memory_enabled():
-            _served = {"authoritative": 0, "failure_pattern": 0, "status": "OK"}
+            _served = {"status": "UNKNOWN", "reason": "storage_not_configured"}
             try:
                 _memory_db = os.path.expanduser(os.getenv(
                     "AGENT_CREW_SHADOW_MEMORY_DB", "").strip())
@@ -5890,15 +5893,17 @@ def create_app(
             except Exception as exc:
                 _served = {"status": "UNKNOWN", "reason": type(exc).__name__}
                 logger.exception("dispatcher: ADR-001 live read failed for %s", task.task_id)
-            try:
-                q().patch_context(task.task_id, {"memory_served": _served})
-                record_context_event(
-                    _context_events_path, "memory_served_live",
-                    task_id=task.task_id, project=_project,
-                    memory_served=_served,
-                )
-            except Exception:
-                logger.exception("dispatcher: ADR-001 receipt failed for %s", task.task_id)
+        else:
+            _served = {"status": "DISABLED"}
+        try:
+            q().patch_context(task.task_id, {"memory_served": _served})
+            record_context_event(
+                _context_events_path, "memory_served_live",
+                task_id=task.task_id, project=_project,
+                memory_served=_served,
+            )
+        except Exception:
+            logger.exception("dispatcher: ADR-001 receipt failed for %s", task.task_id)
         # #239: assemble a bounded, provenance-linked Context Pack from durable
         # project sources and prepend it. Opt-in (AGENT_CREW_CONTEXT_PACK) and
         # fail-soft: a retrieval failure yields a pack that SAYS it is degraded
@@ -6371,10 +6376,6 @@ def create_app(
                     _fail_if_active(task.task_id, "config_error", status="needs_human",
                                     details={"provider": agent, "launch_error": str(exc)[:300]})
                     return
-            from agent_crew.memory_delivery import prove_delivery
-            _delivery_proof = prove_delivery(
-                _delivery_observation, proc.pid, prompt_path=_prompt_path)
-            q().patch_context(task.task_id, {"memory_delivery": _delivery_proof})
             # ⛔I-B: publish the child into its reservation and decide, under the
             #   same lock, whether a cancel has already landed. A cancel that
             #   committed in the handoff window is not allowed to end with the
@@ -6383,8 +6384,22 @@ def create_app(
                 return
             # G12: the lease is the kill timeout enforced just below. The
             # dispatch itself was decided before the prompt was built.
-            q().bind_dispatch_target(task.task_id, target=f"pid:{proc.pid}",
-                                     lease_owner=f"{agent}:pid:{proc.pid}")
+            try:
+                q().bind_dispatch_target(task.task_id, target=f"pid:{proc.pid}",
+                                         lease_owner=f"{agent}:pid:{proc.pid}")
+                from agent_crew.memory_delivery import prove_delivery
+                _delivery_proof = prove_delivery(
+                    _delivery_observation, proc.pid, prompt_path=_prompt_path)
+                q().patch_context(task.task_id, {"memory_delivery": _delivery_proof})
+            except Exception:
+                # Ownership precedes all fallible post-spawn persistence.
+                # Reuse cancellation's group termination, escalation and reap
+                # before the outer finally removes the slot or cleans the tree.
+                with _active_dispatch_lock:
+                    _slot.cancel_requested = True
+                    _slot.cancel_reason = "delivery_setup_failed"
+                await _claim_spawned_child(task.task_id, _slot, proc)
+                raise
             _idle_timeout_secs = _dispatch_idle_timeout()
             _timeout_reason, _last_output_age = await _wait_for_dispatch_activity(
                 proc, log_path, _task_log_start_offset,

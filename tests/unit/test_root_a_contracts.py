@@ -14,7 +14,7 @@ import time
 import pytest
 
 from agent_crew import memory_hybrid as hybrid
-from agent_crew.memory_runtime import MemoryRecord, MemoryScope, SQLiteMemoryStorage
+from agent_crew.memory_runtime import MemoryRecord, MemoryScope, SQLiteMemoryStorage, _canonical_scope_json
 from agent_crew.memory_delivery import pending, prove_delivery, render_predecessors, credit_result
 from agent_crew.protocol import TaskRequest
 from agent_crew.queue import TaskQueue
@@ -115,7 +115,9 @@ def test_t52_t55_nonce_bytes_recall_not_adoption(tmp_db):
     queue.enqueue(TaskRequest("delivery", "implement", "fixture"))
     queue.record_attribution("delivery")
     observation = pending("new", "argv", b"bytes",
-                          [{"logical_key": "task:parent:decision"}], ["parent"])
+                          [{"logical_key": "task:parent:decision", "layer": "decision",
+                            "canonical_scope_json": _canonical_scope_json(
+                                MemoryScope(project="fixture", task_id="parent"))}], ["parent"])
     observation["state"] = "delivered"
     queue.patch_context("delivery", {"memory_delivery": observation})
     def recalled():
@@ -138,10 +140,10 @@ def test_t54_unsupported_transport():
 def test_t54_rendered_identity_is_not_relabelled(tmp_path):
     store = SQLiteMemoryStorage(str(tmp_path/"memory.db"))
     key = "task:parent:decision"
-    store.put(MemoryRecord("decision", key, {"text": "original"}, SCOPE))
+    store.put(MemoryRecord("decision", key, {"text": "original"}, MemoryScope(project="fixture", task_id="parent")))
     rendered, identities = render_predecessors(
         store, "fixture", ["parent"], deadline=time.monotonic()+1)
-    store.put(MemoryRecord("decision", key, {"text": "changed"}, SCOPE, 2))
+    store.put(MemoryRecord("decision", key, {"text": "changed"}, MemoryScope(project="fixture", task_id="parent"), 2))
     assert "original" in rendered and "changed" not in rendered
     assert identities[0]["revision"] == 1
 
@@ -218,7 +220,9 @@ def test_t53_retry_invalidates_old_delivery(tmp_db):
     queue = TaskQueue(tmp_db)
     queue.enqueue(TaskRequest("retry-delivery", "implement", "fixture"))
     queue.record_attribution("retry-delivery")
-    old = pending("old", "argv", b"old bytes", [{"logical_key": "task:parent:decision"}], ["parent"])
+    old = pending("old", "argv", b"old bytes", [{"logical_key": "task:parent:decision", "layer": "decision",
+                            "canonical_scope_json": _canonical_scope_json(
+                                MemoryScope(project="fixture", task_id="parent"))}], ["parent"])
     old["state"] = "delivered"
     queue.patch_context("retry-delivery", {"memory_delivery": old})
     queue.record_dispatch("retry-delivery", channel="api")
@@ -240,3 +244,44 @@ def test_t38_indexed_and_fallback_are_family_bound(tmp_path):
         assert store.retrieve(SCOPE, exact_key="standing:x") == []
         with sqlite3.connect(store.path) as db:
             assert store._family_rows(db, "standing:x", layer="procedural") == []
+
+@pytest.mark.parametrize("scope,expected", [
+    (MemoryScope(project="fixture", task_id="parent"), 1),
+    (MemoryScope(project="fixture", task_id="other"), 0),
+    (MemoryScope(project="fixture", task_id="parent", fleet="fleet"), 0),
+    (MemoryScope(project="fixture"), 0),
+])
+def test_predecessor_scope_through_delivery_credit(tmp_path, tmp_db, scope, expected):
+    store = SQLiteMemoryStorage(str(tmp_path / "scoped.db"))
+    store.put(MemoryRecord("decision", "task:parent:decision", {"text": "decision"}, scope))
+    rendered, identities = render_predecessors(
+        store, "fixture", ["parent"], deadline=time.monotonic()+1)
+    queue = TaskQueue(tmp_db)
+    queue.enqueue(TaskRequest("scoped", "implement", "fixture"))
+    queue.record_attribution("scoped")
+    nonce = queue.record_dispatch("scoped", channel="api")
+    payload = rendered.encode()
+    observation = prove_delivery(
+        pending(nonce, "argv", payload, identities, ["parent"]), 123,
+        read_cmdline=lambda pid: payload + b"\0")
+    queue.patch_context("scoped", {"memory_delivery": observation})
+    credit_result(queue, "scoped", nonce)
+    assert queue.get_attribution("scoped")["required_context_recalled"] == expected
+    assert bool(identities) == bool(expected)
+    assert queue.get_task_context("scoped")["memory_delivery"]["adoption"] is None
+
+@pytest.mark.parametrize("scope", [None, MemoryScope(project="fixture", task_id="other"),
+                                   MemoryScope(project="fixture", task_id="parent", fleet="fleet")])
+def test_credit_rejects_invalid_scope_in_existing_receipt(tmp_db, scope):
+    queue = TaskQueue(tmp_db)
+    queue.enqueue(TaskRequest("old-receipt", "implement", "fixture"))
+    queue.record_attribution("old-receipt")
+    nonce = queue.record_dispatch("old-receipt", channel="api")
+    identity = {"logical_key": "task:parent:decision", "layer": "decision"}
+    if scope is not None:
+        identity["canonical_scope_json"] = _canonical_scope_json(scope)
+    observation = prove_delivery(pending(nonce, "argv", b"bytes", [identity], ["parent"]),
+                                 123, read_cmdline=lambda pid: b"bytes\0")
+    queue.patch_context("old-receipt", {"memory_delivery": observation})
+    credit_result(queue, "old-receipt", nonce)
+    assert queue.get_attribution("old-receipt")["required_context_recalled"] == 0

@@ -6,7 +6,7 @@ from pathlib import Path
 import sqlite3
 import time
 
-from .memory_runtime import SQLiteMemoryStorage
+from .memory_runtime import _scope_from_json
 
 
 def render_predecessors(storage, project, predecessors, *, deadline):
@@ -27,6 +27,9 @@ def render_predecessors(storage, project, predecessors, *, deadline):
             if len(heads) != 1 or not heads[0][7]:
                 continue
             row = heads[0]
+            scope = _scope_from_json(row[4])
+            if scope.task_id != predecessor or scope.fleet:
+                continue
             value = json.loads(row[2])
             raw = json.dumps(value, sort_keys=True, ensure_ascii=False)
             identity = {"db_identity": [stat.st_dev, stat.st_ino, schema],
@@ -90,7 +93,15 @@ def credit_result(queue, task_id, nonce):
         required = observation.get("required_keys") or []
         if not required:
             return
-        present = {item["logical_key"] for item in observation["identities"]}
+        present = set()
+        for item in observation.get("identities", []):
+            try:
+                scope = _scope_from_json(item.get("canonical_scope_json", "{}"))
+            except (TypeError, ValueError):
+                continue
+            if (scope.task_id and not scope.fleet and item.get("layer") == "decision"
+                    and item.get("logical_key") == f"task:{scope.task_id}:decision"):
+                present.add(item["logical_key"])
         recalled = all(key in present for key in required)
         observation["state"] = "result_received"
         # No semantic adoption is inferred from a completion or a turn count.
