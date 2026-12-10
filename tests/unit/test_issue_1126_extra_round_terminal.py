@@ -92,6 +92,43 @@ def test_provider_limit_fix_row_admits_extra_round(q):
     assert event['root_task_id'] == 'root'
 
 
+@pytest.mark.parametrize('patch', [
+    {'prev_task_id': 'review-b'},
+    {'fix_round': 2},
+    {'prev_task_id': 'review-b', 'fix_round': 2},
+])
+def test_cascade_fix_cannot_redirect_its_producer(q, patch):
+    fixable(q)
+    # A distinct, valid request_changes review on the same project and PR.
+    review(q, 'root', 'review-b', fix_round_grant=1)
+    fix_id = fix_row(q)
+    q.patch_context(fix_id, patch)
+    dispatcher_fail(q, fix_id, 'provider_limit')
+    denied(q, extra('redirected', fix_id), 'durable_refusal_required')
+    assert admissions(q) == []
+    # Restoring the producer's actual parent/round preserves admission.
+    q.patch_context(fix_id, {'prev_task_id': 'review', 'fix_round': 1})
+    assert q.enqueue(extra('original', fix_id)) == 'original'
+    assert len(admissions(q)) == 1
+
+
+def test_cascade_receipt_without_recognizable_producer_identity_refuses(q, monkeypatch):
+    fixable(q)
+    # Retain a real cascade receipt but simulate a producer with an opaque ID:
+    # provenance alone cannot establish which parent/round it belongs to.
+    with monkeypatch.context() as patch:
+        patch.setattr('agent_crew.pipeline.fix_task_id', lambda *args: 'opaque-fix')
+        fix_id = auto_enqueue_fix(q, 'review', repo=REPO, pr_state_fn=lambda _: 'open',
+                                  comment_fn=lambda *a: None,
+                                  coordinator_notify_fn=lambda _: True)
+    assert fix_id == 'opaque-fix'
+    assert q.dequeue(role='implementer').task_id == fix_id
+    dispatcher_fail(q, fix_id, 'provider_limit')
+    error = denied(q, extra('ambiguous', fix_id), 'durable_refusal_required')
+    assert error.code == 'LINEAGE_HUMAN_GATE'
+    assert admissions(q) == []
+
+
 def test_infra_fix_row_admits_extra_round(q):
     fixable(q)
     fix_row(q)
