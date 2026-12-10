@@ -277,16 +277,21 @@ def durable_cap_refusal(conn, task_id):
 # #1126: failure reasons that end a lineage without any judgement of the work:
 # the provider would not run it, or our own dispatch infrastructure could not.
 # Merit outcomes (agent_failed, provider_error, exit codes, timeouts,
-# no_artifact) are deliberately absent.
+# no_artifact) are deliberately absent. So are reasons whose producer does
+# not prove the failure class or that the attempt ended: the dispatcher writes
+# ``transient_max_retries`` for TIMEOUT as well as TRANSIENT, and
+# ``dispatcher_exception`` is the catch-all for the whole spawned-worker path,
+# before any wait/reap proof. Those fail closed. ``dispatch_exception`` stays:
+# it is only written when no process was spawned.
 _DURABLE_FAILURE_REASONS = frozenset({
     # provider limit
     "provider_limit", "quota_exhausted", "codex_quota_exhausted",
     # infrastructure
-    "transient_max_retries", "provider_capacity_requeue_failed",
+    "provider_capacity_requeue_failed",
     "codex_quota_park_failed", "worktree_prep_refused", "worktree_unhealthy",
     "prep_fetch_failed", "worktree_base_unresolved", "prepared_base_not_recorded",
     "no_worktree", "pane_target_unresolvable", "dispatch_exception",
-    "dispatcher_exception", "ci_infra_unavailable",
+    "ci_infra_unavailable",
 })
 
 
@@ -320,6 +325,24 @@ def durable_failure_terminal(conn, row):
     else:
         reason = fields.get("reason")
     return reason if reason in _DURABLE_FAILURE_REASONS else None
+
+
+def _fix_lineage_row(conn, by_id, row, context):
+    """An implement row is a fix only by stored evidence, never caller text.
+
+    Either the cascade's own shape (a positive ``fix_round`` and a stored edge
+    to the review/test it fixes) or a server-written extra-round admission
+    naming it. A root implement is neither.
+    """
+    fix_round = context.get("fix_round")
+    fixed = by_id.get(context.get("prev_task_id"))
+    if (isinstance(fix_round, int) and not isinstance(fix_round, bool) and fix_round >= 1
+            and fixed is not None and fixed[0]["task_type"] in ("review", "test")):
+        return True
+    return conn.execute(
+        "SELECT 1 FROM task_exec_events WHERE event='lineage_extra_round_admitted' "
+        "AND json_extract(fields, '$.admitted_task_id')=?", (row["task_id"],),
+    ).fetchone() is not None
 
 
 def _legacy_lineage_end_refusal(conn, row, context):
@@ -578,7 +601,8 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
             or predecessor[0]["task_type"] not in ("review", "test", "implement")):
         return deny("durable_refusal_required")
     kind = predecessor[0]["task_type"]
-    if kind == "implement" and not durable_failure_terminal(conn, predecessor[0]):
+    if kind == "implement" and not (_fix_lineage_row(conn, by_id, *predecessor)
+                                    and durable_failure_terminal(conn, predecessor[0])):
         return deny("durable_refusal_required")
     terminal = predecessor[1].get("lineage_terminal_reason")
     explicit_proof = kind == "implement" or (terminal in _TERMINAL_PREFIXES and conn.execute(
