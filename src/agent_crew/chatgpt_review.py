@@ -46,7 +46,10 @@ from typing import Callable, List, Optional
 
 from agent_crew import github as _github
 from agent_crew.protocol import TaskRequest, TaskResult
-from agent_crew.queue import TERMINAL_TASK_STATUSES, AdmissionRefused, TaskQueue
+from agent_crew.queue import (
+    TERMINAL_TASK_STATUSES, AdmissionRefused, TaskQueue,
+    is_sqlite_locked_error, retry_on_sqlite_lock,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -323,14 +326,16 @@ def _end(queue: TaskQueue, task: TaskRequest, status: str, kind: str,
     there may fall back to another reviewer, and this backend's whole point is
     that ChatGPT is the only reviewer."""
     logger.warning("chatgpt_review: %s ends %s — %s", task.task_id, status, detail)
-    queue.patch_context(task.task_id, {"chatgpt_ended_at": time.time(),
-                                       "chatgpt_end_reason": detail[:500]})
-    queue.submit_result(task.task_id, TaskResult(
-        task_id=task.task_id, status=status, summary=f"chatgpt review: {detail}"[:4000],
-        error_info={"reason": kind}))  # type: ignore[arg-type]
-    if queue.get_attribution(task.task_id) is not None:
-        queue.update_attribution_status(task.task_id, status)
-        queue.update_attribution_outcome(task.task_id, status)
+    retry_on_sqlite_lock(
+        queue.patch_context, task.task_id, {"chatgpt_ended_at": time.time(),
+                                            "chatgpt_end_reason": detail[:500]})
+    retry_on_sqlite_lock(
+        queue.submit_result, task.task_id, TaskResult(
+            task_id=task.task_id, status=status, summary=f"chatgpt review: {detail}"[:4000],
+            error_info={"reason": kind}))  # type: ignore[arg-type]
+    if retry_on_sqlite_lock(queue.get_attribution, task.task_id) is not None:
+        retry_on_sqlite_lock(queue.update_attribution_status, task.task_id, status)
+        retry_on_sqlite_lock(queue.update_attribution_outcome, task.task_id, status)
     _notice(queue, task.task_id, kind, detail)
     return ChatGPTOutcome(task.task_id, status, detail)
 
@@ -453,21 +458,37 @@ def dispatch_chatgpt_review(
 
     thread_repo, thread_number = thread
     try:
-        queue.record_dispatch(
+        retry_on_sqlite_lock(
+            queue.record_dispatch,
             task.task_id, channel=DISPATCH_CHANNEL, agent=PROVIDER_NAME,
             target=f"{_github._repo_slug(thread_repo)}#{thread_number}",
             lease_owner=f"chatgpt:{task.task_id}",
             # The orphan-lease reaper ends the row timed_out if this
             # reconciler never runs again; it never approves.
-            lease_seconds=timeout_seconds() + poll_seconds(), ts=now)
+            lease_seconds=timeout_seconds() + poll_seconds(), ts=now,
+            raise_on_locked=True, raise_on_error=True)
     except AdmissionRefused as exc:
         logger.warning("chatgpt_review: dispatch refused for %s — %s", task.task_id, exc)
         return ChatGPTOutcome(task.task_id, "admission_refused", str(exc))
-    queue.record_attribution(
-        task_id=task.task_id, project=task.project or "", agent=PROVIDER_NAME,
-        role="reviewer", task_type="review", worktree_path="", git_branch=task.branch or "",
-        status="in_progress", previous_task_id=str((task.context or {}).get("prev_task_id") or ""),
-        started_at=now)
+    except Exception as exc:
+        logger.exception("chatgpt_review: dispatch record failed for %s", task.task_id)
+        if is_sqlite_locked_error(exc):
+            retry_on_sqlite_lock(queue.requeue, task.task_id, reason="record_dispatch_locked")
+            return ChatGPTOutcome(task.task_id, "record_dispatch_locked", str(exc)[:200])
+        return _end(queue, task, "failed", "dispatch_record_failed", str(exc)[:200])
+    try:
+        retry_on_sqlite_lock(
+            queue.record_attribution,
+            task_id=task.task_id, project=task.project or "", agent=PROVIDER_NAME,
+            role="reviewer", task_type="review", worktree_path="", git_branch=task.branch or "",
+            status="in_progress", previous_task_id=str((task.context or {}).get("prev_task_id") or ""),
+            started_at=now)
+    except Exception as exc:
+        logger.exception("chatgpt_review: attribution record failed for %s", task.task_id)
+        if is_sqlite_locked_error(exc):
+            retry_on_sqlite_lock(queue.requeue, task.task_id, reason="attribution_unrecorded")
+            return ChatGPTOutcome(task.task_id, "attribution_unrecorded", str(exc)[:200])
+        return _end(queue, task, "failed", "attribution_unrecorded", str(exc)[:200])
     posted = gh.post_comment(thread_repo, thread_number, body)
     if posted is None:
         # The post may still have landed (a timeout after GitHub accepted it),
@@ -485,7 +506,7 @@ def dispatch_chatgpt_review(
                        current.status if current else "missing", posted["id"], url)
         _notice(queue, task.task_id, "chatgpt_review_request_orphaned", url)
         return ChatGPTOutcome(task.task_id, "request_orphaned", url)
-    queue.patch_context(task.task_id, {
+    retry_on_sqlite_lock(queue.patch_context, task.task_id, {
         "chatgpt_thread": {"repo": _github._repo_slug(thread_repo), "number": thread_number},
         "chatgpt_request_comment_id": int(posted["id"]),
         "chatgpt_request_url": posted.get("html_url") or "",
@@ -493,7 +514,7 @@ def dispatch_chatgpt_review(
         "chatgpt_base_sha": base_sha,
         **({} if (task.context or {}).get("repo") else {"repo": task_repo}),
     })
-    queue.set_push_at(task.task_id, ts=now, pane_id=f"chatgpt:{posted['id']}")
+    retry_on_sqlite_lock(queue.set_push_at, task.task_id, ts=now, pane_id=f"chatgpt:{posted['id']}")
     logger.info("chatgpt_review: requested %s on %s#%s comment=%s", task.task_id,
                 thread_repo, thread_number, posted["id"])
     return ChatGPTOutcome(task.task_id, "dispatched", posted.get("html_url") or "")
@@ -633,10 +654,11 @@ def _complete_with_reply(
                       "via": adopted.via, "disposition_comment_id": adopted.disposition_comment_id}
         patch["chatgpt_sibling_reply_adopted"] = provenance
         # After the submit: the event must never claim an adoption that was held.
-        queue.record_exec_event(task.task_id, SIBLING_ADOPTED_EVENT, at=now, **provenance)
+        retry_on_sqlite_lock(
+            queue.record_exec_event, task.task_id, SIBLING_ADOPTED_EVENT, at=now, **provenance)
         logger.info("chatgpt_review: %s adopted %s reply %s from sibling %s via %s",
                     task.task_id, result.verdict, link, adopted.sibling_task_id, adopted.via)
-    queue.patch_context(task.task_id, patch)
+    retry_on_sqlite_lock(queue.patch_context, task.task_id, patch)
     return ChatGPTOutcome(task.task_id, "review_completed", result.verdict or ""), ""
 
 

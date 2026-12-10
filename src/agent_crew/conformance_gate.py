@@ -336,12 +336,14 @@ def _conformance_gate_allows_merge(queue, task_id: str, *, project: str,
     click.echo(f"  Conformance gate: {verdict} — receipt {receipt_path}")
     persisted = False
     try:
+        from agent_crew.queue import retry_on_sqlite_lock
         if not merge_allowed:
-            queue.mark_needs_human(
+            retry_on_sqlite_lock(
+                queue.mark_needs_human,
                 task_id, f"conformance gate {error or verdict} on PR #{pr_number}; receipt {receipt_path}",
                 {"conformance_gate": record})
         else:
-            queue.patch_context(task_id, {"conformance_gate": record})
+            retry_on_sqlite_lock(queue.patch_context, task_id, {"conformance_gate": record})
         persisted = True
     except Exception as exc:
         click.echo(f"Warning: could not record conformance gate receipt: {exc}")
