@@ -53,6 +53,9 @@ class MemoryScope:
     task_id: str = ""; context_generation: Optional[int] = None; provider_session: str = ""
 
 
+_SCOPE_FIELDS = tuple(MemoryScope.__dataclass_fields__)
+
+
 @dataclass(frozen=True)
 class MemoryRecord:
     layer: str; key: str; value: dict; scope: MemoryScope; version: int = 1
@@ -335,7 +338,9 @@ def _scope_from_json(scope: str) -> MemoryScope:
 
 
 def _canonical_scope_json(scope: MemoryScope) -> str:
-    fields = asdict(scope)
+    # MemoryScope is flat, so a shallow read equals asdict() without its
+    # per-field deep copy (this runs once per row on retrieve paths).
+    fields = {name: getattr(scope, name) for name in _SCOPE_FIELDS}
     # Generation 0 represented "unset" before ADR-001 made the field
     # optional.  Canonicalize it on write so it cannot create a second key.
     if fields["context_generation"] == 0:
@@ -402,8 +407,8 @@ def _scope_applies(record_scope: MemoryScope, query_scope: MemoryScope,
             if wanted not in unset and actual not in (*unset, wanted):
                 return False
         return True
-    record_fields = list(asdict(record_scope).items())
-    query_fields = dict(asdict(query_scope))
+    record_fields = [(name, getattr(record_scope, name)) for name in _SCOPE_FIELDS]
+    query_fields = {name: getattr(query_scope, name) for name in _SCOPE_FIELDS}
     # Generation zero was the legacy representation of unset.  Preserve that
     # meaning even for callers that still construct a scope with zero.
     if query_fields["context_generation"] == 0:
@@ -504,7 +509,11 @@ def _family_sql(key: str, *, indexed: bool = False) -> tuple[str, tuple[str, ...
     """Index seek or PK accelerator; both require exact logical membership."""
     if indexed:
         return "adr001_logical_key(key)=?", (key,)
-    return "(key=? OR (key>=? AND key<?))", (key, key + "@v", key + "@v\uffff")
+    # The enclosing range is what lets the (layer,key,scope) PK seek on key:
+    # SQLite cannot use the bare OR, so each probe scanned the whole layer and
+    # a retrieve of N rows cost N full scans. Membership stays exact.
+    return ("key>=? AND key<? AND (key=? OR (key>=? AND key<?))",
+            (key, key + "@v\uffff", key, key + "@v", key + "@v\uffff"))
 
 
 
@@ -866,13 +875,8 @@ class SQLiteMemoryStorage:
             db.execute("ALTER TABLE adr001_memory ADD COLUMN incarnation TEXT NULL")
 
     @staticmethod
-    def _family_rows(db, key: str, *, layer: str = "", scope: str = "",
-                     project: Optional[str] = None, effective: bool = True):
-        """Complete family probe, with no LIMIT and exact logical membership.
-
-        Returned columns: rowid,key,value,version,scope,superseded_by,
-        invalidated_at,incarnation,layer. Legacy schemas remain readable.
-        """
+    def _family_meta(db) -> tuple[list[str], bool]:
+        """Per-connection schema facts for ``_family_rows``; hoist it out of loops."""
         if not db.execute("SELECT 1 FROM pragma_function_list WHERE name='adr001_logical_key'").fetchone():
             db.create_function("adr001_logical_key", 1, _logical_revision_key, deterministic=True)
         columns = {r[1] for r in db.execute("PRAGMA table_info(adr001_memory)")}
@@ -880,6 +884,20 @@ class SQLiteMemoryStorage:
                              "AND name='idx_adr001_family_v1'").fetchone() is not None
         optional = [name if name in columns else "NULL" for name in
                     ("superseded_by", "invalidated_at", "incarnation")]
+        return optional, indexed
+
+    @staticmethod
+    def _family_rows(db, key: str, *, layer: str = "", scope: str = "",
+                     project: Optional[str] = None, effective: bool = True,
+                     meta: Optional[tuple[list[str], bool]] = None):
+        """Complete family probe, with no LIMIT and exact logical membership.
+
+        Returned columns: rowid,key,value,version,scope,superseded_by,
+        invalidated_at,incarnation,layer. Legacy schemas remain readable.
+        ``meta`` is ``_family_meta(db)`` from the same connection, if the
+        caller probes many families.
+        """
+        optional, indexed = meta if meta is not None else SQLiteMemoryStorage._family_meta(db)
         clause, params = _family_sql(key, indexed=indexed)
         args = list(params)
         if layer:
@@ -1290,9 +1308,13 @@ class SQLiteMemoryStorage:
             if "superseded_by" in columns:
                 clauses.append("superseded_by IS NULL")
             rows = db.execute("SELECT layer,key,value,scope,version FROM adr001_memory WHERE " + " AND ".join(clauses), params).fetchall()
+            meta = self._family_meta(db)
+            probed = set()
             for layer, key, _value, _scope, _version in rows:
-                if not exact_key or _logical_revision_key(key) == exact_key:
-                    self._family_rows(db, _logical_revision_key(key), layer=layer)
+                family = (layer, _logical_revision_key(key))
+                if (not exact_key or family[1] == exact_key) and family not in probed:
+                    probed.add(family)
+                    self._family_rows(db, family[1], layer=layer, meta=meta)
         result = [
             MemoryRecord(r[0], _logical_revision_key(r[1]), json.loads(r[2]),
                          _scope_from_json(r[3]), r[4])

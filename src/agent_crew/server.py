@@ -8520,6 +8520,9 @@ def create_app(
             raise HTTPException(status_code=422, detail=f"unknown_context_key:{unknown[0]}")
         if "suppressed_merge" in ctx:
             raise HTTPException(status_code=422, detail="reserved_context_key:suppressed_merge")
+        if "memory_delivery" in ctx:
+            # #716: the delivery proof is server-owned; credit_result trusts it.
+            raise HTTPException(status_code=422, detail="reserved_context_key:memory_delivery")
         if "fix_round_grant" in ctx and (type(ctx["fix_round_grant"]) is not int
                                          or ctx["fix_round_grant"] < 0):
             # #1039: the grant is a round budget; anything else would be
