@@ -720,7 +720,9 @@ def adoption_receipt(storage, *, project: str, candidate_id: str,
 
     With ``reviewer`` supplied, returns the accepted flat B06 receipt:
     ``key/version/transition/to_status/at/approver/approver_role``, a
-    ``receipt`` identifier (``key@vN``), and ``withdrawn``. The identity and
+    ``receipt`` identifier (``key@vN``), and ``withdrawn``: None while active,
+    otherwise the verified ``{at, version, action}`` withdrawal stamp. Missing
+    or invalid withdrawal state returns a typed refusal. The identity and
     time always name the original adoption, even after withdrawal. Typed
     refusals disclose no receipt. Explicit ``reviewer=None`` is unauthorized.
     Omitting ``reviewer`` preserves the trusted A01 read described below.
@@ -744,6 +746,11 @@ def adoption_receipt(storage, *, project: str, candidate_id: str,
             fleet=fleet)
         if view["refusal"]:
             return view
+        if view["withdrawal_refusal"]:
+            return {"contract": RECEIPT_READ_CONTRACT,
+                    "candidate_id": view["candidate_id"],
+                    "refusal": view["withdrawal_refusal"]}
+        withdrawal = view["withdrawal"]
         receipt = view["receipt"]
         key, version = view["key"], receipt["version"]
         return {"contract": RECEIPT_READ_CONTRACT, "candidate_id": view["candidate_id"],
@@ -751,7 +758,8 @@ def adoption_receipt(storage, *, project: str, candidate_id: str,
                 "transition": ACTION_PROMOTE, "to_status": "active",
                 "at": receipt["adopted_at"], "approver": receipt["approver"],
                 "approver_role": receipt["approver_role"], "receipt": f"{key}@v{version}",
-                "withdrawn": view["row_status"] == pm.DEPRECATED,
+                "withdrawn": ({field: withdrawal[field] for field in ("at", "version", "action")}
+                              if withdrawal is not None else None),
                 "withdrawal": view["withdrawal"],
                 "withdrawal_refusal": view["withdrawal_refusal"]}
     for r in _receipt_rows(storage, project, fleet, candidate_id):

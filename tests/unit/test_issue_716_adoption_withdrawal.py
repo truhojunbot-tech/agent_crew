@@ -448,7 +448,7 @@ def test_public_adoption_receipt_accepted_shape(store, clock):
         "refusal": "", "key": a.key, "version": 2, "transition": "promote",
         "to_status": "active", "at": clock["t"], "approver": "coord-a",
         "approver_role": pl.ROLE_PROJECT_COORDINATOR, "receipt": f"{a.key}@v2",
-        "withdrawn": False, "withdrawal": None, "withdrawal_refusal": ""}
+        "withdrawn": None, "withdrawal": None, "withdrawal_refusal": ""}
     legacy = pl.adoption_receipt(store, project="proj-a", candidate_id=a.candidate_id)
     assert set(legacy) == {"receipt", "procedure_sha256", "row_status", "active"}
     assert legacy["receipt"]["adopted_at"] == public_read(store, a.key)["at"]
@@ -457,9 +457,13 @@ def test_public_adoption_receipt_accepted_shape(store, clock):
 def test_public_withdrawn_receipt_keeps_original_identity(store, superseded):
     a = superseded["a"]
     view = public_read(store, a.candidate_id)
-    assert view["withdrawn"] is True
+    assert view["withdrawn"] == {
+        "at": superseded["t_withdraw"], "version": 3, "action": "superseded"}
+    assert view["withdrawn"]["at"] == superseded["t_withdraw"]
     assert view["key"] == a.key and view["version"] == 2
     assert view["receipt"] == f"{a.key}@v2"
+    assert view["approver"] == "coord-a"
+    assert view["approver_role"] == pl.ROLE_PROJECT_COORDINATOR
     assert view["at"] == superseded["t_adopt"]
     assert view["transition"] == "promote" and view["to_status"] == "active"
     assert view["withdrawal"]["version"] == 3
@@ -496,3 +500,19 @@ def test_public_unauthorized_receipt_is_typed_without_lookup(store, monkeypatch,
     assert public_read(store, "cand-private", reviewer) == {
         "contract": pl.RECEIPT_READ_CONTRACT, "candidate_id": "cand-private",
         "refusal": pl.READ_UNAUTHORIZED}
+
+
+@pytest.mark.parametrize("state,reason", [
+    ("missing", mr.WITHDRAWAL_MISSING), ("invalid", mr.WITHDRAWAL_INVALID),
+])
+def test_public_unverified_withdrawal_is_typed(store, superseded, state, reason):
+    a = superseded["a"]
+    value, _ = raw_row(store, a.key)
+    if state == "missing":
+        del value["lifecycle"]["withdrawal"]
+    else:
+        value["lifecycle"]["withdrawal"]["at"] -= 3600
+    raw_write(store, a.key, value)
+    assert public_read(store, a.candidate_id) == {
+        "contract": pl.RECEIPT_READ_CONTRACT, "candidate_id": a.candidate_id,
+        "refusal": reason}
