@@ -1,9 +1,7 @@
-"""#1032: a fallback caused only by the 300 ms retrieval budget gets one retry.
+"""#1170 supersedes #1032 retries with one absolute deadline.
 
-ADR-001 §9 fixes 300 ms as the retrieval budget, so the first attempt keeps
-it. Only a budget-exceeded first attempt is retried, once, with a larger
-budget; a non-timeout error or a still-slow retry falls back as before and
-the fallback stays counted.
+In-process calls retain the combined budget; deadline-bound calls get 300 ms.
+An expired read returns empty PARTIAL consumables and is never retried.
 """
 import sqlite3
 import threading
@@ -16,7 +14,7 @@ from agent_crew.memory_hybrid import HybridMemoryStorage, LATENCY_BUDGET_SECONDS
 from agent_crew.memory_runtime import MemoryRecord, MemoryScope
 
 SLOW_ONCE = LATENCY_BUDGET_SECONDS + 0.05
-ALWAYS_SLOW = LATENCY_BUDGET_SECONDS * memory_hybrid.LATENCY_RETRY_BUDGET_MULTIPLIER + 0.1
+ALWAYS_SLOW = LATENCY_BUDGET_SECONDS * (1 + memory_hybrid.LATENCY_RETRY_BUDGET_MULTIPLIER) + 0.1
 
 
 @pytest.fixture
@@ -46,24 +44,24 @@ def slow_candidates(store, delays):
     return calls
 
 
-def test_budget_exceeded_once_then_fast_is_not_a_fallback(store):
+def test_inprocess_combined_budget_needs_no_retry(store):
     calls = slow_candidates(store, [SLOW_ONCE, 0.0])
     result = query(store)
     assert result["mode"] == "lexical_only"
     assert [row["key"] for row in result["middle"]] == ["signal:one"]
-    assert len(calls) == 2
+    assert len(calls) == 1
     assert store.fallback_count == 0
-    assert store.budget_retry_count == 1
+    assert getattr(store, "budget_retry_count", 0) == 0
     assert store.last_retrieval_mode == "lexical_only"
 
 
-def test_always_slow_still_falls_back_after_one_retry(store):
+def test_inprocess_deadline_exhaustion_is_partial(store):
     calls = slow_candidates(store, [ALWAYS_SLOW])
     result = query(store)
     assert result["mode"] == "fallback"
-    assert len(calls) == 2
+    assert len(calls) == 1
     assert store.fallback_count == 1
-    assert store.budget_retry_count == 1
+    assert getattr(store, "budget_retry_count", 0) == 0
     assert store.last_retrieval_mode == "fallback"
 
 
@@ -79,26 +77,21 @@ def test_non_timeout_error_is_never_retried(store):
     assert result["mode"] == "fallback"
     assert len(calls) == 1
     assert store.fallback_count == 1
-    assert store.budget_retry_count == 0
+    assert getattr(store, "budget_retry_count", 0) == 0
 
 
-def test_budget_exceeded_at_render_check_is_retried(store):
-    """The post-render budget check (previously L510) is a timeout-only cause too."""
-    original = store.effective_rows
+def test_budget_exceeded_at_final_rejoin_is_partial(store):
+    original = store._rejoin_authority
     calls = []
-
-    def slow_effective(rows, scope):
+    def slow_rejoin(*args):
         calls.append(1)
-        if len(calls) <= 2:  # head + middle rejoin of the first attempt
-            time.sleep(SLOW_ONCE / 2)
-        return original(rows, scope)
-
-    store.effective_rows = slow_effective
+        time.sleep(ALWAYS_SLOW)
+        return original(*args)
+    store._rejoin_authority = slow_rejoin
     result = query(store)
-    assert result["mode"] == "lexical_only"
-    assert len(calls) == 4
-    assert store.fallback_count == 0
-    assert store.budget_retry_count == 1
+    assert result["status"] == "PARTIAL"
+    assert result["head"] == result["middle"] == []
+    assert len(calls) == 1
 
 
 def test_no_retry_once_the_caller_already_served_a_fallback(store):
@@ -108,9 +101,9 @@ def test_no_retry_once_the_caller_already_served_a_fallback(store):
     marker.set()
     result = query(store, fallback_marker=marker)
     assert result["mode"] == "fallback"
-    assert len(calls) == 1
+    assert len(calls) == 0
     assert store.fallback_count == 0  # the caller's fallback is the one counted
-    assert store.budget_retry_count == 0
+    assert getattr(store, "budget_retry_count", 0) == 0
 
 
 def test_marker_set_during_the_first_attempt_is_not_retried(store):
@@ -133,7 +126,7 @@ def test_marker_set_during_the_first_attempt_is_not_retried(store):
     assert result["mode"] == "fallback"
     assert len(calls) == 1
     assert store.fallback_count == 1  # the caller's count; the worker adds none
-    assert store.budget_retry_count == 0
+    assert getattr(store, "budget_retry_count", 0) == 0
 
 
 def test_deadline_bound_caller_gets_no_retry_before_its_marker_is_set(store):
@@ -148,17 +141,17 @@ def test_deadline_bound_caller_gets_no_retry_before_its_marker_is_set(store):
     assert len(calls) == 1
     assert marker.is_set()
     assert store.fallback_count == 1
-    assert store.budget_retry_count == 0
+    assert getattr(store, "budget_retry_count", 0) == 0
 
 
-def test_latency_ms_is_end_to_end_across_the_retry(store):
+def test_latency_ms_is_end_to_end(store):
     """A 350 ms first attempt plus a fast retry is not a sub-300 ms retrieval
     for the ADR-001 R7 p95; the retried attempt's own time is reported apart."""
     slow_candidates(store, [SLOW_ONCE, 0.0])
     result = query(store)
     assert result["mode"] == "lexical_only"
     assert result["latency_ms"] >= SLOW_ONCE * 1000
-    assert result["attempt_latency_ms"] < LATENCY_BUDGET_SECONDS * 1000
+    assert result["attempt_latency_ms"] == result["latency_ms"]
     assert result["attempt_latency_ms"] <= result["latency_ms"]
 
 
@@ -169,7 +162,7 @@ def test_latency_fields_agree_without_a_retry(store):
     assert result["latency_ms"] - result["attempt_latency_ms"] < 50
 
 
-def test_hand_built_store_without_retry_counter_still_retries(tmp_path):
+def test_hand_built_store_needs_no_new_attributes(tmp_path):
     """alfred/tools/decision_rule_gate.py builds the store with __new__ and sets
     only path/embedder/model_id/fallback_count/_fallback_lock."""
     seeded = HybridMemoryStorage(str(tmp_path / "memory.db"), embedder=None)
@@ -187,4 +180,4 @@ def test_hand_built_store_without_retry_counter_still_retries(tmp_path):
     assert result["mode"] == "lexical_only"
     assert "rule:deploy" in [row["key"] for row in result["middle"]]
     assert store.fallback_count == 0
-    assert store.budget_retry_count == 1
+    assert getattr(store, "budget_retry_count", 0) == 0

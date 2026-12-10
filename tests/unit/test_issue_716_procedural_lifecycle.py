@@ -290,10 +290,12 @@ def test_legacy_owner_principles_are_still_served(store, monkeypatch):
     assert "owner_principle:legacy" in live_keys(store, monkeypatch)
 
 
-def test_expired_active_procedure_is_not_served(store):
+def test_expired_active_procedure_is_not_served(store, monkeypatch):
     out = create(store, scope={"repos": ["r"]})
+    # The adoption time is the lifecycle's clock (#716), so replay it there.
+    monkeypatch.setattr(pl, "_clock", lambda: 1.0)  # 180-day TTL ended long ago
     pl.promote_candidate(W(store, "proj-a"), project="proj-a", candidate_id=out.candidate_id,
-                         approver=COORD, now=1.0)  # 180-day TTL ended long ago
+                         approver=COORD)
     assert out.key not in served_keys(store)
     assert pl.active_procedures(store, project="proj-a") == []
 
@@ -302,8 +304,6 @@ def _malformed_active_rows(template: dict) -> dict:
     """Variants of a really promoted row that claim to be active but are not servable."""
     def variant(mutate):
         value = json.loads(json.dumps(template))
-        # A new row may not carry the source's store-clock stamp (write-once, #716).
-        value["lifecycle"].pop("promoted", None)
         mutate(value["lifecycle"])
         return value
 
@@ -349,8 +349,12 @@ def test_active_status_without_a_valid_procedure_or_expiry_fails_closed(store, m
     template = pl._load(store, "proj-a", "", out.candidate_id).value
     scope = MemoryScope(project="proj-a")
     bad = _malformed_active_rows(template)
-    for key, value in bad.items():
-        store.put(MemoryRecord("procedural", key, value, scope))
+    # The template carries an adoption receipt, which `put` refuses (#716);
+    # plant these rows the way a raw DB writer would.
+    with monkeypatch.context() as m:
+        m.setattr(mr, "_refuse_receipt_change", lambda *a, **kw: None)
+        for key, value in bad.items():
+            store.put(MemoryRecord("procedural", key, value, scope))
     store.put(MemoryRecord("procedural", "owner_principle:null-lifecycle",
                            {"text": "precondition principle", "lifecycle": None}, scope))
 
@@ -442,12 +446,14 @@ def test_malformed_active_row_is_never_served_and_never_raises(store, monkeypatc
     template = pl._load(store, "proj-a", "", out.candidate_id).value
     good_id = template["lifecycle"]["procedure"]["procedure_id"]
     bad = json.loads(json.dumps(template))
-    bad["lifecycle"].pop("promoted", None)  # write-once store stamp (#716)
     bad["lifecycle"]["procedure"]["procedure_id"] = "proc-bad"
     MALFORMED[variant](bad["lifecycle"])
     bad_key = f"procedure:bad-{variant}"
     scope = MemoryScope(project="proj-a")
-    store.put(MemoryRecord("procedural", bad_key, bad, scope))
+    # Planted as a raw DB writer would: `put` refuses a receipt-bearing row (#716).
+    with monkeypatch.context() as m:
+        m.setattr(mr, "_refuse_receipt_change", lambda *a, **kw: None)
+        store.put(MemoryRecord("procedural", bad_key, bad, scope))
 
     for s in (store, reopen(store)):
         served = served_keys(s)  # retrieve, retrieve_shadow, provider, hybrid head/render

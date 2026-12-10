@@ -80,9 +80,16 @@ def test_existing_revision_head_is_used(store):
 
 def test_identity_includes_layer_and_scope(store):
     item = record("same")
-    assert store.put_many([item, replace(item, layer="decision"),
-                           replace(item, scope=MemoryScope(project="athena", task_id="t"))]) == {
-        "inserted": 3, "exists": 0, "conflicts": []}
+    checkpoint = replace(item, layer="checkpoint")
+    assert store.put_many([item, replace(item, layer="decision"), checkpoint,
+                           replace(checkpoint, scope=MemoryScope(project="athena", task_id="t"))]) == {
+        "inserted": 4, "exists": 0, "conflicts": []}
+    # #716/#1170: derived evidence (episodic, decision, failure_pattern) is one
+    # family per project across dispatch scopes, so a second task scope would
+    # be a second effective head of the same family, which reads refuse as
+    # EFFECTIVE_HEAD_AMBIGUOUS. Insert-only reports it as a conflict instead.
+    assert store.put_many([replace(item, scope=MemoryScope(project="athena", task_id="t"))]) == {
+        "inserted": 0, "exists": 0, "conflicts": ["same"]}
 
 
 def test_shadow_pruning_preserves_athena_keys(store):

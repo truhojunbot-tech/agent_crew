@@ -188,18 +188,24 @@ def test_dispatch_persists_exact_lineage_recall(tmp_path, monkeypatch,
         storage.put(MemoryRecord(
             "decision", "task:prior:decision", {"task_id": "prior"},
             MemoryScope(project="project-a", task_id="prior")))
-    _dispatch_snapshot(
+    _prompt, context, shadow, _seconds = _dispatch_snapshot(
         tmp_path / "dispatch", monkeypatch, RuntimeMemoryProvider(storage),
         unused_tcp_port=unused_tcp_port)
+    # #716: the exact lineage observation is still made at dispatch, but a
+    # decision that merely exists is telemetry, never proof the worker got it.
+    # Recall stays unknown (NULL) until credit_result binds the accepted
+    # result's nonce to the delivered bytes (tests/unit/test_root_a_contracts.py).
+    assert [event["lineage_decision_exists"] for event in shadow] == [bool(expected)]
+    assert context["memory_delivery"]["required_keys"] == ["task:prior:decision"]
     with sqlite3.connect(tmp_path / "dispatch" / "tasks.db") as db:
         assert db.execute("SELECT required_context_recalled FROM task_attribution "
-                          "WHERE task_id='shadow-322'").fetchone()[0] == expected
+                          "WHERE task_id='shadow-322'").fetchone()[0] is None
 
 
 def test_indexed_read_only_shadow_retrieval_during_capture_write(tmp_path):
     storage = SQLiteMemoryStorage(str(tmp_path / "memory.db"))
     with sqlite3.connect(storage.path) as db:
-        db.executemany("INSERT INTO adr001_memory VALUES (?,?,?,?,?,?)", [
+        db.executemany("INSERT INTO adr001_memory(layer,key,value,scope,version,created) VALUES (?,?,?,?,?,?)", [
             ("decision", f"task:older-{i}:decision", "{}",
              json.dumps({"project": "agent_crew", "task_id": f"older-{i}"}), 1, i)
             for i in range(2500)

@@ -214,7 +214,7 @@ def test_dispatch_memory_budget_counts_only_rendered_rows(tmp_path, monkeypatch)
 
 
 @pytest.mark.parametrize("failure", ["missing", "exception", "timeout"])
-def test_adr001_live_read_failure_keeps_message_and_zero_receipt(
+def test_adr001_live_read_failure_keeps_message_and_unknown_receipt(
         tmp_path, monkeypatch, unused_tcp_port, failure):
     from tests.unit.test_context_pack_inject_gate import _dispatch
     import agent_crew.server as server
@@ -236,6 +236,8 @@ def test_adr001_live_read_failure_keeps_message_and_zero_receipt(
     result = _dispatch(tmp_path / "dispatch", monkeypatch, unused_tcp_port,
                        task_project="agent_crew")
     assert result["message"] == "baseline message"
-    assert result["row_context"]["memory_served"] == {
-        "authoritative": 0, "failure_pattern": 0}
+    assert result["row_context"]["memory_served"]["status"] == "UNKNOWN"
+    assert result["row_context"]["memory_served"]["reason"] == {
+        "missing": "FileNotFoundError", "exception": "RuntimeError",
+        "timeout": "TimeoutError"}[failure]
     assert result["memory"][0]["memory_served"] == result["row_context"]["memory_served"]

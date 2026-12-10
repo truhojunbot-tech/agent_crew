@@ -102,7 +102,7 @@ def test_shadow_prune_deletes_one_batch_per_call_then_converges(tmp_path):
     storage = SQLiteMemoryStorage(str(tmp_path / "memory.db"))
     scope = json.dumps({"project": "agent_crew"})
     with sqlite3.connect(storage.path) as db:
-        db.executemany("INSERT INTO adr001_memory VALUES (?,?,?,?,?,?)", (
+        db.executemany("INSERT INTO adr001_memory(layer,key,value,scope,version,created) VALUES (?,?,?,?,?,?)", (
             ("episodic", f"task:seed-{index}", "{}", scope, 1, float(index))
             for index in range(1020)))
     record = MemoryRecord("episodic", "task:new", {}, MemoryScope(project="agent_crew"))
@@ -121,7 +121,7 @@ def test_shadow_prune_keeps_table_at_or_below_retention_size(tmp_path):
     storage = SQLiteMemoryStorage(str(tmp_path / "memory.db"))
     scope = json.dumps({"project": "agent_crew"})
     with sqlite3.connect(storage.path) as db:
-        db.executemany("INSERT INTO adr001_memory VALUES (?,?,?,?,?,?)", (
+        db.executemany("INSERT INTO adr001_memory(layer,key,value,scope,version,created) VALUES (?,?,?,?,?,?)", (
             ("episodic", f"task:seed-{index}", "{}", scope, 1, float(index))
             for index in range(898)))
     storage.put_many_shadow([
@@ -233,13 +233,13 @@ def test_shadow_reserves_project_and_fleet_failure_patterns_under_shared_limit(t
     storage = SQLiteMemoryStorage(str(tmp_path / "memory.db"))
     with sqlite3.connect(storage.path) as db:
         for number in range(15):
-            db.execute("INSERT INTO adr001_memory VALUES (?,?,?,?,?,?)",
+            db.execute("INSERT INTO adr001_memory(layer,key,value,scope,version,created) VALUES (?,?,?,?,?,?)",
                        ("decision", f"recent-{number}", "{}",
                         json.dumps({"project": "agent_crew"}), 1, 100 + number))
-        db.execute("INSERT INTO adr001_memory VALUES (?,?,?,?,?,?)",
+        db.execute("INSERT INTO adr001_memory(layer,key,value,scope,version,created) VALUES (?,?,?,?,?,?)",
                    ("failure_pattern", "project-failure", "{}",
                     json.dumps({"project": "agent_crew"}), 1, 2))
-        db.execute("INSERT INTO adr001_memory VALUES (?,?,?,?,?,?)",
+        db.execute("INSERT INTO adr001_memory(layer,key,value,scope,version,created) VALUES (?,?,?,?,?,?)",
                    ("failure_pattern", "fleet-failure", "{}",
                     json.dumps({"fleet": "fleet", "project": ""}), 1, 1))
     rows, _ = storage.retrieve_shadow(
@@ -370,7 +370,7 @@ def test_shadow_read_parses_only_bounded_rows_with_large_existing_db(tmp_path, m
     import agent_crew.memory_runtime as runtime
     storage = SQLiteMemoryStorage(str(tmp_path / "memory.db"))
     with sqlite3.connect(storage.path) as db:
-        db.executemany("INSERT INTO adr001_memory VALUES (?,?,?,?,?,?)", [
+        db.executemany("INSERT INTO adr001_memory(layer,key,value,scope,version,created) VALUES (?,?,?,?,?,?)", [
             ("decision", f"historical-{i}", "{}", json.dumps({"project": "agent_crew"}), 1, i)
             for i in range(2500)])
         db.commit()
@@ -533,7 +533,7 @@ def test_migration_dry_run_apply_creates_backup_and_no_duplicate(tmp_path):
     path = tmp_path / "memory.db"
     SQLiteMemoryStorage(str(path))
     with sqlite3.connect(path) as db:
-        db.execute("INSERT INTO adr001_memory VALUES (?,?,?,?,?,?)", (
+        db.execute("INSERT INTO adr001_memory(layer,key,value,scope,version,created) VALUES (?,?,?,?,?,?)", (
             "authoritative", "owner:alpha-engine:telegram:42:7", json.dumps({
                 "kind": "owner_statement", "project": "alpha-engine"}),
             json.dumps({"project": "alpha-engine"}), 1, 1.0))
@@ -578,7 +578,7 @@ def test_refused_migration_removes_its_backup_so_retry_can_apply(tmp_path, monke
     path = tmp_path / "memory.db"
     SQLiteMemoryStorage(str(path))
     with sqlite3.connect(path) as db:
-        db.execute("INSERT INTO adr001_memory VALUES (?,?,?,?,?,?)", (
+        db.execute("INSERT INTO adr001_memory(layer,key,value,scope,version,created) VALUES (?,?,?,?,?,?)", (
             "authoritative", "owner:alpha-engine:telegram:42:7", "{}",
             json.dumps({"project": "alpha-engine"}), 1, 1.0))
         db.commit()

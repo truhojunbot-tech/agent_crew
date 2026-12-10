@@ -9,7 +9,7 @@ from agent_crew.memory_runtime import MemoryRecord, MemoryScope, SQLiteMemorySto
 
 def _insert(db, layer, key, value, scope, created, version=1):
     db.execute(
-        "INSERT INTO adr001_memory VALUES (?,?,?,?,?,?)",
+        "INSERT INTO adr001_memory(layer,key,value,scope,version,created) VALUES (?,?,?,?,?,?)",
         (layer, key, json.dumps(value), json.dumps(scope), version, created),
     )
 
@@ -178,7 +178,7 @@ def test_shadow_query_fetch_count_is_constant_with_3000_rows(tmp_path, monkeypat
     value_json = json.dumps({"task_id": "old", "pr_number": 602})
     with sqlite3.connect(storage.path) as db:
         db.executemany(
-            "INSERT INTO adr001_memory VALUES (?,?,?,?,?,?)",
+            "INSERT INTO adr001_memory(layer,key,value,scope,version,created) VALUES (?,?,?,?,?,?)",
             (("decision", f"task:old-{i}:decision", value_json,
               json.dumps({"project": "agent_crew" if i < 750 else f"other-{i % 3}"}), 1, i)
              for i in range(3000)),

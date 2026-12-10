@@ -26,6 +26,13 @@ CHECKPOINT_ROWS = 80_000
 SCOPE = MemoryScope(project="alfred")
 LAYER_INDEX = "USING INDEX sqlite_autoindex_adr001_memory_1 (layer=?)"
 ROWID_LOOKUP = "USING INTEGER PRIMARY KEY (rowid=?)"
+#: #716 rejoin: a family probe seeks one logical key inside one layer, which
+#: is strictly narrower than LAYER_INDEX.
+LAYER_KEY_RANGE = "USING INDEX sqlite_autoindex_adr001_memory_1 (layer=? AND key>? AND key<?)"
+#: #716 rejoin: ``as_of.max_rowid_seen``. SQLite answers a bare max(rowid)
+#: from the rightmost b-tree page (min/max optimization), so its plan names no
+#: index yet reads O(log n) pages; the step bound below still covers it.
+MAX_ROWID_SQL = "SELECT max(rowid) FROM adr001_memory"
 #: Progress callbacks fire every PROGRESS_STEP VM instructions. Measured on
 #: this fixture: the bounded head costs 0 callbacks and a bounded retrieve
 #: 10-11; without the layer bounds the head costs ~2,000 and a retrieve ~10,000.
@@ -72,8 +79,22 @@ def big_store(tmp_path_factory):
 class _Proxy:
     """sqlite3.Connection stand-in that can rewrite SQL and records it."""
 
-    def __init__(self, db, rewrite, seen):
-        self._db, self._rewrite, self._seen = db, rewrite, seen
+    def __init__(self, db, rewrite, seen, tick=None):
+        self._db, self._rewrite, self._seen, self._tick = db, rewrite, seen, tick
+
+    def set_progress_handler(self, handler, n):
+        """#716: reads install a deadline handler on their own connection.
+
+        SQLite keeps one handler per connection, so installing it directly
+        would replace the step counter and every count below would read 0.
+        Chain both at PROGRESS_STEP instead (the code asks for the same
+        1000-instruction step): the count stays exact and the code's
+        deadline/cancel handler still runs.
+        """
+        if handler is None or self._tick is None:
+            return self._db.set_progress_handler(handler, n)
+        tick = self._tick
+        return self._db.set_progress_handler(lambda: tick() or handler(), PROGRESS_STEP)
 
     def execute(self, sql, params=()):
         sql, params = self._rewrite(sql, params)
@@ -97,7 +118,7 @@ def _instrumented(monkeypatch, rewrite=lambda sql, params: (sql, params)):
     def connect(*args, **kwargs):
         db = real(*args, **kwargs)
         db.set_progress_handler(tick, PROGRESS_STEP)
-        return _Proxy(db, rewrite, state["seen"])
+        return _Proxy(db, rewrite, state["seen"], tick)
 
     monkeypatch.setattr(memory_hybrid.sqlite3, "connect", connect)
     try:
@@ -195,8 +216,11 @@ def test_retrieve_ranked_reads_are_layer_or_rowid_bounded(big_store, monkeypatch
     assert plans
     for sql, detail in plans:
         access = _memory_access(detail)
-        assert access and all(line.endswith((LAYER_INDEX, ROWID_LOOKUP)) for line in access), (
-            sql, detail)
+        if sql == MAX_ROWID_SQL:
+            assert access == ["SEARCH adr001_memory"], (sql, detail)
+            continue
+        assert access and all(line.endswith((LAYER_INDEX, LAYER_KEY_RANGE, ROWID_LOOKUP))
+                              for line in access), (sql, detail)
     # FTS reads are not in the plans above; the step count bounds them too.
     # Unbounded, the FTS walk alone visits every checkpoint posting.
     assert state["steps"] < BOUNDED_STEPS, state["steps"]
