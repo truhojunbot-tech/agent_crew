@@ -30,8 +30,27 @@ def failed_test(q, approved='review', *, refused=True):
     return test_id
 
 
-def fix_row(q, name='fix1', parent='review'):
-    """A fix row the ordinary (unexhausted) cascade admitted, now claimed."""
+FIX = 'fix-review-r1'
+
+
+def fixable(q):
+    """root -> request_changes review with a round left, so the cascade fixes it."""
+    q.enqueue(task('root', fix_round_grant=1))
+    review(q, 'root', fix_round_grant=1)
+
+
+def fix_row(q, parent='review'):
+    """A fix row the real cascade producer (auto_enqueue_fix) admitted, now claimed."""
+    fix_id = auto_enqueue_fix(q, parent, repo=REPO, pr_state_fn=lambda _: 'open',
+                              comment_fn=lambda *a: None,
+                              coordinator_notify_fn=lambda _: True)
+    assert fix_id == f'fix-{parent}-r1'
+    assert q.dequeue(role='implementer').task_id == fix_id
+    return fix_id
+
+
+def labelled_fix_row(q, name='fix1', parent='review'):
+    """An ordinary enqueue that merely carries the cascade's fix labels."""
     q.enqueue(task(name, prev_task_id=parent, fix_round=1))
     assert q.dequeue(role='implementer').task_id == name
     return name
@@ -65,22 +84,20 @@ def test_refused_test_row_after_approve_admits_extra_round(q):
 
 
 def test_provider_limit_fix_row_admits_extra_round(q):
-    q.enqueue(task('root'))
-    review(q, 'root')
+    fixable(q)
     dispatcher_fail(q, fix_row(q), 'provider_limit')
-    assert q.enqueue(extra('xr1', 'fix1')) == 'xr1'
+    assert q.enqueue(extra('xr1', FIX)) == 'xr1'
     (event,) = admissions(q)
-    assert event['review_task_id'] == 'fix1'
+    assert event['review_task_id'] == FIX
     assert event['root_task_id'] == 'root'
 
 
 def test_infra_fix_row_admits_extra_round(q):
-    q.enqueue(task('root'))
-    review(q, 'root')
+    fixable(q)
     fix_row(q)
-    assert q.force_fail('fix1', 'worktree prep refused',
+    assert q.force_fail(FIX, 'worktree prep refused',
                         {'reason': 'worktree_prep_refused', 'kind': 'config_error'})
-    assert q.enqueue(extra('xr1', 'fix1')) == 'xr1'
+    assert q.enqueue(extra('xr1', FIX)) == 'xr1'
     assert len(admissions(q)) == 1
 
 
@@ -116,35 +133,31 @@ def test_caller_marker_on_test_row_is_not_proof(q):
     ('watchdog_timeout', 'timeout'),
 ])
 def test_merit_or_unknown_fix_failure_refuses(q, reason, kind):
-    q.enqueue(task('root'))
-    review(q, 'root')
+    fixable(q)
     dispatcher_fail(q, fix_row(q), reason, kind)
-    denied(q, extra('xr1', 'fix1'), 'durable_refusal_required')
+    denied(q, extra('xr1', FIX), 'durable_refusal_required')
 
 
 @pytest.mark.parametrize('kind', ['timeout', 'transient'])
 def test_transient_max_retries_refuses_for_either_kind(q, kind):
     # server.py writes this one reason for TIMEOUT as well as TRANSIENT.
-    q.enqueue(task('root'))
-    review(q, 'root')
+    fixable(q)
     dispatcher_fail(q, fix_row(q), 'transient_max_retries', kind)
-    denied(q, extra('xr1', 'fix1'), 'durable_refusal_required')
+    denied(q, extra('xr1', FIX), 'durable_refusal_required')
 
 
 def test_post_spawn_dispatcher_exception_refuses(q):
     # The catch-all for the spawned-worker path: no proof the attempt ended.
-    q.enqueue(task('root'))
-    review(q, 'root')
+    fixable(q)
     dispatcher_fail(q, fix_row(q), 'dispatcher_exception', 'agent_failed')
-    denied(q, extra('xr1', 'fix1'), 'durable_refusal_required')
+    denied(q, extra('xr1', FIX), 'durable_refusal_required')
 
 
 def test_prelaunch_dispatch_exception_admits(q):
     # Only written when no process was spawned (_recover_dispatch_exception).
-    q.enqueue(task('root'))
-    review(q, 'root')
+    fixable(q)
     dispatcher_fail(q, fix_row(q), 'dispatch_exception', 'agent_failed')
-    assert q.enqueue(extra('xr1', 'fix1')) == 'xr1'
+    assert q.enqueue(extra('xr1', FIX)) == 'xr1'
 
 
 def test_root_implement_provider_limit_refuses(q):
@@ -158,28 +171,64 @@ def test_fix_round_without_review_parent_refuses(q):
     # fix_round alone (caller text) on a row that fixes no review/test.
     q.enqueue(task('root'))
     finish(q, 'root')
-    fix_row(q, parent='root')
+    labelled_fix_row(q, parent='root')
     dispatcher_fail(q, 'fix1', 'provider_limit')
     denied(q, extra('xr1', 'fix1'), 'durable_refusal_required')
 
 
-def test_worker_self_reported_provider_limit_is_not_proof(q):
+def test_labelled_row_after_approved_review_refuses(q):
+    # c7592372130: fix_round=1 + prev_task_id at an APPROVED review, ended by a
+    # real dispatcher provider_limit, is still not a fix the cascade made.
+    q.enqueue(task('root'))
+    review(q, 'root', verdict='approve')
+    dispatcher_fail(q, labelled_fix_row(q), 'provider_limit')
+    denied(q, extra('xr1', 'fix1'), 'durable_refusal_required')
+
+
+def test_labelled_row_after_request_changes_without_cascade_refuses(q):
+    # The parent did commission a fix, but this row's own admission receipt
+    # is not the cascade's: a manual/legacy label fails closed.
+    fixable(q)
+    dispatcher_fail(q, labelled_fix_row(q), 'provider_limit')
+    denied(q, extra('xr1', 'fix1'), 'durable_refusal_required')
+
+
+def test_patched_fix_labels_are_not_proof(q):
     q.enqueue(task('root'))
     review(q, 'root')
-    fix_row(q)
-    q.submit_result('fix1', TaskResult(
-        task_id='fix1', status='failed', summary='quota',
-        error_info={'reason': 'provider_limit', 'kind': 'provider_limit'}))
-    assert q.get_task_status('fix1') == 'failed'
+    q.enqueue(task('fix1'))
+    assert q.dequeue(role='implementer').task_id == 'fix1'
+    q.patch_context('fix1', {'prev_task_id': 'review', 'fix_round': 1})
+    dispatcher_fail(q, 'fix1', 'provider_limit')
     denied(q, extra('xr1', 'fix1'), 'durable_refusal_required')
+
+
+def test_cascade_fix_of_refused_test_row_admits_after_provider_limit(q):
+    q.enqueue(task('root', fix_round_grant=1))
+    review(q, 'root', verdict='approve', fix_round_grant=1)
+    test_id = failed_test(q, refused=False)
+    fix_id = fix_row(q, test_id)
+    dispatcher_fail(q, fix_id, 'provider_limit')
+    assert q.enqueue(extra('xr1', fix_id)) == 'xr1'
+    (event,) = admissions(q)
+    assert event['review_task_id'] == fix_id
+
+
+def test_worker_self_reported_provider_limit_is_not_proof(q):
+    fixable(q)
+    fix_row(q)
+    q.submit_result(FIX, TaskResult(
+        task_id=FIX, status='failed', summary='quota',
+        error_info={'reason': 'provider_limit', 'kind': 'provider_limit'}))
+    assert q.get_task_status(FIX) == 'failed'
+    denied(q, extra('xr1', FIX), 'durable_refusal_required')
 
 
 def test_completed_fix_row_refuses(q):
-    q.enqueue(task('root'))
-    review(q, 'root')
+    fixable(q)
     fix_row(q)
-    finish(q, 'fix1')
-    denied(q, extra('xr1', 'fix1'), 'durable_refusal_required')
+    finish(q, FIX)
+    denied(q, extra('xr1', FIX), 'durable_refusal_required')
 
 
 # ── caps and uniqueness are not bypassed through a non-review row ────────
