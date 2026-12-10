@@ -1503,7 +1503,16 @@ class SQLiteMemoryStorage:
                         + fleet_ancestor + " ORDER BY created DESC LIMIT 1")
                 predecessor_keys = ([f"task:{task_id}:decision" for task_id in predecessor_task_ids]
                                     if "decision" in layers else [])
-                lineage_sql = "'[]'"
+                # Exact family membership, effective-only; Python below drops
+                # range neighbours and value-retired rows, then refuses a
+                # second head (#1170). Kept inside the one packed read (#602).
+                families = [_family_sql(key) for key in predecessor_keys]
+                lineage_sql = packed_rows(
+                    "SELECT layer,key,value,scope,version FROM adr001_memory "
+                    "WHERE layer='decision' AND ("
+                    + " OR ".join("(" + clause + ")" for clause, _ in families)
+                    + ") AND COALESCE(json_extract(scope,'$.project'),'')=?"
+                    + effective) if predecessor_keys else "'[]'"
                 pr_sql = packed_rows(
                     "SELECT layer,key,value,scope,version FROM adr001_memory "
                     "WHERE layer='decision' "
@@ -1516,6 +1525,9 @@ class SQLiteMemoryStorage:
                               else min(limit, SHADOW_RETRIEVAL_MAX_ROWS)]
                 if "failure_pattern" in layers:
                     parameters.extend([*args, scope.project, *args])
+                if predecessor_keys:
+                    parameters.extend([*(arg for _, family in families for arg in family),
+                                       scope.project])
                 if pr_number and "decision" in layers:
                     parameters.extend([scope.project, pr_number, scope.task_id,
                                        SHADOW_RETRIEVAL_MAX_ROWS])
@@ -1524,12 +1536,6 @@ class SQLiteMemoryStorage:
                     project_failure_sql + "), (" + fleet_failure_sql + "), (" +
                     lineage_sql + "), (" + pr_sql + ")", parameters,
                 ).fetchone()
-                lineage_rows = []
-                for predecessor in predecessor_keys:
-                    lineage_rows.extend(
-                        (r[8], r[1], r[2], r[4], r[3]) for r in self._family_rows(
-                            db, predecessor, layer="decision", project=scope.project))
-                lineage_json = json.dumps(lineage_rows)
         finally:
             if timing is not None:
                 timing["query_ms"] = (time.perf_counter() - query_started) * 1000
@@ -1552,6 +1558,8 @@ class SQLiteMemoryStorage:
             scoped.sort(key=lambda record: _retrieval_rank(record, terms))
         lineage = {}
         for layer, key, value, record_scope, version in lineage_rows:
+            if _value_retired(json.loads(value)):
+                continue
             root = next((candidate for candidate in predecessor_keys
                          if _logical_revision_key(key) == candidate), None)
             if root in lineage:

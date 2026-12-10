@@ -6381,9 +6381,12 @@ def create_app(
             message.encode(), _delivery_identities, _causal_predecessors)
         await _retry_locked_dispatch_write(
             q().patch_context, task.task_id, {"memory_delivery": _delivery_observation})
-        await _retry_locked_dispatch_write(
-            q().record_required_context_recalled,
-            task.task_id, None, recall_not_applicable=not bool(_causal_predecessors))
+        if _causal_predecessors:
+            # Recall stays unknown until credit_result proves delivery. Root
+            # tasks were already marked not applicable above, and only when
+            # their lineage was actually known.
+            await _retry_locked_dispatch_write(
+                q().record_required_context_recalled, task.task_id, None)
         # Per-role log file so `tail -f dispatch_{role}.log` in the pane
         # shows a continuous stream across all tasks for that role.
         log_path = os.path.join(os.path.dirname(db_path), f"dispatch_{role}.log")
