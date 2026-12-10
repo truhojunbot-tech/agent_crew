@@ -346,16 +346,24 @@ def _fix_parent_outcome(row):
     return False
 
 
-def _cascade_admitted(conn, row):
-    """The row's own admission receipt says the in-process cascade enqueued it.
+def _cascade_admitted(conn, row, parent_task_id, fix_round):
+    """Bind cascade provenance and the parent/round to the durable task ID.
 
     ``fix_round``/``prev_task_id`` are mutable context (``patch_context``) and
     survive ``_trusted_enqueue_context``, so they prove nothing on their own.
     The first seq of the append-only receipt is written in the admission
     transaction; HTTP/CLI ingresses stamp ``direct``/``manual`` there, and
     ``cascade.fix`` is the only cascade ingress that mints implement rows from a
-    review/test. A row without a receipt (legacy) fails closed.
+    review/test. Its deterministic task ID binds the producer's parent/round:
+    the verbatim parent and integer round have an unambiguous encoding. Require
+    the mutable edge to reproduce that ID, so patching it cannot transfer the
+    receipt to a different producer. Unknown identities and legacy rows fail
+    closed. Import locally because pipeline also uses this admission module.
     """
+    from agent_crew.pipeline import fix_task_id
+
+    if row["task_id"] != fix_task_id(parent_task_id, fix_round):
+        return False
     receipt_id = row["receipt_id"]
     if not receipt_id:
         return False
@@ -370,16 +378,16 @@ def _fix_lineage_row(conn, by_id, row, context):
     """An implement row is a fix only by stored evidence, never caller text.
 
     Either the cascade's own admission (receipt provenance ``cascade``, a
-    positive ``fix_round``, and a stored edge to a review/test whose stored
-    outcome commissions a fix) or a server-written extra-round admission
-    naming it. A root implement is neither, and neither is a manual or legacy
-    row that merely carries the fix labels.
+    positive ``fix_round``, and an edge bound by the deterministic producer ID
+    to a review/test whose stored outcome commissions a fix) or a server-written
+    extra-round admission naming it. A root implement is neither, and neither
+    is a manual or legacy row that merely carries the fix labels.
     """
     fix_round = context.get("fix_round")
     fixed = by_id.get(context.get("prev_task_id"))
     if (isinstance(fix_round, int) and not isinstance(fix_round, bool) and fix_round >= 1
             and fixed is not None and _fix_parent_outcome(fixed[0])
-            and _cascade_admitted(conn, row)):
+            and _cascade_admitted(conn, row, fixed[0]["task_id"], fix_round)):
         return True
     return conn.execute(
         "SELECT 1 FROM task_exec_events WHERE event='lineage_extra_round_admitted' "
