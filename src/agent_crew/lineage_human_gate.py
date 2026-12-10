@@ -211,7 +211,7 @@ _RCA_CATEGORIES = frozenset({
 })
 
 
-def extra_round_rca_refusal(value):
+def extra_round_rca_refusal(value, *, finding=None):
     """Validate a causal handoff; this is NOT authority for another round.
 
     Require a traceable explanation of the observed mismatch and the proposed
@@ -221,6 +221,8 @@ def extra_round_rca_refusal(value):
     """
     if not isinstance(value, dict):
         return "missing_failure_rca"
+    if finding is not None and value.get("finding") != finding:
+        return "invalid_failure_rca:finding_mismatch"
     if value.get("category") not in _RCA_CATEGORIES:
         return "invalid_failure_rca:category"
     for key in ("observed", "expected", "root_cause", "corrective_strategy",
@@ -474,7 +476,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     # Extra attempts must not be authorized solely because a reviewer found a
     # defect: carry the first-failure causal diagnosis into the authorized fix.
     # A missing diagnosis is a typed hold, never an implicit cap reset.
-    rca_refusal = extra_round_rca_refusal(grant.get("failure_rca"))
+    rca_refusal = extra_round_rca_refusal(grant.get("failure_rca"), finding=finding)
     if rca_refusal:
         return deny(rca_refusal)
 
