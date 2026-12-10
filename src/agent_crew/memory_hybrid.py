@@ -571,8 +571,10 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
             result = output[0]
             # Preserve an already rejoined normal head if the outer HTTP task
             # loses its scheduling race after this wrapper has completed.
+            # Carry the status of the actual head rejoin; completion alone
+            # never verifies the head.
             state['head_fallback'] = json.dumps(
-                (result['head'], 'verified', result['standing_trimmed']),
+                (result['head'], result['head_verification'], result['standing_trimmed']),
                 sort_keys=True, ensure_ascii=False).encode()
         else:
             self._record_fallback(marker)
@@ -712,13 +714,24 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
             elapsed = (time.perf_counter() - started) * 1000
         # Rejoin every rendered row after ranking, including head rows. A
         # second writer may have superseded one while this call was ranking.
+        # Only a successful head rejoin verifies the head; a failed one is
+        # typed unverified so no consumer can mistake it for a verified empty.
+        head_verification = "verified"
         try:
             head["records"] = self.effective_rows(head["records"], scope)
-            selected = self.effective_rows(selected, scope)
         except sqlite3.Error as exc:
-            logger.warning("memory render-time effectiveness check failed: %s", exc)
+            logger.warning("memory render-time head effectiveness check failed: %s", exc)
             self._record_fallback(fallback_marker)
             head["records"] = []
+            head_verification = "unverified"
+            selected = []
+            mode = "fallback"
+        try:
+            selected = self.effective_rows(selected, scope)
+        except sqlite3.Error as exc:
+            # A middle failure leaves the separately verified head intact.
+            logger.warning("memory render-time middle effectiveness check failed: %s", exc)
+            self._record_fallback(fallback_marker)
             selected = []
             mode = "fallback"
         denial = self._denial(self._local.response_pin, self._local.snapshot)
@@ -738,6 +751,7 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
             mode = "fallback"
             selected = []
         result = {"head": head["records"], "middle": selected, "mode": mode,
+                "head_verification": head_verification,
                 "vector_unavailable": self._local.reason, "vector_used": mode == "hybrid",
                 "pending_vectors": pending, "latency_ms": elapsed,
                 "trimmed_bytes": trimmed, "standing_trimmed": head["standing_trimmed"],

@@ -150,3 +150,138 @@ def test_timeout_head_validation_late_result_is_unverified(tmp_path):
     finally:
         release.set()
         s.close()
+
+
+# Review c7585463897: the head is verified only by a successful final head
+# rejoin, never by the worker having completed.
+def _seed(path, middle=False):
+    s = HybridMemoryStorage(path, embedder=None)
+    s.put(MemoryRecord('procedural', 'owner_principle:one', {'text': 'standing signal'}, MemoryScope(project='p')))
+    if middle:
+        s.put(MemoryRecord('episodic', 'note:signal', {'text': 'signal'}, MemoryScope(project='p')))
+    return s
+
+
+def _failing_rejoin(original, target, calls):
+    """Fail only the final head rejoin ('head') or only the middle one ('middle')."""
+    import sqlite3
+    def effective(self, rows, scope, **kwargs):
+        is_head = any(r['key'] == 'owner_principle:one' for r in rows)
+        calls.append(('head' if is_head else 'middle', 'deadline' in kwargs, time.perf_counter()))
+        if rows and 'deadline' not in kwargs and (target == 'head') == is_head:
+            raise sqlite3.OperationalError('injected rejoin failure')
+        return original(self, rows, scope, **kwargs)
+    return effective
+
+
+@pytest.mark.parametrize('outer_timeout', [False, True])
+def test_http_failed_final_head_rejoin_is_never_verified(tmp_path, monkeypatch, outer_timeout):
+    import json
+    from fastapi.testclient import TestClient
+    from agent_crew.server import create_app
+    path = str(tmp_path/'m.db')
+    _seed(path).close()
+    monkeypatch.setenv('AGENT_CREW_MEMORY_BACKEND', 'hybrid')
+    monkeypatch.setenv('AGENT_CREW_MEMORY_DB', path)
+    monkeypatch.setattr('agent_crew.memory_hybrid.configured_embedder', lambda: None)
+    calls = []
+    monkeypatch.setattr(HybridMemoryStorage, 'effective_rows',
+                        _failing_rejoin(HybridMemoryStorage.effective_rows, 'head', calls))
+    release, wrapper_done = threading.Event(), threading.Event()
+    retrieve = HybridMemoryStorage.retrieve_ranked
+    snapshots, completed_at = [], []
+    def delayed_return(self, *args, **kwargs):
+        result = retrieve(self, *args, **kwargs)
+        snapshots.append(kwargs['response_state']['head_fallback'])
+        completed_at.append(time.perf_counter())
+        if outer_timeout:
+            assert release.wait(3)
+        wrapper_done.set()
+        return result
+    monkeypatch.setattr(HybridMemoryStorage, 'retrieve_ranked', delayed_return)
+    app = create_app(path+'.tasks', project='p', watchdog_disabled=True, anomaly_disabled=True)
+    try:
+        with TestClient(app) as client:
+            result = client.post('/memory/retrieve_ranked', headers={'X-Agent-Crew-Project':'p'},
+                json={'scope':{'project':'p'}, 'query':'signal', 'k':1, 'byte_budget':1500}).json()
+            # The worker completed fast; its failed rejoin is what got published.
+            assert any(kind == 'head' and not bounded for kind, bounded, _ in calls)
+            assert json.loads(snapshots[0])[:2] == [[], 'unverified']
+            assert result['head'] == [] and result['head_verification'] == 'unverified'
+            assert result['mode'] == 'fallback'
+            if outer_timeout:
+                assert result['latency_ms'] == 300.0
+            release.set()
+            assert wrapper_done.wait(3)
+            # No SQLite rejoin was started after the worker had completed.
+            assert all(at <= completed_at[0] for *_, at in calls)
+    finally:
+        release.set()
+
+
+def test_storage_failed_final_head_rejoin_is_unverified(tmp_path, monkeypatch):
+    import json
+    s = _seed(str(tmp_path/'m.db'))
+    calls = []
+    monkeypatch.setattr(HybridMemoryStorage, 'effective_rows',
+                        _failing_rejoin(HybridMemoryStorage.effective_rows, 'head', calls))
+    state = {}
+    try:
+        result = s.retrieve_ranked(MemoryScope(project='p'), 'signal', 'test', 1, 1500,
+                                   response_state=state)
+        assert ('head', False) in [c[:2] for c in calls]
+        assert result['head'] == [] and result['head_verification'] == 'unverified'
+        assert result['mode'] == 'fallback'
+        assert json.loads(state['head_fallback'])[:2] == [[], 'unverified']
+    finally:
+        s.close()
+
+
+def test_storage_verified_nonempty_head(tmp_path):
+    import json
+    s = _seed(str(tmp_path/'m.db'))
+    state = {}
+    try:
+        result = s.retrieve_ranked(MemoryScope(project='p'), 'signal', 'test', 1, 1500,
+                                   response_state=state)
+        assert [r['key'] for r in result['head']] == ['owner_principle:one']
+        assert result['head_verification'] == 'verified'
+        rows, verification, _ = json.loads(state['head_fallback'])
+        assert [r['key'] for r in rows] == ['owner_principle:one'] and verification == 'verified'
+    finally:
+        s.close()
+
+
+def test_storage_head_superseded_before_rejoin_is_verified_empty(tmp_path):
+    import json
+    import sqlite3
+    s = _seed(str(tmp_path/'m.db'))
+    original = s._candidates
+    def superseding(*args):
+        with sqlite3.connect(s.path) as db:
+            db.execute("UPDATE adr001_memory SET superseded_by='new'")
+        return original(*args)
+    s._candidates = superseding
+    state = {}
+    try:
+        result = s.retrieve_ranked(MemoryScope(project='p'), 'signal', 'test', 1, 1500,
+                                   response_state=state)
+        assert result['head'] == [] and result['head_verification'] == 'verified'
+        assert json.loads(state['head_fallback'])[:2] == [[], 'verified']
+    finally:
+        s.close()
+
+
+def test_middle_only_rejoin_failure_keeps_verified_head(tmp_path, monkeypatch):
+    s = _seed(str(tmp_path/'m.db'), middle=True)
+    calls = []
+    monkeypatch.setattr(HybridMemoryStorage, 'effective_rows',
+                        _failing_rejoin(HybridMemoryStorage.effective_rows, 'middle', calls))
+    try:
+        result = s.retrieve_ranked(MemoryScope(project='p'), 'signal', 'test', 5, 1500)
+        assert ('middle', False) in [c[:2] for c in calls]
+        assert [r['key'] for r in result['head']] == ['owner_principle:one']
+        assert result['head_verification'] == 'verified'
+        assert result['middle'] == [] and result['mode'] == 'fallback'
+    finally:
+        s.close()
