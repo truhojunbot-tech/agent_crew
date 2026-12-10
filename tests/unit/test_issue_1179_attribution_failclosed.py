@@ -994,3 +994,290 @@ def test_savepoint_rollback_failure_is_not_suppressed_and_fails_closed(
     assert res is not None
     assert res.error_info["reason"] == "dispatch_record_failed"
     assert res.error_info["provider_launched"] is False
+
+
+# Whole required dispatch mutation: exercise real SQLite writes, not a fake mint.
+_DISPATCH_WRITE_FAILURES = {
+    "nonce": "BEFORE INSERT ON dispatch_nonces",
+    "receipt": "BEFORE INSERT ON authorization_receipts",
+    "task": "BEFORE UPDATE OF dispatched_at ON tasks",
+    "context": "BEFORE UPDATE OF context ON tasks",
+    "event": "BEFORE INSERT ON task_exec_events WHEN NEW.event = 'dispatched'",
+}
+
+
+def _dispatch_snapshot(db):
+    with sqlite3.connect(db) as conn:
+        return {
+            "nonces": conn.execute("SELECT * FROM dispatch_nonces").fetchall(),
+            "receipts": conn.execute("SELECT * FROM authorization_receipts").fetchall(),
+            "task": conn.execute(
+                "SELECT dispatched_at, dispatch_channel, dispatch_attempt, context FROM tasks"
+            ).fetchall(),
+            "events": conn.execute(
+                "SELECT * FROM task_exec_events WHERE event = 'dispatched'"
+            ).fetchall(),
+        }
+
+
+@pytest.mark.parametrize("write", _DISPATCH_WRITE_FAILURES)
+def test_whole_dispatch_write_failure_rolls_back_and_enforcing_retry_succeeds(
+    tmp_db, monkeypatch, write
+):
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    queue = TaskQueue(tmp_db)
+    queue.enqueue(TaskRequest(
+        task_id="atomic", task_type="implement", description="work",
+        branch="agent/1179", project="athena",
+    ))
+    assert queue.dequeue(role="implementer", agent="codex") is not None
+    monkeypatch.setattr(
+        TaskQueue, "cea_config_for_receipt",
+        lambda self, receipt: EngineConfig(mode="test", project="athena"),
+    )
+    monkeypatch.setattr(
+        cea_callsites, "gate_dispatch",
+        lambda *a, **k: SimpleNamespace(proceed=True, reason="test_allow"),
+    )
+
+    def forbidden_compat(*args):
+        pytest.fail("enforcing retry must not use the duplicate exemption")
+
+    monkeypatch.setattr(TaskQueue, "_is_non_enforcing_nonce_compat_error", forbidden_compat)
+    before = _dispatch_snapshot(tmp_db)
+    with sqlite3.connect(tmp_db) as conn:
+        conn.execute(
+            f"CREATE TRIGGER fail_dispatch {_DISPATCH_WRITE_FAILURES[write]} "
+            "BEGIN SELECT RAISE(ABORT, 'injected dispatch write failure'); END"
+        )
+    with pytest.raises(sqlite3.IntegrityError, match="injected dispatch write failure"):
+        queue.record_dispatch(
+            "atomic", channel="codex_exec", context_patch={"launch_head": "new"},
+            raise_on_locked=True, raise_on_error=True,
+        )
+    assert _dispatch_snapshot(tmp_db) == before
+    with sqlite3.connect(tmp_db) as conn:
+        conn.execute("DROP TRIGGER fail_dispatch")
+    nonce = queue.record_dispatch(
+        "atomic", channel="codex_exec", context_patch={"launch_head": "new"},
+        raise_on_locked=True, raise_on_error=True,
+    )
+    after = _dispatch_snapshot(tmp_db)
+    assert nonce
+    assert len(after["nonces"]) == len(before["nonces"]) + 1
+    assert len(after["receipts"]) == len(before["receipts"]) + 1
+    assert len(after["events"]) == 1
+    assert after["task"][0][2] == 1
+    assert json.loads(after["task"][0][3])["launch_head"] == "new"
+
+
+@pytest.mark.parametrize("failure", [*_DISPATCH_WRITE_FAILURES, "commit", "rollback"])
+def test_whole_dispatch_failure_prevents_provider_handoff(
+    tmp_db, tmp_path, monkeypatch, failure
+):
+    app = _setup_dispatcher_app(tmp_db, tmp_path, monkeypatch)
+    queue = TaskQueue(tmp_db)
+    queue.enqueue(TaskRequest(
+        task_id="atomic-handoff", task_type="implement", description="work",
+        branch="agent/1179", project="athena",
+    ))
+    claim = queue.dequeue(role="implementer", agent="codex",
+                          claimed_via="dispatcher", claim_source="dispatcher")
+    spawned = []
+
+    async def spawn(*args, **kwargs):
+        spawned.append(args)
+        return _FakeProc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    real_connect = TaskQueue._connect
+    real_dispatch = TaskQueue.record_dispatch
+
+    class FailingConnection:
+        def __init__(self, inner):
+            self.inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+
+        def commit(self):
+            if failure == "commit":
+                raise RuntimeError("injected commit failure")
+            return self.inner.commit()
+
+        def rollback(self):
+            if failure == "rollback":
+                raise RuntimeError("injected outer rollback failure")
+            return self.inner.rollback()
+
+    def dispatch(self, *args, **kwargs):
+        before = _dispatch_snapshot(tmp_db)
+        trigger = "task" if failure == "rollback" else failure
+        if trigger in _DISPATCH_WRITE_FAILURES:
+            with sqlite3.connect(tmp_db) as conn:
+                conn.execute(
+                    f"CREATE TRIGGER fail_dispatch {_DISPATCH_WRITE_FAILURES[trigger]} "
+                    "BEGIN SELECT RAISE(ABORT, 'injected dispatch write failure'); END"
+                )
+        # Context patch is optional in production; include it to cover that write.
+        kwargs["context_patch"] = {"launch_head": "new"}
+        with monkeypatch.context() as patch:
+            patch.setattr(self, "_connect", lambda: FailingConnection(real_connect(self)))
+            try:
+                return real_dispatch(self, *args, **kwargs)
+            finally:
+                assert _dispatch_snapshot(tmp_db) == before
+                if trigger in _DISPATCH_WRITE_FAILURES:
+                    with sqlite3.connect(tmp_db) as conn:
+                        conn.execute("DROP TRIGGER fail_dispatch")
+
+    monkeypatch.setattr(TaskQueue, "record_dispatch", dispatch)
+    with TestClient(app):
+        if failure in ("commit", "rollback"):
+            with pytest.raises(RuntimeError, match=f"injected {'outer rollback' if failure == 'rollback' else 'commit'} failure"):
+                asyncio.run(app.state.dispatch_task(claim, "implementer"))
+        else:
+            asyncio.run(app.state.dispatch_task(claim, "implementer"))
+    assert spawned == []
+    assert _count_dispatch_nonces(tmp_db) == 0
+    assert _dispatched_events(queue, "atomic-handoff") == []
+
+
+def test_begin_immediate_lock_is_bounded_typed_and_prevents_handoff(
+    tmp_db, tmp_path, monkeypatch
+):
+    import time
+
+    app = _setup_dispatcher_app(tmp_db, tmp_path, monkeypatch)
+    queue = TaskQueue(tmp_db)
+    queue.enqueue(TaskRequest(
+        task_id="atomic-lock", task_type="implement", description="work",
+        branch="agent/1179", project="athena",
+    ))
+    claim = queue.dequeue(role="implementer", agent="codex",
+                          claimed_via="dispatcher", claim_source="dispatcher")
+    spawned = []
+
+    async def spawn(*args, **kwargs):
+        spawned.append(args)
+        return _FakeProc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    real_dispatch = TaskQueue.record_dispatch
+    attempts = []
+
+    def dispatch(self, *args, **kwargs):
+        def connect():
+            conn = sqlite3.connect(tmp_db, timeout=0.02)
+            conn.row_factory = sqlite3.Row
+            conn.set_trace_callback(attempts.append)
+            return conn
+
+        before = _dispatch_snapshot(tmp_db)
+        with sqlite3.connect(tmp_db) as locker:
+            locker.execute("BEGIN IMMEDIATE")
+            with monkeypatch.context() as patch:
+                patch.setattr(self, "_connect", connect)
+                started = time.monotonic()
+                try:
+                    with pytest.raises(sqlite3.OperationalError, match="locked") as exc:
+                        real_dispatch(self, *args, **kwargs)
+                    assert time.monotonic() - started < 1
+                    assert _dispatch_snapshot(tmp_db) == before
+                    raise exc.value
+                finally:
+                    locker.rollback()
+
+    monkeypatch.setattr(TaskQueue, "record_dispatch", dispatch)
+    with TestClient(app):
+        asyncio.run(app.state.dispatch_task(claim, "implementer"))
+    assert attempts == ["BEGIN IMMEDIATE"] * 3
+    assert spawned == []
+    assert queue.get_task_status("atomic-lock") == "pending"
+
+
+def test_provider_handoff_observes_single_completed_dispatch_commit(
+    tmp_db, tmp_path, monkeypatch
+):
+    app = _setup_dispatcher_app(tmp_db, tmp_path, monkeypatch)
+    queue = TaskQueue(tmp_db)
+    queue.enqueue(TaskRequest(
+        task_id="atomic-success", task_type="implement", description="work",
+        branch="agent/1179", project="athena",
+    ))
+    claim = queue.dequeue(role="implementer", agent="codex",
+                          claimed_via="dispatcher", claim_source="dispatcher")
+    real_dispatch = TaskQueue.record_dispatch
+    real_connect = TaskQueue._connect
+    trace = []
+    committed = []
+    spawned = []
+
+    class ObservedConnection:
+        def __init__(self, inner):
+            self.inner = inner
+            inner.set_trace_callback(trace.append)
+
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+
+        def commit(self):
+            assert spawned == []
+            assert self.inner.in_transaction
+            self.inner.commit()
+            committed.append(True)
+
+    def dispatch(self, *args, **kwargs):
+        with monkeypatch.context() as patch:
+            patch.setattr(self, "_connect", lambda: ObservedConnection(real_connect(self)))
+            return real_dispatch(self, *args, **kwargs)
+
+    async def spawn(*args, **kwargs):
+        assert committed == [True]
+        state = _dispatch_snapshot(tmp_db)
+        assert len(state["nonces"]) == 1
+        assert len(state["events"]) == 1
+        spawned.append(args)
+        return _FakeProc()
+
+    monkeypatch.setattr(TaskQueue, "record_dispatch", dispatch)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    with TestClient(app):
+        asyncio.run(app.state.dispatch_task(claim, "implementer"))
+    assert len(spawned) == 1
+    assert trace[0] == "BEGIN IMMEDIATE"
+    assert trace[-1] == "COMMIT"
+    assert trace.count("COMMIT") == 1
+    assert trace.index("SAVEPOINT cea_mint_nonce") < trace.index("RELEASE SAVEPOINT cea_mint_nonce")
+    assert trace.index("RELEASE SAVEPOINT cea_mint_nonce") < next(
+        i for i, sql in enumerate(trace) if sql.startswith("UPDATE tasks SET dispatched_at")
+    )
+
+
+def test_legacy_dispatch_audit_rolls_back_with_required_event(tmp_db, monkeypatch):
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    queue = TaskQueue(tmp_db)
+    queue.enqueue(TaskRequest(
+        task_id="atomic-legacy", task_type="implement", description="work",
+        branch="agent/1179", project="athena",
+    ))
+    with sqlite3.connect(tmp_db) as conn:
+        # Model a pre-migration row, then restore the admission immutability guard.
+        trigger_sql = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE name = 'trg_tasks_receipt_id_immutable'"
+        ).fetchone()[0]
+        conn.execute("DROP TRIGGER trg_tasks_receipt_id_immutable")
+        conn.execute("UPDATE tasks SET receipt_id = NULL WHERE task_id = 'atomic-legacy'")
+        conn.execute(trigger_sql)
+        conn.execute(
+            "CREATE TRIGGER fail_dispatch BEFORE INSERT ON task_exec_events "
+            "WHEN NEW.event = 'dispatched' "
+            "BEGIN SELECT RAISE(ABORT, 'injected dispatch write failure'); END"
+        )
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "shadow")
+    with pytest.raises(sqlite3.IntegrityError):
+        queue.record_dispatch("atomic-legacy", channel="codex_exec", raise_on_error=True)
+    with sqlite3.connect(tmp_db) as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM task_exec_events WHERE event IN ('cea_legacy_row', 'dispatched')"
+        ).fetchone()[0] == 0

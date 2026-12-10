@@ -7611,6 +7611,10 @@ class TaskQueue:
             nonce: Optional[str] = None
             conn = self._connect()
             try:
+                # Own the outer transaction before any nested savepoint/write.
+                # RELEASE must never publish a nonce/receipt ahead of the task,
+                # context and dispatched event that authorize provider handoff.
+                conn.execute("BEGIN IMMEDIATE")
                 receipt_id, receipt = self._cea_receipt_for_task_on(conn, task_id)
                 if receipt is None:
                     # A pre-2c row: there is no receipt, so DISPATCH cannot be asked
@@ -7694,20 +7698,11 @@ class TaskQueue:
                         lease_expires_at=expires)
                 conn.commit()
                 return nonce
-            except AdmissionRefused:
-                # ⛔Not swallowed with the telemetry failures below. A refused
-                #   dispatch is a decision the caller has to see: logging it and
-                #   returning None would hand the push path a task it believes was
-                #   dispatched. Under `shadow` the gate never refuses, so this is
-                #   reachable only where the runtime asked to be enforced.
-                try:
-                    conn.rollback()
-                except Exception:
-                    pass
-                raise
             except Exception:
-                with contextlib.suppress(Exception):
-                    conn.rollback()
+                # An uncertain rollback must propagate to strict callers too;
+                # never hide it behind the original refusal or write failure.
+                nonce = None
+                conn.rollback()
                 raise
             finally:
                 conn.close()
