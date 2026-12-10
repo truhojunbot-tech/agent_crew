@@ -36,6 +36,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import sqlite3
 import time
 from dataclasses import dataclass, field
 from typing import Iterable, Mapping, Optional
@@ -284,7 +285,7 @@ def _record_refusal(conn, task_id: str, kind: str, *, event: str, expect_from,
                 "to_status": to_status, "actual_status": actual, "reason": reason,
             }, sort_keys=True)))
         conn.execute("RELEASE SAVEPOINT task_state_refusal")
-    except Exception:
+    except Exception as exc:
         logger.exception("task_state: %s record failed task_id=%s event=%s",
                          kind, task_id, event)
         try:
@@ -292,6 +293,11 @@ def _record_refusal(conn, task_id: str, kind: str, *, event: str, expect_from,
             conn.execute("RELEASE SAVEPOINT task_state_refusal")
         except Exception:
             pass
+        if isinstance(exc, sqlite3.OperationalError) and (
+            "database is locked" in str(exc).lower()
+            or "database table is locked" in str(exc).lower()
+        ):
+            raise
 
 
 def transition(conn, task_id: str, event: str, expect_from: Iterable[str],
