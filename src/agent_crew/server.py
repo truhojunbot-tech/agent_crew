@@ -3223,12 +3223,12 @@ def create_app(
     _ranked_memory = None
     _ranked_startup_fallback_count = 0
     if os.getenv("AGENT_CREW_MEMORY_BACKEND", "").strip().lower() == "hybrid":
-        from agent_crew.memory_hybrid import HybridMemoryStorage, backup_daily
+        from agent_crew.memory_hybrid import HybridMemoryStorage, StorageRole, backup_daily
         ranked_db = (os.getenv("AGENT_CREW_MEMORY_DB") or
                      os.getenv("AGENT_CREW_SHADOW_MEMORY_DB") or "").strip()
         if ranked_db and os.path.isfile(os.path.expanduser(ranked_db)):
             try:
-                _ranked_memory = HybridMemoryStorage(os.path.expanduser(ranked_db))
+                _ranked_memory = HybridMemoryStorage(os.path.expanduser(ranked_db), role=StorageRole.SERVING)
             except (OSError, ValueError, sqlite3.Error) as exc:
                 logger.warning("hybrid memory unavailable: %s", exc)
                 _ranked_startup_fallback_count += 1
@@ -3236,6 +3236,8 @@ def create_app(
     def _ranked_timeout_response(scope, marker, response_state):
         """Return only effective head rows when the ranked worker times out."""
         _ranked_memory._record_fallback(marker)
+        with _ranked_memory._vector_pin(time.perf_counter() + .001) as pin:
+            vector_denial = _ranked_memory._denial(pin)
         try:
             rows = _ranked_memory.effective_rows(
                 list((response_state.get("head") or {}).get("records", [])), scope)
@@ -3243,6 +3245,8 @@ def create_app(
             rows = []
         rendered = json.dumps(rows, sort_keys=True, ensure_ascii=False).encode()
         return {"head": rows, "middle": [], "mode": "fallback",
+                "vector_unavailable": vector_denial or response_state.get("vector_unavailable") or "VECTOR_BUDGET_EXCEEDED",
+                "vector_used": False,
                 "pending_vectors": response_state.get("pending", 0),
                 "latency_ms": 300.0, "trimmed_bytes": 0,
                 "standing_trimmed": (response_state.get("head") or {}).get("standing_trimmed", 0),
@@ -3643,6 +3647,19 @@ def create_app(
                     await asyncio.to_thread(backup_daily, _ranked_memory.path)
                 except (OSError, sqlite3.Error):
                     logger.exception("hybrid memory backup failed")
+            async def memory_ingest():
+                while True:
+                    try:
+                        await asyncio.to_thread(_ranked_memory.ingest_vectors)
+                        # Recompute missing cache after restart through bounded staging.
+                        status = await asyncio.to_thread(_ranked_memory.vector_status)
+                        if status.get('missing') or status['status'] == 'UNKNOWN_DIMENSION':
+                            await asyncio.to_thread(_ranked_memory.backfill_vectors, limit=32)
+                            await asyncio.to_thread(_ranked_memory.ingest_vectors)
+                    except (OSError, ValueError, sqlite3.Error):
+                        logger.exception("hybrid memory maintenance failed")
+                    await asyncio.sleep(1)
+            background_tasks.append(asyncio.create_task(memory_ingest()))
             # A daily full-file backup must not delay binding the listener.
             background_tasks.append(asyncio.create_task(memory_backup()))
         if _dispatcher_enabled:
@@ -3665,6 +3682,8 @@ def create_app(
             for task in background_tasks:
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await task
+            if _ranked_memory is not None:
+                await asyncio.to_thread(_ranked_memory.close)
 
     app = FastAPI(lifespan=lifespan)
 
@@ -8156,7 +8175,8 @@ def create_app(
             "risk_declaration": _risk_out,
             "outbox": _outbox_out,
             "hybrid_memory": {"available": _ranked_memory is not None,
-                              "startup_fallback_count": _ranked_startup_fallback_count},
+                              "startup_fallback_count": _ranked_startup_fallback_count,
+                              "vectors": _ranked_memory.vector_status() if _ranked_memory else None},
             "dispatcher_tick_age_s": (
                 max(0.0, time.monotonic() - app.state.dispatcher_last_tick_monotonic)
                 if app.state.dispatcher_last_tick_monotonic is not None else None

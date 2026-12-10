@@ -22,14 +22,19 @@ from .memory_runtime import (
     _retrieval_rank, procedural_row_servable, procedural_servable_sql,
 )
 
+from .memory_vectors import (
+    OnnxMiniLMEmbedder, EndpointEmbedder, StorageRole, VectorAuthority,
+    ensure_vector_schema, vector_targets_for_row, registry_for, decode,
+)
+
 logger = logging.getLogger(__name__)
-# ADR-001 §9 fixes the retrieval budget at 300 ms; it stays the first-attempt
-# budget. #1032: a first attempt that failed *only* by exceeding that budget is
-# retried once with a larger budget, so CPU contention alone does not turn a
-# correct lookup into a counted fallback. Any other error still fails closed.
+# One response budget, including lexical rendering; never expand on retry.
 LATENCY_BUDGET_SECONDS = 0.300
-LATENCY_RETRY_BUDGET_MULTIPLIER = 2.0
-LATENCY_RETRY_ATTEMPTS = 1
+VECTOR_RENDER_RESERVE = .030
+_QUERY_SLOT = threading.BoundedSemaphore(1)
+_UNSET = object()
+_LOCAL_EMBEDDERS = {}
+_LOCAL_EMBEDDERS_LOCK = threading.Lock()
 LAZY_EMBED_LIMIT = 32
 LAZY_EMBED_BATCH = 2
 RRF_K = 60
@@ -44,7 +49,7 @@ _CANDIDATE_LAYER_MATCH = "layer:(" + " OR ".join(f'"{layer}"' for layer in CANDI
 
 
 class RetrievalBudgetExceeded(TimeoutError):
-    """A ranked retrieval stage exceeded its wall-clock budget (the only retryable cause)."""
+    """A ranked retrieval stage exceeded its single wall-clock budget."""
 
 
 def _body_sql(alias: str) -> str:
@@ -226,53 +231,37 @@ def _bytes(record: dict) -> int:
     return len(json.dumps(record, sort_keys=True, ensure_ascii=False).encode())
 
 
-class OnnxMiniLMEmbedder:
-    """Optional CPU embedder configured by model and tokenizer paths."""
-
-    def __init__(self, model_path: str, tokenizer_path: str, model_id: str):
-        import onnxruntime as ort
-        from tokenizers import Tokenizer
-
-        self.model_id = model_id
-        self.session = ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
-        self.tokenizer = Tokenizer.from_file(tokenizer_path)
-
-    def __call__(self, text: str):
-        import numpy as np
-
-        encoded = self.tokenizer.encode(text)
-        ids = np.asarray([encoded.ids[:256]], dtype=np.int64)
-        mask = np.ones_like(ids)
-        segments = np.zeros_like(ids)
-        feeds = {}
-        for input_meta in self.session.get_inputs():
-            feeds[input_meta.name] = (mask if "mask" in input_meta.name else
-                                      segments if "token_type" in input_meta.name else ids)
-        tokens = self.session.run(None, feeds)[0][0]
-        return tokens.mean(axis=0).astype(np.float32)
-
-
 def configured_embedder():
+    endpoint = os.getenv("AGENT_CREW_MEMORY_EMBED_ENDPOINT", "").strip()
+    if endpoint:
+        return EndpointEmbedder(endpoint, os.getenv("AGENT_CREW_MEMORY_MODEL_ID", ""))
     model = os.getenv("AGENT_CREW_MEMORY_ONNX_PATH", "").strip()
     tokenizer = os.getenv("AGENT_CREW_MEMORY_TOKENIZER_PATH", "").strip()
     if not model or not tokenizer:
         return None
-    try:
-        return OnnxMiniLMEmbedder(
-            model, tokenizer, os.getenv("AGENT_CREW_MEMORY_MODEL_ID", "all-MiniLM-L6-v2"))
-    except Exception as exc:
-        logger.warning("memory local embedder unavailable: %s: %s", type(exc).__name__, exc)
-        return None
+    model_id = os.getenv("AGENT_CREW_MEMORY_MODEL_ID", "all-MiniLM-L6-v2")
+    key = (model, tokenizer, model_id)
+    with _LOCAL_EMBEDDERS_LOCK:
+        if key not in _LOCAL_EMBEDDERS:
+            try:
+                _LOCAL_EMBEDDERS[key] = OnnxMiniLMEmbedder(model, tokenizer, model_id)
+            except Exception as exc:
+                logger.warning("memory local embedder unavailable: %s", exc)
+                return None
+        return _LOCAL_EMBEDDERS[key]
 
 
-class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
+
+class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
     """Scope in SQLite first; rank only those rowids with FTS5 and cosine."""
 
-    def __init__(self, path: str, *, embedder: Optional[Callable] = None):
+    def __init__(self, path: str, *, embedder=_UNSET,
+                 role: StorageRole = StorageRole.WORKER):
         super().__init__(path, busy_timeout_seconds=30.0)
         self.backfill(startup=True)
-        self.embedder = embedder if embedder is not None else configured_embedder()
+        self.embedder = configured_embedder() if embedder is _UNSET else embedder
         self.model_id = str(getattr(self.embedder, "model_id", "")) if self.embedder else ""
+        self._init_vectors(role)
         self.fallback_count = 0
         self.budget_retry_count = 0
         self._fallback_lock = threading.Lock()
@@ -297,12 +286,13 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
                 db.execute("BEGIN IMMEDIATE")
                 ensure_index_schema(db)
             db.commit()
+            vector_schema_started = time.perf_counter()
+            self._run_migration_once(db, "hybrid_vec_contract_v1", ensure_vector_schema)
+            db.commit()
+            self._run_migration_once(db, "hybrid_vec_staging_v1", ensure_vector_schema)
+            db.commit()
+            self.vector_schema_ms = (time.perf_counter() - vector_schema_started)*1000
         self._revision_columns = True
-
-    def missing_vector_count(self) -> int:
-        with closing(sqlite3.connect(self.path)) as db:
-            return db.execute("SELECT count(*) FROM adr001_memory m LEFT JOIN adr001_vec v "
-                              "ON v.rowid=m.rowid WHERE v.rowid IS NULL OR v.vec IS NULL").fetchone()[0]
 
     def effective_rows(self, rows: list[dict], scope: MemoryScope) -> list[dict]:
         """Rejoin selected rowids immediately before rendering a response."""
@@ -374,7 +364,7 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
         clause, params = _scope_sql(MemoryScope(project=project, fleet=fleet))
         prefix = ("SELECT m.rowid,m.layer,m.key,m.value,m.scope,m.version,m.created "
                   "FROM adr001_memory m WHERE " + clause + " AND " + _effective_sql())
-        with closing(sqlite3.connect(Path(self.path).resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        with closing(sqlite3.connect(Path(self.path).resolve().as_uri() + "?mode=ro", uri=True, timeout=.05)) as db:
             principles = _servable([_row_record(row) for row in db.execute(
                 prefix + " AND m.layer='procedural' AND "
                 "(m.key LIKE 'owner_principle:%' OR json_extract(m.value,'$.kind')='owner_principle') "
@@ -406,40 +396,6 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
                 "standing_trimmed": len([r for r in overflow if r in standing]),
                 "head_hash": hashlib.sha256(rendered).hexdigest()}
 
-    def _lazy_embed(self, candidates: list[dict], deadline: float) -> int:
-        if self.embedder is None:
-            return len(candidates)
-
-        by_id = {r["rowid"]: r for r in candidates}
-        with closing(sqlite3.connect(self.path, timeout=.1)) as db:
-            rows = db.execute("SELECT m.rowid,f.body,v.model_id,v.content_sha FROM adr001_memory m "
-                              "JOIN adr001_fts f ON f.rowid=m.rowid LEFT JOIN adr001_vec v "
-                              "ON v.rowid=m.rowid WHERE m.rowid IN (" +
-                              ",".join("?" for _ in by_id) + ") ORDER BY m.created DESC,m.rowid DESC",
-                              list(by_id)).fetchall() if by_id else []
-            missing = [(rowid, body, hashlib.sha256(body.encode()).hexdigest())
-                       for rowid, body, model, digest in rows
-                       if model != self.model_id or digest != hashlib.sha256(body.encode()).hexdigest()]
-        # Compute outside a write transaction; other producers share this DB.
-        attempted = 0
-        for rowid, body, digest in missing[:min(LAZY_EMBED_LIMIT, LAZY_EMBED_BATCH)]:
-            if time.perf_counter() >= deadline:
-                break
-            attempted += 1
-            try:
-                vector = array("f", self.embedder(body))
-                if not vector or not all(math.isfinite(v) for v in vector):
-                    continue
-                with closing(sqlite3.connect(self.path, timeout=.1)) as db:
-                    db.execute("INSERT INTO adr001_vec(rowid,model_id,content_sha,vec) "
-                               "VALUES(?,?,?,?) ON CONFLICT(rowid) DO UPDATE SET "
-                               "model_id=excluded.model_id,content_sha=excluded.content_sha,vec=excluded.vec",
-                               (rowid, self.model_id, digest, vector.tobytes()))
-                    db.commit()
-            except Exception as exc:
-                logger.warning("memory embed failed rowid=%s: %s", rowid, exc)
-        return max(0, len(missing) - attempted)
-
     @staticmethod
     def _rank_expression(db: sqlite3.Connection, candidates: list[dict], query: str,
                          terms: list[str], expression: str) -> tuple[str, float]:
@@ -461,111 +417,176 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
             return "(" + expression + ') NOT layer:"checkpoint"', 0.2
         return expression, 0.2
 
-    def _rank_middle(self, candidates: list[dict], query: str) -> tuple[list[dict], bool]:
-        import re
-
+    def _lexical_middle(self, candidates, query):
         ids = {r["rowid"] for r in candidates}
-        if not ids:
-            return [], False
         terms = re.findall(r"[\w]+", query)
         bm25 = {}
-        with closing(sqlite3.connect(Path(self.path).resolve().as_uri() + "?mode=ro", uri=True)) as db:
-            if terms:
-                expression = " OR ".join('"' + term.replace('"', '') + '"' for term in terms)
-                expression, layer_weight = self._rank_expression(db, candidates, query, terms,
-                                                                 expression)
-                # One MATCH cursor, no rowid bound (#1160). With a rowid IN or
-                # '=' constraint FTS5 runs xFilter once per rowid and bm25
-                # re-walks every phrase doclist per cursor: seconds on the
-                # live checkpoint postings. bm25 is per row over table-wide
-                # statistics, so filtering to the candidates here keeps their
-                # relative order.
+        if ids and terms:
+            with closing(sqlite3.connect(self.path, timeout=.05)) as db:
+                expression = " OR ".join('"' + term + '"' for term in terms)
+                expression, weight = self._rank_expression(db, candidates, query, terms, expression)
                 scored = [(score, rowid) for rowid, score in db.execute(
                     "SELECT rowid,bm25(adr001_fts,?,10,1) FROM adr001_fts WHERE adr001_fts MATCH ?",
-                    (layer_weight, expression)) if rowid in ids]
-                for _, rowid in sorted(scored):
-                    bm25[rowid] = len(bm25) + 1
-            vectors = db.execute("SELECT rowid,model_id,content_sha,vec FROM adr001_vec WHERE "
-                                 "rowid IN (" + ",".join("?" for _ in ids) + ")", list(ids)).fetchall()
-            bodies = {rowid: body for rowid, body in db.execute(
-                "SELECT rowid,body FROM adr001_fts WHERE rowid IN (" +
-                ",".join("?" for _ in ids) + ")", list(ids))}
-        semantic = []
-        if self.embedder and vectors:
-            q = array("f", self.embedder(query))
-            qnorm = math.sqrt(sum(v * v for v in q))
-            for rowid, model, digest, blob in vectors:
-                body = bodies.get(rowid, "")
-                if model != self.model_id or digest != hashlib.sha256(body.encode()).hexdigest():
-                    continue
-                vector = array("f")
-                vector.frombytes(blob)
-                if len(vector) != len(q):
-                    continue
-                denom = qnorm * math.sqrt(sum(v * v for v in vector))
-                if denom:
-                    semantic.append((rowid, sum(a * b for a, b in zip(q, vector)) / denom))
-        semantic.sort(key=lambda item: (-item[1], item[0]))
-        vector_rank = {rowid: rank for rank, (rowid, _) in enumerate(semantic, 1)}
-        lexical = {r["rowid"]: rank for rank, r in enumerate(candidates, 1)}
-        candidates.sort(key=lambda row: (
-            -(1 / (RRF_K + bm25[row["rowid"]]) if row["rowid"] in bm25 else 0)
-            - (1 / (RRF_K + vector_rank[row["rowid"]]) if row["rowid"] in vector_rank else 0),
-            lexical[row["rowid"]]))
-        return candidates, bool(vector_rank)
+                    (weight, expression)) if rowid in ids]
+                bm25 = {rowid: rank for rank, (_, rowid) in enumerate(sorted(scored), 1)}
+        order = {r['rowid']: i for i, r in enumerate(candidates)}
+        lexical = sorted(candidates, key=lambda r: (bm25.get(r['rowid'], float('inf')), order[r['rowid']]))
+        return lexical, bm25, order
+
+    def _rank_middle(self, candidates: list[dict], query: str) -> tuple[list[dict], bool]:
+        # Direct callers receive exactly the same owner check as full retrieval.
+        deadline = getattr(self._local, 'deadline', time.perf_counter() + .270)
+        with self._vector_pin(deadline) as pin:
+            lexical, bm25, order = self._lexical_middle(candidates, query)
+            self._local.lexical = lexical
+            self._local.reason = self._denial(pin)
+            self._local.snapshot = None
+            if self._local.reason or not candidates:
+                self._local.reason = self._local.reason or 'NO_USABLE_VECTORS'
+                return lexical, False
+            model = self.serving_model()
+            snapshot = self._snapshot(model)
+            values = []
+            try:
+                with closing(self._vector_db(deadline)) as db:
+                    for row in self._universe(db, [r['rowid'] for r in candidates]):
+                        for table, text, digest in vector_targets_for_row(row['layer'], row['value'], row['body'], model):
+                            vector = self._admitted(db, row, table, digest, model, snapshot[3])
+                            if vector is not None:
+                                values.append((row['rowid'], vector))
+            except sqlite3.Error:
+                self._local.reason = 'VECTOR_DB_BUSY'
+                return lexical, False
+            if not values:
+                self._local.reason = 'NO_USABLE_VECTORS'
+                return lexical, False
+            # A single bounded slot prevents hung native inference from growing a queue.
+            if not _QUERY_SLOT.acquire(blocking=False):
+                self._local.reason = 'VECTOR_BUDGET_EXCEEDED'
+                return lexical, False
+            completed, output = threading.Event(), []
+            embedder = self.embedder
+            def query_work():
+                try:
+                    value = embedder.embed_kind(query, 'query')
+                    registry_for(embedder).observe(value)
+                    output.append(value)
+                except Exception as exc:
+                    output.append(exc)
+                finally:
+                    _QUERY_SLOT.release()
+                    completed.set()
+            threading.Thread(target=query_work, daemon=True).start()
+            if not completed.wait(max(0, deadline - time.perf_counter())):
+                self._local.reason = self._denial(pin, snapshot) or 'VECTOR_BUDGET_EXCEEDED'
+                return lexical, False
+            denial = self._denial(pin, snapshot)
+            q = None if isinstance(output[0], Exception) else decode(output[0])
+            if denial or q is None or len(q) != model.dimension:
+                self._local.reason = denial or 'NO_USABLE_VECTORS'
+                return lexical, False
+            qnorm = math.sqrt(sum(v*v for v in q))
+            semantic = {}
+            for rowid, vector in values:
+                cosine = sum(a*b for a,b in zip(q,vector)) / (qnorm*math.sqrt(sum(v*v for v in vector)))
+                semantic[rowid] = max(semantic.get(rowid, -float('inf')), cosine)
+            ranks = {rowid: rank for rank,(rowid,_) in enumerate(
+                sorted(semantic.items(), key=lambda item: (-item[1],item[0])),1)}
+            ranked = sorted(candidates, key=lambda row: (
+                -(1/(RRF_K+bm25[row['rowid']]) if row['rowid'] in bm25 else 0)
+                -(1/(RRF_K+ranks[row['rowid']]) if row['rowid'] in ranks else 0), order[row['rowid']]))
+            denial = self._denial(pin, snapshot)
+            if time.perf_counter() >= deadline:
+                denial = denial or 'VECTOR_BUDGET_EXCEEDED'
+            self._local.reason = denial
+            if denial:
+                return lexical, False
+            with self._publication_guard(pin, snapshot) as denial:
+                if not denial:
+                    self._local.snapshot = snapshot
+                    return ranked, True
+                self._local.reason = denial
+                return lexical, False
 
     def retrieve_ranked(self, scope: MemoryScope, query: str, role: str,
-                        k: int, byte_budget: int, *,
-                        fallback_marker: Optional[threading.Event] = None,
-                        response_state: Optional[dict] = None) -> dict:
-        """Ranked retrieval with one timeout-only retry (#1032).
-
-        The first attempt runs under the ADR-001 300 ms budget. If it exceeded
-        the budget and nothing else went wrong, it is retried once with
-        ``LATENCY_RETRY_BUDGET_MULTIPLIER`` times the budget. A non-timeout
-        error falls back at once, and a retry that is still too slow falls
-        back and is counted, as before.
-
-        Only an in-process caller (no ``fallback_marker``, e.g. the deploy
-        gate in alfred/tools/decision_rule_gate.py) gets the retry. A caller
-        that passes a marker serves its own fallback on its own deadline (the
-        server's 300 ms ``wait_for``); every budget check here fires at or
-        after that deadline, so a retried result could never be read and the
-        second pass would only burn CPU under the load that caused the
-        timeout. Sampling the marker is not enough: the caller sets it from
-        its event loop, which may run after this worker reaches the retry
-        boundary (review of PR #1074).
-
-        ``latency_ms`` is end to end across attempts, so a slow first attempt
-        plus a fast retry is not reported as a sub-budget retrieval for the
-        R7 p95; ``attempt_latency_ms`` is the returned attempt's own time.
-        """
+                        k: int, byte_budget: int, *, fallback_marker=None, response_state=None):
+        # Isolate all blocking SQLite/native work; late results never mutate the response.
+        if not hasattr(self, '_local'):
+            self._init_vectors(StorageRole.WORKER)
         started = time.perf_counter()
-        budget = LATENCY_BUDGET_SECONDS
-        attempts = LATENCY_RETRY_ATTEMPTS if fallback_marker is None else 0
-        for attempt in range(attempts + 1):
-            try:
-                result = self._retrieve_ranked_once(
-                    scope, query, role, k, byte_budget, budget,
-                    retry_allowed=attempt < attempts, fallback_marker=fallback_marker,
-                    response_state=response_state)
-            except RetrievalBudgetExceeded as exc:
-                # Only raised when retry_allowed; the gate's hand-built store
-                # (alfred/tools/decision_rule_gate.py) skips __init__, so the
-                # counter may not exist yet.
-                self.budget_retry_count = getattr(self, "budget_retry_count", 0) + 1
-                next_budget = budget * LATENCY_RETRY_BUDGET_MULTIPLIER
-                logger.warning("memory retrieval budget retry %d/%d: %s (budget %.0f ms -> %.0f ms)",
-                               attempt + 1, attempts, exc,
-                               budget * 1000, next_budget * 1000)
-                budget = next_budget
-                continue
-            result["attempt_latency_ms"] = result["latency_ms"]
-            result["latency_ms"] = (time.perf_counter() - started) * 1000
-            return result
-        raise AssertionError("unreachable: final attempt never raises RetrievalBudgetExceeded")
+        marker = fallback_marker or threading.Event()
+        completed = threading.Event()
+        output, state = [], {}
+        entered = self._retrieve_slot.acquire(blocking=False)
+        if entered:
+            def work():
+                try:
+                    output.append(self._retrieve_ranked_once(scope, query, role, k, byte_budget,
+                        LATENCY_BUDGET_SECONDS, retry_allowed=False, fallback_marker=marker,
+                        response_state=state))
+                except Exception:
+                    logger.exception('ranked response assembly failed')
+                finally:
+                    self._retrieve_slot.release()
+                    completed.set()
+            threading.Thread(target=work, daemon=True).start()
+        if entered and completed.wait(max(0, .295 - (time.perf_counter()-started))) and output:
+            result = output[0]
+        else:
+            self._record_fallback(marker)
+            with self._vector_pin(time.perf_counter()+.001) as pin:
+                reason = self._denial(pin) or state.get('vector_unavailable') or 'VECTOR_BUDGET_EXCEEDED'
+            empty = b'[]'
+            result = dict(head=[],middle=[],mode='fallback',vector_used=False,
+                          vector_unavailable=reason,pending_vectors=state.get('pending',0),
+                          trimmed_bytes=0,standing_trimmed=0,model_id=self.model_id,
+                          head_hash=hashlib.sha256(empty).hexdigest(),head_bytes=2,superseded_served=0)
+        result['latency_ms'] = (time.perf_counter()-started)*1000
+        result['attempt_latency_ms'] = result['latency_ms']
+        if response_state is not None:
+            response_state.update(vector_unavailable=result['vector_unavailable'])
+        self.last_retrieval_mode = result['mode']
+        return result
 
-    def _retrieve_ranked_once(self, scope: MemoryScope, query: str, role: str,
+    def _retrieve_ranked_once(self, scope, query, role, k, byte_budget, budget_seconds, *,
+                              retry_allowed=False, fallback_marker=None, response_state=None):
+        deadline = time.perf_counter() + min(budget_seconds, LATENCY_BUDGET_SECONDS)
+        self._local.deadline = deadline - VECTOR_RENDER_RESERVE
+        with self._vector_pin(deadline) as pin:
+            self._local.response_pin = pin
+            self._local.reason = self._denial(pin)
+            self._local.snapshot = None
+            self._local.lexical = []
+            try:
+                return self._assemble_ranked(scope, query, role, k, byte_budget,
+                    min(budget_seconds, LATENCY_BUDGET_SECONDS), retry_allowed=False,
+                    fallback_marker=fallback_marker, response_state=response_state)
+            finally:
+                self._local.response_pin = None
+                del self._local.deadline
+
+    def _select_middle(self, middle, head, scope, k, byte_budget):
+        # Used for both initial vector selection and lexical reselection at the fence.
+        overflow_ids = {r['rowid'] for r in head['standing_overflow']}
+        middle = head['standing_overflow'] + [r for r in middle if r['rowid'] not in overflow_ids]
+        middle = self.effective_rows(middle, scope)
+        selected, used, trimmed = [], 0, 0
+        emitted = {r['key'] for r in head['records']}
+        for row in middle:
+            if len(selected) >= max(0,k):
+                break
+            if row['key'] in emitted:
+                continue
+            size = _bytes(row)
+            if used + size <= max(0,byte_budget):
+                selected.append(row)
+                used += size
+                emitted.add(row['key'])
+            else:
+                trimmed += size
+        return selected, trimmed
+
+    def _assemble_ranked(self, scope: MemoryScope, query: str, role: str,
                               k: int, byte_budget: int, budget_seconds: float, *,
                               retry_allowed: bool,
                               fallback_marker: Optional[threading.Event],
@@ -581,7 +602,7 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
         try:
             if time.perf_counter() >= deadline:
                 raise RetrievalBudgetExceeded("head exceeded retrieval budget")
-            with closing(sqlite3.connect(self.path)) as db:
+            with closing(sqlite3.connect(self.path, timeout=.05)) as db:
                 candidates = self._candidates(db, scope, query)
             if time.perf_counter() >= deadline:
                 raise RetrievalBudgetExceeded("candidate lookup exceeded retrieval budget")
@@ -608,7 +629,7 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
                 else:
                     trimmed += size
             # Refresh effectiveness at the point of rendering, after ranking.
-            with closing(sqlite3.connect(self.path)) as db:
+            with closing(sqlite3.connect(self.path, timeout=.05)) as db:
                 clause, params = _scope_sql(scope)
                 ids = [r["rowid"] for r in selected]
                 fresh = {row[0] for row in db.execute(
@@ -654,6 +675,13 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
             head["records"] = []
             selected = []
             mode = "fallback"
+        denial = self._denial(self._local.response_pin, self._local.snapshot)
+        if mode == 'hybrid' and denial:
+            selected, trimmed = self._select_middle(self._local.lexical, head, scope, k, byte_budget)
+            mode = 'lexical_only'
+        self._local.reason = denial or self._local.reason
+        if response_state is not None:
+            response_state['vector_unavailable'] = self._local.reason
         rendered_head = json.dumps(head["records"], sort_keys=True, ensure_ascii=False).encode()
         head["head_hash"] = hashlib.sha256(rendered_head).hexdigest()
         elapsed = (time.perf_counter() - started) * 1000
@@ -663,14 +691,22 @@ class HybridMemoryStorage(SQLiteMemoryStorage, MemoryStorage):
             self._record_fallback(fallback_marker)
             mode = "fallback"
             selected = []
-        self.last_retrieval_mode = mode
-        return {"head": head["records"], "middle": selected, "mode": mode,
+        result = {"head": head["records"], "middle": selected, "mode": mode,
+                "vector_unavailable": self._local.reason, "vector_used": mode == "hybrid",
                 "pending_vectors": pending, "latency_ms": elapsed,
                 "trimmed_bytes": trimmed, "standing_trimmed": head["standing_trimmed"],
                 "model_id": self.model_id, "head_hash": head["head_hash"],
                 "head_bytes": len(rendered_head), "superseded_served": 0}
+        if mode == 'hybrid':
+            with self._publication_guard(self._local.response_pin, self._local.snapshot) as denial:
+                if not denial:
+                    return result
+            selected, trimmed = self._select_middle(self._local.lexical, head, scope, k, byte_budget)
+            result.update(middle=selected, trimmed_bytes=trimmed, mode='lexical_only',
+                          vector_used=False, vector_unavailable=denial)
+        return result
 
-def memory_storage_from_env(path: str, *, embedder=None) -> MemoryStorage:
+def memory_storage_from_env(path: str, *, embedder=_UNSET) -> MemoryStorage:
     if os.getenv("AGENT_CREW_MEMORY_BACKEND", "").strip().lower() == "hybrid":
         return HybridMemoryStorage(path, embedder=embedder)
     return SQLiteMemoryStorage(path)
@@ -692,3 +728,8 @@ def backup_daily(path: str, *, keep: int = 7) -> Optional[str]:
     for old in sorted(directory.glob(source.name + ".*.backup"), reverse=True)[keep:]:
         old.unlink()
     return str(destination)
+
+
+def vector_universe_where_sql():
+    return ("m.layer IN ('authoritative','decision','episodic','failure_pattern','procedural') AND "
+            + _effective_sql())
