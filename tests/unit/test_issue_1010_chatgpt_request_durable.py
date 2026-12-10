@@ -493,3 +493,140 @@ def test_post_that_never_landed_ends_only_after_the_grace(queue, gh, notices):
     assert [o.action for o in _reconcile(queue, gh, t0 + 121)] == ["needs_human"]
     assert len(attempts) == 1  # never retried blind
     assert [k for _, k, _ in notices] == ["chatgpt_review_state_missing"]
+
+
+# Re-dispatch with a pending intent marker (review c7594251812) ---------------
+
+def _accepted_but_invisible(gh):
+    """The post is accepted, its response is lost and the comment is not
+    visible to reads until ``show()`` is called."""
+    hidden = []
+    original_comments = gh.comments
+    original_post = gh.post_comment
+
+    def post(repo, number, body):
+        original_post(repo, number, body)
+        hidden.append(gh.next_id)
+        return None
+
+    def comments(repo, number):
+        rows = original_comments(repo, number)
+        return None if rows is None else [r for r in rows if r["id"] not in hidden]
+    gh.post_comment = post
+    gh.comments = comments
+    return hidden
+
+
+def _lost_post_then_recover(queue, gh, t0):
+    task_id = _enqueue(queue)
+    hidden = _accepted_but_invisible(gh)
+    assert _dispatch(queue, gh, now=t0).action == "request_unconfirmed"
+    marker = {k: v for k, v in queue.get_task(task_id).context.items()
+              if k.startswith("chatgpt_request_pending_")}
+    assert marker["chatgpt_request_pending_at"] == t0
+    queue.requeue(task_id, reason="recover")
+    assert queue.get_task(task_id).status == "pending"
+    return task_id, hidden, marker
+
+
+def _marker(queue, task_id):
+    return {k: v for k, v in queue.get_task(task_id).context.items()
+            if k.startswith("chatgpt_request_pending_")}
+
+
+def test_redispatch_with_pending_marker_never_posts_again(queue, gh, notices):
+    t0 = time.time()
+    task_id, hidden, marker = _lost_post_then_recover(queue, gh, t0)
+    request_id = hidden[0]
+
+    outcome = _dispatch(queue, gh, now=t0 + 30)
+    assert outcome.action == "request_unconfirmed"
+    assert len(_requests(gh)) == 1  # no second post
+    assert _marker(queue, task_id) == marker  # original intent retained
+    assert queue.get_task(task_id).status == "in_progress"
+
+    # Visible only now: the canonical reconcile path adopts the exact request.
+    hidden.clear()
+    gh.reply(REPO, PR, _reply(task_id))
+    assert [o.action for o in _reconcile(queue, gh, t0 + 35)] == ["still_waiting"]
+    seen, submit = _submits()
+    assert [o.action for o in _reconcile(queue, gh, t0 + 30 + 121, submit)] == [
+        "review_completed"]
+    context = queue.get_task(task_id).context
+    assert context["chatgpt_request_comment_id"] == request_id
+    assert context["chatgpt_requested_at"] == t0
+    assert len(_requests(gh)) == 1
+    assert notices == []
+
+
+def test_redispatch_with_pending_marker_adopts_once_visible(queue, gh, notices):
+    t0 = time.time()
+    task_id, hidden, marker = _lost_post_then_recover(queue, gh, t0)
+    request_id = hidden[0]
+    reads = {"n": 0}
+    original = gh.comments
+
+    def comments(repo, number):
+        reads["n"] += 1
+        if reads["n"] > 1:  # visible after the dispatch's first thread read
+            hidden.clear()
+        return original(repo, number)
+    gh.comments = comments
+    outcome = _dispatch(queue, gh, now=t0 + 30)
+    assert outcome.action == "request_adopted"
+    assert len(_requests(gh)) == 1
+    context = queue.get_task(task_id).context
+    assert context["chatgpt_request_comment_id"] == request_id
+    assert context["chatgpt_requested_at"] == t0
+    assert _marker(queue, task_id) == marker
+
+
+def test_redispatch_with_pending_marker_never_visible_ends_typed(queue, gh, notices):
+    t0 = time.time()
+    task_id, _hidden, marker = _lost_post_then_recover(queue, gh, t0)
+    assert _dispatch(queue, gh, now=t0 + 30).action == "request_unconfirmed"
+    assert [o.action for o in _reconcile(queue, gh, t0 + 35)] == ["still_waiting"]
+    assert [o.action for o in _reconcile(queue, gh, t0 + 30 + 121)] == ["needs_human"]
+    assert [k for _, k, _ in notices] == ["chatgpt_review_state_missing"]
+    assert len(_requests(gh)) == 1  # never re-posted
+
+
+def test_redispatch_with_pending_marker_unreadable_readback_fails_closed(queue, gh, notices):
+    t0 = time.time()
+    task_id, _hidden, marker = _lost_post_then_recover(queue, gh, t0)
+    original = gh.comments
+    reads = {"n": 0}
+
+    def comments(repo, number):
+        reads["n"] += 1
+        return original(repo, number) if reads["n"] == 1 else None  # the marker readback
+    gh.comments = comments
+    outcome = _dispatch(queue, gh, now=t0 + 30)
+    assert outcome.action == "request_unconfirmed"
+    assert "thread read unavailable" in outcome.detail
+    assert len(_requests(gh)) == 1
+    assert _marker(queue, task_id) == marker
+    assert queue.get_task(task_id).status == "in_progress"
+
+
+def test_redispatch_with_pending_marker_after_producer_change_posts_nothing(queue, gh,
+                                                                            notices):
+    t0 = time.time()
+    task_id, hidden, marker = _lost_post_then_recover(queue, gh, t0)
+    gh.login = "someone-else"
+    outcome = _dispatch(queue, gh, now=t0 + 30)
+    assert outcome.action == "request_unconfirmed"
+    assert len(_requests(gh)) == 1
+    assert _marker(queue, task_id) == marker  # producer not rewritten
+    assert marker["chatgpt_request_pending_producer"] == "truhojunbot-tech"
+
+
+def test_pending_marker_for_another_sha_still_posts(queue, gh, notices):
+    t0 = time.time()
+    task_id, _hidden, _marker_ = _lost_post_then_recover(queue, gh, t0)
+    queue.patch_context(task_id, {"reviewed_sha": OTHER_SHA})
+    assert _dispatch(queue, gh, now=t0 + 30).action == "request_unconfirmed"
+    requests = _requests(gh)
+    assert len(requests) == 2
+    assert f"sha={OTHER_SHA}" in requests[1].splitlines()[0]
+    assert _marker(queue, task_id)["chatgpt_request_pending_sha"] == OTHER_SHA

@@ -535,6 +535,29 @@ def dispatch_chatgpt_review(
         url = existing.get("html_url") or f"comment {existing['id']}"
         logger.info("chatgpt_review: %s adopted its existing request %s", task.task_id, url)
         return ChatGPTOutcome(task.task_id, "request_adopted", url)
+    # #1010: an intent marker for this sha means an earlier post may have been
+    # accepted with its response lost and not be visible yet. The marker is
+    # kept and only the reconcile path bound to its identity decides: found,
+    # it is adopted; otherwise the row waits through the grace and ends typed.
+    # A second post on the same sha is never sent.
+    context = task.context if isinstance(task.context, dict) else {}
+    if context.get("chatgpt_request_pending_sha") == sha:
+        adopted, hold, unknown = _adopt_pending_request(queue, task, context, pr_number, sha,
+                                                        gh, now)
+        if unknown:
+            return _end(queue, task, "needs_human", "chatgpt_review_request_identity_unknown",
+                        unknown)
+        if adopted is not None:
+            retry_on_sqlite_lock(queue.set_push_at, task.task_id, ts=now,
+                                 pane_id=f"chatgpt:{adopted['chatgpt_request_comment_id']}")
+            url = (adopted.get("chatgpt_request_url")
+                   or f"comment {adopted['chatgpt_request_comment_id']}")
+            logger.info("chatgpt_review: %s adopted its pending request %s", task.task_id, url)
+            return ChatGPTOutcome(task.task_id, "request_adopted", url)
+        detail = (f"request intent pending since {context.get('chatgpt_request_pending_at')} "
+                  f"on this sha; {hold or 'request not on the thread yet'}; not re-posted")
+        logger.warning("chatgpt_review: %s request unconfirmed — %s", task.task_id, detail)
+        return ChatGPTOutcome(task.task_id, "request_unconfirmed", detail)
     # #1010: the intent is committed before the post, so a request whose state
     # write is lost afterwards can still be found by the reconciler. No intent
     # recorded, nothing posted.
