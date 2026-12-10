@@ -310,3 +310,186 @@ def test_tick_inside_the_post_window_still_waits(queue, gh, notices):
     assert [(o.action, o.detail) for o in seen] == [("still_waiting", "dispatch in progress")]
     assert queue.get_task(task_id).status == "in_progress"
     assert notices == []
+
+
+# Request identity (review of PR #1193, P1) ----------------------------------
+
+BASE = "c" * 40
+
+
+def _header(task_id, *, crew="agent_crew", pr=PR, sha=SHA, base=BASE):
+    return f"[REVIEW REQUEST][crew:{crew}] task={task_id} pr=#{pr} sha={sha} base={base}"
+
+
+@pytest.mark.parametrize("decoy", [
+    {"body": {"crew": "athena"}},
+    {"body": {"pr": PR + 1}},
+    {"user": "someone-else"},
+], ids=["wrong_crew", "wrong_pr", "wrong_producer"])
+def test_another_requests_header_never_suppresses_ours_at_dispatch(queue, gh, notices, decoy):
+    task_id = _enqueue(queue)
+    gh.reply(REPO, PR, _header(task_id, **decoy.get("body", {})),
+             user=decoy.get("user", gh.login))
+    outcome = _dispatch(queue, gh, now=time.time())
+    assert outcome.action == "dispatched"
+    assert len(_requests(gh)) == 1
+    context = queue.get_task(task_id).context
+    assert context["chatgpt_request_comment_id"] == gh.next_id  # ours, not the decoy
+    assert context["chatgpt_request_producer"] == gh.login
+    assert "chatgpt_request_adopted_at" not in context
+
+
+@pytest.mark.parametrize("row", [
+    {"body": {"base": "d" * 40}},
+    {"user": None},
+], ids=["wrong_base", "unreadable_producer"])
+def test_ambiguous_request_identity_is_unknown_at_dispatch(queue, gh, notices, row):
+    task_id = _enqueue(queue)
+    gh.reply(REPO, PR, _header(task_id, **row.get("body", {})), user=row.get("user", gh.login))
+    outcome = _dispatch(queue, gh, now=time.time())
+    assert outcome.action == "needs_human"
+    assert gh.posted == []  # neither adopted nor posted over
+    assert queue.get_task(task_id).status == "needs_human"
+    assert "chatgpt_request_comment_id" not in queue.get_task(task_id).context
+    assert [k for _, k, _ in notices] == ["chatgpt_review_request_identity_unknown"]
+
+
+def test_unreadable_producer_login_requeues_and_posts_nothing(queue, gh, notices):
+    task_id = _enqueue(queue)
+    gh.login = None
+    outcome = _dispatch(queue, gh, now=time.time())
+    assert outcome.action == "github_unavailable"
+    assert gh.posted == []
+    assert queue.get_task(task_id).status == "pending"
+
+
+def _killed_after_intent(queue, gh, t0):
+    original = gh.post_comment
+    gh.post_comment = lambda *a: (_ for _ in ()).throw(SystemExit("killed mid-post"))
+    with pytest.raises(SystemExit):
+        _dispatch(queue, gh, now=t0)
+    gh.post_comment = original
+
+
+def test_intent_marker_binds_base_and_producer(queue, gh, notices):
+    task_id = _enqueue(queue)
+    _killed_after_intent(queue, gh, time.time())
+    context = queue.get_task(task_id).context
+    assert context["chatgpt_request_pending_base"] == BASE
+    assert context["chatgpt_request_pending_producer"] == gh.login
+
+
+@pytest.mark.parametrize("decoy", [
+    {"body": {"crew": "athena"}},
+    {"body": {"pr": PR + 1}},
+    {"user": "someone-else"},
+], ids=["wrong_crew", "wrong_pr", "wrong_producer"])
+def test_reconciler_never_adopts_another_requests_header(queue, gh, notices, decoy):
+    task_id = _enqueue(queue)
+    t0 = time.time()
+    _killed_after_intent(queue, gh, t0)
+    gh.reply(REPO, PR, _header(task_id, **decoy.get("body", {})),
+             user=decoy.get("user", gh.login), created_at=t0 + 1)
+    assert [o.action for o in _reconcile(queue, gh, t0 + 121)] == ["needs_human"]
+    assert "chatgpt_request_comment_id" not in queue.get_task(task_id).context
+    assert [k for _, k, _ in notices] == ["chatgpt_review_state_missing"]
+
+
+@pytest.mark.parametrize("row", [
+    {"body": {"base": "d" * 40}},
+    {"user": None},
+], ids=["wrong_base", "unreadable_producer"])
+def test_reconciler_treats_ambiguous_identity_as_unknown(queue, gh, notices, row):
+    task_id = _enqueue(queue)
+    t0 = time.time()
+    _killed_after_intent(queue, gh, t0)
+    gh.reply(REPO, PR, _header(task_id, **row.get("body", {})),
+             user=row.get("user", gh.login), created_at=t0 + 1)
+    assert [o.action for o in _reconcile(queue, gh, t0 + 121)] == ["needs_human"]
+    assert "chatgpt_request_comment_id" not in queue.get_task(task_id).context
+    assert [k for _, k, _ in notices] == ["chatgpt_review_request_identity_unknown"]
+
+
+def test_reconciler_refuses_a_marker_off_the_canonical_thread(queue, gh, notices):
+    task_id = _enqueue(queue)
+    t0 = time.time()
+    _killed_after_intent(queue, gh, t0)
+    queue.patch_context(task_id, {"chatgpt_request_pending_thread": {"repo": "owner/other",
+                                                                     "number": 9}})
+    gh.reply("owner/other", 9, _header(task_id), created_at=t0 + 1)
+    assert [o.action for o in _reconcile(queue, gh, t0 + 121)] == ["needs_human"]
+    assert [k for _, k, _ in notices] == ["chatgpt_review_request_identity_unknown"]
+
+
+# Post accepted, response lost (review of PR #1193, P1) ----------------------
+
+def _accepted_then_none(gh):
+    """GitHub stores the comment; the client sees no response."""
+    original = gh.post_comment
+
+    def post(repo, number, body):
+        original(repo, number, body)
+        return None
+    gh.post_comment = post
+
+
+def test_lost_post_response_is_read_back_and_its_reply_consumed(queue, gh, notices):
+    task_id = _enqueue(queue)
+    t0 = time.time()
+    _accepted_then_none(gh)
+    outcome = _dispatch(queue, gh, now=t0)
+    assert outcome.action == "dispatched"
+    request_id = gh.next_id
+    row = queue.get_task(task_id)
+    assert row.status == "in_progress"
+    assert row.context["chatgpt_request_comment_id"] == request_id
+    gh.reply(REPO, PR, _reply(task_id))
+    seen, submit = _submits()
+    assert [o.action for o in _reconcile(queue, gh, t0 + 1, submit)] == ["review_completed"]
+    assert [(tid, r.verdict) for tid, r in seen] == [(task_id, "request_changes")]
+    assert len(_requests(gh)) == 1  # no duplicate post
+    assert notices == []
+
+
+def test_lost_post_response_unreadable_thread_is_recovered_by_the_reconciler(queue, gh,
+                                                                            notices):
+    task_id = _enqueue(queue)
+    t0 = time.time()
+    _accepted_then_none(gh)
+    original_comments = gh.comments
+    reads = {"n": 0}
+
+    def comments(repo, number):
+        reads["n"] += 1
+        return None if reads["n"] == 2 else original_comments(repo, number)  # the readback
+    gh.comments = comments
+    outcome = _dispatch(queue, gh, now=t0)
+    assert outcome.action == "request_unconfirmed"
+    gh.comments = original_comments
+    request_id = gh.next_id
+    row = queue.get_task(task_id)
+    assert row.status == "in_progress"  # not ended needs_human
+    assert "chatgpt_request_comment_id" not in row.context
+    gh.reply(REPO, PR, _reply(task_id))
+
+    assert [o.action for o in _reconcile(queue, gh, t0 + 5)] == ["still_waiting"]
+    seen, submit = _submits()
+    assert [(o.action, o.detail) for o in _reconcile(queue, gh, t0 + 121, submit)] == [
+        ("review_completed", "request_changes")]
+    assert [(tid, r.findings) for tid, r in seen] == [(task_id, [FINDING])]
+    assert queue.get_task(task_id).context["chatgpt_request_comment_id"] == request_id
+    assert len(_requests(gh)) == 1  # no duplicate post
+    assert notices == []
+
+
+def test_post_that_never_landed_ends_only_after_the_grace(queue, gh, notices):
+    task_id = _enqueue(queue)
+    t0 = time.time()
+    attempts = []
+    gh.post_comment = lambda *a: attempts.append(a) and None
+    assert _dispatch(queue, gh, now=t0).action == "request_unconfirmed"
+    assert queue.get_task(task_id).status == "in_progress"
+    assert [o.action for o in _reconcile(queue, gh, t0 + 5)] == ["still_waiting"]
+    assert [o.action for o in _reconcile(queue, gh, t0 + 121)] == ["needs_human"]
+    assert len(attempts) == 1  # never retried blind
+    assert [k for _, k, _ in notices] == ["chatgpt_review_state_missing"]
