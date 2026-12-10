@@ -32,7 +32,7 @@ def failed_test(q, approved='review', *, refused=True):
 
 def fix_row(q, name='fix1', parent='review'):
     """A fix row the ordinary (unexhausted) cascade admitted, now claimed."""
-    q.enqueue(task(name, prev_task_id=parent))
+    q.enqueue(task(name, prev_task_id=parent, fix_round=1))
     assert q.dequeue(role='implementer').task_id == name
     return name
 
@@ -119,6 +119,47 @@ def test_merit_or_unknown_fix_failure_refuses(q, reason, kind):
     q.enqueue(task('root'))
     review(q, 'root')
     dispatcher_fail(q, fix_row(q), reason, kind)
+    denied(q, extra('xr1', 'fix1'), 'durable_refusal_required')
+
+
+@pytest.mark.parametrize('kind', ['timeout', 'transient'])
+def test_transient_max_retries_refuses_for_either_kind(q, kind):
+    # server.py writes this one reason for TIMEOUT as well as TRANSIENT.
+    q.enqueue(task('root'))
+    review(q, 'root')
+    dispatcher_fail(q, fix_row(q), 'transient_max_retries', kind)
+    denied(q, extra('xr1', 'fix1'), 'durable_refusal_required')
+
+
+def test_post_spawn_dispatcher_exception_refuses(q):
+    # The catch-all for the spawned-worker path: no proof the attempt ended.
+    q.enqueue(task('root'))
+    review(q, 'root')
+    dispatcher_fail(q, fix_row(q), 'dispatcher_exception', 'agent_failed')
+    denied(q, extra('xr1', 'fix1'), 'durable_refusal_required')
+
+
+def test_prelaunch_dispatch_exception_admits(q):
+    # Only written when no process was spawned (_recover_dispatch_exception).
+    q.enqueue(task('root'))
+    review(q, 'root')
+    dispatcher_fail(q, fix_row(q), 'dispatch_exception', 'agent_failed')
+    assert q.enqueue(extra('xr1', 'fix1')) == 'xr1'
+
+
+def test_root_implement_provider_limit_refuses(q):
+    q.enqueue(task('root'))
+    assert q.dequeue(role='implementer').task_id == 'root'
+    dispatcher_fail(q, 'root', 'provider_limit')
+    denied(q, extra('xr1', 'root'), 'durable_refusal_required')
+
+
+def test_fix_round_without_review_parent_refuses(q):
+    # fix_round alone (caller text) on a row that fixes no review/test.
+    q.enqueue(task('root'))
+    finish(q, 'root')
+    fix_row(q, parent='root')
+    dispatcher_fail(q, 'fix1', 'provider_limit')
     denied(q, extra('xr1', 'fix1'), 'durable_refusal_required')
 
 
