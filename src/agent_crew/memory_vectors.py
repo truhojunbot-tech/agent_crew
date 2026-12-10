@@ -434,7 +434,7 @@ class VectorAuthority:
         if denial or registry is None:
             yield denial or 'NO_SERVING_MODEL'
             return
-        with registry._lock:
+        with pin.condition, registry._lock:
             with self._authority_lock:
                 if pin.closing or pin.revoked or pin.fd is None:
                     denial = 'not_serving_owner'
@@ -516,7 +516,10 @@ class VectorAuthority:
                 stats['retained_rows'], stats['retained_bytes'] = count()
                 db.commit()
         except sqlite3.OperationalError:
-            stats['status'] = 'LOCKED'
+            # Only acknowledged commits contribute mutations. A failed COMMIT
+            # can also have an uncertain outcome; do not publish retained totals.
+            stats.update(status='LOCKED', staged=0, staged_vectors=0, expired_purged=0,
+                         retained_rows=None, retained_bytes=None)
         return stats
 
     def backfill_vectors(self, *, limit=None, batch_size=32, worker_run_id=None, **kwargs):
@@ -688,21 +691,15 @@ class VectorAuthority:
                     self._commit_vectors(db)  # no registry/condition/cache mutex across I/O
                     stats['materialized_unpublished'] = len(pending)
                     self._after_materialize()
-                    denial = self._denial(pin, snapshot)
-                    registry = registry_for(self.embedder)
-                    if denial or registry is None:
-                        stats.update(status='fenced_after_commit', fenced=len(pending))
-                        self._after_fence()
-                        return stats
-                    with registry._lock:
-                        # No filesystem/SQLite operations under this lock.
-                        if self.serving_model() != model or id(self.embedder) != snapshot[0]:
-                            stats.update(status='fenced_after_commit', fenced=len(pending))
-                            return stats
-                        with self._authority_lock:
+                    with self._publication_guard(pin, snapshot) as denial:
+                        if not denial:
                             self._admission = self._admission.union(identity for identity, _ in pending)
                             if pending:
                                 self._publication += 1
+                    if denial:
+                        stats.update(status='fenced_after_commit', fenced=len(pending))
+                        self._after_fence()
+                        return stats
                     stats.update(admitted=len(pending), materialized_unpublished=0)
                     self._after_admission()
                     try:

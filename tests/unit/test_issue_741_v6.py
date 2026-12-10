@@ -800,3 +800,109 @@ def test_f11_admission_does_not_accumulate_deleted_row_history(tmp_path):
         assert not s._admission
     finally:
         s.close()
+
+
+def test_postcommit_close_wins_publication_and_restart(tmp_path, monkeypatch):
+    s = store(tmp_path/'m.db')
+    seed(s)
+    assert s.backfill_vectors()['staged'] == 2
+    materialized, checked, resume, closing = [threading.Event() for _ in range(4)]
+    s._after_materialize = materialized.set
+    original = s._denial
+    def denial(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if materialized.is_set() and not checked.is_set() and result is None:
+            checked.set()
+            assert resume.wait(3)
+        return result
+    monkeypatch.setattr(s, '_denial', denial)
+    # close() notifies through Condition.wait only after setting closing.
+    wait = s._lease.condition.wait
+    def closing_wait(*args, **kwargs):
+        closing.set()
+        return wait(*args, **kwargs)
+    monkeypatch.setattr(s._lease.condition, 'wait', closing_wait)
+    results = []
+    ingest = threading.Thread(target=lambda: results.append(s.ingest_vectors()))
+    ingest.start()
+    assert checked.wait(3)
+    closer = threading.Thread(target=s.close)
+    closer.start()
+    try:
+        assert closing.wait(3)
+        contender = ServingLease(s.path)
+        assert not contender.valid()
+        contender.close()
+        assert closer.is_alive()
+    finally:
+        resume.set()
+        ingest.join(3)
+        closer.join(3)
+    assert not ingest.is_alive() and not closer.is_alive()
+    assert results[0]['status'] == 'fenced_after_commit'
+    assert results[0]['admitted'] == 0 and not s._admission
+    with sqlite3.connect(s.path) as db:
+        assert db.execute('SELECT count(*) FROM adr001_vec_staging').fetchone()[0] == 2
+    restarted = store(s.path)
+    try:
+        assert restarted.vector_coverage()['covered'] == 0
+        assert restarted.ingest_vectors()['admitted'] == 2
+        assert restarted.vector_coverage()['finished']
+    finally:
+        restarted.close()
+
+
+@pytest.mark.parametrize('purge', [False, True])
+@pytest.mark.parametrize('uncertain', [False, True])
+def test_stage_commit_failure_does_not_report_mutations(tmp_path, monkeypatch, purge, uncertain):
+    s = store(tmp_path/'m.db', StorageRole.WORKER)
+    seed(s)
+    if purge:
+        s.staging_row_cap = 2
+        assert s.backfill_vectors()['staged'] == 2
+        with sqlite3.connect(s.path) as db:
+            db.execute('UPDATE adr001_vec_staging SET expires_at=0')
+    original = s._vector_db
+    class FailedCommit:
+        def __init__(self):
+            self.db = original()
+        def __getattr__(self, name):
+            return getattr(self.db, name)
+        def commit(self):
+            if uncertain:
+                self.db.commit()
+            raise sqlite3.OperationalError('injected commit failure')
+    monkeypatch.setattr(s, '_vector_db', lambda *args: FailedCommit())
+    result = s.backfill_vectors()
+    assert result['status'] == 'LOCKED'
+    assert result['staged'] == result['staged_vectors'] == result['expired_purged'] == 0
+    assert result['retained_rows'] is None and result['retained_bytes'] is None
+    with sqlite3.connect(s.path) as db:
+        rows, expired = db.execute('SELECT count(*),coalesce(sum(expires_at=0),0) '
+                                   'FROM adr001_vec_staging').fetchone()
+    assert rows == (2 if purge or uncertain else 0)
+    assert expired == (2 if purge and not uncertain else 0)
+
+
+def test_stage_failure_keeps_only_confirmed_prior_batches(tmp_path, monkeypatch):
+    s = store(tmp_path/'m.db', StorageRole.WORKER)
+    seed(s)
+    original = s._vector_db
+    commits = []
+    class SecondCommitFails:
+        def __init__(self):
+            self.db = original()
+        def __getattr__(self, name):
+            return getattr(self.db, name)
+        def commit(self):
+            commits.append(1)
+            if len(commits) == 2:
+                raise sqlite3.OperationalError('second batch commit busy')
+            self.db.commit()
+    monkeypatch.setattr(s, '_vector_db', lambda *args: SecondCommitFails())
+    result = s.backfill_vectors(batch_size=1)
+    assert result['status'] == 'LOCKED'
+    assert result['staged'] == result['staged_vectors'] == 1
+    assert result['retained_rows'] is None and result['retained_bytes'] is None
+    with sqlite3.connect(s.path) as db:
+        assert db.execute('SELECT count(*) FROM adr001_vec_staging').fetchone()[0] == 1

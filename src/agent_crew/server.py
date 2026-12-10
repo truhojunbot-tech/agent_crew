@@ -3238,18 +3238,19 @@ def create_app(
         _ranked_memory._record_fallback(marker)
         with _ranked_memory._vector_pin(time.perf_counter() + .001) as pin:
             vector_denial = _ranked_memory._denial(pin)
-        try:
-            rows = _ranked_memory.effective_rows(
-                list((response_state.get("head") or {}).get("records", [])), scope)
-        except sqlite3.Error:
-            rows = []
+        # The storage wrapper reserves time for a bounded effectiveness rejoin.
+        # Once the HTTP deadline expires, never start another SQLite operation.
+        snapshot = response_state.get('head_fallback')
+        rows, verification, standing_trimmed = (json.loads(snapshot) if snapshot is not None
+                                                else ([], 'unverified', 0))
         rendered = json.dumps(rows, sort_keys=True, ensure_ascii=False).encode()
         return {"head": rows, "middle": [], "mode": "fallback",
+                "head_verification": verification,
                 "vector_unavailable": vector_denial or response_state.get("vector_unavailable") or "VECTOR_BUDGET_EXCEEDED",
                 "vector_used": False,
                 "pending_vectors": response_state.get("pending", 0),
                 "latency_ms": 300.0, "trimmed_bytes": 0,
-                "standing_trimmed": (response_state.get("head") or {}).get("standing_trimmed", 0),
+                "standing_trimmed": standing_trimmed,
                 "model_id": _ranked_memory.model_id,
                 "head_hash": hashlib.sha256(rendered).hexdigest(),
                 "head_bytes": len(rendered), "superseded_served": 0}

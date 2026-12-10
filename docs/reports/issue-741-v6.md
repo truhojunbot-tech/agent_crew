@@ -49,3 +49,40 @@ The map below points to implemented boundaries and representative tests. The fix
 | F11 | `tests/unit/test_issue_741_v6.py:296` | test_f11_kill_restart_empty_admission_idempotent |
 
 Scope limits: no production backfill, deployment, paid/remote embedding fallback, Alfred consumer changes, or #743 vector/fusion acceptance. Ownership assumes cooperating local filesystem users. Clean close can wait for an active maintenance pin; it never force-unlocks or unlinks the persistent lock file. Previously persisted caches without staging are recomputed through the same bounded publication path before serving.
+
+Review correction (PR #1187, round 1): all three findings reproduced against
+`19ef0d9ea6a06a1c25cfbc1220184d0683667bd2` on 2026-12-10 before production edits.
+The new regression subset initially reported seven failures: postcommit close
+still admitted, failed/uncertain COMMIT reported positive mutations in four
+cases, and delayed authority-head fallback lost the head or lacked verification
+status in two cases.
+
+The final admission now uses the publication guard, including the lease condition,
+registry and exact binding/publication/admission snapshot. Closing wins coherently;
+no SQLite or filesystem operation runs under that final fence. The barrier test
+proves a contender still loses until the ingest pin drains, the staged source
+survives, and a fresh owner can replay and normally admit it.
+
+Retrieval reserves the last 25 ms of its existing 295 ms inner budget for a bounded
+head effectiveness rejoin. Immutable serialized snapshots cross the storage/HTTP
+timeout seam. A late or unavailable rejoin returns an explicitly unverified empty
+head; the HTTP timeout starts no further SQLite work. Validation shares the existing
+four-slot bound and has a deadline-limited SQLite busy timeout and progress handler.
+Storage and actual HTTP-route fixtures cover retained owner principles, superseded
+head exclusion, outer HTTP timeout, and discarded late validation.
+
+Staging failure reports zero confirmed mutations for the failed batch and unknown
+retained totals, including uncertain COMMIT outcomes. A separate fixture verifies
+that confirmed prior batches remain counted. Insert/purge rollback and uncertain
+commit database contents are checked directly.
+
+Correction validation: **104 passed, 15 skipped in 81.05 seconds**:
+
+```bash
+python3 -m pytest -q tests/unit/test_issue_1032_budget_retry.py tests/unit/test_issue_741_v6.py tests/unit/test_memory_readpath.py tests/unit/test_issue_671_a2_memory.py tests/unit/test_memory_startup_migration.py -rs
+```
+
+Fourteen skips require an explicitly supplied live ADR-001 database. One skip is
+the optional real-ONNX test because `onnx` is not installed in this interpreter.
+The deterministic runtime fixtures, HTTP routes and F11 crash windows passed.
+full suite: not run here (coordinator/CI verifies pre-merge).

@@ -294,13 +294,16 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
             self.vector_schema_ms = (time.perf_counter() - vector_schema_started)*1000
         self._revision_columns = True
 
-    def effective_rows(self, rows: list[dict], scope: MemoryScope) -> list[dict]:
+    def effective_rows(self, rows: list[dict], scope: MemoryScope, *, deadline=None) -> list[dict]:
         """Rejoin selected rowids immediately before rendering a response."""
         if not rows:
             return []
         clause, params = _scope_sql(scope)
         ids = [row["rowid"] for row in rows]
-        with closing(sqlite3.connect(self.path, timeout=.05)) as db:
+        remaining = .05 if deadline is None else max(0, deadline - time.perf_counter())
+        with closing(sqlite3.connect(self.path, timeout=min(.05, remaining))) as db:
+            if deadline is not None:
+                db.set_progress_handler(lambda: int(time.perf_counter() >= deadline), 100)
             effective = {row[0] for row in db.execute(
                 "SELECT m.rowid FROM adr001_memory m WHERE m.rowid IN (" +
                 ",".join("?" for _ in ids) + ") AND " + clause +
@@ -508,6 +511,38 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
                 self._local.reason = denial
                 return lexical, False
 
+    def _timeout_head(self, scope, state, deadline):
+        """Rejoin an immutable head within the original response deadline.
+
+        Use a bounded slot because even opening SQLite can block. Only this
+        caller publishes the completed bytes; late validation is discarded.
+        """
+        snapshot = state.get('head_snapshot')
+        if snapshot is None or time.perf_counter() >= deadline:
+            return [], 'unverified', 0
+        finished, output = threading.Event(), []
+        if not self._retrieve_slot.acquire(blocking=False):
+            return [], 'unverified', 0
+        def validate():
+            try:
+                head = json.loads(snapshot)
+                rows = self.effective_rows(head['records'], scope, deadline=deadline)
+                rendered = json.dumps((rows, 'verified', head['standing_trimmed']),
+                                      sort_keys=True, ensure_ascii=False).encode()
+                if time.perf_counter() < deadline:
+                    output.append(rendered)
+            except Exception:
+                logger.debug('timeout head could not be verified', exc_info=True)
+            finally:
+                self._retrieve_slot.release()
+                finished.set()
+        threading.Thread(target=validate, daemon=True).start()
+        if (finished.wait(max(0, deadline-time.perf_counter())) and output
+                and time.perf_counter() < deadline):
+            state['head_fallback'] = output[0]
+            return json.loads(output[0])
+        return [], 'unverified', 0
+
     def retrieve_ranked(self, scope: MemoryScope, query: str, role: str,
                         k: int, byte_budget: int, *, fallback_marker=None, response_state=None):
         # Isolate all blocking SQLite/native work; late results never mutate the response.
@@ -516,13 +551,15 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
         started = time.perf_counter()
         marker = fallback_marker or threading.Event()
         completed = threading.Event()
-        output, state = [], {}
+        output = []
+        state = response_state if response_state is not None else {}
+        deadline = started + .295
         entered = self._retrieve_slot.acquire(blocking=False)
         if entered:
             def work():
                 try:
                     output.append(self._retrieve_ranked_once(scope, query, role, k, byte_budget,
-                        LATENCY_BUDGET_SECONDS, retry_allowed=False, fallback_marker=marker,
+                        max(0, deadline-time.perf_counter()), retry_allowed=False, fallback_marker=marker,
                         response_state=state))
                 except Exception:
                     logger.exception('ranked response assembly failed')
@@ -530,17 +567,24 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
                     self._retrieve_slot.release()
                     completed.set()
             threading.Thread(target=work, daemon=True).start()
-        if entered and completed.wait(max(0, .295 - (time.perf_counter()-started))) and output:
+        if entered and completed.wait(max(0, .270 - (time.perf_counter()-started))) and output:
             result = output[0]
+            # Preserve an already rejoined normal head if the outer HTTP task
+            # loses its scheduling race after this wrapper has completed.
+            state['head_fallback'] = json.dumps(
+                (result['head'], 'verified', result['standing_trimmed']),
+                sort_keys=True, ensure_ascii=False).encode()
         else:
             self._record_fallback(marker)
             with self._vector_pin(time.perf_counter()+.001) as pin:
                 reason = self._denial(pin) or state.get('vector_unavailable') or 'VECTOR_BUDGET_EXCEEDED'
-            empty = b'[]'
-            result = dict(head=[],middle=[],mode='fallback',vector_used=False,
+            rows, verification, standing_trimmed = self._timeout_head(scope, state, deadline)
+            rendered = json.dumps(rows, sort_keys=True, ensure_ascii=False).encode()
+            result = dict(head=rows,middle=[],mode='fallback',vector_used=False,
+                          head_verification=verification,
                           vector_unavailable=reason,pending_vectors=state.get('pending',0),
-                          trimmed_bytes=0,standing_trimmed=0,model_id=self.model_id,
-                          head_hash=hashlib.sha256(empty).hexdigest(),head_bytes=2,superseded_served=0)
+                          trimmed_bytes=0,standing_trimmed=standing_trimmed,model_id=self.model_id,
+                          head_hash=hashlib.sha256(rendered).hexdigest(),head_bytes=len(rendered),superseded_served=0)
         result['latency_ms'] = (time.perf_counter()-started)*1000
         result['attempt_latency_ms'] = result['latency_ms']
         if response_state is not None:
@@ -596,7 +640,9 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
         budget_ms = budget_seconds * 1000
         head = self.render_head(scope.project, scope.fleet)
         if response_state is not None:
-            response_state["head"] = head
+            # Immutable handoff: render-time filtering below must never mutate it.
+            response_state['head_snapshot'] = json.dumps(head, sort_keys=True,
+                                                         ensure_ascii=False).encode()
         candidates = []
         pending = 0
         try:
