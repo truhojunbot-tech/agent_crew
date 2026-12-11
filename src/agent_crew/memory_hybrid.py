@@ -425,7 +425,7 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
         terms = re.findall(r"[\w]+", query)
         bm25 = {}
         if ids and terms:
-            with closing(sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, timeout=.05)) as db:
+            with closing(sqlite3.connect(Path(self.path).resolve().as_uri() + "?mode=ro", uri=True, timeout=.05)) as db:
                 expression = " OR ".join('"' + term + '"' for term in terms)
                 expression, weight = self._rank_expression(db, candidates, query, terms, expression)
                 scored = [(score, rowid) for rowid, score in db.execute(

@@ -459,9 +459,11 @@ class VectorAuthority:
         db.row_factory = sqlite3.Row
         return db
 
-    def _universe(self, db, rowids=None):
+    def _universe(self, db, rowids=None, *, rowids_only=False):
         from .memory_hybrid import vector_universe_where_sql
-        sql = ('SELECT m.rowid,m.layer,m.key,m.scope,m.value,f.body FROM adr001_memory m '
+        # Admission retention needs identities, not full-corpus payloads.
+        projection = 'm.rowid' if rowids_only else 'm.rowid,m.layer,m.key,m.scope,m.value,f.body'
+        sql = ('SELECT ' + projection + ' FROM adr001_memory m '
                'JOIN adr001_fts f ON f.rowid=m.rowid WHERE ' + vector_universe_where_sql())
         params = []
         if rowids is not None:
@@ -631,7 +633,7 @@ class VectorAuthority:
                     staged = db.execute('SELECT * FROM adr001_vec_staging WHERE contract_id=? '
                                         'AND expires_at>? ORDER BY staged_at LIMIT ?',
                                         (model.contract_id, time.time(), batch_size)).fetchall()
-                    live_rowids = {r['rowid'] for r in self._universe(db)}
+                    live_rowids = {r['rowid'] for r in self._universe(db, rowids_only=True)}
                     db.execute('BEGIN IMMEDIATE')
                     pending, consumed, rejected = [], [], []
                     def reject(item):

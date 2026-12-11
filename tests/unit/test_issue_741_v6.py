@@ -906,3 +906,69 @@ def test_stage_failure_keeps_only_confirmed_prior_batches(tmp_path, monkeypatch)
     assert result['retained_rows'] is None and result['retained_bytes'] is None
     with sqlite3.connect(s.path) as db:
         assert db.execute('SELECT count(*) FROM adr001_vec_staging').fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("delimiter", ["#", pytest.param("?", marks=pytest.mark.skipif(
+    os.name != "posix", reason="question mark filename requires POSIX"))])
+@pytest.mark.parametrize("adapter", [False, True])
+def test_lexical_delimiter_path_is_readonly(tmp_path, monkeypatch, delimiter, adapter):
+    path = tmp_path / ("memory" + delimiter + "scope.db")
+    s = store(path)
+    try:
+        seed(s)
+        with sqlite3.connect(path) as db:
+            candidates = s._candidates(db, MemoryScope(project="p"), "needle")
+        reader = object.__new__(HybridMemoryStorage) if adapter else s
+        reader.path = str(path)
+        connect = sqlite3.connect
+        checked = []
+
+        def checked_connect(*args, **kwargs):
+            db = connect(*args, **kwargs)
+            if kwargs.get("uri"):
+                try:
+                    with pytest.raises(sqlite3.OperationalError, match="readonly"):
+                        db.execute("CREATE TABLE forbidden_write (value)")
+                    checked.append(True)
+                except BaseException:
+                    db.close()
+                    raise
+            return db
+
+        monkeypatch.setattr(sqlite3, "connect", checked_connect)
+        ranked, _ = reader._rank_middle(candidates, "needle")
+        assert {r["key"] for r in ranked} == {"lexical", "semantic"}
+        assert ranked[0]["key"] == "lexical"
+        assert checked
+        assert not (tmp_path / "memory").exists()
+    finally:
+        s.close()
+
+
+def test_ingest_live_universe_projects_only_rowids(tmp_path, monkeypatch):
+    s = store(tmp_path / "memory.db")
+    try:
+        seed(s)
+        s.put(MemoryRecord("checkpoint", "excluded", {"text": "noise"},
+                           MemoryScope(project="p")))
+        assert s.backfill_vectors()["status"] == "OK"
+        statements = []
+        original = s._vector_db
+
+        def traced(*args, **kwargs):
+            db = original(*args, **kwargs)
+            db.set_trace_callback(statements.append)
+            return db
+
+        monkeypatch.setattr(s, "_vector_db", traced)
+        assert s.ingest_vectors()["admitted"] == 2
+        scans = [sql for sql in statements
+                 if sql.startswith("SELECT m.rowid") and "JOIN adr001_fts f" in sql
+                 and "m.rowid IN (" not in sql and "WHERE m.layer=" not in sql]
+        assert len(scans) == 1
+        assert scans[0].split(" FROM ", 1)[0] == "SELECT m.rowid"
+        with original() as db:
+            assert {r["rowid"] for r in s._universe(db, rowids_only=True)} == {
+                r["rowid"] for r in s._universe(db)}
+    finally:
+        s.close()
