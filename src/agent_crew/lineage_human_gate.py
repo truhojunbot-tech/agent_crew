@@ -15,6 +15,12 @@ import time
 from agent_crew.risk_tier import risk_declaration
 
 
+# Missing producer proof disqualifies extra-round authority, but ordinary
+# manual/legacy fixes and retries do not claim that authority. In contrast,
+# contradictions of an immutable producer edge must always fail closed.
+_UNKNOWN_FIX_PRODUCER = "durable_refusal_required:unknown_fix_producer"
+
+
 class LineageHumanGateError(Exception):
     code = "LINEAGE_HUMAN_GATE"
 
@@ -48,7 +54,8 @@ def active_implement_sibling(conn, *, project, pr_number, task_context, task_id,
         parsed = _project_rows(conn, project)
     parsed = _producer_bound_rows(conn, parsed)
     by_id = {row["task_id"]: (row, context) for row, context, _, _ in parsed}
-    errors = {row["task_id"]: error for row, _, _, error in parsed if error}
+    errors = {row["task_id"]: error for row, _, _, error in parsed
+              if error and error != _UNKNOWN_FIX_PRODUCER}
 
     def identity(context):
         finding = context.get("prev_task_id")
@@ -234,7 +241,7 @@ def _producer_bound_rows(conn, parsed, receipt_rows=None):
             if receipts.get(node) == "cascade":
                 match = re.fullmatch(r"fix-(.+)-r([1-9][0-9]*)", node)
                 if match is None:
-                    error = "durable_refusal_required:unknown_fix_producer"
+                    error = _UNKNOWN_FIX_PRODUCER
                 else:
                     cascade_parent, round_text = match.groups()
                     if parent is not None and parent != cascade_parent:
@@ -246,7 +253,7 @@ def _producer_bound_rows(conn, parsed, receipt_rows=None):
                     ctx["fix_round"] = round_no
             if (not evidence and receipts.get(node) != "cascade"
                     and ctx.get("prev_task_id") and "fix_round" in ctx):
-                error = "durable_refusal_required:unknown_fix_producer"
+                error = _UNKNOWN_FIX_PRODUCER
             if parent:
                 if ctx.get("prev_task_id") != parent:
                     error = "durable_refusal_required:fix_parent_mismatch"
@@ -355,7 +362,12 @@ def _resolved_chain(parsed, seeds, *, validate_cycles=True):
                 active.add(node)
                 stack.append((node, True))
                 stack.extend((link, False) for link in edges[node])
-    error = next((errors[node] for node in sorted(selected) if errors[node]), None)
+    # Missing proof is deferred for ordinary chains; never let it mask a
+    # contradictory producer or malformed edge elsewhere in the component.
+    error = next((errors[node] for node in sorted(selected)
+                  if errors[node] and errors[node] != _UNKNOWN_FIX_PRODUCER), None)
+    if error is None and any(errors[node] == _UNKNOWN_FIX_PRODUCER for node in selected):
+        error = _UNKNOWN_FIX_PRODUCER
     if missing:
         error = "unresolved_lineage_reference"
     return [pair for node, pair in rows.items() if node in selected], error
@@ -619,7 +631,8 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     rows, chain_error = _resolved_chain(parsed, seeds)
     if chain_error == "cyclic_lineage":
         return deny(chain_error)
-    if chain_error and chain_error.startswith("durable_refusal_required"):
+    if (chain_error and chain_error != _UNKNOWN_FIX_PRODUCER
+            and chain_error.startswith("durable_refusal_required")):
         return deny(chain_error)
     # An absent direct reference is not evidence of an independent chain.
     # Preserve conservative legacy handling when nothing was resolved, but
@@ -637,7 +650,8 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         rows, fallback_error = _resolved_chain(
             parsed, fallback_ids, validate_cycles=False)
         chain_error = chain_error or fallback_error
-    if chain_error and chain_error.startswith("durable_refusal_required"):
+    if (chain_error and chain_error != _UNKNOWN_FIX_PRODUCER
+            and chain_error.startswith("durable_refusal_required")):
         return deny(chain_error)
     # Only persisted ancestry and the destination PR participate in conflicts
     # and finding uniqueness. Never expand through another PR's issue anchor.

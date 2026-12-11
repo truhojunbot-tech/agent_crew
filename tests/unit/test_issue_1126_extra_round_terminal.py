@@ -230,6 +230,32 @@ def test_labelled_row_after_request_changes_without_cascade_refuses(q):
     denied(q, extra('xr1', 'fix1'), 'durable_refusal_required')
 
 
+def test_ordinary_manual_fix_chain_does_not_claim_extra_round_authority(q):
+    fixable(q)
+    labelled_fix_row(q)
+    # Ordinary review/test admission does not require cascade producer proof.
+    review(q, 'fix1', 'manual-review', verdict='approve')
+    test_id = failed_test(q, 'manual-review', refused=False)
+    # The same unknown producer still cannot authorize an extra round once
+    # the script-test cap has actually refused the successor.
+    refuse(q, test_id)
+    denied(q, extra('unproven-extra', test_id), 'durable_refusal_required')
+    denied(q, task('ungranted-fix', prev_task_id=test_id), 'durable_refusal_required')
+    assert admissions(q) == []
+
+
+def test_unknown_producer_does_not_mask_contradictory_producer(q):
+    fixable(q)
+    # Sort before the real producer so missing proof cannot hide its error.
+    labelled_fix_row(q, name='aaa-legacy')
+    finish(q, 'aaa-legacy')
+    fix_id = fix_row(q)
+    q.patch_context(fix_id, {'fix_round': 2})
+    denied(q, task('ordinary-successor', prev_task_id=fix_id),
+           'durable_refusal_required:fix_round_mismatch')
+    assert admissions(q) == []
+
+
 def test_patched_fix_labels_are_not_proof(q):
     q.enqueue(task('root'))
     review(q, 'root')
