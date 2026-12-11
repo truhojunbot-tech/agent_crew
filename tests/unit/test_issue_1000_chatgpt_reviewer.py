@@ -36,6 +36,7 @@ class FakeGh:
         self.threads: dict[tuple[str, int], list[dict]] = {}
         self.posted: list[tuple[str, int, str]] = []
         self.next_id = 100
+        self.login = "truhojunbot-tech"
         self.pull_body = "## Tests\nfull suite: 5120 passed, 3 failed (main: 5118 passed, 3 failed)\n"
 
     def pull(self, repo, number):
@@ -48,18 +49,22 @@ class FakeGh:
     def comments(self, repo, number):
         return list(self.threads.get((repo, number), []))
 
+    def viewer_login(self):
+        return self.login
+
     def post_comment(self, repo, number, body):
         self.next_id += 1
         self.posted.append((repo, number, body))
-        row = {"id": self.next_id, "body": body, "created_at": _iso(time.time()),
+        row = {"id": self.next_id, "body": body, "created_at": _iso(time.time()), "user": self.login,
                "html_url": f"https://github.com/{repo}/issues/{number}#c{self.next_id}"}
         self.threads.setdefault((repo, number), []).append(row)
         return row
 
-    def reply(self, repo, number, body, created_at=None):
+    def reply(self, repo, number, body, created_at=None, user="truhojunbot-tech"):
+        # ChatGPT posts under the crew's own login (estate#1).
         self.next_id += 1
         self.threads.setdefault((repo, number), []).append({
-            "id": self.next_id, "body": body,
+            "id": self.next_id, "body": body, "user": user,
             "created_at": _iso(time.time() if created_at is None else created_at)})
 
 

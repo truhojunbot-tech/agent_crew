@@ -74,6 +74,11 @@ DEFAULT_DISPATCH_GRACE_SECONDS = 120.0
 _SHA_RE = re.compile(r"[0-9a-fA-F]{40}")
 _INTAKE_RE = re.compile(r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9]\d*)")
 _HEADER_RE = re.compile(r"\[CHATGPT\]\[CREW-REVIEW\] task=(\S+) sha=(\S+)")
+#: The first line :func:`build_request_comment` writes (#1010 adoption):
+#: crew, task, PR, sha and base -- every field is part of the identity.
+_REQUEST_HEADER_RE = re.compile(
+    r"\[REVIEW REQUEST\]\[crew:([^\]]*)\] task=(\S+) pr=#(\d+) "
+    r"sha=([0-9a-fA-F]{40}) base=(\S*)")
 _VERDICT_RE = re.compile(r"VERDICT: (approve|request_changes)")
 #: A line is a verdict line only when the word is followed by a colon, so prose
 #: such as "Verdict covers this exact SHA" is review text, not a 2nd verdict (#1016).
@@ -141,10 +146,11 @@ def request_thread(repo: str, pr_number: int) -> tuple[Optional[tuple[str, int]]
 # ---------------------------------------------------------------------------
 
 class GhClient:
-    """The four ``gh api`` calls this backend makes; ``None`` = unavailable."""
+    """The ``gh api`` calls this backend makes; ``None`` = unavailable."""
 
     def __init__(self, timeout: float = 30.0) -> None:
         self.timeout = timeout
+        self._login: Optional[str] = None
 
     def _api(self, args: List[str], stdin: Optional[str] = None) -> Optional[str]:
         try:
@@ -174,13 +180,20 @@ class GhClient:
     def comments(self, repo: str, number: int) -> Optional[list[dict]]:
         out = self._api(["--paginate", f"repos/{_github._repo_slug(repo)}/issues/{number}/comments",
                          "--jq", ".[] | {id: .id, body: .body, html_url: .html_url, "
-                         "created_at: .created_at}"])
+                         "created_at: .created_at, user: .user.login}"])
         if out is None:
             return None
         try:
             return [json.loads(line) for line in out.splitlines() if line.strip()]
         except ValueError:
             return None
+
+    def viewer_login(self) -> Optional[str]:
+        """The login this crew posts its requests as (#1010 request producer)."""
+        if self._login is None:
+            out = (self._api(["user", "--jq", ".login"]) or "").strip()
+            self._login = out or None
+        return self._login
 
     def post_comment(self, repo: str, number: int, body: str) -> Optional[dict]:
         out = self._api(["-X", "POST", f"repos/{_github._repo_slug(repo)}/issues/{number}/comments",
@@ -308,6 +321,8 @@ class ChatGPTOutcome:
     task_id: str = ""
     #: dispatch: "dispatched" | "no_task" | "carrier_refused" | "self_review"
     #:   | "admission_refused" | "github_unavailable" | "needs_human"
+    #:   | "request_adopted" | "request_intent_locked" | "request_state_unrecorded"
+    #:   | "request_unconfirmed" (#1010)
     #: reconcile: "review_completed" | "still_waiting" | "needs_human" | "timed_out"
     action: str = ""
     detail: str = ""
@@ -489,12 +504,97 @@ def dispatch_chatgpt_review(
             retry_on_sqlite_lock(queue.requeue, task.task_id, reason="attribution_unrecorded")
             return ChatGPTOutcome(task.task_id, "attribution_unrecorded", str(exc)[:200])
         return _end(queue, task, "failed", "attribution_unrecorded", str(exc)[:200])
+    # #1010: a request for this task and sha may already be on the thread (a
+    # recover, or a requeue after a post whose state write was lost). Adopt it;
+    # a second request on the same sha is what the incident posted.
+    producer = gh.viewer_login()
+    existing_thread = gh.comments(thread_repo, thread_number) if producer else None
+    if existing_thread is None:
+        # Cannot tell whether a request is already there: post nothing.
+        retry_on_sqlite_lock(queue.patch_context, task.task_id, {"push_not_before": now + 60})
+        retry_on_sqlite_lock(queue.requeue, task.task_id, reason="request_thread_unreadable")
+        return ChatGPTOutcome(task.task_id, "github_unavailable",
+                              ("request thread read failed" if producer
+                               else "request producer login unreadable") + "; retry in 60s")
+    identity = RequestIdentity(project=task.project or "", task_id=task.task_id,
+                               pr_number=pr_number, sha=sha, base_sha=base_sha,
+                               producer=str(producer))
+    existing, unknown = _find_request(existing_thread, identity)
+    if unknown:
+        # Ours by every field but one: neither adopted nor posted over.
+        return _end(queue, task, "needs_human", "chatgpt_review_request_identity_unknown",
+                    unknown)
+    if existing is not None:
+        requested_at = _created_epoch(existing) or now
+        retry_on_sqlite_lock(queue.patch_context, task.task_id, {
+            **_request_state(thread_repo, thread_number, existing, requested_at, base_sha,
+                             task, task_repo, producer=identity.producer),
+            "chatgpt_request_adopted_at": now})
+        retry_on_sqlite_lock(queue.set_push_at, task.task_id, ts=now,
+                             pane_id=f"chatgpt:{existing['id']}")
+        url = existing.get("html_url") or f"comment {existing['id']}"
+        logger.info("chatgpt_review: %s adopted its existing request %s", task.task_id, url)
+        return ChatGPTOutcome(task.task_id, "request_adopted", url)
+    # #1010: an intent marker for this sha means an earlier post may have been
+    # accepted with its response lost and not be visible yet. The marker is
+    # kept and only the reconcile path bound to its identity decides: found,
+    # it is adopted; otherwise the row waits through the grace and ends typed.
+    # A second post on the same sha is never sent.
+    context = task.context if isinstance(task.context, dict) else {}
+    if context.get("chatgpt_request_pending_sha") == sha:
+        adopted, hold, unknown = _adopt_pending_request(queue, task, context, pr_number, sha,
+                                                        gh, now)
+        if unknown:
+            return _end(queue, task, "needs_human", "chatgpt_review_request_identity_unknown",
+                        unknown)
+        if adopted is not None:
+            retry_on_sqlite_lock(queue.set_push_at, task.task_id, ts=now,
+                                 pane_id=f"chatgpt:{adopted['chatgpt_request_comment_id']}")
+            url = (adopted.get("chatgpt_request_url")
+                   or f"comment {adopted['chatgpt_request_comment_id']}")
+            logger.info("chatgpt_review: %s adopted its pending request %s", task.task_id, url)
+            return ChatGPTOutcome(task.task_id, "request_adopted", url)
+        detail = (f"request intent pending since {context.get('chatgpt_request_pending_at')} "
+                  f"on this sha; {hold or 'request not on the thread yet'}; not re-posted")
+        logger.warning("chatgpt_review: %s request unconfirmed — %s", task.task_id, detail)
+        return ChatGPTOutcome(task.task_id, "request_unconfirmed", detail)
+    # #1010: the intent is committed before the post, so a request whose state
+    # write is lost afterwards can still be found by the reconciler. No intent
+    # recorded, nothing posted.
+    try:
+        retry_on_sqlite_lock(queue.patch_context, task.task_id, {
+            "chatgpt_request_pending_at": now,
+            "chatgpt_request_pending_sha": sha,
+            "chatgpt_request_pending_thread": {"repo": _github._repo_slug(thread_repo),
+                                               "number": thread_number},
+            "chatgpt_request_pending_base": base_sha,
+            "chatgpt_request_pending_producer": identity.producer,
+        })
+    except Exception as exc:
+        logger.exception("chatgpt_review: request intent unrecorded for %s", task.task_id)
+        if is_sqlite_locked_error(exc):
+            retry_on_sqlite_lock(queue.requeue, task.task_id, reason="request_intent_locked")
+            return ChatGPTOutcome(task.task_id, "request_intent_locked", str(exc)[:200])
+        return _end(queue, task, "failed", "chatgpt_review_request_intent_failed",
+                    str(exc)[:200])
     posted = gh.post_comment(thread_repo, thread_number, body)
     if posted is None:
-        # The post may still have landed (a timeout after GitHub accepted it),
-        # so a blind re-post could leave two requests. A human decides.
-        return _end(queue, task, "needs_human", "chatgpt_review_request_failed",
-                    f"could not post the review request on {thread_repo}#{thread_number}")
+        # #1010: GitHub may have accepted the post and lost only the response.
+        # Read it back by its exact identity; a blind re-post could leave two
+        # requests. Not found yet, the row keeps its intent marker and the
+        # reconciler looks again past the dispatch grace before it declares
+        # the request absent.
+        readback = gh.comments(thread_repo, thread_number)
+        found, unknown = ((None, "thread read unavailable") if readback is None
+                          else _find_request(readback, identity, not_before=now))
+        if found is None:
+            detail = (f"post response lost on {thread_repo}#{thread_number}; "
+                      f"{unknown or 'request not on the thread yet'}")
+            logger.warning("chatgpt_review: %s request unconfirmed — %s", task.task_id, detail)
+            return ChatGPTOutcome(task.task_id, "request_unconfirmed", detail)
+        logger.info("chatgpt_review: %s post response lost; read back comment=%s",
+                    task.task_id, found["id"])
+        posted = found
     # #1010: the row was visible to the reconciler while the post was in
     # flight. If something ended it meanwhile, patching would write request
     # state onto an ended row; the posted request is reported, not adopted.
@@ -506,18 +606,107 @@ def dispatch_chatgpt_review(
                        current.status if current else "missing", posted["id"], url)
         _notice(queue, task.task_id, "chatgpt_review_request_orphaned", url)
         return ChatGPTOutcome(task.task_id, "request_orphaned", url)
-    retry_on_sqlite_lock(queue.patch_context, task.task_id, {
-        "chatgpt_thread": {"repo": _github._repo_slug(thread_repo), "number": thread_number},
-        "chatgpt_request_comment_id": int(posted["id"]),
-        "chatgpt_request_url": posted.get("html_url") or "",
-        "chatgpt_requested_at": now,
-        "chatgpt_base_sha": base_sha,
-        **({} if (task.context or {}).get("repo") else {"repo": task_repo}),
-    })
-    retry_on_sqlite_lock(queue.set_push_at, task.task_id, ts=now, pane_id=f"chatgpt:{posted['id']}")
+    try:
+        retry_on_sqlite_lock(queue.patch_context, task.task_id, _request_state(
+            thread_repo, thread_number, posted, now, base_sha, task, task_repo,
+            producer=identity.producer))
+    except Exception as exc:
+        # The request is posted; ending or requeueing would lose or repeat it.
+        # The reconciler finds it through the intent marker (#1010).
+        logger.exception("chatgpt_review: %s request state unrecorded after post comment=%s",
+                         task.task_id, posted["id"])
+        return ChatGPTOutcome(task.task_id, "request_state_unrecorded", str(exc)[:200])
+    try:
+        retry_on_sqlite_lock(queue.set_push_at, task.task_id, ts=now,
+                             pane_id=f"chatgpt:{posted['id']}")
+    except Exception:
+        logger.exception("chatgpt_review: set_push_at failed for %s", task.task_id)
     logger.info("chatgpt_review: requested %s on %s#%s comment=%s", task.task_id,
                 thread_repo, thread_number, posted["id"])
     return ChatGPTOutcome(task.task_id, "dispatched", posted.get("html_url") or "")
+
+
+#: GitHub's ``created_at`` has whole-second precision and its clock is not
+#: ours, so "posted at or after the intent marker" allows this much slack.
+_MARKER_SKEW_S = 5.0
+
+
+@dataclass(frozen=True)
+class RequestIdentity:
+    """Everything a ``[REVIEW REQUEST]`` comment must match to be this task's
+    request (#1010): the crew, task, PR, sha and base its header names, and
+    the login that posted it."""
+    project: str
+    task_id: str
+    pr_number: int
+    sha: str
+    base_sha: str
+    producer: str
+
+
+def _author(row: dict) -> Optional[str]:
+    user = row.get("user")
+    if isinstance(user, dict):
+        user = user.get("login")
+    return user if isinstance(user, str) and user else None
+
+
+def _find_request(comments: list, identity: RequestIdentity,
+                  not_before: Optional[float] = None) -> tuple[Optional[dict], str]:
+    """This task's request on ``comments`` (#1010): ``(row, "")`` adoptable,
+    ``(None, "")`` absent, ``(None, reason)`` UNKNOWN.
+
+    Only the request header counts: a comment quoting the task id in prose is
+    never a request. A header naming another crew, PR, task or sha is another
+    request, and so is one posted by another login (a copied header); none of
+    them stands in for this one. A header that is ours in every field but the
+    base, or whose author cannot be read, is UNKNOWN: it is neither adopted nor
+    posted over. The earliest match is taken so replies to it and to any later
+    duplicate both count.
+
+    ⛔The producer is the crew's own login, which ChatGPT shares (estate#1). A
+      header copied by ChatGPT itself with every field intact is
+      indistinguishable from ours; this is a limit, as in :func:`parse_reply`.
+    """
+    found: Optional[dict] = None
+    for row in comments:
+        if not isinstance(row, dict) or not isinstance(row.get("id"), int):
+            continue
+        header = _REQUEST_HEADER_RE.fullmatch(_first_line(row))
+        if header is None:
+            continue
+        crew, task_id, pr, sha, base = header.groups()
+        if (crew != identity.project or task_id != identity.task_id
+                or int(pr) != identity.pr_number or sha.lower() != identity.sha.lower()):
+            continue
+        if not_before is not None:
+            created = _created_epoch(row)
+            if created is None or created < not_before - _MARKER_SKEW_S:
+                continue
+        link = row.get("html_url") or f"comment {row['id']}"
+        author = _author(row)
+        if author is None:
+            return None, f"request {link} has no readable author"
+        if author != identity.producer:
+            continue
+        if base.lower() != identity.base_sha.lower():
+            return None, f"request {link} names base {base}, expected {identity.base_sha}"
+        if found is None or row["id"] < found["id"]:
+            found = row
+    return found, ""
+
+
+def _request_state(thread_repo: str, thread_number: int, row: dict, requested_at: float,
+                   base_sha: str, task: TaskRequest, task_repo: str, *, producer: str) -> dict:
+    return {
+        "chatgpt_request_producer": producer,
+        "chatgpt_thread": {"repo": _github._repo_slug(thread_repo), "number": thread_number},
+        "chatgpt_request_comment_id": int(row["id"]),
+        "chatgpt_request_url": row.get("html_url") or "",
+        "chatgpt_requested_at": requested_at,
+        "chatgpt_base_sha": base_sha,
+        **({} if (task.context or {}).get("repo") or not task_repo else {"repo": task_repo}),
+    }
 
 
 def _created_epoch(row: dict) -> Optional[float]:
@@ -550,6 +739,20 @@ def reconcile_chatgpt_review(
         # fresh row has no thread/comment yet. The dispatcher records them
         # once the post returns; only a row past the grace is really missing.
         return ChatGPTOutcome(task.task_id, "still_waiting", "dispatch in progress")
+    if (pr_number is not None and not isinstance(request_id, int)
+            and context.get("chatgpt_request_pending_sha") == sha):
+        # #1010: the request was about to be posted but its state never
+        # landed. Look for it by its header; found, it is this row's request.
+        adopted, hold, unknown = _adopt_pending_request(queue, task, context, pr_number, sha,
+                                                        gh, now)
+        if unknown:
+            return _end(queue, task, "needs_human", "chatgpt_review_request_identity_unknown",
+                        unknown)
+        if adopted is None and hold:
+            return ChatGPTOutcome(task.task_id, "still_waiting", hold)
+        if adopted is not None:
+            context = {**context, **adopted}
+            thread, request_id = context["chatgpt_thread"], context["chatgpt_request_comment_id"]
     if (not isinstance(thread, dict) or not thread.get("repo") or not thread.get("number")
             or not isinstance(request_id, int) or pr_number is None):
         return _end(queue, task, "needs_human", "chatgpt_review_state_missing",
@@ -620,6 +823,61 @@ def reconcile_chatgpt_review(
                     f"no accepted reply within {int(timeout_seconds())}s"
                     + (f" ({hold})" if hold else ""))
     return ChatGPTOutcome(task.task_id, "still_waiting", hold)
+
+
+def _adopt_pending_request(
+    queue: TaskQueue, task: TaskRequest, context: dict, pr_number: int, sha: str,
+    gh: GhClient, now: float,
+) -> tuple[Optional[dict], str, str]:
+    """``(state, "", "")`` once the request named by the intent marker is
+    found and recorded; ``(None, hold, "")`` when the thread cannot be read;
+    ``(None, "", unknown)`` when the marker or a candidate cannot be bound to
+    this task (UNKNOWN, never adopted); ``(None, "", "")`` when there is no
+    such request (the caller ends the row as before)."""
+    from agent_crew.claude_cloud import _resolve_task_repo
+    pending_thread = context.get("chatgpt_request_pending_thread") or {}
+    try:
+        pending_at = float(context.get("chatgpt_request_pending_at"))
+    except (TypeError, ValueError):
+        return None, "", ""
+    if (not isinstance(pending_thread, dict) or not pending_thread.get("repo")
+            or not isinstance(pending_thread.get("number"), int)):
+        return None, "", ""
+    thread_repo, thread_number = str(pending_thread["repo"]), int(pending_thread["number"])
+    base_sha = context.get("chatgpt_request_pending_base")
+    producer = context.get("chatgpt_request_pending_producer")
+    if (not isinstance(base_sha, str) or not _SHA_RE.fullmatch(base_sha)
+            or not isinstance(producer, str) or not producer):
+        return None, "", "request intent marker records no base/producer"
+    # The marker's thread must still be the canonical request thread.
+    task_repo = str(context.get("repo") or _resolve_task_repo(task, None, None) or "")
+    canonical, _ = request_thread(task_repo, pr_number) if task_repo else (None, "")
+    if (canonical is None or _github._repo_slug(canonical[0]) != _github._repo_slug(thread_repo)
+            or canonical[1] != thread_number):
+        return None, "", (f"request intent thread {thread_repo}#{thread_number} is not the "
+                          f"canonical request thread {canonical}")
+    comments = gh.comments(thread_repo, thread_number)
+    if comments is None:
+        return None, "thread read unavailable", ""
+    identity = RequestIdentity(project=task.project or "", task_id=task.task_id,
+                               pr_number=pr_number, sha=sha, base_sha=base_sha,
+                               producer=producer)
+    row, unknown = _find_request(comments, identity, not_before=pending_at)
+    if row is None:
+        return None, "", unknown
+    state = {
+        "chatgpt_thread": {"repo": thread_repo, "number": thread_number},
+        "chatgpt_request_comment_id": int(row["id"]),
+        "chatgpt_request_url": row.get("html_url") or "",
+        "chatgpt_requested_at": pending_at,
+        "chatgpt_base_sha": base_sha,
+        "chatgpt_request_producer": producer,
+        "chatgpt_request_adopted_at": now,
+    }
+    retry_on_sqlite_lock(queue.patch_context, task.task_id, state)
+    logger.info("chatgpt_review: %s adopted request comment=%s via its intent marker",
+                task.task_id, row["id"])
+    return state, "", ""
 
 
 def _complete_with_reply(
