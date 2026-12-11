@@ -34,23 +34,31 @@ class LineageSiblingActiveError(LineageHumanGateError):
         super().__init__(survivor, f"sibling_active:{survivor}", survivor)
 
 
-def active_implement_sibling(conn, *, project, pr_number, task_context, task_id):
+def active_implement_sibling(conn, *, project, pr_number, task_context, task_id,
+                             parsed=None):
     """Identify siblings using explicit edges, never shared issue metadata.
 
     Called under the queue writer lock. A PR match is independently sufficient;
     without it, both the root and the review/test finding must match.
+
+    #1194: ``parsed`` is :func:`_project_rows` for the same project, already
+    read; it is walked in the ``ORDER BY created_at, task_id`` this query used.
     """
-    rows = conn.execute(
-        "SELECT task_id, task_type, status, pr_number, context FROM tasks "
-        "WHERE project=? ORDER BY created_at, task_id", (project,),
-    ).fetchall()
     by_id = {}
-    for row in rows:
-        try:
-            context = json.loads(row["context"])
-        except (TypeError, ValueError):
-            context = {}
-        by_id[row["task_id"]] = (row, context if isinstance(context, dict) else {})
+    if parsed is not None:
+        for row, context, _, _ in sorted(parsed, key=lambda entry: _sqlite_desc_key(entry[0])):
+            by_id[row["task_id"]] = (row, context)
+    else:
+        rows = conn.execute(
+            "SELECT task_id, task_type, status, pr_number, context FROM tasks "
+            "WHERE project=? ORDER BY created_at, task_id", (project,),
+        ).fetchall()
+        for row in rows:
+            try:
+                context = json.loads(row["context"])
+            except (TypeError, ValueError):
+                context = {}
+            by_id[row["task_id"]] = (row, context if isinstance(context, dict) else {})
 
     def identity(context):
         finding = context.get("prev_task_id")
@@ -142,10 +150,30 @@ def _project_rows(conn, project):
     Each entry is (row, ctx, links, link_error). Only the columns the gate
     reads: `SELECT *` also loaded error_info under the enqueue write lock.
     """
+    return refresh_project_rows(conn, project, None)
+
+
+def refresh_project_rows(conn, project, previous):
+    """:func:`_project_rows`, reusing ``previous`` for every unchanged context.
+
+    #1194: admission reads the rows once before the write lock. When another
+    connection committed in between, the locked re-read still has to see every
+    row, but a context whose stored text is byte-for-byte the one already
+    parsed is not parsed again: same text, same dict.
+
+    The rows are fetched before any is parsed: outside a transaction the
+    statement's SHARED lock then covers the SQL read only, never the JSON
+    work (review c7615047344 of PR #1200).
+    """
+    known = {entry[0]["task_id"]: entry for entry in previous or ()}
     parsed = []
     for row in conn.execute(
             "SELECT task_id, task_type, status, verdict, created_at, pr_number, "
-            "receipt_id, context FROM tasks WHERE project=?", (project,)):
+            "receipt_id, context FROM tasks WHERE project=?", (project,)).fetchall():
+        old = known.get(row["task_id"])
+        if old is not None and old[0]["context"] == row["context"]:
+            parsed.append((row, *old[1:]))
+            continue
         try:
             ctx = json.loads(row["context"])
         except (TypeError, ValueError):
@@ -290,8 +318,16 @@ def _legacy_lineage_end_refusal(conn, row, context):
 
 
 def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
-                             task_context, task_id, verified_owner=False):
-    """Check and record admission under the task writer's BEGIN IMMEDIATE."""
+                             task_context, task_id, verified_owner=False,
+                             parsed=None, record=True):
+    """Check and record admission under the task writer's BEGIN IMMEDIATE.
+
+    #1194: ``parsed`` is :func:`_project_rows` already read for ``project``.
+    With ``record=False`` nothing is written: a refusal still raises, and an
+    admitted extra round is returned for :func:`record_lineage_extra_round`,
+    so the decision can be taken before the write lock and only its one row
+    written under it.
+    """
     if verified_owner:
         return
     issue = issue_number if type(issue_number) is int and issue_number > 0 else None
@@ -314,7 +350,8 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
 
     # Shared anchors retain issue-wide owner authority only. They are not
     # evidence that separate PRs share an extra-round budget or issue identity.
-    parsed = _project_rows(conn, project)
+    if parsed is None:
+        parsed = _project_rows(conn, project)
     candidates = sorted(parsed, key=lambda entry: _sqlite_desc_key(entry[0]),
                         reverse=True)
     prs, issues = {pr} - {None}, {issue} - {None}
@@ -566,13 +603,22 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         reason = _technical_refusal(ctx)
         if reason:
             return deny(reason)
+    admission = (root, {
+        **grant, "finding": finding, "root_task_id": root,
+        "review_task_id": review_id, "admitted_task_id": task_id,
+        "project": project,
+    })
+    if not record:
+        return admission
+    record_lineage_extra_round(conn, admission)
+
+
+def record_lineage_extra_round(conn, admission):
+    """Write the admission event :func:`admit_lineage_extra_round` decided."""
+    root, fields = admission
     conn.execute(
         "INSERT INTO task_exec_events (task_id, event, at, fields) VALUES (?, ?, ?, ?)",
-        (root, "lineage_extra_round_admitted", time.time(), json.dumps({
-            **grant, "finding": finding, "root_task_id": root,
-            "review_task_id": review_id, "admitted_task_id": task_id,
-            "project": project,
-        })),
+        (root, "lineage_extra_round_admitted", time.time(), json.dumps(fields)),
     )
 
 
