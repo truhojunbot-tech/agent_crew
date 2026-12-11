@@ -152,7 +152,12 @@ def test_large_project_reads_tasks_once_without_select_star(db):
     assert sum('FROM tokenomics_shadow_receipts' in s for s in selects) == 1
 
 
-def test_read_stays_inside_the_enqueue_write_transaction(q, monkeypatch):
+def test_read_is_fenced_by_data_version_before_the_write_lock(q, monkeypatch):
+    """Round 2 (#1194) moved the read out of BEGIN IMMEDIATE. Review
+    c7615047344 then took it out of any transaction: a read transaction held
+    through the lineage work blocks other writers' COMMIT in rollback-journal
+    mode. Consistency is a data_version fence around the reads instead, and
+    the locked path reuses them only when data_version is still the same."""
     exhausted(q)
     statements = []
     connect = TaskQueue._connect
@@ -164,11 +169,14 @@ def test_read_stays_inside_the_enqueue_write_transaction(q, monkeypatch):
 
     monkeypatch.setattr(TaskQueue, '_connect', traced)
     assert q.enqueue(extra('extra1')) == 'extra1'
-    begin = statements.index('BEGIN IMMEDIATE')
     read = next(i for i, s in enumerate(statements) if 'FROM tasks WHERE project' in s)
-    commit = next(i for i, s in enumerate(statements) if i > read and s.strip().upper() == 'COMMIT')
-    assert begin < read < commit
-    assert not any(s.strip().upper() in ('COMMIT', 'ROLLBACK') for s in statements[begin:read])
+    lock = statements.index('BEGIN IMMEDIATE', read)
+    assert 'PRAGMA data_version' in statements[:read]
+    assert 'PRAGMA data_version' in statements[read:lock]
+    assert statements[lock + 1:].count('PRAGMA data_version') >= 1
+    assert not any('FROM tasks WHERE project' in s for s in statements[lock:])
+    fence = max(i for i in range(read) if statements[i] == 'PRAGMA data_version')
+    assert not any(s.strip().upper().startswith('BEGIN') for s in statements[fence:lock])
 
 
 def test_sqlite_desc_key_matches_order_by(db):
