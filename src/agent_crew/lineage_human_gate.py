@@ -260,12 +260,22 @@ def _producer_bound_rows(conn, parsed, receipt_rows=None):
         if node in roots or (row["task_type"] == "implement"
                              and receipts.get(node) == "cascade"):
             ancestor, seen = node, set()
+            ancestor_error = None
             while ancestor in by_id and ancestor not in seen:
                 seen.add(ancestor)
-                parent = by_id[ancestor][1].get("prev_task_id")
+                ancestor_ctx = by_id[ancestor][1]
+                _, ancestor_error = _lineage_links(ancestor_ctx)
+                if ancestor_error:
+                    break
+                parent = ancestor_ctx.get("prev_task_id")
                 if not parent:
                     break
                 ancestor = parent
+            if ancestor_error:
+                # Keep producer edges and row-local errors for component
+                # resolution; an invalid reference is never a root or a key.
+                result.append((row, ctx, links, error or ancestor_error))
+                continue
             if ancestor not in by_id or parent or (node in roots and roots[node] != ancestor):
                 error = "durable_refusal_required:fix_root_mismatch"
             for key in _LINK_KEYS:
