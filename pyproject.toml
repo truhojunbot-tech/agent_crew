@@ -14,7 +14,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-memory-hybrid = ["numpy", "onnxruntime", "tokenizers"]
+memory-hybrid = ["numpy", "onnxruntime", "onnx", "tokenizers"]
 
 [project.scripts]
 crew = "agent_crew.cli:crew"

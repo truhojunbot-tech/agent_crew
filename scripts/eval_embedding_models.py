@@ -21,8 +21,10 @@ from pathlib import Path
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from agent_crew.memory_hybrid import HybridMemoryStorage
+from agent_crew.memory_hybrid import HybridMemoryStorage, OnnxMiniLMEmbedder, StorageRole
 from agent_crew.memory_runtime import MemoryScope
+from agent_crew.memory_vectors import vector_targets_for_row, usable_vector
+from contextlib import closing
 
 EVAL_SHA256 = "0bdb218d0c8e6ba3da8202c19201fee52a9605664ebe3ea4fb1d5de92de4ac61"
 EVAL_PATH = Path.home() / "alfred/instances/Quota/eval/adr001_eval_set_20261009.json"
@@ -84,7 +86,9 @@ def choose_model(rows: list[dict]) -> dict | None:
     lexical = next((r for r in rows if r["model_id"] == "lexical_only"), None)
     if lexical is None:
         return None
-    eligible = [r for r in rows if r.get("p95_retrieve_ms") is not None
+    eligible = [r for r in rows if not r.get("scoring_refused") and r.get("producer_contract_id")
+                and r.get("owner_hits") is not None and r.get("task_hits") is not None
+                and r.get("p95_retrieve_ms") is not None
                 and r["p95_retrieve_ms"] <= 300
                 and r["owner_hits"] > lexical["owner_hits"]
                 and r["task_hits"] > lexical["task_hits"]
@@ -94,75 +98,6 @@ def choose_model(rows: list[dict]) -> dict | None:
     return max(eligible, key=lambda r: (
         r["owner_hits"] + r["task_hits"], r["task_hits"], r["owner_hits"],
         -r["p95_retrieve_ms"], -r["model_size_bytes"]))
-
-
-class EvalOnnxEmbedder:
-    """CPU ONNX mean pooling with A2's callable/model_id contract."""
-
-    def __init__(self, model_path: Path, tokenizer_path: Path, model_id: str,
-                 query_texts: set[str]):
-        import onnxruntime as ort
-        from tokenizers import Tokenizer
-
-        options = ort.SessionOptions()
-        options.intra_op_num_threads = 8
-        options.inter_op_num_threads = 1
-        self.session = ort.InferenceSession(str(model_path), sess_options=options,
-                                            providers=["CPUExecutionProvider"])
-        self.tokenizer = Tokenizer.from_file(str(tokenizer_path))
-        self.model_id = model_id
-        self.query_texts = query_texts
-        self.timings_ms: list[float] = []
-
-    def __call__(self, text: str):
-        import numpy as np
-
-        started = time.perf_counter()
-        if self.model_id == "intfloat/multilingual-e5-small":
-            text = ("query: " if text in self.query_texts else "passage: ") + text
-        encoded = self.tokenizer.encode(text)
-        ids = np.asarray([encoded.ids[:256]], dtype=np.int64)
-        mask = np.ones_like(ids)
-        segments = np.zeros_like(ids)
-        feeds = {meta.name: (mask if "mask" in meta.name else
-                             segments if "token_type" in meta.name else ids)
-                 for meta in self.session.get_inputs()}
-        output = self.session.run(None, feeds)[0]
-        if output.ndim == 3:
-            vector = (output * mask[:, :, None]).sum(axis=1) / mask.sum(axis=1)[:, None]
-        elif output.ndim == 2:
-            vector = output
-        else:
-            raise ValueError(f"unexpected ONNX output shape {output.shape}")
-        vector = vector[0].astype(np.float32)
-        self.timings_ms.append((time.perf_counter() - started) * 1000)
-        return vector
-
-    def embed_many(self, texts: list[str]):
-        """Batch corpus passages for the offline warmup, without retrieval timing."""
-        import numpy as np
-
-        if self.model_id == "intfloat/multilingual-e5-small":
-            texts = ["passage: " + text for text in texts]
-        encoded = [self.tokenizer.encode(text).ids[:256] for text in texts]
-        width = max(map(len, encoded))
-        ids = np.zeros((len(encoded), width), dtype=np.int64)
-        mask = np.zeros_like(ids)
-        for index, tokens in enumerate(encoded):
-            ids[index, :len(tokens)] = tokens
-            mask[index, :len(tokens)] = 1
-        segments = np.zeros_like(ids)
-        feeds = {meta.name: (mask if "mask" in meta.name else
-                             segments if "token_type" in meta.name else ids)
-                 for meta in self.session.get_inputs()}
-        output = self.session.run(None, feeds)[0]
-        if output.ndim == 3:
-            vectors = (output * mask[:, :, None]).sum(axis=1) / mask.sum(axis=1)[:, None]
-        elif output.ndim == 2:
-            vectors = output
-        else:
-            raise ValueError(f"unexpected ONNX output shape {output.shape}")
-        return vectors.astype(np.float32)
 
 
 def download_model(model_id: str, cache_dir: Path, query_texts: set[str]):
@@ -194,7 +129,7 @@ def download_model(model_id: str, cache_dir: Path, query_texts: set[str]):
     external = model.parent / "model.onnx_data"
     if external.is_file():
         size += external.stat().st_size
-    return EvalOnnxEmbedder(model, tokenizer, model_id, query_texts), size
+    return OnnxMiniLMEmbedder(model, tokenizer, model_id), size
 
 
 def count_available_keys(source: Path, cases: list[dict]) -> int:
@@ -237,76 +172,83 @@ def resolve_expected_keys(source: Path, case: dict) -> list[str]:
     return sorted(keys)
 
 
-def preembed_vectors(db_path: Path, embedder, model_id: str, batch_size: int = 128) -> dict:
-    """Populate every copied row before scoring; no retrieval deadline applies."""
-    with sqlite3.connect(db_path) as db:
-        rows = db.execute("SELECT m.rowid, f.body, v.model_id, v.content_sha "
-                          "FROM adr001_memory m JOIN adr001_fts f ON f.rowid=m.rowid "
-                          "LEFT JOIN adr001_vec v ON v.rowid=m.rowid ORDER BY m.rowid").fetchall()
-        total = len(rows)
+def preembed_vectors(db_path, embedder, model_id, batch_size=32, *, storage=None):
+    owned = storage is None
+    storage = storage or HybridMemoryStorage(str(db_path), embedder=embedder, role=StorageRole.SERVING)
+    try:
         if embedder is None:
-            return {"embedded": 0, "total": total}
-        missing = [(rowid, body, hashlib.sha256(body.encode()).hexdigest())
-                   for rowid, body, stored_model, stored_sha in rows
-                   if stored_model != model_id or
-                   stored_sha != hashlib.sha256(body.encode()).hexdigest()]
-        # Length buckets avoid padding short passages to a long neighbor.
-        missing.sort(key=lambda row: len(row[1]))
-        for offset in range(0, len(missing), batch_size):
-            batch = missing[offset:offset + batch_size]
-            texts = [body for _, body, _ in batch]
-            vectors = (embedder.embed_many(texts) if hasattr(embedder, "embed_many")
-                       else [embedder(text) for text in texts])
-            if len(vectors) != len(batch):
-                raise ValueError("embedder returned incomplete corpus batch")
-            values = []
-            for (rowid, _, digest), vector in zip(batch, vectors):
-                packed = array("f", vector)
-                if not packed or not all(math.isfinite(value) for value in packed):
-                    raise ValueError(f"invalid embedding for rowid={rowid}")
-                values.append((rowid, model_id, digest, packed.tobytes()))
-            db.executemany("INSERT INTO adr001_vec(rowid,model_id,content_sha,vec) "
-                           "VALUES(?,?,?,?) ON CONFLICT(rowid) DO UPDATE SET "
-                           "model_id=excluded.model_id,content_sha=excluded.content_sha,"
-                           "vec=excluded.vec", values)
-            db.commit()
-        embedded = db.execute("SELECT count(*) FROM adr001_vec WHERE model_id=?",
-                              (model_id,)).fetchone()[0]
-        if embedded != total:
-            raise ValueError(f"vector coverage incomplete: {embedded}/{total}")
-    return {"embedded": embedded, "total": total}
+            return {'embedded': 0, 'total': 0}
+        model = storage.serving_model()
+        with closing(storage._vector_db()) as db:
+            for row in storage._universe(db):
+                for table, text, digest in vector_targets_for_row(row['layer'],row['value'],row['body'],model):
+                    cached = db.execute(f'SELECT * FROM {table} WHERE rowid=?',(row['rowid'],)).fetchone()
+                    if (cached and cached['producer_contract_id'] == model.contract_id
+                        and cached['content_sha'] == digest and not usable_vector(cached,model,digest)):
+                        raise ValueError('current-contract corrupt vector refuses certification')
+        staged = storage.backfill_vectors(batch_size=batch_size)
+        if staged['status'] != 'OK':
+            raise ValueError('staging refused: ' + staged['status'])
+        while True:
+            result = storage.ingest_vectors(batch_size=batch_size)
+            if result['status'] != 'OK':
+                raise ValueError('publication refused: ' + result['status'])
+            if not result['admitted']:
+                break
+        coverage = storage.vector_coverage()
+        if not coverage['finished']:
+            raise ValueError('coverage certification refused')
+        return dict(coverage, embedded=coverage['covered'])
+    finally:
+        if owned:
+            storage.close()
 
 
 def score_model(source: Path, workdir: Path, model_id: str, data: dict,
                 cache_dir: Path, *, k: int, byte_budget: int,
                 resume: bool = False) -> dict:
     db_path = workdir / (model_id.replace("/", "_") + ".db")
+    if db_path.resolve() == source.resolve():
+        raise ValueError("evaluation requires an isolated copied database")
     if not resume or not db_path.exists():
         copy_database(source, db_path)
     cases = data["owner_cases"] + data["task_cases"]
     embedder, size = download_model(model_id, cache_dir,
                                     {case["query"] for case in cases})
-    storage = HybridMemoryStorage(str(db_path), embedder=embedder)
-    coverage = preembed_vectors(db_path, embedder, storage.model_id)
-    hits = {"owner_cases": 0, "task_cases": 0}
-    expected_by_case = {id(case): resolve_expected_keys(db_path, case)
-                        for case in cases}
-    latencies: list[float] = []
-    modes: dict[str, int] = {}
-    for group in ("owner_cases", "task_cases"):
-        for case in data[group]:
-            response = storage.retrieve_ranked(
-                MemoryScope(project=case["project"]), case["query"],
-                "eval", k, byte_budget)
-            hits[group] += int(score_hit(expected_by_case[id(case)], response))
-            latencies.append(response["latency_ms"])
-            modes[response["mode"]] = modes.get(response["mode"], 0) + 1
-    return {"model_id": model_id, "owner_hits": hits["owner_cases"],
-            "task_hits": hits["task_cases"], "p95_embed_ms":
-            p95(embedder.timings_ms) if embedder else None,
-            "p95_retrieve_ms": p95(latencies), "model_size_bytes": size,
-            "retrieval_modes": modes, "fallback_count": storage.fallback_count,
-            "vector_coverage": coverage}
+    storage = HybridMemoryStorage(str(db_path), embedder=embedder, role=StorageRole.SERVING)
+    try:
+        coverage = preembed_vectors(db_path, embedder, storage.model_id, storage=storage)
+        certification = storage._snapshot()
+        refused = model_id != "lexical_only" and model_id != storage.serving_model().model_id
+        hits = {"owner_cases": 0, "task_cases": 0}
+        expected_by_case = {id(case): resolve_expected_keys(db_path, case)
+                            for case in cases}
+        latencies: list[float] = []
+        modes: dict[str, int] = {}
+        for group in ("owner_cases", "task_cases"):
+            for case in data[group]:
+                response = storage.retrieve_ranked(
+                    MemoryScope(project=case["project"]), case["query"],
+                    "eval", k, byte_budget)
+                if model_id != 'lexical_only' and response['mode'] != 'hybrid' and response['middle']:
+                    refused = True
+                if model_id == 'lexical_only' or response['mode'] == 'hybrid':
+                    hits[group] += int(score_hit(expected_by_case[id(case)], response))
+                latencies.append(response["latency_ms"])
+                modes[response["mode"]] = modes.get(response["mode"], 0) + 1
+        if model_id != 'lexical_only':
+            with storage._vector_pin() as pin:
+                refused = refused or bool(storage._denial(pin, certification))
+            refused = refused or not storage.vector_coverage()['finished']
+        return {"scoring_refused": refused, "producer_contract_id": storage.serving_model().contract_id,
+                "model_id": model_id, "owner_hits": None if refused else hits["owner_cases"],
+                "task_hits": None if refused else hits["task_cases"], "p95_embed_ms":
+                p95(embedder.timings_ms) if embedder else None,
+                "p95_retrieve_ms": p95(latencies), "model_size_bytes": size,
+                "retrieval_modes": modes, "fallback_count": storage.fallback_count,
+                "vector_coverage": coverage}
+    finally:
+        storage.close()
 
 
 def main() -> None:
