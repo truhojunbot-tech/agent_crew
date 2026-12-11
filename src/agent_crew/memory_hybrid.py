@@ -620,6 +620,11 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
             try:
                 head = json.loads(snapshot)
                 rows = self.effective_rows(head['records'], scope, deadline=deadline)
+                # The rowid rejoin only drops genuinely superseded rows. What
+                # survives reads as verified only after A01's identity and
+                # family-uniqueness proof, under the same deadline.
+                if rows:
+                    self._rejoin_authority(rows, scope, deadline, threading.Event())
                 rendered = json.dumps((rows, 'verified', head['standing_trimmed']),
                                       sort_keys=True, ensure_ascii=False).encode()
                 if time.perf_counter() < deadline:
@@ -906,13 +911,22 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
                 "trimmed_bytes": trimmed, "standing_trimmed": head["standing_trimmed"],
                 "model_id": self.model_id, "head_hash": head["head_hash"],
                 "head_bytes": len(rendered_head), "superseded_served": 0}
-        def finalize(result):
+        def rejoin(result):
+            # SQLite and filesystem work; never called under the publication fence.
+            rows = {r['rowid']: r for r in result['middle']}
+            rows.update({r['rowid']: r for r in captured_middle})
+            captured = captured_head + list(rows.values())
+            # A fallback has already set the marker itself, so it no longer
+            # signals abandonment; the single deadline still bounds the proof.
+            cancel = (fallback_marker if fallback_marker is not None and result['mode'] != 'fallback'
+                      else threading.Event())
             try:
-                rows = {r['rowid']: r for r in result['middle']}
-                rows.update({r['rowid']: r for r in captured_middle})
-                receipt = self._rejoin_authority(captured_head + list(rows.values()), scope, deadline,
-                                                 fallback_marker or threading.Event())
+                return captured, self._rejoin_authority(captured, scope, deadline, cancel), None
             except Exception as exc:
+                return captured, None, exc
+
+        def finalize(result, captured, receipt, exc):
+            if exc is not None:
                 self._record_fallback(fallback_marker)
                 result.update(contract='v6', status='PARTIAL', reason=(
                     'deadline' if isinstance(exc, TimeoutError) else
@@ -920,13 +934,13 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
                     else str(exc) if str(exc) in {'NOT_EFFECTIVE', 'STALE_IDENTITY', 'OUT_OF_SCOPE'}
                     else 'REJOIN_FAILED'), as_of=None, omitted=[], standing_overflow=[],
                     middle=[], mode='fallback', vector_used=False)
-                if not isinstance(exc, TimeoutError) and result['head']:
+                # An incomplete rejoin, deadline included, proves no head row.
+                if result['head']:
                     result.update(head=[], head_verification='unverified')
                 if not result['head']:
                     result.update(head_bytes=0, head_hash='')
                 return result
             emitted_ids = {r['rowid'] for r in result['head'] + result['middle']}
-            captured = captured_head + list(rows.values())
             receipt['identities'] = [identity for row, identity in zip(captured, receipt['identities'])
                                      if row['rowid'] in emitted_ids]
             result.update(contract='v6', status='PARTIAL' if mode == 'fallback' else 'COMPLETE',
@@ -935,13 +949,18 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
             return result
 
         if mode == 'hybrid':
+            # Final rejoin first; the fence then only rechecks epoch, binding
+            # and admission in memory before publishing (v6 §4/6).
+            joined = rejoin(result)
+            if joined[2] is not None:
+                return finalize(result, *joined)
             with self._publication_guard(self._local.response_pin, self._local.snapshot) as denial:
                 if not denial:
-                    return finalize(result)
+                    return finalize(result, *joined)
             selected, trimmed = self._select_middle(self._local.lexical, head, scope, k, byte_budget)
             result.update(middle=selected, trimmed_bytes=trimmed, mode='lexical_only',
                           vector_used=False, vector_unavailable=denial)
-        return finalize(result)
+        return finalize(result, *rejoin(result))
 
 def memory_storage_from_env(path: str, *, embedder=_UNSET) -> MemoryStorage:
     if os.getenv("AGENT_CREW_MEMORY_BACKEND", "").strip().lower() == "hybrid":
