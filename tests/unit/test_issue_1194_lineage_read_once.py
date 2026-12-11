@@ -152,7 +152,10 @@ def test_large_project_reads_tasks_once_without_select_star(db):
     assert sum('FROM tokenomics_shadow_receipts' in s for s in selects) == 1
 
 
-def test_read_stays_inside_the_enqueue_write_transaction(q, monkeypatch):
+def test_read_is_one_consistent_transaction_before_the_write_lock(q, monkeypatch):
+    """Round 2 (#1194) moved the read out of BEGIN IMMEDIATE, not out of a
+    transaction: it runs in one read transaction, and the locked path reuses
+    it only when PRAGMA data_version shows no commit since."""
     exhausted(q)
     statements = []
     connect = TaskQueue._connect
@@ -164,11 +167,16 @@ def test_read_stays_inside_the_enqueue_write_transaction(q, monkeypatch):
 
     monkeypatch.setattr(TaskQueue, '_connect', traced)
     assert q.enqueue(extra('extra1')) == 'extra1'
-    begin = statements.index('BEGIN IMMEDIATE')
     read = next(i for i, s in enumerate(statements) if 'FROM tasks WHERE project' in s)
-    commit = next(i for i, s in enumerate(statements) if i > read and s.strip().upper() == 'COMMIT')
-    assert begin < read < commit
-    assert not any(s.strip().upper() in ('COMMIT', 'ROLLBACK') for s in statements[begin:read])
+    begin = max(i for i in range(read) if statements[i].strip().upper() == 'BEGIN')
+    end = next(i for i in range(read, len(statements))
+               if statements[i].strip().upper() in ('COMMIT', 'ROLLBACK'))
+    assert 'PRAGMA data_version' in statements[read:end]
+    lock = statements.index('BEGIN IMMEDIATE', end)
+    assert statements[lock + 1:].count('PRAGMA data_version') >= 1
+    assert not any('FROM tasks WHERE project' in s for s in statements[lock:])
+    assert not any(s.strip().upper() in ('COMMIT', 'ROLLBACK', 'BEGIN IMMEDIATE')
+                   for s in statements[begin + 1:read])
 
 
 def test_sqlite_desc_key_matches_order_by(db):
