@@ -303,3 +303,71 @@ def test_provider_limit_round_counts_toward_the_same_cap(q):
     dispatcher_fail(q, 'extra2', 'provider_limit')
     denied(q, extra('third', 'extra2', 'c333'), 'extra_rounds_exhausted')
     assert len(admissions(q)) == 2
+
+
+@pytest.mark.parametrize('via_review', [False, True])
+def test_extra_round_cross_root_patch_refuses_and_preserves_budget(q, via_review):
+    # Create independent B on the same PR before A exhausts its budget.
+    q.enqueue(task('root-b'))
+    review(q, 'root-b', 'review-b')
+    exhausted(q)
+    q.enqueue(extra('extra1'))
+    if via_review:
+        review(q, 'extra1', 'review2')
+        refuse(q, 'review2')
+        predecessor = 'review2'
+    else:
+        assert q.dequeue(role='implementer').task_id == 'extra1'
+        predecessor = 'extra1'
+    q.patch_context('extra1', {'prev_task_id': 'review-b'})
+    if not via_review:
+        dispatcher_fail(q, 'extra1', 'provider_limit')
+    denied(q, extra('redirected', predecessor, 'c222'), 'durable_refusal_required')
+    assert len(admissions(q)) == 1
+    assert admissions(q, 'root-b') == []
+    q.patch_context('extra1', {'prev_task_id': 'review'})
+    assert q.enqueue(extra('extra2', predecessor, 'c222')) == 'extra2'
+    assert len(admissions(q)) == 2
+
+
+@pytest.mark.parametrize('patch', [{'prev_task_id': 'review-b'}, {'fix_round': 2}])
+def test_cascade_mutation_in_ancestor_refuses(q, patch):
+    fixable(q)
+    review(q, 'root', 'review-b', fix_round_grant=1)
+    fix_id = fix_row(q)
+    review(q, fix_id, 'review2', fix_round=1, fix_round_grant=1)
+    refuse(q, 'review2')
+    q.patch_context(fix_id, patch)
+    denied(q, extra('redirected', 'review2'), 'durable_refusal_required')
+    assert admissions(q) == []
+
+
+@pytest.mark.parametrize('fields', [
+    {'root_task_id': 'other-root', 'review_task_id': 'review'},
+    {'root_task_id': 'root', 'review_task_id': 'other-review'},
+    {'root_task_id': 'root', 'review_task_id': 'review'},
+])
+def test_ambiguous_extra_round_events_refuse(q, fields):
+    exhausted(q)
+    q.enqueue(extra('extra1'))
+    assert q.dequeue(role='implementer').task_id == 'extra1'
+    dispatcher_fail(q, 'extra1', 'provider_limit')
+    q.record_exec_event('root', 'lineage_extra_round_admitted',
+                        admitted_task_id='extra1', **fields)
+    denied(q, extra('extra2', 'extra1', 'c222'), 'durable_refusal_required')
+
+
+@pytest.mark.parametrize('key', [
+    'lineage_root_id', 'lineage_root_task_id', 'root_task_id', 'parent_task_id',
+    'retry_of', 'fallback_of', 'fallback_from_task_id', 'original_task_id',
+])
+def test_extra_round_root_marker_patch_refuses(q, key):
+    q.enqueue(task('root-b'))
+    review(q, 'root-b', 'review-b')
+    exhausted(q)
+    q.enqueue(extra('extra1'))
+    assert q.dequeue(role='implementer').task_id == 'extra1'
+    dispatcher_fail(q, 'extra1', 'provider_limit')
+    q.patch_context('extra1', {key: 'root-b'})
+    denied(q, extra('extra2', 'extra1', 'c222'), 'durable_refusal_required')
+    assert len(admissions(q)) == 1
