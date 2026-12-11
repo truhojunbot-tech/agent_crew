@@ -44,21 +44,11 @@ def active_implement_sibling(conn, *, project, pr_number, task_context, task_id,
     #1194: ``parsed`` is :func:`_project_rows` for the same project, already
     read; it is walked in the ``ORDER BY created_at, task_id`` this query used.
     """
-    by_id = {}
-    if parsed is not None:
-        for row, context, _, _ in sorted(parsed, key=lambda entry: _sqlite_desc_key(entry[0])):
-            by_id[row["task_id"]] = (row, context)
-    else:
-        rows = conn.execute(
-            "SELECT task_id, task_type, status, pr_number, context FROM tasks "
-            "WHERE project=? ORDER BY created_at, task_id", (project,),
-        ).fetchall()
-        for row in rows:
-            try:
-                context = json.loads(row["context"])
-            except (TypeError, ValueError):
-                context = {}
-            by_id[row["task_id"]] = (row, context if isinstance(context, dict) else {})
+    if parsed is None:
+        parsed = _project_rows(conn, project)
+    parsed = _producer_bound_rows(conn, parsed)
+    by_id = {row["task_id"]: (row, context) for row, context, _, _ in parsed}
+    errors = {row["task_id"]: error for row, _, _, error in parsed if error}
 
     def identity(context):
         finding = context.get("prev_task_id")
@@ -80,6 +70,8 @@ def active_implement_sibling(conn, *, project, pr_number, task_context, task_id,
                 ancestor = by_id.get(root)
                 if ancestor is None:
                     return root, finding
+                if node in errors:
+                    raise LineageHumanGateError(node, errors[node])
                 current = ancestor[1]
                 continue
             parent = current.get("prev_task_id")
@@ -92,10 +84,12 @@ def active_implement_sibling(conn, *, project, pr_number, task_context, task_id,
             ancestor = by_id.get(parent)
             if ancestor is None:
                 return None
+            if node in errors:
+                raise LineageHumanGateError(node, errors[node])
             current = ancestor[1]
 
     incoming = identity(task_context)
-    for row, context in by_id.values():
+    for row, context in sorted(by_id.values(), key=lambda pair: _sqlite_desc_key(pair[0])):
         if (row["task_id"] == task_id or row["task_type"] != "implement"
                 or row["status"] not in (
                     "pending", "queued", "waiting_pool", "in_progress", "claimed")):
@@ -182,6 +176,107 @@ def refresh_project_rows(conn, project, previous):
             ctx = {}
         parsed.append((row, ctx, *_lineage_links(ctx)))
     return parsed
+
+
+def _lineage_receipts(conn, parsed):
+    """One batch supplies both first producer provenance and all owner states."""
+    return conn.execute(
+        "SELECT receipt_id, task_id, caller_provenance, "
+        "json_valid(human_gate_state) AS gate_valid, "
+        "decision='HUMAN_GATE' OR runtime_state IN ('HOLD', 'STOP', 'PARK') "
+        "OR CASE WHEN json_valid(human_gate_state) "
+        "THEN json_extract(human_gate_state, '$.state') IN ('PENDING', 'DENIED') END AS held "
+        "FROM authorization_receipts WHERE receipt_id IN (SELECT value FROM json_each(?)) "
+        "ORDER BY seq ASC",
+        (json.dumps([row["receipt_id"] for row, *_ in parsed
+                     if row["receipt_id"] is not None]),),
+    ).fetchall()
+
+
+def _producer_bound_rows(conn, parsed, receipt_rows=None):
+    """Bind every persisted fix edge before component/sibling/root resolution.
+
+    Keep errors on their rows so unrelated projects/components remain isolated.
+    Canonical links retain the original producer's component even when a patch
+    tries to detach it. No mutable context is repaired in storage.
+    """
+    if receipt_rows is None:
+        receipt_rows = _lineage_receipts(conn, parsed)
+    receipts = {}
+    for receipt in receipt_rows:
+        receipts.setdefault(receipt["task_id"], receipt["caller_provenance"])
+    events = {}
+    for event in conn.execute(
+        "SELECT task_id, fields FROM task_exec_events "
+        "WHERE event='lineage_extra_round_admitted' ORDER BY event_id"
+    ):
+        fields = json.loads(event["fields"])
+        events.setdefault(fields.get("admitted_task_id"), []).append(
+            (event["task_id"], fields))
+    bound, roots = [], {}
+    for row, ctx, links, error in parsed:
+        node = row["task_id"]
+        ctx, links = dict(ctx), set(links)
+        if row["task_type"] == "implement":
+            evidence = events.get(node, [])
+            parent = None
+            if evidence:
+                event_root, fields = evidence[0]
+                parent = fields.get("review_task_id")
+                root = fields.get("root_task_id")
+                if (len(evidence) != 1 or not isinstance(parent, str) or not parent
+                        or not isinstance(root, str) or not root or root != event_root):
+                    error = "durable_refusal_required:ambiguous_fix_producer"
+                    parent = None
+                else:
+                    roots[node] = root
+                    links.add(root)
+            if receipts.get(node) == "cascade":
+                match = re.fullmatch(r"fix-(.+)-r([1-9][0-9]*)", node)
+                if match is None:
+                    error = "durable_refusal_required:unknown_fix_producer"
+                else:
+                    cascade_parent, round_text = match.groups()
+                    if parent is not None and parent != cascade_parent:
+                        error = "durable_refusal_required:ambiguous_fix_producer"
+                    parent = cascade_parent
+                    round_no = int(round_text)
+                    if type(ctx.get("fix_round")) is not int or ctx["fix_round"] != round_no:
+                        error = "durable_refusal_required:fix_round_mismatch"
+                    ctx["fix_round"] = round_no
+            if (not evidence and receipts.get(node) != "cascade"
+                    and ctx.get("prev_task_id") and "fix_round" in ctx):
+                error = "durable_refusal_required:unknown_fix_producer"
+            if parent:
+                if ctx.get("prev_task_id") != parent:
+                    error = "durable_refusal_required:fix_parent_mismatch"
+                ctx["prev_task_id"] = parent
+                links.add(parent)
+        bound.append((row, ctx, links, error))
+    by_id = {r["task_id"]: (r, ctx) for r, ctx, _, _ in bound}
+    result = []
+    for row, ctx, links, error in bound:
+        node = row["task_id"]
+        if node in roots or (row["task_type"] == "implement"
+                             and receipts.get(node) == "cascade"):
+            ancestor, seen = node, set()
+            while ancestor in by_id and ancestor not in seen:
+                seen.add(ancestor)
+                parent = by_id[ancestor][1].get("prev_task_id")
+                if not parent:
+                    break
+                ancestor = parent
+            if ancestor not in by_id or parent or (node in roots and roots[node] != ancestor):
+                error = "durable_refusal_required:fix_root_mismatch"
+            for key in _LINK_KEYS:
+                if key in ctx and (not isinstance(ctx[key], str) or ctx[key] not in seen):
+                    error = "durable_refusal_required:fix_root_mismatch"
+            # Root aliases are consistency checks, never an alternate root walk.
+            for key in ("lineage_root_id", "lineage_root_task_id", "root_task_id"):
+                if key in ctx:
+                    ctx[key] = ancestor
+        result.append((row, ctx, links, error))
+    return result
 
 
 def _sqlite_desc_key(row):
@@ -386,16 +481,20 @@ def _fix_lineage_row(conn, by_id, row, context):
     fix_round = context.get("fix_round")
     fixed = by_id.get(context.get("prev_task_id"))
     if (isinstance(fix_round, int) and not isinstance(fix_round, bool) and fix_round >= 1
-            and fixed is not None and _fix_parent_outcome(fixed[0])
+            and fixed is not None and _fix_parent_outcome(conn.execute(
+                "SELECT task_type, status, verdict, findings, error_info FROM tasks "
+                "WHERE task_id=?", (fixed[0]["task_id"],)).fetchone())
             and _cascade_admitted(conn, row, fixed[0]["task_id"], fix_round)):
         return True
     return conn.execute(
         "SELECT 1 FROM task_exec_events WHERE event='lineage_extra_round_admitted' "
-        "AND json_extract(fields, '$.admitted_task_id')=?", (row["task_id"],),
+        "AND json_extract(fields, '$.admitted_task_id')=? "
+        "AND json_extract(fields, '$.review_task_id')=?",
+        (row["task_id"], context.get("prev_task_id")),
     ).fetchone() is not None
 
 
-def _legacy_lineage_end_refusal(conn, row, context):
+def _legacy_lineage_end_refusal(conn, row, context, parsed):
     """Require immutable, case-specific historical cap-refusal provenance."""
     if (row["task_type"] != "review" or row["status"] != "completed"
             or row["verdict"] != "request_changes"
@@ -408,10 +507,7 @@ def _legacy_lineage_end_refusal(conn, row, context):
         (task_id, LEGACY_LINEAGE_END_CUTOFF),
     ).fetchone():
         return False
-    child = conn.execute(
-        "SELECT 1 FROM tasks WHERE json_extract(context, '$.prev_task_id')=?",
-        (task_id,),
-    ).fetchone()
+    child = any(ctx.get("prev_task_id") == task_id for _, ctx, _, _ in parsed)
     # Once admitted, the admission receipt preserves the fact that this was
     # a refused leaf. Creating its authorized child must not reset the budget.
     if child and not conn.execute(
@@ -473,6 +569,8 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     # evidence that separate PRs share an extra-round budget or issue identity.
     if parsed is None:
         parsed = _project_rows(conn, project)
+    receipt_rows = _lineage_receipts(conn, parsed)
+    parsed = _producer_bound_rows(conn, parsed, receipt_rows)
     candidates = sorted(parsed, key=lambda entry: _sqlite_desc_key(entry[0]),
                         reverse=True)
     prs, issues = {pr} - {None}, {issue} - {None}
@@ -511,6 +609,8 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     rows, chain_error = _resolved_chain(parsed, seeds)
     if chain_error == "cyclic_lineage":
         return deny(chain_error)
+    if chain_error and chain_error.startswith("durable_refusal_required"):
+        return deny(chain_error)
     # An absent direct reference is not evidence of an independent chain.
     # Preserve conservative legacy handling when nothing was resolved, but
     # never replace a real component merely because an older ancestor is absent.
@@ -527,6 +627,8 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         rows, fallback_error = _resolved_chain(
             parsed, fallback_ids, validate_cycles=False)
         chain_error = chain_error or fallback_error
+    if chain_error and chain_error.startswith("durable_refusal_required"):
+        return deny(chain_error)
     # Only persisted ancestry and the destination PR participate in conflicts
     # and finding uniqueness. Never expand through another PR's issue anchor.
     # Explicit ancestors remain included even after their PR closes: changing
@@ -559,7 +661,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     refused_ids = {
         node for node, (row, ctx) in cap_rows.items()
         if durable_cap_refusal(conn, node)
-        or _legacy_lineage_end_refusal(conn, row, ctx)
+        or _legacy_lineage_end_refusal(conn, row, ctx, parsed)
         or (isinstance(ctx.get("lineage_terminal_reason"), str)
             and ctx["lineage_terminal_reason"].startswith(_TERMINAL_PREFIXES))
     }
@@ -587,15 +689,10 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     # not json_extract a row the ordered loop may never reach: classify each
     # receipt version here and let the loop raise the first refusal it meets.
     receipt_verdicts = {}
-    for r in conn.execute(
-        "SELECT receipt_id, json_valid(human_gate_state) AS gate_valid, "
-        "decision='HUMAN_GATE' OR runtime_state IN ('HOLD', 'STOP', 'PARK') "
-        "OR CASE WHEN json_valid(human_gate_state) "
-        "THEN json_extract(human_gate_state, '$.state') IN ('PENDING', 'DENIED') END AS held "
-        "FROM authorization_receipts WHERE receipt_id IN (SELECT value FROM json_each(?))",
-        (json.dumps([row["receipt_id"] for row, _ in authority_rows
-                     if row["receipt_id"] is not None]),),
-    ):
+    authority_receipts = {row["receipt_id"] for row, _ in authority_rows}
+    for r in receipt_rows:
+        if r["receipt_id"] not in authority_receipts:
+            continue
         # Any held version holds the receipt, as the per-row EXISTS did.
         if r["held"]:
             receipt_verdicts[r["receipt_id"]] = "owner_gate:receipt"
@@ -662,7 +759,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         "AND at<?))",
         (review_id, terminal, LEGACY_REFUSAL_CUTOFF),
     ).fetchone())
-    if not explicit_proof and not _legacy_lineage_end_refusal(conn, *predecessor):
+    if not explicit_proof and not _legacy_lineage_end_refusal(conn, *predecessor, parsed):
         if predecessor[0]["created_at"] < LEGACY_LINEAGE_END_CUTOFF and conn.execute(
             "SELECT 1 FROM task_exec_events WHERE task_id=? "
             "AND event='coordinator_notice' "
@@ -693,6 +790,8 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     ):
         fields = json.loads(event["fields"])
         if event["task_id"] in selected_ids:
+            if fields.get("root_task_id") != event["task_id"]:
+                return deny("durable_refusal_required:fix_root_mismatch")
             if event["task_id"] == root:
                 admissions.append(fields)
             survivor = fields.get("admitted_task_id")
@@ -701,11 +800,10 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
             if _finding_id(fields.get("finding")) == finding:
                 raise LineageHumanGateError(review_id, "extra_round_finding_reused", survivor)
     # Positive uniqueness guard, not a claim that child absence finishes a round.
-    child = conn.execute(
-        "SELECT task_id FROM tasks WHERE json_extract(context, '$.prev_task_id')=? "
-        "ORDER BY created_at, task_id LIMIT 1", (review_id,),
-    ).fetchone()
-    if child:
+    children = [row for row, ctx, _, _ in parsed
+                if ctx.get("prev_task_id") == review_id]
+    if children:
+        child = min(children, key=_sqlite_desc_key)
         raise LineageHumanGateError(review_id, "review_already_used", child["task_id"])
     if len(admissions) >= 2:
         return deny("extra_rounds_exhausted")
