@@ -342,6 +342,26 @@ def test_cascade_mutation_in_ancestor_refuses(q, patch):
     assert admissions(q) == []
 
 
+@pytest.mark.parametrize('locked_only', [False, True])
+@pytest.mark.parametrize('ancestor', [['invalid-root'], {'invalid': 'root'}])
+def test_malformed_cascade_ancestor_is_isolated(q, monkeypatch, locked_only, ancestor):
+    from agent_crew.queue import TaskQueue
+
+    if locked_only:
+        monkeypatch.setattr(TaskQueue, '_admission_precheck', lambda *a, **kw: None)
+    fixable(q)
+    fix_id = fix_row(q)
+    dispatcher_fail(q, fix_id, 'provider_limit')
+    q.patch_context('review', {'prev_task_id': ancestor})
+
+    error = denied(q, extra('affected', fix_id), 'invalid_lineage_reference')
+    assert error.reason == 'invalid_lineage_reference'
+    assert admissions(q) == []
+    assert q.enqueue(task('unrelated', issue=77, pr_number=77)) == 'unrelated'
+    assert q.get_task('review').context['prev_task_id'] == ancestor
+    assert q.get_task(fix_id).context['prev_task_id'] == 'review'
+
+
 @pytest.mark.parametrize('fields', [
     {'root_task_id': 'other-root', 'review_task_id': 'review'},
     {'root_task_id': 'root', 'review_task_id': 'other-review'},
