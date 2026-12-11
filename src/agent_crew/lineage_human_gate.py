@@ -160,12 +160,16 @@ def refresh_project_rows(conn, project, previous):
     connection committed in between, the locked re-read still has to see every
     row, but a context whose stored text is byte-for-byte the one already
     parsed is not parsed again: same text, same dict.
+
+    The rows are fetched before any is parsed: outside a transaction the
+    statement's SHARED lock then covers the SQL read only, never the JSON
+    work (review c7615047344 of PR #1200).
     """
     known = {entry[0]["task_id"]: entry for entry in previous or ()}
     parsed = []
     for row in conn.execute(
             "SELECT task_id, task_type, status, verdict, created_at, pr_number, "
-            "receipt_id, context FROM tasks WHERE project=?", (project,)):
+            "receipt_id, context FROM tasks WHERE project=?", (project,)).fetchall():
         old = known.get(row["task_id"])
         if old is not None and old[0]["context"] == row["context"]:
             parsed.append((row, *old[1:]))

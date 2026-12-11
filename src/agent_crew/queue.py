@@ -1539,13 +1539,21 @@ def _schema_lock_error(exc: BaseException) -> bool:
         "locked" in str(exc).lower() or "busy" in str(exc).lower())
 
 
+#: #1194: how many times admission re-reads outside the write lock when a
+#: commit lands between its snapshot and ``BEGIN IMMEDIATE``.
+_ADMISSION_SNAPSHOT_ATTEMPTS = 3
+
+
 @dataclass
 class _AdmissionSnapshot:
     """#1194: what admission read before the write lock, and when.
 
     ``data_version`` changes on a connection when any *other* connection
-    commits, so an unchanged value under ``BEGIN IMMEDIATE`` proves the locked
-    reads would return exactly these rows.
+    commits. It is read before the first read and checked after the last, so
+    the reads are one consistent state without a transaction held across
+    them; an unchanged value again under ``BEGIN IMMEDIATE`` proves the locked
+    reads would return exactly these rows. ``None`` marks a snapshot some
+    other connection committed into while it was being read.
     """
 
     data_version: Optional[int] = None
@@ -1555,8 +1563,12 @@ class _AdmissionSnapshot:
     review_rows: Optional[list] = None
     review_contexts: dict = dataclass_field(default_factory=dict)
 
-    def taken(self, conn) -> "_AdmissionSnapshot":
-        self.data_version = conn.execute("PRAGMA data_version").fetchone()[0]
+    def consistent(self, conn, started: int) -> bool:
+        """Whether no other connection committed since ``started``."""
+        return conn.execute("PRAGMA data_version").fetchone()[0] == started
+
+    def taken(self, conn, started: int) -> "_AdmissionSnapshot":
+        self.data_version = started if self.consistent(conn, started) else None
         return self
 
     def unchanged(self, conn) -> bool:
@@ -3306,24 +3318,35 @@ class TaskQueue:
     def _admission_precheck(self, conn, task: TaskRequest, context: dict, *,
                             scope: str, verified_owner: bool,
                             resolved_review_sha: str,
-                            capacity_predecessor: str) -> Optional["_AdmissionSnapshot"]:
-        """#1194: decide admission from one read transaction, before the lock.
+                            capacity_predecessor: str,
+                            previous: Optional["_AdmissionSnapshot"] = None,
+                            ) -> Optional["_AdmissionSnapshot"]:
+        """#1194: decide admission from one consistent state, before the lock.
 
         The checks run in the locked order — STOP, lineage gate, active
-        sibling, duplicate review, then the task_id — on one consistent
-        snapshot. A refusal that writes nothing (STOP, a lineage refusal, an
-        existing task_id) is raised from here and never takes the write lock.
-        A refusal that records evidence (sibling, duplicate review) and every
-        admission go on to the locked path, which reuses what was read here
-        only if ``PRAGMA data_version`` shows no commit in between.
+        sibling, duplicate review, then the task_id. A refusal that writes
+        nothing (STOP, a lineage refusal, an existing task_id) is raised from
+        here and never takes the write lock. A refusal that records evidence
+        (sibling, duplicate review) and every admission go on to the locked
+        path, which reuses what was read here only if ``PRAGMA data_version``
+        shows no commit in between.
 
-        ``None`` means the snapshot cannot stand in for the locked reads (a
-        pause.json fold is owed, or a read failed); the locked path then
-        decides everything itself, as before.
+        ⛔No transaction is held across this. In rollback-journal mode a read
+        transaction's SHARED lock stops another writer's COMMIT, so holding one
+        through the JSON parsing and lineage work would move the long hold onto
+        that writer (review c7615047344 of PR #1200). Each statement takes its
+        SHARED lock for its own rows only; consistency comes from
+        ``data_version`` being the same before the first read and after the
+        last, and a refusal is raised only from a consistent state.
+
+        ``previous`` is an earlier snapshot whose parsed contexts are reused
+        for unchanged rows. ``None`` means the snapshot cannot stand in for the
+        locked reads (a pause.json fold is owed, or a read failed); the locked
+        path then decides everything itself, as before.
         """
         from agent_crew.lineage_human_gate import LineageHumanGateError
         snapshot = _AdmissionSnapshot()
-        conn.execute("BEGIN")
+        started = conn.execute("PRAGMA data_version").fetchone()[0]
         try:
             state = self._stop_state_readonly(conn)
             if state is None:
@@ -3333,9 +3356,10 @@ class TaskQueue:
             if task.task_type == "implement":
                 snapshot.grant, snapshot.survivor, snapshot.parsed = (
                     self._implement_admission_reads(
-                        conn, task, context, scope=scope, verified_owner=verified_owner))
+                        conn, task, context, scope=scope, verified_owner=verified_owner,
+                        previous=previous.parsed if previous is not None else None))
                 if snapshot.survivor:
-                    return snapshot.taken(conn)
+                    return snapshot.taken(conn, started)
             if task.task_type in ("review", "test"):
                 snapshot.review_rows = self._duplicate_review_rows(conn, task)
                 duplicate_id = self._duplicate_review_in_txn(
@@ -3345,19 +3369,25 @@ class TaskQueue:
                     ignore_active_task_id=capacity_predecessor,
                     rows=snapshot.review_rows, contexts=snapshot.review_contexts)
                 if duplicate_id and context.get("allow_duplicate_review") is not True:
-                    return snapshot.taken(conn)
+                    return snapshot.taken(conn, started)
             row = conn.execute("SELECT status FROM tasks WHERE task_id = ?",
                                (task.task_id,)).fetchone()
             if row is not None:
                 raise TaskAlreadyExistsError(task.task_id, row["status"])
-            return snapshot.taken(conn)
+            return snapshot.taken(conn, started)
         except (PausedError, LineageHumanGateError, TaskAlreadyExistsError):
-            raise
+            # Only a refusal read from one state is an answer; one decided
+            # across a concurrent commit is decided again.
+            if snapshot.consistent(conn, started):
+                raise
+            return snapshot
         except Exception:
             logger.debug("admission precheck for %s deferred to the locked path",
                          task.task_id, exc_info=True)
             return None
         finally:
+            # The precheck writes nothing. Anything that opened a transaction
+            # here (an implicit one before stray DML) ends with it.
             if conn.in_transaction:
                 conn.rollback()
 
@@ -3477,14 +3507,24 @@ class TaskQueue:
             # write lock. A refusal that writes nothing is answered from it;
             # everything else is re-decided under the lock below, reusing what
             # was read only when no other connection committed in between.
-            snapshot = self._admission_precheck(
-                conn, task, context, scope=scope or "", verified_owner=verified_owner,
-                resolved_review_sha=resolved_review_sha,
-                capacity_predecessor=_capacity_predecessor)
-            # #313/#314 P0-1: 실행생성 mutation(INSERT) 자체를 pause와 원자적으로 admission.
-            # BEGIN IMMEDIATE로 write-lock을 쥔 뒤 pause를 확인한다 → submit_result의 사전 체크와
-            # commit 사이에 STOP이 authoritative가 됐어도 여기서 잡혀 successor가 생성되지 않는다.
-            conn.execute("BEGIN IMMEDIATE")
+            # A commit landing after the snapshot is met by deciding again
+            # outside the lock, a bounded number of times, rather than by
+            # re-scanning the project under it. Only the last attempt falls
+            # back to the locked re-read.
+            snapshot = None
+            for attempt in range(_ADMISSION_SNAPSHOT_ATTEMPTS):
+                snapshot = self._admission_precheck(
+                    conn, task, context, scope=scope or "", verified_owner=verified_owner,
+                    resolved_review_sha=resolved_review_sha,
+                    capacity_predecessor=_capacity_predecessor, previous=snapshot)
+                # #313/#314 P0-1: 실행생성 mutation(INSERT) 자체를 pause와 원자적으로 admission.
+                # BEGIN IMMEDIATE로 write-lock을 쥔 뒤 pause를 확인한다 → submit_result의 사전 체크와
+                # commit 사이에 STOP이 authoritative가 됐어도 여기서 잡혀 successor가 생성되지 않는다.
+                conn.execute("BEGIN IMMEDIATE")
+                if (snapshot is None or snapshot.unchanged(conn)
+                        or attempt == _ADMISSION_SNAPSHOT_ATTEMPTS - 1):
+                    break
+                conn.execute("ROLLBACK")  # nothing written yet
             # #314 §2: 권위는 runtime_stop 행. 같은 write-lock 트랜잭션에서 읽으므로
             # STOP writer의 commit이 이 INSERT 전에 끝났으면 반드시 보인다(TOCTOU 제거).
             if self._stop_active_in_txn(conn, point=_cea_validator.ValidationPoint.ENQUEUE):

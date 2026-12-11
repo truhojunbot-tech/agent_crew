@@ -421,3 +421,124 @@ def test_review_result_cascade_runs_no_network_inside_a_write(tmp_db, trace, mon
     assert q.get_task(fix).context['prev_task_id'] == 'review'
     assert ('pr_state', False) in calls
     assert all(open_ is False for _, open_ in calls), calls
+
+
+# ── review c7615047344: no SHARED lock across the precheck's Python work ──
+
+
+def _bulk(q, n, pad):
+    blob = 'x' * pad
+    conn = sqlite3.connect(q.db_path)
+    conn.executemany(
+        "INSERT INTO tasks (task_id, task_type, description, context, status, created_at, "
+        "project, receipt_id) VALUES (?, 'implement', 'd', ?, 'completed', ?, 'agent_crew', ?)",
+        [(f'bulk-{i}', json.dumps({'issue': 5000 + i, 'pad': blob}), float(i), f'r-{i}')
+         for i in range(n)])
+    conn.commit()
+    conn.close()
+
+
+def _other_writer_commit(q):
+    """A writer that already holds RESERVED commits with no busy wait at all."""
+    other = sqlite3.connect(q.db_path, timeout=0)
+    try:
+        other.execute('BEGIN IMMEDIATE')
+        other.execute("INSERT INTO task_exec_events (task_id, event, at, fields) "
+                      "VALUES ('elsewhere', 'probe', 0, '{}')")
+        other.execute('COMMIT')
+        return 'committed'
+    except sqlite3.OperationalError as exc:
+        return str(exc)
+    finally:
+        other.close()
+
+
+def test_other_writer_commits_while_the_precheck_computes(q, trace, monkeypatch):
+    """DELETE journal: a reader's SHARED lock blocks another writer's COMMIT.
+
+    Pause the precheck inside its lineage computation (pure Python, between
+    SQL statements) and let an unrelated writer commit with timeout=0. With
+    a read transaction spanning the precheck, that COMMIT gets
+    ``database is locked``.
+    """
+    from agent_crew import lineage_human_gate as gate
+    exhausted(q)
+    conn = sqlite3.connect(q.db_path)
+    assert conn.execute('PRAGMA journal_mode').fetchone()[0] == 'delete'
+    conn.close()
+    real = gate.admit_lineage_extra_round
+    outcome = []
+
+    def paused(*args, **kwargs):
+        result = real(*args, **kwargs)
+        if not outcome:
+            outcome.append(_other_writer_commit(q))
+        return result
+
+    monkeypatch.setattr(gate, 'admit_lineage_extra_round', paused)
+    trace.statements.clear()
+    assert q.enqueue(extra('extra1')) == 'extra1'
+    assert outcome == ['committed']
+    # The intervening commit made the first snapshot stale. It is decided
+    # again outside the lock, not by re-scanning the project under it.
+    assert not any(PROJECT_READ in s for s in locked_statements(trace))
+
+
+def test_large_fixture_intervening_write_is_not_rescanned_under_the_lock(q, trace, monkeypatch):
+    """5,000 rows x 20 KB with a commit landing after the first snapshot."""
+    exhausted(q)
+    _bulk(q, 5000, 20_000)
+    precheck = TaskQueue._admission_precheck
+    calls = []
+
+    def intervening(self, *args, **kwargs):
+        snapshot = precheck(self, *args, **kwargs)
+        calls.append(1)
+        if len(calls) == 1:
+            assert _other_writer_commit(q) == 'committed'
+        return snapshot
+
+    monkeypatch.setattr(TaskQueue, '_admission_precheck', intervening)
+    trace.statements.clear()
+    assert q.enqueue(extra('extra1')) == 'extra1'
+    assert len(calls) == 2
+    locked = locked_statements(trace)
+    assert not any(PROJECT_READ in s for s in locked)
+    assert not any('json_extract(context' in s for s in locked)
+
+
+def test_data_version_sees_another_connections_commit_without_a_transaction(tmp_path):
+    path = str(tmp_path / 'v.db')
+    a = sqlite3.connect(path)
+    a.execute('CREATE TABLE t (x)')
+    a.commit()
+    before = a.execute('PRAGMA data_version').fetchone()[0]
+    assert a.execute('PRAGMA data_version').fetchone()[0] == before
+    b = sqlite3.connect(path)
+    b.execute('INSERT INTO t VALUES (1)')
+    b.commit()
+    b.close()
+    assert a.execute('PRAGMA data_version').fetchone()[0] != before
+    a.close()
+
+
+def test_refusal_read_across_a_commit_is_decided_again(q, monkeypatch):
+    """A refusal is raised only from reads no other commit landed between."""
+    q.enqueue(TaskRequest(task_id='taken', task_type='discuss', description='first',
+                          project='agent_crew', context={'risk_tier': 1}))
+    real = TaskQueue._stop_state_readonly
+    seen = []
+
+    def committing(self, conn):
+        state = real(self, conn)
+        seen.append(1)
+        if len(seen) == 1:
+            assert _other_writer_commit(q) == 'committed'
+        return state
+
+    monkeypatch.setattr(TaskQueue, '_stop_state_readonly', committing)
+    with pytest.raises(TaskAlreadyExistsError) as e:
+        q.enqueue(TaskRequest(task_id='taken', task_type='discuss', description='again',
+                              project='agent_crew', context={'risk_tier': 1}))
+    assert e.value.status == 'pending'
+    assert len(seen) == 2
