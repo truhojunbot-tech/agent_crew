@@ -8402,7 +8402,7 @@ def create_app(
             "outbox": _outbox_out,
             "hybrid_memory": {"available": _ranked_memory is not None,
                               "startup_fallback_count": _ranked_startup_fallback_count,
-                              "vectors": _ranked_memory.vector_status() if _ranked_memory else None},
+                              **({"vectors": _ranked_memory.vector_status()} if _ranked_memory else {})},
             "dispatcher_tick_age_s": (
                 max(0.0, time.monotonic() - app.state.dispatcher_last_tick_monotonic)
                 if app.state.dispatcher_last_tick_monotonic is not None else None

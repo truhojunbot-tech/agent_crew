@@ -425,7 +425,7 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
         terms = re.findall(r"[\w]+", query)
         bm25 = {}
         if ids and terms:
-            with closing(sqlite3.connect(self.path, timeout=.05)) as db:
+            with closing(sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, timeout=.05)) as db:
                 expression = " OR ".join('"' + term + '"' for term in terms)
                 expression, weight = self._rank_expression(db, candidates, query, terms, expression)
                 scored = [(score, rowid) for rowid, score in db.execute(
@@ -437,6 +437,9 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
         return lexical, bm25, order
 
     def _rank_middle(self, candidates: list[dict], query: str) -> tuple[list[dict], bool]:
+        # Read-only lexical adapters do not initialize serving authority.
+        if not hasattr(self, '_local'):
+            return self._lexical_middle(candidates, query)[0], False
         # Direct callers receive exactly the same owner check as full retrieval.
         deadline = getattr(self._local, 'deadline', time.perf_counter() + .270)
         with self._vector_pin(deadline) as pin:
@@ -568,6 +571,7 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
                     completed.set()
             threading.Thread(target=work, daemon=True).start()
         if entered and completed.wait(max(0, .270 - (time.perf_counter()-started))) and output:
+            timed_out = False
             result = output[0]
             # Preserve an already rejoined normal head if the outer HTTP task
             # loses its scheduling race after this wrapper has completed.
@@ -577,6 +581,7 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
                 (result['head'], result['head_verification'], result['standing_trimmed']),
                 sort_keys=True, ensure_ascii=False).encode()
         else:
+            timed_out = True
             self._record_fallback(marker)
             with self._vector_pin(time.perf_counter()+.001) as pin:
                 reason = self._denial(pin) or state.get('vector_unavailable') or 'VECTOR_BUDGET_EXCEEDED'
@@ -587,8 +592,10 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
                           vector_unavailable=reason,pending_vectors=state.get('pending',0),
                           trimmed_bytes=0,standing_trimmed=standing_trimmed,model_id=self.model_id,
                           head_hash=hashlib.sha256(rendered).hexdigest(),head_bytes=len(rendered),superseded_served=0)
-        result['latency_ms'] = (time.perf_counter()-started)*1000
-        result['attempt_latency_ms'] = result['latency_ms']
+        result['attempt_latency_ms'] = (time.perf_counter()-started)*1000
+        # Timeout receipts retain the dispatcher budget; actual elapsed time is separate.
+        result['latency_ms'] = (LATENCY_BUDGET_SECONDS * 1000 if timed_out
+                                else result['attempt_latency_ms'])
         if response_state is not None:
             response_state.update(vector_unavailable=result['vector_unavailable'])
         self.last_retrieval_mode = result['mode']
@@ -677,15 +684,7 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
                 else:
                     trimmed += size
             # Refresh effectiveness at the point of rendering, after ranking.
-            with closing(sqlite3.connect(self.path, timeout=.05)) as db:
-                clause, params = _scope_sql(scope)
-                ids = [r["rowid"] for r in selected]
-                fresh = {row[0] for row in db.execute(
-                    "SELECT m.rowid FROM adr001_memory m WHERE m.rowid IN (" +
-                    ",".join("?" for _ in ids) + ") AND " + clause +
-                    " AND " + _effective_sql(), [*ids, *params],
-                )} if ids else set()
-            selected = _servable([r for r in selected if r["rowid"] in fresh])
+            selected = self.effective_rows(selected, scope)
             elapsed = (time.perf_counter() - started) * 1000
             if elapsed > budget_ms:
                 raise RetrievalBudgetExceeded(f"retrieval exceeded {budget_ms:.0f} ms")

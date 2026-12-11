@@ -156,13 +156,11 @@ class OnnxMiniLMEmbedder:
         model_path, tokenizer_path = Path(model_path), Path(tokenizer_path)
         # Verify the bytes before and after loading, including external weights.
         paths = [model_path]
-        import onnx
-        proto = onnx.load(str(model_path), load_external_data=False)
-        # Match ONNX's external-data traversal, including nested graph attributes.
-        for tensor in onnx.external_data_helper._get_all_tensors(proto):
-            for item in tensor.external_data:
-                if item.key == 'location':
-                    paths.append(model_path.parent / item.value)
+        # Keep optional model-format tooling outside the portable runtime.
+        # The configured_embedder boundary handles missing optional dependencies.
+        from importlib import import_module
+        artifacts = import_module('agent_crew_optional.onnx_artifacts')
+        paths.extend(artifacts.external_weight_paths(model_path))
         paths = list(dict.fromkeys(paths))
         def hashes():
             model_hashes = [hashlib.sha256(p.read_bytes()).hexdigest() for p in paths]
@@ -328,11 +326,14 @@ def vector_targets_for_row(layer, raw, body, model):
 
 
 def ensure_vector_schema(db):
-    for table in ('adr001_vec', 'adr001_vec_gloss'):
-        db.execute(f'CREATE TABLE IF NOT EXISTS {table} '
-                   '(rowid INTEGER PRIMARY KEY,model_id TEXT,content_sha TEXT,vec BLOB)')
-        if 'producer_contract_id' not in {r[1] for r in db.execute(f'PRAGMA table_info({table})')}:
-            db.execute(f"ALTER TABLE {table} ADD COLUMN producer_contract_id TEXT NOT NULL DEFAULT ''")
+    db.execute('CREATE TABLE IF NOT EXISTS adr001_vec '
+               '(rowid INTEGER PRIMARY KEY,model_id TEXT,content_sha TEXT,vec BLOB)')
+    db.execute('CREATE TABLE IF NOT EXISTS adr001_vec_gloss '
+               '(rowid INTEGER PRIMARY KEY,model_id TEXT,content_sha TEXT,vec BLOB)')
+    if 'producer_contract_id' not in {r[1] for r in db.execute('PRAGMA table_info(adr001_vec)')}:
+        db.execute("ALTER TABLE adr001_vec ADD COLUMN producer_contract_id TEXT NOT NULL DEFAULT ''")
+    if 'producer_contract_id' not in {r[1] for r in db.execute('PRAGMA table_info(adr001_vec_gloss)')}:
+        db.execute("ALTER TABLE adr001_vec_gloss ADD COLUMN producer_contract_id TEXT NOT NULL DEFAULT ''")
     db.execute('''CREATE TABLE IF NOT EXISTS adr001_vec_staging (
         row_key TEXT NOT NULL,value_sha256 TEXT NOT NULL,contract_id TEXT NOT NULL,
         worker_run_id TEXT NOT NULL,layer TEXT NOT NULL,key TEXT NOT NULL,scope TEXT NOT NULL,
@@ -476,7 +477,12 @@ class VectorAuthority:
         identity = self._identity(table, row['rowid'], model, digest)
         if identity not in admission:
             return None
-        cached = db.execute(f'SELECT * FROM {table} WHERE rowid=?', (row['rowid'],)).fetchone()
+        if table == 'adr001_vec':
+            cached = db.execute('SELECT * FROM adr001_vec WHERE rowid=?', (row['rowid'],)).fetchone()
+        elif table == 'adr001_vec_gloss':
+            cached = db.execute('SELECT * FROM adr001_vec_gloss WHERE rowid=?', (row['rowid'],)).fetchone()
+        else:
+            return None
         if cached and usable_vector(cached, model, digest):
             return decode(cached['vec'])
         return None
@@ -509,8 +515,8 @@ class VectorAuthority:
                 if rows + len(batch) > self.staging_row_cap or size + incoming_bytes > self.staging_byte_cap:
                     stats['status'] = 'STAGING_FULL'
                 else:
-                    db.executemany('INSERT OR REPLACE INTO adr001_vec_staging VALUES (' +
-                                   ','.join('?' for _ in range(15)) + ')', batch)
+                    db.executemany('INSERT OR REPLACE INTO adr001_vec_staging VALUES '
+                                   '(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', batch)
                     stats['staged'] = len(batch)
                     stats['staged_vectors'] = sum(int(r[9] is not None) + int(r[11] is not None) for r in batch)
                 stats['retained_rows'], stats['retained_bytes'] = count()
@@ -625,9 +631,7 @@ class VectorAuthority:
                     staged = db.execute('SELECT * FROM adr001_vec_staging WHERE contract_id=? '
                                         'AND expires_at>? ORDER BY staged_at LIMIT ?',
                                         (model.contract_id, time.time(), batch_size)).fetchall()
-                    from .memory_hybrid import vector_universe_where_sql
-                    live_rowids = {r[0] for r in db.execute(
-                        'SELECT m.rowid FROM adr001_memory m WHERE ' + vector_universe_where_sql())}
+                    live_rowids = {r['rowid'] for r in self._universe(db)}
                     db.execute('BEGIN IMMEDIATE')
                     pending, consumed, rejected = [], [], []
                     def reject(item):
@@ -675,11 +679,20 @@ class VectorAuthority:
                         self._admission = retained
                     for identity, blob in pending:
                         table, rowid, model_id, digest, contract = identity
-                        db.execute(f'INSERT INTO {table}(rowid,model_id,content_sha,vec,producer_contract_id) '
+                        if table == 'adr001_vec':
+                            db.execute('INSERT INTO adr001_vec(rowid,model_id,content_sha,vec,producer_contract_id) '
                                    'VALUES(?,?,?,?,?) ON CONFLICT(rowid) DO UPDATE SET model_id=excluded.model_id,'
                                    'content_sha=excluded.content_sha,vec=excluded.vec,'
                                    'producer_contract_id=excluded.producer_contract_id',
                                    (rowid,model_id,digest,blob,contract))
+                        elif table == 'adr001_vec_gloss':
+                            db.execute('INSERT INTO adr001_vec_gloss(rowid,model_id,content_sha,vec,producer_contract_id) '
+                                   'VALUES(?,?,?,?,?) ON CONFLICT(rowid) DO UPDATE SET model_id=excluded.model_id,'
+                                   'content_sha=excluded.content_sha,vec=excluded.vec,'
+                                   'producer_contract_id=excluded.producer_contract_id',
+                                   (rowid,model_id,digest,blob,contract))
+                        else:
+                            raise ValueError('unknown vector table')
                     # Expected publication generation changed only by our revocation.
                     snapshot = (snapshot[0], snapshot[1], self._publication, self._admission)
                     if self._denial(pin, snapshot):
