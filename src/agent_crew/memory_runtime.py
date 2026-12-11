@@ -1514,7 +1514,7 @@ class SQLiteMemoryStorage:
                 # each: a long lineage would otherwise exceed SQLite's
                 # expression depth (1000) and variable limits. CROSS JOIN pins
                 # the per-family PK range seek of _family_sql.
-                families = json.dumps([[key, key + "@v", key + "@v\uffff"]
+                families = json.dumps([list(_family_sql(key)[1][2:])
                                        for key in predecessor_keys])
                 lineage_sql = packed_rows(
                     "SELECT m.layer,m.key,m.value,m.scope,m.version "
