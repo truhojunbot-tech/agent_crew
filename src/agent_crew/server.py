@@ -3689,9 +3689,11 @@ def create_app(
                 path_template = getattr(route, "path", "<unmatched>")
                 logger.warning(
                     "slow request method=%s path=%s status=%s total_ms=%.1f "
-                    "lock_wait_ms=%.1f lock_hold_ms=%.1f",
+                    "lock_wait_ms=%.1f lock_hold_ms=%.1f "
+                    "lock_hold_max_ms=%.1f lock_txn_count=%d",
                     request.method, path_template, status, total_ms,
                     timing.lock_wait_seconds * 1000, timing.lock_hold_seconds * 1000,
+                    timing.lock_hold_max_seconds * 1000, timing.lock_txn_count,
                 )
 
     # #314 §3/§4: 라이브 cascade 도중 successor enqueue 시점에 STOP이 authoritative가 돼 enqueue가
