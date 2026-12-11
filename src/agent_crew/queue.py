@@ -61,12 +61,17 @@ class RequestSqliteTiming:
 
     lock_wait_seconds: float = 0.0
     lock_hold_seconds: float = 0.0
+    lock_hold_max_seconds: float = 0.0
+    lock_txn_count: int = 0
     _lock: threading.Lock = dataclass_field(default_factory=threading.Lock, repr=False)
 
-    def add(self, *, wait: float = 0.0, hold: float = 0.0) -> None:
+    def add(self, *, wait: float = 0.0, hold: float = 0.0,
+            txn_started: bool = False) -> None:
         with self._lock:
             self.lock_wait_seconds += wait
             self.lock_hold_seconds += hold
+            self.lock_hold_max_seconds = max(self.lock_hold_max_seconds, hold)
+            self.lock_txn_count += int(txn_started)
 
 
 request_sqlite_timing: contextvars.ContextVar[RequestSqliteTiming | None] = (
@@ -90,12 +95,14 @@ class _TimedConnection(sqlite3.Connection):
             if timing is not None:
                 started = time.perf_counter()
                 try:
-                    return super().execute(sql, parameters)
+                    result = super().execute(sql, parameters)
                 finally:
                     timing.add(wait=time.perf_counter() - started)
-                    if self.in_transaction:
-                        self._write_lock_timing = timing
-                        self._write_lock_started = time.perf_counter()
+                # Failed BEGINs still contribute wait, but never start a new hold.
+                self._write_lock_timing = timing
+                self._write_lock_started = time.perf_counter()
+                timing.add(txn_started=True)
+                return result
         result = super().execute(sql, parameters)
         if statement in ("COMMIT", "ROLLBACK"):
             self._finish_write_lock()

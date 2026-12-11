@@ -5,11 +5,16 @@ import re
 import sqlite3
 import threading
 import time
+from types import SimpleNamespace
+
+import pytest
 
 from fastapi.testclient import TestClient
 
 from agent_crew.server import create_app
 from agent_crew.queue import RequestSqliteTiming, TaskQueue, request_sqlite_timing
+import agent_crew.queue as queue_module
+import agent_crew.server as server_module
 
 
 def _app(tmp_path, monkeypatch, threshold, pause=lambda: None):
@@ -29,6 +34,56 @@ def _warnings(caplog):
     return [record.message for record in caplog.records
             if record.name == "agent_crew.server" and record.levelno == logging.WARNING
             and "slow request" in record.message]
+
+
+@pytest.mark.parametrize(
+    "mode, expected",
+    [
+        ("writes", "lock_hold_ms=875.0 lock_hold_max_ms=500.0 lock_txn_count=3"),
+        ("read", "lock_hold_ms=0.0 lock_hold_max_ms=0.0 lock_txn_count=0"),
+        ("failed_begin", "lock_hold_ms=0.0 lock_hold_max_ms=0.0 lock_txn_count=0"),
+        ("nested_begin", "lock_hold_ms=500.0 lock_hold_max_ms=500.0 lock_txn_count=1"),
+    ],
+)
+def test_request_log_write_hold_metrics(tmp_path, monkeypatch, caplog, mode, expected):
+    clock = [100.0]
+    queue = TaskQueue(str(tmp_path / "tasks.db"))
+
+    def transactions():
+        conn = queue._connect()
+        try:
+            if mode == "writes":
+                for duration in (0.125, 0.5, 0.25):
+                    conn.execute("BEGIN IMMEDIATE")
+                    clock[0] += duration
+                    conn.execute("COMMIT")
+            elif mode == "read":
+                conn.execute("SELECT 1").fetchone()
+            elif mode == "failed_begin":
+                conn.execute("PRAGMA query_only=ON")
+                with pytest.raises(sqlite3.OperationalError, match="readonly"):
+                    conn.execute("BEGIN IMMEDIATE")
+            else:
+                conn.execute("BEGIN IMMEDIATE")
+                clock[0] += 0.125
+                with pytest.raises(sqlite3.OperationalError, match="within a transaction"):
+                    conn.execute("BEGIN IMMEDIATE")
+                clock[0] += 0.375
+                conn.commit()
+        finally:
+            conn.close()
+        clock[0] = 101.0
+
+    app = _app(tmp_path, monkeypatch, 1, pause=transactions)
+    fake_time = SimpleNamespace(**{**vars(time), "perf_counter": lambda: clock[0]})
+    with TestClient(app) as client, caplog.at_level(logging.WARNING, logger="agent_crew.server"):
+        monkeypatch.setattr(queue_module, "time", fake_time)
+        monkeypatch.setattr(server_module, "time", fake_time)
+        assert client.post("/probe/one", json={}).status_code == 200
+    assert _warnings(caplog) == [
+        "slow request method=POST path=/probe/{item_id} status=200 total_ms=1000.0 "
+        "lock_wait_ms=0.0 " + expected
+    ]
 
 
 def test_slow_handler_logs_once_with_template_and_no_body(tmp_path, monkeypatch, caplog):
