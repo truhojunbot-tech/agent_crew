@@ -432,7 +432,10 @@ def test_unrelated_missing_root_does_not_poison_second_chain(q):
     assert child is not None
     review(q, child, 'b-refused', pr_number=2222)
     refuse(q, 'b-refused')
-    assert q.enqueue(extra('b-extra', 'b-refused', 'c333', pr_number=2222)) == 'b-extra'
+    b_extra = extra('b-extra', 'b-refused', 'c333', pr_number=2222)
+    # #1216 / c7650395450: the RCA cites a failure of *this* lineage.
+    b_extra.context['technical_extra_round']['failure_rca']['evidence_ref'] = 'b-refused'
+    assert q.enqueue(b_extra) == 'b-extra'
     denied(q, extra('a-extra'), 'unresolved_lineage_reference')
 
 

@@ -116,7 +116,8 @@ def test_superseding_root_with_rca_inherits_the_spent_fix_rounds(q):
     assert q.enqueue(root('super', SUPERSEDING, failure_rca=ROOT_RCA)) == 'super'
     inherited = q.get_task('super').context['cap_inherited_from']
     assert inherited == {'pr_numbers': [OLD_PR], 'root_task_ids': ['root'],
-                         'fix_rounds': 1, 'extra_rounds': 0, 'exhausted': True}
+                         'fix_rounds': 1, 'extra_rounds': 0, 'corrective_rounds': 0,
+                         'exhausted': True}
     # The cap does not restart at 0: with max 1 and 1 inherited, no fix round.
     review_of(q, 'super', 'review-super', NEW_PR)
     notices = []
@@ -170,16 +171,17 @@ def test_shape_alone_is_not_a_record(q, patch, reason):
 
 @pytest.mark.parametrize('evidence', [
     'review2',                                                   # the refused review
-    'c7649494239',                                               # the RCA comment
-    f'https://github.com/{REPO}/issues/405#issuecomment-7649494239',
-    f'https://github.com/{REPO}/pull/{OLD_PR}#discussion_r123',
-    'GATE_HEAD',                                                 # the reviewed head
+    'c7649494239',                                               # its recorded reply comment
+    f'https://github.com/{REPO}/pull/{OLD_PR}#issuecomment-7649494239',
+    'GATE_HEAD',                                                 # the head it reviewed
 ])
-def test_evidence_ref_names_a_task_comment_or_gate_head(q, evidence):
+def test_evidence_ref_names_a_failed_review_its_comment_or_its_head(q, evidence):
     spend_fix_rounds(q)
     head = 'a' * 40
+    # What the refused review recorded: the head it judged and the comment
+    # the reconciler persisted for its verdict. Only these resolve.
+    q.patch_context('review2', {'reviewed_sha': head, 'chatgpt_reply_comment_id': 7649494239})
     if evidence == 'GATE_HEAD':
-        q.patch_context('review2', {'reviewed_sha': head})
         evidence = head.upper()
     rca = {**ROOT_RCA, 'evidence_ref': evidence}
     assert q.enqueue(root('super', SUPERSEDING, failure_rca=rca)) == 'super'
@@ -192,14 +194,6 @@ def test_lineage_link_by_root_task_id(q):
     q.enqueue(root('super', 'fresh root, same scope', supersedes='root', failure_rca=rca))
     assert q.get_task('super').context['cap_inherited_from']['fix_rounds'] == 1
 
-
-def test_unknown_superseded_pr_inherits_nothing_but_still_needs_the_record(q):
-    denied(q, root('super', 'supersedes #4242'), 'superseding_root_requires_rca')
-    rca = {**ROOT_RCA, 'superseded_pr': 4242, 'evidence_ref': 'c7649494239'}
-    q.enqueue(root('super', 'supersedes #4242', failure_rca=rca))
-    assert q.get_task('super').context['cap_inherited_from'] == {
-        'pr_numbers': [4242], 'root_task_ids': [], 'fix_rounds': 0,
-        'extra_rounds': 0, 'exhausted': False}
 
 
 def test_fix_rounds_of_a_gated_root_are_not_gated_again(q):
@@ -240,8 +234,9 @@ def test_inherited_extra_rounds_count_against_the_superseding_root(q):
     assert q.get_task('super').context['cap_inherited_from']['extra_rounds'] == 2
     review_of(q, 'super', 'review-super', NEW_PR)
     refuse(q, 'review-super')
-    denied(q, extra('third', 'review-super', 'c333', pr_number=NEW_PR),
-           'extra_rounds_exhausted')
+    request = extra('third', 'review-super', 'c333', pr_number=NEW_PR)
+    request.context['technical_extra_round']['failure_rca']['evidence_ref'] = 'review-super'
+    denied(q, request, 'extra_rounds_exhausted')
 
 
 # --- §5: corrective admission on the same lineage -----------------------------
@@ -307,12 +302,6 @@ def test_corrective_round_contract(q, context, rca, reason):
     two_rounds_spent(q)
     denied(q, corrective(rca=rca, **context), reason)
 
-
-def test_design_corrective_round_needs_an_approved_design_review_ref(q):
-    two_rounds_spent(q)
-    rca = {'category': 'DESIGN',
-           'design_review_ref': f'https://github.com/{REPO}/issues/44#issuecomment-7642563235'}
-    assert q.enqueue(corrective(rca=rca, model_escalation={'claude': 'claude-fable-5-1'})) == 'corr'
 
 
 # --- per-task model escalation --------------------------------------------------
@@ -453,3 +442,141 @@ def test_escalation_on_a_root_without_marker_still_needs_the_record(q):
            'invalid_model_escalation:rca_required')
     assert q.enqueue(root('r', failure_rca=ROOT_RCA,
                           model_escalation={'claude': 'claude-fable-5-1'})) == 'r'
+
+
+# --- review c7650395450 of PR #1217: the record must resolve, not parse -------
+#
+# P1 RCA_EVIDENCE_SHAPE_ONLY: evidence_ref resolved by syntax alone (any comment
+# suffix, any task id or head anywhere in the project). P1 CAP_HISTORY_UNKNOWN_AS_
+# ZERO: an unknown superseded PR inherited a zero history, i.e. the cap reset.
+# P1 CORRECTIVE_HISTORY_RESET: a superseding root could spend a second corrective
+# round because only the new root's own admissions were consulted.
+
+def test_fabricated_comment_reference_is_not_evidence(q):
+    spend_fix_rounds(q)
+    for evidence in ('c999999999999999999',
+                     f'https://github.com/{REPO}/issues/405#issuecomment-999999999999',
+                     f'https://github.com/{REPO}/pull/{OLD_PR}#discussion_r123'):
+        denied(q, root('super', SUPERSEDING, failure_rca={**ROOT_RCA, 'evidence_ref': evidence}),
+               'invalid_failure_rca:evidence_ref_unresolved')
+
+
+def test_comment_reference_resolves_through_the_failed_review_that_recorded_it(q):
+    spend_fix_rounds(q)
+    q.patch_context('review2', {'chatgpt_reply_comment_id': 7649494239,
+                                'chatgpt_reply_url': f'https://github.com/{REPO}/pull/'
+                                                     f'{OLD_PR}#issuecomment-7649494239'})
+    for index, evidence in enumerate(
+            ('c7649494239', 'issuecomment-7649494239',
+             f'https://github.com/{REPO}/pull/{OLD_PR}#issuecomment-7649494239')):
+        name = f'super{index}'
+        assert q.enqueue(root(name, SUPERSEDING, failure_rca={**ROOT_RCA, 'evidence_ref': evidence})) == name
+
+
+def test_evidence_must_identify_a_failed_gate_of_the_superseded_lineage(q):
+    spend_fix_rounds(q)
+    # An unrelated lineage on another PR, with its own refused review and head.
+    q.enqueue(root('plain', 'independent work'))
+    review_of(q, 'plain', 'review-plain', NEW_PR)
+    q.patch_context('review-plain', {'reviewed_sha': 'b' * 40})
+    for evidence in ('review-plain', 'plain', 'b' * 40,
+                     'root',          # a member, but not a failed review / gate
+                     'no-such-task'):
+        denied(q, root('super', SUPERSEDING, failure_rca={**ROOT_RCA, 'evidence_ref': evidence}),
+               'invalid_failure_rca:evidence_ref_unresolved')
+    # The superseded lineage's own refused review, and the head it reviewed.
+    q.patch_context('review2', {'reviewed_sha': 'a' * 40})
+    assert q.enqueue(root('super', SUPERSEDING, failure_rca={**ROOT_RCA, 'evidence_ref': 'a' * 40})) == 'super'
+
+
+def test_extra_round_evidence_must_identify_a_failed_review_of_this_lineage(q):
+    exhausted(q)
+    request = extra('extra1')
+    request.context['technical_extra_round']['failure_rca']['evidence_ref'] = 'c7207904048'
+    denied(q, request, 'invalid_failure_rca:evidence_ref_unresolved')
+    request = extra('extra1')
+    request.context['technical_extra_round']['failure_rca']['evidence_ref'] = 'root'
+    denied(q, request, 'invalid_failure_rca:evidence_ref_unresolved')
+    assert q.enqueue(extra('extra1')) == 'extra1'    # evidence_ref: the refused review
+
+
+def test_unknown_superseded_pr_is_a_typed_unresolved_predecessor(q):
+    denied(q, root('super', 'supersedes #4242'), 'superseding_root_requires_rca')
+    rca = {**ROOT_RCA, 'superseded_pr': 4242, 'evidence_ref': 'c7649494239'}
+    denied(q, root('super', 'supersedes #4242', failure_rca=rca),
+           'invalid_failure_rca:lineage_unresolved:pr:4242')
+    # Mixed known + unknown targets: the unknown one still refuses.
+    spend_fix_rounds(q)
+    rca = {**ROOT_RCA, 'evidence_ref': 'review2'}
+    denied(q, root('super', f'supersedes #{OLD_PR} and supersedes #4242', failure_rca=rca),
+           'invalid_failure_rca:lineage_unresolved:pr:4242')
+    assert q.enqueue(root('super', SUPERSEDING, failure_rca=rca)) == 'super'
+
+
+def test_rca_link_must_name_the_lineage_the_root_declares(q):
+    spend_fix_rounds(q)
+    q.enqueue(root('plain', 'independent work'))
+    review_of(q, 'plain', 'review-plain', NEW_PR)
+    rca = {k: v for k, v in ROOT_RCA.items() if k != 'superseded_pr'}
+    rca['lineage_root_task_id'] = 'plain'
+    rca['evidence_ref'] = 'review-plain'
+    denied(q, root('super', SUPERSEDING, failure_rca=rca), 'invalid_failure_rca:lineage_mismatch')
+
+
+def test_successor_shortcut_needs_a_stored_predecessor(q):
+    from agent_crew.lineage_human_gate import admit_superseding_root
+    spend_fix_rounds(q)
+    # A bare fix_round is a root claim: gated, and refused without the record.
+    denied(q, root('super', SUPERSEDING, fix_round=1), 'superseding_root_requires_rca')
+    # A predecessor nothing recorded is not a successor link. The lineage gate
+    # refuses the dangling reference first; the superseding gate, asked
+    # directly, still gates the root instead of trusting the marker.
+    for marker in ({'prev_task_id': 'ghost'}, {'prev_task_id': 'ghost', 'fix_round': 1}):
+        denied(q, root('super', SUPERSEDING, **marker), 'unresolved_lineage_reference')
+        request = root('super', SUPERSEDING, **marker)
+        with q._connect() as conn, pytest.raises(LineageHumanGateError,
+                                                 match='superseding_root_requires_rca'):
+            admit_superseding_root(conn, project='agent_crew', description=request.description,
+                                   task_context=request.context, task_id='super')
+    # A stored predecessor is verified linkage: the successor is not re-gated.
+    request = root('fix-super', SUPERSEDING, prev_task_id='review2', fix_round=1)
+    with q._connect() as conn:
+        assert admit_superseding_root(conn, project='agent_crew', description=request.description,
+                                      task_context=request.context, task_id='fix-super') is None
+
+
+def test_inherited_corrective_round_is_spent_for_the_superseding_root(q):
+    two_rounds_spent(q)
+    escalation = {'claude': 'claude-fable-5-1'}
+    assert q.enqueue(corrective(model_escalation=escalation)) == 'corr'
+    review(q, 'corr', 'review4')
+    refuse(q, 'review4')
+    rca = {**ROOT_RCA, 'evidence_ref': 'review4'}
+    q.enqueue(root('super', SUPERSEDING, failure_rca=rca, fix_round_grant=0))
+    inherited = q.get_task('super').context['cap_inherited_from']
+    assert inherited['extra_rounds'] == 3 and inherited['corrective_rounds'] == 1
+    review_of(q, 'super', 'review-super', NEW_PR)
+    refuse(q, 'review-super')
+    denied(q, corrective('corr2', 'review-super', 'c444', rca={'evidence_ref': 'review-super'},
+                         pr_number=NEW_PR, model_escalation=escalation),
+           'corrective_rounds_exhausted')
+
+
+def test_design_review_ref_must_resolve_to_an_approved_review(q):
+    two_rounds_spent(q)
+    escalation = {'claude': 'claude-fable-5-1'}
+    # A real approved review of the design, on its own PR, in this project.
+    q.enqueue(task('design-root', pr_number=2000))
+    review(q, 'design-root', 'design-review', verdict='approve', pr_number=2000)
+    q.patch_context('design-review', {'chatgpt_reply_comment_id': 7642563235})
+    bad = {
+        f'https://github.com/{REPO}/issues/44#issuecomment-7642563235000': 'design_review_unresolved',
+        'review3': 'design_review_not_approved',       # request_changes
+        'c7642563235000': 'design_review_unresolved',
+    }
+    for ref, reason in bad.items():
+        denied(q, corrective(rca={'category': 'DESIGN', 'design_review_ref': ref},
+                             model_escalation=escalation), f'corrective_round:{reason}')
+    good = {'category': 'DESIGN',
+            'design_review_ref': f'https://github.com/{REPO}/issues/44#issuecomment-7642563235'}
+    assert q.enqueue(corrective(rca=good, model_escalation=escalation)) == 'corr'
