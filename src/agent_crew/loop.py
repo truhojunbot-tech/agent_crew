@@ -121,7 +121,7 @@ def _parent_priority(queue, prev_task_id: str, context: dict) -> tuple[int, dict
             parent = queue.get_task(prev_task_id)
         except Exception:  # noqa: BLE001 — an unreadable parent is "no parent"
             parent = None
-    if parent is None:
+    if parent is None or type(getattr(parent, "priority", None)) is not int:
         return 3, context
     inherited = dict(context)
     _work_priority.inherit_binding(inherited, parent.task_id, parent.context)

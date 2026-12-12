@@ -348,7 +348,10 @@ REQUEUE_CALLERS = {"server.py": {"_requeue_orphans", "requeue"}, "cli.py": {"rec
 
 
 def _pending_writes():
-    lit = re.compile(r"UPDATE\s+tasks\s+SET[^\"']*status\s*=\s*'(pending|queued)'", re.I | re.S)
+    # The SET clause only: alfred#405's CAS repair ``SET priority = ? WHERE ...
+    # status = 'pending'`` guards on pending, it never writes it.
+    lit = re.compile(r"UPDATE\s+tasks\s+SET(?:(?!WHERE)[^\"'])*status\s*=\s*'(pending|queued)'",
+                     re.I | re.S)
     out = {}
     for p, body in _sources().items():
         rel = p.relative_to(SRC).as_posix()
