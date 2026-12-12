@@ -288,10 +288,17 @@ def _producer_bound_rows(conn, parsed, receipt_rows=None):
                 # resolution; an invalid reference is never a root or a key.
                 result.append((row, ctx, links, error or ancestor_error))
                 continue
-            if ancestor not in by_id or parent or (node in roots and roots[node] != ancestor):
+            missing_ancestor = ancestor not in by_id
+            if missing_ancestor and not _hard_producer_error(error):
+                # A legacy chain can predate retained task history. Absence
+                # cannot prove a producer contradiction or extra-round authority.
+                error = "unresolved_lineage_reference"
+            if ((not missing_ancestor and parent)
+                    or (node in roots and roots[node] != ancestor)):
                 error = "durable_refusal_required:fix_root_mismatch"
+            ancestry = seen | {ancestor}
             for key in _LINK_KEYS:
-                if key in ctx and (not isinstance(ctx[key], str) or ctx[key] not in seen):
+                if key in ctx and (not isinstance(ctx[key], str) or ctx[key] not in ancestry):
                     error = "durable_refusal_required:fix_root_mismatch"
             # Root aliases are consistency checks, never an alternate root walk.
             for key in ("lineage_root_id", "lineage_root_task_id", "root_task_id"):

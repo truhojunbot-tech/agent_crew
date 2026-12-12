@@ -256,6 +256,26 @@ def test_unknown_producer_does_not_mask_contradictory_producer(q):
     assert admissions(q) == []
 
 
+@pytest.mark.parametrize('contradiction', [False, True])
+def test_cascade_fix_with_missing_historical_root(q, contradiction):
+    q.enqueue(task('review', 'review', prev_task_id='missing-root', fix_round_grant=1))
+    finish(q, 'review', 'request_changes')
+    fix_id = fix_row(q)
+    finish(q, fix_id)
+    if contradiction:
+        q.patch_context(fix_id, {'fix_round': 2})
+        denied(q, task('ordinary', prev_task_id=fix_id),
+               'durable_refusal_required:fix_round_mismatch')
+    else:
+        # Missing ancestry is not contradictory producer evidence. Ordinary
+        # work can continue, but it cannot establish extra-round authority.
+        assert q.enqueue(task('ordinary', prev_task_id=fix_id)) == 'ordinary'
+        finish(q, 'ordinary')
+        denied(q, extra('unproven-extra', fix_id), 'unresolved_lineage_reference')
+    assert admissions(q, 'review') == []
+    assert admissions(q, fix_id) == []
+
+
 @pytest.mark.parametrize('fallback', [False, True], ids=['component', 'fallback-merge'])
 def test_unresolved_reference_does_not_mask_contradictory_producer(q, fallback):
     fixable(q)
