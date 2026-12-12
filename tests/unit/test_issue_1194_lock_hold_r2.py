@@ -351,11 +351,9 @@ def test_malformed_unrelated_context_behaves_as_before(q, monkeypatch, locked_on
     raw(q, "INSERT INTO tasks (task_id, task_type, description, context, status, "
            "created_at, project, receipt_id) VALUES ('broken', 'implement', 'd', 'not json', "
            "'completed', 1.0, 'agent_crew', 'r-broken')")
-    # The gate's own parse ignores the row; only the grant path's SQL
-    # json_extract trips over it, and did so before #1194 as well.
-    with pytest.raises(sqlite3.OperationalError, match='malformed JSON'):
-        q.enqueue(extra('extra1'))
-    assert q.get_task('extra1') is None
+    # Both precheck and locked-only paths ignore the unrelated malformed row
+    # and return the same admitted task ID.
+    assert q.enqueue(extra('extra1')) == 'extra1'
     with pytest.raises(LineageHumanGateError, match='fix_budget_exhausted'):
         q.enqueue(task('root'))
     assert q.enqueue(TaskRequest(task_id='other', task_type='implement',
