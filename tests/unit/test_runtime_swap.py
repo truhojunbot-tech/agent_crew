@@ -6,6 +6,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 from io import BytesIO
 from pathlib import Path
@@ -383,6 +384,56 @@ def _swap_fixture(tmp_path, monkeypatch, *, db_outside=False):
     monkeypatch.setattr(swap, 'recheck_precheck', lambda _project: None)
     monkeypatch.setattr(swap, 'verify_swap_decision', lambda *_args: None)
     return swap, directory, db
+
+
+@pytest.mark.parametrize('configured_timeout', [None, '0.01'])
+def test_preflight_slow_health_obeys_api_timeout(tmp_path, monkeypatch, configured_timeout):
+    swap, _, _ = _swap_fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(swap, 'api', api)
+    monkeypatch.setattr(swap.os, 'readlink', lambda path: str(tmp_path))
+    monkeypatch.delenv('AGENT_CREW_SWAP_API_TIMEOUT_S', raising=False)
+    if configured_timeout is not None:
+        monkeypatch.setenv('AGENT_CREW_SWAP_API_TIMEOUT_S', configured_timeout)
+    calls = []
+
+    def urlopen(request, timeout):
+        calls.append((request.full_url, timeout))
+        assert request.get_header('X-agent-crew-project') == 'demo'
+        if request.full_url.endswith('/health'):
+            delay = 8.1
+            time.sleep(min(delay, timeout))
+            if delay > timeout:
+                raise TimeoutError('timed out')
+            payload = {'stop': {'paused': True}, 'build': {'commit': 'b' * 40},
+                       'project': 'demo'}
+        else:
+            assert request.full_url.endswith('/tasks?status=in_progress')
+            payload = []
+        return BytesIO(json.dumps(payload).encode())
+
+    monkeypatch.setattr(swap.urllib.request, 'urlopen', urlopen)
+    if configured_timeout is None:
+        assert swap.main(['demo', 'a' * 40, 'preflight']) == 0
+        assert [timeout for _, timeout in calls] == [30.0, 30.0]
+        assert (tmp_path / '.sev0-evidence' / 'crew-swap-demo-aaaaaaa' /
+                'preflight.json').exists()
+    else:
+        with pytest.raises(TimeoutError, match='timed out'):
+            swap.main(['demo', 'a' * 40, 'preflight'])
+        assert calls == [('http://127.0.0.1:8765/health', 0.01)]
+
+
+@pytest.mark.parametrize('value', ['invalid', '', '0', '-1', 'nan', 'inf', '-inf'])
+def test_api_rejects_invalid_timeout_before_request(monkeypatch, value):
+    import scripts.runtime_swap as swap
+    monkeypatch.setenv('AGENT_CREW_SWAP_API_TIMEOUT_S', value)
+
+    def unexpected_request(*args, **kwargs):
+        pytest.fail('invalid timeout must fail before making a request')
+
+    monkeypatch.setattr(swap.urllib.request, 'urlopen', unexpected_request)
+    with pytest.raises(ValueError, match='AGENT_CREW_SWAP_API_TIMEOUT_S.*positive finite'):
+        api(8765, '/health', 'demo')
 
 
 def test_main_refuses_db_escape_before_any_runtime_call(tmp_path, monkeypatch):

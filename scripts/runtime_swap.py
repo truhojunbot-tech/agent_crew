@@ -15,6 +15,7 @@ import fcntl
 import grp
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -236,11 +237,18 @@ def require_no_running_work(payload) -> None:
 
 
 def api(port: int, path: str, project: str):
+    raw_timeout = os.environ.get("AGENT_CREW_SWAP_API_TIMEOUT_S", "30")
+    try:
+        timeout = float(raw_timeout)
+    except ValueError:
+        raise ValueError("AGENT_CREW_SWAP_API_TIMEOUT_S must be a positive finite number") from None
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("AGENT_CREW_SWAP_API_TIMEOUT_S must be a positive finite number")
     request = urllib.request.Request(
         f"http://127.0.0.1:{port}{path}",
         headers={"X-Agent-Crew-Project": project},
     )
-    with urllib.request.urlopen(request, timeout=8) as response:
+    with urllib.request.urlopen(request, timeout=timeout) as response:
         return json.load(response)
 
 
