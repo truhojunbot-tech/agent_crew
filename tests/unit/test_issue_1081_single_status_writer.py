@@ -71,16 +71,26 @@ DYNAMIC_ALLOWLIST = {
         4, "receipt DDL: column list joined from _COLUMN_TYPES; loops over module DDL tuples"),
     ("cea/store.py", "record_receipt"): (
         1, "INSERT INTO authorization_receipts, columns from RECEIPT_COLUMNS"),
+    ("decision_rule_gate.py", "resolve_ranked_rule"): (
+        1, "read-only exact-rowid scope applicability query"),
+    ("memory_hybrid.py", "_rejoin_authority"): (
+        1, "read-only exact-rowid scope applicability query"),
     ("memory_hybrid.py", "_candidates"): (
         3, "read-only SELECTs on adr001_memory/adr001_fts: FTS candidates, "
         "recent fallback, payload load with IN (?, ...)"),
-    ("memory_hybrid.py", "_lazy_embed"): (1, "SELECT on adr001_memory with IN (?, ...) placeholders"),
-    ("memory_hybrid.py", "_rank_middle"): (2, "SELECTs on adr001_vec/adr001_fts with IN (?, ...)"),
-    ("memory_hybrid.py", "_retrieve_ranked_once"): (1, "SELECT on adr001_memory, IN (?, ...) + scope"),
+    # #741 v6 removes _lazy_embed's dynamic read and _rank_middle's two
+    # dynamic reads: vector reads now share _universe; lexical FTS is literal.
+    ("memory_vectors.py", "_universe"): (
+        1, "read-only SELECT on adr001_memory/adr001_fts with shared effectiveness "
+        "predicate and optional bound rowids; replaces _lazy_embed/_rank_middle reads"),
+    # _retrieve_ranked_once's render-time read now reuses effective_rows below,
+    # so its former one-site entry is removed rather than granting another site.
     ("memory_hybrid.py", "effective_rows"): (1, "SELECT on adr001_memory, IN (?, ...) + scope"),
     ("memory_hybrid.py", "render_head"): (2, "SELECTs on adr001_memory with scope prefix"),
-    ("memory_runtime.py", "has_active_task_decision"): (
-        1, "SELECT on adr001_memory, clauses by present columns"),
+    ("memory_runtime.py", "_family_rows"): (
+        1, "read-only complete exact-family SELECT; optional legacy columns"),
+    ("memory_runtime.py", "_compare_and_set"): (
+        1, "UPDATE adr001_memory only; rowid/version/effectiveness WHERE"),
     ("memory_runtime.py", "retrieve"): (1, "SELECT on adr001_memory, clauses by present columns"),
     ("memory_runtime.py", "retrieve_layer_ranked"): (
         1, "read-only SELECT on adr001_memory, layer/scope clauses and optional FTS ranking"),

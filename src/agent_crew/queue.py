@@ -61,12 +61,17 @@ class RequestSqliteTiming:
 
     lock_wait_seconds: float = 0.0
     lock_hold_seconds: float = 0.0
+    lock_hold_max_seconds: float = 0.0
+    lock_txn_count: int = 0
     _lock: threading.Lock = dataclass_field(default_factory=threading.Lock, repr=False)
 
-    def add(self, *, wait: float = 0.0, hold: float = 0.0) -> None:
+    def add(self, *, wait: float = 0.0, hold: float = 0.0,
+            txn_started: bool = False) -> None:
         with self._lock:
             self.lock_wait_seconds += wait
             self.lock_hold_seconds += hold
+            self.lock_hold_max_seconds = max(self.lock_hold_max_seconds, hold)
+            self.lock_txn_count += int(txn_started)
 
 
 request_sqlite_timing: contextvars.ContextVar[RequestSqliteTiming | None] = (
@@ -90,12 +95,14 @@ class _TimedConnection(sqlite3.Connection):
             if timing is not None:
                 started = time.perf_counter()
                 try:
-                    return super().execute(sql, parameters)
+                    result = super().execute(sql, parameters)
                 finally:
                     timing.add(wait=time.perf_counter() - started)
-                    if self.in_transaction:
-                        self._write_lock_timing = timing
-                        self._write_lock_started = time.perf_counter()
+                # Failed BEGINs still contribute wait, but never start a new hold.
+                self._write_lock_timing = timing
+                self._write_lock_started = time.perf_counter()
+                timing.add(txn_started=True)
+                return result
         result = super().execute(sql, parameters)
         if statement in ("COMMIT", "ROLLBACK"):
             self._finish_write_lock()
@@ -114,6 +121,28 @@ class _TimedConnection(sqlite3.Connection):
     def close(self):
         self._finish_write_lock()
         return super().close()
+
+
+def is_sqlite_locked_error(exc: BaseException) -> bool:
+    """True when ``exc`` is SQLite lock contention (database/table locked)."""
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    msg = str(exc).lower()
+    return "database is locked" in msg or "database table is locked" in msg
+
+
+def retry_on_sqlite_lock(
+    fn: Callable, *args, attempts: int = 3, base_delay_s: float = 0.05, **kwargs
+):
+    """Run ``fn(*args, **kwargs)`` with bounded backoff on SQLite lock contention."""
+    max_attempts = max(1, int(attempts))
+    for attempt in range(max_attempts):
+        try:
+            return fn(*args, **kwargs)
+        except sqlite3.OperationalError as exc:
+            if not is_sqlite_locked_error(exc) or attempt == max_attempts - 1:
+                raise
+            time.sleep(base_delay_s * (2 ** attempt))
 
 
 #: Why a task was cancelled, as written into the ``task_exec`` end event and the
@@ -1515,6 +1544,43 @@ def task_issue_number(task) -> Optional[int]:
 def _schema_lock_error(exc: BaseException) -> bool:
     return isinstance(exc, sqlite3.OperationalError) and (
         "locked" in str(exc).lower() or "busy" in str(exc).lower())
+
+
+#: #1194: how many times admission re-reads outside the write lock when a
+#: commit lands between its snapshot and ``BEGIN IMMEDIATE``.
+_ADMISSION_SNAPSHOT_ATTEMPTS = 3
+
+
+@dataclass
+class _AdmissionSnapshot:
+    """#1194: what admission read before the write lock, and when.
+
+    ``data_version`` changes on a connection when any *other* connection
+    commits. It is read before the first read and checked after the last, so
+    the reads are one consistent state without a transaction held across
+    them; an unchanged value again under ``BEGIN IMMEDIATE`` proves the locked
+    reads would return exactly these rows. ``None`` marks a snapshot some
+    other connection committed into while it was being read.
+    """
+
+    data_version: Optional[int] = None
+    parsed: Optional[list] = None
+    grant: Optional[tuple] = None
+    survivor: Optional[str] = None
+    review_rows: Optional[list] = None
+    review_contexts: dict = dataclass_field(default_factory=dict)
+
+    def consistent(self, conn, started: int) -> bool:
+        """Whether no other connection committed since ``started``."""
+        return conn.execute("PRAGMA data_version").fetchone()[0] == started
+
+    def taken(self, conn, started: int) -> "_AdmissionSnapshot":
+        self.data_version = started if self.consistent(conn, started) else None
+        return self
+
+    def unchanged(self, conn) -> bool:
+        return (self.data_version is not None
+                and conn.execute("PRAGMA data_version").fetchone()[0] == self.data_version)
 
 
 class TaskQueue:
@@ -3209,6 +3275,129 @@ class TaskQueue:
             conn.close()
         return auth
 
+    def _stop_state_readonly(self, conn) -> Optional[str]:
+        """:meth:`_runtime_state_in_txn` when answering it writes nothing.
+
+        ``None`` when a pause.json fold is owed (only the locked path may write
+        it) or the state could not be read (the locked path fails closed).
+        """
+        try:
+            armed, readable = self._pausejson_signal()
+            if not armed:
+                return self._read_stop_row(conn)["state"]
+            if not readable:
+                return "STOPPED"
+            row = self._read_stop_row(conn)
+            if _RUNTIME_TIGHTNESS[row["state"]] >= _RUNTIME_TIGHTNESS["STOPPED"]:
+                return row["state"]
+        except Exception:
+            pass
+        return None
+
+    def _implement_admission_reads(self, conn, task: TaskRequest, context: dict, *,
+                                   scope: str, verified_owner: bool, previous=None):
+        """The implement gates' decision, writing nothing: (grant, survivor, rows).
+
+        Refusals raise exactly as under the lock. ``grant`` is the extra-round
+        admission still to be recorded; ``survivor`` the active sibling whose
+        refusal evidence is still to be written.
+        """
+        from agent_crew.lineage_human_gate import (
+            active_implement_sibling, admit_lineage_extra_round, refresh_project_rows,
+        )
+        pr_number = (_normalize_pr_number(task.pr_number)
+                     or _normalize_pr_number(context.get("pr_number")))
+        # One read serves both gates when they scan the same project; the
+        # lineage gate otherwise reads for itself, only if it gets that far.
+        parsed = (refresh_project_rows(conn, scope, previous)
+                  if task.project == scope else None)
+        grant = admit_lineage_extra_round(
+            conn, project=scope, pr_number=pr_number,
+            issue_number=context.get("issue", context.get("issue_number")),
+            task_context=context, task_id=task.task_id,
+            verified_owner=verified_owner, parsed=parsed, record=False)
+        survivor = active_implement_sibling(
+            conn, project=task.project, pr_number=pr_number,
+            task_context=context, task_id=task.task_id,
+            parsed=parsed if task.project == scope else None)
+        return grant, survivor, parsed
+
+    def _admission_precheck(self, conn, task: TaskRequest, context: dict, *,
+                            scope: str, verified_owner: bool,
+                            resolved_review_sha: str,
+                            capacity_predecessor: str,
+                            previous: Optional["_AdmissionSnapshot"] = None,
+                            ) -> Optional["_AdmissionSnapshot"]:
+        """#1194: decide admission from one consistent state, before the lock.
+
+        The checks run in the locked order — STOP, lineage gate, active
+        sibling, duplicate review, then the task_id. A refusal that writes
+        nothing (STOP, a lineage refusal, an existing task_id) is raised from
+        here and never takes the write lock. A refusal that records evidence
+        (sibling, duplicate review) and every admission go on to the locked
+        path, which reuses what was read here only if ``PRAGMA data_version``
+        shows no commit in between.
+
+        ⛔No transaction is held across this. In rollback-journal mode a read
+        transaction's SHARED lock stops another writer's COMMIT, so holding one
+        through the JSON parsing and lineage work would move the long hold onto
+        that writer (review c7615047344 of PR #1200). Each statement takes its
+        SHARED lock for its own rows only; consistency comes from
+        ``data_version`` being the same before the first read and after the
+        last, and a refusal is raised only from a consistent state.
+
+        ``previous`` is an earlier snapshot whose parsed contexts are reused
+        for unchanged rows. ``None`` means the snapshot cannot stand in for the
+        locked reads (a pause.json fold is owed, or a read failed); the locked
+        path then decides everything itself, as before.
+        """
+        from agent_crew.lineage_human_gate import LineageHumanGateError
+        snapshot = _AdmissionSnapshot()
+        started = conn.execute("PRAGMA data_version").fetchone()[0]
+        try:
+            state = self._stop_state_readonly(conn)
+            if state is None:
+                return None
+            if not self._runtime_gate(state, _cea_validator.ValidationPoint.ENQUEUE).proceed:
+                raise PausedError(f"enqueue blocked by runtime STOP (task_id={task.task_id})")
+            if task.task_type == "implement":
+                snapshot.grant, snapshot.survivor, snapshot.parsed = (
+                    self._implement_admission_reads(
+                        conn, task, context, scope=scope, verified_owner=verified_owner,
+                        previous=previous.parsed if previous is not None else None))
+                if snapshot.survivor:
+                    return snapshot.taken(conn, started)
+            if task.task_type in ("review", "test"):
+                snapshot.review_rows = self._duplicate_review_rows(conn, task)
+                duplicate_id = self._duplicate_review_in_txn(
+                    conn, task, context, now=time.time(),
+                    ttl=self.review_reservation_ttl(), expired=[],
+                    resolved_sha=resolved_review_sha,
+                    ignore_active_task_id=capacity_predecessor,
+                    rows=snapshot.review_rows, contexts=snapshot.review_contexts)
+                if duplicate_id and context.get("allow_duplicate_review") is not True:
+                    return snapshot.taken(conn, started)
+            row = conn.execute("SELECT status FROM tasks WHERE task_id = ?",
+                               (task.task_id,)).fetchone()
+            if row is not None:
+                raise TaskAlreadyExistsError(task.task_id, row["status"])
+            return snapshot.taken(conn, started)
+        except (PausedError, LineageHumanGateError, TaskAlreadyExistsError):
+            # Only a refusal read from one state is an answer; one decided
+            # across a concurrent commit is decided again.
+            if snapshot.consistent(conn, started):
+                raise
+            return snapshot
+        except Exception:
+            logger.debug("admission precheck for %s deferred to the locked path",
+                         task.task_id, exc_info=True)
+            return None
+        finally:
+            # The precheck writes nothing. Anything that opened a transaction
+            # here (an implicit one before stray DML) ends with it.
+            if conn.in_transaction:
+                conn.rollback()
+
     def enqueue_with_receipt(self, task: TaskRequest, receipt: dict, *,
                              context: Optional[dict] = None,
                              _capacity_predecessor: str = "",
@@ -3321,48 +3510,64 @@ class TaskQueue:
             unknown_review_head = not resolved_review_sha
         conn = self._connect()
         try:
-            # #313/#314 P0-1: 실행생성 mutation(INSERT) 자체를 pause와 원자적으로 admission.
-            # BEGIN IMMEDIATE로 write-lock을 쥔 뒤 pause를 확인한다 → submit_result의 사전 체크와
-            # commit 사이에 STOP이 authoritative가 됐어도 여기서 잡혀 successor가 생성되지 않는다.
-            conn.execute("BEGIN IMMEDIATE")
+            # #1194: the read-only half of admission runs first, outside the
+            # write lock. A refusal that writes nothing is answered from it;
+            # everything else is re-decided under the lock below, reusing what
+            # was read only when no other connection committed in between.
+            # A commit landing after the snapshot is met by deciding again
+            # outside the lock, a bounded number of times, rather than by
+            # re-scanning the project under it. Only the last attempt falls
+            # back to the locked re-read.
+            snapshot = None
+            for attempt in range(_ADMISSION_SNAPSHOT_ATTEMPTS):
+                snapshot = self._admission_precheck(
+                    conn, task, context, scope=scope or "", verified_owner=verified_owner,
+                    resolved_review_sha=resolved_review_sha,
+                    capacity_predecessor=_capacity_predecessor, previous=snapshot)
+                # #313/#314 P0-1: 실행생성 mutation(INSERT) 자체를 pause와 원자적으로 admission.
+                # BEGIN IMMEDIATE로 write-lock을 쥔 뒤 pause를 확인한다 → submit_result의 사전 체크와
+                # commit 사이에 STOP이 authoritative가 됐어도 여기서 잡혀 successor가 생성되지 않는다.
+                conn.execute("BEGIN IMMEDIATE")
+                if (snapshot is None or snapshot.unchanged(conn)
+                        or attempt == _ADMISSION_SNAPSHOT_ATTEMPTS - 1):
+                    break
+                conn.execute("ROLLBACK")  # nothing written yet
             # #314 §2: 권위는 runtime_stop 행. 같은 write-lock 트랜잭션에서 읽으므로
             # STOP writer의 commit이 이 INSERT 전에 끝났으면 반드시 보인다(TOCTOU 제거).
             if self._stop_active_in_txn(conn, point=_cea_validator.ValidationPoint.ENQUEUE):
                 conn.execute("ROLLBACK")
                 raise PausedError(f"enqueue blocked by runtime STOP (task_id={task.task_id})")
+            fresh = snapshot is not None and snapshot.unchanged(conn)
             if task.task_type == "implement":
-                from agent_crew.lineage_human_gate import admit_lineage_extra_round
-                admit_lineage_extra_round(
-                    conn, project=scope or "",
-                    pr_number=(_normalize_pr_number(task.pr_number)
-                               or _normalize_pr_number(context.get("pr_number"))),
-                    issue_number=context.get("issue", context.get("issue_number")),
-                    task_context=context, task_id=task.task_id,
-                    verified_owner=verified_owner)
                 from agent_crew.lineage_human_gate import (
-                    active_implement_sibling, LineageSiblingActiveError,
+                    LineageSiblingActiveError, record_lineage_extra_round,
                 )
-                survivor = active_implement_sibling(
-                    conn, project=task.project,
-                    pr_number=(_normalize_pr_number(task.pr_number)
-                               or _normalize_pr_number(context.get("pr_number"))),
-                    task_context=context, task_id=task.task_id)
+                if fresh:
+                    grant, survivor = snapshot.grant, snapshot.survivor
+                else:
+                    grant, survivor, _ = self._implement_admission_reads(
+                        conn, task, context, scope=scope or "",
+                        verified_owner=verified_owner,
+                        previous=snapshot.parsed if snapshot is not None else None)
                 if survivor:
-                    # Discard any grant writes before committing refusal evidence.
-                    conn.rollback()
-                    conn.execute("BEGIN IMMEDIATE")
+                    # The grant is not written yet, so the refusal evidence
+                    # commits alone, as it did after discarding the grant.
                     self._append_exec_event_on(
                         conn, task.task_id, "lineage_sibling_refused", time.time(),
                         existing_task_id=survivor, code=LineageSiblingActiveError.code)
                     conn.commit()
                     raise LineageSiblingActiveError(survivor)
+                if grant is not None:
+                    record_lineage_extra_round(conn, grant)
             admit_at = time.time()
             reservation_ttl = self.review_reservation_ttl()
             expired_reservations: list = []
             duplicate_id = self._duplicate_review_in_txn(
                 conn, task, context, now=admit_at, ttl=reservation_ttl,
                 expired=expired_reservations, resolved_sha=resolved_review_sha,
-                ignore_active_task_id=_capacity_predecessor)
+                ignore_active_task_id=_capacity_predecessor,
+                rows=snapshot.review_rows if fresh else None,
+                contexts=snapshot.review_contexts if fresh else None)
             if duplicate_id:
                 if context.get("allow_duplicate_review") is True:
                     self._append_exec_event_on(
@@ -3491,7 +3696,9 @@ class TaskQueue:
             declaration = _normalize_risk_declaration(
                 risk_declaration(task.description, context)
             )
-            self.patch_context(task.task_id, {"risk_declaration": declaration})
+            retry_on_sqlite_lock(
+                self.patch_context, task.task_id, {"risk_declaration": declaration}
+            )
         except Exception:
             logger.exception("risk declaration telemetry failed after enqueue for %s", task.task_id)
         # Shadow telemetry is strictly post-commit and best-effort: a policy
@@ -3583,11 +3790,11 @@ class TaskQueue:
             else:
                 logger.warning("OWNER_CONFLICT approval request unconfigured: task=%s intent=%s",
                                task.task_id, intent_hash)
-            self.external_op_mark(op_key, "done")
+            retry_on_sqlite_lock(self.external_op_mark, op_key, "done")
         except Exception as exc:
             logger.warning("OWNER_CONFLICT approval request failed: task=%s type=%s",
                            task.task_id, type(exc).__name__)
-            self.external_op_mark(op_key, "failed", last_error=type(exc).__name__)
+            retry_on_sqlite_lock(self.external_op_mark, op_key, "failed", last_error=type(exc).__name__)
 
     def parked_owner_conflict_count(self) -> int:
         conn = self._connect()
@@ -3852,8 +4059,15 @@ class TaskQueue:
                                  ttl: Optional[float] = None,
                                  expired: Optional[list] = None,
                                  resolved_sha: str = "",
-                                 ignore_active_task_id: str = "") -> Optional[str]:
+                                 ignore_active_task_id: str = "",
+                                 rows: Optional[list] = None,
+                                 contexts: Optional[dict] = None) -> Optional[str]:
         """Find a standing review/test of this target under the write lock.
+
+        #1194: ``rows`` is :meth:`_duplicate_review_rows` already read, and
+        ``contexts`` a cache of the contexts parsed from them, so the decision
+        taken before the write lock is not re-read under it when nothing
+        changed in between.
 
         Pending reviews without a pin will use the current head at dispatch, so
         they reserve their PR or branch at enqueue. Once a task has prepared
@@ -3880,17 +4094,10 @@ class TaskQueue:
             pr = _normalize_pr_number(task.pr_number)
         if pr is None and not task.branch:
             return None
-        rows = conn.execute(
-            "SELECT task_id, branch, pr_number, context, status, created_at, "
-            "last_activity_at FROM tasks "
-            "WHERE project=? AND task_type=? AND task_id<>? "
-            "AND quarantine_field='' "
-            "AND (status IN ('pending', 'in_progress') "
-            "OR (status='completed' AND (task_type='test' "
-            "OR (verdict IS NOT NULL AND trim(verdict) <> '')))) "
-            "ORDER BY created_at",
-            (task.project, task.task_type, task.task_id),
-        ).fetchall()
+        if rows is None:
+            rows = TaskQueue._duplicate_review_rows(conn, task)
+        if contexts is None:
+            contexts = {}
         for row in rows:
             # Capacity re-admission creates the replacement before cancelling
             # its active predecessor. Only that trusted predecessor is ignored;
@@ -3898,7 +4105,10 @@ class TaskQueue:
             if (row["task_id"] == ignore_active_task_id
                     and row["status"] == "in_progress"):
                 continue
-            old = _stored_context(row["context"], row["task_id"])
+            old = contexts.get(row["task_id"])
+            if old is None:
+                old = contexts[row["task_id"]] = _stored_context(
+                    row["context"], row["task_id"])
             old_pr = _normalize_pr_number(old.get("pr_number"))
             if old_pr is None:
                 old_pr = _normalize_pr_number(row["pr_number"])
@@ -3928,6 +4138,21 @@ class TaskQueue:
             if sha is not None and old_sha == sha:
                 return row["task_id"]
         return None
+
+    @staticmethod
+    def _duplicate_review_rows(conn, task: TaskRequest) -> list:
+        """The rows :meth:`_duplicate_review_in_txn` matches ``task`` against."""
+        return conn.execute(
+            "SELECT task_id, branch, pr_number, context, status, created_at, "
+            "last_activity_at FROM tasks "
+            "WHERE project=? AND task_type=? AND task_id<>? "
+            "AND quarantine_field='' "
+            "AND (status IN ('pending', 'in_progress') "
+            "OR (status='completed' AND (task_type='test' "
+            "OR (verdict IS NOT NULL AND trim(verdict) <> '')))) "
+            "ORDER BY created_at",
+            (task.project, task.task_type, task.task_id),
+        ).fetchall()
 
     def record_prepared_review_base(self, task_id: str, base_context: dict) -> bool:
         """Pin a claimed review/test or end it before delivery if already judged.
@@ -6365,12 +6590,12 @@ class TaskQueue:
             # a later quota-core report must not rewrite what was known when
             # the task entered the queue.
             try:
-                self._refresh_shadow_after_commit(task_id, outcome)
+                retry_on_sqlite_lock(self._refresh_shadow_after_commit, task_id, outcome)
             except Exception:
                 logger.exception("tokenomics completion shadow refresh failed for %s", task_id)
             if reviewed_for_refresh:
                 try:
-                    self._refresh_shadow_after_commit(reviewed_for_refresh)
+                    retry_on_sqlite_lock(self._refresh_shadow_after_commit, reviewed_for_refresh)
                 except Exception:
                     logger.exception("reviewed task shadow refresh failed for %s",
                                      reviewed_for_refresh)
@@ -7467,11 +7692,13 @@ class TaskQueue:
                 conn, task_id, "claimed", at, role=role, agent=agent, via=via or None,
                 build_commit=commit, code_fingerprint=fingerprint)
             conn.execute("RELEASE SAVEPOINT exec_claim")
-        except Exception:
+        except Exception as exc:
             logger.exception("exec-state: claim record failed task_id=%s", task_id)
             with contextlib.suppress(Exception):
                 conn.execute("ROLLBACK TO SAVEPOINT exec_claim")
                 conn.execute("RELEASE SAVEPOINT exec_claim")
+            if is_sqlite_locked_error(exc):
+                raise
 
     def _record_end_on(self, conn, task_id: str, at: float, event: str, *,
                        posted: bool, strict: bool = False, **fields) -> None:
@@ -7489,21 +7716,71 @@ class TaskQueue:
                 ((at, task_id) if posted else (task_id,)))
             self._append_exec_event_on(conn, task_id, event, at, **fields)
             conn.execute("RELEASE SAVEPOINT exec_end")
-        except Exception:
+        except Exception as exc:
             logger.exception("exec-state: %s record failed task_id=%s", event, task_id)
             with contextlib.suppress(Exception):
                 conn.execute("ROLLBACK TO SAVEPOINT exec_end")
                 conn.execute("RELEASE SAVEPOINT exec_end")
-            if strict:
+            if strict or is_sqlite_locked_error(exc):
                 # A dispatcher-authored failure without its end marker could
                 # later admit a worker result. Roll back the whole result.
                 raise
+
+    @staticmethod
+    def _is_non_enforcing_nonce_compat_error(
+        conn: sqlite3.Connection, receipt: dict, exc: Exception
+    ) -> bool:
+        """True only for the two demonstrably authorized non-enforcing
+        nonce-mint compatibility cases (never called when enforcing, never for
+        post-mint savepoint/release failures, never for lock errors):
+
+        1. Verified duplicate ``UNIQUE(receipt_id, attempt)`` on
+           ``dispatch_nonces`` when non-enforcing re-dispatch reuses an
+           existing attempt that already has a row in ``dispatch_nonces``.
+        2. Frozen-contract ``ReceiptStoreError`` when the receipt read from
+           the store already carried the synthetic J7 ``extra`` field and
+           stripping ``extra`` yields a schema-valid receipt.
+        """
+        if isinstance(exc, sqlite3.IntegrityError):
+            msg = str(exc).lower()
+            if (
+                "unique constraint failed" not in msg
+                or "dispatch_nonces.receipt_id" not in msg
+                or "dispatch_nonces.attempt" not in msg
+            ):
+                return False
+            receipt_id = receipt.get("receipt_id") if isinstance(receipt, dict) else None
+            if not receipt_id:
+                return False
+            try:
+                attempt = int(receipt["attempt"])
+            except (KeyError, TypeError, ValueError):
+                return False
+            row = conn.execute(
+                "SELECT 1 FROM dispatch_nonces WHERE receipt_id = ? AND attempt = ? LIMIT 1",
+                (receipt_id, attempt),
+            ).fetchone()
+            return row is not None
+
+        if isinstance(exc, _cea_store.ReceiptStoreError):
+            if "receipt violates the frozen contract:" not in str(exc):
+                return False
+            if not isinstance(receipt, dict) or "extra" not in receipt:
+                return False
+            stripped = {k: v for k, v in receipt.items() if k != "extra"}
+            return (
+                bool(_cea_store.validate_receipt(receipt))
+                and not _cea_store.validate_receipt(stripped)
+            )
+
+        return False
 
     def record_dispatch(self, task_id: str, *, channel: str, agent: Optional[str] = None,
                         target: Optional[str] = None, lease_owner: Optional[str] = None,
                         lease_seconds: Optional[float] = None,
                         ts: Optional[float] = None,
                         raise_on_locked: bool = False,
+                        raise_on_error: bool = False,
                         context_patch: Optional[dict] = None) -> Optional[str]:
         """Record that a claimed task was handed to a worker — the P2 DISPATCH point.
 
@@ -7530,112 +7807,168 @@ class TaskQueue:
         """
         at = time.time() if ts is None else ts
         expires = at + lease_seconds if lease_seconds is not None else None
-        nonce: Optional[str] = None
-        conn = self._connect()
-        try:
-            receipt_id, receipt = self._cea_receipt_for_task_on(conn, task_id)
-            if receipt is None:
-                # A pre-2c row: there is no receipt, so DISPATCH cannot be asked
-                # and no nonce is minted — the two later call sites will have
-                # nothing to check. Say so once, durably (#s4i item 2). The
-                # refusal for such a row lives at claim; dispatch only counts.
-                legacy_config = self.cea_config()
-                if legacy_config.recording:
-                    self._cea_report_legacy_row_on(conn, task_id, point="dispatch",
-                                                   config=legacy_config, at=at)
-            else:
-                engine = self.cea_engine()
-                dispatch_config = self.cea_config_for_receipt(receipt)
-                if not dispatch_config.recording:
-                    # `off`: no verdict, but the nonce is still minted below —
-                    # it is the executor-binding protocol, not a judgement.
-                    gate = _cea_callsites.gate_off(
-                        _cea_validator.ValidationPoint.DISPATCH, receipt)
-                else:
-                    gate = _cea_callsites.gate_dispatch(
-                        receipt, attempt=receipt.get("attempt"),
-                        current=_cea_callsites.current_inputs(
-                            engine, receipt, already_claimed=True),
-                        config=dispatch_config)
-                if not gate.proceed:
-                    logger.warning("cea: dispatch refused for %s — %s", task_id, gate.reason)
-                    raise AdmissionRefused(gate)
-                if hasattr(engine, "mint_dispatch_nonce"):
-                    try:
-                        _updated, nonce = engine.mint_dispatch_nonce(conn, receipt)
-                    except Exception:
-                        # A nonce that could not be minted is a dispatch the two
-                        # later call sites cannot check. Say so; do not invent one.
-                        logger.warning("cea: dispatch nonce mint failed for %s", task_id,
-                                       exc_info=True)
-            cur = conn.execute(
-                "UPDATE tasks SET dispatched_at = ?, dispatch_channel = ?, dispatch_agent = ?,"
-                " dispatch_target = ?, dispatch_attempt = COALESCE(dispatch_attempt, 0) + 1,"
-                " lease_owner = ?, lease_expires_at = ?"
-                " WHERE task_id = ?",
-                (at, channel, agent, target, lease_owner, expires, task_id),
-            )
-            if cur.rowcount:
-                if context_patch:
-                    row = conn.execute(
-                        "SELECT context FROM tasks WHERE task_id = ?", (task_id,)
-                    ).fetchone()
-                    task_context = json.loads(row["context"] or "{}")
-                    task_context.update(context_patch)
-                    conn.execute("UPDATE tasks SET context = ? WHERE task_id = ?",
-                                 (json.dumps(task_context), task_id))
-                attempt = conn.execute(
-                    "SELECT dispatch_attempt FROM tasks WHERE task_id = ?", (task_id,)
-                ).fetchone()[0]
-                self._append_exec_event_on(
-                    conn, task_id, "dispatched", at, channel=channel, agent=agent,
-                    target=target, attempt=attempt, lease_owner=lease_owner,
-                    lease_expires_at=expires)
-            conn.commit()
-        except AdmissionRefused:
-            # ⛔Not swallowed with the telemetry failures below. A refused
-            #   dispatch is a decision the caller has to see: logging it and
-            #   returning None would hand the push path a task it believes was
-            #   dispatched. Under `shadow` the gate never refuses, so this is
-            #   reachable only where the runtime asked to be enforced.
+
+        def _dispatch_once() -> Optional[str]:
+            nonce: Optional[str] = None
+            conn = self._connect()
             try:
-                conn.rollback()
+                # Own the outer transaction before any nested savepoint/write.
+                # RELEASE must never publish a nonce/receipt ahead of the task,
+                # context and dispatched event that authorize provider handoff.
+                conn.execute("BEGIN IMMEDIATE")
+                receipt_id, receipt = self._cea_receipt_for_task_on(conn, task_id)
+                if receipt is None:
+                    # A pre-2c row: there is no receipt, so DISPATCH cannot be asked
+                    # and no nonce is minted — the two later call sites will have
+                    # nothing to check. Say so once, durably (#s4i item 2). The
+                    # refusal for such a row lives at claim; dispatch only counts.
+                    legacy_config = self.cea_config()
+                    if legacy_config.recording:
+                        self._cea_report_legacy_row_on(conn, task_id, point="dispatch",
+                                                       config=legacy_config, at=at)
+                else:
+                    engine = self.cea_engine()
+                    dispatch_config = self.cea_config_for_receipt(receipt)
+                    if not dispatch_config.recording:
+                        # `off`: no verdict, but the nonce is still minted below —
+                        # it is the executor-binding protocol, not a judgement.
+                        gate = _cea_callsites.gate_off(
+                            _cea_validator.ValidationPoint.DISPATCH, receipt)
+                    else:
+                        gate = _cea_callsites.gate_dispatch(
+                            receipt, attempt=receipt.get("attempt"),
+                            current=_cea_callsites.current_inputs(
+                                engine, receipt, already_claimed=True),
+                            config=dispatch_config)
+                    if not gate.proceed:
+                        logger.warning("cea: dispatch refused for %s — %s", task_id, gate.reason)
+                        raise AdmissionRefused(gate)
+                    if hasattr(engine, "mint_dispatch_nonce"):
+                        conn.execute("SAVEPOINT cea_mint_nonce")
+                        minted = False
+                        try:
+                            _updated, _minted_nonce = engine.mint_dispatch_nonce(conn, receipt)
+                            minted = True
+                            conn.execute("RELEASE SAVEPOINT cea_mint_nonce")
+                            nonce = _minted_nonce
+                        except Exception as exc:
+                            nonce = None
+                            try:
+                                conn.execute("ROLLBACK TO SAVEPOINT cea_mint_nonce")
+                                conn.execute("RELEASE SAVEPOINT cea_mint_nonce")
+                            except Exception as rb_exc:
+                                logger.warning(
+                                    "cea: dispatch nonce savepoint rollback failed for %s",
+                                    task_id, exc_info=True,
+                                )
+                                if is_sqlite_locked_error(exc):
+                                    raise exc from rb_exc
+                                raise
+                            # A nonce that could not be minted is a dispatch the two
+                            # later call sites cannot check. Say so; do not invent one.
+                            logger.warning("cea: dispatch nonce mint failed for %s", task_id,
+                                           exc_info=True)
+                            if is_sqlite_locked_error(exc) or minted or dispatch_config.enforcing:
+                                raise
+                            if raise_on_error and not self._is_non_enforcing_nonce_compat_error(
+                                conn, receipt, exc
+                            ):
+                                raise
+                cur = conn.execute(
+                    "UPDATE tasks SET dispatched_at = ?, dispatch_channel = ?, dispatch_agent = ?,"
+                    " dispatch_target = ?, dispatch_attempt = COALESCE(dispatch_attempt, 0) + 1,"
+                    " lease_owner = ?, lease_expires_at = ?"
+                    " WHERE task_id = ?",
+                    (at, channel, agent, target, lease_owner, expires, task_id),
+                )
+                if cur.rowcount:
+                    conn.execute(
+                        "UPDATE tasks SET context=json_remove(context, '$.memory_delivery') WHERE task_id=?",
+                        (task_id,))
+                    conn.execute(
+                        "UPDATE task_attribution SET required_context_recalled=NULL WHERE task_id=?",
+                        (task_id,))
+                    if context_patch:
+                        row = conn.execute(
+                            "SELECT context FROM tasks WHERE task_id = ?", (task_id,)
+                        ).fetchone()
+                        task_context = json.loads(row["context"] or "{}")
+                        task_context.update(context_patch)
+                        conn.execute("UPDATE tasks SET context = ? WHERE task_id = ?",
+                                     (json.dumps(task_context), task_id))
+                    attempt = conn.execute(
+                        "SELECT dispatch_attempt FROM tasks WHERE task_id = ?", (task_id,)
+                    ).fetchone()[0]
+                    self._append_exec_event_on(
+                        conn, task_id, "dispatched", at, channel=channel, agent=agent,
+                        target=target, attempt=attempt, lease_owner=lease_owner,
+                        lease_expires_at=expires)
+                conn.commit()
+                return nonce
             except Exception:
-                pass
+                # An uncertain rollback must propagate to strict callers too;
+                # never hide it behind the original refusal or write failure.
+                nonce = None
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+        try:
+            if raise_on_locked or raise_on_error:
+                return _dispatch_once()
+            return retry_on_sqlite_lock(_dispatch_once)
+        except AdmissionRefused:
             raise
         except sqlite3.OperationalError as exc:
             logger.exception("exec-state: dispatch record failed task_id=%s", task_id)
-            with contextlib.suppress(Exception):
-                conn.rollback()
-            # Only the dispatcher has a retry/requeue path for a committed claim.
-            # Pane, HTTP, MCP and cloud callers retain the best-effort handoff.
-            if raise_on_locked and "database is locked" in str(exc).lower():
+            if (raise_on_locked and is_sqlite_locked_error(exc)) or raise_on_error:
                 raise
         except Exception:
             logger.exception("exec-state: dispatch record failed task_id=%s", task_id)
-        finally:
-            conn.close()
-        return nonce
+            if raise_on_error:
+                raise
+        return None
 
     def bind_dispatch_target(self, task_id: str, *, target: str,
-                             lease_owner: Optional[str] = None) -> None:
+                             lease_owner: Optional[str] = None,
+                             raise_on_locked: bool = False,
+                             raise_on_error: bool = False) -> None:
         """Name the executor of a dispatch that was already decided.
 
         The DISPATCH gate answers before a subprocess exists, because the nonce
         it mints has to be *in* the prompt that spawns it. So the pid is bound
-        afterwards. Telemetry only: it records who the already-authorised
-        dispatch went to, and it never re-opens the decision.
+        afterwards. Callers that own a retry/fail-closed boundary pass
+        ``raise_on_locked=True, raise_on_error=True``; direct callers still get
+        bounded retry on SQLite lock contention rather than silently losing the pid.
         """
-        conn = self._connect()
+        def _write_once() -> None:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "UPDATE tasks SET dispatch_target = ?, lease_owner = COALESCE(?, lease_owner)"
+                    " WHERE task_id = ?", (target, lease_owner, task_id))
+                conn.commit()
+            except Exception:
+                with contextlib.suppress(Exception):
+                    conn.rollback()
+                raise
+            finally:
+                conn.close()
+
         try:
-            conn.execute(
-                "UPDATE tasks SET dispatch_target = ?, lease_owner = COALESCE(?, lease_owner)"
-                " WHERE task_id = ?", (target, lease_owner, task_id))
-            conn.commit()
+            if raise_on_locked or raise_on_error:
+                _write_once()
+            else:
+                retry_on_sqlite_lock(_write_once)
+        except sqlite3.OperationalError as exc:
+            logger.exception("exec-state: dispatch target bind failed task_id=%s", task_id)
+            if (raise_on_locked and is_sqlite_locked_error(exc)) or raise_on_error:
+                raise
         except Exception:
             logger.exception("exec-state: dispatch target bind failed task_id=%s", task_id)
-        finally:
-            conn.close()
+            if raise_on_error:
+                raise
 
     def start_execution(self, task_id: str, nonce: Optional[str], *,
                         presenter: Optional[str] = None) -> dict:
@@ -7740,27 +8073,23 @@ class TaskQueue:
         subprocess log grew; it is the activity signal used by the idle timer.
         """
         at = time.time() if ts is None else ts
-        conn = self._connect()
+
+        def _write_once() -> None:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "UPDATE tasks SET last_heartbeat_at = ?, last_heartbeat_source = ?"
+                    " WHERE task_id = ? AND status = 'in_progress'",
+                    (at, source, task_id),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
         try:
-            conn.execute(
-                "UPDATE tasks SET last_heartbeat_at = ?, last_heartbeat_source = ?"
-                " WHERE task_id = ? AND status = 'in_progress'",
-                (at, source, task_id),
-            )
-            conn.commit()
+            retry_on_sqlite_lock(_write_once)
         except Exception:
             logger.exception("exec-state: heartbeat record failed task_id=%s", task_id)
-        finally:
-            conn.close()
-
-    def record_exec_event(self, task_id: str, event: str, **fields) -> None:
-        """Append one typed, best-effort instrumentation event for a task."""
-        conn = self._connect()
-        try:
-            self._append_exec_event_on(conn, task_id, event, time.time(), **fields)
-            conn.commit()
-        finally:
-            conn.close()
 
     def get_exec_state(self, task_id: str) -> Optional[dict]:
         """Snapshot columns plus the ordered event history, for GET /tasks/{id}."""
@@ -8005,7 +8334,8 @@ class TaskQueue:
                 (task_id,),
             )
             # G12: the lease ends with the claim; the history keeps both.
-            self._record_end_on(conn, task_id, time.time(), "requeued", posted=False)
+            end_fields = {"reason": reason} if reason else {}
+            self._record_end_on(conn, task_id, time.time(), "requeued", posted=False, **end_fields)
             conn.execute("COMMIT")
         except Exception:
             with contextlib.suppress(Exception):
@@ -8261,7 +8591,8 @@ class TaskQueue:
             conn.close()
 
     def requeue_dispatcher_claim(self, task_id: str, *,
-                                 unstarted_before: Optional[float] = None) -> bool:
+                                 unstarted_before: Optional[float] = None,
+                                 reason: Optional[str] = None) -> bool:
         """Recover a dispatcher claim; optionally require an old, unstarted attempt.
 
         The optional check runs under the same write lock as the requeue so a
@@ -8301,7 +8632,8 @@ class TaskQueue:
                 "AND claim_source = 'dispatcher'",
                 (task_id,),
             )
-            self._record_end_on(conn, task_id, time.time(), "requeued", posted=False)
+            end_fields = {"reason": reason} if reason else {}
+            self._record_end_on(conn, task_id, time.time(), "requeued", posted=False, **end_fields)
             conn.commit()
             return True
         except Exception:
@@ -8446,19 +8778,25 @@ class TaskQueue:
         operator can find a process nobody killed, and failing to write the note
         must not turn into a second incident on the cancel path.
         """
-        conn = self._connect()
+        def _write_once() -> None:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                self._append_exec_event_on(conn, task_id, self.WORKER_ORPHANED_EVENT,
+                                           time.time(), state="ORPHANED", pid=pid,
+                                           reason=reason or None, outcome=outcome or None)
+                conn.execute("COMMIT")
+            except Exception:
+                with contextlib.suppress(Exception):
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
         try:
-            conn.execute("BEGIN IMMEDIATE")
-            self._append_exec_event_on(conn, task_id, self.WORKER_ORPHANED_EVENT,
-                                       time.time(), state="ORPHANED", pid=pid,
-                                       reason=reason or None, outcome=outcome or None)
-            conn.execute("COMMIT")
+            retry_on_sqlite_lock(_write_once)
         except Exception:
             logger.exception("exec-state: orphan record failed task_id=%s pid=%s", task_id, pid)
-            with contextlib.suppress(Exception):
-                conn.execute("ROLLBACK")
-        finally:
-            conn.close()
 
     def record_exec_event(self, task_id: str, event: str, *, at: Optional[float] = None,
                           **fields) -> None:
@@ -8469,18 +8807,25 @@ class TaskQueue:
         and non-raising, like :meth:`record_worker_orphaned`: the note must never
         become a second incident on the path that writes it.
         """
-        conn = self._connect()
+        event_at = time.time() if at is None else float(at)
+
+        def _write_once() -> None:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                self._append_exec_event_on(conn, task_id, event, event_at, **fields)
+                conn.execute("COMMIT")
+            except Exception:
+                with contextlib.suppress(Exception):
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
         try:
-            conn.execute("BEGIN IMMEDIATE")
-            self._append_exec_event_on(conn, task_id, event,
-                                       time.time() if at is None else float(at), **fields)
-            conn.execute("COMMIT")
+            retry_on_sqlite_lock(_write_once)
         except Exception:
             logger.exception("exec-state: %s record failed task_id=%s", event, task_id)
-            with contextlib.suppress(Exception):
-                conn.execute("ROLLBACK")
-        finally:
-            conn.close()
 
     def expire_stale(self, older_than_seconds: float = 600.0, *,
                      on_cancelled: Optional[Callable[[str], None]] = None,
@@ -9260,6 +9605,19 @@ class TaskQueue:
         finally:
             conn.close()
 
+    def get_dispatch_attempt(self, task_id: str) -> tuple[Optional[int], str]:
+        """Return ``(dispatch_attempt, dispatch_agent)``; ``(None, '')`` if never dispatched."""
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT dispatch_attempt, dispatch_agent FROM tasks WHERE task_id = ?", (task_id,)
+            ).fetchone()
+            if row is None:
+                return None, ""
+            return row["dispatch_attempt"], row["dispatch_agent"] or ""
+        finally:
+            conn.close()
+
     def pane_has_other_active_task(self, pane_id: str, task_id: str) -> bool:
         """Refuse an interrupt when a pane is also bound to another active task."""
         conn = self._connect()
@@ -9312,21 +9670,31 @@ class TaskQueue:
         server-owned column so cancellation never trusts task-supplied context."""
         if ts is None:
             ts = time.time()
-        conn = self._connect()
-        try:
-            cur = conn.execute(
-                "UPDATE tasks SET push_at = ?, dispatch_pane_id = ? "
-                "WHERE task_id = ? AND status = 'in_progress'",
-                (ts, pane_id, task_id),
-            )
-            if cur.rowcount:
-                try:
-                    self._append_exec_event_on(conn, task_id, "pushed", ts)
-                except Exception:
-                    logger.exception("exec-state: push record failed task_id=%s", task_id)
-            conn.commit()
-        finally:
-            conn.close()
+
+        def _write_once() -> None:
+            conn = self._connect()
+            try:
+                cur = conn.execute(
+                    "UPDATE tasks SET push_at = ?, dispatch_pane_id = ? "
+                    "WHERE task_id = ? AND status = 'in_progress'",
+                    (ts, pane_id, task_id),
+                )
+                if cur.rowcount:
+                    try:
+                        self._append_exec_event_on(conn, task_id, "pushed", ts)
+                    except Exception as exc:
+                        logger.exception("exec-state: push record failed task_id=%s", task_id)
+                        if is_sqlite_locked_error(exc):
+                            raise
+                conn.commit()
+            except Exception:
+                with contextlib.suppress(Exception):
+                    conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+        retry_on_sqlite_lock(_write_once)
 
     def _reset_push_at(self, task_id: str) -> None:
         """Force push_at back to 0 (test helper — simulates MCP-dequeued tasks)."""
@@ -9455,7 +9823,9 @@ class TaskQueue:
                 declaration = _normalize_risk_declaration(
                     task_context.get("risk_declaration") if isinstance(task_context, dict) else None
                 )
-            except Exception:
+            except Exception as exc:
+                if is_sqlite_locked_error(exc):
+                    raise
                 # Attribution remains a dispatch receipt if the optional
                 # declaration payload is malformed or cannot be read.
                 logger.exception("risk declaration attribution read failed for %s", task_id)
@@ -9931,27 +10301,31 @@ class TaskQueue:
         receipt_id = self.task_receipt_id(task_id)
         if not receipt_id:
             return None
-        conn = self._connect()
+        def _settle_once() -> Optional[str]:
+            conn = self._connect()
+            try:
+                receipt = _cea_store.current_receipt(conn, receipt_id)
+                state = (receipt or {}).get("state")
+                if state in _cea_store.TERMINAL_STATES:
+                    return state
+                conn.execute("BEGIN IMMEDIATE")
+                self._cea_transition_in_txn(conn, self.cea_engine(), receipt_id,
+                                            "REVOKED", note=note)
+                conn.commit()
+                return ((_cea_store.current_receipt(conn, receipt_id) or {}).get("state"))
+            except Exception:
+                with contextlib.suppress(Exception):
+                    conn.rollback()
+                raise
+            finally:
+                conn.close()
+
         try:
-            receipt = _cea_store.current_receipt(conn, receipt_id)
-            state = (receipt or {}).get("state")
-            if state in _cea_store.TERMINAL_STATES:
-                return state
-            conn.execute("BEGIN IMMEDIATE")
-            self._cea_transition_in_txn(conn, self.cea_engine(), receipt_id,
-                                        "REVOKED", note=note)
-            conn.commit()
-            return ((_cea_store.current_receipt(conn, receipt_id) or {}).get("state"))
+            return retry_on_sqlite_lock(_settle_once)
         except Exception:
             logger.warning("cea: receipt %s for %s could not be settled",
                            receipt_id, task_id, exc_info=True)
-            try:
-                conn.rollback()
-            except Exception:
-                pass
             return None
-        finally:
-            conn.close()
 
     def task_receipt_id(self, task_id: str) -> Optional[str]:
         """The task's §3 authorization receipt id, or None if it has none."""
@@ -10295,8 +10669,9 @@ class TaskQueue:
                 reason=reason, cea_receipt_id=receipt_id, now=now,
             )
         try:
-            self.submit_result(task_id, result, before_commit=_promote,
-                               consume_receipt=False, expected_status="in_progress")
+            retry_on_sqlite_lock(
+                self.submit_result, task_id, result, before_commit=_promote,
+                consume_receipt=False, expected_status="in_progress")
             return True
         except Exception:
             logger.exception("tokenomics canary: atomic suppression failed for %s", task_id)

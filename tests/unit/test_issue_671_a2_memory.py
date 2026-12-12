@@ -60,7 +60,7 @@ def test_r1_second_connection_supersession_is_not_served(store):
 
 def test_hybrid_schema_accepts_named_six_column_writers(store):
     with sqlite3.connect(store.path) as db:
-        assert len(db.execute("PRAGMA table_info(adr001_memory)").fetchall()) == 8
+        assert len(db.execute("PRAGMA table_info(adr001_memory)").fetchall()) == 9
         db.execute("INSERT INTO adr001_memory(layer,key,value,scope,version,created) VALUES (?,?,?,?,?,?)",
                    ("episodic", "legacy-writer", json.dumps({"text": "signal"}),
                     json.dumps({"project": "alfred"}), 1, 1.0))
@@ -129,7 +129,7 @@ def test_hybrid_shadow_retirement_writes_column(store):
     assert "retired" not in keys(query(store))
 
 
-def test_hybrid_drop_restores_positional_writer_without_resurrection(tmp_path):
+def test_hybrid_drop_preserves_incarnation_without_resurrection(tmp_path):
     from scripts.drop_hybrid_memory import drop_hybrid_schema
 
     path = tmp_path / "memory.db"
@@ -145,12 +145,12 @@ def test_hybrid_drop_restores_positional_writer_without_resurrection(tmp_path):
     assert result["superseded"] == 1
     assert result["backup"]
     with sqlite3.connect(path) as db:
-        assert len(db.execute("PRAGMA table_info(adr001_memory)").fetchall()) == 6
+        assert len(db.execute("PRAGMA table_info(adr001_memory)").fetchall()) == 7
         assert db.execute("SELECT count(*) FROM sqlite_master WHERE name IN "
                           "('adr001_fts','adr001_vec')").fetchone()[0] == 0
         assert db.execute("SELECT count(*) FROM sqlite_master WHERE type='trigger' "
                           "AND name LIKE 'adr001_%'").fetchone()[0] == 0
-        db.execute("INSERT INTO adr001_memory VALUES (?,?,?,?,?,?)",
+        db.execute("INSERT INTO adr001_memory(layer,key,value,scope,version,created) VALUES (?,?,?,?,?,?)",
                    ("failure_pattern", "legacy-writer", json.dumps({"text": "live"}),
                     json.dumps({"project": "alfred"}), 1, 1.0))
         db.commit()
@@ -159,10 +159,11 @@ def test_hybrid_drop_restores_positional_writer_without_resurrection(tmp_path):
     assert {row.key for row in records} == {"legacy-writer"}
 
 
-def test_vector_path_ranks_without_optional_numpy(store):
+def test_standalone_callable_is_lexical_only(store):
     put(store, "car-memory", value={"text": "car signal"})
     result = query(store, text="automobile")
-    assert result["mode"] == "hybrid"
+    assert result["mode"] == "lexical_only"
+    assert result["vector_unavailable"] == "not_serving_owner"
     assert "car-memory" in keys(result)
 
 
@@ -207,7 +208,7 @@ def test_backend_unset_and_backup_retention(tmp_path, monkeypatch):
     monkeypatch.delenv("AGENT_CREW_MEMORY_BACKEND", raising=False)
     assert type(memory_storage_from_env(str(path))) is SQLiteMemoryStorage
     with sqlite3.connect(path) as db:
-        assert len(db.execute("PRAGMA table_info(adr001_memory)").fetchall()) == 6
+        assert len(db.execute("PRAGMA table_info(adr001_memory)").fetchall()) == 7
     backup_dir = tmp_path / "backups"
     monkeypatch.setenv("AGENT_CREW_MEMORY_BACKUP_DIR", str(backup_dir))
     for day in range(1, 10):
@@ -337,8 +338,9 @@ def test_head_rejoins_effectiveness_after_a_second_writer_supersedes(store, monk
     result = query(store, fleet="fleet")
     assert "owner_principle:retired" not in keys(result)
     assert result["superseded_served"] == 0
-    assert result["head_bytes"] == len(json.dumps(result["head"], sort_keys=True,
-                                                  ensure_ascii=False).encode())
+    assert result["status"] == "PARTIAL"
+    assert result["head"] == result["middle"] == []
+    assert result["head_bytes"] == 0
 
 
 def test_r27_fleet_and_project_ancestor_in_one_list(store):
@@ -388,9 +390,9 @@ def test_ranked_http_timeout_does_not_block_event_loop_or_double_count(tmp_path,
         original_init(self, *args, **kwargs)
         instances.append(self)
 
-    def render(self, project, fleet=""):
+    def render(self, project, fleet="", **kwargs):
         assert threading.current_thread() is not main_thread
-        return original_render(self, project, fleet)
+        return original_render(self, project, fleet, **kwargs)
 
     def slow_rank(self, *args):
         time.sleep(.45)
@@ -408,5 +410,6 @@ def test_ranked_http_timeout_does_not_block_event_loop_or_double_count(tmp_path,
                                      "role": "implementer", "k": 10, "byte_budget": 4000})
         assert response.status_code == 200
         assert response.json()["mode"] == "fallback"
+        assert response.json()["vector_unavailable"] == "NO_SERVING_MODEL"
         time.sleep(.25)  # The worker finishes after the HTTP timeout.
     assert instances[-1].fallback_count == 1

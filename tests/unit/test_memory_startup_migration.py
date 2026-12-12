@@ -16,7 +16,7 @@ def legacy_db(path, generation=0):
     with sqlite3.connect(path) as db:
         db.execute("CREATE TABLE adr001_memory (layer TEXT,key TEXT,value TEXT,scope TEXT,"
                    "version INTEGER,created REAL, PRIMARY KEY(layer,key,scope))")
-        db.execute("INSERT INTO adr001_memory VALUES (?,?,?,?,?,?)",
+        db.execute("INSERT INTO adr001_memory(layer,key,value,scope,version,created) VALUES (?,?,?,?,?,?)",
                    ("procedural", "rule", "{}", json.dumps({"project": "p",
                     "context_generation": generation}), 1, 1.0))
 
@@ -54,12 +54,17 @@ def test_legacy_migrates_once(tmp_path, monkeypatch):
 def test_old_migrated_database_is_marked_without_data_change(tmp_path):
     path = tmp_path / "old.db"
     legacy_db(path, generation=None)
+    # #716 adds a nullable ``incarnation`` column on open: a schema addition,
+    # not a data change. Every legacy column must be untouched and the new
+    # column must carry no value for an existing row.
+    legacy = "SELECT rowid,layer,key,value,scope,version,created FROM adr001_memory"
     with sqlite3.connect(path) as db:
-        before = db.execute("SELECT * FROM adr001_memory").fetchall()
+        before = db.execute(legacy).fetchall()
     SQLiteMemoryStorage(str(path))
     assert marker(path) == (MARKER,)
     with sqlite3.connect(path) as db:
-        assert db.execute("SELECT * FROM adr001_memory").fetchall() == before
+        assert db.execute(legacy).fetchall() == before
+        assert db.execute("SELECT incarnation FROM adr001_memory").fetchall() == [(None,)] * len(before)
 
 
 def test_migration_failure_rolls_back_rows_and_marker(tmp_path, monkeypatch):

@@ -166,7 +166,9 @@ def test_record_dispatch_propagates_locked_write(tmp_db, monkeypatch):
     assert queue.get_task_status("locked-dispatch") == "in_progress"
 
 
-def test_http_poll_hands_out_claim_when_dispatch_record_is_locked(tmp_db, monkeypatch):
+def test_http_poll_fails_closed_when_dispatch_record_is_locked(tmp_db, monkeypatch):
+    """#1179 supersedes #705's best-effort HTTP poll handoff: a locked dispatch
+    write must never hand out the task and must leave it recovered as pending."""
     monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
     monkeypatch.setenv("AGENT_CREW_DELIVERY", "push")
     monkeypatch.setenv("AGENT_CREW_DISPATCHER", "0")
@@ -174,19 +176,24 @@ def test_http_poll_hands_out_claim_when_dispatch_record_is_locked(tmp_db, monkey
     queue.enqueue(TaskRequest(task_id="http-locked", task_type="implement",
                               description="work", branch="main"))
 
-    def locked(*args, **kwargs):
-        raise sqlite3.OperationalError("database is locked")
+    real_append = TaskQueue._append_exec_event_on
 
-    monkeypatch.setattr(TaskQueue, "_append_exec_event_on", staticmethod(locked))
+    def locked_dispatch(conn, task_id, event, at, **fields):
+        if event == "dispatched":
+            raise sqlite3.OperationalError("database is locked")
+        return real_append(conn, task_id, event, at, **fields)
+
+    monkeypatch.setattr(TaskQueue, "_append_exec_event_on", staticmethod(locked_dispatch))
     app = create_app(tmp_db, project="agent_crew", pane_map={}, worktree_map={},
                      watchdog_disabled=True, anomaly_disabled=True)
     with TestClient(app, raise_server_exceptions=False) as client:
         response = client.get("/tasks/next?role=implementer&agent=codex", headers={
             "X-Agent-Crew-Project": "agent_crew"})
 
-    assert response.status_code == 200
-    assert response.json()["task_id"] == "http-locked"
-    assert queue.get_task_status("http-locked") == "in_progress"
+    assert response.status_code == 503
+    assert response.json()["detail"]["error"] == "record_dispatch_locked"
+    assert response.json()["detail"]["recovered"] is True
+    assert queue.get_task_status("http-locked") == "pending"
 
 
 def test_crew_run_retries_locked_result_and_status_reads(monkeypatch):

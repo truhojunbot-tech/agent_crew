@@ -167,7 +167,9 @@ def record_shadow(queue, task, actual_action: str, ceiling: Optional[int] = None
         receipts = context.get("risk_tier_shadow")
         receipts = list(receipts) if isinstance(receipts, list) else []
         if receipt not in receipts:
-            queue.patch_context(task.task_id, {"risk_tier_shadow": receipts + [receipt]})
+            from agent_crew.queue import retry_on_sqlite_lock
+            retry_on_sqlite_lock(
+                queue.patch_context, task.task_id, {"risk_tier_shadow": receipts + [receipt]})
     except Exception:
         logging.getLogger(__name__).exception(
             "risk-tier shadow receipt failed for %s", getattr(task, "task_id", "unknown"))
