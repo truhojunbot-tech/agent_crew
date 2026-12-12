@@ -10,6 +10,12 @@ TASK_CONTEXT_KEYS = frozenset({
     'suppressed_merge',
     'constituent_prs',
     'cancel_reason',
+    # #1216: superseding roots and corrective rounds. ``cap_inherited_from`` is
+    # server-stamped at admission and refused on the HTTP boundary.
+    'cap_inherited_from',
+    'failure_rca',
+    'model_escalation',
+    'supersedes',
     'acceptance_verbatim',
     'admitted_ref',
     'agent',
