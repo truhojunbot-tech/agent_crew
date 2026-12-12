@@ -256,6 +256,25 @@ def test_unknown_producer_does_not_mask_contradictory_producer(q):
     assert admissions(q) == []
 
 
+@pytest.mark.parametrize('fallback', [False, True], ids=['component', 'fallback-merge'])
+def test_unresolved_reference_does_not_mask_contradictory_producer(q, fallback):
+    fixable(q)
+    fix_id = fix_row(q)
+    finish(q, fix_id)
+    patch = {'fix_round': 2}
+    if not fallback:
+        patch['fallback_of'] = 'missing-historical-task'
+    q.patch_context(fix_id, patch)
+    # The fallback case has an absent direct predecessor, so the gate must
+    # retain the hard error found through the shared issue's history instead.
+    predecessor = 'missing-historical-task' if fallback else fix_id
+    reason = 'fix_round_mismatch' if fallback else 'fix_root_mismatch'
+    error = denied(q, task('ordinary-successor', prev_task_id=predecessor),
+                   f'durable_refusal_required:{reason}')
+    assert error.code == 'LINEAGE_HUMAN_GATE'
+    assert admissions(q) == []
+
+
 def test_patched_fix_labels_are_not_proof(q):
     q.enqueue(task('root'))
     review(q, 'root')

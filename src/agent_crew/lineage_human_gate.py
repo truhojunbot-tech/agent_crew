@@ -21,6 +21,11 @@ from agent_crew.risk_tier import risk_declaration
 _UNKNOWN_FIX_PRODUCER = "durable_refusal_required:unknown_fix_producer"
 
 
+def _hard_producer_error(error):
+    return bool(error and error != _UNKNOWN_FIX_PRODUCER
+                and error.startswith("durable_refusal_required"))
+
+
 class LineageHumanGateError(Exception):
     code = "LINEAGE_HUMAN_GATE"
 
@@ -365,10 +370,13 @@ def _resolved_chain(parsed, seeds, *, validate_cycles=True):
     # Missing proof is deferred for ordinary chains; never let it mask a
     # contradictory producer or malformed edge elsewhere in the component.
     error = next((errors[node] for node in sorted(selected)
-                  if errors[node] and errors[node] != _UNKNOWN_FIX_PRODUCER), None)
+                  if _hard_producer_error(errors[node])), None)
+    if error is None:
+        error = next((errors[node] for node in sorted(selected)
+                      if errors[node] and errors[node] != _UNKNOWN_FIX_PRODUCER), None)
     if error is None and any(errors[node] == _UNKNOWN_FIX_PRODUCER for node in selected):
         error = _UNKNOWN_FIX_PRODUCER
-    if missing:
+    if missing and not _hard_producer_error(error):
         error = "unresolved_lineage_reference"
     return [pair for node, pair in rows.items() if node in selected], error
 
@@ -631,8 +639,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     rows, chain_error = _resolved_chain(parsed, seeds)
     if chain_error == "cyclic_lineage":
         return deny(chain_error)
-    if (chain_error and chain_error != _UNKNOWN_FIX_PRODUCER
-            and chain_error.startswith("durable_refusal_required")):
+    if _hard_producer_error(chain_error):
         return deny(chain_error)
     # An absent direct reference is not evidence of an independent chain.
     # Preserve conservative legacy handling when nothing was resolved, but
@@ -649,9 +656,10 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         }
         rows, fallback_error = _resolved_chain(
             parsed, fallback_ids, validate_cycles=False)
-        chain_error = chain_error or fallback_error
-    if (chain_error and chain_error != _UNKNOWN_FIX_PRODUCER
-            and chain_error.startswith("durable_refusal_required")):
+        # An unresolved seed cannot downgrade contradictory persisted proof.
+        chain_error = (fallback_error if _hard_producer_error(fallback_error)
+                       else chain_error or fallback_error)
+    if _hard_producer_error(chain_error):
         return deny(chain_error)
     # Only persisted ancestry and the destination PR participate in conflicts
     # and finding uniqueness. Never expand through another PR's issue anchor.
