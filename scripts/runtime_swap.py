@@ -236,7 +236,7 @@ def require_no_running_work(payload) -> None:
         raise RuntimeError(f"queue not idle: {len(running)} in-progress task(s)")
 
 
-def api(port: int, path: str, project: str):
+def api(port: int, path: str, project: str, *, max_timeout: float | None = None):
     raw_timeout = os.environ.get("AGENT_CREW_SWAP_API_TIMEOUT_S", "30")
     try:
         timeout = float(raw_timeout)
@@ -244,6 +244,8 @@ def api(port: int, path: str, project: str):
         raise ValueError("AGENT_CREW_SWAP_API_TIMEOUT_S must be a positive finite number") from None
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("AGENT_CREW_SWAP_API_TIMEOUT_S must be a positive finite number")
+    if max_timeout is not None:
+        timeout = min(timeout, max_timeout)
     request = urllib.request.Request(
         f"http://127.0.0.1:{port}{path}",
         headers={"X-Agent-Crew-Project": project},
@@ -335,10 +337,16 @@ def wait_for_health(port: int, project: str, expected_sha: str, pid: int,
     while True:
         if not process_alive(pid):
             raise RuntimeError(f"new process {pid} died before health")
+        remaining = budget - (time.monotonic() - started)
+        if remaining <= 0:
+            raise RuntimeError(f"startup budget expired after {budget:g}s")
         try:
-            health = api(port, "/health", project)
+            health = api(port, "/health", project, max_timeout=remaining)
         except (OSError, ValueError):
             health = None
+        now = time.monotonic()
+        if now - started >= budget:
+            raise RuntimeError(f"startup budget expired after {budget:g}s")
         if health is not None:
             if health.get("project") != project:
                 raise RuntimeError(f"relaunch project differs: {health.get('project')} != {project}")
@@ -346,9 +354,6 @@ def wait_for_health(port: int, project: str, expected_sha: str, pid: int,
             if served_sha != expected_sha:
                 raise RuntimeError(f"relaunch build SHA differs: {served_sha} != {expected_sha}")
             return health
-        now = time.monotonic()
-        if now - started >= budget:
-            raise RuntimeError(f"startup budget expired after {budget:g}s")
         if now >= next_notice:
             print(f"STARTING pid={pid} elapsed={now - started:.0f}s", flush=True)
             next_notice = now + 30

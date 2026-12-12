@@ -379,7 +379,7 @@ def _swap_fixture(tmp_path, monkeypatch, *, db_outside=False):
     monkeypatch.setattr(swap, 'read_live_environ', lambda _pid: b''.join(
         f'{key}={value}'.encode() + b'\0' for key, value in live.items()))
     monkeypatch.setattr(swap, 'prepare_checkout', lambda *args: None)
-    monkeypatch.setattr(swap, 'api', lambda port, path, project: {'stop': {'paused': True}, 'build': {'commit': 'a' * 40}, 'project': 'demo'} if path == '/health' else [])
+    monkeypatch.setattr(swap, 'api', lambda port, path, project, **_kwargs: {'stop': {'paused': True}, 'build': {'commit': 'a' * 40}, 'project': 'demo'} if path == '/health' else [])
     monkeypatch.setattr(swap, 'listener_pid', lambda port: __import__('os').getpid())
     monkeypatch.setattr(swap, 'recheck_precheck', lambda _project: None)
     monkeypatch.setattr(swap, 'verify_swap_decision', lambda *_args: None)
@@ -511,13 +511,13 @@ def test_post_hidden_pid_refuses_wrong_or_unreachable_health(tmp_path, monkeypat
     assert swap.main(['demo', 'a' * 40, 'preflight']) == 0
     monkeypatch.setattr(swap, 'listener_pid',
                         lambda port: (_ for _ in ()).throw(RuntimeError('no listener')))
-    monkeypatch.setattr(swap, 'api', lambda port, path, project: {
+    monkeypatch.setattr(swap, 'api', lambda port, path, project, **_kwargs: {
         'stop': {'paused': True}, 'build': {'commit': 'b' * 40}} if path == '/health' else [])
     with pytest.raises(RuntimeError, match='build SHA differs'):
         swap.main(['demo', 'a' * 40, 'post'])
 
     monkeypatch.setattr(swap, 'api',
-                        lambda port, path, project: (_ for _ in ()).throw(OSError('health down')))
+                        lambda port, path, project, **_kwargs: (_ for _ in ()).throw(OSError('health down')))
     with pytest.raises(RuntimeError, match='post refused: health unavailable: health down'):
         swap.main(['demo', 'a' * 40, 'post'])
 
@@ -559,7 +559,7 @@ def test_pending_only_preflight_and_post_requires_same_ids(tmp_path, monkeypatch
     swap, _, db = _swap_fixture(tmp_path, monkeypatch)
     with sqlite3.connect(db) as conn:
         conn.execute("INSERT INTO tasks VALUES ('pending-1', 'pending')")
-    monkeypatch.setattr(swap, 'api', lambda port, path, project: {'stop': {'paused': True}, 'build': {'commit': 'a' * 40}} if path == '/health' else [{'task_id': 'pending-1', 'status': 'pending'}])
+    monkeypatch.setattr(swap, 'api', lambda port, path, project, **_kwargs: {'stop': {'paused': True}, 'build': {'commit': 'a' * 40}} if path == '/health' else [{'task_id': 'pending-1', 'status': 'pending'}])
     assert swap.main(['demo', 'a' * 40, 'preflight']) == 0
     evidence = tmp_path / '.sev0-evidence' / 'crew-swap-demo-aaaaaaa'
     (evidence / 'counts.pre.json').write_text(json.dumps([['completed', 1], ['pending', 1]]))
@@ -714,7 +714,7 @@ def test_go_mocked_relaunch_requires_new_build(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(swap.subprocess, 'run', run)
     monkeypatch.setattr(swap, 'process_alive', lambda candidate: not any(
         candidate == signalled and sig == swap.signal.SIGTERM for signalled, sig in killed))
-    monkeypatch.setattr(swap, 'api', lambda port, path, project: {'stop': {'paused': True}, 'build': {'commit': 'b' * 40}, 'project': 'demo'} if path == '/health' else [])
+    monkeypatch.setattr(swap, 'api', lambda port, path, project, **_kwargs: {'stop': {'paused': True}, 'build': {'commit': 'b' * 40}, 'project': 'demo'} if path == '/health' else [])
     with pytest.raises(RuntimeError, match='build SHA differs'):
         swap.main(['demo', 'a' * 40, 'go', '--decision-id', 'T0-TEST'])
     assert len(killed) >= 1
@@ -802,6 +802,46 @@ def test_previous_source_works_with_script_run_import_path(tmp_path):
     assert result.stdout.strip() == str(old_src)
 
 
+@pytest.mark.parametrize('response', ['late', 'timeout', 'retry'])
+def test_startup_health_read_respects_remaining_budget(monkeypatch, response):
+    import scripts.runtime_swap as swap
+    clock = [0.0]
+    timeouts = []
+    monkeypatch.setenv('AGENT_CREW_SWAP_API_TIMEOUT_S', '3600')
+    monkeypatch.setattr(swap.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(swap.time, 'sleep', lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    monkeypatch.setattr(swap, 'process_alive', lambda _pid: True)
+
+    def urlopen(request, timeout):
+        timeouts.append(timeout)
+        if response == 'late':
+            clock[0] += 20
+            return BytesIO(json.dumps({'project': 'demo', 'build': {'commit': 'a' * 40}}).encode())
+        if response == 'retry' and len(timeouts) == 1:
+            clock[0] += 2
+            raise OSError('starting')
+        clock[0] += timeout
+        raise TimeoutError('timed out')
+
+    monkeypatch.setattr(swap.urllib.request, 'urlopen', urlopen)
+    with pytest.raises(RuntimeError, match='startup budget expired after 10s'):
+        swap.wait_for_health(8765, 'demo', 'a' * 40, 1234, 10)
+    assert timeouts == ([10, 7] if response == 'retry' else [10])
+    if response != 'late':
+        assert clock[0] == 10
+
+
+def test_startup_health_does_not_read_after_budget_expires(monkeypatch):
+    import scripts.runtime_swap as swap
+    clock = iter([0, 10])
+    monkeypatch.setattr(swap.time, 'monotonic', lambda: next(clock))
+    monkeypatch.setattr(swap, 'process_alive', lambda _pid: True)
+    monkeypatch.setattr(swap.urllib.request, 'urlopen',
+                        lambda *args, **kwargs: pytest.fail('read after deadline'))
+    with pytest.raises(RuntimeError, match='startup budget expired after 10s'):
+        swap.wait_for_health(8765, 'demo', 'a' * 40, 1234, 10)
+
+
 def test_go_waits_past_sixty_seconds_for_live_startup(tmp_path, monkeypatch, capsys):
     from types import SimpleNamespace
     swap, evidence, _, _ = _ready_go(tmp_path, monkeypatch)
@@ -810,7 +850,7 @@ def test_go_waits_past_sixty_seconds_for_live_startup(tmp_path, monkeypatch, cap
     monkeypatch.setattr(swap.time, 'sleep', lambda seconds: clock.__setitem__(0, clock[0] + seconds))
     monkeypatch.setattr(swap, 'process_alive', lambda _pid: True, raising=False)
     monkeypatch.setattr(swap.subprocess, 'run', lambda *_args, **_kwargs: SimpleNamespace(stdout='43210\n'))
-    def health(_port, path, _project):
+    def health(_port, path, _project, **_kwargs):
         if path == '/tasks?status=in_progress':
             return []
         if clock[0] > 60:
@@ -847,7 +887,7 @@ def test_go_failure_rolls_back_previous_source_and_scrubs_env(tmp_path, monkeypa
     monkeypatch.setattr(swap, 'process_alive',
                         lambda pid: pid != 43211 if failure == 'dead' else not any(
                             item == (pid, swap.signal.SIGTERM) for item in stopped), raising=False)
-    def health(_port, path, _project):
+    def health(_port, path, _project, **_kwargs):
         if path == '/tasks?status=in_progress':
             return []
         if not spawns:
@@ -903,7 +943,7 @@ def test_failed_rollback_retains_captured_env_for_manual_recovery(tmp_path, monk
 def _record_api(swap, monkeypatch, tasks):
     requested = []
 
-    def fake_api(port, path, project):
+    def fake_api(port, path, project, **_kwargs):
         requested.append(path)
         if path == '/health':
             return {'stop': {'paused': True}, 'build': {'commit': 'a' * 40}, 'project': 'demo'}
@@ -1011,7 +1051,7 @@ print(spawn.spawn(Path(sys.argv[6]), Path(sys.argv[7]), Path(sys.argv[8]), int(s
     monkeypatch.setattr(swap.os, 'killpg', killpg)
     monkeypatch.setenv('AGENT_CREW_SWAP_STARTUP_BUDGET_SECONDS', '2')
 
-    def health(_port, path, _project):
+    def health(_port, path, _project, **_kwargs):
         if path == '/tasks?status=in_progress':
             return []
         if not launches:
