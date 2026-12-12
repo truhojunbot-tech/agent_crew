@@ -12,9 +12,18 @@ from agent_crew.server import create_app
 REPO = 'truhojunbot-tech/agent_crew'
 BASE = {'repo': REPO, 'issue': 1081, 'pr_number': 1090, 'risk_tier': 1,
         'crew_run_branch': True, 'fix_round_grant': 0}
+# #1188 / #1216: an extra round carries the first-failure RCA; its ``finding``
+# is the grant's finding in canonical digits form.
+RCA = {'category': 'IMPLEMENTATION', 'finding': '7207904048',
+       'observed': 'The fix round re-applied the rejected change.',
+       'expected': 'The fix round addresses the reviewer finding.',
+       'root_cause': 'The implementer never reproduced the finding before editing.',
+       'corrective_strategy': 'Reproduce the finding first, then fix the reproduced path.',
+       'evidence_ref': 'review',
+       'acceptance': 'The reproduced failure passes and the review approves.'}
 GRANT = {'grant_kind': 'technical_extra_round', 'authority_version': '405-v1.1',
          'issue': f'{REPO}#1081', 'finding': 'c7207904048',
-         'authorizer': 'coordinator', 'source': 'owner:17253'}
+         'authorizer': 'coordinator', 'source': 'owner:17253', 'failure_rca': RCA}
 
 
 @pytest.fixture
@@ -52,8 +61,11 @@ def refuse(q, name):
 
 
 def extra(name, parent='review', finding='c7207904048', **context):
+    from agent_crew.lineage_human_gate import _finding_id
+    rca = {**RCA, 'finding': _finding_id(finding) or finding}
     return task(name, prev_task_id=parent,
-                technical_extra_round={**GRANT, 'finding': finding}, **context)
+                technical_extra_round={**GRANT, 'finding': finding, 'failure_rca': rca},
+                **context)
 
 
 def exhausted(q, **context):
@@ -420,7 +432,10 @@ def test_unrelated_missing_root_does_not_poison_second_chain(q):
     assert child is not None
     review(q, child, 'b-refused', pr_number=2222)
     refuse(q, 'b-refused')
-    assert q.enqueue(extra('b-extra', 'b-refused', 'c333', pr_number=2222)) == 'b-extra'
+    b_extra = extra('b-extra', 'b-refused', 'c333', pr_number=2222)
+    # #1216 / c7650395450: the RCA cites a failure of *this* lineage.
+    b_extra.context['technical_extra_round']['failure_rca']['evidence_ref'] = 'b-refused'
+    assert q.enqueue(b_extra) == 'b-extra'
     denied(q, extra('a-extra'), 'unresolved_lineage_reference')
 
 

@@ -1348,6 +1348,30 @@ def _lineage_root_task_id(tasks_by_id: dict, task) -> str:
 FIX_ROUND_GRANT_KEY = "fix_round_grant"
 
 
+def lineage_inherited_fix_rounds(tasks_by_id: dict, task) -> int:
+    """Fix rounds the lineage root inherited from the PR it supersedes (#1216).
+
+    Admission stamps ``cap_inherited_from`` on a superseding root; the rounds
+    its predecessor lineage already spent are subtracted from this lineage's
+    cap so a fresh root is not a cap reset. ``0`` for an ordinary lineage.
+    """
+    current = task
+    seen: set = set()
+    while current is not None and current.task_id not in seen:
+        seen.add(current.task_id)
+        ctx = current.context if isinstance(current.context, dict) else {}
+        inherited = ctx.get("cap_inherited_from")
+        if isinstance(inherited, dict):
+            rounds = inherited.get("fix_rounds")
+            if type(rounds) is not int or rounds < 0:
+                raise MalformedStoredRow(
+                    f"malformed cap_inherited_from for task {current.task_id}")
+            return rounds
+        prev = ctx.get("prev_task_id")
+        current = tasks_by_id.get(prev) if isinstance(prev, str) else None
+    return 0
+
+
 def lineage_fix_round_grant(tasks_by_id: dict, task) -> Optional[int]:
     """Smallest ``fix_round_grant`` anywhere on the lineage, or ``None`` (#1039).
 
@@ -2149,6 +2173,10 @@ def auto_enqueue_fix(
         fix_round_grant = lineage_fix_round_grant(tasks_by_id, review_task)
         if fix_round_grant is not None:
             baseline_cap = min(baseline_cap, fix_round_grant)
+        # #1216: a superseding root counts against the lineage it replaced.
+        inherited_rounds = lineage_inherited_fix_rounds(tasks_by_id, review_task)
+        if inherited_rounds:
+            baseline_cap = max(0, baseline_cap - inherited_rounds)
         # A prior evaluation may already have held this lineage at the canary
         # cap. That decision is durable: replay must not recompute against a
         # newer clock or a changed/missing contract and enqueue the held fix.
@@ -2341,7 +2369,8 @@ def auto_enqueue_fix(
                     queue, review_task_id,
                     "fix_grant_exhausted" if grant_exhausted else "fix_rounds_exhausted",
                     f"round={fix_round} max={max_rounds}"
-                    + (f" grant={fix_round_grant}" if fix_round_grant is not None else ""),
+                    + (f" grant={fix_round_grant}" if fix_round_grant is not None else "")
+                    + (f" inherited_rounds={inherited_rounds}" if inherited_rounds else ""),
                     coordinator_notify_fn)
             if canary_fired:
                 _record_successor_refused(queue, review_task_id, "owner_gate:canary_HELD",
