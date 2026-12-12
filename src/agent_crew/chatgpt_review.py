@@ -215,7 +215,14 @@ def reply_header(task_id: str, sha: str) -> str:
 
 def build_request_comment(*, project: str, task_id: str, pr_number: int, pr_url: str,
                           head_sha: str, base_sha: str, issue_link: str, acceptance: str,
-                          files: list[str], suite_counts: list[str]) -> str:
+                          files: list[str], suite_counts: list[str], root_task_id: str = "",
+                          correction: Optional[list[str]] = None,
+                          coordinator_scope: Optional[tuple[str, str]] = None) -> str:
+    """``correction`` is the body of "This correction" (#1008 / alfred#405
+    RCA4): a fix-round successor is reviewed on its own delta, so the root's
+    acceptance and the PR body's suite counts alone are stale evidence.
+    ``coordinator_scope`` is ``(task_id, description)`` of a review a
+    coordinator enqueued with its own scope."""
     lines = [
         f"{REQUEST_PREFIX}[crew:{project}] task={task_id} pr=#{pr_number} "
         f"sha={head_sha} base={base_sha}",
@@ -223,13 +230,21 @@ def build_request_comment(*, project: str, task_id: str, pr_number: int, pr_url:
         f"PR: {pr_url}",
         f"Issue: {issue_link or '(none recorded)'}",
         "",
-        "## Acceptance (from the implement task)",
+    ]
+    if coordinator_scope is not None:
+        lines += [f"## Coordinator scope for this review (task {coordinator_scope[0]})",
+                  coordinator_scope[1].strip() or "(empty)", ""]
+    if correction:
+        lines += ["## This correction", *correction, ""]
+    lines += [
+        f"## Root acceptance (lineage root {root_task_id or 'unknown'})",
         acceptance.strip() or "(none recorded)",
         "",
         f"## Changed files ({len(files)})",
         *([f"- {name}" for name in files] or ["(none reported)"]),
         "",
-        "## Full-suite counts (from the PR body)",
+        ("## Full-suite counts from the PR body (may predate this head)" if correction
+         else "## Full-suite counts (from the PR body)"),
         *(suite_counts or ["(not found in the PR body)"]),
         "",
         "## Required reply format",
@@ -377,11 +392,25 @@ def _claimable(queue: TaskQueue, now: float) -> list[TaskRequest]:
     return [task for task in queue.list_tasks(status="pending") if claimable(task)]
 
 
-def _acceptance_text(queue: TaskQueue, task: TaskRequest) -> str:
-    """The original implement task's description: walk prev_task_id back to
-    the first implement row (a fix round's own description is not the spec)."""
+_TEXT_CAP = 6000
+
+
+@dataclass(frozen=True)
+class _Lineage:
+    #: the oldest implement ancestor: its description is the spec
+    root: Optional[TaskRequest] = None
+    #: the newest implement ancestor: the change under review
+    nearest: Optional[TaskRequest] = None
+    #: reviewed_sha of the newest review older than ``nearest``
+    prev_reviewed_sha: str = ""
+
+
+def _lineage(queue: TaskQueue, task: TaskRequest) -> _Lineage:
+    """Walk prev_task_id back from ``task``, nearest first. The root's
+    description is the spec; a fix round's own description is not."""
     context = task.context if isinstance(task.context, dict) else {}
-    found = ""
+    root = nearest = None
+    prev_reviewed_sha = ""
     seen: set[str] = set()
     current = context.get("prev_task_id")
     while isinstance(current, str) and current and current not in seen:
@@ -389,11 +418,56 @@ def _acceptance_text(queue: TaskQueue, task: TaskRequest) -> str:
         parent = queue.get_task(current)
         if parent is None:
             break
-        if parent.task_type == "implement":
-            found = parent.description
         parent_context = parent.context if isinstance(parent.context, dict) else {}
+        if parent.task_type == "implement":
+            root = parent
+            nearest = nearest or parent
+        elif (parent.task_type == "review" and nearest is not None and not prev_reviewed_sha
+              and isinstance(parent_context.get("reviewed_sha"), str)):
+            prev_reviewed_sha = parent_context["reviewed_sha"]
         current = parent_context.get("prev_task_id")
-    return found[:6000]
+    return _Lineage(root, nearest, prev_reviewed_sha)
+
+
+def _correction_lines(queue: TaskQueue, lineage: _Lineage, head_sha: str) -> list[str]:
+    """What a fix-round successor changed, from rows the queue already holds."""
+    fix = lineage.nearest
+    if fix is None or lineage.root is None or fix.task_id == lineage.root.task_id:
+        return []
+    attempt, agent = queue.get_dispatch_attempt(fix.task_id)
+    context = fix.context if isinstance(fix.context, dict) else {}
+    agent = (agent or (queue.get_attribution(fix.task_id) or {}).get("agent")
+             or context.get("agent_override") or context.get("implementer_agent") or "unknown")
+    result = queue.get_result(fix.task_id)
+    summary = (result.summary or "").strip() if result is not None else ""
+    return [
+        f"- task: {fix.task_id} (dispatch_attempt {attempt if attempt is not None else 'unknown'}, "
+        f"agent {agent})",
+        f"- previous reviewed sha: {lineage.prev_reviewed_sha or '(not recorded)'}",
+        f"- current head: {head_sha}",
+        "- changed files: the list below is the whole PR; the delta since the previous "
+        "reviewed sha is not computed here.",
+        "",
+        "### Correction result summary (verbatim)",
+        summary[:_TEXT_CAP] or "(no result summary recorded)",
+    ]
+
+
+# Descriptions the cascade writes for review rows it creates itself
+# (pipeline.py: compact review, #304 stale-head re-dispatch). Anything else was
+# written by whoever enqueued the review, and is that review's own scope (#1008).
+_AUTO_REVIEW_DESC_RE = re.compile(
+    r"Review (?:PR #\d+|branch .+) for task \S+\."
+    r"|Review PR #\d+ at [0-9a-fA-F]+ \(re-dispatched: \S+ reviewed an older head\)")
+
+
+def _coordinator_scope(task: TaskRequest) -> Optional[tuple[str, str]]:
+    context = task.context if isinstance(task.context, dict) else {}
+    description = (task.description or "").strip()
+    if (context.get("allow_duplicate_review") is True
+            or (description and not _AUTO_REVIEW_DESC_RE.fullmatch(description))):
+        return task.task_id, description[:_TEXT_CAP]
+    return None
 
 
 def _issue_link(task: TaskRequest, repo: str) -> str:
@@ -411,10 +485,15 @@ def _request_body(queue: TaskQueue, task: TaskRequest, task_repo: str, pr_number
     """The request comment for ``task``; dispatch and the #1011 re-post share it."""
     pr_url = (pull.get("html_url")
               or f"https://github.com/{_github._repo_slug(task_repo)}/pull/{pr_number}")
+    lineage = _lineage(queue, task)
     return build_request_comment(
         project=task.project or "", task_id=task.task_id, pr_number=pr_number, pr_url=pr_url,
         head_sha=sha, base_sha=((pull.get("base") or {}).get("sha") or ""),
-        issue_link=_issue_link(task, task_repo), acceptance=_acceptance_text(queue, task),
+        issue_link=_issue_link(task, task_repo),
+        acceptance=(lineage.root.description if lineage.root is not None else "")[:_TEXT_CAP],
+        root_task_id=lineage.root.task_id if lineage.root is not None else "",
+        correction=_correction_lines(queue, lineage, sha),
+        coordinator_scope=_coordinator_scope(task),
         files=files, suite_counts=suite_count_lines(pull.get("body") or ""))
 
 
@@ -938,7 +1017,7 @@ def _lineage_root(queue: TaskQueue, task: TaskRequest) -> str:
     if isinstance(root, str) and root:
         return root
     current, seen = task, {task.task_id}
-    while True:  # same walk as _acceptance_text; contexts are operator-writable JSON
+    while True:  # same walk as _lineage; contexts are operator-writable JSON
         current_context = current.context if isinstance(current.context, dict) else {}
         prev = current_context.get("prev_task_id")
         if not isinstance(prev, str) or not prev or prev in seen:
