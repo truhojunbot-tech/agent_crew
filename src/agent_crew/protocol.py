@@ -73,6 +73,11 @@ class TaskRequest:
         if self.task_type not in _VALID_TASK_TYPES:
             raise ValueError(f"Invalid task_type: {self.task_type!r}. Must be one of {_VALID_TASK_TYPES}")
         if not (1 <= self.priority <= 5):
+            _wp = self.context.get("work_priority") if isinstance(self.context, dict) else None
+            if isinstance(_wp, dict) and _wp.get("level") in ("P0", "P1", "P2", "P3", "P4"):
+                # alfred#405 §7.2: zero-based (P0→0) callers get the typed reason.
+                raise ValueError(f"PRIORITY_MISMATCH: priority={self.priority!r} for "
+                                 f"work_priority {_wp['level']}")
             raise ValueError(f"Invalid priority: {self.priority!r}. Must be between 1 and 5")
         if not isinstance(self.context, dict):
             raise ValueError("context must be a JSON object")

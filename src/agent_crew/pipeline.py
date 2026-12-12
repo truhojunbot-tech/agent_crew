@@ -50,6 +50,7 @@ from agent_crew.queue import (TaskQueue, PausedError, TaskAlreadyExistsError,
                               retry_on_sqlite_lock, risk_declaration)
 from agent_crew.tokenomics_shadow import shadow_recommendation_for_task_id
 from agent_crew import tokenomics_canary as _tokenomics_canary
+from agent_crew import work_priority as _work_priority
 # §11.2 #14: the review/test contract comes from admission, already decided.
 # ⛔Do not import ``agent_crew.risk_tier`` here. Asking it again at cascade time
 #   is what made this file a second decision implementation; the static rule in
@@ -141,6 +142,9 @@ def _carry_lineage_intent(context: dict, parent_task: TaskRequest, role: str) ->
     for key in _LINEAGE_INTENT_FIELDS:
         if key in parent:
             context.setdefault(key, parent[key])
+    # alfred#405 §7.3.1: the binding is lineage intent too, re-pointed at this
+    # parent; never re-resolved here. The int rides on ``parent_task.priority``.
+    _work_priority.inherit_binding(context, parent_task.task_id, parent)
     context.setdefault("lineage_root_task_id",
                        parent.get("lineage_root_task_id") or parent_task.task_id)
     choice = parent.get("reviewer_agent" if role == "reviewer" else
@@ -1175,6 +1179,8 @@ def requeue_review_at_head(queue: TaskQueue, review_task_id: str, pr_number, hea
                         "coordinator_managed", "checklist_layers",
                         "findings_only", "agent_override", "reviewer_agent",
                         "lineage_root_task_id")}
+    # alfred#405 §7.3.1 (S4): the re-dispatched review keeps the binding.
+    _work_priority.inherit_binding(context, review_task_id, base)
     context.update({"pr_number": int(pr_number), "superseded_review": review_task_id,
                     "expected_head_sha": head, "prev_task_id": review_task_id})
     inherited_tier = base.get("risk_tier")
@@ -1199,7 +1205,8 @@ def requeue_review_at_head(queue: TaskQueue, review_task_id: str, pr_number, hea
             description=f"Review PR #{pr_number} at {head[:12]} "
                         f"(re-dispatched: {review_task_id} reviewed an older head)",
             branch=base.get("branch") or "main",
-            priority=3,
+            # alfred#405 §7.3.1: the predecessor's int, never the default 3.
+            priority=predecessor.priority,
             context=context,
             # s4j: a re-dispatched review is the same project as the review
             # it supersedes.
@@ -2490,6 +2497,7 @@ def auto_enqueue_fix(
                 task_type="implement",  # type: ignore[arg-type]
                 description="\n".join(parts),
                 branch=cascade_branch,
+                priority=review_task.priority,  # alfred#405 §7.3.1: parent int
                 context=fix_context,
                 project=_successor_project(queue, review_task, server_project),
             ), tasks_by_id, review_task, ingress="cascade.fix",
@@ -2889,7 +2897,7 @@ def auto_enqueue_review(
                             f"Original task: {impl_task.description}"
                         ),
                         branch=impl_task.branch,
-                        priority=impl_task.priority + 1,
+                        priority=impl_task.priority,  # alfred#405 §7.3.1: never +1
                         context=retry_context,
                         project=_successor_project(queue, impl_task, server_project),
                     )
@@ -3084,6 +3092,7 @@ def auto_enqueue_review(
             task_type="review",  # type: ignore[arg-type]
             description=compact_desc,
             branch=impl_task.branch,
+            priority=impl_task.priority,  # alfred#405 §7.3.1: parent int
             context=review_context,
             project=_successor_project(queue, impl_task, server_project),
         )
@@ -3302,6 +3311,7 @@ def auto_enqueue_test(
             task_type="test",  # type: ignore[arg-type]
             description=compact_desc,
             branch=cascade_branch,
+            priority=review_task.priority,  # alfred#405 §7.3.1: parent int
             context=test_context,
             project=_successor_project(queue, review_task, server_project),
         )

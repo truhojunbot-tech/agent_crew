@@ -49,6 +49,7 @@ from dataclasses import dataclass
 from typing import Callable, List, Optional
 
 from agent_crew import github as _github
+from agent_crew import work_priority as _work_priority
 from agent_crew.failure_kind import FailureKind
 from agent_crew.protocol import TaskRequest, TaskResult
 from agent_crew.role_mapping import provider_family
@@ -1036,10 +1037,12 @@ def _enqueue_cloud_retry_once(queue: TaskQueue, task: TaskRequest,
     })
     if stale:
         retry_context["cloud_stale_retry"] = True
+    # alfred#405 §7.3.1 (S9): the parent's binding and int, never +1.
+    _work_priority.inherit_binding(retry_context, task.task_id, context)
     retry = TaskRequest(
         task_id=retry_id, task_type=task.task_type,
         description=task.description, branch=task.branch,
-        priority=task.priority + 1, context=retry_context,
+        priority=task.priority, context=retry_context,
         project=task.project,
     )
     try:
