@@ -48,7 +48,11 @@ class TaskRequest:
     task_type: Literal["implement", "review", "test", "discuss"]
     description: str
     branch: str = ""
-    priority: int = 3
+    #: ``bool`` is listed for the same reason as ``TaskResult.pr_number``: with
+    #: ``int`` alone, lax validation turns JSON ``true`` into ``1`` before
+    #: ``__post_init__`` runs, so a P0 binding would accept it (alfred#405 §7.2,
+    #: review of PR #1213). Kept here, judged below, stored as an int.
+    priority: Union[bool, int] = 3
     context: dict = field(default_factory=dict)
     project: str = ""  # owner/name form, e.g. "org/myrepo". Used to detect cross-project routing.
     status: str = "pending"  # DB status; populated by list_tasks, not stored on enqueue
@@ -72,6 +76,13 @@ class TaskRequest:
     def __post_init__(self):
         if self.task_type not in _VALID_TASK_TYPES:
             raise ValueError(f"Invalid task_type: {self.task_type!r}. Must be one of {_VALID_TASK_TYPES}")
+        if isinstance(self.priority, bool):
+            _wp = self.context.get("work_priority") if isinstance(self.context, dict) else None
+            if isinstance(_wp, dict) and _wp.get("level") in ("P0", "P1", "P2", "P3", "P4"):
+                raise ValueError(f"PRIORITY_MISMATCH: priority={self.priority!r} for "
+                                 f"work_priority {_wp['level']} (a boolean is not a priority)")
+            # Unbound legacy ingress: what lax validation always did (true→1).
+            self.priority = int(self.priority)
         if not (1 <= self.priority <= 5):
             _wp = self.context.get("work_priority") if isinstance(self.context, dict) else None
             if isinstance(_wp, dict) and _wp.get("level") in ("P0", "P1", "P2", "P3", "P4"):

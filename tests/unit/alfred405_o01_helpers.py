@@ -36,6 +36,11 @@ class Harness:
         self.fail = False
         self.revision = "sha256:r1"
         self._t = 1_000.0
+        #: seconds the #44 read takes; ``fetched_at`` is stamped *after* it, as
+        #: alfred's ``collect_resolver_snapshot`` stamps ``now_utc()`` post-read.
+        self.fetch_delay = 0.0
+        #: seconds the clock moves on every read (a scan that takes time).
+        self.tick = 0.0
 
     # ── #44 ─────────────────────────────────────────────────────────────
     def set(self, key: str, disposition: str = "ACTIVE", level: str = "UNKNOWN", **extra):
@@ -44,10 +49,16 @@ class Harness:
     def fetch(self, _resolver):
         if self.fail:
             raise RuntimeError("gh: #44 read failed")
+        self.advance(self.fetch_delay)
         return {"ssot": {"rows": dict(self.rows), "standing": dict(self.standing),
                          "as_of": self.as_of.isoformat()},
                 "revision": self.revision, "as_of": self.as_of.isoformat(),
                 "fetched_at": self.now}
+
+    def clock(self) -> datetime:
+        if self.tick:
+            self.advance(self.tick)
+        return self.now
 
     def advance(self, seconds: float) -> None:
         self.now = self.now + timedelta(seconds=seconds)
@@ -130,7 +141,7 @@ def harness(tmp_path, monkeypatch):
     monkeypatch.delenv(work_priority.MODE_ENV, raising=False)
     queue = TaskQueue(str(tmp_path / "tasks.db"))
     h = Harness(queue)
-    work_priority.SNAPSHOTS.reset(fetch=h.fetch, clock=lambda: h.now)
+    work_priority.SNAPSHOTS.reset(fetch=h.fetch, clock=h.clock)
     yield h
     work_priority.SNAPSHOTS.reset()
 

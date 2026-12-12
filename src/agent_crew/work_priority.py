@@ -253,8 +253,10 @@ def prepare(*, project: str = "", mode: Optional[str] = None) -> Optional[PassCo
     if mode == "off":
         return None
     resolver, dependency = load_resolver()
+    snapshot = SNAPSHOTS.get(resolver, SNAPSHOTS.now()) if resolver is not None else None
+    # Read after the fetch: alfred stamps ``fetched_at`` once the read returns,
+    # so a clock read before it would make a fresh snapshot "negative age".
     now = SNAPSHOTS.now()
-    snapshot = SNAPSHOTS.get(resolver, now) if resolver is not None else None
     return PassContext(mode=mode, resolver=resolver, dependency=dependency,
                        snapshot=snapshot, now=now, project=project)
 
@@ -300,21 +302,35 @@ def _dependency_resolution(key: str, reason: str) -> dict:
             "source": {"kind": "none"}, "projection_drift": []}
 
 
+def _snapshot_fresh(pc: PassContext, now: datetime) -> bool:
+    fetched = _as_datetime((pc.snapshot or {}).get("fetched_at"))
+    ttl = float(getattr(pc.resolver, "RESOLUTION_TTL_S", DEFAULT_TTL_S) or DEFAULT_TTL_S)
+    return fetched is not None and 0 <= (now - fetched).total_seconds() <= ttl
+
+
 def resolve(pc: PassContext, key: str) -> dict:
-    """Memoised per key for one call (§6.3 step 2)."""
-    if key in pc.resolutions:
-        return pc.resolutions[key]
+    """Memoised per key for one call (§6.3 step 2), judged at the actual clock.
+
+    Each gate reads the clock when it evaluates (§6.3 step 1), so a pass that
+    crosses the TTL mid-scan sees the pinned snapshot as STALE from then on —
+    the memo is keyed by freshness so a fresh result is not reused after
+    expiry. The snapshot is never refreshed here (we may be under the lock).
+    """
+    now = SNAPSHOTS.now() if pc.resolver is not None else pc.now
+    memo = (key, pc.resolver is not None and _snapshot_fresh(pc, now))
+    if memo in pc.resolutions:
+        return pc.resolutions[memo]
     if pc.resolver is None:
         res = _dependency_resolution(key, pc.dependency or "RESOLVER_ABSENT")
     else:
         try:
-            res = pc.resolver.resolve_work(pc.snapshot, key, now=pc.now)
+            res = pc.resolver.resolve_work(pc.snapshot, key, now=now)
             if not isinstance(res, dict):
                 raise TypeError("resolve_work returned no resolution")
         except Exception as exc:  # noqa: BLE001
             logger.warning("work_priority: resolve_work(%s) raised %s", key, exc)
             res = _dependency_resolution(key, "RESOLVER_ERROR")
-    pc.resolutions[key] = res
+    pc.resolutions[memo] = res
     return res
 
 

@@ -44,7 +44,7 @@ def test_enqueue_unknown_level_and_legacy_keep_caller_int(harness):
     assert (harness.row("u")["priority"], harness.row("l")["priority"]) == (3, 2)
 
 
-@pytest.mark.parametrize("bad", [0, 5])
+@pytest.mark.parametrize("bad", [0, 5, True, False])
 def test_post_tasks_refuses_mismatch(harness, monkeypatch, bad):
     monkeypatch.setenv("AGENT_CREW_DISPATCHER", "0")
     monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
@@ -57,6 +57,31 @@ def test_post_tasks_refuses_mismatch(harness, monkeypatch, bad):
     assert 400 <= response.status_code < 500, response.text
     assert "PRIORITY_MISMATCH" in response.text
     assert harness.row("h") == {}
+
+
+def _post(harness, monkeypatch, body):
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "0")
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    app = create_app(harness.q._db_path, project="agent_crew", pane_map={},
+                     watchdog_disabled=True, anomaly_disabled=True, identity_required=False)
+    with TestClient(app) as client:
+        return client.post("/tasks", json={"task_type": "implement", "description": "x",
+                                           "branch": "b", **body})
+
+
+@pytest.mark.parametrize("good", [1, 3, 5, True])
+def test_post_tasks_legacy_int_without_binding_unchanged(harness, monkeypatch, good):
+    response = _post(harness, monkeypatch, {
+        "task_id": "leg", "priority": good,
+        "context": {"risk_tier": 1, "risk_declaration": ROUTINE}})
+    assert response.status_code == 201, response.text
+    assert harness.row("leg")["priority"] == good
+
+
+def test_post_tasks_matching_binding_int_accepted(harness, monkeypatch):
+    response = _post(harness, monkeypatch, {"task_id": "ok", "priority": 1, "context": _ctx("P0")})
+    assert response.status_code == 201, response.text
+    assert harness.row("ok")["priority"] == 1
 
 
 # ── item 9: dependency failure and rollback ─────────────────────────────

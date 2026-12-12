@@ -9386,6 +9386,31 @@ class TaskQueue:
         finally:
             conn.close()
 
+    @staticmethod
+    def _discuss_eligible_sql(agent: str, skip_deferred: bool) -> tuple[str, tuple]:
+        """``dequeue_discuss_for_agent``'s Python predicates, as a WHERE clause.
+
+        Same rule: ``context.agent == agent``, and a row is skipped while its
+        ``push_not_before`` is in the future when ``skip_deferred`` or its
+        refusal reason is a claimant deferral. Unparseable contexts are
+        skipped, as ``json.loads`` failing skips them today.
+        """
+        deferrals = ",".join("?" for _ in _CLAIMANT_DEFERRALS)
+        where = ("status = 'pending' AND task_type = 'discuss' AND json_valid(context) "
+                 "AND json_extract(context, '$.agent') = ? "
+                 f"AND NOT ((? OR json_extract(context, '$.push_refusal_reason') IN ({deferrals})) "
+                 "AND CAST(COALESCE(json_extract(context, '$.push_not_before'), 0) AS REAL) > ?)")
+        return where, (agent, 1 if skip_deferred else 0, *_CLAIMANT_DEFERRALS, time.time())
+
+    def _discuss_has_keyed_row(self, conn, agent: str, skip_deferred: bool) -> bool:
+        """Is any eligible discuss row issue-bearing (r6 §3.2 scope of K2)?"""
+        where, params = self._discuss_eligible_sql(agent, skip_deferred)
+        return conn.execute(
+            f"SELECT 1 FROM tasks WHERE {where} AND json_extract(context, '$.repo') IS NOT NULL "
+            "AND (json_extract(context, '$.issue') IS NOT NULL "
+            "OR json_extract(context, '$.issue_number') IS NOT NULL) LIMIT 1",
+            params).fetchone() is not None
+
     def dequeue_discuss_for_agent(
         self, agent: str, *, claimed_via: str = "",
         claim_source: str = "", skip_deferred: bool = False,
@@ -9406,49 +9431,37 @@ class TaskQueue:
             if self._stop_active_in_txn(conn):
                 conn.execute("ROLLBACK")
                 return None
-            rows = conn.execute(
-                ("SELECT * FROM tasks" if _wp is None
-                 else f"SELECT *, {_work_priority.ROW_EXTRAS} FROM tasks") +
-                """
-                WHERE status = 'pending' AND task_type = 'discuss'
-                ORDER BY priority ASC, created_at ASC
-                """
-            ).fetchall()
+            if _wp is not None and not self._discuss_has_keyed_row(conn, agent, skip_deferred):
+                # Design r6 §3.2: issue-free discuss is unchanged — no pass,
+                # no events, today's selection below.
+                _wp = None
             chosen = None
-            eligible = []
-            for row in rows:
-                try:
-                    ctx = json.loads(row["context"]) if row["context"] else {}
-                except Exception:
-                    continue
-                if ((skip_deferred or ctx.get("push_refusal_reason") in _CLAIMANT_DEFERRALS)
-                        and float(ctx.get("push_not_before") or 0) > time.time()):
-                    continue            # Pane push or provider-capacity backoff — see dequeue()
-                if ctx.get("agent") == agent:
-                    if _wp is not None:
-                        eligible.append(row)
+            if _wp is None:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM tasks
+                    WHERE status = 'pending' AND task_type = 'discuss'
+                    ORDER BY priority ASC, created_at ASC
+                    """
+                ).fetchall()
+                for row in rows:
+                    try:
+                        ctx = json.loads(row["context"]) if row["context"] else {}
+                    except Exception:
                         continue
-                    chosen = row
-                    break
-            if _wp is not None:
-                # alfred#405 §6.3 step 2 over the same eligible set: observe
-                # keeps today's first row, enforce takes the effective minimum.
-                best = None
-                for row in eligible:
-                    _wp_pass["visited"].add(row["task_id"])
-                    ev = _work_priority.evaluate_row(conn, _wp, row)
-                    _wp_pass["evals"].append(ev)
-                    if ev.allowed and (best is None or ev.sort_key < best.sort_key):
-                        best = ev
-                _wp_pass["ranked"] = sorted((e for e in _wp_pass["evals"] if e.allowed),
-                                            key=lambda e: e.sort_key)[:2]
-                if _wp.mode == "observe":
-                    chosen = eligible[0] if eligible else None
-                    if chosen is not None and best is not None and best.task_id != chosen["task_id"]:
-                        _wp_pass["differs"] = (chosen["task_id"], best.task_id)
-                else:
-                    chosen = next((r for r in eligible if best and r["task_id"] == best.task_id),
-                                  None)
+                    if ((skip_deferred or ctx.get("push_refusal_reason") in _CLAIMANT_DEFERRALS)
+                            and float(ctx.get("push_not_before") or 0) > time.time()):
+                        continue            # Pane push or provider-capacity backoff — see dequeue()
+                    if ctx.get("agent") == agent:
+                        chosen = row
+                        break
+            else:
+                # alfred#405 §6.3 step 2 over today's eligibility, expressed in
+                # SQL so the pass reads keyset pages of ``json_extract``
+                # columns: observe keeps today's first row, enforce takes the
+                # effective minimum (same stage as K1).
+                where, params = self._discuss_eligible_sql(agent, skip_deferred)
+                chosen = self._priority_stage_pick(conn, where, params, _wp, _wp_pass)
             if chosen is None:
                 self._priority_end_without_claim(conn, _wp, _wp_pass)
                 return None
