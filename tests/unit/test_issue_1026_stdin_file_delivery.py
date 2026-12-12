@@ -148,3 +148,49 @@ def test_stdin_closed_reason_fails_task_as_infra(tmp_path, monkeypatch, unused_t
     assert task.error_info["reason"] == "stdin_closed_before_write"
     assert task.error_info["failure_class"] == "infra"
     assert not os.path.exists(recorded["path"])
+
+def test_delivery_write_failure_owns_and_reaps_child(tmp_path, monkeypatch, unused_tcp_port):
+    import sqlite3
+    children, apps, ownership, cleanup = [], [], [], []
+    real_create = server.create_app
+    real_exec = asyncio.create_subprocess_exec
+    real_patch = TaskQueue.patch_context
+
+    def create(*args, **kwargs):
+        app = real_create(*args, **kwargs)
+        apps.append(app)
+        return app
+
+    async def spawn(*args, **kwargs):
+        proc = await real_exec(*args, **kwargs)
+        children.append(proc)
+        return proc
+
+    def patch(queue, tid, update, *args, **kwargs):
+        if update.get("memory_delivery", {}).get("state") == "delivered":
+            slot = apps[-1].state.active_dispatch_processes.get(tid)
+            ownership.append(getattr(slot, "proc", None) is children[-1])
+            raise sqlite3.OperationalError("injected delivery write failure")
+        return real_patch(queue, tid, update, *args, **kwargs)
+
+    def stash(*args):
+        cleanup.append(children[-1].returncode is not None)
+        return ""
+
+    monkeypatch.setattr(server, "create_app", create)
+    monkeypatch.setattr(server.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(TaskQueue, "patch_context", patch)
+    monkeypatch.setattr(server, "_stash_dirty_worktree", stash)
+    try:
+        _, queue, _ = _dispatch(tmp_path, monkeypatch, unused_tcp_port,
+                                 body="time.sleep(60)")
+        assert ownership == [True]
+        assert cleanup == [True]
+        assert children[-1].returncode is not None
+        assert queue.get_task("t1026").status == "failed"
+        assert queue.get_task_context("t1026")["memory_delivery"]["state"] != "delivered"
+        assert queue.get_attribution("t1026")["required_context_recalled"] is None
+    finally:
+        for proc in children:
+            if proc.returncode is None:
+                os.killpg(proc.pid, 9)

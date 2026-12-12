@@ -7882,6 +7882,12 @@ class TaskQueue:
                     (at, channel, agent, target, lease_owner, expires, task_id),
                 )
                 if cur.rowcount:
+                    conn.execute(
+                        "UPDATE tasks SET context=json_remove(context, '$.memory_delivery') WHERE task_id=?",
+                        (task_id,))
+                    conn.execute(
+                        "UPDATE task_attribution SET required_context_recalled=NULL WHERE task_id=?",
+                        (task_id,))
                     if context_patch:
                         row = conn.execute(
                             "SELECT context FROM tasks WHERE task_id = ?", (task_id,)
@@ -9596,6 +9602,19 @@ class TaskQueue:
                 "SELECT dispatch_target FROM tasks WHERE task_id = ?", (task_id,)
             ).fetchone()
             return (row["dispatch_target"] or "") if row else ""
+        finally:
+            conn.close()
+
+    def get_dispatch_attempt(self, task_id: str) -> tuple[Optional[int], str]:
+        """Return ``(dispatch_attempt, dispatch_agent)``; ``(None, '')`` if never dispatched."""
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT dispatch_attempt, dispatch_agent FROM tasks WHERE task_id = ?", (task_id,)
+            ).fetchone()
+            if row is None:
+                return None, ""
+            return row["dispatch_attempt"], row["dispatch_agent"] or ""
         finally:
             conn.close()
 

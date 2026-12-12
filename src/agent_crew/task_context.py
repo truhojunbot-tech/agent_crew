@@ -141,6 +141,9 @@ TASK_CONTEXT_KEYS = frozenset({
     'lineage_root_task_id',
     'lineage_terminal_reason',
     'local_inputs',
+    # Server-owned delivery proof (#716): written by dispatch and
+    # credit_result only; reserved at admission so a client cannot forge it.
+    'memory_delivery',
     'modules',
     'no_tester',
     'op',
