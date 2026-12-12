@@ -811,6 +811,11 @@ _AUTHORITY_VIEW_TRIGGERS = (
      "OR NEW.epoch IS NOT OLD.epoch OR NEW.id IS NOT OLD.id BEGIN "
      "SELECT RAISE(ABORT,'authority generation cannot rewind'); END"),
 )
+_AUTHORITY_VIEW_TRIGGER_SQL = [  # as sqlite_master stores them
+    sql.replace("CREATE TRIGGER IF NOT EXISTS ", "CREATE TRIGGER ", 1)
+    for _name, sql in _AUTHORITY_VIEW_TRIGGERS]
+_AUTHORITY_VIEW_BINDING_FIELDS = ("consumer_path", "consumer_sha256", "consumer_commit",
+                                  "runtime_src", "runtime_commit")
 
 
 class AuthorityViewCorrupt(ValueError):
@@ -828,38 +833,73 @@ class _AuthorityViewDiscard(Exception):
         self.reason = reason
 
 
+def _authority_view_triggers_intact(db: sqlite3.Connection) -> bool:
+    """Whether all five invalidation/guard triggers exist with this exact SQL."""
+    names = [name for name, _sql in _AUTHORITY_VIEW_TRIGGERS]
+    stored = dict(db.execute(
+        "SELECT name,sql FROM sqlite_master WHERE type='trigger' AND name IN ("
+        + ",".join("?" for _ in names) + ")", names).fetchall())
+    return [stored.get(name) for name in names] == _AUTHORITY_VIEW_TRIGGER_SQL
+
+
 def _install_authority_view(db: sqlite3.Connection) -> None:
     """Additive schema plus DB-enforced invalidation; idempotent.
 
     Every authoritative insert, update (any column, either side of a scope or
     layer move) and delete advances one shared generation inside the writer's
     own transaction, so old and bypass writers need no new API. Fast
-    selection and refresh start disabled (``enabled=0``).
+    selection and refresh start disabled (``enabled=0``) and unbound.
+
+    Detection precedes repair, in one write transaction: if an existing
+    control row finds any trigger missing or altered, source writes may have
+    committed without advancing the generation. The repair then mints a new
+    epoch, advances the generation, disables and unbinds, so no publication
+    or in-flight rebuild from before the repair can ever be selected (#1228).
     """
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
     db.execute("CREATE TABLE IF NOT EXISTS adr001_authority_control ("
                "id INTEGER PRIMARY KEY CHECK (id=1), epoch TEXT NOT NULL, "
-               "generation INTEGER NOT NULL, enabled INTEGER NOT NULL DEFAULT 0)")
-    db.execute("INSERT OR IGNORE INTO adr001_authority_control(id,epoch,generation,enabled) "
-               "VALUES (1,?,0,0)", (uuid.uuid4().hex,))
+               "generation INTEGER NOT NULL, enabled INTEGER NOT NULL DEFAULT 0, "
+               "binding TEXT NULL)")
+    created = db.execute(
+        "INSERT OR IGNORE INTO adr001_authority_control(id,epoch,generation,enabled) "
+        "VALUES (1,?,0,0)", (uuid.uuid4().hex,)).rowcount == 1
     db.execute("CREATE TABLE IF NOT EXISTS adr001_authority_view ("
                "project TEXT PRIMARY KEY, epoch TEXT NOT NULL, generation INTEGER NOT NULL, "
                "manifest TEXT NOT NULL, payload BLOB NOT NULL)")
+    if not _authority_view_triggers_intact(db):
+        for name, _sql in _AUTHORITY_VIEW_TRIGGERS:
+            db.execute(f"DROP TRIGGER IF EXISTS {name}")
+        if not created:
+            logger.warning("authority view invalidation coverage was broken; "
+                           "rotating epoch and disabling the view")
+            db.execute("UPDATE adr001_authority_control SET epoch=?, "
+                       "generation=generation+1, enabled=0, binding=NULL WHERE id=1",
+                       (uuid.uuid4().hex,))
     for _name, sql in _AUTHORITY_VIEW_TRIGGERS:
         db.execute(sql)
 
 
 def _authority_view_schema(db: sqlite3.Connection) -> Optional[str]:
-    """Schema identity of this snapshot, or None if invalidation is unverified."""
-    names = [name for name, _sql in _AUTHORITY_VIEW_TRIGGERS]
-    stored = dict(db.execute(
-        "SELECT name,sql FROM sqlite_master WHERE type='trigger' AND name IN ("
-        + ",".join("?" for _ in names) + ")", names).fetchall())
-    expected = [sql.replace("CREATE TRIGGER IF NOT EXISTS ", "CREATE TRIGGER ", 1)
-                for _name, sql in _AUTHORITY_VIEW_TRIGGERS]
-    if [stored.get(name) for name in names] != expected:
+    """Schema/revision capability of this snapshot, or None if invalidation
+    is unverified.
+
+    Covers the source table's declared SQL and full column definitions,
+    the applied migrations, and the exact invalidation triggers.
+    """
+    if not _authority_view_triggers_intact(db):
         return None
-    columns = sorted(row[1] for row in db.execute("PRAGMA table_info(adr001_memory)"))
-    return hashlib.sha256(json.dumps([columns, expected]).encode()).hexdigest()
+    table = db.execute("SELECT sql FROM sqlite_master WHERE type='table' "
+                       "AND name='adr001_memory'").fetchone()
+    columns = sorted(list(row) for row in db.execute("PRAGMA table_info(adr001_memory)"))
+    migrations = []
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                  "AND name='adr001_migrations'").fetchone():
+        migrations = sorted(row[0] for row in db.execute("SELECT name FROM adr001_migrations"))
+    return hashlib.sha256(json.dumps(
+        [table[0] if table else None, columns, migrations, _AUTHORITY_VIEW_TRIGGER_SQL],
+        default=str).encode()).hexdigest()
 
 
 def _authority_view_query(project: str) -> dict:
@@ -925,36 +965,104 @@ def _deadline_handler(deadline: float):
     return lambda: 1 if time.monotonic() > deadline else 0
 
 
-def _source_digest(parts) -> str:
+def _code_names(code) -> set[str]:
+    names = set(code.co_names)
+    for const in code.co_consts:
+        if inspect.iscode(const):
+            names |= _code_names(const)
+    return names
+
+
+def _canonical_repr(value) -> str:
+    """repr that is stable across processes: set order follows PYTHONHASHSEED."""
+    if isinstance(value, frozenset):
+        return "frozenset(" + repr(sorted(_canonical_repr(item) for item in value)) + ")"
+    if isinstance(value, tuple):
+        return "(" + ",".join(_canonical_repr(item) for item in value) + ",)"
+    return repr(value)
+
+
+def _source_closure(roots) -> str:
+    """sha256 over the source of ``roots`` and everything they reach.
+
+    Walks every global name a function's code (nested lambdas included)
+    references: agent_crew functions and classes contribute their source,
+    immutable constants their repr, and names of SQLiteMemoryStorage methods the
+    method's source. A change anywhere in that closure changes the digest.
+    Empty if any source is unreadable.
+    """
+    parts: dict[str, str] = {}
+    stack = list(roots)
     try:
-        text = "\n".join(part if isinstance(part, str) else inspect.getsource(part)
-                         for part in parts)
+        while stack:
+            obj = inspect.unwrap(getattr(obj := stack.pop(), "__func__", obj))
+            label = f"{obj.__module__}.{obj.__qualname__}"
+            if label in parts:
+                continue
+            if obj is SQLiteMemoryStorage:
+                parts[label] = "class"  # its methods are reached by name below
+                continue
+            parts[label] = inspect.getsource(obj)
+            if inspect.isclass(obj):
+                continue
+            scope = obj.__globals__
+            for name in sorted(_code_names(obj.__code__)):
+                if name in scope:
+                    value = scope[name]
+                    if inspect.isfunction(value) or inspect.isclass(value):
+                        if getattr(value, "__module__", "").startswith("agent_crew"):
+                            stack.append(value)
+                    elif isinstance(value, functools._lru_cache_wrapper):
+                        stack.append(value)
+                    elif isinstance(value, (str, int, float, bool, tuple, frozenset,
+                                            type(None), re.Pattern)):
+                        # Immutable constants only: a mutable global (a log
+                        # dedup set) is runtime state, not build identity.
+                        parts[f"{obj.__module__}:{name}"] = _canonical_repr(value)
+                method = SQLiteMemoryStorage.__dict__.get(name)
+                if method is not None and inspect.isfunction(
+                        getattr(method, "__func__", method)):
+                    stack.append(method)
     except (OSError, TypeError):
         return ""
-    return hashlib.sha256(text.encode()).hexdigest()
+    return hashlib.sha256(json.dumps(sorted(parts.items())).encode()).hexdigest()
 
 
 @functools.lru_cache(maxsize=1)
 def _authority_view_identity() -> dict:
-    """Build identity carried in every manifest; empty if the source is unreadable."""
+    """Build identity carried in every manifest; empty if the source is unreadable.
+
+    ``runtime_build`` is the dependency closure of the canonical reader and
+    resolver; ``producer_build`` that of the producer, publisher and reader.
+    """
+    from .memory import same_memory_project
     storage = SQLiteMemoryStorage
-    runtime_build = _source_digest((
-        _REVISION_KEY_SUFFIX.pattern, _logical_revision_key, _scope_from_json,
-        _canonical_scope_json, _scope_applies, _retrieval_rank, _family_sql,
-        _family_identity, _assert_unambiguous, _value_retired, storage._family_meta,
-        storage._family_rows, storage._retrieve_snapshot, _owner_subset,
-        _validate_owner_records, effective_owner_statements))
-    producer_build = _source_digest((
-        _install_authority_view, _authority_view_schema, _authority_view_query,
-        _authority_value_digest, _authority_view_encode, _authority_view_decode,
-        _authority_view_complete, storage.refresh_authority_view,
-        storage._authority_view_build, storage._authority_view_publish,
-        storage._authority_view_write, storage.authority_view_records))
+    runtime_build = _source_closure((
+        effective_owner_statements, storage.retrieve, storage._retrieve_snapshot,
+        same_memory_project))
+    producer_build = _source_closure((
+        _install_authority_view, _authority_view_schema, storage.set_authority_view_enabled,
+        storage.refresh_authority_view, storage._authority_view_build,
+        storage._authority_view_publish, storage._authority_view_write,
+        storage._authority_view_select, storage.authority_view_records))
     if not runtime_build or not producer_build:
         return {}
     return {"format": AUTHORITY_VIEW_FORMAT, "runtime": AUTHORITY_VIEW_RUNTIME,
             "runtime_build": runtime_build, "producer_build": producer_build,
             "resolver_version": AUTHORITY_VIEW_RESOLVER_VERSION}
+
+
+def _authority_view_bound(binding: Optional[str], schema: str) -> bool:
+    """Whether the owner-supplied binding names this runtime, producer and schema."""
+    identity = _authority_view_identity()
+    try:
+        bound = json.loads(binding) if binding else None
+    except ValueError:
+        return False
+    return (bool(identity) and isinstance(bound, dict)
+            and bound.get("runtime_build") == identity["runtime_build"]
+            and bound.get("producer_build") == identity["producer_build"]
+            and bound.get("schema") == schema)
 
 
 def _authority_view_manifest_identity(project: str, schema: str) -> dict:
@@ -1643,17 +1751,42 @@ class SQLiteMemoryStorage:
 
     # -- #1227 authority read view ------------------------------------------
 
-    def set_authority_view_enabled(self, enabled: bool) -> None:
+    def set_authority_view_enabled(self, enabled: bool,
+                                   binding: Optional[dict] = None) -> None:
         """Enable, or roll back, fast selection and refresh under the publication lock.
 
-        The generation advances either way, so no earlier publication can be
-        selected again and an in-flight attempt is rejected at publication.
+        Enabling requires the owner's ``binding``: the measured consumer
+        source path, content sha256 and commit plus the runtime source path
+        and commit it runs (_AUTHORITY_VIEW_BINDING_FIELDS). This build's
+        runtime/producer identity and the DB's schema capability are recorded
+        with it. Until then the view is UNBOUND and never selected. Disabling
+        clears the binding. The generation advances either way, so no earlier
+        publication can be selected again and an in-flight attempt is
+        rejected at publication.
         """
+        record = None
+        if enabled:
+            identity = _authority_view_identity()
+            if not identity:
+                raise ValueError("authority view build identity unavailable")
+            if (not isinstance(binding, dict)
+                    or any(not isinstance(binding.get(name), str) or not binding[name]
+                           for name in _AUTHORITY_VIEW_BINDING_FIELDS)
+                    or not re.fullmatch(r"[0-9a-f]{64}", binding["consumer_sha256"])):
+                raise ValueError("authority view binding requires "
+                                 + ", ".join(_AUTHORITY_VIEW_BINDING_FIELDS))
         with closing(sqlite3.connect(self.path, timeout=self._busy_timeout_seconds)) as db:
             db.execute("BEGIN IMMEDIATE")
             _install_authority_view(db)
-            db.execute("UPDATE adr001_authority_control SET enabled=?, "
-                       "generation=generation+1 WHERE id=1", (1 if enabled else 0,))
+            if enabled:
+                record = json.dumps({
+                    **{name: binding[name] for name in _AUTHORITY_VIEW_BINDING_FIELDS},
+                    "runtime_build": identity["runtime_build"],
+                    "producer_build": identity["producer_build"],
+                    "schema": _authority_view_schema(db), "bound_at": time.time()},
+                    sort_keys=True)
+            db.execute("UPDATE adr001_authority_control SET enabled=?, binding=?, "
+                       "generation=generation+1 WHERE id=1", (1 if enabled else 0, record))
             db.commit()
 
     def _after_authority_write(self) -> None:
@@ -1717,7 +1850,7 @@ class SQLiteMemoryStorage:
                 entries.append((project, json.dumps(manifest, sort_keys=True), payload))
                 if time.monotonic() > deadline:
                     raise _AuthorityViewDiscard("work_time")
-            self._authority_view_publish(epoch, generation, entries)
+            self._authority_view_publish(epoch, generation, schema, entries)
         except _AuthorityViewDiscard as discard:
             outcome["reason"] = discard.reason
             return outcome
@@ -1738,13 +1871,15 @@ class SQLiteMemoryStorage:
             built = {}
             try:
                 db.execute("BEGIN")
-                control = db.execute("SELECT epoch,generation,enabled "
+                control = db.execute("SELECT epoch,generation,enabled,binding "
                                      "FROM adr001_authority_control WHERE id=1").fetchone()
                 if control is None or control[2] != 1:
                     raise _AuthorityViewDiscard("disabled")
                 schema = _authority_view_schema(db)
                 if schema is None:
                     raise _AuthorityViewDiscard("invalidation_unverified")
+                if not _authority_view_bound(control[3], schema):
+                    raise _AuthorityViewDiscard("unbound")
                 for project in projects:
                     try:
                         records = self._retrieve_snapshot(
@@ -1767,8 +1902,17 @@ class SQLiteMemoryStorage:
             raise _AuthorityViewDiscard("work_time")
         return control[0], control[1], schema, built
 
-    def _authority_view_publish(self, epoch: str, generation: int, entries) -> None:
-        """Short write transaction: publish all ``entries`` only at generation G."""
+    def _authority_view_publish(self, epoch: str, generation: int, schema: str,
+                                entries) -> None:
+        """Short write transaction: publish all ``entries`` only at generation G.
+
+        Lock wait is bounded by the connection timeout. Inside the
+        transaction the remaining publication budget is checked before and
+        after every write and before COMMIT; an expired budget rolls back.
+        The progress handler only interrupts long SQL. COMMIT itself (WAL
+        append and fsync) cannot be given an absolute wall-clock bound by
+        SQLite; that limit is declared in the binding note, not hidden.
+        """
         try:
             with closing(sqlite3.connect(self.path,
                                          timeout=AUTHORITY_VIEW_LOCK_WAIT_SECONDS)) as db:
@@ -1776,17 +1920,21 @@ class SQLiteMemoryStorage:
                     db.execute("BEGIN IMMEDIATE")
                 except sqlite3.OperationalError:
                     raise _AuthorityViewDiscard("lock_wait")
-                db.set_progress_handler(_deadline_handler(
-                    time.monotonic() + AUTHORITY_VIEW_PUBLISH_SECONDS),
-                    _AUTHORITY_VIEW_PROGRESS_OPS)
+                deadline = time.monotonic() + AUTHORITY_VIEW_PUBLISH_SECONDS
+                db.set_progress_handler(_deadline_handler(deadline), _AUTHORITY_VIEW_PROGRESS_OPS)
                 try:
-                    control = db.execute("SELECT epoch,generation,enabled "
+                    control = db.execute("SELECT epoch,generation,enabled,binding "
                                          "FROM adr001_authority_control WHERE id=1").fetchone()
                     if control is None or control[2] != 1:
                         raise _AuthorityViewDiscard("disabled")
                     if (control[0], control[1]) != (epoch, generation):
                         raise _AuthorityViewDiscard("generation_changed")
-                    self._authority_view_write(db, epoch, generation, entries)
+                    if (_authority_view_schema(db) != schema
+                            or not _authority_view_bound(control[3], schema)):
+                        raise _AuthorityViewDiscard("invalidation_unverified")
+                    self._authority_view_write(db, epoch, generation, entries, deadline)
+                    if time.monotonic() > deadline:
+                        raise _AuthorityViewDiscard("publish_time")
                     db.commit()
                 except BaseException:
                     db.rollback()
@@ -1796,20 +1944,29 @@ class SQLiteMemoryStorage:
 
     @staticmethod
     def _authority_view_write(db: sqlite3.Connection, epoch: str, generation: int,
-                              entries) -> None:
+                              entries, deadline: float) -> None:
         for project, manifest, payload in entries:
+            if time.monotonic() > deadline:
+                raise _AuthorityViewDiscard("publish_time")
             db.execute("INSERT OR REPLACE INTO adr001_authority_view"
                        "(project,epoch,generation,manifest,payload) VALUES (?,?,?,?,?)",
                        (project, epoch, generation, manifest, payload))
+            if time.monotonic() > deadline:
+                raise _AuthorityViewDiscard("publish_time")
 
     def authority_view_records(self, project: str) -> Optional[list[MemoryRecord]]:
         """The published canonical authority rows for ``project``, or None.
 
-        None means no usable view (missing, stale, disabled, unverified or
-        incompatible); the caller then uses the canonical reader. A current,
-        compatible view whose bytes or manifest fail integrity raises
+        None means no usable view; :meth:`_authority_view_select` gives the
+        typed reason and the caller uses the canonical reader. A current,
+        bound, compatible view whose bytes or manifest fail integrity raises
         :class:`AuthorityViewCorrupt` instead.
         """
+        return self._authority_view_select(project)[1]
+
+    def _authority_view_select(self, project: str) -> tuple[str, Optional[list[MemoryRecord]]]:
+        """``(state, records)``; state is SELECTED, MISSING, DISABLED,
+        UNVERIFIED, UNBOUND, STALE or INCOMPATIBLE."""
         uri = Path(self.path).resolve().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True,
                                      timeout=self._busy_timeout_seconds)) as db:
@@ -1818,24 +1975,28 @@ class SQLiteMemoryStorage:
                 if db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN "
                               "('adr001_authority_control','adr001_authority_view')"
                               ).fetchone()[0] != 2:
-                    return None
-                control = db.execute("SELECT epoch,generation,enabled "
+                    return "MISSING", None
+                control = db.execute("SELECT epoch,generation,enabled,binding "
                                      "FROM adr001_authority_control WHERE id=1").fetchone()
                 if control is None or control[2] != 1:
-                    return None
+                    return "DISABLED", None
                 schema = _authority_view_schema(db)
                 if schema is None:
-                    return None
+                    return "UNVERIFIED", None
+                if not _authority_view_bound(control[3], schema):
+                    return "UNBOUND", None
                 row = db.execute("SELECT epoch,generation,manifest,payload "
                                  "FROM adr001_authority_view WHERE project=?",
                                  (project,)).fetchone()
             finally:
                 db.rollback()
-        if row is None or (row[0], row[1]) != (control[0], control[1]):
-            return None
+        if row is None:
+            return "MISSING", None
+        if (row[0], row[1]) != (control[0], control[1]):
+            return "STALE", None
         expected = _authority_view_manifest_identity(project, schema)
         if not expected:
-            return None
+            return "INCOMPATIBLE", None
         try:
             manifest = json.loads(row[2])
         except ValueError:
@@ -1843,7 +2004,7 @@ class SQLiteMemoryStorage:
         if not isinstance(manifest, dict):
             raise AuthorityViewCorrupt(f"{project}: unreadable manifest")
         if any(manifest.get(name) != value for name, value in expected.items()):
-            return None
+            return "INCOMPATIBLE", None
         payload = bytes(row[3]) if isinstance(row[3], (bytes, memoryview)) else None
         if (payload is None or manifest.get("epoch") != control[0]
                 or manifest.get("generation") != control[1]
@@ -1856,7 +2017,7 @@ class SQLiteMemoryStorage:
             raise AuthorityViewCorrupt(f"{project}: undecodable payload: {exc}")
         if len(records) != manifest.get("rows"):
             raise AuthorityViewCorrupt(f"{project}: row count does not match its manifest")
-        return records
+        return "SELECTED", records
 
     def retrieve_shadow(self, scope: MemoryScope, layers: set[str], limit: int,
                         query: str = "", predecessor_task_ids: tuple[str, ...] = (),

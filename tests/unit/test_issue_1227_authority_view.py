@@ -85,12 +85,27 @@ def canonical_rows(store, project):
     return store.retrieve(MemoryScope(project=project), layers={"authoritative"})
 
 
+# Owner-supplied evidence (static values here; the live receipt is the
+# owner's to supply at enable time, see the binding note).
+BINDING = {"consumer_path": "athena/tools/read/memory_contract.py",
+           "consumer_sha256": "60c7546bce5430a5b0ff7d097380dd9f1ddc5abd433bc90b73e8986f0e393d33",
+           "consumer_commit": "fc1d4f2dbd32b7ccea9d10b3bbb31b1088bcf25a",
+           "runtime_src": "/tmp/agent_crew/src", "runtime_commit": "test"}
+
+
+def state(store, project):
+    return store._authority_view_select(project)[0]
+
+
 def make_store(tmp_path, *, enable=True):
     store = SQLiteMemoryStorage(str(tmp_path / "memory.db"))
     with raw(store) as db:
         db.execute("PRAGMA journal_mode=wal")
+        # Provision the revision columns first, as on the live DB: adding
+        # them later changes the bound schema capability (UNBOUND).
+        SQLiteMemoryStorage._ensure_revision_columns(db)
     if enable:
-        store.set_authority_view_enabled(True)
+        store.set_authority_view_enabled(True, BINDING)
     return store
 
 
@@ -341,9 +356,11 @@ def test_process_killed_mid_publication_exposes_no_partial_view(seeded):
             real(db, *args)
             os._exit(3)
         SQLiteMemoryStorage._authority_view_write = staticmethod(write_then_die)
-        SQLiteMemoryStorage({store.path!r}).refresh_authority_view(["alfred", "halla"])
+        print(SQLiteMemoryStorage({store.path!r}).refresh_authority_view(["alfred", "halla"]))
     """)
-    assert subprocess.run([sys.executable, "-c", script], timeout=60).returncode == 3
+    child = subprocess.run([sys.executable, "-c", script], timeout=60,
+                           capture_output=True, text=True)
+    assert child.returncode == 3, child.stdout + child.stderr
     current = generation(store)
     with raw(store) as db:
         assert db.execute("SELECT COUNT(*) FROM adr001_authority_view WHERE generation=?",
@@ -415,7 +432,7 @@ def test_omitted_correction_with_recomputed_manifest_is_rejected(seeded, monkeyp
 
 
 @pytest.mark.parametrize("suffix,status", [
-    (f"@v2-{uuid.uuid4().hex}", "REFUSED"),   # ambiguous effective head
+    ("@v2-" + "ab" * 16, "REFUSED"),          # ambiguous effective head
     ("@v2-not-a-revision", "ERROR"),          # malformed physical revision
 ])
 def test_family_refusal_is_preserved(seeded, suffix, status):
@@ -453,7 +470,7 @@ def test_rollback_during_rebuild_then_old_writer_correction(seeded, monkeypatch)
     assert status == "AVAILABLE" and [r.key for r in rows] == ["owner:alfred:telegram:42:37"]
     monkeypatch.undo()
     # Re-enabling never revives an old payload; a fresh build is required.
-    store.set_authority_view_enabled(True)
+    store.set_authority_view_enabled(True, BINDING)
     assert store.authority_view_records("alfred") is None
     assert store.refresh_authority_view(["alfred"])["status"] == "published"
     assert agree(store, "alfred") == ("AVAILABLE", rows)
@@ -507,3 +524,219 @@ def test_legacy_db_without_view_tables_falls_back(tmp_path):
     reader = SQLiteMemoryStorage.existing(str(path))
     assert reader.authority_view_records("alfred") is None
     assert agree(reader, "alfred")[0] == "AVAILABLE"
+
+
+# -- review r0 of PR #1228 ----------------------------------------------------
+
+def _gap_drop(db):
+    db.execute("DROP TRIGGER adr001_authority_gen_au")
+
+
+def _gap_alter(db):
+    db.execute("DROP TRIGGER adr001_authority_gen_au")
+    db.execute("CREATE TRIGGER adr001_authority_gen_au AFTER UPDATE ON adr001_memory "
+               "WHEN NEW.layer='nothing' BEGIN SELECT 1; END")
+
+
+def _gap_rewind(db):
+    # Guard dropped too, then the generation is rewound to the published G.
+    db.execute("DROP TRIGGER adr001_authority_gen_au")
+    db.execute("DROP TRIGGER adr001_authority_control_bu")
+
+
+def _repair_reopen(store):
+    SQLiteMemoryStorage(store.path)
+
+
+def _repair_disable(store):
+    store.set_authority_view_enabled(False)
+
+
+def _repair_reenable(store):
+    store.set_authority_view_enabled(True, BINDING)
+
+
+@pytest.mark.parametrize("gap", [_gap_drop, _gap_alter, _gap_rewind])
+@pytest.mark.parametrize("repair", [_repair_reopen, _repair_disable, _repair_reenable])
+def test_coverage_gap_repair_never_revives_a_pre_gap_view(seeded, gap, repair):
+    store, *_ = seeded
+    with raw(store) as db:
+        epoch, published = db.execute(
+            "SELECT epoch,generation FROM adr001_authority_control").fetchone()
+        gap(db)
+        db.execute("UPDATE adr001_memory SET value='{\"text\":\"gap write\"}' "
+                   "WHERE key='fact:alfred'")
+        if gap is _gap_rewind:
+            db.execute("UPDATE adr001_authority_control SET generation=?", (published,))
+    assert state(store, "alfred") == "UNVERIFIED"
+    repair(store)
+    with raw(store) as db:
+        new_epoch, current = db.execute(
+            "SELECT epoch,generation FROM adr001_authority_control").fetchone()
+    assert mr._authority_view_triggers_intact(raw(store))
+    assert new_epoch != epoch and current > published
+    assert store.authority_view_records("alfred") is None
+    assert state(store, "alfred") in {"DISABLED", "STALE"}
+    agree(store, "alfred")
+    # A fresh, bound, generation-checked build is the only way back.
+    store.set_authority_view_enabled(True, BINDING)
+    assert store.refresh_authority_view(["alfred"])["status"] == "published"
+    rows = store.authority_view_records("alfred")
+    assert rows == canonical_rows(store, "alfred")
+    assert {"text": "gap write"} in [r.value for r in rows]
+
+
+def test_intact_reopen_keeps_epoch_and_view(seeded):
+    store, *_ = seeded
+    with raw(store) as db:
+        before = db.execute("SELECT epoch,generation FROM adr001_authority_control").fetchone()
+    SQLiteMemoryStorage(store.path)
+    with raw(store) as db:
+        assert db.execute("SELECT epoch,generation FROM adr001_authority_control"
+                          ).fetchone() == before
+    assert state(store, "alfred") == "SELECTED"
+
+
+def test_in_flight_rebuild_cannot_promote_across_a_gap_repair(seeded, monkeypatch):
+    store, *_ = seeded
+    raw_owner(store, "alfred", "40", "c")
+    real = mr._authority_view_complete
+
+    def gap_and_repair(db, project, records):
+        with raw(store) as other:
+            other.execute("DROP TRIGGER adr001_authority_gen_au")
+            other.execute("UPDATE adr001_memory SET value='{\"text\":\"gap\"}' "
+                          "WHERE key='fact:alfred'")
+        SQLiteMemoryStorage(store.path)
+        return real(db, project, records)
+
+    monkeypatch.setattr(mr, "_authority_view_complete", gap_and_repair)
+    assert store.refresh_authority_view(["alfred"])["reason"] in {"disabled", "generation_changed"}
+    assert store.authority_view_records("alfred") is None
+    agree(store, "alfred")
+
+
+@pytest.mark.parametrize("where", ["before_write", "before_commit"])
+def test_publication_wall_clock_budget_rolls_back(seeded, monkeypatch, where):
+    store, *_ = seeded
+    raw_owner(store, "alfred", "41", "c")
+    with raw(store) as db:
+        published = list(db.execute("SELECT * FROM adr001_authority_view ORDER BY project"))
+    monkeypatch.setattr(mr, "AUTHORITY_VIEW_PUBLISH_SECONDS", 0.05)
+    real = SQLiteMemoryStorage._authority_view_write
+
+    def delayed(db, epoch, generation, entries, deadline):
+        if where == "before_write":
+            time.sleep(0.1)  # a pause before a short INSERT runs no opcodes
+        real(db, epoch, generation, entries, float("inf"))
+        if where == "before_commit":
+            time.sleep(0.1)
+
+    monkeypatch.setattr(SQLiteMemoryStorage, "_authority_view_write", staticmethod(delayed))
+    result = store.refresh_authority_view(["alfred", "halla"])
+    assert result["status"] == "discarded" and result["reason"] == "publish_time"
+    with raw(store) as db:
+        assert list(db.execute("SELECT * FROM adr001_authority_view ORDER BY project")) == published
+    assert store.authority_view_records("alfred") is None
+    agree(store, "alfred")
+
+
+def _other_owner_key(project, channel, chat_id, message_id):
+    return "owner:" + "|".join((project, channel, chat_id, message_id))
+
+
+@pytest.fixture
+def fresh_identity():
+    mr._authority_view_identity.cache_clear()
+    yield
+    mr._authority_view_identity.cache_clear()
+
+
+@pytest.mark.parametrize("target,value", [
+    ("_SCOPE_FIELDS", ("project", "fleet", "worktree", "issue", "task_id",
+                       "context_generation", "provider_session")),
+    ("owner_statement_key", _other_owner_key),
+    ("_REVISION_KEY_SUFFIX", __import__("re").compile(r"@r[0-9]+$")),
+    ("AUTHORITY_VIEW_MAX_ROWS", 4999),
+], ids=["scope-fields", "owner-key", "revision-regex", "producer-ceiling"])
+def test_dependency_closure_change_unbinds_the_view(seeded, monkeypatch, fresh_identity,
+                                                    target, value):
+    store, *_ = seeded
+    before = mr._authority_view_identity()
+    assert state(store, "alfred") == "SELECTED"
+    monkeypatch.setattr(mr, target, value)
+    mr._authority_view_identity.cache_clear()
+    assert mr._authority_view_identity() != before
+    assert state(store, "alfred") == "UNBOUND"
+    assert store.refresh_authority_view(["alfred"])["reason"] == "unbound"
+    monkeypatch.undo()
+    mr._authority_view_identity.cache_clear()
+    assert state(store, "alfred") == "SELECTED"
+
+
+def test_consumer_side_dependency_change_unbinds(seeded, monkeypatch, fresh_identity):
+    from agent_crew import memory
+    store, *_ = seeded
+    monkeypatch.setattr(memory, "same_memory_project", _other_owner_key)
+    mr._authority_view_identity.cache_clear()
+    assert state(store, "alfred") == "UNBOUND"
+
+
+@pytest.mark.parametrize("sql", [
+    "ALTER TABLE adr001_memory ADD COLUMN extra TEXT NULL",
+    "INSERT INTO adr001_migrations(name) VALUES ('future_v9')",
+], ids=["column", "migration"])
+def test_schema_capability_change_unbinds_without_a_source_write(seeded, sql):
+    store, *_ = seeded
+    before = generation(store)
+    with raw(store) as db:
+        db.execute(sql)
+    assert generation(store) == before
+    assert state(store, "alfred") == "UNBOUND"
+    agree(store, "alfred")
+
+
+@pytest.mark.parametrize("binding", [None, {}, {**BINDING, "consumer_sha256": "abc"},
+                                     {**BINDING, "runtime_commit": ""}])
+def test_enable_requires_owner_binding(tmp_path, binding):
+    store = make_store(tmp_path, enable=False)
+    with pytest.raises(ValueError):
+        store.set_authority_view_enabled(True, binding)
+    assert state(store, "alfred") == "DISABLED"
+
+
+def test_enabled_without_binding_is_unbound(seeded):
+    store, *_ = seeded
+    with raw(store) as db:
+        db.execute("UPDATE adr001_authority_control SET binding=NULL")
+    assert state(store, "alfred") == "UNBOUND"
+    assert store.refresh_authority_view(["alfred"])["reason"] == "unbound"
+    agree(store, "alfred")
+
+
+def test_binding_records_consumer_runtime_and_schema(seeded):
+    store, *_ = seeded
+    with raw(store) as db:
+        bound = json.loads(db.execute("SELECT binding FROM adr001_authority_control"
+                                      ).fetchone()[0])
+        schema = mr._authority_view_schema(db)
+    identity = mr._authority_view_identity()
+    assert {k: bound[k] for k in BINDING} == BINDING
+    assert bound["runtime_build"] == identity["runtime_build"]
+    assert bound["producer_build"] == identity["producer_build"]
+    assert bound["schema"] == schema
+    store.set_authority_view_enabled(False)
+    with raw(store) as db:
+        assert db.execute("SELECT binding FROM adr001_authority_control").fetchone() == (None,)
+
+
+def test_build_identity_is_identical_across_processes_and_hash_seeds():
+    # A frozenset's repr follows PYTHONHASHSEED; the writer's bound identity
+    # and the reader's must still agree in separate processes.
+    src = str(Path(mr.__file__).resolve().parents[1])
+    code = ("import sys; sys.path.insert(0, %r); from agent_crew import memory_runtime as m; "
+            "print(m._authority_view_identity())" % src)
+    seen = {subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                           timeout=60, env={"PYTHONHASHSEED": seed, "PATH": "/usr/bin:/bin"}
+                           ).stdout for seed in ("1", "2", "3")}
+    assert len(seen) == 1 and "runtime_build" in seen.pop()

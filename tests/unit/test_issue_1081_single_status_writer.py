@@ -96,8 +96,8 @@ DYNAMIC_ALLOWLIST = {
     ("memory_runtime.py", "_retrieve_snapshot"): (
         1, "SELECT on adr001_memory, clauses by present columns"),
     ("memory_runtime.py", "_install_authority_view"): (
-        1, "loops over the module's literal _AUTHORITY_VIEW_TRIGGERS DDL"),
-    ("memory_runtime.py", "_authority_view_schema"): (
+        2, "DROP/CREATE of the module's literal _AUTHORITY_VIEW_TRIGGERS names and DDL"),
+    ("memory_runtime.py", "_authority_view_triggers_intact"): (
         1, "read-only SELECT on sqlite_master, IN (?, ...) of trigger names"),
     ("memory_runtime.py", "_authority_view_complete"): (
         1, "read-only SELECT on adr001_memory; optional legacy columns"),
@@ -793,7 +793,7 @@ def test_every_dynamic_allowlist_entry_has_a_reason_and_exact_count(schema):
     assert {w: len(locs) for w, locs in dynamic.items()} == {
         w: n for w, (n, _) in DYNAMIC_ALLOWLIST.items()}
     assert all(why.strip() for _, why in DYNAMIC_ALLOWLIST.values())
-    assert sum(n for n, _ in DYNAMIC_ALLOWLIST.values()) == 47  # +3 #1227
+    assert sum(n for n, _ in DYNAMIC_ALLOWLIST.values()) == 48  # +4 #1227
 
 
 
