@@ -5,7 +5,7 @@ lineage root's acceptance and the PR body's (possibly stale) suite counts."""
 import pytest
 
 from agent_crew import chatgpt_review as chatgpt
-from agent_crew.protocol import TaskRequest, TaskResult
+from agent_crew.protocol import RESULT_COMMIT_CONTEXT_KEY, TaskRequest, TaskResult
 from agent_crew.queue import TaskQueue
 from tests.unit.test_issue_1000_chatgpt_reviewer import FakeGh
 
@@ -33,12 +33,15 @@ def _add(queue, task_id, task_type, description, **context):
                               context={"repo": REPO, **context}))
 
 
-def _finish(queue, task_id, summary, agent="claude"):
+def _finish(queue, task_id, summary, agent="claude", commit=HEAD, dispatches=1):
     queue.dequeue(agent=agent, role="implementer")
-    queue.record_dispatch(task_id, channel="tmux", agent=agent, target="%1")
+    for _ in range(dispatches):
+        queue.record_dispatch(task_id, channel="tmux", agent=agent, target="%1")
     queue.submit_result(task_id, TaskResult(task_id=task_id, status="completed",
-                                            summary=summary, commit=HEAD, branch="agent/x",
+                                            summary=summary, commit=commit, branch="agent/x",
                                             pr_number=PR))
+    if commit:  # as the server's result route stores it (server.py: RESULT_COMMIT_CONTEXT_KEY)
+        queue.patch_context(task_id, {RESULT_COMMIT_CONTEXT_KEY: commit})
 
 
 def _body(queue, task_id):
@@ -61,7 +64,8 @@ def _chain(queue, fixes):
         fix = f"fix-{review}-r{n}"
         _add(queue, fix, "implement", f"Fix per {review}", prev_task_id=review,
              fix_round=n, implementer_agent="claude")
-        _finish(queue, fix, f"fix {n}: tests/unit/test_fix.py 12 passed")
+        # each fix reports the commit its successor review is pinned to
+        _finish(queue, fix, f"fix {n}: tests/unit/test_fix.py 12 passed", commit=shas[n - 1])
         review = f"review-{fix}-r{n}"
         _auto_review(queue, review, fix, shas[n - 1], fix, fix_round=n)
     return review
@@ -83,7 +87,12 @@ def test_fix_round_successor_carries_its_correction(queue):
     fix = "fix-review-impl-1008-r0-r1"
     body = _body(queue, review)
     correction = body.split("## This correction\n", 1)[1].split("\n## Root acceptance", 1)[0]
-    assert f"- task: {fix} (dispatch_attempt 1, agent claude)" in correction
+    assert f"- task: {fix}\n" in correction
+    assert "- recorded dispatch: attempt 1, agent claude" in correction
+    assert "- result-producing attempt/agent: UNKNOWN" in correction
+    assert f"- result: status completed, commit {HEAD}" in correction
+    assert "- evidence binding: bound: the completed result reports the current head" in correction
+    assert "(verbatim; bound to the current head)" in correction
     assert f"- previous reviewed sha: {OLD}" in correction
     assert f"- current head: {HEAD}" in correction
     assert "fix 1: tests/unit/test_fix.py 12 passed" in correction
@@ -98,10 +107,10 @@ def test_two_fix_chain_shows_the_latest_correction(queue):
     review = _chain(queue, 2)
     body = _body(queue, review)
     latest = "fix-review-fix-review-impl-1008-r0-r1-r1-r2"
-    assert f"- task: {latest} (" in body
+    assert f"- task: {latest}\n" in body
     assert "fix 2: tests/unit/test_fix.py 12 passed" in body
     assert "fix 1:" not in body
-    assert "- task: fix-review-impl-1008-r0-r1 (" not in body
+    assert "- task: fix-review-impl-1008-r0-r1\n" not in body
     # previous reviewed sha is the review the latest fix answered, not the root review.
     assert f"- previous reviewed sha: {OLD}" in body and OLDER not in body
     assert "## Root acceptance (lineage root impl-1008)\n" + ROOT_SPEC in body
@@ -159,3 +168,80 @@ def test_repost_body_equals_dispatch_body(queue, monkeypatch):
     (_, _, dispatched), (_, _, reposted) = gh.posted
     assert reposted == dispatched == _body(queue, review)
     assert "## This correction" in dispatched
+
+
+# Review of PR #1208 (P1): the correction's result is evidence for the request's
+# head only when it reports that head; the producing attempt is never inferred.
+
+def _one_fix(queue, **finish):
+    _add(queue, "impl-1008", "implement", ROOT_SPEC)
+    _auto_review(queue, "review-impl-1008-r0", "impl-1008", OLD, "impl-1008")
+    fix = "fix-review-impl-1008-r0-r1"
+    _add(queue, fix, "implement", "Fix per review-impl-1008-r0",
+         prev_task_id="review-impl-1008-r0", fix_round=1, implementer_agent="claude",
+         agent_override="claude")
+    if finish:
+        _finish(queue, fix, "fix 1: 11 passed", **finish)
+    _auto_review(queue, "review-fix-r1", fix, HEAD, fix, fix_round=1)
+    return _body(queue, "review-fix-r1")
+
+
+def _correction(body):
+    return body.split("## This correction\n", 1)[1].split("\n## Root acceptance", 1)[0]
+
+
+def test_result_for_another_commit_is_marked_historical(queue):
+    correction = _correction(_one_fix(queue, commit=OLD))
+    assert f"- result: status completed, commit {OLD}" in correction
+    assert (f"- evidence binding: UNBOUND: the result reports {OLD}, not the current head "
+            f"{HEAD}; it is historical evidence only") in correction
+    assert "historical/UNBOUND, not evidence for the current head)\nfix 1: 11 passed" in correction
+    assert "bound to the current head" not in correction
+
+
+def test_result_without_commit_is_unbound(queue):
+    correction = _correction(_one_fix(queue, commit=""))
+    assert "commit (none reported)" in correction
+    assert f"UNBOUND: the result reports no commit; it is not evidence for {HEAD}" in correction
+    assert "historical/UNBOUND" in correction and "fix 1: 11 passed" in correction
+
+
+def test_no_result_is_unknown(queue):
+    correction = _correction(_one_fix(queue))
+    assert "- evidence binding: UNKNOWN: no result recorded for this task" in correction
+    assert "(no result summary recorded)" in correction
+
+
+def test_missing_dispatch_identity_is_not_filled_from_context(queue):
+    correction = _correction(_one_fix(queue, commit=HEAD, dispatches=0))
+    assert "- recorded dispatch: attempt UNKNOWN, agent UNKNOWN" in correction
+    assert "- result-producing attempt/agent: UNKNOWN" in correction
+    assert "claude" not in correction  # agent_override / implementer_agent are requests
+
+
+def test_redispatch_reports_the_recorded_attempt_not_the_producer(queue):
+    correction = _correction(_one_fix(queue, commit=OLD, dispatches=2))
+    assert "- recorded dispatch: attempt 2, agent claude" in correction
+    assert "- result-producing attempt/agent: UNKNOWN" in correction
+    assert "UNBOUND" in correction
+
+
+def test_repost_of_an_unbound_correction_keeps_the_label(queue, monkeypatch):
+    _one_fix(queue, commit=OLD)
+    queue.patch_context("review-impl-1008-r0", {"agent_override": "codex"})
+    gh = FakeGh()
+    gh.pull = lambda repo, number: dict(PULL)
+    gh.pull_files = lambda repo, number: list(FILES)
+    monkeypatch.setenv(chatgpt._ENV_CARRIER, "pr")
+    monkeypatch.setenv(chatgpt._ENV_REPOST_S, "1000")
+    monkeypatch.setenv(chatgpt._ENV_TIMEOUT_S, "5000")
+    monkeypatch.setattr("agent_crew.server.coordinator_notice_once", lambda *a, **kw: None)
+    outcome = chatgpt.dispatch_chatgpt_review(
+        queue, role_to_agent={"implementer": "claude", "reviewer": "chatgpt",
+                              "tester": "script"}, gh=gh, now=1000.0)  # type: ignore[arg-type]
+    assert outcome.action == "dispatched", outcome
+    chatgpt.reconcile_chatgpt_reviews(queue, gh=gh, now=2000.0,  # type: ignore[arg-type]
+                                      submit_review_result_fn=lambda *a: pytest.fail("no reply"))
+    (_, _, dispatched), (_, _, reposted) = gh.posted
+    assert reposted == dispatched == _body(queue, "review-fix-r1")
+    assert f"UNBOUND: the result reports {OLD}" in reposted

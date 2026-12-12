@@ -430,25 +430,50 @@ def _lineage(queue: TaskQueue, task: TaskRequest) -> _Lineage:
 
 
 def _correction_lines(queue: TaskQueue, lineage: _Lineage, head_sha: str) -> list[str]:
-    """What a fix-round successor changed, from rows the queue already holds."""
+    """What a fix-round successor changed, from rows the queue already holds.
+
+    ⛔The result is evidence for ``head_sha`` only when it reports that exact
+      commit as completed. Anything else is shown as historical/UNBOUND, never
+      as current (review of PR #1208: RCA4's stale evidence, one section down).
+      The dispatch record says who was *sent* the task; nothing stored proves
+      which attempt produced the result, so that stays UNKNOWN rather than
+      being inferred from requested identities in the context (#1179)."""
     fix = lineage.nearest
     if fix is None or lineage.root is None or fix.task_id == lineage.root.task_id:
         return []
-    attempt, agent = queue.get_dispatch_attempt(fix.task_id)
-    context = fix.context if isinstance(fix.context, dict) else {}
-    agent = (agent or (queue.get_attribution(fix.task_id) or {}).get("agent")
-             or context.get("agent_override") or context.get("implementer_agent") or "unknown")
+    attempt, dispatch_agent = queue.get_dispatch_attempt(fix.task_id)
     result = queue.get_result(fix.task_id)
     summary = (result.summary or "").strip() if result is not None else ""
+    commit = (result.commit or "") if result is not None else ""
+    status = (result.status or "") if result is not None else ""
+    if result is None:
+        binding = "UNKNOWN: no result recorded for this task"
+    elif not commit:
+        binding = (f"UNBOUND: the result reports no commit; it is not evidence for "
+                   f"{head_sha}")
+    elif commit.lower() != head_sha.lower():
+        binding = (f"UNBOUND: the result reports {commit}, not the current head "
+                   f"{head_sha}; it is historical evidence only")
+    elif status != "completed":
+        binding = f"UNBOUND: the result for this head has status {status}"
+    else:
+        binding = "bound: the completed result reports the current head"
     return [
-        f"- task: {fix.task_id} (dispatch_attempt {attempt if attempt is not None else 'unknown'}, "
-        f"agent {agent})",
+        f"- task: {fix.task_id}",
+        f"- recorded dispatch: attempt {attempt if attempt is not None else 'UNKNOWN'}, "
+        f"agent {dispatch_agent or 'UNKNOWN'}",
+        "- result-producing attempt/agent: UNKNOWN (not recorded with the result)",
+        f"- result: status {status or 'UNKNOWN'}, commit {commit or '(none reported)'}",
+        f"- evidence binding: {binding}",
         f"- previous reviewed sha: {lineage.prev_reviewed_sha or '(not recorded)'}",
         f"- current head: {head_sha}",
         "- changed files: the list below is the whole PR; the delta since the previous "
         "reviewed sha is not computed here.",
         "",
-        "### Correction result summary (verbatim)",
+        ("### Correction result summary (verbatim; bound to the current head)"
+         if binding.startswith("bound") else
+         "### Correction result summary (verbatim; historical/UNBOUND, not evidence for "
+         "the current head)"),
         summary[:_TEXT_CAP] or "(no result summary recorded)",
     ]
 
