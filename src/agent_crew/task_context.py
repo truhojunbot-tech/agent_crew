@@ -242,4 +242,6 @@ TASK_CONTEXT_KEYS = frozenset({
     'tripped_by',
     'worktree_base_sha',
     'worktree_base_status',
+    'work_priority',   # alfred#405 §7.1 binding (validated by §7.2 at enqueue)
+    'work_class',      # alfred#405 §6.4 protective class; honoured only via lineage scope
 })

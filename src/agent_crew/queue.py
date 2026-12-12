@@ -29,6 +29,7 @@ from agent_crew.cea import validator as _cea_validator
 from agent_crew.cea.auth import in_process_caller as _cea_in_process_caller
 from agent_crew.cea.engine import EngineConfig as _CeaEngineConfig, get_engine as _cea_get_engine
 from agent_crew import task_state as _task_state
+from agent_crew import work_priority as _work_priority
 from agent_crew.cea.intent import (
     CallerProvenance as _CeaProvenance, Intent as _CeaIntent,
     IntentIdentity as _CeaIdentity, InvalidScopeAnchor as _CeaInvalidScopeAnchor,
@@ -182,6 +183,26 @@ class AdmissionRefused(Exception):
         self.outcome = gate.outcome.value
         self.receipt_id = gate.receipt_id
         super().__init__(f"{gate.point.value} refused: {gate.reason}")
+
+
+class PriorityDispatchRefused(AdmissionRefused):
+    """alfred#405 O01 §6.3 step 3: Rule B refused a handoff at ``record_dispatch``.
+
+    An ``AdmissionRefused`` so every D* caller's existing branch stops the
+    handoff; unlike a CEA refusal, the queue has already put the row back to
+    ``pending`` through the existing ``requeue`` primitive (``recovered``).
+    """
+
+    def __init__(self, task_id: str, decision: str, reason: str):
+        from types import SimpleNamespace
+        self.task_id = task_id
+        self.decision = decision
+        self.reason = reason
+        self.recovered = False
+        super().__init__(SimpleNamespace(
+            point=SimpleNamespace(value="dispatch"),
+            outcome=SimpleNamespace(value="HELD" if decision == "hold" else "BLOCK"),
+            receipt_id=None, reason=f"PRIORITY_{decision.upper()}: {reason}"))
 
 
 class LateResultRejected(RuntimeError):
@@ -4952,6 +4973,10 @@ class TaskQueue:
         the product.
         """
         task.__post_init__()  # Catch context mutations after construction.
+        if _successor_provenance is None:
+            # alfred#405 §7.2 (I1-I3, P2): a known binding level fixes the int.
+            # Successors are exempt: §7.3 copies the parent's int and binding.
+            _work_priority.check_ingress_priority(task.priority, task.context)
         from agent_crew.union_tests import validate as validate_constituents
         validate_constituents(self, task, task.context)
         if ingress is not None:
@@ -5988,6 +6013,146 @@ class TaskQueue:
         finally:
             conn.close()
 
+    # ── alfred#405 O01: Rule B at K1/K2 (design r6 §6.2-§6.3) ────────────
+    #
+    # Mode off (S1): ``_wp`` is None and ``_priority_stage_pick`` runs today's
+    # ``ORDER BY priority ASC, created_at ASC LIMIT 1`` verbatim; every other
+    # helper is a no-op. observe/enforce evaluate the whole stage in keyset
+    # pages of 32 inside the same BEGIN IMMEDIATE. The pass is iteration state
+    # of one call, not a queue or a store.
+
+    #: Stats of the latest pass on this queue object (§12 item 3 cost evidence).
+    last_priority_pass: Optional[dict] = None
+
+    @staticmethod
+    def _priority_pass_state() -> dict:
+        return {"visited": set(), "evals": [], "differs": None, "t0": None,
+                "best": None, "ranked": []}
+
+    def _priority_stage_pick(self, conn, where: str, params: tuple, pc, ps: dict):
+        """One selection stage. Off: today's query. Otherwise §6.3 step 2."""
+        legacy_sql = (f"SELECT * FROM tasks WHERE {where} "
+                      "ORDER BY priority ASC, created_at ASC LIMIT 1")
+        if pc is None:
+            return conn.execute(legacy_sql, params).fetchone()
+        best = None
+        allowed = []
+        cursor = None
+        while True:
+            if cursor is None:
+                page_sql, page_params = "", ()
+            else:
+                page_sql = " AND (created_at > ? OR (created_at = ? AND task_id > ?))"
+                page_params = (cursor[0], cursor[0], cursor[1])
+            page = conn.execute(
+                f"SELECT {_work_priority.ROW_COLUMNS} FROM tasks WHERE {where}{page_sql} "
+                f"ORDER BY created_at ASC, task_id ASC LIMIT {_work_priority.PAGE_SIZE}",
+                (*params, *page_params)).fetchall()
+            pc.stats["pages"] += 1
+            for r in page:
+                if r["task_id"] in ps["visited"]:
+                    continue
+                ps["visited"].add(r["task_id"])
+                ev = _work_priority.evaluate_row(conn, pc, r)
+                ps["evals"].append(ev)
+                if ev.allowed:
+                    allowed.append(ev)
+                    if best is None or ev.sort_key < best.sort_key:
+                        best = ev
+            if len(page) < _work_priority.PAGE_SIZE:
+                break
+            cursor = (page[-1]["created_at"], page[-1]["task_id"])
+        ps["best"] = best
+        ps["ranked"] = sorted(allowed, key=lambda e: e.sort_key)[:2]
+        if pc.mode == "observe":
+            legacy = conn.execute(legacy_sql, params).fetchone()
+            if legacy is not None and best is not None and best.task_id != legacy["task_id"]:
+                ps["differs"] = (legacy["task_id"], best.task_id)
+            return legacy
+        if best is None:
+            return None
+        return conn.execute("SELECT * FROM tasks WHERE task_id = ?", (best.task_id,)).fetchone()
+
+    def _priority_write_pass(self, conn, pc, ps: dict, winner: Optional[str]) -> int:
+        """Typed events (and, in enforce, CAS repairs) for one evaluated pass."""
+        if pc is None:
+            return 0
+        at = time.time()
+        writes = 0
+        observe = pc.mode == "observe"
+        for ev in ps["evals"]:
+            if not ev.allowed:
+                refused = ev.decision == "refuse"
+                if observe:
+                    name = "would_refuse" if refused else "would_hold"
+                else:
+                    name = "claim_refused" if refused else "claim_held"
+                self._append_exec_event_on(conn, ev.task_id, name, at,
+                                           **_work_priority.event_fields(ev, pc))
+                writes += 1
+            code = ev.repair_event
+            if code is None:
+                continue
+            if observe:
+                self._append_exec_event_on(conn, ev.task_id, "would_repair", at,
+                                           **_work_priority.event_fields(ev, pc, code=code))
+                writes += 1
+                continue
+            cur = conn.execute(
+                "UPDATE tasks SET priority = ? WHERE task_id = ? AND status = 'pending'"
+                " AND priority = ?", (ev.effective, ev.task_id, ev.stored))
+            if cur.rowcount:
+                pc.stats["repairs"] += 1
+                self._append_exec_event_on(conn, ev.task_id, code.lower(), at,
+                                           **_work_priority.event_fields(ev, pc, code=code))
+            else:  # impossible under the write lock; reported if seen (§6.3)
+                logger.warning("work_priority: repair CAS matched 0 rows for %s", ev.task_id)
+                self._append_exec_event_on(conn, ev.task_id, "priority_repair_cas_miss", at,
+                                           **_work_priority.event_fields(ev, pc, code=code))
+            writes += 1
+        if observe and ps["differs"]:
+            stored_winner, effective_winner = ps["differs"]
+            self._append_exec_event_on(conn, stored_winner, "would_select_differently", at,
+                                       stored_winner=stored_winner,
+                                       effective_winner=effective_winner, mode=pc.mode)
+            writes += 1
+        if winner is not None:
+            ranked = ps["ranked"]
+            self._append_exec_event_on(
+                conn, winner, "priority_claim", at, mode=pc.mode,
+                winner_effective_int=ranked[0].effective if ranked else None,
+                effective_winner=ranked[0].task_id if ranked else None,
+                runner_up=ranked[1].task_id if len(ranked) > 1 else None,
+                runner_up_effective_int=ranked[1].effective if len(ranked) > 1 else None,
+                n=len(ps["visited"]), **pc.stats)
+            writes += 1
+        pc.stats["events"] += writes
+        return writes
+
+    def _priority_record_pass(self, conn, pc, ps: dict, row):
+        """Write the pass before the claim; return the (re-read) row to claim."""
+        if pc is None:
+            return row
+        self._priority_write_pass(conn, pc, ps, row["task_id"])
+        return conn.execute("SELECT * FROM tasks WHERE task_id = ?", (row["task_id"],)).fetchone()
+
+    def _priority_end_without_claim(self, conn, pc, ps: dict) -> None:
+        """No candidate: today's ROLLBACK, unless a pass has holds/repairs to keep."""
+        if pc is not None and self._priority_write_pass(conn, pc, ps, None):
+            conn.execute("COMMIT")
+        else:
+            conn.execute("ROLLBACK")
+        self._priority_close_pass(pc, ps, claimed=None)
+
+    def _priority_close_pass(self, pc, ps: dict, *, claimed: Optional[str]) -> None:
+        if pc is None:
+            return
+        t0 = ps.get("t0")
+        self.last_priority_pass = {
+            "mode": pc.mode, "claimed": claimed, "n": len(ps["visited"]),
+            "txn_s": (_work_priority.clock_seconds() - t0) if t0 is not None else None,
+            "dependency": pc.dependency, **pc.stats}
+
     def dequeue(
         self, agent: str = "", role: str = "", *, claimed_via: str = "",
         claim_source: str = "", skip_task_ids: Optional[set[str]] = None,
@@ -6058,9 +6223,15 @@ class TaskQueue:
         # 사전확인은 빠른 fail용(권위 아님) — 최종 판단은 아래 in-txn 재확인.
         if self._stop_active_precheck():
             return None
+        # alfred#405 O01 §6.3 step 1: refresh the #44 snapshot outside any
+        # transaction. ``None`` in mode off — then every stage below runs
+        # exactly today's SQL and nothing else.
+        _wp = _work_priority.prepare(project=self.queue_project)
+        _wp_pass = self._priority_pass_state()
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            _wp_pass["t0"] = _work_priority.clock_seconds()
             # #314 §2: 권위는 runtime_stop 행. write-lock 임계구역 안에서 재확인한다.
             # 사전확인과 commit 사이에 STOP이 authoritative가 됐어도 여기서 잡혀
             # 어떤 task도 pending->in_progress로 커밋되지 않는다(TOCTOU 제거). fail-closed.
@@ -6083,20 +6254,17 @@ class TaskQueue:
                 if role != "reviewer":
                     conn.execute("ROLLBACK")
                     return None
-                row = conn.execute(
+                row = self._priority_stage_pick(
+                    conn,
                     f"""
-                    SELECT * FROM tasks
-                    WHERE status = 'pending' AND task_type = 'review'
+                    status = 'pending' AND task_type = 'review'
                       AND json_extract(context, '$.agent_override') = ?
                       AND json_extract(context, '$.independent_review_binding.provider') = ?
                       {_defer_sql} {skip_sql}
-                    ORDER BY priority ASC, created_at ASC
-                    LIMIT 1
                     """,
-                    (agent, agent, *skipped),
-                ).fetchone()
+                    (agent, agent, *skipped), _wp, _wp_pass)
                 if row is None:
-                    conn.execute("ROLLBACK")
+                    self._priority_end_without_claim(conn, _wp, _wp_pass)
                     return None
             elif agent:
                 # Stage 1 — explicit override claim for this agent.
@@ -6119,18 +6287,16 @@ class TaskQueue:
                     conn.execute("ROLLBACK")
                     return None
             if row is None and agent and not (role_bound and bound_type is None):
-                row = conn.execute(
+                row = self._priority_stage_pick(
+                    conn,
                     f"""
-                    SELECT * FROM tasks
-                    WHERE status = 'pending'
+                    status = 'pending'
                       AND json_extract(context, '$.agent_override') = ?
                       {bound_sql} {_defer_sql} {skip_sql}
-                    ORDER BY priority ASC, created_at ASC
-                    LIMIT 1
                     """,
                     (agent, *((bound_type,) if bound_type else ()),
                      *((override_task_type,) if override_task_type else ()), *skipped),
-                ).fetchone()
+                    _wp, _wp_pass)
 
             if row is None and role:
                 # Stage 2 — default role, skipping tasks claimed by others.
@@ -6147,47 +6313,42 @@ class TaskQueue:
                         and role_policy_refusal("implementer", agent, self.queue_project) is None):
                     pass
                 elif agent:
-                    row = conn.execute(
+                    row = self._priority_stage_pick(
+                        conn,
                         f"""
-                        SELECT * FROM tasks
-                        WHERE status = 'pending' AND task_type = ?
+                        status = 'pending' AND task_type = ?
                           AND (
                             json_extract(context, '$.agent_override') IS NULL
                             OR json_extract(context, '$.agent_override') = ?
                           )
                           {_defer_sql} {skip_sql}
-                        ORDER BY priority ASC, created_at ASC
-                        LIMIT 1
                         """,
-                        (task_type_filter, agent, *skipped),
-                    ).fetchone()
+                        (task_type_filter, agent, *skipped), _wp, _wp_pass)
                 else:
-                    row = conn.execute(
+                    row = self._priority_stage_pick(
+                        conn,
                         f"""
-                        SELECT * FROM tasks
-                        WHERE status = 'pending' AND task_type = ?
+                        status = 'pending' AND task_type = ?
                           {_defer_sql} {skip_sql}
-                        ORDER BY priority ASC, created_at ASC
-                        LIMIT 1
                         """,
-                        (task_type_filter, *skipped),
-                    ).fetchone()
+                        (task_type_filter, *skipped), _wp, _wp_pass)
 
             if row is None and not agent and not role:
-                row = conn.execute(
+                row = self._priority_stage_pick(
+                    conn,
                     f"""
-                    SELECT * FROM tasks
-                    WHERE status = 'pending'
+                    status = 'pending'
                       {_defer_sql} {skip_sql}
-                    ORDER BY priority ASC, created_at ASC
-                    LIMIT 1
                     """,
-                    skipped,
-                ).fetchone()
+                    tuple(skipped), _wp, _wp_pass)
 
             if row is None:
-                conn.execute("ROLLBACK")
+                self._priority_end_without_claim(conn, _wp, _wp_pass)
                 return None
+            # alfred#405 O01 §6.3 step 2: holds, would_* records and (enforce)
+            # repairs are written in this same transaction; the claimed row is
+            # re-read so a repaired int is what the caller sees.
+            row = self._priority_record_pass(conn, _wp, _wp_pass, row)
 
             # ── P2 CLAIM call site, inside the critical section ──────────
             # The claim and the receipt check commit together: a task that fails
@@ -6197,8 +6358,10 @@ class TaskQueue:
                 conn, row["task_id"], agent=agent, role=role, claimed_via=claim_source or claimed_via)
             if not claimed:
                 conn.execute("ROLLBACK")
+                self._priority_close_pass(_wp, _wp_pass, claimed=None)
                 return None
             conn.execute("COMMIT")
+            self._priority_close_pass(_wp, _wp_pass, claimed=row["task_id"])
 
             return TaskRequest(
                 task_id=row["task_id"],
@@ -7807,6 +7970,9 @@ class TaskQueue:
         """
         at = time.time() if ts is None else ts
         expires = at + lease_seconds if lease_seconds is not None else None
+        # alfred#405 O01 §6.3 step 3: refresh on expiry outside the dispatch
+        # transaction; ``None`` in mode off (no evaluation at all).
+        _wp = _work_priority.prepare(project=self.queue_project)
 
         def _dispatch_once() -> Optional[str]:
             nonce: Optional[str] = None
@@ -7816,6 +7982,7 @@ class TaskQueue:
                 # RELEASE must never publish a nonce/receipt ahead of the task,
                 # context and dispatched event that authorize provider handoff.
                 conn.execute("BEGIN IMMEDIATE")
+                self._priority_dispatch_check_on(conn, _wp, task_id, at)
                 receipt_id, receipt = self._cea_receipt_for_task_on(conn, task_id)
                 if receipt is None:
                     # A pre-2c row: there is no receipt, so DISPATCH cannot be asked
@@ -7912,6 +8079,9 @@ class TaskQueue:
             if raise_on_locked or raise_on_error:
                 return _dispatch_once()
             return retry_on_sqlite_lock(_dispatch_once)
+        except PriorityDispatchRefused as exc:
+            self._recover_priority_refusal(exc)
+            raise
         except AdmissionRefused:
             raise
         except sqlite3.OperationalError as exc:
@@ -7923,6 +8093,44 @@ class TaskQueue:
             if raise_on_error:
                 raise
         return None
+
+    def _priority_dispatch_check_on(self, conn, pc, task_id: str, at: float) -> None:
+        """Rule B re-check before provider handoff (§6.3 step 3), mode-gated.
+
+        The row is claimed but not handed off, so it is judged as the claim it
+        still is (``status="pending"``, ``point="dispatch"``). enforce: a hold or
+        refusal raises :class:`PriorityDispatchRefused` before any write;
+        observe: a ``would_*`` event in this transaction, and the dispatch goes on.
+        """
+        if pc is None:
+            return
+        row = conn.execute(f"SELECT {_work_priority.ROW_COLUMNS} FROM tasks WHERE task_id = ?",
+                           (task_id,)).fetchone()
+        if row is None:
+            return
+        ev = _work_priority.evaluate_row(conn, pc, row, point="dispatch", status="pending")
+        if ev.allowed:
+            return
+        if pc.mode == "enforce":
+            raise PriorityDispatchRefused(task_id, ev.decision, ev.reason)
+        self._append_exec_event_on(
+            conn, task_id, "would_refuse" if ev.decision == "refuse" else "would_hold", at,
+            **_work_priority.event_fields(ev, pc, point="dispatch"))
+
+    def _recover_priority_refusal(self, exc: "PriorityDispatchRefused") -> None:
+        """Put a resolver-refused claim back to pending with the existing
+        bounded ``requeue`` primitive (R1), then verify it; never a handoff."""
+        reason = f"priority_dispatch_refused:{exc.reason}"[:200]
+        try:
+            retry_on_sqlite_lock(self.requeue, exc.task_id, reason=reason)
+            exc.recovered = self.get_task_status(exc.task_id) == "pending"
+        except Exception:
+            logger.exception("work_priority: requeue after dispatch refusal failed for %s",
+                             exc.task_id)
+            exc.recovered = False
+        if not exc.recovered:
+            logger.error("work_priority: %s refused at dispatch and NOT recovered to pending",
+                         exc.task_id)
 
     def bind_dispatch_target(self, task_id: str, *, target: str,
                              lease_owner: Optional[str] = None,
@@ -8522,6 +8730,37 @@ class TaskQueue:
             raise
         finally:
             conn.close()
+
+    def priority_resume_order(self, items: list, task_id_of: Callable = lambda t: t.task_id
+                              ) -> list:
+        """alfred#405 §7.3.4: H1-H3 resume order by ``effective_int``, read-only.
+
+        Mode off returns ``items`` unchanged (today's order). Otherwise the rows
+        are ordered by ``(effective_int, created_at, task_id)`` from the
+        process's latest snapshot, read outside any transaction. ⛔No repair
+        writes and no events here: K1 is the only place that repairs (§6.3).
+        """
+        pc = _work_priority.prepare(project=self.queue_project)
+        if pc is None or len(items) < 2:
+            return items
+        ids = [str(task_id_of(item)) for item in items]
+        conn = self._connect()
+        try:
+            evals = {}
+            for start in range(0, len(ids), 500):
+                chunk = ids[start:start + 500]
+                for row in conn.execute(
+                        f"SELECT {_work_priority.ROW_COLUMNS} FROM tasks WHERE task_id IN "
+                        f"({','.join('?' for _ in chunk)})", chunk):
+                    evals[row["task_id"]] = _work_priority.evaluate_row(conn, pc, row)
+        finally:
+            conn.close()
+        self.last_resume_pass = {"mode": pc.mode, "n": len(evals), **pc.stats}
+        missing = (float("inf"), float("inf"), "")
+        return sorted(items, key=lambda item: (
+            evals[task_id_of(item)].sort_key if task_id_of(item) in evals else missing))
+
+    last_resume_pass: Optional[dict] = None
 
     def waiting_pool_rows_by_park_code(self, code: str) -> List[TaskRequest]:
         """``waiting_pool`` rows whose latest ``pool_hold_parked`` event carries
@@ -9147,6 +9386,31 @@ class TaskQueue:
         finally:
             conn.close()
 
+    @staticmethod
+    def _discuss_eligible_sql(agent: str, skip_deferred: bool) -> tuple[str, tuple]:
+        """``dequeue_discuss_for_agent``'s Python predicates, as a WHERE clause.
+
+        Same rule: ``context.agent == agent``, and a row is skipped while its
+        ``push_not_before`` is in the future when ``skip_deferred`` or its
+        refusal reason is a claimant deferral. Unparseable contexts are
+        skipped, as ``json.loads`` failing skips them today.
+        """
+        deferrals = ",".join("?" for _ in _CLAIMANT_DEFERRALS)
+        where = ("status = 'pending' AND task_type = 'discuss' AND json_valid(context) "
+                 "AND json_extract(context, '$.agent') = ? "
+                 f"AND NOT ((? OR json_extract(context, '$.push_refusal_reason') IN ({deferrals})) "
+                 "AND CAST(COALESCE(json_extract(context, '$.push_not_before'), 0) AS REAL) > ?)")
+        return where, (agent, 1 if skip_deferred else 0, *_CLAIMANT_DEFERRALS, time.time())
+
+    def _discuss_has_keyed_row(self, conn, agent: str, skip_deferred: bool) -> bool:
+        """Is any eligible discuss row issue-bearing (r6 §3.2 scope of K2)?"""
+        where, params = self._discuss_eligible_sql(agent, skip_deferred)
+        return conn.execute(
+            f"SELECT 1 FROM tasks WHERE {where} AND json_extract(context, '$.repo') IS NOT NULL "
+            "AND (json_extract(context, '$.issue') IS NOT NULL "
+            "OR json_extract(context, '$.issue_number') IS NOT NULL) LIMIT 1",
+            params).fetchone() is not None
+
     def dequeue_discuss_for_agent(
         self, agent: str, *, claimed_via: str = "",
         claim_source: str = "", skip_deferred: bool = False,
@@ -9157,35 +9421,51 @@ class TaskQueue:
         # #311/#314 STOP 전파: STOP 활성이면 discuss task도 시작하지 않는다.
         if self._stop_active_precheck():
             return None
+        _wp = _work_priority.prepare(project=self.queue_project)   # alfred#405 K2
+        _wp_pass = self._priority_pass_state()
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            _wp_pass["t0"] = _work_priority.clock_seconds()
             # #314 §2: discuss claim도 dequeue와 동일하게 임계구역 내부에서 runtime_stop 재확인(TOCTOU 제거).
             if self._stop_active_in_txn(conn):
                 conn.execute("ROLLBACK")
                 return None
-            rows = conn.execute(
-                """
-                SELECT * FROM tasks
-                WHERE status = 'pending' AND task_type = 'discuss'
-                ORDER BY priority ASC, created_at ASC
-                """
-            ).fetchall()
+            if _wp is not None and not self._discuss_has_keyed_row(conn, agent, skip_deferred):
+                # Design r6 §3.2: issue-free discuss is unchanged — no pass,
+                # no events, today's selection below.
+                _wp = None
             chosen = None
-            for row in rows:
-                try:
-                    ctx = json.loads(row["context"]) if row["context"] else {}
-                except Exception:
-                    continue
-                if ((skip_deferred or ctx.get("push_refusal_reason") in _CLAIMANT_DEFERRALS)
-                        and float(ctx.get("push_not_before") or 0) > time.time()):
-                    continue            # Pane push or provider-capacity backoff — see dequeue()
-                if ctx.get("agent") == agent:
-                    chosen = row
-                    break
+            if _wp is None:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM tasks
+                    WHERE status = 'pending' AND task_type = 'discuss'
+                    ORDER BY priority ASC, created_at ASC
+                    """
+                ).fetchall()
+                for row in rows:
+                    try:
+                        ctx = json.loads(row["context"]) if row["context"] else {}
+                    except Exception:
+                        continue
+                    if ((skip_deferred or ctx.get("push_refusal_reason") in _CLAIMANT_DEFERRALS)
+                            and float(ctx.get("push_not_before") or 0) > time.time()):
+                        continue            # Pane push or provider-capacity backoff — see dequeue()
+                    if ctx.get("agent") == agent:
+                        chosen = row
+                        break
+            else:
+                # alfred#405 §6.3 step 2 over today's eligibility, expressed in
+                # SQL so the pass reads keyset pages of ``json_extract``
+                # columns: observe keeps today's first row, enforce takes the
+                # effective minimum (same stage as K1).
+                where, params = self._discuss_eligible_sql(agent, skip_deferred)
+                chosen = self._priority_stage_pick(conn, where, params, _wp, _wp_pass)
             if chosen is None:
-                conn.execute("ROLLBACK")
+                self._priority_end_without_claim(conn, _wp, _wp_pass)
                 return None
+            chosen = self._priority_record_pass(conn, _wp, _wp_pass, chosen)
             # ── P2 CLAIM, same call site as `dequeue` ────────────────────
             # ⛔This used to flip the row directly. A discuss task admitted
             #   through the engine was therefore claimed with its receipt still
@@ -9197,8 +9477,10 @@ class TaskQueue:
                 claimed_via=claim_source or claimed_via)
             if not claimed:
                 conn.execute("ROLLBACK")
+                self._priority_close_pass(_wp, _wp_pass, claimed=None)
                 return None
             conn.execute("COMMIT")
+            self._priority_close_pass(_wp, _wp_pass, claimed=chosen["task_id"])
             return TaskRequest(
                 task_id=chosen["task_id"],
                 task_type=chosen["task_type"],

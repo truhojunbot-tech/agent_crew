@@ -9,6 +9,7 @@ import click
 
 from agent_crew.protocol import GateRequest, TaskRequest, TaskResult, normalize_pr_number
 from agent_crew.tokenomics_canary import REUSED_FROM_KEY, SUPPRESSED_REASON
+from agent_crew import work_priority as _work_priority
 
 DEFAULT_MAX_ITER: int = 5
 _TASK_POST_TIMEOUT_S = 30
@@ -109,6 +110,22 @@ def _adapter_project(queue, project: str = "") -> str:
     if named:
         return named
     return getattr(queue, "project_identity", "") or ""
+
+
+def _parent_priority(queue, prev_task_id: str, context: dict) -> tuple[int, dict]:
+    """alfred#405 §7.3.1 (S11): a loop review/test keeps its parent's int and
+    binding (``inherited_from`` = parent). No parent row: today's default."""
+    parent = None
+    if queue is not None and prev_task_id:
+        try:
+            parent = queue.get_task(prev_task_id)
+        except Exception:  # noqa: BLE001 — an unreadable parent is "no parent"
+            parent = None
+    if parent is None or type(getattr(parent, "priority", None)) is not int:
+        return 3, context
+    inherited = dict(context)
+    _work_priority.inherit_binding(inherited, parent.task_id, parent.context)
+    return parent.priority, inherited
 
 
 def enqueue_implement(queue, task_desc: str, branch: str, context: dict = {}, port: int = 0,
@@ -294,12 +311,15 @@ def enqueue_review(queue, task_desc: str, branch: str, prev_task_id: str, contex
     if existing:
         return existing
 
+    priority, review_ctx = _parent_priority(
+        queue, prev_task_id, {**_REVIEW_CONTEXT, "prev_task_id": prev_task_id, **context})
     req = TaskRequest(
         task_id=f"review-{uuid.uuid4().hex[:8]}",
         task_type="review",
         description=task_desc,
         branch=branch,
-        context={**_REVIEW_CONTEXT, "prev_task_id": prev_task_id, **context},
+        priority=priority,
+        context=review_ctx,
         pr_number=normalize_pr_number(context.get("pr_number")),
         project=_adapter_project(queue, project),
     )
@@ -334,11 +354,13 @@ def enqueue_test(queue, task_desc: str, branch: str, prev_task_id: str = "", con
         return existing
 
     merged_context = {"prev_task_id": prev_task_id, **context} if prev_task_id else context
+    priority, merged_context = _parent_priority(queue, prev_task_id, merged_context)
     req = TaskRequest(
         task_id=f"test-{uuid.uuid4().hex[:8]}",
         task_type="test",
         description=task_desc,
         branch=branch,
+        priority=priority,
         context=merged_context,
         pr_number=normalize_pr_number(merged_context.get("pr_number")),
         project=_adapter_project(queue, project),
