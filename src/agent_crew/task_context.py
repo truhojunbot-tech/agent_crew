@@ -24,6 +24,8 @@ TASK_CONTEXT_KEYS = frozenset({
     'allow_parallel_implement',
     'approved_sha',
     'artifact_kind',
+    'reviewed_artifact_kind',
+    'design_binding',
     'authority_decision_ids',
     'auto_rebase_of',
     'base',

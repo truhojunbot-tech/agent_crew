@@ -5947,7 +5947,8 @@ class TaskQueue:
         finally:
             conn.close()
 
-    def record_successor_refusal(self, task_id: str, reason: str) -> None:
+    def record_successor_refusal(self, task_id: str, reason: str = "", *,
+                                 backfill: bool = False) -> Optional[str]:
         """Cascade-owned evidence: marker and event commit together (#1081 c-r)."""
         from agent_crew.lineage_human_gate import durable_cap_refusal
 
@@ -5955,6 +5956,42 @@ class TaskQueue:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            if backfill:
+                row = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+                if row is None:
+                    return "UNKNOWN_LINEAGE"
+                ctx = json.loads(row["context"])
+                named = ((row["project"] == "athena" and ctx.get("issue", ctx.get("issue_number")) == 1060)
+                         or (row["project"] == "alfred" and task_id ==
+                             "test-review-fix-review-impl-674-alfred-adapter-r0-r1-r1"))
+                if not named or row["task_type"] != "test":
+                    raise ValueError("refusal backfill is restricted to the approved test lineages")
+                prior = durable_cap_refusal(conn, task_id)
+                if prior:
+                    return "PROVEN_REFUSAL"
+                info = json.loads(row["error_info"] or "{}")
+                if row["status"] != "failed" or info.get("kind") != "test_failure":
+                    return "INFRA_RETRY"  # no fabricated cap receipt
+                reason = "REFUSAL_RECEIPT_MISSING"
+                evidence_ids = []
+                for event in conn.execute(
+                        "SELECT event_id, event, fields FROM task_exec_events WHERE task_id=? "
+                        "AND event IN ('coordinator_notice','fix_grant_exhausted') ORDER BY event_id", (task_id,)):
+                    fields = json.loads(event["fields"])
+                    terminal_proof = fields.get("terminal_reason")
+                    used, cap = fields.get("fix_round"), fields.get("fix_round_cap")
+                    if event["event"] == "fix_grant_exhausted":
+                        used, cap = fields.get("round"), fields.get("grant")
+                        terminal_proof = "successor_refused: fix_grant_exhausted"
+                    if (terminal_proof in ("successor_refused: fix_budget_exhausted",
+                                          "successor_refused: fix_rounds_exhausted",
+                                          "successor_refused: fix_grant_exhausted")
+                            and type(used) is int and type(cap) is int and cap >= 0
+                            and used > cap):
+                        reason = terminal_proof.split(": ", 1)[1]
+                        evidence_ids.append(event["event_id"])
+                        break
+                terminal = f"successor_refused: {reason}"
             # Replay diagnostics are recorded below, but cannot replace a
             # cascade's historical cap refusal (or restore ordinary admission).
             cap_terminal = durable_cap_refusal(conn, task_id)
@@ -5981,8 +6018,12 @@ class TaskQueue:
             ).fetchone():
                 self._append_exec_event_on(
                     conn, task_id, "successor_refused", time.time(),
-                    terminal_reason=terminal)
+                    terminal_reason=terminal,
+                    **({"backfill": True, "evidence_event_ids": evidence_ids}
+                       if backfill else {}))
             conn.commit()
+            return ("PROVEN_REFUSAL" if reason != "REFUSAL_RECEIPT_MISSING"
+                    else "REFUSAL_RECEIPT_MISSING")
         finally:
             conn.close()
 
@@ -7832,6 +7873,11 @@ class TaskQueue:
                 # RELEASE must never publish a nonce/receipt ahead of the task,
                 # context and dispatched event that authorize provider handoff.
                 conn.execute("BEGIN IMMEDIATE")
+                dispatch_row = conn.execute(
+                    "SELECT status FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+                if dispatch_row is None or dispatch_row["status"] in TERMINAL_TASK_STATUSES:
+                    conn.rollback()
+                    return None
                 receipt_id, receipt = self._cea_receipt_for_task_on(conn, task_id)
                 if receipt is None:
                     # A pre-2c row: there is no receipt, so DISPATCH cannot be asked
@@ -8677,10 +8723,75 @@ class TaskQueue:
                                         stale_before=stale_before,
                                         expected_head_sha=expected_head_sha)[0]
 
+    def _extra_round_release_evidence_on(self, conn, task_id, *, backfill=False):
+        """Read complete persisted pre-dispatch evidence under the cancel lock.
+
+        Receipt history is append-only, starts at ISSUED/attempt 1 and must
+        reach QUEUED with contiguous versions. NULL execution snapshots alone
+        are not proof: legacy tasks without that history are ineligible.
+        """
+        row = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+        if row is None or row["status"] not in (("cancelled",) if backfill else ("pending", "queued")):
+            return None
+        if backfill and row["project"] != "agent_crew":
+            return None
+        if any(row[k] is not None for k, _ in _EXEC_STATE_COLUMN_TYPES):
+            return None
+        if row["push_at"] or row["dispatch_pane_id"] or row["claim_source"] or row["last_activity_at"]:
+            return None
+        events = conn.execute(
+            "SELECT event_id, task_id, fields FROM task_exec_events "
+            "WHERE event='lineage_extra_round_admitted' "
+            "AND json_extract(fields, '$.admitted_task_id')=?", (task_id,)).fetchall()
+        if len(events) != 1:
+            return None
+        event = events[0]
+        admission = json.loads(event["fields"])
+        # A replacement consumes the release once; cancelling it cannot grant
+        # another replacement, even if it too never dispatched.
+        if admission.get("replaces_admission_event_id") is not None:
+            return None
+        if conn.execute(
+                "SELECT 1 FROM task_exec_events WHERE event='lineage_extra_round_released' "
+                "AND json_extract(fields, '$.admission_event_id')=?", (event["event_id"],)).fetchone():
+            return None
+        if conn.execute(
+                "SELECT 1 FROM task_exec_events WHERE task_id=? AND event IN "
+                "('claimed','dispatched','pushed','started','heartbeat','requeued','completed','failed','timed_out')",
+                (task_id,)).fetchone():
+            return None
+        receipts = conn.execute(
+            "SELECT * FROM authorization_receipts WHERE task_id=? ORDER BY row_id", (task_id,)).fetchall()
+        if not receipts or not row["receipt_id"]:
+            return None
+        allowed = {"ISSUED", "QUEUED"} | ({"REVOKED"} if backfill else set())
+        if (receipts[0]["state"] != "ISSUED" or receipts[0]["seq"] != 0
+                or not any(r["state"] == "QUEUED" for r in receipts)
+                or any(r["receipt_id"] != row["receipt_id"] or r["attempt"] != 1
+                       or r["state"] not in allowed or r["seq"] != i
+                       or json.loads(r["dispatch_nonces"]) != []
+                       for i, r in enumerate(receipts))):
+            return None
+        if conn.execute("SELECT 1 FROM dispatch_nonces WHERE receipt_id=?",
+                        (row["receipt_id"],)).fetchone():
+            return None
+        if backfill and receipts[-1]["state"] != "REVOKED":
+            return None
+        if backfill and not conn.execute(
+                "SELECT 1 FROM task_exec_events WHERE task_id=? AND event='cancelled' "
+                "AND json_extract(fields, '$.prior_status') IN ('pending','queued')", (task_id,)).fetchone():
+            return None
+        return event["task_id"], {
+            "admission_event_id": event["event_id"], "admission": admission,
+            "evidence_version": 1, "receipt_id": row["receipt_id"],
+            "receipt_seq": receipts[-1]["seq"], "backfill": backfill,
+        }
+
     def cancel_with_binding(self, task_id: str, *, reason: str = CANCEL_REASON_ATTEMPT,
                             expected_status: Optional[str] = None,
                             stale_before: Optional[float] = None,
                             expected_head_sha: Optional[str] = None,
+                            release_backfill: bool = False,
                             ) -> tuple[bool, Optional[str], str]:
         """Cancel a task. Dependent tasks (prev_task_id points to task_id) are marked
         'orphaned' rather than cancelled — operators can manually cancel them if desired.
@@ -8744,9 +8855,23 @@ class TaskQueue:
                     or (row["last_heartbeat_at"] or 0) >= stale_before):
                 conn.execute("ROLLBACK")
                 return False, status, pane
+            # The named one-time repair uses this same writer and lock. It
+            # preserves the cancelled task, revocation, nonce spend and end.
+            if release_backfill:
+                if task_id != "fix-design-1126-xr1-final-cl":
+                    raise ValueError("release backfill is restricted to the approved task")
+                evidence = self._extra_round_release_evidence_on(conn, task_id, backfill=True)
+                if evidence is None:
+                    conn.rollback()
+                    return False, status, pane
+                self._append_exec_event_on(conn, evidence[0], "lineage_extra_round_released",
+                                           time.time(), **evidence[1])
+                conn.commit()
+                return True, status, pane
             if status in TERMINAL_TASK_STATUSES:
                 conn.execute("ROLLBACK")
                 return False, status, pane
+            release = self._extra_round_release_evidence_on(conn, task_id)
             if not _task_state.transition(conn, task_id, "cancel", (status,)):
                 # Unreachable under BEGIN IMMEDIATE (the status was just read);
                 # keep the refusal row and change nothing else.
@@ -8763,7 +8888,13 @@ class TaskQueue:
                         conn, self.cea_engine(), receipt_id, "REVOKED",
                         note=f"cancel({reason}): active attempt authorization revoked")
             self._record_end_on(conn, task_id, time.time(), "cancelled", posted=False,
-                                prior_status=status, reason=reason)
+                                prior_status=status, reason=reason, strict=True)
+            if release is not None:
+                revoked = _cea_store.current_receipt(conn, release[1]["receipt_id"])
+                if revoked is None or revoked.get("state") != "REVOKED":
+                    raise RuntimeError("release requires committed receipt revocation")
+                self._append_exec_event_on(conn, release[0], "lineage_extra_round_released",
+                                           time.time(), **release[1])
             if reason.startswith("superseded_by_union:"):
                 union_id = reason.split(":", 1)[1]
                 conn.execute(

@@ -538,11 +538,12 @@ def test_successor_shortcut_needs_a_stored_predecessor(q):
                                                  match='superseding_root_requires_rca'):
             admit_superseding_root(conn, project='agent_crew', description=request.description,
                                    task_context=request.context, task_id='super')
-    # A stored predecessor is verified linkage: the successor is not re-gated.
+    # A stored predecessor alone is not proof of a prior supersession admission.
     request = root('fix-super', SUPERSEDING, prev_task_id='review2', fix_round=1)
-    with q._connect() as conn:
-        assert admit_superseding_root(conn, project='agent_crew', description=request.description,
-                                      task_context=request.context, task_id='fix-super') is None
+    with q._connect() as conn, pytest.raises(LineageHumanGateError,
+                                            match='superseding_root_requires_rca'):
+        admit_superseding_root(conn, project='agent_crew', description=request.description,
+                               task_context=request.context, task_id='fix-super')
 
 
 def test_inherited_corrective_round_is_spent_for_the_superseding_root(q):
@@ -567,8 +568,11 @@ def test_design_review_ref_must_resolve_to_an_approved_review(q):
     escalation = {'claude': 'claude-fable-5-1'}
     # A real approved review of the design, on its own PR, in this project.
     q.enqueue(task('design-root', pr_number=2000))
-    review(q, 'design-root', 'design-review', verdict='approve', pr_number=2000)
-    q.patch_context('design-review', {'chatgpt_reply_comment_id': 7642563235})
+    review_of(q, 'design-root', 'design-review', 2000, verdict='approve')
+    binding = {'kind': 'pr', 'pr_number': 2000, 'head_sha': 'a' * 40,
+               'artifact_path': 'docs/design/1126-fix-chain-admission-on-a01.md'}
+    q.patch_context('design-review', {'chatgpt_reply_comment_id': 7642563235,
+        'artifact_kind': 'design', 'design_binding': binding, 'reviewed_sha': 'a' * 40})
     bad = {
         f'https://github.com/{REPO}/issues/44#issuecomment-7642563235000': 'design_review_unresolved',
         'review3': 'design_review_not_approved',       # request_changes
@@ -577,6 +581,6 @@ def test_design_review_ref_must_resolve_to_an_approved_review(q):
     for ref, reason in bad.items():
         denied(q, corrective(rca={'category': 'DESIGN', 'design_review_ref': ref},
                              model_escalation=escalation), f'corrective_round:{reason}')
-    good = {'category': 'DESIGN',
+    good = {'category': 'DESIGN', 'design_binding': binding,
             'design_review_ref': f'https://github.com/{REPO}/issues/44#issuecomment-7642563235'}
     assert q.enqueue(corrective(rca=good, model_escalation=escalation)) == 'corr'
