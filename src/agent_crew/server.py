@@ -246,8 +246,8 @@ def _coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
             message = (f"agent_crew coordinator notice: task={task_id} "
                        f"kind=malformed_stored_row field={quarantine_field}")
         elif lineage_end:
-            # C3: the generic envelope contains repo/branch/session values from
-            # task context. A lineage end has its own typed, allowlisted body.
+            # C3: lineage ends allow only typed fields, including the repo
+            # routing key; branch/session context stays out of this body.
             message = f"agent_crew coordinator notice: kind=lineage_end {safe_detail}"
         else:
             message = (f"agent_crew coordinator notice: task={task_id} kind={notice_kind} "
@@ -3037,17 +3037,19 @@ _LINEAGE_REASON_CODES = frozenset({
 
 
 def _lineage_end_detail(*, task_id, lineage_head, task_type, status,
-                        pr_number, issue, reason, provider_not_run: bool) -> str:
+                        pr_number, issue, reason, provider_not_run: bool, repo=None) -> str:
     """Render the sole allowlist of values permitted in a lineage-end notice."""
     def valid_id(value) -> str:
         return value if isinstance(value, str) and _LINEAGE_TASK_ID_RE.fullmatch(value) else "invalid"
 
     pr = normalize_pr_number(pr_number)
+    repo = (repo if isinstance(repo, str)
+            and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) else "")
     issue_number = issue if isinstance(issue, int) and not isinstance(issue, bool) and issue > 0 else None
     reason_code = ("none" if reason in (None, "") else
                    reason if isinstance(reason, str) and reason in _LINEAGE_REASON_CODES
                    else "other")
-    return (f"task_id={valid_id(task_id)} lineage_head={valid_id(lineage_head)} "
+    return (f"task_id={valid_id(task_id)} repo={repo} lineage_head={valid_id(lineage_head)} "
             f"task_type={task_type if task_type in {'implement', 'review', 'test', 'discuss'} else 'invalid'} "
             f"status={status if status in {'completed', 'needs_human', 'failed', 'cancelled'} else 'invalid'} "
             f"pr_number={pr or ''} issue={issue_number or ''} "
@@ -3089,6 +3091,7 @@ def _lineage_end_task_detail(queue: TaskQueue, task, *, retry_kind=None) -> str:
     return _lineage_end_detail(
         task_id=task_id, lineage_head=root, task_type=task.task_type,
         status=task.status, pr_number=task.pr_number or ctx.get("pr_number"),
+        repo=ctx.get("repo") or root_ctx.get("repo"),
         issue=issue, reason=("cascade_enqueue_failed" if retry_kind is not None
                             and retry_kind.startswith("lineage_end:cascade_enqueue_failed:")
                             else info.get("reason")), provider_not_run=provider_not_run)
