@@ -361,6 +361,8 @@ class VectorAuthority:
         self._publication = 0
         self._authority_lock = threading.RLock()
         self._maintenance = threading.Lock()
+        self._coverage_refresh_lock = threading.Lock()
+        self._coverage_cache = None
         self._last_ingest = {}
         self._last_stage = {}
         self._local = threading.local()
@@ -749,16 +751,19 @@ class VectorAuthority:
                 return result
             model = self.serving_model()
             snapshot = self._snapshot(model)
-            total = covered = 0
-            try:
-                with closing(self._vector_db()) as db:
-                    for row in self._universe(db):
-                        for table, text, digest in vector_targets_for_row(row['layer'], row['value'], row['body'], model):
-                            total += 1
-                            covered += self._admitted(db, row, table, digest, model, snapshot[3]) is not None
-            except sqlite3.Error:
-                result['status'] = 'VECTOR_DB_BUSY'
-                return result
+        # Coverage is observational: retain the immutable authority snapshot,
+        # not a lease pin or publication/fallback lock, across the corpus walk.
+        total = covered = 0
+        try:
+            with closing(self._vector_db()) as db:
+                for row in self._universe(db):
+                    for table, text, digest in vector_targets_for_row(row['layer'], row['value'], row['body'], model):
+                        total += 1
+                        covered += self._admitted(db, row, table, digest, model, snapshot[3]) is not None
+        except sqlite3.Error:
+            result['status'] = 'VECTOR_DB_BUSY'
+            return result
+        with self._vector_pin() as pin:
             denial = self._denial(pin, snapshot)
             if denial:
                 result['status'] = denial
@@ -770,12 +775,40 @@ class VectorAuthority:
                 return dict(status='KNOWN', covered=covered, missing=total-covered, total=total,
                             finished=covered == total)
 
-    def vector_status(self):
-        result = self.vector_coverage()
+    def _vector_status_metadata(self, result):
         result.update(role=self.role.value, ingest=dict(self._last_ingest),
                       staging=dict(self._last_stage),
                       vector_schema_ms=getattr(self, 'vector_schema_ms', None))
         return result
+
+    def vector_status(self):
+        """Exact on-demand status for maintenance and non-HTTP callers."""
+        return self._vector_status_metadata(self.vector_coverage())
+
+    def cached_vector_status(self):
+        """Read only; never start or wait for a coverage walk."""
+        cached = self._coverage_cache
+        if cached is None:
+            result = dict(status='PENDING', covered=None, missing=None,
+                          total=None, finished=False, as_of=None, age_s=None)
+        else:
+            coverage, as_of, observed = cached
+            result = dict(coverage, as_of=as_of,
+                          age_s=max(0.0, time.monotonic() - observed))
+        return self._vector_status_metadata(result)
+
+    def refresh_vector_status(self):
+        """Publish a single-flight snapshot from the existing maintenance loop."""
+        if not self._coverage_refresh_lock.acquire(blocking=False):
+            return self.cached_vector_status()
+        try:
+            coverage = self.vector_coverage()
+            # Publish together only after completion. If the scan raises, leave
+            # the previous timestamp intact so its age continues increasing.
+            self._coverage_cache = (dict(coverage), time.time(), time.monotonic())
+            return self.cached_vector_status()
+        finally:
+            self._coverage_refresh_lock.release()
 
     def missing_vector_count(self):
         return self.vector_coverage()['missing']
