@@ -159,10 +159,11 @@ def test_hybrid_drop_preserves_incarnation_without_resurrection(tmp_path):
     assert {row.key for row in records} == {"legacy-writer"}
 
 
-def test_vector_path_ranks_without_optional_numpy(store):
+def test_standalone_callable_is_lexical_only(store):
     put(store, "car-memory", value={"text": "car signal"})
     result = query(store, text="automobile")
-    assert result["mode"] == "hybrid"
+    assert result["mode"] == "lexical_only"
+    assert result["vector_unavailable"] == "not_serving_owner"
     assert "car-memory" in keys(result)
 
 
@@ -409,5 +410,6 @@ def test_ranked_http_timeout_does_not_block_event_loop_or_double_count(tmp_path,
                                      "role": "implementer", "k": 10, "byte_budget": 4000})
         assert response.status_code == 200
         assert response.json()["mode"] == "fallback"
+        assert response.json()["vector_unavailable"] == "NO_SERVING_MODEL"
         time.sleep(.25)  # The worker finishes after the HTTP timeout.
     assert instances[-1].fallback_count == 1

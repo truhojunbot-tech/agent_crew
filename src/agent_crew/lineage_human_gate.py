@@ -34,23 +34,31 @@ class LineageSiblingActiveError(LineageHumanGateError):
         super().__init__(survivor, f"sibling_active:{survivor}", survivor)
 
 
-def active_implement_sibling(conn, *, project, pr_number, task_context, task_id):
+def active_implement_sibling(conn, *, project, pr_number, task_context, task_id,
+                             parsed=None):
     """Identify siblings using explicit edges, never shared issue metadata.
 
     Called under the queue writer lock. A PR match is independently sufficient;
     without it, both the root and the review/test finding must match.
+
+    #1194: ``parsed`` is :func:`_project_rows` for the same project, already
+    read; it is walked in the ``ORDER BY created_at, task_id`` this query used.
     """
-    rows = conn.execute(
-        "SELECT task_id, task_type, status, pr_number, context FROM tasks "
-        "WHERE project=? ORDER BY created_at, task_id", (project,),
-    ).fetchall()
     by_id = {}
-    for row in rows:
-        try:
-            context = json.loads(row["context"])
-        except (TypeError, ValueError):
-            context = {}
-        by_id[row["task_id"]] = (row, context if isinstance(context, dict) else {})
+    if parsed is not None:
+        for row, context, _, _ in sorted(parsed, key=lambda entry: _sqlite_desc_key(entry[0])):
+            by_id[row["task_id"]] = (row, context)
+    else:
+        rows = conn.execute(
+            "SELECT task_id, task_type, status, pr_number, context FROM tasks "
+            "WHERE project=? ORDER BY created_at, task_id", (project,),
+        ).fetchall()
+        for row in rows:
+            try:
+                context = json.loads(row["context"])
+            except (TypeError, ValueError):
+                context = {}
+            by_id[row["task_id"]] = (row, context if isinstance(context, dict) else {})
 
     def identity(context):
         finding = context.get("prev_task_id")
@@ -134,7 +142,63 @@ def _lineage_links(context):
     return links, error
 
 
-def _resolved_chain(conn, project, seeds, *, validate_cycles=True):
+def _project_rows(conn, project):
+    """Read the project's tasks once and parse each context once (#1194).
+
+    No ORDER BY: the same WHERE as the former per-call `SELECT *`, so the
+    planner returns rows in the order `_resolved_chain` has always walked.
+    Each entry is (row, ctx, links, link_error). Only the columns the gate
+    reads: `SELECT *` also loaded error_info under the enqueue write lock.
+    """
+    return refresh_project_rows(conn, project, None)
+
+
+def refresh_project_rows(conn, project, previous):
+    """:func:`_project_rows`, reusing ``previous`` for every unchanged context.
+
+    #1194: admission reads the rows once before the write lock. When another
+    connection committed in between, the locked re-read still has to see every
+    row, but a context whose stored text is byte-for-byte the one already
+    parsed is not parsed again: same text, same dict.
+
+    The rows are fetched before any is parsed: outside a transaction the
+    statement's SHARED lock then covers the SQL read only, never the JSON
+    work (review c7615047344 of PR #1200).
+    """
+    known = {entry[0]["task_id"]: entry for entry in previous or ()}
+    parsed = []
+    for row in conn.execute(
+            "SELECT task_id, task_type, status, verdict, created_at, pr_number, "
+            "receipt_id, context FROM tasks WHERE project=?", (project,)).fetchall():
+        old = known.get(row["task_id"])
+        if old is not None and old[0]["context"] == row["context"]:
+            parsed.append((row, *old[1:]))
+            continue
+        try:
+            ctx = json.loads(row["context"])
+        except (TypeError, ValueError):
+            ctx = {}
+        if not isinstance(ctx, dict):
+            ctx = {}
+        parsed.append((row, ctx, *_lineage_links(ctx)))
+    return parsed
+
+
+def _sqlite_desc_key(row):
+    """Python key for SQLite's `ORDER BY created_at DESC, task_id DESC`."""
+    def key(value):
+        # SQLite type order: NULL < numeric < text < blob.
+        if value is None:
+            return (0, 0)
+        if isinstance(value, (int, float)):
+            return (1, value)
+        if isinstance(value, str):
+            return (2, value.encode("utf-8"))
+        return (3, bytes(value))
+    return key(row["created_at"]), key(row["task_id"])
+
+
+def _resolved_chain(parsed, seeds, *, validate_cycles=True):
     """Resolve persisted edges independently of shared issue/PR metadata.
 
     Include descendants so a marker naming a root inherits its durable refusal.
@@ -144,15 +208,9 @@ def _resolved_chain(conn, project, seeds, *, validate_cycles=True):
     rows = {}
     edges = {}
     errors = {}
-    for row in conn.execute("SELECT * FROM tasks WHERE project=?", (project,)):
-        try:
-            ctx = json.loads(row["context"])
-        except (TypeError, ValueError):
-            ctx = {}
-        if not isinstance(ctx, dict):
-            ctx = {}
+    for row, ctx, links, error in parsed:
         node = row["task_id"]
-        links, error = _lineage_links(ctx)
+        links = set(links)
         # Root self-markers are declarations, not graph edges.
         links.discard(node)
         if any(ctx.get(key) == node for key in _LINK_KEYS
@@ -260,8 +318,16 @@ def _legacy_lineage_end_refusal(conn, row, context):
 
 
 def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
-                             task_context, task_id, verified_owner=False):
-    """Check and record admission under the task writer's BEGIN IMMEDIATE."""
+                             task_context, task_id, verified_owner=False,
+                             parsed=None, record=True):
+    """Check and record admission under the task writer's BEGIN IMMEDIATE.
+
+    #1194: ``parsed`` is :func:`_project_rows` already read for ``project``.
+    With ``record=False`` nothing is written: a refusal still raises, and an
+    admitted extra round is returned for :func:`record_lineage_extra_round`,
+    so the decision can be taken before the write lock and only its one row
+    written under it.
+    """
     if verified_owner:
         return
     issue = issue_number if type(issue_number) is int and issue_number > 0 else None
@@ -284,28 +350,21 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
 
     # Shared anchors retain issue-wide owner authority only. They are not
     # evidence that separate PRs share an extra-round budget or issue identity.
-    candidates = conn.execute(
-        "SELECT * FROM tasks WHERE project=? ORDER BY created_at DESC, task_id DESC",
-        (project,),
-    ).fetchall()
+    if parsed is None:
+        parsed = _project_rows(conn, project)
+    candidates = sorted(parsed, key=lambda entry: _sqlite_desc_key(entry[0]),
+                        reverse=True)
     prs, issues = {pr} - {None}, {issue} - {None}
     rows = []
     linked_ids = set(incoming_links)
     selected_ids = set()
     while True:
         added = False
-        for row in candidates:
+        for row, ctx, links, _ in candidates:
             if row["task_id"] in selected_ids:
                 continue
-            try:
-                ctx = json.loads(row["context"])
-            except (TypeError, ValueError):
-                ctx = {}
-            if not isinstance(ctx, dict):
-                ctx = {}
             row_issue = ctx.get("issue", ctx.get("issue_number"))
             row_pr = row["pr_number"]
-            links, link_error = _lineage_links(ctx)
             if (row_pr in prs or (type(row_issue) is int and row_issue in issues)
                     or row["task_id"] in linked_ids or links & linked_ids):
                 rows.append((row, ctx))
@@ -328,7 +387,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         key: value for key, value in context.items()
         if key not in root_keys or value != task_id
     })
-    rows, chain_error = _resolved_chain(conn, project, seeds)
+    rows, chain_error = _resolved_chain(parsed, seeds)
     if chain_error == "cyclic_lineage":
         return deny(chain_error)
     # An absent direct reference is not evidence of an independent chain.
@@ -345,7 +404,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
             if not independent_pr or row["pr_number"] == pr
         }
         rows, fallback_error = _resolved_chain(
-            conn, project, fallback_ids, validate_cycles=False)
+            parsed, fallback_ids, validate_cycles=False)
         chain_error = chain_error or fallback_error
     # Only persisted ancestry and the destination PR participate in conflicts
     # and finding uniqueness. Never expand through another PR's issue anchor.
@@ -402,18 +461,37 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         return None
     # Shared owner authority remains issue-wide, including fresh roots;
     # unrelated capability and legacy facts do not.
+    # #1194: one batched probe per table, then the same per-row order of checks.
+    # human_gate_state is TEXT NOT NULL with no JSON CHECK, so the batch must
+    # not json_extract a row the ordered loop may never reach: classify each
+    # receipt version here and let the loop raise the first refusal it meets.
+    receipt_verdicts = {}
+    for r in conn.execute(
+        "SELECT receipt_id, json_valid(human_gate_state) AS gate_valid, "
+        "decision='HUMAN_GATE' OR runtime_state IN ('HOLD', 'STOP', 'PARK') "
+        "OR CASE WHEN json_valid(human_gate_state) "
+        "THEN json_extract(human_gate_state, '$.state') IN ('PENDING', 'DENIED') END AS held "
+        "FROM authorization_receipts WHERE receipt_id IN (SELECT value FROM json_each(?))",
+        (json.dumps([row["receipt_id"] for row, _ in authority_rows
+                     if row["receipt_id"] is not None]),),
+    ):
+        # Any held version holds the receipt, as the per-row EXISTS did.
+        if r["held"]:
+            receipt_verdicts[r["receipt_id"]] = "owner_gate:receipt"
+        elif not r["gate_valid"]:
+            receipt_verdicts.setdefault(r["receipt_id"], "owner_gate:receipt_corrupt")
+    canary_held = {r["task_id"] for r in conn.execute(
+        "SELECT task_id FROM tokenomics_shadow_receipts "
+        "WHERE task_id IN (SELECT value FROM json_each(?)) "
+        "AND canary_applied=1 AND canary_cea_receipt_id IS NOT NULL",
+        (json.dumps([row["task_id"] for row, _ in authority_rows]),),
+    )}
     for row, _ in authority_rows:
-        if conn.execute(
-            "SELECT 1 FROM authorization_receipts WHERE receipt_id=? "
-            "AND (decision='HUMAN_GATE' OR runtime_state IN ('HOLD', 'STOP', 'PARK') "
-            "OR json_extract(human_gate_state, '$.state') IN ('PENDING', 'DENIED'))",
-            (row["receipt_id"],),
-        ).fetchone():
-            return deny("owner_gate:receipt")
-        if conn.execute(
-            "SELECT 1 FROM tokenomics_shadow_receipts WHERE task_id=? "
-            "AND canary_applied=1 AND canary_cea_receipt_id IS NOT NULL", (row["task_id"],),
-        ).fetchone():
+        verdict = (receipt_verdicts.get(str(row["receipt_id"]))
+                   if row["receipt_id"] is not None else None)
+        if verdict:
+            return deny(verdict)
+        if row["task_id"] in canary_held:
             return deny("owner_gate:canary_HELD")
     if blocker is None and "technical_extra_round" not in context:
         return None
@@ -525,13 +603,22 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         reason = _technical_refusal(ctx)
         if reason:
             return deny(reason)
+    admission = (root, {
+        **grant, "finding": finding, "root_task_id": root,
+        "review_task_id": review_id, "admitted_task_id": task_id,
+        "project": project,
+    })
+    if not record:
+        return admission
+    record_lineage_extra_round(conn, admission)
+
+
+def record_lineage_extra_round(conn, admission):
+    """Write the admission event :func:`admit_lineage_extra_round` decided."""
+    root, fields = admission
     conn.execute(
         "INSERT INTO task_exec_events (task_id, event, at, fields) VALUES (?, ?, ?, ?)",
-        (root, "lineage_extra_round_admitted", time.time(), json.dumps({
-            **grant, "finding": finding, "root_task_id": root,
-            "review_task_id": review_id, "admitted_task_id": task_id,
-            "project": project,
-        })),
+        (root, "lineage_extra_round_admitted", time.time(), json.dumps(fields)),
     )
 
 

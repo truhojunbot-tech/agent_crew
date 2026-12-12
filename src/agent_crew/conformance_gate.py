@@ -16,7 +16,8 @@ _PRIVATE_HOME_LITERAL = re.compile(
     r"""(['"])[^'"\n]*?/home/[^/'"\s]+/""" + "alf" + r"""red/[^'"\n]*?\1""")
 
 
-def _registry_capability_for_paths(project: str, paths: set[str], registry_path: str) -> str:
+def _registry_capability_for_paths(project: str, paths: set[str], registry_path: str,
+                                   *, repo: str = "") -> str:
     """Find the one active, project-owned capability best supported by changed paths."""
     if not paths or not registry_path:
         return ""
@@ -28,7 +29,9 @@ def _registry_capability_for_paths(project: str, paths: set[str], registry_path:
     if not isinstance(records, list):
         return ""
 
-    def locations(value: str) -> list[str]:
+    def locations(value: object) -> list[str]:
+        if isinstance(value, list):
+            return [path for item in value for path in locations(item)]
         if not isinstance(value, str):
             return []
         expanded = [value]
@@ -49,6 +52,15 @@ def _registry_capability_for_paths(project: str, paths: set[str], registry_path:
 
     def matches(changed: str, registered: str) -> bool:
         changed = changed.replace("\\", "/").removeprefix("./")
+        qualified = re.match(r"^([^/:\s]+/[^/:\s]+):", registered)
+        if qualified:
+            if qualified.group(1).lower() != repo.lower():
+                return False
+            registered = registered[qualified.end():].removeprefix("./")
+        if registered.endswith("/"):
+            return changed.startswith(registered)
+        if qualified:
+            return bool(registered and changed == registered)
         return bool(registered and (changed == registered or
                     changed.endswith("/" + registered)))
 
@@ -66,6 +78,8 @@ def _registry_capability_for_paths(project: str, paths: set[str], registry_path:
         if not isinstance(cap_id, str) or not cap_id:
             continue
         registered_paths = set(locations(record.get("implementation_location")))
+        for field in ("identifiers", "public_interface"):
+            registered_paths.update(locations(record.get(field)))
         for evidence in record.get("evidence") or []:
             if isinstance(evidence, dict):
                 registered_paths.update(locations(evidence.get("path")))
@@ -258,7 +272,7 @@ def _conformance_gate_allows_merge(queue, task_id: str, *, project: str,
                 change["text"] += "\n" + "\n".join(sorted(paths)[:20])
             if change["evidence_source"]["capability_id"] == "derived":
                 cap_id = _registry_capability_for_paths(
-                    project, paths, capability_registry_path(os.environ))
+                    project, paths, capability_registry_path(os.environ), repo=repo)
                 if cap_id:
                     change["capability_id"] = cap_id
                     change["evidence_source"]["capability_id"] = "registry_path"

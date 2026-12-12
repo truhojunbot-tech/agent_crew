@@ -40,6 +40,10 @@ MAX_ROWID_SQL = "SELECT max(rowid) FROM adr001_memory"
 PROGRESS_STEP = 1000
 BOUNDED_STEPS = 50
 UNBOUNDED_STEPS = 1000
+# Cost checks must finish counting even under host load. Keep the production
+# deadline handlers active, but give these reads ample time to finish; the
+# separate wall-time check below still exercises the default latency budget.
+STEP_COUNT_BUDGET_SECONDS = 600
 
 STANDING = [{"kind": "standing_decision", "verb": f"verb-{i}", "subject": "deploy",
              "source_message_id": str(i), "text": f"standing rule {i}"} for i in range(6)]
@@ -176,7 +180,7 @@ def test_render_head_is_under_budget_and_layer_indexed_on_80k_checkpoints(big_st
     # Wall time alone does not prove the bound on a fast host: the plan and
     # the VM step count do, and both fail without the layer predicate.
     with _instrumented(monkeypatch) as state:
-        big_store.render_head("alfred")
+        big_store.render_head("alfred", deadline=time.monotonic() + STEP_COUNT_BUDGET_SECONDS)
     plans = _plans(big_store.path, state["seen"])
     assert len(plans) == 2
     for sql, detail in plans:
@@ -187,7 +191,7 @@ def test_render_head_is_under_budget_and_layer_indexed_on_80k_checkpoints(big_st
 def test_negative_control_head_without_layer_predicate_scans_checkpoints(big_store, monkeypatch):
     """The two checks above fail once the standing query loses its layer."""
     with _instrumented(monkeypatch, _strip_standing_layer) as state:
-        big_store.render_head("alfred")
+        big_store.render_head("alfred", deadline=time.monotonic() + STEP_COUNT_BUDGET_SECONDS)
     standing = [detail for sql, detail in _plans(big_store.path, state["seen"])
                 if "standing_decision" in sql]
     assert standing and "SEARCH m " + LAYER_INDEX not in _memory_access(standing[0])
@@ -210,7 +214,9 @@ def test_retrieve_ranked_reads_are_layer_or_rowid_bounded(big_store, monkeypatch
     store.__dict__.update(big_store.__dict__)
     store.embedder, store.model_id = _Embedder(), _Embedder.model_id
     with _instrumented(monkeypatch) as state:
-        result = store.retrieve_ranked(SCOPE, query, "implementer", 20, 20000)
+        result = store.retrieve_ranked(
+            SCOPE, query, "implementer", 20, 20000,
+            deadline=time.monotonic() + STEP_COUNT_BUDGET_SECONDS)
     assert result["mode"] != "fallback"
     plans = _plans(big_store.path, state["seen"])
     assert plans
@@ -230,7 +236,9 @@ def test_negative_control_pre_1160_retrieve_walks_checkpoints(big_store, monkeyp
     """The same step check fails on the pre-#1160 queries."""
     monkeypatch.setattr(memory_hybrid, "_layer_first_fts_safe", lambda *args: False)
     with _instrumented(monkeypatch, _pre_1160) as state:
-        big_store.retrieve_ranked(SCOPE, "signal rule", "implementer", 20, 20000)
+        big_store.retrieve_ranked(
+            SCOPE, "signal rule", "implementer", 20, 20000,
+            deadline=time.monotonic() + STEP_COUNT_BUDGET_SECONDS)
     assert not any(CANDIDATE_IN in sql or "NOT layer:" in str(params)
                    for sql, params in state["seen"])
     assert state["steps"] > UNBOUNDED_STEPS, state["steps"]
