@@ -9605,6 +9605,19 @@ class TaskQueue:
         finally:
             conn.close()
 
+    def get_dispatch_attempt(self, task_id: str) -> tuple[Optional[int], str]:
+        """Return ``(dispatch_attempt, dispatch_agent)``; ``(None, '')`` if never dispatched."""
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT dispatch_attempt, dispatch_agent FROM tasks WHERE task_id = ?", (task_id,)
+            ).fetchone()
+            if row is None:
+                return None, ""
+            return row["dispatch_attempt"], row["dispatch_agent"] or ""
+        finally:
+            conn.close()
+
     def pane_has_other_active_task(self, pane_id: str, task_id: str) -> bool:
         """Refuse an interrupt when a pane is also bound to another active task."""
         conn = self._connect()
