@@ -578,7 +578,6 @@ def http_owner(path, pipe):
         assert client.get('/health').json()['hybrid_memory']['vectors']['finished']
         local.session.dimension=384;local('probe')
         denied=post()
-        s.refresh_vector_status()
         health=client.get('/health').json()['hybrid_memory']['vectors']
         pipe.send((healthy,denied,health));pipe.recv()
         client.close()
@@ -1092,4 +1091,118 @@ def test_coverage_refresh_error_keeps_age_and_allows_retry(tmp_path, monkeypatch
         monkeypatch.setattr(s, 'vector_coverage', original)
         assert s.refresh_vector_status()['status'] == 'KNOWN'
     finally:
+        s.close()
+
+
+@pytest.mark.parametrize('change,expected', [
+    ('conflict', 'registry_conflict'), ('close', 'not_serving_owner'),
+    ('revoke', 'not_serving_owner'), ('binding', 'AUTHORITY_EPOCH_CHANGED'),
+    ('publication', 'AUTHORITY_EPOCH_CHANGED'),
+])
+def test_health_invalidates_coverage_during_scan(tmp_path, monkeypatch, change, expected):
+    from concurrent.futures import ThreadPoolExecutor
+    from fastapi.testclient import TestClient
+    from agent_crew.server import create_app
+    import agent_crew.memory_hybrid as hybrid
+
+    s = store(tmp_path/'m.db')
+    seed(s)
+    publish(s)
+    s.refresh_vector_status()
+    monkeypatch.setenv('AGENT_CREW_MEMORY_BACKEND', 'hybrid')
+    monkeypatch.setenv('AGENT_CREW_MEMORY_DB', s.path)
+    monkeypatch.setattr(hybrid, 'HybridMemoryStorage', lambda *a, **kw: s)
+    app = create_app(str(tmp_path/'tasks.db'), project='p',
+                     watchdog_disabled=True, anomaly_disabled=True)
+    entered, release = threading.Event(), threading.Event()
+    original = s._universe
+
+    def slow_scan(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(s, '_universe', slow_scan)
+    client = TestClient(app)  # Explicit refresh; no lifespan maintenance race.
+    try:
+        with ThreadPoolExecutor(1) as pool:
+            future = pool.submit(s.refresh_vector_status)
+            try:
+                assert entered.wait(5)
+                if change == 'conflict':
+                    s.embedder.session.dimension = 384
+                    s.embedder('probe')
+                elif change == 'close':
+                    s.close()
+                elif change == 'revoke':
+                    s._lease.revoked = True
+                elif change == 'binding':
+                    s.embedder = model()
+                else:
+                    with s._authority_lock:
+                        s._publication += 1
+                started = time.perf_counter()
+                result = client.get('/health').json()['hybrid_memory']['vectors']
+                assert time.perf_counter() - started < 1
+                assert result['status'] == expected
+                assert result['covered'] is None and not result['finished']
+            finally:
+                release.set()
+                future.result(5)
+    finally:
+        client.close()
+        s.close()
+
+
+def test_coverage_age_includes_scan_duration(tmp_path, monkeypatch):
+    s = store(tmp_path/'m.db')
+    seed(s)
+    publish(s)
+    clock = [1000.0]
+    original = s.vector_coverage
+
+    def slow_scan():
+        clock[0] += 53
+        return original()
+
+    monkeypatch.setattr(time, 'time', lambda: clock[0])
+    monkeypatch.setattr(time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(s, 'vector_coverage', slow_scan)
+    try:
+        result = s.refresh_vector_status()
+        assert result['status'] == 'KNOWN'
+        assert result['as_of'] == 1000
+        assert result['age_s'] == 53
+    finally:
+        s.close()
+
+
+@pytest.mark.parametrize('lock_name', ['lease', 'registry', 'authority', 'registry_map'])
+def test_cached_coverage_does_not_wait_for_authority_lock(tmp_path, lock_name):
+    s = store(tmp_path/'m.db')
+    seed(s)
+    publish(s)
+    s.refresh_vector_status()
+    from agent_crew.memory_vectors import _REGISTRY_LOCK
+    lock = {'lease': s._lease.condition, 'registry': registry_for(s.embedder)._lock,
+            'authority': s._authority_lock, 'registry_map': _REGISTRY_LOCK}[lock_name]
+    entered, release = threading.Event(), threading.Event()
+
+    def hold_lock():
+        with lock:
+            entered.set()
+            assert release.wait(5)
+
+    holder = threading.Thread(target=hold_lock)
+    holder.start()
+    try:
+        assert entered.wait(5)
+        started = time.perf_counter()
+        result = s.cached_vector_status()
+        assert time.perf_counter() - started < .1
+        assert result['status'] == 'UNKNOWN' and not result['finished']
+        assert result['covered'] is None
+    finally:
+        release.set()
+        holder.join(5)
         s.close()

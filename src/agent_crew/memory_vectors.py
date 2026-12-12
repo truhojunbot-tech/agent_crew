@@ -785,6 +785,42 @@ class VectorAuthority:
         """Exact on-demand status for maintenance and non-HTTP callers."""
         return self._vector_status_metadata(self.vector_coverage())
 
+    def _cached_coverage_denial(self, snapshot):
+        """Validate historical evidence without waiting for authority locks."""
+        lease = self._lease
+        if self.role != StorageRole.SERVING or lease is None:
+            return 'not_serving_owner'
+        embedder = self.embedder
+        if not _REGISTRY_LOCK.acquire(blocking=False):
+            return 'UNKNOWN'
+        try:
+            registry = (_REGISTRIES.get(embedder)
+                        if type(embedder) is OnnxMiniLMEmbedder else None)
+        finally:
+            _REGISTRY_LOCK.release()
+        if registry is None:
+            return 'AUTHORITY_EPOCH_CHANGED'
+        acquired = []
+        try:
+            # Same lock order as publication, but never queue behind a writer.
+            for lock in (lease.condition, registry._lock, self._authority_lock):
+                if not lock.acquire(blocking=False):
+                    return 'UNKNOWN'
+                acquired.append(lock)
+            if lease is not self._lease or not lease.valid():
+                return 'not_serving_owner'
+            if registry.model.state == 'CONFLICT':
+                return 'registry_conflict'
+            if (self._bound != (self.embedder, self.model_id)
+                    or self.embedder is not embedder
+                    or (id(self.embedder), replace(registry.model, binding=self._binding),
+                        self._publication, self._admission) != snapshot):
+                return 'AUTHORITY_EPOCH_CHANGED'
+            return None
+        finally:
+            for lock in reversed(acquired):
+                lock.release()
+
     def cached_vector_status(self):
         """Read only; never start or wait for a coverage walk."""
         cached = self._coverage_cache
@@ -792,9 +828,14 @@ class VectorAuthority:
             result = dict(status='PENDING', covered=None, missing=None,
                           total=None, finished=False, as_of=None, age_s=None)
         else:
-            coverage, as_of, observed = cached
+            coverage, as_of, observed, snapshot = cached
             result = dict(coverage, as_of=as_of,
                           age_s=max(0.0, time.monotonic() - observed))
+            if coverage['status'] == 'KNOWN':
+                denial = self._cached_coverage_denial(snapshot)
+                if denial:
+                    result.update(status=denial, covered=None, missing=None,
+                                  total=None, finished=False)
         return self._vector_status_metadata(result)
 
     def refresh_vector_status(self):
@@ -802,10 +843,14 @@ class VectorAuthority:
         if not self._coverage_refresh_lock.acquire(blocking=False):
             return self.cached_vector_status()
         try:
+            as_of, observed = time.time(), time.monotonic()
+            snapshot = self._snapshot()
             coverage = self.vector_coverage()
             # Publish together only after completion. If the scan raises, leave
             # the previous timestamp intact so its age continues increasing.
-            self._coverage_cache = (dict(coverage), time.time(), time.monotonic())
+            # Age includes the scan duration; the pre-scan authority snapshot
+            # conservatively rejects any intervening authority change.
+            self._coverage_cache = (dict(coverage), as_of, observed, snapshot)
             return self.cached_vector_status()
         finally:
             self._coverage_refresh_lock.release()
