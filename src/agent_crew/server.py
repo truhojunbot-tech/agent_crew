@@ -3660,8 +3660,9 @@ def create_app(
                 while True:
                     try:
                         await asyncio.to_thread(_ranked_memory.ingest_vectors)
+                        # Publish coverage off the health request path each maintenance cycle.
                         # Recompute missing cache after restart through bounded staging.
-                        status = await asyncio.to_thread(_ranked_memory.vector_status)
+                        status = await asyncio.to_thread(_ranked_memory.refresh_vector_status)
                         if status.get('missing') or status['status'] == 'UNKNOWN_DIMENSION':
                             await asyncio.to_thread(_ranked_memory.backfill_vectors, limit=32)
                             await asyncio.to_thread(_ranked_memory.ingest_vectors)
@@ -8452,7 +8453,7 @@ def create_app(
             "hybrid_memory": {"available": _ranked_memory is not None,
                               "startup_fallback_count": _ranked_startup_fallback_count,
                               **ranked_health(_ranked_memory),
-                              **({"vectors": _ranked_memory.vector_status()} if _ranked_memory else {})},
+                              **({"vectors": _ranked_memory.cached_vector_status()} if _ranked_memory else {})},
             "dispatcher_tick_age_s": (
                 max(0.0, time.monotonic() - app.state.dispatcher_last_tick_monotonic)
                 if app.state.dispatcher_last_tick_monotonic is not None else None
