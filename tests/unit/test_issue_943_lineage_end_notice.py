@@ -563,3 +563,82 @@ def test_lineage_repo_is_typed_and_missing_repo_remains_empty(repo):
     # An empty repo still cannot bind on a shared target; never invent one.
     assert "repo= " in detail
     assert "SECRET" not in detail
+
+
+@pytest.mark.parametrize("task_id, expected_topic_repo", [
+    ("fix-review-impl-1216-integrated-r3-supersede-1217-cx-r0-r1",
+     "truhojunbot-tech/agent_crew"),
+    ("test-review-fix-review-impl-1219-health-vector-cache-cx-r0-r1-r1",
+     "truhojunbot-tech/agent_crew"),
+    ("fix-review-" + "x" * 104, "truhojunbot-tech/agent_"),
+    ("x" * 140, None),
+    ("x" * 256, None),
+])
+def test_existing_external_topic_cut_cannot_carry_all_supported_ids(
+        harness, task_id, expected_topic_repo):
+    """Characterize #1223's external blocker, not successful long-ID binding.
+
+    Read from Alfred instances/agent_crew/bin/crew_notice_bb.sh on 2026-12-12:
+    t=$(printf '%s' "$m" | tr '\n' ' ' | cut -c1-200)
+    Alfred must correct/dispose this existing producer contract; shortening
+    identities or relaxing its shared-target repo comparison is not safe.
+    """
+    import re
+    import subprocess
+    from agent_crew.server import notify_lineage_end
+
+    _, queue, notices = harness
+    repo = "truhojunbot-tech/agent_crew"
+    _task(queue, task_id, repo=repo)
+    with queue._connect() as conn:
+        conn.execute("UPDATE tasks SET status='needs_human' WHERE task_id=?", (task_id,))
+    notify_lineage_end(queue, task_id,
+                       notify_fn=lambda message: notices.append(message) or True)
+    assert len(notices) == 1
+    message = notices[0]
+    assert f"task_id={task_id} repo={repo} " in message
+    # Execute only the sink's pure topic transformation; never invoke posting.
+    topic = subprocess.run(
+        ["bash", "-c", "tr '\\n' ' ' | cut -c1-200"],
+        input=message, text=True, capture_output=True, check=True).stdout.rstrip("\n")
+    match = re.search(r"\brepo=(\S*)", topic)  # Alfred CREW_NOTICE_REPO
+    assert (match.group(1) if match else None) == expected_topic_repo
+    if expected_topic_repo != repo:
+        assert f"task_id={task_id} repo={repo}" not in topic
+
+
+@pytest.mark.parametrize("delivery_state", ["failed", "expired", "delivered"])
+def test_pre_upgrade_saved_repo_less_payload_preserves_original_evidence(
+        harness, delivery_state):
+    import time
+    from agent_crew.server import _lineage_end_detail
+
+    app, queue, notices = harness
+    name = "pre-upgrade-1222"
+    _task(queue, name, repo="truhojunbot-tech/agent_crew")
+    with queue._connect() as conn:
+        conn.execute("UPDATE tasks SET status='needs_human' WHERE task_id=?", (name,))
+    saved = _lineage_end_detail(
+        task_id=name, lineage_head=name, task_type="discuss", status="needs_human",
+        pr_number=None, issue=1222, reason=None, provider_not_run=False
+    ).replace("repo= ", "")
+    assert "repo=" not in saved
+    assert queue.claim_coordinator_notice(name, "lineage_end", detail=saved)
+    if delivery_state == "expired":
+        with queue._connect() as conn:
+            conn.execute("UPDATE task_exec_events SET at=? WHERE task_id=? "
+                         "AND event='coordinator_notice'", (time.time() - 60, name))
+    else:
+        queue.finish_coordinator_notice(
+            name, "lineage_end", delivered=delivery_state == "delivered")
+    with TestClient(app):
+        app.state.watchdog_tick(time.time())
+        app.state.watchdog_tick(time.time())
+    assert queue.coordinator_notice_detail(name, "lineage_end") == saved
+    if delivery_state == "delivered":
+        assert notices == []  # Never replay a closed delivery to add routing.
+    else:
+        assert notices == [f"agent_crew coordinator notice: kind=lineage_end {saved}"]
+        # This stays unresolved for a shared target, unlike a legacy claim
+        # with no saved detail (which can be reconstructed from task context).
+        assert "repo=" not in notices[0]
