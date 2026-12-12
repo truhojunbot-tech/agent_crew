@@ -312,6 +312,26 @@ def _resolve_gemini_model() -> str:
     return os.getenv("AGENT_CREW_GEMINI_MODEL", "").strip() or _DEFAULT_GEMINI_MODEL
 
 
+def _resolve_codex_model() -> str:
+    """The explicit crew-wide Codex pin, or empty: an unpinned model stays unknown."""
+    return os.getenv("AGENT_CREW_CODEX_MODEL", "").strip()
+
+
+def _task_model_escalation(ctx, agent) -> str:
+    """#1216: the model an RCA-backed escalation pins for THIS dispatch only.
+
+    ``context.model_escalation`` maps a provider family to a model. Admission
+    only accepts it next to an RCA whose corrective strategy names the model,
+    and successors never inherit it, so it cannot leak into the worktree's
+    later tasks the way a crew-wide pin would.
+    """
+    escalation = ctx.get("model_escalation") if isinstance(ctx, dict) else None
+    if not isinstance(escalation, dict):
+        return ""
+    model = escalation.get(provider_family(agent))
+    return model.strip() if isinstance(model, str) else ""
+
+
 def _resolve_claude_model(worktree: str) -> str:
     """Read the live crew pin; Claude also reads this worktree's local settings."""
     env_pin = os.getenv("AGENT_CREW_CLAUDE_MODEL", "").strip()
@@ -5374,9 +5394,10 @@ def create_app(
                     f"dispatcher: could not read lock-wait for {task.task_id}")
         # #202: resolve the explicit provider model once so attribution and
         # argv cannot drift. An unpinned Claude/Codex model remains unknown.
-        _known_model = (
+        _known_model = _task_model_escalation(_ctx, agent) or (
             _resolve_gemini_model() if is_gemini_family(agent) else
-            _resolve_claude_model(wt) if agent == "claude" else ""
+            _resolve_claude_model(wt) if agent == "claude" else
+            _resolve_codex_model() if agent == "codex" else ""
         )
 
         # #202: resolve durable context identity before dispatch. A context
@@ -6480,12 +6501,13 @@ def create_app(
             #   state while telemetry still reported this project's logical
             #   context — an identity and economics mismatch, and a
             #   cross-project content leak.
+            cmd = ["codex", "exec"]
             if _codex_session:
-                cmd = ["codex", "exec", "resume", _codex_session,
-                       "--dangerously-bypass-approvals-and-sandbox", "--json", "-"]
-            else:
-                cmd = ["codex", "exec",
-                       "--dangerously-bypass-approvals-and-sandbox", "--json", "-"]
+                cmd += ["resume", _codex_session]
+            cmd += ["--dangerously-bypass-approvals-and-sandbox", "--json"]
+            if _known_model:
+                cmd += ["--model", _known_model]  # #1216 per-task escalation / pin
+            cmd.append("-")
 
         logger.info(f"dispatcher: {agent} task={task.task_id} role={role} wt={wt} timeout={timeout_secs}s")
         # Only pop the retry counter on a terminal outcome. Flipped to False
@@ -8570,6 +8592,20 @@ def create_app(
             # quarantined as a malformed row at fix time instead of refused here.
             raise HTTPException(status_code=422,
                                 detail="fix_round_grant must be an integer >= 0")
+        if "cap_inherited_from" in ctx:
+            # #1216: admission computes the inherited cap history from the
+            # superseded lineage; a client cannot declare its own.
+            raise HTTPException(status_code=422,
+                                detail="reserved_context_key:cap_inherited_from")
+        if "model_escalation" in ctx:
+            # #1216: a per-task model is valid only as an RCA's corrective
+            # strategy. Refused here for every task type; the lineage gate
+            # re-checks it for roots and extra rounds.
+            from agent_crew.lineage_human_gate import (
+                model_escalation_refusal, task_failure_rca)
+            _escalation_refusal = model_escalation_refusal(ctx, task_failure_rca(ctx))
+            if _escalation_refusal:
+                raise HTTPException(status_code=422, detail=_escalation_refusal)
         if (ctx.get("directive") or ctx.get("op")) and not ctx.get("external_operation_id"):
             raise HTTPException(status_code=422, detail="directive requires external_operation_id")
         is_rebase_directive = (task.task_type == "implement" and

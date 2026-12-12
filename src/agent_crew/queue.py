@@ -1567,6 +1567,8 @@ class _AdmissionSnapshot:
     parsed: Optional[list] = None
     grant: Optional[tuple] = None
     survivor: Optional[str] = None
+    #: #1216: the cap history a superseding root inherits, stamped on admit.
+    inherit: Optional[dict] = None
     review_rows: Optional[list] = None
     review_contexts: dict = dataclass_field(default_factory=dict)
 
@@ -3296,14 +3298,17 @@ class TaskQueue:
 
     def _implement_admission_reads(self, conn, task: TaskRequest, context: dict, *,
                                    scope: str, verified_owner: bool, previous=None):
-        """The implement gates' decision, writing nothing: (grant, survivor, rows).
+        """The implement gates' decision, writing nothing:
+        (grant, survivor, rows, inherit).
 
         Refusals raise exactly as under the lock. ``grant`` is the extra-round
         admission still to be recorded; ``survivor`` the active sibling whose
-        refusal evidence is still to be written.
+        refusal evidence is still to be written; ``inherit`` the context a
+        superseding root is stamped with (#1216), or ``None``.
         """
         from agent_crew.lineage_human_gate import (
-            active_implement_sibling, admit_lineage_extra_round, refresh_project_rows,
+            active_implement_sibling, admit_lineage_extra_round,
+            admit_superseding_root, refresh_project_rows,
         )
         pr_number = (_normalize_pr_number(task.pr_number)
                      or _normalize_pr_number(context.get("pr_number")))
@@ -3316,11 +3321,17 @@ class TaskQueue:
             issue_number=context.get("issue", context.get("issue_number")),
             task_context=context, task_id=task.task_id,
             verified_owner=verified_owner, parsed=parsed, record=False)
+        # #1216: the other door out of an exhausted cap. A root that declares
+        # it supersedes a PR needs the same RCA record and inherits that
+        # lineage's cap history instead of starting a fresh one.
+        inherit = admit_superseding_root(
+            conn, project=scope, description=task.description,
+            task_context=context, task_id=task.task_id, parsed=parsed)
         survivor = active_implement_sibling(
             conn, project=task.project, pr_number=pr_number,
             task_context=context, task_id=task.task_id,
             parsed=parsed if task.project == scope else None)
-        return grant, survivor, parsed
+        return grant, survivor, parsed, inherit
 
     def _admission_precheck(self, conn, task: TaskRequest, context: dict, *,
                             scope: str, verified_owner: bool,
@@ -3361,7 +3372,7 @@ class TaskQueue:
             if not self._runtime_gate(state, _cea_validator.ValidationPoint.ENQUEUE).proceed:
                 raise PausedError(f"enqueue blocked by runtime STOP (task_id={task.task_id})")
             if task.task_type == "implement":
-                snapshot.grant, snapshot.survivor, snapshot.parsed = (
+                snapshot.grant, snapshot.survivor, snapshot.parsed, snapshot.inherit = (
                     self._implement_admission_reads(
                         conn, task, context, scope=scope, verified_owner=verified_owner,
                         previous=previous.parsed if previous is not None else None))
@@ -3543,9 +3554,10 @@ class TaskQueue:
                     LineageSiblingActiveError, record_lineage_extra_round,
                 )
                 if fresh:
-                    grant, survivor = snapshot.grant, snapshot.survivor
+                    grant, survivor, inherit = (
+                        snapshot.grant, snapshot.survivor, snapshot.inherit)
                 else:
-                    grant, survivor, _ = self._implement_admission_reads(
+                    grant, survivor, _, inherit = self._implement_admission_reads(
                         conn, task, context, scope=scope or "",
                         verified_owner=verified_owner,
                         previous=snapshot.parsed if snapshot is not None else None)
@@ -3559,6 +3571,10 @@ class TaskQueue:
                     raise LineageSiblingActiveError(survivor)
                 if grant is not None:
                     record_lineage_extra_round(conn, grant)
+                if inherit:
+                    # Server-stamped: the inherited count is read from the
+                    # superseded lineage, never from the request.
+                    context.update(inherit)
             admit_at = time.time()
             reservation_ttl = self.review_reservation_ttl()
             expired_reservations: list = []
