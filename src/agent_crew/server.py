@@ -3040,7 +3040,9 @@ def _lineage_end_detail(*, task_id, lineage_head, task_type, status,
                         pr_number, issue, reason, provider_not_run: bool, repo=None) -> str:
     """Render the sole allowlist of values permitted in a lineage-end notice."""
     def valid_id(value) -> str:
-        return value if isinstance(value, str) and _LINEAGE_TASK_ID_RE.fullmatch(value) else "invalid"
+        # An unsupported identity must not alias a real task named "invalid".
+        # Empty typed fields remain non-binding in the coordinator consumer.
+        return value if isinstance(value, str) and _LINEAGE_TASK_ID_RE.fullmatch(value) else ""
 
     pr = normalize_pr_number(pr_number)
     repo = (repo if isinstance(repo, str)

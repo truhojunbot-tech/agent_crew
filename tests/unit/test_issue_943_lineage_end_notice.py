@@ -180,7 +180,7 @@ def test_C3_formatter_rejects_invalid_identity_and_untyped_values():
         provider_not_run=False)
     assert "SENTINEL_SECRET_943C3" not in detail
     assert "secret reason" not in detail
-    assert "task_id=invalid" in detail and "lineage_head=invalid" in detail
+    assert "task_id= repo= lineage_head= " in detail
     assert "task_type=invalid" in detail and "status=invalid" in detail
     assert "pr_number= issue=" in detail
     assert "reason_code=other" in detail
@@ -563,6 +563,62 @@ def test_lineage_repo_is_typed_and_missing_repo_remains_empty(repo):
     # An empty repo still cannot bind on a shared target; never invent one.
     assert "repo= " in detail
     assert "SECRET" not in detail
+
+
+@pytest.mark.parametrize("task_id, binds", [
+    ("x" * 257, False),
+    ("malformed!id", False),
+    ("unsafe id\nSECRET", False),
+    ("ordinary-id", True),
+    ("review:owner/repo-r1", True),
+    ("x" * 256, True),
+    ("invalid", True),
+])
+def test_lineage_identity_sink_consumer_binding(harness, capsys, task_id, binds):
+    """Unsupported identities must not close a distinct valid 'invalid' row."""
+    import runpy
+    import subprocess
+    from pathlib import Path
+    from agent_crew.server import notify_lineage_end
+
+    consumer = runpy.run_path(str(
+        Path(__file__).parents[1] / "fixtures" / "alfred_crew_notice_consumer.py"))
+    _, queue, messages = harness
+    repo = "truhojunbot-tech/agent_crew"
+    _task(queue, task_id, repo=repo)
+    if task_id != "invalid":
+        _task(queue, "invalid", repo=repo)
+    with queue._connect() as conn:
+        conn.execute("UPDATE tasks SET status='needs_human', status_changed_at=1")
+        rows = [dict(row) for row in conn.execute("SELECT * FROM tasks")]
+    notify_lineage_end(queue, task_id,
+                       notify_fn=lambda message: messages.append(message) or True)
+    assert len(messages) == 1
+    # Pure projection from Alfred crew_notice_bb.sh at c26680bd: retain the
+    # whole notice up to 1000 bytes, flatten newlines, remove trailing newline.
+    # Never execute the sink's blackboard post or wake a live coordinator.
+    topic = subprocess.run(
+        ["bash", "-c", "head -c 1000 | tr '\\n' ' '"], input=messages[0],
+        text=True, capture_output=True, check=True).stdout.rstrip("\n")
+    parsed = consumer["_crew_notices"]([{
+        "id": "identity-regression", "from": "agent-crew-notice", "for": "alfred",
+        "topic": topic, "ts": "2026-12-12T21:00:00Z", "status": "done",
+    }])
+    for row in rows:
+        row["owner"] = "alfred"
+        assert consumer["_closed_by_crew_notice"](
+            row, parsed, shared_targets={"alfred"}) is (
+                binds and row["task_id"] == task_id)
+    if binds:
+        assert f"task_id={task_id} repo={repo} " in topic
+        assert parsed[0]["task_id"] == task_id
+        assert parsed[0]["repo"] == repo
+        assert "CREW_NOTICE_MALFORMED" not in capsys.readouterr().err
+    else:
+        assert f"task_id= repo={repo} lineage_head= " in topic
+        assert "task_id=invalid" not in topic
+        assert parsed == []
+        assert "CREW_NOTICE_MALFORMED" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("task_id, expected_topic_repo", [
