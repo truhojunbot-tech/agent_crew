@@ -155,7 +155,7 @@ def test_C3_unknown_reason_and_summary_do_not_reach_notice_sink(harness, monkeyp
     fields = dict(part.split("=", 1) for part in delivered.split()
                   if "=" in part)
     assert set(fields) == {"kind", "task_id", "lineage_head", "task_type",
-                           "status", "pr_number", "issue", "reason_code",
+                           "status", "pr_number", "issue", "repo", "reason_code",
                            "test_not_run_provider"}
 
 
@@ -279,7 +279,7 @@ def test_watchdog_retry_preserves_typed_payload(harness, expired, outcome):
     import time
     from agent_crew.server import notify_lineage_end
     app, queue, notices = harness
-    _task(queue, 'retry-payload')
+    _task(queue, 'retry-payload', repo='truhojunbot-tech/agent_crew')
     queue.cancel('retry-payload')
     original = []
     from agent_crew.pipeline import record_cascade_enqueue_failure, _record_successor_refused
@@ -301,6 +301,7 @@ def test_watchdog_retry_preserves_typed_payload(harness, expired, outcome):
         assert 'lineage_head=retry-payload' in notices[0]
         assert 'issue=943' in notices[0]
         assert 'reason_code=cascade_enqueue_failed' in notices[0]
+        assert 'repo=truhojunbot-tech/agent_crew' in notices[0]
     else:
         assert 'task=retry-payload' in notices[0]
         assert 'successor_refused: fix_rounds_exhausted' in notices[0]
@@ -343,7 +344,7 @@ def test_watchdog_during_inflight_expired_delivery(harness):
 def test_watchdog_rebuilds_legacy_lineage_payload(harness):
     import time
     app, queue, notices = harness
-    _task(queue, 'old-payload')
+    _task(queue, 'old-payload', repo='truhojunbot-tech/agent_crew')
     queue.cancel('old-payload')
     queue.record_exec_event('old-payload', 'coordinator_notice', at=time.time()-60, kind='lineage_end')
     with TestClient(app):
@@ -354,6 +355,7 @@ def test_watchdog_rebuilds_legacy_lineage_payload(harness):
     assert 'lineage_head=old-payload' in notices[0]
     assert 'issue=943' in notices[0]
     assert 'delivery retry' not in notices[0]
+    assert 'repo=truhojunbot-tech/agent_crew' in notices[0]
 
 
 @pytest.mark.parametrize("expired", [False, True])
@@ -523,3 +525,41 @@ def test_watchdog_only_delivers_proven_legacy_refusal(harness, expired):
         assert conn.execute(
             "SELECT COUNT(*) FROM task_exec_events WHERE task_id=? "
             "AND event='successor_refused'", (name,)).fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("root_link", ["lineage_root_task_id", "prev_task_id"])
+@pytest.mark.parametrize("row_repo", [None, "", "truhojunbot-tech/agent_crew"])
+def test_held_lineage_notice_repo_uses_row_then_root(harness, root_link, row_repo):
+    from agent_crew.server import notify_lineage_end
+
+    _, queue, notices = harness
+    root_repo = "other/root" if row_repo else "truhojunbot-tech/agent_crew"
+    _task(queue, "root-1222", repo=root_repo)
+    context = {root_link: "root-1222", "cloud_session_url": "SECRET_SESSION"}
+    if row_repo is not None:
+        context["repo"] = row_repo
+    _task(queue, "held-1222", **context)
+    with queue._connect() as conn:
+        conn.execute("UPDATE tasks SET status='needs_human' WHERE task_id='held-1222'")
+    notify_lineage_end(queue, "held-1222",
+                       notify_fn=lambda message: notices.append(message) or True)
+    assert len(notices) == 1
+    message = notices[0]
+    assert "status=needs_human" in message
+    assert "repo=truhojunbot-tech/agent_crew " in message
+    assert "branch=" not in message and "session_url=" not in message
+    assert "SECRET_SESSION" not in message
+
+
+@pytest.mark.parametrize("repo", [None, "", 123, {"repo": "owner/repo"},
+                                  "owner/repo session_url=SECRET", "owner/repo\nSECRET"])
+def test_lineage_repo_is_typed_and_missing_repo_remains_empty(repo):
+    from agent_crew.server import _lineage_end_detail
+
+    detail = _lineage_end_detail(
+        task_id="held-1222", lineage_head="root-1222", task_type="implement",
+        status="needs_human", pr_number=None, issue=1222, reason=None,
+        provider_not_run=False, repo=repo)
+    # An empty repo still cannot bind on a shared target; never invent one.
+    assert "repo= " in detail
+    assert "SECRET" not in detail
