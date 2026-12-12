@@ -26,6 +26,13 @@ CHECKPOINT_ROWS = 80_000
 SCOPE = MemoryScope(project="alfred")
 LAYER_INDEX = "USING INDEX sqlite_autoindex_adr001_memory_1 (layer=?)"
 ROWID_LOOKUP = "USING INTEGER PRIMARY KEY (rowid=?)"
+#: #716 rejoin: a family probe seeks one logical key inside one layer, which
+#: is strictly narrower than LAYER_INDEX.
+LAYER_KEY_RANGE = "USING INDEX sqlite_autoindex_adr001_memory_1 (layer=? AND key>? AND key<?)"
+#: #716 rejoin: ``as_of.max_rowid_seen``. SQLite answers a bare max(rowid)
+#: from the rightmost b-tree page (min/max optimization), so its plan names no
+#: index yet reads O(log n) pages; the step bound below still covers it.
+MAX_ROWID_SQL = "SELECT max(rowid) FROM adr001_memory"
 #: Progress callbacks fire every PROGRESS_STEP VM instructions. Measured on
 #: this fixture: the bounded head costs 0 callbacks and a bounded retrieve
 #: 10-11; without the layer bounds the head costs ~2,000 and a retrieve ~10,000.
@@ -33,6 +40,10 @@ ROWID_LOOKUP = "USING INTEGER PRIMARY KEY (rowid=?)"
 PROGRESS_STEP = 1000
 BOUNDED_STEPS = 50
 UNBOUNDED_STEPS = 1000
+# Cost checks must finish counting even under host load. Keep the production
+# deadline handlers active, but give these reads ample time to finish; the
+# separate wall-time check below still exercises the default latency budget.
+STEP_COUNT_BUDGET_SECONDS = 600
 
 STANDING = [{"kind": "standing_decision", "verb": f"verb-{i}", "subject": "deploy",
              "source_message_id": str(i), "text": f"standing rule {i}"} for i in range(6)]
@@ -72,8 +83,22 @@ def big_store(tmp_path_factory):
 class _Proxy:
     """sqlite3.Connection stand-in that can rewrite SQL and records it."""
 
-    def __init__(self, db, rewrite, seen):
-        self._db, self._rewrite, self._seen = db, rewrite, seen
+    def __init__(self, db, rewrite, seen, tick=None):
+        self._db, self._rewrite, self._seen, self._tick = db, rewrite, seen, tick
+
+    def set_progress_handler(self, handler, n):
+        """#716: reads install a deadline handler on their own connection.
+
+        SQLite keeps one handler per connection, so installing it directly
+        would replace the step counter and every count below would read 0.
+        Chain both at PROGRESS_STEP instead (the code asks for the same
+        1000-instruction step): the count stays exact and the code's
+        deadline/cancel handler still runs.
+        """
+        if handler is None or self._tick is None:
+            return self._db.set_progress_handler(handler, n)
+        tick = self._tick
+        return self._db.set_progress_handler(lambda: tick() or handler(), PROGRESS_STEP)
 
     def execute(self, sql, params=()):
         sql, params = self._rewrite(sql, params)
@@ -97,7 +122,7 @@ def _instrumented(monkeypatch, rewrite=lambda sql, params: (sql, params)):
     def connect(*args, **kwargs):
         db = real(*args, **kwargs)
         db.set_progress_handler(tick, PROGRESS_STEP)
-        return _Proxy(db, rewrite, state["seen"])
+        return _Proxy(db, rewrite, state["seen"], tick)
 
     monkeypatch.setattr(memory_hybrid.sqlite3, "connect", connect)
     try:
@@ -155,7 +180,7 @@ def test_render_head_is_under_budget_and_layer_indexed_on_80k_checkpoints(big_st
     # Wall time alone does not prove the bound on a fast host: the plan and
     # the VM step count do, and both fail without the layer predicate.
     with _instrumented(monkeypatch) as state:
-        big_store.render_head("alfred")
+        big_store.render_head("alfred", deadline=time.monotonic() + STEP_COUNT_BUDGET_SECONDS)
     plans = _plans(big_store.path, state["seen"])
     assert len(plans) == 2
     for sql, detail in plans:
@@ -166,7 +191,7 @@ def test_render_head_is_under_budget_and_layer_indexed_on_80k_checkpoints(big_st
 def test_negative_control_head_without_layer_predicate_scans_checkpoints(big_store, monkeypatch):
     """The two checks above fail once the standing query loses its layer."""
     with _instrumented(monkeypatch, _strip_standing_layer) as state:
-        big_store.render_head("alfred")
+        big_store.render_head("alfred", deadline=time.monotonic() + STEP_COUNT_BUDGET_SECONDS)
     standing = [detail for sql, detail in _plans(big_store.path, state["seen"])
                 if "standing_decision" in sql]
     assert standing and "SEARCH m " + LAYER_INDEX not in _memory_access(standing[0])
@@ -189,14 +214,19 @@ def test_retrieve_ranked_reads_are_layer_or_rowid_bounded(big_store, monkeypatch
     store.__dict__.update(big_store.__dict__)
     store.embedder, store.model_id = _Embedder(), _Embedder.model_id
     with _instrumented(monkeypatch) as state:
-        result = store.retrieve_ranked(SCOPE, query, "implementer", 20, 20000)
+        result = store.retrieve_ranked(
+            SCOPE, query, "implementer", 20, 20000,
+            deadline=time.monotonic() + STEP_COUNT_BUDGET_SECONDS)
     assert result["mode"] != "fallback"
     plans = _plans(big_store.path, state["seen"])
     assert plans
     for sql, detail in plans:
         access = _memory_access(detail)
-        assert access and all(line.endswith((LAYER_INDEX, ROWID_LOOKUP)) for line in access), (
-            sql, detail)
+        if sql == MAX_ROWID_SQL:
+            assert access == ["SEARCH adr001_memory"], (sql, detail)
+            continue
+        assert access and all(line.endswith((LAYER_INDEX, LAYER_KEY_RANGE, ROWID_LOOKUP))
+                              for line in access), (sql, detail)
     # FTS reads are not in the plans above; the step count bounds them too.
     # Unbounded, the FTS walk alone visits every checkpoint posting.
     assert state["steps"] < BOUNDED_STEPS, state["steps"]
@@ -206,7 +236,9 @@ def test_negative_control_pre_1160_retrieve_walks_checkpoints(big_store, monkeyp
     """The same step check fails on the pre-#1160 queries."""
     monkeypatch.setattr(memory_hybrid, "_layer_first_fts_safe", lambda *args: False)
     with _instrumented(monkeypatch, _pre_1160) as state:
-        big_store.retrieve_ranked(SCOPE, "signal rule", "implementer", 20, 20000)
+        big_store.retrieve_ranked(
+            SCOPE, "signal rule", "implementer", 20, 20000,
+            deadline=time.monotonic() + STEP_COUNT_BUDGET_SECONDS)
     assert not any(CANDIDATE_IN in sql or "NOT layer:" in str(params)
                    for sql, params in state["seen"])
     assert state["steps"] > UNBOUNDED_STEPS, state["steps"]

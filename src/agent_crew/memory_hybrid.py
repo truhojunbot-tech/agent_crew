@@ -12,13 +12,16 @@ import threading
 import time
 from array import array
 from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
+import asyncio
 from dataclasses import asdict
 from pathlib import Path
 from typing import Callable, Optional
 
 from .memory_runtime import (
     MemoryRecord, MemoryScope, MemoryStorage, SQLiteMemoryStorage,
-    LAYERS, _layer_first_fts_safe, _logical_revision_key, _scope_from_json,
+    LAYERS, EffectiveHeadAmbiguous, _canonical_scope_json,
+    _layer_first_fts_safe, _logical_revision_key, _scope_from_json,
     _retrieval_rank, procedural_row_servable, procedural_servable_sql,
 )
 
@@ -46,6 +49,85 @@ MIDDLE_CANDIDATE_LIMIT = 96
 #: ``m.layer!='checkpoint'`` could not, and walked every checkpoint row.
 CANDIDATE_LAYERS = tuple(sorted(LAYERS - {"checkpoint"}))
 _CANDIDATE_LAYER_MATCH = "layer:(" + " OR ".join(f'"{layer}"' for layer in CANDIDATE_LAYERS) + ")"
+
+
+RANKED_WORKERS = max(1, int(os.getenv("AGENT_CREW_RANKED_WORKERS", "4")))
+_RANKED_EXECUTOR = ThreadPoolExecutor(max_workers=RANKED_WORKERS, thread_name_prefix="memory-ranked")
+_RANKED_SLOTS = threading.BoundedSemaphore(RANKED_WORKERS)
+_RANKED_GAUGE_LOCK = threading.Lock()
+_RANKED_GAUGES = {"ranked_abandoned_inflight": 0, "ranked_abandoned_overrun_ms": 0.0}
+
+
+def ranked_health(store=None):
+    with _RANKED_GAUGE_LOCK:
+        return {**_RANKED_GAUGES, "workers": RANKED_WORKERS,
+                "rejoin_ewma_ms": 1000 * getattr(store, "_rejoin_ewma", .0005)}
+
+
+def partial_response(reason: str, started: float, *, model_id: str = "", omitted=()) -> dict:
+    """Pure callback: no SQLite, payload hashing, or unverified consumables."""
+    return {"contract": "v6", "status": "PARTIAL", "reason": reason,
+            "head": [], "middle": [], "standing_overflow": [], "mode": "fallback",
+            "as_of": None, "omitted": list(omitted), "pending_vectors": 0,
+            "latency_ms": (time.monotonic() - started) * 1000,
+            "trimmed_bytes": 0, "standing_trimmed": 0, "model_id": model_id,
+            "head_hash": "", "head_bytes": 0, "superseded_served": 0}
+
+
+async def retrieve_ranked_bounded(store, scope, query, role, k, byte_budget, *, deadline=None):
+    """Dedicated bounded executor; a stuck read cannot consume the default pool."""
+    started = time.monotonic()
+    deadline = deadline if deadline is not None else started + LATENCY_BUDGET_SECONDS
+    if not _RANKED_SLOTS.acquire(blocking=False):
+        return partial_response("saturated", started)
+    cancel = threading.Event()
+    state = {"abandoned": False, "done": False}
+    response_state = {}
+    def work():
+        try:
+            return store.retrieve_ranked(scope, query, role, k, byte_budget,
+                                         deadline=deadline, fallback_marker=cancel,
+                                         response_state=response_state)
+        finally:
+            with _RANKED_GAUGE_LOCK:
+                state["done"] = True
+                if state["abandoned"]:
+                    _RANKED_GAUGES["ranked_abandoned_inflight"] -= 1
+                    _RANKED_GAUGES["ranked_abandoned_overrun_ms"] += max(
+                        0, time.monotonic()-deadline) * 1000
+            _RANKED_SLOTS.release()
+    future = _RANKED_EXECUTOR.submit(work)
+    try:
+        return await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(future)),
+                                      max(0, deadline - time.monotonic()))
+    except asyncio.TimeoutError:
+        if hasattr(store, "_record_fallback"):
+            store._record_fallback(cancel)
+        else:
+            cancel.set()
+        with _RANKED_GAUGE_LOCK:
+            if not state["done"]:
+                state["abandoned"] = True
+                _RANKED_GAUGES["ranked_abandoned_inflight"] += 1
+        result = partial_response("deadline", started)
+        snapshot = response_state.get('head_fallback')
+        rows, verification, trimmed = json.loads(snapshot) if snapshot is not None else ([], 'unverified', 0)
+        rendered = json.dumps(rows, sort_keys=True, ensure_ascii=False).encode()
+        denial = None
+        if hasattr(store, '_vector_pin'):
+            with store._vector_pin(time.perf_counter() + .001) as pin:
+                denial = store._denial(pin)
+        result.update(head=rows, head_verification=verification, standing_trimmed=trimmed,
+                      head_hash=hashlib.sha256(rendered).hexdigest(), head_bytes=len(rendered),
+                      latency_ms=300.0, vector_used=False,
+                      vector_unavailable=denial or response_state.get('vector_unavailable') or 'VECTOR_BUDGET_EXCEEDED')
+        return result
+    except asyncio.CancelledError:
+        cancel.set()
+        raise
+    except Exception:
+        cancel.set()
+        return partial_response("error", started)
 
 
 class RetrievalBudgetExceeded(TimeoutError):
@@ -79,6 +161,8 @@ def _trigger_definition_changed(db: sqlite3.Connection, name: str, expected: str
 
 def ensure_index_schema(db: sqlite3.Connection) -> None:
     """Install additive indexes and triggers, then backfill old rows idempotently."""
+    SQLiteMemoryStorage._ensure_revision_columns(db)
+
     db.create_function("adr001_logical_key", 1, _logical_revision_key,
                        deterministic=True)
     # Only HybridMemoryStorage calls this initializer. The default store keeps
@@ -214,11 +298,12 @@ def _scope_sql(scope: MemoryScope) -> tuple[str, list]:
 
 
 def _row_record(row) -> dict:
-    rowid, layer, key, value, scope, version, created = row
+    rowid, layer, key, value, scope, version, created = row[:7]
+    incarnation = row[7] if len(row) > 7 else None
     body = json.loads(value)
     return {"rowid": rowid, "layer": layer, "key": _logical_revision_key(key), "value": body,
             "scope": asdict(_scope_from_json(scope)), "version": version,
-            "created": created}
+            "created": created, "incarnation": incarnation}
 
 
 def _servable(rows: list[dict]) -> list[dict]:
@@ -268,12 +353,13 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
         self.last_retrieval_mode = "lexical_only"
 
     def _record_fallback(self, marker: Optional[threading.Event] = None) -> None:
-        with self._fallback_lock:
+        lock = getattr(self, "_fallback_lock", _RANKED_GAUGE_LOCK)
+        with lock:
             if marker is not None and marker.is_set():
                 return
             if marker is not None:
                 marker.set()
-            self.fallback_count += 1
+            self.fallback_count = getattr(self, "fallback_count", 0) + 1
 
     def backfill(self, *, startup: bool = False) -> None:
         with closing(sqlite3.connect(self.path, timeout=30.0)) as db:
@@ -351,7 +437,7 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
         # rank order, so reconstruct it explicitly from the first-pass rows.
         ids = [row[0] for row in rows]
         payloads = {row[0]: row for row in db.execute(
-            "SELECT rowid,layer,key,value,scope,version,created FROM adr001_memory "
+            "SELECT rowid,layer,key,value,scope,version,created,incarnation FROM adr001_memory "
             "WHERE rowid IN (" + ",".join("?" for _ in ids) + ")", ids,
         )} if ids else {}
         result = _servable([_row_record(payloads[rowid]) for rowid in ids
@@ -362,12 +448,16 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
                 hashlib.sha256(json.dumps(row["value"], sort_keys=True).encode()).hexdigest()
                 not in decisions]
 
-    def render_head(self, project: str, fleet: str = "") -> dict:
+    def render_head(self, project: str, fleet: str = "", *, deadline=None, cancel=None) -> dict:
         """Deterministic SQL view used by both dispatch and the HTTP hook."""
         clause, params = _scope_sql(MemoryScope(project=project, fleet=fleet))
-        prefix = ("SELECT m.rowid,m.layer,m.key,m.value,m.scope,m.version,m.created "
+        prefix = ("SELECT m.rowid,m.layer,m.key,m.value,m.scope,m.version,m.created,m.incarnation "
                   "FROM adr001_memory m WHERE " + clause + " AND " + _effective_sql())
-        with closing(sqlite3.connect(Path(self.path).resolve().as_uri() + "?mode=ro", uri=True, timeout=.05)) as db:
+        deadline = deadline if deadline is not None else time.monotonic() + LATENCY_BUDGET_SECONDS
+        with closing(sqlite3.connect(Path(self.path).resolve().as_uri() + "?mode=ro", uri=True,
+                                     timeout=max(0, deadline-time.monotonic()))) as db:
+            db.set_progress_handler(lambda: time.monotonic() >= deadline
+                                    or (cancel is not None and cancel.is_set()), 1000)
             principles = _servable([_row_record(row) for row in db.execute(
                 prefix + " AND m.layer='procedural' AND "
                 "(m.key LIKE 'owner_principle:%' OR json_extract(m.value,'$.kind')='owner_principle') "
@@ -530,6 +620,11 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
             try:
                 head = json.loads(snapshot)
                 rows = self.effective_rows(head['records'], scope, deadline=deadline)
+                # The rowid rejoin only drops genuinely superseded rows. What
+                # survives reads as verified only after A01's identity and
+                # family-uniqueness proof, under the same deadline.
+                if rows:
+                    self._rejoin_authority(rows, scope, deadline, threading.Event())
                 rendered = json.dumps((rows, 'verified', head['standing_trimmed']),
                                       sort_keys=True, ensure_ascii=False).encode()
                 if time.perf_counter() < deadline:
@@ -546,8 +641,56 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
             return json.loads(output[0])
         return [], 'unverified', 0
 
+    def _rejoin_authority(self, rows, scope, deadline, cancel):
+        """One read snapshot checks complete identities and full family uniqueness."""
+        started = time.monotonic()
+        if deadline - started < max(.001, 2 * getattr(self, "_rejoin_ewma", .0005)):
+            raise RetrievalBudgetExceeded("rejoin reserve")
+        def check():
+            if time.monotonic() >= deadline or cancel.is_set():
+                raise RetrievalBudgetExceeded("rejoin deadline")
+        receipts = []
+        uri = Path(self.path).resolve().as_uri() + "?mode=ro"
+        stat = Path(self.path).stat()
+        with closing(sqlite3.connect(uri, uri=True, timeout=max(0, deadline-started))) as db:
+            db.set_progress_handler(lambda: time.monotonic() >= deadline or cancel.is_set(), 1000)
+            db.execute("BEGIN")
+            snapshot_wall = time.time()
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            for captured in rows:
+                check()
+                heads = self._family_rows(db, captured["key"], layer=captured["layer"])
+                matches = [r for r in heads if _canonical_scope_json(_scope_from_json(r[4]))
+                           == _canonical_scope_json(MemoryScope(**captured["scope"]))]
+                if len(matches) != 1:
+                    raise ValueError("NOT_EFFECTIVE")
+                row = matches[0]
+                expected = json.dumps(captured["value"], sort_keys=True, ensure_ascii=False).encode()
+                current = json.dumps(json.loads(row[2]), sort_keys=True, ensure_ascii=False).encode()
+                if (row[0] != captured["rowid"] or row[3] != captured["version"]
+                        or row[7] != captured.get("incarnation")
+                        or len(current) != len(expected)
+                        or hashlib.sha256(current).digest() != hashlib.sha256(expected).digest()):
+                    raise ValueError("STALE_IDENTITY")
+                clause, params = _scope_sql(scope)
+                if not db.execute("SELECT 1 FROM adr001_memory m WHERE m.rowid=? AND " + clause,
+                                  [row[0], *params]).fetchone():
+                    raise ValueError("OUT_OF_SCOPE")
+                receipts.append({
+                    "db_identity": [stat.st_dev, stat.st_ino, version],
+                    "layer": row[8], "logical_key": captured["key"],
+                    "canonical_scope_json": row[4], "incarnation": row[7],
+                    "revision": row[3], "value_sha256": hashlib.sha256(current).hexdigest(),
+                })
+            maximum = db.execute("SELECT max(rowid) FROM adr001_memory").fetchone()[0]
+            check()
+        elapsed = time.monotonic() - started
+        self._rejoin_ewma = .8 * getattr(self, "_rejoin_ewma", elapsed) + .2 * elapsed
+        return {"snapshot_txn_started_at": {"monotonic": started, "wall": snapshot_wall},
+                "max_rowid_seen": maximum, "identities": receipts}
+
     def retrieve_ranked(self, scope: MemoryScope, query: str, role: str,
-                        k: int, byte_budget: int, *, fallback_marker=None, response_state=None):
+                        k: int, byte_budget: int, *, fallback_marker=None, response_state=None, deadline=None):
         # Isolate all blocking SQLite/native work; late results never mutate the response.
         if not hasattr(self, '_local'):
             self._init_vectors(StorageRole.WORKER)
@@ -556,8 +699,9 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
         completed = threading.Event()
         output = []
         state = response_state if response_state is not None else {}
-        deadline = started + .295
-        entered = self._retrieve_slot.acquire(blocking=False)
+        deadline = min(started + .295, deadline) if deadline is not None else started + .295
+        k, byte_budget = min(96, max(0, k)), min(65536, max(0, byte_budget))
+        entered = not marker.is_set() and self._retrieve_slot.acquire(blocking=False)
         if entered:
             def work():
                 try:
@@ -570,7 +714,7 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
                     self._retrieve_slot.release()
                     completed.set()
             threading.Thread(target=work, daemon=True).start()
-        if entered and completed.wait(max(0, .270 - (time.perf_counter()-started))) and output:
+        if entered and completed.wait(max(0, min(started + .270, deadline - .025) - time.perf_counter())) and output:
             timed_out = False
             result = output[0]
             # Preserve an already rejoined normal head if the outer HTTP task
@@ -592,6 +736,12 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
                           vector_unavailable=reason,pending_vectors=state.get('pending',0),
                           trimmed_bytes=0,standing_trimmed=standing_trimmed,model_id=self.model_id,
                           head_hash=hashlib.sha256(rendered).hexdigest(),head_bytes=len(rendered),superseded_served=0)
+        result.setdefault('contract', 'v6')
+        result.setdefault('status', 'PARTIAL' if result['mode'] == 'fallback' else 'COMPLETE')
+        result.setdefault('reason', 'deadline' if timed_out else '')
+        result.setdefault('as_of', None)
+        result.setdefault('omitted', [])
+        result.setdefault('standing_overflow', [])
         result['attempt_latency_ms'] = (time.perf_counter()-started)*1000
         # Timeout receipts retain the dispatcher budget; actual elapsed time is separate.
         result['latency_ms'] = (LATENCY_BUDGET_SECONDS * 1000 if timed_out
@@ -624,17 +774,17 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
         middle = head['standing_overflow'] + [r for r in middle if r['rowid'] not in overflow_ids]
         middle = self.effective_rows(middle, scope)
         selected, used, trimmed = [], 0, 0
-        emitted = {r['key'] for r in head['records']}
+        emitted = {(r['layer'], r['key']) for r in head['records']}
         for row in middle:
             if len(selected) >= max(0,k):
                 break
-            if row['key'] in emitted:
+            if (row['layer'], row['key']) in emitted:
                 continue
             size = _bytes(row)
             if used + size <= max(0,byte_budget):
                 selected.append(row)
                 used += size
-                emitted.add(row['key'])
+                emitted.add((row['layer'], row['key']))
             else:
                 trimmed += size
         return selected, trimmed
@@ -647,17 +797,21 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
         started = time.perf_counter()
         deadline = started + budget_seconds
         budget_ms = budget_seconds * 1000
-        head = self.render_head(scope.project, scope.fleet)
+        head = self.render_head(scope.project, scope.fleet, deadline=deadline, cancel=fallback_marker)
         if response_state is not None:
             # Immutable handoff: render-time filtering below must never mutate it.
             response_state['head_snapshot'] = json.dumps(head, sort_keys=True,
                                                          ensure_ascii=False).encode()
+        captured_head = list(head["records"])
+        captured_middle = []
         candidates = []
         pending = 0
         try:
             if time.perf_counter() >= deadline:
                 raise RetrievalBudgetExceeded("head exceeded retrieval budget")
-            with closing(sqlite3.connect(self.path, timeout=.05)) as db:
+            with closing(sqlite3.connect(self.path, timeout=max(0, deadline-time.perf_counter()))) as db:
+                db.set_progress_handler(lambda: time.perf_counter() >= deadline
+                                        or (fallback_marker is not None and fallback_marker.is_set()), 1000)
                 candidates = self._candidates(db, scope, query)
             if time.perf_counter() >= deadline:
                 raise RetrievalBudgetExceeded("candidate lookup exceeded retrieval budget")
@@ -673,16 +827,17 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
             middle = head["standing_overflow"] + [r for r in middle
                                                     if r["rowid"] not in overflow_ids]
             selected, used, trimmed = [], 0, 0
-            emitted_keys = {r["key"] for r in head["records"]}
+            emitted_keys = {(r['layer'], r['key']) for r in head['records']}
             for row in middle:
                 if len(selected) >= max(0, k): break
-                if row["key"] in emitted_keys:
+                if (row["layer"], row["key"]) in emitted_keys:
                     continue
                 size = _bytes(row)
                 if used + size <= max(0, byte_budget):
-                    selected.append(row); used += size; emitted_keys.add(row["key"])
+                    selected.append(row); used += size; emitted_keys.add((row["layer"], row["key"]))
                 else:
                     trimmed += size
+            captured_middle = list(selected)
             # Refresh effectiveness at the point of rendering, after ranking.
             selected = self.effective_rows(selected, scope)
             elapsed = (time.perf_counter() - started) * 1000
@@ -756,14 +911,56 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
                 "trimmed_bytes": trimmed, "standing_trimmed": head["standing_trimmed"],
                 "model_id": self.model_id, "head_hash": head["head_hash"],
                 "head_bytes": len(rendered_head), "superseded_served": 0}
+        def rejoin(result):
+            # SQLite and filesystem work; never called under the publication fence.
+            rows = {r['rowid']: r for r in result['middle']}
+            rows.update({r['rowid']: r for r in captured_middle})
+            captured = captured_head + list(rows.values())
+            # A fallback has already set the marker itself, so it no longer
+            # signals abandonment; the single deadline still bounds the proof.
+            cancel = (fallback_marker if fallback_marker is not None and result['mode'] != 'fallback'
+                      else threading.Event())
+            try:
+                return captured, self._rejoin_authority(captured, scope, deadline, cancel), None
+            except Exception as exc:
+                return captured, None, exc
+
+        def finalize(result, captured, receipt, exc):
+            if exc is not None:
+                self._record_fallback(fallback_marker)
+                result.update(contract='v6', status='PARTIAL', reason=(
+                    'deadline' if isinstance(exc, TimeoutError) else
+                    'EFFECTIVE_HEAD_AMBIGUOUS' if isinstance(exc, EffectiveHeadAmbiguous)
+                    else str(exc) if str(exc) in {'NOT_EFFECTIVE', 'STALE_IDENTITY', 'OUT_OF_SCOPE'}
+                    else 'REJOIN_FAILED'), as_of=None, omitted=[], standing_overflow=[],
+                    middle=[], mode='fallback', vector_used=False)
+                # An incomplete rejoin, deadline included, proves no head row.
+                if result['head']:
+                    result.update(head=[], head_verification='unverified')
+                if not result['head']:
+                    result.update(head_bytes=0, head_hash='')
+                return result
+            emitted_ids = {r['rowid'] for r in result['head'] + result['middle']}
+            receipt['identities'] = [identity for row, identity in zip(captured, receipt['identities'])
+                                     if row['rowid'] in emitted_ids]
+            result.update(contract='v6', status='PARTIAL' if mode == 'fallback' else 'COMPLETE',
+                          reason='REJOIN_FAILED' if mode == 'fallback' else '',
+                          as_of=receipt if mode != 'fallback' else None, omitted=[], standing_overflow=[])
+            return result
+
         if mode == 'hybrid':
+            # Final rejoin first; the fence then only rechecks epoch, binding
+            # and admission in memory before publishing (v6 §4/6).
+            joined = rejoin(result)
+            if joined[2] is not None:
+                return finalize(result, *joined)
             with self._publication_guard(self._local.response_pin, self._local.snapshot) as denial:
                 if not denial:
-                    return result
+                    return finalize(result, *joined)
             selected, trimmed = self._select_middle(self._local.lexical, head, scope, k, byte_budget)
             result.update(middle=selected, trimmed_bytes=trimmed, mode='lexical_only',
                           vector_used=False, vector_unavailable=denial)
-        return result
+        return finalize(result, *rejoin(result))
 
 def memory_storage_from_env(path: str, *, embedder=_UNSET) -> MemoryStorage:
     if os.getenv("AGENT_CREW_MEMORY_BACKEND", "").strip().lower() == "hybrid":

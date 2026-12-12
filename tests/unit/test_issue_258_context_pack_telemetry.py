@@ -416,12 +416,22 @@ def _shadow_dispatch(tmp_path, monkeypatch, port, *, live=False, shadow=False, b
     return result
 
 
+def _without_nonce(patches):
+    """#716: ``memory_delivery`` carries the dispatch nonce, fresh per dispatch.
+
+    Two separate dispatches can never share it; everything else in the patch,
+    including the delivered prompt's sha256, must still be identical.
+    """
+    return [{**patch, "memory_delivery": {**patch["memory_delivery"], "nonce": "<nonce>"}}
+            if "memory_delivery" in patch else patch for patch in patches]
+
+
 def test_shadow_pack_is_advisory_and_keeps_prompt_and_task_unchanged(tmp_path, monkeypatch, unused_tcp_port):
     off = _shadow_dispatch(tmp_path / "off", monkeypatch, unused_tcp_port)
     shadow = _shadow_dispatch(tmp_path / "shadow", monkeypatch, unused_tcp_port + 1, shadow=True)
     assert off["events"] == []
     assert shadow["message"] == off["message"]
-    assert shadow["patches"] == off["patches"]
+    assert _without_nonce(shadow["patches"]) == _without_nonce(off["patches"])
     # Root recall evidence is recorded independently of Context Pack shadowing.
     assert shadow["recalled"] == off["recalled"] == [
         (("shadow-t", None), {"recall_not_applicable": True})
@@ -445,7 +455,7 @@ def test_shadow_build_error_does_not_change_dispatch(tmp_path, monkeypatch, unus
                               shadow=True, broken=True)
     assert broken["message"] == off["message"]
     assert broken["events"] == []
-    assert broken["patches"] == off["patches"]
+    assert _without_nonce(broken["patches"]) == _without_nonce(off["patches"])
     assert broken["recalled"] == off["recalled"] == [
         (("shadow-t", None), {"recall_not_applicable": True})
     ]

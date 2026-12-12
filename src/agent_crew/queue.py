@@ -7882,6 +7882,12 @@ class TaskQueue:
                     (at, channel, agent, target, lease_owner, expires, task_id),
                 )
                 if cur.rowcount:
+                    conn.execute(
+                        "UPDATE tasks SET context=json_remove(context, '$.memory_delivery') WHERE task_id=?",
+                        (task_id,))
+                    conn.execute(
+                        "UPDATE task_attribution SET required_context_recalled=NULL WHERE task_id=?",
+                        (task_id,))
                     if context_patch:
                         row = conn.execute(
                             "SELECT context FROM tasks WHERE task_id = ?", (task_id,)
