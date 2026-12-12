@@ -31,8 +31,9 @@ def _drop_hybrid_schema(path: Path, *, apply: bool = False) -> dict:
         raise FileNotFoundError(path)
     with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as source:
         columns = {row[1] for row in source.execute("PRAGMA table_info(adr001_memory)")}
-        if columns != _BASE_COLUMNS | _HYBRID_COLUMNS:
-            raise ValueError("expected exactly the eight-column hybrid adr001_memory table")
+        if columns not in (_BASE_COLUMNS | _HYBRID_COLUMNS,
+                            _BASE_COLUMNS | _HYBRID_COLUMNS | {"incarnation"}):
+            raise ValueError("expected hybrid adr001_memory columns, with optional incarnation")
         invalidated = source.execute(
             "SELECT count(*) FROM adr001_memory WHERE invalidated_at IS NOT NULL").fetchone()[0]
         superseded = source.execute(
@@ -63,6 +64,8 @@ def _drop_hybrid_schema(path: Path, *, apply: bool = False) -> dict:
                        "WHERE invalidated_at IS NOT NULL")
             db.execute("UPDATE adr001_memory SET value=json_set(value,'$.superseded_at'," 
                        "COALESCE(invalidated_at,created)) WHERE superseded_by IS NOT NULL")
+            # Incarnation is not a hybrid index: preserve identity on rollback.
+            db.execute("DROP INDEX IF EXISTS idx_adr001_family_v1")
             db.execute("DROP TABLE IF EXISTS adr001_fts")
             db.execute("DROP TABLE IF EXISTS adr001_vec")
             db.execute("DROP TABLE IF EXISTS adr001_vec_gloss")

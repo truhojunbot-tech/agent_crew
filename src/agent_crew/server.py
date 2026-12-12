@@ -1951,6 +1951,8 @@ def _write_dispatch_prompt_file(state_dir: str, task_id: str, data: bytes) -> st
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(path)
@@ -3247,7 +3249,9 @@ def create_app(
         rows, verification, standing_trimmed = (json.loads(snapshot) if snapshot is not None
                                                 else ([], 'unverified', 0))
         rendered = json.dumps(rows, sort_keys=True, ensure_ascii=False).encode()
-        return {"head": rows, "middle": [], "mode": "fallback",
+        return {"contract": "v6", "status": "PARTIAL", "reason": "deadline",
+                "as_of": None, "omitted": [], "standing_overflow": [],
+                "head": rows, "middle": [], "mode": "fallback",
                 "head_verification": verification,
                 "vector_unavailable": vector_denial or response_state.get("vector_unavailable") or "VECTOR_BUDGET_EXCEEDED",
                 "vector_used": False,
@@ -5962,23 +5966,31 @@ def create_app(
             }
             # The existing ADR-001 store supplies verified owner statements.
             # Only already provisioned project-local memory is read; a missing
-            # store is an explicit empty authority set, never an invented fact.
+            # store must not be confused with a successful empty evidence read.
             _owner_facts = []
-            try:
+            _checkpoint["owner_authority_facts_status"] = "UNKNOWN"
+            def read_owner_facts():
                 from agent_crew.memory_runtime import effective_owner_statements
                 _storage = getattr(_memory_provider, "storage", None)
                 if _storage is None and memory_enabled():
                     _memory_db = os.path.expanduser(os.getenv(
                         "AGENT_CREW_SHADOW_MEMORY_DB", "").strip())
-                    if _memory_db:
-                        _storage = SQLiteMemoryStorage.existing(_memory_db)
+                    if not _memory_db:
+                        raise FileNotFoundError("owner evidence storage is not configured")
+                    _storage = SQLiteMemoryStorage.existing(_memory_db)
                 if _storage is not None:
-                    _owner_facts = [
+                    return "OK", [
                         {"source_ref": record.value.get("source_ref"),
                          "text": record.value.get("text")}
                         for record in effective_owner_statements(_storage, _project)
                     ]
-            except Exception:
+                return "DISABLED", []
+            try:
+                (_checkpoint["owner_authority_facts_status"],
+                 _owner_facts) = await asyncio.wait_for(
+                    asyncio.to_thread(read_owner_facts), timeout=.3)
+            except Exception as exc:
+                _checkpoint["owner_authority_facts_status"] = "UNKNOWN:" + type(exc).__name__
                 logger.exception("dispatcher: owner memory read failed for %s", task.task_id)
             _checkpoint["owner_authority_facts"] = _owner_facts
             _renew_block = (
@@ -6022,32 +6034,37 @@ def create_app(
         # ADR-001 live recall is independent of Context Pack. Reuse its scoped
         # storage reader and render keys so the worker can verify each source.
         if memory_enabled():
-            _served = {"authoritative": 0, "failure_pattern": 0}
+            _served = {"status": "UNKNOWN", "reason": "storage_not_configured"}
             try:
                 _memory_db = os.path.expanduser(os.getenv(
                     "AGENT_CREW_SHADOW_MEMORY_DB", "").strip())
                 if _memory_db:
-                    _storage = SQLiteMemoryStorage.existing(_memory_db)
+                    def read_live_memory():
+                        storage = SQLiteMemoryStorage.existing(_memory_db)
+                        return dispatch_memory_block(
+                            storage, role, task.task_id,
+                            MemoryScope(project=_adr001_project(_project)))
                     _memory_block, _served = await asyncio.wait_for(
-                        asyncio.to_thread(
-                            dispatch_memory_block, _storage, role, task.task_id,
-                            MemoryScope(project=_adr001_project(_project))),
-                        timeout=2.0,
-                    )
+                        asyncio.to_thread(read_live_memory), timeout=2.0)
+
+                    _served["status"] = "OK"
                     if _served["authoritative"] or _served["failure_pattern"]:
                         message = _memory_block + "\n\n" + message
-            except Exception:
+            except Exception as exc:
+                _served = {"status": "UNKNOWN", "reason": type(exc).__name__}
                 logger.exception("dispatcher: ADR-001 live read failed for %s", task.task_id)
-            try:
-                await _retry_locked_dispatch_write(
-                    q().patch_context, task.task_id, {"memory_served": _served})
-                record_context_event(
-                    _context_events_path, "memory_served_live",
-                    task_id=task.task_id, project=_project,
-                    memory_served=_served,
-                )
-            except Exception:
-                logger.exception("dispatcher: ADR-001 receipt failed for %s", task.task_id)
+        else:
+            _served = {"status": "DISABLED"}
+        try:
+            await _retry_locked_dispatch_write(
+                q().patch_context, task.task_id, {"memory_served": _served})
+            record_context_event(
+                _context_events_path, "memory_served_live",
+                task_id=task.task_id, project=_project,
+                memory_served=_served,
+            )
+        except Exception:
+            logger.exception("dispatcher: ADR-001 receipt failed for %s", task.task_id)
         # #239: assemble a bounded, provenance-linked Context Pack from durable
         # project sources and prepend it. Opt-in (AGENT_CREW_CONTEXT_PACK) and
         # fail-soft: a retrieval failure yields a pack that SAYS it is degraded
@@ -6150,7 +6167,7 @@ def create_app(
                 try:
                     await _retry_locked_dispatch_write(
                         q().record_required_context_recalled,
-                        task.task_id, _required_context_recalled_observation(_pack))
+                        task.task_id, None)
                 except Exception:
                     logger.exception(
                         "dispatcher: required_context_recalled telemetry failed for %s",
@@ -6309,20 +6326,10 @@ def create_app(
                         issue=str(_ctx.get("issue", "")),
                         task_id=task.task_id,
                         context_generation=_ctx_info["context_generation"])
-                    _marker, _state = threading.Event(), {}
-                    try:
-                        _ranked_receipt = await asyncio.wait_for(asyncio.to_thread(
-                            _ranked_memory.retrieve_ranked, _ranked_scope,
-                            task.description, role, _memory_request.limit, 16000,
-                            fallback_marker=_marker, response_state=_state), timeout=.300)
-                    except asyncio.TimeoutError:
-                        _ranked_receipt = _ranked_timeout_response(
-                            _ranked_scope, _marker, _state)
-                    except Exception as exc:
-                        logger.warning("dispatcher: ranked memory failed for %s: %s",
-                                       task.task_id, exc)
-                        _ranked_receipt = _ranked_timeout_response(
-                            _ranked_scope, _marker, {})
+                    from agent_crew.memory_hybrid import retrieve_ranked_bounded
+                    _ranked_receipt = await retrieve_ranked_bounded(
+                        _ranked_memory, _ranked_scope, task.description, role,
+                        _memory_request.limit, 16000)
                     _rows = [*_ranked_receipt["head"], *_ranked_receipt["middle"]]
                     # A failed final head rejoin is not a verified empty: type
                     # it unavailable so the receipt cannot read as success.
@@ -6353,15 +6360,18 @@ def create_app(
                     # Root tasks were marked not applicable above. A shadow
                     # retrieval has no predecessor decision to observe and
                     # must not erase that attribution marker.
-                    if _causal_predecessors:
-                        await _retry_locked_dispatch_write(
-                            q().record_required_context_recalled, task.task_id, _recall)
+                    # Existence is telemetry only, never proof of delivered context.
                 except Exception:
                     logger.exception("dispatcher: lineage recall telemetry failed for %s",
                                      task.task_id)
                 _shadow_event = {
                     **shadow_telemetry(_shadow_result),
-                    **({"retrieval_mode": _ranked_receipt["mode"],
+                    "lineage_decision_exists": locals().get("_recall"),
+                    **({"ranked_status": _ranked_receipt["status"],
+                        "ranked_reason": _ranked_receipt["reason"],
+                        "omitted_n": len(_ranked_receipt["omitted"]),
+                        "omitted_reasons": _ranked_receipt["omitted"],
+                        "retrieval_mode": _ranked_receipt["mode"],
                         "superseded_served": _ranked_receipt["superseded_served"],
                         "head_bytes": _ranked_receipt["head_bytes"],
                         "head_verification": (
@@ -6389,6 +6399,31 @@ def create_app(
                 # Telemetry persistence is also non-critical; do not let it turn a
                 # successful baseline dispatch into a memory-dependent failure.
                 logger.exception("dispatcher: shadow memory telemetry failed for task=%s", task.task_id)
+        # Bind the exact rendered predecessor identities before command formation.
+        _delivery_identities = []
+        if _causal_predecessors:
+            try:
+                from agent_crew.memory_delivery import render_predecessors
+                _delivery_store = (_ranked_memory or getattr(_memory_provider, "storage", None))
+                if _delivery_store is not None:
+                    _decision_block, _delivery_identities = await asyncio.wait_for(
+                        asyncio.to_thread(render_predecessors, _delivery_store, _project,
+                                          _causal_predecessors, deadline=time.monotonic()+.3), .3)
+                    message = _decision_block + "\n\n" + message
+            except Exception:
+                logger.exception("dispatcher: predecessor delivery capture failed for %s", task.task_id)
+        from agent_crew.memory_delivery import pending as _delivery_pending
+        _delivery_observation = _delivery_pending(
+            _dispatch_nonce, "argv" if is_gemini_family(agent) else "stdin_file",
+            message.encode(), _delivery_identities, _causal_predecessors)
+        await _retry_locked_dispatch_write(
+            q().patch_context, task.task_id, {"memory_delivery": _delivery_observation})
+        if _causal_predecessors:
+            # Recall stays unknown until credit_result proves delivery. Root
+            # tasks were already marked not applicable above, and only when
+            # their lineage was actually known.
+            await _retry_locked_dispatch_write(
+                q().record_required_context_recalled, task.task_id, None)
         # Per-role log file so `tail -f dispatch_{role}.log` in the pane
         # shows a continuous stream across all tasks for that role.
         log_path = os.path.join(os.path.dirname(db_path), f"dispatch_{role}.log")
@@ -6593,6 +6628,21 @@ def create_app(
                     details=_bind_details,
                 )
                 return
+            try:
+                from agent_crew.memory_delivery import prove_delivery
+                _delivery_proof = prove_delivery(
+                    _delivery_observation, proc.pid, prompt_path=_prompt_path)
+                await _retry_locked_dispatch_write(
+                    q().patch_context, task.task_id, {"memory_delivery": _delivery_proof})
+            except Exception:
+                # Ownership precedes all fallible post-spawn persistence.
+                # Reuse cancellation's group termination, escalation and reap
+                # before the outer finally removes the slot or cleans the tree.
+                with _active_dispatch_lock:
+                    _slot.cancel_requested = True
+                    _slot.cancel_reason = "delivery_setup_failed"
+                await _claim_spawned_child(task.task_id, _slot, proc)
+                raise
             _idle_timeout_secs = _dispatch_idle_timeout()
             _timeout_reason, _last_output_age = await _wait_for_dispatch_activity(
                 proc, log_path, _task_log_start_offset,
@@ -8288,6 +8338,7 @@ def create_app(
             payload: dict = Body(...),
             x_agent_crew_project: Optional[str] = Header(None)):
         """Serve the A2 middle to coordinator hooks under a 300 ms bound."""
+        _ranked_deadline = time.monotonic() + .300
         _require_project_identity(x_agent_crew_project)
         if _ranked_memory is None:
             raise HTTPException(status_code=503, detail="hybrid memory is not configured")
@@ -8305,15 +8356,10 @@ def create_app(
             byte_budget = int(payload.get("byte_budget", 16000))
         except (TypeError, ValueError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        try:
-            fallback_marker = threading.Event()
-            response_state = {}
-            return await asyncio.wait_for(asyncio.to_thread(
-                _ranked_memory.retrieve_ranked, scope, query, role, k, byte_budget,
-                fallback_marker=fallback_marker, response_state=response_state),
-                timeout=.300)
-        except asyncio.TimeoutError:
-            return _ranked_timeout_response(scope, fallback_marker, response_state)
+        from agent_crew.memory_hybrid import retrieve_ranked_bounded
+        return await retrieve_ranked_bounded(
+            _ranked_memory, scope, query, role, min(96, max(0, k)),
+            min(65536, max(0, byte_budget)), deadline=_ranked_deadline)
 
     @app.get("/health")
     def health():
@@ -8325,6 +8371,7 @@ def create_app(
         and "the server is running the merged fix" were separate questions and
         only the first one had an answer.
         """
+        from agent_crew.memory_hybrid import ranked_health
         ident = _server_identity()
         snap = _prov.snapshot(project=ident["project"], port=ident["port"])
         # #314 §6: 이 런타임이 실제로 DB(runtime_stop)에서 읽은 STOP 상태를 노출한다. fleet_stop이
@@ -8404,6 +8451,7 @@ def create_app(
             "outbox": _outbox_out,
             "hybrid_memory": {"available": _ranked_memory is not None,
                               "startup_fallback_count": _ranked_startup_fallback_count,
+                              **ranked_health(_ranked_memory),
                               **({"vectors": _ranked_memory.vector_status()} if _ranked_memory else {})},
             "dispatcher_tick_age_s": (
                 max(0.0, time.monotonic() - app.state.dispatcher_last_tick_monotonic)
@@ -8470,6 +8518,7 @@ def create_app(
         ⛔Read-only by contract. It never pulls, restarts, or repairs anything;
           a safe-boundary deployment stays an operator action (#248).
         """
+        from agent_crew.memory_hybrid import ranked_health
         ident = _server_identity()
         snap = _prov.snapshot(project=ident["project"], port=ident["port"])
         out = dict(snap)
@@ -8512,6 +8561,9 @@ def create_app(
             raise HTTPException(status_code=422, detail=f"unknown_context_key:{unknown[0]}")
         if "suppressed_merge" in ctx:
             raise HTTPException(status_code=422, detail="reserved_context_key:suppressed_merge")
+        if "memory_delivery" in ctx:
+            # #716: the delivery proof is server-owned; credit_result trusts it.
+            raise HTTPException(status_code=422, detail="reserved_context_key:memory_delivery")
         if "fix_round_grant" in ctx and (type(ctx["fix_round_grant"]) is not int
                                          or ctx["fix_round_grant"] < 0):
             # #1039: the grant is a round budget; anything else would be
@@ -9218,6 +9270,11 @@ def create_app(
                 _claude_cloud.record_terminal_cloud_cost(q(), task_id)
             except Exception:
                 logger.exception("cloud cost recording failed for task=%s", task_id)
+            try:
+                from agent_crew.memory_delivery import credit_result
+                credit_result(q(), task_id, _nonce)
+            except Exception:
+                logger.exception("dispatcher: delivery credit failed for %s", task_id)
             capture_result_best_effort(db_path, task_id, result)
             # #750: quota-core's configured atomic publisher runs off-thread.
             # A failed or slow emitter cannot change result admission or latency.
