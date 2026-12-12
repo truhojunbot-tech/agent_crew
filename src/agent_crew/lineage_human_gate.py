@@ -263,6 +263,38 @@ def _finding_id(value):
     return match[1] if match else None
 
 
+_RCA_CATEGORIES = frozenset({
+    "DESIGN", "REQUIREMENT", "IMPLEMENTATION", "TEST_ENV",
+    "INTEGRATION", "PROCESS", "RESOURCE", "UNKNOWN",
+})
+
+
+def extra_round_rca_refusal(value, *, finding=None):
+    """Validate a causal handoff; this is NOT authority for another round.
+
+    Require a traceable explanation of the observed mismatch and the proposed
+    corrective strategy before a human-authorized technical grant can be used.
+    A text-only declaration without a concrete failing evidence reference is
+    insufficient. Existing lineage, authority and round-cap checks still apply.
+    """
+    if not isinstance(value, dict):
+        return "missing_failure_rca"
+    if finding is not None and value.get("finding") != finding:
+        return "invalid_failure_rca:finding_mismatch"
+    if value.get("category") not in _RCA_CATEGORIES:
+        return "invalid_failure_rca:category"
+    for key in ("observed", "expected", "root_cause", "corrective_strategy",
+                "evidence_ref", "acceptance"):
+        field = value.get(key)
+        if not isinstance(field, str) or not field.strip() or field != field.strip():
+            return f"invalid_failure_rca:{key}"
+    if value["category"] == "UNKNOWN":
+        proof = value.get("next_proof")
+        if not isinstance(proof, str) or not proof.strip():
+            return "invalid_failure_rca:next_proof"
+    return None
+
+
 def durable_cap_refusal(conn, task_id):
     """The first cascade cap refusal survives later terminal diagnostics."""
     row = conn.execute(
@@ -519,6 +551,12 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     finding = _finding_id(grant.get("finding"))
     if finding is None:
         return deny("invalid_technical_extra_round:finding")
+    # Extra attempts must not be authorized solely because a reviewer found a
+    # defect: carry the first-failure causal diagnosis into the authorized fix.
+    # A missing diagnosis is a typed hold, never an implicit cap reset.
+    rca_refusal = extra_round_rca_refusal(grant.get("failure_rca"), finding=finding)
+    if rca_refusal:
+        return deny(rca_refusal)
 
     by_id = {row["task_id"]: (row, ctx) for row, ctx in rows}
     review_id = context.get("prev_task_id")
