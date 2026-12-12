@@ -32,9 +32,11 @@ from . import procedural_memory as pm
 from .memory_runtime import (
     EFFECTIVE_HEAD_MISMATCH, PROCEDURE_CANDIDATE_KIND, RECEIPT_CONTRACT, RECEIPT_IMMUTABLE,
     RECEIPT_INVALID, RECEIPT_LIFECYCLE_ONLY, RECEIPT_MISSING, RECEIPT_NOT_EFFECTIVE,
+    WITHDRAWAL_CONTRACT, WITHDRAWAL_INVALID, WITHDRAWAL_MISSING,
     MemoryRecord, MemoryScope, MemoryWriter, ProcedureHeldOut,
     SQLiteMemoryStorage, _lifecycle_compare_and_set, procedural_row_servable,
     procedure_hold_reason, procedure_sha256, servable_procedure, validated_adoption_receipt,
+    validated_withdrawal,
 )
 
 CONTRACT_VERSION = "agent_crew.procedural_lifecycle/v1"
@@ -540,6 +542,12 @@ def promote_candidate(writer: MemoryWriter, *, project: str, candidate_id: str, 
             _history(old, {"at": t, "action": ACTION_SUPERSEDED, "from": pm.ACTIVE,
                            "to": pm.DEPRECATED, "by": approver.identity,
                            "reason": f"superseded by {candidate_id}"})
+            # Write-once withdrawal stamp (B06): same clock sample, the
+            # deprecated row's own version. `_lifecycle_write_rule` checks it.
+            old["withdrawal"] = {"contract": WITHDRAWAL_CONTRACT, "action": ACTION_SUPERSEDED,
+                                 "at": t, "version": target.version + 1,
+                                 "by": approver.identity, "role": approver.role,
+                                 "superseded_by": candidate_id}
             writes.append((_record(project, fleet, target.key,
                                    _stamped(writer, {**target.value, "lifecycle": old}),
                                    target.version + 1), target.version))
@@ -690,9 +698,34 @@ def active_procedures(storage, *, project: str, fleet: str = "") -> list:
             for p in [_servable(r)] if p is not None]
 
 
+def _receipt_rows(storage, project: str, fleet: str, candidate_id) -> list:
+    """The row named by a candidate id, ``procedure:`` key or receipt ``procedure_id``."""
+    ident = str(candidate_id or "").removeprefix(KEY_PREFIX)
+    if not ident:
+        return []
+    row = _load(storage, project, fleet, ident)
+    return [row] if row is not None else [
+        r for r in _rows(storage, project, fleet)
+        if isinstance(r.lifecycle.get("adoption_receipt"), dict)
+        and r.lifecycle["adoption_receipt"].get("procedure_id") == ident
+        and r.lifecycle["adoption_receipt"].get("proposal_id") == r.candidate_id]
+
+
+_REVIEWER_OMITTED = object()
+
+
 def adoption_receipt(storage, *, project: str, candidate_id: str,
-                     fleet: str = "") -> Optional[dict]:
-    """The validated adoption receipt of this candidate's adoption, or None.
+                     reviewer=_REVIEWER_OMITTED, fleet: str = "") -> Optional[dict]:
+    """Read the existing A01 receipt, optionally through the authorized B06 adapter.
+
+    With ``reviewer`` supplied, returns the accepted flat B06 receipt:
+    ``key/version/transition/to_status/at/approver/approver_role``, a
+    ``receipt`` identifier (``key@vN``), and ``withdrawn``: None while active,
+    otherwise the verified ``{at, version, action}`` withdrawal stamp. Missing
+    or invalid withdrawal state returns a typed refusal. The identity and
+    time always name the original adoption, even after withdrawal. Typed
+    refusals disclose no receipt. Explicit ``reviewer=None`` is unauthorized.
+    Omitting ``reviewer`` preserves the trusted A01 read described below.
 
     ``candidate_id`` may also be the ``procedure:`` key or the receipt's
     ``procedure_id``. Returns ``{"receipt", "procedure_sha256", "row_status",
@@ -707,16 +740,29 @@ def adoption_receipt(storage, *, project: str, candidate_id: str,
       first see it; it is not a point-in-time visibility cutoff. Whether a
       decision used a lesson is proved by the decision's own read evidence.
     """
-    ident = str(candidate_id or "").removeprefix(KEY_PREFIX)
-    if not ident:
-        return None
-    row = _load(storage, project, fleet, ident)
-    rows = [row] if row is not None else [
-        r for r in _rows(storage, project, fleet)
-        if isinstance(r.lifecycle.get("adoption_receipt"), dict)
-        and r.lifecycle["adoption_receipt"].get("procedure_id") == ident
-        and r.lifecycle["adoption_receipt"].get("proposal_id") == r.candidate_id]
-    for r in rows:
+    if reviewer is not _REVIEWER_OMITTED:
+        view = _reviewed_adoption_receipt(
+            storage, project=project, candidate_id=candidate_id, reviewer=reviewer,
+            fleet=fleet)
+        if view["refusal"]:
+            return view
+        if view["withdrawal_refusal"]:
+            return {"contract": RECEIPT_READ_CONTRACT,
+                    "candidate_id": view["candidate_id"],
+                    "refusal": view["withdrawal_refusal"]}
+        withdrawal = view["withdrawal"]
+        receipt = view["receipt"]
+        key, version = view["key"], receipt["version"]
+        return {"contract": RECEIPT_READ_CONTRACT, "candidate_id": view["candidate_id"],
+                "refusal": "", "key": key, "version": version,
+                "transition": ACTION_PROMOTE, "to_status": "active",
+                "at": receipt["adopted_at"], "approver": receipt["approver"],
+                "approver_role": receipt["approver_role"], "receipt": f"{key}@v{version}",
+                "withdrawn": ({field: withdrawal[field] for field in ("at", "version", "action")}
+                              if withdrawal is not None else None),
+                "withdrawal": view["withdrawal"],
+                "withdrawal_refusal": view["withdrawal_refusal"]}
+    for r in _receipt_rows(storage, project, fleet, candidate_id):
         if r.status not in (pm.ACTIVE, pm.DEPRECATED):
             continue
         try:
@@ -727,6 +773,63 @@ def adoption_receipt(storage, *, project: str, candidate_id: str,
                 "procedure_sha256": receipt["procedure_sha256"], "row_status": r.status,
                 "active": _servable(r) is not None}
     return None
+
+
+RECEIPT_READ_CONTRACT = "agent_crew.adoption_receipt_read/v1"
+#: Typed refusals of the authorized `adoption_receipt` adapter; never a guessed receipt.
+READ_UNAUTHORIZED = "UNAUTHORIZED"
+READ_NOT_FOUND = "NOT_FOUND"
+READ_NOT_PROMOTED = "NOT_PROMOTED"
+
+
+def _reviewed_adoption_receipt(storage, *, project: str, candidate_id: str,
+                               reviewer: Approver, fleet: str = "") -> dict:
+    """`adoption_receipt` for an authorized reviewer, with its withdrawal (#716 B06).
+
+    Internal validated view used by the B06 public adapter. Same receipt as
+    `adoption_receipt` (the lifecycle's one receipt, `validated_adoption_receipt`);
+    it adds read authorization, typed refusals and the withdrawal stamp.
+
+    Returns ``{"contract", "candidate_id", "refusal": "", "key", "receipt",
+    "procedure_sha256", "row_status", "active", "withdrawal",
+    "withdrawal_refusal"}``. ``withdrawal`` is None while the procedure is
+    active; on a superseded row it is the write-once ``{contract, action, at,
+    version, by, role, superseded_by}`` stamp, whose ``at`` is the lifecycle
+    clock of the superseding transaction. A row deprecated before the stamp
+    existed has ``withdrawal`` None and ``withdrawal_refusal``
+    ``WITHDRAWAL_MISSING`` (never backfilled or guessed).
+
+    Otherwise ``{"contract", "candidate_id", "refusal"}`` with no receipt and
+    no time: ``UNAUTHORIZED`` (the reviewer may not read this project; nothing
+    about the row is disclosed), ``NOT_FOUND``, ``NOT_PROMOTED``, or the
+    receipt's own hold reason (``RECEIPT_MISSING`` for a row adopted before
+    receipts existed, ``RECEIPT_INVALID``).
+    """
+    def refuse(code: str) -> dict:
+        return {"contract": RECEIPT_READ_CONTRACT, "candidate_id": str(candidate_id or ""),
+                "refusal": code}
+    if not reviewer_may_read(reviewer, project):
+        return refuse(READ_UNAUTHORIZED)
+    rows = _receipt_rows(storage, project, fleet, candidate_id)
+    if not rows:
+        return refuse(READ_NOT_FOUND)
+    row = rows[0]
+    if row.status not in (pm.ACTIVE, pm.DEPRECATED):
+        return refuse(READ_NOT_PROMOTED)
+    try:
+        receipt = validated_adoption_receipt(row.value)
+    except ProcedureHeldOut as exc:
+        return refuse(exc.reason)
+    withdrawal, withdrawal_refusal = None, ""
+    try:
+        withdrawal = validated_withdrawal(row.value)
+    except ProcedureHeldOut as exc:
+        withdrawal_refusal = exc.reason
+    return {"contract": RECEIPT_READ_CONTRACT, "candidate_id": row.candidate_id,
+            "refusal": "", "key": row.key, "receipt": copy.deepcopy(receipt),
+            "procedure_sha256": receipt["procedure_sha256"], "row_status": row.status,
+            "active": _servable(row) is not None,
+            "withdrawal": copy.deepcopy(withdrawal), "withdrawal_refusal": withdrawal_refusal}
 
 
 def held_out_rows(storage, *, project: str, fleet: str = "") -> list:

@@ -56,6 +56,11 @@ as evidence. They are not copied.
       "adopted_at": 0.0,                  // the lifecycle's clock, under the write lock
       "version", "procedure_version",
       "procedure_sha256"},                // sha256 of the adopted procedure content
+    "withdrawal": absent | {              // written once at active -> deprecated (#716 B06)
+      "contract": "agent_crew.adoption_withdrawal/v1",
+      "action": "superseded", "at": 0.0,  // the same lifecycle clock sample as the successor's adopted_at
+      "version",                          // the deprecated row's version
+      "by", "role", "superseded_by"},
     "history": [{"at","action","from","to","by","reason", ...}]  // append-only
   }
 }
@@ -75,6 +80,7 @@ as evidence. They are not copied.
 | supersession | `lifecycle.supersedes` / `lifecycle.superseded_by`, with the old row `deprecated_procedure` |
 | missing-evidence refs | `lifecycle.missing_evidence` |
 | adoption receipt (proposal, approver, proposer, time, version, content hash) | `lifecycle.adoption_receipt`, read with `adoption_receipt(storage, project, candidate_id)` |
+| withdrawal (time, version, action, approver, successor) | `lifecycle.withdrawal`, read with `adoption_receipt(storage, project=..., candidate_id=..., reviewer=...)` |
 
 ### Adoption receipt (#716, athena#878)
 
@@ -143,6 +149,52 @@ as evidence. They are not copied.
   "active"}` (`procedure_sha256` identifies the exact adopted content) for
   a receipt that passes the read contract (a deprecated row's receipt is
   history, `active: false`), else None.
+
+### Withdrawal stamp and reviewed read (#716 B06, athena#878)
+
+B06 extends the A01 receipt above; it does not add a second receipt producer.
+
+- **One writer.** The supersession inside `promote_candidate` (the same
+  `_lifecycle_compare_and_set` transaction that adopts the successor) writes
+  `lifecycle.withdrawal` on the deprecated row. `at` is the transaction's single
+  lifecycle clock sample, `version` is the deprecated row's new version. The
+  caller's `now` never reaches it.
+- **Write rule.** `_lifecycle_write_rule` requires exactly one new withdrawal on
+  every receipted active → deprecated write, at that write's version, passing
+  `memory_runtime.validated_withdrawal` (exact fields and contract; agrees with
+  `superseded_by`, the `superseded` disposition's by/role/time and the
+  `superseded` history entry; version after the receipt's; time not before the
+  adoption). It refuses `WITHDRAWAL_MISSING` / `WITHDRAWAL_INVALID` otherwise.
+  An adoption may not carry a withdrawal.
+- **Write-once.** A withdrawn row is a receipted row, so every generic write is
+  `RECEIPT_IMMUTABLE`; a generic write that adds or changes a withdrawal on any
+  row is `RECEIPT_LIFECYCLE_ONLY`. The lifecycle never re-deprecates a deprecated row.
+- **Reviewed read.** `adoption_receipt(storage, *, project,
+  candidate_id, reviewer, fleet="")` authorizes with `reviewer_may_read` before
+  looking up a row. It returns `{contract, candidate_id, refusal: "", key,
+  version, transition: "promote", to_status: "active", at, approver,
+  approver_role, receipt: "key@vN", withdrawn, withdrawal, withdrawal_refusal}`.
+  `contract` is `agent_crew.adoption_receipt_read/v1`. `version`, `at`, and
+  approver fields come from the existing validated A01 adoption receipt;
+  `at` is its transaction-clock `adopted_at`, never disposition or history time.
+  `key` is the stored procedure key. `to_status` names the adoption transition's
+  destination, not the current row status. After supersession, `withdrawn` is
+  True and the original adoption's `key@vN`, version and time remain unchanged.
+  `withdrawal` carries the validated withdrawal stamp, or None while active.
+  A deprecated row without a stamp still has `withdrawn: true`, with
+  `withdrawal: null, withdrawal_refusal: "WITHDRAWAL_MISSING"`; no withdrawal
+  time is guessed. A tampered stamp is `WITHDRAWAL_INVALID`.
+  The nested validated view is an internal helper, `_reviewed_adoption_receipt`.
+- **Typed refusals.** Otherwise `{"contract", "candidate_id", "refusal"}` with no
+  receipt and no time: `UNAUTHORIZED` (nothing about the row is disclosed,
+  not even whether it exists), `NOT_FOUND`, `NOT_PROMOTED`, or the receipt's
+  hold reason (`RECEIPT_MISSING` for a row adopted before receipts, `RECEIPT_INVALID`).
+- **Compatibility.** Additive. The stored lifecycle contract stays
+  `agent_crew.procedural_lifecycle/v1`, the receipt stays
+  `agent_crew.adoption_receipt/v1`. Omitting `reviewer` from
+  `adoption_receipt(...)` preserves the existing trusted A01 shape and None
+  behavior. Explicit `reviewer=None` is refused, never treated as omission.
+  The new stamp and the new read carry their own `/v1` contracts. No backfill.
 
 ## 2. Lifecycle: reuses `procedural_memory`
 
