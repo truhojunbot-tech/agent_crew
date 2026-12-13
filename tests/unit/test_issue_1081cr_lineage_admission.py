@@ -684,3 +684,46 @@ def test_legacy_notice_does_not_infer_current_cap(q, monkeypatch, cause):
                         kind='lineage_end', terminal_reason=cause, fix_round_cap=3, fix_round=1)
     denied(q, extra('extra1'),
            'legacy_cap_provenance_required:explicit_owner_authorized_disposition')
+
+
+def design(name, parent, comment=7671297929, authorizer='alfred', finding='c333'):
+    return task(name, **({'prev_task_id': parent} if parent else {}), technical_extra_round={
+        **GRANT, 'finding': finding, 'authorizer': authorizer,
+        'design_reconciliation': comment,
+    })
+
+
+def test_design_requires_two_plain_admissions(q):
+    denied(q, design('fresh', None), 'durable_refusal_required')
+    exhausted(q)
+    denied(q, design('early', 'review'), 'extra_rounds_exhausted')
+    q.enqueue(extra('extra1'))
+    review(q, 'extra1', 'review2')
+    refuse(q, 'review2')
+    denied(q, design('early2', 'review2'), 'extra_rounds_exhausted')
+
+
+def test_one_alfred_design_round_after_two_plain_admissions(q):
+    exhausted(q)
+    q.enqueue(task('sibling', 'review', prev_task_id='root'))
+    finish(q, 'sibling', 'request_changes')
+    refuse(q, 'sibling')
+    q.enqueue(extra('extra1'))
+    review(q, 'extra1', 'review2')
+    refuse(q, 'review2')
+    q.enqueue(extra('extra2', 'review2', 'c222'))
+    review(q, 'extra2', 'review3')
+    refuse(q, 'review3')
+
+    denied(q, design('parallel', 'sibling'), 'review_not_from_previous_round')
+    denied(q, design('wrong', 'review3', authorizer='coordinator'), 'invalid_technical_extra_round:authorizer')
+    for i, invalid in enumerate([None, True, 0, -1, 1.0, '123']):
+        denied(q, design(f'invalid{i}', 'review3', invalid), 'invalid_technical_extra_round:design_reconciliation')
+    assert q.enqueue(design('third', 'review3')) == 'third'
+    events = [e for e in q.get_exec_state('root')['events'] if e['event'] == 'lineage_extra_round_admitted']
+    assert len(events) == 3
+    assert events[-1]['design_reconciliation'] == 7671297929
+    review(q, 'third', 'review4')
+    refuse(q, 'review4')
+    denied(q, design('reuse', 'review4', finding='c444'), 'design_reconciliation_reused')
+    denied(q, design('fourth', 'review4', 7671297930, finding='c444'), 'extra_rounds_exhausted')

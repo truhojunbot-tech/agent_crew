@@ -520,6 +520,13 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     if finding is None:
         return deny("invalid_technical_extra_round:finding")
 
+    reconciliation = grant.get("design_reconciliation")
+    if "design_reconciliation" in grant:
+        if grant["authorizer"] != "alfred":
+            return deny("invalid_technical_extra_round:authorizer")
+        if type(reconciliation) is not int or reconciliation <= 0:
+            return deny("invalid_technical_extra_round:design_reconciliation")
+
     by_id = {row["task_id"]: (row, ctx) for row, ctx in rows}
     review_id = context.get("prev_task_id")
     predecessor = by_id.get(review_id)
@@ -571,6 +578,9 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                 raise LineageHumanGateError(review_id, "review_already_used", survivor)
             if _finding_id(fields.get("finding")) == finding:
                 raise LineageHumanGateError(review_id, "extra_round_finding_reused", survivor)
+        if reconciliation is not None and fields.get("design_reconciliation") == reconciliation:
+            raise LineageHumanGateError(review_id, "design_reconciliation_reused",
+                                        fields.get("admitted_task_id"))
     # Positive uniqueness guard, not a claim that child absence finishes a round.
     child = conn.execute(
         "SELECT task_id FROM tasks WHERE json_extract(context, '$.prev_task_id')=? "
@@ -578,7 +588,11 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     ).fetchone()
     if child:
         raise LineageHumanGateError(review_id, "review_already_used", child["task_id"])
-    if len(admissions) >= 2:
+    # Only the third slot accepts a reconciliation, after two plain grants.
+    if reconciliation is not None:
+        if len(admissions) != 2 or any("design_reconciliation" in a for a in admissions):
+            return deny("extra_rounds_exhausted")
+    elif len(admissions) >= 2:
         return deny("extra_rounds_exhausted")
     # The next refusal must descend from the last admitted round; an unrelated
     # old refusal sharing the issue cannot authorize concurrent work.
