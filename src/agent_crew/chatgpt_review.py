@@ -219,7 +219,7 @@ def build_request_comment(*, project: str, task_id: str, pr_number: int, pr_url:
                           correction: Optional[list[str]] = None,
                           coordinator_scope: Optional[tuple[str, str]] = None) -> str:
     """``correction`` is the body of "This correction" (#1008 / alfred#405
-    RCA4): a fix-round successor is reviewed on its own delta, so the root's
+    RCA4): a fix-round successor needs evidence for its delta, so the root's
     acceptance and the PR body's suite counts alone are stale evidence.
     ``coordinator_scope`` is ``(task_id, description)`` of a review a
     coordinator enqueued with its own scope."""
@@ -248,6 +248,11 @@ def build_request_comment(*, project: str, task_id: str, pr_number: int, pr_url:
         *(suite_counts or ["(not found in the PR body)"]),
         "",
         "## Required reply format",
+        "Review the whole PR against its issue/design and all prior findings on this PR, "
+        "not only the delta; report ALL remaining findings in one verdict with file:line "
+        "and expected fix; later rounds may raise only issues introduced by later commits "
+        "or state why they were not visible; on approve state no known findings remain.",
+        "",
         "Reply on this thread. The first line must be exactly:",
         "```",
         reply_header(task_id, head_sha),
@@ -1169,8 +1174,8 @@ def _repost_request(queue: TaskQueue, task: TaskRequest, context: dict, thread: 
     post lands, so a failing post never loops. The deadline and the accepted
     reply window stay anchored on the FIRST request. An unreadable or
     non-open PR, or an unreadable head sha, re-posts nothing and records
-    nothing; the next poll retries. A head that moved off the pinned sha is
-    never re-posted (recorded as ``chatgpt_repost_skipped``)."""
+    nothing; the next poll retries. Drafts and moved heads are recorded
+    once as ``chatgpt_repost_skipped``."""
     from agent_crew.claude_cloud import _resolve_task_repo
     task_repo = str(context.get("repo") or _resolve_task_repo(task, None, None) or "")
     if not task_repo:
@@ -1179,13 +1184,15 @@ def _repost_request(queue: TaskQueue, task: TaskRequest, context: dict, thread: 
     if not isinstance(pull, dict) or str(pull.get("state") or "").lower() != "open":
         return
     head_sha = str((pull.get("head") or {}).get("sha") or "")
-    if not _SHA_RE.fullmatch(head_sha):
+    if pull.get("draft"):
+        detail = "draft"
+    elif not _SHA_RE.fullmatch(head_sha):
         return  # head unreadable: no decision, the next poll retries
-    if head_sha.lower() != sha.lower():
-        # The pinned sha is no longer the PR head. A request for it could not
-        # get an exact-head review, so none is posted. Decided once and said
-        # once; the first request and its deadline stand as they are.
+    elif head_sha.lower() != sha.lower():
         detail = f"PR head moved {sha} -> {head_sha}; not re-posting a stale request"
+    else:
+        detail = None
+    if detail:
         queue.patch_context(task.task_id, {"chatgpt_reposted_at": now,
                                            "chatgpt_repost_skipped": detail})
         _notice(queue, task.task_id, "chatgpt_review_repost_skipped", detail)

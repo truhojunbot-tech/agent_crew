@@ -141,6 +141,12 @@ def test_request_comment_format_on_each_carrier(queue, gh, notices, carrier):
     assert "5120 passed, 3 failed" in body
     assert f"[CHATGPT][CREW-REVIEW] task={task_id} sha={SHA}" in body
     assert "VERDICT: approve" in body and "VERDICT: request_changes" in body
+    assert (
+        "Review the whole PR against its issue/design and all prior findings on this PR, "
+        "not only the delta; report ALL remaining findings in one verdict with file:line "
+        "and expected fix; later rounds may raise only issues introduced by later commits "
+        "or state why they were not visible; on approve state no known findings remain."
+    ) in body.split("## Required reply format", 1)[1]
     task = queue.get_task(task_id)
     assert task.status == "in_progress"
     assert task.context["chatgpt_thread"] == {"repo": _thread(carrier)[0],
