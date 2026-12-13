@@ -32,7 +32,8 @@ def q(tmp_db, monkeypatch):
 def _review(q, branch):
     review_id = f"review-{uuid.uuid4().hex[:8]}"
     q.enqueue(TaskRequest(task_id=review_id, task_type="review",
-                          description="review", branch=branch, context={}))
+                          description="review", branch=branch,
+                          context={"implementer_agent": "codex"}))
     q.submit_result(review_id, TaskResult(
         task_id=review_id, status="completed", summary="request_changes",
         verdict="request_changes", findings=[FINDING]))

@@ -1402,6 +1402,25 @@ def _latest_lineage_implement(tasks_by_id: dict, task):
     return None
 
 
+def _lineage_implementer(queue: TaskQueue, task, tasks_by_id: dict) -> Optional[str]:
+    """Resolve fix ownership from stored lineage evidence, never a role default."""
+    ctx = task.context if isinstance(task.context, dict) else {}
+    choice = ctx.get("implementer_agent")
+    if isinstance(choice, str) and choice.strip():
+        return choice.strip()
+    impl = (_latest_lineage_implement(tasks_by_id, task)
+            or _lineage_root_implement(queue, task, tasks_by_id))
+    if impl is None:
+        return None
+    impl_ctx = impl.context if isinstance(impl.context, dict) else {}
+    _, dispatched_agent = queue.get_dispatch_attempt(impl.task_id)
+    for choice in (impl_ctx.get("agent_override"), dispatched_agent,
+                   impl_ctx.get("implementer_agent")):
+        if isinstance(choice, str) and choice.strip():
+            return choice.strip()
+    return None
+
+
 def _inherit_root_risk(tasks_by_id: dict, parent_task, context: dict) -> None:
     """Carry the root tier and explicit facts through every cascade stage."""
     root_id = _lineage_root_task_id(tasks_by_id, parent_task)
@@ -2451,13 +2470,16 @@ def auto_enqueue_fix(
                     "issue_url", "repo"):
             if review_ctx.get(key) is not None:
                 fix_context[key] = review_ctx[key]
-        implementer_agent = (
-            review_ctx.get("implementer_agent")
-            or (default_agent_for_role("implementer", pane_map) if pane_map else None)
-        )
-        if implementer_agent:
-            fix_context["implementer_agent"] = implementer_agent
+        implementer_agent = _lineage_implementer(queue, review_task, tasks_by_id)
+        if implementer_agent is None:
+            _record_successor_refused(
+                queue, review_task_id, "FIX_IMPLEMENTER_UNRESOLVED",
+                "no implementer identity in review or implement lineage",
+                coordinator_notify_fn)
+            return None
+        fix_context["implementer_agent"] = implementer_agent
         _carry_lineage_intent(fix_context, review_task, "implementer")
+        fix_context["agent_override"] = implementer_agent
 
         # EGD Step 2 (#51): carry the contract's recommended round budget next
         # to the cap actually in force, so the gap between them is measurable
@@ -3234,7 +3256,7 @@ def auto_enqueue_test(
         _test_repo = repo or lineage_field("repo") or (
             get_repo(cwd=repo_cwd) if repo_cwd else "") or ""
         _test_base_branch = lineage_field("base_branch")
-        implementer_agent = review_ctx.get("implementer_agent")
+        implementer_agent = _lineage_implementer(queue, review_task, tasks_by_id)
         reviewer_agent = (
             review_ctx.get("agent_override")
             or (default_agent_for_role("reviewer", pane_map) if pane_map else None)
