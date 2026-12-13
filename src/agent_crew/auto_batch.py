@@ -59,40 +59,89 @@ def notice(queue, task, message):
         message.encode()).hexdigest()[:16], message)
 
 
+def accepted_review(queue, review, pr, head, repo):
+    """Bind approval to the committed result, admitted artifact and author."""
+    from agent_crew.role_mapping import provider_family
+    if (review is None or review.task_type != "review" or review.status != "completed"
+            or review.project != queue.queue_project or review.pr_number != pr
+            or review.context.get("pr_number") != pr
+            or review.context.get("repo") != repo
+            or review.context.get("reviewed_sha") != head or review.verdict != "approve"):
+        return None
+    outbox = queue.outbox_get(review.task_id)
+    if not outbox:
+        return None
+    result = json.loads(outbox["result_json"])
+    if (result.get("status") != "completed" or result.get("verdict") != "approve"
+            or result.get("pr_number") != pr or result.get("findings")):
+        return None
+    with queue._connect() as conn:
+        receipt_id, receipt = queue._cea_receipt_for_task_on(conn, review.task_id)
+    identity = ((receipt or {}).get("provenance") or {}).get("intent_identity") or {}
+    target = identity.get("target") or {}
+    if (identity.get("project") != review.project or target.get("repo") != repo
+            or f"commit:{head}" not in target.get("scope_anchors", [])):
+        return None
+    reviewer = queue.get_attribution(review.task_id) or {}
+    current, seen = review, set()
+    author = {}
+    author_result = {}
+    while current and current.task_id not in seen:
+        seen.add(current.task_id)
+        current = queue.get_task(current.context.get("prev_task_id", ""))
+        if current and current.task_type == "implement":
+            author = queue.get_attribution(current.task_id) or {}
+            accepted = queue.outbox_get(current.task_id)
+            author_result = json.loads(accepted["result_json"]) if accepted else {}
+            break
+    if (not reviewer.get("agent") or reviewer.get("outcome") != "completed"
+            or not author.get("agent") or author.get("outcome") != "completed"
+            or author_result.get("status") != "completed" or author_result.get("commit") != head
+            or author_result.get("pr_number") != pr
+            or provider_family(reviewer["agent"]) == provider_family(author["agent"])):
+        return None
+    return {"review_id": review.task_id, "receipt_id": receipt_id,
+            "result_hash": hashlib.sha256(outbox["result_json"].encode()).hexdigest(),
+            "identity": identity}
+
+
+def source_proof(queue, row):
+    if row is None:
+        return None
+    ctx = row.context
+    pr, head, repo = row.pr_number, union_tests._head(ctx).lower(), ctx.get("repo")
+    if (type(pr) is not int or not SHA.fullmatch(head)
+            or ctx.get("reviewed_sha") != head or ctx.get("pr_number") != pr):
+        return None
+    proof = accepted_review(queue, queue.get_task(ctx.get("prev_task_id", "")), pr, head, repo)
+    if proof:
+        return {**proof, "task_id": row.task_id, "pr": pr, "head_sha": head}
+    return None
+
+
 def candidates(queue, owner):
-    """Require a successful pinned approval, the same repo/project, and waiting."""
+    """Only unstarted same-repo work with an independently accepted artifact."""
     repo = owner.context.get("repo")
     if owner.project != "agent_crew" or not repo or owner.context.get("constituent_prs"):
         return []
     selected, seen = [], set()
-    rows = [queue.get_task(owner.task_id), *queue.list_tasks(status="pending")]
-    for row in rows:
-        if row is None:
-            continue
-        ctx = row.context
-        pr = row.pr_number or ctx.get("pr_number")
-        head = union_tests._head(ctx).lower()
-        parent = queue.get_task(ctx.get("prev_task_id", ""))
-        if (row.task_id in seen or row.task_type != "test"
-                or row.project != owner.project or ctx.get("repo") != repo
-                or ctx.get("constituent_prs") or ctx.get("base_branch", "main") != "main"
-                or (row.status != "pending" and not (
-                    row.task_id == owner.task_id and row.status == "in_progress"))
-                or type(pr) is not int or not SHA.fullmatch(head)
-                or parent is None or parent.task_type != "review"
-                or parent.project != owner.project or parent.status != "completed"
-                or parent.verdict != "approve"
-                or (parent.context.get("reviewed_sha") or "").lower() != head
-                or (ctx.get("reviewed_sha") and ctx["reviewed_sha"].lower() != head)
-                or parent.context.get("repo") != repo):
+    for row in [queue.get_task(owner.task_id), *queue.list_tasks(status="pending")]:
+        if row is None or row.task_id in seen:
             continue
         seen.add(row.task_id)
-        if any(entry["pr"] == pr for _, entry in selected):
+        ctx = row.context
+        if (row.task_type != "test" or row.project != owner.project or ctx.get("repo") != repo
+                or ctx.get("constituent_prs") or ctx.get("auto_batch_wait") or ctx.get("auto_batch_producer")
+                or ctx.get("base_branch", "main") != "main"
+                or (row.status != "pending" and not (
+                    row.task_id == owner.task_id and row.status == "in_progress"))):
             continue
-        selected.append((row, {"pr": pr, "head_sha": head}))
+        proof = source_proof(queue, row)
+        if not proof or any(e["pr"] == proof["pr"] for _, e in selected):
+            continue
+        selected.append((row, {"pr": proof["pr"], "head_sha": proof["head_sha"]}))
         if len(selected) == MAX_BATCH:
             break
-    # Never redirect an executor whose own approval could not be established.
     return selected if selected and selected[0][0].task_id == owner.task_id else []
 
 
@@ -135,185 +184,380 @@ def build(repo_path, entries, publish):
         return publish(worktree, head, included), dropped
 
 
+def _pr(repo, pr):
+    proc = subprocess.run(["gh", "api", f"repos/{repo}/pulls/{pr}"],
+                          capture_output=True, text=True, timeout=30, check=True)
+    return json.loads(proc.stdout)
+
+
+def _body(entries):
+    return ("Integration-of: " + " ".join(f"#{e['pr']}@{e['head_sha']}" for e in entries)
+            + "\n\nresult: Exact approved heads merged onto current main.\n\n"
+            + "\n".join(f"Refs #{e['pr']}" for e in entries))
+
+
+def _remote_matches(repo, branch, artifact, pr):
+    data = _pr(repo, pr)
+    return (data.get("state") == "open" and not data.get("merged")
+            and data.get("head", {}).get("sha") == artifact["head"]
+            and data.get("head", {}).get("ref") == branch
+            and data.get("base", {}).get("ref") == "main"
+            and data.get("base", {}).get("repo", {}).get("full_name") == repo
+            and data.get("body") == _body(artifact["entries"]))
+
+
+def _scope(queue, owner, sources):
+    """Union the source scopes; keep the existing lineage and strongest limits."""
+    from agent_crew.pipeline import _ancestor_tasks_by_id, _lineage_root_task_id
+    ancestors = _ancestor_tasks_by_id(queue, owner)
+    contexts = []
+    for proof in sources:
+        row = queue.get_task(proof["task_id"])
+        contexts.extend(t.context for t in _ancestor_tasks_by_id(queue, row).values())
+        contexts.append(row.context)
+    contexts.extend(t.context for t in ancestors.values())
+    contexts.append(owner.context)
+    tiers = [c.get("risk_tier") for c in contexts]
+    if any(type(t) is not int or not 0 <= t <= 3 for t in tiers):
+        raise ValueError("batch source risk is not established")
+    capabilities = {s["identity"].get("capability_id") for s in sources} - {None, ""}
+    if len(capabilities) > 1:
+        raise ValueError("batch spans distinct capabilities; cannot weaken authority")
+    context = {k: owner.context[k] for k in (
+        "issue", "issue_number", "coordinator_managed", "coordinator_generation",
+        "external_operation_id", "fix_round_grant") if k in owner.context}
+    context.update(prev_task_id=owner.task_id,
+        parent_receipt_id=queue.task_receipt_id(owner.task_id),
+        lineage_root_task_id=_lineage_root_task_id(ancestors, owner),
+        fix_round=max(c.get("fix_round", 0) for c in contexts), risk_tier=max(tiers),
+        scope_anchors=sorted({a for s in sources for a in s["identity"]["target"]["scope_anchors"]}),
+        authority_decision_ids=sorted({a for s in sources for a in s["identity"].get("authority_decision_ids", [])}))
+    grants = [c["fix_round_grant"] for c in contexts if "fix_round_grant" in c]
+    if grants:
+        if any(type(g) is not int or g < 0 for g in grants):
+            raise ValueError("invalid source round grant")
+        context["fix_round_grant"] = min(grants)
+    context["coordinator_managed"] = any(c.get("coordinator_managed") for c in contexts)
+    if capabilities:
+        context["capability_id"] = capabilities.pop()
+    declarations = [c.get("risk_declaration", {}) for c in contexts]
+    context["risk_declaration"] = {
+        key: any(d.get(key) is True for d in declarations) for key in
+        ("safety_or_live_change", "broad_architecture_change", "human_gate_required")}
+    context["risk_declaration"].update(bounded_routine_fix=all(
+        d.get("bounded_routine_fix") is True for d in declarations),
+        declaration_source="inherited", confidence="high")
+    return context
+
+
+def _review_for_artifact(queue, producer, artifact, repo_path):
+    from agent_crew.pipeline import auto_enqueue_review
+    outbox = queue.outbox_get(producer.task_id)
+    result = TaskResult(**json.loads(outbox["result_json"])) if outbox else None
+    if (producer.status != "completed" or not result or result.status != "completed" or result.commit != artifact["head"]
+            or result.pr_number != artifact["pr"] or result.branch != producer.branch
+            or not _remote_matches(producer.context["repo"], producer.branch, artifact, artifact["pr"])):
+        raise RuntimeError("existing union artifact does not match its accepted producer result")
+    review_id = auto_enqueue_review(queue, producer.task_id, artifact["pr"], result=result,
+        repo_cwd=repo_path, server_project=producer.project, reviewer_provider="chatgpt")
+    review = queue.get_task(review_id) if isinstance(review_id, str) else None
+    if (review is None or review.status not in ("pending", "in_progress", "completed")
+            or review.context.get("prev_task_id") != producer.task_id
+            or review.pr_number != artifact["pr"] or review.branch != producer.branch
+            or review.context.get("reviewed_sha") != artifact["head"]
+            or review.context.get("constituent_prs") != artifact["entries"]
+            or review.context.get("auto_batch_sources") != producer.context["auto_batch_sources"]
+            or review.context.get("auto_batch_abandoned")):
+        raise RuntimeError("normal union review cascade refused or has mismatched coverage")
+    return review
+
+
 def publish_review(queue, owner, repo_path, entries, *, attempt=0):
-    """Create a union PR and a normal ChatGPT review → script test lineage."""
-    repo = owner.context["repo"]
-    # Verify a trusted checkout, not a repository path supplied in context.
+    """Admit and start the real producer before checkout, merge or publication."""
     from agent_crew.anomaly import _extract_repo_from_url
+    from agent_crew.pipeline import verify_task_artifact
+    from agent_crew.queue import _CEA_SYSTEM_SUCCESSOR_PROVENANCE
+    repo = owner.context["repo"]
     if _extract_repo_from_url(_git(repo_path, "remote", "get-url", "origin").stdout.strip()) != repo:
         raise RuntimeError("batch repository mismatch")
-    eligible = []
-    for entry in entries:
-        data = json.loads(_gh(repo, "pr", "view", str(entry["pr"]),
-                              "--json", "state,baseRefName"))
-        if data["state"] == "OPEN" and data["baseRefName"] == "main":
-            eligible.append(entry)
-        else:
-            notice(queue, owner, f"Batch omitted terminal/non-main PR #{entry['pr']}; re-enqueue if needed.")
-    if not eligible:
-        return None, []
+    sources = owner.context.get("auto_batch_sources") or []
+    wanted = {(e["pr"], e["head_sha"]) for e in entries}
+    sources = [s for s in sources if (s["pr"], s["head_sha"]) in wanted]
+    if len(sources) != len(entries) or any(
+            source_proof(queue, queue.get_task(s["task_id"])) != s for s in sources):
+        raise RuntimeError("source approval/authority changed before admission")
+    context = _scope(queue, owner, sources)
+    digest = hashlib.sha256(json.dumps([owner.task_id, attempt, sources], sort_keys=True).encode()).hexdigest()[:20]
+    build_id, branch = f"build-integration-{digest}", f"agent/integration-{digest}"
+    producer = queue.get_task(build_id)
+    if producer:
+        artifact = producer.context.get("auto_batch_artifact")
+        if artifact and not artifact.get("pr"):
+            prs = json.loads(_gh(repo, "pr", "list", "--head", branch, "--state", "all", "--json", "number"))
+            if len(prs) == 1 and _remote_matches(repo, branch, artifact, prs[0]["number"]):
+                artifact["pr"] = prs[0]["number"]
+                queue.patch_context(build_id, {"auto_batch_artifact": artifact})
+        if artifact and artifact.get("pr"):
+            # Readback is mandatory even for an interrupted attempt. Never
+            # manufacture completion for another attempt's remote artifact.
+            if not _remote_matches(repo, branch, artifact, artifact["pr"]):
+                raise RuntimeError("existing remote integration artifact changed")
+            if producer.status == "completed":
+                return _review_for_artifact(queue, producer, artifact, repo_path), []
+        raise RuntimeError("prior producer incomplete; reconcile its exact remote artifact, do not rebuild")
+    context.update(repo=repo, base_branch="main", agent_override="script",
+        implementer_agent="script", reviewer_agent="chatgpt", auto_batch_attempt=attempt,
+        auto_batch_sources=sources, auto_batch_source_tasks=[s["task_id"] for s in sources],
+        constituent_prs=entries)
+    producer = TaskRequest(task_id=build_id, task_type="implement", description=_body(entries),
+        branch=branch, project=owner.project,
+        priority=min(queue.get_task(s["task_id"]).priority for s in sources), context=context)
+    queue.enqueue(producer, ingress="cascade.integration", _successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE)
+    claimed = queue.dequeue(agent="script", role="implementer", override_task_type="implement",
+        claimed_via="integration_builder", claim_source="integration_builder",
+        skip_task_ids={t.task_id for t in queue.list_tasks() if t.task_id != build_id})
+    if claimed is None or claimed.task_id != build_id:
+        if claimed is not None:
+            queue.requeue(claimed.task_id, reason="integration_builder_claim_mismatch")
+        raise RuntimeError("integration producer claim refused")
+    nonce = queue.record_dispatch(build_id, channel="api", agent="script", target="integration_builder",
+                                  raise_on_error=True, raise_on_locked=True)
+    if not queue.start_execution(build_id, nonce, presenter="script").get("go"):
+        raise RuntimeError("integration producer start refused")
+    for source in sources:
+        queue.patch_context(source["task_id"], {"auto_batch_producer": build_id})
+    queue.record_attribution(task_id=build_id, project=owner.project, agent="script",
+        role="implementer", task_type="implement", worktree_path=repo_path, git_branch=branch,
+        status="in_progress", provider_session_id=None, started_at=time.time())
 
     def publish(worktree, head, included):
-        digest = hashlib.sha256(json.dumps([owner.task_id, attempt, included],
-                                           sort_keys=True).encode()).hexdigest()[:20]
-        branch = f"agent/integration-{digest}"
-        review_id = f"review-integration-{digest}"
-        existing = queue.get_task(review_id)
-        if existing:
-            if existing.status not in ("pending", "in_progress"):
-                raise RuntimeError("existing integration review is terminal; re-enqueue constituents")
-            return existing
-        reservation = queue.external_op_reserve(f"auto_batch:{digest}")
-        if not reservation.get("admitted"):
-            raise RuntimeError("batch publication refused by runtime gate")
-        # No force push: a retry cannot overwrite a union already reviewed.
+        # Pin the recovery identity before the first ambiguous remote write.
+        artifact = {"head": head, "entries": included,
+                    "base": _git(worktree, "rev-parse", "origin/main").stdout.strip()}
+        queue.patch_context(build_id, {"auto_batch_artifact": artifact, "constituent_prs": included,
+                                      "worktree_base_sha": artifact["base"]})
+        for entry in included:
+            data = _pr(repo, entry["pr"])
+            if data.get("state") != "open" or data.get("base", {}).get("ref") != "main":
+                raise RuntimeError("constituent is no longer open on main")
+        if not queue.external_op_reserve(f"auto_batch_push:{digest}").get("admitted"):
+            raise RuntimeError("batch push refused by runtime gate")
         _git(worktree, "push", "origin", f"{head}:refs/heads/{branch}")
-        body = ("Integration-of: " + " ".join(f"#{e['pr']}@{e['head_sha']}" for e in included)
-                + "\n\nresult: Exact approved heads merged onto current main.\n\n"
-                + "\n".join(f"Refs #{e['pr']}" for e in included))
-        prs = json.loads(_gh(repo, "pr", "list", "--head", branch, "--state", "open", "--json", "number"))
-        if prs:
-            pr = prs[0]["number"]
-        else:
-            with tempfile.TemporaryDirectory(prefix="crew-batch-body-") as tmp:
-                path = Path(tmp) / "body.txt"
-                path.write_text(body)
-                url = _gh(repo, "pr", "create", "--head", branch, "--base", "main",
-                          "--title", "[agent: script] Integration batch " + digest,
-                          "--body-file", str(path))
-                pr = int(url.rstrip("/").split("/")[-1])
-        # Record the deterministic builder as a real implementation artifact.
-        # This retains ordinary conformance and independent-author merge gates.
-        build_id = f"build-integration-{digest}"
-        if queue.get_task(build_id) is None:
-            queue.enqueue(TaskRequest(
-                task_id=build_id, task_type="implement", project=owner.project,
-                branch=branch, priority=owner.priority, pr_number=pr,
-                description=body, context={"repo": repo, "pr_number": pr,
-                    "base_branch": "main", "risk_tier": 2, "agent_override": "script",
-                    "worktree_base_sha": _git(worktree, "rev-parse", "origin/main").stdout.strip()}))
-            claimed = queue.dequeue(agent="script", role="implementer",
-                claimed_via="integration_builder", claim_source="integration_builder",
-                skip_task_ids={t.task_id for t in queue.list_tasks() if t.task_id != build_id})
-            if claimed is None or claimed.task_id != build_id:
-                if claimed is not None:
-                    queue.requeue(claimed.task_id, reason="integration_builder_claim_mismatch")
-                raise RuntimeError("integration builder claim refused")
-            nonce = queue.record_dispatch(build_id, channel="api", agent="script",
-                                          target="integration_builder")
-            started = queue.start_execution(build_id, nonce, presenter="script")
-            if not started.get("go"):
-                raise RuntimeError("integration builder receipt refused")
-            queue.record_attribution(task_id=build_id, project=owner.project,
-                agent="script", role="implementer", task_type="implement",
-                worktree_path=repo_path, git_branch=branch, status="in_progress",
-                provider_session_id=None, started_at=time.time())
-            queue.submit_result(build_id, TaskResult(task_id=build_id,
-                status="completed", summary=body, branch=branch, commit=head, pr_number=pr),
-                nonce=nonce, presenter="script")
-        if queue.get_task(build_id).status != "completed":
-            raise RuntimeError("integration builder has no completed artifact")
-        review = TaskRequest(
-            task_id=review_id, task_type="review", project=owner.project,
-            branch=branch, priority=owner.priority, pr_number=pr,
-            description=f"Review the complete union PR #{pr} at {head}. {body}",
-            context={"repo": repo, "pr_number": pr, "base_branch": "main",
-                     "prev_task_id": build_id, "implementer_agent": "script",
-                     "reviewed_sha": head, "expected_head_sha": head,
-                     "agent_override": "chatgpt", "reviewer_agent": "chatgpt",
-                     "constituent_prs": included, "auto_batch_attempt": attempt,
-                     "risk_tier": max(2, owner.context.get("risk_tier", 2)),
-                     "auto_batch_source_tasks": owner.context.get("auto_batch_source_tasks", [owner.task_id])})
-        queue.enqueue(review)
-        queue.external_op_mark(f"auto_batch:{digest}", "done")
-        queue.record_exec_event(owner.task_id, "integration_batch_formed",
-                                union_review=review_id, head_sha=head, constituent_prs=included)
+        if not queue.external_op_reserve(f"auto_batch_pr:{digest}").get("admitted"):
+            raise RuntimeError("batch PR refused by runtime gate")
+        prs = json.loads(_gh(repo, "pr", "list", "--head", branch, "--state", "all", "--json", "number"))
+        if not prs:
+            try:
+                with tempfile.TemporaryDirectory(prefix="crew-batch-body-") as tmp:
+                    path = Path(tmp) / "body.txt"
+                    path.write_text(_body(included))
+                    _gh(repo, "pr", "create", "--head", branch, "--base", "main",
+                        "--title", "[agent: script] Integration batch " + digest, "--body-file", str(path))
+            except (RuntimeError, subprocess.SubprocessError):
+                pass  # A timeout is not proof that creation failed.
+            prs = json.loads(_gh(repo, "pr", "list", "--head", branch, "--state", "all", "--json", "number"))
+        if len(prs) != 1:
+            raise RuntimeError("remote PR creation ambiguous; original tests retained")
+        artifact["pr"] = prs[0]["number"]
+        queue.patch_context(build_id, {"auto_batch_artifact": artifact})
+        if not _remote_matches(repo, branch, artifact, artifact["pr"]):
+            raise RuntimeError("remote union PR does not match prepared artifact")
+        result = TaskResult(task_id=build_id, status="completed", summary=_body(included),
+                            branch=branch, commit=head, pr_number=artifact["pr"])
+        current = queue.get_task(build_id)
+        ok, reason = verify_task_artifact(current, result, repo_cwd=repo_path)
+        if not ok:
+            raise RuntimeError(f"union artifact refused: {reason}")
+        queue.submit_result(build_id, result, nonce=nonce, presenter="script",
+                            expected_status="in_progress", worker_entry=True)
+        queue.merge_task_context(build_id, {"result_branch": branch, "result_commit": head,
+                                           "result_artifact": {"kind": "commit", "detail": reason}})
+        review = _review_for_artifact(queue, queue.get_task(build_id), artifact, repo_path)
+        queue.record_exec_event(owner.task_id, "integration_batch_formed", producer=build_id,
+                                union_review=review.task_id, head_sha=head, constituent_prs=included)
         return review
 
-    return build(repo_path, eligible, publish)
+    return build(repo_path, entries, publish)
+
+
+WAIT_SECONDS = 600
+
+
+def recover_waits(queue):
+    """Finite typed deferrals are reconciled by the existing script drain."""
+    for source in queue.list_tasks(status="pending"):
+        wait = source.context.get("auto_batch_wait")
+        if not wait:
+            continue
+        review = queue.get_task(wait["review_id"])
+        test = queue.get_task(f"test-{wait['review_id']}")
+        if test and test.status in ("pending", "in_progress"):
+            # Real admitted replacement only; retries complete partial #1148.
+            union_tests.supersede(queue, test)
+            continue
+        if (review is None or review.status not in ("pending", "in_progress", "completed")
+                or review.context.get("auto_batch_abandoned")
+                or (review.status == "completed" and review.verdict != "approve")
+                or wait["expires_at"] <= time.time()):
+            if queue.release_integration_wait(source.task_id, wait["review_id"]):
+                notice(queue, source, f"Union review/test unavailable; source {source.task_id} remains queued. "
+                       "No replacement test was accepted; original testing resumes.")
 
 
 def at_acquire(queue, owner, repo_path):
-    """Called only by the owner's executor, under the host lock before its suite."""
+    """Called by the slot owner before launching any suite."""
+    if owner.context.get("constituent_prs"):
+        union_tests.supersede(queue, queue.get_task(owner.task_id))
+        return
     if not enabled():
+        return
+    if owner.context.get("auto_batch_wait"):
+        queue.requeue(owner.task_id, reason="integration_wait_reconcile")
+        recover_waits(queue)
+        raise BatchHandoff(owner.context["auto_batch_wait"]["review_id"])
+    recover_waits(queue)
+    if owner.context.get("auto_batch_producer"):
+        # A source claimed during formation reaches this only before its own
+        # suite. It can join the same handoff; never mint a new producer/root.
+        producer = queue.get_task(owner.context["auto_batch_producer"])
+        try:
+            if producer and producer.status == "completed":
+                artifact = producer.context["auto_batch_artifact"]
+                review = _review_for_artifact(queue, producer, artifact, repo_path)
+                covered = {(e["pr"], e["head_sha"]) for e in artifact["entries"]}
+                if (owner.pr_number, union_tests._head(owner.context)) in covered:
+                    wait = {"review_id": review.task_id, "expires_at": time.time() + WAIT_SECONDS}
+                    if queue.defer_integration_wait(owner.task_id, wait, expected_status="in_progress",
+                                                   expected_head_sha=union_tests._head(owner.context)):
+                        queue.requeue(owner.task_id, reason="integration_wait_join")
+                        raise BatchHandoff(review.task_id)
+        except BatchHandoff:
+            raise
+        except Exception as exc:
+            notice(queue, owner, f"Integration recovery held: {exc}; original test continues.")
         return
     selected = candidates(queue, owner)
     if len(selected) < 2:
         return
-    owner.context["auto_batch_source_tasks"] = [row.task_id for row, _ in selected]
-    owner.priority = min(row.priority for row, _ in selected)
+    owner.context["auto_batch_sources"] = [source_proof(queue, row) for row, _ in selected]
     try:
         review, dropped = publish_review(queue, owner, repo_path, [e for _, e in selected])
         for entry in dropped:
-            notice(queue, owner, f"Batch merge conflict: PR #{entry['pr']} dropped without resolution; "
-                   "its test remains queued. Re-enqueue after resolving and reviewing the conflict.")
+            notice(queue, owner, f"Merge conflict: PR #{entry['pr']} omitted without resolution; original test retained.")
         if review is None:
             return
-        # #1148 handles pending cancellation with head/status CAS and notices.
-        # This one executor knows that its own suite has not started yet.
-        covered = {(e["pr"], e["head_sha"]) for e in review.context["constituent_prs"]}
-        own_covered = (owner.pr_number or owner.context.get("pr_number"),
-                       union_tests._head(owner.context).lower()) in covered
-        if own_covered:
-            queue.requeue(owner.task_id, reason=f"integration_handoff:{review.task_id}")
-        coverage = TaskRequest(task_id=review.task_id, task_type="test", description="Union review handoff",
-                               project=review.project, context=review.context)
-        try:
-            union_tests.supersede(queue, coverage)
-        finally:
-            if own_covered:
-                # Requeue ended our dispatch even if supersession fails.
-                raise BatchHandoff(review.task_id)
+        coverage = {(e["pr"], e["head_sha"]) for e in review.context["constituent_prs"]}
+        wait = {"review_id": review.task_id, "expires_at": time.time() + WAIT_SECONDS}
+        handed_off = False
+        for row, entry in selected:
+            if (entry["pr"], entry["head_sha"]) not in coverage:
+                continue
+            if queue.defer_integration_wait(row.task_id, wait, expected_status=row.status,
+                                            expected_head_sha=entry["head_sha"]):
+                if row.task_id == owner.task_id:
+                    queue.requeue(owner.task_id, reason=f"integration_wait:{review.task_id}")
+                    handed_off = True
+        if handed_off:
+            raise BatchHandoff(review.task_id)
     except BatchHandoff:
         raise
     except Exception as exc:
         logger.exception("integration formation failed")
-        notice(queue, owner, f"Batch formation failed: {exc}. Original tests remain queued; "
-               f"check/re-enqueue {', '.join(row.task_id for row, _ in selected)} if interrupted.")
+        notice(queue, owner, f"Batch formation held: {exc}. Original tests retained: "
+               + ", ".join(row.task_id for row, _ in selected))
 
 
-def failed(queue, task, repo_path):
-    """One conservative drop-and-retest. Never assert an unproven culprit."""
-    entries = task.context.get("constituent_prs", [])
+def failed(queue, task, repo_path, result=None):
+    """Only actual pinned union test failures permit one diagnostic isolation."""
+    from agent_crew.loop import handle_test_result
     if "auto_batch_attempt" not in task.context:
         return False
+    result = result or queue.get_result(task.task_id)
+    info = result.error_info if result and isinstance(result.error_info, dict) else {}
+    script = info.get("script_test") or {}
     ids = task.context.get("auto_batch_source_tasks", [])
-    notice(queue, task, f"Union PR #{task.pr_number or task.context.get('pr_number')} failed. "
-           f"Re-enqueue uncovered constituent tests: {', '.join(ids)}; "
-           f"PRs {', '.join(str(e['pr']) for e in entries)}. They are not revived automatically.")
+    notice(queue, task, "Union did not pass. Recover/re-enqueue exact source tests: " + ", ".join(ids))
+    if (task.task_type != "test" or result is None or handle_test_result(result) != "failed"
+            or script.get("outcome") != "FAILED" or script.get("reason") != "new_failures"
+            or not script.get("new_failures")
+            or script.get("head_sha") != union_tests._head(task.context)
+            or script.get("head", {}).get("timed_out")
+            or script.get("head", {}).get("exit_code") != 1):
+        return False  # keep ordinary infra/authority recovery, never spend isolation
+    entries = task.context.get("constituent_prs", [])
     if task.context["auto_batch_attempt"] != 0 or len(entries) < 2:
         return True
-    # Without per-PR failure attribution, remove the last merge as a bounded
-    # isolation attempt. The new subset still needs its own review and suite.
     dropped = entries[-1]
-    notice(queue, task, f"Isolation attempt: dropping PR #{dropped['pr']} (not proven culpable); "
-           "re-enqueue it separately. Retesting the remaining union once.")
+    omitted = [s["task_id"] for s in task.context["auto_batch_sources"] if s["pr"] == dropped["pr"]]
+    notice(queue, task, f"Diagnostic isolation, not causal blame: omit PR #{dropped['pr']}; "
+           f"re-enqueue {', '.join(omitted)}. One subset review/suite is allowed by this batch.")
     try:
         publish_review(queue, task, repo_path, entries[:-1], attempt=1)
     except Exception as exc:
-        notice(queue, task, f"Union retry could not be created: {exc}; re-enqueue {', '.join(ids)}.")
+        notice(queue, task, f"Subset admission/publication held: {exc}; re-enqueue {', '.join(ids)}.")
     return True
 
 
-def close_superseded(queue, task):
-    """Called only after the existing pinned merge gate succeeds."""
+def close_superseded(queue, task, repo_path=""):
+    """Prove the actual merged artifact and receipt before closing anything."""
+    from agent_crew.pipeline import git_fetch_origin
+    from agent_crew.script_tester import validate_receipt
     if "auto_batch_attempt" not in task.context:
-        return
-    repo = task.context["repo"]
-    for entry in task.context["constituent_prs"]:
-        try:
-            data = json.loads(_gh(repo, "pr", "view", str(entry["pr"]), "--json", "state,headRefOid"))
-            if data["state"] != "OPEN":
+        return False
+    context = task.context
+    repo, pr = context["repo"], context["pr_number"]
+    try:
+        evidence = context.get("auto_batch_merge_evidence") or {}
+        expected = evidence.get("expected") or {}
+        head = union_tests._head(context)
+        result = queue.get_result(task.task_id)
+        record = (result.error_info or {}).get("script_test", {}) if result else {}
+        if (not repo_path or not expected or expected.get("head_sha") != head
+                or not result or result.status != "completed" or result.pr_number != pr
+                or validate_receipt(record, expected)
+                or evidence.get("receipt_digest") != record.get("receipt", {}).get("digest")
+                or not accepted_review(queue, queue.get_task(context.get("prev_task_id", "")), pr, head, repo)):
+            raise RuntimeError("no accepted pinned union merge evidence")
+        merged = _pr(repo, pr)
+        merge_sha = merged.get("merge_commit_sha") or ""
+        if (not merged.get("merged") or merged.get("head", {}).get("sha") != head
+                or not SHA.fullmatch(merge_sha) or merged.get("base", {}).get("ref") != "main"
+                or merged.get("base", {}).get("repo", {}).get("full_name") != repo):
+            raise RuntimeError("actual merged union differs from tested head")
+        if git_fetch_origin(repo_path, "main").returncode:
+            raise RuntimeError("main unavailable for coverage proof")
+        _git(repo_path, "merge-base", "--is-ancestor", head, merge_sha)
+        _git(repo_path, "merge-base", "--is-ancestor", merge_sha, "origin/main")
+        for entry in context["constituent_prs"]:
+            _git(repo_path, "merge-base", "--is-ancestor", entry["head_sha"], head)
+        for entry in context["constituent_prs"]:
+            data = _pr(repo, entry["pr"])
+            if data.get("head", {}).get("sha") != entry["head_sha"]:
+                notice(queue, task, f"PR #{entry['pr']} moved; retained for independent review.")
                 continue
-            if data["headRefOid"] != entry["head_sha"]:
-                notice(queue, task, f"PR #{entry['pr']} moved after approval; left open for re-review.")
+            if data.get("state") != "open":
                 continue
             key = f"auto_batch_close:{task.task_id}:{entry['pr']}"
             if not queue.external_op_reserve(key).get("admitted"):
-                continue
-            _gh(repo, "pr", "close", str(entry["pr"]), "--comment",
-                f"result: Superseded by integration PR #{task.context['pr_number']}. "
-                f"Refs #{task.context['pr_number']}; approved head {entry['head_sha']}.")
+                return False
+            try:
+                _gh(repo, "pr", "close", str(entry["pr"]), "--comment",
+                    f"result: Superseded by integration PR #{pr}. Refs #{pr}; head {entry['head_sha']}.")
+            except (RuntimeError, subprocess.SubprocessError):
+                pass  # Reconcile ambiguous closure; never mark done on an exit code.
+            after = _pr(repo, entry["pr"])
+            if after.get("head", {}).get("sha") != entry["head_sha"]:
+                if after.get("state") == "closed" and not after.get("merged"):
+                    if not queue.external_op_reserve(key + ":restore").get("admitted"):
+                        return False
+                    _gh(repo, "pr", "reopen", str(entry["pr"]))
+                    after = _pr(repo, entry["pr"])
+                notice(queue, task, f"PR #{entry['pr']} moved during close; state={after.get('state')}; review required.")
+                return False
+            if after.get("state") != "closed":
+                return False
             queue.external_op_mark(key, "done")
-        except Exception as exc:
-            notice(queue, task, f"Could not close superseded PR #{entry['pr']}: {exc}")
+        return True
+    except Exception as exc:
+        notice(queue, task, f"Constituent closure held: {exc}")
+        return False

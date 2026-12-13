@@ -40,6 +40,8 @@ def setup(tmp_path, monkeypatch):
         git("commit", "-m", f"PR {i + 1}")
         heads.append(git("rev-parse", "HEAD"))
     git("checkout", "main")
+    (tmp_path / "state.json").write_text(json.dumps({"project": "agent_crew", "role_agents": {"implementer": "codex", "reviewer": "chatgpt", "tester": "script"}}))
+    monkeypatch.delenv("AGENT_CREW_CONTRACT_EMIT_CMD", raising=False)
     queue = TaskQueue(str(tmp_path / "tasks.db"))
     queue._declared_project = "agent_crew"
     notices, gh_calls = [], []
@@ -56,30 +58,67 @@ def setup(tmp_path, monkeypatch):
 
     monkeypatch.setattr(batch, "_git", wrapped_git)
 
+    prs = {i + 1: {"number": i + 1, "state": "open", "merged": False,
+        "head": {"sha": sha, "ref": f"pr-{i+1}"},
+        "base": {"ref": "main", "repo": {"full_name": "owner/repo"}}, "body": ""}
+        for i, sha in enumerate(heads)}
+
     def gh(repo_slug, *args):
         gh_calls.append(args)
         assert repo_slug == "owner/repo"
-        if args[:2] == ("pr", "view"):
-            return json.dumps({"state": "OPEN", "baseRefName": "main", "headRefOid": heads[int(args[2])-1]})
         if args[:2] == ("pr", "list"):
-            return "[]"
+            branch = args[args.index("--head") + 1]
+            return json.dumps([{"number": n} for n, data in prs.items() if data["head"]["ref"] == branch])
         if args[:2] == ("pr", "create"):
             body = Path(args[args.index("--body-file") + 1]).read_text()
+            branch = args[args.index("--head") + 1]
+            head = git("ls-remote", "origin", f"refs/heads/{branch}").split()[0]
+            pr = max(100, max(prs) + 1)
+            prs[pr] = {"number": pr, "state": "open", "merged": False,
+                "head": {"sha": head, "ref": branch}, "body": body,
+                "base": {"ref": "main", "repo": {"full_name": "owner/repo"}}}
             gh_calls.append(("body", body))
-            return "https://github.com/owner/repo/pull/100"
+            return f"https://github.com/owner/repo/pull/{pr}"
         if args[:2] == ("pr", "close"):
+            prs[int(args[2])]["state"] = "closed"
+            return ""
+        if args[:2] == ("pr", "reopen"):
+            prs[int(args[2])]["state"] = "open"
             return ""
         raise AssertionError(args)
 
     monkeypatch.setattr(batch, "_gh", gh)
+    monkeypatch.setattr(batch, "_pr", lambda slug, pr: json.loads(json.dumps(prs[pr])))
+    monkeypatch.setattr("agent_crew.github.pr_state", lambda pr, **k: prs[pr]["state"])
+    monkeypatch.setattr("agent_crew.github.pr_head_sha", lambda pr, **k: prs[pr]["head"]["sha"])
+    queue._fixture_prs = prs
 
-    def add(i, *, status="pending", repo_slug="owner/repo", project="agent_crew"):
-        context = {"repo": repo_slug, "pr_number": i, "reviewed_sha": heads[i-1]}
+    def finish(task, result, agent):
+        queue.enqueue(task)
+        claimed = queue.dequeue(agent=agent, role={"implement": "implementer", "review": "reviewer"}[task.task_type],
+            skip_task_ids={t.task_id for t in queue.list_tasks() if t.task_id != task.task_id})
+        assert claimed and claimed.task_id == task.task_id
+        nonce = queue.record_dispatch(task.task_id, channel="api", agent=agent, target="fixture")
+        assert queue.start_execution(task.task_id, nonce, presenter=agent)["go"]
+        queue.record_attribution(task_id=task.task_id, project=task.project, agent=agent,
+            role="implementer" if task.task_type == "implement" else "reviewer", task_type=task.task_type,
+            worktree_path=str(repo), git_branch=task.branch, status="in_progress", provider_session_id=None)
+        queue.submit_result(task.task_id, result, nonce=nonce, presenter=agent)
+
+    def add(i, *, status="pending", repo_slug="owner/repo", project="agent_crew", risk=2):
+        common = {"repo": repo_slug, "pr_number": i, "risk_tier": risk, "issue": i,
+            "risk_declaration": {"safety_or_live_change": False, "broad_architecture_change": False,
+                "human_gate_required": risk == 3, "bounded_routine_fix": risk < 3,
+                "declaration_source": "explicit", "confidence": "high"}}
+        impl = TaskRequest(task_id=f"impl-{i}", task_type="implement", description="Implementation",
+                           project=project, branch=f"pr-{i}", context=common, pr_number=i)
+        finish(impl, TaskResult(task_id=impl.task_id, status="completed", summary="implemented",
+            branch=f"pr-{i}", commit=heads[i-1], pr_number=i), "codex")
+        context = {**common, "reviewed_sha": heads[i-1], "lineage_root_task_id": impl.task_id}
         review = TaskRequest(task_id=f"review-{i}", task_type="review", description="Review",
-                             project=project, context=context, pr_number=i)
-        queue.enqueue(review)
-        queue.submit_result(review.task_id, TaskResult(task_id=review.task_id, status="completed",
-                            summary="approved", verdict="approve", pr_number=i))
+            project=project, branch=f"pr-{i}", context={**context, "prev_task_id": impl.task_id}, pr_number=i)
+        finish(review, TaskResult(task_id=review.task_id, status="completed",
+            summary="approved", verdict="approve", pr_number=i), "chatgpt")
         task = TaskRequest(task_id=f"test-{i}", task_type="test", description="Test",
                            branch=f"pr-{i}", project=project, pr_number=i, priority=1,
                            context={**context, "prev_task_id": review.task_id})
@@ -175,10 +214,10 @@ def test_slot_handoff_creates_review_and_supersedes_only_waiting(setup):
     with pytest.raises(batch.BatchHandoff):
         with _full_suite_slot(gate, {}):
             pytest.fail("constituent suite must not start after handoff")
-    assert q.get_task(owner.task_id).status == "cancelled"
-    assert q.get_task("test-2").status == "cancelled"
+    assert q.get_task(owner.task_id).status == "pending"
+    assert q.get_task("test-2").status == "pending"
     assert q.get_task(running.task_id).status == "in_progress"
-    review = next(t for t in q.list_tasks() if t.task_id.startswith("review-integration-"))
+    review = next(t for t in q.list_tasks() if t.task_type == "review" and t.context.get("auto_batch_sources"))
     assert review.context["agent_override"] == "chatgpt"
     assert len(review.context["constituent_prs"]) == 2
     builder = q.get_task(review.context["prev_task_id"])
@@ -187,7 +226,10 @@ def test_slot_handoff_creates_review_and_supersedes_only_waiting(setup):
     body = next(c[1] for c in calls if c[0] == "body")
     assert body.startswith(f"Integration-of: #1@{heads[0]} #2@{heads[1]}\n")
     assert "Refs #1" in body and "Fixes" not in body
-    assert any("re-enqueue" in n for n in notices)
+    approve_union(q, review)
+    assert q.get_task(owner.task_id).status == "cancelled"
+    assert q.get_task("test-2").status == "cancelled"
+    assert q.get_task(running.task_id).status == "in_progress"
     # The same gate invokes formation only once, even for base/rerun slots.
     assert gate.on_acquired is None
 
@@ -198,15 +240,16 @@ def test_union_failure_drops_once_then_notifies_all(setup, monkeypatch):
     task.context.update(constituent_prs=[{"pr": i + 1, "head_sha": sha}
                                        for i, sha in enumerate(heads)],
                         auto_batch_attempt=0, auto_batch_source_tasks=["test-1", "test-2", "test-3"])
+    task.context["auto_batch_sources"] = [{"task_id": f"test-{i+1}", "pr": i+1} for i in range(3)]
     retries = []
     monkeypatch.setattr(batch, "publish_review", lambda q, t, p, e, **kw: retries.append((e, kw)))
-    assert batch.failed(q, task, str(repo))
+    assert batch.failed(q, task, str(repo), failure_result(task))
     assert retries == [(task.context["constituent_prs"][:-1], {"attempt": 1})]
     task.context["auto_batch_attempt"] = 1
-    assert batch.failed(q, task, str(repo))
+    assert batch.failed(q, task, str(repo), failure_result(task))
     assert len(retries) == 1
-    assert any("test-1, test-2, test-3" in n and "Re-enqueue" in n for n in notices)
-    assert any("not proven culpable" in n for n in notices)
+    assert any("test-1, test-2, test-3" in n and "re-enqueue" in n for n in notices)
+    assert any("not causal blame" in n for n in notices)
 
 
 def test_publication_failure_preserves_original_tests(setup, monkeypatch):
@@ -217,7 +260,7 @@ def test_publication_failure_preserves_original_tests(setup, monkeypatch):
     batch.at_acquire(q, owner, str(repo))
     assert q.get_task(owner.task_id).status == "in_progress"
     assert q.get_task("test-2").status == "pending"
-    assert any("offline" in n and "re-enqueue" in n for n in notices)
+    assert any("offline" in n and "Original tests retained" in n for n in notices)
 
 
 def test_close_skips_moved_constituents(setup, monkeypatch):
@@ -226,7 +269,7 @@ def test_close_skips_moved_constituents(setup, monkeypatch):
     task.context.update(auto_batch_attempt=0, constituent_prs=[{"pr": 1, "head_sha": "f" * 40}])
     batch.close_superseded(q, task)
     assert not any(c[:2] == ("pr", "close") for c in calls)
-    assert any("moved after approval" in n for n in notices)
+    assert any("closure held" in n for n in notices)
 
 
 def test_review_cascade_preserves_pins_retry_budget_and_priority(setup):
@@ -236,10 +279,8 @@ def test_review_cascade_preserves_pins_retry_budget_and_priority(setup):
     add(2)
     with pytest.raises(batch.BatchHandoff):
         batch.at_acquire(q, owner, str(repo))
-    review = next(t for t in q.list_tasks() if t.task_id.startswith("review-integration-"))
-    q.submit_result(review.task_id, TaskResult(task_id=review.task_id, status="completed",
-                    summary="union approved", verdict="approve", pr_number=100))
-    test_id = auto_enqueue_test(q, review.task_id, pr_state_fn=lambda _: "open", repo_cwd=str(repo))
+    review = next(t for t in q.list_tasks() if t.task_type == "review" and t.context.get("auto_batch_sources"))
+    test_id = approve_union(q, review)
     assert test_id
     test = q.get_task(test_id)
     assert test.priority == 1
@@ -260,6 +301,8 @@ def test_supersession_does_not_cross_repository_even_with_same_pr_and_sha(setup)
                  "allow_duplicate_review": True}))
     with pytest.raises(batch.BatchHandoff):
         batch.at_acquire(q, owner, str(repo))
+    review = next(t for t in q.list_tasks() if t.task_type == "review" and t.context.get("auto_batch_sources"))
+    approve_union(q, review)
     assert q.get_task("foreign").status == "pending"
 
 
@@ -278,6 +321,8 @@ def test_cancel_race_does_not_kill_new_executor(setup, monkeypatch):
     monkeypatch.setattr(q, "cancel", raced_cancel)
     with pytest.raises(batch.BatchHandoff):
         batch.at_acquire(q, owner, str(repo))
+    review = next(t for t in q.list_tasks() if t.task_type == "review" and t.context.get("auto_batch_sources"))
+    approve_union(q, review)
     assert q.get_task("test-2").status == "in_progress"
 
 
@@ -305,10 +350,8 @@ def test_acquisition_callback_runs_under_lock_and_handoff_releases_it(tmp_path):
 
 def test_successful_merge_closes_unchanged_constituents(setup):
     q, repo, git, heads, add, notices, calls = setup
-    task = add(1)
-    task.context.update(auto_batch_attempt=0, pr_number=100,
-                        constituent_prs=[{"pr": 1, "head_sha": heads[0]}])
-    batch.close_superseded(q, task)
+    task = merged_union(setup)
+    assert batch.close_superseded(q, task, str(repo))
     closing = next(c for c in calls if c[:2] == ("pr", "close"))
     assert closing[2] == "1" and "Refs #100" in closing[-1]
     assert "Fixes" not in closing[-1]
@@ -319,10 +362,11 @@ def test_retry_publication_failure_notifies_exact_source_tasks(setup, monkeypatc
     task = add(1)
     task.context.update(auto_batch_attempt=0, auto_batch_source_tasks=["test-1", "test-2"],
         constituent_prs=[{"pr": i + 1, "head_sha": sha} for i, sha in enumerate(heads[:2])])
+    task.context["auto_batch_sources"] = [{"task_id": f"test-{i+1}", "pr": i+1} for i in range(2)]
     def unavailable(*args, **kwargs):
         raise RuntimeError("publication unavailable")
     monkeypatch.setattr(batch, "publish_review", unavailable)
-    assert batch.failed(q, task, str(repo))
+    assert batch.failed(q, task, str(repo), failure_result(task))
     assert any("publication unavailable" in n and "test-1, test-2" in n for n in notices)
 
 
@@ -346,3 +390,64 @@ def test_expected_head_cannot_override_actual_approved_sha(setup):
     q.patch_context(other.task_id, {"expected_head_sha": heads[2]})
     q.patch_context("review-2", {"expected_head_sha": heads[2]})
     assert [row.task_id for row, _ in batch.candidates(q, owner)] == [owner.task_id]
+
+
+def accept_task(q, task, result, agent):
+    claimed = q.dequeue(agent=agent, role={"test": "tester", "review": "reviewer"}[task.task_type],
+        skip_task_ids={t.task_id for t in q.list_tasks() if t.task_id != task.task_id})
+    assert claimed and claimed.task_id == task.task_id
+    nonce = q.record_dispatch(task.task_id, channel="api", agent=agent, target="fixture")
+    assert q.start_execution(task.task_id, nonce, presenter=agent)["go"]
+    q.record_attribution(task_id=task.task_id, project=task.project, agent=agent,
+        role="reviewer" if task.task_type == "review" else "tester", task_type=task.task_type,
+        worktree_path="", git_branch=task.branch, status="in_progress", provider_session_id=None)
+    q.submit_result(task.task_id, result, nonce=nonce, presenter=agent)
+
+
+def approve_union(q, review):
+    from agent_crew.pipeline import auto_enqueue_test
+    accept_task(q, review, TaskResult(task_id=review.task_id, status="completed",
+        summary="approved", verdict="approve", pr_number=review.pr_number), "chatgpt")
+    return auto_enqueue_test(q, review.task_id, pr_state_fn=lambda _: "open")
+
+
+def failure_result(task):
+    return TaskResult(task_id=task.task_id, status="failed", summary="failure", pr_number=task.pr_number,
+        error_info={"kind": "test_failure", "script_test": {"outcome": "FAILED", "reason": "new_failures",
+            "head_sha": task.context["reviewed_sha"], "new_failures": ["tests/test_bad.py::test_bad"],
+            "head": {"exit_code": 1, "timed_out": False}}})
+
+
+def formed_union(setup):
+    q, repo, git, heads, add, notices, calls = setup
+    owner = add(1, status="in_progress")
+    add(2)
+    assert len(batch.candidates(q, owner)) == 2
+    with pytest.raises(batch.BatchHandoff):
+        batch.at_acquire(q, owner, str(repo))
+    review = next(t for t in q.list_tasks() if t.task_type == "review" and t.context.get("auto_batch_sources"))
+    return q.get_task(approve_union(q, review))
+
+
+def merged_union(setup):
+    from agent_crew.script_tester import _receipt_digest
+    q, repo, git, heads, add, notices, calls = setup
+    task = formed_union(setup)
+    head = task.context["reviewed_sha"]
+    expected = {"head_sha": head, "base_sha": git("rev-parse", "origin/main"),
+                "tree_hash": git("rev-parse", f"{head}^{{tree}}"),
+                "suite_command": "pytest -q", "env_fingerprint": "fixture-env"}
+    receipt = {**expected, "version": 1, "outcome": "PASSED",
+               "counts": {"passed": 1, "failed": 0, "new_failures": 0}}
+    receipt["digest"] = _receipt_digest(receipt)
+    record = {**expected, "outcome": "PASSED", "receipt": receipt}
+    accept_task(q, task, TaskResult(task_id=task.task_id, status="completed", summary="pass",
+        pr_number=task.pr_number, error_info={"script_test": record}), "script")
+    q.patch_context(task.task_id, {"auto_batch_merge_evidence": {
+        "expected": expected, "receipt_digest": receipt["digest"]}})
+    git("checkout", "main")
+    git("merge", "--no-ff", "--no-edit", head)
+    merge = git("rev-parse", "HEAD")
+    git("push", "origin", "main")
+    q._fixture_prs[task.pr_number].update(merged=True, state="closed", merge_commit_sha=merge)
+    return q.get_task(task.task_id)

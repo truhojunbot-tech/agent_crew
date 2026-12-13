@@ -5022,6 +5022,8 @@ def create_app(
             return
         try:
             while True:
+                from agent_crew.auto_batch import recover_waits
+                recover_waits(q())
                 task = q().dequeue(agent=_script_tester.SCRIPT_TESTER, role="tester", claimed_via="script_tester",
                                    claim_source="script_tester")
                 if task is None:
@@ -8052,7 +8054,8 @@ def create_app(
         if resv.get("state") == "done":
             if _is_batch:
                 from agent_crew.auto_batch import close_superseded
-                close_superseded(q(), _batch_task)
+                if not close_superseded(q(), _batch_task, _any_worktree_path()):
+                    q().external_op_mark(op_key, "failed", last_error="batch_coverage_unproven")
             logger.info(f"_auto_merge_pr: {op_key} already done — merge not retried")
             return
         head_sha = pr_head_sha(int(pr_number), repo=_merge_repo) if _merge_repo else ""
@@ -8093,11 +8096,13 @@ def create_app(
         # reconciliation: 맹목 재실행이 아니라 실제 상태를 먼저 확인.
         st = pr_state(int(pr_number), repo=_merge_repo)
         if st == "merged":
-            q().external_op_mark(op_key, "done")
-            capture_merge_best_effort(db_path, review_task_id)
             if _is_batch:
                 from agent_crew.auto_batch import close_superseded
-                close_superseded(q(), _batch_task)
+                if not close_superseded(q(), _batch_task, _any_worktree_path()):
+                    fail("batch_merged_artifact_unproven")
+                    return
+            q().external_op_mark(op_key, "done")
+            capture_merge_best_effort(db_path, review_task_id)
             logger.info(f"_auto_merge_pr: PR #{pr_number} 이미 merged(재확인) → done 기록, 재merge 안 함")
             return
         if st == "closed":
@@ -8277,16 +8282,24 @@ def create_app(
         if _is_batch and expected is None:
             fail("batch_requires_pinned_receipt")
             return
+        if _is_batch:
+            _accepted = q().get_result(test_task_id)
+            _record = ((_accepted.error_info or {}).get("script_test") or {}) if _accepted else {}
+            q().patch_context(test_task_id, {"auto_batch_merge_evidence": {
+                "expected": expected, "receipt_digest": _record.get("receipt", {}).get("digest")}})
+            _batch_task = q().get_task(test_task_id)
         # st == 'open' → merge 시도
         ok = merge_pr(int(pr_number), merge_method="merge" if _is_batch else "squash", repo=_merge_repo,
                       **({"expected": expected, "refusal": refusal}
                          if expected is not None else {}))
         if ok:
-            q().external_op_mark(op_key, "done")
-            capture_merge_best_effort(db_path, review_task_id)
             if _is_batch:
                 from agent_crew.auto_batch import close_superseded
-                close_superseded(q(), _batch_task)
+                if not close_superseded(q(), _batch_task, _any_worktree_path()):
+                    fail("batch_merged_artifact_unproven")
+                    return
+            q().external_op_mark(op_key, "done")
+            capture_merge_best_effort(db_path, review_task_id)
             logger.info(f"_auto_merge_pr: merged PR #{pr_number} (squash) → done(receipt) — #171/§5")
         else:
             fail(refusal.get("reason") or "gh pr merge 실패")
@@ -9525,7 +9538,7 @@ def create_app(
                     (task_type == "test" and result.status != "completed")
                     or (task_type == "review" and (result.status != "completed"
                         or _resolve_verdict(result) == "request_changes")))):
-                _batch_failure = auto_batch.failed(q(), q().get_task(task_id), _any_worktree_path())
+                _batch_failure = auto_batch.failed(q(), q().get_task(task_id), _any_worktree_path(), result)
                 _try_push_next("reviewer")
             if _batch_failure:
                 pass  # bounded subset retry replaces the generic fix cascade

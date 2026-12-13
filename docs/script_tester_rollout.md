@@ -205,29 +205,42 @@ configuration is changed by this implementation.
 
 At the first host-slot acquisition, the executor may group its own unstarted
 suite with up to seven pending tests in the same repository and project. Each
-must have a completed approving review pinned to the same full SHA. The
-builder fetches current main, merges those exact objects in a detached worktree
-with rerere disabled, aborts conflicting merges, and verifies ancestry. It
-publishes an `Integration-of: #N@sha ...` PR with `Refs` references, records the
-builder artifact/attribution, and enqueues one ChatGPT union review. The normal
-review → script test → receipt-bound merge path runs the union full suite.
-The union merge uses a merge commit and requires a pinned suite receipt;
-legacy receipt rollback cannot auto-merge a batch.
+requires an accepted independent approval bound to the exact PR, SHA, admission
+scope and accepted author artifact. The real builder is admitted, claimed and
+started before any checkout, merge or remote mutation. It retains the original
+lineage, strongest risk/authority scope and existing round limits. The builder
+fetches current main, merges exact objects in a detached worktree with rerere
+disabled, aborts conflicts and verifies ancestry. It publishes an
+`Integration-of: #N@sha ...` PR with `Refs` references. The accepted producer
+result enters the normal ChatGPT review → script test → receipt-bound merge
+cascade. Ambiguous publication is reconciled against exact remote PR metadata;
+an interrupted producer is held without manufacturing completion or a new root.
 
-After the review task is durable, #1148 supersedes pending constituent tests.
-The lock owner requeues only its own not-yet-started attempt for this handoff;
-other in-progress rows are never cancelled. Status/head compare-and-set checks
-preserve rows that start concurrently. The union inherits the highest
-constituent priority. Original test IDs and batch events remain in tasks.db.
+While review is pending, constituent tests remain recoverable pending rows with
+an `integration_review` deferral. Only an actual admitted union test with an
+accepted union approval invokes #1148 supersession, limited to exact source IDs.
+The lock owner requeues only its own unstarted attempt; status/head compare-and-set
+checks preserve other executors. The existing script drain recovers cancelled,
+refused or missing reviews/tests, and abandons a handoff after ten minutes if no
+replacement test exists. Late abandoned reviews cannot enqueue another suite.
+Partial supersession is reconciled using the real union test. Original test IDs,
+producer identity and batch events remain in tasks.db.
 
-On a failed union review or suite, the coordinator receives the constituent
-PRs and test IDs to re-enqueue. One bounded isolation attempt removes the last
-merged constituent and submits the rest for a fresh union review and suite.
-This is a conservative isolation choice, **not evidence that the removed PR
-caused the failure**. A second failure stops automatic retries and repeats the
-re-enqueue notice. Conflicting or unavailable constituents keep their original
-tests. After the pinned union merge succeeds, unchanged constituent PRs close
-as superseded; a constituent whose head moved stays open for review.
+Only a pinned suite's actual new-test failure permits one diagnostic isolation:
+the last merged constituent is omitted and the rest enter a fresh admitted union
+review and suite within the same lineage and round limits. This is **not evidence
+that the omitted PR caused the failure**. Infrastructure errors, timeouts,
+authority holds and review failures retain ordinary recovery and do not spend
+isolation. Notifications identify exact source test IDs to recover/re-enqueue.
+Conflicting constituents keep their original tests.
+
+The union merge uses a merge commit and requires a pinned suite receipt; legacy
+receipt rollback cannot auto-merge a batch. Closure requires the accepted review,
+validated receipt, exact actual merged union head and ancestry of every member
+through the merge commit into current main. A generic merged status or completed
+merge operation cannot authorize closure. Changed constituent heads remain open;
+ambiguous close responses are read back, and a head moved during close triggers
+a guarded reopen and recovery notice.
 
 Rollout acceptance requires a separate 48-hour observation of tasks.db lock
 acquisitions and P1 wait percentiles. Local fixtures cannot establish the

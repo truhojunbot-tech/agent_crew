@@ -126,7 +126,8 @@ def successor_context(parent_context: object) -> dict:
 _LINEAGE_INTENT_FIELDS = (
     "repo", "issue", "issue_number", "issue_title", "issue_body", "issue_url",
     "base_branch", "coordinator_managed", "coordinator_generation", "constituent_prs",
-    "auto_batch_attempt", "auto_batch_source_tasks",
+    "auto_batch_attempt", "auto_batch_source_tasks", "auto_batch_sources",
+    "auto_batch_abandoned",
     "implementer_agent", "reviewer_agent", "no_tester", "risk_tier",
     "lineage_root_task_id", "external_operation_id", "fix_round_grant",
 )
@@ -142,6 +143,10 @@ def _carry_lineage_intent(context: dict, parent_task: TaskRequest, role: str) ->
     for key in _LINEAGE_INTENT_FIELDS:
         if key in parent:
             context.setdefault(key, parent[key])
+    if parent.get("auto_batch_sources"):
+        for key in ("authority_decision_ids", "scope_anchors", "capability_id", "risk_declaration"):
+            if key in parent:
+                context[key] = parent[key]
     context.setdefault("lineage_root_task_id",
                        parent.get("lineage_root_task_id") or parent_task.task_id)
     choice = parent.get("reviewer_agent" if role == "reviewer" else
@@ -1431,7 +1436,10 @@ def _enqueue_with_inherited_risk(queue: TaskQueue, task: TaskRequest,
     inherited: dict = {}
     _inherit_root_risk(tasks_by_id, parent_task, inherited)
     if "risk_tier" in inherited:
-        task.context = {**task.context, "risk_tier": inherited["risk_tier"]}
+        tier = inherited["risk_tier"]
+        if task.context.get("auto_batch_sources"):
+            tier = max(tier, task.context.get("risk_tier", tier))
+        task.context = {**task.context, "risk_tier": tier}
     elif isinstance(task.context, dict) and "risk_tier" not in task.context:
         parent_context = parent_task.context if isinstance(parent_task.context, dict) else {}
         tier = parent_context.get("risk_tier")
@@ -1472,7 +1480,7 @@ def _enqueue_with_inherited_risk(queue: TaskQueue, task: TaskRequest,
                 fallback_on_claim_lock=True,
             )
             raise
-    if "risk_declaration" in inherited:
+    if "risk_declaration" in inherited and not task.context.get("auto_batch_sources"):
         try:
             context = task.context if isinstance(task.context, dict) else {}
             retry_on_sqlite_lock(
@@ -2064,6 +2072,10 @@ def auto_enqueue_fix(
             return None
 
         review_ctx = review_task.context if isinstance(review_task.context, dict) else {}
+        if review_ctx.get("auto_batch_abandoned"):
+            _record_successor_refused(queue, review_task_id, "integration_wait_expired",
+                                      "source tests resumed; no duplicate union suite", coordinator_notify_fn)
+            return None
         cascade_branch = (review_ctx.get("cascade_branch")
                           if review_ctx.get("duplicate_review_lineage_from") else None)
         cascade_branch = cascade_branch or review_task.branch
@@ -3056,7 +3068,7 @@ def auto_enqueue_review(
             review_context["reviewed_sha"] = _pushed_commit
 
         approved_sha = _approved_test_fix_sha(queue, impl_task)
-        if (approved_sha and _pushed_commit
+        if (not impl_ctx.get("auto_batch_sources") and approved_sha and _pushed_commit
                 and _pushed_commit.lower() != approved_sha.lower()):
             review_context["delta_review"] = True
             review_context["approved_sha"] = approved_sha
@@ -3083,6 +3095,7 @@ def auto_enqueue_review(
         review_req = TaskRequest(
             task_id=review_id,
             task_type="review",  # type: ignore[arg-type]
+            priority=impl_task.priority,
             description=compact_desc,
             branch=impl_task.branch,
             context=review_context,
@@ -3177,6 +3190,10 @@ def auto_enqueue_test(
         # Propagate upstream agent identities so review/test fallback can
         # avoid self-review and self-test (#117).
         review_ctx = review_task.context if isinstance(review_task.context, dict) else {}
+        if review_ctx.get("auto_batch_abandoned"):
+            _record_successor_refused(queue, review_task_id, "integration_wait_expired",
+                                      "source tests resumed; no duplicate union suite", coordinator_notify_fn)
+            return None
         cascade_branch = (review_ctx.get("cascade_branch")
                           if review_ctx.get("duplicate_review_lineage_from") else None)
         cascade_branch = cascade_branch or review_task.branch

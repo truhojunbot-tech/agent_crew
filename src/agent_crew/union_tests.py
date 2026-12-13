@@ -68,6 +68,15 @@ def supersede(queue, task):
     if (task.task_type != "test" or task.status not in ("pending", "in_progress")
             or not context.get("constituent_prs")):
         return
+    if context.get("auto_batch_sources"):
+        from agent_crew.auto_batch import accepted_review
+        actual = queue.get_task(task.task_id)
+        review = queue.get_task(context.get("prev_task_id", ""))
+        if (actual is None or actual.task_type != "test" or actual.context != context
+                or context.get("auto_batch_abandoned")
+                or not accepted_review(queue, review, task.pr_number or context.get("pr_number"),
+                                       _head(context), context.get("repo"))):
+            return
     head = _head(context)
     repo_path = _repo_path(queue, context.get("repo"))
     if not _SHA.fullmatch(head) or not repo_path:
@@ -77,6 +86,11 @@ def supersede(queue, task):
     ancestry = {}
     for candidate in queue.list_tasks(status="pending"):
         ctx = candidate.context
+        if context.get("auto_batch_sources"):
+            from agent_crew.auto_batch import source_proof
+            proof = next((s for s in context["auto_batch_sources"] if s["task_id"] == candidate.task_id), None)
+            if proof is None or source_proof(queue, candidate) != proof:
+                continue
         sha = declared.get(candidate.pr_number or ctx.get("pr_number"))
         parent = queue.get_task(ctx.get("prev_task_id")) if ctx.get("prev_task_id") else None
         if (candidate.task_type != "test" or candidate.task_id == task.task_id
