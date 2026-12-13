@@ -2,6 +2,7 @@
 from fastapi.testclient import TestClient
 
 from agent_crew.server import create_app
+from agent_crew.queue import TaskQueue
 from tests.dispatch_provenance import record_dispatch_provenance
 
 
@@ -64,6 +65,8 @@ class TestAutoEnqueueReviewRecordsImplementer:
         )
         with TestClient(app) as client:
             client.post("/tasks", json=_task_payload("impl-001", "implement"))
+            TaskQueue(tmp_db).record_attribution("impl-001", agent="claude",
+                                                 role="implementer", task_type="implement")
             record_dispatch_provenance(tmp_db, "impl-001", agent="claude")
             client.post(
                 "/tasks/impl-001/result", json=_result_payload("impl-001")
@@ -87,7 +90,9 @@ class TestAutoEnqueueReviewRecordsImplementer:
                 "/tasks",
                 json=_task_payload("impl-002", "implement", context=ctx),
             ).status_code == 201
-            record_dispatch_provenance(tmp_db, "impl-002")
+            TaskQueue(tmp_db).record_attribution("impl-002", agent="codex",
+                                                 role="implementer", task_type="implement")
+            record_dispatch_provenance(tmp_db, "impl-002", agent="codex")
             client.post(
                 "/tasks/impl-002/result", json=_result_payload("impl-002")
             )
@@ -116,6 +121,8 @@ class TestAutoEnqueueTestRecordsBothAgents:
         )
         with TestClient(app) as client:
             client.post("/tasks", json=_task_payload("impl-003", "implement"))
+            TaskQueue(tmp_db).record_attribution("impl-003", agent="codex",
+                                                 role="implementer", task_type="implement")
             record_dispatch_provenance(tmp_db, "impl-003", agent="codex")
             client.post(
                 "/tasks/impl-003/result", json=_result_payload("impl-003")

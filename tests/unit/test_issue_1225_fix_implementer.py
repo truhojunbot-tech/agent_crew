@@ -51,6 +51,8 @@ def test_test_successor_preserves_resolved_implementer(tmp_db):
     q = TaskQueue(tmp_db)
     q.enqueue(TaskRequest(task_id="impl", task_type="implement", description="implement",
                           branch="agent/1225", context={"agent_override": "codex"}))
+    q.record_dispatch("impl", channel="api", agent="codex")
+    q.record_attribution("impl", agent="codex", role="implementer", task_type="implement")
     review(q, {"prev_task_id": "impl", "agent_override": "chatgpt"}, verdict="approve")
     test_id = auto_enqueue_test(q, "manual-review", pr_state_fn=lambda _: "open")
     assert test_id is not None

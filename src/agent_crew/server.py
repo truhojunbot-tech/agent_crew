@@ -58,6 +58,7 @@ from agent_crew.github import get_repo, _repo_slug
 from agent_crew.task_context import TASK_CONTEXT_KEYS
 from agent_crew.loop import _resolve_verdict, handle_test_result
 from agent_crew.pipeline import (
+    _implementation_author,
     requeue_review_at_head as _pipeline_requeue_review_at_head,
     auto_enqueue_fix as _pipeline_auto_enqueue_fix,
     auto_enqueue_review as _pipeline_auto_enqueue_review,
@@ -3791,28 +3792,35 @@ def create_app(
         """Wake the coordinator once after confirmed delivery."""
         coordinator_notice_once(q(), task_id, kind, detail, coordinator_notify_fn)
 
-    def _review_implementer_agent(task: TaskRequest) -> Optional[str]:
+    def _review_author(task: TaskRequest) -> tuple[Optional[str], Optional[str]]:
+        """Stop at the nearest implementation even when its author is unknown."""
         context = task.context if isinstance(task.context, dict) else {}
-        implementer = None
         parent_id = context.get("prev_task_id")
         seen = {task.task_id}
-        while not implementer and isinstance(parent_id, str) and parent_id not in seen:
+        while isinstance(parent_id, str) and parent_id not in seen:
             seen.add(parent_id)
             parent = q().get_task(parent_id)
             if parent is None:
                 break
-            parent_context = parent.context if isinstance(parent.context, dict) else {}
             if parent.task_type == "implement":
-                attribution = q().get_attribution(parent_id) or {}
-                implementer = attribution.get("agent") or parent_context.get("agent_override")
-            parent_id = parent_context.get("prev_task_id")
-        implementer = implementer or context.get("implementer_agent")
-        return implementer if isinstance(implementer, str) and implementer else None
+                return _implementation_author(q(), parent_id), parent_id
+            parent_id = (parent.context or {}).get("prev_task_id")
+        implementer = context.get("implementer_agent")
+        return (implementer if isinstance(implementer, str) and implementer else None), None
+
+    def _review_implementer_agent(task: TaskRequest) -> Optional[str]:
+        return _review_author(task)[0]
 
     def _refuse_self_review(task: TaskRequest, agent: str) -> bool:
         if task.task_type != "review":
             return False
-        implementer = _review_implementer_agent(task)
+        implementer, implementation_id = _review_author(task)
+        if implementation_id and not implementer:
+            _fail_if_active(
+                task.task_id, f"{INDEPENDENT_REVIEW_UNAVAILABLE}: author unproven for {implementation_id}",
+                status="needs_human", details={"implement_task_id": implementation_id,
+                                               "reviewer_agent": agent})
+            return True
         if not implementer or provider_family(implementer) != provider_family(agent):
             return False
         reason = f"reviewer_matches_implementer: {agent}"

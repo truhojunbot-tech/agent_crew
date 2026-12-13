@@ -45,6 +45,7 @@ from agent_crew.protocol import (
     normalize_pr_number,
 )
 from agent_crew.queue import (TaskQueue, PausedError, TaskAlreadyExistsError,
+                              INDEPENDENT_REVIEW_UNAVAILABLE,
                               DuplicateReviewError, MalformedStoredRow, AdmissionRefused,
                               _CEA_SYSTEM_SUCCESSOR_PROVENANCE,
                               retry_on_sqlite_lock, risk_declaration)
@@ -139,6 +140,9 @@ def _carry_lineage_intent(context: dict, parent_task: TaskRequest, role: str) ->
     """
     parent = parent_task.context if isinstance(parent_task.context, dict) else {}
     for key in _LINEAGE_INTENT_FIELDS:
+        # Fix ownership is routing intent, never proof of review/test authorship.
+        if key == "implementer_agent" and role != "implementer":
+            continue
         if key in parent:
             context.setdefault(key, parent[key])
     context.setdefault("lineage_root_task_id",
@@ -1400,6 +1404,15 @@ def _latest_lineage_implement(tasks_by_id: dict, task):
             break
         current = tasks_by_id[previous]
     return None
+
+
+def _implementation_author(queue: TaskQueue, task_id: str) -> Optional[str]:
+    """Only accept attribution matching this implementation's recorded dispatch."""
+    attempt, agent = queue.get_dispatch_attempt(task_id)
+    if not attempt or not agent.strip():
+        return None
+    attribution = queue.get_attribution(task_id) or {}
+    return agent if attribution.get("agent") == agent else None
 
 
 def _lineage_implementer(queue: TaskQueue, task, tasks_by_id: dict) -> Optional[str]:
@@ -3004,10 +3017,7 @@ def auto_enqueue_review(
                 f"from a stale local copy."
             )
 
-        # Preserve stored ownership through cascade/retry reviews. A role map
-        # describes future routing, not who performed this implementation.
-        implementer_agent = _lineage_implementer(
-            queue, impl_task, _ancestor_tasks_by_id(queue, impl_task))
+        implementer_agent = _implementation_author(queue, impl_task_id)
 
         review_context = {
             "checklist_layers": ["test_quality", "code_quality", "business_gap"],
@@ -3261,7 +3271,11 @@ def auto_enqueue_test(
         _test_repo = repo or lineage_field("repo") or (
             get_repo(cwd=repo_cwd) if repo_cwd else "") or ""
         _test_base_branch = lineage_field("base_branch")
-        implementer_agent = _lineage_implementer(queue, review_task, tasks_by_id)
+        implementation = _latest_lineage_implement(tasks_by_id, review_task)
+        implementer_agent = (
+            _implementation_author(queue, implementation.task_id)
+            if implementation else review_ctx.get("implementer_agent")
+        )
         reviewer_agent = (
             review_ctx.get("agent_override")
             or (default_agent_for_role("reviewer", pane_map) if pane_map else None)
@@ -3278,6 +3292,14 @@ def auto_enqueue_test(
         existing_test = queue.get_task(test_id)
         if existing_test:
             return test_id
+        # External approvals may bypass the dispatcher's self-review guard.
+        if implementation and not implementer_agent:
+            result = queue.get_result(implementation.task_id)
+            if result and result.status == "completed":
+                _record_successor_refused(
+                    queue, review_task_id, INDEPENDENT_REVIEW_UNAVAILABLE,
+                    f"author unproven for {implementation.task_id}", coordinator_notify_fn)
+                return None
         tester_agent = tester_agent or baseline_agent_for_role("tester")
         test_context: dict = {"prev_task_id": review_task_id}
         inherited_tier = review_ctx.get("risk_tier")
