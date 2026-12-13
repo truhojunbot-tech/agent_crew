@@ -22,7 +22,8 @@ def pending(tmp_path, monkeypatch):
     monkeypatch.setattr(pipeline, "_announce_fix_budget_exhausted", lambda **kwargs: None)
     queue = TaskQueue(str(tmp_path / "tasks.db"))
     queue.enqueue(TaskRequest(task_id="impl-591", task_type="implement",
-                              description="root", branch="feature"))
+                              description="root", branch="feature",
+                              context={"agent_override": "codex"}))
     queue.submit_result("impl-591", TaskResult(
         task_id="impl-591", status="completed", summary="done"))
     queue.enqueue(TaskRequest(task_id="review-591", task_type="review",

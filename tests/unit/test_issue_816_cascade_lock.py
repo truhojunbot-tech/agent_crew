@@ -18,7 +18,8 @@ def _parent(queue, stage):
     queue.enqueue(TaskRequest(
         task_id=task_id, task_type=task_type, description="cascade parent",
         branch="agent/816-cascade-lock", project="agent_crew",
-        context={"pr_number": PR, "repo": "owner/repo", "risk_tier": 1},
+        context={"pr_number": PR, "repo": "owner/repo", "risk_tier": 1,
+                 "implementer_agent": "codex"},
     ))
     fields = ({"verdict": "request_changes", "findings": ["fix the lock"]}
               if stage == "fix" else {"verdict": "approve"} if stage == "test" else {})

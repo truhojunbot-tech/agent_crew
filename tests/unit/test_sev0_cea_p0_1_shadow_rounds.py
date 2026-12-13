@@ -36,7 +36,8 @@ def _open(pr):
 def q(tmp_db):
     queue = TaskQueue(tmp_db)
     queue.enqueue(TaskRequest(task_id=ROOT, task_type="implement",
-                              description="the originating task", branch=BRANCH))
+                              description="the originating task", branch=BRANCH,
+                              context={"agent_override": "claude"}))
     return queue
 
 

@@ -48,7 +48,7 @@ def _implement(q, context):
     impl_id = f"impl-{uuid.uuid4().hex[:8]}"
     q.enqueue(TaskRequest(task_id=impl_id, task_type="implement",
                           description="implement", branch=BRANCH,
-                          context={"crew_run_branch": True, **context}))
+                          context={"crew_run_branch": True, "agent_override": "codex", **context}))
     q.submit_result(impl_id, TaskResult(task_id=impl_id, status="completed",
                                         summary="done", pr_number=PR))
     return impl_id

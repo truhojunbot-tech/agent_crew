@@ -32,7 +32,7 @@ def q(tmp_db):
     queue = TaskQueue(tmp_db)
     queue.enqueue(TaskRequest(task_id=ROOT, task_type="implement",
                               description="root", branch="canary-branch",
-                              context={"crew_run_branch": True}))
+                              context={"crew_run_branch": True, "agent_override": "codex"}))
     # A cap may cite only a decision published after the latest implement result.
     queue.submit_result(ROOT, TaskResult(ROOT, "completed", "root completed"))
     return queue
@@ -322,7 +322,8 @@ def test_project_pin_matches_only_its_lineage(tmp_path, monkeypatch, project, ex
     (tmp_path / project).mkdir()
     queue = TaskQueue(str(tmp_path / project / "tasks.db"))
     queue.enqueue(TaskRequest(task_id=ROOT, task_type="implement",
-                              description="root", branch="canary-branch"))
+                              description="root", branch="canary-branch",
+                              context={"agent_override": "codex"}))
     queue.submit_result(ROOT, TaskResult(ROOT, "completed", "root completed"))
     monkeypatch.setenv(CANARY_ENV, "project:agent_crew")
     monkeypatch.setenv(ROUNDS_CAP_ENV, "1")
@@ -340,7 +341,8 @@ def test_project_pin_applies_narrow_fresh_cap(tmp_path, monkeypatch):
     (tmp_path / "agent_crew").mkdir()
     queue = TaskQueue(str(tmp_path / "agent_crew" / "tasks.db"))
     queue.enqueue(TaskRequest(task_id=ROOT, task_type="implement",
-                              description="root", branch="canary-branch"))
+                              description="root", branch="canary-branch",
+                              context={"agent_override": "codex"}))
     queue.submit_result(ROOT, TaskResult(ROOT, "completed", "root completed"))
     monkeypatch.setenv(CANARY_ENV, "project:agent_crew")
     monkeypatch.setenv(ROUNDS_CAP_ENV, "1")
@@ -459,6 +461,8 @@ def test_other_lineage_uses_baseline(q, tmp_path, monkeypatch):
     monkeypatch.setenv(CANARY_ENV, ROOT)
     monkeypatch.setenv(ROUNDS_CAP_ENV, "1")
     _contract(tmp_path, monkeypatch)
+    q.enqueue(TaskRequest(task_id="unrelated", task_type="implement", description="other root",
+                          branch="canary-branch", context={"agent_override": "codex"}))
     review = _review(q, root="unrelated")
     assert _run(q, review) is not None
     assert q.get_tokenomics_shadow_receipt(ROOT)["canary_applied"] is None

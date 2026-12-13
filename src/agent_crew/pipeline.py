@@ -1404,21 +1404,31 @@ def _latest_lineage_implement(tasks_by_id: dict, task):
 
 def _lineage_implementer(queue: TaskQueue, task, tasks_by_id: dict) -> Optional[str]:
     """Resolve fix ownership from stored lineage evidence, never a role default."""
-    ctx = task.context if isinstance(task.context, dict) else {}
-    choice = ctx.get("implementer_agent")
-    if isinstance(choice, str) and choice.strip():
-        return choice.strip()
-    impl = (_latest_lineage_implement(tasks_by_id, task)
-            or _lineage_root_implement(queue, task, tasks_by_id))
-    if impl is None:
-        return None
-    impl_ctx = impl.context if isinstance(impl.context, dict) else {}
-    _, dispatched_agent = queue.get_dispatch_attempt(impl.task_id)
-    for choice in (impl_ctx.get("agent_override"), dispatched_agent,
-                   impl_ctx.get("implementer_agent")):
-        if isinstance(choice, str) and choice.strip():
-            return choice.strip()
-    return None
+    def identity(candidate):
+        ctx = candidate.context if isinstance(candidate.context, dict) else {}
+        if candidate.task_type == "implement":
+            _, dispatched_agent = queue.get_dispatch_attempt(candidate.task_id)
+            choices = (ctx.get("agent_override"), dispatched_agent,
+                       ctx.get("implementer_agent"))
+        else:
+            # A reviewer's override identifies the reviewer, never the owner.
+            choices = (ctx.get("implementer_agent"),)
+        return next((choice.strip() for choice in choices
+                     if isinstance(choice, str) and choice.strip()), None)
+
+    # A retry/fix row may predate ownership propagation. Keep walking past
+    # unattributed rows instead of letting the nearest implement hide its root.
+    current, seen = task, set()
+    while current is not None and current.task_id not in seen:
+        seen.add(current.task_id)
+        choice = identity(current)
+        if choice is not None:
+            return choice
+        ctx = current.context if isinstance(current.context, dict) else {}
+        previous = ctx.get("prev_task_id")
+        current = tasks_by_id.get(previous) if isinstance(previous, str) else None
+    root = _lineage_root_implement(queue, task, tasks_by_id)
+    return identity(root) if root is not None and root.task_id not in seen else None
 
 
 def _inherit_root_risk(tasks_by_id: dict, parent_task, context: dict) -> None:
@@ -2994,15 +3004,10 @@ def auto_enqueue_review(
                 f"from a stale local copy."
             )
 
-        # Identify which agent actually implemented this task. Prefer the
-        # explicit override (set by upstream fallback), else fall back to
-        # the role's default mapping. Recorded so the rate-limit fallback
-        # handler can skip it during reviewer selection (#117 — self-review
-        # prevention).
-        implementer_agent = (
-            impl_ctx.get("agent_override")
-            or (default_agent_for_role("implementer", pane_map) if pane_map else None)
-        )
+        # Preserve stored ownership through cascade/retry reviews. A role map
+        # describes future routing, not who performed this implementation.
+        implementer_agent = _lineage_implementer(
+            queue, impl_task, _ancestor_tasks_by_id(queue, impl_task))
 
         review_context = {
             "checklist_layers": ["test_quality", "code_quality", "business_gap"],

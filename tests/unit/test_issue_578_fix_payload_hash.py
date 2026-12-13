@@ -36,7 +36,7 @@ def test_auto_fix_stored_row_matches_signed_broker_payload(tmp_db, monkeypatch):
     key = Ed25519PrivateKey.generate()
     queue.enqueue(TaskRequest(
         "risk-root", "implement", "implement feature", branch="feature/risk",
-        context={"risk_tier": 1, "risk_declaration": {
+        context={"agent_override": "codex", "risk_tier": 1, "risk_declaration": {
             "safety_or_live_change": False,
             "broad_architecture_change": False,
             "bounded_routine_fix": True,

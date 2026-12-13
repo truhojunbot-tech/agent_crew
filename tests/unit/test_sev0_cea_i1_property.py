@@ -432,7 +432,8 @@ def _drive_r3(kind, db, live, monkeypatch):
         auto_enqueue_test(TaskQueue(db), "rev-p", pr_state_fn=lambda *a, **k: "OPEN")
     elif kind == "cascade_fix":
         from agent_crew.pipeline import auto_enqueue_fix
-        seed_finished_parent(db, live, task("rev-p", task_type="review", branch="feat/x"),
+        seed_finished_parent(db, live, task("rev-p", task_type="review", branch="feat/x",
+                                          context={"implementer_agent": "codex"}),
                              verdict="request_changes", findings=["P1: flag is ignored"])
         auto_enqueue_fix(TaskQueue(db), "rev-p", pr_state_fn=lambda *a, **k: "OPEN",
                          comment_fn=lambda *a, **k: None, suppress_side_effects=True)

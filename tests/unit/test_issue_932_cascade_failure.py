@@ -38,7 +38,7 @@ def test_enqueue_exception_records_typed_reason_and_one_notice(tmp_db, monkeypat
             queue, task.task_id, coordinator_notify_fn=notify)
     else:
         task = TaskRequest(task_id="review-932", task_type="review",
-                           description="review", branch="agent/932", context={})
+                           description="review", branch="agent/932", context={"implementer_agent": "codex"})
         result = TaskResult(task_id=task.task_id, status="completed",
                             summary="reviewed", verdict=(
                                 "request_changes" if step == "fix" else "approve"),

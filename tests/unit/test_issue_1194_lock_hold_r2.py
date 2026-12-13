@@ -407,7 +407,7 @@ def test_review_result_cascade_runs_no_network_inside_a_write(tmp_db, trace, mon
                            context={'repo': REPO, 'issue': 1194, 'pr_number': 241,
                                     'risk_tier': 1, **context})
 
-    q.enqueue(plain('root', 'implement'))
+    q.enqueue(plain('root', 'implement', agent_override='codex'))
     finish(q, 'root')
     q.enqueue(plain('review', 'review', prev_task_id='root', reviewed_sha=SHA))
     finish(q, 'review', 'request_changes')

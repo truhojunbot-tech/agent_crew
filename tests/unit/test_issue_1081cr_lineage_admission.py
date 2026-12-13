@@ -26,6 +26,8 @@ def q(tmp_db, monkeypatch):
 
 
 def task(name, kind='implement', **context):
+    if kind == 'implement':
+        context = {'agent_override': 'codex', **context}
     return TaskRequest(task_id=name, task_type=kind, description='bounded queue fix',
                        project='agent_crew', branch='agent/1081cr-test',
                        context={**BASE, **context})

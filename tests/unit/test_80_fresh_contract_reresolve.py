@@ -24,7 +24,8 @@ def pending(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENT_CREW_TOKENOMICS_POLICY_PATH", str(policy))
     queue = TaskQueue(str(tmp_path / "tasks.db"))
     queue.enqueue(TaskRequest(task_id="impl-reresolve", task_type="implement",
-                              description="root", branch="feature"))
+                              description="root", branch="feature",
+                              context={"agent_override": "codex"}))
     queue.submit_result("impl-reresolve", TaskResult(
         task_id="impl-reresolve", status="completed", summary="done"))
     queue.enqueue(TaskRequest(task_id="review-reresolve", task_type="review",

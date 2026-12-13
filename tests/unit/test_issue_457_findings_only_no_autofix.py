@@ -36,7 +36,7 @@ def q(tmp_db, monkeypatch):
 
 def _review(q, *, branch=FEATURE, context=None, pr_number=None):
     review_id = f"review-{uuid.uuid4().hex[:8]}"
-    ctx = dict(context or {})
+    ctx = {"implementer_agent": "codex", **(context or {})}
     if pr_number is not None:
         ctx["pr_number"] = pr_number
     q.enqueue(TaskRequest(task_id=review_id, task_type="review",
