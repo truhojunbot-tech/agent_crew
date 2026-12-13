@@ -9408,20 +9408,35 @@ class TaskQueue:
         """Select newest rows first, then sort only projected values for display."""
         if limit is not None and limit < 1:
             raise ValueError("limit must be positive")
-        sql = "SELECT * FROM tasks WHERE quarantine_field=''"
-        params = []
-        if status:
-            sql += " AND status = ?"
-            params.append(status)
-        if limit is not None:
-            sql += " ORDER BY rowid DESC LIMIT ?"
-            params.append(limit)
         conn = self._connect()
         try:
+            # Constant SQL per branch: the #1081 guard treats non-literal
+            # execute() SQL as a possible tasks.status writer.
+            if status and limit is not None:
+                cursor = conn.execute(
+                    "SELECT * FROM tasks WHERE quarantine_field='' AND status = ? "
+                    "ORDER BY rowid DESC LIMIT ?",
+                    (status, limit),
+                )
+            elif status:
+                cursor = conn.execute(
+                    "SELECT * FROM tasks WHERE quarantine_field='' AND status = ?",
+                    (status,),
+                )
+            elif limit is not None:
+                cursor = conn.execute(
+                    "SELECT * FROM tasks WHERE quarantine_field='' "
+                    "ORDER BY rowid DESC LIMIT ?",
+                    (limit,),
+                )
+            else:
+                cursor = conn.execute(
+                    "SELECT * FROM tasks WHERE quarantine_field=''"
+                )
             # Sorting SELECT * in SQLite spools the full payload before projection.
             rows = [
                 (row["priority"], row["created_at"], project_row(self._task_from_row(row)))
-                for row in conn.execute(sql, params)
+                for row in cursor
             ]
         finally:
             conn.close()
