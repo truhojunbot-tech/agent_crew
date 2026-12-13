@@ -16,7 +16,7 @@ import time
 import uuid
 from dataclasses import dataclass, field as dataclass_field, replace
 from datetime import datetime, timezone
-from typing import Callable, List, Mapping, Optional, Sequence
+from typing import Callable, List, Mapping, Optional, Sequence, TypeVar
 
 from agent_crew.anomaly import _extract_repo_from_url, auto_detect_expected_repos
 from agent_crew.cea import adapters as _cea_adapters
@@ -1581,6 +1581,9 @@ class _AdmissionSnapshot:
     def unchanged(self, conn) -> bool:
         return (self.data_version is not None
                 and conn.execute("PRAGMA data_version").fetchone()[0] == self.data_version)
+
+
+_TaskView = TypeVar('_TaskView')
 
 
 class TaskQueue:
@@ -9396,35 +9399,49 @@ class TaskQueue:
             conn.close()
 
     def list_tasks(self, status: str = "", limit: Optional[int] = None) -> List[TaskRequest]:
+        return self.list_task_views(lambda task: task, status=status, limit=limit)
+
+    def list_task_views(
+        self, project_row: Callable[[TaskRequest], _TaskView], *,
+        status: str = "", limit: Optional[int] = None,
+    ) -> List[_TaskView]:
+        """Select newest rows first, then sort only projected values for display."""
         if limit is not None and limit < 1:
             raise ValueError("limit must be positive")
         conn = self._connect()
         try:
-            if limit is not None and status:
-                rows = conn.execute(
-                    "SELECT * FROM (SELECT * FROM tasks WHERE status = ? AND quarantine_field='' "
-                    "ORDER BY rowid DESC LIMIT ?) "
-                    "ORDER BY priority ASC, created_at ASC",
+            # Constant SQL per branch: the #1081 guard treats non-literal
+            # execute() SQL as a possible tasks.status writer.
+            if status and limit is not None:
+                cursor = conn.execute(
+                    "SELECT * FROM tasks WHERE quarantine_field='' AND status = ? "
+                    "ORDER BY rowid DESC LIMIT ?",
                     (status, limit),
-                ).fetchall()
-            elif limit is not None:
-                rows = conn.execute(
-                    "SELECT * FROM (SELECT * FROM tasks WHERE quarantine_field='' ORDER BY rowid DESC LIMIT ?) "
-                    "ORDER BY priority ASC, created_at ASC",
-                    (limit,),
-                ).fetchall()
+                )
             elif status:
-                rows = conn.execute(
-                    "SELECT * FROM tasks WHERE status = ? AND quarantine_field='' ORDER BY priority ASC, created_at ASC",
+                cursor = conn.execute(
+                    "SELECT * FROM tasks WHERE quarantine_field='' AND status = ?",
                     (status,),
-                ).fetchall()
+                )
+            elif limit is not None:
+                cursor = conn.execute(
+                    "SELECT * FROM tasks WHERE quarantine_field='' "
+                    "ORDER BY rowid DESC LIMIT ?",
+                    (limit,),
+                )
             else:
-                rows = conn.execute(
-                    "SELECT * FROM tasks WHERE quarantine_field='' ORDER BY priority ASC, created_at ASC"
-                ).fetchall()
-            return [self._task_from_row(r) for r in rows]
+                cursor = conn.execute(
+                    "SELECT * FROM tasks WHERE quarantine_field=''"
+                )
+            # Sorting SELECT * in SQLite spools the full payload before projection.
+            rows = [
+                (row["priority"], row["created_at"], project_row(self._task_from_row(row)))
+                for row in cursor
+            ]
         finally:
             conn.close()
+        rows.sort(key=lambda item: item[:2])
+        return [item[2] for item in rows]
 
     def list_tasks_for_lineage(self, root_task_id: str) -> List[TaskRequest]:
         """Read a lineage without decoding unrelated historical task rows."""
