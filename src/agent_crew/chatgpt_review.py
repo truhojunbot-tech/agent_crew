@@ -90,6 +90,9 @@ _DISPOSITION_HEADER_RE = re.compile(
     r"\[CHATGPT\]\[DUPLICATE_REQUEST_DISPOSITION\] task=(\S+) sha=(\S+)")
 _DUPLICATE_OF_RE = re.compile(r"DUPLICATE_OF task=([A-Za-z0-9][A-Za-z0-9_.:/-]*)")
 SIBLING_ADOPTED_EVENT = "sibling_reply_adopted"
+#: Rev3 L2: the dispatch snapshot a reply was accepted against, recorded at the
+#: result boundary (defined with the gate that consumes it).
+from agent_crew.lineage_human_gate import REVIEW_REPLY_ACCEPTED_EVENT  # noqa: E402
 
 
 def _positive_env(name: str, default: float) -> float:
@@ -1027,6 +1030,14 @@ def _complete_with_reply(
                     f"result handler raised {type(exc).__name__} ({link})"), ""
     if isinstance(acknowledgement, dict) and acknowledgement.get("held"):
         return None, f"result held: {acknowledgement['held']}"
+    # Rev3 L2: the artifact the result was accepted for is recorded where no
+    # context patch can reach it. The lineage gate reads this event, not the
+    # mutable ``reviewed_*`` metadata below, when a design review is cited as
+    # corrective authority (c7666587583 #1).
+    retry_on_sqlite_lock(
+        queue.record_exec_event, task.task_id, REVIEW_REPLY_ACCEPTED_EVENT, at=now,
+        artifact=snapshot, sha=sha, pr_number=pr_number, verdict=result.verdict,
+        reply_comment_id=row["id"], reply_url=row.get("html_url") or "")
     patch = {"reviewed_artifact_kind": snapshot["kind"],
              "reviewed_design_binding": snapshot["scope"].get("design_binding"),
              "chatgpt_reply_comment_id": row["id"], "chatgpt_reply_url": row.get("html_url") or "",

@@ -3309,7 +3309,8 @@ class TaskQueue:
         """
         from agent_crew.lineage_human_gate import (
             active_implement_sibling, admit_lineage_extra_round,
-            admit_superseding_root, refresh_project_rows, _intent_lineage,
+            admit_superseding_root, declared_supersession_roots,
+            refresh_project_rows, _intent_lineage,
         )
         pr_number = (_normalize_pr_number(task.pr_number)
                      or _normalize_pr_number(context.get("pr_number")))
@@ -3317,23 +3318,26 @@ class TaskQueue:
         # lineage gate otherwise reads for itself, only if it gets that far.
         parsed = (refresh_project_rows(conn, scope, previous)
                   if task.project == scope else None)
-        # Resolve declared supersession through its existing RCA proof first.
-        # This is inherited cap history, never positive root independence.
-        inherit = admit_superseding_root(
-            conn, project=scope, description=task.description,
-            task_context=context, task_id=task.task_id, parsed=parsed)
         original_root = context.get("lineage_root_task_id")
+        # A declared supersession reaches the lineage it names; the RCA behind
+        # it is judged by admit_superseding_root after the lineage gate, so a
+        # dangling explicit edge is refused as such first (#1216).
         context = _intent_lineage(
             conn, parsed or [], project=scope, context=context,
             task_id=task.task_id, pr=pr_number, work_intent=work_intent,
             admitted_receipt=admitted_receipt, verify_receipt=self.cea_engine(scope).verify,
-            inherited_roots=((inherit or {}).get("cap_inherited_from") or {}).get("root_task_ids", []))
+            inherited_roots=declared_supersession_roots(parsed or [], task.description, context))
         grant = admit_lineage_extra_round(
             conn, project=scope, pr_number=pr_number,
             issue_number=context.get("issue", context.get("issue_number")),
             task_context=context, task_id=task.task_id,
             verified_owner=verified_owner, parsed=parsed, record=False,
             comment_records=comment_records)
+        # Declared supersession needs the same RCA record and inherits that
+        # lineage's cap history. Inherited history, never root independence.
+        inherit = admit_superseding_root(
+            conn, project=scope, description=task.description,
+            task_context=context, task_id=task.task_id, parsed=parsed)
         survivor = active_implement_sibling(
             conn, project=task.project, pr_number=pr_number,
             task_context=context, task_id=task.task_id,

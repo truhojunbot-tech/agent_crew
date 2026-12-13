@@ -103,8 +103,13 @@ def test_superseding_root_without_rca_is_refused(q, declaration):
 
 
 def test_absent_links_without_admitted_scope_cannot_establish_independence(q):
+    """Rev3 L1 (d): the spent lineage is an admitted intent; a root with no
+    intent of its own cannot be resolved against it and is never silently new."""
+    from tests.unit.test_issue_1216_rev3 import intent
     spend_fix_rounds(q)
-    denied(q, root('plain', 'same issue, independent work'), 'UNKNOWN_LINEAGE')
+    intent(q, 'spent-lineage', ['root'])
+    denied(q, root('plain', 'same issue, independent work'),
+           'UNKNOWN_LINEAGE:work_intent_unresolved')
 
 
 def test_superseding_root_with_rca_inherits_the_spent_fix_rounds(q):
@@ -559,24 +564,54 @@ def test_inherited_corrective_round_is_spent_for_the_superseding_root(q):
            'corrective_rounds_exhausted')
 
 
-def test_design_review_ref_must_resolve_to_an_approved_review(q):
+def test_design_review_ref_must_resolve_to_an_approved_review(q, monkeypatch):
+    """A DESIGN corrective round cites a real accepted design request.
+
+    The positive control is the real rev3 design request c7663125740 and the
+    real ChatGPT approval c7663413239 on agent_crew#1216 (verbatim fixture);
+    the reader is pointed at that thread the way production reads it.
+    """
+    from agent_crew import chatgpt_review as chatgpt
+    from tests.unit import issue_1216_records as rec
     two_rounds_spent(q)
     escalation = {'claude': 'claude-fable-5-1'}
-    # A real approved review of the design, on its own PR, in this project.
+    rows = rec.thread(rec.REV3)
+    monkeypatch.setattr(chatgpt.GhClient, '_api', lambda *a: rec.api_artifact(rec.REV3))
+    monkeypatch.setattr(chatgpt.GhClient, 'comments', lambda *a: rows)
+    binding = rec.binding(rows, rec.REV3[3])
+    bad = {
+        'c7663413239000': 'design_review_unresolved',           # nothing recorded
+        f'https://github.com/{REPO}/issues/1216#issuecomment-{rec.REV1_RC[4]}':
+            'design_review_unresolved',                         # real request_changes, other artifact
+        'review3': 'design_review_unresolved',                  # a stored PR review is not this comment
+    }
+    for ref, reason in bad.items():
+        denied(q, corrective(rca={'category': 'DESIGN', 'design_binding': binding,
+                                  'design_review_ref': ref},
+                             model_escalation=escalation), f'corrective_round:{reason}')
+    good = {'category': 'DESIGN', 'design_binding': binding,
+            'design_review_ref': f'https://github.com/{REPO}/issues/1216#issuecomment-{rec.REV3[4]}'}
+    assert q.enqueue(corrective(rca=good, model_escalation=escalation)) == 'corr'
+
+
+def test_pr_review_patched_into_a_design_approval_is_refused(q):
+    """The former positive control (c7666587583 #1): a generic approved PR
+    review whose context is patched into the approved-design shape after the
+    fact was never dispatched with, nor accepted for, a design artifact."""
+    two_rounds_spent(q)
+    escalation = {'claude': 'claude-fable-5-1'}
     q.enqueue(task('design-root', pr_number=2000))
     review_of(q, 'design-root', 'design-review', 2000, verdict='approve')
     binding = {'kind': 'pr', 'pr_number': 2000, 'head_sha': 'a' * 40,
                'artifact_path': 'docs/design/1126-fix-chain-admission-on-a01.md'}
     q.patch_context('design-review', {'chatgpt_reply_comment_id': 7642563235,
         'artifact_kind': 'design', 'design_binding': binding, 'reviewed_sha': 'a' * 40})
-    bad = {
-        f'https://github.com/{REPO}/issues/44#issuecomment-7642563235000': 'design_review_unresolved',
-        'review3': 'design_review_not_approved',       # request_changes
-        'c7642563235000': 'design_review_unresolved',
-    }
-    for ref, reason in bad.items():
-        denied(q, corrective(rca={'category': 'DESIGN', 'design_review_ref': ref},
-                             model_escalation=escalation), f'corrective_round:{reason}')
-    good = {'category': 'DESIGN', 'design_binding': binding,
-            'design_review_ref': f'https://github.com/{REPO}/issues/44#issuecomment-7642563235'}
-    assert q.enqueue(corrective(rca=good, model_escalation=escalation)) == 'corr'
+    assert q.get_task('design-review').verdict == 'approve'
+    for ref in ('design-review', 'a' * 40,
+                f'https://github.com/{REPO}/issues/44#issuecomment-7642563235'):
+        denied(q, corrective(rca={'category': 'DESIGN', 'design_binding': binding,
+                                  'design_review_ref': ref}, model_escalation=escalation),
+               'corrective_round:design_review_unresolved')
+    denied(q, corrective(rca={'category': 'DESIGN', 'design_review_ref': 'review3'},
+                         model_escalation=escalation),
+           'corrective_round:design_review_not_approved')

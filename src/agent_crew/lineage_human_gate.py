@@ -487,6 +487,36 @@ def resolve_lineage_roots(parsed, by_id, pr_numbers, root_task_ids):
     return roots, unresolved
 
 
+def declared_supersession_roots(parsed, description, context):
+    """Lineage roots a request *declares* it supersedes, as stored rows resolve them.
+
+    Read from the declaration only (``supersedes``, the title/body markers,
+    the RCA's own link); nothing about the RCA is judged here. That is
+    :func:`admit_superseding_root`, which runs after the lineage gate so a
+    dangling explicit edge is still refused as ``unresolved_lineage_reference``
+    before the supersession record is (``test_successor_shortcut_needs_a_stored_predecessor``).
+    :func:`_intent_lineage` uses these roots only to recognise that the request
+    reaches the failed lineage it says it replaces; an unresolved declaration
+    resolves to nothing and the superseding gate reports it afterwards.
+    """
+    context = context if isinstance(context, dict) else {}
+    prs, roots, error = superseded_targets(description, context)
+    if error:
+        return set()
+    rca = context.get("failure_rca")
+    if isinstance(rca, dict):
+        if type(rca.get("superseded_pr")) is int and rca["superseded_pr"] > 0:
+            prs.add(rca["superseded_pr"])
+        link = rca.get("lineage_root_task_id")
+        if isinstance(link, str) and link.strip():
+            roots.add(link.strip())
+    if not prs and not roots:
+        return set()
+    by_id = {row["task_id"]: (row, ctx) for row, ctx, *_ in parsed}
+    found, _ = resolve_lineage_roots(parsed, by_id, prs, roots)
+    return found
+
+
 def superseded_cap_history(conn, parsed, by_id, roots, *, pr_numbers=()):
     """Cap history of the lineages under ``roots`` (#1216): ``(history, members)``.
 
@@ -685,12 +715,73 @@ def read_comment_design_records(context):
         return None
 
 
+#: Written by ``chatgpt_review._complete_with_reply`` once the result handler
+#: accepted a reply: the dispatch snapshot that was equal at that boundary, the
+#: reply and the verdict. Append-only (``task_exec_events``); a context patch
+#: cannot produce it, so a design review grants only through it (c7666587583 #1).
+REVIEW_REPLY_ACCEPTED_EVENT = "chatgpt_reply_accepted"
+
+_REVIEW_HEADER_PREFIX = "[CHATGPT][INDEPENDENT-REVIEW]"
+#: ``request/artifact=c<id>`` + optional sub-artifact selector (``#L1``, ``/L1``,
+#: ``§2``...) + optional ``(<created_at>[, ...])`` revision stamp, as ChatGPT
+#: writes it: ``request/artifact=c7663125740 (2026-12-13T00:50:24Z, unedited at read)``.
+_ARTIFACT_BINDING_RE = re.compile(r"request/artifact=c?(\d+)([^\s;()]*)(?:\s*\(([^)]*)\))?", re.I)
+_VERDICT_LINE_RE = re.compile(r"^\s*verdict\s*:(.*)$", re.I)
+#: A producer's header-line disposition of an artifact it names on that same
+#: line: ``[ALFRED] Withdrawn: the named exception c7654173347 / ...`` and
+#: ``[ALFRED] Design revision 3 of c7655572285. ...`` are the real forms.
+_HEADER_DISPOSITION_RE = re.compile(r"(?i)\b(withdraw(?:n|s|al)?|revision\s+\d+\s+of|supersedes)\b")
+
+
+def _review_reply(body, artifact_id):
+    """Parse one comment as a ``[CHATGPT][INDEPENDENT-REVIEW]`` reply.
+
+    ``None`` when the comment is not such a reply or is not bound to
+    ``artifact_id``; otherwise ``(whole, stamp, verdict)``: whether the binding
+    names the whole artifact (no sub-artifact selector), the revision stamp the
+    header quotes (``""`` when none), and the verdict line's value lower-cased
+    (``None`` unless exactly one ``verdict:`` line follows the header).
+
+    Only these two structured lines carry a disposition. Prose in the reply is
+    the reviewer's commentary and is never parsed: the real rev3 approval
+    c7663413239 says "partial approval cannot grant" in its text and is an
+    unqualified approval of its whole artifact.
+    """
+    lines = str(body or "").strip().splitlines()
+    first = lines[0].strip() if lines else ""
+    if not first.startswith(_REVIEW_HEADER_PREFIX):
+        return None
+    bindings = _ARTIFACT_BINDING_RE.findall(first)
+    if len(bindings) != 1 or bindings[0][0] != artifact_id:
+        return None
+    _, selector, stamp = bindings[0]
+    verdicts = [match.group(1).strip().lower()
+                for line in lines[1:] if (match := _VERDICT_LINE_RE.match(line))]
+    return selector == "", (stamp.split(",")[0].strip() if stamp else ""), (
+        verdicts[0] if len(verdicts) == 1 else None)
+
+
 def _comment_design_state(ref, binding, *, repo, issue, comment_records=None):
     """Resolve an immutable comment artifact and its reply on the same thread.
 
     A comment's scope is its complete body, identified by its content digest.
     Neither an excerpt nor a caller's summary can stand in for that artifact.
     No login distinction is possible on the shared ChatGPT/bot account.
+
+    Acceptance is decided from structured dispositions only (rev3 L2):
+
+    - the reply's header binds exactly this artifact id, as a whole (a
+      sub-artifact selector is a partial approval), and any revision stamp it
+      quotes is the artifact's own ``created_at``;
+    - its single ``verdict:`` line is exactly ``approve`` -- a qualified value
+      (``approve (partial)``, ``approve L1 only``) authorizes nothing;
+    - no later comment on the thread disposes of the request: a later
+      ``[CHATGPT][INDEPENDENT-REVIEW]`` reply bound to the same artifact that is
+      not itself a whole, exact approval, or a producer header line that
+      withdraws, revises or supersedes the artifact it names there.
+
+    A later comment that merely mentions the artifact id, or uses the word
+    "supersede" in its body, is a reference, not a disposition.
     """
     import hashlib
     artifact_id = _comment_id(binding.get('comment_id'))
@@ -712,38 +803,61 @@ def _comment_design_state(ref, binding, *, repo, issue, comment_records=None):
             or binding.get('revision') != hashlib.sha256(body.encode()).hexdigest()
             or not re.search(r'(?i)(requesting|request).*ChatGPT.*review', body)):
         return None
-    header = re.compile(
-        r'^\[CHATGPT\]\[INDEPENDENT-REVIEW\].*\brequest/artifact=c?'
-        + re.escape(artifact_id) + r'(?!\d)', re.I)
-    if not header.search(str(reply.get('body', '')).split('\n')[0]):
+    disposition = _review_reply(reply.get('body'), artifact_id)
+    if disposition is None:
         return None
-    verdict = re.compile(r'^verdict:\s*(approve|request_changes)\s*$', re.I | re.M)
-    matches = verdict.findall(reply.get('body', ''))
-    if [value.lower() for value in matches] != ['approve']:
+    whole, stamp, verdict = disposition
+    if not whole or (stamp and stamp != artifact['created_at']) or verdict != 'approve':
         return None
-    reply_scope = reply.get('body', '').partition('\n')[2]
-    if re.search(r'(?i)\b(partial(?:ly)?|except|excluding)\b|\bonly\s+(the|for|scope)\b',
-                 reply_scope):
-        return None  # An explicitly qualified approval is not an exact grant.
-    # A later disposition on this request invalidates the old grant. Do not
-    # silently retain credit after a contradiction or a superseding artifact.
+    mention = re.compile(r'\bc?' + re.escape(artifact_id) + r'(?!\d)')
     for row in comments:
-        if not isinstance(row.get('id'), int) or row['id'] <= int(reply_id):
+        if (not isinstance(row, dict) or not isinstance(row.get('id'), int)
+                or row['id'] <= int(reply_id)):
             continue
-        text = str(row.get('body') or '')
-        if (header.search(text.split('\n')[0])
-                or (re.search(r'(?i)\b(supersed\w*|withdraw\w*|revoke\w*|request_changes)\b', text)
-                    and re.search(r'\bc?' + re.escape(artifact_id) + r'\b', text))):
-            return None
+        later = _review_reply(row.get('body'), artifact_id)
+        if later is not None:
+            whole, stamp, verdict = later
+            if not whole or (stamp and stamp != artifact['created_at']) or verdict != 'approve':
+                return None  # a later disposition of this request contradicts or narrows it
+            continue
+        header = str(row.get('body') or '').strip().split('\n')[0]
+        if _HEADER_DISPOSITION_RE.search(header) and mention.search(header):
+            return None  # the producer withdrew, revised or superseded the artifact
     return 'approve'
 
 
-def _review_state(parsed, ref, *, issue, repo, binding=None, comment_records=None):
+def _accepted_review_replies(conn, task_id):
+    """The acceptance events a review row recorded, oldest first; ``[]`` without ``conn``."""
+    if conn is None:
+        return []
+    out = []
+    for event in conn.execute(
+            "SELECT fields FROM task_exec_events WHERE task_id=? AND event=? ORDER BY event_id",
+            (task_id, REVIEW_REPLY_ACCEPTED_EVENT)):
+        try:
+            fields = json.loads(event["fields"])
+        except (TypeError, ValueError):
+            continue
+        if isinstance(fields, dict):
+            out.append(fields)
+    return out
+
+
+def _review_state(parsed, ref, *, issue, repo, binding=None, comment_records=None, conn=None):
     """Verdict of the stored review ``ref`` names, or ``None`` when none does.
 
     The reference is a review task id, the head it reviewed, or a comment id
     persisted on it. A review of another issue or repo is not the same design:
     it resolves to nothing.
+
+    A PR design review grants corrective authority only through the artifact
+    it was dispatched with: the ``chatgpt_request_artifact`` snapshot taken at
+    request dispatch must still be the artifact the reply was accepted for at
+    the result boundary (:data:`REVIEW_REPLY_ACCEPTED_EVENT`), and that
+    artifact must be the design ``binding`` names. A review with no snapshot,
+    no acceptance event, or context patched afterwards grants nothing
+    (c7666587583 #1): ``artifact_kind`` / ``reviewed_sha`` / ``design_binding``
+    in a row's context are mutable metadata, not acceptance evidence.
     """
     if isinstance(binding, dict) and binding.get("kind") == "comment":
         return _comment_design_state(ref, binding, repo=repo, issue=issue,
@@ -773,24 +887,33 @@ def _review_state(parsed, ref, *, issue, repo, binding=None, comment_records=Non
         # Approval is of an exact artifact revision, never an implementation
         # review merely sharing an issue number. Comment amendments bind their
         # revision and scope explicitly instead of pretending to be a PR head.
-        if (not isinstance(binding, dict)
-                or ctx.get("reviewed_artifact_kind", ctx.get("artifact_kind")) != "design"
-                or ctx.get("repo") != repo or row_issue != issue):
-            return None
-        snapshot = ctx.get("chatgpt_request_artifact")
-        if snapshot is not None and (
-                snapshot.get("kind") != "design"
-                or snapshot.get("scope", {}).get("design_binding") != binding):
-            return None
-        head = binding.get("head_sha")
-        if (binding.get("kind") != "pr" or type(binding.get("pr_number")) is not int
+        head = binding.get("head_sha") if isinstance(binding, dict) else None
+        if (not isinstance(binding, dict) or binding.get("kind") != "pr"
+                or type(binding.get("pr_number")) is not int
                 or not isinstance(head, str) or not _SHA_RE.fullmatch(head)
                 or not binding.get("artifact_path")
-                or row["pr_number"] != binding["pr_number"]
-                or ctx.get("reviewed_sha") != head
-                or ctx.get("design_binding") != binding):
+                or row["pr_number"] != binding["pr_number"]):
             return None
-        return "approve"
+        dispatched = ctx.get("chatgpt_request_artifact")
+        if not isinstance(dispatched, dict):
+            return None  # never dispatched with an artifact: nothing to have accepted
+        for fields in _accepted_review_replies(conn, row["task_id"]):
+            artifact = fields.get("artifact")
+            if (fields.get("verdict") != "approve" or not isinstance(artifact, dict)
+                    or artifact != dispatched or artifact.get("kind") != "design"
+                    or artifact.get("sha") != head
+                    or artifact.get("pr_number") != binding["pr_number"]
+                    or (comment is not None and str(fields.get("reply_comment_id")) != comment)):
+                continue
+            scope = artifact.get("scope") if isinstance(artifact.get("scope"), dict) else {}
+            scope_issue = scope.get("issue")
+            if scope_issue is None:
+                scope_issue = scope.get("issue_number")  # snapshot keys exist with None
+            if (scope.get("design_binding") != binding or scope.get("repo") != repo
+                    or scope_issue != issue):
+                continue
+            return "approve"
+        return None
     return None
 
 
@@ -871,7 +994,8 @@ def admit_superseding_root(conn, *, project, description, task_context, task_id,
     return {"cap_inherited_from": history}
 
 
-def _corrective_round_refusal(context, rca, *, parsed, issue, repo, comment_records=None):
+def _corrective_round_refusal(context, rca, *, parsed, issue, repo, comment_records=None,
+                              conn=None):
     """#1216 §5: what a corrective admission past an exhausted cap must carry.
 
     A DESIGN correction needs an *approved* design review before any code
@@ -894,7 +1018,8 @@ def _corrective_round_refusal(context, rca, *, parsed, issue, repo, comment_reco
         if not isinstance(ref, str) or not ref.strip():
             return "corrective_round:design_review_required"
         state = _review_state(parsed, ref.strip(), issue=issue, repo=repo,
-                              binding=rca.get("design_binding"), comment_records=comment_records)
+                              binding=rca.get("design_binding"), comment_records=comment_records,
+                              conn=conn)
         if state is None:
             return "corrective_round:design_review_unresolved"
         if state != "approve":
@@ -956,13 +1081,80 @@ def _legacy_lineage_end_refusal(conn, row, context):
     return False
 
 
-def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=None, admitted_receipt=None, verify_receipt=None,
-                    inherited_roots=()):
-    """Resolve the admitted operation's bound component before considering roots.
+#: Anchors that name a revision or the row itself, not what the work touches:
+#: ``commit:<sha>`` / ``config:fix_round.N`` distinguish review rounds of one
+#: PR, ``task://<id>`` is the fallback for a task that declared no target at
+#: all. None of them is evidence that two operations work on different things.
+_NON_SCOPE_ANCHOR_PREFIXES = ("commit:", "config:", "task:")
 
-    Scope comes from the admitted receipt's matched authority capability, never
-    the request's branch, free text, or scope anchors. Legacy/missing evidence
-    cannot establish positive independence from a failed correction.
+
+def _receipt_scope(receipt, verify_receipt):
+    """The target scope an admitted authority receipt records, or ``None``.
+
+    The engine derives ``provenance.intent_identity.target`` from what the task
+    declared (``scope_anchors``, declared paths, the PR) and canonicalises it
+    before the receipt is issued; it is the admitted operation's recorded
+    scope, not a label the caller chose at enqueue. ``matched_capability`` is
+    *not* read: two valid capabilities for one correction are two authority
+    labels, not two work scopes (c7666587583 #3).
+
+    A signed receipt that does not verify is not the engine's record. An
+    unsigned one (CEA off) is still the row's admitted receipt.
+    """
+    if not isinstance(receipt, dict) or receipt.get("decision") not in ("ALLOW", "REVIEW"):
+        return None
+    signature = receipt.get("signature") or {}
+    if (signature.get("status") == "VERIFIED"
+            and (verify_receipt is None or not verify_receipt(receipt))):
+        return None
+    identity = (receipt.get("provenance") or {}).get("intent_identity") or {}
+    target = identity.get("target") if isinstance(identity, dict) else None
+    if not isinstance(target, dict):
+        return None
+    anchors, repo = target.get("scope_anchors"), target.get("repo")
+    if not isinstance(anchors, (list, tuple)) or not isinstance(repo, str) or not repo:
+        return None
+    return {(repo, anchor) for anchor in anchors
+            if isinstance(anchor, str) and anchor
+            and not anchor.lower().startswith(_NON_SCOPE_ANCHOR_PREFIXES)}
+
+
+def _stored_receipt(conn, receipt_id):
+    if receipt_id is None:
+        return None
+    row = conn.execute(
+        "SELECT receipt_json FROM authorization_receipts WHERE receipt_id=? "
+        "ORDER BY seq LIMIT 1", (receipt_id,)).fetchone()
+    if row is None:
+        return None
+    try:
+        return json.loads(row["receipt_json"])
+    except (TypeError, ValueError):
+        return None
+
+
+def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=None,
+                    admitted_receipt=None, verify_receipt=None, inherited_roots=()):
+    """Resolve the admitted operation's lineage before the cap gate runs (rev3 L1).
+
+    Independence from a failed or exhausted correction is resolved from the
+    admitted authority -- the ``work_intents`` row the request is bound to and
+    the target scope its receipts record -- never from the ids the caller
+    carries (``prev_task_id``, ``pr_number``, branch):
+
+    - bound to the same intent as a failed correction (also through
+      ``_bind_work_intent_on`` with every optional link omitted): the existing
+      lineage, its cap history applies -- (a), (b);
+    - a different intent whose recorded scope is disjoint from the failed
+      correction's recorded scope: an independent root -- (c);
+    - an intent that cannot establish both, or no intent where the failed
+      correction has one: ``UNKNOWN_LINEAGE`` -- (d). Never silently a root.
+
+    Where neither side carries an admitted intent there is no intent authority
+    to resolve against; the stored-edge and PR-component rules of
+    :func:`admit_lineage_extra_round` decide, as they did before work intents
+    existed. That keeps an issue number from being a lineage and roots from
+    being banned wholesale, both of which rev3 forbids.
     """
     by_id = {row['task_id']: (row, ctx) for row, ctx, *_ in parsed}
     intents = [dict(row) for row in conn.execute(
@@ -1026,46 +1218,42 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
     if not error and resolved_ids.intersection(failed):
         return context
 
-    def authority_scopes(intent):
-        scopes = set()
-        receipts = []
-        if intent is admitted and not intent['task_ids'] and admitted_receipt:
-            receipts.append(admitted_receipt)
-        for node in intent['task_ids']:
-            record = by_id.get(node)
-            if record is None:
-                return set()
-            receipt = conn.execute(
-                'SELECT receipt_json FROM authorization_receipts WHERE receipt_id=? '
-                'ORDER BY seq LIMIT 1', (record[0]['receipt_id'],)).fetchone()
-            if receipt is None:
-                return set()
-            try:
-                receipts.append(json.loads(receipt['receipt_json']))
-            except (TypeError, ValueError):
-                return set()
-        for receipt in receipts:
-            capability = receipt.get('matched_capability') or {}
-            if (verify_receipt is None or not verify_receipt(receipt)
-                    or receipt.get('decision') not in ('ALLOW', 'REVIEW')
-                    or not receipt.get('source_decision_revs')
-                    or not capability.get('id') or not capability.get('repo')):
-                return set()
-            scopes.add((capability['repo'], capability['id']))
-        return scopes
-
-    own_scope = authority_scopes(admitted) if admitted else set()
+    # From here the request claims to be independent of a failed correction.
+    failed_roots = {}
     for node in failed:
-        root = _parsed_root(by_id, node)
-        holders = [item for item in intents if any(
-            _parsed_root(by_id, bound_id) == root for bound_id in item['task_ids'])]
-        if not admitted or not own_scope or not holders:
-            raise LineageHumanGateError(node, 'UNKNOWN_LINEAGE:admitted_authority_scope')
-        for holder in holders:
-            other_scope = authority_scopes(holder)
-            if (holder['external_operation_id'] == admitted['external_operation_id']
-                    or not other_scope or own_scope & other_scope):
-                raise LineageHumanGateError(node, 'UNKNOWN_LINEAGE:independence_unproven')
+        failed_roots.setdefault(_parsed_root(by_id, node) or node, []).append(node)
+    holders = {root: [item for item in intents if any(
+        (_parsed_root(by_id, bound_id) or bound_id) == root for bound_id in item['task_ids'])]
+        for root in failed_roots}
+    if admitted is None:
+        if not any(holders.values()):
+            return context  # no admitted intent on either side: stored edges / PR rules decide
+        raise LineageHumanGateError(next(iter(failed)), 'UNKNOWN_LINEAGE:work_intent_unresolved')
+
+    def lineage_scope(task_ids):
+        scope = set()
+        for node in task_ids:
+            record = by_id.get(node)
+            found = _receipt_scope(
+                _stored_receipt(conn, record[0]['receipt_id'] if record else None), verify_receipt)
+            scope |= found or set()
+        return scope
+
+    own_scope = (_receipt_scope(admitted_receipt, verify_receipt) or set()) | lineage_scope(bound)
+    if not own_scope:
+        raise LineageHumanGateError(next(iter(failed)), 'UNKNOWN_LINEAGE:admitted_authority_scope')
+    for root, nodes in failed_roots.items():
+        if any(item['external_operation_id'] == admitted['external_operation_id']
+               for item in holders[root]):
+            raise LineageHumanGateError(nodes[0], 'UNKNOWN_LINEAGE:independence_unproven')
+        members = {node for node in by_id if (_parsed_root(by_id, node) or node) == root} | set(nodes)
+        for item in holders[root]:
+            members |= set(item['task_ids'])
+        other_scope = lineage_scope(members)
+        if not other_scope:
+            raise LineageHumanGateError(nodes[0], 'UNKNOWN_LINEAGE:correction_scope_unrecorded')
+        if own_scope & other_scope:
+            raise LineageHumanGateError(nodes[0], 'UNKNOWN_LINEAGE:independence_unproven')
     return context
 
 
@@ -1385,7 +1573,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
             return deny("corrective_rounds_exhausted")
         corrective_refusal = _corrective_round_refusal(
             context, grant["failure_rca"], parsed=parsed, issue=issue, repo=repo,
-            comment_records=comment_records)
+            comment_records=comment_records, conn=conn)
         if corrective_refusal:
             return deny(corrective_refusal)
     elif len(admissions) + inherited_extra >= 2:

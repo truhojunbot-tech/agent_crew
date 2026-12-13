@@ -96,21 +96,59 @@ def test_resolution_matrix(edge, state):
     assert _parsed_root(rows, 'child') == ('ancestor' if state == 'present' else None)
 
 
-@pytest.mark.parametrize('state', ['design-approved@head', 'impl-review', 'no metadata', 'other head'])
-def test_design_binding_matrix(state):
-    binding = {'kind': 'pr', 'pr_number': 1218, 'head_sha': 'a' * 40,
-               'artifact_path': 'docs/design/1126-fix-chain-admission-on-a01.md'}
-    row = {'task_id': 'design-review', 'task_type': 'review', 'verdict': 'approve', 'pr_number': 1218}
-    ctx = {'repo': REPO, 'issue': 1126, 'artifact_kind': 'design',
-           'design_binding': binding, 'reviewed_sha': 'a' * 40}
+DESIGN_BINDING = {'kind': 'pr', 'pr_number': 1218, 'head_sha': 'a' * 40,
+                  'artifact_path': 'docs/design/1126-fix-chain-admission-on-a01.md'}
+
+
+def design_snapshot(**scope):
+    return {'task_id': 'design-review', 'sha': 'a' * 40, 'task_type': 'review',
+            'branch': 'agent/design', 'pr_number': 1218, 'kind': 'design',
+            'scope': {'repo': REPO, 'issue': 1126, 'issue_number': None, 'pr_number': 1218,
+                      'design_binding': DESIGN_BINDING, 'scope_anchors': None,
+                      'artifact_path': DESIGN_BINDING['artifact_path'], 'scope': None,
+                      'artifact_scope': None, **scope}, 'description': 'design review'}
+
+
+@pytest.mark.parametrize('state', ['design-approved@head', 'impl-review', 'no metadata',
+                                   'other head', 'no acceptance event', 'snapshot changed',
+                                   'accepted request_changes', 'other issue'])
+def test_design_binding_matrix(q, state):
+    """A PR design review is a grant only through the acceptance event whose
+    artifact equals the dispatch snapshot the row still carries."""
+    from agent_crew.lineage_human_gate import REVIEW_REPLY_ACCEPTED_EVENT, _project_rows
+    q.enqueue(task('design-root', pr_number=1218, issue=1126))
+    review(q, 'design-root', 'design-review', verdict='approve', pr_number=1218, issue=1126)
+    with q._connect() as conn:
+        conn.execute("UPDATE tasks SET pr_number=1218 WHERE task_id='design-review'")
+    snapshot, binding = design_snapshot(), DESIGN_BINDING
+    ctx = {'chatgpt_request_artifact': snapshot, 'reviewed_sha': 'a' * 40}
+    event = dict(artifact=snapshot, sha='a' * 40, pr_number=1218, verdict='approve',
+                 reply_comment_id=7642563235)
     if state == 'impl-review':
-        ctx['artifact_kind'] = 'commit'
+        event['artifact'] = snapshot = {**snapshot, 'kind': 'commit'}
+        ctx['chatgpt_request_artifact'] = snapshot
     if state == 'no metadata':
         ctx = {}
     if state == 'other head':
-        ctx['reviewed_sha'] = 'b' * 40
-    assert _review_state([(row, ctx)], 'design-review', issue=1126, repo=REPO,
-                         binding=binding) == ('approve' if state == 'design-approved@head' else None)
+        binding = {**binding, 'head_sha': 'b' * 40}
+    if state == 'snapshot changed':
+        ctx['chatgpt_request_artifact'] = design_snapshot(artifact_path='docs/design/other.md')
+    if state == 'accepted request_changes':
+        event['verdict'] = 'request_changes'
+    if state == 'other issue':
+        event['artifact'] = ctx['chatgpt_request_artifact'] = design_snapshot(issue=1125)
+    q.patch_context('design-review', ctx)
+    if state != 'no acceptance event':
+        q.record_exec_event('design-review', REVIEW_REPLY_ACCEPTED_EVENT, **event)
+    with q._connect() as conn:
+        parsed = _project_rows(conn, 'agent_crew')
+        assert _review_state(parsed, 'design-review', issue=1126, repo=REPO, binding=binding,
+                             conn=conn) == ('approve' if state == 'design-approved@head' else None)
+        if state == 'design-approved@head':
+            assert _review_state(parsed, 'design-review', issue=1126, repo=REPO,
+                                 binding=binding) is None  # no acceptance record consumed
+            assert _review_state(parsed, 'c7642563235', issue=1126, repo=REPO, binding=binding,
+                                 conn=conn) is None  # the row never persisted that comment id
 
 
 @pytest.mark.parametrize('kind', ['technical', 'corrective'])
