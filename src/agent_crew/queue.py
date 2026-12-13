@@ -3297,7 +3297,8 @@ class TaskQueue:
         return None
 
     def _implement_admission_reads(self, conn, task: TaskRequest, context: dict, *,
-                                   scope: str, verified_owner: bool, previous=None):
+                                   scope: str, verified_owner: bool, previous=None,
+                                   work_intent=None, admitted_receipt=None, comment_records=None):
         """The implement gates' decision, writing nothing:
         (grant, survivor, rows, inherit).
 
@@ -3308,7 +3309,7 @@ class TaskQueue:
         """
         from agent_crew.lineage_human_gate import (
             active_implement_sibling, admit_lineage_extra_round,
-            admit_superseding_root, refresh_project_rows,
+            admit_superseding_root, refresh_project_rows, _intent_lineage,
         )
         pr_number = (_normalize_pr_number(task.pr_number)
                      or _normalize_pr_number(context.get("pr_number")))
@@ -3316,27 +3317,36 @@ class TaskQueue:
         # lineage gate otherwise reads for itself, only if it gets that far.
         parsed = (refresh_project_rows(conn, scope, previous)
                   if task.project == scope else None)
+        # Resolve declared supersession through its existing RCA proof first.
+        # This is inherited cap history, never positive root independence.
+        inherit = admit_superseding_root(
+            conn, project=scope, description=task.description,
+            task_context=context, task_id=task.task_id, parsed=parsed)
+        original_root = context.get("lineage_root_task_id")
+        context = _intent_lineage(
+            conn, parsed or [], project=scope, context=context,
+            task_id=task.task_id, pr=pr_number, work_intent=work_intent,
+            admitted_receipt=admitted_receipt, verify_receipt=self.cea_engine(scope).verify,
+            inherited_roots=((inherit or {}).get("cap_inherited_from") or {}).get("root_task_ids", []))
         grant = admit_lineage_extra_round(
             conn, project=scope, pr_number=pr_number,
             issue_number=context.get("issue", context.get("issue_number")),
             task_context=context, task_id=task.task_id,
-            verified_owner=verified_owner, parsed=parsed, record=False)
-        # #1216: the other door out of an exhausted cap. A root that declares
-        # it supersedes a PR needs the same RCA record and inherits that
-        # lineage's cap history instead of starting a fresh one.
-        inherit = admit_superseding_root(
-            conn, project=scope, description=task.description,
-            task_context=context, task_id=task.task_id, parsed=parsed)
+            verified_owner=verified_owner, parsed=parsed, record=False,
+            comment_records=comment_records)
         survivor = active_implement_sibling(
             conn, project=task.project, pr_number=pr_number,
             task_context=context, task_id=task.task_id,
             parsed=parsed if task.project == scope else None)
+        if context.get("lineage_root_task_id") != original_root:
+            inherit = {**(inherit or {}), "lineage_root_task_id": context["lineage_root_task_id"]}
         return grant, survivor, parsed, inherit
 
     def _admission_precheck(self, conn, task: TaskRequest, context: dict, *,
                             scope: str, verified_owner: bool,
                             resolved_review_sha: str,
                             capacity_predecessor: str,
+                            work_intent=None, admitted_receipt=None, comment_records=None,
                             previous: Optional["_AdmissionSnapshot"] = None,
                             ) -> Optional["_AdmissionSnapshot"]:
         """#1194: decide admission from one consistent state, before the lock.
@@ -3375,7 +3385,9 @@ class TaskQueue:
                 snapshot.grant, snapshot.survivor, snapshot.parsed, snapshot.inherit = (
                     self._implement_admission_reads(
                         conn, task, context, scope=scope, verified_owner=verified_owner,
-                        previous=previous.parsed if previous is not None else None))
+                        previous=previous.parsed if previous is not None else None,
+                        work_intent=work_intent, admitted_receipt=admitted_receipt,
+                        comment_records=comment_records))
                 if snapshot.survivor:
                     return snapshot.taken(conn, started)
             if task.task_type in ("review", "test"):
@@ -3519,6 +3531,8 @@ class TaskQueue:
         ):
             resolved_review_sha = self._resolve_review_head(task, context)
             unknown_review_head = not resolved_review_sha
+        from agent_crew.lineage_human_gate import read_comment_design_records
+        comment_records = read_comment_design_records(context)
         conn = self._connect()
         try:
             # #1194: the read-only half of admission runs first, outside the
@@ -3534,7 +3548,9 @@ class TaskQueue:
                 snapshot = self._admission_precheck(
                     conn, task, context, scope=scope or "", verified_owner=verified_owner,
                     resolved_review_sha=resolved_review_sha,
-                    capacity_predecessor=_capacity_predecessor, previous=snapshot)
+                    capacity_predecessor=_capacity_predecessor, previous=snapshot,
+                    work_intent=_work_intent, admitted_receipt=receipt,
+                    comment_records=comment_records)
                 # #313/#314 P0-1: 실행생성 mutation(INSERT) 자체를 pause와 원자적으로 admission.
                 # BEGIN IMMEDIATE로 write-lock을 쥔 뒤 pause를 확인한다 → submit_result의 사전 체크와
                 # commit 사이에 STOP이 authoritative가 됐어도 여기서 잡혀 successor가 생성되지 않는다.
@@ -3560,7 +3576,9 @@ class TaskQueue:
                     grant, survivor, _, inherit = self._implement_admission_reads(
                         conn, task, context, scope=scope or "",
                         verified_owner=verified_owner,
-                        previous=snapshot.parsed if snapshot is not None else None)
+                        previous=snapshot.parsed if snapshot is not None else None,
+                        work_intent=_work_intent, admitted_receipt=receipt,
+                        comment_records=comment_records)
                 if survivor:
                     # The grant is not written yet, so the refusal evidence
                     # commits alone, as it did after discarding the grant.

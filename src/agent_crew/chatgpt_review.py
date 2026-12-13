@@ -667,6 +667,7 @@ def dispatch_chatgpt_review(
     # recorded, nothing posted.
     try:
         retry_on_sqlite_lock(queue.patch_context, task.task_id, {
+            "chatgpt_request_artifact": _artifact_snapshot(task, sha),
             "chatgpt_request_pending_at": now,
             "chatgpt_request_pending_sha": sha,
             "chatgpt_request_pending_thread": {"repo": _github._repo_slug(thread_repo),
@@ -984,6 +985,20 @@ def _adopt_pending_request(
     return state, "", ""
 
 
+def _artifact_snapshot(task: TaskRequest, sha: str) -> dict:
+    """The exact request artifact; copy nested scope before any external I/O."""
+    context = task.context or {}
+    return json.loads(json.dumps({
+        "task_id": task.task_id, "sha": sha, "task_type": task.task_type,
+        "branch": task.branch, "pr_number": _pinned(task)[0],
+        "kind": context.get("artifact_kind", context.get("reviewed_artifact_kind", "commit")),
+        "scope": {key: context.get(key) for key in (
+            "repo", "issue", "issue_number", "pr_number", "design_binding",
+            "scope_anchors", "artifact_path", "scope", "artifact_scope")},
+        "description": task.description,
+    }))
+
+
 def _complete_with_reply(
     queue: TaskQueue, task: TaskRequest, row: dict, parsed: ReplyParse, *, sha: str,
     pr_number: int, submit_review_result_fn, now: float,
@@ -994,6 +1009,12 @@ def _complete_with_reply(
     ``(outcome, "")`` when the row ended -- ``review_completed``, or
     ``needs_human`` when the handler raised; ``(None, hold)`` when the result
     could not be submitted yet and the row keeps waiting."""
+    current = queue.get_task(task.task_id)
+    snapshot = (current.context or {}).get("chatgpt_request_artifact") if current else None
+    if snapshot is None or snapshot != _artifact_snapshot(current, sha):
+        return None, "request artifact kind/scope changed or dispatch snapshot unavailable"
+    if row.get("updated_at") and row.get("updated_at") != row.get("created_at"):
+        return None, "edited review reply"
     link = row.get("html_url") or f"comment {row['id']}"
     result = review_result(parsed, task_id=task.task_id, sha=sha, pr_number=pr_number)
     if submit_review_result_fn is None:
@@ -1006,7 +1027,9 @@ def _complete_with_reply(
                     f"result handler raised {type(exc).__name__} ({link})"), ""
     if isinstance(acknowledgement, dict) and acknowledgement.get("held"):
         return None, f"result held: {acknowledgement['held']}"
-    patch = {"chatgpt_reply_comment_id": row["id"], "chatgpt_reply_url": row.get("html_url") or "",
+    patch = {"reviewed_artifact_kind": snapshot["kind"],
+             "reviewed_design_binding": snapshot["scope"].get("design_binding"),
+             "chatgpt_reply_comment_id": row["id"], "chatgpt_reply_url": row.get("html_url") or "",
              "chatgpt_review_verdict": result.verdict, "chatgpt_ended_at": now}
     if adopted is not None:
         provenance = {"comment_id": row["id"], "comment_url": row.get("html_url") or "",

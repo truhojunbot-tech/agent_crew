@@ -79,9 +79,9 @@ def test_cancel_vs_claim(q):
 
 
 def test_stored_unrelated_predecessor_is_not_supersession_proof(q):
-    spend_fix_rounds(q)
     q.enqueue(root('plain'))
-    review_of(q, 'plain', 'review-plain', NEW_PR)
+    review_of(q, 'plain', 'review-plain', NEW_PR, verdict='approve')
+    spend_fix_rounds(q)
     denied(q, root('super', SUPERSEDING, prev_task_id='review-plain', fix_round=1),
            'superseding_root_requires_rca')
 

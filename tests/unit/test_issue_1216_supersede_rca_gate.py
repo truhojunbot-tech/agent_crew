@@ -102,13 +102,9 @@ def test_superseding_root_without_rca_is_refused(q, declaration):
     denied(q, root('super', description, **declaration), 'superseding_root_requires_rca')
 
 
-def test_legitimate_root_without_supersede_marker_is_admitted(q):
+def test_absent_links_without_admitted_scope_cannot_establish_independence(q):
     spend_fix_rounds(q)
-    assert q.enqueue(root('plain', 'same issue, independent work')) == 'plain'
-    assert 'cap_inherited_from' not in q.get_task('plain').context
-    # Its fix cap is the ordinary one: a fix round is still admitted.
-    review_of(q, 'plain', 'review-plain', NEW_PR)
-    assert fix_after(q, 'review-plain') is not None
+    denied(q, root('plain', 'same issue, independent work'), 'UNKNOWN_LINEAGE')
 
 
 def test_superseding_root_with_rca_inherits_the_spent_fix_rounds(q):
