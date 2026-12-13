@@ -21,6 +21,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from typing import Callable, Literal, Optional
+from urllib.parse import quote
 
 from fastapi import Body, FastAPI, Header, HTTPException, Query, Request
 from pydantic import BaseModel
@@ -130,6 +131,31 @@ from agent_crew.testing_policy import (
 from agent_crew.telemetry_response import response_log_telemetry
 from agent_crew.worktree_default_branch import remote_default_branch
 from agent_crew.union_tests import InvalidConstituentsError
+
+TASK_LIST_DEFAULT_LIMIT = 200
+TASK_LIST_MAX_LIMIT = 500
+TASK_LIST_CONTEXT_BYTES = 8192
+_TASK_LIST_CONTEXT_KEYS = (
+    "pr_number", "issue", "prev_task_id", "lineage_root_task_id",
+    "implementer_agent", "agent_override", "repo", "agent",
+)
+
+
+def _task_list_context(task_id: str, context: dict) -> dict:
+    def fits(value: dict) -> bool:
+        return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()) <= TASK_LIST_CONTEXT_BYTES
+
+    if fits(context):
+        return context
+    preview = {"_truncated": True, "_detail": f"/tasks/{quote(task_id, safe='')}"}
+    if not fits(preview):
+        preview.pop("_detail")
+    # An oversized poller value must not bypass the cap or crowd out later keys.
+    for key in _TASK_LIST_CONTEXT_KEYS:
+        if key in context and fits({**preview, key: context[key]}):
+            preview[key] = context[key]
+    return preview
+
 
 logger = logging.getLogger(__name__)
 _unclaimed_lock_notices: set[tuple[str, str, str]] = set()
@@ -8976,8 +9002,18 @@ def create_app(
     @app.get("/tasks")
     def list_tasks(status: str = "", limit: Optional[int] = Query(default=None, ge=1),
                    x_agent_crew_project: Optional[str] = Header(default=None)):
+        """Return the newest 200 tasks by default, in queue display order.
+
+        Use ?status=... without a limit for all matching rows, including old ones.
+        Explicit limits are capped at 500. For contexts over 8 KiB, follow
+        context._detail to GET /tasks/{task_id} for the full task.
+        """
         _require_project_identity(x_agent_crew_project)
-        return q().list_tasks(status=status, limit=limit)
+        if limit is not None:
+            limit = min(limit, TASK_LIST_MAX_LIMIT)
+        elif not status:
+            limit = TASK_LIST_DEFAULT_LIMIT
+        return q().list_tasks(status=status, limit=limit, context_view=_task_list_context)
 
     def _dispatcher_lease_view() -> tuple[Optional[set], Optional[set]]:
         """dispatcher 가 지금 들고 있는 (task_id lease, worker slot) 을 돌려준다.

@@ -1,6 +1,7 @@
 """GET /tasks limits rows in SQL while preserving the existing display order."""
 
 import dataclasses
+import json
 import sqlite3
 
 import pytest
@@ -95,3 +96,49 @@ def test_limit_does_not_decode_older_rows(tmp_path):
              ("new", "{}", 2.0, "receipt-new")],
         )
     assert [task.task_id for task in queue.list_tasks(limit=1)] == ["new"]
+
+
+def test_large_task_history_is_bounded_only_for_http_lists(tmp_path):
+    queue = TaskQueue(str(tmp_path / "tasks.db"))
+    keys = dict(pr_number=42, issue=1236, prev_task_id="prev",
+                lineage_root_task_id="root", implementer_agent="codex",
+                agent_override="codex", agent="fallback", repo="org/repo")
+    context = {**keys, "payload": "x" * (50 * 1024)}
+    raw = json.dumps(context)
+    count = 1024
+    assert len(raw.encode()) * count >= 50 * 1024**2
+    with sqlite3.connect(queue._db_path) as conn:
+        conn.executemany(
+            "INSERT INTO tasks "
+            "(task_id, task_type, description, context, status, created_at, receipt_id) "
+            "VALUES (?, 'implement', 'work', ?, 'completed', ?, ?)",
+            ((f"t{i}", raw, count - i, f"receipt-{i}") for i in range(count)),
+        )
+    with _client(queue) as client:
+        response = client.get("/tasks")
+        assert response.status_code == 200
+        assert len(response.content) < 1024**2
+        rows = response.json()
+        assert [row["task_id"] for row in rows] == [
+            f"t{i}" for i in reversed(range(count - 200, count))
+        ]
+        assert rows[0]["context"] == {
+            **keys, "_truncated": True, "_detail": "/tasks/t1023",
+        }
+        for params in ({"limit": 100000}, {"status": "completed", "limit": 100000}):
+            assert len(client.get("/tasks", params=params).json()) == 500
+        filtered = client.get("/tasks?status=completed")
+        assert len(filtered.content) < 1024**2
+        assert len(filtered.json()) == count
+        assert filtered.json()[-1]["context"]["_detail"] == "/tasks/t0"
+        assert client.get("/tasks/t0").json()["context"] == context
+    assert queue.list_tasks(limit=1)[0].context == context
+
+
+def test_list_context_budget_counts_utf8_and_bounds_poller_values(populated_queue):
+    with sqlite3.connect(populated_queue._db_path) as conn:
+        conn.execute("UPDATE tasks SET context=? WHERE task_id='fifth'",
+                     (json.dumps({"repo": "界" * 4000, "issue": 1236}, ensure_ascii=False),))
+    with _client(populated_queue) as client:
+        context = client.get("/tasks?limit=1").json()[0]["context"]
+    assert context == {"issue": 1236, "_truncated": True, "_detail": "/tasks/fifth"}

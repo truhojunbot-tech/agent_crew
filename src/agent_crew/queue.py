@@ -9395,7 +9395,10 @@ class TaskQueue:
         finally:
             conn.close()
 
-    def list_tasks(self, status: str = "", limit: Optional[int] = None) -> List[TaskRequest]:
+    def list_tasks(
+        self, status: str = "", limit: Optional[int] = None, *,
+        context_view: Optional[Callable[[str, dict], dict]] = None,
+    ) -> List[TaskRequest]:
         if limit is not None and limit < 1:
             raise ValueError("limit must be positive")
         conn = self._connect()
@@ -9406,23 +9409,30 @@ class TaskQueue:
                     "ORDER BY rowid DESC LIMIT ?) "
                     "ORDER BY priority ASC, created_at ASC",
                     (status, limit),
-                ).fetchall()
+                )
             elif limit is not None:
                 rows = conn.execute(
                     "SELECT * FROM (SELECT * FROM tasks WHERE quarantine_field='' ORDER BY rowid DESC LIMIT ?) "
                     "ORDER BY priority ASC, created_at ASC",
                     (limit,),
-                ).fetchall()
+                )
             elif status:
                 rows = conn.execute(
                     "SELECT * FROM tasks WHERE status = ? AND quarantine_field='' ORDER BY priority ASC, created_at ASC",
                     (status,),
-                ).fetchall()
+                )
             else:
                 rows = conn.execute(
                     "SELECT * FROM tasks WHERE quarantine_field='' ORDER BY priority ASC, created_at ASC"
-                ).fetchall()
-            return [self._task_from_row(r) for r in rows]
+                )
+            # Project each row before retaining it, even for all-history status reads.
+            tasks = []
+            for row in rows:
+                task = self._task_from_row(row)
+                if context_view is not None:
+                    task.context = context_view(task.task_id, task.context)
+                tasks.append(task)
+            return tasks
         finally:
             conn.close()
 
