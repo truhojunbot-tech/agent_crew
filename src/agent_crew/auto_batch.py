@@ -59,6 +59,25 @@ def notice(queue, task, message):
         message.encode()).hexdigest()[:16], message)
 
 
+def attempt_agent(queue, task_id):
+    """The agent of the attempt that produced ``task_id``'s result, else None.
+
+    Nothing stored names the result-producing attempt (#1179), and the
+    task-level attribution row is upserted by every retry. The only existing
+    record that settles it is the dispatch counter: no worker is launched
+    without a committed ``record_dispatch``, so a task dispatched exactly
+    once has exactly one attempt, and ``dispatch_agent`` is that attempt's
+    agent. Any retry, or an attribution row naming a different agent, is
+    unproven: the caller keeps the source on its normal test path.
+    """
+    attempt, agent = queue.get_dispatch_attempt(task_id)
+    attribution = queue.get_attribution(task_id) or {}
+    if (attempt != 1 or not agent or attribution.get("agent") != agent
+            or attribution.get("outcome") != "completed"):
+        return None
+    return agent
+
+
 def accepted_review(queue, review, pr, head, repo):
     """Bind approval to the committed result, admitted artifact and author."""
     from agent_crew.role_mapping import provider_family
@@ -82,23 +101,29 @@ def accepted_review(queue, review, pr, head, repo):
     if (identity.get("project") != review.project or target.get("repo") != repo
             or f"commit:{head}" not in target.get("scope_anchors", [])):
         return None
-    reviewer = queue.get_attribution(review.task_id) or {}
+    # The approval must still be the standing verdict on this exact artifact:
+    # a later verdict on the same commit, or a review that superseded this
+    # one, withdraws it (#1229 r2).
+    standing = queue.standing_request_changes_review(pr_number=pr, reviewed_sha=head)
+    if (not standing or standing["task_id"] != review.task_id
+            or standing["verdict"] != "approve" or queue.has_superseding_review(review.task_id)):
+        return None
+    reviewer = attempt_agent(queue, review.task_id)
     current, seen = review, set()
-    author = {}
+    author = None
     author_result = {}
     while current and current.task_id not in seen:
         seen.add(current.task_id)
         current = queue.get_task(current.context.get("prev_task_id", ""))
         if current and current.task_type == "implement":
-            author = queue.get_attribution(current.task_id) or {}
+            author = attempt_agent(queue, current.task_id)
             accepted = queue.outbox_get(current.task_id)
             author_result = json.loads(accepted["result_json"]) if accepted else {}
             break
-    if (not reviewer.get("agent") or reviewer.get("outcome") != "completed"
-            or not author.get("agent") or author.get("outcome") != "completed"
+    if (not reviewer or not author
             or author_result.get("status") != "completed" or author_result.get("commit") != head
             or author_result.get("pr_number") != pr
-            or provider_family(reviewer["agent"]) == provider_family(author["agent"])):
+            or provider_family(reviewer) == provider_family(author)):
         return None
     return {"review_id": review.task_id, "receipt_id": receipt_id,
             "result_hash": hashlib.sha256(outbox["result_json"].encode()).hexdigest(),
@@ -393,7 +418,15 @@ def recover_waits(queue):
         test = queue.get_task(f"test-{wait['review_id']}")
         if test and test.status in ("pending", "in_progress"):
             # Real admitted replacement only; retries complete partial #1148.
-            union_tests.supersede(queue, test)
+            # A row by that name is not coverage: if supersede did not cancel
+            # this source (invalid union, failed proof or ancestry), the
+            # source keeps its normal test path.
+            if source.task_id in union_tests.supersede(queue, test):
+                continue
+            if queue.release_integration_wait(source.task_id, wait["review_id"],
+                                              replacement_unusable=True):
+                notice(queue, source, f"Union test {test.task_id} does not cover source "
+                       f"{source.task_id}; original testing resumes.")
             continue
         if (review is None or review.status not in ("pending", "in_progress", "completed")
                 or review.context.get("auto_batch_abandoned")

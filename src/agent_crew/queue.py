@@ -8193,7 +8193,15 @@ class TaskQueue:
             conn.commit()
             return True
 
-    def release_integration_wait(self, task_id: str, review_id: str) -> bool:
+    def release_integration_wait(self, task_id: str, review_id: str, *,
+                                 replacement_unusable: bool = False) -> bool:
+        """Return a waiting source to its normal test path.
+
+        ``replacement_unusable`` is passed only after #1148 supersession of the
+        live replacement cancelled nothing for this source: a row by that name
+        is not coverage, so its status must not keep the source waiting. The
+        union review is then left alone, since it may still cover others.
+        """
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT context FROM tasks WHERE task_id=? AND status='pending'", (task_id,)).fetchone()
@@ -8204,10 +8212,11 @@ class TaskQueue:
                 return False
             replacement = conn.execute("SELECT status FROM tasks WHERE task_id=?",
                                        (f"test-{review_id}",)).fetchone()
-            if replacement and replacement["status"] in ("pending", "in_progress"):
+            if (not replacement_unusable and replacement
+                    and replacement["status"] in ("pending", "in_progress")):
                 return False
             review = conn.execute("SELECT context FROM tasks WHERE task_id=?", (review_id,)).fetchone()
-            if review:
+            if review and not replacement_unusable:
                 review_context = json.loads(review["context"] or "{}")
                 review_context["auto_batch_abandoned"] = True
                 conn.execute("UPDATE tasks SET context=? WHERE task_id=?",

@@ -451,3 +451,107 @@ def merged_union(setup):
     git("push", "origin", "main")
     q._fixture_prs[task.pr_number].update(merged=True, state="closed", merge_commit_sha=merge)
     return q.get_task(task.task_id)
+
+
+# ── #1229 r2: attempt-bound independence, standing verdict, no stranded sources ──
+
+def test_proven_single_attempts_are_eligible(setup):
+    q, repo, git, heads, add, notices, calls = setup
+    owner = add(1, status="in_progress")
+    add(2)
+    assert batch.attempt_agent(q, "review-2") == "chatgpt"
+    assert batch.attempt_agent(q, "impl-2") == "codex"
+    assert [row.task_id for row, _ in batch.candidates(q, owner)] == ["test-1", "test-2"]
+
+
+@pytest.mark.parametrize("case", ["attribution_not_attempt", "retried_review", "retried_author"])
+def test_task_level_attribution_is_not_attempt_proof(setup, case):
+    q, repo, git, heads, add, notices, calls = setup
+    owner = add(1, status="in_progress")
+    add(2)
+    with q._connect() as conn:
+        if case == "attribution_not_attempt":
+            # The attempt that produced the approval was codex — the author's
+            # family — while the task-level row still says chatgpt.
+            conn.execute("UPDATE tasks SET dispatch_agent='codex' WHERE task_id='review-2'")
+        if case == "retried_review":
+            conn.execute("UPDATE tasks SET dispatch_attempt=2 WHERE task_id='review-2'")
+        if case == "retried_author":
+            conn.execute("UPDATE tasks SET dispatch_attempt=2 WHERE task_id='impl-2'")
+    assert q.get_attribution("review-2")["agent"] == "chatgpt"
+    assert [row.task_id for row, _ in batch.candidates(q, owner)] == [owner.task_id]
+    batch.at_acquire(q, owner, str(repo))
+    assert calls == []
+    assert q.get_task("test-2").status == "pending"
+    assert "auto_batch_wait" not in q.get_task("test-2").context
+
+
+@pytest.mark.parametrize("case", ["contradicted", "superseded"])
+def test_withdrawn_source_approval_is_not_eligible(setup, case):
+    import time
+    q, repo, git, heads, add, notices, calls = setup
+    owner = add(1, status="in_progress")
+    other = add(2)
+    # A later review row on the same PR (the duplicate-review gate refuses a
+    # second enqueue, so copy the row the way a re-review leaves it).
+    context = {**q.get_task("review-2").context,
+               **({"superseded_review": "review-2"} if case == "superseded" else {})}
+    with q._connect() as conn:
+        conn.execute("CREATE TEMP TABLE later AS SELECT * FROM tasks WHERE task_id='review-2'")
+        conn.execute("UPDATE later SET task_id='review-2-later', context=?, verdict=?, "
+                     "status_changed_at=?", (json.dumps(context),
+                     "request_changes" if case == "contradicted" else "approve", time.time() + 60))
+        if case == "superseded":
+            # Pending re-review of a newer head: not a verdict on this commit.
+            conn.execute("UPDATE later SET status='pending', verdict=NULL")
+        conn.execute("INSERT INTO tasks SELECT * FROM later")
+    assert [row.task_id for row, _ in batch.candidates(q, owner)] == [owner.task_id]
+
+
+def _invalid_union_leaves_source_waiting(setup):
+    q, repo, git, heads, add, notices, calls = setup
+    owner = add(1, status="in_progress")
+    add(2)
+    with pytest.raises(batch.BatchHandoff):
+        batch.at_acquire(q, owner, str(repo))
+    review = next(t for t in q.list_tasks() if t.task_type == "review" and t.context.get("auto_batch_sources"))
+    # test-2's proof no longer holds once the union is admitted: #1148 must
+    # skip it, leaving a live union row that does not cover the source.
+    with q._connect() as conn:
+        conn.execute("UPDATE tasks SET dispatch_attempt=2 WHERE task_id='review-2'")
+    union = q.get_task(approve_union(q, review))
+    assert union.status == "pending"
+    assert q.get_task("test-1").status == "cancelled"
+    source = q.get_task("test-2")
+    assert source.status == "pending" and source.context["auto_batch_wait"]["review_id"] == review.task_id
+    return q, union, review
+
+
+def test_noop_supersede_does_not_strand_source_test(setup):
+    q, union, review = _invalid_union_leaves_source_waiting(setup)
+    wait = q.get_task("test-2").context["auto_batch_wait"]
+    q.patch_context("test-2", {"auto_batch_wait": {**wait, "expires_at": 0}})
+    batch.recover_waits(q)
+    source = q.get_task("test-2")
+    assert source.status == "pending"
+    assert "auto_batch_wait" not in source.context
+    assert source.context.get("push_refusal_reason") != "integration_review"
+    # The union keeps running for what it does cover; nothing is cancelled.
+    assert q.get_task(union.task_id).status == "pending"
+    assert not q.get_task(review.task_id).context.get("auto_batch_abandoned")
+    # A claim of the source now runs its own suite instead of handing off again.
+    batch.at_acquire(q, q.get_task("test-2"), "")
+
+
+def test_supersede_that_cancels_nothing_releases_wait(setup, monkeypatch):
+    q, union, review = _invalid_union_leaves_source_waiting(setup)
+    monkeypatch.setattr(batch.union_tests, "supersede", lambda queue, task: [])
+    batch.recover_waits(q)
+    assert "auto_batch_wait" not in q.get_task("test-2").context
+
+
+def test_supersede_that_covers_source_keeps_wait(setup, monkeypatch):
+    q, union, review = _invalid_union_leaves_source_waiting(setup)
+    monkeypatch.setattr(batch.union_tests, "supersede", lambda queue, task: ["test-2"])
+    batch.recover_waits(q)
+    assert q.get_task("test-2").context["auto_batch_wait"]["review_id"] == review.task_id
