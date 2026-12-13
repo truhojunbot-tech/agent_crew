@@ -23,7 +23,7 @@ from contextlib import asynccontextmanager
 from typing import Callable, Literal, Optional
 from urllib.parse import quote
 
-from fastapi import Body, FastAPI, Header, HTTPException, Query, Request
+from fastapi import Body, FastAPI, Header, HTTPException, Query, Request, Response
 from pydantic import BaseModel
 
 from agent_crew import instructions
@@ -135,15 +135,21 @@ from agent_crew.union_tests import InvalidConstituentsError
 TASK_LIST_DEFAULT_LIMIT = 200
 TASK_LIST_MAX_LIMIT = 500
 TASK_LIST_CONTEXT_BYTES = 8192
+TASK_LIST_ROW_BYTES = 16 * 1024
 _TASK_LIST_CONTEXT_KEYS = (
     "pr_number", "issue", "prev_task_id", "lineage_root_task_id",
+    "reviewed_sha", "head_sha", "cloud_shadow_session_id",
     "implementer_agent", "agent_override", "repo", "agent",
 )
 
 
+def _list_json(value: object) -> bytes:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+
+
 def _task_list_context(task_id: str, context: dict) -> dict:
     def fits(value: dict) -> bool:
-        return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()) <= TASK_LIST_CONTEXT_BYTES
+        return len(_list_json(value)) <= TASK_LIST_CONTEXT_BYTES
 
     if fits(context):
         return context
@@ -155,6 +161,29 @@ def _task_list_context(task_id: str, context: dict) -> dict:
         if key in context and fits({**preview, key: context[key]}):
             preview[key] = context[key]
     return preview
+
+
+def _task_list_row(task: TaskRequest) -> bytes:
+    """Keep small previews intact. Omit largest fields first and name each omission."""
+    row = vars(task).copy()
+    row["context"] = _task_list_context(task.task_id, task.context)
+    encoded = _list_json(row)
+    if len(encoded) <= TASK_LIST_ROW_BYTES:
+        return encoded
+
+    row["_detail"] = f"/tasks/{quote(task.task_id, safe='')}"
+    row["_truncated_fields"] = []
+    empty = {"description": "", "summary": "", "findings": [], "error_info": None}
+    for key in sorted(empty, key=lambda k: len(_list_json(row[k])), reverse=True):
+        if row[key] == empty[key]:
+            continue
+        row[key] = empty[key]
+        row["_truncated_fields"].append(key)
+        encoded = _list_json(row)
+        if len(encoded) <= TASK_LIST_ROW_BYTES:
+            return encoded
+    # Never return a partial set of rows or silently clip an identity.
+    raise HTTPException(status_code=413, detail="Task identity exceeds list row budget")
 
 
 logger = logging.getLogger(__name__)
@@ -9006,14 +9035,16 @@ def create_app(
 
         Use ?status=... without a limit for all matching rows, including old ones.
         Explicit limits are capped at 500. For contexts over 8 KiB, follow
-        context._detail to GET /tasks/{task_id} for the full task.
+        context._detail to GET /tasks/{task_id} for the full task. Rows over
+        16 KiB name omitted preview fields in _truncated_fields and link to _detail.
         """
         _require_project_identity(x_agent_crew_project)
         if limit is not None:
             limit = min(limit, TASK_LIST_MAX_LIMIT)
         elif not status:
             limit = TASK_LIST_DEFAULT_LIMIT
-        return q().list_tasks(status=status, limit=limit, context_view=_task_list_context)
+        rows = q().list_task_views(_task_list_row, status=status, limit=limit)
+        return Response(b"[" + b",".join(rows) + b"]", media_type="application/json")
 
     def _dispatcher_lease_view() -> tuple[Optional[set], Optional[set]]:
         """dispatcher 가 지금 들고 있는 (task_id lease, worker slot) 을 돌려준다.

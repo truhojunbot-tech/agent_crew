@@ -142,3 +142,81 @@ def test_list_context_budget_counts_utf8_and_bounds_poller_values(populated_queu
     with _client(populated_queue) as client:
         context = client.get("/tasks?limit=1").json()[0]["context"]
     assert context == {"issue": 1236, "_truncated": True, "_detail": "/tasks/fifth"}
+
+
+def test_old_active_and_review_evidence_survive_complete_status_reads(tmp_path):
+    queue = TaskQueue(str(tmp_path / "tasks.db"))
+    evidence = {"reviewed_sha": "a" * 40, "head_sha": "b" * 40,
+                "cloud_shadow_session_id": "session", "pr_number": 42}
+    context = json.dumps({**evidence, "payload": "x" * 9000})
+    with sqlite3.connect(queue._db_path) as conn:
+        conn.executemany(
+            "INSERT INTO tasks (task_id, task_type, description, context, status, "
+            "created_at, receipt_id) VALUES (?, 'review', ?, ?, ?, ?, ?)",
+            [(status, "runtime swap", context, status, i, f"receipt-{status}")
+             for i, status in enumerate(("pending", "in_progress", "completed"))]
+            + [(f"new{i}", "work", "{}", "completed", 10 + i, f"receipt-{i}")
+               for i in range(201)],
+        )
+        conn.execute("UPDATE tasks SET lease_expires_at=4102444800 WHERE status='in_progress'")
+    with _client(queue) as client:
+        recent = client.get("/tasks").json()
+        assert len(recent) == 200 and all(t["task_id"].startswith("new") for t in recent)
+        for status in ("pending", "in_progress", "completed"):
+            task = client.get("/tasks", params={"status": status}).json()[0]
+            assert task["task_id"] == status
+            assert task["description"] == "runtime swap"
+            assert task["context"].items() >= evidence.items()
+            detail = client.get(task["context"]["_detail"]).json()
+            assert detail["context"] == json.loads(context)
+            if status == "in_progress":
+                assert detail["execution"]["lease_expires_at"] == 4102444800
+
+
+def test_heavy_result_fields_and_near_cap_context_have_fixed_list_budget(tmp_path):
+    queue = TaskQueue(str(tmp_path / "tasks.db"))
+    large = "x" * (50 * 1024)
+    context = {"payload": "y" * 8100}
+    with sqlite3.connect(queue._db_path) as conn:
+        conn.executemany(
+            "INSERT INTO tasks (task_id, task_type, description, summary, findings, "
+            "error_info, context, status, verdict, created_at, receipt_id) "
+            "VALUES (?, 'review', ?, ?, ?, ?, ?, 'completed', 'request_changes', ?, ?)",
+            ((f"t{i}", large, large, json.dumps([large]), json.dumps({"error": large}),
+              json.dumps(context), i, f"receipt-{i}") for i in range(200)),
+        )
+    with _client(queue) as client:
+        for path in ("/tasks", "/tasks?status=completed"):
+            response = client.get(path)
+            assert len(response.content) <= 200 * (16 * 1024 + 1) + 1
+            rows = response.json()
+            assert len(rows) == 200
+            row = rows[0]
+            assert row["context"] == context
+            assert row["verdict"] == "request_changes"
+            assert set(row["_truncated_fields"]) == {"description", "summary", "findings", "error_info"}
+            assert row["_detail"] == "/tasks/t0"
+        detail = client.get(row["_detail"]).json()
+    for task in (detail, dataclasses.asdict(queue.list_tasks()[0])):
+        assert task["description"] == task["summary"] == large
+        assert task["findings"] == [large]
+        assert task["error_info"] == {"error": large}
+
+
+def test_large_finding_preserves_other_previews(populated_queue):
+    with sqlite3.connect(populated_queue._db_path) as conn:
+        conn.execute("UPDATE tasks SET summary='needs changes', findings=? WHERE task_id='fifth'",
+                     (json.dumps(["界" * 6000]),))
+    with _client(populated_queue) as client:
+        row = client.get("/tasks?limit=1").json()[0]
+    assert row["_truncated_fields"] == ["findings"]
+    assert row["summary"] == "needs changes"
+    assert row["description"] == "work"
+
+
+def test_unrepresentable_identity_fails_instead_of_returning_partial_list(populated_queue):
+    with sqlite3.connect(populated_queue._db_path) as conn:
+        conn.execute("UPDATE tasks SET branch=? WHERE task_id='first'", ("a" * 17000,))
+    with _client(populated_queue) as client:
+        assert client.get("/tasks?status=pending").status_code == 413
+        assert client.get("/tasks/first").json()["branch"] == "a" * 17000
