@@ -7,10 +7,10 @@ import pytest
 from agent_crew.lineage_human_gate import _parsed_root, _review_state, LineageHumanGateError
 from agent_crew.protocol import TaskResult
 from tests.unit.test_issue_1081cr_lineage_admission import (
-    q, task, review, exhausted, extra, denied, REPO,
+    q, task, review, exhausted, extra, denied, REPO, refuse, design, two_plain, signed_queue, BINDING,
 )
 from tests.unit.test_issue_1216_supersede_rca_gate import (
-    root, spend_fix_rounds, review_of, SUPERSEDING, NEW_PR, corrective, fix_after,
+    root, spend_fix_rounds, review_of, SUPERSEDING, NEW_PR, corrective, fix_after, ROOT_RCA, OLD_PR,
 )
 
 
@@ -257,3 +257,82 @@ def test_late_dispatch_after_release_is_refused(q):
     assert len(releases(q)) == 1
     assert q.get_task('cancel-me').status == 'cancelled'
     assert q.get_dispatch_attempt('cancel-me')[0] is None
+
+
+# #1240: corrective and signed design admissions share one lineage budget.
+def test_design_cannot_be_labelled_corrective(q, tmp_path):
+    two_plain(q)
+    request = design('third', 'review3')
+    request.context['technical_extra_round']['grant_kind'] = 'corrective_round'
+    denied(signed_queue(q, tmp_path), request, 'invalid_technical_extra_round:grant_kind')
+
+
+@pytest.mark.parametrize('comment', [7671297929, 7671297930])
+def test_released_design_keeps_reconciliation_spent(q, tmp_path, comment):
+    two_plain(q)
+    signed_queue(q, tmp_path).enqueue(design('third', 'review3'))
+    assert q.cancel_with_binding('third')[0]
+    assert len(releases(q)) == 1
+    binding = (*BINDING[:5], 'replacement', str(comment))
+    queue = signed_queue(q, tmp_path, binding=binding)
+    request = design('replacement', 'review3', comment=comment)
+    if str(comment) == BINDING[-1]:
+        denied(queue, request, 'design_reconciliation_reused')
+    else:
+        assert queue.enqueue(request) == 'replacement'
+
+
+@pytest.mark.parametrize('supersede', [False, True])
+def test_design_closes_lineage_to_all_fourth_grants(q, tmp_path, supersede):
+    two_plain(q)
+    signed_queue(q, tmp_path).enqueue(design('third', 'review3'))
+    review(q, 'third', 'review4')
+    refuse(q, 'review4')
+    parent = 'review4'
+    if supersede:
+        q.enqueue(root('super', SUPERSEDING, fix_round_grant=0,
+                       failure_rca={**ROOT_RCA, 'evidence_ref': parent}))
+        assert q.get_task('super').context['cap_inherited_from']['extra_rounds'] == 3
+        parent = review_of(q, 'super', 'review-super', NEW_PR)
+        refuse(q, parent)
+    for request in (
+        extra('plain4', parent, 'c444'),
+        design('design4', parent, comment=7671297930, finding='c444'),
+        corrective('corr4', parent, 'c444', model_escalation={'claude': 'claude-fable-5-1'}),
+    ):
+        if supersede:
+            request.context['pr_number'] = NEW_PR
+        request.context['technical_extra_round']['failure_rca']['evidence_ref'] = parent
+        denied(q, request, 'extra_rounds_exhausted')
+
+
+@pytest.mark.parametrize('inherited', [False, True])
+def test_plain_then_corrective_excludes_design(q, tmp_path, inherited):
+    exhausted(q)
+    parent = 'review'
+    pr = OLD_PR
+    if inherited:
+        q.enqueue(extra('old'))
+        review(q, 'old', 'review-old')
+        refuse(q, 'review-old')
+        q.enqueue(root('super', SUPERSEDING, fix_round_grant=0,
+                       failure_rca={**ROOT_RCA, 'evidence_ref': 'review-old'}))
+        assert q.get_task('super').context['cap_inherited_from']['extra_rounds'] == 1
+        pr = NEW_PR
+        parent = review_of(q, 'super', 'review-super', pr)
+        refuse(q, parent)
+    plain = extra('plain', parent, 'c111', pr_number=pr)
+    plain.context['technical_extra_round']['failure_rca']['evidence_ref'] = parent
+    q.enqueue(plain)
+    review_of(q, 'plain', 'review2', pr)
+    refuse(q, 'review2')
+    assert q.enqueue(corrective(parent='review2', finding='c222', pr_number=pr,
+                                rca={'evidence_ref': 'review2'},
+                                model_escalation={'claude': 'claude-fable-5-1'})) == 'corr'
+    review_of(q, 'corr', 'review3', pr)
+    refuse(q, 'review3')
+    request = design('third', 'review3')
+    request.context['pr_number'] = pr
+    request.context['technical_extra_round']['failure_rca']['evidence_ref'] = 'review3'
+    binding = (*BINDING[:2], 'super' if inherited else 'root', *BINDING[3:])
+    denied(signed_queue(q, tmp_path, binding=binding), request, 'extra_rounds_exhausted')

@@ -1523,6 +1523,8 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
 
     reconciliation = grant.get("design_reconciliation")
     if "design_reconciliation" in grant:
+        if corrective:
+            return deny("invalid_technical_extra_round:grant_kind")
         if grant["authorizer"] != "alfred":
             return deny("invalid_technical_extra_round:authorizer")
         if type(reconciliation) is not int or reconciliation <= 0:
@@ -1596,14 +1598,16 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                     if _finding_id(fields.get("finding")) != finding:
                         return deny("released_admission_finding_mismatch")
                     replacement = event["event_id"]
-                continue
-            if event["task_id"] == root:
-                admissions.append(fields)
-            survivor = fields.get("admitted_task_id")
-            if fields.get("review_task_id") == review_id:
-                raise LineageHumanGateError(review_id, "review_already_used", survivor)
-            if _finding_id(fields.get("finding")) == finding:
-                raise LineageHumanGateError(review_id, "extra_round_finding_reused", survivor)
+            else:
+                if event["task_id"] == root:
+                    admissions.append(fields)
+                survivor = fields.get("admitted_task_id")
+                if fields.get("review_task_id") == review_id:
+                    raise LineageHumanGateError(review_id, "review_already_used", survivor)
+                if _finding_id(fields.get("finding")) == finding:
+                    raise LineageHumanGateError(review_id, "extra_round_finding_reused", survivor)
+        # Release restores the slot, but signed decisions and reconciliation
+        # IDs remain single-use even for a never-dispatched attempt.
         if decision_id and fields.get("design_decision_id") == decision_id:
             raise LineageHumanGateError(review_id, "design_authority:decision_reused",
                                         fields.get("admitted_task_id"))
@@ -1633,23 +1637,29 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                        if type(inherited.get("extra_rounds")) is int else 0)
     inherited_corrective = (inherited["corrective_rounds"]
                             if type(inherited.get("corrective_rounds")) is int else 0)
-    # Only the third slot accepts a reconciliation, after two plain grants.
+    # #1240: inherited extra_rounds already includes corrective and design
+    # admissions. Only two local plain grants can precede a signed design.
+    total = inherited_extra + len(admissions)
+    has_design = any("design_reconciliation" in a for a in admissions)
+    has_corrective = inherited_corrective > 0 or any(
+        a.get("grant_kind") == "corrective_round" for a in admissions)
+    if corrective and has_corrective:
+        return deny("corrective_rounds_exhausted")
+    if total >= 3:
+        return deny("extra_rounds_exhausted")
     if reconciliation is not None:
-        if len(admissions) != 2 or any("design_reconciliation" in a for a in admissions):
+        if (inherited_extra or total != 2 or has_design or has_corrective
+                or any(a.get("grant_kind") != "technical_extra_round" for a in admissions)):
             return deny("extra_rounds_exhausted")
     elif corrective:
-        # One corrective round per lineage, counting the lineage this root
-        # inherited from: a supersession does not hand out a second one.
-        if (inherited_corrective > 0
-                or any(fields.get("grant_kind") == "corrective_round"
-                       for fields in admissions)):
-            return deny("corrective_rounds_exhausted")
+        if has_design:
+            return deny("extra_rounds_exhausted")
         corrective_refusal = _corrective_round_refusal(
             context, grant["failure_rca"], parsed=parsed, issue=issue, repo=repo,
             comment_records=comment_records, conn=conn)
         if corrective_refusal:
             return deny(corrective_refusal)
-    elif len(admissions) + inherited_extra >= 2:
+    elif total >= 2:
         return deny("extra_rounds_exhausted")
     # The next refusal must descend from the last admitted round; an unrelated
     # old refusal sharing the issue cannot authorize concurrent work.
