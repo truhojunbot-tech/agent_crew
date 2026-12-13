@@ -674,6 +674,8 @@ def record_lineage_extra_round(conn, admission, *, verified_snapshot=None):
                 or decision.project not in (None, fields["project"])
                 or decision.expires_at is None):
             refuse("invalid_decision")
+        fields = dict(fields, design_policy_hash=verified_snapshot.hash,
+                      design_policy_generation=verified_snapshot.generation)
     conn.execute(
         "INSERT INTO task_exec_events (task_id, event, at, fields) VALUES (?, ?, ?, ?)",
         (root, "lineage_extra_round_admitted", time.time(), json.dumps(fields)),

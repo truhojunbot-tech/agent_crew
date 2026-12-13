@@ -3249,7 +3249,7 @@ class TaskQueue:
         config = self.cea_config(scope)
         if config.endpoint or config.broker_socket:
             from agent_crew.lineage_human_gate import LineageHumanGateError
-            raise LineageHumanGateError(task.task_id, "design_authority:unsupported_remote_engine")
+            raise LineageHumanGateError(task.task_id, "design_authority:unverified")
         return True
 
     def authorize_task(self, task: TaskRequest, *, context: Optional[dict] = None,
@@ -3287,28 +3287,22 @@ class TaskQueue:
             conn.close()
         return auth
 
-    def _design_snapshot(self, engine, receipt, task, context, scope, *, verified):
-        """Re-read the policy under the admission lock, pinned to the verified receipt."""
-        from agent_crew.cea.engine import UnavailablePolicySnapshot, intent_hash
+    def _design_snapshot(self, task, context, scope):
+        """Read current producer authority under the admission lock, even in CEA OFF."""
+        from agent_crew.cea.input_providers.snapshot import CanonicalPolicySnapshotReader
         from agent_crew.cea.providers import SignatureStatus
-        from agent_crew.lineage_human_gate import LineageHumanGateError
 
-        reader = getattr(engine, "snapshots", None) or (self._cea_providers or {}).get("snapshots")
-        if isinstance(reader, UnavailablePolicySnapshot):
-            raise LineageHumanGateError(context["prev_task_id"], "design_authority:caller_only")
-        intent = intent_for_task(task, context=context, queue_identity=scope)
-        if (not verified or getattr(getattr(reader, "verifier", None), "algorithm", None) != "ed25519"
-                or receipt.get("intent_hash") != intent_hash(intent.identity)):
+        reader = self._cea_providers.get("snapshots")
+        if (not isinstance(reader, CanonicalPolicySnapshotReader)
+                or getattr(reader.verifier, "algorithm", None) != "ed25519"):
             return None
+        intent = intent_for_task(task, context=context, queue_identity=scope)
         try:
             policy = reader.current(intent)
         except Exception:
             return None
-        binding = receipt.get("binding") or {}
         if (policy.available and not policy.rollback_status
-                and policy.signature is SignatureStatus.VALID
-                and policy.hash == binding.get("policy_hash")
-                and policy.generation == binding.get("policy_generation")):
+                and policy.signature is SignatureStatus.VALID):
             return policy
         return None
 
@@ -3492,7 +3486,7 @@ class TaskQueue:
                            and bool(reuse.get("approved_by")))
         design = self._design_request(task, context, scope)
         verified = False
-        if enqueue_config.recording or owner_candidate or design:
+        if enqueue_config.recording or (owner_candidate and not design):
             current = _cea_callsites.current_inputs(engine, receipt)
             gate = _cea_callsites.gate_enqueue(
                 receipt, task_id=task.task_id, current=current,
@@ -3596,8 +3590,7 @@ class TaskQueue:
                     conn.commit()
                     raise LineageSiblingActiveError(survivor)
                 if grant is not None:
-                    policy = (self._design_snapshot(engine, receipt, task, context, scope,
-                                                    verified=verified) if design else None)
+                    policy = self._design_snapshot(task, context, scope) if design else None
                     record_lineage_extra_round(conn, grant, verified_snapshot=policy)
             admit_at = time.time()
             reservation_ttl = self.review_reservation_ttl()

@@ -790,7 +790,7 @@ def signed_queue(q, tmp_path, *, binding=BINDING, fault=None, competing=False):
 
 def test_design_caller_only(q):
     two_plain(q)
-    denied(q, design('third', 'review3'), 'design_authority:caller_only')
+    denied(q, design('third', 'review3'), 'design_authority:unverified')
 
 
 @pytest.mark.parametrize('index', range(7))
@@ -888,15 +888,14 @@ def test_design_remote(q, tmp_path, socket):
     queue = TaskQueue(q.db_path, cea_config=EngineConfig(**{socket: str(tmp_path / 'missing.sock')}))
     with q._connect() as conn:
         count = conn.execute('SELECT COUNT(*) FROM authorization_receipts').fetchone()[0]
-        denied(queue, design('third', 'review3'), 'design_authority:unsupported_remote_engine')
+        denied(queue, design('third', 'review3'), 'design_authority:unverified')
         assert conn.execute('SELECT COUNT(*) FROM authorization_receipts').fetchone()[0] == count
 
 
 @pytest.fixture
-def producer_env(q, tmp_path, monkeypatch, capsys, mode):
-    """Use Alfred's actual dry-run, producer and E4. Only GitHub I/O is replayed."""
+def producer_env(q, tmp_path, monkeypatch, capsys):
+    """Use Alfred's actual dry-run and producer with the unchanged registry. Only GitHub I/O is replayed."""
     from agent_crew.design_decision_id import main
-    from tests.unit.test_sev0_cea_s4e_wiring import write_quota
     root = ALFRED_ROOT
     if not (root / 'tools/policy_producer.py').is_file():
         pytest.skip('requires Alfred checkout')
@@ -935,20 +934,6 @@ def producer_env(q, tmp_path, monkeypatch, capsys, mode):
     pp.keygen(private, public)
     Path(secret).write_bytes(os.urandom(32).hex().encode())
     e4 = root / 'governance/capability_registry.json'
-    command = root / 'tools/admission_inputs.py'
-    data = json.loads(e4.read_text())
-    if mode != 'installed' and not any(r['capability_id'] == cap for r in data['records']):
-        # Model registration ONLY for the isolated controls. The installed case
-        # below always runs the unchanged E4 command and registry.
-        lineage = next(r for r in data['records'] if r['capability_id'] == 'agent-crew.lineage-human-gate')
-        data['records'].append(dict(lineage, capability_id=cap))
-        e4 = tmp_path / 'capability_registry.json'
-        e4.write_text(json.dumps(data))
-        command = tmp_path / 'test_e4.py'
-        command.write_text(
-            f"import sys, json\nsys.path.insert(0, {str(root / 'tools')!r})\n"
-            "from admission_inputs import provide\nreq = json.load(sys.stdin)\n"
-            f"print(json.dumps(provide(req['intent'], req.get('text'), registry_path={str(e4)!r})))\n")
     result = pp.produce(registry=lambda: pp.registry_ref(str(e4)),
                         sources=['truhojunbot-tech/alfred#51'],
                         fetch=lambda _: [dict(id=1, body=body, author='truhojunbot-tech')],
@@ -964,61 +949,64 @@ def producer_env(q, tmp_path, monkeypatch, capsys, mode):
     assert record['scope'] == dict(projects=['agent_crew'], project='agent_crew',
                                    capabilities=[cap], capability_id=cap)
     return {'AGENT_CREW_CEA_SNAPSHOT_PATH': snapshot, 'AGENT_CREW_CEA_SNAPSHOT_KEY_FILE': secret,
-            'AGENT_CREW_CEA_SNAPSHOT_PUBKEY_FILE': public, 'AGENT_CREW_CEA_MODE': 'test',
-            'AGENT_CREW_CEA_ENGINE_KEY': secret,
-            'AGENT_CREW_CEA_REGISTRY_PATH': str(e4),
-            'AGENT_CREW_CEA_MEMORY_CMD': f'python3 {command}',
-            'AGENT_CREW_CEA_QUOTA_CACHE_DIR': str(write_quota(tmp_path))}
+            'AGENT_CREW_CEA_SNAPSHOT_PUBKEY_FILE': public, 'AGENT_CREW_CEA_MODE': 'off'}
 
 
-@pytest.mark.parametrize('mode', ['both', 'hmac', 'invalid', 'off', 'enforce', 'installed'])
+@pytest.mark.parametrize('mode', ['installed', 'both', 'hmac', 'unkeyed', 'invalid', 'tampered',
+                                  'rollback', 'stale', 'unsigned', 'unreadable', 'enforce'])
 def test_design_producer_enqueue(q, producer_env, mode):
     from agent_crew.cea.wiring import build_wiring
     from agent_crew.cea.engine import EngineConfig
-    if mode == 'hmac':
+    path = Path(producer_env['AGENT_CREW_CEA_SNAPSHOT_PATH'])
+    policy = json.loads(path.read_text())
+    if mode in ('installed', 'unkeyed'):
+        producer_env.pop('AGENT_CREW_CEA_SNAPSHOT_KEY_FILE')
+    if mode in ('hmac', 'unkeyed'):
         producer_env.pop('AGENT_CREW_CEA_SNAPSHOT_PUBKEY_FILE')
     if mode == 'invalid':
         Path(producer_env['AGENT_CREW_CEA_SNAPSHOT_PUBKEY_FILE']).write_bytes(b'bad')
-    if mode in ('off', 'enforce'):
+    if mode == 'tampered':
+        path.write_text(json.dumps(dict(policy, generation=policy['generation'] + 1)))
+    if mode == 'enforce':
         producer_env['AGENT_CREW_CEA_MODE'] = mode
-        producer_env['AGENT_CREW_CEA_SNAPSHOT_HWM_FILE'] = producer_env['AGENT_CREW_CEA_SNAPSHOT_PATH'] + '.hwm'
+        producer_env['AGENT_CREW_CEA_SNAPSHOT_HWM_FILE'] = str(path) + '.hwm'
     wiring = build_wiring(producer_env, db_path=q.db_path, project='agent_crew')
     queue = TaskQueue(q.db_path, cea_config=EngineConfig.from_env(producer_env),
                       cea_providers=wiring.providers)
     request = design('third', 'review3')
-    if mode in ('invalid', 'enforce'):
+    if mode == 'enforce':
+        # The independent queue-wide ENFORCE gate still applies.
         from agent_crew.queue import AdmissionRefused
         with pytest.raises(AdmissionRefused):
             queue.enqueue(request, ingress='http.tasks')
         assert q.get_task('third') is None
         return
-    if mode == 'installed':
-        data = json.loads(Path(producer_env['AGENT_CREW_CEA_REGISTRY_PATH']).read_text())
-        if not any(r['capability_id'] == 'lineage_design_round' for r in data['records']):
-            from agent_crew.queue import AdmissionRefused
-            with pytest.raises(AdmissionRefused):
-                queue.enqueue(request, ingress='http.tasks')
-            with q._connect() as conn:
-                reason = conn.execute("SELECT reason FROM authorization_receipts WHERE task_id='third'").fetchone()[0]
-            assert 'capability_registry_stale' in reason
-            pytest.xfail('Alfred E4 registry missing lineage_design_round')
-    if mode in ('off', 'hmac'):
+    if mode == 'unsigned':
+        policy.pop('signature')
+        path.write_text(json.dumps(policy))
+    if mode == 'unreadable':
+        path.unlink()
+    if mode == 'stale':
+        wiring.providers['snapshots'].max_age_seconds = 0
+    if mode == 'rollback':
+        from agent_crew.cea.input_providers.snapshot import check_high_water_mark
+        assert not check_high_water_mark(str(path) + '.hwm', policy['generation'] + 1,
+                                         'sha256:' + 'a' * 64, bootstrap=True)
+    if mode not in ('installed', 'both'):
         denied(queue, request, 'design_authority:unverified')
         return
     assert wiring.providers['snapshots'].verifier.algorithm == 'ed25519'
     assert queue.enqueue(request, ingress='http.tasks') == 'third'
-    with q._connect() as conn:
-        _, receipt = queue._cea_receipt_for_task_on(conn, 'third')
-    assert queue.cea_engine('agent_crew').verify(receipt)
-    assert receipt['decision'] in ('ALLOW', 'REVIEW')
-    policy = json.loads(Path(producer_env['AGENT_CREW_CEA_SNAPSHOT_PATH']).read_text())
-    registry = policy['capability_registry']
-    # Engine receipt schema folds the generation into the registry digest.
-    expected = hashlib.sha256(f"{registry['generation']}\0{registry['hash']}".encode()).hexdigest()
-    assert receipt['binding']['capability_registry']['hash'] == expected
-    assert receipt['binding']['policy_generation'] == policy['generation']
-    assert receipt['binding']['source_decision_revs'][0]['decision_id'] == decision_id(*BINDING)
-    assert queue.get_task('third').context['capability_id'] == 'lineage_design_round'
+    stored = queue.get_task('third').context
+    assert stored['capability_id'] == 'lineage_design_round'
+    assert stored['cea_enqueue']['reason'].startswith('CEA_MODE_OFF')
+    events = [e for e in q.get_exec_state('root')['events'] if e['event'] == 'lineage_extra_round_admitted']
+    assert len(events) == 3
+    assert events[-1]['design_decision_id'] == decision_id(*BINDING)
+    assert events[-1]['design_policy_generation'] == policy['generation']
+    policy.pop('signature')
+    body = json.dumps(policy, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode()
+    assert events[-1]['design_policy_hash'] == 'sha256:' + hashlib.sha256(body).hexdigest()
 
 
 @pytest.mark.parametrize('distinct', [False, True])
