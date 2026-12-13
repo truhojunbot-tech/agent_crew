@@ -215,13 +215,16 @@ class CanonicalPolicySnapshotReader:
             return PolicySnapshotRef(generation=generation, hash=content_hash,
                                      produced_at=None, decisions=(), signature=status,
                                      available=False, rollback_status=rollback_status)
-        decisions, in_scope = [], []
+        decisions, in_scope, expired = [], [], []
         for d in doc.get("decisions") or ():
             if not isinstance(d, dict) or not d.get("decision_id") or not d.get("body_hash"):
                 return self._unavailable()      # a malformed record is not a partial snapshot
+            scope = d.get("scope") if isinstance(d.get("scope"), dict) else {}
             expiry = None
             if "expires_at" in d:
                 expiry = _epoch(d["expires_at"])
+                if expiry is not None and expiry <= now and _in_scope(scope, intent):
+                    expired.append(str(d["decision_id"]))
                 if expiry is None or expiry <= now:
                     continue  # Expiry is per decision, so other valid records remain usable.
             # ⛔`principals`, `build_commits` and `runtimes` are not decoration.
@@ -231,7 +234,6 @@ class CanonicalPolicySnapshotReader:
             #   be granted through the production reader, only through a test
             #   fake that built DecisionRev directly. A verifier that structurally
             #   cannot say yes is not a verifier.
-            scope = d.get("scope") if isinstance(d.get("scope"), dict) else {}
             rev = DecisionRev(decision_id=str(d["decision_id"]), body_hash=str(d["body_hash"]),
                               authority_kind=d.get("authority_kind"),
                               supersedes=_strs(d.get("supersedes")),
@@ -257,7 +259,7 @@ class CanonicalPolicySnapshotReader:
             generation=generation, hash=content_hash,
             produced_at=produced, decisions=tuple(decisions), in_scope=tuple(in_scope),
             signature=status, age_seconds=age, available=fresh, tier=doc.get("tier"),
-            rollback_status=rollback_status,
+            rollback_status=rollback_status, expired_in_scope=tuple(expired),
             review_test_matrix=dict(doc.get("review_test_matrix") or {}),
             human_gate_predicates=tuple(p for p in doc.get("human_gate_predicates") or ()
                                         if isinstance(p, dict)))

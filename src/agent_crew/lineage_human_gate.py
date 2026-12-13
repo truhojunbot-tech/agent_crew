@@ -567,7 +567,9 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
 
     decision_id = None
     if reconciliation is not None:
-        parts = (repo, str(issue), root, review_id, finding, task_id)
+        if context.get("capability_id") != "lineage_design_round":
+            return deny("design_authority:invalid_capability")
+        parts = (repo, str(issue), root, review_id, finding, task_id, str(reconciliation))
         if any(not part or "|" in part for part in parts):
             return deny("design_authority:ambiguous_binding")
         digest = hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]
@@ -658,15 +660,19 @@ def record_lineage_extra_round(conn, admission, *, verified_snapshot=None):
         if any(decision_id in rev.supersedes for rev in verified_snapshot.decisions):
             refuse("superseded")
         matches = [rev for rev in verified_snapshot.in_scope if rev.decision_id == decision_id]
+        if not matches and decision_id in verified_snapshot.expired_in_scope:
+            refuse("expired")
         if len(matches) != 1:
             refuse("missing_or_ambiguous")
         decision = matches[0]
+        if decision.expires_at is not None and decision.expires_at <= time.time():
+            refuse("expired")
         if (decision.authority_kind != "technical_self_approval"
                 or "lineage_design_round" not in decision.capabilities
                 or decision.scope_capability_id not in (None, "lineage_design_round")
                 or fields["project"] not in decision.projects
                 or decision.project not in (None, fields["project"])
-                or decision.expires_at is None or decision.expires_at <= time.time()):
+                or decision.expires_at is None):
             refuse("invalid_decision")
     conn.execute(
         "INSERT INTO task_exec_events (task_id, event, at, fields) VALUES (?, ?, ?, ?)",

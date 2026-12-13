@@ -3241,6 +3241,17 @@ class TaskQueue:
             self._cea_engine_cache[key] = cached
         return cached
 
+    def _design_request(self, task, context, scope):
+        extra = (context or {}).get("technical_extra_round")
+        if (task.task_type != "implement" or not isinstance(extra, dict)
+                or "design_reconciliation" not in extra):
+            return False
+        config = self.cea_config(scope)
+        if config.endpoint or config.broker_socket:
+            from agent_crew.lineage_human_gate import LineageHumanGateError
+            raise LineageHumanGateError(task.task_id, "design_authority:unsupported_remote_engine")
+        return True
+
     def authorize_task(self, task: TaskRequest, *, context: Optional[dict] = None,
                        provenance: "_CeaProvenance" = _CeaProvenance.DIRECT,
                        retry: bool = False):
@@ -3264,6 +3275,7 @@ class TaskQueue:
         # it with. A task with no project resolves the process-wide mode and is
         # refused PROJECT_REQUIRED by the engine — a BLOCK receipt, not a raise.
         scope = self._admission_project(task)
+        self._design_request(task, task.context if context is None else context, scope)
         engine = self.cea_engine(scope)
         caller = _cea_in_process_caller(provenance)
         intent = intent_for_task(task, context=context, queue_identity=scope)
@@ -3275,14 +3287,17 @@ class TaskQueue:
             conn.close()
         return auth
 
-    def _design_snapshot(self, engine, receipt, task, context, scope):
+    def _design_snapshot(self, engine, receipt, task, context, scope, *, verified):
         """Re-read the policy under the admission lock, pinned to the verified receipt."""
-        from agent_crew.cea.engine import intent_hash
+        from agent_crew.cea.engine import UnavailablePolicySnapshot, intent_hash
         from agent_crew.cea.providers import SignatureStatus
+        from agent_crew.lineage_human_gate import LineageHumanGateError
 
-        intent = intent_for_task(task, context=context, queue_identity=scope)
         reader = getattr(engine, "snapshots", None) or (self._cea_providers or {}).get("snapshots")
-        if (getattr(getattr(reader, "verifier", None), "algorithm", None) != "ed25519"
+        if isinstance(reader, UnavailablePolicySnapshot):
+            raise LineageHumanGateError(context["prev_task_id"], "design_authority:caller_only")
+        intent = intent_for_task(task, context=context, queue_identity=scope)
+        if (not verified or getattr(getattr(reader, "verifier", None), "algorithm", None) != "ed25519"
                 or receipt.get("intent_hash") != intent_hash(intent.identity)):
             return None
         try:
@@ -3475,9 +3490,7 @@ class TaskQueue:
                            and receipt.get("decision") in ("ALLOW", "REVIEW")
                            and reuse.get("approver_identity_verified") is True
                            and bool(reuse.get("approved_by")))
-        extra = context.get("technical_extra_round")
-        design = (task.task_type == "implement" and isinstance(extra, dict)
-                  and "design_reconciliation" in extra)
+        design = self._design_request(task, context, scope)
         verified = False
         if enqueue_config.recording or owner_candidate or design:
             current = _cea_callsites.current_inputs(engine, receipt)
@@ -3583,8 +3596,8 @@ class TaskQueue:
                     conn.commit()
                     raise LineageSiblingActiveError(survivor)
                 if grant is not None:
-                    policy = (self._design_snapshot(engine, receipt, task, context, scope)
-                              if design and verified else None)
+                    policy = (self._design_snapshot(engine, receipt, task, context, scope,
+                                                    verified=verified) if design else None)
                     record_lineage_extra_round(conn, grant, verified_snapshot=policy)
             admit_at = time.time()
             reservation_ttl = self.review_reservation_ttl()

@@ -3,7 +3,11 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import os
 import time
+from dataclasses import asdict
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -13,6 +17,7 @@ from agent_crew.protocol import TaskRequest, TaskResult
 from agent_crew.queue import TaskQueue
 from agent_crew.server import create_app
 
+ALFRED_ROOT = Path(os.environ.get('ALFRED_ROOT', Path.home() / 'alfred'))
 REPO = 'truhojunbot-tech/agent_crew'
 BASE = {'repo': REPO, 'issue': 1081, 'pr_number': 1090, 'risk_tier': 1,
         'crew_run_branch': True, 'fix_round_grant': 0}
@@ -725,10 +730,10 @@ def decision_id(*parts):
     return 'D-17983-DR-' + hashlib.sha256('|'.join(parts).encode()).hexdigest()[:16]
 
 
-BINDING = (REPO, '1081', 'root', 'review3', '333', 'third')
+BINDING = (REPO, '1081', 'root', 'review3', '333', 'third', '7671297929')
 
 
-def signed_queue(q, tmp_path, *, binding=BINDING, fault=None):
+def signed_queue(q, tmp_path, *, binding=BINDING, fault=None, competing=False):
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from agent_crew.cea.engine import EngineConfig
@@ -746,8 +751,14 @@ def signed_queue(q, tmp_path, *, binding=BINDING, fault=None):
     # Unrelated ordinary authority keeps J2 satisfied even without a design decision.
     ordinary = dict(decision_id='T0-1234', body_hash='b' * 64)
     doc = dict(generation=7, produced_at=time.time(), tier='T0', decisions=[ordinary, record])
+    if competing:
+        doc['decisions'].append(dict(record, decision_id=decision_id(*BINDING[:-2], 'other', '1234')))
     if fault == 'missing':
         doc['decisions'].pop()
+    elif fault == 'bad_expiry':
+        record['expires_at'] = 'unknown'
+    elif fault == 'ambiguous':
+        doc['decisions'].append(record)
     elif fault == 'expired':
         record['expires_at'] = 1
     elif fault == 'superseded':
@@ -779,10 +790,10 @@ def signed_queue(q, tmp_path, *, binding=BINDING, fault=None):
 
 def test_design_caller_only(q):
     two_plain(q)
-    denied(q, design('third', 'review3'), 'design_authority')
+    denied(q, design('third', 'review3'), 'design_authority:caller_only')
 
 
-@pytest.mark.parametrize('index', range(6))
+@pytest.mark.parametrize('index', range(7))
 def test_design_wrong_binding(q, tmp_path, index):
     two_plain(q)
     parts = list(BINDING)
@@ -790,11 +801,16 @@ def test_design_wrong_binding(q, tmp_path, index):
     denied(signed_queue(q, tmp_path, binding=parts), design('third', 'review3'), 'design_authority')
 
 
-@pytest.mark.parametrize('fault', ['missing', 'expired', 'superseded', 'kind', 'project', 'capability', 'owner'])
+@pytest.mark.parametrize('fault', ['missing', 'expired', 'superseded', 'kind', 'project',
+                                   'capability', 'owner', 'bad_expiry', 'ambiguous'])
 def test_design_invalid_decision(q, tmp_path, fault):
     two_plain(q)
     queue = signed_queue(q, tmp_path, fault=fault)
-    denied(queue, design('third', 'review3'), 'design_authority')
+    reason = {'bad_expiry': 'missing_or_ambiguous', 'ambiguous': 'missing_or_ambiguous',
+              'expired': 'expired', 'missing': 'missing_or_ambiguous',
+              'superseded': 'superseded', 'owner': 'missing_or_ambiguous',
+              'project': 'missing_or_ambiguous'}.get(fault, 'invalid_decision')
+    denied(queue, design('third', 'review3'), 'design_authority:' + reason)
 
 
 @pytest.mark.parametrize('fault', ['unsigned', 'unreadable'])
@@ -838,6 +854,9 @@ def test_one_alfred_design_round_after_two_plain_admissions(q, tmp_path):
     denied(q, design('wrong', 'review3', authorizer='coordinator'), 'invalid_technical_extra_round:authorizer')
     for i, invalid in enumerate([None, True, 0, -1, 1.0, '123']):
         denied(q, design(f'invalid{i}', 'review3', invalid), 'invalid_technical_extra_round:design_reconciliation')
+    wrong = design('third', 'review3')
+    wrong.context.pop('capability_id')
+    denied(q, wrong, 'design_authority:invalid_capability')
     assert signed_queue(q, tmp_path).enqueue(design('third', 'review3'), ingress='http.tasks') == 'third'
     events = [e for e in q.get_exec_state('root')['events'] if e['event'] == 'lineage_extra_round_admitted']
     assert len(events) == 3
@@ -847,3 +866,212 @@ def test_one_alfred_design_round_after_two_plain_admissions(q, tmp_path):
     refuse(q, 'review4')
     denied(q, design('reuse', 'review4', finding='c444'), 'design_reconciliation_reused')
     denied(q, design('fourth', 'review4', 7671297930, finding='c444'), 'extra_rounds_exhausted')
+    denied(q, extra('plain4', 'review4', 'c444'), 'extra_rounds_exhausted')
+
+
+def test_design_cli(q, tmp_path, capsys):
+    from agent_crew.design_decision_id import main
+    two_plain(q)
+    request = design('third', 'review3', finding='issuecomment-333')
+    path = tmp_path / 'task.json'
+    path.write_text(json.dumps(asdict(request)))
+    main([str(q.db_path), str(path)])
+    assert capsys.readouterr().out.strip() == decision_id(*BINDING)
+    assert len([e for e in q.get_exec_state('root')['events']
+                if e['event'] == 'lineage_extra_round_admitted']) == 2
+
+
+@pytest.mark.parametrize('socket', ['endpoint', 'broker_socket'])
+def test_design_remote(q, tmp_path, socket):
+    from agent_crew.cea.engine import EngineConfig
+    two_plain(q)
+    queue = TaskQueue(q.db_path, cea_config=EngineConfig(**{socket: str(tmp_path / 'missing.sock')}))
+    with q._connect() as conn:
+        count = conn.execute('SELECT COUNT(*) FROM authorization_receipts').fetchone()[0]
+        denied(queue, design('third', 'review3'), 'design_authority:unsupported_remote_engine')
+        assert conn.execute('SELECT COUNT(*) FROM authorization_receipts').fetchone()[0] == count
+
+
+@pytest.fixture
+def producer_env(q, tmp_path, monkeypatch, capsys, mode):
+    """Use Alfred's actual dry-run, producer and E4. Only GitHub I/O is replayed."""
+    from agent_crew.design_decision_id import main
+    from tests.unit.test_sev0_cea_s4e_wiring import write_quota
+    root = ALFRED_ROOT
+    if not (root / 'tools/policy_producer.py').is_file():
+        pytest.skip('requires Alfred checkout')
+    monkeypatch.syspath_prepend(str(root / 'tools'))
+    import policy_producer as pp
+    oc = pp.owner_channel
+    boundary = os.environ.get('ALFRED_AUTHORITY_BOUNDARY', root / 'governance/authority_boundary.json')
+    registry = pp.authority_boundary(boundary)
+    cap = 'lineage_design_round'
+    if not os.getenv('ALFRED_AUTHORITY_BOUNDARY') and pp.classify_capability(cap, registry) != 'EVIDENCE_GATE':
+        pytest.skip('requires Alfred #695 authority boundary')
+    assert pp.classify_capability(cap, registry) == 'EVIDENCE_GATE'
+    monkeypatch.setattr(oc, 'AUTHORITY_BOUNDARY', boundary)
+    monkeypatch.setattr(pp, 'authority_boundary', lambda: registry)
+    merge = '1c32f06b9c27cb48eed31d4865f89d327060cf22'
+
+    def pulls(endpoint):
+        assert endpoint == f'repos/{REPO}/commits/{merge}/pulls'
+        return [dict(number=1223, merged_at='2026-12-13T09:57:45Z', merge_commit_sha=merge)]
+
+    monkeypatch.setattr(oc, '_gh_json', pulls)
+    expiry = datetime.now(timezone.utc) + timedelta(hours=1)
+    two_plain(q)
+    path = tmp_path / 'request.json'
+    path.write_text(json.dumps(asdict(design('third', 'review3'))))
+    capsys.readouterr()
+    main([str(q.db_path), str(path)])
+    derived_id = capsys.readouterr().out.strip()
+    assert derived_id == decision_id(*BINDING)
+    oc.main(['record-technical', '--dry-run', '--decision-id', derived_id,
+             '--tier', 'T0', '--projects', 'agent_crew', '--capabilities', cap,
+             '--build-commits', merge, '--expires-at', expiry.strftime('%Y-%m-%dT%H:%M:%SZ'),
+             '--evidence-merge', merge, '--evidence-test', 'PR #1223'])
+    body = capsys.readouterr().out
+    private, public, secret, snapshot = [str(tmp_path / f) for f in ('seed', 'pub', 'secret', 'policy')]
+    pp.keygen(private, public)
+    Path(secret).write_bytes(os.urandom(32).hex().encode())
+    e4 = root / 'governance/capability_registry.json'
+    command = root / 'tools/admission_inputs.py'
+    data = json.loads(e4.read_text())
+    if mode != 'installed' and not any(r['capability_id'] == cap for r in data['records']):
+        # Model registration ONLY for the isolated controls. The installed case
+        # below always runs the unchanged E4 command and registry.
+        lineage = next(r for r in data['records'] if r['capability_id'] == 'agent-crew.lineage-human-gate')
+        data['records'].append(dict(lineage, capability_id=cap))
+        e4 = tmp_path / 'capability_registry.json'
+        e4.write_text(json.dumps(data))
+        command = tmp_path / 'test_e4.py'
+        command.write_text(
+            f"import sys, json\nsys.path.insert(0, {str(root / 'tools')!r})\n"
+            "from admission_inputs import provide\nreq = json.load(sys.stdin)\n"
+            f"print(json.dumps(provide(req['intent'], req.get('text'), registry_path={str(e4)!r})))\n")
+    result = pp.produce(registry=lambda: pp.registry_ref(str(e4)),
+                        sources=['truhojunbot-tech/alfred#51'],
+                        fetch=lambda _: [dict(id=1, body=body, author='truhojunbot-tech')],
+                        snapshot_path=snapshot, history_path=str(tmp_path / 'history'),
+                        ledger_path=str(tmp_path / 'ledger'), owner_inventory={'bots': []},
+                        key_path=secret, ed25519_key_path=private, ed25519_public_path=public)
+    assert result['ok'], result
+    doc = result['snapshot']
+    assert not doc['triage'], doc['triage']
+    assert doc['capability_registry']['status'] == 'OK'
+    record, = doc['decisions']
+    assert record['authority_status'] == 'TECHNICAL_SELF_APPROVAL'
+    assert record['scope'] == dict(projects=['agent_crew'], project='agent_crew',
+                                   capabilities=[cap], capability_id=cap)
+    return {'AGENT_CREW_CEA_SNAPSHOT_PATH': snapshot, 'AGENT_CREW_CEA_SNAPSHOT_KEY_FILE': secret,
+            'AGENT_CREW_CEA_SNAPSHOT_PUBKEY_FILE': public, 'AGENT_CREW_CEA_MODE': 'test',
+            'AGENT_CREW_CEA_ENGINE_KEY': secret,
+            'AGENT_CREW_CEA_REGISTRY_PATH': str(e4),
+            'AGENT_CREW_CEA_MEMORY_CMD': f'python3 {command}',
+            'AGENT_CREW_CEA_QUOTA_CACHE_DIR': str(write_quota(tmp_path))}
+
+
+@pytest.mark.parametrize('mode', ['both', 'hmac', 'invalid', 'off', 'enforce', 'installed'])
+def test_design_producer_enqueue(q, producer_env, mode):
+    from agent_crew.cea.wiring import build_wiring
+    from agent_crew.cea.engine import EngineConfig
+    if mode == 'hmac':
+        producer_env.pop('AGENT_CREW_CEA_SNAPSHOT_PUBKEY_FILE')
+    if mode == 'invalid':
+        Path(producer_env['AGENT_CREW_CEA_SNAPSHOT_PUBKEY_FILE']).write_bytes(b'bad')
+    if mode in ('off', 'enforce'):
+        producer_env['AGENT_CREW_CEA_MODE'] = mode
+        producer_env['AGENT_CREW_CEA_SNAPSHOT_HWM_FILE'] = producer_env['AGENT_CREW_CEA_SNAPSHOT_PATH'] + '.hwm'
+    wiring = build_wiring(producer_env, db_path=q.db_path, project='agent_crew')
+    queue = TaskQueue(q.db_path, cea_config=EngineConfig.from_env(producer_env),
+                      cea_providers=wiring.providers)
+    request = design('third', 'review3')
+    if mode in ('invalid', 'enforce'):
+        from agent_crew.queue import AdmissionRefused
+        with pytest.raises(AdmissionRefused):
+            queue.enqueue(request, ingress='http.tasks')
+        assert q.get_task('third') is None
+        return
+    if mode == 'installed':
+        data = json.loads(Path(producer_env['AGENT_CREW_CEA_REGISTRY_PATH']).read_text())
+        if not any(r['capability_id'] == 'lineage_design_round' for r in data['records']):
+            from agent_crew.queue import AdmissionRefused
+            with pytest.raises(AdmissionRefused):
+                queue.enqueue(request, ingress='http.tasks')
+            with q._connect() as conn:
+                reason = conn.execute("SELECT reason FROM authorization_receipts WHERE task_id='third'").fetchone()[0]
+            assert 'capability_registry_stale' in reason
+            pytest.xfail('Alfred E4 registry missing lineage_design_round')
+    if mode in ('off', 'hmac'):
+        denied(queue, request, 'design_authority:unverified')
+        return
+    assert wiring.providers['snapshots'].verifier.algorithm == 'ed25519'
+    assert queue.enqueue(request, ingress='http.tasks') == 'third'
+    with q._connect() as conn:
+        _, receipt = queue._cea_receipt_for_task_on(conn, 'third')
+    assert queue.cea_engine('agent_crew').verify(receipt)
+    assert receipt['decision'] in ('ALLOW', 'REVIEW')
+    policy = json.loads(Path(producer_env['AGENT_CREW_CEA_SNAPSHOT_PATH']).read_text())
+    registry = policy['capability_registry']
+    # Engine receipt schema folds the generation into the registry digest.
+    expected = hashlib.sha256(f"{registry['generation']}\0{registry['hash']}".encode()).hexdigest()
+    assert receipt['binding']['capability_registry']['hash'] == expected
+    assert receipt['binding']['policy_generation'] == policy['generation']
+    assert receipt['binding']['source_decision_revs'][0]['decision_id'] == decision_id(*BINDING)
+    assert queue.get_task('third').context['capability_id'] == 'lineage_design_round'
+
+
+@pytest.mark.parametrize('distinct', [False, True])
+def test_design_race(q, tmp_path, distinct):
+    from threading import Barrier
+    from agent_crew.lineage_human_gate import LineageHumanGateError
+    from agent_crew.queue import AdmissionRefused, TaskAlreadyExistsError
+    two_plain(q)
+    queue = signed_queue(q, tmp_path, competing=distinct)
+    start = Barrier(2)
+
+    def attempt(request):
+        start.wait(timeout=10)
+        try:
+            return queue.enqueue(request, ingress='http.tasks')
+        except (LineageHumanGateError, TaskAlreadyExistsError, AdmissionRefused):
+            return None
+
+    requests = [design('third', 'review3'),
+                design('other', 'review3', 1234) if distinct else design('third', 'review3')]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        winners = [result for result in pool.map(attempt, requests) if result]
+    assert len(winners) == 1
+    events = [e for e in q.get_exec_state('root')['events'] if e['event'] == 'lineage_extra_round_admitted']
+    assert len(events) == 3
+    assert events[-1]['admitted_task_id'] == winners[0]
+    assert [name for name in ('third', 'other') if q.get_task(name)] == winners
+
+
+def test_design_rollback(q, tmp_path):
+    import sqlite3
+    two_plain(q)
+    queue = signed_queue(q, tmp_path)
+    with q._connect() as conn:
+        conn.execute("""CREATE TRIGGER abort_third BEFORE INSERT ON tasks WHEN NEW.task_id='third'
+                        BEGIN SELECT RAISE(ABORT, 'rollback design'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match='rollback design'):
+        queue.enqueue(design('third', 'review3'))
+    assert q.get_task('third') is None
+    assert sum(e['event'] == 'lineage_extra_round_admitted' for e in q.get_exec_state('root')['events']) == 2
+
+
+def test_design_stop(q, tmp_path):
+    from agent_crew.queue import PausedError
+    two_plain(q)
+    queue = signed_queue(q, tmp_path)
+    q.set_stop_epoch(True)
+    with pytest.raises(PausedError):
+        queue.enqueue(design('third', 'review3'))
+    assert q.get_task('third') is None
+
+
+def test_design_unrelated_reconciliation(q, tmp_path):
+    two_plain(q)
+    denied(signed_queue(q, tmp_path), design('third', 'review3', 123), 'design_authority:missing_or_ambiguous')
+    assert sum(e['event'] == 'lineage_extra_round_admitted' for e in q.get_exec_state('root')['events']) == 2
