@@ -46,7 +46,8 @@ def _finish(queue, task_id, summary, agent="claude", commit=HEAD, dispatches=1):
 
 def _body(queue, task_id):
     task = queue.get_task(task_id)
-    return chatgpt._request_body(queue, task, REPO, PR, HEAD, PULL, FILES)
+    return chatgpt._request_body(queue, task, REPO, PR, HEAD, PULL, FILES,
+                                 dict(repo=REPO, number=PR), FakeGh().login, 1000.0)["body"]
 
 
 def _auto_review(queue, task_id, prev, sha, implement_id, **extra):
@@ -146,11 +147,12 @@ def test_auto_generated_review_has_no_coordinator_scope(queue, description):
 
 
 def test_repost_body_equals_dispatch_body(queue, monkeypatch):
-    """dispatch and the #1011 re-post both build from _request_body."""
+    """The #1011 re-post reuses the exact dispatch body."""
     review = _chain(queue, 1)
     # r0 is still pending in this fixture; only the successor is ChatGPT's to claim.
     queue.patch_context("review-impl-1008-r0", {"agent_override": "codex"})
     gh = FakeGh()
+    gh.now = 1000.0
     gh.pull_body = PR_BODY
     gh.pull = lambda repo, number: {**PULL, "head": {"sha": HEAD}}
     gh.pull_files = lambda repo, number: list(FILES)
@@ -162,12 +164,23 @@ def test_repost_body_equals_dispatch_body(queue, monkeypatch):
         queue, role_to_agent={"implementer": "claude", "reviewer": "chatgpt",
                               "tester": "script"}, gh=gh, now=1000.0)  # type: ignore[arg-type]
     assert outcome.action == "dispatched", outcome
+    # Change both the root reached through stored ancestry and the correction
+    # evidence. Neither the reminder nor the direct reply may use a new body.
+    _add(queue, "other-root", "implement", "Different acceptance")
+    queue.patch_context("review-impl-1008-r0", {"prev_task_id": "other-root", "reviewed_sha": OLDER})
+    gh.pull = lambda *_: dict(PULL, body="5000 passed")
     chatgpt.reconcile_chatgpt_reviews(queue, gh=gh, now=2000.0,  # type: ignore[arg-type]
                                       submit_review_result_fn=lambda *a, **_kw: pytest.fail("no reply"))
     assert len(gh.posted) == 2
     (_, _, dispatched), (_, _, reposted) = gh.posted
-    assert reposted == dispatched == _body(queue, review)
+    assert reposted == dispatched == queue.review_request_state(review, HEAD)[1]["body"]
     assert "## This correction" in dispatched
+    assert ROOT_SPEC in reposted and f"previous reviewed sha: {OLD}" in reposted
+    gh.reply(REPO, PR, chatgpt.reply_header(review, HEAD) + "\nVERDICT: approve", created_at=2100)
+    result, = chatgpt.reconcile_chatgpt_reviews(queue, gh=gh, now=2400,
+                                                submit_review_result_fn=queue.submit_result)
+    assert result.action == "review_completed"
+    assert queue.get_task(review).verdict == "approve"
 
 
 # Review of PR #1208 (P1): the correction's result is evidence for the request's
@@ -230,6 +243,7 @@ def test_repost_of_an_unbound_correction_keeps_the_label(queue, monkeypatch):
     _one_fix(queue, commit=OLD)
     queue.patch_context("review-impl-1008-r0", {"agent_override": "codex"})
     gh = FakeGh()
+    gh.now = 1000.0
     gh.pull = lambda repo, number: dict(PULL)
     gh.pull_files = lambda repo, number: list(FILES)
     monkeypatch.setenv(chatgpt._ENV_CARRIER, "pr")
@@ -240,8 +254,9 @@ def test_repost_of_an_unbound_correction_keeps_the_label(queue, monkeypatch):
         queue, role_to_agent={"implementer": "claude", "reviewer": "chatgpt",
                               "tester": "script"}, gh=gh, now=1000.0)  # type: ignore[arg-type]
     assert outcome.action == "dispatched", outcome
+    gh.pull = lambda *_: dict(PULL, body="5000 passed")
     chatgpt.reconcile_chatgpt_reviews(queue, gh=gh, now=2000.0,  # type: ignore[arg-type]
                                       submit_review_result_fn=lambda *a, **_kw: pytest.fail("no reply"))
     (_, _, dispatched), (_, _, reposted) = gh.posted
-    assert reposted == dispatched == _body(queue, "review-fix-r1")
+    assert reposted == dispatched == queue.review_request_state("review-fix-r1", HEAD)[1]["body"]
     assert f"UNBOUND: the result reports {OLD}" in reposted

@@ -55,17 +55,31 @@ class FakeGh:
     def post_comment(self, repo, number, body):
         self.next_id += 1
         self.posted.append((repo, number, body))
-        row = {"id": self.next_id, "body": body, "created_at": _iso(time.time()), "user": self.login,
+        row = {"id": self.next_id, "body": body, "created_at": _iso(getattr(self, "now", None) or time.time()), "user": self.login,
                "html_url": f"https://github.com/{repo}/issues/{number}#c{self.next_id}"}
+        row["updated_at"] = row["created_at"]
         self.threads.setdefault((repo, number), []).append(row)
         return row
 
+    def addressed(self, body):
+        header, _, rest = body.partition("\n")
+        for _, _, request in reversed(self.posted):
+            fields = request.splitlines()[0].split()
+            if (" req=" not in header and fields[-1].startswith("req=")
+                    and fields[2] in header.split() and fields[4] in header.split()
+                    and header.startswith("[CHATGPT]")):
+                return header + " " + fields[-1] + "\n" + rest
+        return body
+
     def reply(self, repo, number, body, created_at=None, user="truhojunbot-tech"):
+        body = self.addressed(body)
         # ChatGPT posts under the crew's own login (estate#1).
         self.next_id += 1
         self.threads.setdefault((repo, number), []).append({
             "id": self.next_id, "body": body, "user": user,
             "created_at": _iso(time.time() if created_at is None else created_at)})
+        row = self.threads[repo, number][-1]
+        row["updated_at"] = row["created_at"]
 
 
 @pytest.fixture
@@ -94,12 +108,13 @@ def _enqueue(queue, *, implementer="claude", task_id="review-impl-1000-r0", **ex
         branch="agent/chatgpt", project="agent_crew", context={"repo": REPO}))
     context = {"pr_number": PR, "reviewed_sha": SHA, "repo": REPO, "prev_task_id": "impl-1000",
                "issue_number": 1000, "implementer_agent": implementer, **extra}
-    queue.enqueue(TaskRequest(task_id=task_id, task_type="review", description="Review PR",
+    queue.enqueue(TaskRequest(task_id=task_id, task_type="review", description="Review PR #1000 for task impl-1000.",
                               branch="agent/chatgpt", project="agent_crew", context=context))
     return task_id
 
 
 def _dispatch(queue, gh, **kw):
+    gh.now = kw.get("now")
     return chatgpt.dispatch_chatgpt_review(queue, role_to_agent=dict(ROLES), gh=gh, **kw)
 
 
@@ -130,10 +145,11 @@ def test_request_comment_format_on_each_carrier(queue, gh, notices, carrier):
     repo, number, body = gh.posted[0]
     assert (repo, number) == _thread(carrier)
     first = body.splitlines()[0]
+    rid = queue.review_request_state(task_id, SHA)[1]["rid"]
     assert first == (f"[REVIEW REQUEST][crew:agent_crew] task={task_id} pr=#{PR} "
-                     f"sha={SHA} base={BASE}")
+                     f"sha={SHA} base={BASE} req={rid}")
     assert re.fullmatch(r"\[REVIEW REQUEST\]\[crew:\S+\] task=\S+ pr=#\d+ "
-                        r"sha=[0-9a-f]{40} base=[0-9a-f]{40}", first)
+                        r"sha=[0-9a-f]{40} base=[0-9a-f]{40} req=[0-9a-f]{16}", first)
     assert f"https://github.com/{REPO}/pull/{PR}" in body  # the intake request links the PR
     assert f"https://github.com/{REPO}/issues/1000" in body
     assert "Acceptance: (1) request comment format" in body

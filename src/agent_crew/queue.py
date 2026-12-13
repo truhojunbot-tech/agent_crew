@@ -5942,53 +5942,128 @@ class TaskQueue:
         finally:
             conn.close()
 
-    def freeze_review_request(self, task_id: str, *, event: str, sha: str, artifact: dict,
-                              extra: dict, at: Optional[float] = None) -> None:
-        """Record a review request's exact artifact before anything is posted
-        (#1216 rev3.1 D2), atomically with its intent marker ``extra``.
-
-        One ``BEGIN IMMEDIATE``: the artifact is appended as the ``event``
-        exec event for ``sha`` and set in the context under
-        :attr:`FROZEN_REQUEST_KEY`. A second request for the same ``sha`` (a
-        retry whose state write was lost, a re-post) must carry the very same
-        artifact: a different kind or scope is refused, never written over the
-        first. A row re-dispatched at another head freezes that sha's own
-        event and it becomes the row's current request; the earlier sha's
-        record stays as it was. This is the only path that may change the
-        context key (:meth:`_merged_context_on` refuses every other merge).
-        Raises instead of writing anything when the row is gone or the
-        artifact is already frozen differently.
-        """
-        event_at = time.time() if at is None else float(at)
-        conn = self._connect()
-        try:
+    @contextlib.contextmanager
+    def _review_write(self):
+        with contextlib.closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
-            stored = self._frozen_request_on(conn, task_id, event, sha)
+            yield conn
+
+    @staticmethod
+    def _review_event_on(conn, task_id, sha, event):
+        from agent_crew.chatgpt_review import RequestBindingConflict
+        rows = conn.execute(
+            "SELECT fields FROM task_exec_events WHERE task_id=? AND event=? "
+            "AND lower(json_extract(fields,'$.sha'))=lower(?)", (task_id, event, sha)).fetchall()
+        if len(rows) > 1:
+            raise RequestBindingConflict("multiple records for the same request")
+        return json.loads(rows[0][0]) if rows else {}
+
+    @classmethod
+    def _frozen_review_request_on(cls, conn, task_id, sha):
+        return cls._review_event_on(conn, task_id, sha, "chatgpt_request_frozen").get("request")
+
+    @classmethod
+    def _review_state_on(cls, conn, task_id, sha):
+        fields = cls._review_event_on(conn, task_id, sha, "chatgpt_request_frozen")
+        binding = cls._review_event_on(conn, task_id, sha, "chatgpt_request_posted")
+        return fields.get("artifact"), fields.get("request"), binding
+
+    def review_request_state(self, task_id, sha):
+        with contextlib.closing(self._connect()) as conn:
+            conn.execute("BEGIN")
+            return self._review_state_on(conn, task_id, sha)
+
+    @classmethod
+    def _review_dispatch_on(cls, conn, task_id, sha, attempt, artifact, request):
+        from agent_crew import chatgpt_review as cr
+        row = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+        target = request["thread"]
+        if (not row or row["status"] != "in_progress" or row["task_type"] != "review"
+                or row["dispatch_target"] != f"{target['repo']}#{target['number']}"
+                or row["dispatch_channel"] != cr.DISPATCH_CHANNEL
+                or row["dispatch_agent"] != cr.PROVIDER_NAME
+                or not attempt or row["dispatch_attempt"] != attempt):
+            raise cr.StaleDispatch("inactive or stale review dispatch")
+        task = cls._task_from_row(row)
+        if cr._pinned(task) != (artifact["pr_number"], sha):
+            raise cr.StaleDispatch("review pins changed")
+        if not task.context.get("repo"):
+            task.context["repo"] = artifact["scope"]["repo"]
+        if cr._artifact_snapshot(task, sha) != artifact:
+            raise cr.RequestBindingConflict("artifact changed during dispatch")
+        return task
+
+    def freeze_review_request(self, task_id: str, *, event: str, sha: str, artifact: dict,
+                              extra: dict, at=None, request=None, attempt=None):
+        """Elect the initial poster and persist the exact request and old artifact together."""
+        from agent_crew import chatgpt_review as cr
+        with self._review_write() as conn:
+            stored, original, _ = self._review_state_on(conn, task_id, sha)
+            if stored is not None and original is None and request is not None:
+                return "legacy", None
             if stored is not None and stored != artifact:
-                raise ValueError(
-                    f"review request for {task_id} sha {sha} is already frozen with another artifact")
+                raise cr.RequestBindingConflict("already frozen with another artifact")
+            if request is not None:
+                task = self._review_dispatch_on(conn, task_id, sha, attempt, artifact, request)
+                if original is not None:
+                    if cr._canonical(original) != cr._canonical(request):
+                        raise cr.RequestBindingConflict("different request already frozen")
+                    return "existing", original
+                if (event != cr.REVIEW_REQUEST_FROZEN_EVENT
+                        or task.context.get("chatgpt_request_pending_sha") == sha
+                        or request["requested_at"] != at
+                        or request["deadline_at"] != at + cr.timeout_seconds()
+                        or request["lineage"] != cr._lineage_evidence(conn, task)
+                        or request["project"] != task.project
+                        or any(request[k] != artifact[k] for k in
+                               ("task_id", "sha", "pr_number", "kind", "scope"))
+                        or request["repo"] != artifact["scope"]["repo"]
+                        or not cr._valid_request(request)):
+                    raise cr.RequestBindingConflict("request identity changed before freeze")
+            elif stored is not None:
+                return "legacy" if original is None else "existing", original
             merged = self._merged_context_on(conn, task_id, extra)
             if merged is None:
-                raise ValueError(f"Task not found: {task_id!r}")
+                raise ValueError("task missing")
             frozen = merged.get(self.FROZEN_REQUEST_KEY)
             if frozen is not None and frozen != artifact and (
-                    not isinstance(frozen, dict)
-                    or str(frozen.get("sha") or "").lower() == str(sha).lower()):
-                raise ValueError(
-                    f"review request for {task_id} sha {sha} is already frozen with another artifact")
+                    not isinstance(frozen, dict) or str(frozen.get("sha")).lower() == sha.lower()):
+                raise cr.RequestBindingConflict("already frozen with another artifact")
             merged[self.FROZEN_REQUEST_KEY] = artifact
-            if stored is None:
-                self._append_exec_event_on(conn, task_id, event, event_at,
-                                           artifact=artifact, sha=sha)
-            conn.execute("UPDATE tasks SET context=? WHERE task_id=?",
-                         (json.dumps(merged), task_id))
-            conn.execute("COMMIT")
-        except Exception:
-            with contextlib.suppress(Exception):
-                conn.execute("ROLLBACK")
-            raise
-        finally:
-            conn.close()
+            if request:
+                for key in ("chatgpt_request_comment_id", "chatgpt_request_url", "chatgpt_thread",
+                            "chatgpt_requested_at", "chatgpt_last_poll_at", "chatgpt_reposted_at"):
+                    merged.pop(key, None)
+                merged.update(repo=request["repo"], chatgpt_request_pending_at=at,
+                              chatgpt_request_pending_sha=sha,
+                              chatgpt_request_pending_thread=request["thread"],
+                              chatgpt_request_pending_base=request["base_sha"],
+                              chatgpt_request_pending_producer=request["producer"])
+            self._append_exec_event_on(conn, task_id, event, time.time() if at is None else at,
+                                       artifact=artifact, sha=sha, request=request, attempt=attempt)
+            conn.execute("UPDATE tasks SET context=? WHERE task_id=?", (json.dumps(merged), task_id))
+            return "newly_created", self._frozen_review_request_on(conn, task_id, sha)
+
+    def bind_review_request(self, task_id, *, sha, row, attempt, via):
+        """Compare the observed GitHub carrier and comment under the dispatch lock."""
+        from agent_crew import chatgpt_review as cr
+        with self._review_write() as conn:
+            artifact, request, binding = self._review_state_on(conn, task_id, sha)
+            if not request or via not in ("post", "readback", "recover") or not cr._verified(request, row):
+                raise cr.RequestBindingConflict("original request identity unverified")
+            task = self._review_dispatch_on(conn, task_id, sha, attempt, artifact, request)
+            if task.context.get(self.FROZEN_REQUEST_KEY) != artifact:
+                raise cr.RequestBindingConflict("frozen artifact projection changed")
+            evidence = dict(row, sha=sha, rid=request["rid"])
+            if binding:
+                if any(binding.get(k) != v for k, v in evidence.items()):
+                    raise cr.RequestBindingConflict("different original already bound")
+            else:
+                binding = dict(evidence, via=via)
+                self._append_exec_event_on(conn, task_id, cr.POSTED_EVENT, time.time(), **binding)
+            merged = self._merged_context_on(conn, task_id, cr._projection(request, binding))
+            conn.execute("UPDATE tasks SET context=? WHERE task_id=?", (json.dumps(merged), task_id))
+            return binding
 
     @staticmethod
     def _frozen_request_on(conn, task_id: str, event: str, sha: str) -> Optional[dict]:

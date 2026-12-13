@@ -37,6 +37,15 @@ def _lock_patch_when(monkeypatch, key):
     the frozen request artifact (#1216 rev3.1 D2); other state still goes
     through ``patch_context``. Both are the same durable write for this test."""
     real = TaskQueue.patch_context
+    real_bind = TaskQueue.bind_review_request
+
+    def bind(self, task_id, **kwargs):
+        if armed["on"] and key == "chatgpt_request_comment_id":
+            armed["hits"] += 1
+            _locked()
+        return real_bind(self, task_id, **kwargs)
+
+    monkeypatch.setattr(TaskQueue, "bind_review_request", bind)
     real_freeze = TaskQueue.freeze_review_request
     armed = {"on": True, "hits": 0}
 
