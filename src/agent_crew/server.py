@@ -89,7 +89,7 @@ from agent_crew.protocol import (
 )
 from agent_crew.queue import (AdmissionRefused, CompletedReviewRejected, DuplicateReviewError,
                               DuplicateReviewResult, InvalidReviewResult, InvalidRiskTierError,
-                              PausedError,
+                              PausedError, ResultBeforeCommit,
                               LateResultRejected,
                               ParkedResultRejected,
                               TaskAlreadyExistsError,
@@ -3893,8 +3893,9 @@ def create_app(
         """#1000: chatgpt reviews wait on a GitHub thread, not a pane. Each
         row throttles its own reads to AGENT_CREW_CHATGPT_REVIEW_POLL_S."""
         _chatgpt_review.reconcile_chatgpt_reviews(
-            q(), submit_review_result_fn=lambda task_id, result: submit_result(
-                task_id, result, x_agent_crew_project=_server_identity()["project"]))
+            q(), submit_review_result_fn=lambda task_id, result, *, before_commit: submit_result(
+                task_id, result, x_agent_crew_project=_server_identity()["project"],
+                before_commit=before_commit))
 
     def _resume_codex_quota_holds() -> list[str]:
         """Release one probe, then its cohort only after successful completion."""
@@ -9089,7 +9090,8 @@ def create_app(
 
     def submit_result(task_id: str, result: TaskResult,
                       x_agent_crew_project: Optional[str] = None, *,
-                      _worker_entry: bool = False):
+                      _worker_entry: bool = False,
+                      before_commit: Optional[ResultBeforeCommit] = None):
         """Accept active results; keep rejected late payloads as exec events.
 
         System-ended rows return HTTP 409. A late original whose fallback
@@ -9259,6 +9261,8 @@ def create_app(
                 q().submit_result, task_id, result, nonce=_nonce,
                 presenter=_presenter,
                 worker_entry=_worker_entry,
+                before_commit=(before_commit if result.status == "completed"
+                               and not _pr_mismatch and _artifact_held is None else None),
                 # This one held result is an invitation
                 # to correct the same execution's refs.
                 # Keep its RUNNING receipt so P2 can

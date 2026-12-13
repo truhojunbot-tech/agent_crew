@@ -1003,14 +1003,6 @@ def _complete_with_reply(
     result = review_result(parsed, task_id=task.task_id, sha=sha, pr_number=pr_number)
     if submit_review_result_fn is None:
         return None, "result handler unavailable"
-    try:
-        acknowledgement = submit_review_result_fn(task.task_id, result)
-    except Exception as exc:
-        logger.exception("chatgpt_review: result handler failed for %s", task.task_id)
-        return _end(queue, task, "needs_human", "chatgpt_review_handler_failed",
-                    f"result handler raised {type(exc).__name__} ({link})"), ""
-    if isinstance(acknowledgement, dict) and acknowledgement.get("held"):
-        return None, f"result held: {acknowledgement['held']}"
     patch = {"chatgpt_reply_comment_id": row["id"], "chatgpt_reply_url": row.get("html_url") or "",
              "chatgpt_review_verdict": result.verdict, "chatgpt_ended_at": now}
     if adopted is not None:
@@ -1020,12 +1012,22 @@ def _complete_with_reply(
                       "reply_created_at": _created_epoch(row), "verdict": result.verdict,
                       "via": adopted.via, "disposition_comment_id": adopted.disposition_comment_id}
         patch["chatgpt_sibling_reply_adopted"] = provenance
-        # After the submit: the event must never claim an adoption that was held.
-        retry_on_sqlite_lock(
-            queue.record_exec_event, task.task_id, SIBLING_ADOPTED_EVENT, at=now, **provenance)
-        logger.info("chatgpt_review: %s adopted %s reply %s from sibling %s via %s",
-                    task.task_id, result.verdict, link, adopted.sibling_task_id, adopted.via)
-    retry_on_sqlite_lock(queue.patch_context, task.task_id, patch)
+
+    # The server can dispatch the fix before submit returns. Bind its source
+    # to the verdict transaction, including when STOP defers the cascade.
+    def bind_reply(conn, _gate, _at):
+        queue.patch_context_in_txn(conn, task.task_id, patch)
+        if adopted is not None:
+            queue._append_exec_event_on(conn, task.task_id, SIBLING_ADOPTED_EVENT, now, **provenance)
+
+    try:
+        acknowledgement = submit_review_result_fn(task.task_id, result, before_commit=bind_reply)
+    except Exception as exc:
+        logger.exception("chatgpt_review: result handler failed for %s", task.task_id)
+        return _end(queue, task, "needs_human", "chatgpt_review_handler_failed",
+                    f"result handler raised {type(exc).__name__} ({link})"), ""
+    if isinstance(acknowledgement, dict) and acknowledgement.get("held"):
+        return None, f"result held: {acknowledgement['held']}"
     return ChatGPTOutcome(task.task_id, "review_completed", result.verdict or ""), ""
 
 

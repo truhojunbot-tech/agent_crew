@@ -164,7 +164,7 @@ def test_matching_reply_becomes_review_result(queue, gh, notices, carrier, verdi
     gh.reply(*_thread(carrier), _reply(verdict=f"VERDICT: {verdict}"))
     submitted = []
     outcome = chatgpt.reconcile_chatgpt_reviews(
-        queue, gh=gh, submit_review_result_fn=lambda tid, result:
+        queue, gh=gh, submit_review_result_fn=lambda tid, result, *, before_commit:
         submitted.append((tid, result)) or {"status": "ok"})
     assert [o.action for o in outcome] == ["review_completed"]
     (tid, result), = submitted
@@ -190,7 +190,7 @@ def test_reply_feeds_the_same_server_fix_cascade(tmp_path, monkeypatch, gh, noti
     gh.reply(REPO, PR, _reply())
     app = server.create_app(db_path=queue._db_path, project="agent_crew", watchdog_disabled=True)
     with TestClient(app) as client:
-        def submit(tid, result):
+        def submit(tid, result, *, before_commit):
             response = client.post(f"/tasks/{tid}/result", json=result.__dict__,
                                    headers={"X-Agent-Crew-Project": "agent_crew"})
             assert response.status_code == 200, response.text
@@ -283,7 +283,7 @@ def test_reply_posted_before_deadline_but_read_after_it_is_accepted(
     submitted = []
     outcomes = chatgpt.reconcile_chatgpt_reviews(  # first read after an outage
         queue, gh=gh, now=5000.0,
-        submit_review_result_fn=lambda tid, result: submitted.append(result) or {"status": "ok"})
+        submit_review_result_fn=lambda tid, result, *, before_commit: submitted.append(result) or {"status": "ok"})
     assert [o.action for o in outcomes] == ["review_completed"]
     (result,) = submitted
     assert result.verdict == verdict
