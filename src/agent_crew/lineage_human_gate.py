@@ -7,6 +7,7 @@ No status, outbox, or round-disposition inference belongs in this gate.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import json
 import math
 import re
@@ -520,6 +521,13 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     if finding is None:
         return deny("invalid_technical_extra_round:finding")
 
+    reconciliation = grant.get("design_reconciliation")
+    if "design_reconciliation" in grant:
+        if grant["authorizer"] != "alfred":
+            return deny("invalid_technical_extra_round:authorizer")
+        if type(reconciliation) is not int or reconciliation <= 0:
+            return deny("invalid_technical_extra_round:design_reconciliation")
+
     by_id = {row["task_id"]: (row, ctx) for row, ctx in rows}
     review_id = context.get("prev_task_id")
     predecessor = by_id.get(review_id)
@@ -557,6 +565,16 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
             return deny("unresolved_lineage_reference")
         root = parent
 
+    decision_id = None
+    if reconciliation is not None:
+        if context.get("capability_id") != "lineage_design_round":
+            return deny("design_authority:invalid_capability")
+        parts = (repo, str(issue), root, review_id, finding, task_id, str(reconciliation))
+        if any(not part or "|" in part for part in parts):
+            return deny("design_authority:ambiguous_binding")
+        digest = hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]
+        decision_id = f"D-17983-DR-{digest}"
+
     admissions = []
     for event in conn.execute(
         "SELECT task_id, fields FROM task_exec_events "
@@ -571,6 +589,12 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                 raise LineageHumanGateError(review_id, "review_already_used", survivor)
             if _finding_id(fields.get("finding")) == finding:
                 raise LineageHumanGateError(review_id, "extra_round_finding_reused", survivor)
+        if decision_id and fields.get("design_decision_id") == decision_id:
+            raise LineageHumanGateError(review_id, "design_authority:decision_reused",
+                                        fields.get("admitted_task_id"))
+        if reconciliation is not None and fields.get("design_reconciliation") == reconciliation:
+            raise LineageHumanGateError(review_id, "design_reconciliation_reused",
+                                        fields.get("admitted_task_id"))
     # Positive uniqueness guard, not a claim that child absence finishes a round.
     child = conn.execute(
         "SELECT task_id FROM tasks WHERE json_extract(context, '$.prev_task_id')=? "
@@ -578,7 +602,11 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     ).fetchone()
     if child:
         raise LineageHumanGateError(review_id, "review_already_used", child["task_id"])
-    if len(admissions) >= 2:
+    # Only the third slot accepts a reconciliation, after two plain grants.
+    if reconciliation is not None:
+        if len(admissions) != 2 or any("design_reconciliation" in a for a in admissions):
+            return deny("extra_rounds_exhausted")
+    elif len(admissions) >= 2:
         return deny("extra_rounds_exhausted")
     # The next refusal must descend from the last admitted round; an unrelated
     # old refusal sharing the issue cannot authorize concurrent work.
@@ -603,6 +631,11 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         reason = _technical_refusal(ctx)
         if reason:
             return deny(reason)
+    # Only the derived identifier may enter the one-use ledger.
+    grant = dict(grant)
+    grant.pop("design_decision_id", None)
+    if decision_id:
+        grant["design_decision_id"] = decision_id
     admission = (root, {
         **grant, "finding": finding, "root_task_id": root,
         "review_task_id": review_id, "admitted_task_id": task_id,
@@ -613,9 +646,36 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     record_lineage_extra_round(conn, admission)
 
 
-def record_lineage_extra_round(conn, admission):
+def record_lineage_extra_round(conn, admission, *, verified_snapshot=None):
     """Write the admission event :func:`admit_lineage_extra_round` decided."""
     root, fields = admission
+    if "design_reconciliation" in fields:
+        decision_id = fields["design_decision_id"]
+
+        def refuse(reason):
+            raise LineageHumanGateError(fields["review_task_id"], f"design_authority:{reason}")
+
+        if verified_snapshot is None:
+            refuse("unverified")
+        if any(decision_id in rev.supersedes for rev in verified_snapshot.decisions):
+            refuse("superseded")
+        matches = [rev for rev in verified_snapshot.in_scope if rev.decision_id == decision_id]
+        if not matches and decision_id in verified_snapshot.expired_in_scope:
+            refuse("expired")
+        if len(matches) != 1:
+            refuse("missing_or_ambiguous")
+        decision = matches[0]
+        if decision.expires_at is not None and decision.expires_at <= time.time():
+            refuse("expired")
+        if (decision.authority_kind != "technical_self_approval"
+                or "lineage_design_round" not in decision.capabilities
+                or decision.scope_capability_id not in (None, "lineage_design_round")
+                or fields["project"] not in decision.projects
+                or decision.project not in (None, fields["project"])
+                or decision.expires_at is None):
+            refuse("invalid_decision")
+        fields = dict(fields, design_policy_hash=verified_snapshot.hash,
+                      design_policy_generation=verified_snapshot.generation)
     conn.execute(
         "INSERT INTO task_exec_events (task_id, event, at, fields) VALUES (?, ?, ?, ?)",
         (root, "lineage_extra_round_admitted", time.time(), json.dumps(fields)),

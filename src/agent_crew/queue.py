@@ -3241,6 +3241,17 @@ class TaskQueue:
             self._cea_engine_cache[key] = cached
         return cached
 
+    def _design_request(self, task, context, scope):
+        extra = (context or {}).get("technical_extra_round")
+        if (task.task_type != "implement" or not isinstance(extra, dict)
+                or "design_reconciliation" not in extra):
+            return False
+        config = self.cea_config(scope)
+        if config.endpoint or config.broker_socket:
+            from agent_crew.lineage_human_gate import LineageHumanGateError
+            raise LineageHumanGateError(task.task_id, "design_authority:unverified")
+        return True
+
     def authorize_task(self, task: TaskRequest, *, context: Optional[dict] = None,
                        provenance: "_CeaProvenance" = _CeaProvenance.DIRECT,
                        retry: bool = False):
@@ -3264,6 +3275,7 @@ class TaskQueue:
         # it with. A task with no project resolves the process-wide mode and is
         # refused PROJECT_REQUIRED by the engine — a BLOCK receipt, not a raise.
         scope = self._admission_project(task)
+        self._design_request(task, task.context if context is None else context, scope)
         engine = self.cea_engine(scope)
         caller = _cea_in_process_caller(provenance)
         intent = intent_for_task(task, context=context, queue_identity=scope)
@@ -3274,6 +3286,25 @@ class TaskQueue:
         finally:
             conn.close()
         return auth
+
+    def _design_snapshot(self, task, context, scope):
+        """Read current producer authority under the admission lock, even in CEA OFF."""
+        from agent_crew.cea.input_providers.snapshot import CanonicalPolicySnapshotReader
+        from agent_crew.cea.providers import SignatureStatus
+
+        reader = self._cea_providers.get("snapshots")
+        if (not isinstance(reader, CanonicalPolicySnapshotReader)
+                or getattr(reader.verifier, "algorithm", None) != "ed25519"):
+            return None
+        intent = intent_for_task(task, context=context, queue_identity=scope)
+        try:
+            policy = reader.current(intent)
+        except Exception:
+            return None
+        if (policy.available and not policy.rollback_status
+                and policy.signature is SignatureStatus.VALID):
+            return policy
+        return None
 
     def _stop_state_readonly(self, conn) -> Optional[str]:
         """:meth:`_runtime_state_in_txn` when answering it writes nothing.
@@ -3453,20 +3484,21 @@ class TaskQueue:
                            and receipt.get("decision") in ("ALLOW", "REVIEW")
                            and reuse.get("approver_identity_verified") is True
                            and bool(reuse.get("approved_by")))
-        verified_owner = False
-        if enqueue_config.recording or owner_candidate:
+        design = self._design_request(task, context, scope)
+        verified = False
+        if enqueue_config.recording or (owner_candidate and not design):
             current = _cea_callsites.current_inputs(engine, receipt)
             gate = _cea_callsites.gate_enqueue(
                 receipt, task_id=task.task_id, current=current,
                 config=enqueue_config)
             # Reuse the single ENQUEUE validation for owner proof. A JSON
             # assertion or an unenforced refusal never supplies this override.
-            verified_owner = (owner_candidate
-                              and current.signature_verification is True
-                              and gate.outcome is _CeaOutcome.PROCEED)
+            verified = (current.signature_verification is True
+                        and gate.outcome is _CeaOutcome.PROCEED
+                        and receipt.get("decision") in ("ALLOW", "REVIEW"))
+        verified_owner = owner_candidate and verified and not design
         if not enqueue_config.recording:
-            # Off-mode admission records no verdict. Only an owner-reuse
-            # candidate above requires validation for the lineage override.
+            # Off-mode records no verdict. Never use gate_off as authority.
             gate = _cea_callsites.gate_off(_cea_validator.ValidationPoint.ENQUEUE, receipt)
         reason = receipt.get("reason")
         if (not gate.proceed and isinstance(reason, dict)
@@ -3558,7 +3590,8 @@ class TaskQueue:
                     conn.commit()
                     raise LineageSiblingActiveError(survivor)
                 if grant is not None:
-                    record_lineage_extra_round(conn, grant)
+                    policy = self._design_snapshot(task, context, scope) if design else None
+                    record_lineage_extra_round(conn, grant, verified_snapshot=policy)
             admit_at = time.time()
             reservation_ttl = self.review_reservation_ttl()
             expired_reservations: list = []
