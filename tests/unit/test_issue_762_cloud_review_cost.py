@@ -60,7 +60,7 @@ def test_marked_review_records_credit_at_launch_and_completion(tmp_path, monkeyp
     comment = _comment("review-cost")
     monkeypatch.setattr(cloud._github, "pr_comments", lambda *_a, **_kw: [{"body": comment}])
     outcomes = cloud.reconcile_all_cloud_tasks(
-        queue, submit_review_result_fn=lambda task_id, result: queue.submit_result(task_id, result))
+        queue, submit_review_result_fn=lambda task_id, result, **_kw: queue.submit_result(task_id, result))
     assert outcomes[0].action == "review_completed"
     assert queue.get_attribution("review-cost")["cloud_usd"] is None
     assert queue.get_attribution("review-cost")["cloud_cost_status"] == "PENDING_SETTLE"

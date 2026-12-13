@@ -103,7 +103,7 @@ def test_cloud_review_uses_server_formatter(tmp_db, monkeypatch):
     app = create_app(db_path=tmp_db, project="demo", watchdog_disabled=True,
                      anomaly_disabled=True)
     with TestClient(app) as client:
-        def submit(task_id, result):
+        def submit(task_id, result, **_kw):
             response = client.post(f"/tasks/{task_id}/result", json=result.__dict__,
                                    headers={"X-Agent-Crew-Project": "demo"})
             assert response.status_code == 200, response.text
@@ -150,6 +150,6 @@ def test_unrelated_cloud_marker_does_not_fail_this_review(tmp_db, other):
     outcome = claude_cloud.reconcile_cloud_dispatch(
         queue, task, pr_comments_fn=lambda *_a, **_kw: [
             {"body": other}, {"body": _block()}],
-        submit_review_result_fn=lambda _task_id, result: submitted.append(result) or {})
+        submit_review_result_fn=lambda _task_id, result, **_kw: submitted.append(result) or {})
     assert outcome.action == "review_completed"
     assert len(submitted) == 1
