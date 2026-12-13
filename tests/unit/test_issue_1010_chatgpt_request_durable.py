@@ -31,8 +31,22 @@ def _locked(*_a, **_k):
 
 
 def _lock_patch_when(monkeypatch, key):
-    """Every ``patch_context`` writing ``key`` raises; returns the switch."""
+    """Every durable context write of ``key`` raises; returns the switch.
+
+    The intent marker is written by ``freeze_review_request`` together with
+    the frozen request artifact (#1216 rev3.1 D2); other state still goes
+    through ``patch_context``. Both are the same durable write for this test."""
     real = TaskQueue.patch_context
+    real_bind = TaskQueue.bind_review_request
+
+    def bind(self, task_id, **kwargs):
+        if armed["on"] and key == "chatgpt_request_comment_id":
+            armed["hits"] += 1
+            _locked()
+        return real_bind(self, task_id, **kwargs)
+
+    monkeypatch.setattr(TaskQueue, "bind_review_request", bind)
+    real_freeze = TaskQueue.freeze_review_request
     armed = {"on": True, "hits": 0}
 
     def patch(self, task_id, extra):
@@ -40,14 +54,21 @@ def _lock_patch_when(monkeypatch, key):
             armed["hits"] += 1
             _locked()
         return real(self, task_id, extra)
+
+    def freeze(self, task_id, **kwargs):
+        if armed["on"] and key in (kwargs.get("extra") or {}):
+            armed["hits"] += 1
+            _locked()
+        return real_freeze(self, task_id, **kwargs)
     monkeypatch.setattr(TaskQueue, "patch_context", patch)
+    monkeypatch.setattr(TaskQueue, "freeze_review_request", freeze)
     return armed
 
 
 def _submits():
     seen = []
 
-    def submit(task_id, result):
+    def submit(task_id, result, **_kw):
         seen.append((task_id, result))
         return {"ok": True}
     return seen, submit
@@ -99,13 +120,13 @@ def test_intent_write_locked_requeues_and_posts_nothing(queue, gh, notices, monk
 def test_intent_write_non_lock_error_ends_typed_and_posts_nothing(queue, gh, notices,
                                                                   monkeypatch):
     task_id = _enqueue(queue)
-    real = TaskQueue.patch_context
+    real = TaskQueue.freeze_review_request
 
-    def patch(self, tid, extra):
-        if "chatgpt_request_pending_at" in extra:
+    def freeze(self, tid, **kwargs):
+        if "chatgpt_request_pending_at" in kwargs["extra"]:
             raise RuntimeError("disk on fire")
-        return real(self, tid, extra)
-    monkeypatch.setattr(TaskQueue, "patch_context", patch)
+        return real(self, tid, **kwargs)
+    monkeypatch.setattr(TaskQueue, "freeze_review_request", freeze)
     outcome = _dispatch(queue, gh, now=time.time())
     assert outcome.action == "failed"
     assert gh.posted == []

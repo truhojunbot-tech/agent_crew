@@ -302,6 +302,43 @@ def pending_task_ids(db_path: Path) -> list[str]:
             "SELECT task_id FROM tasks WHERE status='pending' ORDER BY task_id")]
 
 
+def review_inventory(db_path: Path, gh=None):
+    """Classify the paused snapshot without mutating or retroactively freezing any row."""
+    from agent_crew import chatgpt_review as cr
+    gh = gh or cr.GhClient()
+    inventory, threads = [], {}
+    with sqlite3.connect(db_path) as db:
+        db.row_factory = sqlite3.Row
+        for row in db.execute(
+                "SELECT * FROM tasks WHERE task_type='review' AND dispatch_channel='chatgpt_review' "
+                "AND status IN ('pending','in_progress') ORDER BY task_id"):
+            task = cr.TaskQueue._task_from_row(row)
+            pr, sha = cr._pinned(task)
+            ctx = task.context
+            artifact, request, _ = cr.TaskQueue._review_state_on(db, task.task_id, sha)
+            if artifact:
+                kind = "a" if request else "b"
+            elif sha and ctx.get("chatgpt_request_pending_sha") == sha:
+                kind = "c"
+            else:
+                target = cr._INTAKE_RE.fullmatch(row["dispatch_target"] or "")
+                carrier = ((target[1], int(target[2])) if target else
+                           cr.request_thread(ctx.get("repo"), pr)[0])
+                if carrier and carrier not in threads:
+                    threads[carrier] = gh.comments(*carrier)
+                rows = threads.get(carrier)
+                kind = "unknown" if rows is None or not sha else "e"
+                for comment in rows or ():
+                    header = cr._REQUEST_HEADER_RE.fullmatch(cr._first_line(comment))
+                    if (header and header.groups()[:4] == (task.project, task.task_id, str(pr), sha)
+                            and cr._author(comment) == gh.viewer_login()):
+                        kind = "d"
+                        break
+            inventory.append(dict(task_id=task.task_id, sha=sha, status=row["status"],
+                                  push_not_before=ctx.get("push_not_before"), classification=kind))
+    return inventory
+
+
 def paused(db_path: Path, health: dict) -> None:
     if health.get("stop", {}).get("paused") is not True:
         raise RuntimeError("runtime STOP must be paused before and after swap")
@@ -546,6 +583,7 @@ def _run_step(args, home: Path, directory: Path) -> int:
             shutil.copy2(directory / "pause.json", evidence / "pause.json.pre")
         write_json(evidence / "counts.pre.json", counts(db_path))
         write_json(evidence / "pending.pre.json", pending_task_ids(db_path))
+        write_json(evidence / "chatgpt_reviews.pre.json", review_inventory(evidence / "tasks.db.pre"))
         log = evidence / "server.log"
         env_dump = evidence / "env.pre.nul"
         cwd = (evidence / "cwd.pre").read_text()

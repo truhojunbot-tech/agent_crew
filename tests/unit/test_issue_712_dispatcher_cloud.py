@@ -126,7 +126,7 @@ def test_cloud_review_without_result_fails_without_same_input_retry(tmp_path, mo
                         lambda *_args, **_kwargs: None)
     outcome = cloud.reconcile_cloud_dispatch(
         queue, task, pr_comments_fn=lambda *_args, **_kwargs: [],
-        submit_review_result_fn=lambda *_args: None)
+        submit_review_result_fn=lambda *_args, **_kw: None)
     assert outcome.action == "failed"
     assert queue.get_task(task.task_id).status == "failed"
     assert queue.get_result(task.task_id).verdict is None
@@ -148,7 +148,7 @@ def test_cloud_review_records_result_verdict_and_end_time(tmp_path):
 
     outcome = cloud.reconcile_cloud_dispatch(
         queue, task, pr_comments_fn=lambda *_args, **_kw: [{"body": comment}],
-        submit_review_result_fn=lambda task_id, result: queue.submit_result(task_id, result))
+        submit_review_result_fn=lambda task_id, result, **_kw: queue.submit_result(task_id, result))
 
     assert outcome.action == "review_completed"
     assert queue.get_result(task.task_id).verdict == "approve"

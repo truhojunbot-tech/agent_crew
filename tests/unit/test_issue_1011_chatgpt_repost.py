@@ -20,7 +20,7 @@ def env(monkeypatch):
 
 
 def _reconcile(queue, gh, now, submitted=None):
-    def submit(tid, result):
+    def submit(tid, result, **_kw):
         if submitted is None:
             pytest.fail("unexpected result submission")
         submitted.append(result)
@@ -47,11 +47,12 @@ def test_unanswered_request_is_reposted_exactly_once(queue, gh, notices):
     assert _reconcile(queue, gh, 1500.0) == ["still_waiting"]
     assert len(gh.posted) == 1  # before REPOST_S: nothing
 
+    gh.pull_body = "12345 passed"
     assert _reconcile(queue, gh, 2000.0) == ["still_waiting"]
     assert len(gh.posted) == 2
     (repo1, num1, body1), (repo2, num2, body2) = gh.posted
     assert (repo2, num2) == (repo1, num1) == (REPO, PR)
-    assert body2.splitlines()[0] == body1.splitlines()[0]  # same task, same sha
+    assert body2 == body1 and body1.count(" req=") == 2  # same task, same sha
     assert f"sha={SHA}" in body2.splitlines()[0]
     context = queue.get_task(task_id).context
     assert context["chatgpt_reposted_at"] == 2000.0
@@ -81,7 +82,7 @@ def test_reply_to_either_request_is_accepted(queue, gh, notices, answers):
     repost_id = queue.get_task(task_id).context["chatgpt_repost_comment_id"]
     body = _reply(verdict="VERDICT: approve", text="")
     if answers == "first":  # posted under the first request, read after the re-post
-        gh.threads[(REPO, PR)].append({"id": first_id + 5, "body": body,
+        gh.threads[(REPO, PR)].append({"id": first_id + 5, "body": gh.addressed(body), "updated_at": _iso(1990.0),
                                        "created_at": _iso(1990.0)})
     else:
         gh.reply(REPO, PR, body, created_at=2100.0)
