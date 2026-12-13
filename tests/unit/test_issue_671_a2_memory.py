@@ -149,7 +149,11 @@ def test_hybrid_drop_preserves_incarnation_without_resurrection(tmp_path):
         assert db.execute("SELECT count(*) FROM sqlite_master WHERE name IN "
                           "('adr001_fts','adr001_vec')").fetchone()[0] == 0
         assert db.execute("SELECT count(*) FROM sqlite_master WHERE type='trigger' "
-                          "AND name LIKE 'adr001_%'").fetchone()[0] == 0
+                          "AND name LIKE 'adr001_%' "
+                          "AND name NOT LIKE 'adr001_authority_%'").fetchone()[0] == 0
+        # #1227: authority invalidation is not hybrid schema; it must survive.
+        assert db.execute("SELECT count(*) FROM sqlite_master WHERE type='trigger' "
+                          "AND name LIKE 'adr001_authority_%'").fetchone()[0] == 5
         db.execute("INSERT INTO adr001_memory(layer,key,value,scope,version,created) VALUES (?,?,?,?,?,?)",
                    ("failure_pattern", "legacy-writer", json.dumps({"text": "live"}),
                     json.dumps({"project": "alfred"}), 1, 1.0))
