@@ -8201,6 +8201,12 @@ class TaskQueue:
         live replacement cancelled nothing for this source: a row by that name
         is not coverage, so its status must not keep the source waiting. The
         union review is then left alone, since it may still cover others.
+
+        The release disposition is source-specific and complete: the
+        ``auto_batch_producer`` marker goes with the wait, so the next claim
+        of this source cannot rejoin the review it was just released from
+        (#1229 r3). The producer, its review and any running union test are
+        untouched; they may still cover other sources.
         """
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -8222,11 +8228,14 @@ class TaskQueue:
                 conn.execute("UPDATE tasks SET context=? WHERE task_id=?",
                              (json.dumps(review_context), review_id))
             ctx.pop("auto_batch_wait", None)
+            producer = ctx.pop("auto_batch_producer", None)
             if ctx.get("push_refusal_reason") == "integration_review":
                 ctx.pop("push_refusal_reason", None)
                 ctx.pop("push_not_before", None)
             conn.execute("UPDATE tasks SET context=? WHERE task_id=?", (json.dumps(ctx), task_id))
-            self._append_exec_event_on(conn, task_id, "integration_review_released", time.time(), review_id=review_id)
+            self._append_exec_event_on(conn, task_id, "integration_review_released", time.time(),
+                                       review_id=review_id, producer=producer,
+                                       replacement_unusable=replacement_unusable)
             conn.commit()
             return True
 

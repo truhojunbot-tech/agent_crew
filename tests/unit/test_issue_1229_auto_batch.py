@@ -93,6 +93,22 @@ def setup(tmp_path, monkeypatch):
     monkeypatch.setattr("agent_crew.github.pr_head_sha", lambda pr, **k: prs[pr]["head"]["sha"])
     queue._fixture_prs = prs
 
+    # Test double for the #1179 A06B accepted-attempt contract, which the
+    # repository does not serve yet (production leaves the reader None, so
+    # nothing is eligible there). In this fixture every recorded dispatch is,
+    # by construction, the single attempt whose result is accepted; tests that
+    # need an unproven attempt pop the entry.
+    attempts = {}
+    real_record_dispatch = queue.record_dispatch
+
+    def recording_dispatch(task_id, *args, **kwargs):
+        attempts[task_id] = kwargs.get("agent")
+        return real_record_dispatch(task_id, *args, **kwargs)
+
+    monkeypatch.setattr(queue, "record_dispatch", recording_dispatch)
+    monkeypatch.setattr(batch, "ACCEPTED_ATTEMPT_READER", lambda q, task_id: attempts.get(task_id))
+    queue._fixture_attempts = attempts
+
     def finish(task, result, agent):
         queue.enqueue(task)
         claimed = queue.dequeue(agent=agent, role={"implement": "implementer", "review": "reviewer"}[task.task_type],
@@ -455,30 +471,76 @@ def merged_union(setup):
 
 # ── #1229 r2: attempt-bound independence, standing verdict, no stranded sources ──
 
-def test_proven_single_attempts_are_eligible(setup):
+def test_contract_accepted_attempts_are_eligible(setup):
     q, repo, git, heads, add, notices, calls = setup
     owner = add(1, status="in_progress")
     add(2)
-    assert batch.attempt_agent(q, "review-2") == "chatgpt"
-    assert batch.attempt_agent(q, "impl-2") == "codex"
+    assert batch.accepted_attempt(q, "review-2") == "chatgpt"
+    assert batch.accepted_attempt(q, "impl-2") == "codex"
+    assert batch.eligibility(q, q.get_task("test-2"))[1] is None
     assert [row.task_id for row, _ in batch.candidates(q, owner)] == ["test-1", "test-2"]
 
 
-@pytest.mark.parametrize("case", ["attribution_not_attempt", "retried_review", "retried_author"])
-def test_task_level_attribution_is_not_attempt_proof(setup, case):
+# ── #1229 r3: fail closed until the #1179 A06B accepted-attempt contract exists ──
+
+def test_accepted_attempt_seam_is_unserved_by_default():
+    """Production: no reader is wired, so no attempt is ever proven."""
+    assert batch.ACCEPTED_ATTEMPT_READER is None
+    assert batch.accepted_attempt(None, "any-task") is None
+
+
+def _exec_events(q, task_id, event):
+    with q._connect() as conn:
+        rows = conn.execute("SELECT fields FROM task_exec_events WHERE task_id=? AND event=?",
+                            (task_id, event)).fetchall()
+    return [json.loads(r["fields"] or "{}") for r in rows]
+
+
+def test_clean_single_dispatch_is_not_eligible_without_contract(setup, monkeypatch):
+    q, repo, git, heads, add, notices, calls = setup
+    monkeypatch.setattr(batch, "ACCEPTED_ATTEMPT_READER", None)
+    owner = add(1, status="in_progress")
+    add(2)
+    # Everything the old inference keyed on is in place and clean...
+    for task_id, agent in (("review-2", "chatgpt"), ("impl-2", "codex")):
+        assert q.get_dispatch_attempt(task_id) == (1, agent)
+        assert q.get_attribution(task_id)["agent"] == agent
+        assert q.get_attribution(task_id)["outcome"] == "completed"
+    # ...and it proves nothing: typed reason, no candidates, normal test path.
+    assert batch.eligibility(q, q.get_task("test-2")) == (None, batch.ACCEPTED_ATTEMPT_UNPROVEN)
+    assert batch.eligibility(q, q.get_task("test-1")) == (None, batch.ACCEPTED_ATTEMPT_UNPROVEN)
+    assert batch.candidates(q, owner) == []
+    before = {t.task_id: (t.status, t.context) for t in q.list_tasks()}
+    assert batch.at_acquire(q, owner, str(repo)) is None
+    assert calls == []
+    assert {t.task_id: (t.status, t.context) for t in q.list_tasks()} == before
+    assert q.get_task("test-1").status == "in_progress"
+    assert q.get_task("test-2").status == "pending"
+    assert not any(t.task_id.startswith("build-integration-") for t in q.list_tasks())
+    assert _exec_events(q, "test-1", "integration_batch_ineligible") == [
+        {"reason": batch.ACCEPTED_ATTEMPT_UNPROVEN}]
+    assert q.dequeue(agent="script", role="tester").task_id == "test-2"
+
+
+@pytest.mark.parametrize("case", ["reviewer_unproven", "author_unproven", "reviewer_in_author_family"])
+def test_dispatch_and_attribution_rows_are_not_attempt_proof(setup, case):
     q, repo, git, heads, add, notices, calls = setup
     owner = add(1, status="in_progress")
     add(2)
-    with q._connect() as conn:
-        if case == "attribution_not_attempt":
-            # The attempt that produced the approval was codex — the author's
-            # family — while the task-level row still says chatgpt.
-            conn.execute("UPDATE tasks SET dispatch_agent='codex' WHERE task_id='review-2'")
-        if case == "retried_review":
-            conn.execute("UPDATE tasks SET dispatch_attempt=2 WHERE task_id='review-2'")
-        if case == "retried_author":
-            conn.execute("UPDATE tasks SET dispatch_attempt=2 WHERE task_id='impl-2'")
+    if case == "reviewer_unproven":
+        q._fixture_attempts.pop("review-2")
+    if case == "author_unproven":
+        q._fixture_attempts.pop("impl-2")
+    if case == "reviewer_in_author_family":
+        # The accepted attempt was codex — the author's family — while the
+        # task-level row still says chatgpt.
+        q._fixture_attempts["review-2"] = "codex"
+    # The dispatch counter and attribution rows are untouched and clean.
+    assert q.get_dispatch_attempt("review-2") == (1, "chatgpt")
     assert q.get_attribution("review-2")["agent"] == "chatgpt"
+    expected = (batch.REVIEWER_NOT_INDEPENDENT if case == "reviewer_in_author_family"
+                else batch.ACCEPTED_ATTEMPT_UNPROVEN)
+    assert batch.eligibility(q, q.get_task("test-2")) == (None, expected)
     assert [row.task_id for row, _ in batch.candidates(q, owner)] == [owner.task_id]
     batch.at_acquire(q, owner, str(repo))
     assert calls == []
@@ -515,10 +577,10 @@ def _invalid_union_leaves_source_waiting(setup):
     with pytest.raises(batch.BatchHandoff):
         batch.at_acquire(q, owner, str(repo))
     review = next(t for t in q.list_tasks() if t.task_type == "review" and t.context.get("auto_batch_sources"))
-    # test-2's proof no longer holds once the union is admitted: #1148 must
-    # skip it, leaving a live union row that does not cover the source.
-    with q._connect() as conn:
-        conn.execute("UPDATE tasks SET dispatch_attempt=2 WHERE task_id='review-2'")
+    # test-2's proof no longer holds once the union is admitted (its reviewer's
+    # accepted attempt is no longer proven): #1148 must skip it, leaving a
+    # live union row that does not cover the source.
+    q._fixture_attempts.pop("review-2")
     union = q.get_task(approve_union(q, review))
     assert union.status == "pending"
     assert q.get_task("test-1").status == "cancelled"
@@ -539,8 +601,96 @@ def test_noop_supersede_does_not_strand_source_test(setup):
     # The union keeps running for what it does cover; nothing is cancelled.
     assert q.get_task(union.task_id).status == "pending"
     assert not q.get_task(review.task_id).context.get("auto_batch_abandoned")
-    # A claim of the source now runs its own suite instead of handing off again.
-    batch.at_acquire(q, q.get_task("test-2"), "")
+    # The release disposition is complete: no producer marker to rejoin through.
+    assert "auto_batch_producer" not in source.context
+    released = _exec_events(q, "test-2", "integration_review_released")
+    assert released and released[-1]["review_id"] == review.task_id
+    assert released[-1]["producer"].startswith("build-integration-")
+    assert released[-1]["replacement_unusable"] is True
+
+
+def _claim(q, task_id):
+    """The slot owner's claim, as the script tester holds it when at_acquire runs."""
+    with q._connect() as conn:
+        conn.execute("UPDATE tasks SET status='in_progress' WHERE task_id=?", (task_id,))
+    return q.get_task(task_id)
+
+
+def _unclaim(q, task_id):
+    with q._connect() as conn:
+        conn.execute("UPDATE tasks SET status='pending' WHERE task_id=?", (task_id,))
+
+
+def test_released_source_runs_ordinary_suite_on_repeated_real_claims(setup):
+    """#1229 r3 P1 #2: no producer rejoin loop across real host-slot acquisitions."""
+    q, repo, git, heads, add, notices, calls = setup
+    q, union, review = _invalid_union_leaves_source_waiting(setup)
+    producer_id = q.get_task("test-2").context["auto_batch_producer"]
+    assert q.get_task(producer_id).status == "completed"
+    wait = q.get_task("test-2").context["auto_batch_wait"]
+    q.patch_context("test-2", {"auto_batch_wait": {**wait, "expires_at": 0}})
+    batch.recover_waits(q)
+    rows = {t.task_id for t in q.list_tasks()}
+    for _ in range(3):
+        owner = _claim(q, "test-2")
+        # Real repo path: artifact/remote recovery would succeed here, so the
+        # only thing standing between this claim and a rejoin is the fix.
+        assert batch.at_acquire(q, owner, str(repo)) is None
+        source = q.get_task("test-2")
+        assert source.status == "in_progress"          # suite proceeds; not requeued
+        assert "auto_batch_wait" not in source.context
+        assert "auto_batch_producer" not in source.context
+        assert source.context.get("push_refusal_reason") != "integration_review"
+        _unclaim(q, "test-2")                           # slot lost; claimed again
+    assert {t.task_id for t in q.list_tasks()} == rows   # no new producer, review or test
+    assert not _exec_events(q, "test-2", "integration_review_wait")[1:]  # the one original deferral only
+    # Other coverage is untouched: the union still runs, test-1 stays superseded.
+    assert q.get_task(union.task_id).status == "pending"
+    assert not q.get_task(review.task_id).context.get("auto_batch_abandoned")
+    assert q.get_task("test-1").status == "cancelled"
+
+
+def test_rejoin_rechecks_source_proof_before_re_adding_wait(setup):
+    """A surviving producer marker alone must not rejoin an unproven source."""
+    q, repo, git, heads, add, notices, calls = setup
+    q, union, review = _invalid_union_leaves_source_waiting(setup)
+    producer_id = q.get_task("test-2").context["auto_batch_producer"]
+    wait = q.get_task("test-2").context["auto_batch_wait"]
+    q.patch_context("test-2", {"auto_batch_wait": {**wait, "expires_at": 0}})
+    batch.recover_waits(q)
+    q.patch_context("test-2", {"auto_batch_producer": producer_id})  # marker left behind
+    owner = _claim(q, "test-2")
+    assert batch.at_acquire(q, owner, str(repo)) is None
+    source = q.get_task("test-2")
+    assert source.status == "in_progress" and "auto_batch_wait" not in source.context
+    assert _exec_events(q, "test-2", "integration_rejoin_refused") == [
+        {"producer": producer_id, "reason": batch.ACCEPTED_ATTEMPT_UNPROVEN}]
+    assert q.get_task(union.task_id).status == "pending"
+
+
+def test_proven_source_claimed_during_formation_rejoins_union(setup):
+    """The legitimate rejoin path still works for a source whose proof holds."""
+    q, repo, git, heads, add, notices, calls = setup
+    owner = add(1, status="in_progress")
+    add(2)
+    with pytest.raises(batch.BatchHandoff):
+        batch.at_acquire(q, owner, str(repo))
+    review = next(t for t in q.list_tasks() if t.task_type == "review" and t.context.get("auto_batch_sources"))
+    # test-2 was claimed mid-formation: its CAS deferral did not land, but the
+    # producer marker did.
+    ctx = q.get_task("test-2").context
+    for key in ("auto_batch_wait", "push_refusal_reason", "push_not_before"):
+        ctx.pop(key, None)
+    with q._connect() as conn:
+        conn.execute("UPDATE tasks SET context=?, status='in_progress' WHERE task_id='test-2'",
+                     (json.dumps(ctx),))
+    with pytest.raises(batch.BatchHandoff):
+        batch.at_acquire(q, q.get_task("test-2"), str(repo))
+    source = q.get_task("test-2")
+    assert source.status == "pending"
+    assert source.context["auto_batch_wait"]["review_id"] == review.task_id
+    assert source.context["auto_batch_producer"] == review.context["prev_task_id"]
+    assert len([t for t in q.list_tasks() if t.task_id.startswith("build-integration-")]) == 1
 
 
 def test_supersede_that_cancels_nothing_releases_wait(setup, monkeypatch):

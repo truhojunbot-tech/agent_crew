@@ -59,89 +59,121 @@ def notice(queue, task, message):
         message.encode()).hexdigest()[:16], message)
 
 
-def attempt_agent(queue, task_id):
-    """The agent of the attempt that produced ``task_id``'s result, else None.
+# ── #1179 A06B seam ────────────────────────────────────────────────────────
+# Batch eligibility needs the agent of the attempt whose result/HEAD was
+# accepted, for the author and for the reviewer of one specific result. That
+# is the authenticated accepted attempt/result/HEAD contract of #1179 A06B
+# (the A06A outer transaction), and this repository does not serve it yet.
+# Nothing here infers it: the dispatch counter and the task-level attribution
+# row are rewritten by retries and name a task, not a result. Until the
+# served reader is wired to ``ACCEPTED_ATTEMPT_READER``, ``accepted_attempt``
+# returns None, every source is ineligible with ``ACCEPTED_ATTEMPT_UNPROVEN``
+# and keeps its normal test path. Wiring that reader is the only change that
+# may ever make a source eligible (ChatGPT review c7664935416, P1 #1).
+ACCEPTED_ATTEMPT_READER = None
 
-    Nothing stored names the result-producing attempt (#1179), and the
-    task-level attribution row is upserted by every retry. The only existing
-    record that settles it is the dispatch counter: no worker is launched
-    without a committed ``record_dispatch``, so a task dispatched exactly
-    once has exactly one attempt, and ``dispatch_agent`` is that attempt's
-    agent. Any retry, or an attribution row naming a different agent, is
-    unproven: the caller keeps the source on its normal test path.
+UNPINNED_SOURCE = "UNPINNED_SOURCE"
+APPROVAL_NOT_BOUND = "APPROVAL_NOT_BOUND"
+APPROVAL_WITHDRAWN = "APPROVAL_WITHDRAWN"
+ACCEPTED_ATTEMPT_UNPROVEN = "ACCEPTED_ATTEMPT_UNPROVEN"
+AUTHOR_RESULT_NOT_BOUND = "AUTHOR_RESULT_NOT_BOUND"
+REVIEWER_NOT_INDEPENDENT = "REVIEWER_NOT_INDEPENDENT"
+
+
+def accepted_attempt(queue, task_id):
+    """Agent of the accepted attempt for ``task_id`` under #1179 A06B, else None.
+
+    ``None`` is the fail-closed answer: the result's producing attempt is
+    unproven. No fallback to ``dispatch_attempt`` or attribution rows exists.
     """
-    attempt, agent = queue.get_dispatch_attempt(task_id)
-    attribution = queue.get_attribution(task_id) or {}
-    if (attempt != 1 or not agent or attribution.get("agent") != agent
-            or attribution.get("outcome") != "completed"):
+    if ACCEPTED_ATTEMPT_READER is None:
         return None
-    return agent
+    return ACCEPTED_ATTEMPT_READER(queue, task_id) or None
 
 
-def accepted_review(queue, review, pr, head, repo):
-    """Bind approval to the committed result, admitted artifact and author."""
+def _bind_review(queue, review, pr, head, repo):
+    """Bind approval to the committed result, admitted artifact and author.
+
+    Returns ``(proof, None)`` or ``(None, typed_reason)``.
+    """
     from agent_crew.role_mapping import provider_family
     if (review is None or review.task_type != "review" or review.status != "completed"
             or review.project != queue.queue_project or review.pr_number != pr
             or review.context.get("pr_number") != pr
             or review.context.get("repo") != repo
             or review.context.get("reviewed_sha") != head or review.verdict != "approve"):
-        return None
+        return None, APPROVAL_NOT_BOUND
     outbox = queue.outbox_get(review.task_id)
     if not outbox:
-        return None
+        return None, APPROVAL_NOT_BOUND
     result = json.loads(outbox["result_json"])
     if (result.get("status") != "completed" or result.get("verdict") != "approve"
             or result.get("pr_number") != pr or result.get("findings")):
-        return None
+        return None, APPROVAL_NOT_BOUND
     with queue._connect() as conn:
         receipt_id, receipt = queue._cea_receipt_for_task_on(conn, review.task_id)
     identity = ((receipt or {}).get("provenance") or {}).get("intent_identity") or {}
     target = identity.get("target") or {}
     if (identity.get("project") != review.project or target.get("repo") != repo
             or f"commit:{head}" not in target.get("scope_anchors", [])):
-        return None
+        return None, APPROVAL_NOT_BOUND
     # The approval must still be the standing verdict on this exact artifact:
     # a later verdict on the same commit, or a review that superseded this
     # one, withdraws it (#1229 r2).
     standing = queue.standing_request_changes_review(pr_number=pr, reviewed_sha=head)
     if (not standing or standing["task_id"] != review.task_id
             or standing["verdict"] != "approve" or queue.has_superseding_review(review.task_id)):
-        return None
-    reviewer = attempt_agent(queue, review.task_id)
+        return None, APPROVAL_WITHDRAWN
     current, seen = review, set()
-    author = None
-    author_result = {}
+    author_task = None
     while current and current.task_id not in seen:
         seen.add(current.task_id)
         current = queue.get_task(current.context.get("prev_task_id", ""))
         if current and current.task_type == "implement":
-            author = attempt_agent(queue, current.task_id)
-            accepted = queue.outbox_get(current.task_id)
-            author_result = json.loads(accepted["result_json"]) if accepted else {}
+            author_task = current
             break
-    if (not reviewer or not author
-            or author_result.get("status") != "completed" or author_result.get("commit") != head
-            or author_result.get("pr_number") != pr
-            or provider_family(reviewer) == provider_family(author)):
-        return None
+    if author_task is None:
+        return None, AUTHOR_RESULT_NOT_BOUND
+    # Author AND reviewer of this specific result must be proven by the
+    # #1179 A06B contract; nothing is inferred when it is absent.
+    reviewer = accepted_attempt(queue, review.task_id)
+    author = accepted_attempt(queue, author_task.task_id)
+    if not reviewer or not author:
+        return None, ACCEPTED_ATTEMPT_UNPROVEN
+    accepted = queue.outbox_get(author_task.task_id)
+    author_result = json.loads(accepted["result_json"]) if accepted else {}
+    if (author_result.get("status") != "completed" or author_result.get("commit") != head
+            or author_result.get("pr_number") != pr):
+        return None, AUTHOR_RESULT_NOT_BOUND
+    if provider_family(reviewer) == provider_family(author):
+        return None, REVIEWER_NOT_INDEPENDENT
     return {"review_id": review.task_id, "receipt_id": receipt_id,
             "result_hash": hashlib.sha256(outbox["result_json"].encode()).hexdigest(),
-            "identity": identity}
+            "identity": identity}, None
 
 
-def source_proof(queue, row):
+def accepted_review(queue, review, pr, head, repo):
+    """Proof dict for an accepted, independent, standing approval; else None."""
+    return _bind_review(queue, review, pr, head, repo)[0]
+
+
+def eligibility(queue, row):
+    """``(proof, None)`` when ``row`` may join a batch, else ``(None, typed_reason)``."""
     if row is None:
-        return None
+        return None, UNPINNED_SOURCE
     ctx = row.context
     pr, head, repo = row.pr_number, union_tests._head(ctx).lower(), ctx.get("repo")
     if (type(pr) is not int or not SHA.fullmatch(head)
             or ctx.get("reviewed_sha") != head or ctx.get("pr_number") != pr):
-        return None
-    proof = accepted_review(queue, queue.get_task(ctx.get("prev_task_id", "")), pr, head, repo)
-    if proof:
-        return {**proof, "task_id": row.task_id, "pr": pr, "head_sha": head}
-    return None
+        return None, UNPINNED_SOURCE
+    proof, reason = _bind_review(queue, queue.get_task(ctx.get("prev_task_id", "")), pr, head, repo)
+    if proof is None:
+        return None, reason
+    return {**proof, "task_id": row.task_id, "pr": pr, "head_sha": head}, None
+
+
+def source_proof(queue, row):
+    return eligibility(queue, row)[0]
 
 
 def candidates(queue, owner):
@@ -456,18 +488,35 @@ def at_acquire(queue, owner, repo_path):
         try:
             if producer and producer.status == "completed":
                 artifact = producer.context["auto_batch_artifact"]
-                review = _review_for_artifact(queue, producer, artifact, repo_path)
+                # Rejoin needs the same proof the producer was admitted with,
+                # re-established now: a released source whose proof no longer
+                # holds must not re-enter the wait it was released from
+                # (ChatGPT review c7664935416, P1 #2). Membership of the
+                # artifact alone is not that proof.
+                proof, reason = eligibility(queue, queue.get_task(owner.task_id))
+                admitted = producer.context.get("auto_batch_sources") or []
                 covered = {(e["pr"], e["head_sha"]) for e in artifact["entries"]}
-                if (owner.pr_number, union_tests._head(owner.context)) in covered:
+                if proof is None or proof not in admitted:
+                    queue.record_exec_event(owner.task_id, "integration_rejoin_refused",
+                                            producer=producer.task_id,
+                                            reason=reason or "SOURCE_NOT_ADMITTED")
+                    return
+                if (proof["pr"], proof["head_sha"]) in covered:
+                    review = _review_for_artifact(queue, producer, artifact, repo_path)
                     wait = {"review_id": review.task_id, "expires_at": time.time() + WAIT_SECONDS}
                     if queue.defer_integration_wait(owner.task_id, wait, expected_status="in_progress",
-                                                   expected_head_sha=union_tests._head(owner.context)):
+                                                   expected_head_sha=proof["head_sha"]):
                         queue.requeue(owner.task_id, reason="integration_wait_join")
                         raise BatchHandoff(review.task_id)
         except BatchHandoff:
             raise
         except Exception as exc:
             notice(queue, owner, f"Integration recovery held: {exc}; original test continues.")
+        return
+    proof, reason = eligibility(queue, queue.get_task(owner.task_id))
+    if proof is None:
+        # Typed, traceable disposition; the owner's own suite proceeds untouched.
+        queue.record_exec_event(owner.task_id, "integration_batch_ineligible", reason=reason)
         return
     selected = candidates(queue, owner)
     if len(selected) < 2:
