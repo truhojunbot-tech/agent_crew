@@ -126,6 +126,7 @@ def successor_context(parent_context: object) -> dict:
 _LINEAGE_INTENT_FIELDS = (
     "repo", "issue", "issue_number", "issue_title", "issue_body", "issue_url",
     "base_branch", "coordinator_managed", "coordinator_generation", "constituent_prs",
+    "auto_batch_attempt", "auto_batch_source_tasks",
     "implementer_agent", "reviewer_agent", "no_tester", "risk_tier",
     "lineage_root_task_id", "external_operation_id", "fix_round_grant",
 )
@@ -3300,6 +3301,7 @@ def auto_enqueue_test(
         test_req = TaskRequest(
             task_id=test_id,
             task_type="test",  # type: ignore[arg-type]
+            priority=review_task.priority,
             description=compact_desc,
             branch=cascade_branch,
             context=test_context,

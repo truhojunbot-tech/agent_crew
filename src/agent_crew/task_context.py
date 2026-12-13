@@ -9,6 +9,8 @@ validated as top-level task context here.
 TASK_CONTEXT_KEYS = frozenset({
     'suppressed_merge',
     'constituent_prs',
+    'auto_batch_attempt',
+    'auto_batch_source_tasks',
     'cancel_reason',
     'acceptance_verbatim',
     'admitted_ref',

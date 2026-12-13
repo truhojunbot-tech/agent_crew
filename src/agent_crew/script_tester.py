@@ -35,6 +35,7 @@ from typing import NamedTuple, Optional
 
 from agent_crew.process_cleanup import kill_session
 from agent_crew.protocol import TaskResult
+from agent_crew.auto_batch import BatchHandoff
 from agent_crew.host_suite import host_suite_slot, HostSuiteDeferred
 from agent_crew.script_test_selection import selection_plan
 
@@ -138,6 +139,7 @@ class HostLoadGate:
     on_check: Optional[Callable[[dict], None]] = None
     port: Optional[int] = None
     on_deferred: Optional[Callable[[dict], None]] = None
+    on_acquired: Optional[Callable[[], None]] = None
 
     @classmethod
     def from_env(cls, **kwargs) -> "HostLoadGate":
@@ -742,6 +744,9 @@ def _full_suite_slot(load_gate: Optional[HostLoadGate], record: Optional[dict]):
             record["queue_wait_s"] = round(
                 record.get("queue_wait_s", 0.0) + receipt["queue_wait_s"], 3)
             record["host_suite_contended"] = False
+        if load_gate is not None and load_gate.on_acquired is not None:
+            callback, load_gate.on_acquired = load_gate.on_acquired, None
+            callback()
         yield receipt
 
 
@@ -1341,6 +1346,8 @@ def execute_test_task(task, *, repo: str, state: Optional[Mapping], cache_dir: s
                 record.update(outcome=FAILED, reason="ci_red")
             else:
                 record.update(outcome=INCOMPLETE, reason=f"ci_{ci_state}")
+    except BatchHandoff:
+        raise
     except Exception as exc:  # noqa: BLE001 — the stage reports, never crashes
         logger.exception("script test setup failed for %s", task.task_id)
         record = {"executor": SCRIPT_TESTER, "provider_calls": 0,

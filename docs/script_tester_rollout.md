@@ -195,3 +195,41 @@ single-module PR completes under ten minutes, and compare their median elapsed
 runtime with the preceding seven days. Report collection and selected execution
 times separately where useful, and keep zero-selection runs distinct. Local
 regression tests do not establish these live latency acceptance measurements.
+
+## Integration batching (#1229)
+
+`AGENT_CREW_AUTO_BATCH` is a typed boolean (`true`/`1`, `false`/`0`), default
+**OFF**; invalid values disable batching. Enable only for the `agent_crew`
+project after reviewing the offline fixtures and rollout evidence. No live
+configuration is changed by this implementation.
+
+At the first host-slot acquisition, the executor may group its own unstarted
+suite with up to seven pending tests in the same repository and project. Each
+must have a completed approving review pinned to the same full SHA. The
+builder fetches current main, merges those exact objects in a detached worktree
+with rerere disabled, aborts conflicting merges, and verifies ancestry. It
+publishes an `Integration-of: #N@sha ...` PR with `Refs` references, records the
+builder artifact/attribution, and enqueues one ChatGPT union review. The normal
+review → script test → receipt-bound merge path runs the union full suite.
+The union merge uses a merge commit and requires a pinned suite receipt;
+legacy receipt rollback cannot auto-merge a batch.
+
+After the review task is durable, #1148 supersedes pending constituent tests.
+The lock owner requeues only its own not-yet-started attempt for this handoff;
+other in-progress rows are never cancelled. Status/head compare-and-set checks
+preserve rows that start concurrently. The union inherits the highest
+constituent priority. Original test IDs and batch events remain in tasks.db.
+
+On a failed union review or suite, the coordinator receives the constituent
+PRs and test IDs to re-enqueue. One bounded isolation attempt removes the last
+merged constituent and submits the rest for a fresh union review and suite.
+This is a conservative isolation choice, **not evidence that the removed PR
+caused the failure**. A second failure stops automatic retries and repeats the
+re-enqueue notice. Conflicting or unavailable constituents keep their original
+tests. After the pinned union merge succeeds, unchanged constituent PRs close
+as superseded; a constituent whose head moved stays open for review.
+
+Rollout acceptance requires a separate 48-hour observation of tasks.db lock
+acquisitions and P1 wait percentiles. Local fixtures cannot establish the
+requested p90 ≤ 60 minutes or the 48-hour no-separate-suites criterion. Keep the
+flag off until the coordinator elects to collect that evidence.

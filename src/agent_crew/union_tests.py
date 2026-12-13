@@ -81,6 +81,7 @@ def supersede(queue, task):
         parent = queue.get_task(ctx.get("prev_task_id")) if ctx.get("prev_task_id") else None
         if (candidate.task_type != "test" or candidate.task_id == task.task_id
                 or candidate.project != task.project or not sha
+                or (context.get("repo") and ctx.get("repo") != context["repo"])
                 or _head(ctx).lower() != sha
                 or parent is None or parent.task_type != "review"
                 or parent.project != task.project):
