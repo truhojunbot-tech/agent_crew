@@ -233,6 +233,7 @@ class CanonicalPolicySnapshotReader:
             #   cannot say yes is not a verifier.
             scope = d.get("scope") if isinstance(d.get("scope"), dict) else {}
             rev = DecisionRev(decision_id=str(d["decision_id"]), body_hash=str(d["body_hash"]),
+                              authority_kind=d.get("authority_kind"),
                               supersedes=_strs(d.get("supersedes")),
                               principals=_strs(d.get("principals")),
                               build_commits=_strs(d.get("build_commits")),
@@ -318,4 +319,6 @@ def ed25519_verifier(public_key_bytes: bytes) -> Verifier:
             return SignatureStatus.INVALID
         return SignatureStatus.VALID
 
+    # Identify the configured verifier, never an algorithm claimed by the document.
+    verify.algorithm = "ed25519"
     return verify

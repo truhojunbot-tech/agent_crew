@@ -3275,6 +3275,28 @@ class TaskQueue:
             conn.close()
         return auth
 
+    def _design_snapshot(self, engine, receipt, task, context, scope):
+        """Re-read the policy under the admission lock, pinned to the verified receipt."""
+        from agent_crew.cea.engine import intent_hash
+        from agent_crew.cea.providers import SignatureStatus
+
+        intent = intent_for_task(task, context=context, queue_identity=scope)
+        reader = getattr(engine, "snapshots", None) or (self._cea_providers or {}).get("snapshots")
+        if (getattr(getattr(reader, "verifier", None), "algorithm", None) != "ed25519"
+                or receipt.get("intent_hash") != intent_hash(intent.identity)):
+            return None
+        try:
+            policy = reader.current(intent)
+        except Exception:
+            return None
+        binding = receipt.get("binding") or {}
+        if (policy.available and not policy.rollback_status
+                and policy.signature is SignatureStatus.VALID
+                and policy.hash == binding.get("policy_hash")
+                and policy.generation == binding.get("policy_generation")):
+            return policy
+        return None
+
     def _stop_state_readonly(self, conn) -> Optional[str]:
         """:meth:`_runtime_state_in_txn` when answering it writes nothing.
 
@@ -3453,20 +3475,23 @@ class TaskQueue:
                            and receipt.get("decision") in ("ALLOW", "REVIEW")
                            and reuse.get("approver_identity_verified") is True
                            and bool(reuse.get("approved_by")))
-        verified_owner = False
-        if enqueue_config.recording or owner_candidate:
+        extra = context.get("technical_extra_round")
+        design = (task.task_type == "implement" and isinstance(extra, dict)
+                  and "design_reconciliation" in extra)
+        verified = False
+        if enqueue_config.recording or owner_candidate or design:
             current = _cea_callsites.current_inputs(engine, receipt)
             gate = _cea_callsites.gate_enqueue(
                 receipt, task_id=task.task_id, current=current,
                 config=enqueue_config)
             # Reuse the single ENQUEUE validation for owner proof. A JSON
             # assertion or an unenforced refusal never supplies this override.
-            verified_owner = (owner_candidate
-                              and current.signature_verification is True
-                              and gate.outcome is _CeaOutcome.PROCEED)
+            verified = (current.signature_verification is True
+                        and gate.outcome is _CeaOutcome.PROCEED
+                        and receipt.get("decision") in ("ALLOW", "REVIEW"))
+        verified_owner = owner_candidate and verified and not design
         if not enqueue_config.recording:
-            # Off-mode admission records no verdict. Only an owner-reuse
-            # candidate above requires validation for the lineage override.
+            # Off-mode records no verdict. Never use gate_off as authority.
             gate = _cea_callsites.gate_off(_cea_validator.ValidationPoint.ENQUEUE, receipt)
         reason = receipt.get("reason")
         if (not gate.proceed and isinstance(reason, dict)
@@ -3558,7 +3583,9 @@ class TaskQueue:
                     conn.commit()
                     raise LineageSiblingActiveError(survivor)
                 if grant is not None:
-                    record_lineage_extra_round(conn, grant)
+                    policy = (self._design_snapshot(engine, receipt, task, context, scope)
+                              if design and verified else None)
+                    record_lineage_extra_round(conn, grant, verified_snapshot=policy)
             admit_at = time.time()
             reservation_ttl = self.review_reservation_ttl()
             expired_reservations: list = []
