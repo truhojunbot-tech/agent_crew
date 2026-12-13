@@ -1114,9 +1114,12 @@ def _receipt_scope(receipt, verify_receipt):
     anchors, repo = target.get("scope_anchors"), target.get("repo")
     if not isinstance(anchors, (list, tuple)) or not isinstance(repo, str) or not repo:
         return None
-    return {(repo, anchor) for anchor in anchors
-            if isinstance(anchor, str) and anchor
-            and not anchor.lower().startswith(_NON_SCOPE_ANCHOR_PREFIXES)}
+    scope = {(repo, anchor) for anchor in anchors
+             if isinstance(anchor, str) and anchor
+             and not anchor.lower().startswith(_NON_SCOPE_ANCHOR_PREFIXES)}
+    # A receipt whose anchors name only a revision or the row itself records
+    # no comparable scope at all: unknown, not "nothing" (rev3.1 D1).
+    return scope or None
 
 
 def _stored_receipt(conn, receipt_id):
@@ -1147,14 +1150,22 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
       lineage, its cap history applies -- (a), (b);
     - a different intent whose recorded scope is disjoint from the failed
       correction's recorded scope: an independent root -- (c);
-    - an intent that cannot establish both, or no intent where the failed
-      correction has one: ``UNKNOWN_LINEAGE`` -- (d). Never silently a root.
+    - an intent that cannot establish both, no intent where the failed
+      correction has one, or no admitted intent on either side:
+      ``UNKNOWN_LINEAGE`` -- (d). Never silently a root (rev3.1 D1,
+      c7668082644 / c7668691181): with nothing admitted to compare,
+      independence is unproven, and unproven independence must not open the
+      cap-bypass path a fresh root would be.
 
-    Where neither side carries an admitted intent there is no intent authority
-    to resolve against; the stored-edge and PR-component rules of
-    :func:`admit_lineage_extra_round` decide, as they did before work intents
-    existed. That keeps an issue number from being a lineage and roots from
-    being banned wholesale, both of which rev3 forbids.
+    Only stored edges that actually resolve into the failed chain (the
+    positive resolved-chain branch above) admit an unbound request, and an
+    unbound request on the PR of the one failed correction is bound to that
+    lineage for the cap gate (a binding, never a root). Distinct scope means
+    a COMPLETE, nonempty, comparable recorded scope for the candidate and for
+    every member of every relevant failed root, under distinct resolved intent
+    ids: a member whose receipt records no comparable scope is unknown, and
+    unknown is never erased by another member's known keys. A subset or any
+    overlap is the same lineage.
     """
     by_id = {row['task_id']: (row, ctx) for row, ctx, *_ in parsed}
     intents = [dict(row) for row in conn.execute(
@@ -1213,7 +1224,10 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
             failed.append(row['task_id'])
     if not failed:
         return context
-    resolved, error = _resolved_chain(parsed, _lineage_links(context)[0] | set(inherited_roots))
+    # Root self-markers are declarations, not stored edges (as in
+    # _resolved_chain): a candidate naming itself as root resolves nothing.
+    seeds = {node for node in _lineage_links(context)[0] if node != task_id}
+    resolved, error = _resolved_chain(parsed, seeds | set(inherited_roots))
     resolved_ids = {row['task_id'] for row, _ in resolved}
     if not error and resolved_ids.intersection(failed):
         return context
@@ -1222,34 +1236,65 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
     failed_roots = {}
     for node in failed:
         failed_roots.setdefault(_parsed_root(by_id, node) or node, []).append(node)
-    holders = {root: [item for item in intents if any(
-        (_parsed_root(by_id, bound_id) or bound_id) == root for bound_id in item['task_ids'])]
-        for root in failed_roots}
+
+    def members_of(root, nodes):
+        members = {node for node in by_id if (_parsed_root(by_id, node) or node) == root}
+        return members | set(nodes)
+
+    members = {root: members_of(root, nodes) for root, nodes in failed_roots.items()}
+    holders = {root: [item for item in intents if set(item['task_ids']) & members[root]]
+               for root in failed_roots}
+    for root in failed_roots:
+        for item in holders[root]:
+            members[root] |= set(item['task_ids'])
     if admitted is None:
-        if not any(holders.values()):
-            return context  # no admitted intent on either side: stored edges / PR rules decide
+        if error:
+            # A stored edge that does not resolve (dangling reference, cycle,
+            # unreadable metadata) is refused as exactly that, never read as
+            # independence from the failed correction.
+            raise LineageHumanGateError(next(iter(failed)), error)
+        on_own_pr = {root for root, nodes in failed_roots.items()
+                     if pr is not None and any(
+                         node in by_id and by_id[node][0]['pr_number'] == pr for node in nodes)}
+        if len(on_own_pr) == 1 and on_own_pr == set(failed_roots):
+            # Every failed correction here is the one on the request's own PR:
+            # the cap gate binds the request to that lineage and applies its
+            # history (same-PR history never resets, #1081cr). A binding to
+            # the failed lineage, not a root.
+            return context
+        # No admitted intent to compare against -- on this side or on both,
+        # or several failed roots to choose among. Nothing here can prove
+        # independence, so nothing here admits a root (rev3.1 D1-a, the
+        # counterexample of c7668038759).
         raise LineageHumanGateError(next(iter(failed)), 'UNKNOWN_LINEAGE:work_intent_unresolved')
 
     def lineage_scope(task_ids):
+        """Union of every member's recorded scope, or ``None`` when any member
+        records none: a missing scope is not erased by a known one (D1)."""
         scope = set()
-        for node in task_ids:
+        for node in sorted(task_ids):
             record = by_id.get(node)
             found = _receipt_scope(
                 _stored_receipt(conn, record[0]['receipt_id'] if record else None), verify_receipt)
-            scope |= found or set()
+            if found is None:
+                return None
+            scope |= found
         return scope
 
-    own_scope = (_receipt_scope(admitted_receipt, verify_receipt) or set()) | lineage_scope(bound)
-    if not own_scope:
+    own_scope = _receipt_scope(admitted_receipt, verify_receipt)
+    bound_scope = lineage_scope(bound)
+    if own_scope is None or bound_scope is None:
         raise LineageHumanGateError(next(iter(failed)), 'UNKNOWN_LINEAGE:admitted_authority_scope')
+    own_scope = own_scope | bound_scope
     for root, nodes in failed_roots.items():
+        if not holders[root]:
+            # The failed correction has no resolved intent identity of its
+            # own: "distinct intent IDs" cannot be established against it.
+            raise LineageHumanGateError(nodes[0], 'UNKNOWN_LINEAGE:correction_intent_unresolved')
         if any(item['external_operation_id'] == admitted['external_operation_id']
                for item in holders[root]):
             raise LineageHumanGateError(nodes[0], 'UNKNOWN_LINEAGE:independence_unproven')
-        members = {node for node in by_id if (_parsed_root(by_id, node) or node) == root} | set(nodes)
-        for item in holders[root]:
-            members |= set(item['task_ids'])
-        other_scope = lineage_scope(members)
+        other_scope = lineage_scope(members[root])
         if not other_scope:
             raise LineageHumanGateError(nodes[0], 'UNKNOWN_LINEAGE:correction_scope_unrecorded')
         if own_scope & other_scope:

@@ -163,7 +163,7 @@ def test_repost_body_equals_dispatch_body(queue, monkeypatch):
                               "tester": "script"}, gh=gh, now=1000.0)  # type: ignore[arg-type]
     assert outcome.action == "dispatched", outcome
     chatgpt.reconcile_chatgpt_reviews(queue, gh=gh, now=2000.0,  # type: ignore[arg-type]
-                                      submit_review_result_fn=lambda *a: pytest.fail("no reply"))
+                                      submit_review_result_fn=lambda *a, **_kw: pytest.fail("no reply"))
     assert len(gh.posted) == 2
     (_, _, dispatched), (_, _, reposted) = gh.posted
     assert reposted == dispatched == _body(queue, review)
@@ -241,7 +241,7 @@ def test_repost_of_an_unbound_correction_keeps_the_label(queue, monkeypatch):
                               "tester": "script"}, gh=gh, now=1000.0)  # type: ignore[arg-type]
     assert outcome.action == "dispatched", outcome
     chatgpt.reconcile_chatgpt_reviews(queue, gh=gh, now=2000.0,  # type: ignore[arg-type]
-                                      submit_review_result_fn=lambda *a: pytest.fail("no reply"))
+                                      submit_review_result_fn=lambda *a, **_kw: pytest.fail("no reply"))
     (_, _, dispatched), (_, _, reposted) = gh.posted
     assert reposted == dispatched == _body(queue, "review-fix-r1")
     assert f"UNBOUND: the result reports {OLD}" in reposted

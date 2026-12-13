@@ -11,6 +11,7 @@ row's context into the approved shape.
 """
 import json
 import re
+import time
 import uuid
 
 import pytest
@@ -21,7 +22,9 @@ from agent_crew.lineage_human_gate import (
 )
 from agent_crew.protocol import TaskResult
 from tests.unit import issue_1216_records as rec
-from tests.unit.test_issue_1081cr_lineage_admission import q, exhausted, denied, task, REPO
+from tests.unit.test_issue_1081cr_lineage_admission import (
+    q, exhausted, denied, extra, finish, refuse, task, REPO,
+)
 from tests.unit.test_issue_1000_chatgpt_reviewer import (
     queue, gh, notices, _enqueue, _dispatch, _reply, SHA, PR, REPO as REVIEW_REPO,
 )
@@ -73,13 +76,70 @@ def test_d_no_resolvable_intent_against_an_admitted_one_is_unknown(q):
     denied(q, request, 'UNKNOWN_LINEAGE:work_intent_unresolved')
 
 
-def test_d_without_any_admitted_intent_the_stored_edge_rules_decide(q):
-    """No intent on either side: nothing to resolve against, roots are not banned."""
+def test_d_without_any_admitted_intent_nothing_is_a_root(q):
+    """rev3.1 D1-a (c7668082644): no intent on either side -> UNKNOWN_LINEAGE,
+    no row admitted. Independence that cannot be compared is unproven."""
     exhausted(q)
     request = task('plain')
     request.context.pop('pr_number')
-    assert q.enqueue(request) == 'plain'
-    assert not q.get_task('plain').context.get('lineage_root_task_id')
+    denied(q, request, 'UNKNOWN_LINEAGE:work_intent_unresolved')
+    denied(q, task('plain', pr_number=2222), 'UNKNOWN_LINEAGE:work_intent_unresolved')
+
+
+def test_d_one_known_member_does_not_erase_an_unrecorded_one(q):
+    """The actual missing-member counterexample of c7668038759: the failed
+    lineage has one member whose recorded scope is known and disjoint from the
+    candidate's, and one whose scope is not recorded at all. The known key
+    must not be unioned over the unknown: the lineage's scope is unknown."""
+    q.enqueue(task('root'))
+    finish(q, 'root')
+    # The review member declared no target at admission (a legacy row on an
+    # unknown PR): its receipt anchors only its own id and the commit.
+    q.enqueue(task('review', 'review', prev_task_id='root', pr_number=None))
+    finish(q, 'review', 'request_changes')
+    refuse(q, 'review')
+    intent(q, 'original', ['root'])
+    intent(q, 'separate', [])
+    own = {(REPO, 'src/agent_crew/dispatch.py')}
+    assert recorded_scope(q, 'root') and not recorded_scope(q, 'root') & own
+    assert recorded_scope(q, 'review') is None
+    request = task('independent', external_operation_id='separate',
+                   changed_paths=['src/agent_crew/dispatch.py'])
+    request.context.pop('pr_number')
+    denied(q, request, 'UNKNOWN_LINEAGE:correction_scope_unrecorded')
+    assert q.get_work_intent('separate')['task_ids'] == []
+
+
+def test_d_linked_legacy_chain_still_resolves_without_any_intent(q):
+    """D1-b: the positive resolved-chain branch is kept. Stored edges that
+    resolve into the failed correction decide, with no intent on either side:
+    an extra round on it is admitted, and an unlinked request on its own PR is
+    bound to it (refused by the cap), never read as a root."""
+    exhausted(q)
+    denied(q, task('same-pr'), 'fix_budget_exhausted')
+    assert q.enqueue(extra('linked')) == 'linked'
+    assert q.get_task('linked').context['prev_task_id'] == 'review'
+
+
+def test_c_subset_scope_is_the_same_lineage(q):
+    """rev3.1 D1: a subset overlaps by definition; only disjoint is distinct."""
+    exhausted(q, changed_paths=['src/agent_crew/queue.py', 'src/agent_crew/server.py'])
+    intent(q, 'original', ['root'])
+    intent(q, 'separate', [])
+    request = task('subset', external_operation_id='separate',
+                   changed_paths=['src/agent_crew/queue.py'])
+    request.context.pop('pr_number')
+    denied(q, request, 'UNKNOWN_LINEAGE:independence_unproven')
+
+
+def test_c_failed_correction_without_an_intent_has_no_distinct_id(q):
+    """Distinct scope needs distinct resolved intent ids on both sides."""
+    exhausted(q)
+    intent(q, 'separate', [])
+    request = task('independent', external_operation_id='separate',
+                   changed_paths=['src/agent_crew/dispatch.py'])
+    request.context.pop('pr_number')
+    denied(q, request, 'UNKNOWN_LINEAGE:correction_intent_unresolved')
 
 
 def test_c_distinct_recorded_scopes_make_an_independent_root(q):
@@ -159,10 +219,31 @@ def accept(queue, gh, name, verdict='approve'):
     gh.reply(REVIEW_REPO, PR, _reply(name, SHA, f'VERDICT: {verdict}',
                                      '' if verdict == 'approve' else 'src/x.py:1 finding'))
     outcome = chatgpt.reconcile_chatgpt_review(
-        queue, queue.get_task(name), gh=gh,
-        submit_review_result_fn=lambda tid, res: queue.submit_result(tid, res))
+        queue, queue.get_task(name), gh=gh, submit_review_result_fn=submit_into(queue))
     assert outcome.action == 'review_completed', outcome
     return queue.get_task(name).context['chatgpt_reply_comment_id']
+
+
+def submit_into(queue, before=None):
+    """The actual submit path, with the acceptance binder forwarded (D2)."""
+    def submit(tid, res, **binding):
+        if before is not None:
+            before(tid)
+        return queue.submit_result(tid, res, **binding)
+    return submit
+
+
+def raw_patch(queue, name, extra):
+    """Write around the queue: what no context merge may do after dispatch."""
+    with queue._connect() as conn:
+        stored = conn.execute('SELECT context FROM tasks WHERE task_id=?', (name,)).fetchone()
+        conn.execute('UPDATE tasks SET context=? WHERE task_id=?',
+                     (json.dumps({**json.loads(stored['context']), **extra}), name))
+
+
+def frozen_events(queue, name):
+    return [e for e in queue.get_exec_state(name)['events']
+            if e['event'] == chatgpt.REVIEW_REQUEST_FROZEN_EVENT]
 
 
 def pr_state(queue, ref, binding=PR_BINDING, *, with_conn=True):
@@ -234,15 +315,130 @@ def test_pr_review_context_patched_into_the_approved_shape_grants_nothing(queue,
         assert pr_state(queue, ref) is None, ref
 
 
-def test_pr_design_review_snapshot_changed_after_acceptance_grants_nothing(queue, gh, monkeypatch):
+def test_pr_design_review_snapshot_is_frozen_once_dispatched(queue, gh, monkeypatch):
+    """rev3.1 D2-b: the dispatched snapshot cannot be merged over, and a copy
+    written around the queue no longer matches the accepted record."""
     name = design_review(queue, gh, monkeypatch)
     accept(queue, gh, name)
     snapshot = queue.get_task(name).context['chatgpt_request_artifact']
-    queue.patch_context(name, {'chatgpt_request_artifact': {
-        **snapshot, 'scope': {**snapshot['scope'], 'artifact_path': 'docs/design/other.md'}}})
+    changed = {**snapshot, 'scope': {**snapshot['scope'], 'artifact_path': 'docs/design/other.md'}}
+    for mutation in (changed, None):
+        with pytest.raises(ValueError, match='frozen once dispatched'):
+            queue.patch_context(name, {'chatgpt_request_artifact': mutation})
+    queue.patch_context(name, {'chatgpt_request_artifact': snapshot, 'note': 'same value merges'})
+    assert queue.get_task(name).context['chatgpt_request_artifact'] == snapshot
+    assert pr_state(queue, name) == 'approve'
+    raw_patch(queue, name, {'chatgpt_request_artifact': changed})
     assert pr_state(queue, name) is None
-    queue.patch_context(name, {'chatgpt_request_artifact': None})
-    assert pr_state(queue, name) is None
+
+
+def test_freeze_review_request_is_write_once(queue):
+    """The frozen request is one durable write: a retry whose state write was
+    lost confirms it; any other artifact for the row is refused, not written."""
+    name = _enqueue(queue)
+    artifact = chatgpt._artifact_snapshot(queue.get_task(name), SHA)
+    marker = {'chatgpt_request_pending_sha': SHA}
+    for _ in range(2):  # the retry confirms, appends nothing
+        queue.freeze_review_request(name, event=chatgpt.REVIEW_REQUEST_FROZEN_EVENT, sha=SHA,
+                                    artifact=artifact, extra=marker)
+    assert len(frozen_events(queue, name)) == 1
+    with pytest.raises(ValueError, match='already frozen with another artifact'):
+        queue.freeze_review_request(name, event=chatgpt.REVIEW_REQUEST_FROZEN_EVENT, sha=SHA,
+                                    artifact={**artifact, 'kind': 'design'}, extra=marker)
+    assert len(frozen_events(queue, name)) == 1
+    assert queue.get_task(name).context['chatgpt_request_artifact'] == artifact
+    # Re-dispatched at another head (#1010): that sha freezes its own record
+    # and becomes the row's request; the first sha's record is untouched.
+    other = 'b' * 40
+    queue.freeze_review_request(name, event=chatgpt.REVIEW_REQUEST_FROZEN_EVENT, sha=other,
+                                artifact={**artifact, 'sha': other},
+                                extra={'chatgpt_request_pending_sha': other})
+    assert len(frozen_events(queue, name)) == 2
+    assert queue.get_task(name).context['chatgpt_request_artifact'] == {**artifact, 'sha': other}
+    assert queue.frozen_review_request(name, event=chatgpt.REVIEW_REQUEST_FROZEN_EVENT,
+                                       sha=SHA) == artifact
+    with pytest.raises(ValueError, match='frozen once dispatched'):
+        queue.patch_context(name, {'chatgpt_request_artifact': artifact})
+
+
+def test_pr_request_mutated_after_dispatch_is_never_accepted(queue, gh, monkeypatch):
+    """rev3.1 D2-a: actual dispatch, then the row's snapshot AND its kind/scope
+    are rewritten consistently with each other, then the reply arrives. The
+    frozen record, not the row, is what the reply is accepted against."""
+    name = design_review(queue, gh, monkeypatch)
+    frozen = frozen_events(queue, name)
+    assert len(frozen) == 1 and frozen[0]['artifact']['kind'] == 'design'
+    snapshot = queue.get_task(name).context['chatgpt_request_artifact']
+    assert snapshot == frozen[0]['artifact']
+    forged = {**snapshot, 'kind': 'commit', 'scope': {**snapshot['scope'], 'design_binding': None}}
+    with pytest.raises(ValueError, match='frozen once dispatched'):
+        queue.patch_context(name, {'chatgpt_request_artifact': forged})
+    raw_patch(queue, name, {'chatgpt_request_artifact': forged, 'artifact_kind': 'commit',
+                            'design_binding': None})
+    gh.reply(REVIEW_REPO, PR, _reply(name, SHA, 'VERDICT: approve', ''))
+    outcome = chatgpt.reconcile_chatgpt_review(
+        queue, queue.get_task(name), gh=gh,
+        submit_review_result_fn=lambda *_, **__: pytest.fail('mutated request accepted'))
+    assert outcome.action == 'still_waiting', outcome
+    assert 'frozen dispatch snapshot' in outcome.detail
+    row = queue.get_task(name)
+    assert row.status == 'in_progress' and row.verdict is None
+    assert not accepted_events(queue, name)
+    assert pr_state(queue, name) == 'pending'
+
+
+def test_pr_reply_is_bound_inside_the_result_transaction(queue, gh, monkeypatch):
+    """The row changes between the reconciler's read and the result write:
+    the binder inside ``submit_result`` sees it, the transaction rolls back,
+    nothing is completed, no evidence is written, the row keeps waiting."""
+    name = design_review(queue, gh, monkeypatch)
+    gh.reply(REVIEW_REPO, PR, _reply(name, SHA, 'VERDICT: approve', ''))
+    outcome = chatgpt.reconcile_chatgpt_review(
+        queue, queue.get_task(name), gh=gh, submit_review_result_fn=submit_into(
+            queue, before=lambda tid: raw_patch(queue, tid, {'artifact_kind': 'commit'})))
+    assert outcome.action == 'still_waiting', outcome
+    assert 'acceptance not bound' in outcome.detail
+    assert 'kind/scope changed' in outcome.detail
+    row = queue.get_task(name)
+    assert row.status == 'in_progress' and row.verdict is None
+    assert not accepted_events(queue, name)
+    assert 'chatgpt_review_verdict' not in row.context
+
+
+def test_pr_acceptance_evidence_commits_with_the_verdict_or_not_at_all(queue, gh, monkeypatch):
+    """rev3.1 D2-a: an evidence write that fails inside the result transaction
+    rolls the verdict back with it; the same reply is then accepted on the
+    actual submit path once the write succeeds, with its evidence."""
+    name = design_review(queue, gh, monkeypatch)
+    gh.reply(REVIEW_REPO, PR, _reply(name, SHA, 'VERDICT: approve', ''))
+    real = queue._append_exec_event_on
+    broken = {'on': True}
+
+    def append(conn, task_id, event, at, **fields):
+        if broken['on'] and event == REVIEW_REPLY_ACCEPTED_EVENT:
+            raise RuntimeError('evidence disk full')
+        return real(conn, task_id, event, at, **fields)
+    monkeypatch.setattr(type(queue), '_append_exec_event_on', staticmethod(append))
+    submitted = []
+    submit = submit_into(queue, before=lambda tid: submitted.append(tid))
+    outcome = chatgpt.reconcile_chatgpt_review(queue, queue.get_task(name), gh=gh,
+                                               submit_review_result_fn=submit)
+    assert submitted == [name]  # the actual submit path ran and rolled back
+    assert outcome.action == 'still_waiting' and 'evidence write failed' in outcome.detail
+    row = queue.get_task(name)
+    assert row.status == 'in_progress' and row.verdict is None
+    assert not accepted_events(queue, name)
+    assert 'chatgpt_review_verdict' not in row.context
+    broken['on'] = False  # the next poll binds the same reply again
+    outcome = chatgpt.reconcile_chatgpt_review(queue, queue.get_task(name), gh=gh,
+                                               submit_review_result_fn=submit,
+                                               now=time.time() + 600)
+    assert outcome.action == 'review_completed', outcome
+    row = queue.get_task(name)
+    assert row.status == 'completed' and row.verdict == 'approve'
+    events = accepted_events(queue, name)
+    assert len(events) == 1 and events[0]['artifact'] == frozen_events(queue, name)[0]['artifact']
+    assert pr_state(queue, name) == 'approve'
 
 
 @pytest.mark.parametrize('change', [
@@ -256,7 +452,7 @@ def test_e_changed_dispatch_artifact_is_held(queue, gh, notices, monkeypatch, ch
     gh.reply(REVIEW_REPO, PR, _reply(verdict='VERDICT: approve', text=''))
     outcome = chatgpt.reconcile_chatgpt_review(
         queue, queue.get_task(name), gh=gh,
-        submit_review_result_fn=lambda *_: pytest.fail('changed artifact accepted'))
+        submit_review_result_fn=lambda *_, **__: pytest.fail('changed artifact accepted'))
     assert outcome.action == 'still_waiting'
     assert queue.get_task(name).status == 'in_progress'
     assert not accepted_events(queue, name)

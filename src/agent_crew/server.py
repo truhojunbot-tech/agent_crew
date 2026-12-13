@@ -3908,8 +3908,8 @@ def create_app(
         """#1000: chatgpt reviews wait on a GitHub thread, not a pane. Each
         row throttles its own reads to AGENT_CREW_CHATGPT_REVIEW_POLL_S."""
         _chatgpt_review.reconcile_chatgpt_reviews(
-            q(), submit_review_result_fn=lambda task_id, result: submit_result(
-                task_id, result, x_agent_crew_project=_server_identity()["project"]))
+            q(), submit_review_result_fn=lambda task_id, result, **binding: submit_result(
+                task_id, result, x_agent_crew_project=_server_identity()["project"], **binding))
 
     def _resume_codex_quota_holds() -> list[str]:
         """Release one probe, then its cohort only after successful completion."""
@@ -9120,11 +9120,16 @@ def create_app(
 
     def submit_result(task_id: str, result: TaskResult,
                       x_agent_crew_project: Optional[str] = None, *,
-                      _worker_entry: bool = False):
+                      _worker_entry: bool = False, before_commit=None):
         """Accept active results; keep rejected late payloads as exec events.
 
         System-ended rows return HTTP 409. A late original whose fallback
         owns the lineage returns an acknowledged, ignored result instead.
+
+        ``before_commit`` is handed to :meth:`TaskQueue.submit_result`: a
+        reconciler's companion evidence then commits or rolls back with the
+        result row itself (#1216 rev3.1 D2), and nothing below -- cascade,
+        attribution, notices -- runs when it raised.
         """
         _require_project_identity(x_agent_crew_project)
         logger.info(f"POST /tasks/{task_id}/result: status={result.status}")
@@ -9290,6 +9295,7 @@ def create_app(
                 q().submit_result, task_id, result, nonce=_nonce,
                 presenter=_presenter,
                 worker_entry=_worker_entry,
+                before_commit=before_commit,
                 # This one held result is an invitation
                 # to correct the same execution's refs.
                 # Keep its RUNNING receipt so P2 can

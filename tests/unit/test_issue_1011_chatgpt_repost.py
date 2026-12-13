@@ -20,7 +20,7 @@ def env(monkeypatch):
 
 
 def _reconcile(queue, gh, now, submitted=None):
-    def submit(tid, result):
+    def submit(tid, result, **_kw):
         if submitted is None:
             pytest.fail("unexpected result submission")
         submitted.append(result)

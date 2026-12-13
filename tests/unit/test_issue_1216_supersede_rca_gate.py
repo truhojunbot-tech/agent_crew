@@ -19,7 +19,7 @@ from agent_crew.protocol import TaskRequest, TaskResult
 from agent_crew.queue import TaskQueue
 
 from tests.unit.test_issue_1081cr_lineage_admission import (  # noqa: F401
-    GRANT, RCA, REPO, denied, exhausted, extra, q, refuse, review, task,
+    GRANT, RCA, REPO, bind_intent, denied, exhausted, extra, q, refuse, review, task,
 )
 
 OLD_PR, NEW_PR = 1090, 1091
@@ -42,6 +42,16 @@ def root(name, description='bounded queue fix', **context):
                        project='agent_crew', branch=f'agent/{name}',
                        context={'repo': REPO, 'issue': 1081, 'risk_tier': 1,
                                 'crew_run_branch': True, **context})
+
+
+def independent_root(q, name, description='independent work', **context):
+    """A root the lineage gate can prove independent of the spent lineage
+    (rev3.1 D1 (c)): both sides are admitted intents with disjoint recorded
+    scopes. A plain ``root()`` against a failed correction is UNKNOWN_LINEAGE."""
+    bind_intent(q, 'spent-lineage', ['root'])
+    bind_intent(q, f'{name}-op')
+    return root(name, description, external_operation_id=f'{name}-op',
+                changed_paths=[f'src/agent_crew/{name}.py'], **context)
 
 
 def finish(q, name, pr, verdict=None):
@@ -74,7 +84,7 @@ def fix_after(q, review_id, notices=None):
 
 def spend_fix_rounds(q):
     """root → review (fix r1 admitted, cap 1) → review2 refused: budget spent."""
-    q.enqueue(root('root'))
+    q.enqueue(root('root', changed_paths=['src/agent_crew/queue.py']))
     review_of(q, 'root', 'review', OLD_PR)
     fix_id = fix_after(q, 'review')
     assert fix_id is not None and q.get_task(fix_id).context['fix_round'] == 1
@@ -477,7 +487,7 @@ def test_comment_reference_resolves_through_the_failed_review_that_recorded_it(q
 def test_evidence_must_identify_a_failed_gate_of_the_superseded_lineage(q):
     spend_fix_rounds(q)
     # An unrelated lineage on another PR, with its own refused review and head.
-    q.enqueue(root('plain', 'independent work'))
+    q.enqueue(independent_root(q, 'plain'))
     review_of(q, 'plain', 'review-plain', NEW_PR)
     q.patch_context('review-plain', {'reviewed_sha': 'b' * 40})
     for evidence in ('review-plain', 'plain', 'b' * 40,
@@ -516,7 +526,7 @@ def test_unknown_superseded_pr_is_a_typed_unresolved_predecessor(q):
 
 def test_rca_link_must_name_the_lineage_the_root_declares(q):
     spend_fix_rounds(q)
-    q.enqueue(root('plain', 'independent work'))
+    q.enqueue(independent_root(q, 'plain'))
     review_of(q, 'plain', 'review-plain', NEW_PR)
     rca = {k: v for k, v in ROOT_RCA.items() if k != 'superseded_pr'}
     rca['lineage_root_task_id'] = 'plain'
@@ -600,7 +610,7 @@ def test_pr_review_patched_into_a_design_approval_is_refused(q):
     fact was never dispatched with, nor accepted for, a design artifact."""
     two_rounds_spent(q)
     escalation = {'claude': 'claude-fable-5-1'}
-    q.enqueue(task('design-root', pr_number=2000))
+    q.enqueue(independent_root(q, 'design-root', pr_number=2000))
     review_of(q, 'design-root', 'design-review', 2000, verdict='approve')
     binding = {'kind': 'pr', 'pr_number': 2000, 'head_sha': 'a' * 40,
                'artifact_path': 'docs/design/1126-fix-chain-admission-on-a01.md'}

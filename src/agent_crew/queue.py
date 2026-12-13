@@ -5901,26 +5901,115 @@ class TaskQueue:
         self.settle_unused_task_receipt(task_id, note=INDEPENDENT_REVIEW_UNAVAILABLE)
         return True
 
+    #: The exact artifact a ChatGPT review request was dispatched with (#1216
+    #: rev3.1 D2). Written once by :meth:`freeze_review_request`; no context
+    #: merge may change it afterwards. The reply is accepted against it.
+    FROZEN_REQUEST_KEY = "chatgpt_request_artifact"
+
+    @staticmethod
+    def _merged_context_on(conn, task_id: str, extra: dict) -> Optional[dict]:
+        """``extra`` merged into the stored context, validated, or ``None`` for
+        no such row. A dispatched request artifact is immutable: a merge that
+        would change :attr:`FROZEN_REQUEST_KEY` is refused (rev3.1 D2)."""
+        row = conn.execute("SELECT context FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+        if row is None:
+            return None
+        existing = _stored_context(row["context"], task_id)
+        frozen = existing.get(TaskQueue.FROZEN_REQUEST_KEY)
+        if (TaskQueue.FROZEN_REQUEST_KEY in extra and frozen is not None
+                and extra[TaskQueue.FROZEN_REQUEST_KEY] != frozen):
+            raise ValueError(
+                f"context.{TaskQueue.FROZEN_REQUEST_KEY} is frozen once dispatched (#1216 D2)")
+        merged = {**existing, **extra}
+        round_no = merged.get("fix_round")
+        if "fix_round" in merged and (type(round_no) is not int or round_no < 0):
+            raise ValueError("context.fix_round must be a non-negative integer")
+        json.dumps(merged, allow_nan=False)
+        return merged
+
     def patch_context(self, task_id: str, extra: dict) -> None:
         """Merge ``extra`` into the existing context of a pending task."""
         conn = self._connect()
         try:
-            row = conn.execute(
-                "SELECT context FROM tasks WHERE task_id=?", (task_id,)
-            ).fetchone()
-            if row is None:
+            merged = self._merged_context_on(conn, task_id, extra)
+            if merged is None:
                 return
-            existing = _stored_context(row["context"], task_id)
-            merged = {**existing, **extra}
-            round_no = merged.get("fix_round")
-            if "fix_round" in merged and (type(round_no) is not int or round_no < 0):
-                raise ValueError("context.fix_round must be a non-negative integer")
-            json.dumps(merged, allow_nan=False)
             conn.execute(
                 "UPDATE tasks SET context=? WHERE task_id=?",
                 (json.dumps(merged), task_id),
             )
             conn.commit()
+        finally:
+            conn.close()
+
+    def freeze_review_request(self, task_id: str, *, event: str, sha: str, artifact: dict,
+                              extra: dict, at: Optional[float] = None) -> None:
+        """Record a review request's exact artifact before anything is posted
+        (#1216 rev3.1 D2), atomically with its intent marker ``extra``.
+
+        One ``BEGIN IMMEDIATE``: the artifact is appended as the ``event``
+        exec event for ``sha`` and set in the context under
+        :attr:`FROZEN_REQUEST_KEY`. A second request for the same ``sha`` (a
+        retry whose state write was lost, a re-post) must carry the very same
+        artifact: a different kind or scope is refused, never written over the
+        first. A row re-dispatched at another head freezes that sha's own
+        event and it becomes the row's current request; the earlier sha's
+        record stays as it was. This is the only path that may change the
+        context key (:meth:`_merged_context_on` refuses every other merge).
+        Raises instead of writing anything when the row is gone or the
+        artifact is already frozen differently.
+        """
+        event_at = time.time() if at is None else float(at)
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            stored = self._frozen_request_on(conn, task_id, event, sha)
+            if stored is not None and stored != artifact:
+                raise ValueError(
+                    f"review request for {task_id} sha {sha} is already frozen with another artifact")
+            merged = self._merged_context_on(conn, task_id, extra)
+            if merged is None:
+                raise ValueError(f"Task not found: {task_id!r}")
+            frozen = merged.get(self.FROZEN_REQUEST_KEY)
+            if frozen is not None and frozen != artifact and (
+                    not isinstance(frozen, dict)
+                    or str(frozen.get("sha") or "").lower() == str(sha).lower()):
+                raise ValueError(
+                    f"review request for {task_id} sha {sha} is already frozen with another artifact")
+            merged[self.FROZEN_REQUEST_KEY] = artifact
+            if stored is None:
+                self._append_exec_event_on(conn, task_id, event, event_at,
+                                           artifact=artifact, sha=sha)
+            conn.execute("UPDATE tasks SET context=? WHERE task_id=?",
+                         (json.dumps(merged), task_id))
+            conn.execute("COMMIT")
+        except Exception:
+            with contextlib.suppress(Exception):
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _frozen_request_on(conn, task_id: str, event: str, sha: str) -> Optional[dict]:
+        """The artifact frozen for ``(task_id, sha)`` through ``conn``, or ``None``."""
+        for row in conn.execute(
+                "SELECT fields FROM task_exec_events WHERE task_id=? AND event=? "
+                "ORDER BY event_id", (task_id, event)):
+            try:
+                fields = json.loads(row["fields"])
+            except (TypeError, ValueError):
+                continue
+            if (isinstance(fields, dict) and isinstance(fields.get("artifact"), dict)
+                    and str(fields.get("sha") or "").lower() == sha.lower()):
+                return fields["artifact"]
+        return None
+
+    def frozen_review_request(self, task_id: str, *, event: str, sha: str) -> Optional[dict]:
+        """:meth:`_frozen_request_on` on its own read connection."""
+        conn = self._connect()
+        try:
+            return self._frozen_request_on(conn, task_id, event, sha)
         finally:
             conn.close()
 

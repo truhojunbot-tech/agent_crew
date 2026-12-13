@@ -94,6 +94,17 @@ SIBLING_ADOPTED_EVENT = "sibling_reply_adopted"
 #: result boundary (defined with the gate that consumes it).
 from agent_crew.lineage_human_gate import REVIEW_REPLY_ACCEPTED_EVENT  # noqa: E402
 
+#: Exec event frozen at dispatch, before the request is posted (#1216 rev3.1
+#: D2): the exact artifact (task, sha, PR, kind, scope) the request is for.
+#: Append-only; a reply is accepted only against it.
+REVIEW_REQUEST_FROZEN_EVENT = "chatgpt_request_frozen"
+
+
+class AcceptanceBindingError(RuntimeError):
+    """The accepted reply could not be bound to its frozen request inside the
+    result transaction. The result is rolled back with it; the row keeps
+    waiting and the next reconcile retries."""
+
 
 def _positive_env(name: str, default: float) -> float:
     raw = (os.getenv(name) or "").strip()
@@ -668,16 +679,20 @@ def dispatch_chatgpt_review(
     # #1010: the intent is committed before the post, so a request whose state
     # write is lost afterwards can still be found by the reconciler. No intent
     # recorded, nothing posted.
+    # Rev3.1 D2: the exact artifact is frozen in the same durable write as the
+    # intent marker, as an append-only event, before any reply can exist. A
+    # retry or re-post for this sha may only confirm it, never change it.
     try:
-        retry_on_sqlite_lock(queue.patch_context, task.task_id, {
-            "chatgpt_request_artifact": _artifact_snapshot(task, sha),
-            "chatgpt_request_pending_at": now,
-            "chatgpt_request_pending_sha": sha,
-            "chatgpt_request_pending_thread": {"repo": _github._repo_slug(thread_repo),
-                                               "number": thread_number},
-            "chatgpt_request_pending_base": base_sha,
-            "chatgpt_request_pending_producer": identity.producer,
-        })
+        retry_on_sqlite_lock(
+            queue.freeze_review_request, task.task_id, event=REVIEW_REQUEST_FROZEN_EVENT,
+            sha=sha, artifact=_artifact_snapshot(task, sha), at=now, extra={
+                "chatgpt_request_pending_at": now,
+                "chatgpt_request_pending_sha": sha,
+                "chatgpt_request_pending_thread": {"repo": _github._repo_slug(thread_repo),
+                                                   "number": thread_number},
+                "chatgpt_request_pending_base": base_sha,
+                "chatgpt_request_pending_producer": identity.producer,
+            })
     except Exception as exc:
         logger.exception("chatgpt_review: request intent unrecorded for %s", task.task_id)
         if is_sqlite_locked_error(exc):
@@ -1002,6 +1017,67 @@ def _artifact_snapshot(task: TaskRequest, sha: str) -> dict:
     }))
 
 
+def _acceptance_binder(task_id: str, *, sha: str, pr_number: int, frozen: dict,
+                       verdict: Optional[str], reply: dict):
+    """The ``before_commit`` hook that binds an accepted reply to its request.
+
+    Runs inside ``TaskQueue.submit_result``'s transaction after the result
+    writes. It re-reads the row through that connection and revalidates
+    request, task, PR, sha, kind, scope and result state against the frozen
+    dispatch snapshot, then appends :data:`REVIEW_REPLY_ACCEPTED_EVENT`
+    through the same connection. Any failure raises
+    :class:`AcceptanceBindingError`, so the verdict and its evidence commit or
+    roll back together (#1216 rev3.1 D2); nothing is best-effort here.
+    """
+    def bind(conn, _result_gate, at: float) -> None:
+        try:
+            row = conn.execute(
+                "SELECT task_type, description, branch, project, context, status, verdict, "
+                "pr_number FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            if row is None:
+                raise AcceptanceBindingError("task row missing")
+            context = json.loads(row["context"] or "{}")
+            if not isinstance(context, dict):
+                raise AcceptanceBindingError("task context unreadable")
+            if row["status"] != "completed" or row["verdict"] != verdict:
+                raise AcceptanceBindingError(
+                    f"result state {row['status']}/{row['verdict']} is not the accepted {verdict}")
+            live = TaskRequest(task_id=task_id, task_type=row["task_type"],
+                               description=row["description"], branch=row["branch"] or "",
+                               project=row["project"] or "", context=context,
+                               pr_number=row["pr_number"])
+            live_pr, live_sha = _pinned(live)
+            if live_pr != pr_number or live_sha.lower() != sha.lower():
+                raise AcceptanceBindingError(
+                    f"task pins pr={live_pr} sha={live_sha}, request was pr={pr_number} sha={sha}")
+            if not isinstance(context.get("chatgpt_request_comment_id"), int):
+                raise AcceptanceBindingError("no recorded request comment")
+            stored = TaskQueue._frozen_request_on(conn, task_id, REVIEW_REQUEST_FROZEN_EVENT, sha)
+            if stored is None or stored != frozen:
+                raise AcceptanceBindingError("frozen dispatch snapshot missing or changed")
+            if context.get(TaskQueue.FROZEN_REQUEST_KEY) != frozen:
+                raise AcceptanceBindingError("request snapshot on the row differs from the frozen one")
+            if _artifact_snapshot(live, sha) != frozen:
+                raise AcceptanceBindingError("artifact kind/scope changed since dispatch")
+            if frozen.get("task_id") != task_id or frozen.get("pr_number") != pr_number:
+                raise AcceptanceBindingError("frozen snapshot is for another task or PR")
+            if conn.execute(
+                    "SELECT 1 FROM task_exec_events WHERE task_id=? AND event=? "
+                    "AND json_extract(fields, '$.sha')=? LIMIT 1",
+                    (task_id, REVIEW_REPLY_ACCEPTED_EVENT, sha)).fetchone() is not None:
+                raise AcceptanceBindingError("a reply was already accepted for this sha")
+            TaskQueue._append_exec_event_on(
+                conn, task_id, REVIEW_REPLY_ACCEPTED_EVENT, at, artifact=frozen, sha=sha,
+                pr_number=pr_number, verdict=verdict, reply_comment_id=reply["id"],
+                reply_url=reply.get("html_url") or "")
+        except AcceptanceBindingError:
+            raise
+        except Exception as exc:
+            raise AcceptanceBindingError(
+                f"evidence write failed: {type(exc).__name__}: {exc}") from exc
+    return bind
+
+
 def _complete_with_reply(
     queue: TaskQueue, task: TaskRequest, row: dict, parsed: ReplyParse, *, sha: str,
     pr_number: int, submit_review_result_fn, now: float,
@@ -1011,33 +1087,45 @@ def _complete_with_reply(
 
     ``(outcome, "")`` when the row ended -- ``review_completed``, or
     ``needs_human`` when the handler raised; ``(None, hold)`` when the result
-    could not be submitted yet and the row keeps waiting."""
+    could not be submitted yet and the row keeps waiting.
+
+    The reply is bound to the request frozen at dispatch
+    (:data:`REVIEW_REQUEST_FROZEN_EVENT`): the row's current artifact must
+    still equal it here, and again inside the result transaction, where the
+    acceptance evidence is written through the same connection
+    (:func:`_acceptance_binder`). A binding failure rolls the result back
+    and holds the row; nothing is published (#1216 rev3.1 D2)."""
     current = queue.get_task(task.task_id)
-    snapshot = (current.context or {}).get("chatgpt_request_artifact") if current else None
+    snapshot = (current.context or {}).get(TaskQueue.FROZEN_REQUEST_KEY) if current else None
     if snapshot is None or snapshot != _artifact_snapshot(current, sha):
         return None, "request artifact kind/scope changed or dispatch snapshot unavailable"
+    frozen = queue.frozen_review_request(task.task_id, event=REVIEW_REQUEST_FROZEN_EVENT, sha=sha)
+    if frozen is None:
+        return None, "no frozen dispatch snapshot for this sha"
+    if frozen != snapshot:
+        return None, "request artifact differs from the frozen dispatch snapshot"
     if row.get("updated_at") and row.get("updated_at") != row.get("created_at"):
         return None, "edited review reply"
     link = row.get("html_url") or f"comment {row['id']}"
     result = review_result(parsed, task_id=task.task_id, sha=sha, pr_number=pr_number)
     if submit_review_result_fn is None:
         return None, "result handler unavailable"
+    bind = _acceptance_binder(task.task_id, sha=sha, pr_number=pr_number, frozen=frozen,
+                              verdict=result.verdict, reply=row)
     try:
-        acknowledgement = submit_review_result_fn(task.task_id, result)
+        acknowledgement = submit_review_result_fn(task.task_id, result, before_commit=bind)
+    except AcceptanceBindingError as exc:
+        # The result transaction rolled back with its evidence: no verdict,
+        # no cascade. The row waits; the next poll binds again or times out.
+        logger.warning("chatgpt_review: %s reply %s not bound to its request -- %s",
+                       task.task_id, link, exc)
+        return None, f"acceptance not bound: {exc}"
     except Exception as exc:
         logger.exception("chatgpt_review: result handler failed for %s", task.task_id)
         return _end(queue, task, "needs_human", "chatgpt_review_handler_failed",
                     f"result handler raised {type(exc).__name__} ({link})"), ""
     if isinstance(acknowledgement, dict) and acknowledgement.get("held"):
         return None, f"result held: {acknowledgement['held']}"
-    # Rev3 L2: the artifact the result was accepted for is recorded where no
-    # context patch can reach it. The lineage gate reads this event, not the
-    # mutable ``reviewed_*`` metadata below, when a design review is cited as
-    # corrective authority (c7666587583 #1).
-    retry_on_sqlite_lock(
-        queue.record_exec_event, task.task_id, REVIEW_REPLY_ACCEPTED_EVENT, at=now,
-        artifact=snapshot, sha=sha, pr_number=pr_number, verdict=result.verdict,
-        reply_comment_id=row["id"], reply_url=row.get("html_url") or "")
     patch = {"reviewed_artifact_kind": snapshot["kind"],
              "reviewed_design_binding": snapshot["scope"].get("design_binding"),
              "chatgpt_reply_comment_id": row["id"], "chatgpt_reply_url": row.get("html_url") or "",

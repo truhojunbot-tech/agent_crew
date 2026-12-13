@@ -25,9 +25,9 @@ def _submit_into(queue):
     """A result handler that really ends the row, so ``result_posted_at`` exists."""
     submitted = []
 
-    def submit(task_id, result):
+    def submit(task_id, result, **binding):
         submitted.append((task_id, result))
-        queue.submit_result(task_id, result)
+        queue.submit_result(task_id, result, **binding)
         return {"status": "ok"}
     return submit, submitted
 
@@ -323,7 +323,7 @@ def test_held_adoption_keeps_waiting_and_records_no_event(queue, gh, notices, ca
     _open_r1(queue, gh, now=posted_at + 200)
     outcomes = chatgpt.reconcile_chatgpt_reviews(
         queue, gh=gh, now=posted_at + 300,
-        submit_review_result_fn=lambda tid, result: {"held": "no_artifact"})
+        submit_review_result_fn=lambda tid, result, **_kw: {"held": "no_artifact"})
     r1, = [o for o in outcomes if o.task_id == R1]
     assert r1.action == "still_waiting" and "held" in r1.detail
     assert queue.get_task(R1).status == "in_progress"
