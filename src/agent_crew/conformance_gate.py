@@ -112,15 +112,14 @@ def test_pass_for_head(queue, review_task_id: str, pr_number: int,
         return False
     if not review_task_id or not head_sha:
         return False
-    tasks = {task.task_id: task for task in queue.list_tasks()}
-    review = tasks.get(review_task_id)
+    review = queue.get_task(review_task_id)
     if review is None or review.task_type != "review":
         return False
     review_ctx = review.context if isinstance(review.context, dict) else {}
     if (review_ctx.get("pr_number") != pr_number
             or (review_ctx.get("reviewed_sha") or review_ctx.get("expected_head_sha")) != head_sha):
         return False
-    for task in tasks.values():
+    for task in queue.list_test_tasks_for_pr(pr_number, review_task_id, head_sha):
         if task.task_type != "test":
             continue
         ctx = task.context if isinstance(task.context, dict) else {}

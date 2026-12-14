@@ -75,6 +75,7 @@ from agent_crew.pipeline import (
     verify_task_artifact,
     resume_tier3_gate as _resume_tier3_gate,
     review_publication_decision,
+    _ancestor_tasks_by_id,
     _lineage_root_task_id,
     fix_task_id,
     stale_review_task_id,
@@ -4829,7 +4830,7 @@ def create_app(
     def _notice_role_map_refusal() -> bool:
         if _ROLE_MAP_REFUSAL is None:
             return False
-        for pending in q().list_tasks():
+        for pending in q().list_tasks(status="pending"):
             if pending.status == "pending" and pending.task_type in TASK_TYPE_TO_ROLE:
                 coordinator_notice_once(q(), pending.task_id, "role_resolution_refused",
                                         f"reason={_ROLE_MAP_REFUSAL.reason}")
@@ -5064,7 +5065,10 @@ def create_app(
                     uncached_input_tokens=0, cache_write_tokens=0, cache_read_tokens=0,
                     output_tokens=0, reasoning_tokens=0,
                 ))
-        retry_on_sqlite_lock(q().patch_context, task.task_id, {"script_test": result.error_info["script_test"]})
+        # Results with a node map store the full record in the result transaction.
+        head = script_record.get("head")
+        if not isinstance(head, dict) or not isinstance(head.get("node_outcomes"), dict):
+            retry_on_sqlite_lock(q().patch_context, task.task_id, {"script_test": script_record})
         logger.info("script test: task=%s status=%s %s", task.task_id, result.status,
                     result.summary)
         if nonce:
@@ -8170,8 +8174,8 @@ def create_app(
         from agent_crew.conformance_gate import (_conformance_gate_allows_merge,
                                                  test_pass_for_head)
 
-        tasks_by_id = {task.task_id: task for task in q().list_tasks()}
-        review_task = tasks_by_id.get(review_task_id)
+        review_task = q().get_task(review_task_id)
+        tasks_by_id = _ancestor_tasks_by_id(q(), review_task)
         implement_task = (tasks_by_id.get(_lineage_root_task_id(tasks_by_id, review_task))
                           if review_task else None)
         if not implement_task or implement_task.task_type != "implement":

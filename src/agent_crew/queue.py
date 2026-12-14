@@ -6486,6 +6486,21 @@ class TaskQueue:
                 if not result_gate.proceed:
                     conn.execute("ROLLBACK")
                     raise AdmissionRefused(result_gate)
+            # Keep the complete script record once, atomically with the verdict.
+            # Both error_info and cascade replay need IDs/counts and the receipt,
+            # but neither consumes the per-node map.
+            if task_type == "test" and isinstance(result.error_info, dict):
+                script = result.error_info.get("script_test")
+                if isinstance(script, dict):
+                    head = script.get("head")
+                    if isinstance(head, dict) and isinstance(head.get("node_outcomes"), dict):
+                        self.patch_context_in_txn(conn, task_id, {"script_test": script})
+                        compact = head.copy()
+                        nodes = compact.pop("node_outcomes")
+                        payload = json.dumps(nodes, sort_keys=True, separators=(",", ":"))
+                        compact["node_outcomes_sha256"] = hashlib.sha256(payload.encode()).hexdigest()
+                        result = replace(result, error_info={
+                            **result.error_info, "script_test": {**script, "head": compact}})
             # #167: persist structured error_info for failed results so post-mortem
             # debugging has machine-readable data, not just the free-form summary.
             # #265: `timed_out` too — a consumer that sees "we stopped waiting"
@@ -8571,8 +8586,8 @@ class TaskQueue:
         parked under one must not be resumed by the other."""
         conn = self._connect()
         try:
-            rows = conn.execute(
-                "SELECT t.* FROM tasks t WHERE t.status='waiting_pool' "
+            rows = self._task_rows(
+                conn, "AS t WHERE t.status='waiting_pool' "
                 "AND t.quarantine_field='' AND ("
                 "SELECT json_extract(e.fields, '$.code') FROM task_exec_events e "
                 "WHERE e.task_id=t.task_id AND e.event='pool_hold_parked' "
@@ -9258,12 +9273,29 @@ class TaskQueue:
         finally:
             conn.close()
 
+    @staticmethod
+    def _task_rows(conn, clause: str, params=()):
+        """Read-only task projection. Callers supply constant clauses and bound values.
+
+        Keep invalid JSON intact for the existing malformed-row checks. Writers
+        must read the original columns so context patches preserve the map.
+        """
+        return conn.execute(
+            "SELECT task_id, task_type, description, branch, priority, status, project, "
+            "summary, verdict, findings, pr_number, status_changed_at, created_at, quarantine_field, "
+            "CASE WHEN json_valid(context) THEN json_remove(context, '$.script_test.head.node_outcomes') "
+            "ELSE context END AS context, "
+            "CASE WHEN json_valid(error_info) THEN json_remove(error_info, '$.script_test.head.node_outcomes') "
+            "ELSE error_info END AS error_info FROM tasks " + clause, params)
+
     def get_task_context(self, task_id: str) -> dict:
-        """Return the stored context dict for a task, or {} if not found."""
+        """Return task context without the per-node test map, or {} if absent."""
         conn = self._connect()
         try:
             row = conn.execute(
-                "SELECT context FROM tasks WHERE task_id = ?",
+                "SELECT CASE WHEN json_valid(context) THEN "
+                "json_remove(context, '$.script_test.head.node_outcomes') "
+                "ELSE context END AS context FROM tasks WHERE task_id = ?",
                 (task_id,),
             ).fetchone()
             if row is None:
@@ -9276,10 +9308,7 @@ class TaskQueue:
         """Return all tasks as raw dicts including the status and project fields."""
         conn = self._connect()
         try:
-            rows = conn.execute(
-                "SELECT task_id, task_type, description, branch, priority, context, status, project, error_info "
-                "FROM tasks ORDER BY priority ASC, created_at ASC"
-            ).fetchall()
+            rows = self._task_rows(conn, "ORDER BY priority ASC, created_at ASC").fetchall()
             return [
                 {
                     "task_id": r["task_id"],
@@ -9326,7 +9355,7 @@ class TaskQueue:
         """Read one task by primary key, with the same fields as list_tasks."""
         conn = self._connect()
         try:
-            row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            row = self._task_rows(conn, "WHERE task_id = ?", (task_id,)).fetchone()
             return self._task_from_row(row) if row is not None else None
         finally:
             conn.close()
@@ -9371,8 +9400,8 @@ class TaskQueue:
         """
         conn = self._connect()
         try:
-            row = conn.execute(
-                "SELECT * FROM tasks WHERE task_type='review' AND status='completed' "
+            row = self._task_rows(
+                conn, "WHERE task_type='review' AND status='completed' "
                 "AND (pr_number=? OR CAST(CASE WHEN json_valid(context) "
                 "THEN json_extract(context, '$.pr_number') END AS TEXT)=?) "
                 "ORDER BY COALESCE(NULLIF(status_changed_at, 0), last_activity_at, created_at) "
@@ -9387,12 +9416,30 @@ class TaskQueue:
         """Read fallback candidates for one original without decoding every task."""
         conn = self._connect()
         try:
-            rows = conn.execute(
-                "SELECT * FROM tasks WHERE task_id LIKE 'fallback-%' "
+            rows = self._task_rows(
+                conn, "WHERE task_id LIKE 'fallback-%' "
                 "AND json_extract(context, '$.original_task_id') = ? "
                 "ORDER BY priority ASC, created_at ASC",
                 (task_id,),
             ).fetchall()
+            return [self._task_from_row(row) for row in rows]
+        finally:
+            conn.close()
+
+    def list_test_tasks_for_pr(self, pr_number: int, review_id: Optional[str] = None,
+                               head_sha: Optional[str] = None) -> List[TaskRequest]:
+        """Match evidence in list order, including legacy expected_head_sha rows."""
+        conn = self._connect()
+        try:
+            rows = self._task_rows(
+                conn, "WHERE task_type='test' AND quarantine_field='' AND json_valid(context) "
+                "AND json_extract(context, '$.pr_number') = ? "
+                "AND (? IS NULL OR json_extract(context, '$.prev_task_id') = ?) "
+                "AND (? IS NULL OR json_extract(context, '$.reviewed_sha') = ? "
+                "OR (coalesce(json_extract(context, '$.reviewed_sha'), '') IN ('', 0, '[]', '{}') "
+                "AND json_extract(context, '$.expected_head_sha') = ?)) "
+                "ORDER BY priority, created_at, rowid",
+                (pr_number, review_id, review_id, head_sha, head_sha, head_sha))
             return [self._task_from_row(row) for row in rows]
         finally:
             conn.close()
@@ -9409,28 +9456,26 @@ class TaskQueue:
             raise ValueError("limit must be positive")
         conn = self._connect()
         try:
-            # Constant SQL per branch: the #1081 guard treats non-literal
-            # execute() SQL as a possible tasks.status writer.
             if status and limit is not None:
-                cursor = conn.execute(
-                    "SELECT * FROM tasks WHERE quarantine_field='' AND status = ? "
+                cursor = self._task_rows(
+                    conn, "WHERE quarantine_field='' AND status = ? "
                     "ORDER BY rowid DESC LIMIT ?",
                     (status, limit),
                 )
             elif status:
-                cursor = conn.execute(
-                    "SELECT * FROM tasks WHERE quarantine_field='' AND status = ?",
+                cursor = self._task_rows(
+                    conn, "WHERE quarantine_field='' AND status = ?",
                     (status,),
                 )
             elif limit is not None:
-                cursor = conn.execute(
-                    "SELECT * FROM tasks WHERE quarantine_field='' "
+                cursor = self._task_rows(
+                    conn, "WHERE quarantine_field='' "
                     "ORDER BY rowid DESC LIMIT ?",
                     (limit,),
                 )
             else:
-                cursor = conn.execute(
-                    "SELECT * FROM tasks WHERE quarantine_field=''"
+                cursor = self._task_rows(
+                    conn, "WHERE quarantine_field=''"
                 )
             # Sorting SELECT * in SQLite spools the full payload before projection.
             rows = [
@@ -9446,7 +9491,8 @@ class TaskQueue:
         """Read a lineage without decoding unrelated historical task rows."""
         conn = self._connect()
         try:
-            rows = conn.execute(
+            rows = self._task_rows(
+                conn, "WHERE quarantine_field='' AND task_id IN ("
                 "WITH RECURSIVE lineage(task_id) AS ("
                 "SELECT task_id FROM tasks WHERE task_id=? OR "
                 "(json_valid(context) AND "
@@ -9455,8 +9501,7 @@ class TaskQueue:
                 "SELECT t.task_id FROM tasks t JOIN lineage l "
                 "ON json_valid(t.context) AND "
                 "json_extract(t.context, '$.prev_task_id')=l.task_id "
-                ") SELECT t.* FROM tasks t JOIN lineage l ON t.task_id=l.task_id "
-                "WHERE t.quarantine_field=''",
+                ") SELECT task_id FROM lineage)",
                 (root_task_id, root_task_id),
             ).fetchall()
             return [self._task_from_row(row) for row in rows]
@@ -9476,8 +9521,8 @@ class TaskQueue:
         escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         conn = self._connect()
         try:
-            rows = conn.execute(
-                "SELECT * FROM tasks WHERE quarantine_field='' AND context LIKE ? ESCAPE '\\' "
+            rows = self._task_rows(
+                conn, "WHERE quarantine_field='' AND context LIKE ? ESCAPE '\\' "
                 "ORDER BY priority ASC, created_at ASC",
                 (f'%"{escaped}%',),
             ).fetchall()
@@ -9551,11 +9596,7 @@ class TaskQueue:
         """Return TaskResult if the task is done, else None."""
         conn = self._connect()
         try:
-            row = conn.execute(
-                "SELECT task_id, status, summary, verdict, findings, pr_number, context, error_info "
-                "FROM tasks WHERE task_id = ?",
-                (task_id,),
-            ).fetchone()
+            row = self._task_rows(conn, "WHERE task_id = ?", (task_id,)).fetchone()
             # ⛔`blocked` is terminal and belongs here. A task that was never
             #   dispatched will never POST, so omitting it left a waiting
             #   client polling a result that could not arrive until its own

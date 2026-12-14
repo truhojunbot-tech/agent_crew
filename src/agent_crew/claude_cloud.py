@@ -310,7 +310,7 @@ def _cloud_cost_overlaps(queue: TaskQueue, task_id: str, started: float,
     """Global credit cannot be split between intersecting cloud intervals."""
     overlaps = []
     settle_seconds = cloud_cost_settle_seconds()
-    for other in queue.list_tasks():
+    for other in queue.list_tasks_with_context_key_prefix("cloud_"):
         context = other.context if isinstance(other.context, dict) else {}
         for is_shadow, prefix in ((False, "cloud_"), (True, "cloud_shadow_")):
             if other.task_id == task_id and is_shadow == shadow:
@@ -697,10 +697,8 @@ def _resolve_resume_session_id(queue: TaskQueue, task: TaskRequest) -> Optional[
     if not isinstance(prev, str) or not prev:
         return None
     try:
-        from agent_crew.pipeline import _lineage_root_task_id
-        tasks_by_id = {t.task_id: t for t in queue.list_tasks()}
-        if task.task_id not in tasks_by_id:
-            tasks_by_id[task.task_id] = task
+        from agent_crew.pipeline import _ancestor_tasks_by_id, _lineage_root_task_id
+        tasks_by_id = _ancestor_tasks_by_id(queue, task)
         root_id = _lineage_root_task_id(tasks_by_id, task)
     except Exception:
         logger.exception("claude_cloud: lineage lookup failed for %s", task.task_id)
@@ -1595,7 +1593,7 @@ def launch_shadow_review(queue: TaskQueue, task: TaskRequest, *, run_fn: Optiona
     current = queue.get_task_context(task.task_id)
     if current.get("cloud_shadow_launch_reserved_at") or current.get("cloud_shadow_session_id"):
         return _log_shadow_skip(task, "already_reserved")
-    shadow_active = sum(1 for row in queue.list_tasks()
+    shadow_active = sum(1 for row in queue.list_tasks_with_context_key_prefix("cloud_shadow_")
                         if (row.context or {}).get("cloud_shadow_session_id")
                         and not (row.context or {}).get("cloud_shadow_ended_at"))
     if shadow_active + queue.count_in_progress_by_dispatch_channel(DISPATCH_CHANNEL) >= cloud_max_concurrency():

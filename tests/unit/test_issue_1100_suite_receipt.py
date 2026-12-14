@@ -41,7 +41,8 @@ def queue_for(record):
     test = SimpleNamespace(task_id="test", task_type="test",
                            context={**review.context, "prev_task_id": "review"})
     result = SimpleNamespace(status="completed", pr_number=7, error_info={"script_test": record})
-    return SimpleNamespace(list_tasks=lambda: [review, test], get_result=lambda _: result)
+    return SimpleNamespace(get_task=lambda _: review, list_test_tasks_for_pr=lambda *a: [test],
+                           get_result=lambda _: result)
 
 
 def test_one_run_publishes_and_premerge_reuses(run_case, monkeypatch, tmp_path):
