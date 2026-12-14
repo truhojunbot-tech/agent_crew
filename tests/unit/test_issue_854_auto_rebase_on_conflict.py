@@ -68,7 +68,8 @@ def test_conflict_enqueues_one_rebase_round_without_failure_notice(harness):
 
     queue.enqueue(TaskRequest("urgent", "implement", "change", priority=1, project="agent_crew",
                               context={"risk_tier": 2}))
-    queue.patch_context("test-original", {"lineage_root_task_id": "urgent"})
+    queue.patch_context("test-original", {"prev_task_id": "urgent",
+                                          "lineage_root_task_id": "urgent"})
     record_dispatch_provenance(queue, "test-original")
     response = _conflict(client)
 

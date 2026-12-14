@@ -231,6 +231,10 @@ def test_parked_row_rows_reader_filters_on_latest_park_code(tmp_path, monkeypatc
         assert [t.task_id for t in queue.waiting_pool_rows_by_park_code("POOL_HOLD")] == [a]
         assert queue.resume_pool_hold(b, rule=pool_signal.REVIEW_OPEN_CAP_RULE)
         assert queue.waiting_pool_rows_by_park_code(CAP) == []
+        assert queue.park_pool_hold(b, reason="new hold", code="POOL_HOLD")
+        assert not queue.resume_pool_hold(b, rule=pool_signal.REVIEW_OPEN_CAP_RULE,
+                                          expected_code=CAP)
+        assert queue.get_task_status(b) == "waiting_pool"
 
 
 # ── dispatcher tick integration ───────────────────────────────────────────
@@ -343,3 +347,42 @@ def test_waiting_reviews_dispatch_by_priority_then_fifo(tmp_path, monkeypatch, n
             assert app.state.apply_review_open_cap()["resumed"] == [expected]
             assert queue.dequeue(role="reviewer").task_id == expected
             assert queue.cancel(expected)
+
+
+@pytest.mark.parametrize("parked_priority,pending_priority,parked_first,winner", [
+    (1, 3, True, "parked"), (3, 1, True, "pending"), (3, 3, True, "parked"),
+    (1, 3, False, "parked"), (3, 1, False, "pending"), (3, 3, False, "pending"),
+])
+def test_mixed_cap_dispatch(tmp_path, monkeypatch, notices,
+                            parked_priority, pending_priority, parked_first, winner):
+    app, queue, dispatched = _cap_app(tmp_path, monkeypatch, 1, loop=True)
+    if not parked_first:
+        _review(queue, "pending", priority=pending_priority)
+    parked = _review(queue, "parked", priority=parked_priority)
+    assert queue.park_pool_hold(parked, reason=CAP, code=CAP, pool="codex")
+    if parked_first:
+        _review(queue, "pending", priority=pending_priority)
+    with TestClient(app):
+        assert _wait(lambda: bool(dispatched))
+        assert dispatched == [winner]
+        loser = "pending" if winner == "parked" else "parked"
+        assert queue.get_task_status(loser) == "waiting_pool"
+
+
+def test_running_review_and_stop_keep_urgent_review_parked(tmp_path, monkeypatch, notices):
+    app, queue, _ = _cap_app(tmp_path, monkeypatch, 1)
+    with TestClient(app):
+        running = _review(queue, "running", priority=3)
+        assert queue.dequeue(role="reviewer").task_id == running
+        urgent = _review(queue, "urgent", priority=1)
+        assert app.state.apply_review_open_cap()["parked"] == [urgent]
+        assert not queue.park_pool_hold(running, reason=CAP, code=CAP, pending_only=True)
+        assert queue.get_task_status(running) == "in_progress"
+        assert queue.cancel(running)
+        pending = _review(queue, "later", priority=3)
+        with monkeypatch.context() as m:
+            m.setattr(TaskQueue, "_stop_active_in_txn", lambda self, conn, point=None: True)
+            assert app.state.apply_review_open_cap()["resumed"] == []
+            assert queue.get_task_status(urgent) == "waiting_pool"
+        assert app.state.apply_review_open_cap()["resumed"] == [urgent]
+        assert queue.get_task_status(pending) == "waiting_pool"

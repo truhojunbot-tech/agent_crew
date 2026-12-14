@@ -4144,39 +4144,37 @@ def create_app(
             for task in q().waiting_pool_rows_by_park_code(_pool_signal.REVIEW_OPEN_CAP_REASON):
                 reason = f"{_pool_signal.REVIEW_OPEN_CAP_ENV} cap disabled"
                 if q().resume_pool_hold(task.task_id, rule=_pool_signal.REVIEW_OPEN_CAP_RULE,
+                                        expected_code=_pool_signal.REVIEW_OPEN_CAP_REASON,
                                         reason=reason):
                     logger.info("review open cap: resumed %s — %s", task.task_id, reason)
                     out["resumed"].append(task.task_id)
             return out
-        open_by_provider: dict[str, int] = {}
-        pending_by_provider: dict[str, list] = {}
-        for status in ("pending", "in_progress"):
-            for task in q().list_tasks(status=status):
-                if task.task_type != "review":
+        reserved: dict[str, int] = {}
+        candidates: dict[str, list] = {}
+        for task in q().review_cap_rows(_pool_signal.REVIEW_OPEN_CAP_REASON):
+            provider = _review_provider_of(task)
+            prev = task.context.get("prev_task_id")
+            if task.status == "in_progress" or (
+                    task.status == "pending" and not (isinstance(prev, str) and prev.strip())):
+                # Running and manual reviews own their slots regardless of rank.
+                reserved[provider] = reserved.get(provider, 0) + 1
+            else:
+                candidates.setdefault(provider, []).append(task)
+
+        for provider, ranked in sorted(candidates.items()):
+            fixed = reserved.get(provider, 0)
+            slots = max(0, cap - fixed)
+            open_n = fixed + sum(t.status == "pending" for t in ranked)
+            for task in reversed(ranked[slots:]):
+                if task.status != "pending":
                     continue
-                provider = _review_provider_of(task)
-                open_by_provider[provider] = open_by_provider.get(provider, 0) + 1
-                if status == "pending":
-                    pending_by_provider.setdefault(provider, []).append(task)
-        parked_by_provider: dict[str, list] = {}
-        for task in q().waiting_pool_rows_by_park_code(_pool_signal.REVIEW_OPEN_CAP_REASON):
-            parked_by_provider.setdefault(_review_provider_of(task), []).append(task)
-        for provider in sorted(set(open_by_provider) | set(parked_by_provider)):
-            open_n = open_by_provider.get(provider, 0)
-            # list_tasks is priority ASC, created_at ASC: reversed parks the
-            # lowest-priority, newest auto review first.
-            for task in reversed(pending_by_provider.get(provider, [])):
-                if open_n <= cap:
-                    break
-                ctx = task.context if isinstance(task.context, dict) else {}
-                if not isinstance(ctx.get("prev_task_id"), str):
-                    continue   # not auto-enqueued: never parked by the cap
-                reason = (f"{_pool_signal.REVIEW_OPEN_CAP_REASON}: {provider} "
-                          f"open reviews {open_n} > cap {cap}")
+                detail = (f"open reviews {open_n} > cap {cap}" if open_n > cap
+                          else f"higher-ranked waiting review at cap {cap}")
+                reason = f"{_pool_signal.REVIEW_OPEN_CAP_REASON}: {provider} {detail}"
                 if not q().park_pool_hold(task.task_id, reason=reason,
                                           rule=_pool_signal.REVIEW_OPEN_CAP_RULE,
                                           code=_pool_signal.REVIEW_OPEN_CAP_REASON,
-                                          pool=provider):
+                                          pool=provider, pending_only=True):
                     continue
                 open_n -= 1
                 logger.info("review open cap: parked %s as %s — %s", task.task_id,
@@ -4184,11 +4182,14 @@ def create_app(
                 _coordinator_notice(task.task_id, "review_open_cap_parked",
                                     f"reason={reason}")
                 out["parked"].append(task.task_id)
-            for task in sorted(parked_by_provider.get(provider, []), key=lambda row: row.priority):
+            for task in ranked[:slots]:
+                if task.status != "waiting_pool":
+                    continue
                 if open_n >= cap:
                     break
                 reason = f"{provider} open reviews {open_n} < cap {cap}"
                 if q().resume_pool_hold(task.task_id, rule=_pool_signal.REVIEW_OPEN_CAP_RULE,
+                                        expected_code=_pool_signal.REVIEW_OPEN_CAP_REASON,
                                         reason=reason):
                     open_n += 1
                     logger.info("review open cap: resumed %s — %s", task.task_id, reason)
