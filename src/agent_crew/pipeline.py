@@ -1066,10 +1066,10 @@ def _approved_test_fix_sha(queue: TaskQueue, fix: TaskRequest) -> str:
             or fix_round > review_fix_max_rounds()):
         return ""
     parent_id = context.get("prev_task_id")
-    test = queue.get_task(parent_id) if isinstance(parent_id, str) else None
+    test = queue.get_task(parent_id, compact=True) if isinstance(parent_id, str) else None
     if test is None or test.task_type != "test":
         return ""
-    test_result = queue.get_result(test.task_id)
+    test_result = queue.get_result(test.task_id, compact=True)
     if test_result is None or handle_test_result(test_result) != "failed":
         return ""
     test_context = test.context if isinstance(test.context, dict) else {}
@@ -1374,7 +1374,7 @@ def lineage_fix_round_grant(tasks_by_id: dict, task) -> Optional[int]:
     return grant
 
 
-def _ancestor_tasks_by_id(queue: TaskQueue, task) -> dict:
+def _ancestor_tasks_by_id(queue: TaskQueue, task, *, eligible_only: bool = False) -> dict:
     """Load only the requested task's lineage, never unrelated stored rows."""
     tasks = {}
     current = task
@@ -1382,7 +1382,10 @@ def _ancestor_tasks_by_id(queue: TaskQueue, task) -> dict:
         tasks[current.task_id] = current
         ctx = current.context if isinstance(current.context, dict) else {}
         prev = ctx.get("prev_task_id")
-        current = queue.get_task(prev) if isinstance(prev, str) else None
+        if not isinstance(prev, str) or prev in tasks:
+            break
+        current = (queue.get_eligible_task(prev) if eligible_only
+                   else queue.get_task(prev, compact=True))
     return tasks
 
 

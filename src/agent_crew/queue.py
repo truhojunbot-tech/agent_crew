@@ -2874,7 +2874,7 @@ class TaskQueue:
             parent_id = (context.get("prev_task_id")
                          or _cea_lineage_parent_from_ctx(context))
             if parent_id and "risk_tier" not in context:
-                parent = self.get_task(parent_id)
+                parent = self.get_task(parent_id, compact=True)
                 if parent is not None and isinstance(parent.context, dict):
                     parent_tier = parent.context.get("risk_tier")
                     if type(parent_tier) is int and 0 <= parent_tier <= 3:
@@ -5045,13 +5045,13 @@ class TaskQueue:
             # A claimed prev_task_id alone does not waive that boundary.
             if ingress == "http.tasks":
                 parent_id = context.get("prev_task_id")
-                parent = self.get_task(parent_id) if isinstance(parent_id, str) and parent_id else None
+                parent = self.get_task(parent_id, compact=True) if isinstance(parent_id, str) and parent_id else None
                 if parent is not None and parent.task_id != task.task_id:
                     seen = {task.task_id}
                     while parent.task_id not in seen:
                         seen.add(parent.task_id)
                         previous = parent.context.get("prev_task_id") if isinstance(parent.context, dict) else None
-                        ancestor = self.get_task(previous) if isinstance(previous, str) and previous else None
+                        ancestor = self.get_task(previous, compact=True) if isinstance(previous, str) and previous else None
                         if ancestor is None:
                             break
                         parent = ancestor
@@ -6884,7 +6884,7 @@ class TaskQueue:
 
     def _cited_shadow_decision(self, task_id: str) -> Optional[tuple[dict, str]]:
         """Walk prev_task_id toward the root, citing the nearest decision."""
-        task = self.get_task(task_id)
+        task = self.get_task(task_id, compact=True)
         seen = {task_id}
         stale = None
         while task is not None:
@@ -6893,7 +6893,7 @@ class TaskQueue:
             if not isinstance(parent_id, str) or not parent_id or parent_id in seen:
                 break
             seen.add(parent_id)
-            task = self.get_task(parent_id)
+            task = self.get_task(parent_id, compact=True)
             if task is None:
                 break
             shadow = shadow_recommendation_for_task_id(parent_id)
@@ -9288,15 +9288,15 @@ class TaskQueue:
             "CASE WHEN json_valid(error_info) THEN json_remove(error_info, '$.script_test.head.node_outcomes') "
             "ELSE error_info END AS error_info FROM tasks " + clause, params)
 
-    def get_task_context(self, task_id: str) -> dict:
-        """Return task context without the per-node test map, or {} if absent."""
+    def get_task_context(self, task_id: str, *, compact: bool = False) -> dict:
+        """Return stored context, optionally excluding the per-node test map."""
         conn = self._connect()
         try:
             row = conn.execute(
-                "SELECT CASE WHEN json_valid(context) THEN "
+                "SELECT CASE WHEN ? AND json_valid(context) THEN "
                 "json_remove(context, '$.script_test.head.node_outcomes') "
                 "ELSE context END AS context FROM tasks WHERE task_id = ?",
-                (task_id,),
+                (compact, task_id),
             ).fetchone()
             if row is None:
                 return {}
@@ -9351,11 +9351,24 @@ class TaskQueue:
                                if "status_changed_at" in r.keys() else 0.0),
         )
 
-    def get_task(self, task_id: str) -> Optional[TaskRequest]:
-        """Read one task by primary key, with the same fields as list_tasks."""
+    def get_task(self, task_id: str, *, compact: bool = False) -> Optional[TaskRequest]:
+        """Exact diagnostics preserve all stored evidence and quarantine errors."""
         conn = self._connect()
         try:
-            row = self._task_rows(conn, "WHERE task_id = ?", (task_id,)).fetchone()
+            if compact:
+                row = self._task_rows(conn, "WHERE task_id = ?", (task_id,)).fetchone()
+            else:
+                row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            return self._task_from_row(row) if row is not None else None
+        finally:
+            conn.close()
+
+    def get_eligible_task(self, task_id: str) -> Optional[TaskRequest]:
+        """Primary-key equivalent of a list_tasks entry, excluding quarantine."""
+        conn = self._connect()
+        try:
+            row = self._task_rows(
+                conn, "WHERE task_id = ? AND quarantine_field=''", (task_id,)).fetchone()
             return self._task_from_row(row) if row is not None else None
         finally:
             conn.close()
@@ -9592,11 +9605,18 @@ class TaskQueue:
         finally:
             conn.close()
 
-    def get_result(self, task_id: str) -> Optional[TaskResult]:
-        """Return TaskResult if the task is done, else None."""
+    def get_result(self, task_id: str, *, compact: bool = False) -> Optional[TaskResult]:
+        """Return a terminal result, preserving historical error evidence by default."""
         conn = self._connect()
         try:
-            row = self._task_rows(conn, "WHERE task_id = ?", (task_id,)).fetchone()
+            if compact:
+                row = self._task_rows(conn, "WHERE task_id = ?", (task_id,)).fetchone()
+            else:
+                # Only result refs come from context. Never decode its node map here.
+                row = conn.execute(
+                    "SELECT task_id, status, summary, verdict, findings, pr_number, error_info, "
+                    "CASE WHEN json_valid(context) THEN json_remove(context, '$.script_test.head.node_outcomes') "
+                    "ELSE context END AS context FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
             # ⛔`blocked` is terminal and belongs here. A task that was never
             #   dispatched will never POST, so omitting it left a waiting
             #   client polling a result that could not arrive until its own
@@ -10240,7 +10260,7 @@ class TaskQueue:
         """The lineage a task belongs to (#1004): its recorded
         ``lineage_root_task_id``, else the task itself. A task row that no
         longer exists is its own lineage, so it never matches another one."""
-        root = self.get_task_context(task_id).get("lineage_root_task_id")
+        root = self.get_task_context(task_id, compact=True).get("lineage_root_task_id")
         return root if isinstance(root, str) and root else task_id
 
     def update_context_provider_session_id(self, context_key: str, provider_session_id: str) -> None:

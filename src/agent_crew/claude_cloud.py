@@ -344,7 +344,7 @@ def _cloud_cost_status(before: object, after: object, overlaps: list[str], *,
 
 
 def _record_reconciled_cloud_cost(queue: TaskQueue, task: TaskRequest) -> None:
-    context = queue.get_task_context(task.task_id)
+    context = queue.get_task_context(task.task_id, compact=True)
     if context.get("cloud_cost_finalized_at"):
         return
     before = context.get("cloud_credit_used_before")
@@ -379,7 +379,7 @@ def _record_reconciled_cloud_cost(queue: TaskQueue, task: TaskRequest) -> None:
 
 
 def _record_shadow_review_cost(queue: TaskQueue, task_id: str) -> None:
-    context = queue.get_task_context(task_id)
+    context = queue.get_task_context(task_id, compact=True)
     if context.get("cloud_shadow_cost_finalized_at"):
         return
     before = context.get("cloud_shadow_credit_used_before")
@@ -422,7 +422,7 @@ def _record_shadow_review_cost(queue: TaskQueue, task_id: str) -> None:
 
 def record_terminal_cloud_cost(queue: TaskQueue, task_id: str) -> None:
     """Close a cloud credit interval after any terminal write."""
-    task = queue.get_task(task_id)
+    task = queue.get_task(task_id, compact=True)
     attribution = queue.get_attribution(task_id)
     if (task is not None and task.status in {"completed", "failed", "cancelled",
                                              "timed_out", "needs_human"}
@@ -938,7 +938,7 @@ def _fail_closed_dispatch(queue: TaskQueue, task: TaskRequest, task_type: str,
     gets a chance to reroute it — never a new fallback policy (acceptance
     test 8)."""
     logger.warning("claude_cloud: dispatch failed closed for %s — %s", task.task_id, reason)
-    context = queue.get_task_context(task.task_id)
+    context = queue.get_task_context(task.task_id, compact=True)
     ended = time.time()
     retryable = retryable and failure_kind in {FailureKind.TRANSIENT.value, FailureKind.TIMEOUT.value}
     queue.patch_context(task.task_id, {"cloud_ended_at": ended,
@@ -1408,7 +1408,7 @@ def dispatch_cloud_for_role(
             return CloudDispatchOutcome(False, task_id=task.task_id, skipped_reason="record_dispatch_locked")
         return _fail_closed_dispatch(queue, task, task_type, f"dispatch_record_failed: {exc}",
                                      failure_kind=FailureKind.AGENT_FAILED.value)
-    if prior_pr_head and queue.get_task_context(task.task_id).get(
+    if prior_pr_head and queue.get_task_context(task.task_id, compact=True).get(
             "cloud_pr_head_at_launch") != prior_pr_head:
         logger.warning("claude_cloud: launch head was not persisted for %s; leaving pending",
                        task.task_id)
@@ -1590,7 +1590,7 @@ def launch_shadow_review(queue: TaskQueue, task: TaskRequest, *, run_fn: Optiona
     """Launch a comparison review without claiming or completing the local task."""
     if not cloud_shadow_enabled() or task.task_type != "review":
         return False
-    current = queue.get_task_context(task.task_id)
+    current = queue.get_task_context(task.task_id, compact=True)
     if current.get("cloud_shadow_launch_reserved_at") or current.get("cloud_shadow_session_id"):
         return _log_shadow_skip(task, "already_reserved")
     shadow_active = sum(1 for row in queue.list_tasks_with_context_key_prefix("cloud_shadow_")
@@ -1693,7 +1693,7 @@ def reconcile_shadow_reviews(queue: TaskQueue, *, pr_comments_fn=None) -> None:
             _record_shadow_review_cost(queue, task.task_id)
         if not context.get("cloud_shadow_session_id"):
             continue
-        result = queue.get_result(task.task_id)
+        result = queue.get_result(task.task_id, compact=True)
         if result and result.verdict and not context.get("cloud_shadow_local_verdict"):
             queue.patch_context(task.task_id, {"cloud_shadow_local_verdict": result.verdict})
         if context.get("cloud_shadow_ended_at"):

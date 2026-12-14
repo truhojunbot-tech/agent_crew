@@ -282,10 +282,9 @@ def test_pr(number, head, main, work_dir, record=None):
         for task in queue.list_test_tasks_for_pr(number):
             if task.task_type != "test" or (task.context or {}).get("pr_number") != number:
                 continue
-            result = queue.get_result(task.task_id)
-            if not result or result.status != "completed" or result.pr_number != number:
+            if task.status != "completed" or task.pr_number != number:
                 continue
-            evidence = (result.error_info or {}).get("script_test")
+            evidence = (task.error_info or {}).get("script_test")
             reason = script_tester.validate_receipt(evidence, expected)
             if not reason:
                 if record is not None:

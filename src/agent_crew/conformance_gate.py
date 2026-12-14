@@ -112,7 +112,7 @@ def test_pass_for_head(queue, review_task_id: str, pr_number: int,
         return False
     if not review_task_id or not head_sha:
         return False
-    review = queue.get_task(review_task_id)
+    review = queue.get_eligible_task(review_task_id)
     if review is None or review.task_type != "review":
         return False
     review_ctx = review.context if isinstance(review.context, dict) else {}
@@ -127,10 +127,9 @@ def test_pass_for_head(queue, review_task_id: str, pr_number: int,
                 or ctx.get("pr_number") != pr_number
                 or (ctx.get("reviewed_sha") or ctx.get("expected_head_sha")) != head_sha):
             continue
-        result = queue.get_result(task.task_id)
-        info = result.error_info if result and isinstance(result.error_info, dict) else {}
+        info = task.error_info if isinstance(task.error_info, dict) else {}
         record = info.get("script_test")
-        if (result and result.status == "completed" and result.pr_number == pr_number
+        if (task.status == "completed" and task.pr_number == pr_number
                 and isinstance(record, dict)
                 and record.get("outcome") == "PASSED"
                 and record.get("head_sha") == head_sha):
@@ -171,7 +170,7 @@ def _conformance_gate_allows_merge(queue, task_id: str, *, project: str,
     ctx: dict = {}
     evidence_error = ""
     try:
-        ctx = queue.get_task_context(task_id) or {}
+        ctx = queue.get_task_context(task_id, compact=True) or {}
     except Exception as exc:
         evidence_error = f"task context unavailable: {exc}"
     try:
