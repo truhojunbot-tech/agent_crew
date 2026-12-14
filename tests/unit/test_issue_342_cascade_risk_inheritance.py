@@ -149,6 +149,7 @@ def test_server_same_role_retry_marks_root_declaration_inherited(tmp_db, monkeyp
     assert response.status_code == 200, response.text
     retry_id = "retry-risk-root-a1"
     assert queue.get_task_status(retry_id) == "pending"
+    assert queue.get_task(retry_id).priority == queue.get_task("risk-root").priority
     assert queue.get_task_context(retry_id)["risk_declaration"]["inherited_from"] == "risk-root"
     retry = _attribution(queue, retry_id)
     assert retry["risk_declaration_source"] == "explicit"

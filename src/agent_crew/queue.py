@@ -364,6 +364,25 @@ _CEA_SYSTEM_SUCCESSOR_PROVENANCE = object()
 _CEA_LINEAGE_MAX_DEPTH = 16
 
 
+def successor_priority(queue: "TaskQueue", parent: TaskRequest) -> int:
+    """Recover the root priority even when an older successor defaulted to 3."""
+    current = parent
+    seen = {parent.task_id}
+    while True:
+        root_id = current.context.get("lineage_root_task_id")
+        previous = root_id or current.context.get("prev_task_id")
+        if not previous or previous == current.task_id:
+            return min(parent.priority, current.priority)
+        if not isinstance(previous, str) or previous in seen:
+            return parent.priority
+        seen.add(previous)
+        current = queue.get_task(previous)
+        if current is None:
+            return parent.priority
+        if root_id:
+            return min(parent.priority, current.priority)
+
+
 def _cea_lineage_parent_from_ctx(ctx: dict) -> str:
     """The parent this task *declares*, from lineage keys the system writes.
 
@@ -3975,7 +3994,7 @@ class TaskQueue:
                 successor = TaskRequest(
                     task_id=successor_id, task_type=task.task_type,
                     description=task.description, branch=task.branch,
-                    priority=task.priority, context=successor_context,
+                    priority=successor_priority(self, task), context=successor_context,
                     project=task.project, pr_number=task.pr_number)
                 approved: bool | None = None
                 enqueued = False
@@ -10598,6 +10617,7 @@ class TaskQueue:
         from agent_crew.cea.engine import AuthorizationEngine
         from agent_crew.pipeline import fix_task_id
 
+        priority = successor_priority(self, review_task)
         now = time.time()
         conn = self._connect()
         try:
@@ -10616,6 +10636,7 @@ class TaskQueue:
             proposed = TaskRequest(
                 task_id=fix_task_id(review_task.task_id, fix_round),
                 task_type="implement", description="Canary cap held fix",
+                priority=priority,
                 branch=review_task.branch, context=context,
                 project=review_task.project or self.declared_project or "",
             )

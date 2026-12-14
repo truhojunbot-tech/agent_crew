@@ -66,6 +66,9 @@ def _rebase_rounds(queue):
 def test_conflict_enqueues_one_rebase_round_without_failure_notice(harness):
     client, queue, notices, _ = harness
 
+    queue.enqueue(TaskRequest("urgent", "implement", "change", priority=1, project="agent_crew",
+                              context={"risk_tier": 2}))
+    queue.patch_context("test-original", {"lineage_root_task_id": "urgent"})
     record_dispatch_provenance(queue, "test-original")
     response = _conflict(client)
 
@@ -73,6 +76,7 @@ def test_conflict_enqueues_one_rebase_round_without_failure_notice(harness):
     rounds = _rebase_rounds(queue)
     assert len(rounds) == 1
     task = rounds[0]
+    assert task.priority == 1
     assert task.branch == "fix/854-conflict"
     assert task.context["pr_number"] == PR
     assert task.context["prev_task_id"] == "test-original"

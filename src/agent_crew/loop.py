@@ -8,6 +8,7 @@ import uuid
 import click
 
 from agent_crew.protocol import GateRequest, TaskRequest, TaskResult, normalize_pr_number
+from agent_crew.queue import successor_priority
 from agent_crew.tokenomics_canary import REUSED_FROM_KEY, SUPPRESSED_REASON
 
 DEFAULT_MAX_ITER: int = 5
@@ -111,6 +112,14 @@ def _adapter_project(queue, project: str = "") -> str:
     return getattr(queue, "project_identity", "") or ""
 
 
+def _loop_priority(queue, parent_id: str) -> int:
+    if parent_id and hasattr(queue, "get_task"):
+        parent = queue.get_task(parent_id)
+        if isinstance(parent, TaskRequest):
+            return successor_priority(queue, parent)
+    return TaskRequest.priority
+
+
 def enqueue_implement(queue, task_desc: str, branch: str, context: dict = {}, port: int = 0,
                       project: str = "") -> str:
     req = TaskRequest(
@@ -118,6 +127,7 @@ def enqueue_implement(queue, task_desc: str, branch: str, context: dict = {}, po
         task_type="implement",
         description=task_desc,
         branch=branch,
+        priority=_loop_priority(queue, context.get("prev_task_id", "")),
         context={**_TDD_CONTEXT, **context},
         project=_adapter_project(queue, project),
     )
@@ -299,6 +309,7 @@ def enqueue_review(queue, task_desc: str, branch: str, prev_task_id: str, contex
         task_type="review",
         description=task_desc,
         branch=branch,
+        priority=_loop_priority(queue, context.get("prev_task_id", prev_task_id)),
         context={**_REVIEW_CONTEXT, "prev_task_id": prev_task_id, **context},
         pr_number=normalize_pr_number(context.get("pr_number")),
         project=_adapter_project(queue, project),
@@ -339,6 +350,7 @@ def enqueue_test(queue, task_desc: str, branch: str, prev_task_id: str = "", con
         task_type="test",
         description=task_desc,
         branch=branch,
+        priority=_loop_priority(queue, merged_context.get("prev_task_id", "")),
         context=merged_context,
         pr_number=normalize_pr_number(merged_context.get("pr_number")),
         project=_adapter_project(queue, project),
@@ -451,7 +463,7 @@ def handle_review_result(
         return "escalate"
     if verdict == "approve":
         if queue is not None and not no_tester and task_desc and branch:
-            enqueue_test(queue, task_desc, branch, port=port)
+            enqueue_test(queue, task_desc, branch, prev_task_id=result.task_id, port=port)
         return "approved"
     return "request_changes"
 
@@ -460,7 +472,8 @@ def enqueue_implement_with_feedback(
     queue, task_desc: str, branch: str, review_result: TaskResult, port: int = 0
 ) -> str:
     feedback = build_feedback(review_result)
-    return enqueue_implement(queue, task_desc, branch, context={"feedback": feedback}, port=port)
+    return enqueue_implement(queue, task_desc, branch, port=port,
+                             context={"feedback": feedback, "prev_task_id": review_result.task_id})
 
 
 def handle_test_result(result: TaskResult) -> str:

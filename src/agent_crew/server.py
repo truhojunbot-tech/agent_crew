@@ -94,7 +94,7 @@ from agent_crew.queue import (AdmissionRefused, CompletedReviewRejected, Duplica
                               LateResultRejected,
                               ParkedResultRejected,
                               TaskAlreadyExistsError,
-                              is_sqlite_locked_error,
+                              is_sqlite_locked_error, successor_priority,
                               retry_on_sqlite_lock,
                               TaskQueue, WorkIntentTargetConflict, QUEUE_SCHEMA_VERSION,
                               _CEA_SYSTEM_SUCCESSOR_PROVENANCE,
@@ -4131,8 +4131,8 @@ def create_app(
         ``prev_task_id``) are parked as ``waiting_pool`` / REVIEW_OPEN_CAP,
         lowest priority and newest first, with one typed event and one
         coordinator notice each. Under the cap, that provider's cap-parked
-        rows resume oldest first, exactly once (the status predicate is the
-        claim). Rows parked by the #1033 pool sweep keep their park: only
+        rows resume by priority, FIFO within each priority. The status
+        predicate claims each row once. The #1033 pool sweep keeps its parks. Only
         REVIEW_OPEN_CAP rows are resumed here. No cap (unset, empty or
         invalid value): nothing is parked and every REVIEW_OPEN_CAP park is
         released, since the pool sweep never touches them (review of PR
@@ -4184,7 +4184,7 @@ def create_app(
                 _coordinator_notice(task.task_id, "review_open_cap_parked",
                                     f"reason={reason}")
                 out["parked"].append(task.task_id)
-            for task in parked_by_provider.get(provider, []):
+            for task in sorted(parked_by_provider.get(provider, []), key=lambda row: row.priority):
                 if open_n >= cap:
                     break
                 reason = f"{provider} open reviews {open_n} < cap {cap}"
@@ -7796,7 +7796,8 @@ def create_app(
         try:
             q().enqueue(TaskRequest(
                 task_id=rebase_id, task_type="implement", description=description,
-                branch=branch, priority=3, context=context, project=parent.project),
+                branch=branch, priority=successor_priority(q(), parent),
+                context=context, project=parent.project),
                 ingress="cascade.fix",
                 _successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE)
         except TaskAlreadyExistsError:
@@ -7853,7 +7854,7 @@ def create_app(
         successor = TaskRequest(
             task_id=f"retry-{root}-a{cap['count']}",
             task_type=original.task_type, description=original.description,
-            branch=original.branch, priority=original.priority, context=ctx,
+            branch=original.branch, priority=successor_priority(q(), original), context=ctx,
             project=(str(getattr(original, "project", "") or "").strip()
                      or _successor_project_for(task_id, ctx)),
         )
@@ -8012,7 +8013,7 @@ def create_app(
                 task_type=task_type,  # type: ignore
                 description=original_task.description,
                 branch=original_task.branch,
-                priority=original_task.priority + 1,  # Bump priority for retries
+                priority=successor_priority(q(), original_task),
                 context=retry_context,
                 # s4j: a retry is the same work, so the same project. The row is
                 # right here — `original_task` — so prefer it over the lookup.

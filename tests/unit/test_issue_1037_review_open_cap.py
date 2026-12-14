@@ -328,3 +328,18 @@ def test_dispatcher_tick_releases_cap_parks_after_unset(tmp_path, monkeypatch, n
         assert _wait(lambda: r2 in dispatched)
     assert dispatched.count(r2) == 1
     assert len(_events(queue, r2, "pool_hold_resumed")) == 1
+
+
+def test_waiting_reviews_dispatch_by_priority_then_fifo(tmp_path, monkeypatch, notices):
+    app, queue, _ = _cap_app(tmp_path, monkeypatch, 1)
+    with TestClient(app):
+        blocker = _review(queue, "busy", priority=1)
+        older = _review(queue, "older", priority=3)
+        first = _review(queue, "first", priority=1)
+        second = _review(queue, "second", priority=1)
+        assert app.state.apply_review_open_cap()["parked"] == [older, second, first]
+        assert queue.cancel(blocker)
+        for expected in (first, second, older):
+            assert app.state.apply_review_open_cap()["resumed"] == [expected]
+            assert queue.dequeue(role="reviewer").task_id == expected
+            assert queue.cancel(expected)

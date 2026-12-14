@@ -3783,7 +3783,8 @@ def discuss(topic: str, agents: str, perspectives: str, rounds: int, risk_tier: 
 
             feedback = build_feedback(review_result)
             impl_id = enqueue_implement(queue, topic, branch,
-                                        context={"feedback": feedback, "risk_tier": risk_tier},
+                                        context={"feedback": feedback, "risk_tier": risk_tier,
+                                                 "prev_task_id": review_id},
                                         port=_run_port)
 
         click.echo(f"Max iterations ({max_iter}) reached without approval.")

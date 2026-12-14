@@ -47,7 +47,7 @@ from agent_crew.protocol import (
 from agent_crew.queue import (TaskQueue, PausedError, TaskAlreadyExistsError,
                               DuplicateReviewError, MalformedStoredRow, AdmissionRefused,
                               _CEA_SYSTEM_SUCCESSOR_PROVENANCE,
-                              retry_on_sqlite_lock, risk_declaration)
+                              retry_on_sqlite_lock, risk_declaration, successor_priority)
 from agent_crew.tokenomics_shadow import shadow_recommendation_for_task_id
 from agent_crew import tokenomics_canary as _tokenomics_canary
 # §11.2 #14: the review/test contract comes from admission, already decided.
@@ -1199,7 +1199,7 @@ def requeue_review_at_head(queue: TaskQueue, review_task_id: str, pr_number, hea
             description=f"Review PR #{pr_number} at {head[:12]} "
                         f"(re-dispatched: {review_task_id} reviewed an older head)",
             branch=base.get("branch") or "main",
-            priority=3,
+            priority=successor_priority(queue, predecessor),
             context=context,
             # s4j: a re-dispatched review is the same project as the review
             # it supersedes.
@@ -2479,6 +2479,7 @@ def auto_enqueue_fix(
                 task_type="implement",  # type: ignore[arg-type]
                 description="\n".join(parts),
                 branch=cascade_branch,
+                priority=successor_priority(queue, review_task),
                 context=fix_context,
                 project=_successor_project(queue, review_task, server_project),
             ), tasks_by_id, review_task, ingress="cascade.fix",
@@ -2878,7 +2879,7 @@ def auto_enqueue_review(
                             f"Original task: {impl_task.description}"
                         ),
                         branch=impl_task.branch,
-                        priority=impl_task.priority + 1,
+                        priority=successor_priority(queue, impl_task),
                         context=retry_context,
                         project=_successor_project(queue, impl_task, server_project),
                     )
@@ -3073,6 +3074,7 @@ def auto_enqueue_review(
             task_type="review",  # type: ignore[arg-type]
             description=compact_desc,
             branch=impl_task.branch,
+            priority=successor_priority(queue, impl_task),
             context=review_context,
             project=_successor_project(queue, impl_task, server_project),
         )
@@ -3291,6 +3293,7 @@ def auto_enqueue_test(
             task_type="test",  # type: ignore[arg-type]
             description=compact_desc,
             branch=cascade_branch,
+            priority=successor_priority(queue, review_task),
             context=test_context,
             project=_successor_project(queue, review_task, server_project),
         )
