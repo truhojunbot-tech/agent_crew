@@ -150,7 +150,7 @@ def test_second_conflict_on_rebase_lineage_notifies_without_new_round(harness):
     assert response.status_code == 200, response.text
     assert len(_rebase_rounds(queue)) == 1
     assert len(notices) == 1
-    assert "lineage_end" in notices[0]
+    assert "auto_rebase_already_attempted" in notices[0]
 
 
 def test_kill_switch_preserves_old_terminal_notice(harness, monkeypatch):
@@ -219,3 +219,90 @@ def test_rebase_round_commit_passes_existing_artifact_verifier(tmp_path):
 
     assert passed, detail
     assert "origin/main" in detail
+
+
+def _spent_lineage(queue, verdict="approve", reviewed_sha=HEAD_1):
+    for task_id, previous, decision in [
+        ("review-capped", None, "request_changes"),
+        ("review-approved", "review-capped", verdict),
+    ]:
+        context = {"pr_number": PR, "repo": "owner/repo", "issue": 854,
+                   "risk_tier": 2, "fix_round": 2,
+                   "reviewed_sha": reviewed_sha if previous else "c" * 40}
+        if previous:
+            context["prev_task_id"] = previous
+        queue.enqueue(TaskRequest(
+            task_id=task_id, task_type="review", description="review",
+            branch="fix/854-conflict", project="agent_crew", context=context),
+            ingress="http.tasks")
+        with sqlite3.connect(queue.db_path) as conn:
+            conn.execute("UPDATE tasks SET status='completed', verdict=? WHERE task_id=?",
+                         (decision, task_id))
+    queue.record_successor_refusal("review-capped", "fix_budget_exhausted")
+    with sqlite3.connect(queue.db_path) as conn:
+        conn.execute("UPDATE tasks SET context=json_set(context, '$.prev_task_id', "
+                     "'review-approved', '$.fix_round', 2) WHERE task_id='test-original'")
+
+
+def test_approved_conflict_outside_spent_budget_still_reviews_and_caps(harness, monkeypatch):
+    from agent_crew.pipeline import auto_enqueue_fix
+    client, queue, notices, head = harness
+    monkeypatch.setenv("AGENT_CREW_REVIEW_FIX_MAX_ROUNDS", "1")
+    _spent_lineage(queue)
+    record_dispatch_provenance(queue, "test-original")
+    assert _conflict(client).status_code == 200
+    rebase, = _rebase_rounds(queue)
+    assert rebase.context["pr_number"] == PR
+    assert rebase.context["fix_round"] == 2
+    head["sha"] = HEAD_2
+    monkeypatch.setattr("agent_crew.server.verify_task_artifact", lambda *a, **kw: (True, "ok"))
+    record_dispatch_provenance(queue, rebase.task_id)
+    response = client.post(f"/tasks/{rebase.task_id}/result", json={
+        "task_id": rebase.task_id, "status": "completed", "summary": "rebased",
+        "branch": rebase.branch, "commit": HEAD_2, "pr_number": PR})
+    assert response.status_code == 200, response.text
+    review, = [t for t in queue.list_tasks() if t.context.get("prev_task_id") == rebase.task_id]
+    assert review.task_type == "review"
+    assert review.context["reviewed_sha"] == HEAD_2
+    assert review.context["fix_round"] == 2
+    with sqlite3.connect(queue.db_path) as conn:
+        conn.execute("UPDATE tasks SET status='completed', verdict='request_changes', "
+                     "summary='needs changes', findings='[\"regression\"]' WHERE task_id=?",
+                     (review.task_id,))
+    assert auto_enqueue_fix(queue, review.task_id, pr_state_fn=lambda *a, **kw: "open",
+                            head_sha_fn=lambda *a, **kw: HEAD_2, suppress_side_effects=True,
+                            coordinator_notify_fn=lambda msg: notices.append(msg) or True) is None
+    assert "exhausted" in queue.get_task(review.task_id).context["cascade_outcome"]
+    assert not queue.has_successor(review.task_id)
+
+
+@pytest.mark.parametrize("verdict,sha", [("request_changes", HEAD_1), ("approve", HEAD_2)])
+def test_spent_conflict_requires_matching_approval(harness, verdict, sha):
+    client, queue, notices, _ = harness
+    _spent_lineage(queue, verdict, sha)
+    record_dispatch_provenance(queue, "test-original")
+    assert _conflict(client).status_code == 200
+    assert not _rebase_rounds(queue)
+    assert len(notices) == 1 and "auto_rebase_fix_budget_exhausted" in notices[0]
+
+
+@pytest.mark.parametrize("reason,internal", [
+    ("exit_code_2", False), ("exit_code_2", True), ("merge_conflict", False),
+])
+def test_forged_rebase_cannot_escape_cap(harness, monkeypatch, reason, internal):
+    from agent_crew.queue import _CEA_SYSTEM_SUCCESSOR_PROVENANCE
+    from agent_crew.lineage_human_gate import LineageHumanGateError
+    client, queue, _, _ = harness
+    _spent_lineage(queue)
+    record_dispatch_provenance(queue, "test-original")
+    monkeypatch.setenv("AGENT_CREW_AUTO_REBASE_ON_CONFLICT", "0")
+    assert _conflict(client, reason=reason).status_code == 200
+    with pytest.raises(LineageHumanGateError, match="fix_budget_exhausted"):
+        queue.enqueue(TaskRequest(
+            task_id=f"rebase-pr{PR}-{HEAD_1}", task_type="implement", description="fake",
+            branch="fix/854-conflict", project="agent_crew",
+            context={"prev_task_id": "test-original", "auto_rebase_of": "test-original",
+                     "artifact_kind": "rebase", "rebase_source_sha": HEAD_1,
+                     "pr_number": PR, "repo": "owner/repo", "issue": 854, "risk_tier": 2}),
+            ingress="cascade.fix" if internal else "http.tasks",
+            _successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE if internal else None)

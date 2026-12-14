@@ -7701,6 +7701,12 @@ def create_app(
         """Rebase the exact PR head a script test could not squash (#854)."""
         if os.getenv("AGENT_CREW_AUTO_REBASE_ON_CONFLICT", "1") == "0":
             return None
+
+        def refuse(reason: str) -> None:
+            from agent_crew.pipeline import _record_successor_refused
+            _record_successor_refused(q(), test_task_id, f"auto_rebase_{reason}",
+                                      "conflict rebase", coordinator_notify_fn)
+
         parent = q().get_task(test_task_id, compact=True)
         if parent is None or parent.task_type != "test":
             return None
@@ -7717,7 +7723,7 @@ def create_app(
             seen.add(current.task_id)
             context = current.context if isinstance(current.context, dict) else {}
             if context.get("auto_rebase_of"):
-                logger.info("auto rebase: lineage of %s already has a rebase round", test_task_id)
+                refuse("already_attempted")
                 return None
             lineage.append((current, context))
             previous = context.get("prev_task_id")
@@ -7775,7 +7781,10 @@ def create_app(
         existing = q().get_task(rebase_id)
         if existing is not None:
             old = existing.context if isinstance(existing.context, dict) else {}
-            return rebase_id if old.get("auto_rebase_of") == test_task_id else None
+            if old.get("auto_rebase_of") == test_task_id:
+                return rebase_id
+            refuse("already_attempted")
+            return None
 
         context = {"prev_task_id": test_task_id, "auto_rebase_of": test_task_id,
                    "artifact_kind": "rebase",
@@ -7806,15 +7815,22 @@ def create_app(
         except TaskAlreadyExistsError:
             existing = q().get_task(rebase_id)
             old = existing.context if existing and isinstance(existing.context, dict) else {}
-            return rebase_id if old.get("auto_rebase_of") == test_task_id else None
+            if old.get("auto_rebase_of") == test_task_id:
+                return rebase_id
+            refuse("already_attempted")
+            return None
         except _PausedError:
             try:
                 retry_on_sqlite_lock(q().outbox_reopen, test_task_id)
             except Exception:
                 logger.exception("auto rebase: outbox reopen failed for %s", test_task_id)
             raise
+        except LineageHumanGateError as exc:
+            refuse(exc.reason.split(":", 1)[0])
+            return None
         except Exception:
             logger.exception("auto rebase: enqueue failed for %s", test_task_id)
+            refuse("enqueue_failed")
             return None
         try:
             _try_push_next("implementer")
