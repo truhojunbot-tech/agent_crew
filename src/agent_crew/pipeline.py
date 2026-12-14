@@ -229,6 +229,9 @@ def verify_implement_artifact(
     unnamed_base_detail = (f"{MISSING_IMPLEMENT_REF_DETAIL}; task branch "
                            f"{branch!r} is the dispatch base branch")
     commit = (result.commit or "").strip()
+    conflict_merge = context.get("auto_rebase_of") and has_rebase_target
+    if conflict_merge and (branch != task.branch or result.pr_number != context.get("pr_number")):
+        return False, "conflict resolution must stay on the original PR branch"
     if not repo_cwd:
         return False, "artifact repository unavailable"
     if (not base and not has_rebase_target) or not branch:
@@ -325,6 +328,20 @@ def verify_implement_artifact(
             if has_rebase_target:
                 return False, "reported commit does not descend from the rebase_onto target"
             return False, "reported commit does not descend from the dispatch base"
+
+        if conflict_merge:
+            # Both histories and the exact pushed tip are required. Ordinary
+            # rebases still use the separate patch-equivalence contract.
+            source = context.get("rebase_source_sha")
+            tip = _git(repo_cwd, "rev-parse", "--verify", f"origin/{branch}")
+            if fetch.returncode or tip.returncode or tip.stdout.strip() != commit:
+                return False, "conflict resolution is not the pushed PR head"
+            parents = _git(repo_cwd, "show", "-s", "--format=%P", commit).stdout.split()
+            if (len(parents) != 2 or parents[0] != source
+                    or _git(repo_cwd, "merge-base", "--is-ancestor", ancestor, parents[1]).returncode
+                    or _git(repo_cwd, "merge-base", "--is-ancestor", parents[1], rebase_tip).returncode):
+                return False, "expected a merge of the target into the tested PR head"
+            return True, "pushed conflict resolution merge on the original PR branch"
 
         if fetch.returncode == 0:
             reachable = subprocess.run(

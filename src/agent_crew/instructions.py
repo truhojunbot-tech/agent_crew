@@ -552,6 +552,9 @@ If the task context declares `artifact_kind`, the server checks that contract
 instead of the default commit rule. A result that does not satisfy it is
 stored as `failed` with `reason: no_artifact`.
 - `commit` (also the rule when nothing is declared): a new commit on top of the dispatch base, pushed.
+  For a conflict successor with `auto_rebase_of` and `artifact_kind=commit`, merge
+  `origin/<context.rebase_onto>` into the tested PR head. Push the merge commit
+  normally on the same branch and report its SHA for independent review.
 - `rebase`: push the rebased branch; its commit must descend from `origin/<context.rebase_onto>`
   and carry the same change you were dispatched with (patch-equivalent commits, or one squash
   of them). If the rebase needed conflict resolution, report `needs_human` instead.

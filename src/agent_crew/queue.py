@@ -5027,7 +5027,13 @@ class TaskQueue:
                 validate_http_root_risk(context)
                 validate_local_inputs(context)
             if _successor_provenance is _CEA_SYSTEM_SUCCESSOR_PROVENANCE:
+                # Conflict integration inherits the counter, including no fixes yet.
+                conflict_merge = (context.get("artifact_kind") == "commit"
+                                  and context.get("auto_rebase_of")
+                                  and context["auto_rebase_of"] == context.get("prev_task_id")
+                                  and task.task_id.startswith("rebase-pr"))
                 if (ingress == "cascade.fix" and context.get("artifact_kind") != "rebase"
+                        and not conflict_merge
                         and (type(context.get("fix_round")) is not int
                              or context["fix_round"] < 1)):
                     raise ValueError("fix successor requires fix_round")
@@ -9418,17 +9424,22 @@ class TaskQueue:
         """
         conn = self._connect()
         try:
-            row = self._task_rows(
-                conn, "WHERE task_type='review' AND status='completed' "
-                "AND (pr_number=? OR CAST(CASE WHEN json_valid(context) "
-                "THEN json_extract(context, '$.pr_number') END AS TEXT)=?) "
-                "ORDER BY COALESCE(NULLIF(status_changed_at, 0), last_activity_at, created_at) "
-                "DESC, rowid DESC LIMIT 1",
-                (pr_number, str(pr_number)),
-            ).fetchone()
-            return self._task_from_row(row) if row is not None else None
+            return self.latest_completed_review_on(conn, pr_number)
         finally:
             conn.close()
+
+    @staticmethod
+    def latest_completed_review_on(conn, pr_number):
+        """Use verdict time on the caller's snapshot, including during admission."""
+        row = TaskQueue._task_rows(
+            conn, "WHERE task_type='review' AND status='completed' "
+            "AND (pr_number=? OR CAST(CASE WHEN json_valid(context) "
+            "THEN json_extract(context, '$.pr_number') END AS TEXT)=?) "
+            "ORDER BY COALESCE(NULLIF(status_changed_at, 0), last_activity_at, created_at) "
+            "DESC, rowid DESC LIMIT 1",
+            (pr_number, str(pr_number)),
+        ).fetchone()
+        return TaskQueue._task_from_row(row) if row is not None else None
 
     def list_fallback_tasks_for_original(self, task_id: str) -> List[TaskRequest]:
         """Read fallback candidates for one original without decoding every task."""

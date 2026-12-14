@@ -946,7 +946,13 @@ def independent_review_for_head(queue, pr_number: int, repo: str,
     head = pr_head_sha(pr_number, repo=repo)
     if not head:
         return "", "", "", "PR head unavailable"
-    latest = queue.latest_completed_review_for_pr(pr_number)
+    return independent_approval_evidence(
+        head, review_task_id, queue.latest_completed_review_for_pr(pr_number),
+        queue.get_task, queue.get_attribution)
+
+
+def independent_approval_evidence(head, review_task_id, latest, get_task, get_attribution):
+    """Check the same stored approval and provider ancestry at admission and merge."""
     if not latest:
         return "", "", "", "no completed review for PR"
     if review_task_id and latest.task_id != review_task_id:
@@ -958,7 +964,7 @@ def independent_review_for_head(queue, pr_number: int, repo: str,
         return "", "", "", f"review {latest.task_id} lacks reviewed_sha"
     if reviewed_sha.lower() != head:
         return "", "", "", f"PR head {head[:7]} differs from reviewed SHA {reviewed_sha[:7]}"
-    reviewer = queue.get_attribution(latest.task_id) or {}
+    reviewer = get_attribution(latest.task_id) or {}
     author = {}
     current = latest
     seen = {latest.task_id}
@@ -970,11 +976,11 @@ def independent_review_for_head(queue, pr_number: int, repo: str,
         if not parent_id or parent_id in seen:
             break
         seen.add(parent_id)
-        parent = queue.get_task(parent_id, compact=True)
+        parent = get_task(parent_id, compact=True)
         if parent is None:
             break
         if parent.task_type == "implement":
-            author = queue.get_attribution(parent_id) or {}
+            author = get_attribution(parent_id) or {}
             break
         current = parent
     reviewer_agent, author_agent = reviewer.get("agent"), (author or {}).get("agent")

@@ -323,7 +323,7 @@ def _approved_conflict_rebase(conn, rows, context, task_id, pr, branch):
     test_id = context.get("auto_rebase_of")
     if (not branch or not pr or not isinstance(test_id, str)
             or test_id != context.get("prev_task_id")
-            or context.get("artifact_kind") != "rebase"):
+            or context.get("artifact_kind") != "commit"):
         return False
     by_id = {row["task_id"]: (row, ctx) for row, ctx in rows}
     test, test_ctx = by_id.get(test_id, (None, {}))
@@ -347,10 +347,46 @@ def _approved_conflict_rebase(conn, rows, context, task_id, pr, branch):
         return False
     script = info.get("script_test")
     head = str(script.get("head_sha") or "").strip().lower() if isinstance(script, dict) else ""
-    return (bool(re.fullmatch(r"[0-9a-f]{40}", head))
-            and task_id == f"rebase-pr{pr}-{head}"
-            and context.get("rebase_source_sha") == review_ctx.get("reviewed_sha") == head
-            and test_ctx.get("reviewed_sha", head) == head)
+    if (not re.fullmatch(r"[0-9a-f]{40}", head)
+            or task_id != f"rebase-pr{pr}-{head}"
+            or context.get("rebase_source_sha") != head
+            or test_ctx.get("reviewed_sha") != head
+            or review_ctx.get("reviewed_sha") != head
+            or not context.get("repo") or review_ctx.get("repo") != context["repo"]
+            or review_ctx.get("issue", review_ctx.get("issue_number")) != context.get("issue")):
+        return False
+
+    from agent_crew.github import independent_approval_evidence
+    from agent_crew.queue import TaskQueue
+
+    # A delayed test cannot revive a superseded approval. Conflicting verdicts
+    # on this very head also require disposition, regardless of row order.
+    if any(row["task_type"] == "review" and row["status"] == "completed"
+           and row["verdict"] == "request_changes"
+           and (row["pr_number"] or ctx.get("pr_number")) == pr
+           and str(ctx.get("reviewed_sha", "")).lower() == head for row, ctx in rows):
+        raise LineageHumanGateError(test_id, "conflicting_verdict")
+    latest = TaskQueue.latest_completed_review_on(conn, pr)
+    if not latest or latest.branch != branch:
+        return False
+
+    def ancestor(parent_id, *, compact):
+        if parent_id not in by_id:
+            return None
+        row = TaskQueue._task_rows(conn, "WHERE task_id=?", (parent_id,)).fetchone()
+        return TaskQueue._task_from_row(row)
+
+    def attribution(node):
+        row = conn.execute(
+            "SELECT a.agent FROM task_attribution a JOIN tasks t USING(task_id) "
+            "WHERE t.task_id=? AND (t.dispatched_at > 0 OR EXISTS ("
+            "SELECT 1 FROM task_exec_events e WHERE e.task_id=t.task_id "
+            "AND e.event='dispatched'))", (node,)).fetchone()
+        return dict(row) if row else None
+
+    approved, *_ = independent_approval_evidence(
+        head, review["task_id"], latest, ancestor, attribution)
+    return approved == head
 
 
 def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
