@@ -5249,7 +5249,7 @@ class TaskQueue:
                 "receipt_id": receipt.get("receipt_id")}
 
     @staticmethod
-    def _cea_patch_context_in_txn(conn, task_id: str, extra: dict) -> None:
+    def patch_context_in_txn(conn, task_id: str, extra: dict) -> None:
         """Merge keys into a row's context inside the caller's transaction.
 
         :meth:`patch_context` opens its own connection, which would deadlock
@@ -5540,7 +5540,7 @@ class TaskQueue:
             self._cea_transition_in_txn(conn, engine, gate.receipt_id, "HELD", note=note)
         elif gate.outcome is _CeaOutcome.RE_ADMIT:
             self._cea_transition_in_txn(conn, engine, gate.receipt_id, "SUPERSEDED", note=note)
-        self._cea_patch_context_in_txn(conn, task_id, {"cea_requeue": gate.as_record()})
+        self.patch_context_in_txn(conn, task_id, {"cea_requeue": gate.as_record()})
         return True, gate
 
     # ── one-shot PR announcements (#250 review) ───────────────────────
@@ -6612,8 +6612,7 @@ class TaskQueue:
                 # terminal state that makes P4's replay refusal a fact. In the
                 # same transaction as the result row, so a receipt never reads
                 # CONSUMED for a result that did not commit.
-                self._cea_patch_context_in_txn(conn, task_id,
-                                               {"cea_result": result_gate.as_record()})
+                self.patch_context_in_txn(conn, task_id, {"cea_result": result_gate.as_record()})
                 if consume_receipt:
                     self._cea_transition_in_txn(conn, self.cea_engine(), result_gate.receipt_id,
                                                 "CONSUMED",

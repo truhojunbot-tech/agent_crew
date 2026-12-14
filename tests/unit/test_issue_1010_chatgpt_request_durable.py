@@ -47,7 +47,7 @@ def _lock_patch_when(monkeypatch, key):
 def _submits():
     seen = []
 
-    def submit(task_id, result):
+    def submit(task_id, result, *, before_commit):
         seen.append((task_id, result))
         return {"ok": True}
     return seen, submit

@@ -188,7 +188,7 @@ def _rounds_cap_wait_seconds() -> float:
         return 120.0
 
 
-#: Bounds on how much review text is copied into the fix task description.
+#: Bounds only for the GitHub exhaustion comment.
 MAX_EMBEDDED_FINDINGS = 20
 MAX_FINDING_CHARS = 1000
 
@@ -1842,27 +1842,9 @@ def fix_task_id(review_task_id: str, fix_round: int) -> str:
     return f"fix-{review_task_id}-r{int(fix_round)}"
 
 
-def _findings_block(findings: list, review_task_id: str) -> str:
-    """Render review findings for the fix task description.
-
-    Bounded — but never silently. A dropped finding is a defect the fix task
-    would not know to address, so what was omitted is stated along with where
-    to read the rest.
-    """
-    items = [str(f).strip() for f in (findings or []) if str(f).strip()]
-    shown = items[:MAX_EMBEDDED_FINDINGS]
-    lines = []
-    for f in shown:
-        if len(f) > MAX_FINDING_CHARS:
-            f = (f[:MAX_FINDING_CHARS]
-                 + f" [... truncated; full text in review task {review_task_id}]")
-        lines.append(f"- {f}")
-    if len(items) > len(shown):
-        lines.append(
-            f"- [... {len(items) - len(shown)} further findings omitted here — "
-            f"read them all via GET /tasks/{review_task_id}]"
-        )
-    return "\n".join(lines)
+def _findings_block(findings: list) -> str:
+    """Keep every actionable finding verbatim in fix and follow-up review tasks."""
+    return "\n".join(f"- {finding}" for finding in findings if str(finding).strip())
 
 
 #: Root-context keys that state how the work is accepted. A fix round is judged
@@ -2386,7 +2368,7 @@ def auto_enqueue_fix(
                     finding = f"new failure: {node_id}"
                     if finding not in findings:
                         findings.append(finding)
-        findings_text = _findings_block(findings, review_task_id)
+        findings_text = _findings_block(findings)
         summary = (review_result.summary or "").strip()
         if not findings_text and not summary:
             logger.warning(
@@ -2404,6 +2386,13 @@ def auto_enqueue_fix(
             f"{'test failure' if failed_test else 'request_changes'} "
             f"(automated fix round {fix_round}/{max_rounds}).",
         ]
+        for label, key in (("Source request", "chatgpt_request"),
+                           ("Review reply", "chatgpt_reply")):
+            source = review_ctx.get(f"{key}_url") or review_ctx.get(f"{key}_comment_id")
+            if source:
+                parts.append(f"{label}: {source}")
+        if review_ctx.get("reviewed_sha"):
+            parts.append(f"Reviewed head: {review_ctx['reviewed_sha']}")
         if summary:
             parts.append(f"\nReviewer summary: {summary}")
         if findings_text:
@@ -3015,7 +3004,7 @@ def auto_enqueue_review(
                         f"\n\nPRIOR REVIEW FINDINGS (round {round_no}, from "
                         f"{prior_review.task_id}) - verify each is resolved at the "
                         "current head; state per finding resolved/unresolved:\n"
-                        + _findings_block(prior_result.findings or [], prior_review.task_id)
+                        + _findings_block(prior_result.findings or [])
                     )
         if enforce_risk_tier:
             review_context.update(risk)
