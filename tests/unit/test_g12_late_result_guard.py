@@ -17,6 +17,7 @@ def test_system_terminal_result_is_evidence_only(tmp_db, ended):
     q.enqueue(TaskRequest(task_id="review-late", task_type="review",
                           description="review", branch="main"))
     assert q.dequeue(role="reviewer")
+    record_dispatch_provenance(q, "review-late")
     if ended == "cancelled":
         assert q.cancel("review-late")
     elif ended == "failed":
@@ -28,7 +29,6 @@ def test_system_terminal_result_is_evidence_only(tmp_db, ended):
     before_outbox = q.outbox_get("review-late")
     app = create_app(tmp_db, watchdog_disabled=True, anomaly_disabled=True)
     with TestClient(app) as client:
-        record_dispatch_provenance(q, "review-late")
         response = client.post("/tasks/review-late/result", json={
             "task_id": "review-late", "status": "completed", "summary": "late review",
             "verdict": "request_changes", "findings": ["Fix the missing validation"],

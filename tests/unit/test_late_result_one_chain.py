@@ -15,6 +15,7 @@ def _prepare(db, fallback_status=None, original_status="failed"):
                               description="work", branch="feature",
                               context={"crew_run_branch": True}))
     assert queue.dequeue(role="implementer")
+    record_dispatch_provenance(queue, "impl-root")
     queue.submit_result("impl-root", TaskResult(
         task_id="impl-root", status=original_status, summary="wrapper failed"))
     if fallback_status is not None:
@@ -38,7 +39,6 @@ def _prepare(db, fallback_status=None, original_status="failed"):
 def _late_post(db):
     app = create_app(db, watchdog_disabled=True, anomaly_disabled=True)
     with TestClient(app) as client:
-        record_dispatch_provenance(db, "impl-root")
         return client.post("/tasks/impl-root/result", json={
             "task_id": "impl-root", "status": "completed", "summary": "original finished",
             "commit": "a" * 40,
