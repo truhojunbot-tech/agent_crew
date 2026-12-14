@@ -970,7 +970,7 @@ def independent_review_for_head(queue, pr_number: int, repo: str,
         if not parent_id or parent_id in seen:
             break
         seen.add(parent_id)
-        parent = queue.get_task(parent_id)
+        parent = queue.get_task(parent_id, compact=True)
         if parent is None:
             break
         if parent.task_type == "implement":

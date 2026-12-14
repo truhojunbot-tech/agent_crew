@@ -21,7 +21,7 @@ def env(monkeypatch):
 
 
 def _reconcile(queue, gh, now):
-    def submit(tid, result):
+    def submit(tid, result, *, before_commit):
         pytest.fail("unexpected result submission")
     return chatgpt.reconcile_chatgpt_reviews(queue, gh=gh, now=now,
                                              submit_review_result_fn=submit)

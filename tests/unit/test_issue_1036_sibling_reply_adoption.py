@@ -25,9 +25,9 @@ def _submit_into(queue):
     """A result handler that really ends the row, so ``result_posted_at`` exists."""
     submitted = []
 
-    def submit(task_id, result):
+    def submit(task_id, result, *, before_commit):
         submitted.append((task_id, result))
-        queue.submit_result(task_id, result)
+        queue.submit_result(task_id, result, before_commit=before_commit)
         return {"status": "ok"}
     return submit, submitted
 
@@ -323,10 +323,11 @@ def test_held_adoption_keeps_waiting_and_records_no_event(queue, gh, notices, ca
     _open_r1(queue, gh, now=posted_at + 200)
     outcomes = chatgpt.reconcile_chatgpt_reviews(
         queue, gh=gh, now=posted_at + 300,
-        submit_review_result_fn=lambda tid, result: {"held": "no_artifact"})
+        submit_review_result_fn=lambda tid, result, *, before_commit: {"held": "no_artifact"})
     r1, = [o for o in outcomes if o.task_id == R1]
     assert r1.action == "still_waiting" and "held" in r1.detail
     assert queue.get_task(R1).status == "in_progress"
+    assert "chatgpt_reply_comment_id" not in queue.get_task_context(R1)
     assert _adopted_events(queue) == []
 
 
@@ -337,3 +338,83 @@ def test_record_exec_event_appends_to_the_task_history(queue):
     event, = [e for e in queue.get_exec_state("t1")["events"] if e["event"] == "sibling_reply_adopted"]
     assert event["at"] == 123.0 and event["comment_id"] == 7 and event["via"] == "x"
     assert "disposition_comment_id" not in event  # None fields are dropped, as elsewhere
+
+
+@pytest.mark.parametrize("sibling, with_url", [(False, True), (True, True), (False, False)])
+def test_accepted_reply_source_reaches_synchronous_fix(
+        queue, gh, notices, monkeypatch, sibling, with_url):
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+
+    from agent_crew import server
+
+    monkeypatch.setenv(chatgpt._ENV_CARRIER, "pr")
+    monkeypatch.setattr(chatgpt, "GhClient", lambda: gh)
+    monkeypatch.setattr(server, "review_publication_decision",
+                        lambda *_a, **_kw: SimpleNamespace(publish=True))
+    monkeypatch.setattr("agent_crew.github.post_review_comment", lambda **kw: True)
+    task_id = R1 if sibling else R0
+    if sibling:
+        posted = _close_r0_request_changes(queue, gh, "pr")
+        _open_r1(queue, gh, now=posted + 1)
+    else:
+        _enqueue(queue)
+        assert _dispatch(queue, gh).action == "dispatched"
+    ctx = queue.get_task_context(task_id)
+    assert "chatgpt_reply_comment_id" not in ctx
+    finding = FINDING + "\n" + "detail  " * 350 + "\n  distinctive tail Ω"
+    gh.reply(REPO, PR, _reply(task_id=R0, text=finding), created_at=time.time() + 5)
+    reply = gh.threads[REPO, PR][-1]
+    url = f"https://github.com/{REPO}/pull/{PR}#issuecomment-{reply['id']}"
+    if with_url:
+        reply["html_url"] = url
+    source = url if with_url else reply["id"]
+    cascade = server._pipeline_auto_enqueue_fix
+    fixes = []
+
+    def enqueue(q, tid, **kwargs):
+        fix_id = cascade(q, tid, head_sha_fn=lambda _: SHA,
+                         pr_state_fn=lambda _: "open", **kwargs)
+        fixes.append(fix_id)
+        return fix_id
+
+    monkeypatch.setattr(server, "_pipeline_auto_enqueue_fix", enqueue)
+    app = server.create_app(db_path=queue._db_path, project="agent_crew",
+                            watchdog_disabled=True, anomaly_disabled=True)
+    with TestClient(app):
+        app.state.watchdog_tick(time.time())
+        app.state.watchdog_tick(time.time())
+    assert queue.get_result(task_id).findings == [finding]
+    fix_id, = fixes
+    fix = queue.get_task(fix_id)
+    assert fix.context["review_findings"] == [finding]
+    for text in (fix.description, server._format_task_message(fix, 8105)):
+        assert f"Source request: {ctx['chatgpt_request_url']}" in text
+        assert f"Reviewed head: {SHA}" in text
+        assert finding.encode() in text.encode()
+        assert f"Review reply: {source}" in text
+    assert queue.get_task_context(task_id)["chatgpt_reply_comment_id"] == reply["id"]
+
+
+def test_rolled_back_sibling_verdict_leaves_no_source(queue, gh, notices, carrier):
+    posted = _close_r0_request_changes(queue, gh, carrier)
+    _open_r1(queue, gh, now=posted + 1)
+    gh.reply(*_thread(carrier), _reply(task_id=R0), created_at=posted + 5)
+
+    def submit(tid, result, *, before_commit):
+        def rollback(conn, gate, at):
+            before_commit(conn, gate, at)
+            raise RuntimeError("forced rollback")
+
+        queue.submit_result(tid, result, before_commit=rollback)
+
+    outcome, = chatgpt.reconcile_chatgpt_reviews(
+        queue, gh=gh, now=posted + 10, submit_review_result_fn=submit)
+    assert outcome.action == "needs_human"
+    ctx = queue.get_task_context(R1)
+    assert "RuntimeError" in ctx["chatgpt_end_reason"]
+    assert "chatgpt_reply_comment_id" not in ctx
+    assert "chatgpt_sibling_reply_adopted" not in ctx
+    assert _adopted_events(queue) == []
+    assert queue.get_task(f"fix-{R1}-r1") is None

@@ -20,7 +20,7 @@ def env(monkeypatch):
 
 
 def _reconcile(queue, gh, now, submitted=None):
-    def submit(tid, result):
+    def submit(tid, result, *, before_commit):
         if submitted is None:
             pytest.fail("unexpected result submission")
         submitted.append(result)
@@ -206,3 +206,18 @@ def test_unreadable_head_sha_is_retried_not_reposted(queue, gh, notices):
     gh.pull = original_pull
     _reconcile(queue, gh, 2400.0)
     assert len(gh.posted) == 2 and len(_reposts(notices)) == 1
+
+
+def test_draft_at_pinned_head_skips_repost_once(queue, gh, notices):
+    task_id = _enqueue(queue)
+    _dispatch(queue, gh, now=1000.0)
+    original_pull = gh.pull
+    gh.pull = lambda *a: {**original_pull(*a), "draft": True}
+    assert _reconcile(queue, gh, 2000.0) == ["still_waiting"]
+    context = queue.get_task(task_id).context
+    assert context["chatgpt_reposted_at"] == 2000.0
+    assert context["chatgpt_repost_skipped"] == "draft"
+    gh.pull = original_pull
+    assert _reconcile(queue, gh, 2400.0) == ["still_waiting"]
+    assert len(gh.posted) == 1
+    assert notices == [(task_id, "chatgpt_review_repost_skipped", "draft")]

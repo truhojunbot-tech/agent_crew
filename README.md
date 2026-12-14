@@ -90,6 +90,25 @@ detached commit with `git push origin HEAD:refs/heads/<branch>`.
 | `crew recover <project>` | Restart server/panes after crash |
 | `crew teardown <project>` | Clean up worktrees, panes, and database |
 
+## Polling tasks
+
+`GET /tasks` returns a bare list of the newest 200 tasks by insertion order,
+displayed by priority and creation time. An explicit positive `limit` selects
+up to 500 newest matches. Absence from this window says nothing about older
+tasks, including active tasks.
+
+- For counts, idle checks and open swaps, read each relevant status separately
+  (for example `/tasks?status=pending` and `/tasks?status=in_progress`).
+  Without a limit, a status query returns **all** matches.
+- For terminal transitions, follow known IDs with `/tasks/{id}`. For a prefix,
+  baseline or latest review spanning older tasks, include all relevant statuses
+  without a limit. A failed read leaves the check unresolved.
+- Each list row is limited to 16 KiB. A context over 8 KiB includes
+  `_truncated: true` and selected poller fields. Oversized rows identify
+  omitted previews in `_truncated_fields`. Fetch the full task using
+  `context._detail` or `_detail` before relying on a missing value or searching
+  an omitted description. An identity too large to fit returns HTTP 413.
+
 ## Unattended manager mode (recommended)
 
 `crew triage` is one-shot: it picks an issue now and exits. That leaves a gap —

@@ -16,7 +16,7 @@ import time
 import uuid
 from dataclasses import dataclass, field as dataclass_field, replace
 from datetime import datetime, timezone
-from typing import Callable, List, Mapping, Optional, Sequence
+from typing import Callable, List, Mapping, Optional, Sequence, TypeVar
 
 from agent_crew.anomaly import _extract_repo_from_url, auto_detect_expected_repos
 from agent_crew.cea import adapters as _cea_adapters
@@ -1583,6 +1583,9 @@ class _AdmissionSnapshot:
                 and conn.execute("PRAGMA data_version").fetchone()[0] == self.data_version)
 
 
+_TaskView = TypeVar('_TaskView')
+
+
 class TaskQueue:
     @property
     def db_path(self) -> str:
@@ -2871,7 +2874,7 @@ class TaskQueue:
             parent_id = (context.get("prev_task_id")
                          or _cea_lineage_parent_from_ctx(context))
             if parent_id and "risk_tier" not in context:
-                parent = self.get_task(parent_id)
+                parent = self.get_task(parent_id, compact=True)
                 if parent is not None and isinstance(parent.context, dict):
                     parent_tier = parent.context.get("risk_tier")
                     if type(parent_tier) is int and 0 <= parent_tier <= 3:
@@ -3241,6 +3244,17 @@ class TaskQueue:
             self._cea_engine_cache[key] = cached
         return cached
 
+    def _design_request(self, task, context, scope):
+        extra = (context or {}).get("technical_extra_round")
+        if (task.task_type != "implement" or not isinstance(extra, dict)
+                or "design_reconciliation" not in extra):
+            return False
+        config = self.cea_config(scope)
+        if config.endpoint or config.broker_socket:
+            from agent_crew.lineage_human_gate import LineageHumanGateError
+            raise LineageHumanGateError(task.task_id, "design_authority:unverified")
+        return True
+
     def authorize_task(self, task: TaskRequest, *, context: Optional[dict] = None,
                        provenance: "_CeaProvenance" = _CeaProvenance.DIRECT,
                        retry: bool = False):
@@ -3264,6 +3278,7 @@ class TaskQueue:
         # it with. A task with no project resolves the process-wide mode and is
         # refused PROJECT_REQUIRED by the engine — a BLOCK receipt, not a raise.
         scope = self._admission_project(task)
+        self._design_request(task, task.context if context is None else context, scope)
         engine = self.cea_engine(scope)
         caller = _cea_in_process_caller(provenance)
         intent = intent_for_task(task, context=context, queue_identity=scope)
@@ -3274,6 +3289,25 @@ class TaskQueue:
         finally:
             conn.close()
         return auth
+
+    def _design_snapshot(self, task, context, scope):
+        """Read current producer authority under the admission lock, even in CEA OFF."""
+        from agent_crew.cea.input_providers.snapshot import CanonicalPolicySnapshotReader
+        from agent_crew.cea.providers import SignatureStatus
+
+        reader = self._cea_providers.get("snapshots")
+        if (not isinstance(reader, CanonicalPolicySnapshotReader)
+                or getattr(reader.verifier, "algorithm", None) != "ed25519"):
+            return None
+        intent = intent_for_task(task, context=context, queue_identity=scope)
+        try:
+            policy = reader.current(intent)
+        except Exception:
+            return None
+        if (policy.available and not policy.rollback_status
+                and policy.signature is SignatureStatus.VALID):
+            return policy
+        return None
 
     def _stop_state_readonly(self, conn) -> Optional[str]:
         """:meth:`_runtime_state_in_txn` when answering it writes nothing.
@@ -3453,20 +3487,21 @@ class TaskQueue:
                            and receipt.get("decision") in ("ALLOW", "REVIEW")
                            and reuse.get("approver_identity_verified") is True
                            and bool(reuse.get("approved_by")))
-        verified_owner = False
-        if enqueue_config.recording or owner_candidate:
+        design = self._design_request(task, context, scope)
+        verified = False
+        if enqueue_config.recording or (owner_candidate and not design):
             current = _cea_callsites.current_inputs(engine, receipt)
             gate = _cea_callsites.gate_enqueue(
                 receipt, task_id=task.task_id, current=current,
                 config=enqueue_config)
             # Reuse the single ENQUEUE validation for owner proof. A JSON
             # assertion or an unenforced refusal never supplies this override.
-            verified_owner = (owner_candidate
-                              and current.signature_verification is True
-                              and gate.outcome is _CeaOutcome.PROCEED)
+            verified = (current.signature_verification is True
+                        and gate.outcome is _CeaOutcome.PROCEED
+                        and receipt.get("decision") in ("ALLOW", "REVIEW"))
+        verified_owner = owner_candidate and verified and not design
         if not enqueue_config.recording:
-            # Off-mode admission records no verdict. Only an owner-reuse
-            # candidate above requires validation for the lineage override.
+            # Off-mode records no verdict. Never use gate_off as authority.
             gate = _cea_callsites.gate_off(_cea_validator.ValidationPoint.ENQUEUE, receipt)
         reason = receipt.get("reason")
         if (not gate.proceed and isinstance(reason, dict)
@@ -3558,7 +3593,8 @@ class TaskQueue:
                     conn.commit()
                     raise LineageSiblingActiveError(survivor)
                 if grant is not None:
-                    record_lineage_extra_round(conn, grant)
+                    policy = self._design_snapshot(task, context, scope) if design else None
+                    record_lineage_extra_round(conn, grant, verified_snapshot=policy)
             admit_at = time.time()
             reservation_ttl = self.review_reservation_ttl()
             expired_reservations: list = []
@@ -5009,13 +5045,13 @@ class TaskQueue:
             # A claimed prev_task_id alone does not waive that boundary.
             if ingress == "http.tasks":
                 parent_id = context.get("prev_task_id")
-                parent = self.get_task(parent_id) if isinstance(parent_id, str) and parent_id else None
+                parent = self.get_task(parent_id, compact=True) if isinstance(parent_id, str) and parent_id else None
                 if parent is not None and parent.task_id != task.task_id:
                     seen = {task.task_id}
                     while parent.task_id not in seen:
                         seen.add(parent.task_id)
                         previous = parent.context.get("prev_task_id") if isinstance(parent.context, dict) else None
-                        ancestor = self.get_task(previous) if isinstance(previous, str) and previous else None
+                        ancestor = self.get_task(previous, compact=True) if isinstance(previous, str) and previous else None
                         if ancestor is None:
                             break
                         parent = ancestor
@@ -5213,7 +5249,7 @@ class TaskQueue:
                 "receipt_id": receipt.get("receipt_id")}
 
     @staticmethod
-    def _cea_patch_context_in_txn(conn, task_id: str, extra: dict) -> None:
+    def patch_context_in_txn(conn, task_id: str, extra: dict) -> None:
         """Merge keys into a row's context inside the caller's transaction.
 
         :meth:`patch_context` opens its own connection, which would deadlock
@@ -5504,7 +5540,7 @@ class TaskQueue:
             self._cea_transition_in_txn(conn, engine, gate.receipt_id, "HELD", note=note)
         elif gate.outcome is _CeaOutcome.RE_ADMIT:
             self._cea_transition_in_txn(conn, engine, gate.receipt_id, "SUPERSEDED", note=note)
-        self._cea_patch_context_in_txn(conn, task_id, {"cea_requeue": gate.as_record()})
+        self.patch_context_in_txn(conn, task_id, {"cea_requeue": gate.as_record()})
         return True, gate
 
     # ── one-shot PR announcements (#250 review) ───────────────────────
@@ -6450,6 +6486,21 @@ class TaskQueue:
                 if not result_gate.proceed:
                     conn.execute("ROLLBACK")
                     raise AdmissionRefused(result_gate)
+            # Keep the complete script record once, atomically with the verdict.
+            # Both error_info and cascade replay need IDs/counts and the receipt,
+            # but neither consumes the per-node map.
+            if task_type == "test" and isinstance(result.error_info, dict):
+                script = result.error_info.get("script_test")
+                if isinstance(script, dict):
+                    head = script.get("head")
+                    if isinstance(head, dict) and isinstance(head.get("node_outcomes"), dict):
+                        self.patch_context_in_txn(conn, task_id, {"script_test": script})
+                        compact = head.copy()
+                        nodes = compact.pop("node_outcomes")
+                        payload = json.dumps(nodes, sort_keys=True, separators=(",", ":"))
+                        compact["node_outcomes_sha256"] = hashlib.sha256(payload.encode()).hexdigest()
+                        result = replace(result, error_info={
+                            **result.error_info, "script_test": {**script, "head": compact}})
             # #167: persist structured error_info for failed results so post-mortem
             # debugging has machine-readable data, not just the free-form summary.
             # #265: `timed_out` too — a consumer that sees "we stopped waiting"
@@ -6576,8 +6627,7 @@ class TaskQueue:
                 # terminal state that makes P4's replay refusal a fact. In the
                 # same transaction as the result row, so a receipt never reads
                 # CONSUMED for a result that did not commit.
-                self._cea_patch_context_in_txn(conn, task_id,
-                                               {"cea_result": result_gate.as_record()})
+                self.patch_context_in_txn(conn, task_id, {"cea_result": result_gate.as_record()})
                 if consume_receipt:
                     self._cea_transition_in_txn(conn, self.cea_engine(), result_gate.receipt_id,
                                                 "CONSUMED",
@@ -6834,7 +6884,7 @@ class TaskQueue:
 
     def _cited_shadow_decision(self, task_id: str) -> Optional[tuple[dict, str]]:
         """Walk prev_task_id toward the root, citing the nearest decision."""
-        task = self.get_task(task_id)
+        task = self.get_task(task_id, compact=True)
         seen = {task_id}
         stale = None
         while task is not None:
@@ -6843,7 +6893,7 @@ class TaskQueue:
             if not isinstance(parent_id, str) or not parent_id or parent_id in seen:
                 break
             seen.add(parent_id)
-            task = self.get_task(parent_id)
+            task = self.get_task(parent_id, compact=True)
             if task is None:
                 break
             shadow = shadow_recommendation_for_task_id(parent_id)
@@ -8536,8 +8586,8 @@ class TaskQueue:
         parked under one must not be resumed by the other."""
         conn = self._connect()
         try:
-            rows = conn.execute(
-                "SELECT t.* FROM tasks t WHERE t.status='waiting_pool' "
+            rows = self._task_rows(
+                conn, "AS t WHERE t.status='waiting_pool' "
                 "AND t.quarantine_field='' AND ("
                 "SELECT json_extract(e.fields, '$.code') FROM task_exec_events e "
                 "WHERE e.task_id=t.task_id AND e.event='pool_hold_parked' "
@@ -9223,13 +9273,30 @@ class TaskQueue:
         finally:
             conn.close()
 
-    def get_task_context(self, task_id: str) -> dict:
-        """Return the stored context dict for a task, or {} if not found."""
+    @staticmethod
+    def _task_rows(conn, clause: str, params=()):
+        """Read-only task projection. Callers supply constant clauses and bound values.
+
+        Keep invalid JSON intact for the existing malformed-row checks. Writers
+        must read the original columns so context patches preserve the map.
+        """
+        return conn.execute(
+            "SELECT task_id, task_type, description, branch, priority, status, project, "
+            "summary, verdict, findings, pr_number, status_changed_at, created_at, quarantine_field, "
+            "CASE WHEN json_valid(context) THEN json_remove(context, '$.script_test.head.node_outcomes') "
+            "ELSE context END AS context, "
+            "CASE WHEN json_valid(error_info) THEN json_remove(error_info, '$.script_test.head.node_outcomes') "
+            "ELSE error_info END AS error_info FROM tasks " + clause, params)
+
+    def get_task_context(self, task_id: str, *, compact: bool = False) -> dict:
+        """Return stored context, optionally excluding the per-node test map."""
         conn = self._connect()
         try:
             row = conn.execute(
-                "SELECT context FROM tasks WHERE task_id = ?",
-                (task_id,),
+                "SELECT CASE WHEN ? AND json_valid(context) THEN "
+                "json_remove(context, '$.script_test.head.node_outcomes') "
+                "ELSE context END AS context FROM tasks WHERE task_id = ?",
+                (compact, task_id),
             ).fetchone()
             if row is None:
                 return {}
@@ -9241,10 +9308,7 @@ class TaskQueue:
         """Return all tasks as raw dicts including the status and project fields."""
         conn = self._connect()
         try:
-            rows = conn.execute(
-                "SELECT task_id, task_type, description, branch, priority, context, status, project, error_info "
-                "FROM tasks ORDER BY priority ASC, created_at ASC"
-            ).fetchall()
+            rows = self._task_rows(conn, "ORDER BY priority ASC, created_at ASC").fetchall()
             return [
                 {
                     "task_id": r["task_id"],
@@ -9287,11 +9351,24 @@ class TaskQueue:
                                if "status_changed_at" in r.keys() else 0.0),
         )
 
-    def get_task(self, task_id: str) -> Optional[TaskRequest]:
-        """Read one task by primary key, with the same fields as list_tasks."""
+    def get_task(self, task_id: str, *, compact: bool = False) -> Optional[TaskRequest]:
+        """Exact diagnostics preserve all stored evidence and quarantine errors."""
         conn = self._connect()
         try:
-            row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            if compact:
+                row = self._task_rows(conn, "WHERE task_id = ?", (task_id,)).fetchone()
+            else:
+                row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            return self._task_from_row(row) if row is not None else None
+        finally:
+            conn.close()
+
+    def get_eligible_task(self, task_id: str) -> Optional[TaskRequest]:
+        """Primary-key equivalent of a list_tasks entry, excluding quarantine."""
+        conn = self._connect()
+        try:
+            row = self._task_rows(
+                conn, "WHERE task_id = ? AND quarantine_field=''", (task_id,)).fetchone()
             return self._task_from_row(row) if row is not None else None
         finally:
             conn.close()
@@ -9336,8 +9413,8 @@ class TaskQueue:
         """
         conn = self._connect()
         try:
-            row = conn.execute(
-                "SELECT * FROM tasks WHERE task_type='review' AND status='completed' "
+            row = self._task_rows(
+                conn, "WHERE task_type='review' AND status='completed' "
                 "AND (pr_number=? OR CAST(CASE WHEN json_valid(context) "
                 "THEN json_extract(context, '$.pr_number') END AS TEXT)=?) "
                 "ORDER BY COALESCE(NULLIF(status_changed_at, 0), last_activity_at, created_at) "
@@ -9352,8 +9429,8 @@ class TaskQueue:
         """Read fallback candidates for one original without decoding every task."""
         conn = self._connect()
         try:
-            rows = conn.execute(
-                "SELECT * FROM tasks WHERE task_id LIKE 'fallback-%' "
+            rows = self._task_rows(
+                conn, "WHERE task_id LIKE 'fallback-%' "
                 "AND json_extract(context, '$.original_task_id') = ? "
                 "ORDER BY priority ASC, created_at ASC",
                 (task_id,),
@@ -9362,42 +9439,73 @@ class TaskQueue:
         finally:
             conn.close()
 
+    def list_test_tasks_for_pr(self, pr_number: int, review_id: Optional[str] = None,
+                               head_sha: Optional[str] = None) -> List[TaskRequest]:
+        """Match evidence in list order, including legacy expected_head_sha rows."""
+        conn = self._connect()
+        try:
+            rows = self._task_rows(
+                conn, "WHERE task_type='test' AND quarantine_field='' AND json_valid(context) "
+                "AND json_extract(context, '$.pr_number') = ? "
+                "AND (? IS NULL OR json_extract(context, '$.prev_task_id') = ?) "
+                "AND (? IS NULL OR json_extract(context, '$.reviewed_sha') = ? "
+                "OR (coalesce(json_extract(context, '$.reviewed_sha'), '') IN ('', 0, '[]', '{}') "
+                "AND json_extract(context, '$.expected_head_sha') = ?)) "
+                "ORDER BY priority, created_at, rowid",
+                (pr_number, review_id, review_id, head_sha, head_sha, head_sha))
+            return [self._task_from_row(row) for row in rows]
+        finally:
+            conn.close()
+
     def list_tasks(self, status: str = "", limit: Optional[int] = None) -> List[TaskRequest]:
+        return self.list_task_views(lambda task: task, status=status, limit=limit)
+
+    def list_task_views(
+        self, project_row: Callable[[TaskRequest], _TaskView], *,
+        status: str = "", limit: Optional[int] = None,
+    ) -> List[_TaskView]:
+        """Select newest rows first, then sort only projected values for display."""
         if limit is not None and limit < 1:
             raise ValueError("limit must be positive")
         conn = self._connect()
         try:
-            if limit is not None and status:
-                rows = conn.execute(
-                    "SELECT * FROM (SELECT * FROM tasks WHERE status = ? AND quarantine_field='' "
-                    "ORDER BY rowid DESC LIMIT ?) "
-                    "ORDER BY priority ASC, created_at ASC",
+            if status and limit is not None:
+                cursor = self._task_rows(
+                    conn, "WHERE quarantine_field='' AND status = ? "
+                    "ORDER BY rowid DESC LIMIT ?",
                     (status, limit),
-                ).fetchall()
-            elif limit is not None:
-                rows = conn.execute(
-                    "SELECT * FROM (SELECT * FROM tasks WHERE quarantine_field='' ORDER BY rowid DESC LIMIT ?) "
-                    "ORDER BY priority ASC, created_at ASC",
-                    (limit,),
-                ).fetchall()
+                )
             elif status:
-                rows = conn.execute(
-                    "SELECT * FROM tasks WHERE status = ? AND quarantine_field='' ORDER BY priority ASC, created_at ASC",
+                cursor = self._task_rows(
+                    conn, "WHERE quarantine_field='' AND status = ?",
                     (status,),
-                ).fetchall()
+                )
+            elif limit is not None:
+                cursor = self._task_rows(
+                    conn, "WHERE quarantine_field='' "
+                    "ORDER BY rowid DESC LIMIT ?",
+                    (limit,),
+                )
             else:
-                rows = conn.execute(
-                    "SELECT * FROM tasks WHERE quarantine_field='' ORDER BY priority ASC, created_at ASC"
-                ).fetchall()
-            return [self._task_from_row(r) for r in rows]
+                cursor = self._task_rows(
+                    conn, "WHERE quarantine_field=''"
+                )
+            # Sorting SELECT * in SQLite spools the full payload before projection.
+            rows = [
+                (row["priority"], row["created_at"], project_row(self._task_from_row(row)))
+                for row in cursor
+            ]
         finally:
             conn.close()
+        rows.sort(key=lambda item: item[:2])
+        return [item[2] for item in rows]
 
     def list_tasks_for_lineage(self, root_task_id: str) -> List[TaskRequest]:
         """Read a lineage without decoding unrelated historical task rows."""
         conn = self._connect()
         try:
-            rows = conn.execute(
+            rows = self._task_rows(
+                conn, "WHERE quarantine_field='' AND task_id IN ("
                 "WITH RECURSIVE lineage(task_id) AS ("
                 "SELECT task_id FROM tasks WHERE task_id=? OR "
                 "(json_valid(context) AND "
@@ -9406,8 +9514,7 @@ class TaskQueue:
                 "SELECT t.task_id FROM tasks t JOIN lineage l "
                 "ON json_valid(t.context) AND "
                 "json_extract(t.context, '$.prev_task_id')=l.task_id "
-                ") SELECT t.* FROM tasks t JOIN lineage l ON t.task_id=l.task_id "
-                "WHERE t.quarantine_field=''",
+                ") SELECT task_id FROM lineage)",
                 (root_task_id, root_task_id),
             ).fetchall()
             return [self._task_from_row(row) for row in rows]
@@ -9427,8 +9534,8 @@ class TaskQueue:
         escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         conn = self._connect()
         try:
-            rows = conn.execute(
-                "SELECT * FROM tasks WHERE quarantine_field='' AND context LIKE ? ESCAPE '\\' "
+            rows = self._task_rows(
+                conn, "WHERE quarantine_field='' AND context LIKE ? ESCAPE '\\' "
                 "ORDER BY priority ASC, created_at ASC",
                 (f'%"{escaped}%',),
             ).fetchall()
@@ -9498,15 +9605,18 @@ class TaskQueue:
         finally:
             conn.close()
 
-    def get_result(self, task_id: str) -> Optional[TaskResult]:
-        """Return TaskResult if the task is done, else None."""
+    def get_result(self, task_id: str, *, compact: bool = False) -> Optional[TaskResult]:
+        """Return a terminal result, preserving historical error evidence by default."""
         conn = self._connect()
         try:
-            row = conn.execute(
-                "SELECT task_id, status, summary, verdict, findings, pr_number, context, error_info "
-                "FROM tasks WHERE task_id = ?",
-                (task_id,),
-            ).fetchone()
+            if compact:
+                row = self._task_rows(conn, "WHERE task_id = ?", (task_id,)).fetchone()
+            else:
+                # Only result refs come from context. Never decode its node map here.
+                row = conn.execute(
+                    "SELECT task_id, status, summary, verdict, findings, pr_number, error_info, "
+                    "CASE WHEN json_valid(context) THEN json_remove(context, '$.script_test.head.node_outcomes') "
+                    "ELSE context END AS context FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
             # ⛔`blocked` is terminal and belongs here. A task that was never
             #   dispatched will never POST, so omitting it left a waiting
             #   client polling a result that could not arrive until its own
@@ -10150,7 +10260,7 @@ class TaskQueue:
         """The lineage a task belongs to (#1004): its recorded
         ``lineage_root_task_id``, else the task itself. A task row that no
         longer exists is its own lineage, so it never matches another one."""
-        root = self.get_task_context(task_id).get("lineage_root_task_id")
+        root = self.get_task_context(task_id, compact=True).get("lineage_root_task_id")
         return root if isinstance(root, str) and root else task_id
 
     def update_context_provider_session_id(self, context_key: str, provider_session_id: str) -> None:

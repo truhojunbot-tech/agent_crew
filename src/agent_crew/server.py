@@ -21,8 +21,9 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from typing import Callable, Literal, Optional
+from urllib.parse import quote
 
-from fastapi import Body, FastAPI, Header, HTTPException, Query, Request
+from fastapi import Body, FastAPI, Header, HTTPException, Query, Request, Response
 from pydantic import BaseModel
 
 from agent_crew import instructions
@@ -74,6 +75,7 @@ from agent_crew.pipeline import (
     verify_task_artifact,
     resume_tier3_gate as _resume_tier3_gate,
     review_publication_decision,
+    _ancestor_tasks_by_id,
     _lineage_root_task_id,
     fix_task_id,
     stale_review_task_id,
@@ -89,7 +91,7 @@ from agent_crew.protocol import (
 )
 from agent_crew.queue import (AdmissionRefused, CompletedReviewRejected, DuplicateReviewError,
                               DuplicateReviewResult, InvalidReviewResult, InvalidRiskTierError,
-                              PausedError,
+                              PausedError, ResultBeforeCommit,
                               LateResultRejected,
                               ParkedResultRejected,
                               TaskAlreadyExistsError,
@@ -130,6 +132,60 @@ from agent_crew.testing_policy import (
 from agent_crew.telemetry_response import response_log_telemetry
 from agent_crew.worktree_default_branch import remote_default_branch
 from agent_crew.union_tests import InvalidConstituentsError
+
+TASK_LIST_DEFAULT_LIMIT = 200
+TASK_LIST_MAX_LIMIT = 500
+TASK_LIST_CONTEXT_BYTES = 8192
+TASK_LIST_ROW_BYTES = 16 * 1024
+_TASK_LIST_CONTEXT_KEYS = (
+    "pr_number", "issue", "prev_task_id", "lineage_root_task_id",
+    "reviewed_sha", "head_sha", "cloud_shadow_session_id",
+    "implementer_agent", "agent_override", "repo", "agent",
+)
+
+
+def _list_json(value: object) -> bytes:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+
+
+def _task_list_context(task_id: str, context: dict) -> dict:
+    def fits(value: dict) -> bool:
+        return len(_list_json(value)) <= TASK_LIST_CONTEXT_BYTES
+
+    if fits(context):
+        return context
+    preview = {"_truncated": True, "_detail": f"/tasks/{quote(task_id, safe='')}"}
+    if not fits(preview):
+        preview.pop("_detail")
+    # An oversized poller value must not bypass the cap or crowd out later keys.
+    for key in _TASK_LIST_CONTEXT_KEYS:
+        if key in context and fits({**preview, key: context[key]}):
+            preview[key] = context[key]
+    return preview
+
+
+def _task_list_row(task: TaskRequest) -> bytes:
+    """Keep small previews intact. Omit largest fields first and name each omission."""
+    row = vars(task).copy()
+    row["context"] = _task_list_context(task.task_id, task.context)
+    encoded = _list_json(row)
+    if len(encoded) <= TASK_LIST_ROW_BYTES:
+        return encoded
+
+    row["_detail"] = f"/tasks/{quote(task.task_id, safe='')}"
+    row["_truncated_fields"] = []
+    empty = {"description": "", "summary": "", "findings": [], "error_info": None}
+    for key in sorted(empty, key=lambda k: len(_list_json(row[k])), reverse=True):
+        if row[key] == empty[key]:
+            continue
+        row[key] = empty[key]
+        row["_truncated_fields"].append(key)
+        encoded = _list_json(row)
+        if len(encoded) <= TASK_LIST_ROW_BYTES:
+            return encoded
+    # Never return a partial set of rows or silently clip an identity.
+    raise HTTPException(status_code=413, detail="Task identity exceeds list row budget")
+
 
 logger = logging.getLogger(__name__)
 _unclaimed_lock_notices: set[tuple[str, str, str]] = set()
@@ -246,8 +302,8 @@ def _coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
             message = (f"agent_crew coordinator notice: task={task_id} "
                        f"kind=malformed_stored_row field={quarantine_field}")
         elif lineage_end:
-            # C3: the generic envelope contains repo/branch/session values from
-            # task context. A lineage end has its own typed, allowlisted body.
+            # C3: lineage ends allow only typed fields, including the repo
+            # routing key; branch/session context stays out of this body.
             message = f"agent_crew coordinator notice: kind=lineage_end {safe_detail}"
         else:
             message = (f"agent_crew coordinator notice: task={task_id} kind={notice_kind} "
@@ -3037,17 +3093,21 @@ _LINEAGE_REASON_CODES = frozenset({
 
 
 def _lineage_end_detail(*, task_id, lineage_head, task_type, status,
-                        pr_number, issue, reason, provider_not_run: bool) -> str:
+                        pr_number, issue, reason, provider_not_run: bool, repo=None) -> str:
     """Render the sole allowlist of values permitted in a lineage-end notice."""
     def valid_id(value) -> str:
-        return value if isinstance(value, str) and _LINEAGE_TASK_ID_RE.fullmatch(value) else "invalid"
+        # An unsupported identity must not alias a real task named "invalid".
+        # Empty typed fields remain non-binding in the coordinator consumer.
+        return value if isinstance(value, str) and _LINEAGE_TASK_ID_RE.fullmatch(value) else ""
 
     pr = normalize_pr_number(pr_number)
+    repo = (repo if isinstance(repo, str)
+            and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) else "")
     issue_number = issue if isinstance(issue, int) and not isinstance(issue, bool) and issue > 0 else None
     reason_code = ("none" if reason in (None, "") else
                    reason if isinstance(reason, str) and reason in _LINEAGE_REASON_CODES
                    else "other")
-    return (f"task_id={valid_id(task_id)} lineage_head={valid_id(lineage_head)} "
+    return (f"task_id={valid_id(task_id)} repo={repo} lineage_head={valid_id(lineage_head)} "
             f"task_type={task_type if task_type in {'implement', 'review', 'test', 'discuss'} else 'invalid'} "
             f"status={status if status in {'completed', 'needs_human', 'failed', 'cancelled'} else 'invalid'} "
             f"pr_number={pr or ''} issue={issue_number or ''} "
@@ -3060,7 +3120,7 @@ def _lineage_end_task_detail(queue: TaskQueue, task, *, retry_kind=None) -> str:
     task_id = task.task_id
     ctx = task.context if isinstance(task.context, dict) else {}
     root = str(ctx.get("lineage_root_task_id") or task_id)
-    root_task = queue.get_task(root) if root != task_id else task
+    root_task = queue.get_eligible_task(root) if root != task_id else task
     if root == task_id:
         seen = {task_id}
         current = task
@@ -3068,7 +3128,7 @@ def _lineage_end_task_detail(queue: TaskQueue, task, *, retry_kind=None) -> str:
             parent_id = (current.context or {}).get("prev_task_id")
             if not isinstance(parent_id, str) or parent_id in seen:
                 break
-            parent = queue.get_task(parent_id)
+            parent = queue.get_eligible_task(parent_id)
             if parent is None:
                 root = parent_id
                 break
@@ -3089,6 +3149,7 @@ def _lineage_end_task_detail(queue: TaskQueue, task, *, retry_kind=None) -> str:
     return _lineage_end_detail(
         task_id=task_id, lineage_head=root, task_type=task.task_type,
         status=task.status, pr_number=task.pr_number or ctx.get("pr_number"),
+        repo=ctx.get("repo") or root_ctx.get("repo"),
         issue=issue, reason=("cascade_enqueue_failed" if retry_kind is not None
                             and retry_kind.startswith("lineage_end:cascade_enqueue_failed:")
                             else info.get("reason")), provider_not_run=provider_not_run)
@@ -3099,7 +3160,7 @@ def notify_lineage_end(queue: TaskQueue, task_id: str, *,
     """Notify once after the cascade has had its chance to create a successor."""
     if continuation:
         return
-    task = queue.get_task(task_id)
+    task = queue.get_task(task_id, compact=True)
     if task is None or task.status not in ("completed", "needs_human", "failed", "cancelled"):
         return
     # A retry or a previously inserted successor still continues the lineage.
@@ -3660,8 +3721,9 @@ def create_app(
                 while True:
                     try:
                         await asyncio.to_thread(_ranked_memory.ingest_vectors)
+                        # Publish coverage off the health request path each maintenance cycle.
                         # Recompute missing cache after restart through bounded staging.
-                        status = await asyncio.to_thread(_ranked_memory.vector_status)
+                        status = await asyncio.to_thread(_ranked_memory.refresh_vector_status)
                         if status.get('missing') or status['status'] == 'UNKNOWN_DIMENSION':
                             await asyncio.to_thread(_ranked_memory.backfill_vectors, limit=32)
                             await asyncio.to_thread(_ranked_memory.ingest_vectors)
@@ -3887,8 +3949,9 @@ def create_app(
         """#1000: chatgpt reviews wait on a GitHub thread, not a pane. Each
         row throttles its own reads to AGENT_CREW_CHATGPT_REVIEW_POLL_S."""
         _chatgpt_review.reconcile_chatgpt_reviews(
-            q(), submit_review_result_fn=lambda task_id, result: submit_result(
-                task_id, result, x_agent_crew_project=_server_identity()["project"]))
+            q(), submit_review_result_fn=lambda task_id, result, *, before_commit: submit_result(
+                task_id, result, x_agent_crew_project=_server_identity()["project"],
+                before_commit=before_commit))
 
     def _resume_codex_quota_holds() -> list[str]:
         """Release one probe, then its cohort only after successful completion."""
@@ -4767,7 +4830,7 @@ def create_app(
     def _notice_role_map_refusal() -> bool:
         if _ROLE_MAP_REFUSAL is None:
             return False
-        for pending in q().list_tasks():
+        for pending in q().list_tasks(status="pending"):
             if pending.status == "pending" and pending.task_type in TASK_TYPE_TO_ROLE:
                 coordinator_notice_once(q(), pending.task_id, "role_resolution_refused",
                                         f"reason={_ROLE_MAP_REFUSAL.reason}")
@@ -5002,7 +5065,10 @@ def create_app(
                     uncached_input_tokens=0, cache_write_tokens=0, cache_read_tokens=0,
                     output_tokens=0, reasoning_tokens=0,
                 ))
-        retry_on_sqlite_lock(q().patch_context, task.task_id, {"script_test": result.error_info["script_test"]})
+        # Results with a node map store the full record in the result transaction.
+        head = script_record.get("head")
+        if not isinstance(head, dict) or not isinstance(head.get("node_outcomes"), dict):
+            retry_on_sqlite_lock(q().patch_context, task.task_id, {"script_test": script_record})
         logger.info("script test: task=%s status=%s %s", task.task_id, result.status,
                     result.summary)
         if nonce:
@@ -7635,7 +7701,7 @@ def create_app(
         """Rebase the exact PR head a script test could not squash (#854)."""
         if os.getenv("AGENT_CREW_AUTO_REBASE_ON_CONFLICT", "1") == "0":
             return None
-        parent = q().get_task(test_task_id)
+        parent = q().get_task(test_task_id, compact=True)
         if parent is None or parent.task_type != "test":
             return None
         info = result.error_info if isinstance(result.error_info, dict) else {}
@@ -7655,7 +7721,7 @@ def create_app(
                 return None
             lineage.append((current, context))
             previous = context.get("prev_task_id")
-            current = q().get_task(previous) if isinstance(previous, str) and previous else None
+            current = q().get_task(previous, compact=True) if isinstance(previous, str) and previous else None
 
         def inherited(key: str):
             return next((ctx[key] for _, ctx in lineage if ctx.get(key) not in (None, "")), None)
@@ -8108,11 +8174,14 @@ def create_app(
         from agent_crew.conformance_gate import (_conformance_gate_allows_merge,
                                                  test_pass_for_head)
 
-        tasks_by_id = {task.task_id: task for task in q().list_tasks()}
-        review_task = tasks_by_id.get(review_task_id)
+        review_task = q().get_eligible_task(review_task_id)
+        tasks_by_id = _ancestor_tasks_by_id(q(), review_task, eligible_only=True)
         implement_task = (tasks_by_id.get(_lineage_root_task_id(tasks_by_id, review_task))
                           if review_task else None)
-        if not implement_task or implement_task.task_type != "implement":
+        # A nonempty predecessor at the stopping point means a missing,
+        # quarantined or cyclic edge, even if the last visible task is a fix.
+        if (not implement_task or implement_task.task_type != "implement"
+                or implement_task.context.get("prev_task_id")):
             reason = f"conformance gate lineage unresolved for review {review_task_id}"
             fail(reason)
             logger.warning("_auto_merge_pr: PR #%s %s", pr_number, reason)
@@ -8452,7 +8521,7 @@ def create_app(
             "hybrid_memory": {"available": _ranked_memory is not None,
                               "startup_fallback_count": _ranked_startup_fallback_count,
                               **ranked_health(_ranked_memory),
-                              **({"vectors": _ranked_memory.vector_status()} if _ranked_memory else {})},
+                              **({"vectors": _ranked_memory.cached_vector_status()} if _ranked_memory else {})},
             "dispatcher_tick_age_s": (
                 max(0.0, time.monotonic() - app.state.dispatcher_last_tick_monotonic)
                 if app.state.dispatcher_last_tick_monotonic is not None else None
@@ -8970,8 +9039,20 @@ def create_app(
     @app.get("/tasks")
     def list_tasks(status: str = "", limit: Optional[int] = Query(default=None, ge=1),
                    x_agent_crew_project: Optional[str] = Header(default=None)):
+        """Return the newest 200 tasks by default, in queue display order.
+
+        Use ?status=... without a limit for all matching rows, including old ones.
+        Explicit limits are capped at 500. For contexts over 8 KiB, follow
+        context._detail to GET /tasks/{task_id} for the full task. Rows over
+        16 KiB name omitted preview fields in _truncated_fields and link to _detail.
+        """
         _require_project_identity(x_agent_crew_project)
-        return q().list_tasks(status=status, limit=limit)
+        if limit is not None:
+            limit = min(limit, TASK_LIST_MAX_LIMIT)
+        elif not status:
+            limit = TASK_LIST_DEFAULT_LIMIT
+        rows = q().list_task_views(_task_list_row, status=status, limit=limit)
+        return Response(b"[" + b",".join(rows) + b"]", media_type="application/json")
 
     def _dispatcher_lease_view() -> tuple[Optional[set], Optional[set]]:
         """dispatcher 가 지금 들고 있는 (task_id lease, worker slot) 을 돌려준다.
@@ -9083,7 +9164,8 @@ def create_app(
 
     def submit_result(task_id: str, result: TaskResult,
                       x_agent_crew_project: Optional[str] = None, *,
-                      _worker_entry: bool = False):
+                      _worker_entry: bool = False,
+                      before_commit: Optional[ResultBeforeCommit] = None):
         """Accept active results; keep rejected late payloads as exec events.
 
         System-ended rows return HTTP 409. A late original whose fallback
@@ -9093,9 +9175,9 @@ def create_app(
         logger.info(f"POST /tasks/{task_id}/result: status={result.status}")
         # Capture context before marking done — we need the agent name for
         # discuss-task follow-up pushes.
-        ctx = q().get_task_context(task_id)
+        _task = q().get_task(task_id, compact=True)
+        ctx = _task.context if _task else {}
         _artifact_held = None
-        _task = q().get_task(task_id)
         _provider_error = result.error_info if isinstance(result.error_info, dict) else {}
         if (_task is not None and _task.task_type == "test" and result.status == "failed"
                 and (_provider_error.get("reason") in {"config_error", "provider_test_not_run"}
@@ -9222,7 +9304,7 @@ def create_app(
         # #265: worker-reported failures can still be revised by that worker.
         # Queue admission now refuses a timeout, cancel or dispatcher failure
         # under the write lock, so those statuses never reach revision logging.
-        _prior = q().get_task(task_id)
+        _prior = q().get_task(task_id, compact=True)
         _prior = _prior.status if _prior is not None else ""
         _adopted_fallback_id = None
         if (_task is not None and _task.task_type == "implement"
@@ -9253,6 +9335,8 @@ def create_app(
                 q().submit_result, task_id, result, nonce=_nonce,
                 presenter=_presenter,
                 worker_entry=_worker_entry,
+                before_commit=(before_commit if result.status == "completed"
+                               and not _pr_mismatch and _artifact_held is None else None),
                 # This one held result is an invitation
                 # to correct the same execution's refs.
                 # Keep its RUNNING receipt so P2 can
@@ -9388,7 +9472,7 @@ def create_app(
                 # task is terminal, so nothing is in flight. References and
                 # metadata only; no prompt or source content is stored.
                 try:
-                    _ep_ctx = q().get_task_context(task_id) or {}
+                    _ep_ctx = q().get_task_context(task_id, compact=True) or {}
                     _cpack.append_episode(
                         os.path.join(os.path.dirname(db_path), "episodes.jsonl"),
                         _cpack.build_episode(
@@ -9754,7 +9838,7 @@ def create_app(
             if not claim:
                 continue                                 # 다른 executor 처리중 or 이미 applied
             try:
-                task = q().get_task(parent)
+                task = q().get_task(parent, compact=True)
                 ctx = (task.context if task is not None
                        and isinstance(task.context, dict) else {})
                 owed = (ctx.get("suppressed_merge")

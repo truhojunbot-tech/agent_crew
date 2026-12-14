@@ -128,6 +128,7 @@ class DecisionRev:
     scope_capability_id: Optional[str] = None
     scope_work_class: Optional[str] = None
     scope_repo: Optional[str] = None
+    authority_kind: Optional[str] = None  # Signed snapshot only, never caller provenance.
 
 
 @dataclass(frozen=True)

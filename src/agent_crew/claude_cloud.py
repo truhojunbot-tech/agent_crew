@@ -310,7 +310,7 @@ def _cloud_cost_overlaps(queue: TaskQueue, task_id: str, started: float,
     """Global credit cannot be split between intersecting cloud intervals."""
     overlaps = []
     settle_seconds = cloud_cost_settle_seconds()
-    for other in queue.list_tasks():
+    for other in queue.list_tasks_with_context_key_prefix("cloud_"):
         context = other.context if isinstance(other.context, dict) else {}
         for is_shadow, prefix in ((False, "cloud_"), (True, "cloud_shadow_")):
             if other.task_id == task_id and is_shadow == shadow:
@@ -344,7 +344,7 @@ def _cloud_cost_status(before: object, after: object, overlaps: list[str], *,
 
 
 def _record_reconciled_cloud_cost(queue: TaskQueue, task: TaskRequest) -> None:
-    context = queue.get_task_context(task.task_id)
+    context = queue.get_task_context(task.task_id, compact=True)
     if context.get("cloud_cost_finalized_at"):
         return
     before = context.get("cloud_credit_used_before")
@@ -379,7 +379,7 @@ def _record_reconciled_cloud_cost(queue: TaskQueue, task: TaskRequest) -> None:
 
 
 def _record_shadow_review_cost(queue: TaskQueue, task_id: str) -> None:
-    context = queue.get_task_context(task_id)
+    context = queue.get_task_context(task_id, compact=True)
     if context.get("cloud_shadow_cost_finalized_at"):
         return
     before = context.get("cloud_shadow_credit_used_before")
@@ -422,7 +422,7 @@ def _record_shadow_review_cost(queue: TaskQueue, task_id: str) -> None:
 
 def record_terminal_cloud_cost(queue: TaskQueue, task_id: str) -> None:
     """Close a cloud credit interval after any terminal write."""
-    task = queue.get_task(task_id)
+    task = queue.get_task(task_id, compact=True)
     attribution = queue.get_attribution(task_id)
     if (task is not None and task.status in {"completed", "failed", "cancelled",
                                              "timed_out", "needs_human"}
@@ -697,10 +697,8 @@ def _resolve_resume_session_id(queue: TaskQueue, task: TaskRequest) -> Optional[
     if not isinstance(prev, str) or not prev:
         return None
     try:
-        from agent_crew.pipeline import _lineage_root_task_id
-        tasks_by_id = {t.task_id: t for t in queue.list_tasks()}
-        if task.task_id not in tasks_by_id:
-            tasks_by_id[task.task_id] = task
+        from agent_crew.pipeline import _ancestor_tasks_by_id, _lineage_root_task_id
+        tasks_by_id = _ancestor_tasks_by_id(queue, task)
         root_id = _lineage_root_task_id(tasks_by_id, task)
     except Exception:
         logger.exception("claude_cloud: lineage lookup failed for %s", task.task_id)
@@ -940,7 +938,7 @@ def _fail_closed_dispatch(queue: TaskQueue, task: TaskRequest, task_type: str,
     gets a chance to reroute it — never a new fallback policy (acceptance
     test 8)."""
     logger.warning("claude_cloud: dispatch failed closed for %s — %s", task.task_id, reason)
-    context = queue.get_task_context(task.task_id)
+    context = queue.get_task_context(task.task_id, compact=True)
     ended = time.time()
     retryable = retryable and failure_kind in {FailureKind.TRANSIENT.value, FailureKind.TIMEOUT.value}
     queue.patch_context(task.task_id, {"cloud_ended_at": ended,
@@ -1410,7 +1408,7 @@ def dispatch_cloud_for_role(
             return CloudDispatchOutcome(False, task_id=task.task_id, skipped_reason="record_dispatch_locked")
         return _fail_closed_dispatch(queue, task, task_type, f"dispatch_record_failed: {exc}",
                                      failure_kind=FailureKind.AGENT_FAILED.value)
-    if prior_pr_head and queue.get_task_context(task.task_id).get(
+    if prior_pr_head and queue.get_task_context(task.task_id, compact=True).get(
             "cloud_pr_head_at_launch") != prior_pr_head:
         logger.warning("claude_cloud: launch head was not persisted for %s; leaving pending",
                        task.task_id)
@@ -1592,10 +1590,10 @@ def launch_shadow_review(queue: TaskQueue, task: TaskRequest, *, run_fn: Optiona
     """Launch a comparison review without claiming or completing the local task."""
     if not cloud_shadow_enabled() or task.task_type != "review":
         return False
-    current = queue.get_task_context(task.task_id)
+    current = queue.get_task_context(task.task_id, compact=True)
     if current.get("cloud_shadow_launch_reserved_at") or current.get("cloud_shadow_session_id"):
         return _log_shadow_skip(task, "already_reserved")
-    shadow_active = sum(1 for row in queue.list_tasks()
+    shadow_active = sum(1 for row in queue.list_tasks_with_context_key_prefix("cloud_shadow_")
                         if (row.context or {}).get("cloud_shadow_session_id")
                         and not (row.context or {}).get("cloud_shadow_ended_at"))
     if shadow_active + queue.count_in_progress_by_dispatch_channel(DISPATCH_CHANNEL) >= cloud_max_concurrency():
@@ -1695,7 +1693,7 @@ def reconcile_shadow_reviews(queue: TaskQueue, *, pr_comments_fn=None) -> None:
             _record_shadow_review_cost(queue, task.task_id)
         if not context.get("cloud_shadow_session_id"):
             continue
-        result = queue.get_result(task.task_id)
+        result = queue.get_result(task.task_id, compact=True)
         if result and result.verdict and not context.get("cloud_shadow_local_verdict"):
             queue.patch_context(task.task_id, {"cloud_shadow_local_verdict": result.verdict})
         if context.get("cloud_shadow_ended_at"):
