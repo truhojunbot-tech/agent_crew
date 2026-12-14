@@ -22,9 +22,21 @@ def queue(tmp_db, monkeypatch):
     return TaskQueue(tmp_db)
 
 
+def _shared_parent(queue):
+    queue.enqueue(TaskRequest("impl-706", "implement", "implement", branch=BRANCH,
+                              project="agent_crew", context={"risk_tier": 2}))
+    queue.submit_result("impl-706", TaskResult("impl-706", "completed", "done", pr_number=706))
+    return {"prev_task_id": "impl-706", "pr_number": 706}
+
+
+def _successors(queue, kind):
+    return [task for task in queue.list_tasks()
+            if task.task_type == kind and task.task_id != "impl-706"]
+
+
 def _paired_reviews(queue, *, survivor_branch="main", survivor_pipeline=False,
                     block=True, survivor_round=None, blocked_round=None):
-    shared = {"prev_task_id": "impl-706", "pr_number": 706}
+    shared = _shared_parent(queue)
     survivor_context = {**shared, "coordinator_managed": not survivor_pipeline,
                         "risk_tier": 1}
     if survivor_round is not None:
@@ -165,7 +177,7 @@ def test_two_pipeline_reviews_do_not_double_cascade(queue):
     first = auto_enqueue_fix(queue, "review-survivor", **kwargs)
     assert first is not None
     assert auto_enqueue_fix(queue, "review-survivor", **kwargs) is None
-    assert len([task for task in queue.list_tasks() if task.task_type == "implement"]) == 1
+    assert len(_successors(queue, "implement")) == 1
 
 
 def test_survivor_keeps_later_fix_round_and_higher_tier(queue):
@@ -176,7 +188,7 @@ def test_survivor_keeps_later_fix_round_and_higher_tier(queue):
 
 
 def test_second_suppressed_review_cannot_replace_first_handoff(queue):
-    shared = {"prev_task_id": "impl-706", "pr_number": 706}
+    shared = _shared_parent(queue)
     queue.enqueue(TaskRequest(task_id="review-survivor", task_type="review",
                               description="review", branch="main", project="agent_crew",
                               context=shared))
@@ -203,7 +215,7 @@ def test_second_suppressed_review_cannot_replace_first_handoff(queue):
     assert queue.get_task_context("review-survivor")["duplicate_review_lineage_from"] == first.task_id
     assert queue.get_task_context("review-survivor")["fix_round"] == 0
     assert auto_enqueue_fix(queue, "review-survivor", **kwargs) is None
-    assert len([task for task in queue.list_tasks() if task.task_type == "implement"]) == 1
+    assert len(_successors(queue, "implement")) == 1
 
 
 @pytest.mark.parametrize("verdict,successor_type", [
@@ -235,7 +247,7 @@ def test_survivor_http_result_runs_one_existing_cascade(
         second = client.post("/tasks/review-survivor/result", json=payload, headers=headers)
         assert second.status_code == 200, second.text
 
-    successors = [task for task in queue.list_tasks() if task.task_type == successor_type]
+    successors = _successors(queue, successor_type)
     assert len(successors) == 1
     assert successors[0].branch == BRANCH
     assert successors[0].context["prev_task_id"] == "review-survivor"
@@ -256,6 +268,6 @@ def test_completed_survivor_is_cascaded_when_duplicate_is_blocked(
     with TestClient(app):
         assert not app.state.record_prepared_base(blocked, "reviewer", HEAD, "test")
         assert not app.state.record_prepared_base(blocked, "reviewer", HEAD, "test")
-    fixes = [task for task in queue.list_tasks() if task.task_type == "implement"]
+    fixes = _successors(queue, "implement")
     assert len(fixes) == 1
     assert fixes[0].branch == BRANCH

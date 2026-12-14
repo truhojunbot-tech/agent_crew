@@ -14,7 +14,7 @@ import re
 import time
 
 from agent_crew.risk_tier import risk_declaration
-from agent_crew.role_mapping import provider_family
+from agent_crew.role_mapping import PANE_PROVIDERS, provider_family
 
 
 class LineageHumanGateError(Exception):
@@ -272,8 +272,6 @@ _RCA_CATEGORIES = frozenset({
 })
 _RCA_TEXT_FIELDS = ("observed", "expected", "root_cause", "corrective_strategy",
                     "evidence_ref", "acceptance")
-#: Provider families a per-task model escalation may name (#1216).
-_ESCALATION_FAMILIES = ("claude", "codex", "gemini")
 #: A GitHub comment / review reference: bare `c123`, `issuecomment-123`, or a
 #: URL ending in one of the comment anchors GitHub emits.
 _COMMENT_REF_RE = re.compile(
@@ -362,7 +360,7 @@ def model_escalation_refusal(context, rca):
                    for key, model in escalation.items())):
         return "invalid_model_escalation:shape"
     for family in escalation:
-        if family not in _ESCALATION_FAMILIES:
+        if family not in PANE_PROVIDERS:
             return f"invalid_model_escalation:provider:{family}"
     if not isinstance(rca, dict) or failure_rca_refusal(rca):
         return "invalid_model_escalation:rca_required"
