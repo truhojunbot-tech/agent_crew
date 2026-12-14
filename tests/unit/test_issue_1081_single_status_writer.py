@@ -105,6 +105,7 @@ DYNAMIC_ALLOWLIST = {
     ("queue.py", "count_pool_grant_uses"): (1, "SELECT from class attribute _POOL_GRANT_USES_SQL"),
     ("queue.py", "record_pool_grant_use"): (1, "SELECT from class attribute _POOL_GRANT_USES_SQL"),
     ("queue.py", "dequeue"): (5, "SELECT * FROM tasks claim queries with f-string filters"),
+    ("queue.py", "_task_rows"): (1, "SELECT task projection with constant filters and bound values"),
     ("queue.py", "get_exec_state"): (1, "SELECT on tasks, columns from EXEC_STATE_COLUMNS"),
     ("queue.py", "reroute_stale_provider_bindings"): (1, "SELECT on tasks with held-type NOT IN"),
     ("queue.py", "standing_request_changes_review"): (2, "SELECTs on tasks, ORDER BY _VERDICT_AT_SQL"),
@@ -784,7 +785,7 @@ def test_every_dynamic_allowlist_entry_has_a_reason_and_exact_count(schema):
     assert {w: len(locs) for w, locs in dynamic.items()} == {
         w: n for w, (n, _) in DYNAMIC_ALLOWLIST.items()}
     assert all(why.strip() for _, why in DYNAMIC_ALLOWLIST.values())
-    assert sum(n for n, _ in DYNAMIC_ALLOWLIST.values()) == 44
+    assert sum(n for n, _ in DYNAMIC_ALLOWLIST.values()) == 45
 
 
 

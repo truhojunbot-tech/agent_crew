@@ -75,6 +75,7 @@ from agent_crew.pipeline import (
     verify_task_artifact,
     resume_tier3_gate as _resume_tier3_gate,
     review_publication_decision,
+    _ancestor_tasks_by_id,
     _lineage_root_task_id,
     fix_task_id,
     stale_review_task_id,
@@ -3119,7 +3120,7 @@ def _lineage_end_task_detail(queue: TaskQueue, task, *, retry_kind=None) -> str:
     task_id = task.task_id
     ctx = task.context if isinstance(task.context, dict) else {}
     root = str(ctx.get("lineage_root_task_id") or task_id)
-    root_task = queue.get_task(root) if root != task_id else task
+    root_task = queue.get_eligible_task(root) if root != task_id else task
     if root == task_id:
         seen = {task_id}
         current = task
@@ -3127,7 +3128,7 @@ def _lineage_end_task_detail(queue: TaskQueue, task, *, retry_kind=None) -> str:
             parent_id = (current.context or {}).get("prev_task_id")
             if not isinstance(parent_id, str) or parent_id in seen:
                 break
-            parent = queue.get_task(parent_id)
+            parent = queue.get_eligible_task(parent_id)
             if parent is None:
                 root = parent_id
                 break
@@ -3159,7 +3160,7 @@ def notify_lineage_end(queue: TaskQueue, task_id: str, *,
     """Notify once after the cascade has had its chance to create a successor."""
     if continuation:
         return
-    task = queue.get_task(task_id)
+    task = queue.get_task(task_id, compact=True)
     if task is None or task.status not in ("completed", "needs_human", "failed", "cancelled"):
         return
     # A retry or a previously inserted successor still continues the lineage.
@@ -4829,7 +4830,7 @@ def create_app(
     def _notice_role_map_refusal() -> bool:
         if _ROLE_MAP_REFUSAL is None:
             return False
-        for pending in q().list_tasks():
+        for pending in q().list_tasks(status="pending"):
             if pending.status == "pending" and pending.task_type in TASK_TYPE_TO_ROLE:
                 coordinator_notice_once(q(), pending.task_id, "role_resolution_refused",
                                         f"reason={_ROLE_MAP_REFUSAL.reason}")
@@ -5064,7 +5065,10 @@ def create_app(
                     uncached_input_tokens=0, cache_write_tokens=0, cache_read_tokens=0,
                     output_tokens=0, reasoning_tokens=0,
                 ))
-        retry_on_sqlite_lock(q().patch_context, task.task_id, {"script_test": result.error_info["script_test"]})
+        # Results with a node map store the full record in the result transaction.
+        head = script_record.get("head")
+        if not isinstance(head, dict) or not isinstance(head.get("node_outcomes"), dict):
+            retry_on_sqlite_lock(q().patch_context, task.task_id, {"script_test": script_record})
         logger.info("script test: task=%s status=%s %s", task.task_id, result.status,
                     result.summary)
         if nonce:
@@ -7697,7 +7701,7 @@ def create_app(
         """Rebase the exact PR head a script test could not squash (#854)."""
         if os.getenv("AGENT_CREW_AUTO_REBASE_ON_CONFLICT", "1") == "0":
             return None
-        parent = q().get_task(test_task_id)
+        parent = q().get_task(test_task_id, compact=True)
         if parent is None or parent.task_type != "test":
             return None
         info = result.error_info if isinstance(result.error_info, dict) else {}
@@ -7717,7 +7721,7 @@ def create_app(
                 return None
             lineage.append((current, context))
             previous = context.get("prev_task_id")
-            current = q().get_task(previous) if isinstance(previous, str) and previous else None
+            current = q().get_task(previous, compact=True) if isinstance(previous, str) and previous else None
 
         def inherited(key: str):
             return next((ctx[key] for _, ctx in lineage if ctx.get(key) not in (None, "")), None)
@@ -8170,11 +8174,14 @@ def create_app(
         from agent_crew.conformance_gate import (_conformance_gate_allows_merge,
                                                  test_pass_for_head)
 
-        tasks_by_id = {task.task_id: task for task in q().list_tasks()}
-        review_task = tasks_by_id.get(review_task_id)
+        review_task = q().get_eligible_task(review_task_id)
+        tasks_by_id = _ancestor_tasks_by_id(q(), review_task, eligible_only=True)
         implement_task = (tasks_by_id.get(_lineage_root_task_id(tasks_by_id, review_task))
                           if review_task else None)
-        if not implement_task or implement_task.task_type != "implement":
+        # A nonempty predecessor at the stopping point means a missing,
+        # quarantined or cyclic edge, even if the last visible task is a fix.
+        if (not implement_task or implement_task.task_type != "implement"
+                or implement_task.context.get("prev_task_id")):
             reason = f"conformance gate lineage unresolved for review {review_task_id}"
             fail(reason)
             logger.warning("_auto_merge_pr: PR #%s %s", pr_number, reason)
@@ -9168,9 +9175,9 @@ def create_app(
         logger.info(f"POST /tasks/{task_id}/result: status={result.status}")
         # Capture context before marking done — we need the agent name for
         # discuss-task follow-up pushes.
-        ctx = q().get_task_context(task_id)
+        _task = q().get_task(task_id, compact=True)
+        ctx = _task.context if _task else {}
         _artifact_held = None
-        _task = q().get_task(task_id)
         _provider_error = result.error_info if isinstance(result.error_info, dict) else {}
         if (_task is not None and _task.task_type == "test" and result.status == "failed"
                 and (_provider_error.get("reason") in {"config_error", "provider_test_not_run"}
@@ -9297,7 +9304,7 @@ def create_app(
         # #265: worker-reported failures can still be revised by that worker.
         # Queue admission now refuses a timeout, cancel or dispatcher failure
         # under the write lock, so those statuses never reach revision logging.
-        _prior = q().get_task(task_id)
+        _prior = q().get_task(task_id, compact=True)
         _prior = _prior.status if _prior is not None else ""
         _adopted_fallback_id = None
         if (_task is not None and _task.task_type == "implement"
@@ -9465,7 +9472,7 @@ def create_app(
                 # task is terminal, so nothing is in flight. References and
                 # metadata only; no prompt or source content is stored.
                 try:
-                    _ep_ctx = q().get_task_context(task_id) or {}
+                    _ep_ctx = q().get_task_context(task_id, compact=True) or {}
                     _cpack.append_episode(
                         os.path.join(os.path.dirname(db_path), "episodes.jsonl"),
                         _cpack.build_episode(
@@ -9831,7 +9838,7 @@ def create_app(
             if not claim:
                 continue                                 # 다른 executor 처리중 or 이미 applied
             try:
-                task = q().get_task(parent)
+                task = q().get_task(parent, compact=True)
                 ctx = (task.context if task is not None
                        and isinstance(task.context, dict) else {})
                 owed = (ctx.get("suppressed_merge")
