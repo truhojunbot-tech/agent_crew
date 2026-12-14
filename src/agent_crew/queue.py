@@ -16,7 +16,7 @@ import time
 import uuid
 from dataclasses import dataclass, field as dataclass_field, replace
 from datetime import datetime, timezone
-from typing import Callable, List, Mapping, Optional, Sequence
+from typing import Callable, List, Mapping, Optional, Sequence, TypeVar
 
 from agent_crew.anomaly import _extract_repo_from_url, auto_detect_expected_repos
 from agent_crew.cea import adapters as _cea_adapters
@@ -1581,6 +1581,9 @@ class _AdmissionSnapshot:
     def unchanged(self, conn) -> bool:
         return (self.data_version is not None
                 and conn.execute("PRAGMA data_version").fetchone()[0] == self.data_version)
+
+
+_TaskView = TypeVar('_TaskView')
 
 
 class TaskQueue:
@@ -3241,6 +3244,17 @@ class TaskQueue:
             self._cea_engine_cache[key] = cached
         return cached
 
+    def _design_request(self, task, context, scope):
+        extra = (context or {}).get("technical_extra_round")
+        if (task.task_type != "implement" or not isinstance(extra, dict)
+                or "design_reconciliation" not in extra):
+            return False
+        config = self.cea_config(scope)
+        if config.endpoint or config.broker_socket:
+            from agent_crew.lineage_human_gate import LineageHumanGateError
+            raise LineageHumanGateError(task.task_id, "design_authority:unverified")
+        return True
+
     def authorize_task(self, task: TaskRequest, *, context: Optional[dict] = None,
                        provenance: "_CeaProvenance" = _CeaProvenance.DIRECT,
                        retry: bool = False):
@@ -3264,6 +3278,7 @@ class TaskQueue:
         # it with. A task with no project resolves the process-wide mode and is
         # refused PROJECT_REQUIRED by the engine — a BLOCK receipt, not a raise.
         scope = self._admission_project(task)
+        self._design_request(task, task.context if context is None else context, scope)
         engine = self.cea_engine(scope)
         caller = _cea_in_process_caller(provenance)
         intent = intent_for_task(task, context=context, queue_identity=scope)
@@ -3274,6 +3289,25 @@ class TaskQueue:
         finally:
             conn.close()
         return auth
+
+    def _design_snapshot(self, task, context, scope):
+        """Read current producer authority under the admission lock, even in CEA OFF."""
+        from agent_crew.cea.input_providers.snapshot import CanonicalPolicySnapshotReader
+        from agent_crew.cea.providers import SignatureStatus
+
+        reader = self._cea_providers.get("snapshots")
+        if (not isinstance(reader, CanonicalPolicySnapshotReader)
+                or getattr(reader.verifier, "algorithm", None) != "ed25519"):
+            return None
+        intent = intent_for_task(task, context=context, queue_identity=scope)
+        try:
+            policy = reader.current(intent)
+        except Exception:
+            return None
+        if (policy.available and not policy.rollback_status
+                and policy.signature is SignatureStatus.VALID):
+            return policy
+        return None
 
     def _stop_state_readonly(self, conn) -> Optional[str]:
         """:meth:`_runtime_state_in_txn` when answering it writes nothing.
@@ -3453,20 +3487,21 @@ class TaskQueue:
                            and receipt.get("decision") in ("ALLOW", "REVIEW")
                            and reuse.get("approver_identity_verified") is True
                            and bool(reuse.get("approved_by")))
-        verified_owner = False
-        if enqueue_config.recording or owner_candidate:
+        design = self._design_request(task, context, scope)
+        verified = False
+        if enqueue_config.recording or (owner_candidate and not design):
             current = _cea_callsites.current_inputs(engine, receipt)
             gate = _cea_callsites.gate_enqueue(
                 receipt, task_id=task.task_id, current=current,
                 config=enqueue_config)
             # Reuse the single ENQUEUE validation for owner proof. A JSON
             # assertion or an unenforced refusal never supplies this override.
-            verified_owner = (owner_candidate
-                              and current.signature_verification is True
-                              and gate.outcome is _CeaOutcome.PROCEED)
+            verified = (current.signature_verification is True
+                        and gate.outcome is _CeaOutcome.PROCEED
+                        and receipt.get("decision") in ("ALLOW", "REVIEW"))
+        verified_owner = owner_candidate and verified and not design
         if not enqueue_config.recording:
-            # Off-mode admission records no verdict. Only an owner-reuse
-            # candidate above requires validation for the lineage override.
+            # Off-mode records no verdict. Never use gate_off as authority.
             gate = _cea_callsites.gate_off(_cea_validator.ValidationPoint.ENQUEUE, receipt)
         reason = receipt.get("reason")
         if (not gate.proceed and isinstance(reason, dict)
@@ -3558,7 +3593,8 @@ class TaskQueue:
                     conn.commit()
                     raise LineageSiblingActiveError(survivor)
                 if grant is not None:
-                    record_lineage_extra_round(conn, grant)
+                    policy = self._design_snapshot(task, context, scope) if design else None
+                    record_lineage_extra_round(conn, grant, verified_snapshot=policy)
             admit_at = time.time()
             reservation_ttl = self.review_reservation_ttl()
             expired_reservations: list = []
@@ -9362,35 +9398,49 @@ class TaskQueue:
             conn.close()
 
     def list_tasks(self, status: str = "", limit: Optional[int] = None) -> List[TaskRequest]:
+        return self.list_task_views(lambda task: task, status=status, limit=limit)
+
+    def list_task_views(
+        self, project_row: Callable[[TaskRequest], _TaskView], *,
+        status: str = "", limit: Optional[int] = None,
+    ) -> List[_TaskView]:
+        """Select newest rows first, then sort only projected values for display."""
         if limit is not None and limit < 1:
             raise ValueError("limit must be positive")
         conn = self._connect()
         try:
-            if limit is not None and status:
-                rows = conn.execute(
-                    "SELECT * FROM (SELECT * FROM tasks WHERE status = ? AND quarantine_field='' "
-                    "ORDER BY rowid DESC LIMIT ?) "
-                    "ORDER BY priority ASC, created_at ASC",
+            # Constant SQL per branch: the #1081 guard treats non-literal
+            # execute() SQL as a possible tasks.status writer.
+            if status and limit is not None:
+                cursor = conn.execute(
+                    "SELECT * FROM tasks WHERE quarantine_field='' AND status = ? "
+                    "ORDER BY rowid DESC LIMIT ?",
                     (status, limit),
-                ).fetchall()
-            elif limit is not None:
-                rows = conn.execute(
-                    "SELECT * FROM (SELECT * FROM tasks WHERE quarantine_field='' ORDER BY rowid DESC LIMIT ?) "
-                    "ORDER BY priority ASC, created_at ASC",
-                    (limit,),
-                ).fetchall()
+                )
             elif status:
-                rows = conn.execute(
-                    "SELECT * FROM tasks WHERE status = ? AND quarantine_field='' ORDER BY priority ASC, created_at ASC",
+                cursor = conn.execute(
+                    "SELECT * FROM tasks WHERE quarantine_field='' AND status = ?",
                     (status,),
-                ).fetchall()
+                )
+            elif limit is not None:
+                cursor = conn.execute(
+                    "SELECT * FROM tasks WHERE quarantine_field='' "
+                    "ORDER BY rowid DESC LIMIT ?",
+                    (limit,),
+                )
             else:
-                rows = conn.execute(
-                    "SELECT * FROM tasks WHERE quarantine_field='' ORDER BY priority ASC, created_at ASC"
-                ).fetchall()
-            return [self._task_from_row(r) for r in rows]
+                cursor = conn.execute(
+                    "SELECT * FROM tasks WHERE quarantine_field=''"
+                )
+            # Sorting SELECT * in SQLite spools the full payload before projection.
+            rows = [
+                (row["priority"], row["created_at"], project_row(self._task_from_row(row)))
+                for row in cursor
+            ]
         finally:
             conn.close()
+        rows.sort(key=lambda item: item[:2])
+        return [item[2] for item in rows]
 
     def list_tasks_for_lineage(self, root_task_id: str) -> List[TaskRequest]:
         """Read a lineage without decoding unrelated historical task rows."""

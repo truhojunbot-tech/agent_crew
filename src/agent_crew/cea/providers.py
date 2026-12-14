@@ -69,6 +69,7 @@ class PolicySnapshotRef:
     """J8 — the snapshot's gate predicates. A gate exists only if a record here says so;
     a self-asserted flag on the request is never an input."""
     rollback_status: Optional[str] = None
+    expired_in_scope: tuple[str, ...] = ()  # diagnostics only, never authority
 
 
 @runtime_checkable
