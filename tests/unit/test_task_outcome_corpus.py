@@ -106,3 +106,77 @@ def test_live_review_capture_refreshes_after_merge(tmp_path, monkeypatch):
     assert len(history) == 2
     assert json.loads(history[0][0])["merge_state"] == ""
     assert history[0][1] is not None
+
+
+def test_repo_scoped_lineage_and_backfill(tmp_path, monkeypatch):
+    monkeypatch.delenv("AGENT_CREW_MEMORY_PROJECTS_JSON", raising=False)
+    tasks = tmp_path / "tasks.db"
+    task_db_at(tasks)
+    memory = SQLiteMemoryStorage(str(tmp_path / "memory.db"))
+    with sqlite3.connect(tasks) as db:
+        for task, project, repo, parent in [
+            ("impl-root", "quota", "quota-core", ""),
+            ("review-core", "quota", "quota-core", "impl-root"),
+            ("review-ops", "quota", "quota-ops", "impl-root"),
+            ("review-unknown", "quota", "", "impl-root"),
+            ("review-athena", "athena", "athena", ""),
+        ]:
+            context = {"repo": repo, "prev_task_id": parent}
+            if task == "impl-root":
+                context["issue"] = 64
+            db.execute("INSERT INTO tasks(task_id,task_type,context,status,project,summary,pr_number) "
+                       "VALUES (?,?,?,?,?,?,?)", (task, task.split("-")[0], json.dumps(context),
+                       "completed", project, "lineageprobe 한글", 7))
+    assert backfill_task_outcomes(memory, [str(tasks)]) == 3
+    assert backfill_task_outcomes(memory, [str(tasks)]) == 0
+    for project, task, issue in [("quota-core", "review-core", "64"),
+                                 ("quota-ops", "review-ops", ""),
+                                 ("athena", "review-athena", "")]:
+        result = memory.retrieve_layer_ranked(MemoryScope(project=project), "episodic",
+                                              "lineageprobe", 5, 8192)
+        assert result["status"] == "AVAILABLE"
+        row, = result["rows"]
+        assert row.value["task_id"] == task
+        assert row.value["issue"] == issue
+        assert "lineageprobe 한글" in row.value["text"]
+
+
+def test_eval_ref_normalization_and_active_head(tmp_path):
+    from agent_crew.memory_runtime import MemoryRecord
+    memory = SQLiteMemoryStorage(str(tmp_path / "memory.db"))
+    memory.put_many_shadow([MemoryRecord("episodic", "task_outcome:quota-core:review-1",
+        {"kind": "task_outcome", "project": "quota-core", "pr_number": 7},
+        MemoryScope(project="quota-core"))])
+    path = tmp_path / "eval.json"
+    path.write_text(json.dumps({"task_cases": [
+        {"case_id": ref, "project": "quota", "repo": "org/quota-core",
+         "expected": [{"source_kind": "issue_or_pr", "ref": ref}]}
+        for ref in ["PR #7 merged", "quota_core PR #7", "quota-ops PR #7", "other PR #7",
+                    "https://github.com/org/quota-core/pull/7"]]}))
+    assert count_available_refs(memory.path, str(path))[:2] == (3, 5)
+    with sqlite3.connect(memory.path) as db:
+        memory._ensure_revision_columns(db)
+        db.execute("UPDATE adr001_memory SET invalidated_at=1")
+    assert count_available_refs(memory.path, str(path))[:2] == (0, 5)
+
+
+def test_ranked_outcome_audit_separates_missing_query_and_miss(tmp_path):
+    from agent_crew.memory_runtime import MemoryRecord
+    from scripts.backfill_task_outcomes import ranked_outcome_audit
+    memory = SQLiteMemoryStorage(str(tmp_path / "memory.db"))
+    memory.put_many_shadow([MemoryRecord("episodic", "task_outcome:agent_crew:review-a",
+        {"kind": "task_outcome", "project": "agent_crew", "pr_number": 7, "text": "testprobe"},
+        MemoryScope(project="agent_crew"))])
+    path = tmp_path / "eval.json"
+    path.write_text(json.dumps({"task_cases": [
+        {"case_id": i, "project": "agent-crew", "query": query,
+         "expected": [{"source_kind": "issue_or_pr", "ref": "PR #7"}]}
+        for i, query in enumerate(["testprobe", "unrelatedprobe", None])]}))
+    assert count_available_refs(memory.path, str(path))[:2] == (3, 3)
+    assert next(ranked_outcome_audit(memory.path, str(path))) == (0, "UNKNOWN(no FTS)")
+    with sqlite3.connect(memory.path) as db:
+        db.execute("CREATE VIRTUAL TABLE adr001_fts USING fts5(layer,key,body)")
+        db.execute("INSERT INTO adr001_fts(rowid,layer,key,body) "
+                   "SELECT rowid,layer,key,value FROM adr001_memory")
+    assert list(ranked_outcome_audit(memory.path, str(path))) == [
+        (0, "HIT"), (1, "MISS"), (2, "UNKNOWN(no query)")]
