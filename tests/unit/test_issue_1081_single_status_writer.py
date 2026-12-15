@@ -73,6 +73,10 @@ DYNAMIC_ALLOWLIST = {
         1, "INSERT INTO authorization_receipts, columns from RECEIPT_COLUMNS"),
     ("decision_rule_gate.py", "resolve_ranked_rule"): (
         1, "read-only exact-rowid scope applicability query"),
+    ("lineage_human_gate.py", "active_implement_sibling"): (
+        1, "read-only sibling SELECT on tasks with constant _ADMISSION_CONTEXT projection"),
+    ("lineage_human_gate.py", "refresh_project_rows"): (
+        1, "read-only project SELECT on tasks with constant _ADMISSION_CONTEXT projection"),
     ("memory_hybrid.py", "_rejoin_authority"): (
         1, "read-only exact-rowid scope applicability query"),
     ("memory_hybrid.py", "_candidates"): (
@@ -785,7 +789,7 @@ def test_every_dynamic_allowlist_entry_has_a_reason_and_exact_count(schema):
     assert {w: len(locs) for w, locs in dynamic.items()} == {
         w: n for w, (n, _) in DYNAMIC_ALLOWLIST.items()}
     assert all(why.strip() for _, why in DYNAMIC_ALLOWLIST.values())
-    assert sum(n for n, _ in DYNAMIC_ALLOWLIST.values()) == 45
+    assert sum(n for n, _ in DYNAMIC_ALLOWLIST.values()) == 47
 
 
 
