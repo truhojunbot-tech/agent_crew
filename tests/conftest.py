@@ -200,20 +200,35 @@ def _isolate_shadow_memory_environment(monkeypatch, tmp_path):
     scrub.undo()
 
 
+def gemini_pace_signal(fraction=1, *, age=0, state="OK", family="gemini"):
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+    fetched = (now - timedelta(seconds=age)).isoformat()
+    observation = {"state": "AVAILABLE", "remaining_fraction": fraction,
+                   "reset_at": (now + timedelta(hours=2)).isoformat(),
+                   "reason": "agy_api_quota"}
+    name = "Gemini 4 Neon (High)"
+    bucket = {**observation, "family": family, "fetched_at": fetched,
+              "model_ids": ["gemini-4-neon-high"], "display_name": name,
+              "display_names": [name]}
+    return {"generated_at": now.isoformat(), "pools": {
+        "gemini": {**observation, "source": "gemini_monitor/quota_cache.json:agy_api_quota"},
+        "agy_buckets": {"state": state, "fetched_at": fetched, "buckets": [bucket]}}}
+
+
 @pytest.fixture(autouse=True)
 def _isolate_pool_signal(monkeypatch, tmp_path):
     """Never read the live Quota pool signal (#1033): point it at a tmp file
     reading a fresh ``open``. A missing file is UNKNOWN and parks every
     Claude implement/fix round, so tests that want that remove it."""
     import json as _json
-    from datetime import datetime, timezone
     from agent_crew import pool_signal
+    monkeypatch.setenv("AGENT_CREW_GEMINI_MODEL", "Gemini 4 Neon (High)")
     path = tmp_path / "pool-signal" / "pace_signal.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(_json.dumps({
-        "generated_at": datetime.now(timezone.utc).isoformat(),
-        "pools": {"agy_buckets": {"state": "OK", "fetched_at": datetime.now(timezone.utc).isoformat(),
-                                  "buckets": [{"family": "gemini", "remaining_fraction": 1}]}},
+        **gemini_pace_signal(),
         "balance": {"action": "none", "reason": "",
                     "numbers": {"admissions_rule": "open",
                                 "admissions_rule_reason": "test default"}}}))

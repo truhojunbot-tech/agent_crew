@@ -26,6 +26,7 @@ import json
 import logging
 import math
 import os
+import re
 import tempfile
 import threading
 import time
@@ -65,6 +66,9 @@ POOLS = (CLAUDE_POOL, CODEX_POOL)
 # Separate from admissions_effective, persisted verdicts and pool grants.
 GEMINI_POOL = "gemini"
 GEMINI_RESERVE = 0.60
+GEMINI_FETCH_MAX_AGE = 30 * 60
+# Match quota-ops pace_alert.agy_signal's routable model IDs.
+_GEMINI_4_ID = re.compile(r"^gemini-4-(argon|carbon|neon|hydrogen)(?:-|$)", re.I)
 GEMINI_HOLD = "gemini_window_share_hold"
 #: Typed reason for a park on a present but invalid ``admissions_effective``.
 INVALID_EFFECTIVE_REASON = "POOL_EFFECTIVE_INVALID"
@@ -161,26 +165,77 @@ def _read_effective(numbers: dict, pool: str, path: str, generated_at: object) -
             "path": path, "generated_at": generated_at, "pool": pool, "invalid": True}
 
 
+def gemini_model_pin() -> str:
+    """The same pin for catalogue selection and agy --model."""
+    return os.getenv("AGENT_CREW_GEMINI_MODEL", "").strip()
+
+
+def _matches_gemini_model(bucket: dict, model: str) -> bool:
+    if bucket["family"] != GEMINI_POOL:
+        return False
+    ids = bucket["model_ids"]
+    names = bucket["display_names"]
+    if not all(isinstance(items, list) and items and all(isinstance(i, str) and i for i in items)
+               for items in (ids, names)):
+        raise TypeError("invalid Gemini model list")
+    if model in ids:
+        return bool(_GEMINI_4_ID.match(model))
+    if model not in names:
+        return False
+    # Quota appends names in ID order but de-duplicates them. After a
+    # collapse only a uniformly routable bucket proves the display pin.
+    if len(names) == len(ids):
+        return bool(_GEMINI_4_ID.match(ids[names.index(model)]))
+    return len(names) < len(ids) and all(_GEMINI_4_ID.match(i) for i in ids)
+
+
 def _gemini_window(data: dict, now: float, path: str) -> dict:
-    group = data["pools"]["agy_buckets"]
+    generated = _parse_ts(data["generated_at"])
+    if generated is None or not -FUTURE_SKEW_SECONDS <= now - generated <= FRESHNESS_SECONDS:
+        return _unknown("stale or invalid Gemini signal timestamp", path)
+    pools = data["pools"]
+    # Quota resolves account Retry-After and resetless 429 conflicts. Only
+    # its subsequent AVAILABLE verdict can clear them. Its fraction may
+    # describe another model, so never use it for the share threshold.
+    effective = pools[GEMINI_POOL]
+    if effective["state"] != "AVAILABLE":
+        return _unknown(f"Gemini account {effective['state']} reset_at={effective.get('reset_at')}", path)
+    account_reset = _parse_ts(effective["reset_at"])
+    account_fraction = effective["remaining_fraction"]
+    if (account_reset is None or account_reset <= now
+            or type(account_fraction) not in (int, float) or not 0 < account_fraction <= 1):
+        return _unknown("invalid effective Gemini observation", path)
+    group = pools["agy_buckets"]
     if group["state"] != "OK" or not isinstance(group["buckets"], list):
         return _unknown("agy_buckets unavailable", path)
-    matches = [b for b in group["buckets"] if b["family"] == GEMINI_POOL]
+    model = gemini_model_pin()
+    # The unpinned headless default (3.8 Flash) is outside Quota's Gemini 4 scope.
+    if not model:
+        return _unknown("no routable Gemini 4 pin", path)
+    matches = [b for b in group["buckets"] if _matches_gemini_model(b, model)]
     if len(matches) != 1:
-        return _unknown("expected one Gemini bucket", path)
+        return _unknown(f"expected one Gemini bucket for {model}", path)
     bucket = matches[0]
-    timestamps = [group["fetched_at"]]
-    if "generated_at" in data:
-        timestamps.append(data["generated_at"])
-    if "fetched_at" in bucket:
-        timestamps.append(bucket["fetched_at"])
-    for raw in timestamps:
-        ts = _parse_ts(raw)
-        if ts is None or not -FUTURE_SKEW_SECONDS <= now - ts <= FRESHNESS_SECONDS:
-            return _unknown("stale or invalid Gemini signal timestamp", path)
+    fetched = _parse_ts(bucket["fetched_at"])
+    if (fetched is None or fetched != _parse_ts(group["fetched_at"])
+            or not -FUTURE_SKEW_SECONDS <= now - fetched <= GEMINI_FETCH_MAX_AGE
+            or fetched > generated + FUTURE_SKEW_SECONDS):
+        return _unknown("stale or inconsistent Gemini observation", path)
+    reset = _parse_ts(bucket["reset_at"])
+    if bucket["state"] != "AVAILABLE" or reset is None or reset <= max(now, fetched):
+        return _unknown("Gemini window unavailable or elapsed", path)
     fraction = bucket["remaining_fraction"]
     if type(fraction) not in (int, float) or not 0 <= fraction <= 1:
         return _unknown("invalid Gemini remaining_fraction", path)
+    # The producer's effective AVAILABLE observation comes from a routable
+    # catalogue row, possibly a different window from the dispatch pin.
+    if not any(row["family"] == GEMINI_POOL and row["state"] == "AVAILABLE"
+               and row["remaining_fraction"] == account_fraction
+               and _parse_ts(row["reset_at"]) == account_reset
+               and _parse_ts(row["fetched_at"]) == fetched
+               and any(_GEMINI_4_ID.match(i) for i in row["model_ids"])
+               for row in group["buckets"]):
+        return _unknown("effective Gemini observation outside catalogue", path)
     return {"rule": OPEN if fraction >= GEMINI_RESERVE else HOLD,
             "reason": f"Gemini remaining_fraction={fraction}, reserve={GEMINI_RESERVE}",
             "path": path, "generated_at": data.get("generated_at")}

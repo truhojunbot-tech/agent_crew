@@ -8,11 +8,13 @@ panels, fallback chains and role configs keep the #924b Athena-only refusal.
 import asyncio
 import json
 import sqlite3
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
 
-from agent_crew import discussion, fallback, server
+from tests.conftest import gemini_pace_signal
+from agent_crew import discussion, fallback, pool_signal, server
 from agent_crew.protocol import TaskRequest
 from agent_crew.queue import TaskQueue
 from agent_crew.role_mapping import (
@@ -236,18 +238,69 @@ def test_athena_unchanged(task_type):
     assert role_policy_refusal("tester", "gemini", "athena")
 
 
-def _signal(path, fraction, *, age=0, state="OK", family="gemini"):
-    from datetime import datetime, timedelta, timezone
+def _signal(path, fraction, **kwargs):
+    path.write_text(json.dumps(gemini_pace_signal(fraction, **kwargs)))
 
+
+@pytest.mark.parametrize("case", [
+    "expired", "unknown", "old", "future", "mismatched_fetch", "wrong_model", "unpinned",
+    "missing_generated", "missing_effective", "inconsistent_effective", "blocked", "resetless", "ambiguous",
+    "missing_state", "missing_fetched_at", "missing_reset_at", "missing_model_ids",
+])
+def test_unverified_window_holds(tmp_path, monkeypatch, case):
+    path = tmp_path / "pace.json"
+    monkeypatch.setenv(pool_signal.POOL_SIGNAL_ENV, str(path))
+    data = gemini_pace_signal(.8)
+    pools = data["pools"]
+    group = pools["agy_buckets"]
+    bucket = group["buckets"][0]
     now = datetime.now(timezone.utc)
-    path.write_text(json.dumps({
-        "generated_at": now.isoformat(),
-        "pools": {"agy_buckets": {
-            "state": state, "fetched_at": (now - timedelta(seconds=age)).isoformat(),
-            "buckets": [{"family": family, "remaining_fraction": fraction,
-                         "reset_at": (now + timedelta(hours=2)).isoformat()}],
-        }},
-    }))
+    if case == "expired":
+        bucket["reset_at"] = (now - timedelta(seconds=1)).isoformat()
+    elif case == "unknown":
+        bucket["state"] = "UNKNOWN"
+    elif case in ("old", "future"):
+        delta = timedelta(minutes=-31 if case == "old" else 6)
+        bucket["fetched_at"] = group["fetched_at"] = (now + delta).isoformat()
+    elif case == "mismatched_fetch":
+        bucket["fetched_at"] = (now - timedelta(minutes=1)).isoformat()
+    elif case == "unpinned":
+        monkeypatch.delenv("AGENT_CREW_GEMINI_MODEL")
+    elif case == "wrong_model":
+        monkeypatch.setenv("AGENT_CREW_GEMINI_MODEL", "Gemini 4 Argon (High)")
+    elif case == "missing_generated":
+        del data["generated_at"]
+    elif case == "missing_effective":
+        del pools["gemini"]
+    elif case == "inconsistent_effective":
+        pools["gemini"]["remaining_fraction"] = .99
+    elif case == "blocked":
+        pools["gemini"].update(state="EXHAUSTED", remaining_fraction=None)
+    elif case == "resetless":
+        pools["gemini"].update(state="UNKNOWN", reset_at=None, remaining_fraction=None,
+                               reason="agy_api_quota_conflict_429_no_reset")
+    elif case == "ambiguous":
+        group["buckets"].append({**bucket, "remaining_fraction": .9})
+    else:
+        del bucket[case.removeprefix("missing_")]
+    path.write_text(json.dumps(data))
+    assert pool_signal.read_pool_signal(pool="gemini").get("code") == pool_signal.GEMINI_HOLD
+
+
+@pytest.mark.parametrize("fraction, expected", [(.59, "hold"), (.60, "open")])
+@pytest.mark.parametrize("pin", ["Gemini 4 Neon (High)", "gemini-4-neon-high"])
+def test_exact_window_among_gemini_buckets(tmp_path, monkeypatch, fraction, expected, pin):
+    path = tmp_path / "pace.json"
+    monkeypatch.setenv(pool_signal.POOL_SIGNAL_ENV, str(path))
+    monkeypatch.setenv("AGENT_CREW_GEMINI_MODEL", pin)
+    data = gemini_pace_signal(fraction)
+    buckets = data["pools"]["agy_buckets"]["buckets"]
+    name = "Gemini 4 Argon (High)"
+    buckets.insert(0, {**buckets[0], "model_ids": ["gemini-4-argon-high"],
+                       "display_name": name, "display_names": [name], "remaining_fraction": .95})
+    data["pools"]["gemini"]["remaining_fraction"] = .95
+    path.write_text(json.dumps(data))
+    assert pool_signal.read_pool_signal(pool="gemini")["rule"] == expected
 
 
 @pytest.mark.parametrize("case", ["low", "missing", "stale", "bad", "absent", "invalid", "error"])
@@ -322,3 +375,53 @@ def test_aliased_fix_waits_for_gemini_even_when_other_pools_open(tmp_path, monke
         _signal(path, 0.60)
         assert app.state.apply_pool_signal()["resumed"] == ["fix-review-1171-r1"]
         assert queue.dequeue(agent="agy", role="implementer").task_id == "fix-review-1171-r1"
+
+
+def test_effective_block_prevents_spawn_until_quota_recovers(tmp_path, monkeypatch):
+    path = tmp_path / "pace.json"
+    monkeypatch.setenv(pool_signal.POOL_SIGNAL_ENV, str(path))
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "1")
+    monkeypatch.setattr(server.asyncio, "create_subprocess_exec",
+                        lambda *a, **kw: pytest.fail("blocked Gemini spawned"))
+    _signal(path, .8)
+    app, db = _app(tmp_path, "alpha_engine")
+    with TestClient(app) as client:
+        queue = TaskQueue(db)
+        assert _post(client, "alpha_engine", "blocked", "implement",
+                     {"agent_override": "gemini"}).status_code == 201
+        task = queue.dequeue(agent="gemini", role="implementer")
+        data = gemini_pace_signal(.8, age=600)
+        account = data["pools"]["gemini"]
+        account.update(state="EXHAUSTED", remaining_fraction=None, source="quota/limit_state.json")
+        path.write_text(json.dumps(data))
+        asyncio.run(app.state.dispatch_task(task, "implementer", dispatch_agent="gemini"))
+        assert queue.get_task_status("blocked") == "waiting_pool"
+        assert app.state.apply_pool_signal()["resumed"] == []
+        # Quota preserves the same account's resetless 429 as UNKNOWN until
+        # it has a causally later observation. A healthy catalogue alone cannot clear it.
+        account.update(state="UNKNOWN", reset_at=None, reason="agy_api_quota_conflict_429_no_reset")
+        path.write_text(json.dumps(data))
+        assert app.state.apply_pool_signal()["resumed"] == []
+        _signal(path, .6)
+        assert app.state.apply_pool_signal()["resumed"] == ["blocked"]
+        assert app.state.apply_pool_signal()["resumed"] == []
+
+
+def test_athena_share_exemption_preserves_provider_cooldown(tmp_path, monkeypatch):
+    path = tmp_path / "pace.json"
+    monkeypatch.setenv(pool_signal.POOL_SIGNAL_ENV, str(path))
+    _signal(path, .1)
+    cooldown = tmp_path / "cooldown.json"
+    cooldown.write_text(json.dumps({"gemini": datetime.now(timezone.utc).timestamp() + 600}))
+    monkeypatch.setenv("AGENT_CREW_CEA_COOLDOWN_FILE", str(cooldown))
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "1")
+    monkeypatch.setattr(server.asyncio, "create_subprocess_exec",
+                        lambda *a, **kw: pytest.fail("cooling Gemini spawned"))
+    app, db = _app(tmp_path, "athena")
+    with TestClient(app) as client:
+        queue = TaskQueue(db)
+        assert _post(client, "athena", "cooling", "implement",
+                     {"agent_override": "gemini"}).status_code == 201
+        task = queue.dequeue(agent="gemini", role="implementer")
+        asyncio.run(app.state.dispatch_task(task, "implementer", dispatch_agent="gemini"))
+        assert queue.get_task_status("cooling") == "pending"
