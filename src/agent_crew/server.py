@@ -3993,8 +3993,7 @@ def create_app(
 
     def _pool_of(task: TaskRequest) -> Optional[str]:
         """#1033: the provider pool this row's implement/fix round spends
-        (``claude`` or ``codex``) on a non-Athena project, else ``None``.
-        Reviews, script tests, ChatGPT and gemini are never gated."""
+        on a non-Athena project, else None."""
         if task.task_type not in _pool_signal.GATED_TASK_TYPES:
             return None
         # The exemption is the trusted server identity only: task.project is
@@ -4030,8 +4029,8 @@ def create_app(
             return None
 
     def _park_for_pool(task: TaskRequest, signal: dict) -> bool:
-        code = (_pool_signal.UNKNOWN_REASON if signal["rule"] == _pool_signal.UNKNOWN
-                else "POOL_HOLD")
+        code = signal.get("code") or (
+            _pool_signal.UNKNOWN_REASON if signal["rule"] == _pool_signal.UNKNOWN else "POOL_HOLD")
         if not q().park_pool_hold(task.task_id, reason=signal["reason"],
                                   rule=signal["rule"], code=code,
                                   pool=signal.get("pool") or _pool_signal.CLAUDE_POOL):
@@ -4089,7 +4088,8 @@ def create_app(
         no longer maps to a gated pool follows the Claude pool, as before
         the per-pool round. The resumed row then meets the normal admission
         and STOP checks at dispatch."""
-        signals = {pool: _read_pool_signal(pool) for pool in _pool_signal.POOLS}
+        signals = {pool: _read_pool_signal(pool)
+                   for pool in (*_pool_signal.POOLS, _pool_signal.GEMINI_POOL)}
         out: dict = {"rule": signals[_pool_signal.CLAUDE_POOL]["rule"],
                      "pools": {pool: sig["rule"] for pool, sig in signals.items()},
                      "parked": [], "resumed": []}
@@ -4101,10 +4101,14 @@ def create_app(
                 out["parked"].append(task.task_id)
         cap_parked = {t.task_id for t in q().waiting_pool_rows_by_park_code(
             _pool_signal.REVIEW_OPEN_CAP_REASON)}
+        # An explicit dispatch target can differ from the stored binding.
+        gemini_parked = {t.task_id for t in q().waiting_pool_rows_by_park_code(
+            _pool_signal.GEMINI_HOLD)}
         for task in q().list_tasks(status=_pool_signal.WAITING_POOL_STATUS):
             if task.task_id in cap_parked:
                 continue   # #1037: the review cap owns that park
-            pool = _pool_of(task) or _pool_signal.CLAUDE_POOL
+            pool = (_pool_signal.GEMINI_POOL if task.task_id in gemini_parked
+                    else _pool_of(task) or _pool_signal.CLAUDE_POOL)
             signal, reason = signals[pool], signals[pool]["reason"]
             if signal["rule"] != _pool_signal.OPEN:
                 # #1047: a grant resumes the row under the hold; the
@@ -5337,6 +5341,13 @@ def create_app(
             return
         if _refuse_self_review(task, agent):
             return
+        # Explicit retry/failover targets can differ from the queued binding.
+        if (is_gemini_family(agent) and task.task_type in _pool_signal.GATED_TASK_TYPES
+                and not _pool_signal.is_exempt_project(_server_identity()["project"])):
+            signal = _read_pool_signal(_pool_signal.GEMINI_POOL)
+            if signal["rule"] != _pool_signal.OPEN:
+                _park_for_pool(task, signal)
+                return
         if task.task_type == "test" and agent == _script_tester.SCRIPT_TESTER:
             # #772: before any provider cooldown or spawn — no provider runs here.
             def _locked_script_test() -> None:
@@ -7326,7 +7337,7 @@ def create_app(
                             # overrides. Local code agents can also take a
                             # cloud-cap implement fallback. Gemini takes an
                             # implement override only where the role policy
-                            # allows it (Athena, #1102); never test work.
+                            # allows it (#1171); never test work.
                             _override_types = (["implement", "review"]
                                                if provider_family(worker) in ("codex", "claude")
                                                or role_policy_refusal(

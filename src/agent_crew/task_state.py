@@ -166,7 +166,7 @@ _ROWS = (
                         "error_info.codex_quota_hold marker present", "requeue gate admits"),
          set_columns=("claim_source", "context", "error_info")),
     _row("park_pool_hold", {"pending", "in_progress"}, {"waiting_pool"},
-         ["queue.py:park_pool_hold"],
+         ["queue.py:_park_pool_hold_on"],
          preconditions=("WHERE status IN ('pending','in_progress')",),
          set_columns=("claim_source",)),
     _row("resume_pool_hold", {"waiting_pool"}, {"pending"},

@@ -1,4 +1,4 @@
-"""#1171 (owner 18616): gemini-family may implement on agent_crew/alfred/athena.
+"""#1171 (owner 19320): gemini-family may implement on every crew.
 
 The widening is for the implement role only, judged against the server's /
 queue's own project and the stored task's own task_type. Review, test, discuss,
@@ -23,8 +23,7 @@ from agent_crew.role_mapping import (
 
 pytestmark = pytest.mark.gemini_policy
 
-WIDENED = ["agent_crew", "alfred"]
-OUTSIDE = ["alpha", "quota-ops"]
+WIDENED = ["agent_crew", "alfred", "alpha_engine"]
 ROLES = {"implementer": "codex", "reviewer": "claude", "tester": "script"}
 
 
@@ -69,13 +68,13 @@ def _post(client, project, task_id, task_type, context):
 
 def test_allowlists_are_module_constants():
     assert GEMINI_ALLOWED_PROJECTS == frozenset({"athena"})
-    assert GEMINI_IMPLEMENT_PROJECTS == frozenset({"athena", "agent_crew", "alfred"})
+    assert GEMINI_IMPLEMENT_PROJECTS == frozenset({"*"})
 
 
 def test_env_does_not_widen(monkeypatch):
     monkeypatch.setenv("AGENT_CREW_GEMINI_PROJECTS", "alpha")
     monkeypatch.setenv("AGENT_CREW_GEMINI_IMPLEMENT_PROJECTS", "alpha")
-    assert gemini_athena_only_refusal("alpha", "gemini", task_type="implement")
+    assert gemini_athena_only_refusal("alpha", "gemini", task_type="review")
     assert gemini_athena_only_refusal("agent_crew", "gemini", task_type="review")
 
 
@@ -215,19 +214,6 @@ def test_implement_context_cannot_smuggle_other_gemini_runs(tmp_path, project, k
     assert exc.value.reason == GEMINI_ATHENA_ONLY
 
 
-# --- 3. implement elsewhere stays refused -------------------------------------
-
-@pytest.mark.parametrize("project", OUTSIDE)
-def test_implement_outside_allowlist_refused(tmp_path, project):
-    assert gemini_athena_only_refusal(project, "gemini", task_type="implement")
-    assert role_policy_refusal("implementer", "gemini", project)
-    queue = _queue(tmp_path, project)
-    with pytest.raises(RoleResolutionError) as exc:
-        queue.enqueue(_task("impl-1171", "implement", agent_override="gemini"))
-    assert exc.value.reason == GEMINI_ATHENA_ONLY
-    assert queue.dequeue(agent="gemini", role="implementer") is None
-
-
 # --- 4. context cannot widen ----------------------------------------------------
 
 @pytest.mark.parametrize("project", WIDENED)
@@ -241,15 +227,6 @@ def test_context_task_type_does_not_widen_review(tmp_path, project):
     assert exc.value.reason == GEMINI_ATHENA_ONLY
 
 
-@pytest.mark.parametrize("project", OUTSIDE)
-def test_context_project_does_not_widen_implement(tmp_path, project):
-    queue = _queue(tmp_path, project)
-    with pytest.raises(RoleResolutionError) as exc:
-        queue.enqueue(_task("impl-1171", "implement", agent_override="gemini",
-                            project="agent_crew"))
-    assert exc.value.reason == GEMINI_ATHENA_ONLY
-
-
 # --- 5. Athena unchanged ----------------------------------------------------------
 
 @pytest.mark.parametrize("task_type", [None, "implement", "review", "test", "discuss"])
@@ -257,3 +234,91 @@ def test_athena_unchanged(task_type):
     assert gemini_athena_only_refusal("athena", "gemini", task_type=task_type) is None
     assert role_policy_refusal("implementer", "gemini", "athena") is None
     assert role_policy_refusal("tester", "gemini", "athena")
+
+
+def _signal(path, fraction, *, age=0, state="OK", family="gemini"):
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+    path.write_text(json.dumps({
+        "generated_at": now.isoformat(),
+        "pools": {"agy_buckets": {
+            "state": state, "fetched_at": (now - timedelta(seconds=age)).isoformat(),
+            "buckets": [{"family": family, "remaining_fraction": fraction,
+                         "reset_at": (now + timedelta(hours=2)).isoformat()}],
+        }},
+    }))
+
+
+@pytest.mark.parametrize("case", ["low", "missing", "stale", "bad", "absent", "invalid", "error"])
+@pytest.mark.parametrize("project", ["alpha_engine", "athena"])
+def test_window_admission_and_resume(tmp_path, monkeypatch, project, case):
+    path = tmp_path / "pace.json"
+    monkeypatch.setenv("AGENT_CREW_POOL_SIGNAL_PATH", str(path))
+    if case == "bad":
+        path.write_text("{")
+    elif case != "missing":
+        low = 0.1 if project == "athena" else 0.5
+        fraction = {"low": low, "invalid": True}.get(case, 0.8)
+        _signal(path, fraction,
+                age=7200 if case == "stale" else 0,
+                state="ERROR" if case == "error" else "OK",
+                family="claude" if case == "absent" else "gemini")
+    app, db = _app(tmp_path, project)
+    with TestClient(app) as client:
+        queue = TaskQueue(db)
+        response = _post(client, project, "impl-window", "implement",
+                         {"agent_override": "gemini", "project": "athena"})
+        assert response.status_code == 201, response.text
+        if project != "athena":
+            assert queue.get_task_status("impl-window") == "waiting_pool"
+            event = queue.get_exec_state("impl-window")["events"][-1]
+            assert event["code"] == "gemini_window_share_hold"
+            assert event["pool"] == "gemini"
+            assert app.state.apply_pool_signal()["resumed"] == []
+            _signal(path, 0.60)
+            assert app.state.apply_pool_signal()["resumed"] == ["impl-window"]
+        assert queue.dequeue(agent="gemini", role="implementer").task_id == "impl-window"
+
+
+def test_window_rechecked_at_claim_and_spawn(tmp_path, monkeypatch):
+    path = tmp_path / "pace.json"
+    monkeypatch.setenv("AGENT_CREW_POOL_SIGNAL_PATH", str(path))
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "1")
+    _signal(path, 0.80)
+    app, db = _app(tmp_path, "alpha_engine")
+    with TestClient(app) as client:
+        queue = TaskQueue(db)
+        response = _post(client, "alpha_engine", "impl-window", "implement",
+                         {"agent_override": "gemini"})
+        assert response.status_code == 201, response.text
+        assert queue.get_task_status("impl-window") == "pending"
+        _signal(path, 0.50)
+        assert queue.dequeue(agent="gemini", role="implementer") is None
+        assert queue.get_task_status("impl-window") == "waiting_pool"
+        _signal(path, 0.80)
+        assert app.state.apply_pool_signal()["resumed"] == ["impl-window"]
+        task = queue.dequeue(agent="gemini", role="implementer")
+        path.unlink()
+        asyncio.run(app.state.dispatch_task(task, "implementer", dispatch_agent="agy"))
+        assert queue.get_task_status("impl-window") == "waiting_pool"
+        assert queue.get_result("impl-window") is None
+
+
+def test_aliased_fix_waits_for_gemini_even_when_other_pools_open(tmp_path, monkeypatch):
+    path = tmp_path / "pace.json"
+    monkeypatch.setenv("AGENT_CREW_POOL_SIGNAL_PATH", str(path))
+    app, db = _app(tmp_path, "alpha_engine")
+    with TestClient(app):
+        queue = TaskQueue(db)
+        _signal(path, 0.50)
+        data = json.loads(path.read_text())
+        data["balance"] = {"numbers": {"admissions_rule": "open"}}
+        path.write_text(json.dumps(data))
+        queue.enqueue(_task("fix-review-1171-r1", "implement", agent_override="agy",
+                            fix_round=1, prev_task_id="review-1171"))
+        assert queue.get_task_status("fix-review-1171-r1") == "waiting_pool"
+        assert app.state.apply_pool_signal()["resumed"] == []
+        _signal(path, 0.60)
+        assert app.state.apply_pool_signal()["resumed"] == ["fix-review-1171-r1"]
+        assert queue.dequeue(agent="agy", role="implementer").task_id == "fix-review-1171-r1"

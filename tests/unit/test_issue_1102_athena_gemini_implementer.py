@@ -1,7 +1,7 @@
-"""#1102: on the Athena crew only, a gemini-family agent may hold the implementer role.
+"""#1102: on every named crew, a gemini-family agent may hold the implementer role.
 
 The project is always the server's / queue's own identity, never task context.
-Every other project keeps the #889 / #924b refusals unchanged.
+Non-implement roles keep the #889 / #924b restrictions.
 """
 
 import asyncio
@@ -14,13 +14,13 @@ from agent_crew import server
 from agent_crew.protocol import TaskRequest
 from agent_crew.queue import TaskQueue
 from agent_crew.role_mapping import (
-    GEMINI_ALLOWED_PROJECTS, GEMINI_ATHENA_ONLY, GEMINI_IMPLEMENTER_UNBOUND,
+    GEMINI_ALLOWED_PROJECTS, GEMINI_IMPLEMENTER_UNBOUND,
     RoleResolutionError, ROLE_PROVIDER_POLICY, effective_role_mapping,
     role_policy, role_policy_refusal,
 )
 
 ROLES = {"implementer": "codex", "reviewer": "claude", "tester": "script"}
-#: #1171 lets gemini implement on agent_crew/alfred too; these stay outside it.
+# #1171 also allows per-task binding on these crews.
 NON_ATHENA = ["quota-ops", "alpha"]
 
 pytestmark = pytest.mark.gemini_policy
@@ -41,7 +41,7 @@ def test_gemini_implementer_allowed_on_athena(role, agent):
     assert role_policy_refusal(role, agent, " Athena ") is None
 
 
-@pytest.mark.parametrize("project", [*NON_ATHENA, "", None])
+@pytest.mark.parametrize("project", ["", None])
 @pytest.mark.parametrize("agent", ["gemini", "agy"])
 def test_gemini_implementer_refused_elsewhere(project, agent):
     reason = role_policy_refusal("implementer", agent, project)
@@ -66,9 +66,9 @@ def test_other_roles_and_families_unchanged(project):
 def test_role_policy_view_is_project_effective():
     assert role_policy("athena")["implementer"] == ["claude", "codex", "gemini"]
     assert role_policy("athena")["tester"] == ["script"]
-    for project in [*NON_ATHENA, None]:
+    for project in ["", None]:
         assert role_policy(project)["implementer"] == ["claude", "codex"]
-    assert role_policy() == role_policy("alpha")
+    assert role_policy("athena") == role_policy("alpha")
 
 
 def test_legacy_roles_keep_gemini_implementer_only_on_athena():
@@ -120,30 +120,20 @@ def test_athena_admits_gemini_implement(tmp_path, context):
     assert TaskQueue(db).get_task("impl-1102") is not None
 
 
-@pytest.mark.parametrize("project", NON_ATHENA)
-@pytest.mark.parametrize("context", GEMINI_IMPL_CONTEXTS)
-def test_non_athena_refuses_gemini_implement(tmp_path, project, context):
-    app, db = _app(tmp_path, project)
-    with TestClient(app) as client:
-        resp = _post(client, project, "impl-1102", "implement", context)
-    assert resp.status_code == 422, resp.text
-    assert "role_policy" in resp.text
-    assert TaskQueue(db).get_task("impl-1102") is None
-
-
-def test_context_naming_athena_does_not_unlock_non_athena_server(tmp_path):
+def test_context_naming_athena_does_not_unlock_non_athena_server(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENT_CREW_POOL_SIGNAL_PATH", str(tmp_path / "missing"))
     app, db = _app(tmp_path, "alpha")
     with TestClient(app) as client:
         resp = _post(client, "alpha", "impl-1102", "implement",
                      {"agent_override": "gemini", "project": "athena"})
-        assert resp.status_code >= 400, resp.text
+        assert resp.status_code == 201, resp.text
         spoof = client.post("/tasks", headers={"X-Agent-Crew-Project": "athena"}, json={
             "task_id": "impl-1102b", "task_type": "implement", "description": "d",
             "branch": "agent/1102", "project": "athena",
             "context": {"risk_tier": 1, "agent_override": "gemini"}})
         assert spoof.status_code >= 400, spoof.text
     queue = TaskQueue(db)
-    assert queue.get_task("impl-1102") is None and queue.get_task("impl-1102b") is None
+    assert queue.get_task_status("impl-1102") == "waiting_pool" and queue.get_task("impl-1102b") is None
 
 
 def test_athena_still_refuses_gemini_tester(tmp_path):
@@ -164,13 +154,12 @@ def test_athena_gemini_implementer_still_needs_a_different_reviewer(tmp_path):
     assert "independent reviewer" in resp.text
 
 
-@pytest.mark.parametrize("project, expect_gemini", [("athena", True), ("agent_crew", True),
-                                                     ("alpha", False)])
-def test_policy_endpoint_is_project_effective(tmp_path, project, expect_gemini):
+@pytest.mark.parametrize("project", ["athena", "agent_crew", "alpha"])
+def test_policy_endpoint_is_project_effective(tmp_path, project):
     app, _db = _app(tmp_path, project)
     with TestClient(app) as client:
         roles = client.get("/policy/roles").json()["roles"]
-    assert ("gemini" in roles["implementer"]) is expect_gemini
+    assert "gemini" in roles["implementer"]
     assert roles["tester"] == ["script"]
 
 
@@ -228,22 +217,21 @@ def test_athena_dispatch_passes_role_policy_for_gemini(tmp_path, monkeypatch,
 
 
 @pytest.mark.parametrize("project", NON_ATHENA)
-def test_non_athena_dispatch_refuses_gemini_retry(tmp_path, monkeypatch, project):
+def test_non_athena_dispatch_parks_gemini_retry(tmp_path, monkeypatch, project):
+    monkeypatch.setenv("AGENT_CREW_POOL_SIGNAL_PATH", str(tmp_path / "missing"))
     spawned, result = _dispatch(tmp_path, monkeypatch, project, _implement(project),
                                 dispatch_agent="gemini")
     assert spawned == []
-    assert result is not None and result.status in ("failed", "needs_human")
-    assert "role_policy" in _result_text(result) or "gemini_athena_only" in _result_text(result)
+    assert result is None
+    assert TaskQueue(str(tmp_path / project / "tasks.db")).get_task_status("impl-1102") == "waiting_pool"
 
 
 @pytest.mark.parametrize("project", NON_ATHENA)
-def test_non_athena_queue_refuses_gemini_fix_round(tmp_path, project):
+def test_non_athena_queue_admits_gemini_fix_round(tmp_path, project):
     app, db = _app(tmp_path, project)
     queue = TaskQueue(db)
-    with pytest.raises(RoleResolutionError) as exc:
-        queue.enqueue(_implement(project, task_id="fix-review-1102-r1", **FIX_ROUND))
-    assert exc.value.reason == GEMINI_ATHENA_ONLY
-    assert queue.get_task("fix-review-1102-r1") is None
+    queue.enqueue(_implement(project, task_id="fix-review-1102-r1", **FIX_ROUND))
+    assert queue.get_task_status("fix-review-1102-r1") == "pending"
 
 
 # --- pull routes ------------------------------------------------------------
@@ -295,7 +283,7 @@ def test_http_pull_gemini_coder_refused_elsewhere(tmp_path, monkeypatch, project
         queue = _queued_implement(db, project)
         resp = client.get("/tasks/next", params={"agent": "gemini", "role": "coder"},
                           headers={"X-Agent-Crew-Project": project})
-    # #924b: outside Athena a gemini claimant claims nothing at all.
+    # Gemini can only claim explicitly bound implementations.
     assert resp.status_code in (200, 409), resp.text
     assert resp.status_code == 409 or resp.json() is None
     assert queue.get_task_status("impl-pull-1102") in ("pending", "needs_human")
@@ -455,13 +443,7 @@ def test_athena_dispatcher_stop_blocks_gemini_claim(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("project", NON_ATHENA)
-def test_non_athena_dispatcher_gemini_claims_no_implement(tmp_path, monkeypatch, project):
-    base = tmp_path / "probe" / project
-    base.mkdir(parents=True)
-    (base / "state.json").write_text(json.dumps({"project": project}))
-    with pytest.raises(RoleResolutionError) as exc:
-        TaskQueue(str(base / "tasks.db")).enqueue(_row("impl-gemini", agent_override="gemini"))
-    assert exc.value.reason == GEMINI_ATHENA_ONLY
+def test_non_athena_dispatcher_gemini_claims_no_unbound_implement(tmp_path, monkeypatch, project):
     claims, _queue = _loop_claims(tmp_path, monkeypatch, project, [_row("impl-unbound")],
                                   wait_for=("impl-unbound",))
     assert ("codex", "impl-unbound") in claims
@@ -519,8 +501,7 @@ def test_non_athena_keeps_todays_refusal(tmp_path, project, context):
     with TestClient(app) as client:
         resp = _post(client, project, "impl-1123", "implement", context)
     assert resp.status_code == 422, resp.text
-    assert "role_policy" in resp.text
-    assert GEMINI_IMPLEMENTER_UNBOUND not in resp.text
+    assert GEMINI_IMPLEMENTER_UNBOUND in resp.text
     assert TaskQueue(db).get_task("impl-1123") is None
 
 
