@@ -2991,6 +2991,14 @@ def _format_task_message(task: TaskRequest, port: int,
     ctx = json.dumps(task.context, ensure_ascii=False)
     identity_header = f"-H 'X-Agent-Crew-Project: {project}' " if project else ""
     description = _guard_description(task)
+    if task.task_type == "implement" and (task.context or {}).get("findings_manifest"):
+        description += (
+            f"\nBefore reporting completion, re-read this fix with curl -s {identity_header}"
+            f"http://127.0.0.1:{port}/tasks/{task.task_id} and address updated review_findings. "
+            "If context.findings_manifest.incomplete is nonempty, report needs_human. "
+            "If context.review_follow_up exists, include review_ack=<revision> as a separate "
+            "word in the result summary using context.review_follow_up.revision. "
+            "On INCOMPLETE_HANDOFF re-read and check again.")
     commit_contract = (
         task.task_type == "implement"
         and (task.context or {}).get("artifact_kind") in (None, "", "commit")
@@ -4116,6 +4124,16 @@ def create_app(
                     continue
                 reason = (f"pool grant {grant['grant_id']} "
                           f"authority={grant['authority_ref']}")[:300]
+            if task.context.get("findings_manifest"):
+                # The watchdog retries unresolved reads at the normal interval.
+                if task.context["findings_manifest"].get("incomplete"):
+                    continue
+                try:
+                    if not _chatgpt_review.refresh_manifest_fix(q(), task, None, time.time(), force=True):
+                        continue
+                except Exception:
+                    logger.exception("pool resume: cannot verify findings for %s", task.task_id)
+                    continue
             if q().resume_pool_hold(task.task_id, rule=signal["rule"], reason=reason):
                 logger.info("pool signal %s: resumed %s", signal["rule"], task.task_id)
                 out["resumed"].append(task.task_id)

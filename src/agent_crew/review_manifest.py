@@ -10,7 +10,7 @@ FOLLOW_UP = "SAME_ROUND_FOLLOW_UP"
 
 _TASK = re.compile(r"\btask\s*[:=]\s*([^\s,;]+)", re.IGNORECASE)
 _HEAD = re.compile(r"\b(?:H|sha|head)\s*[:=]\s*([a-f0-9]{40})\b", re.IGNORECASE)
-_ITEM = re.compile(r"^[ \t]*(?:[-*]\s+)?(?:\*\*)?(F\d+\b|\d+[.)](?=\s))", re.MULTILINE)
+_ITEM = re.compile(r"^[ \t]*(?:[-*]\s+)?(?:\*\*)?([FC]\d+\b|\d+[.)](?=\s))", re.MULTILINE)
 
 
 def newest(rows):
@@ -25,45 +25,89 @@ def newest(rows):
     return list(by_id.values())
 
 
-def collect(rows, verdict, text, task_id, sha, request_id, *, verify, verified=()):
-    """Index individual findings, retaining each complete source once, tails included."""
+def _addendum(row, task_id, sha, fetch):
+    """Return scope and a verified replacement for an ambiguous projection."""
+    body = row.get("body") or ""
+    prefix = body.lstrip()
+    partial = row.get("truncated") or row.get("body_length", len(body)) != len(body)
+    if not prefix.startswith("[CHATGPT]") and not (
+            (partial or ("body_length" in row and prefix)) and "[CHATGPT]".startswith(prefix)):
+        return "foreign", None
+    replacement = None
+    tag = _TASK.search(body)
+    ambiguous = (not _HEAD.search(body) or not tag
+                 or (tag[1] != task_id and task_id.startswith(tag[1]) and tag.end() == len(body)))
+    if partial or ("body_length" in row and ambiguous):
+        full = fetch(row)
+        if (not full or not full["body"].startswith(body)
+                or (partial and len(full["body"]) <= len(body))):
+            return "incomplete", None
+        body = replacement = full["body"]
+    task, head = _TASK.search(body), _HEAD.search(body)
+    if (not body.lstrip().startswith("[CHATGPT]")
+            or body.lstrip().startswith("[CHATGPT][DUPLICATE_REQUEST_DISPOSITION]")
+            or not task or task[1] != task_id or not head
+            or re.search(r"(?im)^\s*VERDICT:", body)):
+        return "foreign", None
+    if head[1].lower() != sha.lower():
+        return "other_head", None
+    return "bound", replacement
+
+
+def collect(rows, verdict, text, task_id, sha, boundary, *, fetch, previous=None):
+    """Index complete sources, keeping prior evidence while a read is unresolved."""
+    previous = previous or {}
+    prior = {}
+    for item in previous.get("items", []):
+        prior.setdefault(item["comment_id"], []).append(item)
     items, outside, incomplete, findings = [], [], [], []
-    known = {(i["comment_id"], i["updated_at"], i["sha256"]) for i in verified}
-    manifest = {"task_id": task_id, "reviewed_sha": sha, "items": items,
-                "out_of_scope": outside, "incomplete": incomplete}
-    others = (r for r in rows if r["id"] != verdict["id"] and r["id"] > request_id)
-    for row in [verdict, *sorted(others, key=lambda r: r["id"])]:
-        cid = row["id"]
+    manifest = {"task_id": task_id, "reviewed_sha": sha, "boundary": boundary,
+                "items": items, "out_of_scope": outside, "incomplete": incomplete}
+    candidates = {r["id"]: r for r in rows if r["id"] > boundary["request_id"]
+                  and r["id"] not in boundary.get("consumed", [])}
+    candidates[verdict["id"]] = verdict
+    ids = set(candidates) | set(prior) | set(previous.get("incomplete", []))
+    used = set()
+    for cid in [verdict["id"], *sorted(ids - {verdict["id"]})]:
+        row = candidates.get(cid, {})
         body = row.get("body") or ""
-        if row is verdict:
-            finding = text
-        else:
-            if (not body.lstrip().startswith("[CHATGPT]")
-                    or body.lstrip().startswith("[CHATGPT][DUPLICATE_REQUEST_DISPOSITION]")):
-                continue
-            task, head = _TASK.search(body), _HEAD.search(body)
-            if not task or task[1] != task_id or not head:
-                continue
-            if head[1].lower() != sha.lower():
-                outside.append(cid)
-                continue
-            # Never turn another decision into instructions or replace the verdict.
-            if re.search(r"(?im)^\s*VERDICT:", body):
-                continue
-            finding = body
         version = row.get("updated_at", row.get("created_at"))
-        if (not version or not finding.strip() or len(body) > MAX_COMMENT_CHARS
-                or row.get("body_length", len(body)) != len(body) or row.get("truncated")):
-            incomplete.append(cid)
-            continue
+        old = prior.get(cid, [])
+        decision = cid == verdict["id"]
+        partial = row.get("truncated") or row.get("body_length", len(body)) != len(body)
+        checked = False
+        if not decision and row:
+            scope, replacement = _addendum(row, task_id, sha, fetch)
+            if scope == "other_head":
+                outside.append(cid)
+            if scope in ("foreign", "other_head") and not old:
+                continue
+            partial = scope != "bound"
+            if replacement is not None:
+                body = replacement
+                checked = True
+        finding = text if decision else body
         digest = hashlib.sha256(body.encode()).hexdigest()
-        if ("body_length" in row and (cid, version, digest) not in known
-                and not verify(row)):
+        known = old and old[0]["updated_at"] == version and old[0]["sha256"] == digest
+        if (not version or partial or not finding.strip() or len(body) > MAX_COMMENT_CHARS
+                or (old and version < old[0]["updated_at"])
+                or (decision and old and digest != old[0]["sha256"])
+                or ("body_length" in row and not checked and not known
+                    and (fetch(row) or {}).get("body") != body)):
             incomplete.append(cid)
+            items.extend(old)
+            used.update(i["finding_id"] for i in old)
             continue
-        labels = _ITEM.findall(finding) or ["1."]
-        for label in labels:
-            key = label if label.startswith("F") else f"c{cid}.{label[:-1]}"
+        for label in _ITEM.findall(finding) or ["1."]:
+            key = label if label[0].isalpha() else f"c{cid}.{label[:-1]}"
+            if key in used:
+                base = f"c{cid}.{label.rstrip('.)')}"
+                key = base
+                n = 2
+                while key in used:
+                    key = f"{base}.{n}"
+                    n += 1
+            used.add(key)
             items.append({"finding_id": key, "comment_id": cid, "updated_at": version, "sha256": digest})
         findings.append(finding)
     if incomplete:
