@@ -6576,9 +6576,19 @@ class TaskQueue:
             )
             # G12 / D6: same funnel, same transaction — agent POSTs and
             # internal failures (_fail_if_active) both end the lease here.
+            # A dispatcher quota failure is not a worker POST (#1253).
+            # Preserve any prior timestamp and the strict dispatcher end marker.
+            quota_failure = (
+                dispatcher_failed and result.status == "failed"
+                and task_type == "implement" and isinstance(task_context, dict)
+                and "technical_extra_round" in task_context
+                and not result.commit and not result.artifact
+                and isinstance(result.error_info, dict)
+                and result.error_info.get("kind") == "provider_limit"
+            )
             self._record_end_on(conn, task_id, now,
                                 "dispatcher_failed" if dispatcher_failed else "result",
-                                posted=True, strict=dispatcher_failed,
+                                posted=not quota_failure, strict=dispatcher_failed,
                                 status=result.status, outcome=outcome)
             reviewed_for_refresh = None
             if task_type == "review" and result.status == "completed":

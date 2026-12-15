@@ -2,7 +2,7 @@
 
 Owner 4085: "enforce existing STOP/HOLD/HUMAN_GATE/cap, no new policy".
 405-v1.1: "up to 2 extra bounded rounds, one at a time, each naming its finding".
-No status, outbox, or round-disposition inference belongs in this gate.
+A failed no-work successor can release a slot, never grant authority.
 """
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ import math
 import re
 import time
 
+from agent_crew.protocol import RESULT_COMMIT_CONTEXT_KEY
 from agent_crew.risk_tier import risk_declaration
 
 
@@ -318,6 +319,52 @@ def _legacy_lineage_end_refusal(conn, row, context):
     return False
 
 
+def _void_successor(conn, task_id):
+    """Only stored, terminal no-work failures release a review slot (#1253)."""
+    if not isinstance(task_id, str):
+        return False
+    row = conn.execute(
+        "SELECT error_info, summary, context, dispatched_at, push_at FROM tasks "
+        "WHERE task_id=? AND status='failed' AND result_posted_at IS NULL",
+        (task_id,),
+    ).fetchone()
+    if not row or re.search(r"\b[0-9a-fA-F]{7,64}\b", row["summary"] or ""):
+        return False
+    try:
+        error = json.loads(row["error_info"] or "{}")
+        context = json.loads(row["context"])
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(error, dict) or not isinstance(context, dict):
+        return False
+    if any(context.get(k) for k in ("commit", "commit_sha", RESULT_COMMIT_CONTEXT_KEY)):
+        return False
+    reasons = (error.get("kind"), error.get("reason"))
+    pre_dispatch = "no_artifact" in reasons
+    if pre_dispatch:
+        if row["dispatched_at"] is not None or row["push_at"]:
+            return False
+    elif "provider_limit" not in reasons:
+        return False
+    for event in conn.execute(
+        "SELECT event, fields FROM task_exec_events WHERE task_id=?", (task_id,),
+    ):
+        if event["event"] in ("result", "result_posted", "late_result", "commit", "commit_recorded"):
+            return False
+        if pre_dispatch and event["event"] in ("dispatched", "pushed"):
+            return False
+        try:
+            fields = json.loads(event["fields"])
+        except (TypeError, ValueError):
+            return False
+        # A claim's build_commit identifies the dispatcher, not worker output.
+        if not isinstance(fields, dict) or any(
+            fields.get(k) for k in ("commit", "commit_sha", RESULT_COMMIT_CONTEXT_KEY)
+        ):
+            return False
+    return True
+
+
 def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                              task_context, task_id, verified_owner=False,
                              parsed=None, record=True):
@@ -581,10 +628,10 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         "WHERE event='lineage_extra_round_admitted' ORDER BY event_id"
     ):
         fields = json.loads(event["fields"])
-        if event["task_id"] in selected_ids:
+        survivor = fields.get("admitted_task_id")
+        if event["task_id"] in selected_ids and not _void_successor(conn, survivor):
             if event["task_id"] == root:
                 admissions.append(fields)
-            survivor = fields.get("admitted_task_id")
             if fields.get("review_task_id") == review_id:
                 raise LineageHumanGateError(review_id, "review_already_used", survivor)
             if _finding_id(fields.get("finding")) == finding:
@@ -596,12 +643,20 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
             raise LineageHumanGateError(review_id, "design_reconciliation_reused",
                                         fields.get("admitted_task_id"))
     # Positive uniqueness guard, not a claim that child absence finishes a round.
-    child = conn.execute(
+    void_children = set()
+    for child in conn.execute(
         "SELECT task_id FROM tasks WHERE json_extract(context, '$.prev_task_id')=? "
-        "ORDER BY created_at, task_id LIMIT 1", (review_id,),
-    ).fetchone()
-    if child:
-        raise LineageHumanGateError(review_id, "review_already_used", child["task_id"])
+        "ORDER BY created_at, task_id", (review_id,),
+    ):
+        if not _void_successor(conn, child["task_id"]):
+            raise LineageHumanGateError(review_id, "review_already_used", child["task_id"])
+        void_children.add(child["task_id"])
+    if "replaces_task_id" in context:
+        replacement = context["replaces_task_id"]
+        if not isinstance(replacement, str) or replacement not in void_children:
+            return deny("invalid_replaces_task_id")
+    elif void_children:
+        return deny("replaces_task_id_required")
     # Only the third slot accepts a reconciliation, after two plain grants.
     if reconciliation is not None:
         if len(admissions) != 2 or any("design_reconciliation" in a for a in admissions):

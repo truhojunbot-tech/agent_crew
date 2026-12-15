@@ -1063,3 +1063,85 @@ def test_design_unrelated_reconciliation(q, tmp_path):
     two_plain(q)
     denied(signed_queue(q, tmp_path), design('third', 'review3', 123), 'design_authority:missing_or_ambiguous')
     assert sum(e['event'] == 'lineage_extra_round_admitted' for e in q.get_exec_state('root')['events']) == 2
+
+
+QUOTA = {'kind': 'provider_limit', 'reason': 'quota_exhausted'}
+
+
+def test_quota_replacement_requires_own_void_child_and_preserves_budget(q):
+    exhausted(q)
+    q.enqueue(extra('gemini', agent_override='gemini'))
+    assert q.dequeue(agent='gemini').task_id == 'gemini'
+    q.submit_result('gemini', TaskResult(task_id='gemini', status='failed',
+                    summary='provider_limit', error_info=QUOTA),
+                    expected_status='in_progress', dispatcher_failed=True)
+    assert q.get_exec_state('gemini')['result_posted_at'] is None
+    denied(q, extra('missing'), 'replaces_task_id_required')
+    denied(q, extra('wrong', replaces_task_id='unknown'), 'invalid_replaces_task_id')
+    assert q.enqueue(extra('retry', agent_override='codex', replaces_task_id='gemini')) == 'retry'
+    denied(q, extra('duplicate', replaces_task_id='gemini'), 'review_already_used')
+    review(q, 'retry', 'review2')
+    refuse(q, 'review2')
+    denied(q, extra('foreign', 'review2', 'c222', replaces_task_id='gemini'),
+           'invalid_replaces_task_id')
+    assert q.enqueue(extra('second', 'review2', 'c222')) == 'second'
+
+
+@pytest.mark.parametrize('evidence', [
+    'in_progress', 'completed', 'summary', 'commit_event', 'result_commit',
+    'result', 'late_result', 'timestamp', 'dispatched', 'other_failure', 'worker_post',
+    'dispatcher_commit', 'commit_field',
+])
+def test_nonvoid_child_keeps_review(q, evidence):
+    exhausted(q)
+    q.enqueue(extra('first'))
+    if evidence == 'in_progress':
+        assert q.dequeue(role='implementer').task_id == 'first'
+    elif evidence in ('worker_post', 'dispatcher_commit'):
+        assert q.dequeue(role='implementer').task_id == 'first'
+        dispatcher = evidence == 'dispatcher_commit'
+        q.submit_result('first', TaskResult(task_id='first', status='failed',
+                        summary='provider_limit', error_info=QUOTA,
+                        commit='a' * 40 if dispatcher else ''), dispatcher_failed=dispatcher)
+        assert q.get_exec_state('first')['result_posted_at'] is not None
+    elif evidence == 'completed':
+        finish(q, 'first')
+    else:
+        error = {'dispatched': {'reason': 'no_artifact'},
+                 'other_failure': {'kind': 'timeout'}}.get(evidence, QUOTA)
+        summary = 'pushed abc1234' if evidence == 'summary' else 'failed'
+        assert q.force_fail_pending('first', summary, error)
+        if evidence == 'commit_event':
+            q.record_exec_event('first', 'commit', sha='a' * 40)
+        elif evidence == 'commit_field':
+            q.record_exec_event('first', 'worker_progress', commit='a' * 40)
+        elif evidence == 'result_commit':
+            q.patch_context('first', {'result_commit': 'a' * 40})
+        elif evidence in ('result', 'late_result', 'dispatched'):
+            q.record_exec_event('first', evidence)
+        elif evidence == 'timestamp':
+            with q._connect() as conn:
+                conn.execute("UPDATE tasks SET result_posted_at=1 WHERE task_id='first'")
+    denied(q, extra('retry', replaces_task_id='first', error_info=QUOTA),
+           'review_already_used')
+
+
+def test_void_child_without_admission_still_requires_citation(q):
+    exhausted(q)
+    q.enqueue(extra('first'))
+    assert q.force_fail_pending('first', 'failed', {'reason': 'no_artifact'})
+    with q._connect() as conn:
+        conn.execute("DELETE FROM task_exec_events WHERE event='lineage_extra_round_admitted'")
+    denied(q, extra('missing'), 'replaces_task_id_required')
+    assert q.enqueue(extra('retry', replaces_task_id='first')) == 'retry'
+
+
+def test_void_design_round_preserves_plain_cap_and_reconciliation_ledger(q, tmp_path):
+    two_plain(q)
+    signed_queue(q, tmp_path).enqueue(design('third', 'review3'), ingress='http.tasks')
+    assert q.force_fail_pending('third', 'failed', {'reason': 'provider_limit'})
+    denied(q, extra('fourth', 'review3', 'c333', replaces_task_id='third'),
+           'extra_rounds_exhausted')
+    replay = design('replay', 'review3')
+    replay.context['replaces_task_id'] = 'third'
+    denied(q, replay, 'design_reconciliation_reused')
