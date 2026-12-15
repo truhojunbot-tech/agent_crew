@@ -3329,7 +3329,8 @@ class TaskQueue:
         return None
 
     def _implement_admission_reads(self, conn, task: TaskRequest, context: dict, *,
-                                   scope: str, verified_owner: bool, previous=None):
+                                   scope: str, verified_owner: bool, system_successor=False,
+                                   previous=None):
         """The implement gates' decision, writing nothing: (grant, survivor, rows).
 
         Refusals raise exactly as under the lock. ``grant`` is the extra-round
@@ -3349,7 +3350,8 @@ class TaskQueue:
             conn, project=scope, pr_number=pr_number,
             issue_number=context.get("issue", context.get("issue_number")),
             task_context=context, task_id=task.task_id,
-            verified_owner=verified_owner, parsed=parsed, record=False)
+            verified_owner=verified_owner, parsed=parsed, record=False,
+            successor_branch=task.branch if system_successor else None)
         survivor = active_implement_sibling(
             conn, project=task.project, pr_number=pr_number,
             task_context=context, task_id=task.task_id,
@@ -3358,7 +3360,7 @@ class TaskQueue:
 
     def _admission_precheck(self, conn, task: TaskRequest, context: dict, *,
                             scope: str, verified_owner: bool,
-                            resolved_review_sha: str,
+                            resolved_review_sha: str, system_successor=False,
                             capacity_predecessor: str,
                             previous: Optional["_AdmissionSnapshot"] = None,
                             ) -> Optional["_AdmissionSnapshot"]:
@@ -3398,6 +3400,7 @@ class TaskQueue:
                 snapshot.grant, snapshot.survivor, snapshot.parsed = (
                     self._implement_admission_reads(
                         conn, task, context, scope=scope, verified_owner=verified_owner,
+                        system_successor=system_successor,
                         previous=previous.parsed if previous is not None else None))
                 if snapshot.survivor:
                     return snapshot.taken(conn, started)
@@ -3553,11 +3556,12 @@ class TaskQueue:
             # outside the lock, a bounded number of times, rather than by
             # re-scanning the project under it. Only the last attempt falls
             # back to the locked re-read.
+            system_successor = _successor_provenance is _CEA_SYSTEM_SUCCESSOR_PROVENANCE
             snapshot = None
             for attempt in range(_ADMISSION_SNAPSHOT_ATTEMPTS):
                 snapshot = self._admission_precheck(
                     conn, task, context, scope=scope or "", verified_owner=verified_owner,
-                    resolved_review_sha=resolved_review_sha,
+                    resolved_review_sha=resolved_review_sha, system_successor=system_successor,
                     capacity_predecessor=_capacity_predecessor, previous=snapshot)
                 # #313/#314 P0-1: 실행생성 mutation(INSERT) 자체를 pause와 원자적으로 admission.
                 # BEGIN IMMEDIATE로 write-lock을 쥔 뒤 pause를 확인한다 → submit_result의 사전 체크와
@@ -3583,6 +3587,7 @@ class TaskQueue:
                     grant, survivor, _ = self._implement_admission_reads(
                         conn, task, context, scope=scope or "",
                         verified_owner=verified_owner,
+                        system_successor=system_successor,
                         previous=snapshot.parsed if snapshot is not None else None)
                 if survivor:
                     # The grant is not written yet, so the refusal evidence
@@ -5022,7 +5027,13 @@ class TaskQueue:
                 validate_http_root_risk(context)
                 validate_local_inputs(context)
             if _successor_provenance is _CEA_SYSTEM_SUCCESSOR_PROVENANCE:
+                # Conflict integration inherits the counter, including no fixes yet.
+                conflict_merge = (context.get("artifact_kind") == "commit"
+                                  and context.get("auto_rebase_of")
+                                  and context["auto_rebase_of"] == context.get("prev_task_id")
+                                  and task.task_id.startswith("rebase-pr"))
                 if (ingress == "cascade.fix" and context.get("artifact_kind") != "rebase"
+                        and not conflict_merge
                         and (type(context.get("fix_round")) is not int
                              or context["fix_round"] < 1)):
                     raise ValueError("fix successor requires fix_round")
@@ -9413,17 +9424,22 @@ class TaskQueue:
         """
         conn = self._connect()
         try:
-            row = self._task_rows(
-                conn, "WHERE task_type='review' AND status='completed' "
-                "AND (pr_number=? OR CAST(CASE WHEN json_valid(context) "
-                "THEN json_extract(context, '$.pr_number') END AS TEXT)=?) "
-                "ORDER BY COALESCE(NULLIF(status_changed_at, 0), last_activity_at, created_at) "
-                "DESC, rowid DESC LIMIT 1",
-                (pr_number, str(pr_number)),
-            ).fetchone()
-            return self._task_from_row(row) if row is not None else None
+            return self.latest_completed_review_on(conn, pr_number)
         finally:
             conn.close()
+
+    @staticmethod
+    def latest_completed_review_on(conn, pr_number):
+        """Use verdict time on the caller's snapshot, including during admission."""
+        row = TaskQueue._task_rows(
+            conn, "WHERE task_type='review' AND status='completed' "
+            "AND (pr_number=? OR CAST(CASE WHEN json_valid(context) "
+            "THEN json_extract(context, '$.pr_number') END AS TEXT)=?) "
+            "ORDER BY COALESCE(NULLIF(status_changed_at, 0), last_activity_at, created_at) "
+            "DESC, rowid DESC LIMIT 1",
+            (pr_number, str(pr_number)),
+        ).fetchone()
+        return TaskQueue._task_from_row(row) if row is not None else None
 
     def list_fallback_tasks_for_original(self, task_id: str) -> List[TaskRequest]:
         """Read fallback candidates for one original without decoding every task."""

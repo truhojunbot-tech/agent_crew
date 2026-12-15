@@ -331,9 +331,80 @@ def _legacy_lineage_end_refusal(conn, row, context):
     return False
 
 
+def _approved_conflict_rebase(conn, rows, context, task_id, pr, branch):
+    """#854: only the cascade's exact test → rebase edge can cross a spent cap."""
+    test_id = context.get("auto_rebase_of")
+    if (not branch or not pr or not isinstance(test_id, str)
+            or test_id != context.get("prev_task_id")
+            or context.get("artifact_kind") != "commit"):
+        return False
+    by_id = {row["task_id"]: (row, ctx) for row, ctx in rows}
+    test, test_ctx = by_id.get(test_id, (None, {}))
+    if (not test or test["task_type"] != "test" or test["status"] != "failed"
+            or (test["pr_number"] or test_ctx.get("pr_number")) != pr):
+        return False
+    review, review_ctx = by_id.get(test_ctx.get("prev_task_id"), (None, {}))
+    if (not review or review["task_type"] != "review" or review["status"] != "completed"
+            or review["verdict"] != "approve"
+            or (review["pr_number"] or review_ctx.get("pr_number")) != pr):
+        return False
+    # Keep large result payloads out of the project-wide admission scan.
+    source = conn.execute("SELECT branch, error_info FROM tasks WHERE task_id=?",
+                          (test_id,)).fetchone()
+    try:
+        info = json.loads(source["error_info"])
+    except (ValueError, TypeError):
+        return False
+    if (source["branch"] != branch or not isinstance(info, dict)
+            or info.get("reason") != "script_test_merge_conflict"):
+        return False
+    script = info.get("script_test")
+    head = str(script.get("head_sha") or "").strip().lower() if isinstance(script, dict) else ""
+    if (not re.fullmatch(r"[0-9a-f]{40}", head)
+            or task_id != f"rebase-pr{pr}-{head}"
+            or context.get("rebase_source_sha") != head
+            or test_ctx.get("reviewed_sha") != head
+            or review_ctx.get("reviewed_sha") != head
+            or not context.get("repo") or review_ctx.get("repo") != context["repo"]
+            or review_ctx.get("issue", review_ctx.get("issue_number")) != context.get("issue")):
+        return False
+
+    from agent_crew.github import independent_approval_evidence
+    from agent_crew.queue import TaskQueue
+
+    # A delayed test cannot revive a superseded approval. Conflicting verdicts
+    # on this very head also require disposition, regardless of row order.
+    if any(row["task_type"] == "review" and row["status"] == "completed"
+           and row["verdict"] == "request_changes"
+           and (row["pr_number"] or ctx.get("pr_number")) == pr
+           and str(ctx.get("reviewed_sha", "")).lower() == head for row, ctx in rows):
+        raise LineageHumanGateError(test_id, "conflicting_verdict")
+    latest = TaskQueue.latest_completed_review_on(conn, pr)
+    if not latest or latest.branch != branch:
+        return False
+
+    def ancestor(parent_id, *, compact):
+        if parent_id not in by_id:
+            return None
+        row = TaskQueue._task_rows(conn, "WHERE task_id=?", (parent_id,)).fetchone()
+        return TaskQueue._task_from_row(row)
+
+    def attribution(node):
+        row = conn.execute(
+            "SELECT a.agent FROM task_attribution a JOIN tasks t USING(task_id) "
+            "WHERE t.task_id=? AND (t.dispatched_at > 0 OR EXISTS ("
+            "SELECT 1 FROM task_exec_events e WHERE e.task_id=t.task_id "
+            "AND e.event='dispatched'))", (node,)).fetchone()
+        return dict(row) if row else None
+
+    approved, *_ = independent_approval_evidence(
+        head, review["task_id"], latest, ancestor, attribution)
+    return approved == head
+
+
 def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                              task_context, task_id, verified_owner=False,
-                             parsed=None, record=True):
+                             parsed=None, record=True, successor_branch=None):
     """Check and record admission under the task writer's BEGIN IMMEDIATE.
 
     #1194: ``parsed`` is :func:`_project_rows` already read for ``project``.
@@ -470,6 +541,10 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                     for row, ctx in shared_rows)
             and not any(stored_pr(row, ctx) == pr for row, ctx in rows)):
         return deny("conflicting_lineage_pr")
+    # Include sibling paths as well as the server's direct ancestor walk.
+    if (successor_branch and context.get("auto_rebase_of")
+            and any(ctx.get("auto_rebase_of") for _, ctx in rows)):
+        return deny("already_attempted")
     if (not fresh_root and not independent_pr and blocker is None and not shared_exhausted
             and "technical_extra_round" not in context):
         return None
@@ -514,6 +589,8 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         return deny(metadata_error)
     grant = context.get("technical_extra_round")
     if grant is None:
+        if _approved_conflict_rebase(conn, rows, context, task_id, pr, successor_branch):
+            return None
         return deny("fix_budget_exhausted")
     repo = context.get("repo")
     expected = {

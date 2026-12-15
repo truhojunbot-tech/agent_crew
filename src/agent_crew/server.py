@@ -7701,6 +7701,12 @@ def create_app(
         """Rebase the exact PR head a script test could not squash (#854)."""
         if os.getenv("AGENT_CREW_AUTO_REBASE_ON_CONFLICT", "1") == "0":
             return None
+
+        def refuse(reason: str) -> None:
+            from agent_crew.pipeline import _record_successor_refused
+            _record_successor_refused(q(), test_task_id, f"auto_rebase_{reason}",
+                                      "conflict rebase", coordinator_notify_fn)
+
         parent = q().get_task(test_task_id, compact=True)
         if parent is None or parent.task_type != "test":
             return None
@@ -7717,7 +7723,7 @@ def create_app(
             seen.add(current.task_id)
             context = current.context if isinstance(current.context, dict) else {}
             if context.get("auto_rebase_of"):
-                logger.info("auto rebase: lineage of %s already has a rebase round", test_task_id)
+                refuse("already_attempted")
                 return None
             lineage.append((current, context))
             previous = context.get("prev_task_id")
@@ -7775,12 +7781,15 @@ def create_app(
         existing = q().get_task(rebase_id)
         if existing is not None:
             old = existing.context if isinstance(existing.context, dict) else {}
-            return rebase_id if old.get("auto_rebase_of") == test_task_id else None
+            if old.get("auto_rebase_of") == test_task_id:
+                return rebase_id
+            refuse("already_attempted")
+            return None
 
         context = {"prev_task_id": test_task_id, "auto_rebase_of": test_task_id,
-                   "artifact_kind": "rebase",
+                   "artifact_kind": "commit",
                    "rebase_onto": base, "rebase_source_sha": source,
-                   "rebase_onto_sha": floor or None, "base_branch": base, "pr_number": pr_number,
+                   "rebase_onto_floor_sha": floor or None, "base_branch": base, "pr_number": pr_number,
                    "repo": repo, "issue": issue, "issue_number": issue,
                    "risk_tier": tier}
         for key in ("implementer_agent", "reviewer_agent", "coordinator_managed",
@@ -7792,10 +7801,11 @@ def create_app(
         if isinstance(context.get("implementer_agent"), str):
             context["agent_override"] = context["implementer_agent"]
         description = (
-            f"Rebase PR #{pr_number} on branch {branch!r} onto origin/{base} "
-            f"after script test {test_task_id} could not squash head {source}. "
-            "Resolve conflicts preserving both sides' intent, re-run targeted tests, "
-            "and force-push the same branch. Do not open a new PR."
+            f"On PR #{pr_number} branch {branch!r} at {source}, merge origin/{base} "
+            f"into the PR branch after script test {test_task_id} found a conflict. "
+            "Resolve conflicts preserving both sides' intent, commit the merge, run "
+            "targeted tests and push normally to the same branch. Do not rewrite "
+            "history or open a new PR. Report the pushed merge commit for independent review."
         )
         try:
             q().enqueue(TaskRequest(
@@ -7806,15 +7816,22 @@ def create_app(
         except TaskAlreadyExistsError:
             existing = q().get_task(rebase_id)
             old = existing.context if existing and isinstance(existing.context, dict) else {}
-            return rebase_id if old.get("auto_rebase_of") == test_task_id else None
+            if old.get("auto_rebase_of") == test_task_id:
+                return rebase_id
+            refuse("already_attempted")
+            return None
         except _PausedError:
             try:
                 retry_on_sqlite_lock(q().outbox_reopen, test_task_id)
             except Exception:
                 logger.exception("auto rebase: outbox reopen failed for %s", test_task_id)
             raise
+        except LineageHumanGateError as exc:
+            refuse(exc.reason.split(":", 1)[0])
+            return None
         except Exception:
             logger.exception("auto rebase: enqueue failed for %s", test_task_id)
+            refuse("enqueue_failed")
             return None
         try:
             _try_push_next("implementer")
@@ -9536,6 +9553,21 @@ def create_app(
                            f"stop_epoch={_pepoch}). result는 저장됨, 후속 stage 미생성.")
             return {"status": "ok", "task_id": task_id, "suppressed_by_pause": True,
                     "pause_generation": _pepoch, "cascade_suppressed": True}
+        if (task_type == "implement" and ctx.get("auto_rebase_of")
+                and (result.status == "needs_human" or _artifact_held is not None)):
+            # A worker may already have pushed. Never infer a successful
+            # artifact from a moved ref, but identify the head needing review.
+            from agent_crew.github import pr_head_sha
+            from agent_crew.pipeline import _record_successor_refused
+            try:
+                moved = pr_head_sha(ctx["pr_number"], repo=ctx["repo"])
+            except Exception:
+                moved = None
+            if moved and moved != ctx.get("rebase_source_sha"):
+                _record_successor_refused(
+                    q(), task_id, "auto_rebase_unreviewed_head",
+                    f"PR #{ctx['pr_number']} head={moved} requires independent review",
+                    coordinator_notify_fn)
         if _artifact_held is not None:
             logger.warning("POST /tasks/%s/result: no artifact — %s", task_id, _artifact_held)
             held = {"status": "ok", "task_id": task_id, "held": "no_artifact",
