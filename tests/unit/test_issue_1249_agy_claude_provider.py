@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import time
@@ -77,7 +78,6 @@ def test_explicit_role_selection_accepts_agy_claude_without_widening_gemini_test
     for roles in (
         {"implementer": "codex", "reviewer": "agy-claude", "tester": "script"},
         {"implementer": "codex", "reviewer": "claude", "tester": "agy-claude"},
-        {"implementer": "agy-claude", "reviewer": "codex", "tester": "script"},
     ):
         assert validate_explicit_role_agents(roles) == roles
 
@@ -687,3 +687,99 @@ def test_queue_dequeue_refuses_agy_claude_review_of_claude_pr_and_claims_codex_p
     claimed = queue.dequeue(agent="agy-claude", override_task_type="review")
     assert claimed is not None
     assert claimed.task_id == "rev-codex-impl"
+
+
+@pytest.mark.parametrize("project", ["demo", "athena"])
+def test_canary_refuses_implementer_mapping(project):
+    roles = {"implementer": "agy-claude", "reviewer": "codex", "tester": "script"}
+    with pytest.raises(ValueError, match="agy-claude"):
+        validate_explicit_role_agents(roles, project)
+    with pytest.raises(RoleResolutionError, match="agy-claude"):
+        effective_role_mapping(
+            {"roles": [{"role": "implementer", "agent": "agy-claude"}]}, project=project)
+
+
+@pytest.mark.parametrize("field", ["agent_override", "implementer_agent"])
+def test_canary_http_refusal(tmp_path, field):
+    with TestClient(_independence_app(tmp_path)) as client:
+        resp = client.post("/tasks", headers={"X-Agent-Crew-Project": "demo"}, json={
+            "task_id": "impl-1249", "task_type": "implement", "description": "impl",
+            "branch": "agent/x", "project": "demo",
+            "context": {"risk_tier": 1, field: "agy-claude"}})
+    assert resp.status_code == 422, resp.text
+    assert "role_policy" in resp.text
+
+
+@pytest.mark.parametrize("kind,context", [
+    ("implement", {"agent_override": "agy-claude", "fix_round": 1, "prev_task_id": "rev"}),
+    ("implement", {"implementer_agent": "agy-claude"}),
+    ("discuss", {"agent": "agy-claude"}),
+])
+def test_canary_queue_refusal(tmp_db, kind, context):
+    queue = TaskQueue(tmp_db)
+    with pytest.raises(RoleResolutionError, match="agy-claude"):
+        queue.enqueue(TaskRequest(task_id="blocked", task_type=kind, description="d",
+                                  branch="agent/x", context=context))
+    assert queue.get_task("blocked") is None
+
+
+@pytest.mark.parametrize("role,override", [
+    ("implementer", False), ("coder", False), ("reviewer", True), (None, True),
+])
+def test_canary_stale_claim(tmp_db, role, override):
+    queue = TaskQueue(tmp_db)
+    queue.enqueue(TaskRequest(task_id="stale", task_type="implement", description="d",
+                              branch="agent/x"))
+    if override:
+        queue.patch_context("stale", {"agent_override": "agy-claude"})
+    queue = TaskQueue(tmp_db)
+    assert queue.dequeue(agent="agy-claude", role=role) is None
+    assert queue.get_task_status("stale") == "pending"
+
+
+def test_canary_legacy_pull(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENT_CREW_DELIVERY", "push")
+    with TestClient(_independence_app(tmp_path)) as client:
+        queue = TaskQueue(str(tmp_path / "tasks.db"))
+        queue.enqueue(TaskRequest(task_id="pull", task_type="implement", description="d",
+                                  branch="agent/x"))
+        resp = client.get("/tasks/next", params={"agent": "agy-claude", "role": "coder"},
+                          headers={"X-Agent-Crew-Project": "demo"})
+        assert resp.status_code == 200 and resp.json() is None, resp.text
+        assert queue.get_task_status("pull") == "pending"
+
+
+@pytest.mark.parametrize("signal", ["missing", "hold", "unknown"])
+def test_canary_pre_spawn(tmp_path, monkeypatch, unused_tcp_port, signal):
+    from tests.unit.test_issue_1033_pool_hold import _signal
+
+    _signal(tmp_path, monkeypatch, rule=signal, missing=signal == "missing")
+    monkeypatch.setenv("AGENT_CREW_WORKTREE_SYNC_DISABLED", "1")
+    (tmp_path / "port").write_text(str(unused_tcp_port))
+    app = _independence_app(tmp_path)
+    queue = TaskQueue(str(tmp_path / "tasks.db"))
+    queue.enqueue(TaskRequest(task_id="fix", task_type="implement", description="fix",
+                              branch="agent/x", context={"fix_round": 1}))
+    queue.patch_context("fix", {"agent_override": "agy-claude"})
+    claimed = queue.dequeue(role="implementer")
+    with TestClient(app), patch("asyncio.create_subprocess_exec", side_effect=RuntimeError("blocked spawn")) as spawn:
+        asyncio.run(app.state.dispatch_task(claimed, "implementer"))
+    spawn.assert_not_called()
+    assert "role_policy" in queue.get_result("fix").summary
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_canary_http_refuses_configured_implementer(tmp_path, legacy):
+    roles = {"implementer": "agy-claude", "reviewer": "codex", "tester": "script"}
+    state = {"roles": [{"role": k, "agent": v} for k, v in roles.items()]} if legacy else {
+        "role_agents": roles}
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps({"project": "demo", **state}))
+    app = server.create_app(db_path=str(tmp_path / "tasks.db"), state_path=str(path),
+                            project="demo", watchdog_disabled=True, anomaly_disabled=True)
+    with TestClient(app) as client:
+        resp = client.post("/tasks", headers={"X-Agent-Crew-Project": "demo"}, json={
+            "task_id": "default", "task_type": "implement", "description": "impl",
+            "branch": "agent/x", "project": "demo", "context": {"risk_tier": 1}})
+    assert resp.status_code == 422, resp.text
+    assert "agy-claude" in resp.text

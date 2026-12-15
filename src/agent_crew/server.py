@@ -114,7 +114,7 @@ from agent_crew import contract_emit as _contract_emit
 from agent_crew.cea import wiring as cea_wiring
 from agent_crew.fallback import load_fallback_chains
 from agent_crew.role_mapping import (
-    AGY_CLAUDE_AGENT, EXPLICIT_SOURCE, LEGACY_AGENT_TO_ROLE, ROLE_BOUND_PROVIDERS,
+    AGY_CLAUDE_AGENT, AGY_CLAUDE_ROLE_REFUSAL, EXPLICIT_SOURCE, LEGACY_AGENT_TO_ROLE, ROLE_BOUND_PROVIDERS,
     GEMINI_ATHENA_ONLY, TASK_TYPE_TO_ROLE, RoleResolutionError, anonymous_pull_refusal,
     gemini_athena_only_refusal, gemini_context_refusal, gemini_implementer_binding_refusal,
     PANE_PROVIDERS, default_role_mapping, effective_role_mapping, is_agy_claude,
@@ -7384,7 +7384,7 @@ def create_app(
                             # allows it (Athena, #1102); never test work.
                             # agy-claude may also take explicit test overrides (#1249).
                             if is_agy_claude(worker):
-                                _override_types = ["implement", "review", "test"]
+                                _override_types = ["review", "test"]
                             elif (provider_family(worker) in ("codex", "claude")
                                   or role_policy_refusal(
                                       "implementer", worker,
@@ -8764,6 +8764,9 @@ def create_app(
         # lineage's implementer/tester choice, and the role assignment itself.
         # The branch name is a label and never selects the agent.
         role = TASK_TYPE_TO_ROLE.get(task.task_type)
+        if (_ROLE_MAP_REFUSAL and _ROLE_MAP_REFUSAL.reason == AGY_CLAUDE_ROLE_REFUSAL
+                and role == "implementer" and not ctx.get("agent_override")):
+            raise HTTPException(status_code=422, detail=str(_ROLE_MAP_REFUSAL))
         checks = [(role, ctx.get("agent_override") or _DISPATCH_ROLE_TO_AGENT.get(role or "")),
                   ("implementer", ctx.get("implementer_agent")),
                   ("tester", ctx.get("tester_agent"))]

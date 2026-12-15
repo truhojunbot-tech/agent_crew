@@ -270,17 +270,32 @@ def role_policy_refusal(role: object, agent: object, project: object = None) -> 
     ``project`` is the server's / queue's own identity (#1102); a gemini-family
     implementer is allowed exactly when :func:`gemini_allowed_for_project` is.
     """
+    # #1249: Claude family determines independence, not spend authority.
+    # No separate Antigravity implement/fix pool has been admitted.
+    if is_agy_claude(agent):
+        if role in ("reviewer", "tester"):
+            return None
+        return f"role_policy: agy-claude may only review or test, refused role {role!r}"
     allowed = ROLE_PROVIDER_POLICY.get(role) if isinstance(role, str) else None
     allowed = _project_families(role, allowed, project)
     if allowed is None or not str(agent or "").strip():
-        return None
-    if role == "tester" and is_agy_claude(agent):
         return None
     if provider_family(agent) in allowed:
         return None
     return (f"role_policy: {str(agent).strip()!r} (family "
             f"{provider_family(agent)!r}) may not hold role {role!r}; "
             f"allowed families: {list(allowed)}")
+
+
+AGY_CLAUDE_ROLE_REFUSAL = "agy_claude_review_test_only"
+
+
+def enforce_agy_claude_role(role: object, agent: object) -> None:
+    """Reject unsupported bindings, including legacy settings that would silently fall back."""
+    if is_agy_claude(agent):
+        reason = role_policy_refusal(role, agent)
+        if reason:
+            raise RoleResolutionError(AGY_CLAUDE_ROLE_REFUSAL, reason)
 
 
 #: #1123: a gemini implementer is bound by a per-task ``agent_override`` only.
@@ -358,6 +373,7 @@ def validate_explicit_role_agents(mapping: Mapping[str, object],
             raise ValueError(f"agent for {role!r} must be a non-empty string")
         if agent.strip() not in KNOWN_ROLE_AGENTS:
             raise ValueError(f"unknown agent {agent!r} for {role!r}")
+        enforce_agy_claude_role(role, agent)
         if role == "tester" and role_policy_refusal(role, agent, project):
             raise ValueError(role_policy_refusal(role, agent, project))
         if role != "reviewer" and agent.strip() in REVIEWER_ONLY_AGENTS:
@@ -387,6 +403,8 @@ def effective_role_mapping(
             if not isinstance(explicit, Mapping):
                 raise ValueError("role_agents must be an object")
             mapping = validate_explicit_role_agents(explicit, project)
+        except RoleResolutionError:
+            raise
         except ValueError as exc:
             raise RoleResolutionError("invalid_role_agents", str(exc)) from exc
         refuse_gemini_outside_athena(project, mapping)
@@ -402,6 +420,7 @@ def effective_role_mapping(
             if not isinstance(entry, Mapping):
                 continue
             role, agent = entry.get("role"), entry.get("agent")
+            enforce_agy_claude_role(role, agent)
             if (role in ROLE_ORDER and isinstance(agent, str) and agent.strip()
                     and role_policy_refusal(role, agent, project) is None):
                 result[role] = agent.strip()
