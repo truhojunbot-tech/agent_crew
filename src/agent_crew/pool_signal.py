@@ -32,7 +32,7 @@ import time
 from datetime import datetime
 from typing import Optional
 
-from agent_crew.role_mapping import provider_family
+from agent_crew.role_mapping import is_agy_claude, provider_family
 
 POOL_SIGNAL_ENV = "AGENT_CREW_POOL_SIGNAL_PATH"
 DEFAULT_POOL_SIGNAL_PATH = "~/alfred/quota/pace_signal.json"
@@ -288,15 +288,18 @@ def is_exempt_project(*projects: object) -> bool:
 
 def is_claude_round(task_type: object, agent: object) -> bool:
     """A Claude implement/fix round: ``claude`` (claude_p) or ``claude_cloud``.
-    Reviews, script tests, ChatGPT and Codex are never gated."""
+    Reviews, script tests, ChatGPT, Codex and ``agy-claude`` (Antigravity
+    account, not the Claude 7d pool) are never gated here."""
+    if is_agy_claude(agent):
+        return False
     return task_type in GATED_TASK_TYPES and provider_family(agent) == "claude"
 
 
 def round_pool(task_type: object, agent: object) -> Optional[str]:
     """The provider pool an implement/fix round spends: ``claude`` for
     claude_p / claude_cloud, ``codex`` for Codex, else ``None`` (not gated:
-    reviews, script tests, ChatGPT, gemini)."""
-    if task_type not in GATED_TASK_TYPES:
+    reviews, script tests, ChatGPT, gemini, agy-claude)."""
+    if task_type not in GATED_TASK_TYPES or is_agy_claude(agent):
         return None
     family = provider_family(agent)
     return family if family in POOLS else None

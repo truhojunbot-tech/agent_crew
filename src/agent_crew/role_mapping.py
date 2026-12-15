@@ -21,7 +21,13 @@ DEFAULT_ROLE_TO_AGENT = {
 #: A legacy gemini worktree can still be read as a tester worktree; the
 #: effective role mapping refuses that provider for general test work (#924).
 LEGACY_AGENT_TO_ROLE = {"codex": "implementer", "claude": "reviewer", "gemini": "tester"}
-KNOWN_ROLE_AGENTS = frozenset((*LEGACY_AGENT_TO_ROLE, "claude_cloud", "script", "agy", "chatgpt"))
+#: Provider alias running Antigravity's Claude models on the existing ``agy``
+#: binary (#1249). Claude family for review independence, Gemini pane/worktree
+#: and ``agy`` runner for execution.
+AGY_CLAUDE_AGENT = "agy-claude"
+KNOWN_ROLE_AGENTS = frozenset((
+    *LEGACY_AGENT_TO_ROLE, "claude_cloud", "script", "agy", AGY_CLAUDE_AGENT, "chatgpt",
+))
 #: Backends that can only ever review (#1000). ``chatgpt`` answers a GitHub
 #: review request; it has no checkout to implement or test in.
 REVIEWER_ONLY_AGENTS = frozenset(("chatgpt",))
@@ -62,10 +68,12 @@ def provider_family(agent: object) -> str:
     """Model family of an agent name, for review-independence checks (#871).
 
     ``claude_cloud`` is the same model as ``claude``; comparing raw strings let
-    a claude-implemented PR pass a claude_cloud review.
+    a claude-implemented PR pass a claude_cloud review. ``agy-claude`` runs
+    Claude models on the ``agy`` binary, so it belongs to the ``claude``
+    family for review independence (#1249).
     """
     name = str(agent or "").strip().lower()
-    if name == "claude" or name.startswith(("claude-", "claude_")):
+    if name == "claude" or name.startswith(("claude-", "claude_")) or name == AGY_CLAUDE_AGENT:
         return "claude"
     for family in ("codex", "gemini"):
         if name.startswith(family):
@@ -75,14 +83,35 @@ def provider_family(agent: object) -> str:
     return name
 
 
-#: Providers that own a tmux pane / worktree key (#930). ``agy`` is the gemini
-#: binary, not a pane key of its own.
+#: Providers that own a tmux pane / worktree key (#930). ``agy`` and
+#: ``agy-claude`` share the ``gemini`` pane and worktree; neither is a pane
+#: key of its own.
 PANE_PROVIDERS = ("claude", "codex", "gemini")
 
 
 def is_gemini_family(agent: object) -> bool:
     """True for gemini and its ``agy`` binary aliases (#930)."""
     return provider_family(agent) == "gemini"
+
+
+def is_agy_claude(agent: object) -> bool:
+    """True for ``agy-claude`` (Claude models on the ``agy`` runner, #1249)."""
+    return str(agent or "").strip().lower() == AGY_CLAUDE_AGENT
+
+
+def is_agy_runner(agent: object) -> bool:
+    """True for providers dispatched through the ``agy`` CLI runner (#236, #1249)."""
+    return is_gemini_family(agent) or is_agy_claude(agent)
+
+
+def pane_provider(agent: object) -> str:
+    """The tmux pane / worktree key hosting ``agent``, or ``""`` (#930, #1249)."""
+    name = str(agent or "").strip().lower()
+    if name in PANE_PROVIDERS:
+        return name
+    if is_agy_runner(name):
+        return "gemini"
+    return ""
 
 
 #: Owner rule (#924, owner 10766/10769): Gemini works for Athena only. The
@@ -244,6 +273,8 @@ def role_policy_refusal(role: object, agent: object, project: object = None) -> 
     allowed = ROLE_PROVIDER_POLICY.get(role) if isinstance(role, str) else None
     allowed = _project_families(role, allowed, project)
     if allowed is None or not str(agent or "").strip():
+        return None
+    if role == "tester" and is_agy_claude(agent):
         return None
     if provider_family(agent) in allowed:
         return None
