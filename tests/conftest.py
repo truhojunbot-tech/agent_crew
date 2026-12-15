@@ -93,7 +93,7 @@ def legacy_gemini_tester_policy(monkeypatch):
 def _gemini_allowed_everywhere_unless_policy_test(monkeypatch, request):
     """#924c: let generic dispatch tests run gemini on tmp non-athena projects.
 
-    Production keeps Gemini Athena-only through
+    Production keeps non-implement Gemini roles Athena-only through
     ``role_mapping.gemini_allowed_for_project``. Tests that exercise dispatch
     mechanics with a gemini agent are not about that policy, so this widens it
     for them only. Tests marked ``gemini_policy`` keep the real allowlist.
@@ -105,8 +105,7 @@ def _gemini_allowed_everywhere_unless_policy_test(monkeypatch, request):
     monkeypatch.setattr(role_mapping, "gemini_allowed_for_project",
                         lambda project, *, task_type=None: True)
     # #1102: the widening is for dispatch mechanics, not role policy. Keep the
-    # gemini implementer opt-in on the real implement allowlist (#1171) so
-    # #889 still proves a server outside it never lets gemini implement.
+    # real rule for the implementation role, which requires a named crew.
     monkeypatch.setattr(role_mapping, "_gemini_may_implement",
                         lambda project: real(project, task_type="implement"))
 
@@ -213,6 +212,8 @@ def _isolate_pool_signal(monkeypatch, tmp_path):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(_json.dumps({
         "generated_at": datetime.now(timezone.utc).isoformat(),
+        "pools": {"agy_buckets": {"state": "OK", "fetched_at": datetime.now(timezone.utc).isoformat(),
+                                  "buckets": [{"family": "gemini", "remaining_fraction": 1}]}},
         "balance": {"action": "none", "reason": "",
                     "numbers": {"admissions_rule": "open",
                                 "admissions_rule_reason": "test default"}}}))

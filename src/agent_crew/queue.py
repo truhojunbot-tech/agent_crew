@@ -37,6 +37,7 @@ from agent_crew.cea.intent import (
     canonical_scope_anchor as _cea_canonical_scope_anchor)
 from agent_crew.cea.store import ensure_schema as _cea_ensure_schema
 from agent_crew.cea.validator import ValidationOutcome as _CeaOutcome
+from agent_crew import pool_signal
 from agent_crew.context_identity import CONTEXT_SCHEMA_VERSION
 from agent_crew.protocol import (
     GateRequest, TaskRequest, TaskResult, RESULT_BRANCH_CONTEXT_KEY,
@@ -3732,6 +3733,9 @@ class TaskQueue:
             self._cea_transition_in_txn(conn, engine, receipt_id,
                                         "HELD" if owner_conflict else "QUEUED",
                                         note=f"enqueue: {gate.outcome.value}")
+            if not owner_conflict:
+                self._park_gemini_if_held(conn, task.task_id, task.task_type,
+                                          context.get("agent_override"))
             conn.commit()
         except sqlite3.IntegrityError as e:
             # #273: task_id is the primary key, so a duplicate insert raises
@@ -6417,7 +6421,7 @@ class TaskQueue:
                 if task_type_filter is None:
                     conn.execute("ROLLBACK")
                     raise ValueError(f"Unknown role: {role!r}. Must be one of {list(_ROLE_TO_TYPE)}")
-                # #1102: where the role policy lets gemini implement (Athena),
+                # #1102/#1171: where the role policy lets gemini implement,
                 # it implements only tasks a per-task agent_override bound to
                 # it (stage 1). Unbound implement work stays the default
                 # implementer's, so stage 2 offers gemini none of it. Elsewhere
@@ -6468,6 +6472,12 @@ class TaskQueue:
                 conn.execute("ROLLBACK")
                 return None
 
+            context = json.loads(row["context"])
+            if self._park_gemini_if_held(conn, row["task_id"], row["task_type"],
+                                         context.get("agent_override"), agent):
+                conn.commit()
+                return None
+
             # ── P2 CLAIM call site, inside the critical section ──────────
             # The claim and the receipt check commit together: a task that fails
             # the check is never left half-claimed, and a claim that wins the
@@ -6485,7 +6495,7 @@ class TaskQueue:
                 description=row["description"],
                 branch=row["branch"],
                 priority=row["priority"],
-                context=json.loads(row["context"]),
+                context=context,
                 project=row["project"] if row["project"] else "",
             )
         except Exception:
@@ -8762,10 +8772,30 @@ class TaskQueue:
         finally:
             conn.close()
 
+    def _park_gemini_if_held(self, conn, task_id, task_type, *agents) -> bool:
+        """Check inside admission and claim transactions, including HTTP and MCP pulls."""
+        if (task_type not in pool_signal.GATED_TASK_TYPES
+                or not any(is_gemini_family(a) for a in agents)
+                or pool_signal.is_exempt_project(self.queue_project)):
+            return False
+        signal = pool_signal.read_pool_signal(pool=pool_signal.GEMINI_POOL)
+        if signal["rule"] == pool_signal.OPEN:
+            return False
+        self._park_pool_hold_on(conn, task_id, time.time(), signal["rule"],
+                                signal["code"], signal["reason"], signal["pool"])
+        return True
+
+    def _park_pool_hold_on(self, conn, task_id, now, rule, code, reason, pool):
+        conn.execute(
+            "UPDATE tasks SET status='waiting_pool', claim_source='' "
+            "WHERE task_id=? AND status IN ('pending', 'in_progress')", (task_id,))
+        self._append_exec_event_on(conn, task_id, "pool_hold_parked", now,
+                                   rule=rule, code=code, reason=reason, pool=pool)
+
     def park_pool_hold(self, task_id: str, *, reason: str, rule: str = "hold",
                        code: str = "POOL_HOLD", pool: str = "claude",
                        now: Optional[float] = None) -> bool:
-        """Park a Claude implement/fix row as ``waiting_pool`` under a Quota
+        """Park an implement/fix row as ``waiting_pool`` under a Quota
         pool hold or an UNKNOWN signal (#1033). Not needs_human, not failed:
         the row resumes on its own on a fresh valid open. A claimed row is returned through the
         §8 re-admission gate first, like :meth:`requeue`.
@@ -8787,11 +8817,7 @@ class TaskQueue:
                     conn.commit()   # keep the refusal's runtime event
                     return False
                 self._record_end_on(conn, task_id, now, "requeued", posted=False)
-            conn.execute(
-                "UPDATE tasks SET status='waiting_pool', claim_source='' "
-                "WHERE task_id=? AND status IN ('pending', 'in_progress')", (task_id,))
-            self._append_exec_event_on(conn, task_id, "pool_hold_parked", now,
-                                       rule=rule, code=code, reason=reason, pool=pool)
+            self._park_pool_hold_on(conn, task_id, now, rule, code, reason, pool)
             conn.commit()
             return True
         except Exception:

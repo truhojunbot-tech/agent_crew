@@ -1,4 +1,4 @@
-"""Quota pool admission signal for Claude implement/fix rounds (#1033).
+"""Quota pool admission signal for implement/fix rounds (#1033).
 
 Quota owns the pace signal file (``DEFAULT_POOL_SIGNAL_PATH``); enforcing it
 is the crew runtime's job. Before this, the pipeline auto-spawned review→fix rounds on
@@ -61,6 +61,11 @@ GATED_TASK_TYPES = frozenset({"implement", "fix"})
 #: future-dated file is UNKNOWN for every pool, Codex included.
 CLAUDE_POOL, CODEX_POOL = "claude", "codex"
 POOLS = (CLAUDE_POOL, CODEX_POOL)
+# #1171, owner 19324: reserve 60% of each 5h Gemini window for Athena.
+# Separate from admissions_effective, persisted verdicts and pool grants.
+GEMINI_POOL = "gemini"
+GEMINI_RESERVE = 0.60
+GEMINI_HOLD = "gemini_window_share_hold"
 #: Typed reason for a park on a present but invalid ``admissions_effective``.
 INVALID_EFFECTIVE_REASON = "POOL_EFFECTIVE_INVALID"
 #: #1037: per-project, per-reviewer-provider cap on open (pending or
@@ -156,12 +161,39 @@ def _read_effective(numbers: dict, pool: str, path: str, generated_at: object) -
             "path": path, "generated_at": generated_at, "pool": pool, "invalid": True}
 
 
+def _gemini_window(data: dict, now: float, path: str) -> dict:
+    group = data["pools"]["agy_buckets"]
+    if group["state"] != "OK" or not isinstance(group["buckets"], list):
+        return _unknown("agy_buckets unavailable", path)
+    matches = [b for b in group["buckets"] if b["family"] == GEMINI_POOL]
+    if len(matches) != 1:
+        return _unknown("expected one Gemini bucket", path)
+    bucket = matches[0]
+    timestamps = [group["fetched_at"]]
+    if "generated_at" in data:
+        timestamps.append(data["generated_at"])
+    if "fetched_at" in bucket:
+        timestamps.append(bucket["fetched_at"])
+    for raw in timestamps:
+        ts = _parse_ts(raw)
+        if ts is None or not -FUTURE_SKEW_SECONDS <= now - ts <= FRESHNESS_SECONDS:
+            return _unknown("stale or invalid Gemini signal timestamp", path)
+    fraction = bucket["remaining_fraction"]
+    if type(fraction) not in (int, float) or not 0 <= fraction <= 1:
+        return _unknown("invalid Gemini remaining_fraction", path)
+    return {"rule": OPEN if fraction >= GEMINI_RESERVE else HOLD,
+            "reason": f"Gemini remaining_fraction={fraction}, reserve={GEMINI_RESERVE}",
+            "path": path, "generated_at": data.get("generated_at")}
+
+
 def _read_file(path: str, now: float, pool: str = CLAUDE_POOL) -> dict:
     """One read of the file for ``pool``. ``rule`` is hold | open | unknown,
     or ``None`` for a fresh, valid legacy file whose rule is null (no change)."""
     try:
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
+        if pool == GEMINI_POOL:
+            return _gemini_window(data, now, path)
         balance = data["balance"]
         numbers = balance["numbers"]
         generated_raw = data["generated_at"]
@@ -169,7 +201,7 @@ def _read_file(path: str, now: float, pool: str = CLAUDE_POOL) -> dict:
             raise TypeError("balance.numbers is not an object")
     except FileNotFoundError:
         return _unknown("signal file missing", path)
-    except (OSError, ValueError, TypeError, KeyError) as exc:
+    except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
         return _unknown(f"malformed: {type(exc).__name__}: {exc}", path)
     generated = _parse_ts(generated_raw)
     if generated is None:
@@ -264,6 +296,12 @@ def read_pool_signal(*, state_dir: Optional[str] = None,
     # UNKNOWN stays UNKNOWN for every pool: only a fresh, valid legacy file
     # without ``admissions_effective`` leaves Codex ungated (review-impl-1033d-r0).
     signal = _read_file(path, now, pool)
+    if pool == GEMINI_POOL:
+        signal["pool"] = pool
+        if signal["rule"] != OPEN:
+            signal["code"] = GEMINI_HOLD
+            signal["reason"] = f"{GEMINI_HOLD}: {signal['reason']}"[:300]
+        return signal
     with _state_lock:
         if signal["rule"] in (HOLD, OPEN):
             if not (signal.get("invalid") or signal.get("ungated")):
@@ -293,13 +331,11 @@ def is_claude_round(task_type: object, agent: object) -> bool:
 
 
 def round_pool(task_type: object, agent: object) -> Optional[str]:
-    """The provider pool an implement/fix round spends: ``claude`` for
-    claude_p / claude_cloud, ``codex`` for Codex, else ``None`` (not gated:
-    reviews, script tests, ChatGPT, gemini)."""
+    """The gated provider family for this implement/fix round, if any."""
     if task_type not in GATED_TASK_TYPES:
         return None
     family = provider_family(agent)
-    return family if family in POOLS else None
+    return family if family in (*POOLS, GEMINI_POOL) else None
 
 
 # ── #1047: Quota per-task pool grants ─────────────────────────────────────
@@ -369,7 +405,8 @@ def grant_may_apply(signal: dict) -> bool:
     UNKNOWN (missing, stale, malformed, future-dated file) and the HOLD
     synthesized from an invalid ``admissions_effective`` are not Quota
     verdicts, so no grant lifts them."""
-    return signal.get("rule") == HOLD and not signal.get("invalid")
+    return (signal.get("pool") != GEMINI_POOL and signal.get("rule") == HOLD
+            and not signal.get("invalid"))
 
 
 def match_pool_grant(grants: list, *, project: object, pool: str, task_id: str,
