@@ -1302,6 +1302,47 @@ _WIP_STASH_EXCLUDES = (
 )
 
 
+def _lineage_clean_snapshot(wt: str, branch: str, base: str) -> str:
+    """Fingerprint an unchanged prepared checkout and its exact published branch.
+
+    HEAD alone misses a commit followed by reset. Include the worktree's
+    reflog and local output/stash refs. Missing evidence never permits reuse.
+    """
+    if not branch or not _object_id_or_empty(base):
+        return ""
+
+    def git(*args):
+        return subprocess.run(
+            ["git", "-C", wt, *args], check=True, capture_output=True, text=True,
+            timeout=15, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        ).stdout.rstrip("\n")
+
+    try:
+        ref = f"refs/heads/{branch}"
+        git("check-ref-format", ref)
+        if git("rev-parse", "HEAD") != base or git(
+                "status", "--porcelain", "--untracked-files=all", "--", ".", *_WIP_STASH_EXCLUDES):
+            return ""
+        origin = git("remote", "get-url", "--all", "origin")
+        if not origin or "\n" in origin or origin != git("remote", "get-url", "--push", "--all", "origin"):
+            return ""
+        if git("ls-remote", "--exit-code", "--refs", "origin", ref) != f"{base}\t{ref}":
+            return ""
+        local = git("for-each-ref", "--format=%(objectname) %(refname)", ref)
+        if local and local != f"{base} {ref}":
+            return ""
+        log = git("rev-parse", "--path-format=absolute", "--git-path", "logs/HEAD")
+        with open(log, "rb") as stream:
+            history = stream.read()
+        if not history or history.rstrip(b"\n").rsplit(b"\n", 1)[-1].split()[1] != base.encode():
+            return ""
+        digest = hashlib.sha256(history)
+        digest.update(json.dumps([wt, origin, local, git("for-each-ref", "refs/stash")]).encode())
+        return digest.hexdigest()
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return ""
+
+
 def _stash_dirty_worktree(worktree_path: str, task_id: str) -> Optional[str]:
     """#482: save uncommitted provider work before a destructive reset.
 
@@ -6560,9 +6601,29 @@ def create_app(
         # was erased every attempt and _MAX_TRANSIENT_RETRY never actually
         # capped anything (#201).
         _terminal = True
+        _quota_failed = False
+        _baseline = None
         _task_log_tail = ""
         _prompt_path = None
         try:
+            # #1253: a quota exit is only replaceable when this exact attempt
+            # started and finished clean. Never infer a baseline after exit.
+            if (not _WORKTREE_SYNC_DISABLED and task.task_type == "implement"
+                    and "technical_extra_round" in task.context
+                    and declared_artifact_kind(task) in (None, "commit")
+                    and task.context.get("worktree_base_status") == "known"):
+                try:
+                    state = q().get_exec_state(task.task_id)
+                    if state["dispatch_attempt"] == 1:
+                        fingerprint = await asyncio.to_thread(
+                            _lineage_clean_snapshot, wt, task.branch, _reviewed_sha)
+                        if fingerprint:
+                            _baseline = dict(attempt=1, dispatched_at=state["dispatched_at"],
+                                             branch=task.branch, base=_reviewed_sha,
+                                             fingerprint=fingerprint)
+                            q().record_exec_event(task.task_id, "lineage_prepared", **_baseline)
+                except Exception:
+                    logger.exception("cannot verify prepared lineage task=%s", task.task_id)
             import datetime as _dt
             with open(log_path, "a") as log_f:
                 log_f.write(
@@ -6918,8 +6979,8 @@ def create_app(
                     f"dispatcher: {_provider_failure['provider_code']} on task={task.task_id} — "
                     "failing without retry (quota reset / migration required)"
                 )
-                _fail_if_active(task.task_id, _failure_kind,
-                                details=_provider_failure, kind=_failure_kind)
+                _quota_failed = _fail_if_active(
+                    task.task_id, _failure_kind, details=_provider_failure, kind=_failure_kind)
             elif _failure_kind == FailureKind.CONFIG_ERROR.value:
                 _fail_if_active(task.task_id, "config_error",
                                 status="needs_human" if task.task_type == "test" else "failed",
@@ -6989,6 +7050,7 @@ def create_app(
             # Stash it first, named after the task; completed tasks are reset
             # exactly as before.
             _reset_safe = False
+            _wip = None
             try:
                 if wt and q().get_task_status(task.task_id) != "completed":
                     _wip = await asyncio.to_thread(_stash_dirty_worktree, wt, task.task_id)
@@ -7011,11 +7073,11 @@ def create_app(
                 logger.exception(f"dispatcher: wip stash failed for {role} task={task.task_id}")
             if _reset_safe:
                 try:
-                    await asyncio.to_thread(subprocess.run,
+                    checkout = await asyncio.to_thread(subprocess.run,
                         ["git", "-C", wt, "checkout", "."],
                         capture_output=True,
                     )
-                    await asyncio.to_thread(subprocess.run,
+                    clean = await asyncio.to_thread(subprocess.run,
                         [
                             "git", "-C", wt, "clean", "-fd",
                             "-e", ".claude/CLAUDE.md",
@@ -7024,6 +7086,13 @@ def create_app(
                         ],
                         capture_output=True,
                     )
+                    if (_quota_failed and _baseline and _wip == ""
+                            and checkout.returncode == clean.returncode == 0
+                            and not clean.stdout and not clean.stderr):
+                        final = await asyncio.to_thread(
+                            _lineage_clean_snapshot, wt, task.branch, _reviewed_sha)
+                        if final == _baseline["fingerprint"]:
+                            q().record_exec_event(task.task_id, "lineage_cleanup_verified", **_baseline)
                     logger.debug(f"dispatcher: worktree reset after task={task.task_id} role={role}")
                 except Exception:
                     logger.exception(f"dispatcher: worktree reset failed for {role} task={task.task_id}")

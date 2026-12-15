@@ -1068,7 +1068,7 @@ def test_design_unrelated_reconciliation(q, tmp_path):
 QUOTA = {'kind': 'provider_limit', 'reason': 'quota_exhausted'}
 
 
-def test_quota_replacement_requires_own_void_child_and_preserves_budget(q):
+def test_missing_quota_history_blocks_replacement(q):
     exhausted(q)
     q.enqueue(extra('gemini', agent_override='gemini'))
     assert q.dequeue(agent='gemini').task_id == 'gemini'
@@ -1076,6 +1076,13 @@ def test_quota_replacement_requires_own_void_child_and_preserves_budget(q):
                     summary='provider_limit', error_info=QUOTA),
                     expected_status='in_progress', dispatcher_failed=True)
     assert q.get_exec_state('gemini')['result_posted_at'] is None
+    denied(q, extra('retry', replaces_task_id='gemini'), 'review_already_used')
+
+
+def test_predispatch_replacement_requires_own_void_child_and_preserves_budget(q):
+    exhausted(q)
+    q.enqueue(extra('gemini', agent_override='gemini'))
+    assert q.force_fail_pending('gemini', 'failed', {'reason': 'no_artifact'})
     denied(q, extra('missing'), 'replaces_task_id_required')
     denied(q, extra('wrong', replaces_task_id='unknown'), 'invalid_replaces_task_id')
     assert q.enqueue(extra('retry', agent_override='codex', replaces_task_id='gemini')) == 'retry'
@@ -1107,8 +1114,7 @@ def test_nonvoid_child_keeps_review(q, evidence):
     elif evidence == 'completed':
         finish(q, 'first')
     else:
-        error = {'dispatched': {'reason': 'no_artifact'},
-                 'other_failure': {'kind': 'timeout'}}.get(evidence, QUOTA)
+        error = {'kind': 'timeout'} if evidence == 'other_failure' else {'reason': 'no_artifact'}
         summary = 'pushed abc1234' if evidence == 'summary' else 'failed'
         assert q.force_fail_pending('first', summary, error)
         if evidence == 'commit_event':
@@ -1139,9 +1145,98 @@ def test_void_child_without_admission_still_requires_citation(q):
 def test_void_design_round_preserves_plain_cap_and_reconciliation_ledger(q, tmp_path):
     two_plain(q)
     signed_queue(q, tmp_path).enqueue(design('third', 'review3'), ingress='http.tasks')
-    assert q.force_fail_pending('third', 'failed', {'reason': 'provider_limit'})
+    assert q.force_fail_pending('third', 'failed', {'reason': 'no_artifact'})
     denied(q, extra('fourth', 'review3', 'c333', replaces_task_id='third'),
            'extra_rounds_exhausted')
     replay = design('replay', 'review3')
     replay.context['replaces_task_id'] = 'third'
     denied(q, replay, 'design_reconciliation_reused')
+
+
+@pytest.mark.parametrize('work', [
+    'commit', 'push', 'reset', 'dirty', 'unknown', 'clean', 'late', 'missing', 'stale', 'cleanup_error',
+    'remote_only', 'no_reflog',
+])
+def test_quota_dispatch_requires_verified_clean_attempt(
+        q, tmp_db, tmp_path, monkeypatch, unused_tcp_port, work):
+    import asyncio
+    from agent_crew import server
+    from agent_crew.lineage_human_gate import _void_successor
+    from tests.unit.test_issue_482_preserve_dirty_worktree import _repo, _git
+
+    wt = _repo(tmp_path / 'gemini')
+    branch = 'agent/1081cr-test'
+    _git(wt, 'push', 'origin', f'HEAD:refs/heads/{branch}')
+    state = tmp_path / 'state.json'
+    state.write_text(json.dumps({
+        'role_agents': {'implementer': 'gemini', 'reviewer': 'codex', 'tester': 'script'},
+        'worktrees': {'gemini': str(wt)}}))
+    monkeypatch.setenv('AGENT_CREW_DISPATCHER', '0')
+    monkeypatch.setenv('AGENT_CREW_MAIN_BRANCH', 'main')
+    monkeypatch.setattr(server, '_WORKTREE_SYNC_DISABLED', False)
+    spawn = asyncio.create_subprocess_exec
+    ran = []
+
+    async def worker(*args, **kwargs):
+        ran.append(True)
+        # Exercise the provider parser and real Git in the child process.
+        script = ['set -e']
+        if work in ('commit', 'push', 'reset', 'dirty'):
+            script.append('echo x=2 > app.py')
+            if work != 'dirty':
+                script.append('git commit -qam output')
+            if work == 'push':
+                script.append(f'git push origin HEAD:refs/heads/{branch}')
+            if work in ('reset', 'push'):
+                script.append('git reset --hard HEAD^')
+        if work == 'remote_only':
+            script.append('sha=$(git commit-tree HEAD^{tree} -p HEAD -m output)')
+            script.append(f'git push origin "$sha:refs/heads/{branch}"')
+        if work == 'unknown':
+            script.append('git remote remove origin')
+        if work == 'no_reflog':
+            script.append('rm .git/logs/HEAD')
+        script.extend(["""echo '{"status":"ERROR","error":"Individual quota reached"}'""",
+                       'exit 1'])
+        return await spawn('/bin/sh', '-c', '\n'.join(script), **kwargs)
+
+    monkeypatch.setattr(server.asyncio, 'create_subprocess_exec', worker)
+    stash = server._stash_dirty_worktree
+    during_cleanup = []
+
+    def inspect_cleanup(path, task_id):
+        with q._connect() as conn:
+            during_cleanup.append(_void_successor(conn, task_id))
+        if work == 'late':
+            from agent_crew.queue import LateResultRejected
+            with pytest.raises(LateResultRejected):
+                q.submit_result(task_id, TaskResult(task_id=task_id, status='completed',
+                                                   summary='late', commit='a' * 40))
+        if work == 'cleanup_error':
+            return None
+        return stash(path, task_id)
+
+    monkeypatch.setattr(server, '_stash_dirty_worktree', inspect_cleanup)
+    exhausted(q)
+    q.enqueue(extra('first'))
+    task = q.dequeue(role='implementer')
+    app = create_app(db_path=tmp_db, pane_map={}, port=unused_tcp_port, state_path=str(state),
+                     project='agent_crew', watchdog_disabled=True, anomaly_disabled=True)
+    with TestClient(app):
+        asyncio.run(app.state.dispatch_task(task, 'implementer'))
+    assert ran and q.get_task('first').error_info['kind'] == 'provider_limit'
+    assert q.get_exec_state('first')['dispatch_agent'] == 'gemini'
+    if work in ('stale', 'missing'):
+        with q._connect() as conn:
+            assert _void_successor(conn, 'first')
+            if work == 'missing':
+                conn.execute("DELETE FROM task_exec_events WHERE event='dispatched' AND task_id='first'")
+            else:
+                conn.execute("UPDATE tasks SET dispatched_at=dispatched_at+1 WHERE task_id='first'")
+    retry = extra('retry', replaces_task_id='first', agent_override='codex')
+    if work == 'clean':
+        denied(q, extra('missing'), 'replaces_task_id_required')
+        assert q.enqueue(retry) == 'retry'
+    else:
+        denied(q, retry, 'review_already_used')
+    assert during_cleanup == [False]

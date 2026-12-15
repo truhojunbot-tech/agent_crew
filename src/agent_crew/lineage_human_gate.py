@@ -324,7 +324,8 @@ def _void_successor(conn, task_id):
     if not isinstance(task_id, str):
         return False
     row = conn.execute(
-        "SELECT error_info, summary, context, dispatched_at, push_at FROM tasks "
+        "SELECT error_info, summary, context, branch, dispatch_attempt, dispatched_at, push_at "
+        "FROM tasks "
         "WHERE task_id=? AND status='failed' AND result_posted_at IS NULL",
         (task_id,),
     ).fetchone()
@@ -337,17 +338,22 @@ def _void_successor(conn, task_id):
         return False
     if not isinstance(error, dict) or not isinstance(context, dict):
         return False
-    if any(context.get(k) for k in ("commit", "commit_sha", RESULT_COMMIT_CONTEXT_KEY)):
+    artifacts = ("commit", "commit_sha", RESULT_COMMIT_CONTEXT_KEY, "artifact")
+    if any(source.get(k) for source in (context, error) for k in artifacts):
+        return False
+    if any(key.startswith("wip_") for key in error):
         return False
     reasons = (error.get("kind"), error.get("reason"))
     pre_dispatch = "no_artifact" in reasons
     if pre_dispatch:
-        if row["dispatched_at"] is not None or row["push_at"]:
+        if row["dispatched_at"] is not None or row["dispatch_attempt"] is not None or row["push_at"]:
             return False
-    elif "provider_limit" not in reasons:
+    elif "provider_limit" not in reasons or row["dispatch_attempt"] != 1:
         return False
+    history = []
     for event in conn.execute(
-        "SELECT event, fields FROM task_exec_events WHERE task_id=?", (task_id,),
+        "SELECT event, at, fields FROM task_exec_events WHERE task_id=? ORDER BY event_id",
+        (task_id,),
     ):
         if event["event"] in ("result", "result_posted", "late_result", "commit", "commit_recorded"):
             return False
@@ -358,11 +364,36 @@ def _void_successor(conn, task_id):
         except (TypeError, ValueError):
             return False
         # A claim's build_commit identifies the dispatcher, not worker output.
-        if not isinstance(fields, dict) or any(
-            fields.get(k) for k in ("commit", "commit_sha", RESULT_COMMIT_CONTEXT_KEY)
-        ):
+        if not isinstance(fields, dict) or any(fields.get(k) for k in artifacts):
             return False
-    return True
+        if event["event"] in ("claimed", "dispatched", "lineage_prepared", "dispatcher_failed",
+                              "lineage_cleanup_verified", "force_failed", "requeued"):
+            history.append((event["event"], event["at"], fields))
+    if pre_dispatch:
+        return (len(history) == 1 and history[0][0] == "force_failed"
+                and history[0][2].get("from_status") == "pending"
+                and history[0][2].get("reason") == "no_artifact")
+
+    # A missing event, another attempt or incomplete cleanup is unknown work.
+    if [name for name, _, _ in history] != [
+        "claimed", "dispatched", "lineage_prepared", "dispatcher_failed", "lineage_cleanup_verified",
+    ]:
+        return False
+    _, dispatched, prepared, failed, cleanup = history
+    proof = prepared[2]
+    return (
+        row["dispatched_at"] is not None
+        and dispatched[1] == row["dispatched_at"] == proof.get("dispatched_at")
+        and dispatched[2].get("attempt") == proof.get("attempt") == row["dispatch_attempt"]
+        and failed[2].get("status") == "failed"
+        and failed[2].get("outcome") == "failed:provider_limit"
+        and proof == cleanup[2]
+        and bool(re.fullmatch(r"[0-9a-f]{64}", str(proof.get("fingerprint"))))
+        and bool(re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", str(proof.get("base"))))
+        and bool(row["branch"]) and proof.get("branch") == row["branch"]
+        and context.get("worktree_base_status") == "known"
+        and proof.get("base") == context.get("worktree_base_sha")
+    )
 
 
 def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
