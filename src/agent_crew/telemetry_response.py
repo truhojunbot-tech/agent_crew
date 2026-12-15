@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from agent_crew.role_mapping import is_agy_runner
 from agent_crew.telemetry import TaskTelemetry
 
 
@@ -53,7 +54,7 @@ def response_telemetry(provider: str, response: object) -> TaskTelemetry:
                              cache_read_tokens=read, output_tokens=_token(usage.get("output_tokens")),
                              reasoning_tokens=_token(usage.get("reasoning_output_tokens")),
                              context_window_tokens=_span(uncached, write, read))
-    if provider in {"gemini", "agy"}:
+    if is_agy_runner(provider):
         if "event" in response:
             if response.get("event") != "result":
                 return TaskTelemetry()
@@ -90,7 +91,7 @@ def response_log_telemetry(provider: str, text: str) -> TaskTelemetry:
             continue
         if not isinstance(record, dict):
             continue
-        if provider in {"gemini", "agy"} and "event" in record:
+        if is_agy_runner(provider) and "event" in record:
             saw_agy_stream = True
             if record.get("event") == "result":
                 # Terminal usage is a total, never a delta to add to progress.

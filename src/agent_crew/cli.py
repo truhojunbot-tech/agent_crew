@@ -29,6 +29,8 @@ from agent_crew.role_mapping import (
     default_role_mapping,
     effective_role_mapping,
     is_gemini_family,
+    pane_provider,
+    provider_family,
     resolve_agent_role,
     validate_explicit_role_agents,
 )
@@ -635,6 +637,7 @@ _HEALTHY_PANE_COMMANDS_LEGACY = {
     "claude": {"claude", "node"},
     "codex":  {"codex", "node"},
     "gemini": {"gemini", "agy", "node"},
+    "agy-claude": {"agy", "node"},
 }
 _HEALTHY_PANE_COMMAND_DISPATCHER = {"python", "python3"}
 _DEAD_PANE_COMMANDS = {"bash", "sh", "zsh", "fish", "dash"}
@@ -672,7 +675,8 @@ def _detect_dead_agent_panes(
                 # canonical shell-prompt case above.
                 pass
         else:
-            healthy = _HEALTHY_PANE_COMMANDS_LEGACY.get(agent, set())
+            healthy = (_HEALTHY_PANE_COMMANDS_LEGACY.get(agent)
+                       or _HEALTHY_PANE_COMMANDS_LEGACY.get(pane_provider(agent), set()))
             if cmd and healthy and cmd not in healthy:
                 # Same conservative rule — only the explicit shell case
                 # above counts as "dead". An unknown command may be a
@@ -3024,11 +3028,14 @@ def _run_loop(task: str, db: str, project: str, allow_cross_project: bool, base:
             _run_worktrees = _pstate.get("worktrees", {})
             _run_role_to_agent, _ = effective_role_mapping(_pstate, project=project)
     for option, chosen in (("--implementer", implementer), ("--reviewer", reviewer)):
-        if chosen and chosen not in _run_role_to_agent.values():
+        pane_key = pane_provider(chosen)
+        if chosen and chosen not in _run_role_to_agent.values() and not (
+            chosen in _run_worktrees or (pane_key and pane_key in _run_worktrees)
+        ):
             raise click.ClickException(
                 f"{option} {chosen!r} has no claimable role on this server; "
                 f"role map: {_run_role_to_agent}")
-    if implementer and reviewer and implementer == reviewer:
+    if implementer and reviewer and provider_family(implementer) == provider_family(reviewer):
         raise click.ClickException("--reviewer must differ from --implementer")
 
     # Fast server liveness check — avoid the 70+ second task-wait timeout when
@@ -3495,7 +3502,7 @@ def discuss(topic: str, agents: str, perspectives: str, rounds: int, risk_tier: 
     # tasks queued forever (the analyst/critic/advocate misfire).
     if project_state:
         pane_map = project_state.get("pane_map") or {}
-        unknown = [a for a in agent_list if a not in pane_map]
+        unknown = [a for a in agent_list if a not in pane_map and pane_provider(a) not in pane_map]
         if unknown:
             known = sorted(
                 k for k in pane_map.keys()

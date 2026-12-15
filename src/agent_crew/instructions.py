@@ -74,6 +74,8 @@ AGENT_FILES = {
     "codex": "AGENTS.md",
     "claude": ".claude/CLAUDE.md",
     "gemini": "GEMINI.md",
+    "agy": "GEMINI.md",
+    "agy-claude": "GEMINI.md",
 }
 
 # Marker-bracketed block — the only region `write()` touches in
