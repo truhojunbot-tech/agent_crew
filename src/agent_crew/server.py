@@ -365,7 +365,7 @@ _DEFAULT_GEMINI_MODEL = "Gemini 3.8 Flash (Medium)"
 
 def _resolve_gemini_model() -> str:
     """Use the explicit provider pin or the current headless Gemini default."""
-    return os.getenv("AGENT_CREW_GEMINI_MODEL", "").strip() or _DEFAULT_GEMINI_MODEL
+    return _pool_signal.gemini_model_pin() or _DEFAULT_GEMINI_MODEL
 
 
 def _resolve_claude_model(worktree: str) -> str:
