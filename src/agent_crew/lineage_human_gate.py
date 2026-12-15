@@ -319,81 +319,244 @@ def _legacy_lineage_end_refusal(conn, row, context):
     return False
 
 
-def _void_successor(conn, task_id):
-    """Only stored, terminal no-work failures release a review slot (#1253)."""
+def _finite_number(value) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
+
+
+def has_overlapping_writer(
+    conn, *, project, task_id, branch, pr_number, window_start, window_end,
+) -> bool:
+    """Return True if another task on the same branch/PR overlapped [window_start, window_end].
+
+    Used both when establishing a quota-exit commit window and when verifying
+    stored cleanup proofs so concurrent writers cannot masquerade as no-work.
+    """
+    if not _finite_number(window_start) or not _finite_number(window_end) or window_end < window_start:
+        return True
+    pr = pr_number if type(pr_number) is int and pr_number > 0 else None
+    branch_name = branch if isinstance(branch, str) and branch else None
+    if not branch_name and pr is None:
+        return True
+    rows = conn.execute(
+        "SELECT task_id, task_type, status, branch, pr_number, context, "
+        "dispatched_at, push_at, result_posted_at, last_activity_at "
+        "FROM tasks WHERE project=? AND task_id!=?",
+        (project, task_id),
+    ).fetchall()
+    for other in rows:
+        try:
+            other_ctx = json.loads(other["context"]) if other["context"] else {}
+        except (TypeError, ValueError):
+            other_ctx = {}
+        if not isinstance(other_ctx, dict):
+            other_ctx = {}
+        other_pr = other["pr_number"]
+        if type(other_pr) is not int or other_pr <= 0:
+            ctx_pr = other_ctx.get("pr_number")
+            other_pr = ctx_pr if type(ctx_pr) is int and ctx_pr > 0 else None
+        same_branch = bool(branch_name and other["branch"] == branch_name)
+        same_pr = bool(pr is not None and other_pr == pr)
+        if not (same_branch or same_pr):
+            continue
+        other_push = other["push_at"]
+        if _finite_number(other_push) and other_push > 0 and window_start <= other_push <= window_end:
+            return True
+        ev_rows = conn.execute(
+            "SELECT event, at FROM task_exec_events WHERE task_id=? "
+            "AND event IN ('dispatched', 'commit', 'commit_recorded', 'pushed', "
+            "'result', 'result_posted', 'dispatcher_failed', 'force_failed', "
+            "'cancelled', 'lineage_cleanup_verified', 'lineage_cleanup_refused') "
+            "ORDER BY event_id",
+            (other["task_id"],),
+        ).fetchall()
+        end_times = [
+            t for t in (other["result_posted_at"],)
+            if _finite_number(t) and t > 0
+        ]
+        for ev in ev_rows:
+            ev_at = ev["at"]
+            if not _finite_number(ev_at):
+                continue
+            if ev["event"] in ("commit", "commit_recorded", "pushed"):
+                if window_start <= ev_at <= window_end:
+                    return True
+            if ev["event"] in (
+                "result", "result_posted", "dispatcher_failed", "force_failed",
+                "cancelled", "lineage_cleanup_verified", "lineage_cleanup_refused",
+            ):
+                end_times.append(ev_at)
+        if (not end_times and other["status"] not in ("pending", "queued", "waiting_pool", "in_progress", "claimed")
+                and _finite_number(other["last_activity_at"]) and other["last_activity_at"] > 0):
+            end_times.append(other["last_activity_at"])
+        if other["task_type"] == "implement":
+            other_start = other["dispatched_at"]
+            if _finite_number(other_start):
+                other_end = max(end_times) if end_times else None
+                if other_start <= window_end and (other_end is None or other_end >= window_start):
+                    return True
+            elif other["status"] in ("in_progress", "claimed"):
+                return True
+    return False
+
+
+def _void_successor_verdict(conn, task_id) -> tuple[bool, str]:
+    """Return ``(is_void, reason)`` for stored terminal no-work failures (#1253).
+
+    Missing quiescence or commit-window evidence stays ``(False, 'unknown:...')``.
+    """
     if not isinstance(task_id, str):
-        return False
+        return False, "invalid_task_id"
     row = conn.execute(
-        "SELECT error_info, summary, context, branch, dispatch_attempt, dispatched_at, push_at "
+        "SELECT project, pr_number, error_info, summary, context, branch, "
+        "dispatch_attempt, dispatched_at, push_at "
         "FROM tasks "
         "WHERE task_id=? AND status='failed' AND result_posted_at IS NULL",
         (task_id,),
     ).fetchone()
-    if not row or re.search(r"\b[0-9a-fA-F]{7,64}\b", row["summary"] or ""):
-        return False
+    if not row:
+        return False, "not_terminal_no_result_failure"
+    if re.search(r"\b[0-9a-fA-F]{7,64}\b", row["summary"] or ""):
+        return False, "work_observed:summary_sha"
+    if row["push_at"]:
+        return False, "work_observed:push_recorded"
     try:
         error = json.loads(row["error_info"] or "{}")
         context = json.loads(row["context"])
     except (TypeError, ValueError):
-        return False
+        return False, "unknown:malformed_task_json"
     if not isinstance(error, dict) or not isinstance(context, dict):
-        return False
+        return False, "unknown:malformed_task_json"
     artifacts = ("commit", "commit_sha", RESULT_COMMIT_CONTEXT_KEY, "artifact")
     if any(source.get(k) for source in (context, error) for k in artifacts):
-        return False
+        return False, "work_observed:artifact_present"
     if any(key.startswith("wip_") for key in error):
-        return False
+        return False, "work_observed:wip_present"
     reasons = (error.get("kind"), error.get("reason"))
     pre_dispatch = "no_artifact" in reasons
     if pre_dispatch:
-        if row["dispatched_at"] is not None or row["dispatch_attempt"] is not None or row["push_at"]:
-            return False
+        if row["dispatched_at"] is not None or row["dispatch_attempt"] is not None:
+            return False, "work_observed:dispatched"
     elif "provider_limit" not in reasons or row["dispatch_attempt"] != 1:
-        return False
+        return False, "non_void_failure_kind"
     history = []
+    orphaned = False
     for event in conn.execute(
         "SELECT event, at, fields FROM task_exec_events WHERE task_id=? ORDER BY event_id",
         (task_id,),
     ):
-        if event["event"] in ("result", "result_posted", "late_result", "commit", "commit_recorded"):
-            return False
-        if pre_dispatch and event["event"] in ("dispatched", "pushed"):
-            return False
+        ev_name = event["event"]
+        if ev_name in ("result", "result_posted", "late_result", "commit", "commit_recorded", "pushed"):
+            return False, f"work_observed:{ev_name}"
+        if ev_name == "worker_orphaned":
+            orphaned = True
+            continue
+        if pre_dispatch and ev_name == "dispatched":
+            return False, "work_observed:dispatched"
         try:
             fields = json.loads(event["fields"])
         except (TypeError, ValueError):
-            return False
+            return False, "unknown:malformed_event_json"
         # A claim's build_commit identifies the dispatcher, not worker output.
         if not isinstance(fields, dict) or any(fields.get(k) for k in artifacts):
-            return False
-        if event["event"] in ("claimed", "dispatched", "lineage_prepared", "dispatcher_failed",
-                              "lineage_cleanup_verified", "force_failed", "requeued"):
-            history.append((event["event"], event["at"], fields))
+            return False, "work_observed:event_artifact"
+        if ev_name == "lineage_cleanup_refused":
+            refusal_reason = str(fields.get("reason") or "cleanup_refused")
+            return False, f"unknown:cleanup_refused:{refusal_reason}"
+        if ev_name in ("claimed", "dispatched", "lineage_prepared", "dispatcher_failed",
+                       "lineage_cleanup_verified", "force_failed", "requeued"):
+            history.append((ev_name, event["at"], fields))
+    if orphaned:
+        return False, "unknown:worker_orphaned"
     if pre_dispatch:
-        return (len(history) == 1 and history[0][0] == "force_failed"
+        if (len(history) == 1 and history[0][0] == "force_failed"
                 and history[0][2].get("from_status") == "pending"
-                and history[0][2].get("reason") == "no_artifact")
+                and history[0][2].get("reason") == "no_artifact"):
+            return True, "void_predispatch"
+        return False, "unknown:predispatch_history_mismatch"
 
     # A missing event, another attempt or incomplete cleanup is unknown work.
     if [name for name, _, _ in history] != [
         "claimed", "dispatched", "lineage_prepared", "dispatcher_failed", "lineage_cleanup_verified",
     ]:
-        return False
+        return False, "unknown:missing_cleanup_proof"
     _, dispatched, prepared, failed, cleanup = history
     proof = prepared[2]
-    return (
+    clean = cleanup[2]
+    base_keys = ("attempt", "dispatched_at", "prepared_at", "branch", "base", "fingerprint")
+    if not (
         row["dispatched_at"] is not None
         and dispatched[1] == row["dispatched_at"] == proof.get("dispatched_at")
         and dispatched[2].get("attempt") == proof.get("attempt") == row["dispatch_attempt"]
         and failed[2].get("status") == "failed"
         and failed[2].get("outcome") == "failed:provider_limit"
-        and proof == cleanup[2]
+        and all(proof.get(k) == clean.get(k) for k in base_keys)
         and bool(re.fullmatch(r"[0-9a-f]{64}", str(proof.get("fingerprint"))))
         and bool(re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", str(proof.get("base"))))
         and bool(row["branch"]) and proof.get("branch") == row["branch"]
         and context.get("worktree_base_status") == "known"
         and proof.get("base") == context.get("worktree_base_sha")
-    )
+    ):
+        return False, "unknown:cleanup_proof_mismatch"
+
+    # C1 residual (#1253): require proven process-tree quiescence before cleanup.
+    sid = clean.get("quiescence_sid")
+    killed_pids = clean.get("quiescence_killed_pids")
+    if not (
+        clean.get("quiescence_verified") is True
+        and clean.get("leader_reaped") is True
+        and clean.get("quiescence_method") == "proc_session_scan"
+        and isinstance(sid, int) and not isinstance(sid, bool) and sid > 0
+        and clean.get("quiescence_surviving_pids") == []
+        and isinstance(killed_pids, list)
+        and all(isinstance(p, int) and not isinstance(p, bool) and p > 0 for p in killed_pids)
+    ):
+        return False, "unknown:quiescence_unverified"
+
+    # Require a closed, monotonic commit window with exclusive writer verification.
+    prepared_at = proof.get("prepared_at")
+    window_opened = clean.get("window_opened_at")
+    window_quiesced = clean.get("window_quiesced_at")
+    window_closed = clean.get("window_closed_at")
+    if not (
+        clean.get("exclusive_writer") is True
+        and _finite_number(dispatched[1])
+        and _finite_number(prepared[1])
+        and _finite_number(failed[1])
+        and _finite_number(cleanup[1])
+        and _finite_number(prepared_at)
+        and _finite_number(window_opened)
+        and _finite_number(window_quiesced)
+        and _finite_number(window_closed)
+        and window_opened == prepared_at
+        and dispatched[1] <= window_opened <= window_quiesced <= window_closed
+        and dispatched[1] <= prepared[1] <= failed[1] <= cleanup[1]
+    ):
+        return False, "unknown:commit_window_unverified"
+
+    pr_num = row["pr_number"]
+    if type(pr_num) is not int or pr_num <= 0:
+        ctx_pr = context.get("pr_number")
+        pr_num = ctx_pr if type(ctx_pr) is int and ctx_pr > 0 else None
+    if has_overlapping_writer(
+        conn,
+        project=row["project"],
+        task_id=task_id,
+        branch=row["branch"],
+        pr_number=pr_num,
+        window_start=dispatched[1],
+        window_end=max(window_closed, cleanup[1]),
+    ):
+        return False, "unknown:commit_window_concurrent_writer"
+    return True, "void_quota_clean"
+
+
+def _void_successor(conn, task_id):
+    """Only stored, terminal no-work failures release a review slot (#1253)."""
+    return _void_successor_verdict(conn, task_id)[0]
 
 
 def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
@@ -653,6 +816,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         digest = hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]
         decision_id = f"D-17983-DR-{digest}"
 
+    replaces_id = context.get("replaces_task_id")
     admissions = []
     for event in conn.execute(
         "SELECT task_id, fields FROM task_exec_events "
@@ -660,13 +824,18 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     ):
         fields = json.loads(event["fields"])
         survivor = fields.get("admitted_task_id")
-        if event["task_id"] in selected_ids and not _void_successor(conn, survivor):
-            if event["task_id"] == root:
-                admissions.append(fields)
-            if fields.get("review_task_id") == review_id:
-                raise LineageHumanGateError(review_id, "review_already_used", survivor)
-            if _finding_id(fields.get("finding")) == finding:
-                raise LineageHumanGateError(review_id, "extra_round_finding_reused", survivor)
+        if event["task_id"] in selected_ids:
+            is_void, verdict_reason = _void_successor_verdict(conn, survivor)
+            if not is_void:
+                if event["task_id"] == root:
+                    admissions.append(fields)
+                if fields.get("review_task_id") == review_id:
+                    reason = (f"review_already_used:{verdict_reason}"
+                              if replaces_id == survivor and verdict_reason.startswith("unknown:")
+                              else "review_already_used")
+                    raise LineageHumanGateError(review_id, reason, survivor)
+                if _finding_id(fields.get("finding")) == finding:
+                    raise LineageHumanGateError(review_id, "extra_round_finding_reused", survivor)
         if decision_id and fields.get("design_decision_id") == decision_id:
             raise LineageHumanGateError(review_id, "design_authority:decision_reused",
                                         fields.get("admitted_task_id"))
@@ -679,8 +848,12 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         "SELECT task_id FROM tasks WHERE json_extract(context, '$.prev_task_id')=? "
         "ORDER BY created_at, task_id", (review_id,),
     ):
-        if not _void_successor(conn, child["task_id"]):
-            raise LineageHumanGateError(review_id, "review_already_used", child["task_id"])
+        is_void, verdict_reason = _void_successor_verdict(conn, child["task_id"])
+        if not is_void:
+            reason = (f"review_already_used:{verdict_reason}"
+                      if replaces_id == child["task_id"] and verdict_reason.startswith("unknown:")
+                      else "review_already_used")
+            raise LineageHumanGateError(review_id, reason, child["task_id"])
         void_children.add(child["task_id"])
     if "replaces_task_id" in context:
         replacement = context["replaces_task_id"]

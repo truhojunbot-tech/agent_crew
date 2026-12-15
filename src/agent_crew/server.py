@@ -21,7 +21,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from typing import Callable, Literal, Optional
-from urllib.parse import quote
+from urllib.parse import quote, unquote, urlparse
 
 from fastapi import Body, FastAPI, Header, HTTPException, Query, Request, Response
 from pydantic import BaseModel
@@ -84,7 +84,8 @@ from agent_crew.pipeline import (
     resolve_rebase_floor_sha,
 )
 from agent_crew import provenance as _prov
-from agent_crew.process_cleanup import kill_session
+from agent_crew.process_cleanup import kill_session, quiesce_session
+from agent_crew.lineage_human_gate import has_overlapping_writer
 from agent_crew.protocol import (
     GateRequest, TaskRequest, TaskResult, RESULT_BRANCH_CONTEXT_KEY,
     RESULT_COMMIT_CONTEXT_KEY, normalize_pr_number,
@@ -1305,20 +1306,40 @@ _WIP_STASH_EXCLUDES = (
 def _lineage_clean_snapshot(wt: str, branch: str, base: str) -> str:
     """Fingerprint an unchanged prepared checkout and its exact published branch.
 
-    HEAD alone misses a commit followed by reset. Include the worktree's
-    reflog and local output/stash refs. Missing evidence never permits reuse.
+    HEAD alone misses a commit followed by reset, and endpoint ls-remote alone
+    misses a push followed by force-push back to base. Include worktree and
+    remote-tracking reflogs, stash refs, and (for local filesystem origins)
+    the origin branch ref metadata/reflog. Missing evidence never permits reuse.
     """
     if not branch or not _object_id_or_empty(base):
         return ""
 
-    def git(*args):
+    def git_in(repo_dir: str, *args):
         return subprocess.run(
-            ["git", "-C", wt, *args], check=True, capture_output=True, text=True,
+            ["git", "-C", repo_dir, *args], check=True, capture_output=True, text=True,
             timeout=15, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
         ).stdout.rstrip("\n")
 
+    def git(*args):
+        return git_in(wt, *args)
+
+    def read_optional(path: str) -> bytes:
+        try:
+            with open(path, "rb") as stream:
+                return stream.read()
+        except FileNotFoundError:
+            return b""
+
+    def stat_optional(path: str):
+        try:
+            st = os.stat(path)
+            return [st.st_ino, st.st_mtime_ns, st.st_size]
+        except FileNotFoundError:
+            return None
+
     try:
         ref = f"refs/heads/{branch}"
+        remote_ref = f"refs/remotes/origin/{branch}"
         git("check-ref-format", ref)
         if git("rev-parse", "HEAD") != base or git(
                 "status", "--porcelain", "--untracked-files=all", "--", ".", *_WIP_STASH_EXCLUDES):
@@ -1331,13 +1352,45 @@ def _lineage_clean_snapshot(wt: str, branch: str, base: str) -> str:
         local = git("for-each-ref", "--format=%(objectname) %(refname)", ref)
         if local and local != f"{base} {ref}":
             return ""
+        remote_tracking = git("for-each-ref", "--format=%(objectname) %(refname)", remote_ref)
         log = git("rev-parse", "--path-format=absolute", "--git-path", "logs/HEAD")
         with open(log, "rb") as stream:
             history = stream.read()
         if not history or history.rstrip(b"\n").rsplit(b"\n", 1)[-1].split()[1] != base.encode():
             return ""
+        local_reflog = read_optional(
+            git("rev-parse", "--path-format=absolute", "--git-path", f"logs/{ref}"))
+        remote_reflog = read_optional(
+            git("rev-parse", "--path-format=absolute", "--git-path", f"logs/{remote_ref}"))
+
+        origin_path = None
+        if origin.startswith("file://"):
+            origin_path = unquote(urlparse(origin).path)
+        elif "://" not in origin and not re.match(r"^[^/]+:", origin):
+            origin_path = os.path.normpath(os.path.join(wt, origin))
+        origin_state = None
+        if origin_path is not None:
+            origin_git_dir = git_in(origin_path, "rev-parse", "--absolute-git-dir")
+            origin_state = [
+                stat_optional(os.path.join(origin_git_dir, ref)),
+                stat_optional(os.path.join(origin_git_dir, "packed-refs")),
+                hashlib.sha256(read_optional(os.path.join(origin_git_dir, "logs", ref))).hexdigest(),
+                hashlib.sha256(
+                    read_optional(os.path.join(origin_git_dir, "reftable", "tables.list"))
+                ).hexdigest(),
+            ]
+
         digest = hashlib.sha256(history)
-        digest.update(json.dumps([wt, origin, local, git("for-each-ref", "refs/stash")]).encode())
+        digest.update(b"\0")
+        digest.update(local_reflog)
+        digest.update(b"\0")
+        digest.update(remote_reflog)
+        digest.update(b"\0")
+        digest.update(json.dumps([
+            wt, origin, local, remote_tracking,
+            git("for-each-ref", "refs/stash"),
+            origin_state,
+        ]).encode())
         return digest.hexdigest()
     except (OSError, subprocess.SubprocessError, ValueError, IndexError):
         return ""
@@ -6602,15 +6655,21 @@ def create_app(
         # capped anything (#201).
         _terminal = True
         _quota_failed = False
+        _track_lineage_cleanup = (
+            task.task_type == "implement"
+            and isinstance(task.context, dict)
+            and "technical_extra_round" in task.context
+            and declared_artifact_kind(task) in (None, "commit")
+        )
         _baseline = None
+        _spawned_proc = None
+        _attempt_fence_marker = None
         _task_log_tail = ""
         _prompt_path = None
         try:
             # #1253: a quota exit is only replaceable when this exact attempt
             # started and finished clean. Never infer a baseline after exit.
-            if (not _WORKTREE_SYNC_DISABLED and task.task_type == "implement"
-                    and "technical_extra_round" in task.context
-                    and declared_artifact_kind(task) in (None, "commit")
+            if (not _WORKTREE_SYNC_DISABLED and _track_lineage_cleanup
                     and task.context.get("worktree_base_status") == "known"):
                 try:
                     state = q().get_exec_state(task.task_id)
@@ -6618,9 +6677,15 @@ def create_app(
                         fingerprint = await asyncio.to_thread(
                             _lineage_clean_snapshot, wt, task.branch, _reviewed_sha)
                         if fingerprint:
-                            _baseline = dict(attempt=1, dispatched_at=state["dispatched_at"],
-                                             branch=task.branch, base=_reviewed_sha,
-                                             fingerprint=fingerprint)
+                            _prepared_at = time.time()
+                            _baseline = dict(
+                                attempt=1,
+                                dispatched_at=state["dispatched_at"],
+                                prepared_at=_prepared_at,
+                                branch=task.branch,
+                                base=_reviewed_sha,
+                                fingerprint=fingerprint,
+                            )
                             q().record_exec_event(task.task_id, "lineage_prepared", **_baseline)
                 except Exception:
                     logger.exception("cannot verify prepared lineage task=%s", task.task_id)
@@ -6645,6 +6710,9 @@ def create_app(
                 # don't load the server's 3.10 stdlib under a 3.12 interpreter
                 # (causes "SRE module mismatch" crash on subprocess startup).
                 _dispatch_env = worker_environment(os.environ, wt)
+                _attempt_fence_value = f"{task.task_id}:{_dispatch_nonce}"
+                _dispatch_env["AGENT_CREW_ATTEMPT_FENCE"] = _attempt_fence_value
+                _attempt_fence_marker = f"AGENT_CREW_ATTEMPT_FENCE={_attempt_fence_value}".encode()
                 # start_new_session=True puts proc in its own process group so
                 # we can kill the whole tree on timeout — agent CLIs (gemini,
                 # agy, codex) spawn helper children that survive a plain
@@ -6670,6 +6738,7 @@ def create_app(
                             stdout=log_f, stderr=log_f, cwd=wt, env=_dispatch_env,
                             start_new_session=True,
                         )
+                        _spawned_proc = proc
                 except OSError as exc:
                     if task.task_type != "test":
                         raise
@@ -7017,6 +7086,71 @@ def create_app(
             if _prompt_path:
                 with contextlib.suppress(OSError):
                     os.unlink(_prompt_path)
+            # #1253 C1 residual: fence and confirm quiescence of the attempt's
+            # entire process group/session BEFORE releasing the active slot,
+            # resetting the worktree, or publishing any no-work/cleanup proof.
+            _quiescence = None
+            _quiesced_at = None
+            if _quota_failed and _spawned_proc is not None:
+                if getattr(_spawned_proc, "returncode", None) is None:
+                    with contextlib.suppress(ProcessLookupError, PermissionError):
+                        os.killpg(_spawned_proc.pid, signal.SIGKILL)
+                        kill_session(_spawned_proc.pid, signal.SIGKILL)
+                    with contextlib.suppress(ProcessLookupError):
+                        _spawned_proc.kill()
+                    try:
+                        await asyncio.wait_for(_spawned_proc.wait(), timeout=_BIND_REAP_TIMEOUT_S)
+                    except Exception:
+                        logger.exception(
+                            "dispatcher: failed to reap quota-failed child pid=%s task=%s",
+                            getattr(_spawned_proc, "pid", None), task.task_id,
+                        )
+                if getattr(_spawned_proc, "returncode", None) is not None:
+                    try:
+                        _quiescence = await asyncio.to_thread(
+                            quiesce_session,
+                            _spawned_proc.pid,
+                            timeout_s=_BIND_REAP_TIMEOUT_S,
+                            env_marker=_attempt_fence_marker,
+                        )
+                        if _quiescence.get("quiescent"):
+                            _quiesced_at = time.time()
+                    except Exception as _q_exc:
+                        logger.exception(
+                            "dispatcher: session quiescence check failed task=%s pid=%s",
+                            task.task_id, getattr(_spawned_proc, "pid", None),
+                        )
+                        _quiescence = {
+                            "quiescent": False,
+                            "reason": f"quiesce_exception:{type(_q_exc).__name__}",
+                            "sid": getattr(_spawned_proc, "pid", None),
+                            "killed_pids": [],
+                            "surviving_pids": [],
+                        }
+                else:
+                    _quiescence = {
+                        "quiescent": False,
+                        "reason": "leader_not_reaped",
+                        "sid": getattr(_spawned_proc, "pid", None),
+                        "killed_pids": [],
+                        "surviving_pids": [getattr(_spawned_proc, "pid", None)],
+                    }
+                if _quiescence.get("killed_pids"):
+                    logger.warning(
+                        "dispatcher lineage quiesce: task=%s sid=%s killed_pids=%s",
+                        task.task_id, _quiescence.get("sid"), _quiescence.get("killed_pids"),
+                    )
+                if not _quiescence.get("quiescent"):
+                    logger.error(
+                        "dispatcher lineage quiesce failed: task=%s sid=%s reason=%s surviving=%s",
+                        task.task_id, _quiescence.get("sid"),
+                        _quiescence.get("reason"), _quiescence.get("surviving_pids"),
+                    )
+                    _record_orphaned_worker(
+                        task.task_id, _spawned_proc,
+                        reason="lineage_quiescence_failed",
+                        outcome=str(_quiescence.get("reason") or "session_not_quiescent"),
+                    )
             with _active_dispatch_lock:
                 _active_dispatch_processes.pop(task.task_id, None)
             # The process is reaped; a cancel's pending SIGKILL now has no
@@ -7071,6 +7205,8 @@ def create_app(
                     _reset_safe = True
             except Exception:
                 logger.exception(f"dispatcher: wip stash failed for {role} task={task.task_id}")
+            checkout = None
+            clean = None
             if _reset_safe:
                 try:
                     checkout = await asyncio.to_thread(subprocess.run,
@@ -7086,16 +7222,103 @@ def create_app(
                         ],
                         capture_output=True,
                     )
-                    if (_quota_failed and _baseline and _wip == ""
-                            and checkout.returncode == clean.returncode == 0
-                            and not clean.stdout and not clean.stderr):
-                        final = await asyncio.to_thread(
-                            _lineage_clean_snapshot, wt, task.branch, _reviewed_sha)
-                        if final == _baseline["fingerprint"]:
-                            q().record_exec_event(task.task_id, "lineage_cleanup_verified", **_baseline)
                     logger.debug(f"dispatcher: worktree reset after task={task.task_id} role={role}")
                 except Exception:
                     logger.exception(f"dispatcher: worktree reset failed for {role} task={task.task_id}")
+            if _quota_failed and _track_lineage_cleanup:
+                _refusal_state = "UNKNOWN"
+                _refusal_reason = ""
+                if _WORKTREE_SYNC_DISABLED:
+                    _refusal_reason = "worktree_sync_disabled"
+                elif not _baseline:
+                    _refusal_reason = (
+                        "worktree_base_unknown"
+                        if (task.context or {}).get("worktree_base_status") != "known"
+                        else "commit_window_unprepared"
+                    )
+                elif not _quiescence or not _quiescence.get("quiescent"):
+                    _sub = (_quiescence or {}).get("reason") or "not_checked"
+                    _refusal_reason = f"quiescence_unverified:{_sub}"
+                elif _wip is None:
+                    _refusal_reason = "cleanup_stash_failed"
+                elif _wip != "":
+                    _refusal_state = "WORK_OBSERVED"
+                    _refusal_reason = "worktree_dirty_wip_stashed"
+                elif (not _reset_safe or checkout is None or clean is None
+                      or checkout.returncode != 0 or clean.returncode != 0
+                      or clean.stdout or clean.stderr):
+                    _refusal_reason = "cleanup_reset_incomplete"
+                else:
+                    try:
+                        final = await asyncio.to_thread(
+                            _lineage_clean_snapshot, wt, task.branch, _reviewed_sha)
+                    except Exception:
+                        logger.exception("cannot verify cleaned lineage task=%s", task.task_id)
+                        final = ""
+                    _cleaned_at = time.time()
+                    if not final:
+                        _refusal_reason = "commit_window_unverifiable"
+                    elif final != _baseline["fingerprint"]:
+                        _refusal_state = "WORK_OBSERVED"
+                        _refusal_reason = "commit_window_changed"
+                    elif (_quiesced_at is None
+                          or not (_baseline["dispatched_at"] <= _baseline["prepared_at"]
+                                  <= _quiesced_at <= _cleaned_at)):
+                        _refusal_reason = "commit_window_nonmonotonic"
+                    else:
+                        _pr_num = task.pr_number
+                        if type(_pr_num) is not int or _pr_num <= 0:
+                            _ctx_pr = (task.context or {}).get("pr_number")
+                            _pr_num = _ctx_pr if type(_ctx_pr) is int and _ctx_pr > 0 else None
+                        try:
+                            with q()._connect() as _wconn:
+                                _concurrent = has_overlapping_writer(
+                                    _wconn,
+                                    project=_project,
+                                    task_id=task.task_id,
+                                    branch=task.branch,
+                                    pr_number=_pr_num,
+                                    window_start=_baseline["dispatched_at"],
+                                    window_end=_cleaned_at,
+                                )
+                        except Exception:
+                            logger.exception("cannot verify exclusive writer task=%s", task.task_id)
+                            _concurrent = None
+                        if _concurrent is None:
+                            _refusal_reason = "commit_window_writer_check_failed"
+                        elif _concurrent:
+                            _refusal_reason = "commit_window_concurrent_writer"
+                        else:
+                            try:
+                                q().record_exec_event(
+                                    task.task_id, "lineage_cleanup_verified",
+                                    **_baseline,
+                                    quiescence_verified=True,
+                                    quiescence_method=_quiescence["method"],
+                                    quiescence_sid=_quiescence["sid"],
+                                    quiescence_killed_pids=_quiescence["killed_pids"],
+                                    quiescence_surviving_pids=[],
+                                    leader_reaped=True,
+                                    window_opened_at=_baseline["prepared_at"],
+                                    window_quiesced_at=_quiesced_at,
+                                    window_closed_at=_cleaned_at,
+                                    exclusive_writer=True,
+                                )
+                            except Exception:
+                                logger.exception("cannot record lineage cleanup proof task=%s", task.task_id)
+                if _refusal_reason:
+                    try:
+                        q().record_exec_event(
+                            task.task_id, "lineage_cleanup_refused",
+                            state=_refusal_state,
+                            reason=_refusal_reason,
+                            attempt=(_baseline or {}).get("attempt"),
+                            dispatched_at=(_baseline or {}).get("dispatched_at"),
+                            branch=task.branch,
+                            quiescence=_quiescence,
+                        )
+                    except Exception:
+                        logger.exception("cannot record lineage cleanup refusal task=%s", task.task_id)
             # Re-apply agent_crew protocol files for every role we host. Idempotent —
             # implementer's .claude/CLAUDE.md is overwritten; AGENTS.md/GEMINI.md get
             # the marker block re-merged onto the project's content.

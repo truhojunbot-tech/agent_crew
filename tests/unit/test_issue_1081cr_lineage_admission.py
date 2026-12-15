@@ -1240,3 +1240,371 @@ def test_quota_dispatch_requires_verified_clean_attempt(
     else:
         denied(q, retry, 'review_already_used')
     assert during_cleanup == [False]
+
+
+def _setup_real_quota_dispatcher(tmp_db, tmp_path, monkeypatch, unused_tcp_port, q):
+    from agent_crew import server
+    from tests.unit.test_issue_482_preserve_dirty_worktree import _repo, _git
+
+    wt = _repo(tmp_path / 'gemini')
+    branch = 'agent/1081cr-test'
+    _git(wt, 'push', 'origin', f'HEAD:refs/heads/{branch}')
+    base = _git(wt, 'rev-parse', 'HEAD').strip()
+    state = tmp_path / 'state.json'
+    state.write_text(json.dumps({
+        'role_agents': {'implementer': 'gemini', 'reviewer': 'codex', 'tester': 'script'},
+        'worktrees': {'gemini': str(wt)}}))
+    monkeypatch.setenv('AGENT_CREW_DISPATCHER', '0')
+    monkeypatch.setenv('AGENT_CREW_MAIN_BRANCH', 'main')
+    monkeypatch.setattr(server, '_WORKTREE_SYNC_DISABLED', False)
+    exhausted(q)
+    q.enqueue(extra('first'))
+    task = q.dequeue(role='implementer')
+    app = create_app(db_path=tmp_db, pane_map={}, port=unused_tcp_port, state_path=str(state),
+                     project='agent_crew', watchdog_disabled=True, anomaly_disabled=True)
+    return server, wt, branch, base, task, app, _git
+
+
+@pytest.mark.parametrize('spawn_mode', ['same_pgrp', 'changed_pgrp', 'setsid_marker'])
+def test_quota_dispatch_fences_background_descendant_before_proof(
+        q, tmp_db, tmp_path, monkeypatch, unused_tcp_port, spawn_mode):
+    import asyncio
+    import shlex
+    import signal
+    import sys
+    from agent_crew.lineage_human_gate import _void_successor
+
+    if sys.platform != 'linux':
+        pytest.skip('Linux /proc session fencing')
+
+    server, wt, branch, base, task, app, _git = _setup_real_quota_dispatcher(
+        tmp_db, tmp_path, monkeypatch, unused_tcp_port, q)
+    sentinel = tmp_path / 'release.sentinel'
+    pid_file = tmp_path / 'helper.pid'
+    spawn = asyncio.create_subprocess_exec
+
+    helper_script = (
+        f"echo $$ > {shlex.quote(str(pid_file))}; "
+        f"while [ ! -f {shlex.quote(str(sentinel))} ]; do sleep 0.02; done; "
+        f"echo x=99 > app.py && git commit -qam delayed && "
+        f"git push origin HEAD:refs/heads/{branch}"
+    )
+
+    async def worker(*args, **kwargs):
+        if spawn_mode == 'same_pgrp':
+            bg = f"sh -c {shlex.quote(helper_script)} </dev/null >/dev/null 2>&1 &"
+        elif spawn_mode == 'changed_pgrp':
+            bg = f"timeout 60 sh -c {shlex.quote(helper_script)} </dev/null >/dev/null 2>&1 &"
+        else:
+            bg = f"setsid sh -c {shlex.quote(helper_script)} </dev/null >/dev/null 2>&1 &"
+        script = '\n'.join([
+            bg,
+            f"for _ in $(seq 1 150); do [ -s {shlex.quote(str(pid_file))} ] && break; sleep 0.02; done",
+            """echo '{"status":"ERROR","error":"Individual quota reached"}'""",
+            'exit 1',
+        ])
+        return await spawn('/bin/sh', '-c', script, **kwargs)
+
+    monkeypatch.setattr(server.asyncio, 'create_subprocess_exec', worker)
+    real_quiesce = server.quiesce_session
+    observations = {}
+
+    def spy_quiesce(sid, **kwargs):
+        helper_pid = int(pid_file.read_text().strip())
+        observations['helper_pid'] = helper_pid
+        # Before fencing completes, helper is still alive and slot MUST stay held.
+        os.kill(helper_pid, 0)
+        observations['active_before_quiesce'] = 'first' in app.state.active_dispatch_processes
+        with q._connect() as conn:
+            observations['void_while_alive'] = _void_successor(conn, 'first')
+        denied(q, extra('early', replaces_task_id='first', agent_override='codex'),
+               'review_already_used')
+        result = real_quiesce(sid, **kwargs)
+        observations['quiesce_result'] = result
+        return result
+
+    monkeypatch.setattr(server, 'quiesce_session', spy_quiesce)
+    try:
+        with TestClient(app):
+            asyncio.run(app.state.dispatch_task(task, 'implementer'))
+        helper_pid = observations['helper_pid']
+        assert observations['active_before_quiesce'] is True
+        assert observations['void_while_alive'] is False
+        assert observations['quiesce_result']['quiescent'] is True
+        assert observations['quiesce_result']['surviving_pids'] == []
+        assert helper_pid in observations['quiesce_result']['killed_pids']
+
+        events = q.get_exec_state('first')['events']
+        verified = [e for e in events if e['event'] == 'lineage_cleanup_verified']
+        assert len(verified) == 1
+        assert verified[0]['quiescence_verified'] is True
+        assert verified[0]['leader_reaped'] is True
+        assert verified[0]['quiescence_surviving_pids'] == []
+        assert helper_pid in verified[0]['quiescence_killed_pids']
+
+        # Replacement is now safely admitted.
+        assert q.enqueue(extra('retry', replaces_task_id='first', agent_override='codex')) == 'retry'
+
+        # Releasing the sentinel AFTER proof and admission must produce NO commit/push.
+        sentinel.write_text('go')
+        time.sleep(0.2)
+        stat_path = Path(f'/proc/{helper_pid}/stat')
+        if stat_path.exists():
+            assert stat_path.read_text().rsplit(')', 1)[1].split()[0] in ('Z', 'X')
+        assert _git(wt, 'rev-parse', 'HEAD').strip() == base
+        assert _git(wt, 'status', '--porcelain', '--', '.', *server._WIP_STASH_EXCLUDES).strip() == ''
+        assert (wt / 'app.py').read_text() == 'x = 1\n'
+        assert _git(wt, 'ls-remote', '--refs', 'origin', f'refs/heads/{branch}').strip() == (
+            f'{base}\trefs/heads/{branch}'
+        )
+    finally:
+        if pid_file.exists():
+            try:
+                os.kill(int(pid_file.read_text().strip()), signal.SIGKILL)
+            except (OSError, ValueError):
+                pass
+
+
+@pytest.mark.parametrize('failure_mode', [
+    'session_not_quiescent', 'session_signal_denied', 'session_inspection_unavailable',
+])
+def test_quota_dispatch_unverified_quiescence_records_typed_refusal(
+        q, tmp_db, tmp_path, monkeypatch, unused_tcp_port, failure_mode):
+    import asyncio
+    from agent_crew.lineage_human_gate import _void_successor
+
+    server, wt, branch, base, task, app, _ = _setup_real_quota_dispatcher(
+        tmp_db, tmp_path, monkeypatch, unused_tcp_port, q)
+    spawn = asyncio.create_subprocess_exec
+
+    async def worker(*args, **kwargs):
+        return await spawn(
+            '/bin/sh', '-c',
+            """echo '{"status":"ERROR","error":"Individual quota reached"}'; exit 1""",
+            **kwargs,
+        )
+
+    monkeypatch.setattr(server.asyncio, 'create_subprocess_exec', worker)
+    monkeypatch.setattr(server, 'quiesce_session', lambda sid, **kwargs: {
+        'quiescent': False,
+        'reason': failure_mode,
+        'sid': sid,
+        'killed_pids': [],
+        'surviving_pids': [] if failure_mode == 'session_inspection_unavailable' else [sid + 1],
+    })
+    with TestClient(app):
+        asyncio.run(app.state.dispatch_task(task, 'implementer'))
+    events = q.get_exec_state('first')['events']
+    assert not [e for e in events if e['event'] == 'lineage_cleanup_verified']
+    refused = [e for e in events if e['event'] == 'lineage_cleanup_refused']
+    assert len(refused) == 1
+    assert refused[0]['state'] == 'UNKNOWN'
+    assert refused[0]['reason'] == f'quiescence_unverified:{failure_mode}'
+    assert any(e['event'] == 'worker_orphaned' for e in events)
+    with q._connect() as conn:
+        assert _void_successor(conn, 'first') is False
+    denied(
+        q,
+        extra('retry', replaces_task_id='first', agent_override='codex'),
+        f'review_already_used:unknown:cleanup_refused:quiescence_unverified:{failure_mode}',
+    )
+
+
+@pytest.mark.parametrize('mode', ['worktree_force_push_back', 'external_clone_force_push_back'])
+def test_quota_dispatch_rejects_push_and_force_push_back(
+        q, tmp_db, tmp_path, monkeypatch, unused_tcp_port, mode):
+    import asyncio
+    import shlex
+    from agent_crew.lineage_human_gate import _void_successor
+
+    server, wt, branch, base, task, app, _git = _setup_real_quota_dispatcher(
+        tmp_db, tmp_path, monkeypatch, unused_tcp_port, q)
+    origin = tmp_path / 'gemini-origin.git'
+    spawn = asyncio.create_subprocess_exec
+
+    async def worker(*args, **kwargs):
+        if mode == 'worktree_force_push_back':
+            script = '\n'.join([
+                'set -e',
+                'sha=$(git commit-tree HEAD^{tree} -p HEAD -m transient)',
+                f'git push -q origin "$sha:refs/heads/{branch}"',
+                f'git push -q --force origin "HEAD:refs/heads/{branch}"',
+                """echo '{"status":"ERROR","error":"Individual quota reached"}'""",
+                'exit 1',
+            ])
+        else:
+            ext = tmp_path / 'external-clone'
+            script = '\n'.join([
+                'set -e',
+                f'git clone -q {shlex.quote(str(origin))} {shlex.quote(str(ext))}',
+                f'git -C {shlex.quote(str(ext))} config user.email t@example.com',
+                f'git -C {shlex.quote(str(ext))} config user.name t',
+                f'git -C {shlex.quote(str(ext))} checkout -q {shlex.quote(branch)}',
+                f'sha=$(git -C {shlex.quote(str(ext))} commit-tree HEAD^{{tree}} -p HEAD -m ext)',
+                f'git -C {shlex.quote(str(ext))} push -q origin "$sha:refs/heads/{branch}"',
+                f'git -C {shlex.quote(str(ext))} push -q --force origin "{base}:refs/heads/{branch}"',
+                """echo '{"status":"ERROR","error":"Individual quota reached"}'""",
+                'exit 1',
+            ])
+        return await spawn('/bin/sh', '-c', script, **kwargs)
+
+    monkeypatch.setattr(server.asyncio, 'create_subprocess_exec', worker)
+    with TestClient(app):
+        asyncio.run(app.state.dispatch_task(task, 'implementer'))
+    # Remote head is back at base, yet commit-window evidence MUST catch the push+reset.
+    assert _git(wt, 'ls-remote', '--refs', 'origin', f'refs/heads/{branch}').strip() == (
+        f'{base}\trefs/heads/{branch}'
+    )
+    events = q.get_exec_state('first')['events']
+    assert not [e for e in events if e['event'] == 'lineage_cleanup_verified']
+    refused = [e for e in events if e['event'] == 'lineage_cleanup_refused']
+    assert len(refused) == 1
+    assert refused[0]['reason'] == 'commit_window_changed'
+    with q._connect() as conn:
+        assert _void_successor(conn, 'first') is False
+    denied(
+        q,
+        extra('retry', replaces_task_id='first', agent_override='codex'),
+        'review_already_used:unknown:cleanup_refused:commit_window_changed',
+    )
+
+
+@pytest.mark.parametrize('defect,expected_reason', [
+    ('legacy_no_quiescence', 'review_already_used:unknown:quiescence_unverified'),
+    ('quiescence_false', 'review_already_used:unknown:quiescence_unverified'),
+    ('surviving_pids', 'review_already_used:unknown:quiescence_unverified'),
+    ('leader_not_reaped', 'review_already_used:unknown:quiescence_unverified'),
+    ('missing_window_closed', 'review_already_used:unknown:commit_window_unverified'),
+    ('nonmonotonic_window', 'review_already_used:unknown:commit_window_unverified'),
+    ('missing_exclusive_writer', 'review_already_used:unknown:commit_window_unverified'),
+    ('concurrent_writer_task', 'review_already_used:unknown:commit_window_concurrent_writer'),
+    ('push_at_recorded', 'review_already_used'),
+    ('pushed_event', 'review_already_used'),
+    ('worker_orphaned_event', 'review_already_used:unknown:worker_orphaned'),
+    ('historical_8114_no_proof', 'review_already_used:unknown:missing_cleanup_proof'),
+])
+def test_stored_cleanup_proof_requires_quiescence_and_commit_window(
+        q, tmp_db, tmp_path, monkeypatch, unused_tcp_port, defect, expected_reason):
+    import asyncio
+    from agent_crew.lineage_human_gate import _void_successor
+
+    server, wt, branch, base, task, app, _ = _setup_real_quota_dispatcher(
+        tmp_db, tmp_path, monkeypatch, unused_tcp_port, q)
+    spawn = asyncio.create_subprocess_exec
+
+    async def worker(*args, **kwargs):
+        return await spawn(
+            '/bin/sh', '-c',
+            """echo '{"status":"ERROR","error":"Individual quota reached"}'; exit 1""",
+            **kwargs,
+        )
+
+    monkeypatch.setattr(server.asyncio, 'create_subprocess_exec', worker)
+    with TestClient(app):
+        asyncio.run(app.state.dispatch_task(task, 'implementer'))
+
+    with q._connect() as conn:
+        assert _void_successor(conn, 'first') is True
+        row = conn.execute(
+            "SELECT event_id, at, fields FROM task_exec_events "
+            "WHERE task_id='first' AND event='lineage_cleanup_verified'"
+        ).fetchone()
+        fields = json.loads(row['fields'])
+        if defect == 'legacy_no_quiescence':
+            for k in list(fields):
+                if k.startswith(('quiescence_', 'window_')) or k in ('leader_reaped', 'exclusive_writer'):
+                    fields.pop(k)
+            conn.execute("UPDATE task_exec_events SET fields=? WHERE event_id=?",
+                         (json.dumps(fields), row['event_id']))
+        elif defect == 'quiescence_false':
+            fields['quiescence_verified'] = False
+            conn.execute("UPDATE task_exec_events SET fields=? WHERE event_id=?",
+                         (json.dumps(fields), row['event_id']))
+        elif defect == 'surviving_pids':
+            fields['quiescence_surviving_pids'] = [99999]
+            conn.execute("UPDATE task_exec_events SET fields=? WHERE event_id=?",
+                         (json.dumps(fields), row['event_id']))
+        elif defect == 'leader_not_reaped':
+            fields['leader_reaped'] = False
+            conn.execute("UPDATE task_exec_events SET fields=? WHERE event_id=?",
+                         (json.dumps(fields), row['event_id']))
+        elif defect == 'missing_window_closed':
+            fields.pop('window_closed_at')
+            conn.execute("UPDATE task_exec_events SET fields=? WHERE event_id=?",
+                         (json.dumps(fields), row['event_id']))
+        elif defect == 'nonmonotonic_window':
+            fields['window_closed_at'] = fields['window_opened_at'] - 1.0
+            conn.execute("UPDATE task_exec_events SET fields=? WHERE event_id=?",
+                         (json.dumps(fields), row['event_id']))
+        elif defect == 'missing_exclusive_writer':
+            fields['exclusive_writer'] = False
+            conn.execute("UPDATE task_exec_events SET fields=? WHERE event_id=?",
+                         (json.dumps(fields), row['event_id']))
+        elif defect == 'concurrent_writer_task':
+            receipt = conn.execute(
+                "SELECT receipt_id FROM tasks WHERE task_id='first'"
+            ).fetchone()['receipt_id']
+            conn.execute(
+                "INSERT INTO tasks (task_id, task_type, status, description, project, branch, "
+                "pr_number, context, created_at, dispatched_at, receipt_id) "
+                "VALUES ('concurrent-writer', 'implement', 'in_progress', 'other', 'agent_crew', "
+                "?, 1090, ?, ?, ?, ?)",
+                (branch, json.dumps({'pr_number': 1090}),
+                 fields['dispatched_at'] - 0.5, fields['dispatched_at'], receipt),
+            )
+        elif defect == 'push_at_recorded':
+            conn.execute("UPDATE tasks SET push_at=? WHERE task_id='first'", (row['at'],))
+        elif defect == 'pushed_event':
+            conn.execute(
+                "INSERT INTO task_exec_events (task_id, event, at, fields) "
+                "VALUES ('first', 'pushed', ?, '{}')",
+                (row['at'],),
+            )
+        elif defect == 'worker_orphaned_event':
+            conn.execute(
+                "INSERT INTO task_exec_events (task_id, event, at, fields) "
+                "VALUES ('first', 'worker_orphaned', ?, '{\"reason\":\"test\"}')",
+                (row['at'],),
+            )
+        elif defect == 'historical_8114_no_proof':
+            conn.execute(
+                "DELETE FROM task_exec_events "
+                "WHERE task_id='first' AND event IN ('lineage_prepared', 'lineage_cleanup_verified')"
+            )
+        assert _void_successor(conn, 'first') is False
+
+    denied(q, extra('retry', replaces_task_id='first', agent_override='codex'), expected_reason)
+
+
+def test_quota_clean_replacement_allows_later_round_even_after_retry_pushes(
+        q, tmp_db, tmp_path, monkeypatch, unused_tcp_port):
+    import asyncio
+    from agent_crew.lineage_human_gate import _void_successor
+
+    server, wt, branch, base, task, app, _ = _setup_real_quota_dispatcher(
+        tmp_db, tmp_path, monkeypatch, unused_tcp_port, q)
+    spawn = asyncio.create_subprocess_exec
+
+    async def worker(*args, **kwargs):
+        return await spawn(
+            '/bin/sh', '-c',
+            """echo '{"status":"ERROR","error":"Individual quota reached"}'; exit 1""",
+            **kwargs,
+        )
+
+    monkeypatch.setattr(server.asyncio, 'create_subprocess_exec', worker)
+    with TestClient(app):
+        asyncio.run(app.state.dispatch_task(task, 'implementer'))
+    assert q.enqueue(extra('retry', replaces_task_id='first', agent_override='codex')) == 'retry'
+    # Simulate retry dispatching and pushing AFTER first's closed commit window.
+    later = time.time() + 10.0
+    with q._connect() as conn:
+        conn.execute(
+            "UPDATE tasks SET dispatched_at=?, push_at=? WHERE task_id='retry'",
+            (later, later + 1.0),
+        )
+    review(q, 'retry', 'review2')
+    refuse(q, 'review2')
+    with q._connect() as conn:
+        assert _void_successor(conn, 'first') is True
+    assert q.enqueue(extra('second', 'review2', 'c222')) == 'second'
