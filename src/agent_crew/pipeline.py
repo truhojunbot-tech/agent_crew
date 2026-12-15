@@ -31,6 +31,7 @@ from datetime import datetime, timezone
 from dataclasses import dataclass, replace
 from typing import Optional
 
+from agent_crew import review_manifest
 from agent_crew.fallback import (
     default_agent_for_role,
 )
@@ -1850,6 +1851,11 @@ def _findings_block(findings: list) -> str:
     return "\n".join(f"- {finding}" for finding in findings if str(finding).strip())
 
 
+def manifest_block(manifest: dict, findings: list) -> str:
+    """One replaceable section for both enqueue and open-round updates."""
+    return review_manifest.render(manifest) + "\n\nFindings to address:\n" + _findings_block(findings)
+
+
 #: Root-context keys that state how the work is accepted. A fix round is judged
 #: by the same contract as its root, so they are copied unchanged (#1040).
 ROOT_ACCEPTANCE_CONTEXT_KEYS = ("acceptance_verbatim", "verification_contract",
@@ -2398,7 +2404,10 @@ def auto_enqueue_fix(
             parts.append(f"Reviewed head: {review_ctx['reviewed_sha']}")
         if summary:
             parts.append(f"\nReviewer summary: {summary}")
-        if findings_text:
+        manifest = review_ctx.get("findings_manifest")
+        if manifest:
+            parts.append(manifest_block(manifest, findings))
+        elif findings_text:
             parts.append(f"\nFindings to address:\n{findings_text}")
         parts.append(
             f"\nCommit to the SAME branch {cascade_branch!r} — do not open a "
@@ -2422,6 +2431,7 @@ def auto_enqueue_fix(
             "prev_task_id": review_task_id,
             "fix_round": fix_round,
             "review_findings": findings,
+            **({"findings_manifest": manifest} if manifest else {}),
         }
         root_ctx = (root_task.context if root_task is not None
                     and isinstance(root_task.context, dict) else {})
@@ -2501,6 +2511,10 @@ def auto_enqueue_fix(
                 f"{review_task_id} — leaving the winner in place"
             )
             return None
+        if manifest and manifest.get("status") == review_manifest.INCOMPLETE:
+            from agent_crew.server import coordinator_notice_once
+            coordinator_notice_once(queue, fix_id, review_manifest.INCOMPLETE,
+                                    findings_text, coordinator_notify_fn)
         if citation is not None:
             try:
                 retry_on_sqlite_lock(

@@ -33,6 +33,7 @@ a reply some sibling already took, or a sibling on another PR stays ignored.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -44,7 +45,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Callable, List, Optional
 
-from agent_crew import github as _github
+from agent_crew import github as _github, review_manifest
 from agent_crew.protocol import TaskRequest, TaskResult
 from agent_crew.queue import (
     TERMINAL_TASK_STATUSES, AdmissionRefused, TaskQueue,
@@ -180,13 +181,24 @@ class GhClient:
     def comments(self, repo: str, number: int) -> Optional[list[dict]]:
         out = self._api(["--paginate", f"repos/{_github._repo_slug(repo)}/issues/{number}/comments",
                          "--jq", ".[] | {id: .id, body: .body, html_url: .html_url, "
+                         "updated_at: .updated_at, body_length: (.body | length), "
                          "created_at: .created_at, user: .user.login}"])
         if out is None:
             return None
         try:
-            return [json.loads(line) for line in out.splitlines() if line.strip()]
+            return [json.loads(line) for line in out.split("\n") if line.strip()]
         except ValueError:
             return None
+
+    def complete_source(self, repo: str, row: dict) -> bool:
+        """Check the paginated projection against the full REST resource."""
+        raw = self._api([f"repos/{_github._repo_slug(repo)}/issues/comments/{row['id']}"])
+        try:
+            source = json.loads(raw or "")
+        except ValueError:
+            return False
+        return (isinstance(source, dict) and not source.get("truncated")
+                and all(source.get(k) == row[k] for k in ("id", "updated_at", "body")))
 
     def viewer_login(self) -> Optional[str]:
         """The login this crew posts its requests as (#1010 request producer)."""
@@ -889,11 +901,18 @@ def reconcile_chatgpt_review(
         # outage still counts, and one posted after the deadline never does.
         # A comment whose post time cannot be read is not accepted.
         deadline = requested_at + timeout_seconds()
+        comments = review_manifest.newest(comments)
         later = [row for row in comments if isinstance(row, dict)
                  and isinstance(row.get("id"), int) and row["id"] > request_id
                  and (created := _created_epoch(row)) is not None and created <= deadline]
-        for row in later:
-            parsed = parse_reply(str(row.get("body") or ""), task_id=task.task_id, sha=sha)
+        # A wrong-head reply or a header-only addendum cannot hide a valid
+        # verdict elsewhere on the same page. Retain rejection if it stands alone.
+        replies = [(r, parse_reply(str(r.get("body") or ""), task_id=task.task_id, sha=sha))
+                   for r in later]
+        has_verdict = any(p.kind == "accepted" for _, p in replies)
+        for row, parsed in replies:
+            if has_verdict and parsed.reason.startswith(("sha mismatch:", "missing VERDICT")):
+                continue
             if parsed.kind == "foreign":
                 continue
             link = row.get("html_url") or f"comment {row['id']}"
@@ -904,7 +923,8 @@ def reconcile_chatgpt_review(
                 return _end(queue, task, "needs_human", "chatgpt_review_reply_rejected",
                             f"request_changes without findings ({link})")
             outcome, hold = _complete_with_reply(
-                queue, task, row, parsed, sha=sha, pr_number=pr_number,
+                queue, task, row, parsed, comments=comments, request_id=request_id,
+                gh=gh, thread=thread, sha=sha, pr_number=pr_number,
                 submit_review_result_fn=submit_review_result_fn, now=now)
             if outcome is not None:
                 return outcome
@@ -919,7 +939,8 @@ def reconcile_chatgpt_review(
                                                pr_number=pr_number, sha=sha, deadline=deadline)
             if adopted is not None:
                 outcome, hold = _complete_with_reply(
-                    queue, task, adopted.row, adopted.parsed, sha=sha, pr_number=pr_number,
+                    queue, task, adopted.row, adopted.parsed, comments=comments, request_id=request_id,
+                    gh=gh, thread=thread, sha=sha, pr_number=pr_number,
                     submit_review_result_fn=submit_review_result_fn, now=now, adopted=adopted)
                 if outcome is not None:
                     return outcome
@@ -991,7 +1012,8 @@ def _adopt_pending_request(
 
 def _complete_with_reply(
     queue: TaskQueue, task: TaskRequest, row: dict, parsed: ReplyParse, *, sha: str,
-    pr_number: int, submit_review_result_fn, now: float,
+    comments: list, request_id: int, gh: GhClient, thread: dict, pr_number: int,
+    submit_review_result_fn, now: float,
     adopted: Optional["SiblingReply"] = None,
 ) -> tuple[Optional[ChatGPTOutcome], str]:
     """Submit an accepted reply as this task's review result.
@@ -1005,6 +1027,11 @@ def _complete_with_reply(
         return None, "result handler unavailable"
     patch = {"chatgpt_reply_comment_id": row["id"], "chatgpt_reply_url": row.get("html_url") or "",
              "chatgpt_review_verdict": result.verdict, "chatgpt_ended_at": now}
+    if parsed.verdict == "request_changes":
+        manifest, result.findings = review_manifest.collect(
+            comments, row, parsed.text, adopted.sibling_task_id if adopted else task.task_id,
+            sha, request_id, verify=lambda r: gh.complete_source(thread["repo"], r))
+        patch["findings_manifest"] = manifest
     if adopted is not None:
         provenance = {"comment_id": row["id"], "comment_url": row.get("html_url") or "",
                       "sibling_task_id": adopted.sibling_task_id,
@@ -1221,12 +1248,71 @@ def _repost_request(queue: TaskQueue, task: TaskRequest, context: dict, thread: 
     _notice(queue, task.task_id, "chatgpt_review_reposted", f"{first_url} -> {new_url}")
 
 
+def _refresh_fix(queue, fix, gh, now):
+    """An open correction can receive more evidence, never another dispatch."""
+    from agent_crew.pipeline import fix_task_id, manifest_block
+
+    review_id = fix.context.get("prev_task_id")
+    if not review_id or fix.task_id != fix_task_id(review_id, fix.context.get("fix_round")):
+        return
+    ctx = queue.get_task_context(review_id)
+    old = fix.context["findings_manifest"]
+    if ctx.get("findings_manifest") != old or ctx.get("chatgpt_review_verdict") != "request_changes":
+        return
+    if now - ctx.get("chatgpt_last_poll_at", 0) < poll_seconds():
+        return
+    thread = ctx["chatgpt_thread"]
+    queue.patch_context(review_id, {"chatgpt_last_poll_at": now})
+    gh = gh or GhClient()
+    rows = gh.comments(thread["repo"], int(thread["number"]))
+    if rows is None:
+        return  # transient outage, retry next poll
+    rows = review_manifest.newest(rows)
+    source = next((r for r in rows if r["id"] == ctx["chatgpt_reply_comment_id"]), None)
+    if not source:
+        return
+    parsed = parse_reply(source.get("body"), task_id=old["task_id"], sha=old["reviewed_sha"])
+    if parsed.verdict != "request_changes":
+        return  # cannot change a recorded decision
+    manifest, findings = review_manifest.collect(
+        rows, source, parsed.text, old["task_id"], old["reviewed_sha"],
+        ctx["chatgpt_request_comment_id"], verify=lambda r: gh.complete_source(thread["repo"], r),
+        verified=old["items"])
+    if manifest == old:
+        return
+    # A stale page must never supersede a newer version or erase a known source.
+    versions = {i["comment_id"]: i["updated_at"] for i in manifest["items"]}
+    for item in old["items"]:
+        cid = item["comment_id"]
+        if cid not in manifest["incomplete"] + manifest["out_of_scope"]:
+            if versions.get(cid, "") < item["updated_at"]:
+                return
+
+    previous = manifest_block(old, fix.context["review_findings"])
+    if previous not in fix.description:
+        raise ValueError("missing findings block")
+    description = fix.description.replace(previous, manifest_block(manifest, findings), 1)
+    kind = manifest.get("status", review_manifest.FOLLOW_UP)
+    if queue.update_open_fix(fix, manifest, findings, description, kind, now):
+        # Each revision gets its own durable notice lease. Replays share it.
+        revision = hashlib.sha256(review_manifest.render(manifest).encode()).hexdigest()
+        _notice(queue, fix.task_id, f"{kind}:{revision}",
+                f"Re-read {fix.task_id} for {review_id}. "
+                f"Incomplete={manifest['incomplete']} out_of_scope={manifest['out_of_scope']} "
+                f"findings={[i['finding_id'] for i in manifest['items']]}")
+
+
 def reconcile_chatgpt_reviews(queue: TaskQueue, *, submit_review_result_fn=None,
                               gh: Optional[GhClient] = None,
                               now: Optional[float] = None) -> List[ChatGPTOutcome]:
     """Reconcile every in_progress chatgpt review. Called from the server's
     existing watchdog tick, like the cloud reconciler -- no loop of its own."""
     outcomes = []
+    for fix in queue.open_manifest_fixes():
+        try:
+            _refresh_fix(queue, fix, gh, time.time() if now is None else now)
+        except Exception:
+            logger.exception("chatgpt_review: follow-up failed for %s", fix.task_id)
     for task in queue.list_in_progress_by_dispatch_channel(DISPATCH_CHANNEL):
         try:
             outcomes.append(reconcile_chatgpt_review(

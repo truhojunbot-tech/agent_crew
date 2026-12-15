@@ -3522,6 +3522,10 @@ class TaskQueue:
                           and receipt.get("decision") == "HUMAN_GATE"
                           and receipt.get("intent_hash")
                           and receipt.get("binding", {}).get("matched_capability"))
+        incomplete_fix = (
+            _successor_provenance is _CEA_SYSTEM_SUCCESSOR_PROVENANCE
+            and task.task_type == "implement" and context.get("fix_round")
+            and (context.get("findings_manifest") or {}).get("status") == "INCOMPLETE_HANDOFF")
         if not gate.proceed and not owner_conflict:
             raise AdmissionRefused(gate)
         if owner_conflict:
@@ -3671,7 +3675,7 @@ class TaskQueue:
                     task.branch,
                     task.priority,
                     json.dumps(context),
-                    "needs_human" if owner_conflict else "pending",
+                    "needs_human" if owner_conflict or incomplete_fix else "pending",
                     time.time(),
                     task.project,
                     receipt_id,
@@ -3692,7 +3696,7 @@ class TaskQueue:
             # transaction, through the engine's guarded transition — which is
             # where the lifecycle graph and the lineage claim are kept in step.
             self._cea_transition_in_txn(conn, engine, receipt_id,
-                                        "HELD" if owner_conflict else "QUEUED",
+                                        "HELD" if owner_conflict or incomplete_fix else "QUEUED",
                                         note=f"enqueue: {gate.outcome.value}")
             conn.commit()
         except sqlite3.IntegrityError as e:
@@ -9157,6 +9161,40 @@ class TaskQueue:
             conn.commit()
         finally:
             conn.close()
+
+    def open_manifest_fixes(self) -> list[TaskRequest]:
+        with contextlib.closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT * FROM tasks WHERE status IN ('pending','in_progress') "
+                "AND task_type='implement' AND json_valid(context) "
+                "AND json_type(context,'$.findings_manifest')='object'")
+            return [self._task_from_row(row) for row in rows]
+
+    def update_open_fix(self, fix, manifest, findings, description, kind, now) -> bool:
+        """Compare and swap both manifests without resubmitting the recorded verdict."""
+        with contextlib.closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT context, description, status, receipt_id FROM tasks WHERE task_id=? "
+                "AND status IN ('pending','in_progress')", (fix.task_id,)).fetchone()
+            if not row or row["description"] != fix.description:
+                return False
+            ctx = json.loads(row["context"])
+            if ctx.get("findings_manifest") != fix.context["findings_manifest"]:
+                return False
+            review_id = ctx["prev_task_id"]
+            self.patch_context_in_txn(conn, review_id, {"findings_manifest": manifest})
+            ctx.update(findings_manifest=manifest, review_findings=findings,
+                       review_follow_up={"kind": kind, "review_task_id": review_id, "at": now})
+            conn.execute(
+                "UPDATE tasks SET context=?, description=?, status=CASE "
+                "WHEN status='pending' AND ? THEN 'needs_human' ELSE status END WHERE task_id=?",
+                (json.dumps(ctx), description, bool(manifest["incomplete"]), fix.task_id))
+            if row["status"] == "pending" and manifest["incomplete"]:
+                self._cea_transition_in_txn(conn, self.cea_engine(fix.project), row["receipt_id"],
+                                            "HELD", note=kind)
+            self._append_exec_event_on(conn, fix.task_id, kind, now, review_task_id=review_id)
+            return True
 
     def list_in_progress_by_dispatch_channel(self, channel: str) -> List[TaskRequest]:
         """#496: in_progress tasks dispatched over ``channel``, for a
