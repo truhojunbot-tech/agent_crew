@@ -35,6 +35,29 @@ class LineageSiblingActiveError(LineageHumanGateError):
         super().__init__(survivor, f"sibling_active:{survivor}", survivor)
 
 
+_ADMISSION_CONTEXT = (
+    "CASE WHEN json_valid(context) THEN json_remove(context, '$.script_test.head.node_outcomes') "
+    "ELSE context END AS context"
+)
+
+
+def _admission_rows(cursor):
+    """Finish the SQL read before parsing, then release each row in query order."""
+    rows = cursor.fetchall()
+    rows.reverse()
+    while rows:
+        row = dict(rows.pop())
+        yield row, row.pop("context")
+
+
+def _parse_context(text):
+    try:
+        context = json.loads(text)
+    except (TypeError, ValueError):
+        return {}
+    return context if isinstance(context, dict) else {}
+
+
 def active_implement_sibling(conn, *, project, pr_number, task_context, task_id,
                              parsed=None):
     """Identify siblings using explicit edges, never shared issue metadata.
@@ -50,16 +73,12 @@ def active_implement_sibling(conn, *, project, pr_number, task_context, task_id,
         for row, context, _, _ in sorted(parsed, key=lambda entry: _sqlite_desc_key(entry[0])):
             by_id[row["task_id"]] = (row, context)
     else:
-        rows = conn.execute(
-            "SELECT task_id, task_type, status, pr_number, context FROM tasks "
+        cursor = conn.execute(
+            f"SELECT task_id, task_type, status, pr_number, {_ADMISSION_CONTEXT} FROM tasks "
             "WHERE project=? ORDER BY created_at, task_id", (project,),
-        ).fetchall()
-        for row in rows:
-            try:
-                context = json.loads(row["context"])
-            except (TypeError, ValueError):
-                context = {}
-            by_id[row["task_id"]] = (row, context if isinstance(context, dict) else {})
+        )
+        for row, text in _admission_rows(cursor):
+            by_id[row["task_id"]] = (row, _parse_context(text))
 
     def identity(context):
         finding = context.get("prev_task_id")
@@ -159,28 +178,22 @@ def refresh_project_rows(conn, project, previous):
 
     #1194: admission reads the rows once before the write lock. When another
     connection committed in between, the locked re-read still has to see every
-    row, but a context whose stored text is byte-for-byte the one already
-    parsed is not parsed again: same text, same dict.
-
-    The rows are fetched before any is parsed: outside a transaction the
-    statement's SHARED lock then covers the SQL read only, never the JSON
-    work (review c7615047344 of PR #1200).
+    row. Compare digests of the projected text to reuse unchanged contexts
+    without retaining a second copy alongside the decoded dictionaries.
     """
     known = {entry[0]["task_id"]: entry for entry in previous or ()}
     parsed = []
-    for row in conn.execute(
-            "SELECT task_id, task_type, status, verdict, created_at, pr_number, "
-            "receipt_id, context FROM tasks WHERE project=?", (project,)).fetchall():
+    cursor = conn.execute(
+        "SELECT task_id, task_type, status, verdict, created_at, pr_number, "
+        f"receipt_id, {_ADMISSION_CONTEXT} FROM tasks WHERE project=?", (project,))
+    for row, text in _admission_rows(cursor):
+        digest = hashlib.sha256(text.encode() if isinstance(text, str) else text or b"").digest()
+        row["context_digest"] = digest
         old = known.get(row["task_id"])
-        if old is not None and old[0]["context"] == row["context"]:
+        if old is not None and old[0]["context_digest"] == digest:
             parsed.append((row, *old[1:]))
             continue
-        try:
-            ctx = json.loads(row["context"])
-        except (TypeError, ValueError):
-            ctx = {}
-        if not isinstance(ctx, dict):
-            ctx = {}
+        ctx = _parse_context(text)
         parsed.append((row, ctx, *_lineage_links(ctx)))
     return parsed
 
