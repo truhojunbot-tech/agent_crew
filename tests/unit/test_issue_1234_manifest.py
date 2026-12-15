@@ -289,3 +289,356 @@ def test_claim_during_refresh_and_running_incomplete(replay, queue, monkeypatch)
         queue.submit_result(fix.task_id, TaskResult(fix.task_id, "completed", f"review_ack={revision}"))
     queue.requeue(fix.task_id)
     assert queue.dequeue(role="implementer", skip_task_ids={"impl-1000"}) is None
+
+
+def _setup_running_fix(replay, queue, monkeypatch):
+    """Create a dispatched, running manifest fix with a live fake GitHub feed."""
+    from tests.dispatch_provenance import record_dispatch_provenance
+
+    poll, v, a, m = replay
+    fix = poll(v)
+    claimed = queue.dequeue(role="implementer", skip_task_ids={"impl-1000"})
+    assert claimed.task_id == fix.task_id
+    record_dispatch_provenance(queue, fix.task_id)
+    # Mark review poll fresh so a non-forced periodic poll would be skipped.
+    queue.patch_context(TASK, {"chatgpt_last_poll_at": time.time()})
+
+    state = {"rows": [v], "list_calls": 0, "fail_list": False, "source_hook": None}
+    client = review.GhClient()
+
+    def api(args):
+        if len(args) == 1:
+            cid = int(args[0].split("/")[-1])
+            row = max((r for r in state["rows"] if r["id"] == cid), key=lambda r: r["updated_at"])
+            if state["source_hook"] is not None:
+                return state["source_hook"](row)
+            if row.get("read_failed"):
+                return None
+            return json.dumps({**row, "body": row.get("full_body", row["body"])})
+        state["list_calls"] += 1
+        if state["fail_list"]:
+            return None
+        return "\n".join(json.dumps({"body_length": len(r["body"]), **r}) for r in state["rows"])
+
+    monkeypatch.setattr(client, "_api", api)
+    monkeypatch.setattr(review, "GhClient", lambda: client)
+    monkeypatch.setattr(pipeline, "pr_is_actionable", lambda *a, **kw: (True, "open"))
+    monkeypatch.setattr("agent_crew.github.pr_state", lambda *a, **kw: "open")
+    app = server.create_app(queue._db_path, project="agent_crew", pane_map={},
+                            watchdog_disabled=True, anomaly_disabled=True)
+    return app, fix, v, a, m, state, client
+
+
+def _post_result(http, fix, summary="done", status="completed"):
+    return http.post(
+        f"/tasks/{fix.task_id}/result",
+        headers={"X-Agent-Crew-Project": "agent_crew"},
+        json={
+            "task_id": fix.task_id,
+            "status": status,
+            "summary": summary,
+            "findings": [],
+            "branch": fix.branch or "agent/fix",
+            "commit": "c" * 40,
+            "pr_number": fix.context.get("pr_number"),
+        },
+    )
+
+
+def test_late_addendum_before_poll_and_reread_via_server_result(replay, queue, monkeypatch, notices):
+    """Addendum posted while running before next poll cannot be lost by GET+POST completion."""
+    app, fix, v, a, _m, state, _client = _setup_running_fix(replay, queue, monkeypatch)
+    headers = {"X-Agent-Crew-Project": "agent_crew"}
+    state["rows"] = [v, a]
+
+    # Periodic non-forced poll is still inside poll_seconds and skips.
+    review.reconcile_chatgpt_reviews(queue, now=time.time())
+    assert a["body"] not in queue.get_task(fix.task_id).description
+
+    with TestClient(app) as http:
+        # Worker re-reads the still-old DB row before next poll, then POSTs completed.
+        before = http.get(f"/tasks/{fix.task_id}", headers=headers)
+        assert before.status_code == 200
+        assert a["body"] not in before.json()["context"]["review_findings"]
+
+        first = _post_result(http, fix, summary="implemented F1 only")
+        assert first.status_code == 422
+        assert "INCOMPLETE_HANDOFF" in first.json()["detail"]
+
+        # Persisted consumer state stays in_progress with addendum captured; no review enqueued.
+        persisted = queue.get_task(fix.task_id)
+        assert persisted.status == "in_progress"
+        assert a["body"] in persisted.description
+        assert a["body"] in persisted.context["review_findings"]
+        assert persisted.context["findings_manifest"] == queue.get_task_context(TASK)["findings_manifest"]
+        assert persisted.context["review_follow_up"]["disposition"] == "INCOMPLETE_HANDOFF"
+        revision = persisted.context["review_follow_up"]["revision"]
+        assert [t for t in queue.list_tasks() if t.task_type == "review" and t.task_id != TASK] == []
+        assert [t for t in queue.list_tasks() if t.task_type == "implement" and t.task_id not in ("impl-1000", fix.task_id)] == []
+        notice_count = len([n for n in notices if n[0] == fix.task_id])
+        assert notice_count == 1
+
+        # Stale retry without review_ack stays refused and emits no duplicate notice.
+        stale = _post_result(http, fix, summary="implemented F1 only")
+        assert stale.status_code == 422
+        assert len([n for n in notices if n[0] == fix.task_id]) == notice_count
+        assert queue.get_task(fix.task_id).status == "in_progress"
+
+        # Worker re-reads GET /tasks/{id}, sees addendum + revision, and acks before next poll.
+        reread = http.get(f"/tasks/{fix.task_id}", headers=headers)
+        assert reread.status_code == 200
+        assert a["body"] in reread.json()["context"]["review_findings"]
+        assert reread.json()["context"]["review_follow_up"]["revision"] == revision
+
+        acked = _post_result(http, fix, summary=f"addressed addendum review_ack={revision}")
+        assert acked.status_code == 200, acked.text
+
+    completed = queue.get_task(fix.task_id)
+    assert completed.status == "completed"
+    assert completed.context["review_follow_up"]["disposition"] == "ACKNOWLEDGED"
+    reviews = [t for t in queue.list_tasks() if t.task_type == "review" and t.task_id != TASK]
+    assert len(reviews) == 1
+    assert queue.get_result(TASK).verdict == "request_changes"
+
+
+def test_same_version_normal_completion_and_duplicate_retry_controls(replay, queue, monkeypatch):
+    """Unchanged sources complete normally; duplicate completed retry is idempotent with no extra poll or successor."""
+    app, fix, _v, _a, _m, state, _client = _setup_running_fix(replay, queue, monkeypatch)
+
+    with TestClient(app) as http:
+        resp1 = _post_result(http, fix, summary="clean fix")
+        assert resp1.status_code == 200, resp1.text
+        assert state["list_calls"] == 1
+        assert queue.get_task(fix.task_id).status == "completed"
+        reviews_after_first = [t.task_id for t in queue.list_tasks() if t.task_type == "review" and t.task_id != TASK]
+        assert len(reviews_after_first) == 1
+
+        # Even if GitHub fails later, duplicate retry of already-completed fix stays idempotent.
+        state["fail_list"] = True
+        resp2 = _post_result(http, fix, summary="clean fix")
+        assert resp2.status_code == 200, resp2.text
+        assert state["list_calls"] == 1  # No extra close-poll on already-completed row.
+
+    assert queue.get_task(fix.task_id).status == "completed"
+    assert [t.task_id for t in queue.list_tasks() if t.task_type == "review" and t.task_id != TASK] == reviews_after_first
+    assert [t.task_id for t in queue.list_tasks() if t.task_type == "implement" and t.task_id not in ("impl-1000", fix.task_id)] == []
+
+
+def test_source_read_failure_at_close_and_recovery(replay, queue, monkeypatch, notices):
+    """Source-read failure at close fails closed with durable handoff; retry succeeds cleanly on recovery."""
+    app, fix, _v, _a, _m, state, _client = _setup_running_fix(replay, queue, monkeypatch)
+    state["fail_list"] = True
+
+    with TestClient(app) as http:
+        failed = _post_result(http, fix, summary="done during outage")
+        assert failed.status_code == 422
+        assert "INCOMPLETE_HANDOFF" in failed.json()["detail"]
+
+        held = queue.get_task(fix.task_id)
+        assert held.status == "in_progress"
+        fu = held.context["review_follow_up"]
+        assert fu["disposition"] == "INCOMPLETE_HANDOFF"
+        assert fu["reason"] == "close_source_read_failed"
+        assert fu["verification_failed"] is True
+        assert [t for t in queue.list_tasks() if t.task_type == "review" and t.task_id != TASK] == []
+        notice_count = len([n for n in notices if n[0] == fix.task_id])
+        assert notice_count == 1
+
+        # Spoofing review_ack while verification_failed is active must still fail closed.
+        spoofed = _post_result(http, fix, summary=f"done review_ack={fu['revision']}")
+        assert spoofed.status_code == 422
+        assert len([n for n in notices if n[0] == fix.task_id]) == notice_count
+        with pytest.raises(ValueError, match="source verification pending"):
+            queue.submit_result(fix.task_id, TaskResult(fix.task_id, "completed", f"review_ack={fu['revision']}"))
+
+        # Recovery with unchanged sources clears the hold and completes cleanly.
+        state["fail_list"] = False
+        recovered = _post_result(http, fix, summary="done after recovery")
+        assert recovered.status_code == 200, recovered.text
+
+    done = queue.get_task(fix.task_id)
+    assert done.status == "completed"
+    assert not (done.context.get("review_follow_up") or {}).get("verification_failed")
+    assert len([t for t in queue.list_tasks() if t.task_type == "review" and t.task_id != TASK]) == 1
+
+
+def test_source_read_failure_at_close_recovery_with_late_addendum(replay, queue, monkeypatch):
+    """If an addendum arrived during a close-read outage, recovery captures it and requires ack."""
+    app, fix, v, a, _m, state, _client = _setup_running_fix(replay, queue, monkeypatch)
+    state["fail_list"] = True
+
+    with TestClient(app) as http:
+        assert _post_result(http, fix, summary="done").status_code == 422
+        state["fail_list"] = False
+        state["rows"] = [v, a]
+        retry = _post_result(http, fix, summary="done")
+        assert retry.status_code == 422
+        persisted = queue.get_task(fix.task_id)
+        assert persisted.status == "in_progress"
+        assert a["body"] in persisted.context["review_findings"]
+        fu = persisted.context["review_follow_up"]
+        assert fu["disposition"] == "INCOMPLETE_HANDOFF"
+        assert not fu.get("verification_failed")
+
+        ok = _post_result(http, fix, summary=f"done review_ack={fu['revision']}")
+        assert ok.status_code == 200, ok.text
+    assert queue.get_task(fix.task_id).context["review_follow_up"]["disposition"] == "ACKNOWLEDGED"
+
+
+def test_refresh_complete_interleaving_before_submit_cas(replay, queue, monkeypatch):
+    """If a concurrent refresh commits between close verification and submit_result CAS, completion is refused."""
+    app, fix, v, a, _m, state, client = _setup_running_fix(replay, queue, monkeypatch)
+    real_submit = type(queue).submit_result
+    raced = {"done": False}
+
+    def interleaved_submit(self, task_id, result, **kwargs):
+        if task_id == fix.task_id and not raced["done"]:
+            raced["done"] = True
+            state["rows"] = [v, a]
+            # Concurrent refresh commits after close verification read [v] but before submit CAS.
+            assert review.refresh_manifest_fix(queue, queue.get_task(fix.task_id), client, time.time(), force=True)
+        return real_submit(self, task_id, result, **kwargs)
+
+    monkeypatch.setattr(type(queue), "submit_result", interleaved_submit)
+
+    with TestClient(app) as http:
+        resp = _post_result(http, fix, summary="stale completion")
+        assert resp.status_code == 422
+        assert "INCOMPLETE_HANDOFF" in resp.json()["detail"]
+
+    still_open = queue.get_task(fix.task_id)
+    assert still_open.status == "in_progress"
+    assert a["body"] in still_open.context["review_findings"]
+    assert still_open.context["review_follow_up"]["disposition"] == "INCOMPLETE_HANDOFF"
+    assert [t for t in queue.list_tasks() if t.task_type == "review" and t.task_id != TASK] == []
+
+
+def test_refresh_complete_interleaving_after_close_preserves_unresolved_disposition(replay, queue, monkeypatch, notices):
+    """If completion CAS beats an already-started refresh, late addendum becomes explicit UNRESOLVED_AFTER_CLOSE."""
+    app, fix, v, a, _m, state, client = _setup_running_fix(replay, queue, monkeypatch)
+    consumed_manifest = fix.context["findings_manifest"]
+    real_update = queue.update_open_fix
+    fix_before_close = queue.get_task(fix.task_id)
+
+    with TestClient(app) as http:
+        def race_update(*args):
+            # Completion wins the CAS on old manifest [v] before this already-started refresh commits [v, a].
+            state["rows"] = [v]
+            resp = _post_result(http, fix, summary="completed old manifest")
+            assert resp.status_code == 200, resp.text
+            return real_update(*args)
+
+        monkeypatch.setattr(queue, "update_open_fix", race_update)
+        state["rows"] = [v, a]
+        assert review.refresh_manifest_fix(queue, fix_before_close, client, time.time(), force=True)
+
+        # Duplicate completed retry after UNRESOLVED_AFTER_CLOSE must preserve the disposition and stay idempotent.
+        monkeypatch.setattr(queue, "update_open_fix", real_update)
+        dup = _post_result(http, fix, summary="completed old manifest")
+        assert dup.status_code == 200, dup.text
+
+    completed = queue.get_task(fix.task_id)
+    assert completed.status == "completed"
+    # Completed row keeps the consumed manifest, never claims the late addendum was consumed.
+    assert completed.context["findings_manifest"] == consumed_manifest
+    fu = completed.context["review_follow_up"]
+    assert fu["disposition"] == "UNRESOLVED_AFTER_CLOSE"
+    assert fu["reason"] == "source_changed_across_close"
+    assert fu["consumed_manifest"] == consumed_manifest
+    assert any(item["comment_id"] == a["id"] for item in fu["unconsumed_manifest"]["items"])
+    assert a["body"] in fu["unconsumed_findings"]
+    assert any(tid == fix.task_id and k.startswith("INCOMPLETE_HANDOFF:") for tid, k, _ in notices)
+    # Exactly 1 successor review, no extra fix round, no second verdict for old HEAD.
+    assert len([t for t in queue.list_tasks() if t.task_type == "review" and t.task_id != TASK]) == 1
+    assert [t for t in queue.list_tasks() if t.task_type == "implement" and t.task_id not in ("impl-1000", fix.task_id)] == []
+    assert queue.get_result(TASK).verdict == "request_changes"
+
+
+def test_source_changed_mid_close_snapshot_is_incomplete_handoff(replay, queue, monkeypatch):
+    """If a comment changes between paginated list and full-source fetch at close, refuse completion."""
+    app, fix, v, a, m, state, _client = _setup_running_fix(replay, queue, monkeypatch)
+    state["rows"] = [v, a]
+    # Simulate edit between comments() and complete_source(): updated_at shifted mid-snapshot.
+    state["source_hook"] = lambda row: json.dumps({**row, "updated_at": m["updated_at"]})
+
+    with TestClient(app) as http:
+        resp = _post_result(http, fix, summary="completed before edit settled")
+        assert resp.status_code == 422
+        assert "INCOMPLETE_HANDOFF" in resp.json()["detail"]
+
+    held = queue.get_task(fix.task_id)
+    assert held.status == "in_progress"
+    assert held.context["findings_manifest"]["status"] == "INCOMPLETE_HANDOFF"
+    assert held.context["findings_manifest"]["incomplete"] == [a["id"]]
+    assert held.context["review_follow_up"]["disposition"] == "INCOMPLETE_HANDOFF"
+    assert [t for t in queue.list_tasks() if t.task_type == "review" and t.task_id != TASK] == []
+
+
+def test_recovered_coordinator_held_row_continues_reconciling_edits(replay, queue, notices):
+    """A recovered needs_human/AWAITING_COORDINATOR row stays in open_manifest_fixes until disposed."""
+    poll, v, a, m = replay
+    partial = dict(a, body=a["body"][:100], body_length=len(a["body"]), full_body=a["body"])
+    held = poll(v, dict(partial, read_failed=True))
+    assert held.status == "needs_human"
+    assert held.context["findings_manifest"]["status"] == "INCOMPLETE_HANDOFF"
+
+    recovered = poll(v, partial)
+    assert recovered.status == "needs_human"
+    assert not recovered.context["findings_manifest"]["incomplete"]
+    assert recovered.context["review_follow_up"]["disposition"] == "AWAITING_COORDINATOR"
+    assert recovered.task_id in [t.task_id for t in queue.open_manifest_fixes()]
+
+    # Another edit arrives while the recovered row is still held for coordinator disposition.
+    edit = dict(a, updated_at=m["updated_at"], body=a["body"] + "\nC4 coordinator-held edit")
+    updated = poll(v, edit)
+    assert updated.task_id == recovered.task_id
+    assert updated.status == "needs_human"
+    assert updated.context["review_follow_up"]["disposition"] == "AWAITING_COORDINATOR"
+    assert updated.context["review_follow_up"]["revision"] != recovered.context["review_follow_up"]["revision"]
+    assert "C4 coordinator-held edit" in updated.description
+    assert updated.context["findings_manifest"] == queue.get_task_context(TASK)["findings_manifest"]
+    assert queue.dequeue(role="implementer", skip_task_ids={"impl-1000"}) is None
+
+    # A subsequent unreadable edit moves it back to INCOMPLETE_HANDOFF preserving last_verified_review.
+    broken = poll(v, dict(edit, body=edit["body"][:80], body_length=len(edit["body"]), read_failed=True))
+    assert broken.status == "needs_human"
+    assert broken.context["findings_manifest"]["status"] == "INCOMPLETE_HANDOFF"
+    assert broken.context["review_follow_up"]["disposition"] == "INCOMPLETE_HANDOFF"
+    assert "C4 coordinator-held edit" in "\n".join(broken.context["last_verified_review"]["findings"])
+
+    # Once disposed (cancelled), it drops out of open_manifest_fixes.
+    assert queue.cancel(broken.task_id)
+    assert broken.task_id not in [t.task_id for t in queue.open_manifest_fixes()]
+
+
+def test_close_boundary_preserves_stop_and_replay_idempotency(replay, queue, monkeypatch):
+    """Under STOP, close-boundary still catches a late addendum; replay drains without re-polling."""
+    app, fix, v, a, _m, state, _client = _setup_running_fix(replay, queue, monkeypatch)
+    stop_epoch = queue.set_stop_epoch(True, incident="test stop")
+    state["rows"] = [v, a]
+
+    with TestClient(app) as http:
+        refused = _post_result(http, fix, summary="done before ack")
+        assert refused.status_code == 422
+        assert "INCOMPLETE_HANDOFF" in refused.json()["detail"]
+        revision = queue.get_task_context(fix.task_id)["review_follow_up"]["revision"]
+
+        accepted = _post_result(http, fix, summary=f"done review_ack={revision}")
+        assert accepted.status_code == 200, accepted.text
+        assert accepted.json().get("suppressed_by_pause") is True
+        assert queue.get_task(fix.task_id).status == "completed"
+        assert queue.get_task_context(fix.task_id)["review_follow_up"]["disposition"] == "ACKNOWLEDGED"
+        assert [t for t in queue.list_tasks() if t.task_type == "review" and t.task_id != TASK] == []
+
+        # Resume and replay outbox: must not re-poll GitHub (even if GitHub is down now).
+        calls_before_replay = state["list_calls"]
+        state["fail_list"] = True
+        assert queue.resume_stop(stop_epoch + 1, who="owner:test",
+                                 decision_id="D-51-9")["resumed"]
+        replayed = http.post("/admin/replay-suppressed",
+                             headers={"X-Agent-Crew-Project": "agent_crew"})
+        assert replayed.status_code == 200, replayed.text
+        assert state["list_calls"] == calls_before_replay
+
+    reviews = [t for t in queue.list_tasks() if t.task_type == "review" and t.task_id != TASK]
+    assert len(reviews) == 1

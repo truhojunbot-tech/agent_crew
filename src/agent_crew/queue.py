@@ -6096,9 +6096,11 @@ class TaskQueue:
                           " IN ('codex_capacity', '" + PREP_TRANSIENT + "')"
                           " AND COALESCE(json_extract(context,"
                           " '$.push_not_before'), 0) > " + repr(_now) + ")")
-        # A running fix can be requeued while a source is missing.
+        # A running fix can be requeued while a source is missing or unverified.
         _defer_sql += (" AND COALESCE(json_extract(context,'$.findings_manifest.status'),'')"
-                       " != 'INCOMPLETE_HANDOFF'")
+                       " != 'INCOMPLETE_HANDOFF'"
+                       " AND COALESCE(json_extract(context,'$.review_follow_up.verification_failed'), 0)"
+                       " != 1")
         # #311/#314 STOP 전파: 런타임 STOP 활성이면 어떤 task도 claim/start하지 않는다.
         # 이 한 지점이 tmux push(_try_push_next)와 MCP GET /tasks/next를 모두 덮어
         # 큐 드레인·successor/retry stage 시작을 막는다. in-flight는 자기 원자단위까지만.
@@ -6307,6 +6309,21 @@ class TaskQueue:
             return worker_entry
         return dispatched is None
 
+    def has_dispatch_provenance(self, task_id: str) -> bool:
+        """True when ``task_id`` has recorded dispatch provenance (#1050)."""
+        with contextlib.closing(self._connect()) as conn:
+            row = conn.execute("SELECT dispatched_at FROM tasks WHERE task_id=?",
+                               (task_id,)).fetchone()
+            if row is not None and row["dispatched_at"]:
+                return True
+            try:
+                dispatched = conn.execute(
+                    "SELECT 1 FROM task_exec_events WHERE task_id=? AND event='dispatched' "
+                    "LIMIT 1", (task_id,)).fetchone()
+            except sqlite3.OperationalError:
+                return False
+            return dispatched is not None
+
     def submit_result(self, task_id: str, result: TaskResult, *,
                       nonce: Optional[str] = None,
                       presenter: Optional[str] = None,
@@ -6317,7 +6334,9 @@ class TaskQueue:
                       allow_review_replay: bool = False,
                       validate_review: bool = False,
                       adopted_fallback_task_id: Optional[str] = None,
-                      worker_entry: bool = False) -> str:
+                      worker_entry: bool = False,
+                      expected_manifest_snapshot: Optional[tuple] = None,
+                      manifest_close_error: Optional[str] = None) -> str:
         """Submit a task result. Returns the task_type of the completed task
         (so push-model callers can decide what to push next).
 
@@ -6499,10 +6518,23 @@ class TaskQueue:
                     raise AdmissionRefused(result_gate)
             follow_up = task_context.get("review_follow_up")
             if (task_type == "implement" and result.status == "completed"
+                    and prior_status != "completed"
                     and isinstance(task_context.get("findings_manifest"), dict)):
+                if manifest_close_error:
+                    raise ValueError(f"INCOMPLETE_HANDOFF: {manifest_close_error}")
+                if expected_manifest_snapshot is not None:
+                    exp_manifest, exp_follow_up = expected_manifest_snapshot
+                    if (task_context.get("findings_manifest") != exp_manifest
+                            or follow_up != exp_follow_up):
+                        raise ValueError(
+                            f"INCOMPLETE_HANDOFF: review manifest changed during close for "
+                            f"/tasks/{task_id}; re-read and check again")
                 if task_context["findings_manifest"].get("incomplete"):
                     raise ValueError("INCOMPLETE_HANDOFF: source verification pending")
-                if isinstance(follow_up, dict) and follow_up.get("disposition") == "INCOMPLETE_HANDOFF":
+                if isinstance(follow_up, dict) and follow_up.get("verification_failed"):
+                    raise ValueError("INCOMPLETE_HANDOFF: source verification pending")
+                if (isinstance(follow_up, dict)
+                        and follow_up.get("disposition") in ("INCOMPLETE_HANDOFF", "AWAITING_COORDINATOR")):
                     revision = follow_up["revision"]
                     if f"review_ack={revision}" not in result.summary.split():
                         raise ValueError(f"INCOMPLETE_HANDOFF: re-read /tasks/{task_id} and "
@@ -9186,41 +9218,130 @@ class TaskQueue:
         finally:
             conn.close()
 
+    _OPEN_MANIFEST_FIX_STATUS_SQL = (
+        "(status IN ('pending','in_progress','waiting_pool') "
+        "OR (status='needs_human' AND ("
+        "json_extract(context,'$.findings_manifest.status')='INCOMPLETE_HANDOFF' "
+        "OR json_extract(context,'$.review_follow_up.disposition') "
+        "IN ('AWAITING_COORDINATOR','INCOMPLETE_HANDOFF'))))"
+    )
+
+    @staticmethod
+    def _manifest_has_unconsumed_change(consumed: dict, candidate: dict) -> bool:
+        if not isinstance(consumed, dict) or candidate == consumed:
+            return False
+        consumed_items = {}
+        for item in consumed.get("items") or ():
+            cid = item.get("comment_id")
+            if cid is not None:
+                consumed_items[cid] = (item.get("updated_at") or "", item.get("sha256") or "")
+        for item in candidate.get("items") or ():
+            cid = item.get("comment_id")
+            if cid is None:
+                continue
+            prev = consumed_items.get(cid)
+            if prev is None:
+                return True
+            updated_at = item.get("updated_at") or ""
+            if updated_at > prev[0] or (updated_at == prev[0] and (item.get("sha256") or "") != prev[1]):
+                return True
+        if set(candidate.get("incomplete") or ()) - set(consumed.get("incomplete") or ()):
+            return True
+        return False
+
     def open_manifest_fixes(self) -> list[TaskRequest]:
         with contextlib.closing(self._connect()) as conn:
             rows = conn.execute(
                 "SELECT * FROM tasks WHERE json_valid(context) "
-                "AND (status IN ('pending','in_progress','waiting_pool') "
-                "OR (status='needs_human' AND json_extract(context,'$.findings_manifest.status') "
-                "='INCOMPLETE_HANDOFF')) "
+                f"AND {self._OPEN_MANIFEST_FIX_STATUS_SQL} "
                 "AND task_type='implement' "
                 "AND json_type(context,'$.findings_manifest')='object'")
             return [self._task_from_row(row) for row in rows]
 
-    def update_open_fix(self, fix, manifest, findings, description, kind, now, revision, detail) -> bool:
-        """Compare and swap both manifests without resubmitting the recorded verdict."""
+    def update_open_fix(self, fix, manifest, findings, description, kind, now, revision, detail):
+        """Compare and swap both manifests without resubmitting the recorded verdict.
+
+        If a concurrent completion beat this already-started refresh, preserve
+        an explicit same-lineage unresolved disposition instead of silently
+        dropping the late change or claiming it was consumed.
+        """
         with contextlib.closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT context, description, status, receipt_id FROM tasks WHERE task_id=? "
-                "AND (status IN ('pending','in_progress','waiting_pool') "
-                "OR (status='needs_human' AND json_extract(context,'$.findings_manifest.status') "
-                "='INCOMPLETE_HANDOFF'))", (fix.task_id,)).fetchone()
-            if not row or row["description"] != fix.description:
+                "SELECT context, description, status, receipt_id FROM tasks WHERE task_id=?",
+                (fix.task_id,)).fetchone()
+            if not row:
                 return False
             ctx = json.loads(row["context"])
+            status = row["status"]
+            review_id = ctx.get("prev_task_id")
+            if not review_id or not isinstance(ctx.get("findings_manifest"), dict):
+                return False
+            if status == "completed":
+                consumed = ctx["findings_manifest"]
+                if not self._manifest_has_unconsumed_change(consumed, manifest):
+                    return False
+                existing_fu = ctx.get("review_follow_up")
+                if (isinstance(existing_fu, dict)
+                        and existing_fu.get("disposition") == "UNRESOLVED_AFTER_CLOSE"
+                        and existing_fu.get("unconsumed_manifest") == manifest):
+                    return False
+                unresolved_kind = "INCOMPLETE_HANDOFF"
+                notice_key = f"{unresolved_kind}:{revision}"
+                unresolved_detail = (
+                    "Source changed across close snapshot for completed fix. "
+                    "Late same-round findings were NOT consumed. " + detail
+                )
+                prior_disp = (existing_fu.get("disposition")
+                              if isinstance(existing_fu, dict) else None)
+                ctx["review_follow_up"] = {
+                    "kind": unresolved_kind,
+                    "review_task_id": review_id,
+                    "at": now,
+                    "revision": revision,
+                    "disposition": "UNRESOLVED_AFTER_CLOSE",
+                    "reason": "source_changed_across_close",
+                    "prior_disposition": prior_disp,
+                    "consumed_manifest": consumed,
+                    "unconsumed_manifest": manifest,
+                    "unconsumed_findings": findings,
+                }
+                self._append_exec_event_on(
+                    conn, fix.task_id, "coordinator_notice_pending", now,
+                    kind=notice_key, detail=unresolved_detail)
+                conn.execute("UPDATE tasks SET context=? WHERE task_id=?",
+                             (json.dumps(ctx), fix.task_id))
+                self._append_exec_event_on(
+                    conn, fix.task_id, unresolved_kind, now,
+                    review_task_id=review_id,
+                    disposition="UNRESOLVED_AFTER_CLOSE",
+                    revision=revision)
+                return notice_key
+            open_needs_human = (
+                status == "needs_human"
+                and (ctx["findings_manifest"].get("status") == "INCOMPLETE_HANDOFF"
+                     or (isinstance(ctx.get("review_follow_up"), dict)
+                         and ctx["review_follow_up"].get("disposition")
+                         in ("AWAITING_COORDINATOR", "INCOMPLETE_HANDOFF")))
+            )
+            if status not in ("pending", "in_progress", "waiting_pool") and not open_needs_human:
+                return False
+            if row["description"] != fix.description:
+                return False
             if (ctx.get("findings_manifest") != fix.context["findings_manifest"]
                     or ctx.get("review_follow_up") != fix.context.get("review_follow_up")):
                 return False
-            review_id = ctx["prev_task_id"]
             self.patch_context_in_txn(conn, review_id, {"findings_manifest": manifest})
             # The claim can race the page read. Only the locked status tells
             # us whether the worker could already have an immutable prompt.
-            if row["status"] == "in_progress" or manifest["incomplete"]:
+            if status == "in_progress" or manifest["incomplete"]:
                 disposition = "INCOMPLETE_HANDOFF"
-            elif row["status"] == "needs_human":
+            elif status == "needs_human":
                 disposition = "AWAITING_COORDINATOR"
-                detail = "Sources recovered. Held for coordinator disposition. " + detail
+                prefix = ("Sources recovered. Held for coordinator disposition. "
+                          if ctx["findings_manifest"].get("incomplete")
+                          else "Sources updated while held for coordinator disposition. ")
+                detail = prefix + detail
             else:
                 disposition = "READY_FOR_DISPATCH"
             if manifest["incomplete"] and not ctx["findings_manifest"]["incomplete"]:
@@ -9231,17 +9352,113 @@ class TaskQueue:
             ctx.update(findings_manifest=manifest, review_findings=findings,
                        review_follow_up={"kind": kind, "review_task_id": review_id, "at": now,
                                          "revision": revision, "disposition": disposition})
+            notice_key = f"{kind}:{revision}"
             self._append_exec_event_on(conn, fix.task_id, "coordinator_notice_pending", now,
-                                       kind=f"{kind}:{revision}", detail=detail)
+                                       kind=notice_key, detail=detail)
             conn.execute(
                 "UPDATE tasks SET context=?, description=?, status=CASE "
                 "WHEN status='pending' AND ? THEN 'needs_human' ELSE status END WHERE task_id=?",
                 (json.dumps(ctx), description, bool(manifest["incomplete"]), fix.task_id))
-            if row["status"] == "pending" and manifest["incomplete"]:
+            if status == "pending" and manifest["incomplete"]:
                 self._cea_transition_in_txn(conn, self.cea_engine(fix.project), row["receipt_id"],
                                             "HELD", note=kind)
             self._append_exec_event_on(conn, fix.task_id, kind, now, review_task_id=review_id)
-            return True
+            return notice_key
+
+    def record_manifest_verification_failure(self, fix: TaskRequest, now: float,
+                                             detail: str) -> Optional[str]:
+        """Persist an explicit unresolved handoff when close-time source verification fails."""
+        with contextlib.closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT context, status FROM tasks WHERE task_id=?",
+                (fix.task_id,)).fetchone()
+            if not row or row["status"] in ("completed", "cancelled", "timed_out", "waiting_pool"):
+                return None
+            ctx = json.loads(row["context"])
+            if ctx.get("findings_manifest") != fix.context.get("findings_manifest"):
+                return None
+            existing_fu = ctx.get("review_follow_up")
+            if isinstance(existing_fu, dict) and existing_fu.get("verification_failed"):
+                return None
+            review_id = ctx.get("prev_task_id") or ""
+            parent = existing_fu.get("revision", "") if isinstance(existing_fu, dict) else ""
+            manifest_json = json.dumps(ctx["findings_manifest"], ensure_ascii=False, sort_keys=True)
+            revision = hashlib.sha256(
+                (parent + ":close_source_read_failed:" + manifest_json).encode()
+            ).hexdigest()
+            notice_key = f"INCOMPLETE_HANDOFF:{revision}"
+            follow_up = {
+                "kind": "INCOMPLETE_HANDOFF",
+                "review_task_id": review_id,
+                "at": now,
+                "revision": revision,
+                "disposition": "INCOMPLETE_HANDOFF",
+                "reason": "close_source_read_failed",
+                "verification_failed": True,
+                "notice_key": notice_key,
+                **({"prior_follow_up": existing_fu} if existing_fu is not None else {}),
+            }
+            ctx["review_follow_up"] = follow_up
+            self._append_exec_event_on(
+                conn, fix.task_id, "coordinator_notice_pending", now,
+                kind=notice_key, detail=detail)
+            conn.execute("UPDATE tasks SET context=? WHERE task_id=?",
+                         (json.dumps(ctx), fix.task_id))
+            self._append_exec_event_on(
+                conn, fix.task_id, "INCOMPLETE_HANDOFF", now,
+                review_task_id=review_id, reason="close_source_read_failed",
+                revision=revision)
+            return notice_key
+
+    def clear_manifest_verification_failure(self, fix: TaskRequest,
+                                            now: float) -> Optional[str]:
+        """Clear a transient close-read hold once the source verifies unchanged."""
+        with contextlib.closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT context, status FROM tasks WHERE task_id=?",
+                (fix.task_id,)).fetchone()
+            if not row or row["status"] in ("completed", "cancelled", "timed_out"):
+                return None
+            ctx = json.loads(row["context"])
+            fu = ctx.get("review_follow_up")
+            if (ctx.get("findings_manifest") != fix.context.get("findings_manifest")
+                    or not isinstance(fu, dict) or not fu.get("verification_failed")):
+                return None
+            prior_fu = fu.get("prior_follow_up")
+            notice_key = ""
+            review_id = ctx.get("prev_task_id") or fu.get("review_task_id") or ""
+            if row["status"] == "needs_human":
+                manifest_json = json.dumps(ctx["findings_manifest"], ensure_ascii=False, sort_keys=True)
+                revision = hashlib.sha256(
+                    (fu.get("revision", "") + ":verified:" + manifest_json).encode()
+                ).hexdigest()
+                notice_key = f"SAME_ROUND_FOLLOW_UP:{revision}"
+                detail = (
+                    f"Sources verified after close read failure. Held for coordinator disposition. "
+                    f"Re-read {fix.task_id} for {review_id}."
+                )
+                ctx["review_follow_up"] = {
+                    "kind": "SAME_ROUND_FOLLOW_UP",
+                    "review_task_id": review_id,
+                    "at": now,
+                    "revision": revision,
+                    "disposition": "AWAITING_COORDINATOR",
+                }
+                self._append_exec_event_on(
+                    conn, fix.task_id, "coordinator_notice_pending", now,
+                    kind=notice_key, detail=detail)
+            elif prior_fu is not None:
+                ctx["review_follow_up"] = prior_fu
+            else:
+                ctx.pop("review_follow_up", None)
+            conn.execute("UPDATE tasks SET context=? WHERE task_id=?",
+                         (json.dumps(ctx), fix.task_id))
+            self._append_exec_event_on(
+                conn, fix.task_id, "manifest_source_verified", now,
+                review_task_id=review_id)
+            return notice_key
 
     def list_in_progress_by_dispatch_channel(self, channel: str) -> List[TaskRequest]:
         """#496: in_progress tasks dispatched over ``channel``, for a

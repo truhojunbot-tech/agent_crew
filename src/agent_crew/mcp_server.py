@@ -34,6 +34,7 @@ try:
 except ImportError:  # pragma: no cover — surfaced loud at import time
     FastMCP = None  # type: ignore
 
+from agent_crew import chatgpt_review as _chatgpt_review
 from agent_crew.loop import _resolve_verdict, handle_test_result
 from agent_crew.discuss_artifacts import MISSING_WARNING as DISCUSS_ARTIFACT_MISSING, capture_discuss_result
 from agent_crew.failure_kind import exception_failure_kind
@@ -400,6 +401,12 @@ def build_mcp_server(
             else:
                 _artifact_verified = {"kind": declared_artifact_kind(_task) if declared_artifact_kind(_task) is not None else "commit",
                                       "detail": _detail}
+        _manifest_close = (
+            _chatgpt_review.verify_manifest_fix_at_close(queue, task_id, worker_entry=True)
+            if (result.status == "completed" and _task is not None
+                and _task.task_type == "implement")
+            else None
+        )
         # Popped before the row is written — a spent credential does not belong
         # in `result_json` (see `TaskResult.executor_binding`).
         _nonce, _presenter = result.take_executor_binding()
@@ -409,7 +416,15 @@ def build_mcp_server(
                 presenter=_presenter,
                 validate_review=True,
                 # #1050: the worker-facing entry point.
-                worker_entry=True)
+                worker_entry=True,
+                expected_manifest_snapshot=(
+                    _manifest_close.snapshot
+                    if _manifest_close and _manifest_close.outcome == "verified" else None
+                ),
+                manifest_close_error=(
+                    _manifest_close.error
+                    if _manifest_close and _manifest_close.outcome == "unverified" else None
+                ))
             capture_result_best_effort(queue.db_path, task_id, result)
         except AdmissionRefused as exc:
             # Both transports or neither: HTTP answers 409 for a refused P2

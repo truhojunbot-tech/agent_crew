@@ -1267,6 +1267,14 @@ def _repost_request(queue: TaskQueue, task: TaskRequest, context: dict, thread: 
     _notice(queue, task.task_id, "chatgpt_review_reposted", f"{first_url} -> {new_url}")
 
 
+@dataclass(frozen=True)
+class ManifestCloseCheck:
+    """Outcome of bounded source verification at fix close."""
+    outcome: str  # "not_applicable" | "verified" | "unverified"
+    snapshot: Optional[tuple] = None
+    error: str = ""
+
+
 def refresh_manifest_fix(queue, fix, gh, now, *, force=False):
     """An open correction can receive more evidence, never another dispatch."""
     from agent_crew.pipeline import fix_task_id, manifest_block
@@ -1297,6 +1305,11 @@ def refresh_manifest_fix(queue, fix, gh, now, *, force=False):
         old["task_id"], old["reviewed_sha"], boundary,
         fetch=lambda r: gh.complete_source(thread["repo"], r), previous=old)
     if manifest == old:
+        if isinstance(fix.context.get("review_follow_up"), dict) and fix.context["review_follow_up"].get("verification_failed"):
+            cleared = queue.clear_manifest_verification_failure(fix, now)
+            if cleared:
+                _notice(queue, fix.task_id, cleared,
+                        f"Sources verified after close read failure for {fix.task_id}.")
         return True
 
     previous = manifest_block(old, fix.context["review_findings"])
@@ -1312,10 +1325,125 @@ def refresh_manifest_fix(queue, fix, gh, now, *, force=False):
     detail = (f"Re-read {fix.task_id} for {review_id}. "
               f"Incomplete={manifest['incomplete']} out_of_scope={manifest['out_of_scope']} "
               f"findings={[i['finding_id'] for i in manifest['items']]}")
-    if queue.update_open_fix(fix, manifest, findings, description, kind, now, revision, detail):
-        _notice(queue, fix.task_id, notice, detail)
+    committed = queue.update_open_fix(fix, manifest, findings, description, kind, now, revision, detail)
+    if committed:
+        _notice(queue, fix.task_id, committed if isinstance(committed, str) else notice, detail)
         return True
     return False
+
+
+def verify_manifest_fix_at_close(
+    queue: TaskQueue,
+    task_id: str,
+    *,
+    gh: Optional[GhClient] = None,
+    now: Optional[float] = None,
+    worker_entry: bool = False,
+) -> ManifestCloseCheck:
+    """Bounded source verification before closing an open manifest fix."""
+    from agent_crew.pipeline import fix_task_id
+
+    now = time.time() if now is None else now
+    fix = queue.get_task(task_id)
+    if (fix is None or fix.task_type != "implement"
+            or not isinstance(fix.context, dict)
+            or not isinstance(fix.context.get("findings_manifest"), dict)):
+        return ManifestCloseCheck("not_applicable")
+    if fix.status in ("completed", "cancelled", "timed_out", "waiting_pool"):
+        return ManifestCloseCheck("not_applicable")
+    if worker_entry and not queue.has_dispatch_provenance(task_id):
+        return ManifestCloseCheck("not_applicable")
+    review_id = fix.context.get("prev_task_id")
+    if not review_id or fix.task_id != fix_task_id(review_id, fix.context.get("fix_round")):
+        return ManifestCloseCheck("not_applicable")
+    ctx = queue.get_task_context(review_id)
+    if ctx.get("chatgpt_review_verdict") != "request_changes":
+        return ManifestCloseCheck("not_applicable")
+
+    if ctx.get("findings_manifest") != fix.context["findings_manifest"]:
+        # One bounded re-read in case an atomic refresh landed between the two reads.
+        fix = queue.get_task(task_id)
+        if fix is None or fix.status in ("completed", "cancelled", "timed_out", "waiting_pool"):
+            return ManifestCloseCheck("not_applicable")
+        ctx = queue.get_task_context(review_id)
+        if ctx.get("findings_manifest") != fix.context.get("findings_manifest"):
+            return ManifestCloseCheck(
+                "unverified",
+                error=f"review manifest out of sync at close for /tasks/{task_id}; re-read and check again",
+            )
+
+    def _record_read_failure(reason_detail: str) -> ManifestCloseCheck:
+        notice_key = queue.record_manifest_verification_failure(fix, now, reason_detail)
+        if notice_key:
+            _notice(queue, fix.task_id, notice_key, reason_detail)
+        return ManifestCloseCheck(
+            "unverified",
+            error="source verification failed at close; retry after source read recovers",
+        )
+
+    if not isinstance(ctx.get("chatgpt_thread"), dict) or not ctx.get("chatgpt_reply_comment_id"):
+        return _record_read_failure(
+            f"Close-boundary source verification failed for {fix.task_id} ({review_id}): "
+            "missing review thread metadata."
+        )
+
+    old_manifest = fix.context["findings_manifest"]
+    old_follow_up = fix.context.get("review_follow_up")
+    had_verification_failed = bool(
+        isinstance(old_follow_up, dict) and old_follow_up.get("verification_failed")
+    )
+    try:
+        refreshed = refresh_manifest_fix(queue, fix, gh, now, force=True)
+    except Exception as exc:
+        logger.exception("chatgpt_review: close verification failed for %s", fix.task_id)
+        return _record_read_failure(
+            f"Close-boundary source verification failed for {fix.task_id} ({review_id}): "
+            f"{type(exc).__name__}."
+        )
+
+    if refreshed is None:
+        fresh = queue.get_task(task_id)
+        if fresh is not None and fresh.status == "completed":
+            return ManifestCloseCheck("not_applicable")
+        if fresh is not None and fresh.context.get("findings_manifest") != old_manifest:
+            return ManifestCloseCheck(
+                "unverified",
+                error=f"review manifest changed during close for /tasks/{task_id}; re-read and check again",
+            )
+        return _record_read_failure(
+            f"Close-boundary source verification failed for {fix.task_id} ({review_id}); "
+            "completion held pending source read recovery."
+        )
+
+    if refreshed is False:
+        fresh = queue.get_task(task_id)
+        if fresh is not None and fresh.status == "completed":
+            return ManifestCloseCheck("not_applicable")
+        return ManifestCloseCheck(
+            "unverified",
+            error=f"review manifest changed during close for /tasks/{task_id}; re-read and check again",
+        )
+
+    fresh = queue.get_task(task_id)
+    if fresh is None or fresh.status == "completed":
+        return ManifestCloseCheck("not_applicable")
+    fresh_manifest = fresh.context.get("findings_manifest")
+    fresh_fu = fresh.context.get("review_follow_up")
+    if fresh_manifest != old_manifest:
+        needs_ack = (
+            bool((fresh_manifest or {}).get("incomplete"))
+            or (isinstance(fresh_fu, dict)
+                and fresh_fu.get("disposition") in ("INCOMPLETE_HANDOFF", "AWAITING_COORDINATOR"))
+        )
+        if not needs_ack:
+            return ManifestCloseCheck(
+                "unverified",
+                error=f"review manifest changed during close for /tasks/{task_id}; re-read and check again",
+            )
+        return ManifestCloseCheck("verified", snapshot=(fresh_manifest, fresh_fu))
+    if had_verification_failed and not (isinstance(fresh_fu, dict) and fresh_fu.get("verification_failed")):
+        return ManifestCloseCheck("verified", snapshot=(fresh_manifest, fresh_fu))
+    return ManifestCloseCheck("verified", snapshot=(old_manifest, old_follow_up))
 
 
 def reconcile_chatgpt_reviews(queue: TaskQueue, *, submit_review_result_fn=None,

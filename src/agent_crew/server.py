@@ -9321,6 +9321,13 @@ def create_app(
             except Exception:
                 logger.exception("POST /tasks/%s/result: discuss artifact capture failed",
                                  task_id)
+        _manifest_close = (
+            _chatgpt_review.verify_manifest_fix_at_close(
+                q(), task_id, worker_entry=_worker_entry)
+            if (not _REPLAYING.get() and result.status == "completed"
+                and _task is not None and _task.task_type == "implement")
+            else None
+        )
         # #265: worker-reported failures can still be revised by that worker.
         # Queue admission now refuses a timeout, cancel or dispatcher failure
         # under the write lock, so those statuses never reach revision logging.
@@ -9328,7 +9335,8 @@ def create_app(
         _prior = _prior.status if _prior is not None else ""
         _adopted_fallback_id = None
         if (_task is not None and _task.task_type == "implement"
-                and _prior in ("failed", "timed_out") and result.status == "completed"):
+                and _prior in ("failed", "timed_out") and result.status == "completed"
+                and not (_manifest_close and _manifest_close.outcome == "unverified")):
             _fallbacks = q().list_fallback_tasks_for_original(task_id)
             # Only an unfinished, unique fallback may be withdrawn. The queue
             # checks the same lineage under its result write lock; if this
@@ -9369,7 +9377,15 @@ def create_app(
                 ),
                 allow_review_replay=_REPLAYING.get(),
                 validate_review=not _REPLAYING.get(),
-                adopted_fallback_task_id=_adopted_fallback_id)
+                adopted_fallback_task_id=_adopted_fallback_id,
+                expected_manifest_snapshot=(
+                    _manifest_close.snapshot
+                    if _manifest_close and _manifest_close.outcome == "verified" else None
+                ),
+                manifest_close_error=(
+                    _manifest_close.error
+                    if _manifest_close and _manifest_close.outcome == "unverified" else None
+                ))
             try:
                 _claude_cloud.record_terminal_cloud_cost(q(), task_id)
             except Exception:
