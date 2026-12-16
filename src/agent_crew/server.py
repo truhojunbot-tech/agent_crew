@@ -55,6 +55,7 @@ from agent_crew.context_identity import (
 from agent_crew.discuss_artifacts import MISSING_WARNING as DISCUSS_ARTIFACT_MISSING, capture_discuss_result
 from agent_crew.failure_kind import FailureKind, failure_kind, provider_failure_from_log
 from agent_crew import tokenomics_canary as _canary
+from agent_crew import work_priority as _work_priority
 from agent_crew.github import get_repo, _repo_slug
 from agent_crew.task_context import TASK_CONTEXT_KEYS
 from agent_crew.loop import _resolve_verdict, handle_test_result
@@ -3960,6 +3961,9 @@ def create_app(
         cache = _codex_quota_cache()
         ready = [row for row in rows if row["status"] == "blocked"
                  and _codex_quota_ready(row["marker"], cache, now)]
+        # alfred#405 H3 (§7.3.4): the probe is the highest effective-priority
+        # held row; mode off keeps today's created_at order. Read-only.
+        ready = q().priority_resume_order(ready, lambda row: row["task_id"])
         if not ready:
             return []
         probes = q().codex_quota_probes(
@@ -4101,7 +4105,9 @@ def create_app(
                 out["parked"].append(task.task_id)
         cap_parked = {t.task_id for t in q().waiting_pool_rows_by_park_code(
             _pool_signal.REVIEW_OPEN_CAP_REASON)}
-        for task in q().list_tasks(status=_pool_signal.WAITING_POOL_STATUS):
+        # alfred#405 H1 (§7.3.4): effective-int resume order, read-only; off = today.
+        for task in q().priority_resume_order(
+                q().list_tasks(status=_pool_signal.WAITING_POOL_STATUS)):
             if task.task_id in cap_parked:
                 continue   # #1037: the review cap owns that park
             pool = _pool_of(task) or _pool_signal.CLAUDE_POOL
@@ -4160,7 +4166,9 @@ def create_app(
                 if status == "pending":
                     pending_by_provider.setdefault(provider, []).append(task)
         parked_by_provider: dict[str, list] = {}
-        for task in q().waiting_pool_rows_by_park_code(_pool_signal.REVIEW_OPEN_CAP_REASON):
+        # alfred#405 H2 (§7.3.4): resume by effective int, then oldest; off = oldest.
+        for task in q().priority_resume_order(
+                q().waiting_pool_rows_by_park_code(_pool_signal.REVIEW_OPEN_CAP_REASON)):
             parked_by_provider.setdefault(_review_provider_of(task), []).append(task)
         for provider in sorted(set(open_by_provider) | set(parked_by_provider)):
             open_n = open_by_provider.get(provider, 0)
@@ -7791,6 +7799,8 @@ def create_app(
                 context[key] = value
         if isinstance(context.get("implementer_agent"), str):
             context["agent_override"] = context["implementer_agent"]
+        # alfred#405 §7.3.1 (S6): the rebase keeps the test's binding and int.
+        _work_priority.inherit_binding(context, test_task_id, parent.context)
         description = (
             f"Rebase PR #{pr_number} on branch {branch!r} onto origin/{base} "
             f"after script test {test_task_id} could not squash head {source}. "
@@ -7800,7 +7810,8 @@ def create_app(
         try:
             q().enqueue(TaskRequest(
                 task_id=rebase_id, task_type="implement", description=description,
-                branch=branch, priority=3, context=context, project=parent.project),
+                branch=branch, priority=parent.priority, context=context,
+                project=parent.project),
                 ingress="cascade.fix",
                 _successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE)
         except TaskAlreadyExistsError:
@@ -8009,6 +8020,7 @@ def create_app(
             retry_context["retry_attempt"] = db_retry_attempt + 1
             retry_context["original_task_id"] = task_id
             retry_context["retry_of"] = task_id
+            _work_priority.inherit_binding(retry_context, task_id, original_task.context)
 
             # #314 §4 P0-1: 결정론 successor id — retry attempt로 구분(replay가 같은 attempt→같은 id).
             retry_req = TaskRequest(
@@ -8016,7 +8028,8 @@ def create_app(
                 task_type=task_type,  # type: ignore
                 description=original_task.description,
                 branch=original_task.branch,
-                priority=original_task.priority + 1,  # Bump priority for retries
+                # alfred#405 §7.3.1 (S8): the parent int, never +1.
+                priority=original_task.priority,
                 context=retry_context,
                 # s4j: a retry is the same work, so the same project. The row is
                 # right here — `original_task` — so prefer it over the lookup.
@@ -8511,6 +8524,9 @@ def create_app(
             "coordinator_notices_gave_up_24h": _notices_gave_up,
             "schema_version": QUEUE_SCHEMA_VERSION,
             "work_intents": _work_intents_out,
+            # alfred#405 §7.2: resolver mode and load state (diagnostic only;
+            # RESOLVER_ABSENT never changes the mode).
+            "work_priority": _work_priority.resolver_health(),
             "project": ident["project"],
             "identity": ident,
             "stop": _stop_out,
