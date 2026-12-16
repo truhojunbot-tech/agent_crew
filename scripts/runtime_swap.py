@@ -26,6 +26,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -226,12 +228,314 @@ def prepare_checkout(path: Path, sha: str) -> None:
 # _requeue_orphans() resets only claim_source == "dispatcher" (#1274).
 # In-process workers (dispatcher, script_tester) and missing/unknown sources
 # are intentionally excluded so the idle check fails closed.
-CARRYABLE_CLAIM_SOURCES = frozenset({
+# Push claims additionally require verified current-attempt channel/owner and
+# recoverable handoff evidence so unbound/in-flight local handoffs still block.
+CARRYABLE_PUSH_CLAIM_SOURCES = frozenset({
     "chatgpt_push",
     "cloud_push",
+})
+CARRYABLE_PULL_CLAIM_SOURCES = frozenset({
     "http_poll",
     "mcp",
 })
+CARRYABLE_CLAIM_SOURCES = CARRYABLE_PUSH_CLAIM_SOURCES | CARRYABLE_PULL_CLAIM_SOURCES
+
+_PUSH_EXPECTED_CHANNEL = {
+    "chatgpt_push": "chatgpt_review",
+    "cloud_push": "claude_cloud",
+}
+_PUSH_OWNER_PREFIX = {
+    "chatgpt_push": "chatgpt:",
+    "cloud_push": "cloud:",
+}
+_ATTEMPT_END_EVENTS = frozenset({
+    "requeued",
+    "result",
+    "dispatcher_failed",
+    "cancelled",
+    "force_failed",
+    "codex_quota_parked",
+    "duplicate_review_refused",
+    "requeue_refused_no_receipt",
+})
+_SHA40_RE = re.compile(r"[0-9a-fA-F]{40}")
+_CHATGPT_TARGET_RE = re.compile(r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9]\d*)")
+_SNAPSHOT_REQUIRED_TASK_COLUMNS = frozenset({
+    "task_id",
+    "status",
+    "task_type",
+    "claim_source",
+    "pr_number",
+    "context",
+    "push_at",
+    "claimed_at",
+    "claimed_via",
+    "dispatched_at",
+    "dispatch_channel",
+    "dispatch_agent",
+    "dispatch_target",
+    "dispatch_attempt",
+    "lease_owner",
+    "lease_expires_at",
+})
+
+
+def _is_positive_int(value) -> bool:
+    return type(value) is int and value > 0
+
+
+def _is_positive_finite(value) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value > 0
+    )
+
+
+def _thread_matches_target(thread, target_repo: str, target_num: int) -> bool:
+    return (
+        isinstance(thread, dict)
+        and isinstance(thread.get("repo"), str)
+        and thread["repo"].strip().casefold() == target_repo
+        and _is_positive_int(thread.get("number"))
+        and thread["number"] == target_num
+    )
+
+
+def _validate_push_handoff(
+    task_id: str,
+    claim_source: str,
+    detail: dict | None,
+    *,
+    dispatch_pane_id: str | None = None,
+) -> str | None:
+    """Return None when a push claim has current-attempt, recoverable handoff evidence.
+
+    Excludes stale prior-attempt metadata by requiring a matching ``dispatched``
+    event strictly after the latest ``claimed`` event (with no intervening end
+    event) plus source-specific recoverable handoff proof.
+    """
+    if not isinstance(detail, dict):
+        return "missing_execution_state"
+    if "task_id" in detail and detail["task_id"] != task_id:
+        return "malformed_execution_state"
+    if "status" in detail and detail["status"] != "in_progress":
+        return "status_changed"
+    execution = detail.get("execution")
+    if not isinstance(execution, dict):
+        return "missing_execution_state"
+    context = detail.get("context")
+    if context is None:
+        context = {}
+    if not isinstance(context, dict):
+        return "malformed_execution_state"
+
+    expected_channel = _PUSH_EXPECTED_CHANNEL[claim_source]
+    expected_owner = f"{_PUSH_OWNER_PREFIX[claim_source]}{task_id}"
+    claimed_via = execution.get("claimed_via")
+    if claimed_via is not None and claimed_via != claim_source:
+        return "claim_via_mismatch"
+
+    dispatch_channel = execution.get("dispatch_channel")
+    lease_owner = execution.get("lease_owner")
+    dispatch_attempt = execution.get("dispatch_attempt")
+    dispatched_at = execution.get("dispatched_at")
+    dispatch_target = execution.get("dispatch_target")
+    if (
+        dispatch_channel != expected_channel
+        or lease_owner != expected_owner
+        or not _is_positive_int(dispatch_attempt)
+        or not _is_positive_finite(dispatched_at)
+    ):
+        return "unbound_push"
+
+    events = execution.get("events")
+    if not isinstance(events, list) or any(not isinstance(ev, dict) for ev in events):
+        return "missing_exec_events"
+    last_claim_idx = None
+    for idx, ev in enumerate(events):
+        if ev.get("event") == "claimed":
+            last_claim_idx = idx
+    if last_claim_idx is None:
+        return "missing_claim_event"
+    claim_via_ev = events[last_claim_idx].get("via")
+    if claim_via_ev not in (None, claim_source):
+        return "claim_via_mismatch"
+
+    current_events = events[last_claim_idx + 1:]
+    if any(ev.get("event") in _ATTEMPT_END_EVENTS for ev in current_events):
+        return "attempt_ended"
+
+    disp_idx = None
+    for idx, ev in enumerate(current_events):
+        if ev.get("event") == "dispatched":
+            disp_idx = idx
+    if disp_idx is None:
+        return "stale_dispatch"
+    disp_event = current_events[disp_idx]
+    if (
+        disp_event.get("channel") != expected_channel
+        or disp_event.get("lease_owner") != expected_owner
+        or disp_event.get("attempt") != dispatch_attempt
+    ):
+        return "stale_dispatch"
+    if dispatch_target is not None and disp_event.get("target") != dispatch_target:
+        return "stale_dispatch"
+
+    post_dispatch_events = current_events[disp_idx + 1:]
+
+    if claim_source == "chatgpt_push":
+        if detail.get("task_type") not in (None, "review"):
+            return "invalid_push_task_type"
+        target_match = (
+            _CHATGPT_TARGET_RE.fullmatch(dispatch_target)
+            if isinstance(dispatch_target, str) else None
+        )
+        if target_match is None:
+            return "invalid_dispatch_target"
+        target_repo = target_match.group(1).casefold()
+        target_num = int(target_match.group(2))
+
+        pr_number = context.get("pr_number") or detail.get("pr_number")
+        sha = context.get("reviewed_sha")
+        if not _is_positive_int(pr_number) or not isinstance(sha, str) or not _SHA40_RE.fullmatch(sha):
+            return "unpinned_review"
+        sha_lower = sha.lower()
+
+        # Proof (a): bound posted-request event for the current pinned sha.
+        posted_events = [
+            ev for ev in events
+            if ev.get("event") == "chatgpt_request_posted"
+            and str(ev.get("sha") or "").lower() == sha_lower
+        ]
+        if len(posted_events) == 1:
+            posted = posted_events[0]
+            comment_id = posted.get("request_comment_id")
+            if (
+                _is_positive_int(comment_id)
+                and _thread_matches_target(posted.get("thread"), target_repo, target_num)
+                and context.get("chatgpt_request_comment_id") == comment_id
+                and _thread_matches_target(context.get("chatgpt_thread"), target_repo, target_num)
+            ):
+                return None
+
+        # Proof (b): current-attempt push with recorded comment + thread binding
+        # (covers both adopted requests and pre-#1256 posted requests).
+        has_current_push = any(ev.get("event") == "pushed" for ev in post_dispatch_events)
+        pending_sha = context.get("chatgpt_request_pending_sha")
+        if (
+            has_current_push
+            and _is_positive_finite(execution.get("push_at"))
+            and _is_positive_int(context.get("chatgpt_request_comment_id"))
+            and _thread_matches_target(context.get("chatgpt_thread"), target_repo, target_num)
+            and (not pending_sha or (isinstance(pending_sha, str) and pending_sha.lower() == sha_lower))
+        ):
+            return None
+
+        # Proof (c): recoverable frozen/pending intent for the current sha
+        # (e.g. request_unconfirmed after post readback, recoverable by reconciler).
+        frozen_events = [
+            ev for ev in events
+            if ev.get("event") == "chatgpt_request_frozen"
+            and str(ev.get("sha") or "").lower() == sha_lower
+        ]
+        if len(frozen_events) == 1 and isinstance(frozen_events[0].get("request"), dict):
+            req = frozen_events[0]["request"]
+            if (
+                _thread_matches_target(req.get("thread"), target_repo, target_num)
+                and isinstance(pending_sha, str)
+                and pending_sha.lower() == sha_lower
+                and context.get("chatgpt_request_pending_thread") == req.get("thread")
+            ):
+                return None
+        if (
+            isinstance(pending_sha, str)
+            and pending_sha.lower() == sha_lower
+            and _thread_matches_target(context.get("chatgpt_request_pending_thread"), target_repo, target_num)
+            and _is_positive_finite(context.get("chatgpt_request_pending_at"))
+            and isinstance(context.get("chatgpt_request_pending_base"), str)
+            and _SHA40_RE.fullmatch(context["chatgpt_request_pending_base"])
+            and isinstance(context.get("chatgpt_request_pending_producer"), str)
+            and bool(context["chatgpt_request_pending_producer"].strip())
+        ):
+            return None
+
+        return "handoff_incomplete"
+
+    if claim_source == "cloud_push":
+        has_current_push = any(ev.get("event") == "pushed" for ev in post_dispatch_events)
+        session_id = context.get("cloud_session_id")
+        launched_at = context.get("cloud_launched_at")
+        if not (
+            has_current_push
+            and _is_positive_finite(execution.get("push_at"))
+            and isinstance(session_id, str)
+            and bool(session_id.strip())
+            and _is_positive_finite(launched_at)
+        ):
+            return "handoff_incomplete"
+        if dispatch_pane_id is not None and dispatch_pane_id != f"cloud:{session_id}":
+            return "handoff_incomplete"
+        return None
+
+    return "unsupported_push_source"
+
+
+def _fetch_push_task_details(
+    port: int,
+    project: str,
+    tasks_payload,
+    leases_payload,
+) -> dict[str, dict]:
+    """Fetch read-only GET /tasks/{id} execution state for candidate push claims."""
+    tasks = _extract_task_list(tasks_payload, error_message="task response malformed")
+    running = [task for task in tasks if task.get("status") == "in_progress"]
+    lease_rows = _extract_lease_rows(leases_payload) if leases_payload is not None else []
+    if not running and not lease_rows:
+        return {}
+
+    task_by_id: dict[str, dict] = {}
+    for task in running:
+        task_id = _valid_task_id(task)
+        if task_id is not None and task_id not in task_by_id:
+            task_by_id[task_id] = task
+    lease_by_id: dict[str, dict] = {}
+    for row in lease_rows:
+        task_id = _valid_task_id(row)
+        if task_id is not None and task_id not in lease_by_id:
+            lease_by_id[task_id] = row
+
+    details: dict[str, dict] = {}
+    for task_id in sorted(set(task_by_id) | set(lease_by_id)):
+        task_row = task_by_id.get(task_id)
+        lease_row = lease_by_id.get(task_id)
+        task_source = (task_row.get("claim_source")
+                       if task_row is not None and "claim_source" in task_row else None)
+        lease_source = (lease_row.get("claim_source")
+                        if lease_row is not None and "claim_source" in lease_row else None)
+        effective_source = lease_source if lease_source is not None else task_source
+        if (
+            effective_source not in CARRYABLE_PUSH_CLAIM_SOURCES
+            or (task_source is not None and lease_source is not None and task_source != lease_source)
+            or any(row is not None and (bool(row.get("has_dispatcher_lease")) or bool(row.get("orphan")))
+                   for row in (task_row, lease_row))
+        ):
+            continue
+        if task_row is not None and isinstance(task_row.get("execution"), dict):
+            details[task_id] = task_row
+            continue
+        quoted_id = urllib.parse.quote(task_id, safe="")
+        try:
+            detail = api(port, f"/tasks/{quoted_id}", project)
+        except urllib.error.HTTPError as exc:
+            raise RuntimeError(
+                f"queue not idle: push task {task_id} unreadable (HTTP {exc.code})"
+            ) from None
+        if not isinstance(detail, dict):
+            raise RuntimeError(f"task detail response malformed for {task_id}")
+        details[task_id] = detail
+    return details
 
 
 def _extract_task_list(payload, *, error_message: str) -> list[dict]:
@@ -280,7 +584,7 @@ def _claim_source_label(value) -> str:
     return "missing"
 
 
-def require_no_running_work(payload, leases_payload=None) -> list[dict]:
+def require_no_running_work(payload, leases_payload=None, task_details=None) -> list[dict]:
     """Fail closed on any in-progress row a restart would orphan or cannot verify.
 
     Returns carried restart-safe push/pull lease summaries sorted by task_id.
@@ -288,6 +592,8 @@ def require_no_running_work(payload, leases_payload=None) -> list[dict]:
     tasks = _extract_task_list(payload, error_message="task response malformed")
     running = [task for task in tasks if task.get("status") == "in_progress"]
     lease_rows = _extract_lease_rows(leases_payload) if leases_payload is not None else []
+    if task_details is not None and not isinstance(task_details, dict):
+        raise RuntimeError("task detail response malformed")
     if not running and not lease_rows:
         return []
 
@@ -336,6 +642,17 @@ def require_no_running_work(payload, leases_payload=None) -> list[dict]:
             blocking.append(f"{task_id}:{_claim_source_label(effective_source)}")
             return
 
+        if effective_source in CARRYABLE_PUSH_CLAIM_SOURCES:
+            detail = (
+                task_details.get(task_id)
+                if task_details is not None
+                else (task_row if task_row is not None and "execution" in task_row else None)
+            )
+            push_reason = _validate_push_handoff(task_id, effective_source, detail)
+            if push_reason is not None:
+                blocking.append(f"{task_id}:{push_reason}")
+                return
+
         entry: dict = {"task_id": task_id, "claim_source": effective_source}
         task_type = ((lease_row.get("task_type") if lease_row else None)
                      or (task_row.get("task_type") if task_row else None))
@@ -372,6 +689,150 @@ def require_no_running_work(payload, leases_payload=None) -> list[dict]:
 
     carried.sort(key=lambda item: item["task_id"])
     return carried
+
+
+def revalidate_carried_leases_snapshot(
+    snapshot_db: Path,
+    carried_leases: list[dict],
+) -> list[dict]:
+    """Revalidate all in-progress rows directly against the frozen go SQLite snapshot.
+
+    Refuses any new, non-carryable, conflicting, or unresolved push claim present
+    in ``tasks.db.pre`` before signalling the old listener.
+    """
+    carried_by_id = {row["task_id"]: row for row in carried_leases}
+    with sqlite3.connect(snapshot_db) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA query_only = ON")
+        db.execute("BEGIN")
+        ids = [
+            row["task_id"]
+            for row in db.execute(
+                "SELECT task_id FROM tasks WHERE status = 'in_progress' ORDER BY task_id"
+            ).fetchall()
+        ]
+        if not ids:
+            return []
+
+        columns = {
+            row["name"]
+            for row in db.execute("PRAGMA table_info(tasks)").fetchall()
+        }
+        has_events_table = (
+            db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_exec_events'"
+            ).fetchone()
+            is not None
+        )
+        if not _SNAPSHOT_REQUIRED_TASK_COLUMNS.issubset(columns) or not has_events_table:
+            raise RuntimeError(
+                "queue not idle (go snapshot): execution state schema incomplete"
+            )
+
+        has_pane_col = "dispatch_pane_id" in columns
+        select_cols = sorted(_SNAPSHOT_REQUIRED_TASK_COLUMNS) + (
+            ["dispatch_pane_id"] if has_pane_col else []
+        )
+        rows = db.execute(
+            f"SELECT {', '.join(select_cols)} FROM tasks "
+            "WHERE status = 'in_progress' ORDER BY task_id"
+        ).fetchall()
+
+        events_by_id: dict[str, list[dict]] = {}
+        blocking: list[str] = []
+        revalidated: list[dict] = []
+
+        for row in rows:
+            task_id = row["task_id"]
+            if not isinstance(task_id, str) or not task_id.strip():
+                blocking.append("<missing-id>:unknown")
+                continue
+            claim_source = row["claim_source"] or "unknown"
+            if claim_source not in CARRYABLE_CLAIM_SOURCES:
+                blocking.append(f"{task_id}:{_claim_source_label(claim_source)}")
+                continue
+            prior = carried_by_id.get(task_id)
+            if prior is None:
+                blocking.append(f"{task_id}:new_since_check")
+                continue
+            if prior.get("claim_source") != claim_source:
+                blocking.append(f"{task_id}:conflict")
+                continue
+
+            if claim_source in CARRYABLE_PUSH_CLAIM_SOURCES:
+                raw_ctx = row["context"]
+                try:
+                    parsed_ctx = json.loads(raw_ctx) if raw_ctx else {}
+                except (TypeError, ValueError):
+                    blocking.append(f"{task_id}:malformed_execution_state")
+                    continue
+                if not isinstance(parsed_ctx, dict):
+                    blocking.append(f"{task_id}:malformed_execution_state")
+                    continue
+
+                ev_list: list[dict] = []
+                corrupt_event = False
+                for ev in db.execute(
+                    "SELECT event_id, event, at, fields FROM task_exec_events "
+                    "WHERE task_id = ? ORDER BY event_id",
+                    (task_id,),
+                ).fetchall():
+                    try:
+                        fields = json.loads(ev["fields"] or "{}")
+                    except (TypeError, ValueError):
+                        corrupt_event = True
+                        break
+                    if not isinstance(fields, dict):
+                        corrupt_event = True
+                        break
+                    ev_list.append({
+                        "event_id": ev["event_id"],
+                        "event": ev["event"],
+                        "at": ev["at"],
+                        **fields,
+                    })
+                if corrupt_event:
+                    blocking.append(f"{task_id}:malformed_execution_state")
+                    continue
+                events_by_id[task_id] = ev_list
+
+                detail = {
+                    "task_id": task_id,
+                    "status": row["status"],
+                    "task_type": row["task_type"],
+                    "pr_number": row["pr_number"],
+                    "context": parsed_ctx,
+                    "execution": {
+                        "push_at": row["push_at"],
+                        "claimed_at": row["claimed_at"],
+                        "claimed_via": row["claimed_via"],
+                        "dispatched_at": row["dispatched_at"],
+                        "dispatch_channel": row["dispatch_channel"],
+                        "dispatch_agent": row["dispatch_agent"],
+                        "dispatch_target": row["dispatch_target"],
+                        "dispatch_attempt": row["dispatch_attempt"],
+                        "lease_owner": row["lease_owner"],
+                        "lease_expires_at": row["lease_expires_at"],
+                        "events": events_by_id[task_id],
+                    },
+                }
+                pane_id = row["dispatch_pane_id"] if has_pane_col else None
+                push_reason = _validate_push_handoff(
+                    task_id, claim_source, detail, dispatch_pane_id=pane_id,
+                )
+                if push_reason is not None:
+                    blocking.append(f"{task_id}:{push_reason}")
+                    continue
+
+            revalidated.append(dict(prior))
+
+    if blocking:
+        detail = ", ".join(blocking)
+        raise RuntimeError(
+            f"queue not idle (go snapshot): {len(blocking)} in-progress task(s) ({detail})"
+        )
+    revalidated.sort(key=lambda item: item["task_id"])
+    return revalidated
 
 
 def print_carried_leases(carried: list[dict]) -> None:
@@ -670,7 +1131,12 @@ def _run_step(args, home: Path, directory: Path) -> int:
     tasks_payload = api(port, "/tasks?status=in_progress", args.project)
     leases_payload = (api(port, "/tasks/orphans", args.project)
                       if _needs_lease_lookup(tasks_payload) else None)
-    carried_leases = require_no_running_work(tasks_payload, leases_payload)
+    task_details = _fetch_push_task_details(
+        port, args.project, tasks_payload, leases_payload,
+    )
+    carried_leases = require_no_running_work(
+        tasks_payload, leases_payload, task_details=task_details,
+    )
     try:
         pid = listener_pid(port)
     except RuntimeError:
@@ -740,8 +1206,11 @@ def _run_step(args, home: Path, directory: Path) -> int:
         shutil.copy2(state_path, evidence / "state.json.pre")
         if (directory / "pause.json").exists():
             shutil.copy2(directory / "pause.json", evidence / "pause.json.pre")
-        write_json(evidence / "counts.pre.json", counts(db_path))
-        write_json(evidence / "pending.pre.json", pending_task_ids(db_path))
+        carried_leases = revalidate_carried_leases_snapshot(
+            evidence / "tasks.db.pre", carried_leases,
+        )
+        write_json(evidence / "counts.pre.json", counts(evidence / "tasks.db.pre"))
+        write_json(evidence / "pending.pre.json", pending_task_ids(evidence / "tasks.db.pre"))
         write_json(evidence / "carried_leases.pre.json", carried_leases)
         write_json(evidence / "chatgpt_reviews.pre.json", review_inventory(evidence / "tasks.db.pre"))
         log = evidence / "server.log"
