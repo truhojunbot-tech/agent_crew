@@ -46,14 +46,15 @@ def _close_r0_request_changes(queue, gh, carrier):
     return posted_at
 
 
-def _open_review(queue, gh, task_id, prev, *, now, pr_number=PR, sha=SHA):
+def _open_review(queue, gh, task_id, prev, *, now, pr_number=PR, sha=SHA,
+                 description="Review PR #1000 for task impl-1000.", **extra):
     """Enqueue and dispatch a same-sha re-review ``task_id`` following ``prev``."""
     context = {"pr_number": pr_number, "reviewed_sha": sha, "repo": REPO, "prev_task_id": prev,
                "lineage_root_task_id": "impl-1000", "issue_number": 1000,
                "implementer_agent": "claude",
                # how a coordinator admits a same-sha re-review past the duplicate gate
-               "allow_duplicate_review": True}
-    queue.enqueue(TaskRequest(task_id=task_id, task_type="review", description="Re-review PR",
+               "allow_duplicate_review": True, **extra}
+    queue.enqueue(TaskRequest(task_id=task_id, task_type="review", description=description,
                               branch="agent/chatgpt", project="agent_crew", context=context))
     outcome = _dispatch(queue, gh, now=now)
     assert outcome.action == "dispatched", outcome
@@ -418,3 +419,98 @@ def test_rolled_back_sibling_verdict_leaves_no_source(queue, gh, notices, carrie
     assert "chatgpt_sibling_reply_adopted" not in ctx
     assert _adopted_events(queue) == []
     assert queue.get_task(f"fix-{R1}-r1") is None
+
+
+@pytest.mark.parametrize("case", [
+    "deleted", "edited", "reply_rid", "pointer_rid", "pointer_edited", "pointer_unknown",
+    "pointer_late", "pointer_author", "pointer_id", "pointer_thread", "cycle", "missing",
+    "conflict", "changed_edge", "scope", "unknown", "issue", "path", "anchors", "kind",
+    "design", "base", "repo", "artifact_scope", "branch_scope",
+])
+def test_ineligible_sibling_cannot_supply_a_verdict(queue, gh, notices, monkeypatch, case):
+    monkeypatch.setenv(chatgpt._ENV_CARRIER, "intake")
+    monkeypatch.setenv(chatgpt._ENV_INTAKE, "owner/intake#7")
+    at = _close_r0_request_changes(queue, gh, "intake")
+    thread = _thread("intake")
+    gh.reply(*thread, _reply(R0, verdict="VERDICT: approve"), created_at=at + 100)
+    original, _, reply = gh.comments(*thread)
+    if case == "base":
+        pull = gh.pull
+        gh.pull = lambda *args: dict(pull(*args), base={"sha": OTHER_SHA})
+    changes = {
+        "scope": dict(description="Re-review only the merge-main delta; T52 replaces T46."),
+        "unknown": dict(description="Unspecified review"),
+        "branch_scope": dict(description="Review branch 'agent/chatgpt' delta only for task impl-1000."),
+        "issue": dict(issue_number=2000), "path": dict(artifact_path="doc.md"),
+        "anchors": dict(scope_anchors=["x"]), "kind": dict(artifact_kind="design"),
+        "design": dict(design_binding={"kind": "pr", "artifact_path": "x"}),
+        "artifact_scope": dict(artifact_scope="narrow"), "repo": dict(repo="owner/other"),
+    }
+    _open_review(queue, gh, R1, R0, now=at + 200, **changes.get(case, {}))
+    source, current = (queue.review_request_state(t, SHA)[1] for t in (R0, R1))
+    assert source["rid"] != current["rid"]
+    if case in changes or case == "base":
+        assert source["semantic_scope"] != current["semantic_scope"]
+    if case == "deleted":
+        gh.threads[thread].remove(original)
+    elif case == "edited":
+        original["body"] += " changed"
+    elif case == "reply_rid":
+        reply["body"] = reply["body"].replace(source["rid"], current["rid"])
+    elif case.startswith("pointer"):
+        gh.reply(*thread, f"{chatgpt.DISPOSITION_PREFIX} task={R1} sha={SHA}\nDUPLICATE_OF task={R0}",
+                 created_at=at + 250)
+        pointer = gh.comments(*thread)[-1]
+        pointer.update({
+            "pointer_rid": dict(body=pointer["body"].replace(current["rid"], source["rid"])),
+            "pointer_edited": dict(updated_at=original["created_at"]),
+            "pointer_unknown": dict(updated_at=None),
+            "pointer_late": dict(created_at="2099-01-01T00:00:00Z", updated_at="2099-01-01T00:00:00Z"),
+            "pointer_author": dict(user="other"), "pointer_id": dict(id=1),
+            "pointer_thread": dict(issue_url="https://api.github.com/repos/owner/other/issues/7"),
+        }[case])
+    elif case == "cycle":
+        queue.patch_context("impl-1000", {"prev_task_id": R1})
+    elif case == "missing":
+        queue.patch_context(R0, {"parent_task_id": "missing"})
+    elif case == "conflict":
+        queue.enqueue(TaskRequest(task_id="other", task_type="implement", description="Other",
+                                  project="agent_crew", context={"repo": REPO}))
+        queue.patch_context(R1, {"lineage_root_task_id": "other"})
+    elif case == "changed_edge":
+        queue.patch_context(R1, {"prev_task_id": "impl-1000"})
+    outcomes, submitted = _reconcile_r1(queue, gh, now=at + 300)
+    assert [o.action for o in outcomes] == ["still_waiting"]
+    assert not submitted and not _adopted_events(queue)
+    gh.reply(*thread, _reply(R1, verdict="VERDICT: approve"), created_at=at + 350)
+    outcomes, submitted = _reconcile_r1(queue, gh, now=at + 650)
+    assert [o.action for o in outcomes] == ["review_completed"] and len(submitted) == 1
+
+
+def test_concurrent_consumers_serialize_at_result_commit(queue, gh, notices, carrier):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    at = _close_r0_request_changes(queue, gh, carrier)
+    gh.reply(*_thread(carrier), _reply(R0, verdict="VERDICT: approve"), created_at=at + 100)
+    comment = gh.next_id
+    _open_r1(queue, gh, now=at + 200)
+    _open_review(queue, gh, R2, R0, now=at + 210)
+    ready = Barrier(2, timeout=10)
+
+    def submit(task_id, result, **kwargs):
+        ready.wait()
+        return queue.submit_result(task_id, result, **kwargs)
+
+    def consume(name):
+        return chatgpt.reconcile_chatgpt_review(queue, queue.get_task(name), gh=gh,
+                                                now=at + 300, submit_review_result_fn=submit)
+
+    with ThreadPoolExecutor(2) as pool:
+        outcomes = list(pool.map(consume, [R1, R2]))
+    assert sorted(o.action for o in outcomes) == ["review_completed", "still_waiting"]
+    assert sorted(queue.get_task(t).status for t in (R1, R2)) == ["completed", "in_progress"]
+    events = [e for t in (R1, R2) for e in queue.get_exec_state(t)["events"]
+              if e["event"] == chatgpt.REVIEW_REPLY_ACCEPTED_EVENT]
+    assert [e["reply_comment_id"] for e in events] == [comment]
+    assert len(_adopted_events(queue, R1) + _adopted_events(queue, R2)) == 1

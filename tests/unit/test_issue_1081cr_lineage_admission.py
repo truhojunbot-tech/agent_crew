@@ -21,9 +21,18 @@ ALFRED_ROOT = Path(os.environ.get('ALFRED_ROOT', Path.home() / 'alfred'))
 REPO = 'truhojunbot-tech/agent_crew'
 BASE = {'repo': REPO, 'issue': 1081, 'pr_number': 1090, 'risk_tier': 1,
         'crew_run_branch': True, 'fix_round_grant': 0}
+# #1188 / #1216: an extra round carries the first-failure RCA; its ``finding``
+# is the grant's finding in canonical digits form.
+RCA = {'category': 'IMPLEMENTATION', 'finding': '7207904048',
+       'observed': 'The fix round re-applied the rejected change.',
+       'expected': 'The fix round addresses the reviewer finding.',
+       'root_cause': 'The implementer never reproduced the finding before editing.',
+       'corrective_strategy': 'Reproduce the finding first, then fix the reproduced path.',
+       'evidence_ref': 'review',
+       'acceptance': 'The reproduced failure passes and the review approves.'}
 GRANT = {'grant_kind': 'technical_extra_round', 'authority_version': '405-v1.1',
          'issue': f'{REPO}#1081', 'finding': 'c7207904048',
-         'authorizer': 'coordinator', 'source': 'owner:17253'}
+         'authorizer': 'coordinator', 'source': 'owner:17253', 'failure_rca': RCA}
 
 
 @pytest.fixture
@@ -61,14 +70,42 @@ def refuse(q, name):
 
 
 def extra(name, parent='review', finding='c7207904048', **context):
+    from agent_crew.lineage_human_gate import _finding_id
+    rca = {**RCA, 'finding': _finding_id(finding) or finding}
     return task(name, prev_task_id=parent,
-                technical_extra_round={**GRANT, 'finding': finding}, **context)
+                technical_extra_round={**GRANT, 'finding': finding, 'failure_rca': rca},
+                **context)
 
 
 def exhausted(q, **context):
     q.enqueue(task('root', **context))
     review(q, 'root')
     refuse(q, 'review')
+
+
+def bind_intent(q, name, ids=(), issue=1081):
+    """A ``work_intents`` row -- the admitted operation identity (rev3 L1) --
+    bound to ``ids``. Idempotent, so helpers may share one lineage intent."""
+    record = dict(external_operation_id=name, project='agent_crew', repo=REPO, issue=issue,
+                  coordinator_identity='coordinator', coordinator_session='session',
+                  priority=1, risk_tier=1, execution_slo_s=300)
+    with q._connect() as conn:
+        if q.get_work_intent(name) is None:
+            q._insert_work_intent_on(conn, record, None, 1)
+        for node in ids:
+            q._bind_work_intent_on(conn, name, node, 2, project='agent_crew')
+
+
+def independent(q, name, **context):
+    """A root the gate can prove independent of PR 1090's lineage (rev3.1 D1 (c)):
+    the exhausted lineage is an admitted intent, the root has its own, and the
+    engine-recorded scopes (declared path vs. ``pr://.../1090``) are disjoint.
+    Any other unlinked root against a failed correction is UNKNOWN_LINEAGE."""
+    issue = context.get('issue', BASE['issue'])
+    bind_intent(q, 'lineage-1090', ['root'], issue=issue)
+    bind_intent(q, f'{name}-op', issue=issue)
+    return task(name, external_operation_id=f'{name}-op',
+                changed_paths=[f'src/agent_crew/{name}.py'], **context)
 
 
 def denied(q, request, reason=None):
@@ -138,10 +175,13 @@ def test_missing_and_malformed_authority(q, field):
     denied(q, task('malformed', prev_task_id='review', technical_extra_round=grant))
 
 
-def test_same_pr_exhaustion_blocks_but_other_pr_is_independent(q):
+def test_same_pr_exhaustion_blocks_and_another_pr_needs_proven_independence(q):
     exhausted(q)
-    denied(q, task('fresh'))
-    assert q.enqueue(task('new-pr', pr_number=2222)) == 'new-pr'
+    denied(q, task('fresh'), 'fix_budget_exhausted')
+    # rev3.1 D1: another PR number is not independence. With no admitted
+    # intent to compare against a failed correction, a root is unknown, never new.
+    denied(q, task('new-pr', pr_number=2222), 'UNKNOWN_LINEAGE:work_intent_unresolved')
+    assert q.enqueue(independent(q, 'new-pr', pr_number=2222)) == 'new-pr'
     assert q.enqueue(task('unrelated', issue=2222, pr_number=3333)) == 'unrelated'
 
 
@@ -349,8 +389,8 @@ def test_unrelated_issue_receipt_still_blocks_extra_round(q, receipt_update, fre
             "WHERE receipt_id=(SELECT receipt_id FROM tasks WHERE task_id='unrelated') "
             "ORDER BY seq DESC LIMIT 1"
         )
-    request = (task('blocked-by-receipt', pr_number=None,
-                    lineage_root_task_id='blocked-by-receipt')
+    request = (independent(q, 'blocked-by-receipt', pr_number=None,
+                           lineage_root_task_id='blocked-by-receipt')
                if fresh_root else extra('blocked-by-receipt'))
     denied(q, request, 'owner_gate:receipt')
 
@@ -359,11 +399,20 @@ def test_unrelated_issue_receipt_still_blocks_extra_round(q, receipt_update, fre
     {}, {'lineage_root_task_id': 'fresh-root'}, {'lineage_root_id': 'fresh-root'},
     {'root_task_id': 'fresh-root'},
 ])
-def test_fresh_root_on_exhausted_issue_is_admitted(q, root_context):
+def test_fresh_root_on_exhausted_issue_needs_proven_independence(q, root_context):
     exhausted(q)
-    # Old issue history can also contain unresolved legacy references.
+    # rev3.1 D1-a: no admitted intent on either side -> UNKNOWN_LINEAGE, no row.
+    denied(q, task('fresh-root', pr_number=None, **root_context),
+           'UNKNOWN_LINEAGE:work_intent_unresolved')
+    assert q.enqueue(independent(q, 'fresh-root', pr_number=None, **root_context)) == 'fresh-root'
+
+
+def test_unresolvable_failed_lineage_admits_no_independent_root(q):
+    """A failed correction whose own root does not resolve has no complete
+    membership to compare: unknown, even for a scoped intent of its own."""
+    exhausted(q)
     q.merge_task_context('root', {'lineage_root_task_id': 'missing-legacy-root'})
-    assert q.enqueue(task('fresh-root', pr_number=None, **root_context)) == 'fresh-root'
+    denied(q, independent(q, 'fresh-root', pr_number=None), 'UNKNOWN_LINEAGE')
 
 
 @pytest.mark.parametrize('canary_applied, receipt_id, held', [
@@ -381,7 +430,7 @@ def test_unrelated_issue_canary_hold_still_blocks_extra_round(
             "UPDATE tokenomics_shadow_receipts SET canary_applied=?, canary_cea_receipt_id=? "
             "WHERE task_id='unrelated'", (canary_applied, receipt_id),
         )
-    request = (task('blocked-by-canary', pr_number=None)
+    request = (independent(q, 'blocked-by-canary', pr_number=None)
                if fresh_root else extra('blocked-by-canary'))
     if held:
         denied(q, request, 'owner_gate:canary_HELD')
@@ -422,14 +471,19 @@ def test_no_pr_marker_inherits_exhaustion(q, marker):
 
 def test_unrelated_missing_root_does_not_poison_second_chain(q):
     exhausted(q)
+    q.enqueue(independent(q, 'b', pr_number=None, lineage_root_task_id='b', fix_round_grant=1))
+    # The second chain continues through its stored edges once A's root has
+    # gone missing; a new unlinked root could not be proven independent then.
     q.merge_task_context('root', {'lineage_root_task_id': 'absent'})
-    q.enqueue(task('b', pr_number=None, lineage_root_task_id='b', fix_round_grant=1))
     review(q, 'b', 'b-review', fix_round_grant=1, pr_number=2222)
     child = auto_enqueue_fix(q, 'b-review', repo=REPO, pr_state_fn=lambda _: 'open')
     assert child is not None
     review(q, child, 'b-refused', pr_number=2222)
     refuse(q, 'b-refused')
-    assert q.enqueue(extra('b-extra', 'b-refused', 'c333', pr_number=2222)) == 'b-extra'
+    b_extra = extra('b-extra', 'b-refused', 'c333', pr_number=2222)
+    # #1216 / c7650395450: the RCA cites a failure of *this* lineage.
+    b_extra.context['technical_extra_round']['failure_rca']['evidence_ref'] = 'b-refused'
+    assert q.enqueue(b_extra) == 'b-extra'
     denied(q, extra('a-extra'), 'unresolved_lineage_reference')
 
 
@@ -500,15 +554,19 @@ def test_missing_direct_predecessor_cannot_reset_exhausted_pr(q, marker):
 @pytest.mark.parametrize('missing_ancestor', [False, True])
 def test_resolved_chain_remains_independent_of_exhausted_pr(q, missing_ancestor):
     exhausted(q)
-    q.enqueue(task('b', pr_number=None, lineage_root_task_id='b'))
-    # A genuinely persisted B row establishes its own chain, even when its
-    # older ancestor is missing. A missing direct incoming parent cannot.
+    q.enqueue(independent(q, 'b', pr_number=None, lineage_root_task_id='b'))
+    # A persisted B row whose edges resolve establishes its own chain. rev3.1
+    # D1: once its older ancestor is missing, B's lineage no longer resolves
+    # and nothing bound to it is proven independent of the exhausted PR.
     if missing_ancestor:
         q.merge_task_context('b', {'prev_task_id': 'missing-b-ancestor'})
     q.submit_result('b', TaskResult(task_id='b', status='completed',
                                     summary='result', pr_number=2222))
-    assert q.enqueue(task('b-fix', prev_task_id='b', pr_number=2222,
-                          lineage_root_task_id='b-fix')) == 'b-fix'
+    request = task('b-fix', prev_task_id='b', pr_number=2222, lineage_root_task_id='b-fix')
+    if missing_ancestor:
+        denied(q, request, 'UNKNOWN_LINEAGE')
+    else:
+        assert q.enqueue(request) == 'b-fix'
 
 
 @pytest.mark.parametrize('marker', ['prev_task_id', 'lineage_root_task_id', 'lineage_root_id', 'root_task_id'])
@@ -519,8 +577,8 @@ def test_no_pr_unresolved_identity_cannot_reset_exhausted_issue(q, marker):
 
 
 def independent_review(q):
-    q.enqueue(task('b-root', pr_number=None, lineage_root_task_id='b-root',
-                   fix_round_grant=1))
+    q.enqueue(independent(q, 'b-root', pr_number=None, lineage_root_task_id='b-root',
+                          fix_round_grant=1))
     q.submit_result('b-root', TaskResult(task_id='b-root', status='completed',
                                         summary='result', pr_number=2222))
     q.enqueue(task('b-review', 'review', prev_task_id='b-root', pr_number=2222,
@@ -696,10 +754,12 @@ def test_legacy_notice_does_not_infer_current_cap(q, monkeypatch, cause):
 
 
 def design(name, parent, comment=7671297929, authorizer='alfred', finding='c333'):
+    from agent_crew.lineage_human_gate import _finding_id
+    rca = {**RCA, 'finding': _finding_id(finding) or finding}
     return task(name, capability_id='lineage_design_round',
                 **({'prev_task_id': parent} if parent else {}), technical_extra_round={
         **GRANT, 'finding': finding, 'authorizer': authorizer,
-        'design_reconciliation': comment,
+        'design_reconciliation': comment, 'failure_rca': rca,
     })
 
 

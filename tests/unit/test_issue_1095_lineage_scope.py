@@ -4,7 +4,7 @@ import json
 import pytest
 
 from tests.unit.test_issue_1081cr_lineage_admission import (
-    q, task, extra, exhausted, review, refuse, denied, REPO,
+    q, task, extra, exhausted, independent, review, refuse, denied, REPO,
 )
 
 
@@ -113,7 +113,8 @@ def test_terminal_same_pr_sibling_does_not_conflict(q):
 def test_j808mm_fresh_existing_pr_against_exhausted_pr444(q, control):
     # c7242860769: issue 441 merge-main task targets PR 808, with no
     # prev_task_id and no technical_extra_round; old PR 444 is exhausted.
-    if control.endswith('-no-cap'):
+    capped = not control.endswith('-no-cap')
+    if not capped:
         q.enqueue(task('root', pr_number=444, issue=441))
         control = control.removesuffix('-no-cap')
     else:
@@ -137,6 +138,12 @@ def test_j808mm_fresh_existing_pr_against_exhausted_pr444(q, control):
                          "canary_cea_receipt_id='held' WHERE task_id='root'")
     context = {'prev_task_id': 'missing-review'} if control == 'unresolved' else {}
     incoming = task('j808mm', pr_number=808, issue=441, **context)
+    if capped and control in ('other-pr', 'owner-hold', 'canary'):
+        # rev3.1 D1: PR 808 alone is not independence from PR 444's exhausted
+        # lineage. Unknown without an admitted intent and a disjoint recorded
+        # scope; with them, the shared owner checks still apply.
+        denied(q, incoming, 'UNKNOWN_LINEAGE:work_intent_unresolved')
+        incoming = independent(q, 'j808mm', pr_number=808, issue=441)
     if control == 'other-pr':
         assert q.enqueue(incoming) == 'j808mm'
     else:

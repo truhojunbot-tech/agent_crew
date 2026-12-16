@@ -4,7 +4,7 @@ import pytest
 from agent_crew.pipeline import auto_enqueue_fix
 from agent_crew.lineage_human_gate import durable_cap_refusal
 from tests.unit.test_issue_1081cr_lineage_admission import (
-    REPO, q, task, review, finish,
+    REPO, denied, independent, q, task, review, finish,
 )
 
 
@@ -84,6 +84,13 @@ def test_issue_alone_is_not_identity(q, ordinary_review, difference):
     elif difference == 'finding':
         q.enqueue(task('other-review', 'review', prev_task_id='root', pr_number=None))
         request.context.update(prev_task_id='other-review', lineage_root_task_id='root')
+    if difference in ('pr', 'lineage'):
+        # rev3.1 D1: a root marker that resolves nowhere is refused as such.
+        # A root proven independent (own intent, disjoint recorded scope) on
+        # another PR or on none is admitted, and is still not a sibling.
+        denied(q, request, 'unresolved_lineage_reference')
+        request = independent(q, 'unrelated', fix_round_grant=1,
+                              pr_number=2222 if difference == 'pr' else None)
     assert q.enqueue(request) == 'unrelated'
 
 
