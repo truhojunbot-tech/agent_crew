@@ -1148,8 +1148,235 @@ def _stored_receipt(conn, receipt_id):
         return None
 
 
+def _row_pr(row, ctx):
+    """Positive integer PR number persisted on ``row`` or its context, else ``None``."""
+    pr = row["pr_number"]
+    if type(pr) is int and pr > 0:
+        return pr
+    pr = ctx.get("pr_number")
+    return pr if type(pr) is int and pr > 0 else None
+
+
+def _lookup_pr_state(repo, pr_number):
+    """Read PR merged state via :func:`agent_crew.github.pr_state`, failing closed."""
+    from agent_crew.github import pr_state
+    try:
+        state = pr_state(int(pr_number), repo=repo, timeout=5.0)
+    except TypeError:
+        try:
+            state = pr_state(int(pr_number), repo=repo)
+        except Exception:
+            return "unknown"
+    except Exception:
+        return "unknown"
+    return state if isinstance(state, str) else "unknown"
+
+
+def _build_landed_index(by_id, parsed):
+    """Index resolved lineage roots, approve candidates, and superseding edges (#1092).
+
+    A single lineage root qualifies as a landed candidate only when:
+    - every member that declares ``repo`` agrees on a single non-empty repo;
+    - at least one member carries a positive integer PR number, and the
+      lineage's latest PR (by ``_sqlite_desc_key``) has a completed ``review``
+      with ``verdict == 'approve'``;
+    - no failed / ``request_changes`` review, and no row on another PR, appears
+      at or after that latest ``approve`` review.
+    """
+    roots_by_id = {}
+    members_by_root = {}
+    for row, ctx, *_ in parsed:
+        root = _parsed_root(by_id, row["task_id"])
+        roots_by_id[row["task_id"]] = root
+        if root is not None:
+            members_by_root.setdefault(root, []).append((row, ctx))
+
+    candidates = {}
+    for root, members in members_by_root.items():
+        repos = {ctx["repo"].strip() for _, ctx in members
+                 if isinstance(ctx.get("repo"), str) and ctx["repo"].strip()}
+        if len(repos) != 1:
+            continue
+        lineage_repo = next(iter(repos))
+        pr_members = [(r, c, r_pr) for r, c in members
+                      if (r_pr := _row_pr(r, c)) is not None]
+        if not pr_members:
+            continue
+        distinct_prs = {r_pr for _, _, r_pr in pr_members}
+        latest_pr = max(pr_members, key=lambda item: _sqlite_desc_key(item[0]))[2]
+        approves = [
+            r for r, c in members
+            if r["task_type"] == "review"
+            and r["status"] == "completed"
+            and r["verdict"] == "approve"
+            and ((r_pr := _row_pr(r, c)) == latest_pr
+                 or (r_pr is None and len(distinct_prs) == 1))
+        ]
+        if not approves:
+            continue
+        approve_key = _sqlite_desc_key(max(approves, key=_sqlite_desc_key))
+        if any(r["task_type"] == "review"
+               and (r["verdict"] == "request_changes" or r["status"] == "failed")
+               and _sqlite_desc_key(r) >= approve_key
+               for r, _ in members):
+            continue
+        if any(r_pr != latest_pr and _sqlite_desc_key(r) >= approve_key
+               for r, _, r_pr in pr_members):
+            continue
+        candidates[root] = (lineage_repo, latest_pr, approve_key)
+
+    superseded_by = {}
+    for root in members_by_root:
+        inherited = by_id[root][1].get("cap_inherited_from")
+        if not isinstance(inherited, dict):
+            continue
+        prior_ids = inherited.get("root_task_ids")
+        if not isinstance(prior_ids, list):
+            continue
+        for prior in prior_ids:
+            if isinstance(prior, str) and prior in members_by_root and prior != root:
+                superseded_by.setdefault(prior, set()).add(root)
+    return roots_by_id, candidates, superseded_by
+
+
+def _landing_pr_keys(root, row, *, candidates, superseded_by, target_repo):
+    """``(repo, pr_number)`` keys that must all be merged for ``row``'s lineage to be landed.
+
+    Returns ``None`` when the lineage cannot qualify (unresolved root, no later
+    approve on the latest PR, cyclic supersession, or cross-repo mismatch).
+    A failed ``test`` row after the approve still qualifies once the PR merges.
+    """
+    if root is None:
+        return None
+    if root not in superseded_by:
+        leaves = {root}
+    else:
+        active, finished, leaves = set(), set(), set()
+        stack = [(root, False)]
+        while stack:
+            node, leaving = stack.pop()
+            if leaving:
+                active.remove(node)
+                finished.add(node)
+                continue
+            if node in active:
+                return None
+            if node in finished:
+                continue
+            active.add(node)
+            stack.append((node, True))
+            children = superseded_by.get(node)
+            if children:
+                stack.extend((child, False) for child in children)
+            else:
+                leaves.add(node)
+        if not leaves:
+            return None
+    required = []
+    row_key = _sqlite_desc_key(row)
+    for leaf in sorted(leaves):
+        cand = candidates.get(leaf)
+        if cand is None:
+            return None
+        leaf_repo, leaf_pr, approve_key = cand
+        if target_repo and leaf_repo != target_repo:
+            return None
+        if row["task_type"] != "test" and approve_key <= row_key:
+            return None
+        required.append((leaf_repo, leaf_pr))
+    return required
+
+
+def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
+                          work_intent=None, inherited_roots=(), pr_states=None):
+    """Fetch PR merged states for candidate landed lineages before entering the write lock.
+
+    Populates ``pr_states[(repo, pr_number)]`` using :func:`agent_crew.github.pr_state`.
+    Must never be called inside a write lock. Unknown/failed lookups stay
+    ``"unknown"`` so :func:`_intent_lineage` fails closed.
+    """
+    if pr_states is None:
+        pr_states = {}
+    if not parsed or not any(
+        row["task_type"] == "review" and row["status"] == "completed" and row["verdict"] == "approve"
+        for row, *_ in parsed
+    ):
+        return pr_states
+    by_id = {row['task_id']: (row, ctx) for row, ctx, *_ in parsed}
+    roots_by_id, candidates, superseded_by = _build_landed_index(by_id, parsed)
+    if not candidates:
+        return pr_states
+    intents = []
+    for row in conn.execute('SELECT * FROM work_intents WHERE project=?', (project,)):
+        intent = dict(row)
+        try:
+            ids = json.loads(intent['task_ids'])
+        except (TypeError, ValueError):
+            return pr_states
+        if not isinstance(ids, list) or any(not isinstance(node, str) or not node for node in ids):
+            return pr_states
+        intent['task_ids'] = ids
+        intents.append(intent)
+    op = context.get('external_operation_id')
+    admitted = next((item for item in intents if item['external_operation_id'] == op), None)
+    if work_intent is not None:
+        admitted = {**work_intent, 'task_ids': []}
+    linked, _ = _lineage_links(context)
+    if admitted is None and linked:
+        matches = [item for item in intents if set(item['task_ids']) & linked]
+        if len(matches) == 1:
+            admitted = matches[0]
+    bound = set(admitted['task_ids']) if admitted else set()
+    bound_roots = {roots_by_id.get(node) for node in bound}
+    if bound and (None in bound_roots or len(bound_roots) != 1):
+        return pr_states
+    target = ((admitted.get('target_repo') or admitted.get('repo'),
+               admitted.get('target_issue') or admitted.get('issue')) if admitted else
+              (context.get('repo'), context.get('issue', context.get('issue_number'))))
+    target_roots = set()
+    if all(target):
+        for intent in intents:
+            recorded_target = (intent.get('target_repo') or intent.get('repo'),
+                               intent.get('target_issue') or intent.get('issue'))
+            if recorded_target == target:
+                target_roots.update(roots_by_id.get(node) for node in intent['task_ids'])
+        target_roots.discard(None)
+    seeds = {node for node in linked if node != task_id} | bound_roots
+    resolved, error = _resolved_chain(parsed, seeds | set(inherited_roots))
+    resolved_ids = {row['task_id'] for row, _ in resolved} if not error else set()
+    needed = set()
+    for row, ctx, *_ in parsed:
+        same_target = bool(target[0] and target[1] and target == (
+            ctx.get('repo'), ctx.get('issue', ctx.get('issue_number'))))
+        same_pr = pr is not None and row['pr_number'] == pr
+        row_root = roots_by_id.get(row['task_id'])
+        in_target_roots = row_root in target_roots
+        in_bound = row['task_id'] in bound
+        if not (same_target or same_pr or in_target_roots or in_bound):
+            continue
+        if (same_pr or (pr is not None and _row_pr(row, ctx) == pr)
+                or in_bound or row_root in bound_roots
+                or row['task_id'] in resolved_ids):
+            continue
+        if not (durable_cap_refusal(conn, row['task_id'])
+                or _legacy_lineage_end_refusal(conn, row, ctx)
+                or (row['task_type'] in ('review', 'test')
+                    and (row['verdict'] == 'request_changes' or row['status'] == 'failed'))):
+            continue
+        keys = _landing_pr_keys(
+            row_root, row, candidates=candidates,
+            superseded_by=superseded_by, target_repo=target[0])
+        if keys:
+            needed.update(keys)
+    for repo, pr_num in sorted(needed):
+        if (repo, pr_num) not in pr_states:
+            pr_states[(repo, pr_num)] = _lookup_pr_state(repo, pr_num)
+    return pr_states
+
+
 def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=None,
-                    admitted_receipt=None, verify_receipt=None, inherited_roots=()):
+                    admitted_receipt=None, verify_receipt=None, inherited_roots=(),
+                    pr_states=None):
     """Resolve the admitted operation's lineage before the cap gate runs (rev3 L1).
 
     Independence from a failed or exhausted correction is resolved from the
@@ -1178,6 +1405,12 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
     ids: a member whose receipt records no comparable scope is unknown, and
     unknown is never erased by another member's known keys. A subset or any
     overlap is the same lineage.
+
+    #1092: a same-target row whose lineage later landed (a later ``approve``
+    review on its latest PR AND that PR is ``"merged"`` in ``pr_states``) does
+    not count as a failed correction for a new root. ``pr_states`` is
+    pre-fetched outside the write lock via :func:`read_landed_pr_states`;
+    unknown or non-merged state fails closed (stays counted as failed).
     """
     by_id = {row['task_id']: (row, ctx) for row, ctx, *_ in parsed}
     intents = [dict(row) for row in conn.execute(
@@ -1221,18 +1454,39 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
             if recorded_target == target:
                 target_roots.update(_parsed_root(by_id, node) for node in intent['task_ids'])
         target_roots.discard(None)
+    has_approve = any(
+        r['task_type'] == 'review' and r['status'] == 'completed' and r['verdict'] == 'approve'
+        for r, *_ in parsed
+    )
+    landed_index = None
     failed = []
     for row, ctx, *_ in parsed:
         same_target = target[0] and target[1] and target == (
             ctx.get('repo'), ctx.get('issue', ctx.get('issue_number')))
-        if not (same_target or (pr is not None and row['pr_number'] == pr)
+        same_pr = pr is not None and row['pr_number'] == pr
+        in_bound = row['task_id'] in bound
+        if not (same_target or same_pr
                 or _parsed_root(by_id, row['task_id']) in target_roots
-                or row['task_id'] in bound):
+                or in_bound):
             continue
         if (durable_cap_refusal(conn, row['task_id'])
                 or _legacy_lineage_end_refusal(conn, row, ctx)
                 or (row['task_type'] in ('review', 'test')
                     and (row['verdict'] == 'request_changes' or row['status'] == 'failed'))):
+            if (has_approve and pr_states
+                    and not same_pr and not (pr is not None and _row_pr(row, ctx) == pr)
+                    and not in_bound):
+                if landed_index is None:
+                    landed_index = _build_landed_index(by_id, parsed)
+                roots_by_id, candidates, superseded_by = landed_index
+                row_root = roots_by_id.get(row['task_id'])
+                if row_root not in roots:
+                    landing_keys = _landing_pr_keys(
+                        row_root, row, candidates=candidates,
+                        superseded_by=superseded_by, target_repo=target[0])
+                    if (landing_keys
+                            and all(pr_states.get(key) == 'merged' for key in landing_keys)):
+                        continue
             failed.append(row['task_id'])
     if not failed:
         return context
