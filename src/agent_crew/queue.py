@@ -8233,7 +8233,7 @@ class TaskQueue:
                              lease_owner: Optional[str] = None,
                              pid_identity: Optional[dict] = None,
                              raise_on_locked: bool = False,
-                             raise_on_error: bool = False) -> None:
+                             raise_on_error: bool = False) -> Optional[int]:
         """Name the executor of a dispatch that was already decided.
 
         The DISPATCH gate answers before a subprocess exists, because the nonce
@@ -8241,20 +8241,31 @@ class TaskQueue:
         afterwards. Callers that own a retry/fail-closed boundary pass
         ``raise_on_locked=True, raise_on_error=True``; direct callers still get
         bounded retry on SQLite lock contention rather than silently losing the pid.
+
+        Returns the task's current ``dispatch_attempt`` when known.
         """
-        def _write_once() -> None:
+        def _write_once() -> Optional[int]:
             conn = self._connect()
             try:
                 conn.execute(
                     "UPDATE tasks SET dispatch_target = ?, lease_owner = COALESCE(?, lease_owner)"
                     " WHERE task_id = ?", (target, lease_owner, task_id))
+                row = conn.execute(
+                    "SELECT context, dispatch_attempt FROM tasks WHERE task_id = ?",
+                    (task_id,),
+                ).fetchone()
+                attempt: Optional[int] = row["dispatch_attempt"] if row is not None else None
                 if pid_identity is not None:
-                    row = conn.execute(
-                        "SELECT context FROM tasks WHERE task_id = ?", (task_id,)
-                    ).fetchone()
                     if row is not None:
                         task_context = json.loads(row["context"] or "{}")
-                        task_context["dispatch_pid_identity"] = dict(pid_identity)
+                        stored_ident = dict(pid_identity)
+                        if (
+                            type(attempt) is int
+                            and attempt > 0
+                            and "attempt" not in stored_ident
+                        ):
+                            stored_ident["attempt"] = attempt
+                        task_context["dispatch_pid_identity"] = stored_ident
                         conn.execute(
                             "UPDATE tasks SET context = ? WHERE task_id = ?",
                             (json.dumps(task_context), task_id),
@@ -8266,6 +8277,7 @@ class TaskQueue:
                         (task_id,),
                     )
                 conn.commit()
+                return attempt
             except Exception:
                 with contextlib.suppress(Exception):
                     conn.rollback()
@@ -8275,9 +8287,8 @@ class TaskQueue:
 
         try:
             if raise_on_locked or raise_on_error:
-                _write_once()
-            else:
-                retry_on_sqlite_lock(_write_once)
+                return _write_once()
+            return retry_on_sqlite_lock(_write_once)
         except sqlite3.OperationalError as exc:
             logger.exception("exec-state: dispatch target bind failed task_id=%s", task_id)
             if (raise_on_locked and is_sqlite_locked_error(exc)) or raise_on_error:
@@ -8286,6 +8297,67 @@ class TaskQueue:
             logger.exception("exec-state: dispatch target bind failed task_id=%s", task_id)
             if raise_on_error:
                 raise
+        return None
+
+    def update_pid_identity_if_active(
+        self,
+        task_id: str,
+        *,
+        attempt: int,
+        target: str,
+        pid_identity: dict,
+    ) -> bool:
+        """CAS-persist a recovered verified ``dispatch_pid_identity`` (#1267).
+
+        Only updates while the row is still ``in_progress`` on the exact same
+        ``dispatch_attempt`` and ``dispatch_target``, so recovery from a
+        trusted current-attempt child handle can never overwrite a retry or
+        terminal row.
+        """
+        if type(attempt) is not int or attempt <= 0 or not target:
+            return False
+
+        def _write_once() -> bool:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT status, dispatch_attempt, dispatch_target, context "
+                    "FROM tasks WHERE task_id = ?",
+                    (task_id,),
+                ).fetchone()
+                if (
+                    row is None
+                    or row["status"] != "in_progress"
+                    or row["dispatch_attempt"] != attempt
+                    or (row["dispatch_target"] or "") != target
+                ):
+                    conn.rollback()
+                    return False
+                task_context = json.loads(row["context"] or "{}")
+                stored_ident = dict(pid_identity)
+                stored_ident["attempt"] = attempt
+                task_context["dispatch_pid_identity"] = stored_ident
+                cur = conn.execute(
+                    "UPDATE tasks SET context = ? WHERE task_id = ? "
+                    "AND status = 'in_progress' AND dispatch_attempt = ? "
+                    "AND dispatch_target = ?",
+                    (json.dumps(task_context), task_id, attempt, target),
+                )
+                conn.commit()
+                return bool(cur.rowcount)
+            except Exception:
+                with contextlib.suppress(Exception):
+                    conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+        try:
+            return retry_on_sqlite_lock(_write_once)
+        except Exception:
+            logger.exception("exec-state: pid identity recovery failed task_id=%s", task_id)
+            return False
 
     def start_execution(self, task_id: str, nonce: Optional[str], *,
                         presenter: Optional[str] = None) -> dict:
@@ -10175,7 +10247,7 @@ class TaskQueue:
             rows = conn.execute(
                 "SELECT task_id, task_type, context, last_activity_at, last_heartbeat_at, "
                 "push_at, project, claim_source, dispatched_at, dispatch_agent, "
-                "dispatch_target, dispatch_pane_id, lease_owner, lease_expires_at "
+                "dispatch_target, dispatch_pane_id, dispatch_attempt, lease_owner, lease_expires_at "
                 "FROM tasks WHERE status = 'in_progress' AND quarantine_field=''"
             ).fetchall()
             return [
@@ -10192,6 +10264,7 @@ class TaskQueue:
                     "dispatch_agent": r["dispatch_agent"] or "",
                     "dispatch_target": r["dispatch_target"] or "",
                     "dispatch_pane_id": r["dispatch_pane_id"] or "",
+                    "dispatch_attempt": r["dispatch_attempt"],
                     "lease_owner": r["lease_owner"],
                     "lease_expires_at": r["lease_expires_at"],
                 }
@@ -10201,28 +10274,45 @@ class TaskQueue:
             conn.close()
 
     def later_dispatcher_tasks_same_role(self, task_id: str) -> List[dict]:
-        """List launched successors on the same dispatcher role and agent."""
+        """List launched pane successors on the same dispatcher role and agent.
+
+        Explicit headless ``pid:<n>`` targets never participate in same-pane
+        supersession (neither as the superseded row nor as a superseding
+        candidate) so parallel headless workers on the same role never reap
+        each other.
+        """
         conn = self._connect()
         try:
             rows = conn.execute(
-                "SELECT newer.task_id, newer.task_type, newer.context "
+                "SELECT newer.task_id, newer.task_type, newer.context, "
+                "newer.dispatch_target, newer.dispatch_pane_id "
                 "FROM tasks AS older JOIN tasks AS newer "
                 "ON newer.task_type=older.task_type "
                 "AND newer.dispatch_agent=older.dispatch_agent "
                 "WHERE older.task_id=? AND older.claim_source='dispatcher' "
                 "AND older.dispatch_agent IS NOT NULL "
+                "AND COALESCE(older.dispatch_target, '') NOT LIKE 'pid:%' "
                 "AND newer.claim_source='dispatcher' "
                 # A re-claimed row retains its previous dispatched_at. Compare
                 # against the current claim too, so an intervening dispatch
                 # cannot supersede an active retry before record_dispatch.
                 "AND newer.dispatched_at>MAX(COALESCE(older.dispatched_at,0), "
                 "COALESCE(older.last_activity_at,0)) "
-                "AND newer.dispatch_target LIKE 'pid:%' "
+                "AND COALESCE(newer.dispatch_target, '') NOT LIKE 'pid:%' "
+                "AND (substr(COALESCE(newer.dispatch_target, ''), 1, 1) = '%' "
+                "OR substr(COALESCE(newer.dispatch_pane_id, ''), 1, 1) = '%') "
                 "ORDER BY newer.dispatched_at ASC", (task_id,)
             ).fetchall()
-            return [{"task_id": row["task_id"], "task_type": row["task_type"],
-                     "context": json.loads(row["context"] or "{}")}
-                    for row in rows]
+            return [
+                {
+                    "task_id": row["task_id"],
+                    "task_type": row["task_type"],
+                    "context": json.loads(row["context"] or "{}"),
+                    "dispatch_target": row["dispatch_target"] or "",
+                    "dispatch_pane_id": row["dispatch_pane_id"] or "",
+                }
+                for row in rows
+            ]
         finally:
             conn.close()
 

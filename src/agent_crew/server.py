@@ -1869,13 +1869,14 @@ class _DispatchSlot:
     slot reads like the process it stands in for.
     """
 
-    __slots__ = ("task_id", "proc", "cancel_requested", "cancel_reason")
+    __slots__ = ("task_id", "proc", "cancel_requested", "cancel_reason", "attempt")
 
-    def __init__(self, task_id: str):
+    def __init__(self, task_id: str, *, attempt: Optional[int] = None):
         self.task_id = task_id
         self.proc = None
         self.cancel_requested = False
         self.cancel_reason = ""
+        self.attempt = attempt
 
     @property
     def pid(self):
@@ -2932,41 +2933,182 @@ def _read_proc_stat(
     return ("ok", (state, pgid, start_time))
 
 
-def _capture_pid_identity(pid: int, *, proc_root: Optional[str] = None) -> Optional[dict]:
-    """Snapshot ``{pid, pgid, start_time}`` for a freshly spawned worker (#1267)."""
+def _read_proc_namespace(
+    proc_root: Optional[str] = None,
+) -> tuple[Optional[str], Optional[str]]:
+    """Read ``(boot_id, pid_ns)`` from procfs, returning ``None`` for unreadable fields."""
+    root = _PROC_ROOT if proc_root is None else proc_root
+    boot_id: Optional[str] = None
+    boot_path = os.path.join(root, "sys", "kernel", "random", "boot_id")
+    try:
+        with open(boot_path, "r") as fh:
+            raw_boot = fh.read().strip()
+        if raw_boot:
+            boot_id = raw_boot
+    except OSError:
+        pass
+    pid_ns: Optional[str] = None
+    ns_path = os.path.join(root, "self", "ns", "pid")
+    try:
+        if os.path.islink(ns_path):
+            raw_ns = os.readlink(ns_path).strip()
+        else:
+            with open(ns_path, "r") as fh:
+                raw_ns = fh.read().strip()
+        if raw_ns:
+            pid_ns = raw_ns
+    except OSError:
+        pass
+    return boot_id, pid_ns
+
+
+def _capture_pid_identity(
+    pid: int,
+    *,
+    attempt: Optional[int] = None,
+    proc_root: Optional[str] = None,
+) -> Optional[dict]:
+    """Snapshot process identity for a freshly spawned worker (#1267).
+
+    Returns a structured dict for any positive integer PID so bind/watchdog can
+    distinguish:
+    - ``state == "verified"``: ``pgid``, ``start_time``, ``boot_id``, ``pid_ns`` captured
+    - ``state == "unreadable"``: procfs stat or boot/ns unreadable at spawn
+    - ``state == "dead"``: process already missing or zombie/dead at spawn
+    """
     if type(pid) is not int or pid <= 0:
         return None
+    boot_id, pid_ns = _read_proc_namespace(proc_root=proc_root)
     status, parsed = _read_proc_stat(pid, proc_root=proc_root)
+    record: dict = {"pid": pid, "boot_id": boot_id, "pid_ns": pid_ns}
+    if type(attempt) is int and attempt > 0:
+        record["attempt"] = attempt
+    if status == "missing":
+        record["state"] = "dead"
+        return record
     if status != "ok" or parsed is None:
-        return None
+        record["state"] = "unreadable"
+        return record
     state, pgid, start_time = parsed
-    if state in _DEAD_PROC_STATES or pgid <= 0 or start_time < 0:
-        return None
-    return {"pid": pid, "pgid": pgid, "start_time": start_time}
+    if state in _DEAD_PROC_STATES:
+        record["state"] = "dead"
+        return record
+    if pgid <= 0 or start_time < 0 or not boot_id or not pid_ns:
+        record["state"] = "unreadable"
+        return record
+    record["pgid"] = pgid
+    record["start_time"] = start_time
+    record["state"] = "verified"
+    return record
 
 
-def _recorded_pid_identity(row: dict, pid: int) -> tuple[Optional[int], Optional[int]]:
-    """Return ``(expected_pgid, expected_start_time)`` recorded for ``pid``."""
+def _recorded_pid_identity(row: dict, pid: int) -> dict:
+    """Validate recorded ``dispatch_pid_identity`` against ``pid`` and attempt.
+
+    Separates stale/missing/unreadable/partial records from verified identity so
+    watchdog never conflates lack of proof with proven PID reuse, and never
+    treats a stale attempt or different PID's record as proof of liveness.
+    """
+    empty: dict = {
+        "binding": "missing",
+        "state": "missing",
+        "pgid": None,
+        "start_time": None,
+        "boot_id": None,
+        "pid_ns": None,
+        "attempt": None,
+        "malformed": False,
+    }
     ctx = row.get("context")
     if not isinstance(ctx, dict):
-        return None, None
-    ident = ctx.get("dispatch_pid_identity")
+        return empty
+    if "dispatch_pid_identity" not in ctx or ctx["dispatch_pid_identity"] is None:
+        return empty
+    ident = ctx["dispatch_pid_identity"]
     if not isinstance(ident, dict):
-        return None, None
+        return {**empty, "state": "partial", "malformed": True}
+
     rec_pid = ident.get("pid")
     if type(rec_pid) is not int or rec_pid != pid:
-        return None, None
-    rec_start = ident.get("start_time")
-    if type(rec_start) is not int or rec_start < 0:
-        return None, None
+        return {**empty, "binding": "stale", "state": "stale"}
+
+    row_attempt = row.get("dispatch_attempt")
+    row_attempt_valid = type(row_attempt) is int and row_attempt > 0
+    malformed = False
+    rec_attempt: Optional[int] = None
+    if "attempt" in ident and ident["attempt"] is not None:
+        raw_attempt = ident["attempt"]
+        if type(raw_attempt) is int and raw_attempt > 0:
+            rec_attempt = raw_attempt
+            if row_attempt_valid and rec_attempt != row_attempt:
+                return {**empty, "binding": "stale", "state": "stale"}
+        else:
+            malformed = True
+
+    rec_pgid: Optional[int] = None
     if "pgid" in ident and ident["pgid"] is not None:
-        rec_pgid = ident["pgid"]
-        if type(rec_pgid) is not int or rec_pgid <= 0:
-            return None, None
-        expected_pgid: Optional[int] = rec_pgid
+        raw_pgid = ident["pgid"]
+        if type(raw_pgid) is int and raw_pgid > 0:
+            rec_pgid = raw_pgid
+        else:
+            malformed = True
+
+    rec_start: Optional[int] = None
+    if "start_time" in ident and ident["start_time"] is not None:
+        raw_start = ident["start_time"]
+        if type(raw_start) is int and raw_start >= 0:
+            rec_start = raw_start
+        else:
+            malformed = True
+
+    rec_boot_id: Optional[str] = None
+    if "boot_id" in ident and ident["boot_id"] is not None:
+        raw_boot = ident["boot_id"]
+        if isinstance(raw_boot, str) and raw_boot.strip():
+            rec_boot_id = raw_boot.strip()
+        else:
+            malformed = True
+
+    rec_pid_ns: Optional[str] = None
+    if "pid_ns" in ident and ident["pid_ns"] is not None:
+        raw_ns = ident["pid_ns"]
+        if isinstance(raw_ns, str) and raw_ns.strip():
+            rec_pid_ns = raw_ns.strip()
+        else:
+            malformed = True
+
+    raw_state = ident.get("state")
+    if raw_state is not None and raw_state not in ("verified", "unreadable", "dead"):
+        malformed = True
+
+    attempt_bound = row_attempt_valid and rec_attempt == row_attempt
+    if raw_state == "dead":
+        eff_state = "dead"
+    elif raw_state == "unreadable":
+        eff_state = "unreadable"
+    elif (
+        not malformed
+        and raw_state in (None, "verified")
+        and rec_pgid is not None
+        and rec_start is not None
+        and rec_boot_id is not None
+        and rec_pid_ns is not None
+        and attempt_bound
+    ):
+        eff_state = "verified"
     else:
-        expected_pgid = None
-    return expected_pgid, rec_start
+        eff_state = "partial"
+
+    return {
+        "binding": "matched",
+        "state": eff_state,
+        "pgid": rec_pgid,
+        "start_time": rec_start,
+        "boot_id": rec_boot_id,
+        "pid_ns": rec_pid_ns,
+        "attempt": rec_attempt,
+        "malformed": malformed,
+    }
 
 
 def _pid_liveness(
@@ -2974,18 +3116,56 @@ def _pid_liveness(
     *,
     expected_pgid: Optional[int] = None,
     expected_start_time: Optional[int] = None,
+    expected_boot_id: Optional[str] = None,
+    expected_pid_ns: Optional[str] = None,
+    identity_state: Optional[str] = None,
     proc_root: Optional[str] = None,
 ) -> str:
     """``alive`` | ``dead`` | ``unknown`` for a headless ``pid:<n>`` worker (#1267).
 
-    Alive requires the PID to exist in procfs, not be zombie/dead, and match
-    the recorded ``start_time`` (and ``pgid`` when recorded), so a dead or
-    reused PID never receives the alive timeout multiplier.  An unreadable
-    ``/proc`` returns ``unknown`` so the watchdog applies the conservative
-    multiplier with a warning rather than timing out a live worker immediately.
+    - ``alive``: PID exists in readable procfs, is not zombie/dead, and matches
+      full boot/namespace-bound identity (``pgid``, ``start_time``, ``boot_id``,
+      ``pid_ns``) with a verified record.
+    - ``dead``: proven dead or reused (invalid PID, captured dead state,
+      missing/zombie/hidepid-other-uid in readable procfs, or mismatch on any
+      valid recorded ``boot_id``, ``pid_ns``, ``start_time``, or ``pgid``).
+    - ``unknown``: procfs unreadable, or process exists and no recorded field
+      mismatched, but proof is incomplete/unproven (e.g. spawn capture failed,
+      partial/legacy record, or stale binding).  Watchdog applies the bounded
+      multiplier with a warning and NEVER grants lease immunity or learns
+      ownership from an arbitrary PID.
     """
     if type(pid) is not int or pid <= 0:
         return "dead"
+    if identity_state == "dead":
+        return "dead"
+
+    bad_expected = False
+    if expected_start_time is not None and (
+        type(expected_start_time) is not int or expected_start_time < 0
+    ):
+        bad_expected = True
+        expected_start_time = None
+    if expected_pgid is not None and (
+        type(expected_pgid) is not int or expected_pgid <= 0
+    ):
+        bad_expected = True
+        expected_pgid = None
+    if expected_boot_id is not None and (
+        not isinstance(expected_boot_id, str) or not expected_boot_id.strip()
+    ):
+        bad_expected = True
+        expected_boot_id = None
+    elif isinstance(expected_boot_id, str):
+        expected_boot_id = expected_boot_id.strip()
+    if expected_pid_ns is not None and (
+        not isinstance(expected_pid_ns, str) or not expected_pid_ns.strip()
+    ):
+        bad_expected = True
+        expected_pid_ns = None
+    elif isinstance(expected_pid_ns, str):
+        expected_pid_ns = expected_pid_ns.strip()
+
     status, parsed = _read_proc_stat(pid, proc_root=proc_root)
     if status == "unreadable":
         return "unknown"
@@ -2994,15 +3174,35 @@ def _pid_liveness(
     state, actual_pgid, actual_start_time = parsed
     if state in _DEAD_PROC_STATES:
         return "dead"
-    if type(expected_start_time) is not int or expected_start_time < 0:
-        return "dead"
-    if actual_start_time != expected_start_time:
-        return "dead"
-    if expected_pgid is not None:
-        if type(expected_pgid) is not int or expected_pgid <= 0:
+
+    current_boot_id, current_pid_ns = _read_proc_namespace(proc_root=proc_root)
+    if expected_boot_id is not None:
+        if current_boot_id is None:
+            return "unknown"
+        if current_boot_id != expected_boot_id:
             return "dead"
-        if actual_pgid != expected_pgid:
+    if expected_pid_ns is not None:
+        if current_pid_ns is None:
+            return "unknown"
+        if current_pid_ns != expected_pid_ns:
             return "dead"
+
+    if expected_start_time is not None and actual_start_time != expected_start_time:
+        return "dead"
+    if expected_pgid is not None and actual_pgid != expected_pgid:
+        return "dead"
+
+    if (
+        bad_expected
+        or identity_state in ("unreadable", "partial", "missing", "stale")
+        or expected_start_time is None
+        or expected_pgid is None
+        or expected_boot_id is None
+        or expected_pid_ns is None
+        or current_boot_id is None
+        or current_pid_ns is None
+    ):
+        return "unknown"
     return "alive"
 
 
@@ -4711,9 +4911,22 @@ def create_app(
         return
 
     def _resolve_pane_for_row(row: dict) -> Optional[str]:
-        """Find the pane assigned to an in_progress task row. Mirrors the routing
-        used by _try_push_next / _try_push_discuss so the watchdog inspects
-        the same pane that received the task."""
+        """Find the pane assigned to an in_progress task row.
+
+        Actual bound targets take precedence over ``pane_map`` inference:
+        - Explicit headless targets (``pid:<n>``) never resolve to a tmux pane.
+        - Explicit pane targets (``dispatch_target`` or ``dispatch_pane_id``
+          starting with ``%``) return that pane directly.
+        - Unbound rows fall back to ``pane_map`` routing.
+        """
+        target = row.get("dispatch_target") or ""
+        if _parse_pid_target(target) is not None:
+            return None
+        if isinstance(target, str) and target.startswith("%"):
+            return target
+        bound_pane = row.get("dispatch_pane_id") or ""
+        if isinstance(bound_pane, str) and bound_pane.startswith("%"):
+            return bound_pane
         if not pane_map:
             return None
         ctx = row.get("context") or {}
@@ -4846,7 +5059,10 @@ def create_app(
                                                      getattr(proc, "returncode", None) is None)
             if live_child:
                 continue
-            pane_id = row.get("dispatch_pane_id") or row.get("dispatch_target", "")
+            _row_target = row.get("dispatch_target", "")
+            pane_id = "" if _parse_pid_target(_row_target) is not None else (
+                row.get("dispatch_pane_id") or _row_target
+            )
             if pane_id.startswith("%"):
                 try:
                     if pane_busy_fn and pane_busy_fn(pane_id):
@@ -4912,10 +5128,20 @@ def create_app(
             if row.get("claim_source") != "dispatcher":
                 continue
             task_id = row["task_id"]
-            pane_id = _resolve_pane_for_row(row)
-            later = next((candidate["task_id"] for candidate in
-                          q().later_dispatcher_tasks_same_role(task_id)
-                          if _resolve_pane_for_row(candidate) == pane_id), None) if pane_id else None
+            _pid_target = _parse_pid_target(row.get("dispatch_target"))
+            pane_id = None if _pid_target is not None else _resolve_pane_for_row(row)
+            later = (
+                next(
+                    (
+                        candidate["task_id"]
+                        for candidate in q().later_dispatcher_tasks_same_role(task_id)
+                        if _resolve_pane_for_row(candidate) == pane_id
+                    ),
+                    None,
+                )
+                if pane_id
+                else None
+            )
             # Dispatcher output or process heartbeats extend the idle lease;
             # last_activity_at alone is not refreshed for these claims.
             last_activity = max(row["last_activity_at"], row.get("last_heartbeat_at") or 0.0,
@@ -4923,7 +5149,83 @@ def create_app(
             idle_for = max(0.0, now - last_activity)
             effective_timeout = timeout_seconds
             _pid_alive = False
-            if pane_id:
+            if _pid_target is not None:
+                _row_attempt = row.get("dispatch_attempt")
+                _ident = _recorded_pid_identity(row, _pid_target)
+                _trusted_proc = None
+                if type(_row_attempt) is int and _row_attempt > 0:
+                    with _active_dispatch_lock:
+                        _entry = _active_dispatch_processes.get(task_id)
+                        if (
+                            isinstance(_entry, _DispatchSlot)
+                            and _entry.proc is not None
+                            and _entry.pid == _pid_target
+                            and _entry.attempt == _row_attempt
+                        ):
+                            _trusted_proc = _entry.proc
+                try:
+                    if (
+                        _trusted_proc is not None
+                        and getattr(_trusted_proc, "returncode", None) is not None
+                    ):
+                        _pid_state = "dead"
+                    else:
+                        if (
+                            _trusted_proc is not None
+                            and pid_liveness_fn is _pid_liveness
+                            and _ident["state"] in ("unreadable", "missing", "partial", "stale")
+                        ):
+                            _recovered = _capture_pid_identity(
+                                _pid_target, attempt=_row_attempt
+                            )
+                            if _recovered is not None and _recovered.get("state") == "verified":
+                                _contradicts = (
+                                    _ident["binding"] == "matched"
+                                    and (
+                                        (_ident["boot_id"] is not None
+                                         and _recovered["boot_id"] != _ident["boot_id"])
+                                        or (_ident["pid_ns"] is not None
+                                            and _recovered["pid_ns"] != _ident["pid_ns"])
+                                        or (_ident["start_time"] is not None
+                                            and _recovered["start_time"] != _ident["start_time"])
+                                        or (_ident["pgid"] is not None
+                                            and _recovered["pgid"] != _ident["pgid"])
+                                    )
+                                )
+                                if not _contradicts:
+                                    q().update_pid_identity_if_active(
+                                        task_id,
+                                        attempt=_row_attempt,
+                                        target=f"pid:{_pid_target}",
+                                        pid_identity=_recovered,
+                                    )
+                                    _ident = _recorded_pid_identity(
+                                        {
+                                            "context": {"dispatch_pid_identity": _recovered},
+                                            "dispatch_attempt": _row_attempt,
+                                        },
+                                        _pid_target,
+                                    )
+                        _pid_state = pid_liveness_fn(
+                            _pid_target,
+                            expected_pgid=_ident["pgid"],
+                            expected_start_time=_ident["start_time"],
+                            expected_boot_id=_ident["boot_id"],
+                            expected_pid_ns=_ident["pid_ns"],
+                            identity_state=_ident["state"],
+                        )
+                    if _pid_state == "alive":
+                        _pid_alive = True
+                        effective_timeout *= alive_timeout_multiplier
+                    elif _pid_state != "dead":
+                        logger.warning("watchdog: pid liveness unknown task=%s pid=%s state=%s",
+                                       task_id, _pid_target, _ident["state"])
+                        effective_timeout *= alive_timeout_multiplier
+                except Exception:
+                    logger.exception("watchdog: dispatcher pid liveness failed for pid:%s",
+                                     _pid_target)
+                    effective_timeout *= alive_timeout_multiplier
+            elif pane_id:
                 try:
                     _pane_state = pane_liveness_fn(pane_id)
                     if _pane_state == "alive":
@@ -4935,27 +5237,6 @@ def create_app(
                 except Exception:
                     logger.exception("watchdog: dispatcher pane liveness failed for %s", pane_id)
                     effective_timeout *= alive_timeout_multiplier
-            else:
-                _pid_target = _parse_pid_target(row.get("dispatch_target"))
-                if _pid_target is not None:
-                    _expected_pgid, _expected_start_time = _recorded_pid_identity(row, _pid_target)
-                    try:
-                        _pid_state = pid_liveness_fn(
-                            _pid_target,
-                            expected_pgid=_expected_pgid,
-                            expected_start_time=_expected_start_time,
-                        )
-                        if _pid_state == "alive":
-                            _pid_alive = True
-                            effective_timeout *= alive_timeout_multiplier
-                        elif _pid_state != "dead":
-                            logger.warning("watchdog: pid liveness unknown task=%s pid=%s",
-                                           task_id, _pid_target)
-                            effective_timeout *= alive_timeout_multiplier
-                    except Exception:
-                        logger.exception("watchdog: dispatcher pid liveness failed for pid:%s",
-                                         _pid_target)
-                        effective_timeout *= alive_timeout_multiplier
             lease_end = row.get("lease_expires_at")
             _lease_protects_idle = (
                 _pid_alive
@@ -6842,11 +7123,14 @@ def create_app(
                 )
                 if _pid_identity is not None:
                     _bind_kwargs["pid_identity"] = _pid_identity
-                await _retry_locked_dispatch_write(
+                _bound_attempt = await _retry_locked_dispatch_write(
                     q().bind_dispatch_target,
                     task.task_id,
                     **_bind_kwargs,
                 )
+                if type(_bound_attempt) is int and _bound_attempt > 0:
+                    with _active_dispatch_lock:
+                        _slot.attempt = _bound_attempt
             except Exception as exc:
                 logger.exception("dispatcher: bind_dispatch_target failed for %s pid=%s",
                                  task.task_id, proc.pid)
