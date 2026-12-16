@@ -3332,7 +3332,8 @@ class TaskQueue:
 
     def _implement_admission_reads(self, conn, task: TaskRequest, context: dict, *,
                                    scope: str, verified_owner: bool, previous=None,
-                                   work_intent=None, admitted_receipt=None, comment_records=None):
+                                   work_intent=None, admitted_receipt=None, comment_records=None,
+                                   pr_states=None, allow_pr_state_lookup: bool = False):
         """The implement gates' decision, writing nothing:
         (grant, survivor, rows, inherit).
 
@@ -3344,7 +3345,7 @@ class TaskQueue:
         from agent_crew.lineage_human_gate import (
             active_implement_sibling, admit_lineage_extra_round,
             admit_superseding_root, declared_supersession_roots,
-            refresh_project_rows, _intent_lineage,
+            read_landed_pr_states, refresh_project_rows, _intent_lineage,
         )
         pr_number = (_normalize_pr_number(task.pr_number)
                      or _normalize_pr_number(context.get("pr_number")))
@@ -3353,6 +3354,15 @@ class TaskQueue:
         parsed = (refresh_project_rows(conn, scope, previous)
                   if task.project == scope else None)
         original_root = context.get("lineage_root_task_id")
+        inherited_roots = declared_supersession_roots(parsed or [], task.description, context)
+        # #1092: PR merged-state lookup happens ONLY outside the write lock
+        # (allow_pr_state_lookup=True in _admission_precheck); the locked
+        # fallback reuses pr_states and never invokes gh.
+        if allow_pr_state_lookup and parsed:
+            pr_states = read_landed_pr_states(
+                conn, parsed, project=scope, context=context,
+                task_id=task.task_id, pr=pr_number, work_intent=work_intent,
+                inherited_roots=inherited_roots, pr_states=pr_states)
         # A declared supersession reaches the lineage it names; the RCA behind
         # it is judged by admit_superseding_root after the lineage gate, so a
         # dangling explicit edge is refused as such first (#1216).
@@ -3360,7 +3370,7 @@ class TaskQueue:
             conn, parsed or [], project=scope, context=context,
             task_id=task.task_id, pr=pr_number, work_intent=work_intent,
             admitted_receipt=admitted_receipt, verify_receipt=self.cea_engine(scope).verify,
-            inherited_roots=declared_supersession_roots(parsed or [], task.description, context))
+            inherited_roots=inherited_roots, pr_states=pr_states)
         grant = admit_lineage_extra_round(
             conn, project=scope, pr_number=pr_number,
             issue_number=context.get("issue", context.get("issue_number")),
@@ -3385,6 +3395,7 @@ class TaskQueue:
                             resolved_review_sha: str,
                             capacity_predecessor: str,
                             work_intent=None, admitted_receipt=None, comment_records=None,
+                            pr_states=None,
                             previous: Optional["_AdmissionSnapshot"] = None,
                             ) -> Optional["_AdmissionSnapshot"]:
         """#1194: decide admission from one consistent state, before the lock.
@@ -3425,7 +3436,8 @@ class TaskQueue:
                         conn, task, context, scope=scope, verified_owner=verified_owner,
                         previous=previous.parsed if previous is not None else None,
                         work_intent=work_intent, admitted_receipt=admitted_receipt,
-                        comment_records=comment_records))
+                        comment_records=comment_records, pr_states=pr_states,
+                        allow_pr_state_lookup=True))
                 if snapshot.survivor:
                     return snapshot.taken(conn, started)
             if task.task_type in ("review", "test"):
@@ -3572,6 +3584,7 @@ class TaskQueue:
             unknown_review_head = not resolved_review_sha
         from agent_crew.lineage_human_gate import read_comment_design_records
         comment_records = read_comment_design_records(context)
+        pr_states: dict[tuple[str, int], dict] = {}
         conn = self._connect()
         try:
             # #1194: the read-only half of admission runs first, outside the
@@ -3589,7 +3602,7 @@ class TaskQueue:
                     resolved_review_sha=resolved_review_sha,
                     capacity_predecessor=_capacity_predecessor, previous=snapshot,
                     work_intent=_work_intent, admitted_receipt=receipt,
-                    comment_records=comment_records)
+                    comment_records=comment_records, pr_states=pr_states)
                 # #313/#314 P0-1: 실행생성 mutation(INSERT) 자체를 pause와 원자적으로 admission.
                 # BEGIN IMMEDIATE로 write-lock을 쥔 뒤 pause를 확인한다 → submit_result의 사전 체크와
                 # commit 사이에 STOP이 authoritative가 됐어도 여기서 잡혀 successor가 생성되지 않는다.
@@ -3617,7 +3630,7 @@ class TaskQueue:
                         verified_owner=verified_owner,
                         previous=snapshot.parsed if snapshot is not None else None,
                         work_intent=_work_intent, admitted_receipt=receipt,
-                        comment_records=comment_records)
+                        comment_records=comment_records, pr_states=pr_states)
                 if survivor:
                     # The grant is not written yet, so the refusal evidence
                     # commits alone, as it did after discarding the grant.

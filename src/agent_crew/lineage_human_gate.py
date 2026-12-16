@@ -186,6 +186,7 @@ def refresh_project_rows(conn, project, previous):
     parsed = []
     cursor = conn.execute(
         "SELECT task_id, task_type, status, verdict, created_at, pr_number, "
+        "result_posted_at, status_changed_at, "
         f"receipt_id, {_ADMISSION_CONTEXT} FROM tasks WHERE project=?", (project,))
     for row, text in _admission_rows(cursor):
         digest = hashlib.sha256(text.encode() if isinstance(text, str) else text or b"").digest()
@@ -1148,8 +1149,719 @@ def _stored_receipt(conn, receipt_id):
         return None
 
 
+_ACTIVE_TASK_STATUSES = frozenset({
+    "pending", "queued", "waiting_pool", "in_progress", "claimed",
+})
+_ADVERSE_TASK_STATUSES = frozenset({
+    "failed", "timed_out", "blocked", "needs_human",
+})
+
+
+def _checked_row_pr(row, ctx):
+    """Return ``(pr_number, has_conflict)`` from ``row`` and ``ctx`` (#1092).
+
+    Both ``row['pr_number']`` and ``ctx.get('pr_number')`` are validated when
+    present; a malformed value or disagreement between them is a conflict.
+    """
+    col = row["pr_number"]
+    if col is not None and not (type(col) is int and col > 0):
+        return None, True
+    cpr = ctx.get("pr_number")
+    if cpr is not None and not (type(cpr) is int and cpr > 0):
+        return None, True
+    if col is not None and cpr is not None and col != cpr:
+        return None, True
+    return (col if col is not None else cpr), False
+
+
+def _checked_review_sha(ctx, *, expected_pr=None):
+    """Canonical 40-hex ``reviewed_sha`` pinned on a review row, else ``None``.
+
+    Rejects missing, malformed, or conflicting head/artifact bindings. Does not
+    treat ``approved_sha`` as conflicting because delta re-reviews record the
+    previously approved commit there while pinning the new head in
+    ``reviewed_sha``.
+    """
+    sha = ctx.get("reviewed_sha")
+    if not isinstance(sha, str) or sha != sha.strip():
+        return None
+    low = sha.lower()
+    if not _SHA_RE.fullmatch(low):
+        return None
+    for key in ("expected_head_sha", "head_sha"):
+        other = ctx.get(key)
+        if other in (None, ""):
+            continue
+        if not isinstance(other, str) or other != other.strip() or other.lower() != low:
+            return None
+    artifact = ctx.get("chatgpt_request_artifact")
+    if artifact is not None:
+        if not isinstance(artifact, dict):
+            return None
+        art_sha = artifact.get("sha")
+        if art_sha not in (None, ""):
+            if (not isinstance(art_sha, str) or art_sha != art_sha.strip()
+                    or art_sha.lower() != low):
+                return None
+        art_pr = artifact.get("pr_number")
+        if art_pr is not None and expected_pr is not None:
+            if type(art_pr) is not int or art_pr != expected_pr:
+                return None
+    return low
+
+
+def _checked_test_sha(ctx):
+    """Return ``(sha_or_none, has_conflict)`` for a test row's pinned head."""
+    found = set()
+    for key in ("reviewed_sha", "expected_head_sha", "head_sha"):
+        val = ctx.get(key)
+        if val in (None, ""):
+            continue
+        if not isinstance(val, str) or val != val.strip():
+            return None, True
+        low = val.lower()
+        if not _SHA_RE.fullmatch(low):
+            return None, True
+        found.add(low)
+    if len(found) > 1:
+        return None, True
+    return (next(iter(found)) if found else None), False
+
+
+def _terminal_result_at(row, *, require_posted=False):
+    """Actual recorded result timestamp for a terminal row, else ``None``.
+
+    Uses ``result_posted_at`` (set on real result submissions) and falls back to
+    ``status_changed_at`` only when ``require_posted`` is False (e.g. a
+    dispatcher force-fail where no result was posted). Never falls back to
+    ``created_at`` or lexical ``task_id``.
+    """
+    posted = row.get("result_posted_at")
+    if posted is not None:
+        if (isinstance(posted, (int, float)) and not isinstance(posted, bool)
+                and math.isfinite(posted) and posted > 0):
+            return float(posted)
+        return None
+    if require_posted:
+        return None
+    changed = row.get("status_changed_at")
+    if (isinstance(changed, (int, float)) and not isinstance(changed, bool)
+            and math.isfinite(changed) and changed > 0):
+        return float(changed)
+    return None
+
+
+def _normalize_pr_metadata(meta):
+    """Validate a PR metadata dict from :func:`agent_crew.github.pr_landing_metadata`."""
+    unknown = {"state": "unknown", "head_sha": "", "merged_at": None}
+    if not isinstance(meta, dict):
+        return unknown
+    state = meta.get("state")
+    if state not in ("open", "merged", "closed", "unknown"):
+        return unknown
+    raw_sha = meta.get("head_sha")
+    head_sha = ""
+    if isinstance(raw_sha, str) and raw_sha == raw_sha.strip():
+        cand = raw_sha.lower()
+        if _SHA_RE.fullmatch(cand):
+            head_sha = cand
+    raw_merged_at = meta.get("merged_at")
+    merged_at = None
+    if isinstance(raw_merged_at, (int, float)) and not isinstance(raw_merged_at, bool):
+        if math.isfinite(raw_merged_at) and raw_merged_at > 0:
+            merged_at = float(raw_merged_at)
+    elif isinstance(raw_merged_at, str) and raw_merged_at.strip():
+        from agent_crew.github import _parse_github_iso_timestamp
+        merged_at = _parse_github_iso_timestamp(raw_merged_at)
+    if state == "merged":
+        if not head_sha or merged_at is None:
+            return unknown
+        return {"state": "merged", "head_sha": head_sha, "merged_at": merged_at}
+    return {"state": state, "head_sha": head_sha, "merged_at": None}
+
+
+def _lookup_pr_metadata(repo, pr_number):
+    """Read PR merge metadata via :func:`agent_crew.github.pr_landing_metadata`, failing closed."""
+    from agent_crew.github import pr_landing_metadata
+    try:
+        meta = pr_landing_metadata(int(pr_number), repo=repo, timeout=5.0)
+    except TypeError:
+        try:
+            meta = pr_landing_metadata(int(pr_number), repo=repo)
+        except Exception:
+            return {"state": "unknown", "head_sha": "", "merged_at": None}
+    except Exception:
+        return {"state": "unknown", "head_sha": "", "merged_at": None}
+    return _normalize_pr_metadata(meta)
+
+
+def _has_directed_cycle(nodes, adj):
+    """True iff the directed graph ``(nodes, adj)`` contains a cycle."""
+    active, finished = set(), set()
+    for start in nodes:
+        if start in finished:
+            continue
+        stack = [(start, False)]
+        while stack:
+            node, leaving = stack.pop()
+            if leaving:
+                active.remove(node)
+                finished.add(node)
+            elif node in active:
+                return True
+            elif node not in finished:
+                active.add(node)
+                stack.append((node, True))
+                stack.extend((nxt, False) for nxt in adj.get(node, ()))
+    return False
+
+
+def _build_landed_index(by_id, parsed, intents=()):
+    """Index resolved lineage roots, pinned approve candidates, and superseding edges (#1092).
+
+    A single lineage root qualifies as a landed candidate only when:
+    - its full connected component is complete and acyclic (no unresolved,
+      malformed, or broken member attached via links, supersession, PR, or
+      work intent);
+    - every member declaring ``repo`` agrees on one non-empty repo and no
+      member has conflicting ``row.pr_number`` vs ``context.pr_number``;
+    - the PR precedence DAG derived from resolved lineage ancestry is acyclic
+      and has a single authoritative terminal PR (not whichever PR happened to
+      receive the most recently enqueued task);
+    - that authoritative PR has a completed ``approve`` review carrying an
+      explicit matching PR number, canonical 40-hex ``reviewed_sha``, and real
+      ``result_posted_at`` timestamp;
+    - ordered by actual recorded result chronology (never ``created_at`` or
+      lexical ``task_id``), no adverse/unresolved review, unapproved implement
+      branch, or mismatched post-approval test failure contradicts that
+      approval (including external rows on the same ``(repo, PR)``).
+    """
+    roots_by_id = {}
+    members_by_root = {}
+    edges = {}
+    reverse = {}
+    broken_nodes = set()
+    row_meta = {}
+    for row, ctx, links, error in parsed:
+        tid = row["task_id"]
+        root = _parsed_root(by_id, tid)
+        roots_by_id[tid] = root
+        if root is not None:
+            members_by_root.setdefault(root, []).append((row, ctx))
+        node_links = set(links)
+        node_links.discard(tid)
+        if any(ctx.get(key) == tid for key in _LINK_KEYS
+               if key not in ("lineage_root_id", "lineage_root_task_id", "root_task_id")):
+            node_links.add(tid)
+        edges[tid] = node_links
+        for link in node_links:
+            if link in by_id:
+                reverse.setdefault(link, set()).add(tid)
+        node_error = error or ("invalid_lineage_metadata" if not ctx else None)
+        if root is None or node_error or any(link not in by_id for link in node_links):
+            broken_nodes.add(tid)
+        r_pr, pr_err = _checked_row_pr(row, ctx)
+        raw_repo = ctx.get("repo")
+        if raw_repo is None:
+            r_repo, repo_err = None, False
+        elif isinstance(raw_repo, str) and raw_repo.strip() and raw_repo == raw_repo.strip():
+            r_repo, repo_err = raw_repo, False
+        else:
+            r_repo, repo_err = None, True
+        row_meta[tid] = (row, ctx, r_repo, repo_err, r_pr, pr_err)
+
+    tainted_roots = set()
+    # Any root whose connected component touches a broken/unresolved/malformed
+    # member fails closed rather than dropping that member.
+    seen_broken = set()
+    stack = list(broken_nodes)
+    while stack:
+        node = stack.pop()
+        if node in seen_broken:
+            continue
+        seen_broken.add(node)
+        r = roots_by_id.get(node)
+        if r is not None:
+            tainted_roots.add(r)
+        for nbr in edges.get(node, set()) | reverse.get(node, set()):
+            if nbr not in seen_broken:
+                stack.append(nbr)
+
+    # Index roots by repo and PR for supersession and external-row validation.
+    root_repos = {}
+    root_prs = {}
+    rows_by_pr = {}
+    for tid, (row, ctx, r_repo, repo_err, r_pr, pr_err) in row_meta.items():
+        if r_pr is not None:
+            rows_by_pr.setdefault(r_pr, []).append(tid)
+        elif pr_err:
+            # A conflicting row is evidence against either claimed PR.
+            for value in (row["pr_number"], ctx.get("pr_number")):
+                if type(value) is int and value > 0:
+                    rows_by_pr.setdefault(value, []).append(tid)
+        root = roots_by_id.get(tid)
+        if root is None:
+            continue
+        if repo_err or pr_err:
+            tainted_roots.add(root)
+        if r_repo is not None:
+            root_repos.setdefault(root, set()).add(r_repo)
+        if r_pr is not None:
+            root_prs.setdefault(root, set()).add(r_pr)
+
+    def _roots_owning_pr(pr_num, repo):
+        """Keep unresolved claims visible even alongside a valid owner."""
+        owners = set()
+        unresolved = False
+        for owner_id in rows_by_pr.get(pr_num, ()):
+            _, _, row_repo, repo_err, _, pr_err = row_meta[owner_id]
+            root = roots_by_id[owner_id]
+            repos = root_repos.get(root, set())
+            claim_repos = repos or ({row_repo} if row_repo else set())
+            if repo and claim_repos and repo not in claim_repos:
+                continue
+            if root is not None:
+                owners.add(root)
+            if root is None or repo_err or pr_err or repos != {repo}:
+                unresolved = True
+        return owners, unresolved
+
+    # Server-stamped supersession graph (cap_inherited_from) across ALL rows,
+    # including malformed/unresolved rows so missing/broken successors taint
+    # the roots they claim to supersede.
+    superseded_by = {}
+    for row, ctx, *_ in parsed:
+        if "cap_inherited_from" not in ctx:
+            continue
+        tid = row["task_id"]
+        my_root = roots_by_id.get(tid)
+        inherited = ctx.get("cap_inherited_from")
+        raw_priors = inherited.get("root_task_ids") if isinstance(inherited, dict) else None
+        raw_prs = inherited.get("pr_numbers") if isinstance(inherited, dict) else None
+        my_repos = root_repos.get(my_root, set()) if my_root is not None else set()
+        my_repo = next(iter(my_repos)) if len(my_repos) == 1 else None
+
+        def _taint_supersession_refs():
+            if my_root is not None:
+                tainted_roots.add(my_root)
+            if isinstance(raw_priors, list):
+                for item in raw_priors:
+                    if isinstance(item, str):
+                        if item in members_by_root:
+                            tainted_roots.add(item)
+                        resolved_item = roots_by_id.get(item)
+                        if resolved_item is not None:
+                            tainted_roots.add(resolved_item)
+            if isinstance(raw_prs, list):
+                for item in raw_prs:
+                    if type(item) is int and item > 0:
+                        owners, _ = _roots_owning_pr(item, my_repo)
+                        tainted_roots.update(owners)
+
+        valid = (
+            my_root is not None
+            and my_root == tid
+            and my_root not in tainted_roots
+            and isinstance(inherited, dict)
+            and all(type(inherited.get(k)) is int and inherited[k] >= 0
+                    for k in ("fix_rounds", "extra_rounds", "corrective_rounds"))
+            and my_repo is not None
+            and isinstance(raw_prs, list)
+            and isinstance(raw_priors, list)
+            and len(raw_priors) > 0
+            and all(isinstance(p, str) and p and p != my_root
+                    and p in members_by_root and roots_by_id.get(p) == p
+                    and root_repos.get(p) == {my_repo}
+                    for p in raw_priors)
+        )
+        if valid:
+            prior_set = set(raw_priors)
+            for p_num in raw_prs:
+                if type(p_num) is not int or p_num <= 0:
+                    valid = False
+                    break
+                owners, unresolved = _roots_owning_pr(p_num, my_repo)
+                if unresolved or len(owners) != 1 or not owners <= prior_set:
+                    valid = False
+                    break
+        if not valid:
+            _taint_supersession_refs()
+            continue
+        for prior in raw_priors:
+            superseded_by.setdefault(prior, set()).add(my_root)
+
+    # Ambiguous work_intent membership (e.g. a resolved root grouped with an
+    # unresolved task or an unrelated root) taints those roots.
+    for intent in intents:
+        intent_ids = intent.get("task_ids") if isinstance(intent, dict) else None
+        if not isinstance(intent_ids, list) or not intent_ids:
+            continue
+        intent_roots = {roots_by_id.get(node) for node in intent_ids}
+        if None in intent_roots:
+            tainted_roots.update(r for r in intent_roots if r is not None)
+        elif len(intent_roots) > 1:
+            tainted_roots.update(intent_roots)
+
+    # Compute per-root landed candidates.
+    candidates = {}
+    for root, members in members_by_root.items():
+        if root in tainted_roots:
+            continue
+        repos = root_repos.get(root, set())
+        if len(repos) != 1:
+            continue
+        lineage_repo = next(iter(repos))
+        member_ids = {r["task_id"] for r, _ in members}
+        pr_by_id = {r["task_id"]: row_meta[r["task_id"]][4] for r, _ in members}
+        distinct_prs = {p for p in pr_by_id.values() if p is not None}
+        if not distinct_prs:
+            continue
+
+        # Build verified ancestor sets inside this root's DAG and condense to
+        # the PR precedence graph to identify the unique authoritative PR.
+        ancestors = {}
+
+        def _get_ancestors(node_id):
+            if node_id in ancestors:
+                return ancestors[node_id]
+            anc = set()
+            for parent_id in edges.get(node_id, ()):
+                if parent_id in member_ids:
+                    anc.add(parent_id)
+                    anc |= _get_ancestors(parent_id)
+            ancestors[node_id] = anc
+            return anc
+
+        for tid in member_ids:
+            _get_ancestors(tid)
+
+        pr_edges = {}
+        for tid, p_u in pr_by_id.items():
+            if p_u is None:
+                continue
+            for anc_id in ancestors[tid]:
+                p_a = pr_by_id.get(anc_id)
+                if p_a is not None and p_a != p_u:
+                    pr_edges.setdefault(p_a, set()).add(p_u)
+        if _has_directed_cycle(distinct_prs, pr_edges):
+            continue
+        sink_prs = {p for p in distinct_prs if not pr_edges.get(p)}
+        if len(sink_prs) != 1:
+            continue
+        latest_pr = next(iter(sink_prs))
+
+        # Collect pinned approve reviews explicitly bound to latest_pr.
+        approves = []
+        for r, c in members:
+            if (r["task_type"] != "review" or r["status"] != "completed"
+                    or r["verdict"] != "approve"):
+                continue
+            if pr_by_id[r["task_id"]] != latest_pr:
+                continue
+            sha = _checked_review_sha(c, expected_pr=latest_pr)
+            approve_at = _terminal_result_at(r, require_posted=True)
+            if sha is None or approve_at is None:
+                continue
+            approves.append((r, c, sha, approve_at))
+        if not approves:
+            continue
+
+        approve_at = max(item[3] for item in approves)
+        top_approves = [item for item in approves if item[3] == approve_at]
+        top_shas = {item[2] for item in top_approves}
+        if len(top_shas) != 1:
+            continue
+        approved_sha = next(iter(top_shas))
+        top_approve_ids = {item[0]["task_id"] for item in top_approves}
+        approved_ancestors = set()
+        for item in top_approves:
+            tid = item[0]["task_id"]
+            approved_ancestors.add(tid)
+            approved_ancestors |= ancestors[tid]
+
+        disqualified = False
+        for r, c in members:
+            tid = r["task_id"]
+            r_pr = pr_by_id[tid]
+            ttype = r["task_type"]
+            status = r["status"]
+            if ttype == "review":
+                if status in _ACTIVE_TASK_STATUSES and r_pr in (None, latest_pr):
+                    disqualified = True
+                    break
+                if r["verdict"] in _FAILED_VERDICTS or status in _ADVERSE_TASK_STATUSES:
+                    r_at = _terminal_result_at(r, require_posted=False)
+                    if r_at is None or r_at >= approve_at:
+                        disqualified = True
+                        break
+                elif status == "completed" and r_pr == latest_pr and tid not in top_approve_ids:
+                    r_at = _terminal_result_at(r, require_posted=False)
+                    if r_at is None or r_at >= approve_at:
+                        disqualified = True
+                        break
+            elif ttype == "implement":
+                if status in _ACTIVE_TASK_STATUSES:
+                    disqualified = True
+                    break
+                if status != "cancelled" and tid not in approved_ancestors:
+                    if r_pr in (None, latest_pr):
+                        disqualified = True
+                        break
+                    r_at = _terminal_result_at(r, require_posted=False)
+                    if r_at is None or r_at >= approve_at:
+                        disqualified = True
+                        break
+            elif ttype == "test":
+                if status == "failed" or r["verdict"] in _FAILED_VERDICTS:
+                    t_at = _terminal_result_at(r, require_posted=False)
+                    if t_at is None:
+                        disqualified = True
+                        break
+                    if t_at >= approve_at:
+                        # Failure-after-approval test exception applies ONLY to
+                        # the approved PR and matching pinned head (if present).
+                        if r_pr != latest_pr and not (r_pr is None and len(distinct_prs) == 1):
+                            disqualified = True
+                            break
+                        t_sha, t_sha_err = _checked_test_sha(c)
+                        if t_sha_err or (t_sha is not None and t_sha != approved_sha):
+                            disqualified = True
+                            break
+        if disqualified:
+            continue
+
+        # Also check external rows outside this root sharing (lineage_repo, latest_pr).
+        for ext_id in rows_by_pr.get(latest_pr, ()):
+            if ext_id in member_ids:
+                continue
+            ext_row, ext_ctx, ext_repo, ext_repo_err, _, ext_pr_err = row_meta[ext_id]
+            if ext_repo is not None and ext_repo != lineage_repo:
+                continue
+            if roots_by_id.get(ext_id) is None or ext_repo_err or ext_pr_err:
+                disqualified = True
+                break
+            ext_type = ext_row["task_type"]
+            ext_status = ext_row["status"]
+            if ext_type in ("implement", "review") and ext_status in _ACTIVE_TASK_STATUSES:
+                disqualified = True
+                break
+            if ext_type == "review" and (
+                    ext_row["verdict"] in _FAILED_VERDICTS or ext_status in _ADVERSE_TASK_STATUSES):
+                ext_at = _terminal_result_at(ext_row, require_posted=False)
+                if ext_at is None or ext_at >= approve_at:
+                    disqualified = True
+                    break
+            if ext_type == "implement" and ext_status == "completed":
+                ext_at = _terminal_result_at(ext_row, require_posted=False)
+                if ext_at is None or ext_at >= approve_at:
+                    disqualified = True
+                    break
+        if disqualified:
+            continue
+
+        candidates[root] = (lineage_repo, latest_pr, approved_sha, approve_at, distinct_prs)
+
+    return roots_by_id, candidates, superseded_by, tainted_roots, root_prs
+
+
+def _lineage_chain_roots(root, *, superseded_by):
+    """``root`` plus all superseding descendant roots reachable from it."""
+    if root is None:
+        return set()
+    seen = set()
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if node in seen:
+            continue
+        seen.add(node)
+        stack.extend(superseded_by.get(node, ()))
+    return seen
+
+
+def _lineage_prs(root, *, superseded_by, root_prs):
+    """All PR numbers across ``root`` and its superseding descendants."""
+    prs = set()
+    for node in _lineage_chain_roots(root, superseded_by=superseded_by):
+        prs.update(root_prs.get(node, ()))
+    return prs
+
+
+def _landing_checks(root, row, *, candidates, superseded_by, tainted_roots, target_repo):
+    """Leaf checks required for ``row``'s lineage to count as landed, else ``None``.
+
+    Each returned item is ``(repo, pr_number, approved_sha, approve_at, row_at, task_type)``.
+    Returns ``None`` whenever the lineage cannot qualify (unresolved or tainted
+    root/successor, cyclic supersession, missing result timestamp, no strictly
+    later pinned approve on the authoritative PR, or cross-repo mismatch).
+    """
+    if root is None or root in tainted_roots:
+        return None
+    if root not in superseded_by:
+        leaves = {root}
+    else:
+        active, finished, leaves = set(), set(), set()
+        stack = [(root, False)]
+        while stack:
+            node, leaving = stack.pop()
+            if leaving:
+                active.remove(node)
+                finished.add(node)
+                continue
+            if node in active or node in tainted_roots:
+                return None
+            if node in finished:
+                continue
+            active.add(node)
+            stack.append((node, True))
+            children = superseded_by.get(node)
+            if children:
+                stack.extend((child, False) for child in children)
+            else:
+                leaves.add(node)
+        if not leaves:
+            return None
+    row_at = _terminal_result_at(row, require_posted=False)
+    if row_at is None:
+        return None
+    required = []
+    for leaf in sorted(leaves):
+        cand = candidates.get(leaf)
+        if cand is None:
+            return None
+        leaf_repo, leaf_pr, approved_sha, approve_at, _ = cand
+        if target_repo and leaf_repo != target_repo:
+            return None
+        if row["task_type"] != "test":
+            if approve_at <= row_at:
+                return None
+        elif row_at >= approve_at and root != leaf:
+            return None
+        required.append((leaf_repo, leaf_pr, approved_sha, approve_at, row_at, row["task_type"]))
+    return required
+
+
+def _is_landed_with_metadata(checks, pr_states):
+    """True iff every required leaf PR is merged at the pinned head strictly after approval."""
+    if not checks or not pr_states:
+        return False
+    for leaf_repo, leaf_pr, approved_sha, approve_at, row_at, row_type in checks:
+        meta = _normalize_pr_metadata(pr_states.get((leaf_repo, leaf_pr)))
+        if meta["state"] != "merged":
+            return False
+        if meta["head_sha"] != approved_sha:
+            return False
+        merged_at = meta["merged_at"]
+        if merged_at is None or merged_at <= approve_at:
+            return False
+        if row_type == "test" and row_at >= approve_at:
+            if merged_at < row_at:
+                return False
+        elif merged_at <= row_at:
+            return False
+    return True
+
+
+def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
+                          work_intent=None, inherited_roots=(), pr_states=None):
+    """Fetch PR merge metadata for candidate landed lineages before entering the write lock.
+
+    Populates ``pr_states[(repo, pr_number)]`` using
+    :func:`agent_crew.github.pr_landing_metadata`. Must never be called inside a
+    write lock. Unknown/failed lookups stay ``state="unknown"`` so
+    :func:`_intent_lineage` fails closed.
+    """
+    if pr_states is None:
+        pr_states = {}
+    if not parsed or not any(
+        row["task_type"] == "review" and row["status"] == "completed" and row["verdict"] == "approve"
+        for row, *_ in parsed
+    ):
+        return pr_states
+    intents = []
+    for row in conn.execute('SELECT * FROM work_intents WHERE project=?', (project,)):
+        intent = dict(row)
+        try:
+            ids = json.loads(intent['task_ids'])
+        except (TypeError, ValueError):
+            return pr_states
+        if not isinstance(ids, list) or any(not isinstance(node, str) or not node for node in ids):
+            return pr_states
+        intent['task_ids'] = ids
+        intents.append(intent)
+    by_id = {row['task_id']: (row, ctx) for row, ctx, *_ in parsed}
+    roots_by_id, candidates, superseded_by, tainted_roots, root_prs = _build_landed_index(
+        by_id, parsed, intents=intents)
+    if not candidates:
+        return pr_states
+    op = context.get('external_operation_id')
+    admitted = next((item for item in intents if item['external_operation_id'] == op), None)
+    if work_intent is not None:
+        admitted = {**work_intent, 'task_ids': []}
+    linked, _ = _lineage_links(context)
+    if admitted is None and linked:
+        matches = [item for item in intents if set(item['task_ids']) & linked]
+        if len(matches) == 1:
+            admitted = matches[0]
+    bound = set(admitted['task_ids']) if admitted else set()
+    bound_roots = {roots_by_id.get(node) for node in bound}
+    if bound and (None in bound_roots or len(bound_roots) != 1):
+        return pr_states
+    target = ((admitted.get('target_repo') or admitted.get('repo'),
+               admitted.get('target_issue') or admitted.get('issue')) if admitted else
+              (context.get('repo'), context.get('issue', context.get('issue_number'))))
+    target_roots = set()
+    if all(target):
+        for intent in intents:
+            recorded_target = (intent.get('target_repo') or intent.get('repo'),
+                               intent.get('target_issue') or intent.get('issue'))
+            if recorded_target == target:
+                target_roots.update(roots_by_id.get(node) for node in intent['task_ids'])
+        target_roots.discard(None)
+    seeds = {node for node in linked if node != task_id} | bound_roots
+    resolved, error = _resolved_chain(parsed, seeds | set(inherited_roots))
+    if error:
+        return pr_states
+    resolved_ids = {row['task_id'] for row, _ in resolved}
+    resolved_roots = {roots_by_id.get(node) for node in resolved_ids} - {None}
+    needed = set()
+    for row, ctx, *_ in parsed:
+        same_target = bool(target[0] and target[1] and target == (
+            ctx.get('repo'), ctx.get('issue', ctx.get('issue_number'))))
+        same_pr = pr is not None and row['pr_number'] == pr
+        row_root = roots_by_id.get(row['task_id'])
+        in_target_roots = row_root in target_roots
+        in_bound = row['task_id'] in bound
+        if not (same_target or same_pr or in_target_roots or in_bound):
+            continue
+        row_pr, _ = _checked_row_pr(row, ctx)
+        chain_roots = _lineage_chain_roots(row_root, superseded_by=superseded_by)
+        bound_by_pr = pr is not None and (
+            same_pr or row_pr == pr
+            or pr in _lineage_prs(row_root, superseded_by=superseded_by, root_prs=root_prs))
+        if (bound_by_pr or in_bound or bool(chain_roots & bound_roots)
+                or row['task_id'] in resolved_ids or bool(chain_roots & resolved_roots)):
+            continue
+        if not (durable_cap_refusal(conn, row['task_id'])
+                or _legacy_lineage_end_refusal(conn, row, ctx)
+                or (row['task_type'] in ('review', 'test')
+                    and (row['verdict'] == 'request_changes' or row['status'] == 'failed'))):
+            continue
+        checks = _landing_checks(
+            row_root, row, candidates=candidates,
+            superseded_by=superseded_by, tainted_roots=tainted_roots,
+            target_repo=target[0])
+        if checks:
+            needed.update((item[0], item[1]) for item in checks)
+    for repo, pr_num in sorted(needed):
+        if (repo, pr_num) not in pr_states:
+            pr_states[(repo, pr_num)] = _lookup_pr_metadata(repo, pr_num)
+    return pr_states
+
+
 def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=None,
-                    admitted_receipt=None, verify_receipt=None, inherited_roots=()):
+                    admitted_receipt=None, verify_receipt=None, inherited_roots=(),
+                    pr_states=None):
     """Resolve the admitted operation's lineage before the cap gate runs (rev3 L1).
 
     Independence from a failed or exhausted correction is resolved from the
@@ -1178,6 +1890,14 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
     ids: a member whose receipt records no comparable scope is unknown, and
     unknown is never erased by another member's known keys. A subset or any
     overlap is the same lineage.
+
+    #1092: a same-target row whose lineage later landed (a strictly later
+    pinned ``approve`` review on its authoritative PR AND that PR is
+    ``"merged"`` at the exact approved ``head_sha`` after the failure in
+    ``pr_states``) does not count as a failed correction for an unbound new
+    root. ``pr_states`` is pre-fetched outside the write lock via
+    :func:`read_landed_pr_states`; unknown, unmerged, mismatched, or
+    ambiguous state fails closed (stays counted as failed).
     """
     by_id = {row['task_id']: (row, ctx) for row, ctx, *_ in parsed}
     intents = [dict(row) for row in conn.execute(
@@ -1221,26 +1941,54 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
             if recorded_target == target:
                 target_roots.update(_parsed_root(by_id, node) for node in intent['task_ids'])
         target_roots.discard(None)
-    failed = []
-    for row, ctx, *_ in parsed:
-        same_target = target[0] and target[1] and target == (
-            ctx.get('repo'), ctx.get('issue', ctx.get('issue_number')))
-        if not (same_target or (pr is not None and row['pr_number'] == pr)
-                or _parsed_root(by_id, row['task_id']) in target_roots
-                or row['task_id'] in bound):
-            continue
-        if (durable_cap_refusal(conn, row['task_id'])
-                or _legacy_lineage_end_refusal(conn, row, ctx)
-                or (row['task_type'] in ('review', 'test')
-                    and (row['verdict'] == 'request_changes' or row['status'] == 'failed'))):
-            failed.append(row['task_id'])
-    if not failed:
-        return context
     # Root self-markers are declarations, not stored edges (as in
     # _resolved_chain): a candidate naming itself as root resolves nothing.
     seeds = {node for node in _lineage_links(context)[0] if node != task_id}
     resolved, error = _resolved_chain(parsed, seeds | set(inherited_roots))
     resolved_ids = {row['task_id'] for row, _ in resolved}
+    has_approve = any(
+        r['task_type'] == 'review' and r['status'] == 'completed' and r['verdict'] == 'approve'
+        for r, *_ in parsed
+    )
+    landed_index = None
+    resolved_roots = None
+    failed = []
+    for row, ctx, *_ in parsed:
+        same_target = target[0] and target[1] and target == (
+            ctx.get('repo'), ctx.get('issue', ctx.get('issue_number')))
+        same_pr = pr is not None and row['pr_number'] == pr
+        in_bound = row['task_id'] in bound
+        if not (same_target or same_pr
+                or _parsed_root(by_id, row['task_id']) in target_roots
+                or in_bound):
+            continue
+        if (durable_cap_refusal(conn, row['task_id'])
+                or _legacy_lineage_end_refusal(conn, row, ctx)
+                or (row['task_type'] in ('review', 'test')
+                    and (row['verdict'] == 'request_changes' or row['status'] == 'failed'))):
+            if has_approve and pr_states and not error and not same_pr and not in_bound:
+                if landed_index is None:
+                    landed_index = _build_landed_index(by_id, parsed, intents=intents)
+                    resolved_roots = {landed_index[0].get(node) for node in resolved_ids} - {None}
+                roots_by_id, candidates, superseded_by, tainted_roots, root_prs = landed_index
+                row_root = roots_by_id.get(row['task_id'])
+                row_pr, _ = _checked_row_pr(row, ctx)
+                chain_roots = _lineage_chain_roots(row_root, superseded_by=superseded_by)
+                bound_by_pr = pr is not None and (
+                    row_pr == pr
+                    or pr in _lineage_prs(row_root, superseded_by=superseded_by, root_prs=root_prs))
+                if (not bound_by_pr and not (chain_roots & roots)
+                        and row['task_id'] not in resolved_ids
+                        and not (chain_roots & resolved_roots)):
+                    checks = _landing_checks(
+                        row_root, row, candidates=candidates,
+                        superseded_by=superseded_by, tainted_roots=tainted_roots,
+                        target_repo=target[0])
+                    if _is_landed_with_metadata(checks, pr_states):
+                        continue
+            failed.append(row['task_id'])
+    if not failed:
+        return context
     if not error and resolved_ids.intersection(failed):
         return context
 
