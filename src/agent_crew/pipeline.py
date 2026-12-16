@@ -47,6 +47,7 @@ from agent_crew.protocol import (
 from agent_crew.queue import (TaskQueue, PausedError, TaskAlreadyExistsError,
                               DuplicateReviewError, MalformedStoredRow, AdmissionRefused,
                               _CEA_SYSTEM_SUCCESSOR_PROVENANCE,
+                              inherited_successor_priority,
                               retry_on_sqlite_lock, risk_declaration)
 from agent_crew.tokenomics_shadow import shadow_recommendation_for_task_id
 from agent_crew import tokenomics_canary as _tokenomics_canary
@@ -1199,7 +1200,7 @@ def requeue_review_at_head(queue: TaskQueue, review_task_id: str, pr_number, hea
             description=f"Review PR #{pr_number} at {head[:12]} "
                         f"(re-dispatched: {review_task_id} reviewed an older head)",
             branch=base.get("branch") or "main",
-            priority=3,
+            priority=inherited_successor_priority(queue, predecessor),
             context=context,
             # s4j: a re-dispatched review is the same project as the review
             # it supersedes.
@@ -2511,6 +2512,8 @@ def auto_enqueue_fix(
                 task_type="implement",  # type: ignore[arg-type]
                 description="\n".join(parts),
                 branch=cascade_branch,
+                priority=inherited_successor_priority(
+                    queue, review_task, tasks_by_id=tasks_by_id),
                 context=fix_context,
                 project=_successor_project(queue, review_task, server_project),
             ), tasks_by_id, review_task, ingress="cascade.fix",
@@ -2902,6 +2905,7 @@ def auto_enqueue_review(
                             impl_ctx.get("lineage_root_task_id") or impl_task_id),
                     })
                     _carry_lineage_intent(retry_context, impl_task, "implementer")
+                    retry_ancestors = _ancestor_tasks_by_id(queue, impl_task)
                     retry_task = TaskRequest(
                         task_id=retry_id, task_type="implement",
                         description=(
@@ -2910,14 +2914,15 @@ def auto_enqueue_review(
                             f"Original task: {impl_task.description}"
                         ),
                         branch=impl_task.branch,
-                        priority=impl_task.priority + 1,
+                        priority=inherited_successor_priority(
+                            queue, impl_task, tasks_by_id=retry_ancestors),
                         context=retry_context,
                         project=_successor_project(queue, impl_task, server_project),
                     )
                     try:
                         _enqueue_with_inherited_risk(
                             queue, retry_task,
-                            _ancestor_tasks_by_id(queue, impl_task),
+                            retry_ancestors,
                             impl_task, ingress="retry.failed_task",
                             successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE,
                             coordinator_notify_fn=coordinator_notify_fn,
@@ -3100,11 +3105,14 @@ def auto_enqueue_review(
         # 같은 (impl parent, review, fix_round)에 대해 동일 id를 만들어 PK dedup으로 at-most-once.
         _round = prior_fix_round
         review_id = f"review-{impl_task_id}-r{_round}"
+        review_ancestors = _ancestor_tasks_by_id(queue, impl_task)
         review_req = TaskRequest(
             task_id=review_id,
             task_type="review",  # type: ignore[arg-type]
             description=compact_desc,
             branch=impl_task.branch,
+            priority=inherited_successor_priority(
+                queue, impl_task, tasks_by_id=review_ancestors),
             context=review_context,
             project=_successor_project(queue, impl_task, server_project),
         )
@@ -3119,7 +3127,7 @@ def auto_enqueue_review(
             return blocked
         try:
             _enqueue_with_inherited_risk(
-                queue, review_req, _ancestor_tasks_by_id(queue, impl_task),
+                queue, review_req, review_ancestors,
                 impl_task, ingress="cascade.review",
                 successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE,
                 coordinator_notify_fn=coordinator_notify_fn)
@@ -3323,6 +3331,8 @@ def auto_enqueue_test(
             task_type="test",  # type: ignore[arg-type]
             description=compact_desc,
             branch=cascade_branch,
+            priority=inherited_successor_priority(
+                queue, review_task, tasks_by_id=tasks_by_id),
             context=test_context,
             project=_successor_project(queue, review_task, server_project),
         )

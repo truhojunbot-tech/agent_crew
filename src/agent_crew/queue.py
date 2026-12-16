@@ -444,6 +444,140 @@ def _is_root_task(task: TaskRequest, ctx: dict, *,
                 and (ctx.get("prev_task_id") or _cea_lineage_parent_from_ctx(ctx)))
 
 
+_LINEAGE_PRIORITY_PARENT_KEYS = (
+    "prev_task_id",
+    "retry_of",
+    "original_task_id",
+    "fallback_of",
+    "fallback_from_task_id",
+    "superseded_review",
+    "auto_rebase_of",
+)
+_DEFAULT_SUCCESSOR_PRIORITY = 3
+_LINEAGE_PRIORITY_MAX_DEPTH = 64
+
+
+def _valid_priority(value: object) -> Optional[int]:
+    if type(value) is int and 1 <= value <= 5:
+        return value
+    return None
+
+
+def _next_lineage_parent_id(task: TaskRequest) -> str:
+    ctx = task.context if isinstance(task.context, dict) else {}
+    for key in _LINEAGE_PRIORITY_PARENT_KEYS:
+        candidate = ctx.get(key)
+        if isinstance(candidate, str):
+            candidate = candidate.strip()
+            if candidate and candidate != task.task_id:
+                return candidate
+    return ""
+
+
+def inherited_successor_priority(
+    queue: object,
+    parent: Optional[TaskRequest] = None,
+    *,
+    parent_task_id: str = "",
+    tasks_by_id: Optional[dict] = None,
+    conn: object = None,
+    default: int = _DEFAULT_SUCCESSOR_PRIORITY,
+) -> int:
+    """Compute ``min(parent.priority, lineage_root.priority)`` for a successor (#1243).
+
+    Walks stored parent links back to the lineage root without trusting
+    unverified ``lineage_root_task_id`` hints. When the parent row cannot be
+    read, logs a warning and falls back to ``default``; never raises in a
+    cascade.
+    """
+    cache = tasks_by_id if isinstance(tasks_by_id, dict) else {}
+
+    def _load(task_id: str) -> Optional[TaskRequest]:
+        if task_id in cache:
+            return cache[task_id]
+        if conn is not None and hasattr(queue, "_task_rows") and hasattr(queue, "_task_from_row"):
+            row = queue._task_rows(conn, "WHERE task_id = ?", (task_id,)).fetchone()
+            return queue._task_from_row(row) if row is not None else None
+        if queue is None or not hasattr(queue, "get_task"):
+            return None
+        try:
+            return queue.get_task(task_id, compact=True)
+        except TypeError:
+            return queue.get_task(task_id)
+
+    resolved_parent = parent
+    if resolved_parent is None:
+        lookup_id = str(parent_task_id or "").strip()
+        if not lookup_id:
+            logger.warning(
+                "inherited_successor_priority: no parent row or parent_task_id; "
+                "falling back to default priority %d",
+                default,
+            )
+            return default
+        try:
+            resolved_parent = _load(lookup_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "inherited_successor_priority: failed to read parent %r (%s); "
+                "falling back to default priority %d",
+                lookup_id, exc, default,
+            )
+            return default
+        if resolved_parent is None:
+            logger.warning(
+                "inherited_successor_priority: parent row %r not found; "
+                "falling back to default priority %d",
+                lookup_id, default,
+            )
+            return default
+
+    parent_priority = _valid_priority(getattr(resolved_parent, "priority", None))
+    if parent_priority is None:
+        logger.warning(
+            "inherited_successor_priority: invalid priority %r on parent %r; "
+            "falling back to default priority %d",
+            getattr(resolved_parent, "priority", None),
+            getattr(resolved_parent, "task_id", ""),
+            default,
+        )
+        return default
+
+    current = resolved_parent
+    root = resolved_parent
+    seen = {resolved_parent.task_id}
+    for _ in range(_LINEAGE_PRIORITY_MAX_DEPTH):
+        next_id = _next_lineage_parent_id(current)
+        if not next_id or next_id in seen:
+            break
+        try:
+            ancestor = _load(next_id)
+        except Exception as exc:  # noqa: BLE001
+            root_prio = _valid_priority(getattr(root, "priority", None)) or parent_priority
+            logger.warning(
+                "inherited_successor_priority: failed to read ancestor %r for %r (%s); "
+                "using resolved priority %d",
+                next_id, resolved_parent.task_id, exc, min(parent_priority, root_prio),
+            )
+            break
+        if ancestor is None:
+            root_prio = _valid_priority(getattr(root, "priority", None)) or parent_priority
+            logger.warning(
+                "inherited_successor_priority: ancestor %r for %r not found; "
+                "using resolved priority %d",
+                next_id, resolved_parent.task_id, min(parent_priority, root_prio),
+            )
+            break
+        seen.add(ancestor.task_id)
+        current = ancestor
+        root = ancestor
+
+    root_priority = _valid_priority(getattr(root, "priority", None))
+    if root_priority is None:
+        return parent_priority
+    return min(parent_priority, root_priority)
+
+
 def _cea_scope_anchors(task: TaskRequest, ctx: dict, repo: str) -> tuple[str, ...]:
     """``target.scope_anchors`` — derived, in this order, from what the task carries.
 
@@ -4013,7 +4147,8 @@ class TaskQueue:
                 successor = TaskRequest(
                     task_id=successor_id, task_type=task.task_type,
                     description=task.description, branch=task.branch,
-                    priority=task.priority, context=successor_context,
+                    priority=inherited_successor_priority(self, task),
+                    context=successor_context,
                     project=task.project, pr_number=task.pr_number)
                 approved: bool | None = None
                 enqueued = False
@@ -11010,7 +11145,9 @@ class TaskQueue:
             proposed = TaskRequest(
                 task_id=fix_task_id(review_task.task_id, fix_round),
                 task_type="implement", description="Canary cap held fix",
-                branch=review_task.branch, context=context,
+                branch=review_task.branch,
+                priority=inherited_successor_priority(self, review_task, conn=conn),
+                context=context,
                 project=review_task.project or self.declared_project or "",
             )
             if conn.execute("SELECT 1 FROM tasks WHERE task_id=?",

@@ -294,11 +294,14 @@ def enqueue_review(queue, task_desc: str, branch: str, prev_task_id: str, contex
     if existing:
         return existing
 
+    from agent_crew.queue import DuplicateReviewError, inherited_successor_priority
+
     req = TaskRequest(
         task_id=f"review-{uuid.uuid4().hex[:8]}",
         task_type="review",
         description=task_desc,
         branch=branch,
+        priority=inherited_successor_priority(queue, parent_task_id=prev_task_id),
         context={**_REVIEW_CONTEXT, "prev_task_id": prev_task_id, **context},
         pr_number=normalize_pr_number(context.get("pr_number")),
         project=_adapter_project(queue, project),
@@ -314,7 +317,6 @@ def enqueue_review(queue, task_desc: str, branch: str, prev_task_id: str, contex
             if exc.code == 422:
                 _raise_http_admission_error(exc, "review")
             raise
-    from agent_crew.queue import DuplicateReviewError
     try:
         return queue.enqueue(req, ingress="loop.review")
     except DuplicateReviewError as exc:
@@ -333,12 +335,17 @@ def enqueue_test(queue, task_desc: str, branch: str, prev_task_id: str = "", con
     if existing:
         return existing
 
+    from agent_crew.queue import DuplicateReviewError, inherited_successor_priority
+
     merged_context = {"prev_task_id": prev_task_id, **context} if prev_task_id else context
+    effective_prev = prev_task_id or str(merged_context.get("prev_task_id") or "").strip()
     req = TaskRequest(
         task_id=f"test-{uuid.uuid4().hex[:8]}",
         task_type="test",
         description=task_desc,
         branch=branch,
+        priority=(inherited_successor_priority(queue, parent_task_id=effective_prev)
+                  if effective_prev else 3),
         context=merged_context,
         pr_number=normalize_pr_number(merged_context.get("pr_number")),
         project=_adapter_project(queue, project),
@@ -354,7 +361,6 @@ def enqueue_test(queue, task_desc: str, branch: str, prev_task_id: str = "", con
             if exc.code == 422:
                 _raise_http_admission_error(exc, "test")
             raise
-    from agent_crew.queue import DuplicateReviewError
     try:
         return queue.enqueue(req, ingress="loop.test")
     except DuplicateReviewError as exc:
