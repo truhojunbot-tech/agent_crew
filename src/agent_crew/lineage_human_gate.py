@@ -1104,7 +1104,7 @@ def _legacy_lineage_end_refusal(conn, row, context):
 #: ``commit:<sha>`` / ``config:fix_round.N`` distinguish review rounds of one
 #: PR, ``task://<id>`` is the fallback for a task that declared no target at
 #: all. None of them is evidence that two operations work on different things.
-_NON_SCOPE_ANCHOR_PREFIXES = ("commit:", "config:", "task:")
+_NON_SCOPE_ANCHOR_PREFIXES = ("commit:", "config:", "task:", "advisory:")
 
 
 def _receipt_scope(receipt, verify_receipt):

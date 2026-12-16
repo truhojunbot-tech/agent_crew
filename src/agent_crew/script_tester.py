@@ -1407,6 +1407,53 @@ def validate_receipt(record, expected: Mapping) -> str:
     return ""
 
 
+_SHA_RE = re.compile(r"\A[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?\Z")
+
+
+def verify_script_test_pass_record(record: object, expected_head_sha: object) -> tuple[bool, str]:
+    """Verify a persisted ``script_test`` PASS record and its sealed receipt for ``expected_head_sha``.
+
+    Used by #1268 before scheduling the added Gemini 4 test pass so a completed
+    test without verified script PASS evidence on the pinned head is skipped.
+    Returns ``(True, "")`` on verified pass, else ``(False, reason)``.
+    """
+    if not isinstance(record, Mapping):
+        return False, "script_evidence_missing"
+    expected = str(expected_head_sha or "").strip().lower()
+    if not _SHA_RE.fullmatch(expected):
+        return False, "script_head_missing"
+    rec_head = str(record.get("head_sha") or "").strip().lower()
+    if not _SHA_RE.fullmatch(rec_head):
+        return False, "script_head_missing"
+    if rec_head != expected:
+        return False, "script_head_mismatch"
+    if record.get("outcome") != PASSED:
+        return False, "script_not_passed"
+    receipt = record.get("receipt")
+    if not isinstance(receipt, dict):
+        return False, "script_receipt_missing"
+    payload = {k: v for k, v in receipt.items() if k != "digest"}
+    if receipt.get("version") != 1 or receipt.get("digest") != _receipt_digest(payload):
+        return False, "script_receipt_corrupt"
+    receipt_head = str(receipt.get("head_sha") or "").strip().lower()
+    if receipt_head != expected:
+        return False, "script_head_mismatch"
+    for key in ("base_sha", "tree_hash", "suite_command", "env_fingerprint"):
+        val = receipt.get(key)
+        if not isinstance(val, str) or not val.strip():
+            return False, "script_receipt_corrupt"
+    counts = receipt.get("counts")
+    if (not isinstance(counts, dict)
+            or any(type(counts.get(k)) is not int or counts[k] < 0
+                   for k in ("passed", "failed", "new_failures"))):
+        return False, "script_receipt_corrupt"
+    if counts["new_failures"]:
+        return False, "script_new_failures"
+    if receipt.get("outcome") != PASSED:
+        return False, "script_not_passed"
+    return True, ""
+
+
 def expected_receipt(repo: str, base_sha: str, head_sha: str, state: Mapping) -> dict:
     """Reconstruct current inputs without running a suite."""
     with Checkout(repo, base_sha, head_sha) as checkout:

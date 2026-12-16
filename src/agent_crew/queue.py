@@ -57,6 +57,16 @@ _NOT_GEMINI_ADVISORY_SQL = (
     "COALESCE(CASE WHEN json_valid(context) "
     "THEN json_extract(context, '$.gemini_advisory') END, 0) != 1"
 )
+_ADVISORY_LAST_ORDER_SQL = (
+    "CASE WHEN COALESCE(CASE WHEN json_valid(context) "
+    "THEN json_extract(context, '$.gemini_advisory') END, 0) = 1 THEN 1 ELSE 0 END"
+)
+_UNTRUSTED_ADVISORY_KEYS = (
+    GEMINI_ADVISORY_CONTEXT_KEY,
+    "advisory_only",
+    "advisory_kind",
+    "advisory_gemini_model",
+)
 from agent_crew.telemetry import TaskTelemetry, TaskTelemetryAdapter, default_telemetry_adapter
 from agent_crew.tokenomics_canary import SUPPRESSED_REASON as _CANARY_SUPPRESSED_REASON
 from agent_crew.tokenomics_shadow import shadow_recommendation, shadow_recommendation_for_task_id
@@ -529,17 +539,28 @@ def _cea_artifact_anchors(task: TaskRequest, ctx: dict,
     find its completed lineage. Prefer the dispatch/review pin, then the head
     expected by the stale-review guard. An automated fix round distinguishes
     unpinned review successors until a commit is available.
+
+    #1268: trusted server-stamped Gemini advisory review/test passes carry a
+    distinct ``advisory:gemini.<task_type>`` anchor so they do not collide with
+    the primary review/script-test intent under CEA enforce mode while still
+    retaining replay protection for both primary and advisory intents.
     """
-    if (task.task_type or "").strip().lower() not in ("review", "test"):
+    task_type = (task.task_type or "").strip().lower()
+    if task_type not in ("review", "test"):
         return anchors
+    extra: list[str] = []
     for key in ("reviewed_sha", "expected_head_sha"):
         sha = ctx.get(key)
         if isinstance(sha, str) and _CEA_COMMIT_RE.fullmatch(sha.strip()):
-            return anchors + (f"commit:{sha.strip().lower()}",)
-    round_number = ctx.get("fix_round")
-    if isinstance(round_number, int) and not isinstance(round_number, bool) and round_number > 0:
-        return anchors + (f"config:fix_round.{round_number}",)
-    return anchors
+            extra.append(f"commit:{sha.strip().lower()}")
+            break
+    else:
+        round_number = ctx.get("fix_round")
+        if isinstance(round_number, int) and not isinstance(round_number, bool) and round_number > 0:
+            extra.append(f"config:fix_round.{round_number}")
+    if is_gemini_advisory_context(ctx):
+        extra.append(f"advisory:gemini.{task_type}")
+    return anchors + tuple(extra)
 
 
 def _with_project(task: TaskRequest, project: str) -> TaskRequest:
@@ -1409,6 +1430,15 @@ CREATE TABLE IF NOT EXISTS work_intents (
     escalated_at REAL
 )
 """
+_DDL_REVIEW_AGREEMENT_OUTBOX = """
+CREATE TABLE IF NOT EXISTS review_agreement_outbox (
+    event_key   TEXT PRIMARY KEY,
+    payload     TEXT NOT NULL,
+    created_at  REAL NOT NULL,
+    updated_at  REAL NOT NULL,
+    flushed_at  REAL
+)
+"""
 _DDL_MIGRATE_EXTERNAL_OP_ADMITTED = "ALTER TABLE external_op ADD COLUMN admitted_epoch INTEGER"
 _DDL_MIGRATE_WORK_INTENT_TARGET = (
     "ALTER TABLE work_intents ADD COLUMN target_repo TEXT",
@@ -1713,6 +1743,7 @@ class TaskQueue:
         conn.execute(_DDL_CASCADE_OUTBOX)
         conn.execute(_DDL_EXTERNAL_OP)
         conn.execute(_DDL_WORK_INTENTS)
+        conn.execute(_DDL_REVIEW_AGREEMENT_OUTBOX)
         for _stmt in _DDL_MIGRATE_WORK_INTENT_TARGET:
             try:
                 conn.execute(_stmt)
@@ -2878,6 +2909,10 @@ class TaskQueue:
         """
         context = self._enqueue_context(task)
         if successor_provenance is _CEA_SYSTEM_SUCCESSOR_PROVENANCE:
+            if (GEMINI_ADVISORY_CONTEXT_KEY in context
+                    and task.task_type not in GEMINI_ADVISORY_TASK_TYPES):
+                for key in _UNTRUSTED_ADVISORY_KEYS:
+                    context.pop(key, None)
             if "risk_tier" in context and (
                     type(context["risk_tier"]) is not int
                     or not 0 <= context["risk_tier"] <= 3):
@@ -2893,8 +2928,9 @@ class TaskQueue:
             return context
 
         dropped = [key for key in _CEA_LINEAGE_PARENT_KEYS if key in context]
-        if GEMINI_ADVISORY_CONTEXT_KEY in context:
-            dropped.append(GEMINI_ADVISORY_CONTEXT_KEY)
+        for key in _UNTRUSTED_ADVISORY_KEYS:
+            if key in context:
+                dropped.append(key)
         for key in dropped:
             context.pop(key, None)
         if dropped:
@@ -6333,6 +6369,9 @@ class TaskQueue:
         that does not hold the reviewer role claim exactly the reviews bound to
         it for independence (``independent_review_binding``), and nothing else.
         """
+        from agent_crew.pool_signal import gemini_added_passes_enabled as _advisory_passes_enabled
+        _advisory_enabled = _advisory_passes_enabled(db_path=self._db_path)
+        _advisory_gate_sql = "" if _advisory_enabled else f" AND {_NOT_GEMINI_ADVISORY_SQL}"
         _gemini_advisory_sql = ""
         _gemini_skip_stage2 = False
         if agent and gemini_athena_only_refusal(self.queue_project, agent):
@@ -6354,6 +6393,8 @@ class TaskQueue:
                     return None
                 override_task_type = "implement"
             elif requested_type in GEMINI_ADVISORY_TASK_TYPES:
+                if not _advisory_enabled:
+                    return None
                 override_task_type = requested_type
                 _gemini_advisory_sql = (
                     " AND CASE WHEN json_valid(context) "
@@ -6363,18 +6404,22 @@ class TaskQueue:
             elif requested_type is None:
                 # Bare pull without role/override_task_type: implementers always
                 # come first (#1268); advisory review/test passes follow.
-                if can_implement:
+                if can_implement and _advisory_enabled:
                     _gemini_advisory_sql = (
                         " AND (task_type = 'implement' OR (task_type IN ('review', 'test')"
                         " AND CASE WHEN json_valid(context) "
                         "THEN json_extract(context, '$.gemini_advisory') END = 1))"
                     )
-                else:
+                elif can_implement:
+                    _gemini_advisory_sql = " AND task_type = 'implement'"
+                elif _advisory_enabled:
                     _gemini_advisory_sql = (
                         " AND task_type IN ('review', 'test')"
                         " AND CASE WHEN json_valid(context) "
                         "THEN json_extract(context, '$.gemini_advisory') END = 1"
                     )
+                else:
+                    return None
                 _gemini_skip_stage2 = True
             else:
                 logger.warning("dequeue: %s refused — %s", agent, GEMINI_ATHENA_ONLY)
@@ -6411,8 +6456,7 @@ class TaskQueue:
                     tid for tid, impl in conn.execute(
                         "SELECT task_id, json_extract(context, '$.implementer_agent') FROM tasks"
                         " WHERE status = 'pending' AND task_type = 'review'"
-                        " AND json_extract(context, '$.implementer_agent') IS NOT NULL"
-                        f" AND {_NOT_GEMINI_ADVISORY_SQL}")
+                        " AND json_extract(context, '$.implementer_agent') IS NOT NULL")
                     if isinstance(impl, str) and impl and provider_family(impl) == family)
             skipped = sorted(skipped)
             skip_sql = f" AND task_id NOT IN ({','.join('?' for _ in skipped)})" if skipped else ""
@@ -6457,16 +6501,17 @@ class TaskQueue:
                     return None
             if row is None and agent and not (role_bound and bound_type is None):
                 order_sql = (
-                    "CASE WHEN task_type = 'implement' THEN 0 ELSE 1 END, "
-                    "priority ASC, created_at ASC"
-                    if _gemini_advisory_sql else "priority ASC, created_at ASC"
+                    f"CASE WHEN task_type = 'implement' THEN 0 ELSE 1 END, "
+                    f"{_ADVISORY_LAST_ORDER_SQL}, priority ASC, created_at ASC"
+                    if is_gemini_family(agent)
+                    else f"{_ADVISORY_LAST_ORDER_SQL}, priority ASC, created_at ASC"
                 )
                 row = conn.execute(
                     f"""
                     SELECT * FROM tasks
                     WHERE status = 'pending'
                       AND json_extract(context, '$.agent_override') = ?
-                      {bound_sql} {_gemini_advisory_sql} {_defer_sql} {skip_sql}
+                      {bound_sql} {_gemini_advisory_sql} {_advisory_gate_sql} {_defer_sql} {skip_sql}
                     ORDER BY {order_sql}
                     LIMIT 1
                     """,
@@ -6497,8 +6542,8 @@ class TaskQueue:
                             json_extract(context, '$.agent_override') IS NULL
                             OR json_extract(context, '$.agent_override') = ?
                           )
-                          {_defer_sql} {skip_sql}
-                        ORDER BY priority ASC, created_at ASC
+                          {_advisory_gate_sql} {_defer_sql} {skip_sql}
+                        ORDER BY {_ADVISORY_LAST_ORDER_SQL}, priority ASC, created_at ASC
                         LIMIT 1
                         """,
                         (task_type_filter, agent, *skipped),
@@ -6508,8 +6553,8 @@ class TaskQueue:
                         f"""
                         SELECT * FROM tasks
                         WHERE status = 'pending' AND task_type = ?
-                          {_defer_sql} {skip_sql}
-                        ORDER BY priority ASC, created_at ASC
+                          {_advisory_gate_sql} {_defer_sql} {skip_sql}
+                        ORDER BY {_ADVISORY_LAST_ORDER_SQL}, priority ASC, created_at ASC
                         LIMIT 1
                         """,
                         (task_type_filter, *skipped),
@@ -6520,8 +6565,8 @@ class TaskQueue:
                     f"""
                     SELECT * FROM tasks
                     WHERE status = 'pending'
-                      {_defer_sql} {skip_sql}
-                    ORDER BY priority ASC, created_at ASC
+                      {_advisory_gate_sql} {_defer_sql} {skip_sql}
+                    ORDER BY {_ADVISORY_LAST_ORDER_SQL}, priority ASC, created_at ASC
                     LIMIT 1
                     """,
                     skipped,
@@ -10700,6 +10745,86 @@ class TaskQueue:
                 "SELECT * FROM task_attribution WHERE task_id = ?", (task_id,)
             ).fetchone()
             return dict(row) if row else None
+        finally:
+            conn.close()
+
+    def record_review_agreement_event(self, event_key: str, payload: dict) -> None:
+        """Persist an idempotent #1268 review-agreement outbox event in SQLite."""
+        now = time.time()
+        encoded = json.dumps(payload, sort_keys=True)
+        conn = self._connect()
+        try:
+            conn.execute(
+                """
+                INSERT INTO review_agreement_outbox (event_key, payload, created_at, updated_at, flushed_at)
+                VALUES (?, ?, ?, ?, NULL)
+                ON CONFLICT(event_key) DO UPDATE SET
+                    payload = excluded.payload,
+                    updated_at = excluded.updated_at,
+                    flushed_at = CASE
+                        WHEN review_agreement_outbox.payload = excluded.payload
+                        THEN review_agreement_outbox.flushed_at
+                        ELSE NULL
+                    END
+                """,
+                (event_key, encoded, now, now),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def pending_review_agreement_events(self, limit: int = 100) -> list[tuple[str, dict]]:
+        """Return unflushed ``(event_key, payload)`` pairs from the agreement outbox."""
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT event_key, payload FROM review_agreement_outbox "
+                "WHERE flushed_at IS NULL ORDER BY created_at ASC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+            out: list[tuple[str, dict]] = []
+            for row in rows:
+                try:
+                    obj = json.loads(row["payload"])
+                except ValueError:
+                    continue
+                if isinstance(obj, dict):
+                    out.append((row["event_key"], obj))
+            return out
+        finally:
+            conn.close()
+
+    def has_gemini_advisory_review(self, pr_number: object, head_sha: str = "") -> bool:
+        """True iff a #1268 advisory Gemini review task exists for this PR/head."""
+        pr = _normalize_pr_number(pr_number)
+        if pr is None:
+            return False
+        sha = str(head_sha or "").strip().lower()
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT context FROM tasks WHERE task_type = 'review' "
+                "AND (pr_number = ? OR json_extract(context, '$.pr_number') = ?) "
+                "AND CASE WHEN json_valid(context) "
+                "THEN json_extract(context, '$.gemini_advisory') END = 1",
+                (pr, pr),
+            ).fetchall()
+            if not rows:
+                return False
+            if not sha:
+                return True
+            for row in rows:
+                try:
+                    ctx = json.loads(row["context"] or "{}")
+                except ValueError:
+                    continue
+                row_sha = str(
+                    ctx.get("reviewed_sha") or ctx.get("expected_head_sha")
+                    or ctx.get("head_sha") or ""
+                ).strip().lower()
+                if not row_sha or row_sha == sha:
+                    return True
+            return False
         finally:
             conn.close()
 

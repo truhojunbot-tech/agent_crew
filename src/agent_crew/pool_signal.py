@@ -26,6 +26,7 @@ import json
 import logging
 import math
 import os
+import re
 import tempfile
 import threading
 import time
@@ -407,23 +408,119 @@ def match_pool_grant(grants: list, *, project: object, pool: str, task_id: str,
 # low (< 0.15) reading fails closed (skip — do not queue).
 
 GEMINI_ADDED_PASSES_ENV = "AGENT_CREW_GEMINI_ADDED_PASSES"
+GEMINI_ADDED_PASSES_STATE_KEY = "gemini_added_passes"
+GEMINI_4_TEST_MODEL_ENV = "AGENT_CREW_GEMINI_4_TEST_MODEL"
+GEMINI_4_TEST_MODEL_STATE_KEY = "gemini_4_test_model"
 GEMINI_POOL_MIN_REMAINING_FRACTION = 0.15
 GEMINI_SIGNAL_FRESHNESS_SECONDS = 15 * 60.0
 GEMINI_SKIP_POOL_LOW = "pool_low"
 GEMINI_SKIP_SIGNAL_MISSING = "signal_missing"
 GEMINI_SKIP_SIGNAL_STALE = "signal_stale"
 
+_TRUTHY_FLAG_VALUES = frozenset({"1", "true", "yes", "on"})
+_GEMINI_4_MODEL_RE = re.compile(r"^gemini[\s_-]*4(?:$|[^0-9])", re.IGNORECASE)
 
-def gemini_added_passes_enabled() -> bool:
-    """Read ``AGENT_CREW_GEMINI_ADDED_PASSES`` at call time (#1268).
 
-    ``0`` (or ``false``/``no``/``off``) disables both added Gemini passes with
-    no server restart. Unset / empty defaults to enabled.
+def resolve_state_path(*, state_path: Optional[str] = None,
+                       db_path: Optional[str] = None) -> Optional[str]:
+    """Resolve the per-project ``state.json`` path from explicit path, DB path, or env."""
+    if state_path and str(state_path).strip():
+        return os.path.expanduser(str(state_path).strip())
+    if db_path and str(db_path).strip() and str(db_path).strip() != ":memory:":
+        abs_db = os.path.abspath(os.path.expanduser(str(db_path).strip()))
+        parent = abs_db if os.path.isdir(abs_db) else os.path.dirname(abs_db)
+        return os.path.join(parent, "state.json")
+    env_state = (os.getenv("AGENT_CREW_STATE") or "").strip()
+    if env_state:
+        return os.path.expanduser(env_state)
+    return None
+
+
+def _parse_strict_bool_flag(value: object) -> bool:
+    """Fail-closed boolean flag parser: only explicit truthy values enable."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in _TRUTHY_FLAG_VALUES
+    return False
+
+
+def _read_state_json(path: Optional[str]) -> tuple[Optional[dict], bool]:
+    """Read ``state.json`` live from disk.
+
+    Returns ``(dict_or_none, unreadable)``. A missing file returns ``(None, False)``;
+    a present but corrupt/unreadable file returns ``(None, True)`` so callers fail closed.
     """
-    raw = (os.getenv(GEMINI_ADDED_PASSES_ENV) or "").strip().lower()
-    if not raw:
-        return True
-    return raw not in ("0", "false", "no", "off")
+    if not path:
+        return None, False
+    if not os.path.exists(path):
+        return None, False
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError) as exc:
+        logger.warning("pool_signal: unreadable state file %s: %s", path, exc)
+        return None, True
+    if not isinstance(data, dict):
+        logger.warning("pool_signal: non-object state file %s", path)
+        return None, True
+    return data, False
+
+
+def gemini_added_passes_enabled(*, state_path: Optional[str] = None,
+                                db_path: Optional[str] = None) -> bool:
+    """Live feature gate for #1268 added Gemini review/test passes.
+
+    Default OFF until served canary approval (fail closed on unset, empty,
+    invalid, or unreadable config).
+
+    Live configuration source: ``state.json`` key ``gemini_added_passes`` is
+    re-read from disk on every call and takes precedence over the process
+    environment, so both rollout and rollback take effect in one running server
+    without a restart. When ``state.json`` does not set that key, falls back to
+    ``AGENT_CREW_GEMINI_ADDED_PASSES`` (strict truthy values ``1/true/yes/on``).
+    """
+    resolved = resolve_state_path(state_path=state_path, db_path=db_path)
+    state, unreadable = _read_state_json(resolved)
+    if unreadable:
+        return False
+    if state is not None and GEMINI_ADDED_PASSES_STATE_KEY in state:
+        return _parse_strict_bool_flag(state[GEMINI_ADDED_PASSES_STATE_KEY])
+    return _parse_strict_bool_flag(os.getenv(GEMINI_ADDED_PASSES_ENV))
+
+
+def is_eligible_gemini_4_model(model: object) -> bool:
+    """True iff ``model`` names an eligible Gemini 4 model (never Gemini 3.x)."""
+    if not isinstance(model, str):
+        return False
+    text = model.strip()
+    return bool(text and _GEMINI_4_MODEL_RE.match(text))
+
+
+def resolve_gemini_4_test_model(*, state_path: Optional[str] = None,
+                                db_path: Optional[str] = None) -> Optional[str]:
+    """Resolve an eligible Gemini 4 model for the added Gemini 4 test pass (#1268).
+
+    Precedence:
+    1. Live ``state.json`` key ``gemini_4_test_model`` (fail closed if present & ineligible).
+    2. ``AGENT_CREW_GEMINI_4_TEST_MODEL`` (fail closed if set & ineligible).
+    3. ``AGENT_CREW_GEMINI_MODEL`` if it names an eligible Gemini 4 model.
+    4. Otherwise ``None`` (never falls back to the Gemini 3.8 Flash default).
+    """
+    resolved = resolve_state_path(state_path=state_path, db_path=db_path)
+    state, unreadable = _read_state_json(resolved)
+    if unreadable:
+        return None
+    if state is not None and GEMINI_4_TEST_MODEL_STATE_KEY in state:
+        candidate = state[GEMINI_4_TEST_MODEL_STATE_KEY]
+        return candidate.strip() if is_eligible_gemini_4_model(candidate) else None
+    env_dedicated = (os.getenv(GEMINI_4_TEST_MODEL_ENV) or "").strip()
+    if env_dedicated:
+        return env_dedicated if is_eligible_gemini_4_model(env_dedicated) else None
+    env_general = (os.getenv("AGENT_CREW_GEMINI_MODEL") or "").strip()
+    if env_general and is_eligible_gemini_4_model(env_general):
+        return env_general
+    return None
 
 
 def _extract_gemini_remaining_fraction(data: object) -> Optional[float]:
