@@ -3304,6 +3304,8 @@ def _run_loop(task: str, db: str, project: str, allow_cross_project: bool, base:
             retry_context = {**_CM, **run_branch_context, **risk_context, **issue_context,
                              **artifact_context, **repo_context,
                              "feedback": feedback,
+                             "prev_task_id": review_id,
+                             "lineage_root_task_id": lineage_root_id,
                              "sync_landed_bases": retry_bases}
             if implementer:
                 retry_context["agent_override"] = implementer
@@ -3725,6 +3727,11 @@ def discuss(topic: str, agents: str, perspectives: str, rounds: int, risk_tier: 
         max_iter = DEFAULT_MAX_ITER
         impl_id = enqueue_implement(queue, topic, branch,
                                     context={"risk_tier": risk_tier}, port=_run_port)
+        lineage_root_id = impl_id
+        try:
+            lineage_root_id = queue.get_task_context(impl_id).get("lineage_root_task_id") or impl_id
+        except (AttributeError, KeyError):
+            pass
         click.echo(f"Code-review loop started: {impl_id}")
 
         for iteration in range(1, max_iter + 1):
@@ -3781,10 +3788,31 @@ def discuss(topic: str, agents: str, perspectives: str, rounds: int, risk_tier: 
                 )
                 return
 
-            feedback = build_feedback(review_result)
-            impl_id = enqueue_implement(queue, topic, branch,
-                                        context={"feedback": feedback, "risk_tier": risk_tier},
-                                        port=_run_port)
+            if not hasattr(queue, "list_tasks"):
+                feedback = build_feedback(review_result)
+                impl_id = enqueue_implement(
+                    queue, topic, branch,
+                    context={"feedback": feedback, "risk_tier": risk_tier,
+                             "prev_task_id": review_id,
+                             "lineage_root_task_id": lineage_root_id},
+                    port=_run_port)
+                continue
+            _discuss_impl_agent = (
+                effective_role_mapping(project_state, project=project)[0].get("implementer", "")
+                if project_state else ""
+            )
+            fixes = _await_review_fix(
+                queue, review_id,
+                repo=post_to_repo or "",
+                repo_cwd=_discuss_worktrees.get(_discuss_impl_agent, "") if _discuss_worktrees else "",
+                timeout=min(wait_timeout, 60),
+            )
+            if len(fixes) != 1:
+                click.echo(
+                    f"Expected one actionable fix for {review_id}; found {len(fixes)}. Stopping."
+                )
+                return
+            impl_id = fixes[0].task_id
 
         click.echo(f"Max iterations ({max_iter}) reached without approval.")
 

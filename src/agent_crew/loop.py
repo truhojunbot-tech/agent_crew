@@ -112,14 +112,27 @@ def _adapter_project(queue, project: str = "") -> str:
 
 
 def enqueue_implement(queue, task_desc: str, branch: str, context: dict = {}, port: int = 0,
-                      project: str = "") -> str:
+                      project: str = "", priority: int | None = None) -> str:
+    from agent_crew.queue import has_lineage_link, inherited_successor_priority
+
+    merged_context = {**_TDD_CONTEXT, **(context or {})}
+    resolved_project = _adapter_project(queue, project)
+    if priority is not None:
+        resolved_priority = priority
+    elif has_lineage_link(merged_context):
+        resolved_priority = inherited_successor_priority(
+            queue, context=merged_context, project=resolved_project,
+        )
+    else:
+        resolved_priority = 3
     req = TaskRequest(
         task_id=f"impl-{uuid.uuid4().hex[:8]}",
         task_type="implement",
         description=task_desc,
         branch=branch,
-        context={**_TDD_CONTEXT, **context},
-        project=_adapter_project(queue, project),
+        priority=resolved_priority,
+        context=merged_context,
+        project=resolved_project,
     )
     if port:
         return _post_task_http(port, req)
@@ -287,31 +300,44 @@ def _successor_after_conflict(queue, task_type: str, prev_task_id: str,
 
 
 def enqueue_review(queue, task_desc: str, branch: str, prev_task_id: str, context: dict = {},
-                   port: int = 0, project: str = "") -> str:
+                   port: int = 0, project: str = "", priority: int | None = None) -> str:
+    merged_context = {**_REVIEW_CONTEXT, "prev_task_id": prev_task_id, **(context or {})}
+    effective_prev = (
+        merged_context["prev_task_id"].strip()
+        if isinstance(merged_context.get("prev_task_id"), str)
+        else ""
+    )
     # Check if a review task already exists for this impl task (auto-transition case).
     # This makes enqueue_review idempotent when the server has auto-created a review.
-    existing = _existing_successor_id(queue, "review", prev_task_id, context)
+    existing = _existing_successor_id(queue, "review", effective_prev, context)
     if existing:
         return existing
 
     from agent_crew.queue import DuplicateReviewError, inherited_successor_priority
 
+    resolved_project = _adapter_project(queue, project)
+    resolved_priority = (
+        priority if priority is not None
+        else inherited_successor_priority(
+            queue, context=merged_context, project=resolved_project,
+        )
+    )
     req = TaskRequest(
         task_id=f"review-{uuid.uuid4().hex[:8]}",
         task_type="review",
         description=task_desc,
         branch=branch,
-        priority=inherited_successor_priority(queue, parent_task_id=prev_task_id),
-        context={**_REVIEW_CONTEXT, "prev_task_id": prev_task_id, **context},
-        pr_number=normalize_pr_number(context.get("pr_number")),
-        project=_adapter_project(queue, project),
+        priority=resolved_priority,
+        context=merged_context,
+        pr_number=normalize_pr_number(merged_context.get("pr_number")),
+        project=resolved_project,
     )
     if port:
         try:
             return _post_task_http(port, req)
         except urllib.error.HTTPError as exc:
             if exc.code == 409:
-                existing = _adopt_http_duplicate(queue, exc, "review", prev_task_id, context)
+                existing = _adopt_http_duplicate(queue, exc, "review", effective_prev, context)
                 if existing:
                     return existing
             if exc.code == 422:
@@ -321,41 +347,56 @@ def enqueue_review(queue, task_desc: str, branch: str, prev_task_id: str, contex
         return queue.enqueue(req, ingress="loop.review")
     except DuplicateReviewError as exc:
         existing = _adopt_duplicate_successor(
-            queue, exc.existing_task_id, "review", prev_task_id, context)
+            queue, exc.existing_task_id, "review", effective_prev, context)
         if existing:
             return existing
         raise
 
 
 def enqueue_test(queue, task_desc: str, branch: str, prev_task_id: str = "", context: dict = {},
-                 port: int = 0, project: str = "") -> str:
+                 port: int = 0, project: str = "", priority: int | None = None) -> str:
+    merged_context = (
+        {"prev_task_id": prev_task_id, **(context or {})}
+        if prev_task_id else dict(context or {})
+    )
+    effective_prev = (
+        merged_context["prev_task_id"].strip()
+        if isinstance(merged_context.get("prev_task_id"), str)
+        else ""
+    )
     # Check if a test task already exists for this review task (auto-transition case).
     # This makes enqueue_test idempotent when the server has auto-created a test.
-    existing = _existing_successor_id(queue, "test", prev_task_id, context)
+    existing = _existing_successor_id(queue, "test", effective_prev, context)
     if existing:
         return existing
 
-    from agent_crew.queue import DuplicateReviewError, inherited_successor_priority
+    from agent_crew.queue import DuplicateReviewError, has_lineage_link, inherited_successor_priority
 
-    merged_context = {"prev_task_id": prev_task_id, **context} if prev_task_id else context
-    effective_prev = prev_task_id or str(merged_context.get("prev_task_id") or "").strip()
+    resolved_project = _adapter_project(queue, project)
+    if priority is not None:
+        resolved_priority = priority
+    elif has_lineage_link(merged_context):
+        resolved_priority = inherited_successor_priority(
+            queue, context=merged_context, project=resolved_project,
+        )
+    else:
+        resolved_priority = 3
     req = TaskRequest(
         task_id=f"test-{uuid.uuid4().hex[:8]}",
         task_type="test",
         description=task_desc,
         branch=branch,
-        priority=(inherited_successor_priority(queue, parent_task_id=effective_prev)
-                  if effective_prev else 3),
+        priority=resolved_priority,
         context=merged_context,
         pr_number=normalize_pr_number(merged_context.get("pr_number")),
-        project=_adapter_project(queue, project),
+        project=resolved_project,
     )
     if port:
         try:
             return _post_task_http(port, req)
         except urllib.error.HTTPError as exc:
             if exc.code == 409:
-                existing = _adopt_http_duplicate(queue, exc, "test", prev_task_id, context)
+                existing = _adopt_http_duplicate(queue, exc, "test", effective_prev, context)
                 if existing:
                     return existing
             if exc.code == 422:
@@ -365,7 +406,7 @@ def enqueue_test(queue, task_desc: str, branch: str, prev_task_id: str = "", con
         return queue.enqueue(req, ingress="loop.test")
     except DuplicateReviewError as exc:
         existing = _adopt_duplicate_successor(
-            queue, exc.existing_task_id, "test", prev_task_id, context)
+            queue, exc.existing_task_id, "test", effective_prev, context)
         if existing:
             return existing
         raise
@@ -430,6 +471,26 @@ def _resolve_verdict(result: TaskResult) -> str:
     return verdict
 
 
+def _parent_risk_tier(queue, parent_task_id: str) -> int | None:
+    """Read a valid risk_tier (0-3) from a stored parent task, fail-soft."""
+    if not parent_task_id or queue is None or not hasattr(queue, "get_task"):
+        return None
+    try:
+        parent = queue.get_task(parent_task_id, compact=True)
+    except TypeError:
+        try:
+            parent = queue.get_task(parent_task_id)
+        except Exception:  # noqa: BLE001
+            return None
+    except Exception:  # noqa: BLE001
+        return None
+    ctx = getattr(parent, "context", None) if parent is not None else None
+    tier = ctx.get("risk_tier") if isinstance(ctx, dict) else None
+    if type(tier) is int and 0 <= tier <= 3:
+        return tier
+    return None
+
+
 def handle_review_result(
     result: TaskResult,
     iteration: int,
@@ -439,6 +500,7 @@ def handle_review_result(
     task_desc: str = "",
     branch: str = "",
     port: int = 0,
+    project: str = "",
 ) -> str:
     verdict = _resolve_verdict(result)
     if verdict == "review_failed":
@@ -457,16 +519,33 @@ def handle_review_result(
         return "escalate"
     if verdict == "approve":
         if queue is not None and not no_tester and task_desc and branch:
-            enqueue_test(queue, task_desc, branch, port=port)
+            prev_id = str(getattr(result, "task_id", "") or "").strip()
+            test_ctx: dict = {}
+            if prev_id:
+                parent_risk = _parent_risk_tier(queue, prev_id)
+                if parent_risk is not None:
+                    test_ctx["risk_tier"] = parent_risk
+            enqueue_test(
+                queue, task_desc, branch,
+                prev_task_id=prev_id, context=test_ctx, port=port, project=project,
+            )
         return "approved"
     return "request_changes"
 
 
 def enqueue_implement_with_feedback(
-    queue, task_desc: str, branch: str, review_result: TaskResult, port: int = 0
+    queue, task_desc: str, branch: str, review_result: TaskResult, port: int = 0,
+    project: str = "",
 ) -> str:
     feedback = build_feedback(review_result)
-    return enqueue_implement(queue, task_desc, branch, context={"feedback": feedback}, port=port)
+    ctx: dict = {"feedback": feedback}
+    prev_id = str(getattr(review_result, "task_id", "") or "").strip()
+    if prev_id:
+        ctx["prev_task_id"] = prev_id
+        parent_risk = _parent_risk_tier(queue, prev_id)
+        if parent_risk is not None:
+            ctx["risk_tier"] = parent_risk
+    return enqueue_implement(queue, task_desc, branch, context=ctx, port=port, project=project)
 
 
 def handle_test_result(result: TaskResult) -> str:

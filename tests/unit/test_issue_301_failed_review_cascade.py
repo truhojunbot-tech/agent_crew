@@ -368,5 +368,8 @@ def test_the_feedback_enqueue_is_guarded_where_production_actually_calls_it():
     # the helper still exists and still builds vacuous feedback; that is fine,
     # because nothing in production reaches it with a failed review.
     assert callable(loop.enqueue_implement_with_feedback)
-    assert inspect.getsource(cli).count('context={"feedback": feedback, "risk_tier": risk_tier}') == 1, \
-        "a second unguarded feedback enqueue appeared"
+    source = inspect.getsource(cli)
+    assert 'context={"feedback": feedback, "risk_tier": risk_tier}' not in source, \
+        "an unlinked feedback enqueue appeared (must reconcile via _await_review_fix / parent binding)"
+    assert source.count("_await_review_fix(") >= 2, \
+        "both CLI review loops must follow the server/pipeline fix by lineage"

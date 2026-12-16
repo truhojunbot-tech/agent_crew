@@ -1200,7 +1200,8 @@ def requeue_review_at_head(queue: TaskQueue, review_task_id: str, pr_number, hea
             description=f"Review PR #{pr_number} at {head[:12]} "
                         f"(re-dispatched: {review_task_id} reviewed an older head)",
             branch=base.get("branch") or "main",
-            priority=inherited_successor_priority(queue, predecessor),
+            priority=inherited_successor_priority(
+                queue, predecessor, project=project or None),
             context=context,
             # s4j: a re-dispatched review is the same project as the review
             # it supersedes.

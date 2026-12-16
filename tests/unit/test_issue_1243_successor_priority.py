@@ -7,13 +7,22 @@ import sqlite3
 import time
 
 import pytest
+from click.testing import CliRunner
 from fastapi.testclient import TestClient
 
 pytestmark = pytest.mark.usefixtures("pinned_task_transport")
 
 from agent_crew.chatgpt_review import _claimable
 from agent_crew.claude_cloud import _enqueue_cloud_retry_once
-from agent_crew.loop import enqueue_review, enqueue_test
+from agent_crew.cli import crew
+from agent_crew.lineage_human_gate import LineageHumanGateError, LineageSiblingActiveError
+from agent_crew.loop import (
+    enqueue_implement,
+    enqueue_implement_with_feedback,
+    enqueue_review,
+    enqueue_test,
+    handle_review_result,
+)
 from agent_crew.pipeline import (
     auto_enqueue_fix,
     auto_enqueue_review,
@@ -544,7 +553,7 @@ def test_loop_enqueue_review_and_test_inherit_lineage_priority(tmp_db):
     assert queue.get_task(standalone_id).priority == 3
 
 
-def test_unverified_lineage_root_hint_cannot_hijack_priority_and_cycles_terminate(tmp_db):
+def test_unverified_lineage_root_hint_cannot_hijack_priority_and_cycles_fallback(tmp_db, caplog):
     queue = TaskQueue(tmp_db)
     _root_impl(queue, "unrelated-p1", priority=1, pr_number=701)
     real_root = _root_impl(queue, "real-root-p3", priority=3, pr_number=702)
@@ -565,9 +574,12 @@ def test_unverified_lineage_root_hint_cannot_hijack_priority_and_cycles_terminat
         ),
         ingress="http.tasks",
     )
-    assert inherited_successor_priority(queue, queue.get_task(child)) == 3
+    with caplog.at_level(logging.WARNING):
+        assert inherited_successor_priority(queue, queue.get_task(child)) == 3
+    assert any("conflicting" in r.getMessage() for r in caplog.records)
 
     # Self-root hint must not mask a real priority-1 ancestor.
+    caplog.clear()
     p1_root = _root_impl(queue, "real-root-p1", priority=1, pr_number=703)
     self_hint_child = "child-self-hint"
     queue.enqueue(
@@ -588,16 +600,47 @@ def test_unverified_lineage_root_hint_cannot_hijack_priority_and_cycles_terminat
     )
     assert inherited_successor_priority(queue, queue.get_task(self_hint_child)) == 1
 
-    # Cycle in prev_task_id terminates cleanly.
+    # Cycle in prev_task_id identifies ambiguity, logs, and falls back to default 3
+    # instead of returning a partially traversed row.
+    caplog.clear()
     a = TaskRequest(
         task_id="cyc-a", task_type="review", description="a", priority=2,
-        context={"prev_task_id": "cyc-b"},
+        context={"prev_task_id": "cyc-b"}, project="agent_crew",
     )
     b = TaskRequest(
-        task_id="cyc-b", task_type="implement", description="b", priority=3,
-        context={"prev_task_id": "cyc-a"},
+        task_id="cyc-b", task_type="implement", description="b", priority=1,
+        context={"prev_task_id": "cyc-a"}, project="agent_crew",
     )
-    assert inherited_successor_priority(queue, a, tasks_by_id={"cyc-a": a, "cyc-b": b}) == 2
+    with caplog.at_level(logging.WARNING):
+        assert inherited_successor_priority(queue, a, tasks_by_id={"cyc-a": a, "cyc-b": b}) == 3
+    assert any("cycle" in r.getMessage() for r in caplog.records)
+
+    # Self-referencing parent link also triggers logged fallback to 3.
+    caplog.clear()
+    self_loop = TaskRequest(
+        task_id="self-a", task_type="review", description="self", priority=1,
+        context={"prev_task_id": "self-a"}, project="agent_crew",
+    )
+    with caplog.at_level(logging.WARNING):
+        assert inherited_successor_priority(queue, self_loop, tasks_by_id={"self-a": self_loop}) == 3
+    assert any("self-referencing" in r.getMessage() for r in caplog.records)
+
+    # Depth exhaustion identifies ambiguity, logs, and falls back to 3 (not a partial row).
+    caplog.clear()
+    deep_tasks: dict[str, TaskRequest] = {
+        "deep-0": TaskRequest(
+            task_id="deep-0", task_type="implement", description="root",
+            priority=1, context={"risk_tier": 1}, project="agent_crew",
+        )
+    }
+    for idx in range(1, 70):
+        deep_tasks[f"deep-{idx}"] = TaskRequest(
+            task_id=f"deep-{idx}", task_type="review", description=f"n{idx}",
+            priority=2, context={"prev_task_id": f"deep-{idx - 1}"}, project="agent_crew",
+        )
+    with caplog.at_level(logging.WARNING):
+        assert inherited_successor_priority(queue, deep_tasks["deep-69"], tasks_by_id=deep_tasks) == 3
+    assert any("depth" in r.getMessage() for r in caplog.records)
 
 
 def test_missing_or_unreadable_parent_falls_back_to_default_and_logs(tmp_db, caplog):
@@ -619,7 +662,7 @@ def test_missing_or_unreadable_parent_falls_back_to_default_and_logs(tmp_db, cap
     assert prio_err == 3
     assert any("locked-parent" in r.getMessage() for r in caplog.records)
 
-    # Malformed ancestor mid-chain keeps parent priority and logs instead of raising.
+    # Unreadable or missing ancestor mid-chain cannot verify root -> logged fallback to 3.
     caplog.clear()
 
     class _MalformedAncestorQueue:
@@ -632,11 +675,609 @@ def test_missing_or_unreadable_parent_falls_back_to_default_and_logs(tmp_db, cap
         description="child",
         priority=2,
         context={"prev_task_id": "quarantined-root"},
+        project="agent_crew",
     )
     with caplog.at_level(logging.WARNING):
         prio_partial = inherited_successor_priority(_MalformedAncestorQueue(), valid_parent)
-    assert prio_partial == 2
+    assert prio_partial == 3
     assert any("quarantined-root" in r.getMessage() for r in caplog.records)
+
+    caplog.clear()
+    dangling_parent = TaskRequest(
+        task_id="child-dangling",
+        task_type="review",
+        description="child",
+        priority=2,
+        context={"prev_task_id": "missing-ancestor-row"},
+        project="agent_crew",
+    )
+    with caplog.at_level(logging.WARNING):
+        prio_dangling = inherited_successor_priority(queue, dangling_parent)
+    assert prio_dangling == 3
+    assert any("missing-ancestor-row" in r.getMessage() for r in caplog.records)
+
+
+def test_parent_task_id_alias_conflicting_parents_and_cross_project_boundaries(tmp_db, caplog):
+    queue = TaskQueue(tmp_db)
+
+    # 1. parent_task_id alias: stored priority-3 parent with only valid parent_task_id
+    # to a same-project priority-1 root resolves to 1.
+    root_p1 = _root_impl(queue, "alias-root-p1", priority=1, pr_number=901)
+    queue.enqueue(
+        TaskRequest(
+            task_id="alias-parent-p3",
+            task_type="review",
+            description="Parent via parent_task_id alias",
+            branch=BRANCH,
+            priority=3,
+            context={"parent_task_id": root_p1, "risk_tier": 1},
+            project="agent_crew",
+        ),
+        ingress="http.tasks",
+    )
+    assert inherited_successor_priority(queue, queue.get_task("alias-parent-p3")) == 1
+    alias_impl = enqueue_implement(
+        queue,
+        "Linked via parent_task_id",
+        BRANCH,
+        context={"parent_task_id": "alias-parent-p3", "risk_tier": 1},
+        project="agent_crew",
+    )
+    assert queue.get_task(alias_impl).priority == 1
+
+    # 2. Same-project multi-edge convergent retry chain resolves cleanly.
+    rev_id = "conv-rev-p2"
+    fix_id = "conv-fix-p2"
+    retry_id = "conv-retry-p3"
+    conv_tasks = {
+        root_p1: queue.get_task(root_p1),
+        rev_id: TaskRequest(
+            task_id=rev_id, task_type="review", description="rev", priority=2,
+            context={"prev_task_id": root_p1, "lineage_root_task_id": root_p1},
+            project="agent_crew",
+        ),
+        fix_id: TaskRequest(
+            task_id=fix_id, task_type="implement", description="fix", priority=2,
+            context={"prev_task_id": rev_id, "lineage_root_task_id": root_p1},
+            project="agent_crew",
+        ),
+        retry_id: TaskRequest(
+            task_id=retry_id, task_type="implement", description="retry", priority=3,
+            context={
+                "prev_task_id": rev_id,
+                "original_task_id": fix_id,
+                "retry_of": fix_id,
+                "lineage_root_task_id": root_p1,
+            },
+            project="agent_crew",
+        ),
+    }
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert inherited_successor_priority(queue, conv_tasks[retry_id], tasks_by_id=conv_tasks) == 1
+    assert not caplog.records
+
+    # 3. Contradictory prev_task_id vs retry_of across lineages cannot borrow urgency.
+    root_p3 = _root_impl(queue, "other-root-p3", priority=3, pr_number=902)
+    conflict_cross_lineage = TaskRequest(
+        task_id="conflict-xlineage",
+        task_type="review",
+        description="conflict",
+        priority=3,
+        context={"prev_task_id": root_p1, "retry_of": root_p3},
+        project="agent_crew",
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert inherited_successor_priority(queue, conflict_cross_lineage) == 3
+    assert any("conflicting" in r.getMessage() for r in caplog.records)
+
+    # 4. Contradictory incomparable sibling parents under the same root also fall back to 3.
+    sib_root = TaskRequest(
+        task_id="sib-root", task_type="implement", description="r", priority=3,
+        context={"risk_tier": 1}, project="agent_crew",
+    )
+    sib_a = TaskRequest(
+        task_id="sib-a", task_type="review", description="a", priority=3,
+        context={"prev_task_id": "sib-root"}, project="agent_crew",
+    )
+    sib_b = TaskRequest(
+        task_id="sib-b", task_type="review", description="b", priority=1,
+        context={"prev_task_id": "sib-root"}, project="agent_crew",
+    )
+    conflict_siblings = TaskRequest(
+        task_id="conflict-sib",
+        task_type="implement",
+        description="c",
+        priority=2,
+        context={"prev_task_id": "sib-a", "retry_of": "sib-b"},
+        project="agent_crew",
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert inherited_successor_priority(
+            queue, conflict_siblings,
+            tasks_by_id={"sib-root": sib_root, "sib-a": sib_a, "sib-b": sib_b, "conflict-sib": conflict_siblings},
+        ) == 3
+    assert any("conflicting" in r.getMessage() for r in caplog.records)
+
+    # 5. Cross-project parent or ancestor cannot borrow another project's priority.
+    other_proj_root = _root_impl(
+        queue, "other-proj-root-p1", priority=1, pr_number=903, project="other_project"
+    )
+    cross_proj_parent = TaskRequest(
+        task_id="cross-proj-child",
+        task_type="review",
+        description="cross project",
+        priority=3,
+        context={"prev_task_id": other_proj_root},
+        project="agent_crew",
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert inherited_successor_priority(queue, cross_proj_parent) == 3
+    assert any("cross-project" in r.getMessage() for r in caplog.records)
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        cross_loop_id = enqueue_implement(
+            queue,
+            "Cross project linked implement",
+            "feat/cross",
+            context={"prev_task_id": other_proj_root, "risk_tier": 1},
+            project="agent_crew",
+        )
+    assert queue.get_task(cross_loop_id).priority == 3
+    assert any("cross-project" in r.getMessage() for r in caplog.records)
+
+
+def test_loop_priority_source_matches_persisted_lineage_on_context_override(tmp_db, caplog):
+    queue = TaskQueue(tmp_db)
+    p1_impl = _root_impl(queue, "loop-align-p1", priority=1, pr_number=910, branch="feat/align-1")
+    p3_impl = _root_impl(queue, "loop-align-p3", priority=3, pr_number=911, branch="feat/align-3")
+
+    # Counterexample from review: positional prev_task_id=p1, context.prev_task_id=p3.
+    # Persisted lineage is p3, so computed priority MUST also come from p3 (3, not 1).
+    rev_id = enqueue_review(
+        queue,
+        "Review with overridden prev_task_id",
+        "feat/align-3",
+        prev_task_id=p1_impl,
+        context={"prev_task_id": p3_impl, "pr_number": 911, "risk_tier": 1, "reviewed_sha": HEAD_1},
+        project="agent_crew",
+    )
+    rev_row = queue.get_task(rev_id)
+    assert rev_row is not None
+    assert rev_row.context["prev_task_id"] == p3_impl
+    assert rev_row.priority == 3
+
+    # Same alignment check for enqueue_test.
+    p1_rev = enqueue_review(
+        queue, "Review p1", "feat/align-1", prev_task_id=p1_impl,
+        context={"pr_number": 910, "risk_tier": 1, "reviewed_sha": HEAD_1},
+        project="agent_crew",
+    )
+    test_id = enqueue_test(
+        queue,
+        "Test with overridden prev_task_id",
+        "feat/align-3",
+        prev_task_id=p1_rev,
+        context={"prev_task_id": rev_id, "pr_number": 911, "risk_tier": 1, "reviewed_sha": HEAD_1},
+        project="agent_crew",
+    )
+    test_row = queue.get_task(test_id)
+    assert test_row is not None
+    assert test_row.context["prev_task_id"] == rev_id
+    assert test_row.priority == 3
+
+    # Contradictory parent keys in loop context (prev_task_id vs parent_task_id) fall back to 3.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        conflict_test_id = enqueue_test(
+            queue,
+            "Conflicting parent keys",
+            "feat/conflict-test",
+            prev_task_id=p1_rev,
+            context={"parent_task_id": rev_id, "risk_tier": 1},
+            project="agent_crew",
+        )
+    assert queue.get_task(conflict_test_id).priority == 3
+    assert any("conflicting" in r.getMessage() for r in caplog.records)
+
+
+def test_loop_legacy_helpers_bind_parent_and_inherit_priority(tmp_db, monkeypatch):
+    monkeypatch.setenv("AGENT_CREW_DEFAULT_RISK_TIER", "1")
+    queue = TaskQueue(tmp_db)
+    root_id = _root_impl(queue, "legacy-root-p1", priority=1, pr_number=920, branch="feat/legacy")
+    rev_id = enqueue_review(
+        queue, "Review legacy", "feat/legacy", prev_task_id=root_id,
+        context={"pr_number": 920, "risk_tier": 1, "reviewed_sha": HEAD_1},
+        project="agent_crew",
+    )
+    assert queue.get_task(rev_id).priority == 1
+
+    # 1. handle_review_result(approve) binds prev_task_id=result.task_id and inherits priority 1.
+    outcome = handle_review_result(
+        TaskResult(task_id=rev_id, status="completed", summary="LGTM", verdict="approve", findings=[]),
+        iteration=1,
+        max_iter=5,
+        no_tester=False,
+        queue=queue,
+        task_desc="Test legacy",
+        branch="feat/legacy",
+        project="agent_crew",
+    )
+    assert outcome == "approved"
+    tests = [t for t in queue.list_tasks() if t.task_type == "test"]
+    assert len(tests) == 1
+    assert tests[0].context.get("prev_task_id") == rev_id
+    assert tests[0].priority == 1
+
+    # 2. enqueue_implement_with_feedback binds prev_task_id=review_result.task_id and inherits priority 1.
+    _complete_impl(queue, root_id, pr_number=920, branch="feat/legacy", commit=HEAD_1)
+    fb_id = enqueue_implement_with_feedback(
+        queue,
+        "Fix review feedback",
+        "feat/legacy",
+        TaskResult(
+            task_id=rev_id, status="completed", summary="Fix edge case",
+            verdict="request_changes", findings=["code_quality: handle null"],
+        ),
+        project="agent_crew",
+    )
+    fb_row = queue.get_task(fb_id)
+    assert fb_row is not None
+    assert fb_row.context.get("prev_task_id") == rev_id
+    assert fb_row.priority == 1
+
+    # 3. Standalone enqueue_implement keeps default 3 and explicit manual priority.
+    standalone_default = enqueue_implement(
+        queue, "Standalone root", "feat/standalone-default",
+        context={"risk_tier": 1}, project="agent_crew",
+    )
+    assert queue.get_task(standalone_default).priority == 3
+    standalone_manual = enqueue_implement(
+        queue, "Standalone pinned", "feat/standalone-p4",
+        context={"risk_tier": 1}, project="agent_crew", priority=4,
+    )
+    assert queue.get_task(standalone_manual).priority == 4
+
+
+@pytest.mark.parametrize("root_priority", [1, 3, 5])
+def test_cli_run_test_failure_retry_inherits_lineage_priority_and_persists_row(
+    tmp_path, monkeypatch, root_priority
+):
+    """End-to-end CLI `crew run` test-failure -> enqueue_implement -> persisted SQLite row."""
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    monkeypatch.setenv("AGENT_CREW_DEFAULT_RISK_TIER", "1")
+    monkeypatch.setattr("agent_crew.cli._require_run_admission", lambda *_a, **_kw: {})
+
+    db_dir = tmp_path / f"proj_p{root_priority}"
+    db_dir.mkdir()
+    db_path = str(db_dir / "tasks.db")
+    queue = TaskQueue(db_path)
+    proj = queue.project_identity
+    task_desc = f"CLI test-failure retry p{root_priority}"
+    branch = f"feat/cli-retry-p{root_priority}"
+    pr_num = 950 + root_priority
+
+    # Pre-seed an in-flight root with the target priority so `crew run` adopts it.
+    root_id = f"impl-cli-p{root_priority}"
+    queue.enqueue(
+        TaskRequest(
+            task_id=root_id,
+            task_type="implement",
+            description=task_desc,
+            branch=branch,
+            priority=root_priority,
+            context={
+                "repo": "owner/repo",
+                "base_branch": "main",
+                "issue": 1243,
+                "risk_tier": 1,
+                "pr_number": pr_num,
+            },
+            project=proj,
+        ),
+        ingress="http.tasks",
+    )
+    # Complete root and seed the pipeline's review + test rows on the same lineage.
+    rev_id = f"review-{root_id}-r0"
+    test_id = f"test-{rev_id}"
+    queue.enqueue(
+        TaskRequest(
+            task_id=rev_id,
+            task_type="review",
+            description="Review",
+            branch=branch,
+            priority=root_priority,
+            context={
+                "prev_task_id": root_id,
+                "lineage_root_task_id": root_id,
+                "pr_number": pr_num,
+                "reviewed_sha": HEAD_1,
+                "risk_tier": 1,
+            },
+            project=proj,
+        ),
+        ingress="http.tasks",
+    )
+    queue.enqueue(
+        TaskRequest(
+            task_id=test_id,
+            task_type="test",
+            description="Test",
+            branch=branch,
+            priority=root_priority,
+            context={
+                "prev_task_id": rev_id,
+                "lineage_root_task_id": root_id,
+                "pr_number": pr_num,
+                "reviewed_sha": HEAD_1,
+                "risk_tier": 1,
+            },
+            project=proj,
+        ),
+        ingress="http.tasks",
+    )
+
+    # Supply results progressively: impl1 completes -> review approves -> test fails ->
+    # CLI enqueues retry impl2 -> impl2 completes -> review2 approves -> test2 passes.
+    orig_get_result = TaskQueue.get_result
+    completed_first = set()
+
+    def scripted_get_result(self, tid):
+        if tid == root_id:
+            if tid not in completed_first:
+                completed_first.add(tid)
+                record_dispatch_provenance(self, root_id)
+                self.submit_result(
+                    root_id,
+                    TaskResult(
+                        task_id=root_id, status="completed", summary="done",
+                        pr_number=pr_num, branch=branch, commit=HEAD_1,
+                    ),
+                )
+            return orig_get_result(self, tid)
+        if tid == rev_id:
+            return TaskResult(
+                task_id=rev_id, status="completed", summary="approved",
+                verdict="approve", findings=[], pr_number=pr_num,
+            )
+        if tid == test_id:
+            return TaskResult(
+                task_id=test_id, status="failed", summary="unit test failed",
+                error_info={"kind": "test_failure"}, pr_number=pr_num,
+            )
+        # Second iteration (the CLI-enqueued retry): stop cleanly by returning failed impl.
+        return TaskResult(task_id=tid, status="failed", summary="stop after retry observed")
+
+    monkeypatch.setattr(TaskQueue, "get_result", scripted_get_result)
+
+    result = CliRunner().invoke(
+        crew,
+        [
+            "run", task_desc,
+            "--db", db_path,
+            "--branch", branch,
+            "--issue", "1243",
+            "--risk-tier", "1",
+            "--max-iter", "2",
+            "--timeout", "5",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+
+    retries = [
+        t for t in queue.list_tasks()
+        if t.task_type == "implement"
+        and isinstance(t.context, dict)
+        and t.context.get("prev_task_id") == test_id
+    ]
+    assert len(retries) == 1
+    retry_row = retries[0]
+    assert retry_row.priority == root_priority
+    assert retry_row.context.get("lineage_root_task_id") == root_id
+    assert retry_row.context.get("retry") is True
+
+
+def test_cli_retry_missing_parent_fallback_and_existing_sibling_cap_preserved(tmp_db, caplog):
+    queue = TaskQueue(tmp_db)
+    # 1. Missing parent in linked enqueue_implement falls back to 3 and logs warning.
+    with caplog.at_level(logging.WARNING):
+        missing_retry_id = enqueue_implement(
+            queue,
+            "Retry with missing test parent",
+            "feat/missing-parent",
+            context={"retry": True, "prev_task_id": "test-does-not-exist", "risk_tier": 1},
+            project="agent_crew",
+        )
+    assert queue.get_task(missing_retry_id).priority == 3
+    assert any("test-does-not-exist" in r.getMessage() for r in caplog.records)
+
+    # 2. Existing sibling-active guard is still enforced on linked enqueue_implement.
+    root_id = _root_impl(queue, "cap-root-p1", priority=1, pr_number=960, branch="feat/cap")
+    _complete_impl(queue, root_id, pr_number=960, branch="feat/cap", commit=HEAD_1)
+    rev_id = enqueue_review(
+        queue, "Review cap", "feat/cap", prev_task_id=root_id,
+        context={"pr_number": 960, "risk_tier": 1, "reviewed_sha": HEAD_1},
+        project="agent_crew",
+    )
+    test_id = enqueue_test(
+        queue, "Test cap", "feat/cap", prev_task_id=rev_id,
+        context={"pr_number": 960, "risk_tier": 1, "reviewed_sha": HEAD_1},
+        project="agent_crew",
+    )
+    first_retry = enqueue_implement(
+        queue,
+        "First test-failure retry",
+        "feat/cap",
+        context={
+            "retry": True,
+            "prev_task_id": test_id,
+            "lineage_root_task_id": root_id,
+            "risk_tier": 1,
+        },
+        project="agent_crew",
+    )
+    assert queue.get_task(first_retry).priority == 1
+
+    # A second concurrent retry for the same test finding is refused by the existing
+    # LineageSiblingActiveError gate.
+    with pytest.raises((LineageSiblingActiveError, LineageHumanGateError)):
+        enqueue_implement(
+            queue,
+            "Duplicate test-failure retry",
+            "feat/cap",
+            context={
+                "retry": True,
+                "prev_task_id": test_id,
+                "lineage_root_task_id": root_id,
+                "risk_tier": 1,
+            },
+            project="agent_crew",
+        )
+
+
+def test_cli_discuss_then_run_follows_server_fix_without_creating_second_root(
+    tmp_path, monkeypatch
+):
+    """`crew discuss --then-run` reuses the lineage fix instead of minting a second root."""
+    import agent_crew.discussion as discussion
+
+    monkeypatch.setenv("AGENT_CREW_DEFAULT_RISK_TIER", "1")
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    monkeypatch.setattr(discussion, "enqueue_panel_tasks", lambda *a, **k: [])
+
+    db_dir = tmp_path / "discuss_proj"
+    db_dir.mkdir()
+    db_path = str(db_dir / "tasks.db")
+    queue = TaskQueue(db_path)
+    proj = queue.project_identity
+
+    created_impls: list[str] = []
+    orig_enqueue_implement = enqueue_implement
+
+    def tracking_enqueue_implement(q, desc, branch, context=None, port=0, project="", priority=None):
+        tid = orig_enqueue_implement(
+            q, desc, branch, context=context or {}, port=port, project=project, priority=priority
+        )
+        created_impls.append(tid)
+        return tid
+
+    monkeypatch.setattr("agent_crew.loop.enqueue_implement", tracking_enqueue_implement)
+
+    def scripted_get_result(self, tid):
+        if tid == created_impls[0]:
+            # Seed server review successor on first impl completion.
+            if self.get_task("review-discuss-r0") is None:
+                self.enqueue(
+                    TaskRequest(
+                        task_id="review-discuss-r0",
+                        task_type="review",
+                        description="Review discuss impl",
+                        branch="main",
+                        priority=1,
+                        context={
+                            "prev_task_id": tid,
+                            "lineage_root_task_id": tid,
+                            "pr_number": 970,
+                            "risk_tier": 1,
+                        },
+                        project=proj,
+                    ),
+                    ingress="http.tasks",
+                )
+            return TaskResult(
+                task_id=tid, status="completed", summary="done",
+                pr_number=970, branch="main", commit=HEAD_1,
+            )
+        if tid == "review-discuss-r0":
+            # Complete review-discuss-r0 in SQLite and seed server fix successor
+            # with inherited priority 1 on request_changes.
+            if self.get_task("fix-review-discuss-r0-r1") is None:
+                record_dispatch_provenance(self, "review-discuss-r0")
+                self.submit_result(
+                    "review-discuss-r0",
+                    TaskResult(
+                        task_id="review-discuss-r0", status="completed",
+                        summary="changes requested", verdict="request_changes",
+                        findings=["code_quality: fix bug"], pr_number=970,
+                    ),
+                )
+                self.enqueue(
+                    TaskRequest(
+                        task_id="fix-review-discuss-r0-r1",
+                        task_type="implement",
+                        description="Fix discuss review",
+                        branch="main",
+                        priority=1,
+                        context={
+                            "prev_task_id": "review-discuss-r0",
+                            "lineage_root_task_id": created_impls[0],
+                            "fix_round": 1,
+                            "pr_number": 970,
+                            "risk_tier": 1,
+                        },
+                        project=proj,
+                    ),
+                    ingress="http.tasks",
+                )
+            return TaskResult(
+                task_id=tid, status="completed", summary="changes requested",
+                verdict="request_changes", findings=["code_quality: fix bug"], pr_number=970,
+            )
+        if tid == "fix-review-discuss-r0-r1":
+            if self.get_task("review-discuss-r1") is None:
+                self.enqueue(
+                    TaskRequest(
+                        task_id="review-discuss-r1",
+                        task_type="review",
+                        description="Re-review discuss fix",
+                        branch="main",
+                        priority=1,
+                        context={
+                            "prev_task_id": tid,
+                            "lineage_root_task_id": created_impls[0],
+                            "pr_number": 970,
+                            "risk_tier": 1,
+                        },
+                        project=proj,
+                    ),
+                    ingress="http.tasks",
+                )
+            return TaskResult(
+                task_id=tid, status="completed", summary="fixed",
+                pr_number=970, branch="main", commit=HEAD_2,
+            )
+        if tid == "review-discuss-r1":
+            return TaskResult(
+                task_id=tid, status="completed", summary="LGTM",
+                verdict="approve", findings=[], pr_number=970,
+            )
+        return None
+
+    monkeypatch.setattr(TaskQueue, "get_result", scripted_get_result)
+
+    res = CliRunner().invoke(
+        crew,
+        [
+            "discuss", "Discuss topic",
+            "--then-run",
+            "--risk-tier", "1",
+            "--db", db_path,
+            "--branch", "main",
+            "--agents", "claude",
+            "--output", str(tmp_path / "synthesis.md"),
+            "--timeout", "5",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert "Loop complete: approved." in res.output
+    # Only the single initial root implement was enqueued; the feedback round reused
+    # the server's linked fix rather than minting a second unlinked root.
+    assert len(created_impls) == 1
+    assert queue.get_task("fix-review-discuss-r0-r1").priority == 1
 
 
 def test_manual_coordinator_rows_with_explicit_priority_keep_it(tmp_path, monkeypatch):
