@@ -52,7 +52,8 @@ def test_cap_reroutes_one_task_with_durable_reason(tmp_path, monkeypatch, cap_ki
     task = queue.get_task("fix-pr")
     assert task.status == "pending"
     assert task.context["agent_override"] == "codex"
-    assert task.context["fallback_from_task_id"] == "fix-pr"
+    assert task.context["cloud_cap_rerouted_from_task_id"] == "fix-pr"
+    assert "fallback_from_task_id" not in task.context
     assert task.error_info["reason"] == "cloud_daily_cap"
     assert task.error_info["limit"] == 1
     assert task.error_info["count"] >= 1

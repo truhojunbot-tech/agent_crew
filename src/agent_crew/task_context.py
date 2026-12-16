@@ -48,6 +48,7 @@ TASK_CONTEXT_KEYS = frozenset({
     'cloud_attempt_started_at',
     'cloud_branch_message_at_launch',
     'cloud_cap_no_local_notified',
+    'cloud_cap_rerouted_from_task_id',
     'cloud_cap_skip',
     'cloud_cost_finalized_at',
     'cloud_cost_overlaps',

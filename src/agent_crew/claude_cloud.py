@@ -1179,7 +1179,8 @@ def _route_capped_implement(queue: TaskQueue, *, state_path: Optional[str],
     local = _local_implementer(task, state_path)
     if local:
         queue.patch_context(task.task_id, {
-            "agent_override": local, "fallback_from_task_id": task.task_id,
+            "agent_override": local,
+            "cloud_cap_rerouted_from_task_id": task.task_id,
             "cloud_cap_skip": reason})
         queue.requeue(task.task_id, reason="cloud_daily_cap_local_fallback")
         logger.info("claude_cloud: cap rerouted %s to %s", task.task_id, local)
@@ -1199,7 +1200,11 @@ def _attribution_lineage(task: TaskRequest) -> dict[str, str]:
     context = task.context if isinstance(task.context, dict) else {}
     retry_of = context.get("retry_of") or (
         context.get("original_task_id") if context.get("retry_attempt") else "")
-    fallback_of = context.get("fallback_of") or context.get("fallback_from_task_id")
+    fallback_of = (
+        context.get("fallback_of")
+        or context.get("fallback_from_task_id")
+        or context.get("cloud_cap_rerouted_from_task_id")
+    )
     return {"retry_of": str(retry_of or ""), "fallback_of": str(fallback_of or "")}
 
 

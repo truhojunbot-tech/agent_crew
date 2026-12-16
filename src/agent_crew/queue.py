@@ -483,6 +483,24 @@ def has_lineage_link(context: object) -> bool:
     return any(key in context for key in _LINEAGE_PRIORITY_LINK_KEYS)
 
 
+def project_non_system_lineage_context(context: object) -> dict:
+    """Project ``context`` to the lineage links that survive non-system admission (#1243).
+
+    ``TaskQueue._trusted_enqueue_context`` strips every key in
+    ``_CEA_LINEAGE_PARENT_KEYS`` when ``successor_provenance`` is not
+    ``_CEA_SYSTEM_SUCCESSOR_PROVENANCE``. Non-system callers (loop helpers)
+    infer priority and validate adoption against this pure projection while
+    keeping the real admission filter intact inside ``enqueue()``.
+    """
+    if not isinstance(context, dict):
+        return {}
+    return {
+        key: value
+        for key, value in context.items()
+        if key not in _CEA_LINEAGE_PARENT_KEYS
+    }
+
+
 def _extract_lineage_links(ctx: object) -> tuple[set[str], set[str], Optional[str]]:
     """Validate and partition lineage references into (parent_links, root_links, error).
 
@@ -506,7 +524,7 @@ def _extract_lineage_links(ctx: object) -> tuple[set[str], set[str], Optional[st
     return parent_links, root_links, None
 
 
-def inherited_successor_priority(
+def _resolve_verified_lineage_endpoints(
     queue: object,
     parent: Optional[TaskRequest] = None,
     *,
@@ -515,26 +533,20 @@ def inherited_successor_priority(
     project: Optional[str] = None,
     tasks_by_id: Optional[dict] = None,
     conn: object = None,
+    log_fallback: bool = True,
     default: int = _DEFAULT_SUCCESSOR_PRIORITY,
-) -> int:
-    """Compute ``min(parent.priority, lineage_root.priority)`` for a successor (#1243).
-
-    Uses one verified DAG walk aligned with ``lineage_human_gate._parsed_root``:
-    - validates all recognized parent and root links (including ``parent_task_id``),
-    - enforces project scope across the parent and every ancestor row,
-    - rejects cycles, depth exhaustion, conflicting/ambiguous parent or root
-      references, and missing/unreadable rows via bounded logged fallback to
-      ``default``; never invents a root and never raises in a cascade.
-    """
+) -> Optional[tuple[TaskRequest, TaskRequest]]:
+    """Walk the verified lineage DAG and return ``(direct_parent_node, root_node)`` or ``None``."""
     cache = tasks_by_id if isinstance(tasks_by_id, dict) else {}
     loaded: dict[str, Optional[TaskRequest]] = {}
 
-    def _fallback(reason: str, *args: object) -> int:
-        logger.warning(
-            "inherited_successor_priority: " + reason + "; falling back to default priority %d",
-            *args, default,
-        )
-        return default
+    def _fail(reason: str, *args: object) -> None:
+        if log_fallback:
+            logger.warning(
+                "inherited_successor_priority: " + reason + "; falling back to default priority %d",
+                *args, default,
+            )
+        return None
 
     def _load(task_id: str) -> Optional[TaskRequest]:
         if task_id in loaded:
@@ -562,10 +574,10 @@ def inherited_successor_priority(
     if parent is not None:
         parent_id = getattr(parent, "task_id", "")
         if not isinstance(parent_id, str) or not parent_id.strip():
-            return _fallback("parent row missing valid task_id %r", parent_id)
+            return _fail("parent row missing valid task_id %r", parent_id)
         parent_project = _normalize_project(getattr(parent, "project", ""))
         if expected_project is not None and parent_project != expected_project:
-            return _fallback(
+            return _fail(
                 "cross-project parent %r (parent=%r, expected=%r)",
                 parent_id, parent_project, expected_project,
             )
@@ -577,17 +589,17 @@ def inherited_successor_priority(
     elif context is not None:
         p_links, r_links, err = _extract_lineage_links(context)
         if err:
-            return _fallback("%s in successor context", err)
+            return _fail("%s in successor context", err)
         all_seeds = p_links | r_links
         if not all_seeds:
-            return _fallback("no lineage links in successor context")
+            return _fail("no lineage links in successor context")
         direct_parent_ids = p_links if p_links else r_links
         seed_ids = sorted(all_seeds)
     else:
         if (not isinstance(parent_task_id, str)
                 or not parent_task_id.strip()
                 or parent_task_id != parent_task_id.strip()):
-            return _fallback("no valid parent row or parent_task_id (%r)", parent_task_id)
+            return _fail("no valid parent row or parent_task_id (%r)", parent_task_id)
         direct_parent_ids = {parent_task_id}
         seed_ids = [parent_task_id]
 
@@ -608,20 +620,20 @@ def inherited_successor_priority(
             if cur_id in finished:
                 continue
             if cur_id in active:
-                return _fallback("cycle detected involving %r", cur_id)
+                return _fail("cycle detected involving %r", cur_id)
             if depth > _LINEAGE_PRIORITY_MAX_DEPTH:
-                return _fallback(
+                return _fail(
                     "lineage depth limit (%d) exceeded at %r",
                     _LINEAGE_PRIORITY_MAX_DEPTH, cur_id,
                 )
             try:
                 node = _load(cur_id)
             except Exception as exc:  # noqa: BLE001
-                return _fallback("failed to read lineage row %r (%s)", cur_id, exc)
+                return _fail("failed to read lineage row %r (%s)", cur_id, exc)
             if node is None:
-                return _fallback("lineage row %r not found", cur_id)
+                return _fail("lineage row %r not found", cur_id)
             if _valid_priority(getattr(node, "priority", None)) is None:
-                return _fallback(
+                return _fail(
                     "invalid priority %r on lineage row %r",
                     getattr(node, "priority", None), cur_id,
                 )
@@ -629,18 +641,18 @@ def inherited_successor_priority(
             if expected_project is None:
                 expected_project = node_project
             elif node_project != expected_project:
-                return _fallback(
+                return _fail(
                     "cross-project lineage row %r (row=%r, expected=%r)",
                     cur_id, node_project, expected_project,
                 )
             p_links, r_links, err = _extract_lineage_links(getattr(node, "context", None))
             if err:
-                return _fallback("%s on lineage row %r", err, cur_id)
+                return _fail("%s on lineage row %r", err, cur_id)
             if cur_id in p_links:
-                return _fallback("self-referencing parent link on %r", cur_id)
+                return _fail("self-referencing parent link on %r", cur_id)
             neighbors = (p_links | r_links) - {cur_id}
             if neighbors and depth >= _LINEAGE_PRIORITY_MAX_DEPTH:
-                return _fallback(
+                return _fail(
                     "lineage depth limit (%d) exceeded at %r",
                     _LINEAGE_PRIORITY_MAX_DEPTH, cur_id,
                 )
@@ -654,7 +666,7 @@ def inherited_successor_priority(
 
     roots = [tid for tid in finished if not outgoing_edges[tid]]
     if len(roots) != 1:
-        return _fallback("ambiguous or conflicting lineage roots %r", sorted(roots))
+        return _fail("ambiguous or conflicting lineage roots %r", sorted(roots))
 
     def _strict_ancestors(start: str) -> set[str]:
         visited: set[str] = set()
@@ -675,7 +687,7 @@ def inherited_successor_priority(
                            for other in p_links if other != candidate)
             }
             if len(maximal) != 1:
-                return _fallback(
+                return _fail(
                     "conflicting parent links %r on lineage row %r",
                     sorted(p_links), tid,
                 )
@@ -687,7 +699,7 @@ def inherited_successor_priority(
                        for other in direct_parent_ids if other != candidate)
         }
         if len(maximal_parents) != 1:
-            return _fallback(
+            return _fail(
                 "conflicting parent links %r in successor context",
                 sorted(direct_parent_ids),
             )
@@ -695,10 +707,72 @@ def inherited_successor_priority(
     else:
         direct_parent_id = next(iter(direct_parent_ids))
 
-    parent_priority = _valid_priority(nodes[direct_parent_id].priority)
-    root_priority = _valid_priority(nodes[roots[0]].priority)
+    return nodes[direct_parent_id], nodes[roots[0]]
+
+
+def verified_lineage_root_id(
+    queue: object,
+    parent_task_id: str,
+    *,
+    project: Optional[str] = None,
+    conn: object = None,
+) -> Optional[str]:
+    """Return the verified lineage root task_id for ``parent_task_id``, or ``None``."""
+    endpoints = _resolve_verified_lineage_endpoints(
+        queue,
+        parent_task_id=parent_task_id,
+        project=project,
+        conn=conn,
+        log_fallback=False,
+    )
+    if endpoints is None:
+        return None
+    return endpoints[1].task_id
+
+
+def inherited_successor_priority(
+    queue: object,
+    parent: Optional[TaskRequest] = None,
+    *,
+    parent_task_id: str = "",
+    context: Optional[dict] = None,
+    project: Optional[str] = None,
+    tasks_by_id: Optional[dict] = None,
+    conn: object = None,
+    default: int = _DEFAULT_SUCCESSOR_PRIORITY,
+) -> int:
+    """Compute ``min(parent.priority, lineage_root.priority)`` for a successor (#1243).
+
+    Uses one verified DAG walk aligned with ``lineage_human_gate._parsed_root``:
+    - validates all recognized parent and root links (including ``parent_task_id``),
+    - enforces project scope across the parent and every ancestor row,
+    - rejects cycles, depth exhaustion, conflicting/ambiguous parent or root
+      references, and missing/unreadable rows via bounded logged fallback to
+      ``default``; never invents a root and never raises in a cascade.
+    """
+    endpoints = _resolve_verified_lineage_endpoints(
+        queue,
+        parent=parent,
+        parent_task_id=parent_task_id,
+        context=context,
+        project=project,
+        tasks_by_id=tasks_by_id,
+        conn=conn,
+        log_fallback=True,
+        default=default,
+    )
+    if endpoints is None:
+        return default
+    direct_parent, root = endpoints
+    parent_priority = _valid_priority(direct_parent.priority)
+    root_priority = _valid_priority(root.priority)
     if parent_priority is None or root_priority is None:
-        return _fallback("invalid resolved priority on %r/%r", direct_parent_id, roots[0])
+        logger.warning(
+            "inherited_successor_priority: invalid resolved priority on %r/%r; "
+            "falling back to default priority %d",
+            direct_parent.task_id, root.task_id, default,
+        )
+        return default
     return min(parent_priority, root_priority)
 
 
@@ -4545,9 +4619,8 @@ class TaskQueue:
         finally:
             conn.close()
 
-    @staticmethod
     def _adopt_blocked_review_lineage_in_txn(
-            conn, survivor_id: str, blocked: TaskRequest, blocked_ctx: dict) -> None:
+            self, conn, survivor_id: str, blocked: TaskRequest, blocked_ctx: dict) -> None:
         """Give the review that actually runs the suppressed pipeline's route.
 
         The duplicate check already proved PR and reviewed head match. Keep
@@ -4558,10 +4631,14 @@ class TaskQueue:
         if not isinstance(parent, str) or not parent:
             return
         survivor = conn.execute(
-            "SELECT task_type, status, branch, context FROM tasks WHERE task_id=?",
+            "SELECT project, task_type, status, branch, context FROM tasks WHERE task_id=?",
             (survivor_id,),
         ).fetchone()
         if survivor is None or survivor["task_type"] != "review":
+            return
+        old_project = _normalize_project(survivor["project"])
+        new_project = _normalize_project(getattr(blocked, "project", ""))
+        if old_project and new_project and old_project != new_project:
             return
         try:
             context = json.loads(survivor["context"] or "{}")
@@ -4581,6 +4658,33 @@ class TaskQueue:
             return
         if context.get("prev_task_id") not in (None, "", parent):
             return
+        verified_root = None
+        root_checked = False
+        for link_key in _LINEAGE_PRIORITY_LINK_KEYS:
+            if link_key not in blocked_ctx:
+                continue
+            val = blocked_ctx[link_key]
+            if not isinstance(val, str) or not val.strip() or val != val.strip():
+                return
+            existing_val = context.get(link_key)
+            if existing_val not in (None, "") and existing_val != val:
+                return
+            if (link_key in _LINEAGE_PRIORITY_PARENT_KEYS
+                    and link_key != "prev_task_id"
+                    and existing_val in (None, "")
+                    and val != parent):
+                return
+            if (link_key in _LINEAGE_PRIORITY_ROOT_KEYS
+                    and existing_val in (None, "")):
+                if not root_checked:
+                    verified_root = verified_lineage_root_id(
+                        self, parent,
+                        project=old_project or new_project or None,
+                        conn=conn,
+                    )
+                    root_checked = True
+                if verified_root != val:
+                    return
         old_repo, new_repo = context.get("repo"), blocked_ctx.get("repo")
         if old_repo and new_repo and old_repo != new_repo:
             return

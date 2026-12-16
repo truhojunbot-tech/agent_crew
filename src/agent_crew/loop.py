@@ -108,20 +108,26 @@ def _adapter_project(queue, project: str = "") -> str:
     named = str(project or "").strip()
     if named:
         return named
-    return getattr(queue, "project_identity", "") or ""
+    ident = getattr(queue, "project_identity", "")
+    return ident.strip() if isinstance(ident, str) else ""
 
 
 def enqueue_implement(queue, task_desc: str, branch: str, context: dict = {}, port: int = 0,
                       project: str = "", priority: int | None = None) -> str:
-    from agent_crew.queue import has_lineage_link, inherited_successor_priority
+    from agent_crew.queue import (
+        has_lineage_link,
+        inherited_successor_priority,
+        project_non_system_lineage_context,
+    )
 
     merged_context = {**_TDD_CONTEXT, **(context or {})}
+    admitted_context = project_non_system_lineage_context(merged_context)
     resolved_project = _adapter_project(queue, project)
     if priority is not None:
         resolved_priority = priority
-    elif has_lineage_link(merged_context):
+    elif has_lineage_link(admitted_context):
         resolved_priority = inherited_successor_priority(
-            queue, context=merged_context, project=resolved_project,
+            queue, context=admitted_context, project=resolved_project,
         )
     else:
         resolved_priority = 3
@@ -164,20 +170,151 @@ def next_review_action(outcome: str, attempts: int,
     return "retry" if attempts < max_attempts else "give_up"
 
 
+_SAFE_ADOPTED_REVIEW_PATCH_KEYS = frozenset({
+    "reviewed_sha",
+    "no_tester",
+    "agent_override",
+    "reviewer_agent",
+    "implementer_agent",
+    "instructions",
+    "checklist_layers",
+    "reviewer_rejects_happy_path_only",
+    "coordinator_managed",
+    "issue_title",
+    "issue_body",
+    "issue_url",
+    "base_branch",
+    "sync_landed_bases",
+})
+
+
+def _safe_adopted_review_patch(context: dict | None) -> dict:
+    if not isinstance(context, dict):
+        return {}
+    return {
+        key: value
+        for key, value in context.items()
+        if key in _SAFE_ADOPTED_REVIEW_PATCH_KEYS
+    }
+
+
+def _can_adopt_successor(
+    queue,
+    existing,
+    task_type: str,
+    prev_task_id: str,
+    context: dict | None = None,
+    *,
+    project: str = "",
+    admitted_context: dict | None = None,
+) -> bool:
+    """Validate project, parent, head, PR, and lineage alignment before adoption."""
+    from agent_crew.queue import (
+        _LINEAGE_PRIORITY_LINK_KEYS,
+        _LINEAGE_PRIORITY_PARENT_KEYS,
+        _LINEAGE_PRIORITY_ROOT_KEYS,
+        project_non_system_lineage_context,
+        verified_lineage_root_id,
+    )
+
+    if existing is None or getattr(existing, "task_type", None) != task_type:
+        return False
+
+    raw_existing_project = getattr(existing, "project", "")
+    existing_project = (
+        raw_existing_project.strip() if isinstance(raw_existing_project, str) else ""
+    )
+    expected_project = project.strip() if isinstance(project, str) else ""
+    if (existing_project or expected_project) and existing_project != expected_project:
+        return False
+
+    old = existing.context if isinstance(getattr(existing, "context", None), dict) else {}
+    if old.get("prev_task_id") != prev_task_id:
+        return False
+
+    raw_ctx = context if isinstance(context, dict) else {}
+    projected = (
+        admitted_context
+        if isinstance(admitted_context, dict)
+        else project_non_system_lineage_context(raw_ctx)
+    )
+
+    expected_sha = projected.get("reviewed_sha") or raw_ctx.get("reviewed_sha")
+    if expected_sha and old.get("reviewed_sha") not in (None, expected_sha):
+        return False
+
+    expected_pr = normalize_pr_number(projected.get("pr_number"))
+    old_pr = (
+        normalize_pr_number(getattr(existing, "pr_number", None))
+        or normalize_pr_number(old.get("pr_number"))
+    )
+    if expected_pr is not None and old_pr is not None and expected_pr != old_pr:
+        return False
+
+    expected_repo = projected.get("repo")
+    old_repo = old.get("repo")
+    if (isinstance(expected_repo, str) and expected_repo.strip()
+            and isinstance(old_repo, str) and old_repo.strip()
+            and expected_repo.strip().lower() != old_repo.strip().lower()):
+        return False
+
+    if ("fix_round" in projected and "fix_round" in old
+            and projected.get("fix_round") != old.get("fix_round")):
+        return False
+
+    cached_verified_root = None
+    root_checked = False
+    for key in _LINEAGE_PRIORITY_LINK_KEYS:
+        if key not in projected:
+            continue
+        val = projected[key]
+        if not isinstance(val, str) or not val.strip() or val != val.strip():
+            return False
+        if key == "prev_task_id":
+            if val != prev_task_id:
+                return False
+            continue
+        if key in old and old[key] not in (None, ""):
+            if old[key] != val:
+                return False
+            continue
+        if key in _LINEAGE_PRIORITY_PARENT_KEYS:
+            if val != prev_task_id:
+                return False
+        elif key in _LINEAGE_PRIORITY_ROOT_KEYS:
+            existing_roots = {
+                old[rk] for rk in _LINEAGE_PRIORITY_ROOT_KEYS
+                if isinstance(old.get(rk), str) and old[rk].strip()
+            }
+            if existing_roots:
+                if existing_roots != {val}:
+                    return False
+            else:
+                if not root_checked:
+                    cached_verified_root = verified_lineage_root_id(
+                        queue, prev_task_id,
+                        project=existing_project or expected_project or None,
+                    )
+                    root_checked = True
+                if cached_verified_root != val:
+                    return False
+
+    return True
+
+
 def _existing_successor_id(queue, task_type: str, prev_task_id: str,
-                           context: dict | None = None) -> str | None:
+                           context: dict | None = None,
+                           *, project: str = "",
+                           admitted_context: dict | None = None) -> str | None:
     """Find the server's successor using the same lineage match as the CLI."""
     if task_type == "test" and not prev_task_id:
         return None
     try:
         for task in queue.list_tasks():
-            if task.task_type != task_type:
-                continue
-            task_ctx = task.context if isinstance(task.context, dict) else {}
-            if task_ctx.get("prev_task_id") != prev_task_id:
-                continue
-            expected_sha = (context or {}).get("reviewed_sha")
-            if expected_sha and task_ctx.get("reviewed_sha") not in (None, expected_sha):
+            if not _can_adopt_successor(
+                queue, task, task_type, prev_task_id, context,
+                project=project, admitted_context=admitted_context,
+            ):
                 continue
             if task_type == "review":
                 # A failed review cannot satisfy a retry (#302).
@@ -230,26 +367,26 @@ def wait_for_pipeline_successor(queue, task_type: str, prev_task_id: str,
 
 def _patch_adopted_review_context(queue, task_id: str,
                                   context: dict | None) -> None:
-    if context:
-        queue.patch_context(task_id, context)
+    safe = _safe_adopted_review_patch(context)
+    if safe:
+        queue.patch_context(task_id, safe)
 
 
 def _adopt_duplicate_successor(queue, existing_task_id: str, task_type: str,
-                               prev_task_id: str, context: dict | None = None) -> str | None:
-    """Adopt the row that won the admission race, after checking its target."""
+                               prev_task_id: str, context: dict | None = None,
+                               *, project: str = "",
+                               admitted_context: dict | None = None) -> str | None:
+    """Adopt the row that won the admission race, after checking lineage alignment."""
     try:
         existing = queue.get_task(existing_task_id)
-        if existing is None or existing.task_type != task_type:
-            return None
-        old = existing.context if isinstance(existing.context, dict) else {}
-        expected_sha = (context or {}).get("reviewed_sha")
-        same_parent = old.get("prev_task_id") == prev_task_id
-        same_head = bool(expected_sha and old.get("reviewed_sha") == expected_sha)
-        if not (same_parent or same_head):
-            return None
-        if expected_sha and old.get("reviewed_sha") not in (None, expected_sha):
+        if not _can_adopt_successor(
+            queue, existing, task_type, prev_task_id, context,
+            project=project, admitted_context=admitted_context,
+        ):
             return None
         if task_type == "review":
+            if getattr(existing, "status", None) in _DEAD_REVIEW_STATUSES:
+                return None
             _patch_adopted_review_context(queue, existing_task_id, context)
         return existing_task_id
     except (AttributeError, KeyError):
@@ -257,18 +394,28 @@ def _adopt_duplicate_successor(queue, existing_task_id: str, task_type: str,
 
 
 def _adopt_http_duplicate(queue, exc: urllib.error.HTTPError, task_type: str,
-                          prev_task_id: str, context: dict | None = None) -> str | None:
+                          prev_task_id: str, context: dict | None = None,
+                          *, project: str = "",
+                          admitted_context: dict | None = None) -> str | None:
     try:
         body = json.loads(exc.read())
         existing_id = body.get("detail", {}).get("existing_task_id", "")
         if existing_id:
             adopted = _adopt_duplicate_successor(
-                queue, existing_id, task_type, prev_task_id, context)
+                queue, existing_id, task_type, prev_task_id, context,
+                project=project, admitted_context=admitted_context,
+            )
             if adopted:
                 return adopted
+            existing = queue.get_task(existing_id) if hasattr(queue, "get_task") else None
+            if existing is not None:
+                return None
     except (AttributeError, TypeError, ValueError):
         pass
-    return _successor_after_conflict(queue, task_type, prev_task_id, context)
+    return _successor_after_conflict(
+        queue, task_type, prev_task_id, context,
+        project=project, admitted_context=admitted_context,
+    )
 
 
 def _raise_http_admission_error(exc: urllib.error.HTTPError, task_type: str) -> None:
@@ -283,11 +430,16 @@ def _raise_http_admission_error(exc: urllib.error.HTTPError, task_type: str) -> 
 
 
 def _successor_after_conflict(queue, task_type: str, prev_task_id: str,
-                              context: dict | None = None) -> str | None:
+                              context: dict | None = None,
+                              *, project: str = "",
+                              admitted_context: dict | None = None) -> str | None:
     """Give a competing server cascade about five seconds to become visible."""
     deadline = time.monotonic() + 5
     for attempt in range(6):
-        existing = _existing_successor_id(queue, task_type, prev_task_id, context)
+        existing = _existing_successor_id(
+            queue, task_type, prev_task_id, context,
+            project=project, admitted_context=admitted_context,
+        )
         if existing:
             return existing
         if attempt == 5:
@@ -301,25 +453,33 @@ def _successor_after_conflict(queue, task_type: str, prev_task_id: str,
 
 def enqueue_review(queue, task_desc: str, branch: str, prev_task_id: str, context: dict = {},
                    port: int = 0, project: str = "", priority: int | None = None) -> str:
+    from agent_crew.queue import (
+        DuplicateReviewError,
+        inherited_successor_priority,
+        project_non_system_lineage_context,
+    )
+
     merged_context = {**_REVIEW_CONTEXT, "prev_task_id": prev_task_id, **(context or {})}
+    admitted_context = project_non_system_lineage_context(merged_context)
+    resolved_project = _adapter_project(queue, project)
     effective_prev = (
-        merged_context["prev_task_id"].strip()
-        if isinstance(merged_context.get("prev_task_id"), str)
+        admitted_context["prev_task_id"].strip()
+        if isinstance(admitted_context.get("prev_task_id"), str)
         else ""
     )
     # Check if a review task already exists for this impl task (auto-transition case).
     # This makes enqueue_review idempotent when the server has auto-created a review.
-    existing = _existing_successor_id(queue, "review", effective_prev, context)
+    existing = _existing_successor_id(
+        queue, "review", effective_prev, context,
+        project=resolved_project, admitted_context=admitted_context,
+    )
     if existing:
         return existing
 
-    from agent_crew.queue import DuplicateReviewError, inherited_successor_priority
-
-    resolved_project = _adapter_project(queue, project)
     resolved_priority = (
         priority if priority is not None
         else inherited_successor_priority(
-            queue, context=merged_context, project=resolved_project,
+            queue, context=admitted_context, project=resolved_project,
         )
     )
     req = TaskRequest(
@@ -337,7 +497,10 @@ def enqueue_review(queue, task_desc: str, branch: str, prev_task_id: str, contex
             return _post_task_http(port, req)
         except urllib.error.HTTPError as exc:
             if exc.code == 409:
-                existing = _adopt_http_duplicate(queue, exc, "review", effective_prev, context)
+                existing = _adopt_http_duplicate(
+                    queue, exc, "review", effective_prev, context,
+                    project=resolved_project, admitted_context=admitted_context,
+                )
                 if existing:
                     return existing
             if exc.code == 422:
@@ -347,7 +510,9 @@ def enqueue_review(queue, task_desc: str, branch: str, prev_task_id: str, contex
         return queue.enqueue(req, ingress="loop.review")
     except DuplicateReviewError as exc:
         existing = _adopt_duplicate_successor(
-            queue, exc.existing_task_id, "review", effective_prev, context)
+            queue, exc.existing_task_id, "review", effective_prev, context,
+            project=resolved_project, admitted_context=admitted_context,
+        )
         if existing:
             return existing
         raise
@@ -355,29 +520,38 @@ def enqueue_review(queue, task_desc: str, branch: str, prev_task_id: str, contex
 
 def enqueue_test(queue, task_desc: str, branch: str, prev_task_id: str = "", context: dict = {},
                  port: int = 0, project: str = "", priority: int | None = None) -> str:
+    from agent_crew.queue import (
+        DuplicateReviewError,
+        has_lineage_link,
+        inherited_successor_priority,
+        project_non_system_lineage_context,
+    )
+
     merged_context = (
         {"prev_task_id": prev_task_id, **(context or {})}
         if prev_task_id else dict(context or {})
     )
+    admitted_context = project_non_system_lineage_context(merged_context)
+    resolved_project = _adapter_project(queue, project)
     effective_prev = (
-        merged_context["prev_task_id"].strip()
-        if isinstance(merged_context.get("prev_task_id"), str)
+        admitted_context["prev_task_id"].strip()
+        if isinstance(admitted_context.get("prev_task_id"), str)
         else ""
     )
     # Check if a test task already exists for this review task (auto-transition case).
     # This makes enqueue_test idempotent when the server has auto-created a test.
-    existing = _existing_successor_id(queue, "test", effective_prev, context)
+    existing = _existing_successor_id(
+        queue, "test", effective_prev, context,
+        project=resolved_project, admitted_context=admitted_context,
+    )
     if existing:
         return existing
 
-    from agent_crew.queue import DuplicateReviewError, has_lineage_link, inherited_successor_priority
-
-    resolved_project = _adapter_project(queue, project)
     if priority is not None:
         resolved_priority = priority
-    elif has_lineage_link(merged_context):
+    elif has_lineage_link(admitted_context):
         resolved_priority = inherited_successor_priority(
-            queue, context=merged_context, project=resolved_project,
+            queue, context=admitted_context, project=resolved_project,
         )
     else:
         resolved_priority = 3
@@ -396,7 +570,10 @@ def enqueue_test(queue, task_desc: str, branch: str, prev_task_id: str = "", con
             return _post_task_http(port, req)
         except urllib.error.HTTPError as exc:
             if exc.code == 409:
-                existing = _adopt_http_duplicate(queue, exc, "test", effective_prev, context)
+                existing = _adopt_http_duplicate(
+                    queue, exc, "test", effective_prev, context,
+                    project=resolved_project, admitted_context=admitted_context,
+                )
                 if existing:
                     return existing
             if exc.code == 422:
@@ -406,7 +583,9 @@ def enqueue_test(queue, task_desc: str, branch: str, prev_task_id: str = "", con
         return queue.enqueue(req, ingress="loop.test")
     except DuplicateReviewError as exc:
         existing = _adopt_duplicate_successor(
-            queue, exc.existing_task_id, "test", effective_prev, context)
+            queue, exc.existing_task_id, "test", effective_prev, context,
+            project=resolved_project, admitted_context=admitted_context,
+        )
         if existing:
             return existing
         raise

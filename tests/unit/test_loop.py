@@ -370,11 +370,11 @@ def test_http_duplicate_adopts_server_successor_by_id():
 @pytest.mark.parametrize("stage", ["review", "test"])
 @pytest.mark.parametrize("transport", ["in_process", "http"])
 @pytest.mark.parametrize("collision", [
-    "wrong_sha", "wrong_type", "unrelated_parent", "same_sha_other_parent",
+    "wrong_sha", "wrong_type", "unrelated_parent", "same_sha_other_parent", "same_sha_same_parent",
 ])
 def test_duplicate_successor_adoption_checks_stage_and_reviewed_head(
         stage, transport, collision):
-    """A 409 may name another task; only the same lineage or head is safe."""
+    """A 409 may name another task; only the same stage, parent, lineage, and head is safe."""
     from agent_crew.protocol import TaskRequest
     from agent_crew.queue import DuplicateReviewError
 
@@ -412,7 +412,7 @@ def test_duplicate_successor_adoption_checks_stage_and_reviewed_head(
 
     # Avoid the five-second visibility poll when the named row is unsafe.
     with conflict_patch, patch("agent_crew.loop._successor_after_conflict", return_value=None):
-        if collision == "same_sha_other_parent":
+        if collision == "same_sha_same_parent":
             assert call() == existing.task_id
         else:
             with pytest.raises(error_type) as raised:
@@ -420,7 +420,7 @@ def test_duplicate_successor_adoption_checks_stage_and_reviewed_head(
             assert raised.value is conflict
     if transport == "http":
         queue.enqueue.assert_not_called()
-    if stage == "review" and collision == "same_sha_other_parent":
+    if stage == "review" and collision == "same_sha_same_parent":
         queue.patch_context.assert_called_once_with(existing.task_id, kwargs["context"])
     else:
         queue.patch_context.assert_not_called()

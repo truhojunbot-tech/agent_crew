@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 import time
@@ -27,6 +28,7 @@ from agent_crew.pipeline import (
     auto_enqueue_fix,
     auto_enqueue_review,
     auto_enqueue_test,
+    auto_fallback_failed_task,
     requeue_review_at_head,
 )
 from agent_crew.protocol import TaskRequest, TaskResult
@@ -1326,3 +1328,1185 @@ def test_manual_coordinator_rows_with_explicit_priority_keep_it(tmp_path, monkey
     pinned = queue.get_task("manual-pinned-p4")
     assert pinned is not None
     assert pinned.priority == 4
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Round 2 P1 acceptance & class-sweep tests (ChatGPT c7781345288 / grant c7781461439)
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+def _install_http_transport_to_app(monkeypatch, app):
+    """Route loop._post_task_http's urllib calls straight to a real FastAPI TestClient."""
+    import io
+    import urllib.error
+
+    client_cm = TestClient(app)
+    client = client_cm.__enter__()
+
+    class _FakeResp:
+        def __init__(self, body: bytes):
+            self._body = body
+
+        def read(self) -> bytes:
+            return self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def _urlopen(req, timeout=None):
+        method = req.get_method()
+        url = req.full_url
+        path = "/" + url.split("://", 1)[1].split("/", 1)[1]
+        headers = dict(req.header_items())
+        data = req.data
+        resp = client.request(method, path, content=data, headers=headers)
+        if resp.status_code >= 400:
+            raise urllib.error.HTTPError(
+                url, resp.status_code, "Error", dict(resp.headers), io.BytesIO(resp.content)
+            )
+        return _FakeResp(resp.content)
+
+    monkeypatch.setattr("agent_crew.loop.urllib.request.urlopen", _urlopen)
+    return client_cm
+
+
+def _row_receipt_id(queue: TaskQueue, task_id: str) -> str | None:
+    conn = queue._connect()
+    try:
+        row = conn.execute("SELECT receipt_id FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+        return row["receipt_id"] if row is not None else None
+    finally:
+        conn.close()
+
+
+def _http_app_for_db(db_path: str, monkeypatch, project: str = "agent_crew"):
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "0")
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    return create_app(
+        db_path,
+        project=project,
+        pane_map={},
+        watchdog_disabled=True,
+        anomaly_disabled=True,
+        identity_required=False,
+    )
+
+
+@pytest.mark.parametrize("helper_name", ["implement", "review", "test"])
+@pytest.mark.parametrize("transport", ["direct", "http"])
+@pytest.mark.parametrize(
+    "stripped_key",
+    ["retry_of", "fallback_of", "fallback_from_task_id", "original_task_id"],
+)
+def test_p1_1_inferred_priority_ignores_stripped_missing_alias_direct_and_http(
+    tmp_path, monkeypatch, helper_name, transport, stripped_key
+):
+    """Failure case (a): prev_task_id=X(p1) + untrusted missing alias yields priority 1,
+    matching the persisted context after non-system admission strips the alias."""
+    db_path = str(tmp_path / "tasks.db")
+    queue = TaskQueue(db_path)
+    parent_id = _root_impl(
+        queue, f"parent-p1-{helper_name}-{transport}-{stripped_key}", priority=1, pr_number=1101
+    )
+
+    risk_ctx = {
+        "risk_tier": 1,
+        "risk_declaration": {
+            "safety_or_live_change": False,
+            "broad_architecture_change": False,
+            "bounded_routine_fix": True,
+            "human_gate_required": False,
+            "declaration_source": "explicit",
+            "confidence": "high",
+        },
+        "repo": "owner/repo",
+        stripped_key: "missing-task-id",
+    }
+
+    port = 8105 if transport == "http" else 0
+    cm = None
+    if transport == "http":
+        cm = _install_http_transport_to_app(monkeypatch, _http_app_for_db(db_path, monkeypatch))
+    try:
+        if helper_name == "implement":
+            tid = enqueue_implement(
+                queue, "Linked impl", "feat/p1-a",
+                context={**risk_ctx, "prev_task_id": parent_id},
+                port=port, project="agent_crew",
+            )
+        elif helper_name == "review":
+            tid = enqueue_review(
+                queue, "Linked review", "feat/p1-a",
+                prev_task_id=parent_id,
+                context={**risk_ctx, "pr_number": 1101, "reviewed_sha": HEAD_1},
+                port=port, project="agent_crew",
+            )
+        else:
+            tid = enqueue_test(
+                queue, "Linked test", "feat/p1-a",
+                prev_task_id=parent_id,
+                context={**risk_ctx, "pr_number": 1101, "reviewed_sha": HEAD_1},
+                port=port, project="agent_crew",
+            )
+    finally:
+        if cm is not None:
+            cm.__exit__(None, None, None)
+
+    row = queue.get_task(tid)
+    assert row is not None
+    assert row.context.get("prev_task_id") == parent_id
+    assert stripped_key not in row.context
+    assert row.priority == 1
+
+
+@pytest.mark.parametrize("helper_name", ["implement", "review", "test"])
+@pytest.mark.parametrize("transport", ["direct", "http"])
+def test_p1_1_inferred_priority_ignores_stripped_descendant_alias_direct_and_http(
+    tmp_path, monkeypatch, helper_name, transport
+):
+    """Failure case (b): R=3, D=1 with D.prev_task_id=R; prev_task_id=R + retry_of=D
+    persists only R and must yield priority 3 (not 1)."""
+    db_path = str(tmp_path / "tasks.db")
+    queue = TaskQueue(db_path)
+    root_id = _root_impl(queue, f"root-p3-{helper_name}-{transport}", priority=3, pr_number=1102)
+    desc_id = f"desc-p1-{helper_name}-{transport}"
+    queue.enqueue(
+        TaskRequest(
+            task_id=desc_id,
+            task_type="implement",
+            description="Priority-1 descendant",
+            branch="feat/p1-b",
+            priority=1,
+            context={"prev_task_id": root_id, "risk_tier": 1, "repo": "owner/repo"},
+            project="agent_crew",
+        )
+    )
+
+    risk_ctx = {
+        "risk_tier": 1,
+        "risk_declaration": {
+            "safety_or_live_change": False,
+            "broad_architecture_change": False,
+            "bounded_routine_fix": True,
+            "human_gate_required": False,
+            "declaration_source": "explicit",
+            "confidence": "high",
+        },
+        "repo": "owner/repo",
+        "retry_of": desc_id,
+    }
+
+    port = 8105 if transport == "http" else 0
+    cm = None
+    if transport == "http":
+        cm = _install_http_transport_to_app(monkeypatch, _http_app_for_db(db_path, monkeypatch))
+    try:
+        if helper_name == "implement":
+            tid = enqueue_implement(
+                queue, "Linked impl on R", "feat/p1-b",
+                context={**risk_ctx, "prev_task_id": root_id},
+                port=port, project="agent_crew",
+            )
+        elif helper_name == "review":
+            tid = enqueue_review(
+                queue, "Linked review on R", "feat/p1-b",
+                prev_task_id=root_id,
+                context={**risk_ctx, "pr_number": 1102, "reviewed_sha": HEAD_1},
+                port=port, project="agent_crew",
+            )
+        else:
+            tid = enqueue_test(
+                queue, "Linked test on R", "feat/p1-b",
+                prev_task_id=root_id,
+                context={**risk_ctx, "pr_number": 1102, "reviewed_sha": HEAD_1},
+                port=port, project="agent_crew",
+            )
+    finally:
+        if cm is not None:
+            cm.__exit__(None, None, None)
+
+    row = queue.get_task(tid)
+    assert row is not None
+    assert row.context.get("prev_task_id") == root_id
+    assert "retry_of" not in row.context
+    assert row.priority == 3
+
+
+def test_p1_1_controls_manual_pin_trusted_internal_and_missing_persisted_parent(
+    tmp_db, caplog
+):
+    """Projection preserves manual pins, trusted internal successors, standalone stripped-only
+    aliases (priority 3), and logged fallback for a genuinely missing persisted parent."""
+    queue = TaskQueue(tmp_db)
+    p1_id = _root_impl(queue, "ctrl-root-p1", priority=1, pr_number=1103)
+
+    # 1. Explicit manual pin preserved despite prev_task_id=p1 + retry_of=missing.
+    pinned_id = enqueue_implement(
+        queue, "Manual pin", "feat/ctrl",
+        context={"prev_task_id": p1_id, "retry_of": "missing", "risk_tier": 1},
+        project="agent_crew", priority=4,
+    )
+    pinned = queue.get_task(pinned_id)
+    assert pinned.priority == 4
+    assert "retry_of" not in pinned.context
+
+    # 2. Only untrusted retry_of (no surviving parent link) yields standalone default 3.
+    unlinked_id = enqueue_implement(
+        queue, "Unlinked stripped retry_of", "feat/ctrl",
+        context={"retry_of": p1_id, "risk_tier": 1},
+        project="agent_crew",
+    )
+    unlinked = queue.get_task(unlinked_id)
+    assert unlinked.priority == 3
+    assert "retry_of" not in unlinked.context
+
+    # 3. Genuinely missing persisted parent still falls back to 3 and logs warning.
+    with caplog.at_level(logging.WARNING):
+        missing_id = enqueue_implement(
+            queue, "Missing persisted parent", "feat/ctrl",
+            context={"prev_task_id": "genuinely-missing-parent", "risk_tier": 1},
+            project="agent_crew",
+        )
+    assert queue.get_task(missing_id).priority == 3
+    assert any("genuinely-missing-parent" in rec.getMessage() for rec in caplog.records)
+
+    # 4. Trusted internal retry successor retains retry_of and inherits priority 1.
+    from agent_crew.queue import _CEA_SYSTEM_SUCCESSOR_PROVENANCE
+
+    p1_parent = queue.get_task(p1_id)
+    queue.submit_result(
+        p1_id, TaskResult(task_id=p1_id, status="failed", summary="provider failed")
+    )
+    retry_id = "retry-ctrl-root-p1-1"
+    queue.enqueue(
+        TaskRequest(
+            task_id=retry_id,
+            task_type="implement",
+            description="Trusted internal retry",
+            branch="feat/ctrl",
+            priority=inherited_successor_priority(queue, p1_parent),
+            context={
+                "retry_of": p1_id,
+                "original_task_id": p1_id,
+                "lineage_root_task_id": p1_id,
+                "risk_tier": 1,
+            },
+            project="agent_crew",
+        ),
+        ingress="retry.failed_task",
+        _successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE,
+    )
+    retry_row = queue.get_task(retry_id)
+    assert retry_row is not None
+    assert retry_row.priority == 1
+    assert retry_row.context.get("retry_of") == p1_id
+
+
+def test_p1_2_early_adoption_refuses_conflicting_lineage_and_cross_project(tmp_db):
+    """Repeating an existing review for R with conflicting parent_task_id=X,
+    conflicting lineage_root_task_id=X, or mismatched project must NOT adopt or mutate R's review."""
+    from agent_crew.queue import DuplicateReviewError
+
+    queue = TaskQueue(tmp_db)
+    r_id = _root_impl(queue, "adopt-r-p3", priority=3, pr_number=1201, branch="feat/adopt-early")
+    _complete_impl(queue, r_id, pr_number=1201, branch="feat/adopt-early", commit=HEAD_1)
+    x_id = _root_impl(queue, "adopt-x-p1", priority=1, pr_number=1291, branch="feat/adopt-x")
+
+    rev_r = enqueue_review(
+        queue, "Review R", "feat/adopt-early", prev_task_id=r_id,
+        context={"pr_number": 1201, "reviewed_sha": HEAD_1, "risk_tier": 1},
+        project="agent_crew",
+    )
+    before = queue.get_task(rev_r)
+    assert before.priority == 3
+    assert before.context.get("prev_task_id") == r_id
+    before_receipt = _row_receipt_id(queue, rev_r)
+
+    # 1. Conflicting parent_task_id=X on early adoption must not adopt or store parent_task_id.
+    with pytest.raises(DuplicateReviewError):
+        enqueue_review(
+            queue, "Review R with conflicting parent_task_id", "feat/adopt-early",
+            prev_task_id=r_id,
+            context={
+                "parent_task_id": x_id,
+                "pr_number": 1201,
+                "reviewed_sha": HEAD_1,
+                "risk_tier": 1,
+            },
+            project="agent_crew",
+        )
+    after = queue.get_task(rev_r)
+    assert "parent_task_id" not in after.context
+    assert after.context.get("prev_task_id") == r_id
+    assert after.priority == 3
+    assert _row_receipt_id(queue, rev_r) == before_receipt
+    assert len([t for t in queue.list_tasks() if t.task_type == "review"]) == 1
+
+    # 2. Conflicting lineage_root_task_id=X on early adoption must not adopt or mutate.
+    with pytest.raises(DuplicateReviewError):
+        enqueue_review(
+            queue, "Review R with conflicting root", "feat/adopt-early",
+            prev_task_id=r_id,
+            context={
+                "lineage_root_task_id": x_id,
+                "pr_number": 1201,
+                "reviewed_sha": HEAD_1,
+                "risk_tier": 1,
+            },
+            project="agent_crew",
+        )
+    after2 = queue.get_task(rev_r)
+    assert "lineage_root_task_id" not in after2.context
+    assert after2.context.get("prev_task_id") == r_id
+    assert after2.priority == 3
+    assert _row_receipt_id(queue, rev_r) == before_receipt
+    assert len([t for t in queue.list_tasks() if t.task_type == "review"]) == 1
+
+    # 3. Cross-project early lookup must not adopt another project's review.
+    from agent_crew.loop import _existing_successor_id
+
+    assert _existing_successor_id(
+        queue, "review", r_id,
+        {"pr_number": 1201, "reviewed_sha": HEAD_1},
+        project="other_project",
+    ) is None
+
+
+@pytest.mark.parametrize("transport", ["direct", "http"])
+@pytest.mark.parametrize("stage", ["review", "test"])
+def test_p1_2_duplicate_adoption_refuses_different_parent_on_same_head_direct_and_http(
+    tmp_path, monkeypatch, transport, stage
+):
+    """Failure case (c): On same PR/SHA with a different parent (R p3 vs X p1), neither
+    DuplicateReviewError nor HTTP 409 may adopt on head match alone or patch prev_task_id."""
+    import urllib.error
+    from agent_crew.queue import DuplicateReviewError
+
+    db_path = str(tmp_path / "tasks.db")
+    queue = TaskQueue(db_path)
+    r_id = _root_impl(queue, "dup-r-p3", priority=3, pr_number=1202, branch="feat/dup-head")
+    _complete_impl(queue, r_id, pr_number=1202, branch="feat/dup-head", commit=HEAD_1)
+    x_id = _root_impl(queue, "dup-x-p1", priority=1, pr_number=1292, branch="feat/dup-x")
+
+    enqueue_fn = enqueue_review if stage == "review" else enqueue_test
+    existing_id = enqueue_fn(
+        queue, f"Existing {stage} for R", "feat/dup-head", prev_task_id=r_id,
+        context={"pr_number": 1202, "reviewed_sha": HEAD_1, "risk_tier": 1, "repo": "owner/repo"},
+        project="agent_crew",
+    )
+    before = queue.get_task(existing_id)
+    assert before.priority == 3
+    assert before.context.get("prev_task_id") == r_id
+    before_receipt = _row_receipt_id(queue, existing_id)
+
+    caller_ctx = {
+        "prev_task_id": x_id,
+        "lineage_root_task_id": x_id,
+        "pr_number": 1202,
+        "reviewed_sha": HEAD_1,
+        "risk_tier": 1,
+        "risk_declaration": {
+            "safety_or_live_change": False,
+            "broad_architecture_change": False,
+            "bounded_routine_fix": True,
+            "human_gate_required": False,
+            "declaration_source": "explicit",
+            "confidence": "high",
+        },
+        "repo": "owner/repo",
+    }
+    if transport == "direct":
+        caller_ctx["parent_task_id"] = x_id
+
+    port = 8105 if transport == "http" else 0
+    cm = None
+    if transport == "http":
+        cm = _install_http_transport_to_app(monkeypatch, _http_app_for_db(db_path, monkeypatch))
+    expected_exc = urllib.error.HTTPError if transport == "http" else DuplicateReviewError
+    try:
+        with pytest.raises(expected_exc) as raised:
+            enqueue_fn(
+                queue, f"Competing {stage} for X", "feat/dup-head", prev_task_id=x_id,
+                context=caller_ctx, port=port, project="agent_crew",
+            )
+        if transport == "http":
+            assert raised.value.code == 409
+    finally:
+        if cm is not None:
+            cm.__exit__(None, None, None)
+
+    after = queue.get_task(existing_id)
+    assert after.context.get("prev_task_id") == r_id
+    assert "parent_task_id" not in after.context
+    assert "lineage_root_task_id" not in after.context
+    assert after.priority == 3
+    assert _row_receipt_id(queue, existing_id) == before_receipt
+    assert len([t for t in queue.list_tasks() if t.task_type == stage]) == 1
+
+
+@pytest.mark.parametrize("mode", ["early", "duplicate_error", "http_409"])
+def test_p1_2_idempotent_same_parent_adoption_succeeds_with_safe_patch_only(
+    tmp_path, monkeypatch, mode
+):
+    """Idempotent same-parent adoption succeeds across early, DuplicateReviewError, and HTTP 409,
+    patching only safe non-lineage keys with unchanged receipt/priority and no extra row or round."""
+    db_path = str(tmp_path / "tasks.db")
+    queue = TaskQueue(db_path)
+    x_id = _root_impl(queue, "idem-x-p1", priority=1, pr_number=1203, branch="feat/idem")
+
+    rev_id = enqueue_review(
+        queue, "Initial review for X", "feat/idem", prev_task_id=x_id,
+        context={
+            "pr_number": 1203,
+            "reviewed_sha": HEAD_1,
+            "risk_tier": 1,
+            "fix_round": 0,
+            "repo": "owner/repo",
+        },
+        project="agent_crew",
+    )
+    before = queue.get_task(rev_id)
+    assert before.priority == 1
+    before_receipt = _row_receipt_id(queue, rev_id)
+
+    if mode in ("duplicate_error", "http_409"):
+        # Simulate race where initial list_tasks missed the server-created review.
+        real_list = queue.list_tasks
+        stale_once = {"done": False}
+
+        def _stale_list():
+            if not stale_once["done"]:
+                stale_once["done"] = True
+                return []
+            return real_list()
+
+        monkeypatch.setattr(queue, "list_tasks", _stale_list)
+
+    caller_ctx = {
+        "pr_number": 1203,
+        "reviewed_sha": HEAD_1,
+        "no_tester": True,
+        "agent_override": "claude",
+        "risk_tier": 1,
+        "risk_declaration": {
+            "safety_or_live_change": False,
+            "broad_architecture_change": False,
+            "bounded_routine_fix": True,
+            "human_gate_required": False,
+            "declaration_source": "explicit",
+            "confidence": "high",
+        },
+        "repo": "owner/repo",
+        # Untrusted alias stripped by non-system admission; must never be patched onto row.
+        "retry_of": "some-other-task",
+    }
+
+    port = 8105 if mode == "http_409" else 0
+    cm = None
+    if mode == "http_409":
+        cm = _install_http_transport_to_app(monkeypatch, _http_app_for_db(db_path, monkeypatch))
+    try:
+        adopted_id = enqueue_review(
+            queue, "Repeated review for X", "feat/idem", prev_task_id=x_id,
+            context=caller_ctx, port=port, project="agent_crew",
+        )
+    finally:
+        if cm is not None:
+            cm.__exit__(None, None, None)
+
+    assert adopted_id == rev_id
+    after = queue.get_task(rev_id)
+    assert after.priority == 1
+    assert _row_receipt_id(queue, rev_id) == before_receipt
+    assert after.context.get("prev_task_id") == x_id
+    assert after.context.get("fix_round") == 0
+    assert after.context.get("no_tester") is True
+    assert after.context.get("agent_override") == "claude"
+    assert "retry_of" not in after.context
+    assert len([t for t in queue.list_tasks() if t.task_type == "review"]) == 1
+
+
+def test_p1_2_sweep_queue_blocked_review_adoption_guards_conflicting_lineage(tmp_db):
+    """Class sweep: queue._adopt_blocked_review_lineage_in_txn refuses to mutate survivor when
+    the blocked duplicate review carries conflicting lineage_root_task_id or parent_task_id."""
+    from agent_crew.queue import DuplicateReviewError
+
+    queue = TaskQueue(tmp_db)
+    r_id = _root_impl(queue, "qadopt-r", priority=3, pr_number=1204, branch="feat/qadopt")
+    _complete_impl(queue, r_id, pr_number=1204, branch="feat/qadopt", commit=HEAD_1)
+    x_id = _root_impl(queue, "qadopt-x", priority=1, pr_number=1294, branch="feat/qadopt-x")
+
+    queue.enqueue(
+        TaskRequest(
+            task_id="rev-survivor-qadopt",
+            task_type="review",
+            description="Survivor review",
+            branch="feat/qadopt",
+            priority=3,
+            context={
+                "prev_task_id": r_id,
+                "lineage_root_task_id": r_id,
+                "pr_number": 1204,
+                "reviewed_sha": HEAD_1,
+                "risk_tier": 1,
+            },
+            project="agent_crew",
+        )
+    )
+
+    with pytest.raises(DuplicateReviewError):
+        queue.enqueue(
+            TaskRequest(
+                task_id="rev-blocked-conflict",
+                task_type="review",
+                description="Blocked conflicting review",
+                branch="feat/qadopt",
+                priority=1,
+                context={
+                    "prev_task_id": r_id,
+                    "lineage_root_task_id": x_id,
+                    "pr_number": 1204,
+                    "reviewed_sha": HEAD_1,
+                    "risk_tier": 2,
+                    "fix_round": 2,
+                },
+                project="agent_crew",
+            )
+        )
+
+    survivor = queue.get_task("rev-survivor-qadopt")
+    assert survivor.context.get("lineage_root_task_id") == r_id
+    assert survivor.context.get("duplicate_review_lineage_from") is None
+    assert survivor.context.get("fix_round") is None
+    assert survivor.context.get("risk_tier") == 1
+
+
+def test_p1_3_capped_cloud_reroute_preserves_root_and_priority_through_next_review(
+    tmp_path, monkeypatch
+):
+    """Failure case (d): Capped-cloud local reroute must keep same-row reroute attribution in
+    non-ancestry metadata, preserve real parent links, keep lineage_human_gate._parsed_root
+    and inherited_successor_priority working through completion and next review."""
+    from agent_crew import claude_cloud as cloud
+    from agent_crew.lineage_human_gate import _parsed_root, refresh_project_rows
+
+    db_path = str(tmp_path / "tasks.db")
+    queue = TaskQueue(db_path)
+
+    state_file = tmp_path / "state.json"
+    state_file.write_text(
+        json.dumps(
+            {
+                "project": "agent_crew",
+                "role_agents": {
+                    "implementer": "claude_cloud",
+                    "reviewer": "claude",
+                    "tester": "script",
+                },
+                "roles": [
+                    {"role": "implementer", "agent": "codex", "worktree": str(tmp_path / "codex")},
+                    {"role": "reviewer", "agent": "claude", "worktree": str(tmp_path / "claude")},
+                ],
+                "worktrees": {
+                    "codex": str(tmp_path / "codex"),
+                    "claude": str(tmp_path / "claude"),
+                },
+            }
+        )
+    )
+
+    # 1. Root priority-1 task C rerouted from capped cloud to local codex.
+    c_id = _root_impl(queue, "cloud-cap-c-p1", priority=1, pr_number=1301, branch="feat/cloud-c")
+    monkeypatch.setenv("AGENT_CREW_CLOUD_ENABLED", "1")
+    monkeypatch.setenv("AGENT_CREW_CLOUD_MAX_PER_DAY", "1")
+    monkeypatch.setattr(queue, "count_cloud_implements_started_since", lambda _: 1)
+
+    res = cloud.dispatch_cloud_for_role(
+        queue, role="implementer", task_type="implement", state_path=str(state_file),
+    )
+    assert res.skipped_reason == "daily_cap"
+
+    rerouted = queue.get_task(c_id)
+    assert rerouted.status == "pending"
+    assert rerouted.context.get("agent_override") == "codex"
+    assert "fallback_from_task_id" not in rerouted.context
+    assert rerouted.context.get("cloud_cap_rerouted_from_task_id") == c_id
+
+    # Both priority resolver and lineage_human_gate._parsed_root resolve C cleanly.
+    assert inherited_successor_priority(queue, rerouted) == 1
+    conn = queue._connect()
+    try:
+        parsed = refresh_project_rows(conn, "agent_crew", None)
+        by_id = {row["task_id"]: (row, ctx, links, err) for row, ctx, links, err in parsed}
+        assert _parsed_root(by_id, c_id) == c_id
+    finally:
+        conn.close()
+
+    # Complete rerouted C locally and cascade to next review -> priority 1 inherited.
+    claimed = queue.dequeue(agent="codex", role="implementer")
+    assert claimed is not None and claimed.task_id == c_id
+    _complete_impl(queue, c_id, pr_number=1301, branch="feat/cloud-c", commit=HEAD_1)
+    rev_id = auto_enqueue_review(
+        queue, c_id, pr_number=1301, pr_state_fn=lambda _: "open",
+        result=queue.get_result(c_id),
+    )
+    assert rev_id is not None
+    assert queue.get_task(rev_id).priority == 1
+
+    # 2. Child task with an existing real parent/fallback link keeps its real parent link intact.
+    from agent_crew.queue import _CEA_SYSTEM_SUCCESSOR_PROVENANCE
+
+    parent_root = _root_impl(
+        queue, "cloud-real-root-p1", priority=1, pr_number=1302, branch="feat/cloud-child"
+    )
+    parent_row = queue.get_task(parent_root)
+    queue.submit_result(
+        parent_root, TaskResult(task_id=parent_root, status="failed", summary="failed once")
+    )
+    child_id = "fallback-cloud-child-p1"
+    queue.enqueue(
+        TaskRequest(
+            task_id=child_id,
+            task_type="implement",
+            description="Fallback child routed to cloud",
+            branch="feat/cloud-child",
+            priority=inherited_successor_priority(queue, parent_row),
+            context={
+                "retry_of": parent_root,
+                "fallback_from_task_id": parent_root,
+                "prev_task_id": parent_root,
+                "lineage_root_task_id": parent_root,
+                "pr_number": 1302,
+                "risk_tier": 1,
+            },
+            project="agent_crew",
+        ),
+        ingress="retry.failed_task",
+        _successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE,
+    )
+    assert queue.get_task(child_id).context.get("fallback_from_task_id") == parent_root
+
+    cloud.dispatch_cloud_for_role(
+        queue, role="implementer", task_type="implement", state_path=str(state_file),
+    )
+    rerouted_child = queue.get_task(child_id)
+    assert rerouted_child.context.get("fallback_from_task_id") == parent_root
+    assert rerouted_child.context.get("cloud_cap_rerouted_from_task_id") == child_id
+    assert inherited_successor_priority(queue, rerouted_child) == 1
+    conn = queue._connect()
+    try:
+        parsed = refresh_project_rows(conn, "agent_crew", None)
+        by_id = {row["task_id"]: (row, ctx, links, err) for row, ctx, links, err in parsed}
+        assert _parsed_root(by_id, child_id) == parent_root
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("self_key", ["fallback_from_task_id", "prev_task_id"])
+def test_p1_3_corrupt_self_cycle_still_refused_without_relaxing_cycle_checks(
+    tmp_db, caplog, self_key
+):
+    """Corrupt self-referencing ancestry links are still refused by both
+    inherited_successor_priority (fallback 3 + warning) and lineage_human_gate._parsed_root (None)."""
+    from agent_crew.lineage_human_gate import _parsed_root, refresh_project_rows
+
+    queue = TaskQueue(tmp_db)
+    cid = _root_impl(queue, f"corrupt-self-{self_key}", priority=1, pr_number=1303)
+    queue.patch_context(cid, {self_key: cid})
+
+    with caplog.at_level(logging.WARNING):
+        assert inherited_successor_priority(queue, queue.get_task(cid)) == 3
+    assert any("self-referencing" in rec.getMessage() for rec in caplog.records)
+
+    conn = queue._connect()
+    try:
+        parsed = refresh_project_rows(conn, "agent_crew", None)
+        by_id = {row["task_id"]: (row, ctx, links, err) for row, ctx, links, err in parsed}
+        assert _parsed_root(by_id, cid) is None
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("outbox_mode", ["missing", "expired"])
+@pytest.mark.parametrize("repo_source", ["review_and_checkout", "checkout_only"])
+def test_p1_4_discuss_then_run_fallback_uses_bound_review_and_checkout_not_post_to(
+    tmp_path, monkeypatch, outbox_mode, repo_source
+):
+    """Failure case (e): For a/project#7 and --post-to b/reports#99 with missing or expired
+    outbox and no pre-existing fix, both pr_state and pr_head_sha must target a/project#7
+    (never b/reports#7) so the current review creates its priority-1 fix."""
+    import agent_crew.discussion as discussion
+    import agent_crew.github as gh
+
+    monkeypatch.setenv("AGENT_CREW_DEFAULT_RISK_TIER", "1")
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    monkeypatch.setattr(discussion, "enqueue_panel_tasks", lambda *a, **k: [])
+    monkeypatch.setattr("agent_crew.cli._sync_worktrees_to_main", lambda *a, **k: {})
+
+    base_dir = tmp_path / "crew_base"
+    proj_dir = base_dir / "proj_a"
+    proj_dir.mkdir(parents=True)
+    wt_dir = tmp_path / "wt_proj_a"
+    wt_dir.mkdir()
+    db_path = str(proj_dir / "tasks.db")
+    (proj_dir / "state.json").write_text(
+        json.dumps(
+            {
+                "project": "proj_a",
+                "db": db_path,
+                "agents": ["claude"],
+                "pane_map": {"claude": "%1", "implementer": "%1"},
+                "worktrees": {"claude": str(wt_dir)},
+                "role_agents": {"implementer": "claude", "reviewer": "codex", "tester": "script"},
+            }
+        )
+    )
+
+    queue = TaskQueue(db_path)
+
+    # Mock GitHub calls: record targets and return open/HEAD_1 ONLY for a/project#7.
+    post_calls: list[tuple[int, str | None]] = []
+    state_calls: list[tuple[int, str | None]] = []
+    head_calls: list[tuple[int, str | None]] = []
+
+    monkeypatch.setattr(
+        gh, "get_repo",
+        lambda cwd=None: "a/project" if cwd == str(wt_dir) else "wrong/cwd",
+    )
+    monkeypatch.setattr(
+        gh, "post_discussion_comment",
+        lambda issue, topic, body, repo=None: post_calls.append((issue, repo)) or True,
+    )
+
+    def _fake_pr_state(pr, repo=None, cwd=None):
+        state_calls.append((pr, repo))
+        return "open" if repo == "a/project" and pr == 7 else "open"
+
+    def _fake_pr_head_sha(pr, repo=None, cwd=None):
+        head_calls.append((pr, repo))
+        # b/reports#7 has a different HEAD so targeting it makes the review look stale!
+        return HEAD_1 if repo == "a/project" and pr == 7 else "9" * 40
+
+    monkeypatch.setattr(gh, "pr_state", _fake_pr_state)
+    monkeypatch.setattr(gh, "pr_head_sha", _fake_pr_head_sha)
+
+    created_impls: list[str] = []
+    orig_enqueue_implement = enqueue_implement
+
+    def tracking_enqueue_implement(q, desc, branch, context=None, port=0, project="", priority=None):
+        tid = orig_enqueue_implement(
+            q, desc, branch, context=context or {}, port=port, project=project,
+            priority=1 if priority is None else priority,
+        )
+        created_impls.append(tid)
+        return tid
+
+    monkeypatch.setattr("agent_crew.loop.enqueue_implement", tracking_enqueue_implement)
+    monkeypatch.setattr("agent_crew.cli.time.sleep", lambda *_a, **_k: None)
+
+    orig_get_result = TaskQueue.get_result
+
+    def scripted_get_result(self, tid):
+        if created_impls and tid == created_impls[0]:
+            if self.get_task("review-p1-4-r0") is None:
+                rev_ctx = {
+                    "prev_task_id": tid,
+                    "lineage_root_task_id": tid,
+                    "pr_number": 7,
+                    "reviewed_sha": HEAD_1,
+                    "risk_tier": 1,
+                }
+                if repo_source == "review_and_checkout":
+                    rev_ctx["repo"] = "a/project"
+                self.enqueue(
+                    TaskRequest(
+                        task_id="review-p1-4-r0",
+                        task_type="review",
+                        description="Review a/project#7",
+                        branch="feat/fix-7",
+                        priority=1,
+                        context=rev_ctx,
+                        project="proj_a",
+                    ),
+                    ingress="http.tasks",
+                )
+            return TaskResult(
+                task_id=tid, status="completed", summary="done",
+                pr_number=7, branch="feat/fix-7", commit=HEAD_1,
+            )
+        if tid == "review-p1-4-r0":
+            if orig_get_result(self, tid) is None:
+                record_dispatch_provenance(self, tid)
+                self.submit_result(
+                    tid,
+                    TaskResult(
+                        task_id=tid, status="completed",
+                        summary="changes requested", verdict="request_changes",
+                        findings=["code_quality: fix bug"], pr_number=7,
+                    ),
+                )
+                if outbox_mode == "expired":
+                    conn = self._connect()
+                    try:
+                        conn.execute(
+                            "INSERT OR REPLACE INTO cascade_outbox "
+                            "(parent_task_id, task_type, result_json, stop_epoch, state, created_at, updated_at) "
+                            "VALUES (?, 'review', '{}', 0, 'expired', 0, 0)",
+                            (tid,),
+                        )
+                        conn.commit()
+                    finally:
+                        conn.close()
+            return orig_get_result(self, tid)
+        if tid.startswith("fix-review-p1-4-r0"):
+            if self.get_task("review-p1-4-r1") is None:
+                self.enqueue(
+                    TaskRequest(
+                        task_id="review-p1-4-r1",
+                        task_type="review",
+                        description="Re-review fix",
+                        branch="feat/fix-7",
+                        priority=1,
+                        context={
+                            "prev_task_id": tid,
+                            "lineage_root_task_id": created_impls[0],
+                            "pr_number": 7,
+                            "reviewed_sha": HEAD_2,
+                            "repo": "a/project",
+                            "risk_tier": 1,
+                        },
+                        project="proj_a",
+                    ),
+                    ingress="http.tasks",
+                )
+            return TaskResult(
+                task_id=tid, status="completed", summary="fixed",
+                pr_number=7, branch="feat/fix-7", commit=HEAD_2,
+            )
+        if tid == "review-p1-4-r1":
+            return TaskResult(
+                task_id=tid, status="completed", summary="LGTM",
+                verdict="approve", findings=[], pr_number=7,
+            )
+        return None
+
+    monkeypatch.setattr(TaskQueue, "get_result", scripted_get_result)
+    # Speed up missing-outbox poll deadline in _await_review_fix while still running real fallback.
+    import agent_crew.cli as cli_mod
+    real_await = cli_mod._await_review_fix
+
+    def fast_await(q, rid, *, repo="", repo_cwd="", timeout=300.0, poll_interval=1.0):
+        return real_await(
+            q, rid, repo=repo, repo_cwd=repo_cwd,
+            timeout=0.0 if outbox_mode == "missing" else timeout,
+            poll_interval=0.0,
+        )
+
+    monkeypatch.setattr(cli_mod, "_await_review_fix", fast_await)
+
+    res = CliRunner().invoke(
+        crew,
+        [
+            "discuss", "Discuss PR #7",
+            "--then-run",
+            "--risk-tier", "1",
+            "--project", "proj_a",
+            "--base", str(base_dir),
+            "--branch", "feat/fix-7",
+            "--agents", "claude",
+            "--post-to", "b/reports#99",
+            "--output", str(tmp_path / "synthesis.md"),
+            "--timeout", "5",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert "Loop complete: approved." in res.output
+    # Synthesis still posted to --post-to b/reports#99 (when synthesis text existed),
+    # while BOTH fix PR state and HEAD lookups targeted a/project#7 — NEVER b/reports!
+    assert state_calls == [(7, "a/project")]
+    assert head_calls == [(7, "a/project")]
+    fixes = [
+        t for t in queue.list_tasks()
+        if t.task_type == "implement"
+        and isinstance(t.context, dict)
+        and t.context.get("prev_task_id") == "review-p1-4-r0"
+    ]
+    assert len(fixes) == 1
+    assert fixes[0].priority == 1
+
+
+def test_p1_4_discuss_then_run_stops_on_conflicting_repo_identity(tmp_path, monkeypatch):
+    """Conflicting identity between bound review repo (a/project) and verified project checkout
+    (c/other) stops discuss --then-run without touching GitHub or creating a fix."""
+    import agent_crew.discussion as discussion
+    import agent_crew.github as gh
+
+    monkeypatch.setenv("AGENT_CREW_DEFAULT_RISK_TIER", "1")
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    monkeypatch.setattr(discussion, "enqueue_panel_tasks", lambda *a, **k: [])
+    monkeypatch.setattr("agent_crew.cli._sync_worktrees_to_main", lambda *a, **k: {})
+
+    base_dir = tmp_path / "crew_base"
+    proj_dir = base_dir / "proj_conflict"
+    proj_dir.mkdir(parents=True)
+    wt_dir = tmp_path / "wt_conflict"
+    wt_dir.mkdir()
+    db_path = str(proj_dir / "tasks.db")
+    (proj_dir / "state.json").write_text(
+        json.dumps(
+            {
+                "project": "proj_conflict",
+                "db": db_path,
+                "agents": ["claude"],
+                "pane_map": {"claude": "%1", "implementer": "%1"},
+                "worktrees": {"claude": str(wt_dir)},
+                "role_agents": {"implementer": "claude", "reviewer": "codex", "tester": "script"},
+            }
+        )
+    )
+    queue = TaskQueue(db_path)
+
+    monkeypatch.setattr(gh, "get_repo", lambda cwd=None: "c/other" if cwd == str(wt_dir) else None)
+    monkeypatch.setattr(gh, "post_discussion_comment", lambda *a, **k: True)
+    monkeypatch.setattr(
+        gh, "pr_state", lambda *a, **k: pytest.fail("pr_state must not be called on repo conflict")
+    )
+    monkeypatch.setattr(
+        gh, "pr_head_sha", lambda *a, **k: pytest.fail("pr_head_sha must not be called on repo conflict")
+    )
+
+    created_impls: list[str] = []
+    orig_enqueue_implement = enqueue_implement
+
+    def tracking_enqueue_implement(q, desc, branch, context=None, port=0, project="", priority=None):
+        tid = orig_enqueue_implement(
+            q, desc, branch, context=context or {}, port=port, project=project, priority=priority
+        )
+        created_impls.append(tid)
+        return tid
+
+    monkeypatch.setattr("agent_crew.loop.enqueue_implement", tracking_enqueue_implement)
+
+    def scripted_get_result(self, tid):
+        if created_impls and tid == created_impls[0]:
+            if self.get_task("review-conflict-r0") is None:
+                self.enqueue(
+                    TaskRequest(
+                        task_id="review-conflict-r0",
+                        task_type="review",
+                        description="Review a/project#7",
+                        branch="feat/fix-7",
+                        priority=1,
+                        context={
+                            "prev_task_id": tid,
+                            "lineage_root_task_id": tid,
+                            "pr_number": 7,
+                            "reviewed_sha": HEAD_1,
+                            "repo": "a/project",
+                            "risk_tier": 1,
+                        },
+                        project="proj_conflict",
+                    ),
+                    ingress="http.tasks",
+                )
+            return TaskResult(
+                task_id=tid, status="completed", summary="done",
+                pr_number=7, branch="feat/fix-7", commit=HEAD_1,
+            )
+        if tid == "review-conflict-r0":
+            return TaskResult(
+                task_id=tid, status="completed",
+                summary="changes requested", verdict="request_changes",
+                findings=["code_quality: fix bug"], pr_number=7,
+            )
+        return None
+
+    monkeypatch.setattr(TaskQueue, "get_result", scripted_get_result)
+
+    res = CliRunner().invoke(
+        crew,
+        [
+            "discuss", "Discuss conflict",
+            "--then-run",
+            "--risk-tier", "1",
+            "--project", "proj_conflict",
+            "--base", str(base_dir),
+            "--branch", "feat/fix-7",
+            "--agents", "claude",
+            "--post-to", "b/reports#99",
+            "--output", str(tmp_path / "synthesis.md"),
+            "--timeout", "5",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert "conflict" in res.output.lower()
+    fixes = [
+        t for t in queue.list_tasks()
+        if t.task_type == "implement"
+        and isinstance(t.context, dict)
+        and t.context.get("prev_task_id") == "review-conflict-r0"
+    ]
+    assert fixes == []
+
+
+def test_p1_4_discuss_then_run_preexisting_fix_with_distinct_post_to(tmp_path, monkeypatch):
+    """When the server already created the fix, discuss --then-run with --post-to b/reports#99
+    adopts the pre-existing fix for a/project#7 without invoking fallback GitHub lookups."""
+    import agent_crew.discussion as discussion
+    import agent_crew.github as gh
+
+    monkeypatch.setenv("AGENT_CREW_DEFAULT_RISK_TIER", "1")
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    monkeypatch.setattr(discussion, "enqueue_panel_tasks", lambda *a, **k: [])
+    monkeypatch.setattr("agent_crew.cli._sync_worktrees_to_main", lambda *a, **k: {})
+
+    base_dir = tmp_path / "crew_base"
+    proj_dir = base_dir / "proj_pre"
+    proj_dir.mkdir(parents=True)
+    wt_dir = tmp_path / "wt_pre"
+    wt_dir.mkdir()
+    db_path = str(proj_dir / "tasks.db")
+    (proj_dir / "state.json").write_text(
+        json.dumps(
+            {
+                "project": "proj_pre",
+                "db": db_path,
+                "agents": ["claude"],
+                "pane_map": {"claude": "%1", "implementer": "%1"},
+                "worktrees": {"claude": str(wt_dir)},
+                "role_agents": {"implementer": "claude", "reviewer": "codex", "tester": "script"},
+            }
+        )
+    )
+    queue = TaskQueue(db_path)
+
+    monkeypatch.setattr(gh, "get_repo", lambda cwd=None: "a/project" if cwd == str(wt_dir) else None)
+    monkeypatch.setattr(gh, "post_discussion_comment", lambda *a, **k: True)
+    monkeypatch.setattr(
+        gh, "pr_state", lambda *a, **k: pytest.fail("pr_state not needed when fix already exists")
+    )
+    monkeypatch.setattr(
+        gh, "pr_head_sha", lambda *a, **k: pytest.fail("pr_head_sha not needed when fix already exists")
+    )
+
+    created_impls: list[str] = []
+    orig_enqueue_implement = enqueue_implement
+
+    def tracking_enqueue_implement(q, desc, branch, context=None, port=0, project="", priority=None):
+        tid = orig_enqueue_implement(
+            q, desc, branch, context=context or {}, port=port, project=project, priority=1
+        )
+        created_impls.append(tid)
+        return tid
+
+    monkeypatch.setattr("agent_crew.loop.enqueue_implement", tracking_enqueue_implement)
+
+    def scripted_get_result(self, tid):
+        if created_impls and tid == created_impls[0]:
+            if self.get_task("review-pre-r0") is None:
+                self.enqueue(
+                    TaskRequest(
+                        task_id="review-pre-r0",
+                        task_type="review",
+                        description="Review a/project#7",
+                        branch="feat/fix-7",
+                        priority=1,
+                        context={
+                            "prev_task_id": tid,
+                            "lineage_root_task_id": tid,
+                            "pr_number": 7,
+                            "reviewed_sha": HEAD_1,
+                            "repo": "a/project",
+                            "risk_tier": 1,
+                        },
+                        project="proj_pre",
+                    ),
+                    ingress="http.tasks",
+                )
+            return TaskResult(
+                task_id=tid, status="completed", summary="done",
+                pr_number=7, branch="feat/fix-7", commit=HEAD_1,
+            )
+        if tid == "review-pre-r0":
+            if self.get_task("fix-pre-r1") is None:
+                self.enqueue(
+                    TaskRequest(
+                        task_id="fix-pre-r1",
+                        task_type="implement",
+                        description="Pre-existing server fix",
+                        branch="feat/fix-7",
+                        priority=1,
+                        context={
+                            "prev_task_id": tid,
+                            "lineage_root_task_id": created_impls[0],
+                            "fix_round": 1,
+                            "pr_number": 7,
+                            "repo": "a/project",
+                            "risk_tier": 1,
+                        },
+                        project="proj_pre",
+                    ),
+                    ingress="http.tasks",
+                )
+            return TaskResult(
+                task_id=tid, status="completed",
+                summary="changes requested", verdict="request_changes",
+                findings=["code_quality: fix bug"], pr_number=7,
+            )
+        if tid == "fix-pre-r1":
+            if self.get_task("review-pre-r1") is None:
+                self.enqueue(
+                    TaskRequest(
+                        task_id="review-pre-r1",
+                        task_type="review",
+                        description="Re-review fix",
+                        branch="feat/fix-7",
+                        priority=1,
+                        context={
+                            "prev_task_id": tid,
+                            "lineage_root_task_id": created_impls[0],
+                            "pr_number": 7,
+                            "reviewed_sha": HEAD_2,
+                            "repo": "a/project",
+                            "risk_tier": 1,
+                        },
+                        project="proj_pre",
+                    ),
+                    ingress="http.tasks",
+                )
+            return TaskResult(
+                task_id=tid, status="completed", summary="fixed",
+                pr_number=7, branch="feat/fix-7", commit=HEAD_2,
+            )
+        if tid == "review-pre-r1":
+            return TaskResult(
+                task_id=tid, status="completed", summary="LGTM",
+                verdict="approve", findings=[], pr_number=7,
+            )
+        return None
+
+    monkeypatch.setattr(TaskQueue, "get_result", scripted_get_result)
+
+    res = CliRunner().invoke(
+        crew,
+        [
+            "discuss", "Discuss pre-existing fix",
+            "--then-run",
+            "--risk-tier", "1",
+            "--project", "proj_pre",
+            "--base", str(base_dir),
+            "--branch", "feat/fix-7",
+            "--agents", "claude",
+            "--post-to", "b/reports#99",
+            "--output", str(tmp_path / "synthesis.md"),
+            "--timeout", "5",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert "Loop complete: approved." in res.output
+    assert len(created_impls) == 1
+    assert queue.get_task("fix-pre-r1").priority == 1
+

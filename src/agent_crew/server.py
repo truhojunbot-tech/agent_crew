@@ -5725,7 +5725,11 @@ def create_app(
         # a follow-up task (#202 — reconstructable without re-deriving from
         # each task's own context dict).
         _retry_of = _ctx.get("retry_of", "")
-        _fallback_of = _ctx.get("fallback_from_task_id", "") if isinstance(_ctx, dict) else ""
+        _fallback_of = (
+            _ctx.get("fallback_from_task_id")
+            or _ctx.get("cloud_cap_rerouted_from_task_id")
+            or ""
+        ) if isinstance(_ctx, dict) else ""
 
         # Prepare worktree: stash local changes, fetch origin, checkout right branch.
         #

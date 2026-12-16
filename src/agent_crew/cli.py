@@ -2533,6 +2533,87 @@ def _sync_worktrees_to_main(worktrees: dict, *, base_branch: str = "",
     return landed_bases
 
 
+def _resolve_fix_repo_identity(
+    queue,
+    review_id: str,
+    project_state: dict | None,
+    *,
+    project: str = "",
+    preferred_cwd: str = "",
+) -> tuple[str, str, str]:
+    """Resolve ``(repo, repo_cwd, conflict_error)`` from the bound review and
+    verified project checkout, independently of ``--post-to`` (#1243).
+
+    Returns a non-empty ``conflict_error`` whenever the bound review's project
+    or repo identity disagrees with the verified project checkout (or when
+    registered project checkouts disagree with each other).
+    """
+    from agent_crew.github import get_repo
+
+    review_repo = ""
+    expected_project = str(project or "").strip()
+    if not expected_project:
+        ident = getattr(queue, "project_identity", "")
+        expected_project = ident.strip() if isinstance(ident, str) else ""
+
+    if hasattr(queue, "get_task"):
+        review_task = queue.get_task(review_id)
+        if review_task is not None:
+            raw_review_project = getattr(review_task, "project", "")
+            review_project = (
+                raw_review_project.strip() if isinstance(raw_review_project, str) else ""
+            )
+            if review_project and expected_project and review_project != expected_project:
+                return "", "", (
+                    f"Conflicting project identity for {review_id}: bound review has "
+                    f"{review_project!r} but active project is {expected_project!r}. Stopping."
+                )
+            review_ctx = review_task.context if isinstance(review_task.context, dict) else {}
+            raw_repo = review_ctx.get("repo")
+            if isinstance(raw_repo, str) and raw_repo.strip():
+                review_repo = raw_repo.strip()
+
+    state = project_state if isinstance(project_state, dict) else {}
+    candidates: list[str] = []
+    if isinstance(preferred_cwd, str) and preferred_cwd.strip():
+        candidates.append(preferred_cwd.strip())
+    worktrees = state.get("worktrees")
+    if isinstance(worktrees, dict):
+        for path in worktrees.values():
+            if isinstance(path, str) and path.strip() and path.strip() not in candidates:
+                candidates.append(path.strip())
+    repo_path = state.get("repo_path")
+    if isinstance(repo_path, str) and repo_path.strip() and repo_path.strip() not in candidates:
+        candidates.append(repo_path.strip())
+
+    verified_cwd = ""
+    checkout_repos: dict[str, str] = {}
+    for path in candidates:
+        if not os.path.isdir(path):
+            continue
+        detected = get_repo(cwd=path)
+        if detected:
+            slug = detected.strip()
+            checkout_repos[slug.lower()] = slug
+            if not verified_cwd:
+                verified_cwd = path
+
+    if len(checkout_repos) > 1:
+        repos_list = ", ".join(sorted(checkout_repos.values()))
+        return "", "", (
+            f"Conflicting project checkout repos for {review_id} ({repos_list}). Stopping."
+        )
+
+    checkout_repo = next(iter(checkout_repos.values()), "")
+    if review_repo and checkout_repo and review_repo.lower() != checkout_repo.lower():
+        return "", "", (
+            f"Conflicting repo identity for {review_id}: bound review has "
+            f"{review_repo!r} but verified project checkout has {checkout_repo!r}. Stopping."
+        )
+
+    return review_repo or checkout_repo, verified_cwd, ""
+
+
 def _await_review_fix(queue, review_id: str, *, repo: str = "", repo_cwd: str = "",
                       timeout: float = 300.0, poll_interval: float = 1.0) -> list:
     """Return the fix tasks whose ``prev_task_id`` is ``review_id`` (#582).
@@ -3801,10 +3882,18 @@ def discuss(topic: str, agents: str, perspectives: str, rounds: int, risk_tier: 
                 effective_role_mapping(project_state, project=project)[0].get("implementer", "")
                 if project_state else ""
             )
+            _fix_repo, _fix_repo_cwd, _repo_conflict = _resolve_fix_repo_identity(
+                queue, review_id, project_state,
+                project=project,
+                preferred_cwd=_discuss_worktrees.get(_discuss_impl_agent, "") if _discuss_worktrees else "",
+            )
+            if _repo_conflict:
+                click.echo(_repo_conflict)
+                return
             fixes = _await_review_fix(
                 queue, review_id,
-                repo=post_to_repo or "",
-                repo_cwd=_discuss_worktrees.get(_discuss_impl_agent, "") if _discuss_worktrees else "",
+                repo=_fix_repo,
+                repo_cwd=_fix_repo_cwd,
                 timeout=min(wait_timeout, 60),
             )
             if len(fixes) != 1:

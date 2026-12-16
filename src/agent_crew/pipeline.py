@@ -2122,10 +2122,11 @@ def auto_enqueue_fix(
             return None
 
         pr_number = review_result.pr_number or review_ctx.get("pr_number")
+        effective_repo = repo or (review_ctx.get("repo") or "")
         # #250: a terminal PR ends the cascade regardless of the round budget.
         # Checked before the budget so a terminal PR records its own reason.
         if (pr_stop := _skip_terminal_pr(queue, "auto_enqueue_fix", review_task_id, pr_number,
-                             pr_state_fn=pr_state_fn, repo=repo, repo_cwd=repo_cwd)):
+                             pr_state_fn=pr_state_fn, repo=effective_repo, repo_cwd=repo_cwd)):
             _record_successor_refused(queue, review_task_id, f"pr_{pr_stop}",
                                       "fix successor stopped", coordinator_notify_fn)
             return None
