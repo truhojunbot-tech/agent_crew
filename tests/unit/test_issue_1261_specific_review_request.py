@@ -175,19 +175,7 @@ def test_succ_athena1300_provenance_and_unmatched_result_event(queue):
             "issue_number": 1300,
         },
     ))
-    _insert_exec_event(
-        queue._db_path, rev_id, "claimed", TS_REV_CLAIM,
-        role="reviewer", agent="chatgpt", via="chatgpt_push", build_commit="8114rev2",
-    )
-    _insert_exec_event(
-        queue._db_path, rev_id, "dispatched", TS_REV_CLAIM + 1,
-        channel="chatgpt_review", agent="chatgpt", attempt=1,
-    )
-    _set_task_exec_cols(
-        queue._db_path, rev_id,
-        claimed_at=TS_REV_CLAIM, claimed_by_agent="chatgpt", claim_build_commit="8114rev2",
-        dispatch_attempt=1, dispatch_channel="chatgpt_review",
-    )
+    _seed_review_claim(queue._db_path, rev_id, build="8114rev2")
 
     body = _render(queue, rev_id, sha=SHA)["body"]
     prov = _section(body, "## Provenance (from crew tasks.db)", "## WHAT CHANGED")
@@ -260,10 +248,7 @@ def test_rule_1179_single_clean_attempt_is_bound(queue):
         branch="agent/clean", project="agent_crew",
         context={"repo": REPO, "pr_number": PR, "reviewed_sha": SHA, "prev_task_id": prod_id},
     ))
-    _insert_exec_event(queue._db_path, rev_id, "claimed", TS_REV_CLAIM,
-                       agent="chatgpt", via="chatgpt_push", build_commit="def5678")
-    _insert_exec_event(queue._db_path, rev_id, "dispatched", TS_REV_CLAIM + 1,
-                       channel="chatgpt_review", agent="chatgpt", attempt=1)
+    _seed_review_claim(queue._db_path, rev_id, build="def5678")
 
     body = _render(queue, rev_id, sha=SHA)["body"]
     prov = _section(body, "## Provenance (from crew tasks.db)", "## WHAT CHANGED")
@@ -494,7 +479,8 @@ def test_two_round_lineage_all_five_sections_in_order(queue, monkeypatch):
                  "fix_round": 2, "issue_number": 1261},
     ))
     queue.dequeue(agent="chatgpt", role="reviewer", claimed_via="chatgpt_push")
-    queue.record_dispatch("review-r2", channel="chatgpt_review", agent="chatgpt", target=f"{REPO}#{PR}")
+    queue.record_dispatch("review-r2", channel="chatgpt_review", agent="chatgpt", target=f"{REPO}#{PR}",
+                          lease_owner="chatgpt:review-r2", lease_seconds=5000)
 
     # Prove zero GitHub calls happen inside _request_body
     monkeypatch.setattr(cr.GhClient, "_api", lambda *a, **kw: pytest.fail("GitHub call under lock"))
@@ -628,6 +614,10 @@ def test_section_caps_truncate_and_name_dropped_counts(queue):
 
     prior_lines = _section(body, "## PRIOR FINDINGS", "## CHECK LIST").splitlines()[1:]
     assert len(prior_lines) == 40
+    assert "review-cap-r0" in body.split("## ASK")[1]
+    assert "99001" in body.split("## ASK")[1]
+    assert "fix-cap-r1.summary" in body
+    assert "Incomplete coverage" in body
     assert "8 prior finding(s) dropped" in prior_lines[-1]  # 47 - 39 = 8 dropped
 
     check_lines = _section(body, "## CHECK LIST", "## ASK").splitlines()[1:]
@@ -834,13 +824,15 @@ def test_gh_client_pull_files_parses_diff_stats_and_plain_fallback(monkeypatch):
 
 def _seed_review_claim(db_path: str, rev_id: str, agent: str = "chatgpt", build: str = "revb1") -> None:
     _insert_exec_event(db_path, rev_id, "claimed", TS_REV_CLAIM,
-                       agent=agent, via="chatgpt_push", build_commit=build)
+                       role="reviewer", agent=agent, via="chatgpt_push", build_commit=build)
+    binding = dict(lease_owner=f"chatgpt:{rev_id}", lease_expires_at=TS_REV_CLAIM + 5000)
     _insert_exec_event(db_path, rev_id, "dispatched", TS_REV_CLAIM + 1,
-                       channel="chatgpt_review", agent=agent, attempt=1)
+                       channel="chatgpt_review", agent=agent, attempt=1, target=f"{REPO}#{PR}", **binding)
     _set_task_exec_cols(
-        db_path, rev_id,
+        db_path, rev_id, status="in_progress", claimed_by_role="reviewer", claimed_via="chatgpt_push",
         claimed_at=TS_REV_CLAIM, claimed_by_agent=agent, claim_build_commit=build,
-        dispatch_attempt=1, dispatch_agent=agent, dispatch_channel="chatgpt_review",
+        dispatched_at=TS_REV_CLAIM + 1, dispatch_target=f"{REPO}#{PR}",
+        dispatch_attempt=1, dispatch_agent=agent, dispatch_channel="chatgpt_review", **binding,
     )
 
 
@@ -1261,6 +1253,11 @@ def test_f2_lineage_controls_cross_project_cancelled_cycle_missing_and_linear(qu
         assert "ctrl-cancelled-retry" in ids
         assert "ctrl-live" not in ids
 
+    queue.patch_context("ctrl-cancelled-retry", {RESULT_COMMIT_CONTEXT_KEY: SHA0})
+    cycle_body = _render(queue, "ctrl-live")["body"]
+    assert "producer attempt binding: UNKNOWN" in cycle_body
+    assert "gemini != reviewer family" not in cycle_body
+
     # 4. Missing link control: two unrelated tasks referencing the same missing id stay disconnected
     queue.enqueue(TaskRequest(
         task_id="ghost-unrelated-impl", task_type="implement", description="Unrelated",
@@ -1431,8 +1428,9 @@ def test_f3_multiline_findings_keep_one_answer_slot_and_no_silent_drops(queue):
     assert "MUST_KEEP_2" in prior_lines[1]
 
 
+@pytest.mark.parametrize("invalid_link", [False, True])
 def test_f3_changed_explicit_acceptance_changes_seal_and_blocks_sibling_adoption(
-    queue, notices, pr_env,
+    queue, notices, pr_env, invalid_link,
 ):
     gh = FakeGh()
     gh.pull_files = lambda repo, number: [{"filename": "src/a.py", "additions": 2, "deletions": 1}]
@@ -1475,10 +1473,17 @@ def test_f3_changed_explicit_acceptance_changes_seal_and_blocks_sibling_adoption
         context={"repo": REPO, "pr_number": PR, "reviewed_sha": SHA,
                  "prev_task_id": "rev-sa-r0", "acceptance_verbatim": "Criterion v2 (stricter)"},
     ))
+    if invalid_link:
+        queue.patch_context("rev-sa-r1", {"parent_task_id": 42, "acceptance_verbatim": "Criterion v1"})
     assert _dispatch(queue, gh, now=at + 200.0).action == "dispatched"
     _, req1, bind1 = queue.review_request_state("rev-sa-r1", SHA)
     assert cr._valid_request(req1)
-    assert req0["semantic_scope"]["acceptance_digest"] != req1["semantic_scope"]["acceptance_digest"]
+    if invalid_link:
+        assert req1["lineage"] is None
+        assert req0["semantic_scope"]["acceptance_digest"] == req1["semantic_scope"]["acceptance_digest"]
+        assert "producer attempt binding: UNKNOWN" in req1["body"]
+    else:
+        assert req0["semantic_scope"]["acceptance_digest"] != req1["semantic_scope"]["acceptance_digest"]
     assert req0["semantic_scope"] != req1["semantic_scope"]
     assert req0["rid"] != req1["rid"]
 
@@ -1486,7 +1491,7 @@ def test_f3_changed_explicit_acceptance_changes_seal_and_blocks_sibling_adoption
     r1_comment = [c for c in gh.comments(REPO, PR) if f"task=rev-sa-r1 " in c["body"]][0]
     assert cr._verified(req1, cr._observed(r1_comment, req1["thread"]))
 
-    # Reconcile MUST NOT adopt R0's reply for R1 because explicit acceptance changed!
+    # Neither a scope change nor unresolved lineage permits adoption.
     outcomes = cr.reconcile_chatgpt_reviews(
         queue, gh=gh, now=at + 300.0, submit_review_result_fn=queue.submit_result,
     )
@@ -1511,3 +1516,150 @@ def test_f3_changed_explicit_acceptance_changes_seal_and_blocks_sibling_adoption
     )
     assert [o.action for o in outcomes2] == ["review_completed"]
     assert queue.get_task("rev-sa-r2").verdict == "approve"
+
+
+def _current_pair(queue, description="Spec", summary="RT1: current evidence"):
+    queue.enqueue(TaskRequest(task_id="source", task_type="implement", description=description,
+                              branch="agent/current", project="agent_crew", context={"repo": REPO}))
+    assert queue.dequeue(agent="gemini", role="implementer", claimed_via="dispatcher").task_id == "source"
+    queue.record_dispatch("source", channel="gemini_cli", agent="gemini", target="pid:1")
+    queue.submit_result("source", TaskResult(task_id="source", status="completed", summary=summary,
+                                            commit=SHA, pr_number=PR))
+    queue.patch_context("source", {RESULT_COMMIT_CONTEXT_KEY: SHA})
+    queue.enqueue(TaskRequest(task_id="current", task_type="review", branch="agent/current",
+                              project="agent_crew", description=f"Review PR #{PR} for task source.",
+                              context=dict(repo=REPO, prev_task_id="source", reviewed_sha=SHA, pr_number=PR)))
+
+
+@pytest.mark.parametrize("case", ["pending", "completed", "timed_out", "result", "new_claim",
+                                  "attempt", "expired", "no_owner", "wrong_agent", "wrong_target",
+                                  "no_dispatch", "requeued", "cancelled", "dispatcher_failed", "force_failed",
+                                  "claim_attempt"])
+def test_current_claim_rejects_stale_evidence(queue, case):
+    _current_pair(queue)
+    _seed_review_claim(queue._db_path, "current")
+    assert "gemini != reviewer family chatgpt" in _render(queue, "current")["body"]
+    if case == "no_dispatch":
+        with sqlite3.connect(queue._db_path) as conn:
+            conn.execute("DELETE FROM task_exec_events WHERE task_id='current' AND event='dispatched'")
+    elif case == "claim_attempt":
+        with sqlite3.connect(queue._db_path) as conn:
+            conn.execute("UPDATE task_exec_events SET fields=json_set(fields, '$.attempt', 2) "
+                         "WHERE task_id='current' AND event='claimed'")
+    elif case in ("result", "requeued", "cancelled", "dispatcher_failed", "force_failed"):
+        _insert_exec_event(queue._db_path, "current", case, TS_REV_CLAIM + 2, status="completed")
+    elif case == "new_claim":
+        _insert_exec_event(queue._db_path, "current", "claimed", TS_REV_CLAIM + 2, agent="codex")
+        _set_task_exec_cols(queue._db_path, "current", claimed_by_agent="codex", claimed_at=TS_REV_CLAIM + 2)
+    else:
+        change = dict(attempt=dict(dispatch_attempt=2), expired=dict(lease_expires_at=TS_REV_CLAIM + 2),
+                      no_owner=dict(lease_owner=None), wrong_agent=dict(dispatch_agent="claude"),
+                      wrong_target=dict(dispatch_target="elsewhere#1"))
+        _set_task_exec_cols(queue._db_path, "current", **change.get(case, dict(status=case)))
+    body = _render(queue, "current")["body"]
+    assert "reviewer family UNKNOWN" in body
+    assert "!= reviewer family" not in body
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_current_real_dispatch_and_recovery(queue, pr_env, retry):
+    _current_pair(queue)
+    gh = FakeGh()
+    if retry:
+        gh.login = None
+        assert _dispatch(queue, gh, now=1000).action == "github_unavailable"
+        gh.login = "truhojunbot-tech"
+        queue.patch_context("current", {"push_not_before": 0})
+    assert _dispatch(queue, gh, now=1100).action == "dispatched"
+    body = gh.posted[0][2]
+    assert "gemini != reviewer family chatgpt" in body
+    assert f"attempt: {1 + retry}" in _section(body, "### Review claim", "### Family")
+    queue.requeue("current", reason="recover")
+    assert _dispatch(queue, gh, now=1200).action == "request_adopted"
+    assert len(gh.posted) == 1
+    assert queue.review_request_state("current", SHA)[1]["body"] == body
+
+
+@pytest.mark.parametrize("bad", [42, "missing", "other", "foreign", "current"])
+def test_mixed_lineage_never_certifies_valid_seed(queue, bad, pr_env):
+    _current_pair(queue)
+    for name in ("other", "foreign"):
+        queue.enqueue(TaskRequest(task_id=name, task_type="implement", description="Unrelated",
+                                  branch="agent/other", project="elsewhere" if name == "foreign" else "agent_crew",
+                                  context={"repo": REPO}))
+    queue.patch_context("current", {"parent_task_id": bad})
+    gh = FakeGh()
+    assert _dispatch(queue, gh, now=1000).action == "dispatched"
+    _, request, binding = queue.review_request_state("current", SHA)
+    assert binding and cr._valid_request(request) and request["lineage"] is None
+    body = request["body"]
+    assert "- task: source |" in body and "producer attempt binding: UNKNOWN" in body
+    assert "producer family UNKNOWN" in body and "RT1: current evidence" not in body
+    assert not request["semantic_scope"]["root_known"]
+
+
+@pytest.mark.parametrize("bad_link", [{"parent_task_id": "missing"}, {"parent_task_id": "third"},
+                                       {"external_operation_id": "unrecorded"}])
+def test_incompatible_sibling_is_diagnostic_only(queue, bad_link):
+    _current_pair(queue)
+    queue.enqueue(TaskRequest(task_id="other", task_type="implement", description="Unrelated",
+                              branch="agent/other", project="agent_crew", context={"repo": REPO}))
+    queue.enqueue(TaskRequest(task_id="bridge", task_type="review", description="Unrelated",
+                              branch="agent/other", project="agent_crew", context={"repo": REPO}))
+    queue.submit_result("bridge", TaskResult(task_id="bridge", status="completed", summary="review",
+                                             verdict="request_changes", findings=["unrelated finding"]))
+    queue.patch_context("bridge", {"prev_task_id": "source", "parent_task_id": "other"})
+    queue.patch_context("current", {"prev_task_id": "other"})
+    _seed_review_claim(queue._db_path, "current")
+    body = _render(queue, "current")["body"]
+    assert "unrelated finding" not in body
+    assert "producer attempt binding: UNKNOWN" in body and "RT1: current evidence" not in body
+    queue.patch_context("source", {"retry_of": "other"})
+    body = _render(queue, "current")["body"]
+    assert "unrelated finding" in body and "RT1: current evidence" in body
+    queue.enqueue(TaskRequest(task_id="third", task_type="implement", description="Another root",
+                              branch="agent/third", project="agent_crew", context={"repo": REPO}))
+    queue.patch_context("source", bad_link)
+    body = _render(queue, "current")["body"]
+    assert "- task: source |" in body and "producer attempt binding: UNKNOWN" in body
+    assert "unrelated finding" not in body and "RT1: current evidence" not in body
+
+
+@pytest.mark.parametrize("combined", [True, False])
+def test_combined_envelope_before_freeze_and_lost_response(queue, pr_env, combined):
+    class LimitedGh(FakeGh):
+        def post_comment(self, repo, number, body):
+            assert len(body) <= 65536
+            super().post_comment(repo, number, body)
+            return None
+
+    if combined:
+        queue.enqueue(TaskRequest(task_id="root", task_type="implement", description="根" * 32000,
+                                  branch="agent/current", project="agent_crew", context={"repo": REPO}))
+        queue.submit_result("root", TaskResult(task_id="root", status="completed", summary="initial"))
+        _current_pair(queue, "Fix", "\n".join(f"RT1: check {n}" for n in range(36)) + "\n" + "Z" * 10000)
+        queue.patch_context("source", {"prev_task_id": "root"})
+    else:
+        _current_pair(queue)
+    queue.enqueue(TaskRequest(task_id="prior", task_type="review", description="prior",
+                              branch="agent/current", project="agent_crew",
+                              context=dict(repo=REPO, prev_task_id="source", reviewed_sha=SHA0, pr_number=PR)))
+    queue.submit_result("prior", TaskResult(task_id="prior", status="completed", summary="review",
+                                            verdict="request_changes",
+                                            findings=["🧪\n" * 70000] + ["item"] * (40 if combined else 0)))
+    queue.patch_context("prior", {"chatgpt_reply_comment_id": 123456})
+    gh = LimitedGh()
+    if combined:
+        queue.patch_context("current", {"acceptance_verbatim": "A" * 32000})
+        _set_task_exec_cols(queue._db_path, "current", description="C" * 32000)
+        gh.pull_files = lambda *_: ["long/file" * 10000]
+    assert _dispatch(queue, gh, now=1000).action == "dispatched"
+    _, request, binding = queue.review_request_state("current", SHA)
+    body = request["body"]
+    assert cr._valid_request(request) and binding and gh.posted[0][2] == body
+    if combined:
+        assert "root.description" in body and "current.context.acceptance_verbatim" in body
+        assert "## This correction" in body and "all 41" in body
+    for ref in ("current.description", "source.summary", "prior", "123456", "Incomplete coverage", "before PASS"):
+        assert ref in body
+    assert body.split("\n")[-4] == cr.reply_header("current", SHA, request["rid"])
