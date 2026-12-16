@@ -44,9 +44,18 @@ from agent_crew.protocol import (
     validate_review_result,
 )
 from agent_crew.role_mapping import (
+    GEMINI_ADVISORY_CONTEXT_KEY, GEMINI_ADVISORY_TASK_TYPES,
     GEMINI_ATHENA_ONLY, ROLE_BOUND_PROVIDERS, RoleResolutionError, effective_role_mapping,
-    gemini_athena_only_refusal, gemini_context_refusal, is_gemini_family, provider_family, provider_task_types,
+    gemini_athena_only_refusal, gemini_context_refusal, is_gemini_advisory_context,
+    is_gemini_family, provider_family, provider_task_types,
     refuse_gemini_implementer_unbound, refuse_gemini_outside_athena, role_policy_refusal,
+)
+
+# #1268 Invariant 1: SQL predicate excluding server-stamped advisory Gemini passes
+# from every gating, cap, dedup, independence, and merge query.
+_NOT_GEMINI_ADVISORY_SQL = (
+    "COALESCE(CASE WHEN json_valid(context) "
+    "THEN json_extract(context, '$.gemini_advisory') END, 0) != 1"
 )
 from agent_crew.telemetry import TaskTelemetry, TaskTelemetryAdapter, default_telemetry_adapter
 from agent_crew.tokenomics_canary import SUPPRESSED_REASON as _CANARY_SUPPRESSED_REASON
@@ -2884,6 +2893,8 @@ class TaskQueue:
             return context
 
         dropped = [key for key in _CEA_LINEAGE_PARENT_KEYS if key in context]
+        if GEMINI_ADVISORY_CONTEXT_KEY in context:
+            dropped.append(GEMINI_ADVISORY_CONTEXT_KEY)
         for key in dropped:
             context.pop(key, None)
         if dropped:
@@ -4158,6 +4169,8 @@ class TaskQueue:
         """
         if task.task_type not in ("review", "test"):
             return None
+        if is_gemini_advisory_context(context):
+            return None
         sha = (context.get("reviewed_sha") if dispatch else
                resolved_sha or context.get("reviewed_sha")
                or context.get("expected_head_sha") or context.get("head_sha"))
@@ -4183,6 +4196,8 @@ class TaskQueue:
             if old is None:
                 old = contexts[row["task_id"]] = _stored_context(
                     row["context"], row["task_id"])
+            if is_gemini_advisory_context(old):
+                continue
             old_pr = _normalize_pr_number(old.get("pr_number"))
             if old_pr is None:
                 old_pr = _normalize_pr_number(row["pr_number"])
@@ -4221,6 +4236,7 @@ class TaskQueue:
             "last_activity_at FROM tasks "
             "WHERE project=? AND task_type=? AND task_id<>? "
             "AND quarantine_field='' "
+            f"AND {_NOT_GEMINI_ADVISORY_SQL} "
             "AND (status IN ('pending', 'in_progress') "
             "OR (status='completed' AND (task_type='test' "
             "OR (verdict IS NOT NULL AND trim(verdict) <> '')))) "
@@ -5043,8 +5059,14 @@ class TaskQueue:
             # identity, never the request's project, and refused whole.
             # #1171: the agent_override of an implement task is judged with the
             # request's own task_type, which is the row being stored.
+            _is_advisory = (
+                _successor_provenance is _CEA_SYSTEM_SUCCESSOR_PROVENANCE
+                and task.task_type in GEMINI_ADVISORY_TASK_TYPES
+                and is_gemini_advisory_context(task.context)
+            )
             _gemini_detail = gemini_context_refusal(self.queue_project, task.context,
-                                                    task_type=task.task_type)
+                                                    task_type=task.task_type,
+                                                    advisory=_is_advisory)
             if _gemini_detail is not None:
                 raise RoleResolutionError(GEMINI_ATHENA_ONLY, _gemini_detail)
             # #1123: a gemini implementer_agent without its matching override
@@ -5798,6 +5820,7 @@ class TaskQueue:
                 "SELECT task_id, pr_number, context FROM tasks WHERE status = 'pending'"
                 " AND task_type = 'review'"
                 " AND json_extract(context, '$.implementer_agent') IS NOT NULL"
+                f" AND {_NOT_GEMINI_ADVISORY_SQL}"
                 " ORDER BY priority ASC, created_at ASC").fetchall()
             for row in rows:
                 task_id = row["task_id"]
@@ -5887,7 +5910,8 @@ class TaskQueue:
             ids = [r[0] for r in conn.execute(
                 "SELECT task_id FROM tasks WHERE status='pending' AND task_type='review'"
                 " AND json_extract(context, '$.agent_override') = ?"
-                " AND json_extract(context, '$.independent_review_binding') IS NOT NULL",
+                " AND json_extract(context, '$.independent_review_binding') IS NOT NULL"
+                f" AND {_NOT_GEMINI_ADVISORY_SQL}",
                 (provider,)).fetchall()]
         finally:
             conn.close()
@@ -6309,19 +6333,52 @@ class TaskQueue:
         that does not hold the reviewer role claim exactly the reviews bound to
         it for independence (``independent_review_binding``), and nothing else.
         """
+        _gemini_advisory_sql = ""
+        _gemini_skip_stage2 = False
         if agent and gemini_athena_only_refusal(self.queue_project, agent):
-            # #924b: a gemini-family claimant outside Athena claims nothing --
-            # except, where #1171 lets it implement, implement tasks bound to
-            # it. The claim is narrowed in SQL so the stored row's task_type
-            # decides, never the caller's role or the task context.
-            if (independent_review_only
-                    or (role and _ROLE_TO_TYPE.get(role) != "implement")
-                    or override_task_type not in (None, "implement")
-                    or gemini_athena_only_refusal(self.queue_project, agent,
-                                                  task_type="implement")):
+            # #924b/#1171/#1268: a gemini-family claimant outside Athena may
+            # claim (1) implement tasks bound to it where #1171 allows it, and
+            # (2) server-stamped advisory review/test passes on any crew.
+            # Non-advisory review/test/discuss rows stay strictly refused in SQL.
+            if independent_review_only:
                 logger.warning("dequeue: %s refused — %s", agent, GEMINI_ATHENA_ONLY)
                 return None
-            override_task_type = "implement"
+            can_implement = (
+                gemini_athena_only_refusal(self.queue_project, agent,
+                                           task_type="implement") is None
+            )
+            requested_type = override_task_type or (_ROLE_TO_TYPE.get(role) if role else None)
+            if requested_type == "implement":
+                if not can_implement:
+                    logger.warning("dequeue: %s refused — %s", agent, GEMINI_ATHENA_ONLY)
+                    return None
+                override_task_type = "implement"
+            elif requested_type in GEMINI_ADVISORY_TASK_TYPES:
+                override_task_type = requested_type
+                _gemini_advisory_sql = (
+                    " AND CASE WHEN json_valid(context) "
+                    "THEN json_extract(context, '$.gemini_advisory') END = 1"
+                )
+                _gemini_skip_stage2 = True
+            elif requested_type is None:
+                # Bare pull without role/override_task_type: implementers always
+                # come first (#1268); advisory review/test passes follow.
+                if can_implement:
+                    _gemini_advisory_sql = (
+                        " AND (task_type = 'implement' OR (task_type IN ('review', 'test')"
+                        " AND CASE WHEN json_valid(context) "
+                        "THEN json_extract(context, '$.gemini_advisory') END = 1))"
+                    )
+                else:
+                    _gemini_advisory_sql = (
+                        " AND task_type IN ('review', 'test')"
+                        " AND CASE WHEN json_valid(context) "
+                        "THEN json_extract(context, '$.gemini_advisory') END = 1"
+                    )
+                _gemini_skip_stage2 = True
+            else:
+                logger.warning("dequeue: %s refused — %s", agent, GEMINI_ATHENA_ONLY)
+                return None
         _now = time.time()
         if skip_deferred:
             _defer_sql = (" AND COALESCE(json_extract(context, '$.push_not_before'), 0) <= "
@@ -6354,7 +6411,8 @@ class TaskQueue:
                     tid for tid, impl in conn.execute(
                         "SELECT task_id, json_extract(context, '$.implementer_agent') FROM tasks"
                         " WHERE status = 'pending' AND task_type = 'review'"
-                        " AND json_extract(context, '$.implementer_agent') IS NOT NULL")
+                        " AND json_extract(context, '$.implementer_agent') IS NOT NULL"
+                        f" AND {_NOT_GEMINI_ADVISORY_SQL}")
                     if isinstance(impl, str) and impl and provider_family(impl) == family)
             skipped = sorted(skipped)
             skip_sql = f" AND task_id NOT IN ({','.join('?' for _ in skipped)})" if skipped else ""
@@ -6398,20 +6456,25 @@ class TaskQueue:
                     conn.execute("ROLLBACK")
                     return None
             if row is None and agent and not (role_bound and bound_type is None):
+                order_sql = (
+                    "CASE WHEN task_type = 'implement' THEN 0 ELSE 1 END, "
+                    "priority ASC, created_at ASC"
+                    if _gemini_advisory_sql else "priority ASC, created_at ASC"
+                )
                 row = conn.execute(
                     f"""
                     SELECT * FROM tasks
                     WHERE status = 'pending'
                       AND json_extract(context, '$.agent_override') = ?
-                      {bound_sql} {_defer_sql} {skip_sql}
-                    ORDER BY priority ASC, created_at ASC
+                      {bound_sql} {_gemini_advisory_sql} {_defer_sql} {skip_sql}
+                    ORDER BY {order_sql}
                     LIMIT 1
                     """,
                     (agent, *((bound_type,) if bound_type else ()),
                      *((override_task_type,) if override_task_type else ()), *skipped),
                 ).fetchone()
 
-            if row is None and role:
+            if row is None and role and not _gemini_skip_stage2:
                 # Stage 2 — default role, skipping tasks claimed by others.
                 task_type_filter = _ROLE_TO_TYPE.get(role)
                 if task_type_filter is None:
@@ -6959,13 +7022,14 @@ class TaskQueue:
     def _record_review_quality_on(conn: sqlite3.Connection, review_id: str,
                                   context: object, verdict: Optional[str], now: float) -> Optional[str]:
         """Attach a committed independent verdict to the directly reviewed task."""
-        if not isinstance(context, dict) or not verdict:
+        if not isinstance(context, dict) or not verdict or is_gemini_advisory_context(context):
             return
         reviewed_id = context.get("prev_task_id")
         if not isinstance(reviewed_id, str) or not reviewed_id or reviewed_id == review_id:
             return
         latest = conn.execute(
             "SELECT verdict FROM tasks WHERE task_type='review' AND status='completed' "
+            f"AND {_NOT_GEMINI_ADVISORY_SQL} "
             "AND task_id<>? AND CASE WHEN json_valid(context) "
             "THEN json_extract(context, '$.prev_task_id') END=? "
             "ORDER BY created_at DESC, task_id DESC LIMIT 1",
@@ -7480,6 +7544,7 @@ class TaskQueue:
         try:
             row = conn.execute(
                 "SELECT 1 FROM tasks WHERE task_type='review' "
+                f"AND {_NOT_GEMINI_ADVISORY_SQL} "
                 "AND CASE WHEN json_valid(context) "
                 "THEN json_extract(context, '$.superseded_review') END=? LIMIT 1",
                 (parent_task_id,),
@@ -9748,6 +9813,7 @@ class TaskQueue:
         try:
             row = self._task_rows(
                 conn, "WHERE task_type='review' AND status='completed' "
+                f"AND {_NOT_GEMINI_ADVISORY_SQL} "
                 "AND (pr_number=? OR CAST(CASE WHEN json_valid(context) "
                 "THEN json_extract(context, '$.pr_number') END AS TEXT)=?) "
                 "ORDER BY COALESCE(NULLIF(status_changed_at, 0), last_activity_at, created_at) "
@@ -9779,6 +9845,7 @@ class TaskQueue:
         try:
             rows = self._task_rows(
                 conn, "WHERE task_type='test' AND quarantine_field='' AND json_valid(context) "
+                f"AND {_NOT_GEMINI_ADVISORY_SQL} "
                 "AND json_extract(context, '$.pr_number') = ? "
                 "AND (? IS NULL OR json_extract(context, '$.prev_task_id') = ?) "
                 "AND (? IS NULL OR json_extract(context, '$.reviewed_sha') = ? "
@@ -10708,6 +10775,8 @@ class TaskQueue:
             if (row["summary"] or "") == _CANARY_SUPPRESSED_REASON:
                 continue
             ctx = _stored_context(row["context"], row["task_id"])
+            if is_gemini_advisory_context(ctx):
+                continue
             if (ctx.get("reviewed_sha") or "") != reviewed_sha:
                 continue
             findings = _stored_findings(row["findings"], row["task_id"])

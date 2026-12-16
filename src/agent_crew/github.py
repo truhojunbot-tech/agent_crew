@@ -165,25 +165,17 @@ def create_pr(
     return None
 
 
-def post_review_comment(
-    pr_number: int,
+def format_review_comment_body(
     verdict: Optional[str],
     summary: str,
     findings: list,
     task_id: str,
     reviewer: str = "agent",
-    repo: Optional[str] = None,
     files_reviewed: Optional[list[str]] = None,
     reviewed_head_sha: Optional[str] = None,
-) -> bool:
-    """Post a review result as a PR comment via gh CLI. Returns True on success."""
-    if not check_gh_installed():
-        return False
-    if not repo:
-        repo = get_repo()
-    if not repo:
-        return False
-
+    advisory: bool = False,
+) -> Optional[str]:
+    """Build the markdown body for a PR review comment, or ``None`` for an invalid verdict."""
     # ⛔Only the two contract verdicts get a label. Anything else is a malformed
     #   review result and must not be published as if the reviewer had decided.
     if verdict == "approve":
@@ -191,8 +183,15 @@ def post_review_comment(
     elif verdict == "request_changes":
         verdict_label = "🔄 request_changes"
     else:
-        return False
-    lines = [f"[agent_crew review] verdict: {verdict_label}", ""]
+        return None
+    if advisory:
+        lines = [
+            f"[GEMINI-ADVISORY] [agent_crew advisory review] verdict: {verdict_label} "
+            "(non-blocking; ChatGPT is the required gate reviewer)",
+            "",
+        ]
+    else:
+        lines = [f"[agent_crew review] verdict: {verdict_label}", ""]
     if findings:
         lines.append("**Findings:**")
         for f in findings:
@@ -208,7 +207,40 @@ def post_review_comment(
     if isinstance(reviewed_head_sha, str) and re.fullmatch(r"[0-9a-fA-F]{40}", reviewed_head_sha):
         lines.append(f"> reviewed head: {reviewed_head_sha}")
     lines.append(f"> reviewer: {reviewer} | task: {task_id}")
-    body = "\n".join(lines)
+    return "\n".join(lines)
+
+
+def post_review_comment(
+    pr_number: int,
+    verdict: Optional[str],
+    summary: str,
+    findings: list,
+    task_id: str,
+    reviewer: str = "agent",
+    repo: Optional[str] = None,
+    files_reviewed: Optional[list[str]] = None,
+    reviewed_head_sha: Optional[str] = None,
+    advisory: bool = False,
+) -> bool:
+    """Post a review result as a PR comment via gh CLI. Returns True on success."""
+    if not check_gh_installed():
+        return False
+    if not repo:
+        repo = get_repo()
+    if not repo:
+        return False
+    body = format_review_comment_body(
+        verdict=verdict,
+        summary=summary,
+        findings=findings,
+        task_id=task_id,
+        reviewer=reviewer,
+        files_reviewed=files_reviewed,
+        reviewed_head_sha=reviewed_head_sha,
+        advisory=advisory,
+    )
+    if body is None:
+        return False
 
     try:
         result = subprocess.run(

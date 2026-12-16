@@ -63,6 +63,7 @@ from agent_crew.pipeline import (
     auto_enqueue_fix as _pipeline_auto_enqueue_fix,
     auto_enqueue_review as _pipeline_auto_enqueue_review,
     auto_enqueue_test as _pipeline_auto_enqueue_test,
+    auto_enqueue_gemini_advisory_test as _pipeline_auto_enqueue_gemini_advisory_test,
     reresolve_pending_rounds_caps as _pipeline_reresolve_pending_rounds_caps,
     auto_fallback_failed_task as _pipeline_auto_fallback_failed_task,
     successor_context as _successor_context,
@@ -117,10 +118,12 @@ from agent_crew.role_mapping import (
     EXPLICIT_SOURCE, LEGACY_AGENT_TO_ROLE, ROLE_BOUND_PROVIDERS,
     GEMINI_ATHENA_ONLY, TASK_TYPE_TO_ROLE, RoleResolutionError, anonymous_pull_refusal,
     gemini_athena_only_refusal, gemini_context_refusal, gemini_implementer_binding_refusal,
-    PANE_PROVIDERS, default_role_mapping, effective_role_mapping, is_gemini_family,
+    PANE_PROVIDERS, default_role_mapping, effective_role_mapping,
+    is_gemini_advisory_context, is_gemini_advisory_task, is_gemini_family,
     provider_family, resolve_agent_role,
     provider_task_types, role_policy, role_policy_refusal,
 )
+from agent_crew.review_agreement import agreement_log_path, record_review_agreement
 from agent_crew.risk_tier import risk_declaration as _risk_declaration
 from agent_crew.testing_policy import (
     effective_scope as _effective_scope,
@@ -3891,7 +3894,7 @@ def create_app(
         return implementer if isinstance(implementer, str) and implementer else None
 
     def _refuse_self_review(task: TaskRequest, agent: str) -> bool:
-        if task.task_type != "review":
+        if task.task_type != "review" or is_gemini_advisory_task(task):
             return False
         implementer = _review_implementer_agent(task)
         if not implementer or provider_family(implementer) != provider_family(agent):
@@ -3906,7 +3909,10 @@ def create_app(
     def _refuse_role_policy(task: TaskRequest, agent: str) -> bool:
         """Leave a task the role policy forbids un-run, as needs_human (#889)."""
         role = TASK_TYPE_TO_ROLE.get(task.task_type)
-        reason = role_policy_refusal(role, agent, _server_identity()["project"])
+        reason = role_policy_refusal(
+            role, agent, _server_identity()["project"],
+            advisory=is_gemini_advisory_task(task),
+        )
         if reason is None:
             return False
         logger.error("dispatcher: refusing task=%s — %s", task.task_id, reason)
@@ -3919,11 +3925,15 @@ def create_app(
         # #1171: the dispatch target and agent_override run this stored task,
         # so they are judged with its own task_type; the rest of the context
         # (panels, chains, role_agents) stays Athena-only.
+        # #1268: server-stamped advisory review/test passes are permitted on every crew.
         project = _server_identity()["project"]
+        advisory = is_gemini_advisory_task(task)
         detail = (gemini_athena_only_refusal(project, [a for a in agents if a],
-                                             task_type=task.task_type)
+                                             task_type=task.task_type,
+                                             advisory=advisory)
                   or gemini_context_refusal(project, task.context,
-                                            task_type=task.task_type))
+                                            task_type=task.task_type,
+                                            advisory=advisory))
         if detail is None:
             return False
         logger.error("dispatcher: refusing task=%s — %s: %s",
@@ -4173,7 +4183,7 @@ def create_app(
         pending_by_provider: dict[str, list] = {}
         for status in ("pending", "in_progress"):
             for task in q().list_tasks(status=status):
-                if task.task_type != "review":
+                if task.task_type != "review" or is_gemini_advisory_task(task):
                     continue
                 provider = _review_provider_of(task)
                 open_by_provider[provider] = open_by_provider.get(provider, 0) + 1
@@ -4181,6 +4191,8 @@ def create_app(
                     pending_by_provider.setdefault(provider, []).append(task)
         parked_by_provider: dict[str, list] = {}
         for task in q().waiting_pool_rows_by_park_code(_pool_signal.REVIEW_OPEN_CAP_REASON):
+            if is_gemini_advisory_task(task):
+                continue
             parked_by_provider.setdefault(_review_provider_of(task), []).append(task)
         for provider in sorted(set(open_by_provider) | set(parked_by_provider)):
             open_n = open_by_provider.get(provider, 0)
@@ -5196,7 +5208,9 @@ def create_app(
         consumer deciding whether to re-issue work needs to tell them apart.
         """
         tasks = q().list_tasks(status="in_progress")
-        if any(t.task_id == task_id for t in tasks):
+        _failed_task = next((t for t in tasks if t.task_id == task_id), None)
+        if _failed_task is not None:
+            _is_advisory = is_gemini_advisory_task(_failed_task)
             try:
                 summary = reason
                 if details and details.get("launch_state") == "launched_unattributed":
@@ -5217,6 +5231,28 @@ def create_app(
                     q().submit_result, task_id, terminal_result,
                     expected_status="in_progress",
                     dispatcher_failed=status == "failed")
+                if _is_advisory and _failed_task.task_type == "review":
+                    try:
+                        _fctx = _failed_task.context if isinstance(_failed_task.context, dict) else {}
+                        _fpr = _failed_task.pr_number or _fctx.get("pr_number")
+                        _fsha = (_fctx.get("reviewed_sha") or _fctx.get("expected_head_sha")
+                                 or _fctx.get("head_sha") or "")
+                        if _fpr and _fsha:
+                            record_review_agreement(
+                                agreement_log_path(db_path),
+                                project=_server_identity()["project"],
+                                pr_number=_fpr,
+                                head_sha=_fsha,
+                                side="gemini",
+                                verdict="error",
+                                task_id=task_id,
+                                finding_count=0,
+                                reviewer="gemini",
+                                repo=str(_fctx.get("repo") or ""),
+                                error=summary,
+                            )
+                    except Exception:
+                        logger.exception("_fail_if_active: agreement error record failed for %s", task_id)
                 try:
                     _claude_cloud.record_terminal_cloud_cost(q(), task_id)
                 except Exception:
@@ -5225,11 +5261,12 @@ def create_app(
                     # Revoke the old attempt before the dispatch coroutine can
                     # release its execution slot for a successor (#773).
                     _stop_worker_for_ended_task(task_id, reason=reason)
-                    if status == "needs_human":
-                        _lineage_end_notice(task_id)
-                    else:
-                        _coordinator_notice(task_id, reason, summary)
-                elif status == "failed":
+                    if not _is_advisory:
+                        if status == "needs_human":
+                            _lineage_end_notice(task_id)
+                        else:
+                            _coordinator_notice(task_id, reason, summary)
+                elif status == "failed" and not _is_advisory:
                     _lineage_end_notice(task_id)
                 capture_result_best_effort(db_path, task_id, TaskResult(
                     task_id=task_id, status=status, summary=summary))
@@ -5281,6 +5318,16 @@ def create_app(
         wt_override: Optional[str] = None
         _ctx = task.context if isinstance(task.context, dict) else {}
         _override = (_ctx.get("agent_override") or "").strip().lower() if isinstance(_ctx, dict) else ""
+        if is_gemini_advisory_task(task):
+            # #1268: an advisory Gemini pass never falls back to ChatGPT or script tester.
+            _adv_agent = _override or "gemini"
+            wt_override = _DISPATCH_DISCUSS_WORKTREES.get(_adv_agent)
+            if not wt_override:
+                for _r, _a in _DISPATCH_ROLE_TO_AGENT.items():
+                    if _a == _adv_agent and worktree_map.get(_r):
+                        wt_override = worktree_map.get(_r)
+                        break
+            return _adv_agent, wt_override
         if _override and _override != agent:
             wt_override = _DISPATCH_DISCUSS_WORKTREES.get(_override)
             for _r, _a in _DISPATCH_ROLE_TO_AGENT.items():
@@ -5821,9 +5868,10 @@ def create_app(
         # reviewer would read is only known once it is prepared, and BEFORE the
         # protocol/pane work because everything past this point costs provider
         # tokens. Prep itself costs none.
-        if task.task_type == "review" and _tokenomics_canary_gate(
-            task, (task.context or {}).get("reviewed_sha") or ""
-        ):
+        if (task.task_type == "review"
+                and not is_gemini_advisory_task(task)
+                and _tokenomics_canary_gate(
+                    task, (task.context or {}).get("reviewed_sha") or "")):
             _lock_stack.close()
             return
 
@@ -7347,15 +7395,25 @@ def create_app(
                             # Checkout-only workers can take explicit review
                             # overrides. Local code agents can also take a
                             # cloud-cap implement fallback. Gemini takes an
-                            # implement override only where the role policy
-                            # allows it (Athena, #1102); never test work.
-                            _override_types = (["implement", "review"]
-                                               if provider_family(worker) in ("codex", "claude")
-                                               or role_policy_refusal(
-                                                   "implementer", worker,
-                                                   _server_identity()["project"]) is None
-                                               else ["review"])
+                            # implement override first where allowed (#1102),
+                            # then advisory review/test passes (#1268).
+                            _can_impl = (
+                                provider_family(worker) in ("codex", "claude")
+                                or role_policy_refusal(
+                                    "implementer", worker,
+                                    _server_identity()["project"]) is None
+                            )
+                            _override_types = (["implement", "review"] if _can_impl else ["review"])
+                            if is_gemini_family(worker):
+                                _override_types.append("test")
                             for _override_type in _override_types:
+                                task = q().dequeue(agent=worker, claimed_via="dispatcher",
+                                                   claim_source="dispatcher",
+                                                   override_task_type=_override_type)
+                                if task is not None:
+                                    break
+                        elif task is None and is_gemini_family(worker):
+                            for _override_type in ("review", "test"):
                                 task = q().dequeue(agent=worker, claimed_via="dispatcher",
                                                    claim_source="dispatcher",
                                                    override_task_type=_override_type)
@@ -7900,7 +7958,7 @@ def create_app(
         try:
             # Get the original task to extract description, branch, and context
             original_task = q().get_task(task_id)
-            if original_task is None:
+            if original_task is None or is_gemini_advisory_task(original_task):
                 return False
             # A reported commit at the pushed PR/branch head is already work
             # for the coordinator to assess. Repeating the implement on that
@@ -9004,7 +9062,8 @@ def create_app(
         # task this agent may not hold is left needs_human, never handed out.
         if _refuse_role_policy(task, agent):
             raise HTTPException(status_code=409, detail=role_policy_refusal(
-                TASK_TYPE_TO_ROLE.get(task.task_type), agent, _server_identity()["project"]))
+                TASK_TYPE_TO_ROLE.get(task.task_type), agent, _server_identity()["project"],
+                advisory=is_gemini_advisory_task(task)))
         try:
             nonce = retry_on_sqlite_lock(
                 q().record_dispatch,
@@ -9617,36 +9676,40 @@ def create_app(
             _try_push_discuss(agent)
             _lineage_end_notice(task_id)
         else:
+            _is_advisory = is_gemini_advisory_context(ctx)
             _lineage_continues_without_task = False
             # Failure handling uses typed evidence for same-role retry or hold.
             # #772: re-running a deterministic script repeats the same verdict.
+            # #1268 Invariant 1: an advisory Gemini pass NEVER triggers fix rounds,
+            # retries, fallbacks, conflict rebases, test cascades, or merges.
             _test_verdict = handle_test_result(result) if task_type == "test" else None
             _test_info = result.error_info if isinstance(result.error_info, dict) else {}
-            if task_type == "test" and _test_verdict == "failed":
-                logger.info(f"POST /tasks/{task_id}/result: actionable test failure; enqueueing fix")
-                _fix_id = _auto_enqueue_fix(task_id, repo=str((ctx or {}).get("repo") or ""))
-                _round = int((ctx or {}).get("fix_round") or 0) + 1
-                if not _fix_id:
-                    try:
-                        _existing_fix = q().get_task(fix_task_id(task_id, _round))
-                    except Exception:
-                        logger.exception("test fix lookup failed for %s", task_id)
-                        _existing_fix = None
-                    if _existing_fix is None:
-                        logger.info("test failure %s has no fix successor", task_id)
-            elif result.status == "failed" and _script_tester.is_script_test_result(result):
-                if (_test_info.get("reason") == "script_test_merge_conflict"
-                        and _auto_enqueue_conflict_rebase(task_id, result)):
-                    logger.info("POST /tasks/%s/result: script merge conflict; rebase enqueued",
-                                task_id)
-                else:
-                    logger.info(f"POST /tasks/{task_id}/result: script test failed; no retry")
-            elif result.status == "failed":
-                logger.info(f"POST /tasks/{task_id}/result: task failed with status=failed, evaluating fallback/retry")
-                if _auto_fallback_failed_task(task_id, result, task_type):
-                    _lineage_continues_without_task = True  # May be an escalation gate.
-                elif _auto_retry_failed_task(task_id, result, task_type):
-                    _lineage_continues_without_task = True
+            if not _is_advisory:
+                if task_type == "test" and _test_verdict == "failed":
+                    logger.info(f"POST /tasks/{task_id}/result: actionable test failure; enqueueing fix")
+                    _fix_id = _auto_enqueue_fix(task_id, repo=str((ctx or {}).get("repo") or ""))
+                    _round = int((ctx or {}).get("fix_round") or 0) + 1
+                    if not _fix_id:
+                        try:
+                            _existing_fix = q().get_task(fix_task_id(task_id, _round))
+                        except Exception:
+                            logger.exception("test fix lookup failed for %s", task_id)
+                            _existing_fix = None
+                        if _existing_fix is None:
+                            logger.info("test failure %s has no fix successor", task_id)
+                elif result.status == "failed" and _script_tester.is_script_test_result(result):
+                    if (_test_info.get("reason") == "script_test_merge_conflict"
+                            and _auto_enqueue_conflict_rebase(task_id, result)):
+                        logger.info("POST /tasks/%s/result: script merge conflict; rebase enqueued",
+                                    task_id)
+                    else:
+                        logger.info(f"POST /tasks/{task_id}/result: script test failed; no retry")
+                elif result.status == "failed":
+                    logger.info(f"POST /tasks/{task_id}/result: task failed with status=failed, evaluating fallback/retry")
+                    if _auto_fallback_failed_task(task_id, result, task_type):
+                        _lineage_continues_without_task = True  # May be an escalation gate.
+                    elif _auto_retry_failed_task(task_id, result, task_type):
+                        _lineage_continues_without_task = True
             # Auto-transition: impl task completed → auto-enqueue review task.
             # Pass through the PR number from the impl result so the reviewer
             # task description nails down which PR head to diff (#86).
@@ -9683,6 +9746,59 @@ def create_app(
                     repo=_review_repo,
                     repo_cwd=_reviewer_wt,
                 ) if _review_pr else None
+                # #1268 Invariant 3: record both ChatGPT and advisory Gemini verdicts
+                # for the same PR head in review_agreement.jsonl (best-effort).
+                try:
+                    _agree_pr = _review_pr
+                    _agree_sha = (
+                        (getattr(_pub, "reviewed_head_sha", "") if _pub is not None else "")
+                        or (_task_ctx.get("reviewed_sha") or "")
+                        or (_task_ctx.get("expected_head_sha") or "")
+                        or (_task_ctx.get("head_sha") or "")
+                        or (result.commit or "")
+                    )
+                    if _agree_pr and _agree_sha:
+                        _resolved_v = (_resolve_verdict(result)
+                                       if result.status == "completed" else "error")
+                        _agree_verdict = (_resolved_v
+                                          if _resolved_v in ("approve", "request_changes")
+                                          else "error")
+                        if _is_advisory:
+                            record_review_agreement(
+                                agreement_log_path(db_path),
+                                project=_server_identity()["project"],
+                                pr_number=_agree_pr,
+                                head_sha=_agree_sha,
+                                side="gemini",
+                                verdict=_agree_verdict,
+                                task_id=task_id,
+                                finding_count=len(result.findings or []),
+                                reviewer="gemini",
+                                repo=_review_repo,
+                                error=(result.summary if _agree_verdict == "error" else None),
+                            )
+                        else:
+                            _primary_rev = (
+                                (_attr or {}).get("agent")
+                                or _task_ctx.get("agent_override")
+                                or _task_ctx.get("reviewer_agent")
+                                or _DISPATCH_ROLE_TO_AGENT.get("reviewer", "")
+                            )
+                            if not is_gemini_family(_primary_rev):
+                                record_review_agreement(
+                                    agreement_log_path(db_path),
+                                    project=_server_identity()["project"],
+                                    pr_number=_agree_pr,
+                                    head_sha=_agree_sha,
+                                    side="chatgpt",
+                                    verdict=_agree_verdict,
+                                    task_id=task_id,
+                                    finding_count=len(result.findings or []),
+                                    reviewer=str(_primary_rev or "chatgpt"),
+                                    repo=_review_repo,
+                                )
+                except Exception:
+                    logger.exception("POST /tasks/%s/result: review agreement log failed", task_id)
                 if _pub is not None and not _pub.publish:
                     logger.warning(
                         f"POST /tasks/{task_id}/result: NOT publishing this verdict to "
@@ -9698,7 +9814,7 @@ def create_app(
                         logger.exception(
                             f"POST /tasks/{task_id}/result: could not record the "
                             f"suppressed publication for {task_id}")
-                    if _pub.requeue_head:
+                    if _pub.requeue_head and not _is_advisory:
                         _requeue_review_at_head(task_id, _review_pr, _pub.requeue_head, ctx)
                     _review_pr = None
                 if _review_pr and _REPLAYING.get():
@@ -9765,9 +9881,11 @@ def create_app(
                             )
                             _do_post = False
                         if _do_post:
-                            _reviewer_agent = next(
-                                (k for k in (pane_map or {}) if k in PANE_PROVIDERS),
-                                "agent",
+                            _reviewer_agent = (
+                                "gemini" if _is_advisory else next(
+                                    (k for k in (pane_map or {}) if k in PANE_PROVIDERS),
+                                    "agent",
+                                )
                             )
                             _ok = post_review_comment(
                                 pr_number=int(_review_pr),
@@ -9779,6 +9897,7 @@ def create_app(
                                 task_id=task_id,
                                 reviewer=_reviewer_agent,
                                 repo=_review_repo,
+                                advisory=_is_advisory,
                             )
                             if _ok:
                                 q().external_op_mark(_cop, "done")
@@ -9789,6 +9908,18 @@ def create_app(
                                                      inc_attempt=True)
                                 logger.warning(f"POST /tasks/{task_id}/result: post_review_comment "
                                                f"False → done 미기록(재시도 가능, PR #{_review_pr})")
+
+            if _is_advisory:
+                if task_type == "test":
+                    logger.info(
+                        "gemini_advisory_test_completed task=%s status=%s findings=%d pr=%s",
+                        task_id, result.status, len(result.findings or []),
+                        result.pr_number or _task_ctx.get("pr_number"),
+                    )
+                role = _TYPE_TO_ROLE.get(task_type)
+                if role:
+                    _try_push_next(role)
+                return {"status": "ok"}
 
             # #304 review (P1): suppressing the COMMENT was not enough. The
             # verdict's CONSEQUENCES ran regardless — an approve with
@@ -9829,13 +9960,26 @@ def create_app(
             # #171: test passed → merge the PR. pr_number carried via test context.
             if task_type == "test" and result.status == "completed":
                 test_pr = result.pr_number or _task_ctx.get("pr_number")
+                _test_repo = _task_ctx.get("repo") or ""
                 if test_pr:
                     _test_wt = _any_worktree_path()
-                    _test_repo = _task_ctx.get("repo") or ""
                     if _auto_merge_pr(int(test_pr), repo=_test_repo, repo_cwd=_test_wt,
                                       review_task_id=_task_ctx.get("prev_task_id") or "",
                                       test_task_id=task_id):
                         _lineage_continues_without_task = True
+                # #1268 (a): added Gemini 4 test pass AFTER script tester (and after merge,
+                # so it never delays a merge). Pool-gated fail-closed; failures record only.
+                if _test_verdict != "failed":
+                    try:
+                        _pipeline_auto_enqueue_gemini_advisory_test(
+                            q(), task_id, result=result, server_project=project,
+                            repo=_test_repo,
+                        )
+                    except Exception:
+                        logger.exception(
+                            "POST /tasks/%s/result: Gemini advisory test enqueue failed",
+                            task_id,
+                        )
             if _REPLAYING.get() and isinstance(_task_ctx.get("suppressed_merge"), dict):
                 _lineage_continues_without_task = True
             _lineage_end_notice(task_id, continuation=_lineage_continues_without_task)

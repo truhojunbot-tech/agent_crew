@@ -85,6 +85,29 @@ def is_gemini_family(agent: object) -> bool:
     return provider_family(agent) == "gemini"
 
 
+#: Server-stamped context flag for non-blocking Gemini advisory passes (#1268).
+#: Stripped from untrusted callers at enqueue; only in-process cascade hooks
+#: may stamp it. Advisory passes never gate merges, fix rounds, or caps.
+GEMINI_ADVISORY_CONTEXT_KEY = "gemini_advisory"
+#: Task types eligible for a Gemini advisory pass on any crew (#1268).
+GEMINI_ADVISORY_TASK_TYPES = frozenset({"review", "test"})
+
+
+def is_gemini_advisory_context(context: object) -> bool:
+    """True iff ``context`` marks a non-blocking Gemini advisory pass (#1268)."""
+    return isinstance(context, Mapping) and context.get(GEMINI_ADVISORY_CONTEXT_KEY) is True
+
+
+def is_gemini_advisory_task(task: object) -> bool:
+    """True iff ``task`` (a task row/request or context dict) is a Gemini advisory pass."""
+    if task is None:
+        return False
+    ctx = getattr(task, "context", None)
+    if is_gemini_advisory_context(ctx):
+        return True
+    return is_gemini_advisory_context(task)
+
+
 #: Owner rule (#924, owner 10766/10769): Gemini works for Athena only. The
 #: guard is mechanical (owner 15765): every route that could hand work to a
 #: gemini-family agent asks :func:`gemini_athena_only_refusal` first.
@@ -138,13 +161,18 @@ def gemini_agents_in_context(context: object) -> list[str]:
 
 
 def gemini_athena_only_refusal(project: object, agents: object, *,
-                               task_type: object = None) -> str | None:
+                               task_type: object = None,
+                               advisory: bool = False) -> str | None:
     """Detail of a gemini_athena_only refusal, or ``None`` when allowed.
 
     ``task_type`` is the task's own stored type (#1171): ``"implement"`` reads
     :data:`GEMINI_IMPLEMENT_PROJECTS`; anything else, or ``None`` for panels,
     fallback chains and role configs, reads :data:`GEMINI_ALLOWED_PROJECTS`.
+    ``advisory=True`` permits server-stamped non-blocking review/test passes
+    on every crew (#1268) without widening any required role or allowlist.
     """
+    if advisory and task_type in GEMINI_ADVISORY_TASK_TYPES:
+        return None
     if gemini_allowed_for_project(project, task_type=task_type):
         return None
     gemini = sorted({name.strip() for name in _agent_names(agents) if is_gemini_family(name)})
@@ -158,27 +186,34 @@ def gemini_athena_only_refusal(project: object, agents: object, *,
 
 
 def refuse_gemini_outside_athena(project: object, agents: object, *,
-                                 task_type: object = None) -> None:
+                                 task_type: object = None,
+                                 advisory: bool = False) -> None:
     """Raise the typed ``gemini_athena_only`` refusal when it applies."""
-    detail = gemini_athena_only_refusal(project, agents, task_type=task_type)
+    detail = gemini_athena_only_refusal(project, agents, task_type=task_type,
+                                        advisory=advisory)
     if detail is not None:
         raise RoleResolutionError(GEMINI_ATHENA_ONLY, detail)
 
 
 def gemini_context_refusal(project: object, context: object, *,
-                           task_type: object = None) -> str | None:
-    """#924b/#1171: refusal for the gemini agents a task context names.
+                           task_type: object = None,
+                           advisory: bool = False) -> str | None:
+    """#924b/#1171/#1268: refusal for the gemini agents a task context names.
 
     Only ``agent_override`` -- the per-task runner binding -- is judged with
-    the task's own ``task_type``. Panels, fallback chains and ``role_agents``
-    in the same context name other runs and stay Athena-only.
+    the task's own ``task_type`` (and ``advisory`` for server-stamped #1268
+    passes). Panels, fallback chains and ``role_agents`` in the same context
+    name other runs and stay Athena-only.
     """
     if not isinstance(context, Mapping):
         return None
     runner = _agent_names(context.get("agent_override"))
     others = [name for key in (*_AGENT_CONTEXT_KEYS, "role_agents")
               if key != "agent_override" for name in _agent_names(context.get(key))]
-    return (gemini_athena_only_refusal(project, runner, task_type=task_type)
+    allow_advisory = (advisory and task_type in GEMINI_ADVISORY_TASK_TYPES
+                      and is_gemini_advisory_context(context))
+    return (gemini_athena_only_refusal(project, runner, task_type=task_type,
+                                       advisory=allow_advisory)
             or gemini_athena_only_refusal(project, others))
 
 
@@ -235,12 +270,17 @@ def role_policy(project: object = None) -> dict[str, list[str] | None]:
             for role, families in effective.items()}
 
 
-def role_policy_refusal(role: object, agent: object, project: object = None) -> str | None:
+def role_policy_refusal(role: object, agent: object, project: object = None, *,
+                        advisory: bool = False) -> str | None:
     """Reason ``agent`` may not hold ``role``, or ``None`` when allowed.
 
     ``project`` is the server's / queue's own identity (#1102); a gemini-family
     implementer is allowed exactly when :func:`gemini_allowed_for_project` is.
+    ``advisory=True`` allows a server-stamped #1268 advisory Gemini test pass
+    without widening the required ``tester`` role policy (which stays script-only).
     """
+    if advisory and role == "tester" and is_gemini_family(agent):
+        return None
     allowed = ROLE_PROVIDER_POLICY.get(role) if isinstance(role, str) else None
     allowed = _project_families(role, allowed, project)
     if allowed is None or not str(agent or "").strip():

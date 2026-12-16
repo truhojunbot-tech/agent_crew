@@ -39,6 +39,7 @@ from agent_crew.discuss_artifacts import MISSING_WARNING as DISCUSS_ARTIFACT_MIS
 from agent_crew.failure_kind import exception_failure_kind
 from agent_crew.pipeline import (
     auto_enqueue_fix,
+    auto_enqueue_gemini_advisory_test,
     auto_enqueue_review,
     auto_enqueue_test,
     fix_task_id,
@@ -58,8 +59,10 @@ from agent_crew.queue import (
 )
 from agent_crew.role_mapping import (
     KNOWN_ROLE_AGENTS, RoleResolutionError, TASK_TYPE_TO_ROLE, anonymous_pull_refusal,
+    is_gemini_advisory_context, is_gemini_advisory_task, is_gemini_family,
     resolve_agent_role, role_policy_refusal,
 )
+from agent_crew.review_agreement import agreement_log_path, record_review_agreement
 
 logger = logging.getLogger(__name__)
 
@@ -239,7 +242,8 @@ def build_mcp_server(
         # #889: the same role policy the push dispatcher enforces. The claim
         # has committed, so leave the task needs_human rather than deliver it.
         role_of_task = TASK_TYPE_TO_ROLE.get(task.task_type)
-        refusal = role_policy_refusal(role_of_task, agent, queue.queue_project)
+        refusal = role_policy_refusal(role_of_task, agent, queue.queue_project,
+                                      advisory=is_gemini_advisory_task(task))
         if refusal is not None:
             try:
                 retry_on_sqlite_lock(
@@ -501,12 +505,63 @@ def build_mcp_server(
                     "suppressed_by_pause": True, "cascade_suppressed": True,
                     "detail": "runtime STOP: execution-producing mutation atomically refused"}
 
-        from agent_crew.server import notify_lineage_end
-        notify_lineage_end(queue, task_id, continuation=continuation)
+        if not is_gemini_advisory_context(_task_ctx):
+            from agent_crew.server import notify_lineage_end
+            notify_lineage_end(queue, task_id, continuation=continuation)
         return {"acknowledged": True, "task_id": task_id, "task_type": task_type}
 
     def _cascade_stage(queue, task_id, task_type, result, _task_ctx) -> bool:
         """The stage cascade itself, so the STOP handling above wraps all of it."""
+        _ctx = _task_ctx if isinstance(_task_ctx, dict) else {}
+        _is_advisory = is_gemini_advisory_context(_ctx)
+        if task_type == "review" and getattr(queue, "_db_path", ""):
+            try:
+                _agree_pr = result.pr_number or _ctx.get("pr_number")
+                _agree_sha = (_ctx.get("reviewed_sha") or _ctx.get("expected_head_sha")
+                              or _ctx.get("head_sha") or result.commit or "")
+                if _agree_pr and _agree_sha:
+                    _resolved_v = (_resolve_verdict(result)
+                                   if result.status == "completed" else "error")
+                    _agree_verdict = (_resolved_v
+                                      if _resolved_v in ("approve", "request_changes")
+                                      else "error")
+                    if _is_advisory:
+                        record_review_agreement(
+                            agreement_log_path(queue._db_path),
+                            project=getattr(queue, "queue_project", "") or "",
+                            pr_number=_agree_pr,
+                            head_sha=_agree_sha,
+                            side="gemini",
+                            verdict=_agree_verdict,
+                            task_id=task_id,
+                            finding_count=len(result.findings or []),
+                            reviewer="gemini",
+                            repo=str(_ctx.get("repo") or ""),
+                            error=(result.summary if _agree_verdict == "error" else None),
+                        )
+                    else:
+                        _attr = queue.get_attribution(task_id) or {}
+                        _primary_rev = (_attr.get("agent") or _ctx.get("agent_override")
+                                        or _ctx.get("reviewer_agent") or "chatgpt")
+                        if not is_gemini_family(_primary_rev):
+                            record_review_agreement(
+                                agreement_log_path(queue._db_path),
+                                project=getattr(queue, "queue_project", "") or "",
+                                pr_number=_agree_pr,
+                                head_sha=_agree_sha,
+                                side="chatgpt",
+                                verdict=_agree_verdict,
+                                task_id=task_id,
+                                finding_count=len(result.findings or []),
+                                reviewer=str(_primary_rev),
+                                repo=str(_ctx.get("repo") or ""),
+                            )
+            except Exception:
+                logger.exception("MCP submit_result: review agreement log failed for %s", task_id)
+        if _is_advisory:
+            # #1268 Invariant 1: advisory Gemini passes never trigger test, fix,
+            # requeue, fallback, or merge cascades.
+            return False
         if task_type == "implement" and result.status == "completed":
             # #305 (review of PR #307): forward the result. Without it this
             # transport routes from the implement TASK's branch — `main` for
@@ -560,6 +615,15 @@ def build_mcp_server(
             round_number = int((_task_ctx or {}).get("fix_round") or 0) + 1
             if not fix_id and queue.get_task(fix_task_id(task_id, round_number)) is None:
                 logger.info("MCP test failure %s has no fix successor", task_id)
+        elif task_type == "test" and result.status == "completed":
+            try:
+                auto_enqueue_gemini_advisory_test(
+                    queue, task_id, result=result,
+                    repo=str((_task_ctx or {}).get("repo") or ""),
+                )
+            except Exception:
+                logger.exception("MCP submit_result: Gemini advisory test enqueue failed for %s",
+                                 task_id)
         elif result.status == "failed":
             return bool(auto_fallback_failed_task(queue, task_id, result, task_type))
         return False

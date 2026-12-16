@@ -397,3 +397,125 @@ def match_pool_grant(grants: list, *, project: object, pool: str, task_id: str,
             continue
         return grant
     return None
+
+
+# ── #1268: Fail-closed Gemini pool gate for advisory review/test passes ─────
+#
+# Reads ``pools.gemini.remaining_fraction`` and ``generated_at`` from
+# ``pool_signal_path()`` (default ``~/alfred/quota/pace_signal.json``) on every
+# enqueue decision. Any missing, corrupt, non-numeric, stale (> 15 min), or
+# low (< 0.15) reading fails closed (skip — do not queue).
+
+GEMINI_ADDED_PASSES_ENV = "AGENT_CREW_GEMINI_ADDED_PASSES"
+GEMINI_POOL_MIN_REMAINING_FRACTION = 0.15
+GEMINI_SIGNAL_FRESHNESS_SECONDS = 15 * 60.0
+GEMINI_SKIP_POOL_LOW = "pool_low"
+GEMINI_SKIP_SIGNAL_MISSING = "signal_missing"
+GEMINI_SKIP_SIGNAL_STALE = "signal_stale"
+
+
+def gemini_added_passes_enabled() -> bool:
+    """Read ``AGENT_CREW_GEMINI_ADDED_PASSES`` at call time (#1268).
+
+    ``0`` (or ``false``/``no``/``off``) disables both added Gemini passes with
+    no server restart. Unset / empty defaults to enabled.
+    """
+    raw = (os.getenv(GEMINI_ADDED_PASSES_ENV) or "").strip().lower()
+    if not raw:
+        return True
+    return raw not in ("0", "false", "no", "off")
+
+
+def _extract_gemini_remaining_fraction(data: object) -> Optional[float]:
+    """Return finite float ``pools.gemini.remaining_fraction``, else ``None``."""
+    if not isinstance(data, dict):
+        return None
+    pools = data.get("pools")
+    if not isinstance(pools, dict):
+        return None
+    gemini = pools.get("gemini")
+    if not isinstance(gemini, dict):
+        return None
+    value = gemini.get("remaining_fraction")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    val = float(value)
+    if not math.isfinite(val):
+        return None
+    return val
+
+
+def read_gemini_pool_gate(*, path: Optional[str] = None,
+                          now: Optional[float] = None) -> dict:
+    """Fail-closed gate for added Gemini review/test passes (#1268).
+
+    Returns ``{"allowed": bool, "reason": Optional[str], "value": Optional[float],
+    "age_s": Optional[float], "path": str, "generated_at": Optional[str]}``.
+    """
+    signal_path = pool_signal_path() if path is None else os.path.expanduser(path)
+    now = time.time() if now is None else float(now)
+
+    def _deny(reason: str, *, value: Optional[float] = None,
+              age_s: Optional[float] = None, generated_at: Optional[str] = None) -> dict:
+        return {
+            "allowed": False,
+            "reason": reason,
+            "value": value,
+            "age_s": age_s,
+            "path": signal_path,
+            "generated_at": generated_at,
+        }
+
+    try:
+        with open(signal_path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return _deny(GEMINI_SKIP_SIGNAL_MISSING)
+    if not isinstance(data, dict):
+        return _deny(GEMINI_SKIP_SIGNAL_MISSING)
+
+    value = _extract_gemini_remaining_fraction(data)
+    generated_raw = data.get("generated_at")
+    generated = _parse_ts(generated_raw)
+    if generated is None:
+        return _deny(GEMINI_SKIP_SIGNAL_MISSING, value=value)
+
+    age_s = now - generated
+    if age_s > GEMINI_SIGNAL_FRESHNESS_SECONDS or age_s < -FUTURE_SKEW_SECONDS:
+        return _deny(GEMINI_SKIP_SIGNAL_STALE, value=value,
+                     age_s=round(age_s, 1), generated_at=str(generated_raw))
+
+    if value is None:
+        return _deny(GEMINI_SKIP_SIGNAL_MISSING, value=None,
+                     age_s=round(age_s, 1), generated_at=str(generated_raw))
+
+    if value < GEMINI_POOL_MIN_REMAINING_FRACTION:
+        return _deny(GEMINI_SKIP_POOL_LOW, value=value,
+                     age_s=round(age_s, 1), generated_at=str(generated_raw))
+
+    return {
+        "allowed": True,
+        "reason": None,
+        "value": value,
+        "age_s": round(age_s, 1),
+        "path": signal_path,
+        "generated_at": str(generated_raw),
+    }
+
+
+def log_gemini_added_pass_skip(decision: dict, *, pass_kind: str = "",
+                               task_id: str = "") -> str:
+    """Emit the structured skip log required by #1268 Invariant 2."""
+    reason = str(decision.get("reason") or GEMINI_SKIP_SIGNAL_MISSING)
+    value = decision.get("value")
+    age_s = decision.get("age_s")
+    val_str = "none" if value is None else f"{float(value):.4g}"
+    age_str = "none" if age_s is None else f"{float(age_s):.1f}"
+    parts = [f"gemini_added_pass_skipped reason={reason} value={val_str} age_s={age_str}"]
+    if pass_kind:
+        parts.append(f"pass_kind={pass_kind}")
+    if task_id:
+        parts.append(f"task={task_id}")
+    msg = " ".join(parts)
+    logger.info(msg)
+    return msg
