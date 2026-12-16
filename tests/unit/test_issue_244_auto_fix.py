@@ -61,7 +61,7 @@ def _review(q, *, findings=(FINDING,), summary="request_changes: fix the cap",
             verdict="request_changes", status="completed", pr_number=None,
             context=None, project="", branch=BRANCH):
     review_id = f"review-{uuid.uuid4().hex[:8]}"
-    ctx = {"prev_task_id": "impl-1", "risk_tier": 1}
+    ctx = {"prev_task_id": "impl-1", "risk_tier": 1, "implementer_agent": "claude"}
     if pr_number is not None:
         ctx["pr_number"] = pr_number
     ctx.update(context or {})
@@ -368,7 +368,7 @@ def _post_review_result(client, review_id, **kw):
 
 
 def _enqueue_review(client, review_id, context=None):
-    review_context = {"repo": "owner/repo", "pr_number": 244,
+    review_context = {"implementer_agent": "claude", "repo": "owner/repo", "pr_number": 244,
                       "reviewed_sha": "a" * 40,
                       **(context or {})}
     return client.post("/tasks", json={
@@ -504,7 +504,7 @@ def test_two_reviews_never_share_a_key(q):
     # ...and through the real path, with those exact ids:
     for rid in (a, b):
         q.enqueue(TaskRequest(task_id=rid, task_type="review", description="r",
-                              branch=BRANCH, context={}))
+                              branch=BRANCH, context={"implementer_agent": "claude"}))
         q.submit_result(rid, TaskResult(
             task_id=rid, status="completed", summary="fix it",
             verdict="request_changes", findings=[f"finding for {rid}"]))

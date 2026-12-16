@@ -212,7 +212,7 @@ def test_review_fix_created_by_server_suppresses_end_notice(harness, monkeypatch
     monkeypatch.setattr("agent_crew.github.pr_state", lambda *a, **k: "open")
     monkeypatch.setattr("agent_crew.github.post_review_comment", lambda *a, **k: False)
     _task(queue, "review-fix-943", "review", pr_number=943,
-          repo="owner/repo", base_branch="main")
+          repo="owner/repo", base_branch="main", implementer_agent="codex")
     with TestClient(app) as client:
         record_dispatch_provenance(queue, "review-fix-943")
         response = _result(client, "review-fix-943", verdict="request_changes",

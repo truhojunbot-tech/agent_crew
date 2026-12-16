@@ -53,7 +53,7 @@ def _review(q, *, verdict="request_changes", findings=(FINDING,), pr_number=PR,
             context=None, summary="request_changes: fix the cap"):
     rid = f"review-{uuid.uuid4().hex[:8]}"
     ctx = {"prev_task_id": "impl-1", "pr_number": pr_number,
-           "repo": "owner/repo", "risk_tier": 1}
+           "repo": "owner/repo", "risk_tier": 1, "implementer_agent": "claude"}
     ctx.update(context or {})
     q.enqueue(TaskRequest(task_id=rid, task_type="review", description="review",
                           branch=BRANCH, context=ctx))
@@ -317,7 +317,8 @@ class _Push:
 def _enqueue_review(c, task_id):
     return c.post("/tasks", json={"task_id": task_id, "task_type": "review",
                                   "description": "review", "branch": BRANCH,
-                                  "priority": 3, "context": {"pr_number": PR, "repo": "owner/repo"},
+                                  "priority": 3, "context": {"pr_number": PR, "repo": "owner/repo",
+                                                             "implementer_agent": "claude"},
                                   "project": ""})
 
 

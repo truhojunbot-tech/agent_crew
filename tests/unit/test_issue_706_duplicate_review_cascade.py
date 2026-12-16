@@ -65,7 +65,7 @@ def test_pending_survivor_adopts_enqueue_refusal_lineage(
     queue.enqueue(TaskRequest(
         task_id="impl-706", task_type="implement", description="implement",
         branch="main", project="agent_crew",
-        context={"risk_tier": 2, "fix_round": 1, "issue": 706,
+        context={"risk_tier": 2, "fix_round": 1, "issue": 706, "agent_override": "codex",
                  "repo": "owner/repo"}))
     queue.enqueue(TaskRequest(
         task_id="review-survivor", task_type="review", description="review PR",
@@ -176,7 +176,7 @@ def test_survivor_keeps_later_fix_round_and_higher_tier(queue):
 
 
 def test_second_suppressed_review_cannot_replace_first_handoff(queue):
-    shared = {"prev_task_id": "impl-706", "pr_number": 706}
+    shared = {"prev_task_id": "impl-706", "pr_number": 706, "implementer_agent": "codex"}
     queue.enqueue(TaskRequest(task_id="review-survivor", task_type="review",
                               description="review", branch="main", project="agent_crew",
                               context=shared))

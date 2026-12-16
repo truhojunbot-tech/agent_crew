@@ -184,6 +184,7 @@ def test_lineage_walk_prefers_nearest_implement_attribution(tmp_path):
     ):
         queue.enqueue(TaskRequest(task_id=task_id, task_type=task_type,
                                   description=task_id, project="demo", context=context))
+    queue.record_dispatch("fix-nearest", channel="api", agent="codex")
     queue.record_attribution("fix-nearest", project="demo", agent="codex",
                              role="implementer", task_type="implement")
     final = queue.get_task("review-final")

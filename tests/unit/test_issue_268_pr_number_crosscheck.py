@@ -167,6 +167,8 @@ def _server(tmp_db, push):
 
 
 def _enqueue(c, task_id, task_type, ctx):
+    if task_type == "review":
+        ctx = {"implementer_agent": "codex", **ctx}
     return c.post("/tasks", json={"task_id": task_id, "task_type": task_type,
                                   "description": "work", "branch": BRANCH,
                                   "priority": 3, "context": ctx, "project": ""})
@@ -327,7 +329,8 @@ def test_mcp_an_agreeing_result_still_cascades(tmp_db, monkeypatch):
     # canonical-repo-identity remediation: see test_http_an_agreeing_review_still_cascades.
     q.enqueue(TaskRequest(task_id="review-mcp-ok", task_type="review", description="review",
                           branch=BRANCH,
-                          context={"pr_number": REQUESTED, "repo": "truhojunbot-tech/agent_crew"}))
+                          context={"pr_number": REQUESTED, "repo": "truhojunbot-tech/agent_crew",
+                                   "implementer_agent": "codex"}))
     q.dequeue(role="reviewer")
 
     out = _mcp_submit(tmp_db, task_id="review-mcp-ok", status="completed",

@@ -51,7 +51,7 @@ def _root(q, description, context=None):
 
 def _review(q, *, prev="impl-1040", findings=("HIGH x.py:1 - fix it",), context=None):
     review_id = f"review-{uuid.uuid4().hex[:8]}"
-    ctx = {"prev_task_id": prev, "risk_tier": 1}
+    ctx = {"prev_task_id": prev, "risk_tier": 1, "implementer_agent": "claude"}
     ctx.update(context or {})
     q.enqueue(TaskRequest(task_id=review_id, task_type="review",
                           description="review", branch=BRANCH, context=ctx))

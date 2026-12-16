@@ -29,6 +29,7 @@ def test_crew_run_adopts_server_fix_after_request_changes(tmp_db, monkeypatch):
             return stored
         task = next(t for t in queue.list_tasks() if t.task_id == task_id)
         if task.task_type == "implement":
+            queue.record_dispatch(task_id, channel="api", agent="codex", target="test:impl")
             impl_result = TaskResult(
                 task_id=task_id, status="completed", summary="implemented",
                 branch=task.branch, commit="a" * 40, pr_number=42)

@@ -22,7 +22,7 @@ ROUTINE = {
 def _root(queue, *, declared=True):
     queue.enqueue(TaskRequest(
         "risk-root", "implement", "implement the task", branch="feature/risk",
-        context={"risk_tier": 1, **({"risk_declaration": ROUTINE} if declared else {})},
+        context={"agent_override": "codex", "risk_tier": 1, **({"risk_declaration": ROUTINE} if declared else {})},
     ))
     queue.submit_result("risk-root", TaskResult(
         "risk-root", "completed", "done", pr_number=51))

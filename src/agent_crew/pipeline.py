@@ -45,6 +45,7 @@ from agent_crew.protocol import (
     normalize_pr_number,
 )
 from agent_crew.queue import (TaskQueue, PausedError, TaskAlreadyExistsError,
+                              INDEPENDENT_REVIEW_UNAVAILABLE,
                               DuplicateReviewError, MalformedStoredRow, AdmissionRefused,
                               _CEA_SYSTEM_SUCCESSOR_PROVENANCE,
                               retry_on_sqlite_lock, risk_declaration)
@@ -139,6 +140,9 @@ def _carry_lineage_intent(context: dict, parent_task: TaskRequest, role: str) ->
     """
     parent = parent_task.context if isinstance(parent_task.context, dict) else {}
     for key in _LINEAGE_INTENT_FIELDS:
+        # Fix ownership is routing intent, never proof of review/test authorship.
+        if key == "implementer_agent" and role != "implementer":
+            continue
         if key in parent:
             context.setdefault(key, parent[key])
     context.setdefault("lineage_root_task_id",
@@ -1405,6 +1409,44 @@ def _latest_lineage_implement(tasks_by_id: dict, task):
     return None
 
 
+def _implementation_author(queue: TaskQueue, task_id: str) -> Optional[str]:
+    """Only accept attribution matching this implementation's recorded dispatch."""
+    attempt, agent = queue.get_dispatch_attempt(task_id)
+    if not attempt or not agent.strip():
+        return None
+    attribution = queue.get_attribution(task_id) or {}
+    return agent if attribution.get("agent") == agent else None
+
+
+def _lineage_implementer(queue: TaskQueue, task, tasks_by_id: dict) -> Optional[str]:
+    """Resolve fix ownership from stored lineage evidence, never a role default."""
+    def identity(candidate):
+        ctx = candidate.context if isinstance(candidate.context, dict) else {}
+        if candidate.task_type == "implement":
+            _, dispatched_agent = queue.get_dispatch_attempt(candidate.task_id)
+            choices = (ctx.get("agent_override"), dispatched_agent,
+                       ctx.get("implementer_agent"))
+        else:
+            # A reviewer's override identifies the reviewer, never the owner.
+            choices = (ctx.get("implementer_agent"),)
+        return next((choice.strip() for choice in choices
+                     if isinstance(choice, str) and choice.strip()), None)
+
+    # A retry/fix row may predate ownership propagation. Keep walking past
+    # unattributed rows instead of letting the nearest implement hide its root.
+    current, seen = task, set()
+    while current is not None and current.task_id not in seen:
+        seen.add(current.task_id)
+        choice = identity(current)
+        if choice is not None:
+            return choice
+        ctx = current.context if isinstance(current.context, dict) else {}
+        previous = ctx.get("prev_task_id")
+        current = tasks_by_id.get(previous) if isinstance(previous, str) else None
+    root = _lineage_root_implement(queue, task, tasks_by_id)
+    return identity(root) if root is not None and root.task_id not in seen else None
+
+
 def _inherit_root_risk(tasks_by_id: dict, parent_task, context: dict) -> None:
     """Carry the root tier and explicit facts through every cascade stage."""
     root_id = _lineage_root_task_id(tasks_by_id, parent_task)
@@ -2443,13 +2485,16 @@ def auto_enqueue_fix(
                     "issue_url", "repo"):
             if review_ctx.get(key) is not None:
                 fix_context[key] = review_ctx[key]
-        implementer_agent = (
-            review_ctx.get("implementer_agent")
-            or (default_agent_for_role("implementer", pane_map) if pane_map else None)
-        )
-        if implementer_agent:
-            fix_context["implementer_agent"] = implementer_agent
+        implementer_agent = _lineage_implementer(queue, review_task, tasks_by_id)
+        if implementer_agent is None:
+            _record_successor_refused(
+                queue, review_task_id, "FIX_IMPLEMENTER_UNRESOLVED",
+                "no implementer identity in review or implement lineage",
+                coordinator_notify_fn)
+            return None
+        fix_context["implementer_agent"] = implementer_agent
         _carry_lineage_intent(fix_context, review_task, "implementer")
+        fix_context["agent_override"] = implementer_agent
 
         # EGD Step 2 (#51): carry the contract's recommended round budget next
         # to the cap actually in force, so the gap between them is measurable
@@ -2964,15 +3009,7 @@ def auto_enqueue_review(
                 f"from a stale local copy."
             )
 
-        # Identify which agent actually implemented this task. Prefer the
-        # explicit override (set by upstream fallback), else fall back to
-        # the role's default mapping. Recorded so the rate-limit fallback
-        # handler can skip it during reviewer selection (#117 — self-review
-        # prevention).
-        implementer_agent = (
-            impl_ctx.get("agent_override")
-            or (default_agent_for_role("implementer", pane_map) if pane_map else None)
-        )
+        implementer_agent = _implementation_author(queue, impl_task_id)
 
         review_context = {
             "checklist_layers": ["test_quality", "code_quality", "business_gap"],
@@ -3226,7 +3263,11 @@ def auto_enqueue_test(
         _test_repo = repo or lineage_field("repo") or (
             get_repo(cwd=repo_cwd) if repo_cwd else "") or ""
         _test_base_branch = lineage_field("base_branch")
-        implementer_agent = review_ctx.get("implementer_agent")
+        implementation = _latest_lineage_implement(tasks_by_id, review_task)
+        implementer_agent = (
+            _implementation_author(queue, implementation.task_id)
+            if implementation else review_ctx.get("implementer_agent")
+        )
         reviewer_agent = (
             review_ctx.get("agent_override")
             or (default_agent_for_role("reviewer", pane_map) if pane_map else None)
@@ -3243,6 +3284,14 @@ def auto_enqueue_test(
         existing_test = queue.get_task(test_id)
         if existing_test:
             return test_id
+        # External approvals may bypass the dispatcher's self-review guard.
+        if implementation and not implementer_agent:
+            result = queue.get_result(implementation.task_id)
+            if result and result.status == "completed":
+                _record_successor_refused(
+                    queue, review_task_id, INDEPENDENT_REVIEW_UNAVAILABLE,
+                    f"author unproven for {implementation.task_id}", coordinator_notify_fn)
+                return None
         tester_agent = tester_agent or baseline_agent_for_role("tester")
         test_context: dict = {"prev_task_id": review_task_id}
         inherited_tier = review_ctx.get("risk_tier")
