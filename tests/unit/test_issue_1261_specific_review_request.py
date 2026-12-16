@@ -217,9 +217,16 @@ def test_succ_athena1300_provenance_and_unmatched_result_event(queue):
     assert f"claimed_at: {_iso(TS_REV_CLAIM)}" in prov
     assert "attempt: 1" in prov
 
-    # Family line
-    assert "producer family codex != reviewer family chatgpt" in prov
+    # Family line: producer attempt binding is UNKNOWN (unmatched result event),
+    # so producer family MUST remain UNKNOWN / unverified (never certified !=).
+    assert "producer family UNKNOWN vs reviewer family chatgpt (unverified)" in prov
+    assert "producer family codex !=" not in prov
     assert len(prov.encode("utf-8")) < 1536
+
+    # Check list must NOT leak checklist lines from an unbound producer
+    checklist = _section(body, "## CHECK LIST", "## ASK")
+    assert "(implementer reported none)" in checklist
+    assert "CLASS-SWEEP: 2 callers checked" not in checklist
 
 
 # ---------------------------------------------------------------------------
@@ -591,7 +598,7 @@ def test_section_caps_truncate_and_name_dropped_counts(queue):
     ))
     queue.submit_result("review-cap-r0", TaskResult(
         task_id="review-cap-r0", status="completed", verdict="request_changes",
-        summary="Many findings", findings=["\n".join(many_findings)], pr_number=PR,
+        summary="Many findings", findings=many_findings, pr_number=PR,
     ))
     queue.patch_context("review-cap-r0", {"chatgpt_reply_comment_id": 99001})
 
@@ -818,3 +825,689 @@ def test_gh_client_pull_files_parses_diff_stats_and_plain_fallback(monkeypatch):
 
     monkeypatch.setattr(client, "_api", lambda args, stdin=None: "plain/a.py\nplain/b.py\n")
     assert client.pull_files(REPO, PR) == ["plain/a.py", "plain/b.py"]
+
+
+# ---------------------------------------------------------------------------
+# Review r0 Finding 1: authoritative result_commit, strict #1179 lifecycle
+# binding, verified review claim, UNKNOWN stays unknown, same-snapshot correction
+# ---------------------------------------------------------------------------
+
+def _seed_review_claim(db_path: str, rev_id: str, agent: str = "chatgpt", build: str = "revb1") -> None:
+    _insert_exec_event(db_path, rev_id, "claimed", TS_REV_CLAIM,
+                       agent=agent, via="chatgpt_push", build_commit=build)
+    _insert_exec_event(db_path, rev_id, "dispatched", TS_REV_CLAIM + 1,
+                       channel="chatgpt_review", agent=agent, attempt=1)
+    _set_task_exec_cols(
+        db_path, rev_id,
+        claimed_at=TS_REV_CLAIM, claimed_by_agent=agent, claim_build_commit=build,
+        dispatch_attempt=1, dispatch_agent=agent, dispatch_channel="chatgpt_review",
+    )
+
+
+def test_f1_head_sha_without_result_commit_stays_unknown_and_hides_checklist(queue):
+    prod_id = "impl-head-only"
+    rev_id = "rev-head-only"
+    queue.enqueue(TaskRequest(
+        task_id=prod_id, task_type="implement", description="Spec",
+        branch="agent/f1", project="agent_crew",
+        context={"repo": REPO, "head_sha": SHA},
+    ))
+    queue.submit_result(prod_id, TaskResult(
+        task_id=prod_id, status="completed",
+        summary="Done\nCLASS-SWEEP: should not leak\nRT1: pass", pr_number=PR,
+    ))
+    with sqlite3.connect(queue._db_path) as conn:
+        conn.execute("DELETE FROM task_exec_events WHERE task_id=?", (prod_id,))
+        conn.commit()
+    _insert_exec_event(queue._db_path, prod_id, "claimed", TS_CLAIM,
+                       agent="gemini", via="dispatcher", build_commit="b1")
+    _insert_exec_event(queue._db_path, prod_id, "dispatched", TS_DISPATCH,
+                       agent="gemini", channel="gemini_cli", attempt=1)
+    _insert_exec_event(queue._db_path, prod_id, "result", TS_RESULT,
+                       status="completed", outcome="completed")
+
+    queue.enqueue(TaskRequest(
+        task_id=rev_id, task_type="review", description=f"Review PR #{PR} for task {prod_id}.",
+        branch="agent/f1", project="agent_crew",
+        context={"repo": REPO, "pr_number": PR, "reviewed_sha": SHA, "prev_task_id": prod_id},
+    ))
+    _seed_review_claim(queue._db_path, rev_id)
+
+    body = _render(queue, rev_id, sha=SHA)["body"]
+    prov = _section(body, "## Provenance (from crew tasks.db)", "## WHAT CHANGED")
+    assert "producer attempt binding: UNKNOWN" in prov
+    assert "artifact HEAD (result_commit): (not recorded)" in prov
+    assert "producer family UNKNOWN vs reviewer family chatgpt (unverified)" in prov
+    assert "producer family gemini !=" not in prov
+    checklist = _section(body, "## CHECK LIST", "## ASK")
+    assert "(implementer reported none)" in checklist
+    assert "should not leak" not in checklist
+
+
+@pytest.mark.parametrize("case", [
+    "mismatched_claim_dispatch_agent",
+    "mismatched_row_dispatch_agent",
+    "missing_claim_agent",
+    "attempt_not_one",
+    "mismatched_row_attempt",
+    "mismatched_result_attempt",
+    "noncompleted_result_event",
+    "noncompleted_outcome_event",
+    "dispatcher_failed_event",
+    "failed_producer_row",
+])
+def test_f1_lifecycle_and_noncompleted_producer_stays_unknown(queue, case):
+    prod_id = f"impl-{case}"
+    rev_id = f"rev-{case}"
+    queue.enqueue(TaskRequest(
+        task_id=prod_id, task_type="implement", description="Spec",
+        branch="agent/f1", project="agent_crew", context={"repo": REPO},
+    ))
+    row_status = "failed" if case == "failed_producer_row" else "completed"
+    queue.submit_result(prod_id, TaskResult(
+        task_id=prod_id, status=row_status,
+        summary="Done\nCLASS-SWEEP: must not leak\nRT1: pass", commit=SHA, pr_number=PR,
+    ))
+    queue.patch_context(prod_id, {RESULT_COMMIT_CONTEXT_KEY: SHA})
+    with sqlite3.connect(queue._db_path) as conn:
+        conn.execute("DELETE FROM task_exec_events WHERE task_id=?", (prod_id,))
+        conn.commit()
+
+    c_agent = None if case == "missing_claim_agent" else ("codex" if case == "mismatched_claim_dispatch_agent" else "gemini")
+    d_agent = "gemini"
+    d_att = 2 if case == "attempt_not_one" else 1
+    _insert_exec_event(queue._db_path, prod_id, "claimed", TS_CLAIM,
+                       agent=c_agent, via="dispatcher", build_commit="b1")
+    _insert_exec_event(queue._db_path, prod_id, "dispatched", TS_DISPATCH,
+                       agent=d_agent, channel="gemini_cli", attempt=d_att)
+
+    if case == "dispatcher_failed_event":
+        _insert_exec_event(queue._db_path, prod_id, "dispatcher_failed", TS_RESULT,
+                           status="failed", outcome="failed:timeout")
+    elif case == "noncompleted_result_event":
+        _insert_exec_event(queue._db_path, prod_id, "result", TS_RESULT,
+                           status="failed", outcome="completed")
+    elif case == "noncompleted_outcome_event":
+        _insert_exec_event(queue._db_path, prod_id, "result", TS_RESULT,
+                           status="completed", outcome="failed")
+    elif case == "mismatched_result_attempt":
+        _insert_exec_event(queue._db_path, prod_id, "result", TS_RESULT,
+                           status="completed", outcome="completed", attempt=2)
+    elif case == "failed_producer_row":
+        _insert_exec_event(queue._db_path, prod_id, "result", TS_RESULT,
+                           status="failed", outcome="failed")
+    else:
+        _insert_exec_event(queue._db_path, prod_id, "result", TS_RESULT,
+                           status="completed", outcome="completed")
+
+    if case == "mismatched_row_dispatch_agent":
+        _set_task_exec_cols(queue._db_path, prod_id, dispatch_agent="codex", dispatch_attempt=1)
+    elif case == "mismatched_row_attempt":
+        _set_task_exec_cols(queue._db_path, prod_id, dispatch_agent="gemini", dispatch_attempt=2)
+
+    queue.enqueue(TaskRequest(
+        task_id=rev_id, task_type="review", description=f"Review PR #{PR} for task {prod_id}.",
+        branch="agent/f1", project="agent_crew",
+        context={"repo": REPO, "pr_number": PR, "reviewed_sha": SHA, "prev_task_id": prod_id},
+    ))
+    _seed_review_claim(queue._db_path, rev_id)
+
+    body = _render(queue, rev_id, sha=SHA)["body"]
+    prov = _section(body, "## Provenance (from crew tasks.db)", "## WHAT CHANGED")
+    assert "producer attempt binding: UNKNOWN" in prov
+    assert "producer family UNKNOWN vs reviewer family chatgpt (unverified)" in prov
+    assert "!= reviewer family" not in prov
+    checklist = _section(body, "## CHECK LIST", "## ASK")
+    assert "(implementer reported none)" in checklist
+    assert "must not leak" not in checklist
+
+
+def test_f1_missing_reviewer_claim_never_uses_provider_default(queue):
+    prod_id = "impl-good-prod"
+    rev_id = "rev-unclaimed"
+    queue.enqueue(TaskRequest(
+        task_id=prod_id, task_type="implement", description="Spec",
+        branch="agent/f1", project="agent_crew", context={"repo": REPO},
+    ))
+    queue.dequeue(agent="gemini", role="implementer", claimed_via="dispatcher")
+    queue.record_dispatch(prod_id, channel="gemini_cli", agent="gemini", target="pid:1")
+    queue.submit_result(prod_id, TaskResult(
+        task_id=prod_id, status="completed", summary="CLASS-SWEEP: ok\nRT1: pass",
+        commit=SHA, pr_number=PR,
+    ))
+    queue.patch_context(prod_id, {RESULT_COMMIT_CONTEXT_KEY: SHA})
+
+    # Review task has NO claim event at all
+    queue.enqueue(TaskRequest(
+        task_id=rev_id, task_type="review", description=f"Review PR #{PR} for task {prod_id}.",
+        branch="agent/f1", project="agent_crew",
+        context={"repo": REPO, "pr_number": PR, "reviewed_sha": SHA, "prev_task_id": prod_id},
+    ))
+
+    body = _render(queue, rev_id, sha=SHA)["body"]
+    prov = _section(body, "## Provenance (from crew tasks.db)", "## WHAT CHANGED")
+    assert "producer attempt binding: bound" in prov
+    assert "claimed agent: (not recorded)" in prov
+    assert "reviewer family UNKNOWN (no actual review claim) (unverified)" in prov
+    assert "!= reviewer family chatgpt" not in prov
+
+    # Positive control: once actually claimed by chatgpt, family comparison certifies
+    _seed_review_claim(queue._db_path, rev_id, agent="chatgpt", build="rev-real")
+    body_claimed = _render(queue, rev_id, sha=SHA)["body"]
+    prov_claimed = _section(body_claimed, "## Provenance (from crew tasks.db)", "## WHAT CHANGED")
+    assert "producer family gemini != reviewer family chatgpt" in prov_claimed
+    checklist_claimed = _section(body_claimed, "## CHECK LIST", "## ASK")
+    assert "CLASS-SWEEP: ok" in checklist_claimed
+
+
+def test_f1_correction_uses_same_snapshot_and_canonical_result_distinction(queue, monkeypatch):
+    queue.enqueue(TaskRequest(
+        task_id="impl-snap-root", task_type="implement", description="Root spec",
+        branch="agent/snap", project="agent_crew", context={"repo": REPO},
+    ))
+    queue.enqueue(TaskRequest(
+        task_id="rev-snap-r0", task_type="review", description=f"Review PR #{PR} for task impl-snap-root.",
+        branch="agent/snap", project="agent_crew",
+        context={"repo": REPO, "pr_number": PR, "reviewed_sha": SHA0, "prev_task_id": "impl-snap-root"},
+    ))
+    queue.enqueue(TaskRequest(
+        task_id="fix-snap-r1", task_type="implement", description="Fix r0",
+        branch="agent/snap", project="agent_crew",
+        context={"repo": REPO, "prev_task_id": "rev-snap-r0", "fix_round": 1, "head_sha": SHA},
+    ))
+    queue.dequeue(agent="gemini", role="implementer", claimed_via="dispatcher")
+    queue.record_dispatch("fix-snap-r1", channel="gemini_cli", agent="gemini", target="pid:1")
+    queue.submit_result("fix-snap-r1", TaskResult(
+        task_id="fix-snap-r1", status="completed", summary="Fixed", pr_number=PR,
+    ))
+    # Note: head_sha is set, result_commit is NOT set!
+    queue.enqueue(TaskRequest(
+        task_id="rev-snap-r1", task_type="review", description=f"Review PR #{PR} for task fix-snap-r1.",
+        branch="agent/snap", project="agent_crew",
+        context={"repo": REPO, "pr_number": PR, "reviewed_sha": SHA, "prev_task_id": "fix-snap-r1", "fix_round": 1},
+    ))
+    _seed_review_claim(queue._db_path, "rev-snap-r1")
+
+    # Prove _request_body does NOT open separate connections via get_result/get_dispatch_attempt
+    monkeypatch.setattr(queue, "get_result", lambda *a, **kw: pytest.fail("must read from same conn snapshot"))
+    monkeypatch.setattr(queue, "get_dispatch_attempt", lambda *a, **kw: pytest.fail("must read from same conn snapshot"))
+
+    body = _render(queue, "rev-snap-r1", sha=SHA)["body"]
+    corr = _section(body, "## This correction", "## Root acceptance")
+    assert "commit (none reported)" in corr
+    assert "UNBOUND: the result reports no commit" in corr
+
+    # Now set result_commit=SHA but mark end event as dispatcher_failed (queue.py:6822-6825)
+    queue.patch_context("fix-snap-r1", {RESULT_COMMIT_CONTEXT_KEY: SHA})
+    with sqlite3.connect(queue._db_path) as conn:
+        conn.execute("UPDATE task_exec_events SET event='dispatcher_failed' WHERE task_id='fix-snap-r1' AND event='result'")
+        conn.commit()
+    body_df = _render(queue, "rev-snap-r1", sha=SHA)["body"]
+    corr_df = _section(body_df, "## This correction", "## Root acceptance")
+    assert "UNBOUND: the task ended with dispatcher_failed" in corr_df
+    prov_df = _section(body_df, "## Provenance (from crew tasks.db)", "## WHAT CHANGED")
+    assert "producer attempt binding: UNKNOWN" in prov_df
+
+
+# ---------------------------------------------------------------------------
+# Review r0 Finding 2: complete project-scoped canonical lineage walk
+# ---------------------------------------------------------------------------
+
+def test_f2_lineage_expands_ancestors_canonical_links_and_excludes_descendants(queue):
+    # root -> prev_rev -> fix -> live, PLUS:
+    # - sib_fix (prev_task_id=prev_rev, same HEAD) + sib_rev (prev_task_id=sib_fix, comment via accepted event)
+    # - retry_root (retry_of=root, same HEAD) + retry_rev (prev_task_id=retry_root, comment via sibling_adopted)
+    # - desc_fix (prev_task_id=live, lineage_root_task_id=root, same HEAD) + desc_rev (descendant of live)
+    queue.enqueue(TaskRequest(
+        task_id="lin-root", task_type="implement", description="Lineage root spec",
+        branch="agent/lin", project="agent_crew", context={"repo": REPO},
+    ))
+    queue.enqueue(TaskRequest(
+        task_id="lin-prev-rev", task_type="review", description=f"Review PR #{PR} for task lin-root.",
+        branch="agent/lin", project="agent_crew",
+        context={"repo": REPO, "prev_task_id": "lin-root", "pr_number": PR, "reviewed_sha": SHA0},
+    ))
+    queue.submit_result("lin-prev-rev", TaskResult(
+        task_id="lin-prev-rev", status="completed", verdict="request_changes",
+        summary="prev", findings=["F0: from prev review"], pr_number=PR,
+    ))
+    queue.patch_context("lin-prev-rev", {"chatgpt_reply_comment_id": 11101})
+
+    queue.enqueue(TaskRequest(
+        task_id="lin-fix", task_type="implement", description="Fix 1",
+        branch="agent/lin", project="agent_crew",
+        context={"repo": REPO, "prev_task_id": "lin-prev-rev"},
+    ))
+    queue.submit_result("lin-fix", TaskResult(
+        task_id="lin-fix", status="completed", summary="fixed 1", commit=SHA, pr_number=PR,
+    ))
+    queue.patch_context("lin-fix", {RESULT_COMMIT_CONTEXT_KEY: SHA})
+
+    # Sibling of fix (child of discovered ancestor lin-prev-rev!)
+    queue.enqueue(TaskRequest(
+        task_id="lin-sib-fix", task_type="implement", description="Sibling fix",
+        branch="agent/lin", project="agent_crew",
+        context={"repo": REPO, "prev_task_id": "lin-prev-rev"},
+    ))
+    queue.submit_result("lin-sib-fix", TaskResult(
+        task_id="lin-sib-fix", status="completed", summary="sib fixed", commit=SHA, pr_number=PR,
+    ))
+    queue.patch_context("lin-sib-fix", {RESULT_COMMIT_CONTEXT_KEY: SHA})
+
+    queue.enqueue(TaskRequest(
+        task_id="lin-sib-rev", task_type="review", description="Sibling review",
+        branch="agent/lin", project="agent_crew",
+        context={"repo": REPO, "prev_task_id": "lin-sib-fix", "pr_number": PR,
+                 "reviewed_sha": SHA1, "allow_duplicate_review": True},
+    ))
+    queue.submit_result("lin-sib-rev", TaskResult(
+        task_id="lin-sib-rev", status="completed", verdict="request_changes",
+        summary="sib rev", findings=["F1: from sibling review"], pr_number=PR,
+    ))
+    _insert_exec_event(queue._db_path, "lin-sib-rev", cr.REVIEW_REPLY_ACCEPTED_EVENT,
+                       TS_RESULT, reply_comment_id=22202)
+
+    # Canonical link retry_of=lin-root + its review (persisted via patch_context,
+    # since external enqueue() strips untrusted retry_of keys).
+    queue.enqueue(TaskRequest(
+        task_id="lin-retry-root", task_type="implement", description="Retry of root",
+        branch="agent/lin", project="agent_crew",
+        context={"repo": REPO},
+    ))
+    queue.submit_result("lin-retry-root", TaskResult(
+        task_id="lin-retry-root", status="completed", summary="retry", commit=SHA, pr_number=PR,
+    ))
+    queue.patch_context("lin-retry-root", {
+        RESULT_COMMIT_CONTEXT_KEY: SHA,
+        "retry_of": "lin-root",
+    })
+
+    queue.enqueue(TaskRequest(
+        task_id="lin-retry-rev", task_type="review", description="Retry review",
+        branch="agent/lin", project="agent_crew",
+        context={"repo": REPO, "prev_task_id": "lin-retry-root", "pr_number": PR,
+                 "reviewed_sha": SHA1, "allow_duplicate_review": True},
+    ))
+    queue.submit_result("lin-retry-rev", TaskResult(
+        task_id="lin-retry-rev", status="completed", verdict="request_changes",
+        summary="retry rev", findings=["F2: from retry review"], pr_number=PR,
+    ))
+    _insert_exec_event(queue._db_path, "lin-retry-rev", cr.SIBLING_ADOPTED_EVENT,
+                       TS_RESULT, comment_id=33303)
+
+    # Live review
+    queue.enqueue(TaskRequest(
+        task_id="lin-live", task_type="review", description=f"Review PR #{PR} for task lin-fix.",
+        branch="agent/lin", project="agent_crew",
+        context={"repo": REPO, "prev_task_id": "lin-fix", "pr_number": PR, "reviewed_sha": SHA},
+    ))
+    _seed_review_claim(queue._db_path, "lin-live")
+
+    # Descendants of live (also carrying lineage_root_task_id=lin-root) — MUST be excluded
+    queue.enqueue(TaskRequest(
+        task_id="lin-desc-fix", task_type="implement", description="Later fix",
+        branch="agent/lin", project="agent_crew",
+        context={"repo": REPO, "prev_task_id": "lin-live", "lineage_root_task_id": "lin-root"},
+    ))
+    queue.submit_result("lin-desc-fix", TaskResult(
+        task_id="lin-desc-fix", status="completed", summary="desc fix", commit=SHA, pr_number=PR,
+    ))
+    queue.patch_context("lin-desc-fix", {RESULT_COMMIT_CONTEXT_KEY: SHA})
+
+    queue.enqueue(TaskRequest(
+        task_id="lin-desc-rev", task_type="review", description="Later review",
+        branch="agent/lin", project="agent_crew",
+        context={"repo": REPO, "prev_task_id": "lin-desc-fix", "lineage_root_task_id": "lin-root",
+                 "pr_number": PR, "reviewed_sha": SHA2, "allow_duplicate_review": True},
+    ))
+    queue.submit_result("lin-desc-rev", TaskResult(
+        task_id="lin-desc-rev", status="completed", verdict="request_changes",
+        summary="desc rev", findings=["F_DESC: must not appear"], pr_number=PR,
+    ))
+    queue.patch_context("lin-desc-rev", {"chatgpt_reply_comment_id": 44404})
+
+    body = _render(queue, "lin-live", sha=SHA)["body"]
+    prov = _section(body, "## Provenance (from crew tasks.db)", "## WHAT CHANGED")
+    assert "UNKNOWN (ambiguous: 3 lineage members report head" in prov
+    assert "lin-fix" in prov
+    assert "lin-sib-fix" in prov
+    assert "lin-retry-root" in prov
+    assert "lin-desc-fix" not in prov
+    assert len(prov.encode("utf-8")) < 1536
+
+    prior = _section(body, "## PRIOR FINDINGS", "## CHECK LIST")
+    assert "[lin-prev-rev | comment=11101] F0: from prev review" in prior
+    assert "[lin-sib-rev | comment=22202] F1: from sibling review" in prior
+    assert "[lin-retry-rev | comment=33303] F2: from retry review" in prior
+    assert "F_DESC" not in prior
+    assert "44404" not in prior
+
+
+def test_f2_lineage_controls_cross_project_cancelled_cycle_missing_and_linear(queue):
+    # 1. Linear positive control + cross-project isolation + cancelled retry without commit
+    queue.enqueue(TaskRequest(
+        task_id="ctrl-root", task_type="implement", description="Control root",
+        branch="agent/ctrl", project="proj_a", context={"repo": REPO},
+    ))
+    queue.dequeue(agent="gemini", role="implementer", claimed_via="dispatcher")
+    queue.record_dispatch("ctrl-root", channel="gemini_cli", agent="gemini", target="pid:1")
+    queue.submit_result("ctrl-root", TaskResult(
+        task_id="ctrl-root", status="completed", summary="CLASS-SWEEP: linear ok", commit=SHA, pr_number=PR,
+    ))
+    queue.patch_context("ctrl-root", {RESULT_COMMIT_CONTEXT_KEY: SHA})
+
+    # Cross-project task referencing ctrl-root with same SHA + review finding
+    queue.enqueue(TaskRequest(
+        task_id="other-proj-impl", task_type="implement", description="Other project",
+        branch="agent/ctrl", project="proj_b",
+        context={"repo": REPO},
+    ))
+    queue.submit_result("other-proj-impl", TaskResult(
+        task_id="other-proj-impl", status="completed", summary="other", commit=SHA, pr_number=PR,
+    ))
+    queue.patch_context("other-proj-impl", {
+        RESULT_COMMIT_CONTEXT_KEY: SHA,
+        "retry_of": "ctrl-root",
+    })
+    queue.enqueue(TaskRequest(
+        task_id="other-proj-rev", task_type="review", description="Other proj rev",
+        branch="agent/ctrl", project="proj_b",
+        context={"repo": REPO, "prev_task_id": "other-proj-impl", "pr_number": PR, "reviewed_sha": SHA0},
+    ))
+    queue.submit_result("other-proj-rev", TaskResult(
+        task_id="other-proj-rev", status="completed", verdict="request_changes",
+        summary="other", findings=["F_OTHER_PROJ"], pr_number=PR,
+    ))
+
+    # Cancelled retry WITHOUT result_commit in proj_a
+    queue.enqueue(TaskRequest(
+        task_id="ctrl-cancelled-retry", task_type="implement", description="Cancelled retry",
+        branch="agent/ctrl", project="proj_a",
+        context={"repo": REPO},
+    ))
+    queue.patch_context("ctrl-cancelled-retry", {"retry_of": "ctrl-root"})
+    _set_task_exec_cols(queue._db_path, "ctrl-cancelled-retry", status="cancelled")
+
+    queue.enqueue(TaskRequest(
+        task_id="ctrl-live", task_type="review", description=f"Review PR #{PR} for task ctrl-root.",
+        branch="agent/ctrl", project="proj_a",
+        context={"repo": REPO, "prev_task_id": "ctrl-root", "pr_number": PR, "reviewed_sha": SHA},
+    ))
+    _seed_review_claim(queue._db_path, "ctrl-live")
+
+    body = _render(queue, "ctrl-live", sha=SHA)["body"]
+    prov = _section(body, "## Provenance (from crew tasks.db)", "## WHAT CHANGED")
+    assert "producer attempt binding: bound" in prov
+    assert "producer family gemini != reviewer family chatgpt" in prov
+    assert "other-proj-impl" not in prov
+    assert "F_OTHER_PROJ" not in body
+
+    # 2. Cancelled retry WITH matching result_commit triggers ambiguity (conservative)
+    queue.patch_context("ctrl-cancelled-retry", {RESULT_COMMIT_CONTEXT_KEY: SHA})
+    body_ambig = _render(queue, "ctrl-live", sha=SHA)["body"]
+    prov_ambig = _section(body_ambig, "## Provenance (from crew tasks.db)", "## WHAT CHANGED")
+    assert "UNKNOWN (ambiguous: 2 lineage members report head" in prov_ambig
+    assert "ctrl-cancelled-retry" in prov_ambig
+
+    # 3. Cycle control (root -> live back-edge) terminates without duplicating root or losing ancestors
+    queue.patch_context("ctrl-root", {"prev_task_id": "ctrl-live"})
+    with sqlite3.connect(queue._db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        live = queue.get_task("ctrl-live")
+        parsed = cr.gate._project_rows(conn, "proj_a")
+        rows = cr._lineage_member_rows(conn, live, parsed, None)
+        ids = [r["task_id"] for r in rows]
+        assert ids.count("ctrl-root") == 1
+        assert "ctrl-cancelled-retry" in ids
+        assert "ctrl-live" not in ids
+
+    # 4. Missing link control: two unrelated tasks referencing the same missing id stay disconnected
+    queue.enqueue(TaskRequest(
+        task_id="ghost-unrelated-impl", task_type="implement", description="Unrelated",
+        branch="agent/g", project="proj_c",
+        context={"repo": REPO, "prev_task_id": "missing-ghost-id"},
+    ))
+    queue.submit_result("ghost-unrelated-impl", TaskResult(
+        task_id="ghost-unrelated-impl", status="completed", summary="u", commit=SHA, pr_number=PR,
+    ))
+    queue.patch_context("ghost-unrelated-impl", {RESULT_COMMIT_CONTEXT_KEY: SHA})
+    queue.enqueue(TaskRequest(
+        task_id="ghost-live", task_type="review", description=f"Review PR #{PR} for task missing-ghost-id.",
+        branch="agent/g", project="proj_c",
+        context={"repo": REPO, "prev_task_id": "missing-ghost-id", "pr_number": PR, "reviewed_sha": SHA},
+    ))
+    _seed_review_claim(queue._db_path, "ghost-live")
+    body_ghost = _render(queue, "ghost-live", sha=SHA)["body"]
+    assert "ghost-unrelated-impl" not in body_ghost
+    assert "producer attempt binding: UNKNOWN" in body_ghost
+
+
+# ---------------------------------------------------------------------------
+# Review r0 Finding 3: multi-candidate 1.5KB budget, no silent acceptance or
+# findings drops, 1 answer slot per multiline finding, effective acceptance seal
+# ---------------------------------------------------------------------------
+
+def test_f3_multi_candidate_provenance_budget_and_unmatched_events(queue):
+    # 4 short producers reporting SHA (previously overflowed 1.5KB at 1,638+ bytes)
+    queue.enqueue(TaskRequest(
+        task_id="mc-root", task_type="implement", description="Root",
+        branch="agent/mc", project="proj_mc4", context={"repo": REPO},
+    ))
+    for i in range(4):
+        tid = f"mc-p{i}"
+        queue.enqueue(TaskRequest(
+            task_id=tid, task_type="implement", description=tid,
+            branch="agent/mc", project="proj_mc4",
+            context={"repo": REPO, "prev_task_id": "mc-root"},
+        ))
+        queue.submit_result(tid, TaskResult(
+            task_id=tid, status="completed", summary="ok", commit=SHA, pr_number=PR,
+        ))
+        queue.patch_context(tid, {RESULT_COMMIT_CONTEXT_KEY: SHA})
+        if i == 0:
+            _insert_exec_event(queue._db_path, tid, "result", TS_UNMATCHED,
+                               status="completed", outcome="completed")
+
+    queue.enqueue(TaskRequest(
+        task_id="mc-rev4", task_type="review", description=f"Review PR #{PR} for task mc-p0.",
+        branch="agent/mc", project="proj_mc4",
+        context={"repo": REPO, "prev_task_id": "mc-p0", "pr_number": PR, "reviewed_sha": SHA},
+    ))
+    _seed_review_claim(queue._db_path, "mc-rev4")
+
+    body4 = _render(queue, "mc-rev4", sha=SHA)["body"]
+    prov4 = _section(body4, "## Provenance (from crew tasks.db)", "## WHAT CHANGED")
+    assert len(prov4.encode("utf-8")) < 1536
+    for i in range(4):
+        assert f"mc-p{i}" in prov4
+    assert "unmatched" in prov4
+
+    # 25 producers with longer IDs: exceeds ultra-compact ID list -> explicit recoverable omission count
+    queue.enqueue(TaskRequest(
+        task_id="mc25-root", task_type="implement", description="Root",
+        branch="agent/mc25", project="proj_mc25", context={"repo": REPO},
+    ))
+    for i in range(25):
+        tid = f"mc25-very-long-producer-candidate-task-identifier-{i:02d}"
+        queue.enqueue(TaskRequest(
+            task_id=tid, task_type="implement", description=tid,
+            branch="agent/mc25", project="proj_mc25",
+            context={"repo": REPO, "prev_task_id": "mc25-root"},
+        ))
+        queue.submit_result(tid, TaskResult(
+            task_id=tid, status="completed", summary="ok", commit=SHA, pr_number=PR,
+        ))
+        queue.patch_context(tid, {RESULT_COMMIT_CONTEXT_KEY: SHA})
+    queue.enqueue(TaskRequest(
+        task_id="mc25-rev", task_type="review",
+        description=f"Review PR #{PR} for task mc25-very-long-producer-candidate-task-identifier-00.",
+        branch="agent/mc25", project="proj_mc25",
+        context={"repo": REPO, "prev_task_id": "mc25-very-long-producer-candidate-task-identifier-00",
+                 "pr_number": PR, "reviewed_sha": SHA},
+    ))
+    _seed_review_claim(queue._db_path, "mc25-rev")
+
+    body25 = _render(queue, "mc25-rev", sha=SHA)["body"]
+    prov25 = _section(body25, "## Provenance (from crew tasks.db)", "## WHAT CHANGED")
+    assert len(prov25.encode("utf-8")) < 1536
+    assert "25 lineage members report head" in prov25
+    assert "more candidate(s) omitted to stay under 1.5 KB" in prov25
+    assert "unmatched result event(s), to stay under 1.5 KB" in prov25
+
+
+def test_f3_long_acceptance_does_not_silently_drop_tail(queue):
+    long_verbatim = ("A" * 6000) + "\nMUST_FAIL_VERBATIM"
+    long_root = ("R" * 6000) + "\nMUST_FAIL_ROOT"
+    queue.enqueue(TaskRequest(
+        task_id="impl-long-acc", task_type="implement", description=long_root,
+        branch="agent/la", project="agent_crew", context={"repo": REPO},
+    ))
+    queue.submit_result("impl-long-acc", TaskResult(
+        task_id="impl-long-acc", status="completed", summary="ok", commit=SHA, pr_number=PR,
+    ))
+    queue.patch_context("impl-long-acc", {RESULT_COMMIT_CONTEXT_KEY: SHA})
+
+    queue.enqueue(TaskRequest(
+        task_id="rev-long-acc", task_type="review", description=f"Review PR #{PR} for task impl-long-acc.",
+        branch="agent/la", project="agent_crew",
+        context={"repo": REPO, "prev_task_id": "impl-long-acc", "pr_number": PR,
+                 "reviewed_sha": SHA, "acceptance_verbatim": long_verbatim},
+    ))
+    _seed_review_claim(queue._db_path, "rev-long-acc")
+
+    req = _render(queue, "rev-long-acc", sha=SHA)
+    assert "MUST_FAIL_VERBATIM" in req["body"]
+    assert "MUST_FAIL_ROOT" in req["body"]
+    assert cr._valid_request(req)
+
+    # Beyond safety cap: explicit truncation notice + digest still tracks tail change
+    huge_a = ("H" * (cr._ACCEPTANCE_MAX_CHARS + 50)) + "TAIL_A"
+    huge_b = ("H" * (cr._ACCEPTANCE_MAX_CHARS + 50)) + "TAIL_B"
+    queue.patch_context("rev-long-acc", {"acceptance_verbatim": huge_a})
+    req_a = _render(queue, "rev-long-acc", sha=SHA)
+    queue.patch_context("rev-long-acc", {"acceptance_verbatim": huge_b})
+    req_b = _render(queue, "rev-long-acc", sha=SHA)
+    assert "truncated; full_sha256=" in req_a["body"]
+    assert req_a["semantic_scope"]["acceptance_digest"] != req_b["semantic_scope"]["acceptance_digest"]
+
+
+def test_f3_multiline_findings_keep_one_answer_slot_and_no_silent_drops(queue):
+    queue.enqueue(TaskRequest(
+        task_id="impl-ml", task_type="implement", description="Spec",
+        branch="agent/ml", project="agent_crew", context={"repo": REPO},
+    ))
+    queue.enqueue(TaskRequest(
+        task_id="rev-ml-r0", task_type="review", description=f"Review PR #{PR} for task impl-ml.",
+        branch="agent/ml", project="agent_crew",
+        context={"repo": REPO, "prev_task_id": "impl-ml", "pr_number": PR, "reviewed_sha": SHA0},
+    ))
+    f1 = "P1: src/a.py:10 missing check\nRepro:\n```python\ncall_foo([])\n```\n" + ("x" * 260) + " MUST_KEEP_1"
+    f2 = "P2: src/b.py:20 race condition\nExpected: atomic lock\nMUST_KEEP_2"
+    queue.submit_result("rev-ml-r0", TaskResult(
+        task_id="rev-ml-r0", status="completed", verdict="request_changes",
+        summary="r0", findings=[f1, f2], pr_number=PR,
+    ))
+    queue.patch_context("rev-ml-r0", {"chatgpt_reply_comment_id": 55501})
+
+    queue.enqueue(TaskRequest(
+        task_id="fix-ml-r1", task_type="implement", description="Fix",
+        branch="agent/ml", project="agent_crew",
+        context={"repo": REPO, "prev_task_id": "rev-ml-r0"},
+    ))
+    queue.enqueue(TaskRequest(
+        task_id="rev-ml-r1", task_type="review", description=f"Review PR #{PR} for task fix-ml-r1.",
+        branch="agent/ml", project="agent_crew",
+        context={"repo": REPO, "prev_task_id": "fix-ml-r1", "pr_number": PR, "reviewed_sha": SHA},
+    ))
+    _seed_review_claim(queue._db_path, "rev-ml-r1")
+
+    body = _render(queue, "rev-ml-r1", sha=SHA)["body"]
+    prior = _section(body, "## PRIOR FINDINGS", "## CHECK LIST")
+    prior_lines = prior.splitlines()[1:]
+    assert len(prior_lines) == 2
+    assert prior.count("-> answer: [closed / still open / regressed]") == 2
+    assert "call_foo([])" in prior_lines[0]
+    assert "MUST_KEEP_1" in prior_lines[0]
+    assert "MUST_KEEP_2" in prior_lines[1]
+
+
+def test_f3_changed_explicit_acceptance_changes_seal_and_blocks_sibling_adoption(
+    queue, notices, pr_env,
+):
+    gh = FakeGh()
+    gh.pull_files = lambda repo, number: [{"filename": "src/a.py", "additions": 2, "deletions": 1}]
+    queue.enqueue(TaskRequest(
+        task_id="impl-seal-acc", task_type="implement", description="Same root spec",
+        branch="agent/sa", project="agent_crew", context={"repo": REPO},
+    ))
+    queue.dequeue(agent="gemini", role="implementer", claimed_via="dispatcher")
+    queue.record_dispatch("impl-seal-acc", channel="gemini_cli", agent="gemini", target="pid:1")
+    queue.submit_result("impl-seal-acc", TaskResult(
+        task_id="impl-seal-acc", status="completed", summary="ok", commit=SHA, pr_number=PR,
+    ))
+    queue.patch_context("impl-seal-acc", {RESULT_COMMIT_CONTEXT_KEY: SHA})
+
+    # R0 dispatched with Criterion v1, ends timed_out (terminal, no verdict)
+    queue.enqueue(TaskRequest(
+        task_id="rev-sa-r0", task_type="review", description=f"Review PR #{PR} for task impl-seal-acc.",
+        branch="agent/sa", project="agent_crew",
+        context={"repo": REPO, "pr_number": PR, "reviewed_sha": SHA,
+                 "prev_task_id": "impl-seal-acc", "acceptance_verbatim": "Criterion v1"},
+    ))
+    import time as _time
+    t0 = _time.time() - 500.0
+    assert _dispatch(queue, gh, now=t0).action == "dispatched"
+    _, req0, bind0 = queue.review_request_state("rev-sa-r0", SHA)
+    assert cr._valid_request(req0)
+    queue.submit_result("rev-sa-r0", TaskResult(
+        task_id="rev-sa-r0", status="timed_out", summary="timed out", pr_number=PR,
+    ))
+    at = queue.get_exec_state("rev-sa-r0")["result_posted_at"]
+
+    # Late ChatGPT approve reply arrives AFTER R0's result_posted_at, addressed to R0
+    gh.reply(REPO, PR, _reply(task_id="rev-sa-r0", verdict="VERDICT: approve",
+                              text="Approved v1"), created_at=at + 100.0)
+
+    # R1 on SAME HEAD and SAME root, but CHANGED explicit acceptance_verbatim!
+    queue.enqueue(TaskRequest(
+        task_id="rev-sa-r1", task_type="review", description=f"Review PR #{PR} for task impl-seal-acc.",
+        branch="agent/sa", project="agent_crew",
+        context={"repo": REPO, "pr_number": PR, "reviewed_sha": SHA,
+                 "prev_task_id": "rev-sa-r0", "acceptance_verbatim": "Criterion v2 (stricter)"},
+    ))
+    assert _dispatch(queue, gh, now=at + 200.0).action == "dispatched"
+    _, req1, bind1 = queue.review_request_state("rev-sa-r1", SHA)
+    assert cr._valid_request(req1)
+    assert req0["semantic_scope"]["acceptance_digest"] != req1["semantic_scope"]["acceptance_digest"]
+    assert req0["semantic_scope"] != req1["semantic_scope"]
+    assert req0["rid"] != req1["rid"]
+
+    # #1010 adoption verification still works on R1's own posted comment
+    r1_comment = [c for c in gh.comments(REPO, PR) if f"task=rev-sa-r1 " in c["body"]][0]
+    assert cr._verified(req1, cr._observed(r1_comment, req1["thread"]))
+
+    # Reconcile MUST NOT adopt R0's reply for R1 because explicit acceptance changed!
+    outcomes = cr.reconcile_chatgpt_reviews(
+        queue, gh=gh, now=at + 300.0, submit_review_result_fn=queue.submit_result,
+    )
+    assert [o.action for o in outcomes] == ["still_waiting"]
+    assert queue.get_task("rev-sa-r1").verdict is None
+
+    # Positive control: R2 with SAME acceptance_verbatim ("Criterion v1") CAN adopt R0's reply
+    queue.submit_result("rev-sa-r1", TaskResult(
+        task_id="rev-sa-r1", status="timed_out", summary="timed out", pr_number=PR,
+    ))
+    queue.enqueue(TaskRequest(
+        task_id="rev-sa-r2", task_type="review", description=f"Review PR #{PR} for task impl-seal-acc.",
+        branch="agent/sa", project="agent_crew",
+        context={"repo": REPO, "pr_number": PR, "reviewed_sha": SHA,
+                 "prev_task_id": "rev-sa-r0", "acceptance_verbatim": "Criterion v1"},
+    ))
+    assert _dispatch(queue, gh, now=at + 400.0).action == "dispatched"
+    _, req2, _ = queue.review_request_state("rev-sa-r2", SHA)
+    assert req2["semantic_scope"]["acceptance_digest"] == req0["semantic_scope"]["acceptance_digest"]
+    outcomes2 = cr.reconcile_chatgpt_reviews(
+        queue, gh=gh, now=at + 500.0, submit_review_result_fn=queue.submit_result,
+    )
+    assert [o.action for o in outcomes2] == ["review_completed"]
+    assert queue.get_task("rev-sa-r2").verdict == "approve"

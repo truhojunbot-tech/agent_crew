@@ -257,9 +257,12 @@ def reply_header(task_id: str, sha: str, rid=None) -> str:
 _PROVENANCE_MAX_BYTES = 1535
 _PRIOR_FINDINGS_MAX_LINES = 40
 _CHECKLIST_MAX_LINES = 30
+_ACCEPTANCE_MAX_CHARS = 32000
+_TERMINAL_RESULT_STATUSES = frozenset(("completed", "failed", "needs_human", "blocked"))
 _PRODUCER_LIFECYCLE_EVENTS = frozenset((
     "claimed", "dispatched", "result", "dispatcher_failed", "requeued", "cancelled",
 ))
+_COMMENT_URL_ID_RE = re.compile(r"(?:#issuecomment-|/comments/)([1-9][0-9]*)\b")
 _CHECKLIST_LINE_RE = re.compile(r"(?i)\b(?:CLASS[-_ ]?SWEEP|RT[1-6])\b")
 _CHECKLIST_BLOCK_HEAD_RE = re.compile(
     r"(?i)^(?:#{1,6}\s*|\*{1,2})?(?:CLASS[-_ ]?SWEEP|RT[1-6](?:\s*(?:\.\.|-|–|to)\s*RT[1-6])?)\b.*:\s*$"
@@ -345,7 +348,7 @@ def _default_provenance_lines(task_id: str) -> list[str]:
         f"- review task: {task_id} | claimed agent: (not recorded) | build_commit: (not recorded)",
         "- claimed_at: (not recorded) | attempt: (not recorded)",
         "### Family",
-        f"- producer family (not recorded) vs reviewer family {provider_family(PROVIDER_NAME)} (unverified)",
+        "- producer family UNKNOWN (not recorded) vs reviewer family UNKNOWN (no actual review claim) (unverified)",
     ]
 
 
@@ -624,24 +627,66 @@ def _lineage(conn, task: TaskRequest) -> _Lineage:
     return _Lineage(root, nearest, prev_reviewed_sha)
 
 
-def _correction_lines(queue: TaskQueue, lineage: _Lineage, head_sha: str) -> list[str]:
-    """What a fix-round successor changed, from rows the queue already holds.
+def _truncate_text_explicit(text: str, max_chars: int, label: str) -> str:
+    """Bound ``text`` to ``max_chars`` without silent loss: append an explicit
+    dropped-character notice and full-text digest whenever truncation occurs."""
+    if len(text) <= max_chars:
+        return text
+    digest = _digest(text)[:16]
+    # Reserve room for the truncation notice; converge in at most 2 passes.
+    keep = max(0, max_chars - 96)
+    for _ in range(3):
+        dropped = len(text) - keep
+        note = f"\n(... {dropped} char(s) of {label} truncated; full_sha256={digest})"
+        if keep + len(note) <= max_chars:
+            keep = max_chars - len(note)
+            dropped = len(text) - keep
+            note = f"\n(... {dropped} char(s) of {label} truncated; full_sha256={digest})"
+            if keep + len(note) <= max_chars:
+                return text[:keep] + note
+        keep = max(0, max_chars - len(note) - 4)
+    note = f"(... {len(text)} char(s) of {label} truncated; full_sha256={digest})"
+    return note[:max_chars]
+
+
+def _correction_lines_on(conn, lineage: _Lineage, head_sha: str) -> list[str]:
+    """What a fix-round successor changed, read from the caller's ``conn``
+    snapshot so correction evidence cannot diverge from Provenance / Lineage.
 
     ⛔The result is evidence for ``head_sha`` only when it reports that exact
       commit as completed. Anything else is shown as historical/UNBOUND, never
       as current (review of PR #1208: RCA4's stale evidence, one section down).
+      Preserves canonical ``TaskQueue.get_result`` (queue.py:9958-9972) status
+      and ``RESULT_COMMIT_CONTEXT_KEY`` semantics, and ``submit_result``
+      (queue.py:6822-6825) ``result`` vs ``dispatcher_failed`` distinction.
       The dispatch record says who was *sent* the task; nothing stored proves
       which attempt produced the result, so that stays UNKNOWN rather than
       being inferred from requested identities in the context (#1179)."""
     fix = lineage.nearest
     if fix is None or lineage.root is None or fix.task_id == lineage.root.task_id:
         return []
-    attempt, dispatch_agent = queue.get_dispatch_attempt(fix.task_id)
-    result = queue.get_result(fix.task_id)
-    summary = (result.summary or "").strip() if result is not None else ""
-    commit = (result.commit or "") if result is not None else ""
-    status = (result.status or "") if result is not None else ""
-    if result is None:
+    row = conn.execute(
+        "SELECT task_id, status, summary, dispatch_attempt, dispatch_agent, context "
+        "FROM tasks WHERE task_id=? AND project=?",
+        (fix.task_id, fix.project),
+    ).fetchone()
+    if row is None:
+        attempt, dispatch_agent = None, ""
+        has_result = False
+        summary = commit = status = ""
+    else:
+        attempt = row["dispatch_attempt"]
+        dispatch_agent = row["dispatch_agent"] or ""
+        status = row["status"] or ""
+        has_result = status in _TERMINAL_RESULT_STATUSES
+        if has_result:
+            ctx = _safe_json_dict(row["context"])
+            commit = _producer_commit(ctx)
+            summary = (row["summary"] or "").strip()
+        else:
+            commit = ""
+            summary = ""
+    if not has_result:
         binding = "UNKNOWN: no result recorded for this task"
     elif not commit:
         binding = (f"UNBOUND: the result reports no commit; it is not evidence for "
@@ -652,13 +697,41 @@ def _correction_lines(queue: TaskQueue, lineage: _Lineage, head_sha: str) -> lis
     elif status != "completed":
         binding = f"UNBOUND: the result for this head has status {status}"
     else:
-        binding = "bound: the completed result reports the current head"
+        end_rows = conn.execute(
+            "SELECT event, fields FROM task_exec_events "
+            "WHERE task_id=? AND event IN ('result', 'dispatcher_failed') "
+            "ORDER BY event_id DESC LIMIT 1",
+            (fix.task_id,),
+        ).fetchone()
+        if end_rows is not None:
+            end_event = end_rows["event"]
+            end_fields = _safe_json_dict(end_rows["fields"])
+            if end_event == "dispatcher_failed":
+                binding = ("UNBOUND: the task ended with dispatcher_failed, "
+                           "not a completed worker result")
+            elif (end_fields.get("status") != "completed"
+                  or (end_fields.get("outcome") is not None
+                      and end_fields.get("outcome") != "completed")):
+                binding = (
+                    f"UNBOUND: the result event records "
+                    f"status={end_fields.get('status') or '(not recorded)'}, "
+                    f"outcome={end_fields.get('outcome') or '(not recorded)'}"
+                )
+            else:
+                binding = "bound: the completed result reports the current head"
+        else:
+            binding = "bound: the completed result reports the current head"
+    shown_summary = (
+        _truncate_text_explicit(summary, _TEXT_CAP, "correction summary")
+        if summary else "(no result summary recorded)"
+    )
     return [
         f"- task: {fix.task_id}",
         f"- recorded dispatch: attempt {attempt if attempt is not None else 'UNKNOWN'}, "
         f"agent {dispatch_agent or 'UNKNOWN'}",
         "- result-producing attempt/agent: UNKNOWN (not recorded with the result)",
-        f"- result: status {status or 'UNKNOWN'}, commit {commit or '(none reported)'}",
+        f"- result: status {(status if has_result else '') or 'UNKNOWN'}, "
+        f"commit {commit or '(none reported)'}",
         f"- evidence binding: {binding}",
         f"- previous reviewed sha: {lineage.prev_reviewed_sha or '(not recorded)'}",
         f"- current head: {head_sha}",
@@ -669,8 +742,15 @@ def _correction_lines(queue: TaskQueue, lineage: _Lineage, head_sha: str) -> lis
          if binding.startswith("bound") else
          "### Correction result summary (verbatim; historical/UNBOUND, not evidence for "
          "the current head)"),
-        summary[:_TEXT_CAP] or "(no result summary recorded)",
+        shown_summary,
     ]
+
+
+def _correction_lines(queue: TaskQueue, lineage: _Lineage, head_sha: str) -> list[str]:
+    """Read-only wrapper for callers outside ``_request_body``'s transaction."""
+    with closing(queue._connect()) as conn:
+        conn.execute("BEGIN")
+        return _correction_lines_on(conn, lineage, head_sha)
 
 
 # Descriptions the cascade writes for review rows it creates itself
@@ -690,7 +770,8 @@ def _coordinator_scope(task: TaskRequest) -> Optional[tuple[str, str]]:
     description = (task.description or "").strip()
     if (context.get("allow_duplicate_review") is True
             or (description and not _generic_review(task))):
-        return task.task_id, description[:_TEXT_CAP]
+        return task.task_id, _truncate_text_explicit(
+            description, _ACCEPTANCE_MAX_CHARS, "coordinator scope")
     return None
 
 
@@ -806,11 +887,19 @@ def _safe_json_dict(raw: object) -> dict:
         return {}
 
 
+def _clean_agent(value: object) -> str:
+    return value.strip() if isinstance(value, str) and value.strip() else ""
+
+
+def _is_positive_int(value: object) -> bool:
+    return type(value) is int and value > 0
+
+
 def _producer_commit(ctx: dict) -> str:
-    for key in (RESULT_COMMIT_CONTEXT_KEY, "head_sha"):
-        raw = ctx.get(key)
-        if isinstance(raw, str) and raw.strip():
-            return raw.strip()
+    """Authoritative result commit only (queue.py:9971); never fall back to head_sha."""
+    raw = ctx.get(RESULT_COMMIT_CONTEXT_KEY)
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
     return ""
 
 
@@ -837,6 +926,7 @@ def _analyze_producer_events(events: list[dict]) -> dict:
     results: list[dict] = []
     matched_results: list[tuple[dict, dict, dict]] = []
     unmatched_results: list[dict] = []
+    other_lifecycle: list[dict] = []
     lifecycle: list[dict] = []
     open_claim: Optional[dict] = None
     open_dispatch: Optional[dict] = None
@@ -853,6 +943,7 @@ def _analyze_producer_events(events: list[dict]) -> dict:
             dispatches.append(ev)
             open_dispatch = ev
         elif name in ("requeued", "cancelled", "dispatcher_failed"):
+            other_lifecycle.append(ev)
             open_claim = None
             open_dispatch = None
         elif name == "result":
@@ -869,6 +960,7 @@ def _analyze_producer_events(events: list[dict]) -> dict:
         "results": results,
         "matched_results": matched_results,
         "unmatched_results": unmatched_results,
+        "other_lifecycle": other_lifecycle,
         "lifecycle": lifecycle,
     }
 
@@ -896,67 +988,100 @@ def _format_lifecycle_event(ev: dict, *, unmatched: bool = False, prefix: str = 
     if name == "result":
         status = fields.get("status") or "(not recorded)"
         outcome = fields.get("outcome") or "(not recorded)"
-        return f"- {tag}event result: {iso} status={status} outcome={outcome}"
-    reason = fields.get("reason")
-    suffix = f" reason={reason}" if reason else ""
+        extras: list[str] = []
+        if fields.get("agent"):
+            extras.append(f"agent={fields['agent']}")
+        if fields.get("attempt") is not None:
+            extras.append(f"attempt={fields['attempt']}")
+        suffix = (" " + " ".join(extras)) if extras else ""
+        return f"- {tag}event result: {iso} status={status} outcome={outcome}{suffix}"
+    extras = []
+    if fields.get("status"):
+        extras.append(f"status={fields['status']}")
+    if fields.get("outcome"):
+        extras.append(f"outcome={fields['outcome']}")
+    if fields.get("reason"):
+        extras.append(f"reason={fields['reason']}")
+    suffix = (" " + " ".join(extras)) if extras else ""
     return f"- {tag}event {name}: {iso}{suffix}"
 
 
 def _lineage_member_rows(conn, live: TaskRequest, parsed, evidence) -> list:
-    """All other tasks in ``live``'s lineage, read on ``conn`` (chronological)."""
+    """All other tasks in ``live``'s project-scoped lineage, read on ``conn``.
+
+    Uses validated canonical ``gate._LINK_KEYS`` edges (lineage_human_gate.py:147-164)
+    restricted strictly to persisted tasks in ``live.project``. Keeps ``discovered``
+    and ``expanded`` sets separate so discovered ancestors are expanded into their
+    siblings/retries/fallbacks, while excluding ``live`` and its descendants.
+    """
+    by_id: dict[str, tuple] = {}
+    for row, ctx, links, link_error in parsed:
+        by_id[row["task_id"]] = (row, ctx, links, link_error)
+
+    parents: dict[str, set[str]] = {}
+    children: dict[str, set[str]] = {}
+    for node, (_row, _ctx, links, _err) in by_id.items():
+        # Only persisted project-scoped endpoints connect components.
+        valid_targets = {target for target in links if target != node and target in by_id}
+        parents[node] = valid_targets
+        for target in valid_targets:
+            children.setdefault(target, set()).add(node)
+
     live_ctx = live.context if isinstance(live.context, dict) else {}
-    prev_id = live_ctx.get("prev_task_id")
-    has_prev = isinstance(prev_id, str) and bool(prev_id.strip())
-    if not has_prev and not evidence:
+    live_links, _ = gate._lineage_links(live_ctx)
+    seeds: set[str] = {t for t in live_links if t != live.task_id and t in by_id}
+    ev_root = (evidence or {}).get("root")
+    if isinstance(ev_root, str) and ev_root != live.task_id and ev_root in by_id:
+        seeds.add(ev_root)
+    if not seeds:
         return []
 
-    discovered: set[str] = set()
-    top_id: Optional[str] = None
-    current = prev_id if has_prev else None
-    while isinstance(current, str) and current and current not in discovered:
-        discovered.add(current)
-        row = conn.execute(
-            "SELECT task_id, context FROM tasks WHERE task_id=? AND project=?",
-            (current, live.project),
-        ).fetchone()
-        if row is None:
-            break
-        top_id = row["task_id"]
-        ctx = _safe_json_dict(row["context"])
-        current = ctx.get("prev_task_id")
+    # Ancestors reachable upward from live (needed so a corrupted back-edge cycle
+    # into live does not classify live's own ancestors as descendants).
+    ancestors: set[str] = set(seeds)
+    anc_expanded: set[str] = set()
+    anc_stack: list[str] = sorted(seeds)
+    while anc_stack:
+        node = anc_stack.pop()
+        if node in anc_expanded:
+            continue
+        anc_expanded.add(node)
+        for parent in parents.get(node, ()):
+            if parent != live.task_id and parent not in ancestors:
+                ancestors.add(parent)
+                anc_stack.append(parent)
 
-    root_id = (evidence or {}).get("root") or top_id
-    if root_id:
-        discovered.add(root_id)
-        children: dict[str, set[str]] = {}
-        for row, ctx, *_ in parsed:
-            tid = row["task_id"]
-            if not isinstance(ctx, dict):
+    # Descendants of live (cannot be earlier reviews or producers of live).
+    descendants: set[str] = set()
+    desc_expanded: set[str] = set()
+    desc_stack: list[str] = [live.task_id]
+    while desc_stack:
+        node = desc_stack.pop()
+        if node in desc_expanded:
+            continue
+        desc_expanded.add(node)
+        for child in children.get(node, ()):
+            if child != live.task_id and child not in ancestors and child not in descendants:
+                descendants.add(child)
+                desc_stack.append(child)
+
+    # Expand the entire connected lineage component using separate discovered/expanded sets.
+    discovered: set[str] = set(seeds) - descendants
+    expanded: set[str] = set()
+    stack: list[str] = sorted(discovered)
+    while stack:
+        node = stack.pop()
+        if node in expanded:
+            continue
+        expanded.add(node)
+        for neighbor in parents.get(node, set()) | children.get(node, set()):
+            if neighbor == live.task_id or neighbor in descendants:
                 continue
-            for key in ("prev_task_id", "parent_task_id", "lineage_root_task_id", "root_task_id"):
-                parent = ctx.get(key)
-                if isinstance(parent, str) and parent and parent != tid:
-                    children.setdefault(parent, set()).add(tid)
-        stack = [root_id]
-        while stack:
-            node = stack.pop()
-            for child in children.get(node, ()):
-                if child not in discovered:
-                    discovered.add(child)
-                    stack.append(child)
+            if neighbor not in discovered:
+                discovered.add(neighbor)
+                stack.append(neighbor)
 
     discovered.discard(live.task_id)
-    if root_id:
-        # Exclude any descendants of live (cannot be earlier reviews or producers of live).
-        desc_stack = [live.task_id]
-        descendants: set[str] = set()
-        while desc_stack:
-            node = desc_stack.pop()
-            for child in children.get(node, ()):
-                if child not in descendants:
-                    descendants.add(child)
-                    desc_stack.append(child)
-        discovered -= descendants
     if not discovered:
         return []
     placeholders = ",".join("?" for _ in discovered)
@@ -967,47 +1092,184 @@ def _lineage_member_rows(conn, live: TaskRequest, parsed, evidence) -> list:
     return sorted(rows, key=lambda r: (r["created_at"] or 0.0, r["task_id"]))
 
 
+def _provenance_section_bytes(lines: list[str]) -> int:
+    text = "\n".join(["## Provenance (from crew tasks.db)", *lines])
+    return len(text.encode("utf-8"))
+
+
+def _event_truncation_note(dropped_total: int, dropped_unmatched: int) -> list[str]:
+    if dropped_total <= 0:
+        return []
+    if dropped_unmatched > 0:
+        return [
+            f"- (... {dropped_total} event(s) truncated, including "
+            f"{dropped_unmatched} unmatched result event(s), to stay under 1.5 KB)"
+        ]
+    return [f"- (... {dropped_total} event(s) truncated to stay under 1.5 KB)"]
+
+
+def _fit_provenance_events(
+    producer_header: list[str],
+    event_lines: list[str],
+    review_header: list[str],
+    family_header: list[str],
+) -> Optional[list[str]]:
+    """Fit ``producer_header + event_lines + review_header + family_header``
+    within ``_PROVENANCE_MAX_BYTES``, returning ``None`` if even the headers
+    alone do not fit."""
+    base = [*producer_header, *review_header, *family_header]
+    if _provenance_section_bytes(base) > _PROVENANCE_MAX_BYTES:
+        return None
+    if not event_lines:
+        return base
+    full = [*producer_header, *event_lines, *review_header, *family_header]
+    if _provenance_section_bytes(full) <= _PROVENANCE_MAX_BYTES:
+        return full
+
+    unmatched = [line for line in event_lines if "unmatched result event:" in line]
+    routine = [line for line in event_lines if "unmatched result event:" not in line]
+    prioritized = unmatched + routine
+    unmatched_ids = {id(line) for line in unmatched}
+    kept: list[str] = []
+    for idx in range(len(prioritized)):
+        candidate = prioritized[:idx + 1]
+        dropped_lines = prioritized[idx + 1:]
+        dropped_unmatched = sum(1 for line in dropped_lines if id(line) in unmatched_ids)
+        note = _event_truncation_note(len(dropped_lines), dropped_unmatched)
+        trial = [*producer_header, *candidate, *note, *review_header, *family_header]
+        if _provenance_section_bytes(trial) <= _PROVENANCE_MAX_BYTES:
+            kept = candidate
+        else:
+            break
+    dropped_lines = prioritized[len(kept):]
+    dropped_unmatched = sum(1 for line in dropped_lines if id(line) in unmatched_ids)
+    note = _event_truncation_note(len(dropped_lines), dropped_unmatched)
+    kept_ids = {id(line) for line in kept}
+    ordered_kept = [line for line in event_lines if id(line) in kept_ids]
+    final = [*producer_header, *ordered_kept, *note, *review_header, *family_header]
+    if _provenance_section_bytes(final) <= _PROVENANCE_MAX_BYTES:
+        return final
+    only_note = _event_truncation_note(len(prioritized), len(unmatched))
+    trial_note = [*producer_header, *only_note, *review_header, *family_header]
+    if _provenance_section_bytes(trial_note) <= _PROVENANCE_MAX_BYTES:
+        return trial_note
+    return None
+
+
+def _clamp_provenance_lines(lines: list[str]) -> list[str]:
+    """Final safety net guaranteeing the Provenance section never exceeds 1.5 KB."""
+    if _provenance_section_bytes(lines) <= _PROVENANCE_MAX_BYTES:
+        return lines
+    trimmed: list[str] = []
+    for line in lines:
+        if len(line.encode("utf-8")) > 160:
+            raw = line.encode("utf-8")[:140].decode("utf-8", errors="ignore").rstrip()
+            trimmed.append(raw + "... (truncated)")
+        else:
+            trimmed.append(line)
+    if _provenance_section_bytes(trimmed) <= _PROVENANCE_MAX_BYTES:
+        return trimmed
+    kept: list[str] = []
+    for idx, line in enumerate(trimmed):
+        rem = len(trimmed) - (idx + 1)
+        note = [f"- (... {rem} provenance line(s) truncated to stay under 1.5 KB)"] if rem else []
+        if _provenance_section_bytes([*kept, line, *note]) <= _PROVENANCE_MAX_BYTES:
+            kept.append(line)
+        else:
+            rem = len(trimmed) - len(kept)
+            note = [f"- (... {rem} provenance line(s) truncated to stay under 1.5 KB)"]
+            if _provenance_section_bytes([*kept, *note]) <= _PROVENANCE_MAX_BYTES:
+                return [*kept, *note]
+            break
+    return kept
+
+
 def _assemble_provenance_budget(
     producer_header: list[str],
     event_lines: list[str],
     review_header: list[str],
     family_header: list[str],
+    *,
+    candidate_infos: Optional[list[dict]] = None,
+    sha: str = "",
 ) -> list[str]:
-    """Keep the entire Provenance section strictly under 1.5 KB by truncating
-    only ``event_lines`` (never the header fields)."""
-    if not event_lines:
-        return [*producer_header, *review_header, *family_header]
+    """Keep the entire Provenance section strictly under 1.5 KB (<= 1535 bytes)
+    while preserving candidate identities (or an explicit omission/count) and
+    unmatched event visibility."""
+    if candidate_infos and len(candidate_infos) > 1:
+        head_lines = [
+            "### Producer receipt",
+            f"- producer attempt binding: UNKNOWN (ambiguous: {len(candidate_infos)} "
+            f"lineage members report head {sha})",
+        ]
+        # Tier 0: verbose 3-line candidate detail (only if it fits without dropping unmatched events).
+        verbose_lines = list(head_lines)
+        for info in candidate_infos:
+            verbose_lines += [
+                f"- candidate task: {info['task_id']} | task_type: {info['task_type']} | status: {info['status']}",
+                f"  claimed agent: {info['claimed_agent']} | claim_source: {info['claim_source']} | build_commit: {info['build_commit']}",
+                f"  attempt: {info['attempt']} | dispatch channel: {info['channel']} | dispatched_at: {info['dispatched_at']} | result_at: {info['result_at']} | HEAD: {info['artifact_head']}",
+            ]
+        unmatched_count = sum(1 for line in event_lines if "unmatched result event:" in line)
+        fitted = _fit_provenance_events(verbose_lines, event_lines, review_header, family_header)
+        if fitted is not None and (
+            unmatched_count == 0
+            or sum(1 for line in fitted if "unmatched result event:" in line) == unmatched_count
+        ):
+            return fitted
 
-    def _size(ev_lines: list[str]) -> int:
-        text = "\n".join([
-            "## Provenance (from crew tasks.db)",
-            *producer_header, *ev_lines, *review_header, *family_header,
-        ])
-        return len(text.encode("utf-8"))
+        # Tier 1: compact 1-line per candidate preserving every candidate identity.
+        compact_lines = list(head_lines)
+        for info in candidate_infos:
+            u_cnt = len(info["analysis"]["unmatched_results"])
+            u_tag = f" | unmatched={u_cnt}" if u_cnt else ""
+            compact_lines.append(
+                f"- candidate: {info['task_id']} | {info['task_type']} | {info['status']} | "
+                f"agent={info['claimed_agent']} | att={info['attempt']}{u_tag}"
+            )
+        fitted = _fit_provenance_events(compact_lines, event_lines, review_header, family_header)
+        if fitted is not None:
+            return fitted
 
-    if _size(event_lines) <= _PROVENANCE_MAX_BYTES:
-        return [*producer_header, *event_lines, *review_header, *family_header]
+        # Tier 2: ultra-compact ID list with explicit recoverable omission/count.
+        all_ids = [info["task_id"] for info in candidate_infos]
+        ev_note = _event_truncation_note(len(event_lines), unmatched_count)
+        for keep_n in range(len(all_ids), -1, -1):
+            omitted = len(all_ids) - keep_n
+            if keep_n == len(all_ids):
+                id_line = f"- candidates ({len(all_ids)}): {', '.join(all_ids)}"
+            elif keep_n > 0:
+                id_line = (
+                    f"- candidates ({len(all_ids)}): {', '.join(all_ids[:keep_n])} "
+                    f"(+ {omitted} more candidate(s) omitted to stay under 1.5 KB)"
+                )
+            else:
+                id_line = (
+                    f"- candidates: {len(all_ids)} candidate(s) omitted to stay under 1.5 KB"
+                )
+            tier2_header = [*head_lines, id_line]
+            fitted = _fit_provenance_events(tier2_header, event_lines, review_header, family_header)
+            if fitted is not None:
+                return fitted
+            trial = [*tier2_header, *ev_note, *review_header, *family_header]
+            if _provenance_section_bytes(trial) <= _PROVENANCE_MAX_BYTES:
+                return trial
+        # Last resort if extreme task IDs still overflow.
+        fallback = [
+            *head_lines,
+            f"- candidates: {len(all_ids)} candidate(s) omitted to stay under 1.5 KB",
+            *ev_note,
+            *review_header,
+            *family_header,
+        ]
+        return _clamp_provenance_lines(fallback)
 
-    unmatched = [line for line in event_lines if "unmatched result event:" in line]
-    routine = [line for line in event_lines if "unmatched result event:" not in line]
-    prioritized = unmatched + routine
-    kept: list[str] = []
-    for idx in range(len(prioritized)):
-        candidate = prioritized[:idx + 1]
-        dropped = len(prioritized) - len(candidate)
-        note = [f"- (... {dropped} event(s) truncated to stay under 1.5 KB)"] if dropped else []
-        if _size([*candidate, *note]) <= _PROVENANCE_MAX_BYTES:
-            kept = candidate
-        else:
-            break
-    dropped = len(prioritized) - len(kept)
-    note = [f"- (... {dropped} event(s) truncated to stay under 1.5 KB)"] if dropped else []
-    kept_ids = {id(line) for line in kept}
-    ordered_kept = [line for line in event_lines if id(line) in kept_ids]
-    final_events = [*ordered_kept, *note]
-    if _size(final_events) > _PROVENANCE_MAX_BYTES:
-        final_events = note if _size(note) <= _PROVENANCE_MAX_BYTES else []
-    return [*producer_header, *final_events, *review_header, *family_header]
+    fitted = _fit_provenance_events(producer_header, event_lines, review_header, family_header)
+    if fitted is not None:
+        return fitted
+    unmatched_count = sum(1 for line in event_lines if "unmatched result event:" in line)
+    ev_note = _event_truncation_note(len(event_lines), unmatched_count)
+    return _clamp_provenance_lines([*producer_header, *ev_note, *review_header, *family_header])
 
 
 def _producer_fields_from_row(conn, prod_row, sha: str) -> dict:
@@ -1019,10 +1281,11 @@ def _producer_fields_from_row(conn, prod_row, sha: str) -> dict:
     results = analysis["results"]
     matched_results = analysis["matched_results"]
     unmatched_results = analysis["unmatched_results"]
+    other_lifecycle = analysis["other_lifecycle"]
 
     if len(claims) == 1:
         c_ev = claims[0]
-        claimed_agent = c_ev["fields"].get("agent") or prod_row["claimed_by_agent"] or "(not recorded)"
+        claimed_agent = _clean_agent(c_ev["fields"].get("agent")) or _clean_agent(prod_row["claimed_by_agent"]) or "(not recorded)"
         claim_source = (c_ev["fields"].get("via") or prod_row["claim_source"]
                         or prod_row["claimed_via"] or "(not recorded)")
         build_commit = c_ev["fields"].get("build_commit") or prod_row["claim_build_commit"] or "(not recorded)"
@@ -1031,7 +1294,7 @@ def _producer_fields_from_row(conn, prod_row, sha: str) -> dict:
         claim_source = f"UNKNOWN ({len(claims)} claims; see events)"
         build_commit = f"UNKNOWN ({len(claims)} claims; see events)"
     else:
-        claimed_agent = prod_row["claimed_by_agent"] or "(not recorded)"
+        claimed_agent = _clean_agent(prod_row["claimed_by_agent"]) or "(not recorded)"
         claim_source = prod_row["claim_source"] or prod_row["claimed_via"] or "(not recorded)"
         build_commit = prod_row["claim_build_commit"] or "(not recorded)"
 
@@ -1062,30 +1325,89 @@ def _producer_fields_from_row(conn, prod_row, sha: str) -> dict:
 
     head_matches = artifact_head != "(not recorded)" and artifact_head.lower() == sha.lower()
     is_completed = prod_row["status"] == "completed"
-    is_bound = (
-        head_matches
-        and is_completed
-        and len(claims) == 1
-        and len(dispatches) == 1
-        and len(results) == 1
-        and len(matched_results) == 1
-        and not unmatched_results
-    )
+    reasons: list[str] = []
+    if not head_matches:
+        reasons.append(f"artifact HEAD {artifact_head} != {sha}")
+    if not is_completed:
+        reasons.append(f"status={prod_row['status']}")
+    if unmatched_results:
+        reasons.append(f"{len(unmatched_results)} unmatched result event(s)")
+    if len(claims) != 1 or len(dispatches) != 1:
+        reasons.append(f"{len(claims)} claim(s), {len(dispatches)} dispatch(es)")
+    if len(results) != 1:
+        reasons.append(f"{len(results)} result event(s)")
+    if other_lifecycle:
+        names = sorted({ev["event"] for ev in other_lifecycle})
+        reasons.append(f"other lifecycle event(s): {', '.join(names)}")
+
+    bound_agent = ""
+    if (len(claims) == 1 and len(dispatches) == 1 and len(results) == 1
+            and len(matched_results) == 1 and not unmatched_results and not other_lifecycle):
+        c_ev, d_ev, r_ev = matched_results[0]
+        c_agent = _clean_agent(c_ev["fields"].get("agent"))
+        d_agent = _clean_agent(d_ev["fields"].get("agent"))
+        r_agent = _clean_agent(r_ev["fields"].get("agent"))
+        row_c_agent = _clean_agent(prod_row["claimed_by_agent"])
+        row_d_agent = _clean_agent(prod_row["dispatch_agent"])
+        if not c_agent or not d_agent:
+            reasons.append("missing agent on claim/dispatch event")
+        elif c_agent.lower() != d_agent.lower():
+            reasons.append(f"agent mismatch: claimed={c_agent} vs dispatched={d_agent}")
+        else:
+            bound_agent = d_agent
+            if r_agent and r_agent.lower() != bound_agent.lower():
+                reasons.append(f"agent mismatch: dispatched={bound_agent} vs result={r_agent}")
+            if row_c_agent and row_c_agent.lower() != bound_agent.lower():
+                reasons.append(f"agent mismatch: claimed_by_agent={row_c_agent} vs {bound_agent}")
+            if row_d_agent and row_d_agent.lower() != bound_agent.lower():
+                reasons.append(f"agent mismatch: dispatch_agent={row_d_agent} vs {bound_agent}")
+
+        d_att = d_ev["fields"].get("attempt")
+        c_att = c_ev["fields"].get("attempt")
+        r_att = r_ev["fields"].get("attempt")
+        row_att = prod_row["dispatch_attempt"]
+        if not _is_positive_int(d_att) or d_att != 1:
+            reasons.append(f"invalid single-attempt dispatch attempt={d_att!r}")
+        else:
+            if row_att is not None and (type(row_att) is not int or row_att != d_att):
+                reasons.append(f"attempt mismatch: row={row_att!r} vs dispatched={d_att}")
+            if c_att is not None and (type(c_att) is not int or c_att != d_att):
+                reasons.append(f"attempt mismatch: claimed={c_att!r} vs dispatched={d_att}")
+            if r_att is not None and (type(r_att) is not int or r_att != d_att):
+                reasons.append(f"attempt mismatch: result={r_att!r} vs dispatched={d_att}")
+
+        r_status = r_ev["fields"].get("status")
+        r_outcome = r_ev["fields"].get("outcome")
+        if r_status != "completed" or r_outcome != "completed":
+            reasons.append(
+                f"non-completed result event (status={r_status or '(not recorded)'}, "
+                f"outcome={r_outcome or '(not recorded)'})"
+            )
+        r_commit = _clean_agent(
+            r_ev["fields"].get(RESULT_COMMIT_CONTEXT_KEY) or r_ev["fields"].get("commit")
+        )
+        if r_commit and r_commit.lower() != sha.lower():
+            reasons.append(f"result event commit {r_commit} != {sha}")
+
+        c_at, d_at, r_at = c_ev["at"], d_ev["at"], r_ev["at"]
+        if (isinstance(c_at, (int, float)) and isinstance(d_at, (int, float)) and c_at > d_at):
+            reasons.append("non-monotonic lifecycle timestamps (claimed > dispatched)")
+        if (isinstance(d_at, (int, float)) and isinstance(r_at, (int, float)) and d_at > r_at):
+            reasons.append("non-monotonic lifecycle timestamps (dispatched > result)")
+
+    is_bound = not reasons and bool(bound_agent)
     if is_bound:
         binding_str = "bound (1 claim + 1 dispatch preceded completed result)"
+        bound_family = provider_family(bound_agent)
+        if bound_family:
+            family_str = bound_family
+        else:
+            is_bound = False
+            binding_str = f"UNKNOWN (unrecognized provider family for agent={bound_agent})"
+            family_str = "UNKNOWN"
     else:
-        reasons: list[str] = []
-        if not head_matches:
-            reasons.append(f"artifact HEAD {artifact_head} != {sha}")
-        if not is_completed:
-            reasons.append(f"status={prod_row['status']}")
-        if unmatched_results:
-            reasons.append(f"{len(unmatched_results)} unmatched result event(s)")
-        if len(claims) != 1 or len(dispatches) != 1:
-            reasons.append(f"{len(claims)} claim(s), {len(dispatches)} dispatch(es)")
-        if len(results) != 1:
-            reasons.append(f"{len(results)} result event(s)")
         binding_str = "UNKNOWN (" + ("; ".join(reasons) or "unverified attempt") + ")"
+        family_str = "UNKNOWN"
 
     unmatched_ids = {ev["event_id"] for ev in unmatched_results}
     event_lines: list[str] = []
@@ -1093,28 +1415,11 @@ def _producer_fields_from_row(conn, prod_row, sha: str) -> dict:
         for ev in analysis["lifecycle"]:
             event_lines.append(_format_lifecycle_event(ev, unmatched=ev["event_id"] in unmatched_ids))
 
-    recorded_agents: set[str] = set()
-    for ev in claims:
-        if ev["fields"].get("agent"):
-            recorded_agents.add(str(ev["fields"]["agent"]))
-    for ev in dispatches:
-        if ev["fields"].get("agent"):
-            recorded_agents.add(str(ev["fields"]["agent"]))
-    for col in (prod_row["claimed_by_agent"], prod_row["dispatch_agent"]):
-        if col:
-            recorded_agents.add(str(col))
-    families = {provider_family(a) for a in recorded_agents if provider_family(a)}
-    if len(families) == 1:
-        family_str = next(iter(families))
-    elif len(families) > 1:
-        family_str = f"UNKNOWN (multiple: {', '.join(sorted(families))})"
-    else:
-        family_str = "(not recorded)"
-
     return {
         "task_id": prod_row["task_id"],
         "task_type": prod_row["task_type"] or "(not recorded)",
         "status": prod_row["status"] or "(not recorded)",
+        "is_bound": is_bound,
         "binding": binding_str,
         "claimed_agent": claimed_agent,
         "claim_source": claim_source,
@@ -1130,17 +1435,21 @@ def _producer_fields_from_row(conn, prod_row, sha: str) -> dict:
     }
 
 
-def _build_provenance_lines(conn, live_row, live: TaskRequest, sha: str,
-                            lineage: _Lineage, lineage_rows: list) -> tuple[list[str], Optional[object], bool]:
-    """Build ``## Provenance (from crew tasks.db)`` inside ``_request_body``'s
-    single read transaction. Never reads ``/health`` or ``provenance.build()``."""
+def _verify_review_claim(conn, live_row, live: TaskRequest) -> dict:
+    """Verify the actual claim on the review task from tasks.db — never infer
+    from configured ``PROVIDER_NAME``."""
     rev_events = _task_exec_events(conn, live.task_id)
-    rev_claims = [ev for ev in rev_events if ev["event"] == "claimed"]
-    rev_dispatches = [ev for ev in rev_events if ev["event"] == "dispatched"]
+    rev_lifecycle = [ev for ev in rev_events if ev["event"] in _PRODUCER_LIFECYCLE_EVENTS]
+    rev_claims = [ev for ev in rev_lifecycle if ev["event"] == "claimed"]
+    rev_dispatches = [ev for ev in rev_lifecycle if ev["event"] == "dispatched"]
     rev_claim = rev_claims[-1] if rev_claims else None
     rev_dispatch = rev_dispatches[-1] if rev_dispatches else None
-    rev_agent = ((rev_claim["fields"].get("agent") if rev_claim else None)
-                 or live_row["claimed_by_agent"] or "(not recorded)")
+
+    claim_agent = _clean_agent(rev_claim["fields"].get("agent")) if rev_claim else ""
+    row_claim_agent = _clean_agent(live_row["claimed_by_agent"])
+    dispatch_agent = _clean_agent(rev_dispatch["fields"].get("agent")) if rev_dispatch else ""
+    row_dispatch_agent = _clean_agent(live_row["dispatch_agent"])
+
     rev_build = ((rev_claim["fields"].get("build_commit") if rev_claim else None)
                  or live_row["claim_build_commit"] or "(not recorded)")
     rev_claimed_at = _utc_iso(rev_claim["at"] if rev_claim else live_row["claimed_at"])
@@ -1149,19 +1458,76 @@ def _build_provenance_lines(conn, live_row, live: TaskRequest, sha: str,
         rev_att = live_row["dispatch_attempt"]
     rev_attempt_str = str(rev_att) if rev_att is not None else "(not recorded)"
 
+    # Verify an active, non-conflicting actual review claim.
+    verified = False
+    family = ""
+    family_display = "UNKNOWN (no actual review claim)"
+    display_agent = claim_agent or row_claim_agent or "(not recorded)"
+
+    if rev_claim is None:
+        family_display = "UNKNOWN (no actual review claim)"
+    else:
+        after_claim = [ev for ev in rev_lifecycle if ev["event_id"] > rev_claim["event_id"]]
+        ended_after = [ev for ev in after_claim if ev["event"] in ("requeued", "cancelled", "dispatcher_failed")]
+        dispatches_after = [ev for ev in after_claim if ev["event"] == "dispatched"]
+        active_dispatch = dispatches_after[-1] if dispatches_after else None
+        active_d_agent = _clean_agent(active_dispatch["fields"].get("agent")) if active_dispatch else ""
+        if ended_after:
+            family_display = "UNKNOWN (review claim ended before dispatch)"
+        elif not claim_agent:
+            family_display = "UNKNOWN (review claim missing agent)"
+        elif row_claim_agent and row_claim_agent.lower() != claim_agent.lower():
+            family_display = f"UNKNOWN (review claim mismatch: {claim_agent} vs {row_claim_agent})"
+        elif active_d_agent and active_d_agent.lower() != claim_agent.lower():
+            family_display = f"UNKNOWN (review claim/dispatch mismatch: {claim_agent} vs {active_d_agent})"
+        elif (active_dispatch is None and dispatch_agent and not rev_claims[:-1]
+              and dispatch_agent.lower() != claim_agent.lower()):
+            family_display = f"UNKNOWN (review claim/dispatch mismatch: {claim_agent} vs {dispatch_agent})"
+        elif row_dispatch_agent and active_dispatch is not None and row_dispatch_agent.lower() != claim_agent.lower():
+            family_display = f"UNKNOWN (review dispatch_agent mismatch: {claim_agent} vs {row_dispatch_agent})"
+        else:
+            fam = provider_family(claim_agent)
+            if fam:
+                verified = True
+                family = fam
+                family_display = fam
+            else:
+                family_display = f"UNKNOWN (unrecognized reviewer agent={claim_agent})"
+
+    return {
+        "verified": verified,
+        "agent": display_agent,
+        "build_commit": rev_build,
+        "claimed_at": rev_claimed_at,
+        "attempt": rev_attempt_str,
+        "family": family,
+        "family_display": family_display,
+    }
+
+
+def _build_provenance_lines(
+    conn, live_row, live: TaskRequest, sha: str,
+    lineage: _Lineage, lineage_rows: list,
+) -> tuple[list[str], Optional[object], bool, bool]:
+    """Build ``## Provenance (from crew tasks.db)`` inside ``_request_body``'s
+    single read transaction. Never reads ``/health`` or ``provenance.build()``."""
+    rev = _verify_review_claim(conn, live_row, live)
     review_header = [
         "### Review claim",
-        f"- review task: {live.task_id} | claimed agent: {rev_agent} | build_commit: {rev_build}",
-        f"- claimed_at: {rev_claimed_at} | attempt: {rev_attempt_str}",
+        f"- review task: {live.task_id} | claimed agent: {rev['agent']} | build_commit: {rev['build_commit']}",
+        f"- claimed_at: {rev['claimed_at']} | attempt: {rev['attempt']}",
     ]
 
     live_ctx = live.context if isinstance(live.context, dict) else {}
-    prev_task_id = live_ctx.get("prev_task_id")
+    has_any_link = bool(gate._lineage_links(live_ctx)[0] - {live.task_id})
     unique_producer_row = None
     producer_ambiguous = False
+    producer_is_bound = False
+    producer_family_val = ""
+    candidate_infos: Optional[list[dict]] = None
     event_lines: list[str] = []
 
-    if not (isinstance(prev_task_id, str) and prev_task_id.strip()):
+    if not has_any_link and not lineage_rows:
         producer_header = [
             "### Producer receipt",
             "- producer: (not recorded: no prev_task_id)",
@@ -1191,6 +1557,8 @@ def _build_provenance_lines(conn, live_row, live: TaskRequest, sha: str,
                 f"- artifact HEAD (result_commit): {info['artifact_head']}",
             ]
             event_lines = info["event_lines"]
+            producer_is_bound = bool(info["is_bound"])
+            producer_family_val = info["family"] if producer_is_bound else ""
             producer_family_str = info["family"]
         elif len(candidates) > 1:
             producer_ambiguous = True
@@ -1199,13 +1567,10 @@ def _build_provenance_lines(conn, live_row, live: TaskRequest, sha: str,
                 "### Producer receipt",
                 f"- producer attempt binding: UNKNOWN (ambiguous: {len(candidates)} lineage members report head {sha})",
             ]
+            candidate_infos = []
             for row in candidates:
                 info = _producer_fields_from_row(conn, row, sha)
-                producer_header += [
-                    f"- candidate task: {info['task_id']} | task_type: {info['task_type']} | status: {info['status']}",
-                    f"  claimed agent: {info['claimed_agent']} | claim_source: {info['claim_source']} | build_commit: {info['build_commit']}",
-                    f"  attempt: {info['attempt']} | dispatch channel: {info['channel']} | dispatched_at: {info['dispatched_at']} | result_at: {info['result_at']} | HEAD: {info['artifact_head']}",
-                ]
+                candidate_infos.append(info)
                 unmatched_ids = {ev["event_id"] for ev in info["analysis"]["unmatched_results"]}
                 for ev in info["analysis"]["lifecycle"]:
                     event_lines.append(
@@ -1228,7 +1593,7 @@ def _build_provenance_lines(conn, live_row, live: TaskRequest, sha: str,
                     f"- artifact HEAD (result_commit): {info['artifact_head']}",
                 ]
                 event_lines = info["event_lines"]
-                producer_family_str = info["family"]
+                producer_family_str = "UNKNOWN"
             else:
                 producer_header = [
                     "### Producer receipt",
@@ -1239,31 +1604,78 @@ def _build_provenance_lines(conn, live_row, live: TaskRequest, sha: str,
                     "- dispatched_at: (not recorded) | result_at: (not recorded)",
                     "- artifact HEAD (result_commit): (not recorded)",
                 ]
-                producer_family_str = "(not recorded)"
+                producer_family_str = "UNKNOWN"
 
-    reviewer_family = (
-        provider_family(rev_agent) if rev_agent != "(not recorded)" else provider_family(PROVIDER_NAME)
-    )
-    if (producer_family_str
-            and not producer_family_str.startswith("UNKNOWN")
-            and producer_family_str != "(not recorded)"):
-        if producer_family_str != reviewer_family:
-            family_line = f"- producer family {producer_family_str} != reviewer family {reviewer_family}"
+    if producer_is_bound and rev["verified"] and producer_family_val and rev["family"]:
+        if producer_family_val != rev["family"]:
+            family_line = f"- producer family {producer_family_val} != reviewer family {rev['family']}"
         else:
-            family_line = f"- producer family {producer_family_str} == reviewer family {reviewer_family} (SAME FAMILY)"
+            family_line = f"- producer family {producer_family_val} == reviewer family {rev['family']} (SAME FAMILY)"
     else:
-        family_line = (f"- producer family {producer_family_str or '(not recorded)'} "
-                       f"vs reviewer family {reviewer_family} (unverified)")
+        p_disp = producer_family_val if (producer_is_bound and producer_family_val) else producer_family_str
+        r_disp = rev["family"] if (rev["verified"] and rev["family"]) else rev["family_display"]
+        family_line = f"- producer family {p_disp or 'UNKNOWN'} vs reviewer family {r_disp} (unverified)"
     family_header = ["### Family", family_line]
 
     provenance_lines = _assemble_provenance_budget(
-        producer_header, event_lines, review_header, family_header)
-    return provenance_lines, unique_producer_row, producer_ambiguous
+        producer_header, event_lines, review_header, family_header,
+        candidate_infos=candidate_infos, sha=sha)
+    return provenance_lines, unique_producer_row, producer_ambiguous, producer_is_bound
+
+
+def _resolve_review_comment_id(conn, row, ctx: dict) -> str:
+    """Resolve a prior review's stored comment ID strictly from tasks.db."""
+    cid = ctx.get("chatgpt_reply_comment_id")
+    if type(cid) is int and cid > 0:
+        return str(cid)
+    ev_row = conn.execute(
+        "SELECT event, fields FROM task_exec_events WHERE task_id=? AND event IN (?, ?) "
+        "ORDER BY event_id DESC LIMIT 1",
+        (row["task_id"], REVIEW_REPLY_ACCEPTED_EVENT, SIBLING_ADOPTED_EVENT),
+    ).fetchone()
+    if ev_row is not None:
+        ev_fields = _safe_json_dict(ev_row["fields"])
+        for key in ("reply_comment_id", "comment_id"):
+            ev_cid = ev_fields.get(key)
+            if type(ev_cid) is int and ev_cid > 0:
+                return str(ev_cid)
+    adopted = ctx.get("chatgpt_sibling_reply_adopted")
+    if isinstance(adopted, dict) and type(adopted.get("comment_id")) is int and adopted["comment_id"] > 0:
+        return str(adopted["comment_id"])
+    for url_key in ("chatgpt_reply_url", "evidence_rereview_comment_url"):
+        url = ctx.get(url_key)
+        if isinstance(url, str):
+            match = _COMMENT_URL_ID_RE.search(url)
+            if match:
+                return match.group(1)
+    return "(not recorded)"
+
+
+def _flatten_finding_entry(entry: object) -> str:
+    """Flatten one finding entry (including multiline findings and code fences)
+    into a single line without silently dropping any non-empty content."""
+    if isinstance(entry, dict):
+        text = json.dumps(entry, sort_keys=True, separators=(",", ":"))
+    else:
+        text = str(entry or "")
+    parts: list[str] = []
+    for raw_line in text.splitlines():
+        clean = " ".join(raw_line.strip().split())
+        if clean:
+            parts.append(clean)
+    if not parts:
+        return ""
+    if len(parts) == 1 and parts[0].startswith(("- ", "* ")):
+        stripped = parts[0][2:].strip()
+        if stripped:
+            parts[0] = stripped
+    return " | ".join(parts)
 
 
 def _build_prior_findings_lines(conn, live: TaskRequest, lineage_rows: list) -> list[str]:
-    """Every earlier VERDICT finding in this lineage, one line each with its
-    review task id and comment id. Read strictly from tasks.db (no GitHub call)."""
+    """Every earlier VERDICT finding in this lineage, one line and one answer
+    slot per finding (including multiline findings), with review task id and
+    comment id. Read strictly from tasks.db (no GitHub call)."""
     review_rows = [
         row for row in lineage_rows
         if row["task_id"] != live.task_id
@@ -1276,53 +1688,38 @@ def _build_prior_findings_lines(conn, live: TaskRequest, lineage_rows: list) -> 
     )
     items: list[str] = []
     for row in review_rows:
+        raw_col = row["findings"]
+        if not raw_col:
+            continue
         try:
-            raw_findings = json.loads(row["findings"]) if row["findings"] else []
+            parsed_findings = json.loads(raw_col)
         except ValueError:
-            raw_findings = []
-        if not isinstance(raw_findings, list) or not raw_findings:
+            parsed_findings = [str(raw_col)]
+        if isinstance(parsed_findings, list):
+            raw_findings = parsed_findings
+        elif parsed_findings:
+            raw_findings = [parsed_findings]
+        else:
+            continue
+        if not raw_findings:
             continue
         ctx = _safe_json_dict(row["context"])
-        cid = ctx.get("chatgpt_reply_comment_id")
-        if not isinstance(cid, int) or isinstance(cid, bool):
-            ev_row = conn.execute(
-                "SELECT fields FROM task_exec_events WHERE task_id=? AND event=? "
-                "ORDER BY event_id DESC LIMIT 1",
-                (row["task_id"], REVIEW_REPLY_ACCEPTED_EVENT),
-            ).fetchone()
-            if ev_row is not None:
-                ev_cid = _safe_json_dict(ev_row["fields"]).get("reply_comment_id")
-                if isinstance(ev_cid, int) and not isinstance(ev_cid, bool):
-                    cid = ev_cid
-        if not isinstance(cid, int) or isinstance(cid, bool):
-            adopted = ctx.get("chatgpt_sibling_reply_adopted")
-            if isinstance(adopted, dict) and isinstance(adopted.get("comment_id"), int):
-                cid = adopted["comment_id"]
-        cid_str = str(cid) if isinstance(cid, int) and not isinstance(cid, bool) else "(not recorded)"
+        cid_str = _resolve_review_comment_id(conn, row, ctx)
 
         for entry in raw_findings:
-            if isinstance(entry, dict):
-                text = json.dumps(entry, sort_keys=True, separators=(",", ":"))
-            else:
-                text = str(entry or "")
-            for raw_line in text.splitlines():
-                clean = " ".join(raw_line.strip().split())
-                if not clean or clean.startswith("```"):
-                    continue
-                if clean.startswith(("- ", "* ")):
-                    clean = clean[2:].strip()
-                if not clean:
-                    continue
-                if len(clean) > 240:
-                    clean = clean[:237] + "..."
-                items.append(
-                    f"- [{row['task_id']} | comment={cid_str}] {clean} "
-                    f"-> answer: [closed / still open / regressed]"
-                )
+            flattened = _flatten_finding_entry(entry)
+            if not flattened:
+                continue
+            items.append(
+                f"- [{row['task_id']} | comment={cid_str}] {flattened} "
+                f"-> answer: [closed / still open / regressed]"
+            )
     return items
 
 
-def _build_checklist_lines(unique_producer_row, *, ambiguous: bool = False) -> list[str]:
+def _build_checklist_lines(
+    unique_producer_row, *, ambiguous: bool = False, bound: bool = False,
+) -> list[str]:
     if ambiguous:
         return [
             "(implementer reported none) — producer is ambiguous (see Provenance); "
@@ -1330,17 +1727,27 @@ def _build_checklist_lines(unique_producer_row, *, ambiguous: bool = False) -> l
         ]
     if unique_producer_row is None:
         return []
+    if not bound:
+        return [
+            "(implementer reported none) — producer provenance is UNKNOWN (see Provenance); "
+            "treat missing bound CLASS-SWEEP / RT1..RT6 evidence as a finding prompt."
+        ]
     return _extract_checklist_lines(unique_producer_row["summary"] or "")
 
 
-def _acceptance_verbatim(live: TaskRequest, lineage: _Lineage) -> str:
+def _acceptance_verbatim_raw(live: TaskRequest, lineage: _Lineage) -> str:
     for candidate in (live, lineage.nearest, lineage.root):
         if candidate is None or not isinstance(candidate.context, dict):
             continue
         raw = candidate.context.get("acceptance_verbatim")
         if isinstance(raw, str) and raw.strip():
-            return raw.strip()[:_TEXT_CAP]
+            return raw.strip()
     return ""
+
+
+def _acceptance_verbatim(live: TaskRequest, lineage: _Lineage) -> str:
+    raw = _acceptance_verbatim_raw(live, lineage)
+    return _truncate_text_explicit(raw, _ACCEPTANCE_MAX_CHARS, "acceptance_verbatim") if raw else ""
 
 
 def _request_body(queue, task, task_repo, pr_number, sha, pull, files, thread, producer, now):
@@ -1353,15 +1760,19 @@ def _request_body(queue, task, task_repo, pr_number, sha, pull, files, thread, p
         parsed = gate._project_rows(conn, live.project)
         evidence = _lineage_evidence(conn, live, parsed)
         lineage_rows = _lineage_member_rows(conn, live, parsed, evidence)
-        provenance_lines, unique_producer_row, producer_ambiguous = _build_provenance_lines(
+        provenance_lines, unique_producer_row, producer_ambiguous, producer_bound = _build_provenance_lines(
             conn, live_row, live, sha, lineage, lineage_rows)
         prior_findings_lines = _build_prior_findings_lines(conn, live, lineage_rows)
         check_list_lines = _build_checklist_lines(
-            unique_producer_row, ambiguous=producer_ambiguous)
+            unique_producer_row, ambiguous=producer_ambiguous, bound=producer_bound)
+        correction = _correction_lines_on(conn, lineage, sha)
 
-    acceptance = (lineage.root.description if lineage.root else "")[:_TEXT_CAP]
-    verbatim = _acceptance_verbatim(live, lineage)
-    correction = _correction_lines(queue, lineage, sha)
+    acceptance_full = (lineage.root.description if lineage.root else "").strip()
+    acceptance = _truncate_text_explicit(
+        acceptance_full, _ACCEPTANCE_MAX_CHARS, "root acceptance") if acceptance_full else ""
+    verbatim_full = _acceptance_verbatim_raw(live, lineage)
+    verbatim = _truncate_text_explicit(
+        verbatim_full, _ACCEPTANCE_MAX_CHARS, "acceptance_verbatim") if verbatim_full else ""
     coordinator = _coordinator_scope(task)
     issue = _issue_link(task, task_repo)
     base = pull["base"]["sha"]
@@ -1377,12 +1788,23 @@ def _request_body(queue, task, task_repo, pr_number, sha, pull, files, thread, p
     artifact = _artifact_snapshot(task, sha)
     description = (task.description or "").strip()
     explicit = None if _generic_review(task) else description
+    effective_acceptance_full = verbatim_full or acceptance_full
+    effective_acceptance_display = verbatim or acceptance
     scope = dict(sha=sha, pr_number=pr_number, repo=task_repo, base_sha=base,
                  kind=artifact["kind"], scope=artifact["scope"], issue_link=issue,
-                 root_known=bool(evidence and lineage.root and acceptance.strip()
+                 root_known=bool(evidence and lineage.root and effective_acceptance_full
                                  and lineage.root.task_id == evidence["root"]),
                  coordinator=explicit,
-                 acceptance_digest=_digest(_canonical([acceptance.strip(), correction[1:], explicit])))
+                 acceptance_digest=_digest(_canonical([
+                     effective_acceptance_display,
+                     effective_acceptance_full,
+                     acceptance,
+                     acceptance_full,
+                     verbatim,
+                     verbatim_full,
+                     correction[1:],
+                     explicit,
+                 ])))
     return _seal(dict(task_id=task.task_id, sha=sha, pr_number=pr_number, repo=task_repo,
                       kind=artifact["kind"], scope=artifact["scope"], base_sha=base,
                       thread=thread, producer=producer, project=task.project or "",
