@@ -357,12 +357,40 @@ def task_failure_rca(context):
     return context.get("failure_rca")
 
 
+CODEX_REASONING_EFFORTS = frozenset({"low", "medium", "high", "xhigh"})
+
+
+def parse_model_escalation_entry(family: str, value: object) -> tuple[str, str | None, str | None]:
+    """#1272: split one ``context.model_escalation[family]`` entry into
+    ``(bare_model, reasoning_effort, refusal)``.
+
+    Values without ``@`` keep the exact existing behaviour. Values with ``@``
+    are accepted only for ``codex`` as ``<model>@<effort>`` with a non-empty
+    bare model (no surrounding whitespace) and an allowlisted effort; any
+    other effort or malformed split fails closed with
+    ``invalid_model_escalation:effort``, and any other family fails closed
+    with ``invalid_model_escalation:effort_unsupported:<family>``.
+    """
+    if not isinstance(value, str) or not value.strip() or value != value.strip():
+        return "", None, "invalid_model_escalation:shape"
+    if "@" not in value:
+        return value, None, None
+    if family != "codex":
+        return "", None, f"invalid_model_escalation:effort_unsupported:{family}"
+    model, effort = value.split("@", 1)
+    if not model or model != model.strip() or effort not in CODEX_REASONING_EFFORTS:
+        return "", None, "invalid_model_escalation:effort"
+    return model, effort, None
+
+
 def model_escalation_refusal(context, rca):
-    """#1216: a per-task model pin is valid only as an RCA's corrective strategy.
+    """#1216 / #1272: a per-task model pin is valid only as an RCA's corrective strategy.
 
     ``model_escalation`` maps a provider family to the model that one dispatch
-    runs on. It is not a crew-wide pin, and it is not a diagnosis: without a
-    valid RCA whose ``corrective_strategy`` names that model, it is refused.
+    runs on. For ``codex``, the value may be ``<model>@<effort>`` with an
+    allowlisted reasoning effort; other families refuse ``@``. It is not a
+    crew-wide pin, and it is not a diagnosis: without a valid RCA whose
+    ``corrective_strategy`` names that full value, it is refused.
     """
     if not isinstance(context, dict) or "model_escalation" not in context:
         return None
@@ -375,6 +403,10 @@ def model_escalation_refusal(context, rca):
     for family in escalation:
         if family not in PANE_PROVIDERS:
             return f"invalid_model_escalation:provider:{family}"
+    for family, raw in escalation.items():
+        _, _, effort_refusal = parse_model_escalation_entry(family, raw)
+        if effort_refusal:
+            return effort_refusal
     if not isinstance(rca, dict) or failure_rca_refusal(rca):
         return "invalid_model_escalation:rca_required"
     strategy = rca["corrective_strategy"].lower()
@@ -963,6 +995,9 @@ def admit_superseding_root(conn, *, project, description, task_context, task_id,
         inherited = by_id[prev_root][1].get("cap_inherited_from")
         if (isinstance(inherited, dict)
                 and declared <= set(inherited.get("root_task_ids", []))):
+            reason = model_escalation_refusal(context, task_failure_rca(context))
+            if reason:
+                return deny(reason)
             return None
     rca = context.get("failure_rca")
     if rca is None:

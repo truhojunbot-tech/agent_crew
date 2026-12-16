@@ -121,6 +121,7 @@ from agent_crew.role_mapping import (
     provider_family, resolve_agent_role,
     provider_task_types, role_policy, role_policy_refusal,
 )
+from agent_crew.lineage_human_gate import parse_model_escalation_entry
 from agent_crew.risk_tier import risk_declaration as _risk_declaration
 from agent_crew.testing_policy import (
     effective_scope as _effective_scope,
@@ -373,19 +374,50 @@ def _resolve_codex_model() -> str:
     return os.getenv("AGENT_CREW_CODEX_MODEL", "").strip()
 
 
-def _task_model_escalation(ctx, agent) -> str:
-    """#1216: the model an RCA-backed escalation pins for THIS dispatch only.
+def _task_model_escalation_parts(ctx, agent) -> tuple[str, str, Optional[str]]:
+    """#1216 / #1272: resolve this dispatch's per-task escalation into
+    ``(bare_model, reasoning_effort, refusal)``.
 
-    ``context.model_escalation`` maps a provider family to a model. Admission
-    only accepts it next to an RCA whose corrective strategy names the model,
-    and successors never inherit it, so it cannot leak into the worktree's
-    later tasks the way a crew-wide pin would.
+    Fail-closed: a malformed ``model_escalation`` or non-allowlisted
+    ``model@effort`` (or ``@`` on a non-Codex family) returns a non-None
+    ``refusal`` so dispatch can never launch with a silently dropped effort
+    or leak ``@effort`` into ``_known_model`` readers.
     """
-    escalation = ctx.get("model_escalation") if isinstance(ctx, dict) else None
-    if not isinstance(escalation, dict):
-        return ""
-    model = escalation.get(provider_family(agent))
-    return model.strip() if isinstance(model, str) else ""
+    if not isinstance(ctx, dict) or "model_escalation" not in ctx:
+        return "", "", None
+    escalation = ctx["model_escalation"]
+    if not isinstance(escalation, dict) or not escalation:
+        return "", "", "invalid_model_escalation:shape"
+    for key, raw in escalation.items():
+        if (not isinstance(key, str) or not isinstance(raw, str)
+                or not raw.strip() or raw != raw.strip()):
+            return "", "", "invalid_model_escalation:shape"
+        if key not in PANE_PROVIDERS:
+            return "", "", f"invalid_model_escalation:provider:{key}"
+        _, _, entry_refusal = parse_model_escalation_entry(key, raw)
+        if entry_refusal:
+            return "", "", entry_refusal
+    family = provider_family(agent)
+    if family not in escalation:
+        return "", "", None
+    model, effort, refusal = parse_model_escalation_entry(family, escalation[family])
+    if refusal:
+        return "", "", refusal
+    return model, effort or "", None
+
+
+def _task_model_escalation(ctx, agent) -> str:
+    """#1216 / #1272: the bare model an RCA-backed escalation pins for THIS
+    dispatch only (never the ``@effort`` suffix).
+
+    ``context.model_escalation`` maps a provider family to a model (or
+    ``<model>@<effort>`` for Codex). Admission only accepts it next to an RCA
+    whose corrective strategy names the full value, and successors never
+    inherit it, so it cannot leak into the worktree's later tasks the way a
+    crew-wide pin would.
+    """
+    model, _effort, refusal = _task_model_escalation_parts(ctx, agent)
+    return "" if refusal else model
 
 
 def _resolve_claude_model(worktree: str) -> str:
@@ -5458,9 +5490,27 @@ def create_app(
             except Exception:
                 logger.exception(
                     f"dispatcher: could not read lock-wait for {task.task_id}")
-        # #202: resolve the explicit provider model once so attribution and
+        # #202 / #1272: resolve the explicit provider model (bare) and optional
+        # Codex reasoning effort once so attribution, pool/share gates, and
         # argv cannot drift. An unpinned Claude/Codex model remains unknown.
-        _known_model = _task_model_escalation(_ctx, agent) or (
+        # Fail closed before launch on any malformed/non-allowlisted escalation.
+        _escalated_model, _reasoning_effort, _escalation_refusal = (
+            _task_model_escalation_parts(_ctx, agent)
+        )
+        if _escalation_refusal:
+            logger.error(
+                "dispatcher: refusing %s before launch — %s",
+                task.task_id, _escalation_refusal,
+            )
+            _lock_stack.close()
+            _fail_if_active(
+                task.task_id, _escalation_refusal,
+                details={"launch_state": "not_launched", "provider_launched": False,
+                         "provider": agent},
+                kind=FailureKind.CONFIG_ERROR.value,
+            )
+            return
+        _known_model = _escalated_model or (
             _resolve_gemini_model() if is_gemini_family(agent) else
             _resolve_claude_model(wt) if agent == "claude" else
             _resolve_codex_model() if agent == "codex" else ""
@@ -5715,6 +5765,7 @@ def create_app(
                 _context_events_path, "task_started",
                 task_id=task.task_id, project=_project, role=role, agent=agent,
                 task_type=task.task_type, context_id=_ctx_info["context_id"],
+                **({"reasoning_effort": _reasoning_effort} if _reasoning_effort else {}),
             )
         except Exception:
             logger.exception(f"dispatcher: context event emission failed for task={task.task_id}")
@@ -6011,7 +6062,8 @@ def create_app(
                 task.task_id, channel=_DISPATCH_CHANNEL.get(agent, f"{agent}_cli"),
                 agent=agent, target=f"{agent}:pending",
                 lease_owner=f"{agent}:pending",
-                lease_seconds=timeout_secs, raise_on_locked=True, raise_on_error=True)
+                lease_seconds=timeout_secs, raise_on_locked=True, raise_on_error=True,
+                **({"reasoning_effort": _reasoning_effort} if _reasoning_effort else {}))
         except AdmissionRefused as exc:
             logger.warning("dispatcher: dispatch refused for %s — %s", task.task_id, exc)
             _release_dispatch_slot(task.task_id, _slot)
@@ -6573,6 +6625,8 @@ def create_app(
             cmd += ["--dangerously-bypass-approvals-and-sandbox", "--json"]
             if _known_model:
                 cmd += ["--model", _known_model]  # #1216 per-task escalation / pin
+            if _reasoning_effort:
+                cmd += ["-c", f"model_reasoning_effort={_reasoning_effort}"]  # #1272
             cmd.append("-")
 
         logger.info(f"dispatcher: {agent} task={task.task_id} role={role} wt={wt} timeout={timeout_secs}s")

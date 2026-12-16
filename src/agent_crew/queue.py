@@ -3492,6 +3492,13 @@ class TaskQueue:
         context = dict(self._enqueue_context(task) if context is None else context)
         from agent_crew.union_tests import validate as validate_constituents
         validate_constituents(self, task, context)
+        if task.task_type != "implement" and "model_escalation" in context:
+            from agent_crew.lineage_human_gate import (
+                LineageHumanGateError, model_escalation_refusal, task_failure_rca)
+            escalation_refusal = model_escalation_refusal(
+                context, task_failure_rca(context))
+            if escalation_refusal:
+                raise LineageHumanGateError(task.task_id, escalation_refusal)
         missing_root_risk = (_is_root_task(
                                  task, context,
                                  successor_provenance=_successor_provenance)
@@ -8074,7 +8081,8 @@ class TaskQueue:
                         ts: Optional[float] = None,
                         raise_on_locked: bool = False,
                         raise_on_error: bool = False,
-                        context_patch: Optional[dict] = None) -> Optional[str]:
+                        context_patch: Optional[dict] = None,
+                        reasoning_effort: Optional[str] = None) -> Optional[str]:
         """Record that a claimed task was handed to a worker — the P2 DISPATCH point.
 
         ``channel`` uses D6's vocabulary: ``tmux_pane``, ``claude_p``,
@@ -8200,7 +8208,8 @@ class TaskQueue:
                     self._append_exec_event_on(
                         conn, task_id, "dispatched", at, channel=channel, agent=agent,
                         target=target, attempt=attempt, lease_owner=lease_owner,
-                        lease_expires_at=expires)
+                        lease_expires_at=expires,
+                        reasoning_effort=reasoning_effort or None)
                 conn.commit()
                 return nonce
             except Exception:
