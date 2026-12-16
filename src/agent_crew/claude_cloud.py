@@ -50,6 +50,7 @@ from typing import Callable, List, Optional
 
 from agent_crew import github as _github
 from agent_crew.failure_kind import FailureKind
+from agent_crew.lineage_human_gate import LineageHumanGateError
 from agent_crew.protocol import TaskRequest, TaskResult
 from agent_crew.role_mapping import provider_family
 from agent_crew.queue import (AdmissionRefused, TaskAlreadyExistsError, TaskQueue,
@@ -1401,6 +1402,10 @@ def dispatch_cloud_for_role(
     except AdmissionRefused as exc:
         logger.warning("claude_cloud: dispatch refused for %s — %s", task.task_id, exc)
         return CloudDispatchOutcome(False, task_id=task.task_id, skipped_reason="admission_refused")
+    except LineageHumanGateError as exc:
+        logger.warning("claude_cloud: dispatch refused for %s — %s", task.task_id, exc.reason)
+        return _fail_closed_dispatch(queue, task, task_type, exc.reason,
+                                     failure_kind=FailureKind.CONFIG_ERROR.value)
     except Exception as exc:
         logger.exception("claude_cloud: dispatch record failed for %s", task.task_id)
         if is_sqlite_locked_error(exc):

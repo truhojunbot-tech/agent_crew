@@ -8118,10 +8118,31 @@ class TaskQueue:
                 # context and dispatched event that authorize provider handoff.
                 conn.execute("BEGIN IMMEDIATE")
                 dispatch_row = conn.execute(
-                    "SELECT status FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+                    "SELECT status, context FROM tasks WHERE task_id=?", (task_id,)).fetchone()
                 if dispatch_row is None or dispatch_row["status"] in TERMINAL_TASK_STATUSES:
                     conn.rollback()
                     return None
+                raw_ctx = dispatch_row["context"]
+                try:
+                    dispatch_ctx = json.loads(raw_ctx) if raw_ctx else {}
+                except (TypeError, ValueError):
+                    dispatch_ctx = {}
+                if not isinstance(dispatch_ctx, dict):
+                    dispatch_ctx = {}
+                effective_effort = reasoning_effort or None
+                if "model_escalation" in dispatch_ctx or reasoning_effort is not None:
+                    from agent_crew.lineage_human_gate import (
+                        LineageHumanGateError, resolve_dispatch_model_escalation,
+                    )
+                    _, resolved_effort, esc_refusal = resolve_dispatch_model_escalation(
+                        dispatch_ctx,
+                        agent=agent,
+                        channel=channel,
+                        requested_effort=reasoning_effort,
+                    )
+                    if esc_refusal:
+                        raise LineageHumanGateError(task_id, esc_refusal)
+                    effective_effort = resolved_effort or None
                 receipt_id, receipt = self._cea_receipt_for_task_on(conn, task_id)
                 if receipt is None:
                     # A pre-2c row: there is no receipt, so DISPATCH cannot be asked
@@ -8209,7 +8230,7 @@ class TaskQueue:
                         conn, task_id, "dispatched", at, channel=channel, agent=agent,
                         target=target, attempt=attempt, lease_owner=lease_owner,
                         lease_expires_at=expires,
-                        reasoning_effort=reasoning_effort or None)
+                        reasoning_effort=effective_effort)
                 conn.commit()
                 return nonce
             except Exception:
@@ -8221,11 +8242,12 @@ class TaskQueue:
             finally:
                 conn.close()
 
+        from agent_crew.lineage_human_gate import LineageHumanGateError
         try:
             if raise_on_locked or raise_on_error:
                 return _dispatch_once()
             return retry_on_sqlite_lock(_dispatch_once)
-        except AdmissionRefused:
+        except (AdmissionRefused, LineageHumanGateError):
             raise
         except sqlite3.OperationalError as exc:
             logger.exception("exec-state: dispatch record failed task_id=%s", task_id)

@@ -287,3 +287,60 @@ def test_mcp_pull_refuses_anonymous_implement_without_claiming(tmp_path, kwargs)
     assert "role_policy" in payload["dispatch_refused"]
     assert "description" not in payload and "dispatch_nonce" not in payload
     assert queue.get_task_status("impl-pull-889") == "pending"
+
+
+def test_http_pull_holds_codex_effort_and_refuses_corrupted_escalation(tmp_path, monkeypatch):
+    """#1272: named Codex HTTP pull holds valid @effort and fails corrupted rows before dispatch."""
+    import sqlite3 as _sqlite3
+
+    monkeypatch.setenv("AGENT_CREW_DELIVERY", "push")
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    db = str(tmp_path / "tasks.db")
+    rca = {
+        "category": "IMPLEMENTATION",
+        "observed": "obs", "expected": "exp", "root_cause": "rc",
+        "corrective_strategy": "Escalate codex to gpt-x@high.",
+        "evidence_ref": "c1", "acceptance": "ok",
+    }
+    with TestClient(_app(tmp_path)) as client:
+        q = TaskQueue(db)
+        q.enqueue(TaskRequest(
+            task_id="impl-effort-http", task_type="implement", description="impl",
+            branch="agent/1272", project="demo",
+            context={"risk_tier": 1, "repo": "o/r", "issue": 1272,
+                     "failure_rca": rca, "model_escalation": {"codex": "gpt-x@high"}},
+        ))
+        resp = client.get(
+            "/tasks/next", params={"agent": "codex", "role": "implementer"},
+            headers={"X-Agent-Crew-Project": "demo"},
+        )
+        assert resp.status_code == 409, resp.text
+        assert resp.json()["detail"]["error"] == "invalid_model_escalation:effort_unsupported_channel:api"
+        assert q.get_task_status("impl-effort-http") == "needs_human"
+
+        q.enqueue(TaskRequest(
+            task_id="impl-ultra-http", task_type="implement", description="impl",
+            branch="agent/1272", project="demo",
+        ))
+        with _sqlite3.connect(db) as conn:
+            ctx = json.loads(conn.execute(
+                "SELECT context FROM tasks WHERE task_id=?", ("impl-ultra-http",)
+            ).fetchone()[0] or "{}")
+            ctx["model_escalation"] = {"codex": "gpt-x@ultra"}
+            conn.execute(
+                "UPDATE tasks SET context=? WHERE task_id=?",
+                (json.dumps(ctx), "impl-ultra-http"),
+            )
+            conn.commit()
+        resp2 = client.get(
+            "/tasks/next", params={"agent": "codex", "role": "implementer"},
+            headers={"X-Agent-Crew-Project": "demo"},
+        )
+        assert resp2.status_code == 409, resp2.text
+        assert resp2.json()["detail"]["error"] == "invalid_model_escalation:effort"
+        assert q.get_task_status("impl-ultra-http") == "failed"
+
+        with _sqlite3.connect(db) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM dispatch_nonces").fetchone()[0] == 0
+        for tid in ("impl-effort-http", "impl-ultra-http"):
+            assert [e for e in q.get_exec_state(tid)["events"] if e["event"] == "dispatched"] == []

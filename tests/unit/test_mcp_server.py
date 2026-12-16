@@ -330,3 +330,51 @@ class TestAuxTools:
         # Cancelling again must not raise.
         ack2 = _call_tool(mcp, "cancel_task", task_id="t-cancel")
         assert ack2["acknowledged"] is True
+
+    def test_get_next_task_refuses_codex_effort_and_corrupted_escalation(self, tmp_db, monkeypatch):
+        """#1272: MCP pull cannot apply Codex -c reasoning effort and refuses corrupted rows."""
+        import json as _json
+        import sqlite3 as _sqlite3
+
+        monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+        q = TaskQueue(tmp_db)
+        rca = {
+            "category": "IMPLEMENTATION",
+            "observed": "obs", "expected": "exp", "root_cause": "rc",
+            "corrective_strategy": "Escalate codex to gpt-x@high.",
+            "evidence_ref": "c1", "acceptance": "ok",
+        }
+        q.enqueue(TaskRequest(
+            task_id="t-mcp-high", task_type="implement", description="work",
+            branch="agent/1272", project="p",
+            context={"risk_tier": 1, "repo": "o/r", "issue": 1272,
+                     "failure_rca": rca, "model_escalation": {"codex": "gpt-x@high"}},
+        ))
+        mcp = build_mcp_server(tmp_db)
+        out_high = _call_tool(mcp, "get_next_task", agent="codex", role="implementer")
+        assert out_high["dispatch_refused"] == "invalid_model_escalation:effort_unsupported_channel:api"
+        assert out_high["recovered"] is True
+        assert "dispatch_nonce" not in out_high and "description" not in out_high
+        assert q.get_task_status("t-mcp-high") == "needs_human"
+
+        q.enqueue(_make_task("t-mcp-ultra"))
+        with _sqlite3.connect(tmp_db) as conn:
+            ctx = _json.loads(conn.execute(
+                "SELECT context FROM tasks WHERE task_id=?", ("t-mcp-ultra",)
+            ).fetchone()[0] or "{}")
+            ctx["model_escalation"] = {"codex": "gpt-x@ultra"}
+            conn.execute(
+                "UPDATE tasks SET context=? WHERE task_id=?",
+                (_json.dumps(ctx), "t-mcp-ultra"),
+            )
+            conn.commit()
+        out_ultra = _call_tool(mcp, "get_next_task", agent="codex", role="implementer")
+        assert out_ultra["dispatch_refused"] == "invalid_model_escalation:effort"
+        assert out_ultra["recovered"] is True
+        assert "dispatch_nonce" not in out_ultra and "description" not in out_ultra
+        assert q.get_task_status("t-mcp-ultra") == "failed"
+
+        with _sqlite3.connect(tmp_db) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM dispatch_nonces").fetchone()[0] == 0
+        for tid in ("t-mcp-high", "t-mcp-ultra"):
+            assert [e for e in q.get_exec_state(tid)["events"] if e["event"] == "dispatched"] == []

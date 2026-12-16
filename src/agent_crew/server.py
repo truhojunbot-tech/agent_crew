@@ -121,7 +121,12 @@ from agent_crew.role_mapping import (
     provider_family, resolve_agent_role,
     provider_task_types, role_policy, role_policy_refusal,
 )
-from agent_crew.lineage_human_gate import parse_model_escalation_entry
+from agent_crew.lineage_human_gate import (
+    LineageHumanGateError,
+    is_model_escalation_hold_refusal,
+    parse_model_escalation_entry,
+    resolve_dispatch_model_escalation,
+)
 from agent_crew.risk_tier import risk_declaration as _risk_declaration
 from agent_crew.testing_policy import (
     effective_scope as _effective_scope,
@@ -374,6 +379,18 @@ def _resolve_codex_model() -> str:
     return os.getenv("AGENT_CREW_CODEX_MODEL", "").strip()
 
 
+def _has_codex_effort_escalation(ctx) -> bool:
+    """True when ``ctx.model_escalation.codex`` carries an ``@effort`` suffix."""
+    if not isinstance(ctx, dict):
+        return False
+    escalation = ctx.get("model_escalation")
+    return (
+        isinstance(escalation, dict)
+        and isinstance(escalation.get("codex"), str)
+        and "@" in escalation["codex"]
+    )
+
+
 def _task_model_escalation_parts(ctx, agent) -> tuple[str, str, Optional[str]]:
     """#1216 / #1272: resolve this dispatch's per-task escalation into
     ``(bare_model, reasoning_effort, refusal)``.
@@ -383,27 +400,9 @@ def _task_model_escalation_parts(ctx, agent) -> tuple[str, str, Optional[str]]:
     ``refusal`` so dispatch can never launch with a silently dropped effort
     or leak ``@effort`` into ``_known_model`` readers.
     """
-    if not isinstance(ctx, dict) or "model_escalation" not in ctx:
-        return "", "", None
-    escalation = ctx["model_escalation"]
-    if not isinstance(escalation, dict) or not escalation:
-        return "", "", "invalid_model_escalation:shape"
-    for key, raw in escalation.items():
-        if (not isinstance(key, str) or not isinstance(raw, str)
-                or not raw.strip() or raw != raw.strip()):
-            return "", "", "invalid_model_escalation:shape"
-        if key not in PANE_PROVIDERS:
-            return "", "", f"invalid_model_escalation:provider:{key}"
-        _, _, entry_refusal = parse_model_escalation_entry(key, raw)
-        if entry_refusal:
-            return "", "", entry_refusal
-    family = provider_family(agent)
-    if family not in escalation:
-        return "", "", None
-    model, effort, refusal = parse_model_escalation_entry(family, escalation[family])
-    if refusal:
-        return "", "", refusal
-    return model, effort or "", None
+    return resolve_dispatch_model_escalation(
+        ctx, agent=agent, channel=None, require_rca=False
+    )
 
 
 def _task_model_escalation(ctx, agent) -> str:
@@ -5040,6 +5039,15 @@ def create_app(
         except AdmissionRefused as exc:
             logger.warning("script test: dispatch refused for %s — %s", task.task_id, exc)
             return
+        except LineageHumanGateError as exc:
+            logger.error("script test: dispatch refused for %s — %s", task.task_id, exc.reason)
+            _fail_if_active(
+                task.task_id, exc.reason,
+                details={"launch_state": "not_launched", "provider_launched": False,
+                         "provider": _script_tester.SCRIPT_TESTER},
+                kind=FailureKind.CONFIG_ERROR.value,
+            )
+            return
         except Exception as exc:
             logger.exception("script test: dispatch record failed for %s", task.task_id)
             if is_sqlite_locked_error(exc):
@@ -5323,6 +5331,10 @@ def create_app(
                         break
             if wt_override:
                 agent = _override
+            elif provider_family(_override) == "codex" and _has_codex_effort_escalation(_ctx):
+                # #1272: never silently drop an explicit Codex override with an
+                # @effort suffix onto another provider when Codex's worktree is absent.
+                return _override, None
         wt = wt_override or worktree_map.get(role)
         return agent, wt
 
@@ -5381,6 +5393,11 @@ def create_app(
         agent, wt = _resolve_dispatch_target(task, role)
         if dispatch_agent is not None:
             agent = dispatch_agent
+            if not dispatch_worktree and not wt:
+                wt = (_DISPATCH_DISCUSS_WORKTREES.get(agent)
+                      or _agent_worktree(worktree_map, agent, role,
+                                         role_to_agent=_DISPATCH_ROLE_TO_AGENT)
+                      or worktree_map.get(role))
         if dispatch_worktree:
             wt = dispatch_worktree
         if _refuse_gemini_outside_athena(task, agent):
@@ -5395,6 +5412,35 @@ def create_app(
                 with _script_test_lock:
                     _run_script_test_task(task)
             await asyncio.to_thread(_locked_script_test)
+            return
+        # #202 / #1272: resolve the actual provider/channel and per-task
+        # escalation once, before cooldown, worktree, attribution, or nonce.
+        _dispatch_channel = (
+            _DISPATCH_CHANNEL.get(agent)
+            or _DISPATCH_CHANNEL.get(provider_family(agent))
+            or f"{agent}_cli"
+        )
+        _escalated_model, _reasoning_effort, _escalation_refusal = (
+            resolve_dispatch_model_escalation(
+                _ctx, agent=agent, channel=_dispatch_channel,
+            )
+        )
+        if _escalation_refusal:
+            _esc_status = (
+                "needs_human" if is_model_escalation_hold_refusal(_escalation_refusal)
+                else "failed"
+            )
+            logger.error(
+                "dispatcher: refusing %s before launch — %s",
+                task.task_id, _escalation_refusal,
+            )
+            _fail_if_active(
+                task.task_id, _escalation_refusal,
+                status=_esc_status,
+                details={"launch_state": "not_launched", "provider_launched": False,
+                         "provider": agent},
+                kind=FailureKind.CONFIG_ERROR.value,
+            )
             return
         if _honor_provider_cooldown(task, agent):
             return
@@ -5411,6 +5457,20 @@ def create_app(
                 )
         logger.debug(f"dispatcher: _dispatch_task enter role={role!r} worktree_map_keys={list(worktree_map.keys())} task={task.task_id} agent={agent}")
         if not wt:
+            if _reasoning_effort and provider_family(agent) == "codex":
+                _absent_reason = "invalid_model_escalation:effort_worktree_absent"
+                logger.error(
+                    "dispatcher: holding %s before launch — %s (agent=%s)",
+                    task.task_id, _absent_reason, agent,
+                )
+                _fail_if_active(
+                    task.task_id, _absent_reason,
+                    status="needs_human",
+                    details={"launch_state": "not_launched", "provider_launched": False,
+                             "provider": agent, "requested_effort": _reasoning_effort},
+                    kind=FailureKind.CONFIG_ERROR.value,
+                )
+                return
             logger.error(f"dispatcher: no worktree for role={role!r} worktree_map={worktree_map!r} task={task.task_id}")
             _fail_if_active(task.task_id, "no_worktree")
             return
@@ -5490,26 +5550,9 @@ def create_app(
             except Exception:
                 logger.exception(
                     f"dispatcher: could not read lock-wait for {task.task_id}")
-        # #202 / #1272: resolve the explicit provider model (bare) and optional
-        # Codex reasoning effort once so attribution, pool/share gates, and
-        # argv cannot drift. An unpinned Claude/Codex model remains unknown.
-        # Fail closed before launch on any malformed/non-allowlisted escalation.
-        _escalated_model, _reasoning_effort, _escalation_refusal = (
-            _task_model_escalation_parts(_ctx, agent)
-        )
-        if _escalation_refusal:
-            logger.error(
-                "dispatcher: refusing %s before launch — %s",
-                task.task_id, _escalation_refusal,
-            )
-            _lock_stack.close()
-            _fail_if_active(
-                task.task_id, _escalation_refusal,
-                details={"launch_state": "not_launched", "provider_launched": False,
-                         "provider": agent},
-                kind=FailureKind.CONFIG_ERROR.value,
-            )
-            return
+        # #202 / #1272: _escalated_model (bare) and _reasoning_effort were
+        # resolved once above so attribution, pool/share gates, and argv cannot
+        # drift. An unpinned Claude/Codex model remains unknown.
         _known_model = _escalated_model or (
             _resolve_gemini_model() if is_gemini_family(agent) else
             _resolve_claude_model(wt) if agent == "claude" else
@@ -6059,7 +6102,7 @@ def create_app(
         _slot = _reserve_dispatch_slot(task.task_id)
         try:
             _dispatch_nonce = await _retry_locked_dispatch_write(q().record_dispatch,
-                task.task_id, channel=_DISPATCH_CHANNEL.get(agent, f"{agent}_cli"),
+                task.task_id, channel=_dispatch_channel,
                 agent=agent, target=f"{agent}:pending",
                 lease_owner=f"{agent}:pending",
                 lease_seconds=timeout_secs, raise_on_locked=True, raise_on_error=True,
@@ -6068,6 +6111,22 @@ def create_app(
             logger.warning("dispatcher: dispatch refused for %s — %s", task.task_id, exc)
             _release_dispatch_slot(task.task_id, _slot)
             _lock_stack.close()
+            return
+        except LineageHumanGateError as exc:
+            logger.error("dispatcher: dispatch refused for %s — %s", task.task_id, exc.reason)
+            _release_dispatch_slot(task.task_id, _slot)
+            _lock_stack.close()
+            _esc_status = (
+                "needs_human" if is_model_escalation_hold_refusal(exc.reason)
+                else "failed"
+            )
+            _fail_if_active(
+                task.task_id, exc.reason,
+                status=_esc_status,
+                details={"launch_state": "not_launched", "provider_launched": False,
+                         "provider": agent},
+                kind=FailureKind.CONFIG_ERROR.value,
+            )
             return
         except sqlite3.Error as exc:
             logger.exception("dispatcher: record_dispatch failed for %s", task.task_id)
@@ -9059,6 +9118,45 @@ def create_app(
         if _refuse_role_policy(task, agent):
             raise HTTPException(status_code=409, detail=role_policy_refusal(
                 TASK_TYPE_TO_ROLE.get(task.task_type), agent, _server_identity()["project"]))
+
+        def _refuse_http_pull_escalation(reason: str) -> None:
+            _esc_status = (
+                "needs_human" if is_model_escalation_hold_refusal(reason)
+                else "failed"
+            )
+            _recovered = False
+            try:
+                _recovered = bool(_fail_if_active(
+                    task.task_id, reason,
+                    status=_esc_status,
+                    details={
+                        "launch_state": "not_launched",
+                        "provider_launched": False,
+                        "delivery": "http_poll",
+                        "provider": agent or "",
+                    },
+                    kind=FailureKind.CONFIG_ERROR.value,
+                ))
+            except Exception:
+                logger.exception("GET /tasks/next: escalation refusal recovery failed for %s", task.task_id)
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error": reason,
+                    "task_id": task.task_id,
+                    "recovered": _recovered,
+                    "launch_state": "not_launched",
+                },
+            )
+
+        # #1272: validate model_escalation and effort channel support before
+        # nonce mint / dispatch state so HTTP pull never silently drops effort
+        # or dispatches a malformed/corrupted row.
+        _, _, _pull_esc_refusal = resolve_dispatch_model_escalation(
+            task.context, agent=agent or None, channel="api",
+        )
+        if _pull_esc_refusal:
+            _refuse_http_pull_escalation(_pull_esc_refusal)
         try:
             nonce = retry_on_sqlite_lock(
                 q().record_dispatch,
@@ -9072,6 +9170,8 @@ def create_app(
             # The claim already committed; the dispatch did not. Say so rather
             # than hand out a task the gate refused.
             raise HTTPException(status_code=409, detail=str(exc))
+        except LineageHumanGateError as exc:
+            _refuse_http_pull_escalation(exc.reason)
         except Exception as exc:
             # #1179: fail closed on HTTP pull — never hand out a claimed task
             # when record_dispatch failed. Perform bounded recovery of the
