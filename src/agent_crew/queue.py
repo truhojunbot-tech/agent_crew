@@ -364,6 +364,46 @@ _CEA_SYSTEM_SUCCESSOR_PROVENANCE = object()
 _CEA_LINEAGE_MAX_DEPTH = 16
 
 
+def successor_priority(queue: "TaskQueue", parent: TaskRequest) -> int:
+    """Follow stored parent edges. A root hint alone cannot establish ancestry."""
+    current = parent
+    seen = {parent.task_id}
+    for depth in range(_CEA_LINEAGE_MAX_DEPTH + 1):
+        ctx = current.context
+        previous = ctx.get("prev_task_id")
+        if previous in (None, ""):
+            # Older system retries and fallbacks can have only a lifecycle edge.
+            previous = next((ctx[k] for k in _CEA_LINEAGE_PARENT_KEYS
+                             if ctx.get(k) not in (None, "")), "")
+        if previous == "":
+            if ctx.get("lineage_root_task_id") in (None, "", current.task_id):
+                return min(parent.priority, current.priority)
+            reason = "unverified_root"
+            break
+        if not isinstance(previous, str) or not previous.strip():
+            reason = "malformed_parent_link"
+            break
+        if previous in seen:
+            reason = "ancestor_cycle"
+            break
+        if depth == _CEA_LINEAGE_MAX_DEPTH:
+            reason = "ancestor_depth_limit"
+            break
+        seen.add(previous)
+        try:
+            current = queue.get_task(previous)
+        except (ValueError, TypeError):  # MalformedStoredRow and invalid stored fields
+            reason = "malformed_ancestor"
+            break
+        if current is None:
+            reason = "missing_ancestor"
+            break
+
+    logger.warning("successor_priority_fallback parent=%s reason=%s priority=%s",
+                   parent.task_id, reason, parent.priority)
+    return parent.priority
+
+
 def _cea_lineage_parent_from_ctx(ctx: dict) -> str:
     """The parent this task *declares*, from lineage keys the system writes.
 
@@ -4013,7 +4053,7 @@ class TaskQueue:
                 successor = TaskRequest(
                     task_id=successor_id, task_type=task.task_type,
                     description=task.description, branch=task.branch,
-                    priority=task.priority, context=successor_context,
+                    priority=successor_priority(self, task), context=successor_context,
                     project=task.project, pr_number=task.pr_number)
                 approved: bool | None = None
                 enqueued = False
@@ -8764,7 +8804,7 @@ class TaskQueue:
 
     def park_pool_hold(self, task_id: str, *, reason: str, rule: str = "hold",
                        code: str = "POOL_HOLD", pool: str = "claude",
-                       now: Optional[float] = None) -> bool:
+                       now: Optional[float] = None, pending_only: bool = False) -> bool:
         """Park a Claude implement/fix row as ``waiting_pool`` under a Quota
         pool hold or an UNKNOWN signal (#1033). Not needs_human, not failed:
         the row resumes on its own on a fresh valid open. A claimed row is returned through the
@@ -8777,6 +8817,9 @@ class TaskQueue:
             row = conn.execute("SELECT status FROM tasks WHERE task_id=?",
                                (task_id,)).fetchone()
             if row is None or row["status"] not in ("pending", "in_progress"):
+                conn.rollback()
+                return False
+            if pending_only and row["status"] != "pending":
                 conn.rollback()
                 return False
             if row["status"] == "in_progress":
@@ -8801,7 +8844,7 @@ class TaskQueue:
             conn.close()
 
     def resume_pool_hold(self, task_id: str, *, rule: str, reason: str = "",
-                         now: Optional[float] = None) -> bool:
+                         now: Optional[float] = None, expected_code: str = "") -> bool:
         """Return one ``waiting_pool`` row to pending, exactly once (#1033).
         The status predicate is the claim; STOP keeps the row parked."""
         now = time.time() if now is None else now
@@ -8811,6 +8854,15 @@ class TaskQueue:
             if self._stop_active_in_txn(conn):
                 conn.rollback()
                 return False
+            if expected_code:
+                # A different hold may have replaced the one seen by the sweep.
+                latest = conn.execute(
+                    "SELECT json_extract(fields, '$.code') FROM task_exec_events "
+                    "WHERE task_id=? AND event='pool_hold_parked' "
+                    "ORDER BY event_id DESC LIMIT 1", (task_id,)).fetchone()
+                if latest is None or latest[0] != expected_code:
+                    conn.rollback()
+                    return False
             cur = conn.execute(
                 "UPDATE tasks SET status='pending', claim_source='' "
                 "WHERE task_id=? AND status='waiting_pool'", (task_id,))
@@ -8826,6 +8878,25 @@ class TaskQueue:
             raise
         finally:
             conn.close()
+
+    def review_cap_rows(self, code: str) -> List[TaskRequest]:
+        """Rank open and cap-parked reviews together, never including other holds."""
+        conn = self._connect()
+        try:
+            cursor = conn.execute(
+                "SELECT t.rowid AS seq, t.* FROM tasks t WHERE t.task_type='review' "
+                "AND t.quarantine_field='' AND t.status IN ('pending','in_progress','waiting_pool') "
+                "AND (t.status!='waiting_pool' OR ("
+                "SELECT json_extract(e.fields, '$.code') FROM task_exec_events e "
+                "WHERE e.task_id=t.task_id AND e.event='pool_hold_parked' "
+                "ORDER BY e.event_id DESC LIMIT 1) = ?)", (code,))
+            # As in list_task_views, avoid spooling full task payloads in SQLite.
+            ranked = [(r["priority"], r["created_at"], r["seq"], self._task_from_row(r))
+                      for r in cursor]
+        finally:
+            conn.close()
+        ranked.sort(key=lambda item: item[:3])
+        return [item[3] for item in ranked]
 
     def waiting_pool_rows_by_park_code(self, code: str) -> List[TaskRequest]:
         """``waiting_pool`` rows whose latest ``pool_hold_parked`` event carries
@@ -10992,6 +11063,7 @@ class TaskQueue:
         from agent_crew.cea.engine import AuthorizationEngine
         from agent_crew.pipeline import fix_task_id
 
+        priority = successor_priority(self, review_task)
         now = time.time()
         conn = self._connect()
         try:
@@ -11010,6 +11082,7 @@ class TaskQueue:
             proposed = TaskRequest(
                 task_id=fix_task_id(review_task.task_id, fix_round),
                 task_type="implement", description="Canary cap held fix",
+                priority=priority,
                 branch=review_task.branch, context=context,
                 project=review_task.project or self.declared_project or "",
             )
