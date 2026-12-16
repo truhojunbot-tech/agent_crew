@@ -30,7 +30,7 @@ import time
 
 import pytest
 
-from agent_crew import github
+from agent_crew import github, lineage_human_gate as gate
 from agent_crew.lineage_human_gate import LEGACY_LINEAGE_END_CUTOFF
 from agent_crew.protocol import TaskRequest, TaskResult
 from agent_crew.queue import TaskQueue
@@ -609,8 +609,7 @@ def test_f2_superseding_root_reversed_completion_order_refuses(q, monkeypatch):
     denied(q, _new_root('super-earlier-result-refused'), 'UNKNOWN_LINEAGE:work_intent_unresolved')
 
 
-def test_f2_superseding_root_older_failed_newer_merged_after_approve_is_landed(q, monkeypatch):
-    """Valid superseding control: failed PR 1298 superseded by PR 1299 pinned approve & merge."""
+def _approved_successor(q):
     q.enqueue(_athena_task('old-root', pr_number=1298))
     _complete(q, 'old-root', pr_number=1298)
     q.enqueue(_athena_task('old-rev', 'review', prev_task_id='old-root',
@@ -624,6 +623,78 @@ def test_f2_superseding_root_older_failed_newer_merged_after_approve_is_landed(q
     _complete(q, 'super-approve', pr_number=1299, verdict='approve')
     assert q.get_task('super-root').context['cap_inherited_from']['root_task_ids'] == ['old-root']
 
+    with q._connect() as conn:
+        for tid, at in [('old-root', 20), ('old-rev', 30), ('super-root', 32), ('super-approve', 40)]:
+            conn.execute("UPDATE tasks SET result_posted_at=?, status_changed_at=? WHERE task_id=?",
+                         (at, at, tid))
+
+
+@pytest.mark.parametrize('merged_at', [35, 40, 50])
+def test_successor_merge_must_follow_approval(q, monkeypatch, merged_at):
+    _approved_successor(q)
+    calls = _mock_pr_metadata(monkeypatch, {(ATHENA_REPO, 1299): _merged(HEAD_B, merged_at)})
+    if merged_at > 40:
+        assert q.enqueue(_new_root('after-approval')) == 'after-approval'
+    else:
+        denied(q, _new_root('too-early'), 'UNKNOWN_LINEAGE:work_intent_unresolved')
+    assert calls == [(ATHENA_REPO, 1299)]
+
+
+def _landed_index(q):
+    with q._connect() as conn:
+        parsed = gate._project_rows(conn, 'agent_crew')
+    return gate._build_landed_index({r['task_id']: (r, c) for r, c, *_ in parsed}, parsed)
+
+
+@pytest.mark.parametrize('prs,valid', [
+    ([1298], True), ([], True), ([999], False), ([1298, 999], False), ([1299], False),
+])
+def test_successor_requires_each_declared_predecessor_pr(q, monkeypatch, prs, valid):
+    _approved_successor(q)
+    ctx = q.get_task('super-root').context
+    ctx['cap_inherited_from']['pr_numbers'] = prs
+    with q._connect() as conn:
+        conn.execute("UPDATE tasks SET context=? WHERE task_id='super-root'", (json.dumps(ctx),))
+    calls = _mock_pr_metadata(monkeypatch, {(ATHENA_REPO, 1299): _merged(HEAD_B, 50)})
+    if valid:
+        assert q.enqueue(_new_root('valid-pr')) == 'valid-pr'
+        assert calls == [(ATHENA_REPO, 1299)]
+    else:
+        assert {'old-root', 'super-root'} <= _landed_index(q)[3]
+        denied(q, _new_root('invalid-pr'), 'UNKNOWN_LINEAGE:work_intent_unresolved')
+        assert not calls
+
+
+@pytest.mark.parametrize('claim,valid', [
+    ({'repo': ATHENA_REPO}, False),
+    ({'repo': ATHENA_REPO, 'prev_task_id': 'missing'}, False),
+    ({'repo': ATHENA_REPO, 'pr_number': 999}, False),
+    ({'repo': 'other/repo'}, True),
+])
+def test_predecessor_pr_ownership_is_unique_within_repo(q, claim, valid):
+    _approved_successor(q)
+    ctx = q.get_task('super-root').context
+    # Even two explicitly named roots cannot resolve an ambiguous PR.
+    if claim == {'repo': ATHENA_REPO}:
+        ctx['cap_inherited_from']['root_task_ids'].append('other')
+    with q._connect() as conn:
+        conn.execute("UPDATE tasks SET context=? WHERE task_id='super-root'", (json.dumps(ctx),))
+        conn.execute(
+            "INSERT INTO tasks (task_id, task_type, description, branch, priority, context, "
+            "status, created_at, project, pr_number, receipt_id) VALUES "
+            "('other', 'implement', 'd', 'b', 3, ?, 'completed', 1, 'agent_crew', 1298, 'r-other')",
+            (json.dumps(claim),))
+    _, candidates, successors, tainted, _ = _landed_index(q)
+    if valid:
+        assert successors['old-root'] == {'super-root'}
+        assert 'super-root' in candidates
+    else:
+        assert {'old-root', 'super-root'} <= tainted
+
+
+def test_f2_superseding_root_older_failed_newer_merged_after_approve_is_landed(q, monkeypatch):
+    """Valid superseding control: failed PR 1298 superseded by PR 1299 pinned approve & merge."""
+    _approved_successor(q)
     _mock_pr_metadata(monkeypatch, {
         (ATHENA_REPO, 1298): _closed(HEAD_A),
         (ATHENA_REPO, 1299): _open(HEAD_B),
@@ -663,6 +734,7 @@ def test_f2_unresolved_member_or_contradictory_supersession_binding_fails_closed
                 'prev_task_id': 'l1-root', 'retry_of': 'missing-ancestor',
             }), time.time()),
         )
+    assert 'l1-root' in _landed_index(q)[3]
     denied(q, _new_root('broken-member-refused'), 'UNKNOWN_LINEAGE:work_intent_unresolved')
     with q._connect() as conn:
         conn.execute("DELETE FROM tasks WHERE task_id='l1-broken-child'")
@@ -764,9 +836,18 @@ def test_cross_repo_same_issue_number_stays_isolated(q, monkeypatch):
 # ── Lock safety: no network / gh call inside BEGIN IMMEDIATE ──────────────────
 
 
-def test_pr_metadata_lookup_runs_outside_write_lock_even_on_locked_reread(q, trace, monkeypatch):
+@pytest.mark.parametrize('broken', [None, {}, {'repo': ATHENA_REPO, 'issue': 888, 'prev_task_id': 'missing'}])
+def test_pr_metadata_lookup_runs_outside_write_lock_even_on_locked_reread(q, trace, monkeypatch, broken):
     """github.pr_landing_metadata is never called while a SQLite write lock is held."""
     _live_lineage(q, approve=True, rounds=2, approved_sha=HEAD_A)
+    if broken is not None:
+        with q._connect() as conn:
+            conn.execute(
+                "INSERT INTO tasks (task_id, task_type, description, branch, priority, context, "
+                "status, created_at, project, receipt_id) VALUES "
+                "('unrelated', 'implement', 'd', 'b', 3, ?, 'completed', 1, 'agent_crew', 'r-other')",
+                (json.dumps(broken),))
+        assert 'l1-root' in _landed_index(q)[1]
     observed = []
 
     def guarded_pr_metadata(pr_number, repo=None, timeout=20.0, cwd=None):
@@ -785,6 +866,14 @@ def test_pr_metadata_lookup_runs_outside_write_lock_even_on_locked_reread(q, tra
     # fallback: pr_landing_metadata must still NEVER be called inside the write lock.
     observed.clear()
     precheck = TaskQueue._admission_precheck
+    index = gate._build_landed_index
+    index_locks = []
+
+    def record_index(*args, **kwargs):
+        index_locks.append(trace.write_open())
+        return index(*args, **kwargs)
+
+    monkeypatch.setattr(gate, '_build_landed_index', record_index)
 
     def racing(self, conn, request, *args, **kwargs):
         snapshot = precheck(self, conn, request, *args, **kwargs)
@@ -803,7 +892,7 @@ def test_pr_metadata_lookup_runs_outside_write_lock_even_on_locked_reread(q, tra
     monkeypatch.setattr(TaskQueue, '_admission_precheck', racing)
     assert q.enqueue(_new_root('raced-root')) == 'raced-root'
     assert observed == [(ATHENA_REPO, PR_LANDED, False)]
-    assert all(in_write is False for _, _, in_write in observed)
+    assert True in index_locks  # The warm locked path rebuilt the index.
 
     # 3. If precheck returns None (forcing a cold locked fallback with empty pr_states),
     # the locked path fails closed with ZERO pr_landing_metadata calls under the write lock.

@@ -1383,7 +1383,7 @@ def _build_landed_index(by_id, parsed, intents=()):
         r = roots_by_id.get(node)
         if r is not None:
             tainted_roots.add(r)
-        for nbr in edges.get(node, ()) | reverse.get(node, ()):
+        for nbr in edges.get(node, set()) | reverse.get(node, set()):
             if nbr not in seen_broken:
                 stack.append(nbr)
 
@@ -1394,6 +1394,11 @@ def _build_landed_index(by_id, parsed, intents=()):
     for tid, (row, ctx, r_repo, repo_err, r_pr, pr_err) in row_meta.items():
         if r_pr is not None:
             rows_by_pr.setdefault(r_pr, []).append(tid)
+        elif pr_err:
+            # A conflicting row is evidence against either claimed PR.
+            for value in (row["pr_number"], ctx.get("pr_number")):
+                if type(value) is int and value > 0:
+                    rows_by_pr.setdefault(value, []).append(tid)
         root = roots_by_id.get(tid)
         if root is None:
             continue
@@ -1404,15 +1409,22 @@ def _build_landed_index(by_id, parsed, intents=()):
         if r_pr is not None:
             root_prs.setdefault(root, set()).add(r_pr)
 
-    def _roots_owning_pr(pr_num, repo=None):
+    def _roots_owning_pr(pr_num, repo):
+        """Keep unresolved claims visible even alongside a valid owner."""
         owners = set()
-        for r, prs in root_prs.items():
-            if pr_num not in prs:
+        unresolved = False
+        for owner_id in rows_by_pr.get(pr_num, ()):
+            _, _, row_repo, repo_err, _, pr_err = row_meta[owner_id]
+            root = roots_by_id[owner_id]
+            repos = root_repos.get(root, set())
+            claim_repos = repos or ({row_repo} if row_repo else set())
+            if repo and claim_repos and repo not in claim_repos:
                 continue
-            r_repos = root_repos.get(r, set())
-            if repo is None or not r_repos or repo in r_repos:
-                owners.add(r)
-        return owners
+            if root is not None:
+                owners.add(root)
+            if root is None or repo_err or pr_err or repos != {repo}:
+                unresolved = True
+        return owners, unresolved
 
     # Server-stamped supersession graph (cap_inherited_from) across ALL rows,
     # including malformed/unresolved rows so missing/broken successors taint
@@ -1443,7 +1455,8 @@ def _build_landed_index(by_id, parsed, intents=()):
             if isinstance(raw_prs, list):
                 for item in raw_prs:
                     if type(item) is int and item > 0:
-                        tainted_roots.update(_roots_owning_pr(item, my_repo))
+                        owners, _ = _roots_owning_pr(item, my_repo)
+                        tainted_roots.update(owners)
 
         valid = (
             my_root is not None
@@ -1452,22 +1465,25 @@ def _build_landed_index(by_id, parsed, intents=()):
             and isinstance(inherited, dict)
             and all(type(inherited.get(k)) is int and inherited[k] >= 0
                     for k in ("fix_rounds", "extra_rounds", "corrective_rounds"))
+            and my_repo is not None
+            and isinstance(raw_prs, list)
             and isinstance(raw_priors, list)
             and len(raw_priors) > 0
             and all(isinstance(p, str) and p and p != my_root
                     and p in members_by_root and roots_by_id.get(p) == p
+                    and root_repos.get(p) == {my_repo}
                     for p in raw_priors)
         )
-        if valid and raw_prs is not None:
-            if not isinstance(raw_prs, list) or any(type(p) is not int or p <= 0 for p in raw_prs):
-                valid = False
-            else:
-                prior_set = set(raw_priors)
-                for p_num in raw_prs:
-                    owners = _roots_owning_pr(p_num, my_repo)
-                    if owners and not (owners <= prior_set):
-                        valid = False
-                        break
+        if valid:
+            prior_set = set(raw_priors)
+            for p_num in raw_prs:
+                if type(p_num) is not int or p_num <= 0:
+                    valid = False
+                    break
+                owners, unresolved = _roots_owning_pr(p_num, my_repo)
+                if unresolved or len(owners) != 1 or not owners <= prior_set:
+                    valid = False
+                    break
         if not valid:
             _taint_supersession_refs()
             continue
@@ -1726,7 +1742,7 @@ def _landing_checks(root, row, *, candidates, superseded_by, tainted_roots, targ
 
 
 def _is_landed_with_metadata(checks, pr_states):
-    """True iff every required leaf PR is merged at the exact approved head after the failure."""
+    """True iff every required leaf PR is merged at the pinned head strictly after approval."""
     if not checks or not pr_states:
         return False
     for leaf_repo, leaf_pr, approved_sha, approve_at, row_at, row_type in checks:
@@ -1736,7 +1752,7 @@ def _is_landed_with_metadata(checks, pr_states):
         if meta["head_sha"] != approved_sha:
             return False
         merged_at = meta["merged_at"]
-        if merged_at is None:
+        if merged_at is None or merged_at <= approve_at:
             return False
         if row_type == "test" and row_at >= approve_at:
             if merged_at < row_at:
