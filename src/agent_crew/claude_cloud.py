@@ -50,6 +50,7 @@ from typing import Callable, List, Optional
 
 from agent_crew import github as _github
 from agent_crew.failure_kind import FailureKind
+from agent_crew.lineage_human_gate import LineageHumanGateError, resolve_dispatch_model_escalation
 from agent_crew.protocol import TaskRequest, TaskResult
 from agent_crew.role_mapping import provider_family
 from agent_crew.queue import (AdmissionRefused, TaskAlreadyExistsError, TaskQueue,
@@ -1394,6 +1395,7 @@ def dispatch_cloud_for_role(
         retry_on_sqlite_lock(
             queue.record_dispatch,
             task.task_id, channel=DISPATCH_CHANNEL, agent=CLOUD_PROVIDER_NAME,
+            claimed_context=task.context,
             target="pending", lease_owner=f"cloud:{task.task_id}",
             context_patch=launch_context,
             raise_on_locked=True, raise_on_error=True,
@@ -1401,6 +1403,10 @@ def dispatch_cloud_for_role(
     except AdmissionRefused as exc:
         logger.warning("claude_cloud: dispatch refused for %s — %s", task.task_id, exc)
         return CloudDispatchOutcome(False, task_id=task.task_id, skipped_reason="admission_refused")
+    except LineageHumanGateError as exc:
+        logger.warning("claude_cloud: dispatch refused for %s — %s", task.task_id, exc.reason)
+        return _fail_closed_dispatch(queue, task, task_type, exc.reason,
+                                     failure_kind=FailureKind.CONFIG_ERROR.value)
     except Exception as exc:
         logger.exception("claude_cloud: dispatch record failed for %s", task.task_id)
         if is_sqlite_locked_error(exc):
@@ -1591,6 +1597,12 @@ def launch_shadow_review(queue: TaskQueue, task: TaskRequest, *, run_fn: Optiona
     if not cloud_shadow_enabled() or task.task_type != "review":
         return False
     current = queue.get_task_context(task.task_id, compact=True)
+    _, _, refusal = resolve_dispatch_model_escalation(
+        current, agent=CLOUD_PROVIDER_NAME, channel=DISPATCH_CHANNEL,
+        claimed_context=task.context,
+    )
+    if refusal:
+        return _log_shadow_skip(task, refusal)
     if current.get("cloud_shadow_launch_reserved_at") or current.get("cloud_shadow_session_id"):
         return _log_shadow_skip(task, "already_reserved")
     shadow_active = sum(1 for row in queue.list_tasks_with_context_key_prefix("cloud_shadow_")
@@ -1623,7 +1635,7 @@ def launch_shadow_review(queue: TaskQueue, task: TaskRequest, *, run_fn: Optiona
         queue.patch_context(task.task_id, {"cloud_shadow_terminal_error":
                                            "cloud_review_cwd_repo_mismatch"})
         return _log_shadow_skip(task, "cwd_mismatch")
-    if not queue.reserve_cloud_shadow_launch(task.task_id):
+    if not queue.reserve_cloud_shadow_launch(task.task_id, claimed_context=task.context):
         return _log_shadow_skip(task, "already_reserved")
     credit_before, credit_before_fetched_at = _credit_parts(read_cloud_credit_used())
     attempt_started_at = time.time()

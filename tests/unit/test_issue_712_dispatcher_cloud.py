@@ -513,3 +513,71 @@ def test_shadow_without_reviewer_worktree_fails_visibly(tmp_path, monkeypatch):
     with TestClient(app):
         _wait_for(lambda: queue.get_task("review-cloud").status == "failed")
     assert queue.get_result("review-cloud").error_info["reason"] == "no_worktree"
+
+
+@pytest.mark.parametrize("pin", [{"codex": "gpt-x@ultra"}, {"gemini": "m@high"}])
+def test_dispatcher_skips_corrupt_shadow_before_primary_refusal(tmp_path, monkeypatch, pin):
+    queue = TaskQueue(str(tmp_path / "tasks.db"))
+    _enqueue_review(queue)
+    queue.patch_context("review-cloud", {"model_escalation": pin})
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "1")
+    monkeypatch.setenv("AGENT_CREW_DISPATCH_INTERVAL", ".02")
+    monkeypatch.setenv("AGENT_CREW_CLOUD_ENABLED", "1")
+    monkeypatch.setenv("AGENT_CREW_CLOUD_SHADOW", "1")
+    scheduled = []
+    monkeypatch.setattr(cloud, "launch_shadow_review", lambda *a, **kw: scheduled.append(a))
+    app = create_app(queue._db_path, state_path=_state(tmp_path, "claude"),
+                     watchdog_disabled=True, anomaly_disabled=True)
+    with TestClient(app):
+        _wait_for(lambda: queue.get_result("review-cloud") is not None)
+    assert not scheduled
+    assert queue.get_result("review-cloud").error_info["provider_launched"] is False
+    assert "cloud_shadow_launch_reserved_at" not in queue.get_task_context("review-cloud")
+    assert queue.get_attribution("cloud-shadow:review-cloud") is None
+    assert queue.get_attribution("review-cloud") is None
+    assert not any(e["event"] == "dispatched" for e in queue.get_exec_state("review-cloud")["events"])
+
+
+@pytest.mark.parametrize("pin", [{"codex": "gpt-x@ultra"}, {"gemini": "m@high"},
+                                 {"codex": "gpt-x@high"}])
+def test_shadow_reservation_rechecks_stored_pin_and_rca(tmp_path, monkeypatch, pin):
+    queue = TaskQueue(str(tmp_path / "tasks.db"))
+    _enqueue_review(queue)
+    task = queue.dequeue(role="reviewer")
+    monkeypatch.setenv("AGENT_CREW_CLOUD_ENABLED", "1")
+    monkeypatch.setenv("AGENT_CREW_CLOUD_SHADOW", "1")
+    original = queue.reserve_cloud_shadow_launch
+    attempts = []
+
+    def race(task_id, **kwargs):
+        attempts.append(task_id)
+        queue.patch_context(task_id, {"model_escalation": pin})
+        return original(task_id, **kwargs)
+
+    def run(argv, **kwargs):
+        assert "--help" in argv, "unexpected paid launch"
+        return SimpleNamespace(returncode=0, stdout="  --cloud  Run remotely\n")
+
+    monkeypatch.setattr(queue, "reserve_cloud_shadow_launch", race)
+    assert not cloud.launch_shadow_review(queue, task, run_fn=run)
+    assert attempts == [task.task_id]
+    assert "cloud_shadow_launch_reserved_at" not in queue.get_task_context(task.task_id)
+    assert queue.get_attribution("cloud-shadow:review-cloud") is None
+    assert queue.get_result(task.task_id) is None
+
+
+def test_cloud_primary_rejects_corrupt_pin_before_launch(tmp_path, monkeypatch):
+    queue = TaskQueue(str(tmp_path / "tasks.db"))
+    _enqueue_review(queue)
+    queue.patch_context("review-cloud", {"model_escalation": {"gemini": "m@high"}})
+    monkeypatch.setenv("AGENT_CREW_CLOUD_ENABLED", "1")
+    monkeypatch.setattr("agent_crew.pipeline.auto_fallback_failed_task", lambda *a, **kw: None)
+
+    def run(argv, **kwargs):
+        assert "--help" in argv
+        return SimpleNamespace(returncode=0, stdout="  --cloud  Run remotely\n")
+
+    outcome = cloud.dispatch_cloud_for_role(queue, role="reviewer", task_type="review", run_fn=run)
+    assert outcome.launch_error == "invalid_model_escalation:effort_unsupported:gemini"
+    assert queue.get_attribution("review-cloud")["status"] == "failed"
+    assert not any(e["event"] == "dispatched" for e in queue.get_exec_state("review-cloud")["events"])

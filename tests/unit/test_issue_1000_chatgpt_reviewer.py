@@ -438,3 +438,13 @@ def test_unreadable_pr_leaves_review_pending_and_posts_nothing(queue, gh, notice
     task_id = _enqueue(queue)
     assert _dispatch(queue, gh).action == "github_unavailable"
     assert queue.get_task(task_id).status == "pending" and gh.posted == []
+
+
+def test_chatgpt_refuses_corrupt_pin_before_post(queue, gh, notices, carrier):
+    task_id = _enqueue(queue)
+    queue.patch_context(task_id, {"model_escalation": {"codex": "gpt-x@ultra"}})
+    _dispatch(queue, gh)
+    assert not gh.posted
+    assert queue.get_result(task_id).error_info["reason"] == "invalid_model_escalation:effort"
+    assert queue.get_attribution(task_id) is None
+    assert not any(e["event"] == "dispatched" for e in queue.get_exec_state(task_id)["events"])

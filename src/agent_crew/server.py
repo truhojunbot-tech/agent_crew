@@ -121,6 +121,12 @@ from agent_crew.role_mapping import (
     provider_family, resolve_agent_role,
     provider_task_types, role_policy, role_policy_refusal,
 )
+from agent_crew.lineage_human_gate import (
+    LineageHumanGateError,
+    is_model_escalation_hold_refusal,
+    parse_model_escalation_entry,
+    resolve_dispatch_model_escalation,
+)
 from agent_crew.risk_tier import risk_declaration as _risk_declaration
 from agent_crew.testing_policy import (
     effective_scope as _effective_scope,
@@ -373,19 +379,44 @@ def _resolve_codex_model() -> str:
     return os.getenv("AGENT_CREW_CODEX_MODEL", "").strip()
 
 
-def _task_model_escalation(ctx, agent) -> str:
-    """#1216: the model an RCA-backed escalation pins for THIS dispatch only.
+def _has_codex_effort_escalation(ctx) -> bool:
+    """True when ``ctx.model_escalation.codex`` carries an ``@effort`` suffix."""
+    if not isinstance(ctx, dict):
+        return False
+    escalation = ctx.get("model_escalation")
+    return (
+        isinstance(escalation, dict)
+        and isinstance(escalation.get("codex"), str)
+        and "@" in escalation["codex"]
+    )
 
-    ``context.model_escalation`` maps a provider family to a model. Admission
-    only accepts it next to an RCA whose corrective strategy names the model,
-    and successors never inherit it, so it cannot leak into the worktree's
-    later tasks the way a crew-wide pin would.
+
+def _task_model_escalation_parts(ctx, agent) -> tuple[str, str, Optional[str]]:
+    """#1216 / #1272: resolve this dispatch's per-task escalation into
+    ``(bare_model, reasoning_effort, refusal)``.
+
+    Fail-closed: a malformed ``model_escalation`` or non-allowlisted
+    ``model@effort`` (or ``@`` on a non-Codex family) returns a non-None
+    ``refusal`` so dispatch can never launch with a silently dropped effort
+    or leak ``@effort`` into ``_known_model`` readers.
     """
-    escalation = ctx.get("model_escalation") if isinstance(ctx, dict) else None
-    if not isinstance(escalation, dict):
-        return ""
-    model = escalation.get(provider_family(agent))
-    return model.strip() if isinstance(model, str) else ""
+    return resolve_dispatch_model_escalation(
+        ctx, agent=agent, channel=None, require_rca=False
+    )
+
+
+def _task_model_escalation(ctx, agent) -> str:
+    """#1216 / #1272: the bare model an RCA-backed escalation pins for THIS
+    dispatch only (never the ``@effort`` suffix).
+
+    ``context.model_escalation`` maps a provider family to a model (or
+    ``<model>@<effort>`` for Codex). Admission only accepts it next to an RCA
+    whose corrective strategy names the full value, and successors never
+    inherit it, so it cannot leak into the worktree's later tasks the way a
+    crew-wide pin would.
+    """
+    model, _effort, refusal = _task_model_escalation_parts(ctx, agent)
+    return "" if refusal else model
 
 
 def _resolve_claude_model(worktree: str) -> str:
@@ -4011,7 +4042,7 @@ def create_app(
 
     app.state.resume_codex_quota_holds = _resume_codex_quota_holds
 
-    def _pool_of(task: TaskRequest) -> Optional[str]:
+    def _pool_of(task: TaskRequest, agent: Optional[str] = None) -> Optional[str]:
         """#1033: the provider pool this row's implement/fix round spends
         (``claude`` or ``codex``) on a non-Athena project, else ``None``.
         Reviews, script tests, ChatGPT and gemini are never gated."""
@@ -4021,8 +4052,9 @@ def create_app(
         # task payload and must not lift a non-Athena hold (review-impl-1033b-r0).
         if _pool_signal.is_exempt_project(_server_identity()["project"]):
             return None
-        agent, _wt = _resolve_dispatch_target(
-            task, _TYPE_TO_ROLE.get(task.task_type, "implementer"))
+        if agent is None:
+            agent, _wt = _resolve_dispatch_target(
+                task, _TYPE_TO_ROLE.get(task.task_type, "implementer"))
         return _pool_signal.round_pool(task.task_type, agent)
 
     def _pool_grant_for(task: TaskRequest, pool: str, signal: dict) -> Optional[dict]:
@@ -4071,14 +4103,15 @@ def create_app(
         signal.setdefault("pool", pool)
         return signal
 
-    def _pool_gate_dispatch(task: TaskRequest, *, spawn: bool = True) -> bool:
+    def _pool_gate_dispatch(task: TaskRequest, *, spawn: bool = True,
+                            agent: Optional[str] = None, channel: Optional[str] = None) -> bool:
         """Last check on a claimed row before a gated spawn. True = parked.
         Only a fresh valid ``open`` for the round's pool dispatches; hold
         and UNKNOWN both park, unless a Quota grant matches (#1047). With
         ``spawn`` a granted dispatch spends one use (``pool_grant_used``)
         before the spawn; the start-site check (``spawn=False``) only leaves
         a granted row pending."""
-        pool = _pool_of(task)
+        pool = _pool_of(task, agent)
         if pool is None:
             return False
         signal = _read_pool_signal(pool)
@@ -4088,7 +4121,9 @@ def create_app(
         if grant is not None:
             if not spawn:
                 return False
-            used = q().record_pool_grant_use(task.task_id, grant)
+            used = q().record_pool_grant_use(
+                task.task_id, grant, claimed_context=task.context or {},
+                agent=agent, channel=channel)
             if used is not None:
                 logger.info("pool signal %s: %s dispatched under grant %s (%s) use %d/%d",
                             signal["rule"], task.task_id, grant["grant_id"],
@@ -4998,6 +5033,7 @@ def create_app(
             nonce = retry_on_sqlite_lock(
                 q().record_dispatch, task.task_id, channel="api",
                 agent=_script_tester.SCRIPT_TESTER,
+                claimed_context=task.context,
                 target="script_tester",
                 raise_on_locked=True,
                 raise_on_error=True,
@@ -5007,6 +5043,15 @@ def create_app(
                         test_config.rerun_budget_s})
         except AdmissionRefused as exc:
             logger.warning("script test: dispatch refused for %s — %s", task.task_id, exc)
+            return
+        except LineageHumanGateError as exc:
+            logger.error("script test: dispatch refused for %s — %s", task.task_id, exc.reason)
+            _fail_if_active(
+                task.task_id, exc.reason,
+                details={"launch_state": "not_launched", "provider_launched": False,
+                         "provider": _script_tester.SCRIPT_TESTER},
+                kind=FailureKind.CONFIG_ERROR.value,
+            )
             return
         except Exception as exc:
             logger.exception("script test: dispatch record failed for %s", task.task_id)
@@ -5291,6 +5336,10 @@ def create_app(
                         break
             if wt_override:
                 agent = _override
+            elif provider_family(_override) == "codex" and _has_codex_effort_escalation(_ctx):
+                # #1272: never silently drop an explicit Codex override with an
+                # @effort suffix onto another provider when Codex's worktree is absent.
+                return _override, None
         wt = wt_override or worktree_map.get(role)
         return agent, wt
 
@@ -5332,6 +5381,27 @@ def create_app(
             else:
                 _fail_if_active(task_id, "dispatch_exception")
 
+    def _dispatch_preflight(task: TaskRequest, agent: str) -> tuple[str, str, str]:
+        """Bind the claim to current storage before reserving any launch resources."""
+        channel = ("api" if agent == _script_tester.SCRIPT_TESTER else
+                   _DISPATCH_CHANNEL.get(provider_family(agent), f"{agent}_cli"))
+        model, effort, refusal = resolve_dispatch_model_escalation(
+            q().get_task_context(task.task_id, compact=True),
+            claimed_context=task.context or {}, agent=agent, channel=channel)
+        if refusal:
+            raise LineageHumanGateError(task.task_id, refusal)
+        return channel, model, effort
+
+    def _refuse_dispatch_escalation(task: TaskRequest, agent: str, reason: str) -> None:
+        logger.error("dispatcher: refusing %s before launch — %s", task.task_id, reason)
+        _fail_if_active(
+            task.task_id, reason,
+            status="needs_human" if is_model_escalation_hold_refusal(reason) else "failed",
+            details={"launch_state": "not_launched", "provider_launched": False,
+                     "provider": agent},
+            kind=FailureKind.CONFIG_ERROR.value,
+        )
+
     async def _dispatch_task(task: TaskRequest, role: str,
                              dispatch_agent: Optional[str] = None,
                              dispatch_worktree: Optional[str] = None) -> None:
@@ -5349,6 +5419,11 @@ def create_app(
         agent, wt = _resolve_dispatch_target(task, role)
         if dispatch_agent is not None:
             agent = dispatch_agent
+            if not dispatch_worktree and not wt:
+                wt = (_DISPATCH_DISCUSS_WORKTREES.get(agent)
+                      or _agent_worktree(worktree_map, agent, role,
+                                         role_to_agent=_DISPATCH_ROLE_TO_AGENT)
+                      or worktree_map.get(role))
         if dispatch_worktree:
             wt = dispatch_worktree
         if _refuse_gemini_outside_athena(task, agent):
@@ -5363,6 +5438,12 @@ def create_app(
                 with _script_test_lock:
                     _run_script_test_task(task)
             await asyncio.to_thread(_locked_script_test)
+            return
+        # Direct dispatch and the post-checkout path share the worker check.
+        try:
+            _dispatch_channel, _escalated_model, _reasoning_effort = _dispatch_preflight(task, agent)
+        except LineageHumanGateError as exc:
+            _refuse_dispatch_escalation(task, agent, exc.reason)
             return
         if _honor_provider_cooldown(task, agent):
             return
@@ -5379,6 +5460,20 @@ def create_app(
                 )
         logger.debug(f"dispatcher: _dispatch_task enter role={role!r} worktree_map_keys={list(worktree_map.keys())} task={task.task_id} agent={agent}")
         if not wt:
+            if _reasoning_effort and provider_family(agent) == "codex":
+                _absent_reason = "invalid_model_escalation:effort_worktree_absent"
+                logger.error(
+                    "dispatcher: holding %s before launch — %s (agent=%s)",
+                    task.task_id, _absent_reason, agent,
+                )
+                _fail_if_active(
+                    task.task_id, _absent_reason,
+                    status="needs_human",
+                    details={"launch_state": "not_launched", "provider_launched": False,
+                             "provider": agent, "requested_effort": _reasoning_effort},
+                    kind=FailureKind.CONFIG_ERROR.value,
+                )
+                return
             logger.error(f"dispatcher: no worktree for role={role!r} worktree_map={worktree_map!r} task={task.task_id}")
             _fail_if_active(task.task_id, "no_worktree")
             return
@@ -5458,9 +5553,10 @@ def create_app(
             except Exception:
                 logger.exception(
                     f"dispatcher: could not read lock-wait for {task.task_id}")
-        # #202: resolve the explicit provider model once so attribution and
-        # argv cannot drift. An unpinned Claude/Codex model remains unknown.
-        _known_model = _task_model_escalation(_ctx, agent) or (
+        # #202 / #1272: _escalated_model (bare) and _reasoning_effort were
+        # resolved once above so attribution, pool/share gates, and argv cannot
+        # drift. An unpinned Claude/Codex model remains unknown.
+        _known_model = _escalated_model or (
             _resolve_gemini_model() if is_gemini_family(agent) else
             _resolve_claude_model(wt) if agent == "claude" else
             _resolve_codex_model() if agent == "codex" else ""
@@ -5711,11 +5807,6 @@ def create_app(
                     from_agent=_role_default_agent, to_agent=agent,
                     context_id=_ctx_info["context_id"],
                 )
-            record_context_event(
-                _context_events_path, "task_started",
-                task_id=task.task_id, project=_project, role=role, agent=agent,
-                task_type=task.task_type, context_id=_ctx_info["context_id"],
-            )
         except Exception:
             logger.exception(f"dispatcher: context event emission failed for task={task.task_id}")
 
@@ -5892,6 +5983,7 @@ def create_app(
                 git_branch=_git_branch,
                 status="in_progress",
                 model=_known_model,
+                claimed_context=_ctx,
                 context_id=_ctx_info["context_id"],
                 provider_session_id=(_codex_session
                                      or _ctx_info.get("provider_session_id") or ""),
@@ -5948,6 +6040,10 @@ def create_app(
                     "lock_wait_seconds": _lock_wait_seconds,
                     "lock_defer_count": _lock_defer_count,
                 }
+        except LineageHumanGateError as exc:
+            _lock_stack.close()
+            _refuse_dispatch_escalation(task, agent, exc.reason)
+            return
         except sqlite3.OperationalError as exc:
             logger.exception(
                 "dispatcher: attribution record failed (attribution_unrecorded) for task=%s",
@@ -6008,14 +6104,21 @@ def create_app(
         _slot = _reserve_dispatch_slot(task.task_id)
         try:
             _dispatch_nonce = await _retry_locked_dispatch_write(q().record_dispatch,
-                task.task_id, channel=_DISPATCH_CHANNEL.get(agent, f"{agent}_cli"),
+                task.task_id, channel=_dispatch_channel,
                 agent=agent, target=f"{agent}:pending",
                 lease_owner=f"{agent}:pending",
-                lease_seconds=timeout_secs, raise_on_locked=True, raise_on_error=True)
+                lease_seconds=timeout_secs, raise_on_locked=True, raise_on_error=True,
+                expected_model=_escalated_model, reasoning_effort=_reasoning_effort,
+                claimed_context=_ctx)
         except AdmissionRefused as exc:
             logger.warning("dispatcher: dispatch refused for %s — %s", task.task_id, exc)
             _release_dispatch_slot(task.task_id, _slot)
             _lock_stack.close()
+            return
+        except LineageHumanGateError as exc:
+            _release_dispatch_slot(task.task_id, _slot)
+            _lock_stack.close()
+            _refuse_dispatch_escalation(task, agent, exc.reason)
             return
         except sqlite3.Error as exc:
             logger.exception("dispatcher: record_dispatch failed for %s", task.task_id)
@@ -6036,6 +6139,15 @@ def create_app(
             _release_dispatch_slot(task.task_id, _slot)
             _lock_stack.close()
             raise
+        try:
+            record_context_event(
+                _context_events_path, "task_started",
+                task_id=task.task_id, project=_project, role=role, agent=agent,
+                task_type=task.task_type, context_id=_ctx_info["context_id"],
+                **({"reasoning_effort": _reasoning_effort} if _reasoning_effort else {}),
+            )
+        except Exception:
+            logger.exception("dispatcher: task_started emission failed for %s", task.task_id)
         message = _format_task_message(
             task, port, nonce=_dispatch_nonce, project=_server_identity()["project"])
         if _renew_previous_session:
@@ -6573,6 +6685,8 @@ def create_app(
             cmd += ["--dangerously-bypass-approvals-and-sandbox", "--json"]
             if _known_model:
                 cmd += ["--model", _known_model]  # #1216 per-task escalation / pin
+            if _reasoning_effort:
+                cmd += ["-c", f"model_reasoning_effort={_reasoning_effort}"]  # #1272
             cmd.append("-")
 
         logger.info(f"dispatcher: {agent} task={task.task_id} role={role} wt={wt} timeout={timeout_secs}s")
@@ -7104,7 +7218,7 @@ def create_app(
         active_workers: set[str] = set()      # execution slot lease: worker_id
         active_worktrees: set[str] = set()    # worktree lease: 해석된 worktree 경로
         active_tasks: dict[str, asyncio.Task] = {}   # task_id → asyncio.Task
-        task_slots: dict[str, str] = {}       # task_id → worker_id
+        task_slots: dict[str, tuple[str, Optional[str]]] = {}
         ci_rechecks: set[int] = set()
         refresh_tasks: dict[str, asyncio.Task] = {}
         refresh_skips_logged: set[str] = set()
@@ -7165,6 +7279,118 @@ def create_app(
                 + [agent for agent in _DISPATCH_DISCUSS_WORKTREES
                    if agent in PANE_PROVIDERS or is_gemini_family(agent)]))
             return by_agent, workers, discuss_workers
+
+        def _release_claim(task_id: str) -> None:
+            lease = task_slots.pop(task_id, None)
+            if lease is None:
+                return
+            slot, checkout = lease
+            active_workers.discard(slot)
+            if checkout:
+                active_worktrees.discard(checkout)
+            active_tasks.pop(task_id, None)
+            _drop_unspawned_reservation(task_id)
+
+        # Shadow capacity checks and reservation were serialized by the loop.
+        shadow_lock = asyncio.Lock()
+
+        async def _schedule_claim(task: TaskRequest, worker: str, default_role: str = "",
+                                  cloud_fallback: bool = False, *, discuss: bool = False) -> None:
+            agent = worker
+            registered = scheduled = False
+            try:
+                role = _TYPE_TO_ROLE.get(task.task_type, default_role or "implementer")
+                if discuss:
+                    assigned = _AGENT_TO_ROLES.get(worker)
+                    try:
+                        role = assigned[0] if assigned else resolve_agent_role(worker)
+                    except RoleResolutionError:
+                        role = ""  # Checkout-only discussion provider.
+                agent, checkout = _resolve_dispatch_target(task, role)
+                override = None
+                if cloud_fallback and role == "reviewer" and agent == _claude_cloud.CLOUD_PROVIDER_NAME:
+                    agent = override = "claude"
+                slot = agent or worker
+                base = checkout
+                extra = None
+                # #875: select a free slot without creating its checkout.
+                if ((slot in active_workers or checkout in active_worktrees)
+                        and checkout and override is None
+                        and task.task_type in ("implement", "review", "fix")
+                        and slot not in (_script_tester.SCRIPT_TESTER, _claude_cloud.CLOUD_PROVIDER_NAME)):
+                    for k in range(2, _slot_counts.get(slot, 1) + 1):
+                        key = _agent_slot_key(slot, k)
+                        path = _agent_slot_worktree(checkout, k)
+                        if key not in active_workers and path not in active_worktrees:
+                            slot, checkout, extra = key, path, path
+                            break
+                if slot in active_workers or checkout in active_worktrees:
+                    logger.info("dispatcher: deferring task=%s slot=%s checkout=%s is held",
+                                task.task_id, slot, checkout)
+                    await _retry_locked_dispatch_write(q().requeue, task.task_id)
+                    return
+
+                # #1272: after deferral, before grant use, leases, shadow or git.
+                channel, _, effort = _dispatch_preflight(task, agent)
+                if effort and not checkout:
+                    raise LineageHumanGateError(
+                        task.task_id, "invalid_model_escalation:effort_worktree_absent")
+
+                async def _run() -> None:
+                    try:
+                        # Only a successfully scheduled worker may spend a use.
+                        # The cap transaction checks the claim again after selection.
+                        if not discuss and override is None and _pool_gate_dispatch(
+                                task, agent=agent, channel=channel):
+                            return
+                        if not discuss and role == "reviewer" and _claude_cloud.cloud_shadow_enabled():
+                            try:
+                                async with shadow_lock:
+                                    await asyncio.to_thread(_claude_cloud.launch_shadow_review,
+                                                            q(), task, state_path=state_path)
+                            except Exception:
+                                logger.exception("dispatcher: cloud shadow launch failed task=%s",
+                                                 task.task_id)
+                        if extra:
+                            _dispatch_preflight(task, agent)
+                            if not await asyncio.to_thread(_ensure_slot_worktree, base or "", extra):
+                                await _recover_unspawned_dispatch(task.task_id, "slot_worktree_unavailable")
+                                return
+                        if discuss:
+                            await _dispatch_task(task, role)
+                        elif extra:
+                            await app.state.dispatch_task(task, role, dispatch_agent=override,
+                                                          dispatch_worktree=extra)
+                        else:
+                            await app.state.dispatch_task(task, role, dispatch_agent=override)
+                    except LineageHumanGateError as exc:
+                        _refuse_dispatch_escalation(task, agent, exc.reason)
+                    except Exception as exc:
+                        logger.exception("dispatcher: task %s raised", task.task_id)
+                        await _recover_dispatch_exception(task.task_id, exc)
+                    finally:
+                        _release_claim(task.task_id)
+
+                task_slots[task.task_id] = (slot, checkout)
+                registered = True
+                active_workers.add(slot)
+                if checkout:
+                    active_worktrees.add(checkout)
+                run = _run()
+                try:
+                    active_tasks[task.task_id] = asyncio.create_task(run)
+                    scheduled = True
+                finally:
+                    if not scheduled:
+                        run.close()
+            except LineageHumanGateError as exc:
+                _refuse_dispatch_escalation(task, agent, exc.reason)
+            except Exception as exc:
+                logger.exception("dispatcher: scheduling %s failed", task.task_id)
+                await _recover_dispatch_exception(task.task_id, exc)
+            finally:
+                if registered and not scheduled:
+                    _release_claim(task.task_id)
 
         # ⭐dispatcher 가 **실제로 들고 있는 lease**. orphan 판정의 권위다 —
         #   `in_progress` 인데 여기 없으면 주인이 사라진 task 다(GET /tasks/orphans).
@@ -7240,10 +7466,7 @@ def create_app(
                     # Reap completed dispatches, freeing their slots.
                     done = [tid for tid, t in list(active_tasks.items()) if t.done()]
                     for tid in done:
-                        active_tasks.pop(tid, None)
-                        slot = task_slots.pop(tid, None)
-                        if slot:
-                            active_workers.discard(slot)
+                        _release_claim(tid)
 
                     _slot_counts = _agent_slot_counts()
                     for worker in _workers:
@@ -7363,100 +7586,7 @@ def create_app(
                                     break
                         if task is None:
                             continue
-                        # 프로토콜·결과 처리는 task_type 이 정한다.
-                        # override 는 **실행 자원만** 바꾼다(역할을 바꾸지 않는다).
-                        role = _TYPE_TO_ROLE.get(
-                            task.task_type, _default_role or "implementer")
-                        _target_agent, _target_wt = _resolve_dispatch_target(task, role)
-                        _dispatch_agent = None
-                        if (_cloud_local_fallback and role == "reviewer" and
-                                _target_agent == _claude_cloud.CLOUD_PROVIDER_NAME):
-                            _target_agent = _dispatch_agent = "claude"
-                        _slot = _target_agent or worker
-                        _slot_wt: Optional[str] = None
-                        _base_wt = _target_wt
-                        if ((_slot in active_workers or
-                                (_target_wt and _target_wt in active_worktrees)) and
-                                _target_wt and _dispatch_agent is None and
-                                task.task_type in ("implement", "review", "fix") and
-                                _slot not in (_script_tester.SCRIPT_TESTER,
-                                              _claude_cloud.CLOUD_PROVIDER_NAME)):
-                            # #875: first free extra slot of this agent. Lease,
-                            # attribution, cleanup and the #272 lock all key on
-                            # the worktree path, so nothing else changes.
-                            for _k in range(2, _slot_counts.get(_slot, 1) + 1):
-                                _k_key = _agent_slot_key(_slot, _k)
-                                _k_wt = _agent_slot_worktree(_target_wt, _k)
-                                if _k_key not in active_workers and _k_wt not in active_worktrees:
-                                    _slot, _target_wt, _slot_wt = _k_key, _k_wt, _k_wt
-                                    break
-                        if _slot in active_workers:
-                            # override 가 이미 바쁜 worker 를 가리켰다.
-                            logger.info(
-                                f"dispatcher: deferring task={task.task_id} — execution slot "
-                                f"{_slot} is held (task_type={task.task_type})"
-                            )
-                            await _retry_locked_dispatch_write(q().requeue, task.task_id)
-                            continue
-                        if _target_wt and _target_wt in active_worktrees:
-                            # 같은 worktree 에 두 writer 를 붙이지 않는다.
-                            logger.info(
-                                f"dispatcher: deferring task={task.task_id} role={role} "
-                                f"agent={_target_agent} — worktree lease {_target_wt} is held"
-                            )
-                            await _retry_locked_dispatch_write(q().requeue, task.task_id)
-                            continue
-                        # #1033: parked waiting_pool (hold or unknown signal). After
-                        # the slot/lease deferrals so a #1047 grant use is spent only
-                        # on a row that is about to spawn.
-                        if _dispatch_agent is None and _pool_gate_dispatch(task):
-                            continue
-                        active_workers.add(_slot)
-                        if _target_wt:
-                            active_worktrees.add(_target_wt)
-                        task_slots[task.task_id] = _slot
-                        if _claude_cloud.cloud_shadow_enabled() and role == "reviewer":
-                            try:
-                                await asyncio.to_thread(_claude_cloud.launch_shadow_review, q(), task,
-                                                        state_path=state_path)
-                            except Exception:
-                                logger.exception(
-                                    "dispatcher: cloud shadow launch failed task=%s",
-                                    task.task_id,
-                                )
-
-                        async def _run(
-                            t: TaskRequest = task, r: str = role, s: str = _slot,
-                            w: Optional[str] = _target_wt,
-                            a: Optional[str] = _dispatch_agent,
-                            sw: Optional[str] = _slot_wt,
-                            base: Optional[str] = _base_wt,
-                        ) -> None:
-                            try:
-                                if sw and not await asyncio.to_thread(
-                                        _ensure_slot_worktree, base or "", sw):
-                                    # Not a task failure: leave it pending for a
-                                    # slot (or slot 1) that can actually take it.
-                                    await _recover_unspawned_dispatch(
-                                        t.task_id, "slot_worktree_unavailable")
-                                    return
-                                if sw:
-                                    await app.state.dispatch_task(
-                                        t, r, dispatch_agent=a, dispatch_worktree=sw)
-                                else:
-                                    await app.state.dispatch_task(t, r, dispatch_agent=a)
-                            except Exception as exc:
-                                logger.exception("dispatcher: task %s raised", t.task_id)
-                                await _recover_dispatch_exception(t.task_id, exc)
-                            finally:
-                                _drop_unspawned_reservation(t.task_id)
-                                active_workers.discard(s)
-                                if w:
-                                    active_worktrees.discard(w)
-                                active_tasks.pop(t.task_id, None)
-                                task_slots.pop(t.task_id, None)
-
-                        active_tasks[task.task_id] = asyncio.create_task(_run())
+                        await _schedule_claim(task, worker, _default_role, _cloud_local_fallback)
 
                     # discuss 도 **같은 execution slot 네임스페이스**를 쓴다.
                     # ⛔예전에는 `discuss_<agent>` 라는 별도 키였다 — 같은 provider 에
@@ -7468,53 +7598,7 @@ def create_app(
                                                               claim_source="dispatcher")
                         if task is None:
                             continue
-                        assigned_roles = _AGENT_TO_ROLES.get(agent) or []
-                        if assigned_roles:
-                            role = assigned_roles[0]
-                        else:
-                            try:
-                                role = resolve_agent_role(agent)
-                            except RoleResolutionError:
-                                role = ""  # Discussion can use a checkout-only provider.
-                        _target_agent, _target_wt = _resolve_dispatch_target(task, role)
-                        _slot = _target_agent or agent
-                        if _slot in active_workers:
-                            logger.info(
-                                f"dispatcher: deferring discuss task={task.task_id} "
-                                f"— execution slot {_slot} is held"
-                            )
-                            await _retry_locked_dispatch_write(q().requeue, task.task_id)
-                            continue
-                        if _target_wt and _target_wt in active_worktrees:
-                            logger.info(
-                                f"dispatcher: deferring discuss task={task.task_id} agent={agent} "
-                                f"— worktree lease {_target_wt} is held"
-                            )
-                            await _retry_locked_dispatch_write(q().requeue, task.task_id)
-                            continue
-                        active_workers.add(_slot)
-                        if _target_wt:
-                            active_worktrees.add(_target_wt)
-                        task_slots[task.task_id] = _slot
-
-                        async def _run_discuss(
-                            t: TaskRequest = task, r: str = role, s: str = _slot,
-                            w: Optional[str] = _target_wt,
-                        ) -> None:
-                            try:
-                                await _dispatch_task(t, r)
-                            except Exception as exc:
-                                logger.exception("dispatcher: discuss task %s raised", t.task_id)
-                                await _recover_dispatch_exception(t.task_id, exc)
-                            finally:
-                                _drop_unspawned_reservation(t.task_id)
-                                active_workers.discard(s)
-                                if w:
-                                    active_worktrees.discard(w)
-                                active_tasks.pop(t.task_id, None)
-                                task_slots.pop(t.task_id, None)
-
-                        active_tasks[task.task_id] = asyncio.create_task(_run_discuss())
+                        await _schedule_claim(task, agent, discuss=True)
                 except Exception:
                     logger.exception("dispatcher loop raised — continuing")
                 finally:
@@ -9005,10 +9089,50 @@ def create_app(
         if _refuse_role_policy(task, agent):
             raise HTTPException(status_code=409, detail=role_policy_refusal(
                 TASK_TYPE_TO_ROLE.get(task.task_type), agent, _server_identity()["project"]))
+
+        def _refuse_http_pull_escalation(reason: str) -> None:
+            _esc_status = (
+                "needs_human" if is_model_escalation_hold_refusal(reason)
+                else "failed"
+            )
+            _recovered = False
+            try:
+                _recovered = bool(_fail_if_active(
+                    task.task_id, reason,
+                    status=_esc_status,
+                    details={
+                        "launch_state": "not_launched",
+                        "provider_launched": False,
+                        "delivery": "http_poll",
+                        "provider": agent or "",
+                    },
+                    kind=FailureKind.CONFIG_ERROR.value,
+                ))
+            except Exception:
+                logger.exception("GET /tasks/next: escalation refusal recovery failed for %s", task.task_id)
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error": reason,
+                    "task_id": task.task_id,
+                    "recovered": _recovered,
+                    "launch_state": "not_launched",
+                },
+            )
+
+        # #1272: validate model_escalation and effort channel support before
+        # nonce mint / dispatch state so HTTP pull never silently drops effort
+        # or dispatches a malformed/corrupted row.
+        _, _, _pull_esc_refusal = resolve_dispatch_model_escalation(
+            task.context, agent=agent or None, channel="api",
+        )
+        if _pull_esc_refusal:
+            _refuse_http_pull_escalation(_pull_esc_refusal)
         try:
             nonce = retry_on_sqlite_lock(
                 q().record_dispatch,
                 task.task_id, channel="api", agent=agent or None,
+                claimed_context=task.context,
                 target=f"http_poll:{agent or 'anonymous'}",
                 lease_owner=f"http_poll:{agent or 'anonymous'}",
                 lease_seconds=claim_lease_seconds(),
@@ -9018,6 +9142,8 @@ def create_app(
             # The claim already committed; the dispatch did not. Say so rather
             # than hand out a task the gate refused.
             raise HTTPException(status_code=409, detail=str(exc))
+        except LineageHumanGateError as exc:
+            _refuse_http_pull_escalation(exc.reason)
         except Exception as exc:
             # #1179: fail closed on HTTP pull — never hand out a claimed task
             # when record_dispatch failed. Perform bounded recovery of the

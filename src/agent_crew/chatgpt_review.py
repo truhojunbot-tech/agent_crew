@@ -763,6 +763,7 @@ def dispatch_chatgpt_review(
         retry_on_sqlite_lock(
             queue.record_dispatch,
             task.task_id, channel=DISPATCH_CHANNEL, agent=PROVIDER_NAME,
+            claimed_context=task.context,
             target=f"{_github._repo_slug(thread_repo)}#{thread_number}",
             lease_owner=f"chatgpt:{task.task_id}",
             # The orphan-lease reaper ends the row timed_out if this
@@ -772,6 +773,9 @@ def dispatch_chatgpt_review(
     except AdmissionRefused as exc:
         logger.warning("chatgpt_review: dispatch refused for %s — %s", task.task_id, exc)
         return ChatGPTOutcome(task.task_id, "admission_refused", str(exc))
+    except gate.LineageHumanGateError as exc:
+        logger.warning("chatgpt_review: dispatch refused for %s — %s", task.task_id, exc.reason)
+        return _end(queue, task, "failed", exc.reason, exc.reason)
     except Exception as exc:
         logger.exception("chatgpt_review: dispatch record failed for %s", task.task_id)
         if is_sqlite_locked_error(exc):

@@ -36,7 +36,12 @@ except ImportError:  # pragma: no cover — surfaced loud at import time
 
 from agent_crew.loop import _resolve_verdict, handle_test_result
 from agent_crew.discuss_artifacts import MISSING_WARNING as DISCUSS_ARTIFACT_MISSING, capture_discuss_result
-from agent_crew.failure_kind import exception_failure_kind
+from agent_crew.failure_kind import FailureKind, exception_failure_kind
+from agent_crew.lineage_human_gate import (
+    LineageHumanGateError,
+    is_model_escalation_hold_refusal,
+    resolve_dispatch_model_escalation,
+)
 from agent_crew.pipeline import (
     auto_enqueue_fix,
     auto_enqueue_review,
@@ -119,10 +124,62 @@ def build_mcp_server(
         task: TaskRequest, *, agent: str,
     ) -> tuple[Optional[str], Optional[dict[str, Any]]]:
         """Record MCP pull dispatch strictly; fail closed with bounded recovery."""
+        def _recover_escalation_refusal(reason: str) -> dict[str, Any]:
+            target_status = (
+                "needs_human" if is_model_escalation_hold_refusal(reason)
+                else "failed"
+            )
+            recovered = False
+            try:
+                retry_on_sqlite_lock(
+                    queue.submit_result,
+                    task.task_id,
+                    TaskResult(
+                        task_id=task.task_id,
+                        status=target_status,
+                        summary=reason,
+                        error_info={
+                            "reason": reason,
+                            "launch_state": "not_launched",
+                            "provider_launched": False,
+                            "delivery": "mcp",
+                            "provider": agent or "",
+                            "kind": FailureKind.CONFIG_ERROR.value,
+                            "final": target_status == "failed",
+                        },
+                    ),
+                    expected_status="in_progress",
+                    dispatcher_failed=(target_status == "failed"),
+                )
+                recovered = (
+                    retry_on_sqlite_lock(queue.get_task_status, task.task_id)
+                    == target_status
+                )
+            except Exception:
+                logger.exception(
+                    "MCP get_next_task: escalation refusal recovery failed for %s",
+                    task.task_id,
+                )
+            return {
+                "task_id": task.task_id,
+                "dispatch_refused": reason,
+                "recovered": recovered,
+                "launch_state": "not_launched",
+            }
+
+        # #1272: validate model_escalation and effort channel support before
+        # nonce mint / dispatch state so MCP pull never silently drops effort
+        # or dispatches a malformed/corrupted row.
+        _, _, esc_refusal = resolve_dispatch_model_escalation(
+            task.context, agent=agent or None, channel="api",
+        )
+        if esc_refusal:
+            return None, _recover_escalation_refusal(esc_refusal)
         try:
             nonce = retry_on_sqlite_lock(
                 queue.record_dispatch,
                 task.task_id, channel="api", agent=agent or None,
+                claimed_context=task.context,
                 target=f"mcp:{agent or 'anonymous'}",
                 lease_owner=f"mcp:{agent or 'anonymous'}",
                 lease_seconds=claim_lease_seconds(),
@@ -131,6 +188,8 @@ def build_mcp_server(
             return nonce, None
         except AdmissionRefused as exc:
             return None, {"task_id": task.task_id, "dispatch_refused": str(exc)}
+        except LineageHumanGateError as exc:
+            return None, _recover_escalation_refusal(exc.reason)
         except Exception as exc:
             logger.exception("MCP get_next_task: record_dispatch failed for %s", task.task_id)
             if is_sqlite_locked_error(exc):

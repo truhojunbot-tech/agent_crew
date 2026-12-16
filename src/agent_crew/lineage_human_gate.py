@@ -331,7 +331,8 @@ def failure_rca_refusal(value, *, finding=None):
         return "missing_failure_rca"
     if finding is not None and value.get("finding") != finding:
         return "invalid_failure_rca:finding_mismatch"
-    if value.get("category") not in _RCA_CATEGORIES:
+    category = value.get("category")
+    if not isinstance(category, str) or category not in _RCA_CATEGORIES:
         return "invalid_failure_rca:category"
     for key in _RCA_TEXT_FIELDS:
         field = value.get(key)
@@ -358,13 +359,36 @@ def task_failure_rca(context):
     return context.get("failure_rca")
 
 
-def model_escalation_refusal(context, rca):
-    """#1216: a per-task model pin is valid only as an RCA's corrective strategy.
+CODEX_REASONING_EFFORTS = frozenset({"low", "medium", "high", "xhigh"})
+CODEX_EFFORT_SUPPORTED_CHANNELS = frozenset({"codex_exec"})
 
-    ``model_escalation`` maps a provider family to the model that one dispatch
-    runs on. It is not a crew-wide pin, and it is not a diagnosis: without a
-    valid RCA whose ``corrective_strategy`` names that model, it is refused.
+
+def parse_model_escalation_entry(family: str, value: object) -> tuple[str, str | None, str | None]:
+    """#1272: split one ``context.model_escalation[family]`` entry into
+    ``(bare_model, reasoning_effort, refusal)``.
+
+    Values without ``@`` keep the exact existing behaviour. Values with ``@``
+    are accepted only for ``codex`` as ``<model>@<effort>`` with a non-empty
+    bare model (no surrounding whitespace) and an allowlisted effort; any
+    other effort or malformed split fails closed with
+    ``invalid_model_escalation:effort``, and any other family fails closed
+    with ``invalid_model_escalation:effort_unsupported:<family>``.
     """
+    if not isinstance(value, str) or not value.strip() or value != value.strip():
+        return "", None, "invalid_model_escalation:shape"
+    if "@" not in value:
+        return value, None, None
+    if family != "codex":
+        return "", None, f"invalid_model_escalation:effort_unsupported:{family}"
+    model, effort = value.split("@", 1)
+    if not model or model != model.strip() or effort not in CODEX_REASONING_EFFORTS:
+        return "", None, "invalid_model_escalation:effort"
+    return model, effort, None
+
+
+def model_escalation_entry_refusal(context) -> str | None:
+    """Validate ``context.model_escalation`` shape, providers, and ``@effort``
+    entries without consulting ``failure_rca``."""
     if not isinstance(context, dict) or "model_escalation" not in context:
         return None
     escalation = context["model_escalation"]
@@ -376,13 +400,138 @@ def model_escalation_refusal(context, rca):
     for family in escalation:
         if family not in PANE_PROVIDERS:
             return f"invalid_model_escalation:provider:{family}"
+    for family, raw in escalation.items():
+        _, _, effort_refusal = parse_model_escalation_entry(family, raw)
+        if effort_refusal:
+            return effort_refusal
+    return None
+
+
+def _strategy_names_escalation_value(strategy: str, value: str) -> bool:
+    """#1216 / #1272: verify ``corrective_strategy`` names ``value``.
+
+    Bare values retain the existing substring check. ``@``-qualified values
+    require a complete token/value match: surrounding prose punctuation is
+    allowed, while adjacent model/effort characters (e.g. ``gpt-x@highly``,
+    ``mygpt-x@high``, ``gpt-x@high@low``) are refused.
+    """
+    needle = value.lower()
+    if "@" not in needle:
+        return needle in strategy
+    pattern = (
+        r"(?<![\w@./+-])"
+        + re.escape(needle)
+        + r"(?![\w@/+-]|\.(?=[\w@/+-])|:(?=[\w@/+-]))"
+    )
+    return re.search(pattern, strategy) is not None
+
+
+def is_model_escalation_hold_refusal(reason: str | None) -> bool:
+    """True when a valid escalation cannot run on this channel or worktree and
+    should be held (``needs_human``) rather than marked ``failed``."""
+    return isinstance(reason, str) and reason.startswith((
+        "invalid_model_escalation:effort_unsupported_channel:",
+        "invalid_model_escalation:effort_worktree_absent",
+    ))
+
+
+def model_escalation_refusal(context, rca):
+    """#1216 / #1272: a per-task model pin is valid only as an RCA's corrective strategy.
+
+    ``model_escalation`` maps a provider family to the model that one dispatch
+    runs on. For ``codex``, the value may be ``<model>@<effort>`` with an
+    allowlisted reasoning effort; other families refuse ``@``. It is not a
+    crew-wide pin, and it is not a diagnosis: without a valid RCA whose
+    ``corrective_strategy`` names that full value, it is refused.
+    """
+    entry_refusal = model_escalation_entry_refusal(context)
+    if entry_refusal:
+        return entry_refusal
+    if not isinstance(context, dict) or "model_escalation" not in context:
+        return None
     if not isinstance(rca, dict) or failure_rca_refusal(rca):
         return "invalid_model_escalation:rca_required"
     strategy = rca["corrective_strategy"].lower()
-    for model in escalation.values():
-        if model.lower() not in strategy:
+    for model in context["model_escalation"].values():
+        if not _strategy_names_escalation_value(strategy, model):
             return "invalid_model_escalation:not_in_corrective_strategy"
     return None
+
+
+def resolve_dispatch_model_escalation(
+    context,
+    *,
+    agent: str | None = None,
+    channel: str | None = None,
+    requested_effort: str | None = None,
+    requested_model: str | None = None,
+    claimed_context: dict | None = None,
+    require_rca: bool = True,
+) -> tuple[str, str, str | None]:
+    """#1216 / #1272: validate and resolve per-task model escalation at a
+    delivery or dispatch boundary into ``(bare_model, reasoning_effort, refusal)``.
+
+    Reuses :func:`model_escalation_refusal` and :func:`parse_model_escalation_entry`:
+    - Any malformed, non-allowlisted, or unauthorized ``model_escalation`` fails
+      closed on every provider/channel before nonce mint or dispatch state.
+    - A valid Codex ``<model>@<effort>`` binds ``(bare_model, effort)`` only
+      when delivered to Codex on a channel that applies per-attempt effort
+      (``codex_exec``). Unsupported/pull channels targeting Codex (or an unnamed
+      puller) refuse with ``invalid_model_escalation:effort_unsupported_channel:<channel>``.
+    - Known alternate executors never inherit or claim Codex effort.
+    - Tasks without ``@`` keep exact existing behavior.
+    """
+    family = provider_family(agent)
+    # Claims may outlive a patch_context write. Validate both authorities and
+    # bind the complete map, including entries delivered to alternate workers.
+    if claimed_context is not None:
+        refusal = model_escalation_refusal(claimed_context, task_failure_rca(claimed_context))
+        if refusal:
+            return "", "", refusal
+
+    has_escalation = isinstance(context, dict) and "model_escalation" in context
+    if has_escalation:
+        refusal = (
+            model_escalation_refusal(context, task_failure_rca(context))
+            if require_rca
+            else model_escalation_entry_refusal(context)
+        )
+        if refusal:
+            return "", "", refusal
+        escalation = context["model_escalation"]
+    else:
+        escalation = {}
+
+    bare_model = ""
+    resolved_effort = ""
+    if family and family in escalation:
+        bare_model, parsed_effort, refusal = parse_model_escalation_entry(
+            family, escalation[family]
+        )
+        if refusal:
+            return "", "", refusal
+        resolved_effort = parsed_effort or ""
+    elif not family and "codex" in escalation:
+        _, codex_effort, refusal = parse_model_escalation_entry(
+            "codex", escalation["codex"]
+        )
+        if refusal:
+            return "", "", refusal
+        if codex_effort and channel is not None and channel not in CODEX_EFFORT_SUPPORTED_CHANNELS:
+            return "", "", f"invalid_model_escalation:effort_unsupported_channel:{channel}"
+
+    if resolved_effort and channel is not None and channel not in CODEX_EFFORT_SUPPORTED_CHANNELS:
+        return "", "", f"invalid_model_escalation:effort_unsupported_channel:{channel}"
+    # None means infer from storage. An empty string explicitly asserts absence.
+    if requested_effort is not None and requested_effort != resolved_effort:
+        if requested_effort and family != "codex":
+            return "", "", f"invalid_model_escalation:effort_unsupported:{family or 'unknown'}"
+        return "", "", "invalid_model_escalation:effort"
+    if requested_model is not None and requested_model != bare_model:
+        return "", "", "invalid_model_escalation:model_changed"
+    if claimed_context is not None and claimed_context.get("model_escalation", {}) != escalation:
+        return "", "", "invalid_model_escalation:changed"
+    return bare_model, resolved_effort, None
 
 
 def superseded_targets(description, context):
@@ -964,6 +1113,9 @@ def admit_superseding_root(conn, *, project, description, task_context, task_id,
         inherited = by_id[prev_root][1].get("cap_inherited_from")
         if (isinstance(inherited, dict)
                 and declared <= set(inherited.get("root_task_ids", []))):
+            reason = model_escalation_refusal(context, task_failure_rca(context))
+            if reason:
+                return deny(reason)
             return None
     rca = context.get("failure_rca")
     if rca is None:

@@ -3504,6 +3504,13 @@ class TaskQueue:
         context = dict(self._enqueue_context(task) if context is None else context)
         from agent_crew.union_tests import validate as validate_constituents
         validate_constituents(self, task, context)
+        if task.task_type != "implement" and "model_escalation" in context:
+            from agent_crew.lineage_human_gate import (
+                LineageHumanGateError, model_escalation_refusal, task_failure_rca)
+            escalation_refusal = model_escalation_refusal(
+                context, task_failure_rca(context))
+            if escalation_refusal:
+                raise LineageHumanGateError(task.task_id, escalation_refusal)
         missing_root_risk = (_is_root_task(
                                  task, context,
                                  successor_provenance=_successor_provenance)
@@ -6137,10 +6144,23 @@ class TaskQueue:
         finally:
             conn.close()
 
-    def reserve_cloud_shadow_launch(self, task_id: str) -> bool:
+    def reserve_cloud_shadow_launch(self, task_id: str, *,
+                                    claimed_context: Optional[dict] = None) -> bool:
         """Reserve one shadow launch per review before invoking a paid CLI."""
         conn = self._connect()
         try:
+            from agent_crew.lineage_human_gate import resolve_dispatch_model_escalation
+
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT context FROM tasks WHERE task_id=? AND task_type='review'",
+                               (task_id,)).fetchone()
+            if row is None:
+                return False
+            _, _, refusal = resolve_dispatch_model_escalation(
+                _stored_context(row["context"], task_id), claimed_context=claimed_context,
+            )
+            if refusal:
+                return False  # Only the primary dispatcher may settle the claim.
             cursor = conn.execute(
                 "UPDATE tasks SET context=json_set(context, "
                 "'$.cloud_shadow_launch_reserved_at', ?) "
@@ -8087,7 +8107,10 @@ class TaskQueue:
                         ts: Optional[float] = None,
                         raise_on_locked: bool = False,
                         raise_on_error: bool = False,
-                        context_patch: Optional[dict] = None) -> Optional[str]:
+                        context_patch: Optional[dict] = None,
+                        claimed_context: Optional[dict] = None,
+                        expected_model: Optional[str] = None,
+                        reasoning_effort: Optional[str] = None) -> Optional[str]:
         """Record that a claimed task was handed to a worker — the P2 DISPATCH point.
 
         ``channel`` uses D6's vocabulary: ``tmux_pane``, ``claude_p``,
@@ -8098,6 +8121,9 @@ class TaskQueue:
         pane (#231), and the lease is the backstop when the pane cannot be.
         ``context_patch`` is committed with the dispatch channel so a
         reconciler cannot observe a cloud fix dispatch without its launch head.
+        A supplied claimed_context binds the worker's escalation map. Headless
+        callers also assert the exact per-task model and effort used for argv.
+        Empty strings assert absence, while None permits context-only inference.
 
         Returns the **single-use dispatch nonce** minted for this attempt, or
         ``None`` when none was minted (no receipt, or the gate refused). The
@@ -8114,6 +8140,9 @@ class TaskQueue:
         at = time.time() if ts is None else ts
         expires = at + lease_seconds if lease_seconds is not None else None
 
+        # Check and apply the same keys even if the caller reuses its dict.
+        context_patch = dict(context_patch) if context_patch else None
+
         def _dispatch_once() -> Optional[str]:
             nonce: Optional[str] = None
             conn = self._connect()
@@ -8123,10 +8152,24 @@ class TaskQueue:
                 # context and dispatched event that authorize provider handoff.
                 conn.execute("BEGIN IMMEDIATE")
                 dispatch_row = conn.execute(
-                    "SELECT status FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+                    "SELECT status, context FROM tasks WHERE task_id=?", (task_id,)).fetchone()
                 if dispatch_row is None or dispatch_row["status"] in TERMINAL_TASK_STATUSES:
                     conn.rollback()
                     return None
+                from agent_crew.lineage_human_gate import resolve_dispatch_model_escalation
+
+                dispatch_ctx = _stored_context(dispatch_row["context"], task_id)
+                # Launch metadata cannot rewrite either source of RCA authority.
+                protected = {"model_escalation", "failure_rca", "technical_extra_round"}
+                if context_patch and protected.intersection(context_patch):
+                    raise LineageHumanGateError(task_id, "invalid_model_escalation:context_patch")
+                _, resolved_effort, esc_refusal = resolve_dispatch_model_escalation(
+                    dispatch_ctx, agent=agent, channel=channel, claimed_context=claimed_context,
+                    requested_model=expected_model, requested_effort=reasoning_effort,
+                )
+                if esc_refusal:
+                    raise LineageHumanGateError(task_id, esc_refusal)
+                effective_effort = resolved_effort or None
                 receipt_id, receipt = self._cea_receipt_for_task_on(conn, task_id)
                 if receipt is None:
                     # A pre-2c row: there is no receipt, so DISPATCH cannot be asked
@@ -8213,7 +8256,8 @@ class TaskQueue:
                     self._append_exec_event_on(
                         conn, task_id, "dispatched", at, channel=channel, agent=agent,
                         target=target, attempt=attempt, lease_owner=lease_owner,
-                        lease_expires_at=expires)
+                        lease_expires_at=expires,
+                        reasoning_effort=effective_effort)
                 conn.commit()
                 return nonce
             except Exception:
@@ -8225,11 +8269,12 @@ class TaskQueue:
             finally:
                 conn.close()
 
+        from agent_crew.lineage_human_gate import LineageHumanGateError
         try:
             if raise_on_locked or raise_on_error:
                 return _dispatch_once()
             return retry_on_sqlite_lock(_dispatch_once)
-        except AdmissionRefused:
+        except (AdmissionRefused, LineageHumanGateError):
             raise
         except sqlite3.OperationalError as exc:
             logger.exception("exec-state: dispatch record failed task_id=%s", task_id)
@@ -8871,6 +8916,8 @@ class TaskQueue:
             conn.close()
 
     def record_pool_grant_use(self, task_id: str, grant: dict, *,
+                              claimed_context: Optional[dict] = None,
+                              agent: Optional[str] = None, channel: Optional[str] = None,
                               now: Optional[float] = None) -> Optional[int]:
         """Spend one dispatch of ``grant`` on ``task_id`` (#1047): append one
         ``pool_grant_used`` event and return the use number, or ``None`` when
@@ -8880,6 +8927,26 @@ class TaskQueue:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            # Grant selection can race a context patch. Bind the charge to
+            # the same claimed escalation and authority under the cap lock.
+            if claimed_context is not None:
+                from agent_crew.lineage_human_gate import (
+                    LineageHumanGateError, resolve_dispatch_model_escalation, task_failure_rca,
+                )
+                row = conn.execute(
+                    "SELECT context FROM tasks WHERE task_id=? AND status='in_progress'",
+                    (task_id,)).fetchone()
+                if row is None:
+                    conn.rollback()
+                    return None
+                current = _stored_context(row["context"], task_id)
+                _, _, refusal = resolve_dispatch_model_escalation(
+                    current, claimed_context=claimed_context, agent=agent, channel=channel)
+                if refusal:
+                    raise LineageHumanGateError(task_id, refusal)
+                if ("model_escalation" in current
+                        and task_failure_rca(current) != task_failure_rca(claimed_context)):
+                    raise LineageHumanGateError(task_id, "invalid_model_escalation:rca_changed")
             used = int(conn.execute(self._POOL_GRANT_USES_SQL,
                                     (grant["grant_id"],)).fetchone()[0])
             if used >= grant["max_dispatches"]:
@@ -10244,6 +10311,7 @@ class TaskQueue:
         retry_of: str = "",
         fallback_of: str = "",
         started_at: float = 0.0,
+        claimed_context: Optional[dict] = None,
     ) -> None:
         """Upsert a durable attribution record so quota systems can map token
         usage back to the project even after worktrees are torn down.
@@ -10267,6 +10335,20 @@ class TaskQueue:
         now = time.time()
         conn = self._connect()
         try:
+            if claimed_context is not None:
+                # Headless prep can take minutes. Recheck before writing its
+                # attribution, independently of the later nonce transaction.
+                from agent_crew.lineage_human_gate import (
+                    LineageHumanGateError, resolve_dispatch_model_escalation,
+                )
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute("SELECT context FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+                _, _, refusal = resolve_dispatch_model_escalation(
+                    _stored_context(row["context"], task_id) if row else {},
+                    agent=agent, claimed_context=claimed_context,
+                )
+                if refusal:
+                    raise LineageHumanGateError(task_id, refusal)
             # Snapshot the coordinator authority beside the worker receipt.  The
             # worker fields above remain worker-only; a successor can therefore
             # distinguish "who dispatched" from "who executed" without prose.
