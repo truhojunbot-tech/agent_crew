@@ -420,6 +420,17 @@ def _validate_push_handoff(
             ):
                 return None
 
+        # Freeze and pending metadata precede POST. A frozen request needs
+        # its posted binding even if a push marker survives. Only the review
+        # reconciler can recover a lost binding by reading the thread.
+        if posted_events or any(
+            ev.get("event") == "chatgpt_request_frozen"
+            and str(ev.get("sha") or "").lower() == sha_lower
+            and ev.get("request") is not None
+            for ev in events
+        ):
+            return "handoff_incomplete"
+
         # Proof (b): current-attempt push with recorded comment + thread binding
         # (covers both adopted requests and pre-#1256 posted requests).
         has_current_push = any(ev.get("event") == "pushed" for ev in post_dispatch_events)
@@ -430,34 +441,6 @@ def _validate_push_handoff(
             and _is_positive_int(context.get("chatgpt_request_comment_id"))
             and _thread_matches_target(context.get("chatgpt_thread"), target_repo, target_num)
             and (not pending_sha or (isinstance(pending_sha, str) and pending_sha.lower() == sha_lower))
-        ):
-            return None
-
-        # Proof (c): recoverable frozen/pending intent for the current sha
-        # (e.g. request_unconfirmed after post readback, recoverable by reconciler).
-        frozen_events = [
-            ev for ev in events
-            if ev.get("event") == "chatgpt_request_frozen"
-            and str(ev.get("sha") or "").lower() == sha_lower
-        ]
-        if len(frozen_events) == 1 and isinstance(frozen_events[0].get("request"), dict):
-            req = frozen_events[0]["request"]
-            if (
-                _thread_matches_target(req.get("thread"), target_repo, target_num)
-                and isinstance(pending_sha, str)
-                and pending_sha.lower() == sha_lower
-                and context.get("chatgpt_request_pending_thread") == req.get("thread")
-            ):
-                return None
-        if (
-            isinstance(pending_sha, str)
-            and pending_sha.lower() == sha_lower
-            and _thread_matches_target(context.get("chatgpt_request_pending_thread"), target_repo, target_num)
-            and _is_positive_finite(context.get("chatgpt_request_pending_at"))
-            and isinstance(context.get("chatgpt_request_pending_base"), str)
-            and _SHA40_RE.fullmatch(context["chatgpt_request_pending_base"])
-            and isinstance(context.get("chatgpt_request_pending_producer"), str)
-            and bool(context["chatgpt_request_pending_producer"].strip())
         ):
             return None
 

@@ -2,6 +2,7 @@
 
 from datetime import datetime, timezone
 from io import BytesIO
+from pathlib import Path
 import json
 import os
 import sqlite3
@@ -110,28 +111,6 @@ def _bound_chatgpt_detail(
             "chatgpt_requested_at": now,
         })
         push_at = now
-    elif mode == "frozen_pending":
-        events.append({
-            "event_id": 3,
-            "event": "chatgpt_request_frozen",
-            "at": now,
-            "sha": sha,
-            "attempt": attempt,
-            "request": {"task_id": task_id, "sha": sha, "thread": thread},
-        })
-        context.update({
-            "chatgpt_request_pending_sha": sha,
-            "chatgpt_request_pending_thread": thread,
-            "chatgpt_request_pending_at": now,
-        })
-    elif mode == "legacy_pending":
-        context.update({
-            "chatgpt_request_pending_sha": sha,
-            "chatgpt_request_pending_thread": thread,
-            "chatgpt_request_pending_at": now,
-            "chatgpt_request_pending_base": "b" * 40,
-            "chatgpt_request_pending_producer": "crew-bot",
-        })
     else:
         raise ValueError(f"unknown mode {mode}")
 
@@ -393,8 +372,6 @@ def test_require_no_running_work_carries_chatgpt_push_and_other_push_pull_leases
     mixed_sources = [
         ("t-cg-posted", "chatgpt_push", "review"),
         ("t-cg-legacy", "chatgpt_push", "review"),
-        ("t-cg-frozen", "chatgpt_push", "review"),
-        ("t-cg-pending", "chatgpt_push", "review"),
         ("t-cloud", "cloud_push", "implement"),
         ("t-http", "http_poll", "implement"),
         ("t-mcp", "mcp", "discuss"),
@@ -410,8 +387,6 @@ def test_require_no_running_work_carries_chatgpt_push_and_other_push_pull_leases
     mixed_details = {
         "t-cg-posted": _bound_chatgpt_detail("t-cg-posted", mode="posted"),
         "t-cg-legacy": _bound_chatgpt_detail("t-cg-legacy", mode="legacy_pushed"),
-        "t-cg-frozen": _bound_chatgpt_detail("t-cg-frozen", mode="frozen_pending"),
-        "t-cg-pending": _bound_chatgpt_detail("t-cg-pending", mode="legacy_pending"),
         "t-cloud": _bound_cloud_detail("t-cloud"),
     }
     carried_mixed = swap.require_no_running_work(
@@ -782,6 +757,10 @@ def test_go_refuses_before_sigterm_when_dispatcher_or_missing_claim_source_prese
 @pytest.mark.parametrize("scenario,expected_reason", [
     ("paused_before_record_dispatch", "unbound_push"),
     ("admission_refused", "unbound_push"),
+    ("freeze_before_post", "handoff_incomplete"),
+    ("failed_post_empty_readback", "handoff_incomplete"),
+    ("legacy_pending", "handoff_incomplete"),
+    ("lost_binding", "handoff_incomplete"),
     ("paused_after_record_dispatch_before_handoff", "handoff_incomplete"),
     ("stale_prior_attempt_before_record_dispatch", "unbound_push"),
     ("stale_prior_attempt_new_sha_after_record_dispatch", "handoff_incomplete"),
@@ -831,6 +810,40 @@ def test_go_refuses_without_signal_for_unresolved_chatgpt_push_alongside_six_val
         assert queue.get_task_status(bad_id) == "in_progress"
         assert queue.get_task_claim_source(bad_id) == "chatgpt_push"
         assert bad_id not in {t.task_id for t in queue.list_in_progress_by_dispatch_channel(cr.DISPATCH_CHANNEL)}
+    elif scenario in {"freeze_before_post", "failed_post_empty_readback", "legacy_pending", "lost_binding"}:
+        gh = _FakeGh(now=1700000100.0)
+
+        def dispatch():
+            return cr.dispatch_chatgpt_review(
+                queue, role_to_agent={"reviewer": "chatgpt"},
+                repo="org/repo", gh=gh, now=gh.now,
+            )
+
+        with monkeypatch.context() as patch:
+            if scenario == "freeze_before_post":
+                def interrupt(*args):
+                    raise InterruptedError("before POST")
+
+                patch.setattr(gh, "post_comment", interrupt)
+                with pytest.raises(InterruptedError, match="before POST"):
+                    dispatch()
+            elif scenario == "lost_binding":
+                def fail_bind(*args, **kwargs):
+                    raise OSError("binding write lost")
+
+                patch.setattr(queue, "bind_review_request", fail_bind)
+                assert dispatch().action == "request_state_unrecorded"
+            else:
+                patch.setattr(gh, "post_comment", lambda *args: None)
+                assert dispatch().action == "request_unconfirmed"
+        assert len(gh.posted) == int(scenario == "lost_binding")
+        _, frozen, binding = queue.review_request_state(bad_id, sha_v1)
+        assert frozen and not binding
+        assert not queue.get_exec_state(bad_id)["push_at"]
+        if scenario == "legacy_pending":
+            with sqlite3.connect(db_path) as conn:
+                conn.execute("DELETE FROM task_exec_events WHERE task_id=? AND event='chatgpt_request_frozen'",
+                             (bad_id,))
     elif scenario == "paused_after_record_dispatch_before_handoff":
         claimed = queue.dequeue(
             agent="chatgpt", role="reviewer", claimed_via="chatgpt_push",
@@ -905,6 +918,17 @@ def test_go_refuses_without_signal_for_unresolved_chatgpt_push_alongside_six_val
             swap_mod.main(["demo", served_sha, "go", "--decision-id", "T0-TEST"])
         assert signalled == []
         assert len(valid_ids) == 6
+
+        if scenario == "lost_binding":
+            cr.reconcile_chatgpt_review(queue, queue.get_task(bad_id), gh=gh, now=gh.now + 130)
+            binding = queue.review_request_state(bad_id, sha_v1)[2]
+            assert binding["request_comment_id"] == gh.posted[0]["id"]
+            assert binding["via"] == "recover"
+            assert len(gh.posted) == 1
+            assert swap_mod.main(["demo", served_sha, "preflight"]) == 0
+            carried = json.loads((evidence / "preflight.json").read_text())["carried_leases"]
+            assert len(swap_mod.revalidate_carried_leases_snapshot(Path(db_path), carried)) == 7
+            assert signalled == []
 
 
 @pytest.mark.parametrize("scenario,expected_reason", [
@@ -1020,6 +1044,8 @@ def test_go_refuses_without_signal_for_unresolved_cloud_push_claims(
 
 
 @pytest.mark.parametrize("mid_go_mutation,expected_pattern", [
+    ("binding_lost", r"queue not idle \(go snapshot\): 1 in-progress task.*cg-rev-7:handoff_incomplete"),
+    ("posted_event_lost", r"queue not idle \(go snapshot\): 1 in-progress task.*cg-rev-7:handoff_incomplete"),
     ("new_unbound_chatgpt", r"queue not idle \(go snapshot\): 1 in-progress task.*late-cg-7:new_since_check"),
     ("stale_reclaimed_existing", r"queue not idle \(go snapshot\): 1 in-progress task.*cg-rev-1:unbound_push"),
     ("new_dispatcher_claim", r"queue not idle \(go snapshot\): 1 in-progress task.*late-disp:dispatcher"),
@@ -1028,7 +1054,8 @@ def test_go_revalidates_against_snapshot_and_refuses_without_signal_on_mid_go_ch
     tmp_path, monkeypatch, mid_go_mutation, expected_pattern,
 ):
     swap_mod, _, db_path, queue, real_api = _setup_live_swap_env(tmp_path, monkeypatch)
-    _dispatch_valid_chatgpt_reviews(queue, count=6, now=1700000000.0)
+    lose_binding = mid_go_mutation in {"binding_lost", "posted_event_lost"}
+    _dispatch_valid_chatgpt_reviews(queue, count=7 if lose_binding else 6, now=1700000000.0)
     queue.enqueue(TaskRequest(
         task_id="late-cg-7", task_type="review", description="late review",
         branch="agent/pr-7", project="demo",
@@ -1056,7 +1083,17 @@ def test_go_revalidates_against_snapshot_and_refuses_without_signal_on_mid_go_ch
             if any("--probe-broker" in str(part) for part in command):
                 if mutated["done"]:
                     # Mutate SQLite AFTER go's live API check and BEFORE tasks.db.pre backup.
-                    if mid_go_mutation == "new_unbound_chatgpt":
+                    if lose_binding:
+                        with sqlite3.connect(db_path) as conn:
+                            conn.execute("DELETE FROM task_exec_events WHERE task_id='cg-rev-7' "
+                                         "AND event='chatgpt_request_posted'")
+                            if mid_go_mutation == "binding_lost":
+                                conn.execute("DELETE FROM task_exec_events WHERE task_id='cg-rev-7' "
+                                             "AND event='pushed'")
+                                conn.execute("UPDATE tasks SET push_at=0, context=json_remove(context, "
+                                             "'$.chatgpt_request_comment_id', '$.chatgpt_thread') "
+                                             "WHERE task_id='cg-rev-7'")
+                    elif mid_go_mutation == "new_unbound_chatgpt":
                         with sqlite3.connect(db_path) as conn:
                             conn.execute(
                                 "UPDATE tasks SET status = 'in_progress', claim_source = 'chatgpt_push', "
