@@ -1,26 +1,37 @@
 """#1092: a landed lineage is not a failed correction for a new root.
 
 Covers:
-- 3a. live shape (3 request_changes -> approve -> PR merged -> new root admitted)
+- 3a. live shape (3 request_changes -> pinned approve -> PR merged at exact head -> new root admitted)
 - 3b. approved but PR open / closed -> still refused UNKNOWN_LINEAGE:work_intent_unresolved
-- 3c. merged state unknown / lookup exception -> fail closed, still refused
+- 3c. merged state unknown / lookup exception / incomplete metadata -> fail closed, still refused
 - 3d. request_changes with no approve (even if PR merged) -> still refused
-- 3e. requests bound to landed L1 (prev_task_id, same PR, work_intent) still keep L1's cap history,
-      and owner_gate / canary HOLD receipts still refuse new roots
-- failure cases:
-  - failed test row after approve in a landed lineage -> admitted once merged, refused if open/unapproved
-  - request_changes after approve -> not landed, still refused
-  - multi-PR lineage (same root and superseding roots): older merged + newer open is not landed;
-    older failed + newer merged after approve is landed
-  - cross-repo same issue number stays isolated by (repo, issue)
+- 3e. requests bound to landed L1 (prev_task_id, lineage_root_task_id, same PR, work_intent)
+      still keep L1's durable AND legacy cap receipts; owner_gate / canary HOLD still refuse
+- Finding 1 (pinned artifact & result/merge chronology):
+  - github.pr_landing_metadata uses source head.sha (not squash merge_commit_sha) and fails closed
+  - exact HEAD A vs HEAD B mismatch refuses; missing/conflicting PR or reviewed_sha refuses
+  - reversed creation vs result order: RC created=10 result=40 vs approve created=20 result=30 refuses;
+    older-created approve (created=10 result=40) resolving later-created RC (created=20 result=30) admits;
+    exact tie or missing result timestamp or merge before RC refuses
+  - post-approval failed test exception admits ONLY when the approved merged artifact matches
+- Finding 2 (authoritative latest disposition & supersession integrity):
+  - older PR 1298 merged + newer PR 1299 open & RC + later approve of 1298 still refuses
+    (both same-root and superseding-root, plus cyclic PR link and parallel PR fork)
+  - reversed creation/completion order across superseding roots refuses
+  - missing/malformed lineage member or missing/contradictory supersession binding fails closed
+  - valid superseding latest-merged control admits; mixed landed + unlanded lineages on same issue refuses
+- Lock safety:
   - no network / gh call ever runs inside the SQLite write lock (including on locked re-read)
 """
+import json
 import sqlite3
+import subprocess
 import time
 
 import pytest
 
 from agent_crew import github
+from agent_crew.lineage_human_gate import LEGACY_LINEAGE_END_CUTOFF
 from agent_crew.protocol import TaskRequest, TaskResult
 from agent_crew.queue import TaskQueue
 
@@ -34,13 +45,36 @@ from tests.unit.test_issue_1216_rev3 import intent
 ATHENA_REPO = 'truhojunbot-tech/athena'
 UMBRELLA_ISSUE = 1293
 PR_LANDED = 1298
+HEAD_A = 'a' * 40
+HEAD_B = 'b' * 40
+SQUASH_SHA = '9' * 40
+
+
+def _merged(head_sha=HEAD_A, merged_at=None):
+    return {
+        'state': 'merged',
+        'head_sha': head_sha,
+        'merged_at': time.time() + 60.0 if merged_at is None else merged_at,
+    }
+
+
+def _open(head_sha=HEAD_A):
+    return {'state': 'open', 'head_sha': head_sha, 'merged_at': None}
+
+
+def _closed(head_sha=HEAD_A):
+    return {'state': 'closed', 'head_sha': head_sha, 'merged_at': None}
+
+
+def _unknown():
+    return {'state': 'unknown', 'head_sha': '', 'merged_at': None}
 
 
 def _athena_task(name, kind='implement', *, repo=ATHENA_REPO, issue=UMBRELLA_ISSUE,
                  pr_number=PR_LANDED, **context):
     ctx = {'repo': repo, 'issue': issue, 'risk_tier': 1, 'crew_run_branch': True,
            'fix_round_grant': 0, **context}
-    if pr_number is not None:
+    if pr_number is not None and 'pr_number' not in context:
         ctx['pr_number'] = pr_number
     return TaskRequest(
         task_id=name, task_type=kind, description='bounded fix',
@@ -58,8 +92,9 @@ def _complete(q, name, *, pr_number=PR_LANDED, verdict=None, status='completed')
 
 
 def _live_lineage(q, *, approve=True, rounds=3, repo=ATHENA_REPO,
-                  issue=UMBRELLA_ISSUE, pr_number=PR_LANDED, prefix='l1'):
-    """Build a lineage with ``rounds`` request_changes reviews and an optional later approve."""
+                  issue=UMBRELLA_ISSUE, pr_number=PR_LANDED, prefix='l1',
+                  approved_sha=HEAD_A, rc_sha_prefix='0'):
+    """Build a lineage with ``rounds`` request_changes reviews and an optional pinned approve."""
     root_id = f'{prefix}-root'
     q.enqueue(_athena_task(root_id, repo=repo, issue=issue, pr_number=pr_number))
     _complete(q, root_id, pr_number=pr_number)
@@ -67,7 +102,8 @@ def _live_lineage(q, *, approve=True, rounds=3, repo=ATHENA_REPO,
     for idx in range(rounds):
         rev_id = f'{prefix}-rev{idx}'
         q.enqueue(_athena_task(rev_id, 'review', repo=repo, issue=issue,
-                               pr_number=pr_number, prev_task_id=parent))
+                               pr_number=pr_number, prev_task_id=parent,
+                               reviewed_sha=f'{rc_sha_prefix}{idx:039x}'))
         _complete(q, rev_id, pr_number=pr_number, verdict='request_changes')
         fix_id = f'{prefix}-fix{idx + 1}'
         q.enqueue(_athena_task(fix_id, 'implement', repo=repo, issue=issue,
@@ -77,8 +113,9 @@ def _live_lineage(q, *, approve=True, rounds=3, repo=ATHENA_REPO,
         parent = fix_id
     if approve:
         approve_id = f'{prefix}-rev-approve'
+        extra_ctx = {'reviewed_sha': approved_sha} if approved_sha is not None else {}
         q.enqueue(_athena_task(approve_id, 'review', repo=repo, issue=issue,
-                               pr_number=pr_number, prev_task_id=parent))
+                               pr_number=pr_number, prev_task_id=parent, **extra_ctx))
         _complete(q, approve_id, pr_number=pr_number, verdict='approve')
         return root_id, approve_id
     return root_id, parent
@@ -88,47 +125,99 @@ def _new_root(name='impl-new-root', *, repo=ATHENA_REPO, issue=UMBRELLA_ISSUE, *
     return _athena_task(name, repo=repo, issue=issue, pr_number=None, **context)
 
 
-def _mock_pr_state(monkeypatch, states):
+def _mock_pr_metadata(monkeypatch, records):
     calls = []
 
-    def fake_pr_state(pr_number, repo=None, timeout=20.0, cwd=None):
+    def fake_pr_landing_metadata(pr_number, repo=None, timeout=20.0, cwd=None):
         calls.append((repo, int(pr_number)))
-        value = states.get((repo, int(pr_number)), 'unknown')
+        value = records.get((repo, int(pr_number)), _unknown())
         if isinstance(value, Exception):
             raise value
         return value
 
-    monkeypatch.setattr(github, 'pr_state', fake_pr_state)
+    monkeypatch.setattr(github, 'pr_landing_metadata', fake_pr_landing_metadata)
     return calls
+
+
+# ── PR metadata helper unit tests (squash merge source head, fail-closed) ─────
+
+
+def test_pr_landing_metadata_reads_source_head_not_squash_merge_commit(monkeypatch):
+    """Squash-merged PR returns source head.sha, not merge_commit_sha."""
+    payload = {
+        'number': 1298,
+        'state': 'closed',
+        'merged': True,
+        'merged_at': '2026-12-16T10:30:00Z',
+        'merge_commit_sha': SQUASH_SHA,
+        'head': {'sha': HEAD_A.upper()},
+    }
+    monkeypatch.setattr(github, 'check_gh_installed', lambda: True)
+    monkeypatch.setattr(
+        subprocess, 'run',
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, json.dumps(payload), ''),
+    )
+    meta = github.pr_landing_metadata(1298, repo=ATHENA_REPO)
+    assert meta['state'] == 'merged'
+    assert meta['head_sha'] == HEAD_A
+    assert meta['head_sha'] != SQUASH_SHA
+    assert isinstance(meta['merged_at'], float) and meta['merged_at'] > 0
+
+
+@pytest.mark.parametrize('payload', [
+    {'number': 1298, 'state': 'open', 'merged': True, 'merged_at': '2026-12-16T10:30:00Z',
+     'head': {'sha': HEAD_A}},
+    {'number': 1298, 'state': 'closed', 'merged': True, 'merged_at': None,
+     'head': {'sha': HEAD_A}},
+    {'number': 1298, 'state': 'closed', 'merged': False, 'merged_at': '2026-12-16T10:30:00Z',
+     'head': {'sha': HEAD_A}},
+    {'number': 1298, 'state': 'closed', 'merged': True, 'merged_at': '2026-12-16T10:30:00Z',
+     'head': {'sha': 'not-a-sha'}},
+    {'number': 9999, 'state': 'closed', 'merged': True, 'merged_at': '2026-12-16T10:30:00Z',
+     'head': {'sha': HEAD_A}},
+])
+def test_pr_landing_metadata_fails_closed_on_contradictory_or_incomplete_payload(monkeypatch, payload):
+    monkeypatch.setattr(github, 'check_gh_installed', lambda: True)
+    monkeypatch.setattr(
+        subprocess, 'run',
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, json.dumps(payload), ''),
+    )
+    assert github.pr_landing_metadata(1298, repo=ATHENA_REPO) == _unknown()
 
 
 # ── Acceptance 3a-3e ──────────────────────────────────────────────────────────
 
 
 def test_3a_live_shape_landed_lineage_admits_new_root(q, monkeypatch):
-    """3 request_changes reviews then approve + PR merged -> new root admitted."""
-    _live_lineage(q, approve=True, rounds=3)
-    calls = _mock_pr_state(monkeypatch, {(ATHENA_REPO, PR_LANDED): 'merged'})
+    """3 request_changes reviews then pinned approve + PR merged at exact head -> admitted."""
+    _live_lineage(q, approve=True, rounds=3, approved_sha=HEAD_A)
+    calls = _mock_pr_metadata(monkeypatch, {(ATHENA_REPO, PR_LANDED): _merged(HEAD_A)})
     assert q.enqueue(_new_root('impl-athena1293-falsifier-lint-gemini')) == (
         'impl-athena1293-falsifier-lint-gemini'
     )
     assert calls == [(ATHENA_REPO, PR_LANDED)]
 
 
-@pytest.mark.parametrize('state', ['open', 'closed'])
-def test_3b_approved_but_unmerged_pr_still_refused(q, monkeypatch, state):
+@pytest.mark.parametrize('meta', [_open(HEAD_A), _closed(HEAD_A)])
+def test_3b_approved_but_unmerged_pr_still_refused(q, monkeypatch, meta):
     """Approved lineage whose PR is still open or closed-unmerged still refuses."""
-    _live_lineage(q, approve=True, rounds=3)
-    calls = _mock_pr_state(monkeypatch, {(ATHENA_REPO, PR_LANDED): state})
+    _live_lineage(q, approve=True, rounds=3, approved_sha=HEAD_A)
+    calls = _mock_pr_metadata(monkeypatch, {(ATHENA_REPO, PR_LANDED): meta})
     denied(q, _new_root(), 'UNKNOWN_LINEAGE:work_intent_unresolved')
     assert calls == [(ATHENA_REPO, PR_LANDED)]
 
 
-@pytest.mark.parametrize('outcome', ['unknown', TimeoutError('gh timeout'), OSError('gh missing')])
-def test_3c_unknown_or_failing_pr_state_lookup_fails_closed(q, monkeypatch, outcome):
-    """Unknown state or lookup exception must fail closed (never admit)."""
-    _live_lineage(q, approve=True, rounds=3)
-    calls = _mock_pr_state(monkeypatch, {(ATHENA_REPO, PR_LANDED): outcome})
+@pytest.mark.parametrize('outcome', [
+    _unknown(),
+    {'state': 'merged', 'head_sha': '', 'merged_at': time.time() + 60.0},
+    {'state': 'merged', 'head_sha': HEAD_A, 'merged_at': None},
+    TimeoutError('gh timeout'),
+    OSError('gh missing'),
+])
+def test_3c_unknown_or_failing_pr_metadata_lookup_fails_closed(q, monkeypatch, outcome):
+    """Unknown state, incomplete merge metadata, or lookup exception must fail closed."""
+    _live_lineage(q, approve=True, rounds=3, approved_sha=HEAD_A)
+    calls = _mock_pr_metadata(monkeypatch, {(ATHENA_REPO, PR_LANDED): outcome})
     denied(q, _new_root(), 'UNKNOWN_LINEAGE:work_intent_unresolved')
     assert calls == [(ATHENA_REPO, PR_LANDED)]
 
@@ -136,47 +225,94 @@ def test_3c_unknown_or_failing_pr_state_lookup_fails_closed(q, monkeypatch, outc
 def test_3d_request_changes_without_approve_still_refused(q, monkeypatch):
     """Lineage with request_changes and no approve is never landed even if PR merged."""
     _live_lineage(q, approve=False, rounds=2)
-    calls = _mock_pr_state(monkeypatch, {(ATHENA_REPO, PR_LANDED): 'merged'})
+    calls = _mock_pr_metadata(monkeypatch, {(ATHENA_REPO, PR_LANDED): _merged(HEAD_A)})
     denied(q, _new_root(), 'UNKNOWN_LINEAGE:work_intent_unresolved')
     assert calls == []  # No approve candidate -> no GitHub call needed.
 
 
-def test_3e_bound_requests_to_landed_lineage_keep_cap_history(q, monkeypatch):
-    """A request bound to landed L1 (prev_task_id, same PR, work_intent) still gets L1's cap."""
+def test_3e_bound_requests_to_landed_lineage_keep_durable_cap_history(q, monkeypatch):
+    """Requests bound via prev/root/same-PR/work_intent still hit L1's durable cap receipts."""
     q.enqueue(task('root'))
     review(q, 'root', 'review', verdict='request_changes')
     refuse(q, 'review')
-    # Extra round admitted on L1, then approved and merged.
+    # Extra round admitted on L1, then pinned approve and merged.
     assert q.enqueue(extra('extra1', parent='review', finding='c7207904048')) == 'extra1'
-    review(q, 'extra1', 'rev2', verdict='approve')
+    review(q, 'extra1', 'rev2', verdict='approve', reviewed_sha=HEAD_A)
     intent(q, 'l1-intent', ['root'])
-    _mock_pr_state(monkeypatch, {(REPO, 1090): 'merged'})
+    calls = _mock_pr_metadata(monkeypatch, {(REPO, 1090): _merged(HEAD_A)})
 
     # 1. Bound via prev_task_id (omitting pr_number) still hits L1's durable refusal.
     bound_prev = task('bound-prev', prev_task_id='rev2')
     bound_prev.context.pop('pr_number')
     denied(q, bound_prev, 'fix_budget_exhausted')
 
-    # 2. Bound via prev_task_id with grant reusing review still sees L1's admission ledger.
+    # 2. Bound via lineage_root_task_id (omitting prev_task_id & pr_number) still hits L1's cap.
+    bound_root = task('bound-root', lineage_root_task_id='root')
+    bound_root.context.pop('pr_number')
+    denied(q, bound_root, 'fix_budget_exhausted')
+
+    # 3. Bound via prev_task_id with grant reusing review still sees L1's admission ledger.
     denied(q, extra('bound-reuse', parent='review', finding='c7207904048'), 'review_already_used')
 
-    # 3. Bound via same PR (no prev_task_id) still inherits L1's cap history.
+    # 4. Bound via same PR (no prev_task_id) still inherits L1's cap history.
     denied(q, task('bound-same-pr'), 'fix_budget_exhausted')
 
-    # 4. Bound via L1's work_intent (no prev_task_id, no pr_number) still inherits L1's cap.
+    # 5. Bound via L1's work_intent (no prev_task_id, no pr_number) still inherits L1's cap.
     bound_intent = task('bound-intent', external_operation_id='l1-intent')
     bound_intent.context.pop('pr_number')
     denied(q, bound_intent, 'fix_budget_exhausted')
 
-    # 5. Meanwhile, an UNBOUND new root on the same issue IS admitted.
+    # None of the bound requests even needed a GitHub lookup for their own lineage.
+    assert calls == []
+
+    # 6. Meanwhile, a genuinely UNBOUND new root on the same issue IS admitted.
     fresh = task('fresh-root-after-land')
     fresh.context.pop('pr_number')
     assert q.enqueue(fresh) == 'fresh-root-after-land'
+    assert calls == [(REPO, 1090)]
+
+
+def test_3e_bound_requests_to_landed_lineage_keep_legacy_cap_receipts(q, monkeypatch):
+    """Legacy lineage_end cap receipts still refuse bound requests even after landing."""
+    q.enqueue(task('root'))
+    review(q, 'root', 'review', verdict='request_changes', reviewed_sha='0' * 40)
+    with q._connect() as conn:
+        conn.execute("UPDATE tasks SET created_at=? WHERE task_id='review'",
+                     (LEGACY_LINEAGE_END_CUTOFF - 10,))
+    q.record_exec_event(
+        'review', 'coordinator_notice', at=LEGACY_LINEAGE_END_CUTOFF - 5,
+        kind='lineage_end', terminal_reason='successor_refused: fix_rounds_exhausted',
+        fix_round_cap=1, fix_round=1,
+    )
+    assert q.enqueue(extra('extra1', parent='review', finding='c7207904048')) == 'extra1'
+    review(q, 'extra1', 'rev2', verdict='approve', reviewed_sha=HEAD_A)
+    intent(q, 'legacy-intent', ['root'])
+    _mock_pr_metadata(monkeypatch, {(REPO, 1090): _merged(HEAD_A)})
+
+    # Bound via prev_task_id, lineage_root_task_id, same PR, and work_intent all stay refused.
+    bound_prev = task('legacy-bound-prev', prev_task_id='rev2')
+    bound_prev.context.pop('pr_number')
+    denied(q, bound_prev, 'fix_budget_exhausted')
+
+    bound_root = task('legacy-bound-root', lineage_root_task_id='root')
+    bound_root.context.pop('pr_number')
+    denied(q, bound_root, 'fix_budget_exhausted')
+
+    denied(q, task('legacy-bound-pr'), 'fix_budget_exhausted')
+
+    bound_intent = task('legacy-bound-intent', external_operation_id='legacy-intent')
+    bound_intent.context.pop('pr_number')
+    denied(q, bound_intent, 'fix_budget_exhausted')
+
+    # Unbound new root on the same issue is admitted.
+    fresh = task('legacy-fresh-root')
+    fresh.context.pop('pr_number')
+    assert q.enqueue(fresh) == 'legacy-fresh-root'
 
 
 def test_owner_gate_canary_hold_on_landed_lineage_still_refuses_new_root(q, monkeypatch):
     """Acceptance #2: owner_gate / canary HOLD receipts remain unchanged."""
-    _live_lineage(q, approve=True, rounds=1)
+    _live_lineage(q, approve=True, rounds=1, approved_sha=HEAD_A)
     now = time.time()
     with q._connect() as conn:
         conn.execute(
@@ -185,131 +321,439 @@ def test_owner_gate_canary_hold_on_landed_lineage_still_refuses_new_root(q, monk
             "canary_cea_receipt_id) VALUES (?, 'test', '{}', ?, ?, 1, 'r-hold')",
             ('l1-root', now, now),
         )
-    _mock_pr_state(monkeypatch, {(ATHENA_REPO, PR_LANDED): 'merged'})
+    _mock_pr_metadata(monkeypatch, {(ATHENA_REPO, PR_LANDED): _merged(HEAD_A)})
     denied(q, _new_root('blocked-by-canary'), 'owner_gate:canary_HELD')
 
 
-# ── Failure cases ─────────────────────────────────────────────────────────────
+# ── Finding 1: pinned artifact identity & actual result/merge chronology ──────
 
 
-def test_failed_test_row_after_approve_in_landed_lineage_is_admitted(q, monkeypatch):
-    """A test row (status=failed) after approve in a merged lineage still counts as landed."""
-    _, approve_id = _live_lineage(q, approve=True, rounds=1)
-    q.enqueue(_athena_task('l1-test-flake', 'test', prev_task_id=approve_id))
+def test_f1_approved_head_a_but_merged_head_b_is_refused(q, monkeypatch):
+    """Approve of old HEAD A does not satisfy a merged PR at HEAD B."""
+    _live_lineage(q, approve=True, rounds=1, approved_sha=HEAD_A)
+    calls = _mock_pr_metadata(monkeypatch, {(ATHENA_REPO, PR_LANDED): _merged(HEAD_B)})
+    denied(q, _new_root('head-mismatch'), 'UNKNOWN_LINEAGE:work_intent_unresolved')
+    assert calls == [(ATHENA_REPO, PR_LANDED)]
+
+
+def test_f1_approve_without_reviewed_sha_or_with_conflicting_sha_is_refused(q, monkeypatch):
+    """Approve review lacking canonical reviewed_sha or with conflicting head_sha fails closed."""
+    _live_lineage(q, approve=True, rounds=1, approved_sha=None)
+    calls = _mock_pr_metadata(monkeypatch, {(ATHENA_REPO, PR_LANDED): _merged(HEAD_A)})
+    denied(q, _new_root('unpinned-approve'), 'UNKNOWN_LINEAGE:work_intent_unresolved')
+    assert calls == []
+
+    # Conflicting head_sha vs reviewed_sha on the approve review also fails closed.
+    q.enqueue(_athena_task('l1-rev-conflict', 'review', prev_task_id='l1-fix1',
+                           reviewed_sha=HEAD_A, expected_head_sha=HEAD_B))
+    _complete(q, 'l1-rev-conflict', verdict='approve')
+    denied(q, _new_root('conflicting-sha-approve'), 'UNKNOWN_LINEAGE:work_intent_unresolved')
+    assert calls == []
+
+
+def test_f1_approve_with_absent_pr_identity_is_refused(q, monkeypatch):
+    """A completed approve row with no PR is NOT accepted even with 1 distinct PR in lineage."""
+    _, last = _live_lineage(q, approve=False, rounds=1, pr_number=PR_LANDED)
+    q.enqueue(_athena_task('l1-no-pr-approve', 'review', pr_number=None,
+                           prev_task_id=last, reviewed_sha=HEAD_A))
+    _complete(q, 'l1-no-pr-approve', pr_number=None, verdict='approve')
+    calls = _mock_pr_metadata(monkeypatch, {(ATHENA_REPO, PR_LANDED): _merged(HEAD_A)})
+    denied(q, _new_root('no-pr-approve'), 'UNKNOWN_LINEAGE:work_intent_unresolved')
+    assert calls == []
+
+
+def test_f1_approve_with_conflicting_pr_identity_is_refused(q, monkeypatch):
+    """Conflicting row.pr_number vs context.pr_number fails closed."""
+    _, last = _live_lineage(q, approve=False, rounds=1, pr_number=PR_LANDED)
+    q.enqueue(_athena_task('l1-conflict-pr', 'review', pr_number=PR_LANDED,
+                           prev_task_id=last, reviewed_sha=HEAD_A))
+    # Result posts a different PR number into tasks.pr_number while context keeps PR_LANDED.
+    _complete(q, 'l1-conflict-pr', pr_number=PR_LANDED + 1, verdict='approve')
+    calls = _mock_pr_metadata(monkeypatch, {
+        (ATHENA_REPO, PR_LANDED): _merged(HEAD_A),
+        (ATHENA_REPO, PR_LANDED + 1): _merged(HEAD_A),
+    })
+    denied(q, _new_root('conflicting-pr'), 'UNKNOWN_LINEAGE:work_intent_unresolved')
+    assert calls == []
+
+
+def test_f1_reversed_result_order_rc_after_approve_refuses_even_if_created_earlier(q, monkeypatch):
+    """RC created=10 result=40, approve created=20 result=30 -> last verdict is RC -> refused."""
+    q.enqueue(_athena_task('l1-root'))
+    _complete(q, 'l1-root')
+    q.enqueue(_athena_task('l1-rc', 'review', prev_task_id='l1-root', reviewed_sha=HEAD_A,
+                           allow_duplicate_review=True))
+    _complete(q, 'l1-rc', verdict='request_changes')
+    q.enqueue(_athena_task('l1-ap', 'review', prev_task_id='l1-root', reviewed_sha=HEAD_A,
+                           allow_duplicate_review=True))
+    _complete(q, 'l1-ap', verdict='approve')
+    with q._connect() as conn:
+        conn.execute("UPDATE tasks SET created_at=10, result_posted_at=40, status_changed_at=40 "
+                     "WHERE task_id='l1-rc'")
+        conn.execute("UPDATE tasks SET created_at=20, result_posted_at=30, status_changed_at=30 "
+                     "WHERE task_id='l1-ap'")
+    calls = _mock_pr_metadata(monkeypatch, {(ATHENA_REPO, PR_LANDED): _merged(HEAD_A, merged_at=50.0)})
+    denied(q, _new_root('late-rc-wins'), 'UNKNOWN_LINEAGE:work_intent_unresolved')
+    assert calls == []
+
+
+def test_f1_older_created_approve_resolving_later_created_rc_admits(q, monkeypatch):
+    """Approve created=10 result=40 resolves RC created=20 result=30 when merged at HEAD_A."""
+    q.enqueue(_athena_task('l1-root'))
+    _complete(q, 'l1-root')
+    q.enqueue(_athena_task('l1-ap', 'review', prev_task_id='l1-root', reviewed_sha=HEAD_A,
+                           allow_duplicate_review=True))
+    _complete(q, 'l1-ap', verdict='approve')
+    q.enqueue(_athena_task('l1-rc', 'review', prev_task_id='l1-root', reviewed_sha=HEAD_A,
+                           allow_duplicate_review=True))
+    _complete(q, 'l1-rc', verdict='request_changes')
+    with q._connect() as conn:
+        conn.execute("UPDATE tasks SET created_at=10, result_posted_at=40, status_changed_at=40 "
+                     "WHERE task_id='l1-ap'")
+        conn.execute("UPDATE tasks SET created_at=20, result_posted_at=30, status_changed_at=30 "
+                     "WHERE task_id='l1-rc'")
+    calls = _mock_pr_metadata(monkeypatch, {(ATHENA_REPO, PR_LANDED): _merged(HEAD_A, merged_at=50.0)})
+    assert q.enqueue(_new_root('later-result-approve-wins')) == 'later-result-approve-wins'
+    assert calls == [(ATHENA_REPO, PR_LANDED)]
+
+
+def test_f1_tied_or_missing_result_timestamp_or_pre_rc_merge_fails_closed(q, monkeypatch):
+    """Exact tie, missing result_posted_at, or PR merged before RC all fail closed."""
+    q.enqueue(_athena_task('l1-root'))
+    _complete(q, 'l1-root')
+    q.enqueue(_athena_task('l1-rc', 'review', prev_task_id='l1-root', reviewed_sha=HEAD_A,
+                           allow_duplicate_review=True))
+    _complete(q, 'l1-rc', verdict='request_changes')
+    q.enqueue(_athena_task('l1-ap', 'review', prev_task_id='l1-root', reviewed_sha=HEAD_A,
+                           allow_duplicate_review=True))
+    _complete(q, 'l1-ap', verdict='approve')
+
+    # 1. Exact tie in result_posted_at (no lexical task_id tie-break).
+    with q._connect() as conn:
+        conn.execute("UPDATE tasks SET created_at=10, result_posted_at=30, status_changed_at=30 "
+                     "WHERE task_id='l1-rc'")
+        conn.execute("UPDATE tasks SET created_at=20, result_posted_at=30, status_changed_at=30 "
+                     "WHERE task_id='l1-ap'")
+    _mock_pr_metadata(monkeypatch, {(ATHENA_REPO, PR_LANDED): _merged(HEAD_A, merged_at=50.0)})
+    denied(q, _new_root('tie-refused'), 'UNKNOWN_LINEAGE:work_intent_unresolved')
+
+    # 2. Missing result_posted_at on approve.
+    with q._connect() as conn:
+        conn.execute("UPDATE tasks SET result_posted_at=NULL WHERE task_id='l1-ap'")
+    denied(q, _new_root('missing-approve-ts'), 'UNKNOWN_LINEAGE:work_intent_unresolved')
+
+    # 3. Valid approve_at > rc_at, but PR merged_at <= rc_at (merge predates the RC).
+    with q._connect() as conn:
+        conn.execute("UPDATE tasks SET result_posted_at=30, status_changed_at=30 WHERE task_id='l1-rc'")
+        conn.execute("UPDATE tasks SET result_posted_at=40, status_changed_at=40 WHERE task_id='l1-ap'")
+    _mock_pr_metadata(monkeypatch, {(ATHENA_REPO, PR_LANDED): _merged(HEAD_A, merged_at=25.0)})
+    denied(q, _new_root('pre-rc-merge-refused'), 'UNKNOWN_LINEAGE:work_intent_unresolved')
+
+
+def test_failed_test_row_after_approve_requires_matching_approved_merged_artifact(q, monkeypatch):
+    """Post-approval failed test exception applies ONLY when approved merged artifact matches."""
+    _, approve_id = _live_lineage(q, approve=True, rounds=1, approved_sha=HEAD_A)
+    q.enqueue(_athena_task('l1-test-flake', 'test', prev_task_id=approve_id,
+                           reviewed_sha=HEAD_A))
     _complete(q, 'l1-test-flake', status='failed')
 
-    _mock_pr_state(monkeypatch, {(ATHENA_REPO, PR_LANDED): 'open'})
+    # Open or unknown PR -> refused.
+    _mock_pr_metadata(monkeypatch, {(ATHENA_REPO, PR_LANDED): _open(HEAD_A)})
     denied(q, _new_root('still-open'), 'UNKNOWN_LINEAGE:work_intent_unresolved')
 
-    _mock_pr_state(monkeypatch, {(ATHENA_REPO, PR_LANDED): 'merged'})
+    _mock_pr_metadata(monkeypatch, {(ATHENA_REPO, PR_LANDED): _unknown()})
+    denied(q, _new_root('still-unknown'), 'UNKNOWN_LINEAGE:work_intent_unresolved')
+
+    # Merged at HEAD B (mismatching approved HEAD A) -> refused.
+    _mock_pr_metadata(monkeypatch, {(ATHENA_REPO, PR_LANDED): _merged(HEAD_B)})
+    denied(q, _new_root('merged-wrong-head'), 'UNKNOWN_LINEAGE:work_intent_unresolved')
+
+    # Merged at matching HEAD A after the flake -> admitted.
+    _mock_pr_metadata(monkeypatch, {(ATHENA_REPO, PR_LANDED): _merged(HEAD_A)})
     assert q.enqueue(_new_root('after-flake-merged')) == 'after-flake-merged'
+
+    # A post-approval failed test pinned to a DIFFERENT head HEAD_B invalidates landing.
+    q.enqueue(_athena_task('l1-test-head-b', 'test', prev_task_id=approve_id,
+                           reviewed_sha=HEAD_B))
+    _complete(q, 'l1-test-head-b', status='failed')
+    denied(q, _new_root('test-other-head-refused'), 'UNKNOWN_LINEAGE:work_intent_unresolved')
 
 
 def test_failed_test_row_without_approve_is_not_landed_even_when_merged(q, monkeypatch):
     """Merged PR without an approve review never counts as landed."""
     q.enqueue(_athena_task('t-root'))
     _complete(q, 't-root')
-    q.enqueue(_athena_task('t-fail', 'test', prev_task_id='t-root'))
+    q.enqueue(_athena_task('t-fail', 'test', prev_task_id='t-root', reviewed_sha=HEAD_A))
     _complete(q, 't-fail', status='failed')
-    calls = _mock_pr_state(monkeypatch, {(ATHENA_REPO, PR_LANDED): 'merged'})
+    calls = _mock_pr_metadata(monkeypatch, {(ATHENA_REPO, PR_LANDED): _merged(HEAD_A)})
     denied(q, _new_root('no-approve'), 'UNKNOWN_LINEAGE:work_intent_unresolved')
     assert calls == []
 
 
 def test_request_changes_after_approve_is_not_landed_even_when_merged(q, monkeypatch):
     """A request_changes review after an earlier approve invalidates landing."""
-    _, approve_id = _live_lineage(q, approve=True, rounds=1)
+    _, approve_id = _live_lineage(q, approve=True, rounds=1, approved_sha=HEAD_A)
     q.enqueue(_athena_task('l1-late-fix', prev_task_id=approve_id, fix_round=2))
     _complete(q, 'l1-late-fix')
-    q.enqueue(_athena_task('l1-late-rc', 'review', prev_task_id='l1-late-fix'))
+    q.enqueue(_athena_task('l1-late-rc', 'review', prev_task_id='l1-late-fix',
+                           reviewed_sha=HEAD_B))
     _complete(q, 'l1-late-rc', verdict='request_changes')
-    calls = _mock_pr_state(monkeypatch, {(ATHENA_REPO, PR_LANDED): 'merged'})
+    calls = _mock_pr_metadata(monkeypatch, {(ATHENA_REPO, PR_LANDED): _merged(HEAD_A)})
     denied(q, _new_root('after-late-rc'), 'UNKNOWN_LINEAGE:work_intent_unresolved')
     assert calls == []
 
 
-def test_multi_pr_same_root_older_merged_newer_open_is_not_landed(q, monkeypatch):
-    """Same lineage root with an older merged PR and a newer open failing PR is NOT landed."""
-    _, approve_id = _live_lineage(q, approve=True, rounds=1, pr_number=1298)
+# ── Finding 2: authoritative PR / supersession disposition & fail-closed membership ─
+
+
+def test_f2_later_old_pr_approve_cannot_hide_newer_open_rc_same_root(q, monkeypatch):
+    """Counterexample: old PR 1298 merged, newer PR 1299 open & RC, then later approve of 1298."""
+    _, approve_id = _live_lineage(q, approve=True, rounds=1, pr_number=1298, approved_sha=HEAD_A)
     q.enqueue(_athena_task('l1-pr2-impl', prev_task_id=approve_id, pr_number=1299))
     _complete(q, 'l1-pr2-impl', pr_number=1299)
-    q.enqueue(_athena_task('l1-pr2-rev', 'review', prev_task_id='l1-pr2-impl', pr_number=1299))
+    q.enqueue(_athena_task('l1-pr2-rev', 'review', prev_task_id='l1-pr2-impl',
+                           pr_number=1299, reviewed_sha=HEAD_B))
     _complete(q, 'l1-pr2-rev', pr_number=1299, verdict='request_changes')
-    _mock_pr_state(monkeypatch, {
-        (ATHENA_REPO, 1298): 'merged',
-        (ATHENA_REPO, 1299): 'open',
+    # A later-created AND later-completed approve on old PR 1298 must NOT select 1298 as latest!
+    q.enqueue(_athena_task('l1-late-old-approve', 'review', prev_task_id='l1-fix1',
+                           pr_number=1298, reviewed_sha=HEAD_A, allow_duplicate_review=True))
+    _complete(q, 'l1-late-old-approve', pr_number=1298, verdict='approve')
+    calls = _mock_pr_metadata(monkeypatch, {
+        (ATHENA_REPO, 1298): _merged(HEAD_A),
+        (ATHENA_REPO, 1299): _open(HEAD_B),
     })
-    denied(q, _new_root('after-two-prs-open'), 'UNKNOWN_LINEAGE:work_intent_unresolved')
+    denied(q, _new_root('hidden-by-old-pr-approve'), 'UNKNOWN_LINEAGE:work_intent_unresolved')
+    assert calls == []
 
 
-def test_multi_pr_same_root_older_closed_newer_merged_after_approve_is_landed(q, monkeypatch):
-    """Same lineage root where older PR failed/closed and newer PR approved & merged IS landed."""
+def test_f2_cyclic_pr_backlink_from_newer_open_pr_to_old_merged_pr_refuses(q, monkeypatch):
+    """A late approve on old PR 1298 linking prev_task_id to PR 1299 forms a PR cycle -> refused."""
+    _, approve_id = _live_lineage(q, approve=True, rounds=1, pr_number=1298, approved_sha=HEAD_A)
+    q.enqueue(_athena_task('l1-pr2-impl', prev_task_id=approve_id, pr_number=1299))
+    _complete(q, 'l1-pr2-impl', pr_number=1299)
+    q.enqueue(_athena_task('l1-pr2-rev', 'review', prev_task_id='l1-pr2-impl',
+                           pr_number=1299, reviewed_sha=HEAD_B))
+    _complete(q, 'l1-pr2-rev', pr_number=1299, verdict='request_changes')
+    q.enqueue(_athena_task('l1-back-approve', 'review', prev_task_id='l1-pr2-rev',
+                           pr_number=1298, reviewed_sha=HEAD_A, allow_duplicate_review=True))
+    _complete(q, 'l1-back-approve', pr_number=1298, verdict='approve')
+    _mock_pr_metadata(monkeypatch, {
+        (ATHENA_REPO, 1298): _merged(HEAD_A),
+        (ATHENA_REPO, 1299): _open(HEAD_B),
+    })
+    denied(q, _new_root('cyclic-pr-refused'), 'UNKNOWN_LINEAGE:work_intent_unresolved')
+
+
+def test_f2_multi_pr_same_root_older_closed_newer_merged_after_approve_is_landed(q, monkeypatch):
+    """Valid same-root progression: PR 1298 RC -> PR 1299 fix -> PR 1299 pinned approve & merge."""
     q.enqueue(_athena_task('l1-root', pr_number=1298))
     _complete(q, 'l1-root', pr_number=1298)
-    q.enqueue(_athena_task('l1-rev1', 'review', prev_task_id='l1-root', pr_number=1298))
+    q.enqueue(_athena_task('l1-rev1', 'review', prev_task_id='l1-root',
+                           pr_number=1298, reviewed_sha=HEAD_A))
     _complete(q, 'l1-rev1', pr_number=1298, verdict='request_changes')
     q.enqueue(_athena_task('l1-pr2-fix', prev_task_id='l1-rev1', pr_number=1299, fix_round=1))
     _complete(q, 'l1-pr2-fix', pr_number=1299)
-    q.enqueue(_athena_task('l1-pr2-approve', 'review', prev_task_id='l1-pr2-fix', pr_number=1299))
+    q.enqueue(_athena_task('l1-pr2-approve', 'review', prev_task_id='l1-pr2-fix',
+                           pr_number=1299, reviewed_sha=HEAD_B))
     _complete(q, 'l1-pr2-approve', pr_number=1299, verdict='approve')
-    calls = _mock_pr_state(monkeypatch, {
-        (ATHENA_REPO, 1298): 'closed',
-        (ATHENA_REPO, 1299): 'merged',
+    calls = _mock_pr_metadata(monkeypatch, {
+        (ATHENA_REPO, 1298): _closed(HEAD_A),
+        (ATHENA_REPO, 1299): _merged(HEAD_B),
     })
     assert q.enqueue(_new_root('after-pr2-merged')) == 'after-pr2-merged'
     assert calls == [(ATHENA_REPO, 1299)]
 
 
-def test_superseding_root_older_merged_newer_open_failing_is_not_landed(q, monkeypatch):
-    """Superseding root on PR #1299 still open/failing keeps the lineage unlanded."""
-    _live_lineage(q, approve=True, rounds=1, pr_number=1298, prefix='old')
+def test_f2_superseding_root_older_merged_newer_open_plus_late_old_approve_refuses(q, monkeypatch):
+    """Superseding root on PR 1299 open & RC stays refused even after a later approve on PR 1298."""
+    _live_lineage(q, approve=True, rounds=1, pr_number=1298, prefix='old', approved_sha=HEAD_A)
     super_rca = {**RCA, 'superseded_pr': 1298, 'evidence_ref': 'old-rev0'}
     q.enqueue(_athena_task('super-root', pr_number=1299, supersedes=1298, failure_rca=super_rca))
     _complete(q, 'super-root', pr_number=1299)
-    q.enqueue(_athena_task('super-rev', 'review', prev_task_id='super-root', pr_number=1299))
+    q.enqueue(_athena_task('super-rev', 'review', prev_task_id='super-root',
+                           pr_number=1299, reviewed_sha=HEAD_B))
     _complete(q, 'super-rev', pr_number=1299, verdict='request_changes')
-    _mock_pr_state(monkeypatch, {
-        (ATHENA_REPO, 1298): 'merged',
-        (ATHENA_REPO, 1299): 'open',
+    # Later approve on old PR 1298 cannot mask superseding root's open RC on PR 1299.
+    q.enqueue(_athena_task('old-late-approve', 'review', prev_task_id='old-fix1',
+                           pr_number=1298, reviewed_sha=HEAD_A, allow_duplicate_review=True))
+    _complete(q, 'old-late-approve', pr_number=1298, verdict='approve')
+    _mock_pr_metadata(monkeypatch, {
+        (ATHENA_REPO, 1298): _merged(HEAD_A),
+        (ATHENA_REPO, 1299): _open(HEAD_B),
     })
     denied(q, _new_root('blocked-by-super-open'), 'UNKNOWN_LINEAGE:work_intent_unresolved')
 
 
-def test_superseding_root_older_failed_newer_merged_after_approve_is_landed(q, monkeypatch):
-    """Failed root1 superseded by super2 whose PR approved & merged counts as landed."""
+def test_f2_superseding_root_reversed_completion_order_refuses(q, monkeypatch):
+    """Superseding root's approve posted BEFORE old-rev's RC result does not land old-rev."""
     q.enqueue(_athena_task('old-root', pr_number=1298))
     _complete(q, 'old-root', pr_number=1298)
-    q.enqueue(_athena_task('old-rev', 'review', prev_task_id='old-root', pr_number=1298))
+    q.enqueue(_athena_task('old-rev', 'review', prev_task_id='old-root',
+                           pr_number=1298, reviewed_sha=HEAD_A))
     _complete(q, 'old-rev', pr_number=1298, verdict='request_changes')
     super_rca = {**RCA, 'superseded_pr': 1298, 'evidence_ref': 'old-rev'}
     q.enqueue(_athena_task('super-root', pr_number=1299, supersedes=1298, failure_rca=super_rca))
     _complete(q, 'super-root', pr_number=1299)
-    q.enqueue(_athena_task('super-approve', 'review', prev_task_id='super-root', pr_number=1299))
+    q.enqueue(_athena_task('super-approve', 'review', prev_task_id='super-root',
+                           pr_number=1299, reviewed_sha=HEAD_B))
+    _complete(q, 'super-approve', pr_number=1299, verdict='approve')
+    with q._connect() as conn:
+        conn.execute("UPDATE tasks SET created_at=10, result_posted_at=40, status_changed_at=40 "
+                     "WHERE task_id='old-rev'")
+        conn.execute("UPDATE tasks SET created_at=20, result_posted_at=30, status_changed_at=30 "
+                     "WHERE task_id='super-approve'")
+    _mock_pr_metadata(monkeypatch, {
+        (ATHENA_REPO, 1298): _closed(HEAD_A),
+        (ATHENA_REPO, 1299): _merged(HEAD_B, merged_at=50.0),
+    })
+    denied(q, _new_root('super-earlier-result-refused'), 'UNKNOWN_LINEAGE:work_intent_unresolved')
+
+
+def test_f2_superseding_root_older_failed_newer_merged_after_approve_is_landed(q, monkeypatch):
+    """Valid superseding control: failed PR 1298 superseded by PR 1299 pinned approve & merge."""
+    q.enqueue(_athena_task('old-root', pr_number=1298))
+    _complete(q, 'old-root', pr_number=1298)
+    q.enqueue(_athena_task('old-rev', 'review', prev_task_id='old-root',
+                           pr_number=1298, reviewed_sha=HEAD_A))
+    _complete(q, 'old-rev', pr_number=1298, verdict='request_changes')
+    super_rca = {**RCA, 'superseded_pr': 1298, 'evidence_ref': 'old-rev'}
+    q.enqueue(_athena_task('super-root', pr_number=1299, supersedes=1298, failure_rca=super_rca))
+    _complete(q, 'super-root', pr_number=1299)
+    q.enqueue(_athena_task('super-approve', 'review', prev_task_id='super-root',
+                           pr_number=1299, reviewed_sha=HEAD_B))
     _complete(q, 'super-approve', pr_number=1299, verdict='approve')
     assert q.get_task('super-root').context['cap_inherited_from']['root_task_ids'] == ['old-root']
 
-    _mock_pr_state(monkeypatch, {
-        (ATHENA_REPO, 1298): 'closed',
-        (ATHENA_REPO, 1299): 'open',
+    _mock_pr_metadata(monkeypatch, {
+        (ATHENA_REPO, 1298): _closed(HEAD_A),
+        (ATHENA_REPO, 1299): _open(HEAD_B),
     })
     denied(q, _new_root('super-not-merged-yet'), 'UNKNOWN_LINEAGE:work_intent_unresolved')
 
-    _mock_pr_state(monkeypatch, {
-        (ATHENA_REPO, 1298): 'closed',
-        (ATHENA_REPO, 1299): 'merged',
+    _mock_pr_metadata(monkeypatch, {
+        (ATHENA_REPO, 1298): _closed(HEAD_A),
+        (ATHENA_REPO, 1299): _merged(HEAD_B),
     })
+    # A request bound to the superseding lineage (by prev_task_id or same PR) still does
+    # NOT take the unbound new-root exception.
+    denied(q, _new_root('bound-to-super-prev', prev_task_id='super-approve'),
+           'UNKNOWN_LINEAGE:work_intent_unresolved')
+    denied(q, _athena_task('bound-to-super-pr', pr_number=1299),
+           'UNKNOWN_LINEAGE:work_intent_unresolved')
+    # Meanwhile, a genuinely unbound new root on the same issue IS admitted.
     assert q.enqueue(_new_root('after-super-merged')) == 'after-super-merged'
+
+
+def test_f2_unresolved_member_or_contradictory_supersession_binding_fails_closed(q, monkeypatch):
+    """Broken lineage member or missing/contradictory cap_inherited_from fails closed."""
+    _live_lineage(q, approve=True, rounds=1, pr_number=1298, prefix='l1', approved_sha=HEAD_A)
+    _mock_pr_metadata(monkeypatch, {
+        (ATHENA_REPO, 1298): _merged(HEAD_A),
+        (ATHENA_REPO, 1299): _merged(HEAD_B),
+    })
+
+    # 1. Unresolved/malformed child attached to l1-root taints l1-root.
+    with q._connect() as conn:
+        conn.execute(
+            "INSERT INTO tasks (task_id, task_type, description, branch, priority, context, "
+            "status, created_at, project, pr_number, receipt_id) VALUES (?, 'implement', 'd', 'b', 3, ?, "
+            "'completed', ?, 'agent_crew', 1298, 'r-broken-1')",
+            ('l1-broken-child', json.dumps({
+                'repo': ATHENA_REPO, 'issue': UMBRELLA_ISSUE, 'pr_number': 1298,
+                'prev_task_id': 'l1-root', 'retry_of': 'missing-ancestor',
+            }), time.time()),
+        )
+    denied(q, _new_root('broken-member-refused'), 'UNKNOWN_LINEAGE:work_intent_unresolved')
+    with q._connect() as conn:
+        conn.execute("DELETE FROM tasks WHERE task_id='l1-broken-child'")
+
+    # 2. Malformed/unresolved superseding row naming l1-root in cap_inherited_from taints l1-root.
+    with q._connect() as conn:
+        conn.execute(
+            "INSERT INTO tasks (task_id, task_type, description, branch, priority, context, "
+            "status, created_at, project, pr_number, receipt_id) VALUES (?, 'implement', 'd', 'b', 3, ?, "
+            "'completed', ?, 'agent_crew', 1299, 'r-broken-2')",
+            ('ghost-super', json.dumps({
+                'repo': ATHENA_REPO, 'issue': UMBRELLA_ISSUE, 'pr_number': 1299,
+                'prev_task_id': 'missing-parent',
+                'cap_inherited_from': {
+                    'pr_numbers': [1298], 'root_task_ids': ['l1-root'],
+                    'fix_rounds': 1, 'extra_rounds': 0, 'corrective_rounds': 0,
+                    'exhausted': False,
+                },
+            }), time.time()),
+        )
+    denied(q, _new_root('broken-super-refused'), 'UNKNOWN_LINEAGE:work_intent_unresolved')
+    with q._connect() as conn:
+        conn.execute("DELETE FROM tasks WHERE task_id='ghost-super'")
+
+    # 3. Superseding root naming a missing prior root in cap_inherited_from fails closed.
+    with q._connect() as conn:
+        conn.execute(
+            "INSERT INTO tasks (task_id, task_type, description, branch, priority, context, "
+            "status, created_at, project, pr_number, receipt_id) VALUES (?, 'implement', 'd', 'b', 3, ?, "
+            "'completed', ?, 'agent_crew', 1299, 'r-broken-3')",
+            ('missing-prior-super', json.dumps({
+                'repo': ATHENA_REPO, 'issue': UMBRELLA_ISSUE, 'pr_number': 1299,
+                'cap_inherited_from': {
+                    'pr_numbers': [1298], 'root_task_ids': ['l1-root', 'missing-root'],
+                    'fix_rounds': 1, 'extra_rounds': 0, 'corrective_rounds': 0,
+                    'exhausted': False,
+                },
+            }), time.time()),
+        )
+    denied(q, _new_root('missing-prior-refused'), 'UNKNOWN_LINEAGE:work_intent_unresolved')
+    with q._connect() as conn:
+        conn.execute("DELETE FROM tasks WHERE task_id='missing-prior-super'")
+
+    # Once clean again, the genuinely independent new root admits.
+    assert q.enqueue(_new_root('clean-after-controls')) == 'clean-after-controls'
+
+
+def test_f2_parallel_pr_fork_under_same_root_with_one_open_refuses(q, monkeypatch):
+    """Parallel PR branches under one root (1298 merged, 1299 open RC) have no unique latest PR."""
+    q.enqueue(_athena_task('fork-root', pr_number=None))
+    _complete(q, 'fork-root', pr_number=None)
+    q.enqueue(_athena_task('fork-b1', prev_task_id='fork-root', pr_number=1298))
+    _complete(q, 'fork-b1', pr_number=1298)
+    q.enqueue(_athena_task('fork-b1-ap', 'review', prev_task_id='fork-b1',
+                           pr_number=1298, reviewed_sha=HEAD_A))
+    _complete(q, 'fork-b1-ap', pr_number=1298, verdict='approve')
+    q.enqueue(_athena_task('fork-b2', prev_task_id='fork-root', pr_number=1299))
+    _complete(q, 'fork-b2', pr_number=1299)
+    q.enqueue(_athena_task('fork-b2-rc', 'review', prev_task_id='fork-b2',
+                           pr_number=1299, reviewed_sha=HEAD_B))
+    _complete(q, 'fork-b2-rc', pr_number=1299, verdict='request_changes')
+    calls = _mock_pr_metadata(monkeypatch, {
+        (ATHENA_REPO, 1298): _merged(HEAD_A),
+        (ATHENA_REPO, 1299): _open(HEAD_B),
+    })
+    denied(q, _new_root('parallel-fork-refused'), 'UNKNOWN_LINEAGE:work_intent_unresolved')
+    assert calls == []
+
+
+def test_f2_landed_plus_unlanded_lineage_on_same_issue_still_refuses_new_root(q, monkeypatch):
+    """Not a blanket cap relaxation: an unlanded failed lineage on the same issue still blocks."""
+    _live_lineage(q, approve=True, rounds=1, pr_number=1298, prefix='landed', approved_sha=HEAD_A)
+    _mock_pr_metadata(monkeypatch, {
+        (ATHENA_REPO, 1298): _merged(HEAD_A),
+        (ATHENA_REPO, 1299): _open(HEAD_B),
+    })
+    _live_lineage(q, approve=False, rounds=1, pr_number=1299, prefix='unlanded')
+    denied(q, _new_root('still-blocked-by-unlanded'), 'UNKNOWN_LINEAGE:work_intent_unresolved')
 
 
 def test_cross_repo_same_issue_number_stays_isolated(q, monkeypatch):
     """Target is (repo, issue): landed lineage in repo A does not affect repo B."""
     repo_a = 'truhojunbot-tech/repo-a'
     repo_b = 'truhojunbot-tech/repo-b'
-    _live_lineage(q, approve=True, rounds=1, repo=repo_a, issue=1293, pr_number=50, prefix='a')
-    _live_lineage(q, approve=True, rounds=1, repo=repo_b, issue=1293, pr_number=50, prefix='b')
-    calls = _mock_pr_state(monkeypatch, {
-        (repo_a, 50): 'merged',
-        (repo_b, 50): 'open',
+    _live_lineage(q, approve=True, rounds=1, repo=repo_a, issue=1293,
+                  pr_number=50, prefix='a', approved_sha=HEAD_A, rc_sha_prefix='1')
+    _live_lineage(q, approve=True, rounds=1, repo=repo_b, issue=1293,
+                  pr_number=50, prefix='b', approved_sha=HEAD_B, rc_sha_prefix='2')
+    calls = _mock_pr_metadata(monkeypatch, {
+        (repo_a, 50): _merged(HEAD_A),
+        (repo_b, 50): _open(HEAD_B),
     })
     assert q.enqueue(_new_root('new-a', repo=repo_a, issue=1293)) == 'new-a'
     denied(q, _new_root('new-b', repo=repo_b, issue=1293),
@@ -320,16 +764,16 @@ def test_cross_repo_same_issue_number_stays_isolated(q, monkeypatch):
 # ── Lock safety: no network / gh call inside BEGIN IMMEDIATE ──────────────────
 
 
-def test_pr_state_lookup_runs_outside_write_lock_even_on_locked_reread(q, trace, monkeypatch):
-    """github.pr_state is never called while a SQLite write lock is held."""
-    _live_lineage(q, approve=True, rounds=2)
+def test_pr_metadata_lookup_runs_outside_write_lock_even_on_locked_reread(q, trace, monkeypatch):
+    """github.pr_landing_metadata is never called while a SQLite write lock is held."""
+    _live_lineage(q, approve=True, rounds=2, approved_sha=HEAD_A)
     observed = []
 
-    def guarded_pr_state(pr_number, repo=None, timeout=20.0, cwd=None):
+    def guarded_pr_metadata(pr_number, repo=None, timeout=20.0, cwd=None):
         observed.append((repo, int(pr_number), trace.write_open()))
-        return 'merged'
+        return _merged(HEAD_A)
 
-    monkeypatch.setattr(github, 'pr_state', guarded_pr_state)
+    monkeypatch.setattr(github, 'pr_landing_metadata', guarded_pr_metadata)
 
     # 1. Normal path: lookup runs before BEGIN IMMEDIATE, never inside it.
     trace.statements.clear()
@@ -338,7 +782,7 @@ def test_pr_state_lookup_runs_outside_write_lock_even_on_locked_reread(q, trace,
     assert len(begins(trace)) >= 1
 
     # 2. Racing commit between precheck and BEGIN IMMEDIATE forces the locked
-    # fallback: pr_state must still NEVER be called inside the write lock.
+    # fallback: pr_landing_metadata must still NEVER be called inside the write lock.
     observed.clear()
     precheck = TaskQueue._admission_precheck
 
@@ -362,7 +806,7 @@ def test_pr_state_lookup_runs_outside_write_lock_even_on_locked_reread(q, trace,
     assert all(in_write is False for _, _, in_write in observed)
 
     # 3. If precheck returns None (forcing a cold locked fallback with empty pr_states),
-    # the locked path fails closed with ZERO pr_state calls under the write lock.
+    # the locked path fails closed with ZERO pr_landing_metadata calls under the write lock.
     observed.clear()
     monkeypatch.setattr(TaskQueue, '_admission_precheck', lambda *a, **kw: None)
     denied(q, _new_root('cold-locked-root'), 'UNKNOWN_LINEAGE:work_intent_unresolved')

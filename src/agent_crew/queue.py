@@ -3584,7 +3584,7 @@ class TaskQueue:
             unknown_review_head = not resolved_review_sha
         from agent_crew.lineage_human_gate import read_comment_design_records
         comment_records = read_comment_design_records(context)
-        pr_states: dict[tuple[str, int], str] = {}
+        pr_states: dict[tuple[str, int], dict] = {}
         conn = self._connect()
         try:
             # #1194: the read-only half of admission runs first, outside the
