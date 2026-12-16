@@ -8181,7 +8181,8 @@ class TaskQueue:
                 )
                 if cur.rowcount:
                     conn.execute(
-                        "UPDATE tasks SET context=json_remove(context, '$.memory_delivery') WHERE task_id=?",
+                        "UPDATE tasks SET context=json_remove(context, '$.memory_delivery', "
+                        "'$.dispatch_pid_identity') WHERE task_id=?",
                         (task_id,))
                     conn.execute(
                         "UPDATE task_attribution SET required_context_recalled=NULL WHERE task_id=?",
@@ -8230,6 +8231,7 @@ class TaskQueue:
 
     def bind_dispatch_target(self, task_id: str, *, target: str,
                              lease_owner: Optional[str] = None,
+                             pid_identity: Optional[dict] = None,
                              raise_on_locked: bool = False,
                              raise_on_error: bool = False) -> None:
         """Name the executor of a dispatch that was already decided.
@@ -8246,6 +8248,23 @@ class TaskQueue:
                 conn.execute(
                     "UPDATE tasks SET dispatch_target = ?, lease_owner = COALESCE(?, lease_owner)"
                     " WHERE task_id = ?", (target, lease_owner, task_id))
+                if pid_identity is not None:
+                    row = conn.execute(
+                        "SELECT context FROM tasks WHERE task_id = ?", (task_id,)
+                    ).fetchone()
+                    if row is not None:
+                        task_context = json.loads(row["context"] or "{}")
+                        task_context["dispatch_pid_identity"] = dict(pid_identity)
+                        conn.execute(
+                            "UPDATE tasks SET context = ? WHERE task_id = ?",
+                            (json.dumps(task_context), task_id),
+                        )
+                else:
+                    conn.execute(
+                        "UPDATE tasks SET context=json_remove(context, '$.dispatch_pid_identity') "
+                        "WHERE task_id = ? AND json_extract(context, '$.dispatch_pid_identity') IS NOT NULL",
+                        (task_id,),
+                    )
                 conn.commit()
             except Exception:
                 with contextlib.suppress(Exception):

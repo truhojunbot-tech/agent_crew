@@ -2855,6 +2855,157 @@ def _pane_liveness(pane_id: str) -> str:
     return "dead" if cmd in _DEAD_PANE_COMMANDS else "alive"
 
 
+_PROC_ROOT = "/proc"
+#: Linux ``/proc/<pid>/stat`` process states representing an exited process.
+_DEAD_PROC_STATES = frozenset({"Z", "X", "x"})
+
+
+def _parse_pid_target(target: object) -> Optional[int]:
+    """Extract a positive integer PID from ``pid:<n>``, else ``None``."""
+    if not isinstance(target, str) or not target.startswith("pid:"):
+        return None
+    raw = target[4:]
+    if not raw or not raw.isascii() or not raw.isdigit():
+        return None
+    pid = int(raw)
+    return pid if pid > 0 else None
+
+
+def _proc_root_readable(proc_root: Optional[str] = None) -> bool:
+    """Return True iff ``proc_root`` looks like a readable procfs directory."""
+    root = _PROC_ROOT if proc_root is None else proc_root
+    if not os.path.isdir(root):
+        return False
+    if root == "/proc":
+        try:
+            with open("/proc/self/stat", "r"):
+                return True
+        except OSError:
+            return False
+    try:
+        os.listdir(root)
+    except OSError:
+        return False
+    return True
+
+
+def _read_proc_stat(
+    pid: int, *, proc_root: Optional[str] = None
+) -> tuple[str, Optional[tuple[str, int, int]]]:
+    """Read ``(state, pgid, start_time)`` from ``<proc_root>/<pid>/stat``.
+
+    Returns ``("ok", (state, pgid, start_time))``, ``("missing", None)``, or
+    ``("unreadable", None)``.
+    """
+    root = _PROC_ROOT if proc_root is None else proc_root
+    stat_path = os.path.join(root, str(pid), "stat")
+    try:
+        with open(stat_path, "r") as fh:
+            raw = fh.read()
+    except (FileNotFoundError, ProcessLookupError):
+        return ("missing", None) if _proc_root_readable(root) else ("unreadable", None)
+    except PermissionError:
+        if root == "/proc" and _proc_root_readable(root):
+            try:
+                owner_uid = os.stat(os.path.join(root, str(pid))).st_uid
+                if owner_uid != os.getuid():
+                    return ("missing", None)
+            except FileNotFoundError:
+                return ("missing", None)
+            except OSError:
+                pass
+        return ("unreadable", None)
+    except OSError:
+        return ("unreadable", None)
+    rparen = raw.rfind(")")
+    if rparen == -1:
+        return ("unreadable", None)
+    fields = raw[rparen + 1:].split()
+    if len(fields) <= 19:
+        return ("unreadable", None)
+    state = fields[0]
+    try:
+        pgid = int(fields[2])
+        start_time = int(fields[19])
+    except ValueError:
+        return ("unreadable", None)
+    return ("ok", (state, pgid, start_time))
+
+
+def _capture_pid_identity(pid: int, *, proc_root: Optional[str] = None) -> Optional[dict]:
+    """Snapshot ``{pid, pgid, start_time}`` for a freshly spawned worker (#1267)."""
+    if type(pid) is not int or pid <= 0:
+        return None
+    status, parsed = _read_proc_stat(pid, proc_root=proc_root)
+    if status != "ok" or parsed is None:
+        return None
+    state, pgid, start_time = parsed
+    if state in _DEAD_PROC_STATES or pgid <= 0 or start_time < 0:
+        return None
+    return {"pid": pid, "pgid": pgid, "start_time": start_time}
+
+
+def _recorded_pid_identity(row: dict, pid: int) -> tuple[Optional[int], Optional[int]]:
+    """Return ``(expected_pgid, expected_start_time)`` recorded for ``pid``."""
+    ctx = row.get("context")
+    if not isinstance(ctx, dict):
+        return None, None
+    ident = ctx.get("dispatch_pid_identity")
+    if not isinstance(ident, dict):
+        return None, None
+    rec_pid = ident.get("pid")
+    if type(rec_pid) is not int or rec_pid != pid:
+        return None, None
+    rec_start = ident.get("start_time")
+    if type(rec_start) is not int or rec_start < 0:
+        return None, None
+    if "pgid" in ident and ident["pgid"] is not None:
+        rec_pgid = ident["pgid"]
+        if type(rec_pgid) is not int or rec_pgid <= 0:
+            return None, None
+        expected_pgid: Optional[int] = rec_pgid
+    else:
+        expected_pgid = None
+    return expected_pgid, rec_start
+
+
+def _pid_liveness(
+    pid: int,
+    *,
+    expected_pgid: Optional[int] = None,
+    expected_start_time: Optional[int] = None,
+    proc_root: Optional[str] = None,
+) -> str:
+    """``alive`` | ``dead`` | ``unknown`` for a headless ``pid:<n>`` worker (#1267).
+
+    Alive requires the PID to exist in procfs, not be zombie/dead, and match
+    the recorded ``start_time`` (and ``pgid`` when recorded), so a dead or
+    reused PID never receives the alive timeout multiplier.  An unreadable
+    ``/proc`` returns ``unknown`` so the watchdog applies the conservative
+    multiplier with a warning rather than timing out a live worker immediately.
+    """
+    if type(pid) is not int or pid <= 0:
+        return "dead"
+    status, parsed = _read_proc_stat(pid, proc_root=proc_root)
+    if status == "unreadable":
+        return "unknown"
+    if status == "missing" or parsed is None:
+        return "dead"
+    state, actual_pgid, actual_start_time = parsed
+    if state in _DEAD_PROC_STATES:
+        return "dead"
+    if type(expected_start_time) is not int or expected_start_time < 0:
+        return "dead"
+    if actual_start_time != expected_start_time:
+        return "dead"
+    if expected_pgid is not None:
+        if type(expected_pgid) is not int or expected_pgid <= 0:
+            return "dead"
+        if actual_pgid != expected_pgid:
+            return "dead"
+    return "alive"
+
+
 
 
 def _roles_for_agent(agent: str, role_to_agent=None) -> list:
@@ -3232,6 +3383,7 @@ def create_app(
     project: Optional[str] = None,
     pane_busy_fn: Optional[Callable[[str], bool]] = None,
     pane_liveness_fn=None,
+    pid_liveness_fn=None,
     alive_timeout_multiplier: Optional[float] = None,
     watchdog_interval: Optional[float] = None,
     reminder_seconds: Optional[float] = None,
@@ -3365,6 +3517,8 @@ def create_app(
         timeout_seconds = float(os.getenv("AGENT_CREW_TIMEOUT_SECONDS", "900"))
     if pane_liveness_fn is None:
         pane_liveness_fn = _pane_liveness
+    if pid_liveness_fn is None:
+        pid_liveness_fn = _pid_liveness
     if alive_timeout_multiplier is None:
         # #231: how much longer a *demonstrably running* agent may stay quiet
         # before the watchdog reaps it. A leash, not an exemption — this
@@ -4768,6 +4922,7 @@ def create_app(
                                 row.get("dispatched_at") or 0.0) or now
             idle_for = max(0.0, now - last_activity)
             effective_timeout = timeout_seconds
+            _pid_alive = False
             if pane_id:
                 try:
                     _pane_state = pane_liveness_fn(pane_id)
@@ -4780,8 +4935,37 @@ def create_app(
                 except Exception:
                     logger.exception("watchdog: dispatcher pane liveness failed for %s", pane_id)
                     effective_timeout *= alive_timeout_multiplier
+            else:
+                _pid_target = _parse_pid_target(row.get("dispatch_target"))
+                if _pid_target is not None:
+                    _expected_pgid, _expected_start_time = _recorded_pid_identity(row, _pid_target)
+                    try:
+                        _pid_state = pid_liveness_fn(
+                            _pid_target,
+                            expected_pgid=_expected_pgid,
+                            expected_start_time=_expected_start_time,
+                        )
+                        if _pid_state == "alive":
+                            _pid_alive = True
+                            effective_timeout *= alive_timeout_multiplier
+                        elif _pid_state != "dead":
+                            logger.warning("watchdog: pid liveness unknown task=%s pid=%s",
+                                           task_id, _pid_target)
+                            effective_timeout *= alive_timeout_multiplier
+                    except Exception:
+                        logger.exception("watchdog: dispatcher pid liveness failed for pid:%s",
+                                         _pid_target)
+                        effective_timeout *= alive_timeout_multiplier
+            lease_end = row.get("lease_expires_at")
+            _lease_protects_idle = (
+                _pid_alive
+                and isinstance(lease_end, (int, float))
+                and not isinstance(lease_end, bool)
+                and math.isfinite(lease_end)
+                and now < lease_end
+            )
             reason = ("dispatcher_superseded" if later else
-                      "dispatcher_idle" if idle_for >= effective_timeout else "")
+                      "dispatcher_idle" if (idle_for >= effective_timeout and not _lease_protects_idle) else "")
             if not reason:
                 continue
             details = {"idle_seconds": round(idle_for, 1),
@@ -6649,11 +6833,19 @@ def create_app(
             # process group/session, and prove bounded reaping or report
             # termination_unresolved (needs_human).
             try:
+                _pid_identity = _capture_pid_identity(proc.pid)
+                _bind_kwargs = dict(
+                    target=f"pid:{proc.pid}",
+                    lease_owner=f"{agent}:pid:{proc.pid}",
+                    raise_on_locked=True,
+                    raise_on_error=True,
+                )
+                if _pid_identity is not None:
+                    _bind_kwargs["pid_identity"] = _pid_identity
                 await _retry_locked_dispatch_write(
                     q().bind_dispatch_target,
-                    task.task_id, target=f"pid:{proc.pid}",
-                    lease_owner=f"{agent}:pid:{proc.pid}",
-                    raise_on_locked=True, raise_on_error=True,
+                    task.task_id,
+                    **_bind_kwargs,
                 )
             except Exception as exc:
                 logger.exception("dispatcher: bind_dispatch_target failed for %s pid=%s",
@@ -8655,6 +8847,9 @@ def create_app(
         if "memory_delivery" in ctx:
             # #716: the delivery proof is server-owned; credit_result trusts it.
             raise HTTPException(status_code=422, detail="reserved_context_key:memory_delivery")
+        if "dispatch_pid_identity" in ctx:
+            # #1267: the worker pid identity is server-owned; watchdog trusts it.
+            raise HTTPException(status_code=422, detail="reserved_context_key:dispatch_pid_identity")
         if "fix_round_grant" in ctx and (type(ctx["fix_round_grant"]) is not int
                                          or ctx["fix_round_grant"] < 0):
             # #1039: the grant is a round budget; anything else would be
