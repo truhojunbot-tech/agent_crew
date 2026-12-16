@@ -3023,6 +3023,15 @@ def auto_enqueue_review(
                         "current head; state per finding resolved/unresolved:\n"
                         + _findings_block(prior_result.findings or [])
                     )
+        _impl_fu = impl_ctx.get("review_follow_up")
+        if (isinstance(_impl_fu, dict)
+                and _impl_fu.get("disposition") == review_manifest.UNRESOLVED_AFTER_CLOSE):
+            review_context["unresolved_after_close"] = _impl_fu
+            review_context["instructions"] += (
+                "\n\nUNRESOLVED_AFTER_CLOSE: late same-round review findings arrived across "
+                f"the close boundary of {impl_task_id} and were NOT consumed by that fix. "
+                "Verify them explicitly against the current head."
+            )
         if enforce_risk_tier:
             review_context.update(risk)
         # The duplicate-review survivor needs the parent's declared tier even

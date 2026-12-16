@@ -479,7 +479,7 @@ def _correction_lines(queue: TaskQueue, lineage: _Lineage, head_sha: str) -> lis
         binding = f"UNBOUND: the result for this head has status {status}"
     else:
         binding = "bound: the completed result reports the current head"
-    return [
+    lines = [
         f"- task: {fix.task_id}",
         f"- recorded dispatch: attempt {attempt if attempt is not None else 'UNKNOWN'}, "
         f"agent {dispatch_agent or 'UNKNOWN'}",
@@ -497,6 +497,16 @@ def _correction_lines(queue: TaskQueue, lineage: _Lineage, head_sha: str) -> lis
          "the current head)"),
         summary[:_TEXT_CAP] or "(no result summary recorded)",
     ]
+    fu = fix.context.get("review_follow_up") if isinstance(fix.context, dict) else None
+    if isinstance(fu, dict) and fu.get("disposition") == review_manifest.UNRESOLVED_AFTER_CLOSE:
+        lines += [
+            "",
+            "### Unresolved same-round findings after fix close (UNRESOLVED_AFTER_CLOSE; NOT consumed by this fix)",
+            f"- reason: {fu.get('reason') or 'source_changed_across_close'}",
+            f"- conflicts: {len(fu.get('conflicts') or [])}",
+            f"- manifest: {review_manifest.render(fu.get('unconsumed_manifest') or {})[:_TEXT_CAP]}",
+        ]
+    return lines
 
 
 # Descriptions the cascade writes for review rows it creates itself
@@ -1275,36 +1285,80 @@ class ManifestCloseCheck:
     error: str = ""
 
 
+def _close_cursor_if_lineage_ended(queue: TaskQueue, fix_task_id: str, now: float) -> bool:
+    ended = queue.manifest_close_cursor_lineage_ended(fix_task_id)
+    if ended is None:
+        return False
+    reason, closed_by = ended
+    emitted = queue.close_manifest_close_cursor(
+        fix_task_id, reason=reason, closed_by_task_id=closed_by, now=now)
+    if emitted is not None:
+        notice_key, detail = emitted
+        _notice(queue, fix_task_id, notice_key, detail)
+    return True
+
+
 def refresh_manifest_fix(queue, fix, gh, now, *, force=False):
-    """An open correction can receive more evidence, never another dispatch."""
+    """An open correction (or completed fix with an open close cursor) can receive more evidence, never another dispatch."""
     from agent_crew.pipeline import fix_task_id, manifest_block
 
     review_id = fix.context.get("prev_task_id")
     if not review_id or fix.task_id != fix_task_id(review_id, fix.context.get("fix_round")):
         return
+    is_completed_cursor = fix.status == "completed"
+    cursor = fix.context.get("manifest_close_cursor") if is_completed_cursor else None
+    if is_completed_cursor and (not isinstance(cursor, dict) or cursor.get("status") != "open"):
+        return
     ctx = queue.get_task_context(review_id)
     old = fix.context["findings_manifest"]
     if ctx.get("findings_manifest") != old or ctx.get("chatgpt_review_verdict") != "request_changes":
         return
-    if not force and now - ctx.get("chatgpt_last_poll_at", 0) < poll_seconds():
+    if is_completed_cursor:
+        last_poll = cursor.get("last_poll_at") or 0
+        if not force and last_poll and now - last_poll < poll_seconds():
+            return
+    elif not force and now - ctx.get("chatgpt_last_poll_at", 0) < poll_seconds():
         return
     thread = ctx["chatgpt_thread"]
     queue.patch_context(review_id, {"chatgpt_last_poll_at": now})
     gh = gh or GhClient()
-    rows = gh.comments(thread["repo"], int(thread["number"]))
+    try:
+        rows = gh.comments(thread["repo"], int(thread["number"]))
+    except Exception as exc:
+        if is_completed_cursor:
+            logger.exception("chatgpt_review: post-close source read failed for %s", fix.task_id)
+            queue.record_close_cursor_poll(fix.task_id, now, verified=False, error=type(exc).__name__)
+            _close_cursor_if_lineage_ended(queue, fix.task_id, now)
+            return None
+        raise
     if rows is None:
-        return  # transient outage, retry next poll
+        if is_completed_cursor:
+            queue.record_close_cursor_poll(fix.task_id, now, verified=False, error="source_read_failed")
+            _close_cursor_if_lineage_ended(queue, fix.task_id, now)
+        return None  # transient outage, retry next poll
     rows = review_manifest.newest(rows)
     source = next((r for r in rows if r["id"] == ctx["chatgpt_reply_comment_id"]), None)
     source = source or {"id": ctx["chatgpt_reply_comment_id"]}
     parsed = parse_reply(source.get("body") or "", task_id=old["task_id"], sha=old["reviewed_sha"])
     boundary = old.get("boundary") or {"request_id": ctx["chatgpt_request_comment_id"]}
-    manifest, findings = review_manifest.collect(
-        _manifest_rows(rows, boundary), source,
-        parsed.text if parsed.verdict == "request_changes" else "",
-        old["task_id"], old["reviewed_sha"], boundary,
-        fetch=lambda r: gh.complete_source(thread["repo"], r), previous=old)
+    try:
+        manifest, findings = review_manifest.collect(
+            _manifest_rows(rows, boundary), source,
+            parsed.text if parsed.verdict == "request_changes" else "",
+            old["task_id"], old["reviewed_sha"], boundary,
+            fetch=lambda r: gh.complete_source(thread["repo"], r), previous=old)
+    except Exception as exc:
+        if is_completed_cursor:
+            logger.exception("chatgpt_review: post-close source collect failed for %s", fix.task_id)
+            queue.record_close_cursor_poll(fix.task_id, now, verified=False, error=type(exc).__name__)
+            _close_cursor_if_lineage_ended(queue, fix.task_id, now)
+            return None
+        raise
     if manifest == old:
+        if is_completed_cursor:
+            queue.record_close_cursor_poll(fix.task_id, now, verified=True)
+            _close_cursor_if_lineage_ended(queue, fix.task_id, now)
+            return True
         if isinstance(fix.context.get("review_follow_up"), dict) and fix.context["review_follow_up"].get("verification_failed"):
             cleared = queue.clear_manifest_verification_failure(fix, now)
             if cleared:
@@ -1312,10 +1366,13 @@ def refresh_manifest_fix(queue, fix, gh, now, *, force=False):
                         f"Sources verified after close read failure for {fix.task_id}.")
         return True
 
-    previous = manifest_block(old, fix.context["review_findings"])
-    if previous not in fix.description:
-        raise ValueError("missing findings block")
-    description = fix.description.replace(previous, manifest_block(manifest, findings), 1)
+    if is_completed_cursor:
+        description = fix.description
+    else:
+        previous = manifest_block(old, fix.context["review_findings"])
+        if previous not in fix.description:
+            raise ValueError("missing findings block")
+        description = fix.description.replace(previous, manifest_block(manifest, findings), 1)
     kind = manifest.get("status", review_manifest.FOLLOW_UP)
     # Recovery may return to an earlier manifest. Give each transition its
     # own lease while concurrent readers of the same revision agree.
@@ -1327,9 +1384,37 @@ def refresh_manifest_fix(queue, fix, gh, now, *, force=False):
               f"findings={[i['finding_id'] for i in manifest['items']]}")
     committed = queue.update_open_fix(fix, manifest, findings, description, kind, now, revision, detail)
     if committed:
-        _notice(queue, fix.task_id, committed if isinstance(committed, str) else notice, detail)
+        notice_key = committed if isinstance(committed, str) else notice
+        saved_detail = queue.coordinator_notice_detail(fix.task_id, notice_key) or detail
+        _notice(queue, fix.task_id, notice_key, saved_detail)
+        if is_completed_cursor:
+            _close_cursor_if_lineage_ended(queue, fix.task_id, now)
         return True
+    if is_completed_cursor:
+        queue.record_close_cursor_poll(fix.task_id, now, verified=True)
+        _close_cursor_if_lineage_ended(queue, fix.task_id, now)
     return False
+
+
+def verify_predecessor_close_cursor(
+    queue: TaskQueue,
+    review_task_id: str,
+    *,
+    gh: Optional[GhClient] = None,
+    now: Optional[float] = None,
+) -> None:
+    """Bounded source verification for an open predecessor close cursor before a review closes it."""
+    now = time.time() if now is None else now
+    for fix in queue.predecessor_open_close_cursor_fixes(review_task_id):
+        try:
+            refresh_manifest_fix(queue, fix, gh, now, force=True)
+        except Exception as exc:
+            logger.exception(
+                "chatgpt_review: predecessor close-cursor verification failed for %s (review %s)",
+                fix.task_id, review_task_id,
+            )
+            queue.record_close_cursor_poll(
+                fix.task_id, now, verified=False, error=type(exc).__name__)
 
 
 def verify_manifest_fix_at_close(

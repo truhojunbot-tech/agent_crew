@@ -9328,6 +9328,11 @@ def create_app(
                 and _task is not None and _task.task_type == "implement")
             else None
         )
+        if (not _REPLAYING.get() and result.status == "completed"
+                and _task is not None and _task.task_type == "review"
+                and _task.status != "completed"
+                and _resolve_verdict(result) in ("approve", "request_changes")):
+            _chatgpt_review.verify_predecessor_close_cursor(q(), task_id)
         # #265: worker-reported failures can still be revised by that worker.
         # Queue admission now refuses a timeout, cancel or dispatcher failure
         # under the write lock, so those statuses never reach revision logging.
@@ -9386,6 +9391,13 @@ def create_app(
                     _manifest_close.error
                     if _manifest_close and _manifest_close.outcome == "unverified" else None
                 ))
+            for _cc_fix_id, _cc_kind, _cc_detail in q().pop_last_close_cursor_notices():
+                try:
+                    _chatgpt_review._notice(q(), _cc_fix_id, _cc_kind, _cc_detail)
+                except Exception:
+                    logger.exception(
+                        "POST /tasks/%s/result: close-cursor notice failed for %s",
+                        task_id, _cc_fix_id)
             try:
                 _claude_cloud.record_terminal_cloud_cost(q(), task_id)
             except Exception:

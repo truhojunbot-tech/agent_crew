@@ -302,6 +302,7 @@ def _setup_running_fix(replay, queue, monkeypatch):
     record_dispatch_provenance(queue, fix.task_id)
     # Mark review poll fresh so a non-forced periodic poll would be skipped.
     queue.patch_context(TASK, {"chatgpt_last_poll_at": time.time()})
+    queue.patch_context(fix.task_id, {"reviewer_agent": "chatgpt"})
 
     state = {"rows": [v], "list_calls": 0, "fail_list": False, "source_hook": None}
     client = review.GhClient()
@@ -642,3 +643,467 @@ def test_close_boundary_preserves_stop_and_replay_idempotency(replay, queue, mon
 
     reviews = [t for t in queue.list_tasks() if t.task_type == "review" and t.task_id != TASK]
     assert len(reviews) == 1
+
+
+def _claim_successor_review(queue, monkeypatch):
+    from tests.dispatch_provenance import record_dispatch_provenance
+
+    monkeypatch.setattr("agent_crew.github.post_review_comment", lambda *a, **kw: True)
+    monkeypatch.setattr("agent_crew.github.pr_has_comment_containing", lambda *a, **kw: False)
+    monkeypatch.setattr("agent_crew.github.pr_head_sha", lambda *a, **kw: "c" * 40)
+    reviews = [t for t in queue.list_tasks() if t.task_type == "review" and t.task_id != TASK]
+    assert len(reviews) == 1
+    rev = queue.dequeue(
+        role="reviewer",
+        agent="chatgpt",
+        role_to_agent={"implementer": "codex", "reviewer": "chatgpt", "tester": "script"},
+    )
+    assert rev is not None and rev.task_id == reviews[0].task_id
+    record_dispatch_provenance(queue, rev.task_id)
+    return rev
+
+
+def _exec_event_count(queue, task_id: str) -> int:
+    conn = queue._connect()
+    try:
+        return conn.execute(
+            "SELECT COUNT(*) FROM task_exec_events WHERE task_id=?", (task_id,)
+        ).fetchone()[0]
+    finally:
+        conn.close()
+
+
+def _post_review_verdict(http, rev, *, verdict="approve", findings=None,
+                         summary="Independent review complete at head cccc: all checked findings verified."):
+    return http.post(
+        f"/tasks/{rev.task_id}/result",
+        headers={"X-Agent-Crew-Project": "agent_crew"},
+        json={
+            "task_id": rev.task_id,
+            "status": "completed",
+            "verdict": verdict,
+            "summary": summary,
+            "findings": findings or [],
+            "pr_number": rev.context.get("pr_number"),
+        },
+    )
+
+
+def _complete_with_source_only_gap(http, queue, fix, state, v, a, monkeypatch):
+    """A1 interleaving: final read returns [v]; addendum lands on GitHub before CAS; no other reader runs."""
+    real_submit = type(queue).submit_result
+    injected = {"done": False}
+
+    def inject_before_cas(self, task_id, result, **kwargs):
+        if task_id == fix.task_id and not injected["done"]:
+            injected["done"] = True
+            # Source-only GitHub addition after final close-read returned [v] and before local DB CAS.
+            # No concurrent refresher observes it.
+            state["rows"] = [v, a]
+        return real_submit(self, task_id, result, **kwargs)
+
+    monkeypatch.setattr(type(queue), "submit_result", inject_before_cas)
+    resp = _post_result(http, fix, summary="completed on [v] before addendum landed")
+    assert resp.status_code == 200, resp.text
+    monkeypatch.setattr(type(queue), "submit_result", real_submit)
+    return resp
+
+
+def test_a1_source_only_addendum_between_final_read_and_cas_via_http(replay, queue, monkeypatch, notices):
+    """A1 (HTTP): source-only addendum between final read and CAS is caught post-close by close cursor."""
+    app, fix, v, a, _m, state, client = _setup_running_fix(replay, queue, monkeypatch)
+    consumed_manifest = fix.context["findings_manifest"]
+
+    with TestClient(app) as http:
+        _complete_with_source_only_gap(http, queue, fix, state, v, a, monkeypatch)
+
+    after_close = queue.get_task(fix.task_id)
+    assert after_close.status == "completed"
+    assert after_close.context["findings_manifest"] == consumed_manifest
+    cursor = after_close.context["manifest_close_cursor"]
+    assert cursor["status"] == "open"
+    assert cursor["verified_after_close"] is False
+    assert cursor["max_comment_id"] >= v["id"]
+    assert isinstance(cursor["closed_at"], float)
+    assert after_close.task_id in [t.task_id for t in queue.open_manifest_fixes()]
+
+    reviews = [t for t in queue.list_tasks() if t.task_type == "review" and t.task_id != TASK]
+    assert len(reviews) == 1
+    successor_id = reviews[0].task_id
+
+    # Next reconcile visits the completed fix via its open close cursor and records UNRESOLVED_AFTER_CLOSE.
+    review.reconcile_chatgpt_reviews(queue, gh=client, now=time.time() + 10)
+
+    persisted = queue.get_task(fix.task_id)
+    assert persisted.status == "completed"
+    assert persisted.context["findings_manifest"] == consumed_manifest  # Never marked consumed.
+    fu = persisted.context["review_follow_up"]
+    assert fu["disposition"] == "UNRESOLVED_AFTER_CLOSE"
+    assert fu["reason"] == "source_changed_across_close"
+    assert fu["consumed_manifest"] == consumed_manifest
+    assert any(item["comment_id"] == a["id"] for item in fu["unconsumed_manifest"]["items"])
+    assert a["body"] in fu["unconsumed_findings"]
+    assert any(tid == fix.task_id and k.startswith("INCOMPLETE_HANDOFF:") for tid, k, _ in notices)
+    # Propagated into successor review's persisted context.
+    successor = queue.get_task(successor_id)
+    assert successor.context["unresolved_after_close"] == fu
+    # No extra fix dispatched, no second verdict for old HEAD, still 1 successor review.
+    assert [t for t in queue.list_tasks() if t.task_type == "implement" and t.task_id not in ("impl-1000", fix.task_id)] == []
+    assert [t.task_id for t in queue.list_tasks() if t.task_type == "review" and t.task_id != TASK] == [successor_id]
+    assert queue.get_result(TASK).verdict == "request_changes"
+
+
+def test_a1_source_only_addendum_between_final_read_and_cas_via_mcp(replay, queue, monkeypatch, notices):
+    """A1 (MCP): real MCP submit_result path persists close cursor and reconciles UNRESOLVED_AFTER_CLOSE."""
+    from agent_crew.mcp_server import build_mcp_server
+    from tests.unit.test_mcp_server import _call_tool
+
+    _app, fix, v, a, _m, state, client = _setup_running_fix(replay, queue, monkeypatch)
+    consumed_manifest = fix.context["findings_manifest"]
+    real_submit = type(queue).submit_result
+    injected = {"done": False}
+
+    def inject_before_cas(self, task_id, result, **kwargs):
+        if task_id == fix.task_id and not injected["done"]:
+            injected["done"] = True
+            state["rows"] = [v, a]
+        return real_submit(self, task_id, result, **kwargs)
+
+    monkeypatch.setattr(type(queue), "submit_result", inject_before_cas)
+    mcp = build_mcp_server(queue._db_path)
+    ack = _call_tool(
+        mcp, "submit_result",
+        task_id=fix.task_id,
+        status="completed",
+        summary="completed via MCP before addendum landed",
+        findings=[],
+        branch=fix.branch or "agent/fix",
+        commit="c" * 40,
+        pr_number=fix.context.get("pr_number"),
+    )
+    monkeypatch.setattr(type(queue), "submit_result", real_submit)
+    assert ack["acknowledged"] is True
+
+    persisted_close = queue.get_task(fix.task_id)
+    assert persisted_close.status == "completed"
+    assert persisted_close.context["manifest_close_cursor"]["status"] == "open"
+    assert fix.task_id in [t.task_id for t in queue.open_manifest_fixes()]
+
+    review.reconcile_chatgpt_reviews(queue, gh=client, now=time.time() + 10)
+    persisted = queue.get_task(fix.task_id)
+    assert persisted.context["findings_manifest"] == consumed_manifest
+    fu = persisted.context["review_follow_up"]
+    assert fu["disposition"] == "UNRESOLVED_AFTER_CLOSE"
+    assert a["body"] in fu["unconsumed_findings"]
+    reviews = [t for t in queue.list_tasks() if t.task_type == "review" and t.task_id != TASK]
+    assert len(reviews) == 1
+    assert reviews[0].context["unresolved_after_close"] == fu
+    assert [t for t in queue.list_tasks() if t.task_type == "implement" and t.task_id not in ("impl-1000", fix.task_id)] == []
+
+
+def test_a2_close_cursor_survives_restart_before_reconcile(replay, queue, monkeypatch, notices):
+    """A2: durable close cursor survives process restart and reconciles UNRESOLVED_AFTER_CLOSE."""
+    app, fix, v, a, _m, state, client = _setup_running_fix(replay, queue, monkeypatch)
+    consumed_manifest = fix.context["findings_manifest"]
+
+    with TestClient(app) as http:
+        _complete_with_source_only_gap(http, queue, fix, state, v, a, monkeypatch)
+
+    # Simulate restart: brand new TaskQueue instance pointing at the same SQLite DB.
+    restarted = type(queue)(queue._db_path)
+    assert fix.task_id in [t.task_id for t in restarted.open_manifest_fixes()]
+    restarted_fix = restarted.get_task(fix.task_id)
+    assert restarted_fix.context["manifest_close_cursor"]["status"] == "open"
+
+    review.reconcile_chatgpt_reviews(restarted, gh=client, now=time.time() + 10)
+
+    persisted = restarted.get_task(fix.task_id)
+    assert persisted.context["findings_manifest"] == consumed_manifest
+    fu = persisted.context["review_follow_up"]
+    assert fu["disposition"] == "UNRESOLVED_AFTER_CLOSE"
+    assert a["body"] in fu["unconsumed_findings"]
+    assert any(tid == fix.task_id and k.startswith("INCOMPLETE_HANDOFF:") for tid, k, _ in notices)
+    reviews = [t for t in restarted.list_tasks() if t.task_type == "review" and t.task_id != TASK]
+    assert len(reviews) == 1
+    assert reviews[0].context["unresolved_after_close"] == fu
+    assert [t for t in restarted.list_tasks() if t.task_type == "implement" and t.task_id not in ("impl-1000", fix.task_id)] == []
+
+
+def test_a3_read_failure_at_reconcile_keeps_cursor_open_and_recovers(replay, queue, monkeypatch, notices):
+    """A3: source-read failure at reconcile keeps close cursor open and records handoff on recovery."""
+    app, fix, v, a, _m, state, client = _setup_running_fix(replay, queue, monkeypatch)
+    consumed_manifest = fix.context["findings_manifest"]
+
+    with TestClient(app) as http:
+        _complete_with_source_only_gap(http, queue, fix, state, v, a, monkeypatch)
+
+    t1 = time.time() + 10
+    state["fail_list"] = True
+    review.reconcile_chatgpt_reviews(queue, gh=client, now=t1)
+
+    during_outage = queue.get_task(fix.task_id)
+    cursor = during_outage.context["manifest_close_cursor"]
+    assert cursor["status"] == "open"
+    assert cursor["verified_after_close"] is False
+    assert cursor["last_read_error"] == "source_read_failed"
+    assert during_outage.task_id in [t.task_id for t in queue.open_manifest_fixes()]
+    assert during_outage.context.get("review_follow_up") is None
+
+    # Recovery on next poll captures the addendum as UNRESOLVED_AFTER_CLOSE.
+    state["fail_list"] = False
+    review.reconcile_chatgpt_reviews(queue, gh=client, now=t1 + 600)
+
+    recovered = queue.get_task(fix.task_id)
+    assert recovered.context["findings_manifest"] == consumed_manifest
+    assert recovered.context["manifest_close_cursor"]["verified_after_close"] is True
+    assert recovered.context["manifest_close_cursor"]["last_read_error"] is None
+    fu = recovered.context["review_follow_up"]
+    assert fu["disposition"] == "UNRESOLVED_AFTER_CLOSE"
+    assert a["body"] in fu["unconsumed_findings"]
+    assert any(tid == fix.task_id and k.startswith("INCOMPLETE_HANDOFF:") for tid, k, _ in notices)
+    reviews = [t for t in queue.list_tasks() if t.task_type == "review" and t.task_id != TASK]
+    assert len(reviews) == 1
+    assert reviews[0].context["unresolved_after_close"] == fu
+    assert [t for t in queue.list_tasks() if t.task_type == "implement" and t.task_id not in ("impl-1000", fix.task_id)] == []
+
+
+def test_a3_unverified_cursor_close_records_typed_incomplete_handoff(replay, queue, monkeypatch, notices):
+    """A3/point 4: if close interval still cannot be verified when cursor closes, record typed UNRESOLVED_AFTER_CLOSE."""
+    app, fix, v, a, _m, state, client = _setup_running_fix(replay, queue, monkeypatch)
+    consumed_manifest = fix.context["findings_manifest"]
+
+    with TestClient(app) as http:
+        _complete_with_source_only_gap(http, queue, fix, state, v, a, monkeypatch)
+        state["fail_list"] = True
+        review.reconcile_chatgpt_reviews(queue, gh=client, now=time.time() + 10)
+        assert queue.get_task(fix.task_id).context["manifest_close_cursor"]["status"] == "open"
+
+        # Successor review records a verdict while source read is still failing -> no silent close.
+        rev = _claim_successor_review(queue, monkeypatch)
+        verdict_resp = _post_review_verdict(http, rev, verdict="approve")
+        assert verdict_resp.status_code == 200, verdict_resp.text
+
+    closed = queue.get_task(fix.task_id)
+    assert closed.context["findings_manifest"] == consumed_manifest
+    cursor = closed.context["manifest_close_cursor"]
+    assert cursor["status"] == "closed"
+    assert cursor["unverified_at_close"] is True
+    assert closed.task_id not in [t.task_id for t in queue.open_manifest_fixes()]
+    fu = closed.context["review_follow_up"]
+    assert fu["disposition"] == "UNRESOLVED_AFTER_CLOSE"
+    assert fu["reason"] == "close_interval_unverified"
+    assert fu["incomplete_handoff"] is True
+    assert fu["unverified_interval"] is True
+    assert fu["unconsumed_manifest"]["status"] == "INCOMPLETE_HANDOFF"
+    assert any(tid == fix.task_id and k.startswith("INCOMPLETE_HANDOFF:") for tid, k, _ in notices)
+    persisted_rev = queue.get_task(rev.task_id)
+    assert persisted_rev.context["unresolved_after_close"] == fu
+
+
+def test_a4_successor_review_verdict_closes_cursor_and_stops_scanning(replay, queue, monkeypatch, notices):
+    """A4: successor review verdict closes the close cursor and stops further scanning."""
+    app, fix, v, a, _m, state, client = _setup_running_fix(replay, queue, monkeypatch)
+
+    with TestClient(app) as http:
+        resp = _post_result(http, fix, summary="clean normal completion")
+        assert resp.status_code == 200, resp.text
+        assert fix.task_id in [t.task_id for t in queue.open_manifest_fixes()]
+
+        review.reconcile_chatgpt_reviews(queue, gh=client, now=time.time() + 10)
+        assert queue.get_task(fix.task_id).context["manifest_close_cursor"]["verified_after_close"] is True
+        assert queue.get_task(fix.task_id).context.get("review_follow_up") is None
+
+        rev = _claim_successor_review(queue, monkeypatch)
+        verdict_resp = _post_review_verdict(http, rev, verdict="approve")
+        assert verdict_resp.status_code == 200, verdict_resp.text
+
+    closed = queue.get_task(fix.task_id)
+    cursor = closed.context["manifest_close_cursor"]
+    assert cursor["status"] == "closed"
+    assert cursor["closed_by_task_id"] == rev.task_id
+    assert closed.context.get("review_follow_up") is None
+    assert fix.task_id not in [t.task_id for t in queue.open_manifest_fixes()]
+
+    # Subsequent reconcile does not scan the closed completed fix even if remote comments change.
+    calls_before = state["list_calls"]
+    state["rows"] = [v, a]
+    review.reconcile_chatgpt_reviews(queue, gh=client, now=time.time() + 1200)
+    assert state["list_calls"] == calls_before
+    assert queue.get_task(fix.task_id).context.get("review_follow_up") is None
+    assert [n for n in notices if n[0] == fix.task_id] == []
+
+
+def test_a5_same_version_normal_completion_produces_no_disposition(replay, queue, monkeypatch, notices):
+    """A5 (control): same-version normal completion produces no disposition across reconcile and close."""
+    app, fix, _v, _a, _m, _state, client = _setup_running_fix(replay, queue, monkeypatch)
+
+    with TestClient(app) as http:
+        resp = _post_result(http, fix, summary="clean same-version fix")
+        assert resp.status_code == 200, resp.text
+
+        review.reconcile_chatgpt_reviews(queue, gh=client, now=time.time() + 10)
+        mid = queue.get_task(fix.task_id)
+        assert mid.status == "completed"
+        assert mid.context.get("review_follow_up") is None
+        assert mid.context["manifest_close_cursor"]["status"] == "open"
+        assert mid.context["manifest_close_cursor"]["verified_after_close"] is True
+        reviews = [t for t in queue.list_tasks() if t.task_type == "review" and t.task_id != TASK]
+        assert len(reviews) == 1
+        assert reviews[0].context.get("unresolved_after_close") is None
+        assert [n for n in notices if n[0] == fix.task_id] == []
+
+        rev = _claim_successor_review(queue, monkeypatch)
+        assert _post_review_verdict(http, rev, verdict="approve").status_code == 200
+
+    final = queue.get_task(fix.task_id)
+    assert final.context.get("review_follow_up") is None
+    assert final.context["manifest_close_cursor"]["status"] == "closed"
+    assert [n for n in notices if n[0] == fix.task_id] == []
+
+
+def test_b1_monotonic_union_merge_reversed_arrival_preserves_b(replay, queue, monkeypatch, notices):
+    """B1: refreshes arriving in reverse order (V+A+B then V+A) never drop or reorder B."""
+    app, fix, v, a, m, state, client = _setup_running_fix(replay, queue, monkeypatch)
+    b = dict(a, id=a["id"] + 10, updated_at=m["updated_at"],
+             body=f"[CHATGPT] task={TASK} sha={HEAD}\nF9 extra finding B after close")
+    c = dict(a, id=a["id"] + 20, updated_at=m["updated_at"],
+             body=f"[CHATGPT] task={TASK} sha={HEAD}\nF10 extra finding C after close")
+    fix_open_snapshot = queue.get_task(fix.task_id)
+
+    with TestClient(app) as http:
+        resp = _post_result(http, fix, summary="completed on [v]")
+        assert resp.status_code == 200, resp.text
+
+    # Faster concurrent refresh arrives first with V+A+B.
+    state["rows"] = [v, a, b]
+    assert review.refresh_manifest_fix(queue, fix_open_snapshot, client, time.time() + 10, force=True) is True
+    after_vab = queue.get_task(fix.task_id)
+    fu_vab = after_vab.context["review_follow_up"]
+    items_vab = list(fu_vab["unconsumed_manifest"]["items"])
+    assert any(item["comment_id"] == a["id"] for item in items_vab)
+    assert any(item["comment_id"] == b["id"] for item in items_vab)
+    assert a["body"] in fu_vab["unconsumed_findings"]
+    assert b["body"] in fu_vab["unconsumed_findings"]
+    notices_after_vab = len([n for n in notices if n[0] == fix.task_id])
+    assert notices_after_vab == 1
+
+    # Slower concurrent refresh arrives second with V+A (missing B) -> monotonic no-op, B retained!
+    state["rows"] = [v, a]
+    assert review.refresh_manifest_fix(queue, fix_open_snapshot, client, time.time() + 20, force=True) is False
+    after_va = queue.get_task(fix.task_id)
+    fu_va = after_va.context["review_follow_up"]
+    assert fu_va == fu_vab
+    assert fu_va["unconsumed_manifest"]["items"] == items_vab
+    assert b["body"] in fu_va["unconsumed_findings"]
+    assert len([n for n in notices if n[0] == fix.task_id]) == notices_after_vab
+    reviews = [t for t in queue.list_tasks() if t.task_type == "review" and t.task_id != TASK]
+    assert len(reviews) == 1
+    assert reviews[0].context["unresolved_after_close"] == fu_vab
+
+    # A third refresh carrying V+A+C (without B) appends C without dropping or reordering V, A, B.
+    state["rows"] = [v, a, c]
+    assert review.refresh_manifest_fix(queue, fix_open_snapshot, client, time.time() + 30, force=True) is True
+    after_vac = queue.get_task(fix.task_id)
+    fu_vac = after_vac.context["review_follow_up"]
+    items_vac = fu_vac["unconsumed_manifest"]["items"]
+    assert items_vac[:len(items_vab)] == items_vab  # Exact monotonic prefix order preserved!
+    assert any(item["comment_id"] == c["id"] for item in items_vac[len(items_vab):])
+    assert b["body"] in fu_vac["unconsumed_findings"]
+    assert c["body"] in fu_vac["unconsumed_findings"]
+    assert queue.get_task(reviews[0].task_id).context["unresolved_after_close"] == fu_vac
+    assert [t for t in queue.list_tasks() if t.task_type == "implement" and t.task_id not in ("impl-1000", fix.task_id)] == []
+    assert queue.get_result(TASK).verdict == "request_changes"
+
+
+def test_b2_older_edit_and_divergent_hash_retain_both_and_flag_conflict(replay, queue, monkeypatch, notices):
+    """B2: older edit arriving late and same-version divergent hash keep both versions and flag conflict."""
+    app, fix, v, a, m, state, client = _setup_running_fix(replay, queue, monkeypatch)
+    fix_open_snapshot = queue.get_task(fix.task_id)
+
+    with TestClient(app) as http:
+        resp = _post_result(http, fix, summary="completed on [v]")
+        assert resp.status_code == 200, resp.text
+
+    a_v1 = dict(a)
+    a_v2 = dict(a, updated_at=m["updated_at"], body=a["body"] + "\nEdited v2 detail")
+    a_v2_divergent = dict(a, updated_at=m["updated_at"], body=a["body"] + "\nDivergent same-timestamp detail")
+
+    # First refresh records newer edit V+A_v2.
+    state["rows"] = [v, a_v2]
+    assert review.refresh_manifest_fix(queue, fix_open_snapshot, client, time.time() + 10, force=True) is True
+    fu_v2 = queue.get_task(fix.task_id).context["review_follow_up"]
+    items_v2 = list(fu_v2["unconsumed_manifest"]["items"])
+    assert fu_v2["conflicts"] == []
+    assert fu_v2["has_conflict"] is False
+
+    # Delayed refresh delivers older edit V+A_v1 -> keeps BOTH in monotonic order and flags conflict!
+    state["rows"] = [v, a_v1]
+    assert review.refresh_manifest_fix(queue, fix_open_snapshot, client, time.time() + 20, force=True) is True
+    fu_older = queue.get_task(fix.task_id).context["review_follow_up"]
+    items_older = fu_older["unconsumed_manifest"]["items"]
+    assert items_older[:len(items_v2)] == items_v2  # Never drops or reorders existing items.
+    assert any(
+        item["comment_id"] == a["id"] and item["updated_at"] == a_v1["updated_at"]
+        for item in items_older[len(items_v2):]
+    )
+    assert a_v2["body"] in fu_older["unconsumed_findings"]
+    assert a_v1["body"] in fu_older["unconsumed_findings"]
+    assert fu_older["has_conflict"] is True
+    assert fu_older["unconsumed_manifest"]["status"] == "INCOMPLETE_HANDOFF"
+    assert a["id"] in fu_older["unconsumed_manifest"]["incomplete"]
+    assert any(
+        c["comment_id"] == a["id"] and c["kind"] == "older_edit_arrived_late"
+        for c in fu_older["conflicts"]
+    )
+    reviews = [t for t in queue.list_tasks() if t.task_type == "review" and t.task_id != TASK]
+    assert len(reviews) == 1
+    assert reviews[0].context["unresolved_after_close"] == fu_older
+
+    # Third refresh delivers same-version divergent hash V+A_v2_divergent -> keeps ALL and flags divergent hash!
+    state["rows"] = [v, a_v2_divergent]
+    assert review.refresh_manifest_fix(queue, fix_open_snapshot, client, time.time() + 30, force=True) is True
+    fu_div = queue.get_task(fix.task_id).context["review_follow_up"]
+    assert fu_div["unconsumed_manifest"]["items"][:len(items_older)] == items_older
+    assert a_v2["body"] in fu_div["unconsumed_findings"]
+    assert a_v1["body"] in fu_div["unconsumed_findings"]
+    assert a_v2_divergent["body"] in fu_div["unconsumed_findings"]
+    assert any(
+        c["comment_id"] == a["id"] and c["kind"] == "divergent_hash_same_version"
+        for c in fu_div["conflicts"]
+    )
+    assert queue.get_task(reviews[0].task_id).context["unresolved_after_close"] == fu_div
+    assert [t for t in queue.list_tasks() if t.task_type == "implement" and t.task_id not in ("impl-1000", fix.task_id)] == []
+    assert queue.get_result(TASK).verdict == "request_changes"
+
+
+def test_b3_identical_duplicate_unresolved_refresh_is_idempotent(replay, queue, monkeypatch, notices):
+    """B3: identical duplicate unresolved refresh is a pure no-op with no extra notice or event."""
+    app, fix, v, a, _m, state, client = _setup_running_fix(replay, queue, monkeypatch)
+    fix_open_snapshot = queue.get_task(fix.task_id)
+
+    with TestClient(app) as http:
+        resp = _post_result(http, fix, summary="completed on [v]")
+        assert resp.status_code == 200, resp.text
+
+    state["rows"] = [v, a]
+    assert review.refresh_manifest_fix(queue, fix_open_snapshot, client, time.time() + 10, force=True) is True
+    first_task = queue.get_task(fix.task_id)
+    first_fu = first_task.context["review_follow_up"]
+    reviews = [t for t in queue.list_tasks() if t.task_type == "review" and t.task_id != TASK]
+    assert len(reviews) == 1
+    first_rev_unresolved = reviews[0].context["unresolved_after_close"]
+    notice_count_before = len([n for n in notices if n[0] == fix.task_id])
+    events_before = _exec_event_count(queue, fix.task_id)
+
+    # Identical duplicate via concurrent refresh snapshot -> pure no-op.
+    assert review.refresh_manifest_fix(queue, fix_open_snapshot, client, time.time() + 20, force=True) is False
+    # Identical duplicate via post-close reconcile loop -> still idempotent (no new disposition/notice/event).
+    review.reconcile_chatgpt_reviews(queue, gh=client, now=time.time() + 700)
+
+    after_task = queue.get_task(fix.task_id)
+    assert after_task.context["review_follow_up"] == first_fu
+    assert queue.get_task(reviews[0].task_id).context["unresolved_after_close"] == first_rev_unresolved
+    assert len([n for n in notices if n[0] == fix.task_id]) == notice_count_before
+    assert _exec_event_count(queue, fix.task_id) == events_before
+    assert [t for t in queue.list_tasks() if t.task_type == "implement" and t.task_id not in ("impl-1000", fix.task_id)] == []
+    assert queue.get_result(TASK).verdict == "request_changes"

@@ -407,6 +407,10 @@ def build_mcp_server(
                 and _task.task_type == "implement")
             else None
         )
+        if (result.status == "completed" and _task is not None
+                and _task.task_type == "review" and _task.status != "completed"
+                and _resolve_verdict(result) in ("approve", "request_changes")):
+            _chatgpt_review.verify_predecessor_close_cursor(queue, task_id)
         # Popped before the row is written — a spent credential does not belong
         # in `result_json` (see `TaskResult.executor_binding`).
         _nonce, _presenter = result.take_executor_binding()
@@ -425,6 +429,12 @@ def build_mcp_server(
                     _manifest_close.error
                     if _manifest_close and _manifest_close.outcome == "unverified" else None
                 ))
+            for _cc_fix_id, _cc_kind, _cc_detail in queue.pop_last_close_cursor_notices():
+                try:
+                    _chatgpt_review._notice(queue, _cc_fix_id, _cc_kind, _cc_detail)
+                except Exception:
+                    logger.exception(
+                        "MCP submit_result: close-cursor notice failed for %s", _cc_fix_id)
             capture_result_best_effort(queue.db_path, task_id, result)
         except AdmissionRefused as exc:
             # Both transports or neither: HTTP answers 409 for a refused P2
