@@ -222,7 +222,19 @@ def prepare_checkout(path: Path, sha: str) -> None:
     check_checkout(path, sha)
 
 
-def require_no_running_work(payload) -> None:
+# External push/pull claim sources that survive a runtime restart because
+# _requeue_orphans() resets only claim_source == "dispatcher" (#1274).
+# In-process workers (dispatcher, script_tester) and missing/unknown sources
+# are intentionally excluded so the idle check fails closed.
+CARRYABLE_CLAIM_SOURCES = frozenset({
+    "chatgpt_push",
+    "cloud_push",
+    "http_poll",
+    "mcp",
+})
+
+
+def _extract_task_list(payload, *, error_message: str) -> list[dict]:
     if isinstance(payload, list):
         tasks = payload
     elif isinstance(payload, dict):
@@ -230,10 +242,149 @@ def require_no_running_work(payload) -> None:
     else:
         tasks = None
     if not isinstance(tasks, list) or any(not isinstance(task, dict) for task in tasks):
-        raise RuntimeError("task response malformed")
+        raise RuntimeError(error_message)
+    return tasks
+
+
+def _needs_lease_lookup(payload) -> bool:
+    tasks = _extract_task_list(payload, error_message="task response malformed")
     running = [task for task in tasks if task.get("status") == "in_progress"]
-    if running:
-        raise RuntimeError(f"queue not idle: {len(running)} in-progress task(s)")
+    return any("claim_source" not in task for task in running)
+
+
+def _extract_lease_rows(leases_payload) -> list[dict]:
+    rows = _extract_task_list(leases_payload, error_message="lease response malformed")
+    if isinstance(leases_payload, dict):
+        for key in ("in_progress", "listed"):
+            if key in leases_payload:
+                value = leases_payload[key]
+                if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                    raise RuntimeError("lease response malformed")
+        if "listed" in leases_payload and leases_payload["listed"] != len(rows):
+            raise RuntimeError("lease response incomplete")
+        if "in_progress" in leases_payload and leases_payload["in_progress"] != len(rows):
+            raise RuntimeError("lease response incomplete")
+    return [row for row in rows if row.get("status", "in_progress") == "in_progress"]
+
+
+def _valid_task_id(row: dict) -> str | None:
+    task_id = row.get("task_id")
+    if isinstance(task_id, str) and task_id.strip():
+        return task_id
+    return None
+
+
+def _claim_source_label(value) -> str:
+    if isinstance(value, str) and value:
+        return value
+    return "missing"
+
+
+def require_no_running_work(payload, leases_payload=None) -> list[dict]:
+    """Fail closed on any in-progress row a restart would orphan or cannot verify.
+
+    Returns carried restart-safe push/pull lease summaries sorted by task_id.
+    """
+    tasks = _extract_task_list(payload, error_message="task response malformed")
+    running = [task for task in tasks if task.get("status") == "in_progress"]
+    lease_rows = _extract_lease_rows(leases_payload) if leases_payload is not None else []
+    if not running and not lease_rows:
+        return []
+
+    lease_by_id: dict[str, dict] = {}
+    blocking: list[str] = []
+    seen_task_ids: set[str] = set()
+    for row in lease_rows:
+        task_id = _valid_task_id(row)
+        if task_id is None:
+            blocking.append(f"<missing-id>:{_claim_source_label(row.get('claim_source'))}")
+            continue
+        if task_id in lease_by_id:
+            raise RuntimeError("lease response malformed")
+        lease_by_id[task_id] = row
+
+    carried: list[dict] = []
+
+    def classify(task_row: dict | None, lease_row: dict | None) -> None:
+        source_row = task_row if task_row is not None else lease_row
+        assert source_row is not None
+        task_id = _valid_task_id(source_row)
+        task_source = (task_row.get("claim_source")
+                       if task_row is not None and "claim_source" in task_row else None)
+        lease_source = (lease_row.get("claim_source")
+                        if lease_row is not None and "claim_source" in lease_row else None)
+        effective_source = lease_source if lease_source is not None else task_source
+
+        if task_id is None:
+            blocking.append(f"<missing-id>:{_claim_source_label(effective_source)}")
+            return
+
+        if leases_payload is not None and lease_row is None:
+            blocking.append(f"{task_id}:missing_lease")
+            return
+
+        if any(row is not None and (bool(row.get("has_dispatcher_lease")) or bool(row.get("orphan")))
+               for row in (task_row, lease_row)):
+            blocking.append(f"{task_id}:{_claim_source_label(effective_source)}")
+            return
+
+        if task_source is not None and lease_source is not None and task_source != lease_source:
+            blocking.append(f"{task_id}:conflict")
+            return
+
+        if not isinstance(effective_source, str) or effective_source not in CARRYABLE_CLAIM_SOURCES:
+            blocking.append(f"{task_id}:{_claim_source_label(effective_source)}")
+            return
+
+        entry: dict = {"task_id": task_id, "claim_source": effective_source}
+        task_type = ((lease_row.get("task_type") if lease_row else None)
+                     or (task_row.get("task_type") if task_row else None))
+        if task_type:
+            entry["task_type"] = task_type
+        if lease_row is not None and lease_row.get("idle_s") is not None:
+            entry["idle_s"] = lease_row["idle_s"]
+        agent_override = lease_row.get("agent_override") if lease_row else None
+        if agent_override is None and task_row is not None:
+            ctx = task_row.get("context")
+            if isinstance(ctx, dict):
+                agent_override = ctx.get("agent_override") or None
+        if agent_override:
+            entry["agent_override"] = agent_override
+        carried.append(entry)
+
+    for task in running:
+        task_id = _valid_task_id(task)
+        if task_id is None:
+            classify(task, None)
+            continue
+        if task_id in seen_task_ids:
+            raise RuntimeError("task response malformed")
+        seen_task_ids.add(task_id)
+        classify(task, lease_by_id.get(task_id))
+
+    for task_id, lease_row in lease_by_id.items():
+        if task_id not in seen_task_ids:
+            classify(None, lease_row)
+
+    if blocking:
+        detail = ", ".join(blocking)
+        raise RuntimeError(f"queue not idle: {len(blocking)} in-progress task(s) ({detail})")
+
+    carried.sort(key=lambda item: item["task_id"])
+    return carried
+
+
+def print_carried_leases(carried: list[dict]) -> None:
+    if not carried:
+        return
+    print(f"CARRIED_LEASES count={len(carried)}", flush=True)
+    for row in carried:
+        parts = [f"task_id={row['task_id']}", f"claim_source={row['claim_source']}"]
+        if row.get("task_type"):
+            parts.append(f"task_type={row['task_type']}")
+        if row.get("idle_s") is not None:
+            parts.append(f"idle_s={row['idle_s']}")
+        print("CARRIED_LEASE " + " ".join(parts), flush=True)
 
 
 def api(port: int, path: str, project: str, *, max_timeout: float | None = None):
@@ -513,7 +664,13 @@ def _run_step(args, home: Path, directory: Path) -> int:
     # Ask only for running work: the full list took 5.5-8.7s on a 4274-task
     # queue and overran api()'s 8s timeout (#1152). require_no_running_work
     # still filters locally, so a server ignoring the query refuses correctly.
-    require_no_running_work(api(port, "/tasks?status=in_progress", args.project))
+    # When in-progress rows omit claim_source, enrich via /tasks/orphans so
+    # restart-safe push/pull leases can be carried while failing closed on
+    # dispatcher/unknown claims (#1274).
+    tasks_payload = api(port, "/tasks?status=in_progress", args.project)
+    leases_payload = (api(port, "/tasks/orphans", args.project)
+                      if _needs_lease_lookup(tasks_payload) else None)
+    carried_leases = require_no_running_work(tasks_payload, leases_payload)
     try:
         pid = listener_pid(port)
     except RuntimeError:
@@ -544,7 +701,9 @@ def _run_step(args, home: Path, directory: Path) -> int:
                                                  "pid": pid, "port": port,
                                                  "fleet_sha256": hashlib.sha256(fleet_file.read_bytes()).hexdigest(),
                                                  "cea_sha256": hashlib.sha256(cea_file.read_bytes()).hexdigest(),
+                                                 "carried_leases": carried_leases,
                                                  "at": datetime.now(timezone.utc).isoformat()})
+        print_carried_leases(carried_leases)
         print(f"PREFLIGHT_OK evidence={evidence}")
         return 0
     preflight = json.loads((evidence / "preflight.json").read_text())
@@ -583,6 +742,7 @@ def _run_step(args, home: Path, directory: Path) -> int:
             shutil.copy2(directory / "pause.json", evidence / "pause.json.pre")
         write_json(evidence / "counts.pre.json", counts(db_path))
         write_json(evidence / "pending.pre.json", pending_task_ids(db_path))
+        write_json(evidence / "carried_leases.pre.json", carried_leases)
         write_json(evidence / "chatgpt_reviews.pre.json", review_inventory(evidence / "tasks.db.pre"))
         log = evidence / "server.log"
         env_dump = evidence / "env.pre.nul"
@@ -641,6 +801,7 @@ def _run_step(args, home: Path, directory: Path) -> int:
                       + (f"; cleanup failed: {cleanup_error}" if cleanup_error else ""), flush=True)
             raise
         scrub_captured_env(evidence)
+        print_carried_leases(carried_leases)
         print(f"GO_DONE evidence={evidence}; run post")
         return 0
     # post: all evidence gates are mandatory and failures are explicit.
@@ -654,6 +815,7 @@ def _run_step(args, home: Path, directory: Path) -> int:
         raise RuntimeError("pending task IDs changed across swap")
     write_json(evidence / "counts.post.json", post_counts)
     write_json(evidence / "pending.post.json", post_pending)
+    write_json(evidence / "carried_leases.post.json", carried_leases)
     write_json(evidence / "health.post.json", health)
     # The captured environment can carry provider tokens. It is needed only
     # until a verified post; retain its digest, not its secret contents.
@@ -662,6 +824,7 @@ def _run_step(args, home: Path, directory: Path) -> int:
         repoint_cli_source(home, checkout / "src", args.sha)
     except Exception:  # noqa: BLE001 — verified post remains successful
         print("CLI source unchanged: cli_src: update unavailable")
+    print_carried_leases(carried_leases)
     print(f"POST_OK evidence={evidence}")
     return 0
 
