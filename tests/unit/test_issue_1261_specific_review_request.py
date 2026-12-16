@@ -1480,7 +1480,8 @@ def test_f3_changed_explicit_acceptance_changes_seal_and_blocks_sibling_adoption
     assert cr._valid_request(req1)
     if invalid_link:
         assert req1["lineage"] is None
-        assert req0["semantic_scope"]["acceptance_digest"] == req1["semantic_scope"]["acceptance_digest"]
+        assert not req1["semantic_scope"]["root_known"]
+        assert "Same root spec" not in req1["body"]
         assert "producer attempt binding: UNKNOWN" in req1["body"]
     else:
         assert req0["semantic_scope"]["acceptance_digest"] != req1["semantic_scope"]["acceptance_digest"]
@@ -1663,3 +1664,94 @@ def test_combined_envelope_before_freeze_and_lost_response(queue, pr_env, combin
     for ref in ("current.description", "source.summary", "prior", "123456", "Incomplete coverage", "before PASS"):
         assert ref in body
     assert body.split("\n")[-4] == cr.reply_header("current", SHA, request["rid"])
+
+
+def _dispatch_and_read_back(queue):
+    gh = FakeGh()
+    assert _dispatch(queue, gh, now=1100).action == "dispatched"
+    _, request, binding = queue.review_request_state("current", SHA)
+    assert binding and cr._valid_request(request)
+    assert request["body"] == gh.posted[0][2]
+    assert cr._verified(request, cr._observed(gh.comments(REPO, PR)[0], request["thread"]))
+    queue.requeue("current", reason="recover")
+    assert _dispatch(queue, gh, now=1200).action == "request_adopted"
+    assert len(gh.posted) == 1
+    assert queue.review_request_state("current", SHA)[1] == request
+    return request
+
+
+def test_retry_only_canonical_spec(queue, pr_env):
+    _current_pair(queue, description="Retry only")
+    queue.enqueue(TaskRequest(task_id="original", task_type="implement", description="Require X",
+                              branch="agent/current", project="agent_crew", context={"repo": REPO}))
+    queue.patch_context("original", {"acceptance_verbatim": "Required root clause"})
+    queue.patch_context("source", {"retry_of": "original"})
+    queue.patch_context("current", {"acceptance_verbatim": "Also verify Y"})
+    request = _dispatch_and_read_back(queue)
+    body = request["body"]
+    assert "## Root acceptance (lineage root original)\nRequire X" in body
+    assert "Required root clause" in body
+    assert "Retry only" not in body and "Also verify Y" in body
+    assert "## This correction\n- task: source" in body
+    assert request["semantic_scope"]["root_known"]
+    assert "gemini != reviewer family chatgpt" in body
+
+
+@pytest.mark.parametrize("link", ["predecessor", "sibling", "foreign"])
+def test_prior_history_coverage(queue, pr_env, link):
+    _current_pair(queue)
+    queue.enqueue(TaskRequest(task_id="prior", task_type="review", description="Prior review",
+                              branch="agent/current", project="agent_crew",
+                              context={"repo": REPO, "pr_number": PR, "reviewed_sha": SHA0}))
+    queue.submit_result("prior", TaskResult(task_id="prior", status="completed", summary="RC",
+                                            verdict="request_changes", findings=["Unverified finding"]))
+    queue.patch_context("prior", {"chatgpt_reply_comment_id": 76543})
+    if link == "predecessor":
+        queue.patch_context("source", {"prev_task_id": "prior"})
+        queue.patch_context("prior", {"parent_task_id": "missing"})
+    elif link == "sibling":
+        queue.patch_context("prior", {"prev_task_id": "source", "parent_task_id": "missing"})
+    request = _dispatch_and_read_back(queue)
+    body = request["body"]
+    history = _section(body, "## PRIOR FINDINGS", "## CHECK LIST")
+    assert "Unverified finding" not in body
+    if link == "foreign":
+        assert "76543" not in body and "(none)" in history
+        assert request["semantic_scope"]["root_known"]
+    else:
+        assert "prior | comment=76543" in history and "(none)" not in history
+        assert "incomplete coverage / UNKNOWN" in body and "reconcile" in body and "before PASS" in body
+        assert not request["semantic_scope"]["root_known"]
+        if link == "predecessor":
+            assert "Spec" not in body and "missing" in history
+
+
+@pytest.mark.parametrize("ts", [1e20, 253402300800.0, TS_RESULT])
+@pytest.mark.parametrize("identity", ["producer", "reviewer", "dispatch"])
+def test_dispatch_provenance_time(queue, pr_env, notices, monkeypatch, ts, identity):
+    _current_pair(queue)
+    original = cr._request_body
+
+    def with_persisted_time(*args, **kwargs):
+        with sqlite3.connect(queue._db_path) as conn:
+            if identity == "producer":
+                conn.execute("UPDATE task_exec_events SET at=? WHERE task_id='source' AND event='result'", (ts,))
+                conn.execute("UPDATE task_exec_events SET at=1100 WHERE task_id='source' AND event!='result'")
+            elif identity == "dispatch":
+                conn.execute("UPDATE task_exec_events SET at=? WHERE task_id='current' AND event='dispatched'", (ts,))
+                conn.execute("UPDATE tasks SET dispatched_at=? WHERE task_id='current'", (ts,))
+            else:
+                conn.execute("UPDATE task_exec_events SET at=? WHERE task_id='current' AND event='claimed'", (ts,))
+                conn.execute("UPDATE tasks SET claimed_at=? WHERE task_id='current'", (ts,))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(cr, "_request_body", with_persisted_time)
+    body = _dispatch_and_read_back(queue)["body"]
+    label = {"producer": "result_at", "reviewer": "claimed_at", "dispatch": "dispatched_at"}[identity]
+    if ts == TS_RESULT:
+        assert "gemini != reviewer family chatgpt" in body
+        if identity != "dispatch":
+            assert f"{label}: {_iso(ts)}" in body
+    else:
+        assert f"{label}: (invalid)" in body and "!= reviewer family" not in body
+        assert f"{identity if identity == 'producer' else 'reviewer'} family UNKNOWN" in body

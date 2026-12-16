@@ -271,10 +271,20 @@ _CHECKLIST_BLOCK_HEAD_RE = re.compile(
 )
 
 
+def _utc_time(ts: object) -> datetime | None:
+    if type(ts) not in (int, float) or ts <= 0:
+        return None
+    try:
+        return datetime.fromtimestamp(float(ts), timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
 def _utc_iso(ts: object) -> str:
-    if isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts) and ts > 0:
-        return datetime.fromtimestamp(float(ts), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    return "(not recorded)"
+    instant = _utc_time(ts)
+    if instant is None:
+        return "(not recorded)" if ts is None else "(invalid)"
+    return instant.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _format_diff_stat(files: list) -> list[str]:
@@ -482,7 +492,8 @@ def build_request_comment(*, rid=None, project: str, task_id: str, pr_number: in
     if len(refs) > limit // 4:
         refs = fallback
     fields["coverage"] = (
-        "- Incomplete coverage. Retrieve and reconcile every omitted criterion, finding and checklist "
+        "- Incomplete coverage. Verify ancestry and reconcile unresolved history before PASS. "
+        "Retrieve and reconcile every omitted criterion, finding and checklist "
         "item before PASS. If unavailable, report incomplete coverage and do not approve. "
         f"Sources: {refs}; PR #{pr_number} body and files at {head_sha}. "
         f"Full evidence sha256={_digest(_canonical([fields, prior_findings, check_list]))}"
@@ -644,7 +655,7 @@ def _claimable(queue: TaskQueue, now: float) -> list[TaskRequest]:
 
 @dataclass(frozen=True)
 class _Lineage:
-    #: the oldest implement ancestor: its description is the spec
+    #: the verified canonical root supplying the spec
     root: Optional[TaskRequest] = None
     #: the newest implement ancestor: the change under review
     nearest: Optional[TaskRequest] = None
@@ -652,30 +663,29 @@ class _Lineage:
     prev_reviewed_sha: str = ""
 
 
-def _lineage(conn, task: TaskRequest) -> _Lineage:
-    """Walk prev_task_id back from ``task``, nearest first. The root's
-    description is the spec; a fix round's own description is not."""
-    context = task.context if isinstance(task.context, dict) else {}
-    root = nearest = None
-    prev_reviewed_sha = ""
-    seen: set[str] = set()
-    current = context.get("prev_task_id")
-    while isinstance(current, str) and current and current not in seen:
-        seen.add(current)
-        row = conn.execute("SELECT * FROM tasks WHERE task_id=? AND project=?",
-                           (current, task.project)).fetchone()
-        if not row:
+def _lineage(task: TaskRequest, evidence, rows) -> _Lineage:
+    """Only the canonical root supplies the spec. Follow the predecessor
+    chain separately for the latest correction and its previous review."""
+    if not evidence:
+        return _Lineage()
+    by_id = {row["task_id"]: row for row in rows}
+    root_row = by_id.get(evidence["root"])
+    root = TaskQueue._task_from_row(root_row) if root_row is not None else None
+    nearest = None
+    current = task.task_id
+    while current in evidence["edges"]:
+        edge = evidence["edges"][current]
+        current = edge.get("prev_task_id") or edge.get("retry_of")
+        if current not in by_id:
             break
-        parent = TaskQueue._task_from_row(row)
-        parent_context = parent.context if isinstance(parent.context, dict) else {}
-        if parent.task_type == "implement":
-            root = parent
-            nearest = nearest or parent
-        elif (parent.task_type == "review" and nearest is not None and not prev_reviewed_sha
-              and isinstance(parent_context.get("reviewed_sha"), str)):
-            prev_reviewed_sha = parent_context["reviewed_sha"]
-        current = parent_context.get("prev_task_id")
-    return _Lineage(root, nearest, prev_reviewed_sha)
+        parent = TaskQueue._task_from_row(by_id[current])
+        if parent.task_type == "implement" and nearest is None:
+            nearest = parent
+        elif parent.task_type == "review" and nearest is not None:
+            previous = parent.context.get("reviewed_sha")
+            if isinstance(previous, str) and previous:
+                return _Lineage(root, nearest, previous)
+    return _Lineage(root, nearest)
 
 
 def _truncate_text_explicit(text: str, max_chars: int, label: str) -> str:
@@ -1388,6 +1398,8 @@ def _producer_fields_from_row(conn, prod_row, sha: str) -> dict:
             reasons.append(f"result event commit {r_commit} != {sha}")
 
         c_at, d_at, r_at = c_ev["at"], d_ev["at"], r_ev["at"]
+        if any(_utc_time(ts) is None for ts in (c_at, d_at, r_at)):
+            reasons.append("invalid or missing lifecycle timestamp")
         if (isinstance(c_at, (int, float)) and isinstance(d_at, (int, float)) and c_at > d_at):
             reasons.append("non-monotonic lifecycle timestamps (claimed > dispatched)")
         if (isinstance(d_at, (int, float)) and isinstance(r_at, (int, float)) and d_at > r_at):
@@ -1458,7 +1470,11 @@ def _verify_review_claim(conn, live_row, live, artifact, thread, now):
     sent = dispatch["fields"]
     attempt = sent.get("attempt")
     expires = live_row["lease_expires_at"]
-    if (not _is_positive_int(attempt)
+    for label, ts in (("dispatched_at", dispatch["at"]), ("lease_expires_at", expires)):
+        if _utc_time(ts) is None:
+            result["time_error"] = f"- {label}: {_utc_iso(ts)}"
+            return result
+    if (_utc_time(claim["at"]) is None or not _is_positive_int(attempt)
             or ("attempt" in fields and (not _is_positive_int(fields["attempt"])
                                          or fields["attempt"] != attempt))
             or fields.get("via") != live_row["claimed_via"]
@@ -1472,7 +1488,7 @@ def _verify_review_claim(conn, live_row, live, artifact, thread, now):
             or sent.get("target") != live_row["dispatch_target"]
             or sent.get("lease_owner") != live_row["lease_owner"]
             or live_row["lease_owner"] != f"chatgpt:{live.task_id}"
-            or not isinstance(expires, (int, float)) or not math.isfinite(expires) or expires <= now
+            or expires <= now
             or sent.get("lease_expires_at") != expires):
         return result
     try:
@@ -1498,6 +1514,9 @@ def _build_provenance_lines(
         f"- review task: {live.task_id} | claimed agent: {rev['agent']} | build_commit: {rev['build_commit']}",
         f"- claimed_at: {rev['claimed_at']} | attempt: {rev['attempt']}",
     ]
+
+    if "time_error" in rev:
+        review_header.append(rev["time_error"])
 
     live_ctx = live.context if isinstance(live.context, dict) else {}
     has_any_link = bool(gate._lineage_links(live_ctx)[0] - {live.task_id})
@@ -1736,21 +1755,35 @@ def _request_body(queue, task, task_repo, pr_number, sha, pull, files, thread, p
         live_row = conn.execute(
             "SELECT * FROM tasks WHERE task_id=?", (task.task_id,)).fetchone()
         live = TaskQueue._task_from_row(live_row)
-        lineage = _lineage(conn, live)
         parsed = gate._project_rows(conn, live.project)
         evidence = _lineage_evidence(conn, live, parsed)
         lineage_rows = _lineage_member_rows(conn, live, parsed, evidence)
+        lineage = _lineage(live, evidence, lineage_rows)
         # Discovery is deliberately wider than proof. Validate each contributing
         # row independently, including its secondary links and admitted intent.
         validated = set()
-        if evidence:
-            for row in lineage_rows:
-                if not (row["verdict"] or
-                        _producer_commit(_safe_json_dict(row["context"])).lower() == sha.lower()):
-                    continue
-                member = _lineage_evidence(conn, TaskQueue._task_from_row(row), parsed)
-                if member and member["root"] == evidence["root"]:
+        diagnostics = []
+        if not evidence:
+            # Include unresolved edge targets even when they have no stored row.
+            parents = {row["task_id"]: links for row, _, links, _ in parsed}
+            candidates = set()
+            pending = {live.task_id}
+            while pending:
+                node = pending.pop()
+                candidates.add(node)
+                pending.update(parents.get(node, set()) - candidates)
+            diagnostics.append("candidate tasks: " + ", ".join(sorted(candidates)))
+        for row in lineage_rows:
+            if not (row["verdict"] or
+                    _producer_commit(_safe_json_dict(row["context"])).lower() == sha.lower()):
+                continue
+            member = evidence and _lineage_evidence(conn, TaskQueue._task_from_row(row), parsed)
+            if member:
+                if member["root"] == evidence["root"]:
                     validated.add(row["task_id"])
+            elif row["task_type"] == "review" and row["verdict"]:
+                cid = _resolve_review_comment_id(conn, row, _safe_json_dict(row["context"]))
+                diagnostics.append(f"{row['task_id']} | comment={cid}")
         artifact = _artifact_snapshot(task, sha)
         provenance_lines, unique_producer_row, producer_ambiguous, producer_bound = _build_provenance_lines(
             conn, live_row, live, sha, lineage, lineage_rows, validated=validated,
@@ -1758,14 +1791,26 @@ def _request_body(queue, task, task_repo, pr_number, sha, pull, files, thread, p
         sources = [f"tasks.db {live.project}/{live.task_id}.description"]
         prior_findings_lines = _build_prior_findings_lines(
             conn, live, [row for row in lineage_rows if row["task_id"] in validated], sources)
+        if diagnostics:
+            sources.extend(diagnostics)
+            prior_findings_lines[:0] = [
+                "- incomplete coverage / UNKNOWN (diagnostic only): " + ref for ref in diagnostics
+            ]
         check_list_lines = _build_checklist_lines(
             unique_producer_row, ambiguous=producer_ambiguous, bound=producer_bound)
         correction = _correction_lines_on(conn, lineage, sha) if evidence else []
 
     acceptance_full = (lineage.root.description if lineage.root else "").strip()
+    acceptance_id, verbatim_full = _acceptance_source(live, lineage)
+    # Explicit review or correction criteria can supplement the root's own
+    # verbatim requirements. Keep both in the sealed scope when they differ.
+    if lineage.root and acceptance_id != lineage.root.task_id:
+        root_criteria = lineage.root.context.get("acceptance_verbatim")
+        if isinstance(root_criteria, str) and root_criteria.strip() not in ("", verbatim_full):
+            acceptance_full += "\n\nRoot criteria (verbatim)\n" + root_criteria.strip()
+            sources.append(f"{lineage.root.task_id}.context.acceptance_verbatim")
     acceptance = _truncate_text_explicit(
         acceptance_full, _ACCEPTANCE_MAX_CHARS, "root acceptance") if acceptance_full else ""
-    acceptance_id, verbatim_full = _acceptance_source(live, lineage)
     if acceptance_id:
         sources.append(f"{acceptance_id}.context.acceptance_verbatim")
     if lineage.root:
@@ -1782,13 +1827,14 @@ def _request_body(queue, task, task_repo, pr_number, sha, pull, files, thread, p
     template = build_request_comment(
         rid=_SLOT, project=task.project or "", task_id=task.task_id, pr_number=pr_number,
         pr_url=pull.get("html_url") or f"https://github.com/{task_repo}/pull/{pr_number}",
-        head_sha=sha, base_sha=base, issue_link=issue, acceptance=acceptance,
+        head_sha=sha, base_sha=base, issue_link=issue,
+        acceptance=acceptance or ("UNKNOWN (unverified lineage)" if not evidence else ""),
         root_task_id=lineage.root.task_id if lineage.root else "", correction=correction,
         coordinator_scope=coordinator, files=files,
         suite_counts=suite_count_lines(pull.get("body") or ""),
         provenance=provenance_lines, acceptance_verbatim=verbatim,
         prior_findings=prior_findings_lines, check_list=check_list_lines, sources=sources,
-        shortened=(acceptance != acceptance_full or verbatim != verbatim_full
+        shortened=(bool(diagnostics) or acceptance != acceptance_full or verbatim != verbatim_full
                    or bool(coordinator and coordinator[1] != (task.description or "").strip())))
     description = (task.description or "").strip()
     explicit = None if _generic_review(task) else description
@@ -1796,7 +1842,7 @@ def _request_body(queue, task, task_repo, pr_number, sha, pull, files, thread, p
     effective_acceptance_display = verbatim or acceptance
     scope = dict(sha=sha, pr_number=pr_number, repo=task_repo, base_sha=base,
                  kind=artifact["kind"], scope=artifact["scope"], issue_link=issue,
-                 root_known=bool(evidence and lineage.root and effective_acceptance_full
+                 root_known=bool(not diagnostics and evidence and lineage.root and effective_acceptance_full
                                  and lineage.root.task_id == evidence["root"]),
                  coordinator=explicit,
                  acceptance_digest=_digest(_canonical([
