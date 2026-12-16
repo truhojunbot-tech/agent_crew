@@ -462,6 +462,8 @@ def resolve_dispatch_model_escalation(
     agent: str | None = None,
     channel: str | None = None,
     requested_effort: str | None = None,
+    requested_model: str | None = None,
+    claimed_context: dict | None = None,
     require_rca: bool = True,
 ) -> tuple[str, str, str | None]:
     """#1216 / #1272: validate and resolve per-task model escalation at a
@@ -478,12 +480,12 @@ def resolve_dispatch_model_escalation(
     - Tasks without ``@`` keep exact existing behavior.
     """
     family = provider_family(agent)
-    if isinstance(requested_effort, str) and requested_effort != requested_effort.strip():
-        return "", "", "invalid_model_escalation:effort"
-    req_effort = (
-        requested_effort.strip() if isinstance(requested_effort, str)
-        else ("" if requested_effort is None else str(requested_effort))
-    )
+    # Claims may outlive a patch_context write. Validate both authorities and
+    # bind the complete map, including entries delivered to alternate workers.
+    if claimed_context is not None:
+        refusal = model_escalation_refusal(claimed_context, task_failure_rca(claimed_context))
+        if refusal:
+            return "", "", refusal
 
     has_escalation = isinstance(context, dict) and "model_escalation" in context
     if has_escalation:
@@ -516,23 +518,18 @@ def resolve_dispatch_model_escalation(
         if codex_effort and channel is not None and channel not in CODEX_EFFORT_SUPPORTED_CHANNELS:
             return "", "", f"invalid_model_escalation:effort_unsupported_channel:{channel}"
 
-    if resolved_effort:
-        if channel is not None and channel not in CODEX_EFFORT_SUPPORTED_CHANNELS:
-            return "", "", f"invalid_model_escalation:effort_unsupported_channel:{channel}"
-        if req_effort and req_effort != resolved_effort:
-            return "", "", "invalid_model_escalation:effort"
-        return bare_model, resolved_effort, None
-
-    if req_effort:
-        if family != "codex":
+    if resolved_effort and channel is not None and channel not in CODEX_EFFORT_SUPPORTED_CHANNELS:
+        return "", "", f"invalid_model_escalation:effort_unsupported_channel:{channel}"
+    # None means infer from storage. An empty string explicitly asserts absence.
+    if requested_effort is not None and requested_effort != resolved_effort:
+        if requested_effort and family != "codex":
             return "", "", f"invalid_model_escalation:effort_unsupported:{family or 'unknown'}"
-        if req_effort not in CODEX_REASONING_EFFORTS:
-            return "", "", "invalid_model_escalation:effort"
-        if channel is not None and channel not in CODEX_EFFORT_SUPPORTED_CHANNELS:
-            return "", "", f"invalid_model_escalation:effort_unsupported_channel:{channel}"
-        return bare_model, req_effort, None
-
-    return bare_model, "", None
+        return "", "", "invalid_model_escalation:effort"
+    if requested_model is not None and requested_model != bare_model:
+        return "", "", "invalid_model_escalation:model_changed"
+    if claimed_context is not None and claimed_context.get("model_escalation", {}) != escalation:
+        return "", "", "invalid_model_escalation:changed"
+    return bare_model, resolved_effort, None
 
 
 def superseded_targets(description, context):

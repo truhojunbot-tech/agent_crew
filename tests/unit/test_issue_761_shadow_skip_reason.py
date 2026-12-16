@@ -77,7 +77,7 @@ def test_each_skip_branch_logs_its_reason_token(env, monkeypatch, caplog, reason
 
 def test_lost_reservation_race_logs_already_reserved(env, monkeypatch, caplog):
     queue, task = env
-    monkeypatch.setattr(queue, "reserve_cloud_shadow_launch", lambda task_id: False)
+    monkeypatch.setattr(queue, "reserve_cloud_shadow_launch", lambda task_id, **kwargs: False)
     with caplog.at_level(logging.INFO, logger=cloud.logger.name):
         assert cloud.launch_shadow_review(queue, task, run_fn=_run) is False
     assert _skip_reasons(caplog) == [f"task={task.task_id} reason=already_reserved"]

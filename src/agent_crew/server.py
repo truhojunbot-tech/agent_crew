@@ -5029,6 +5029,7 @@ def create_app(
             nonce = retry_on_sqlite_lock(
                 q().record_dispatch, task.task_id, channel="api",
                 agent=_script_tester.SCRIPT_TESTER,
+                claimed_context=task.context,
                 target="script_tester",
                 raise_on_locked=True,
                 raise_on_error=True,
@@ -5422,7 +5423,8 @@ def create_app(
         )
         _escalated_model, _reasoning_effort, _escalation_refusal = (
             resolve_dispatch_model_escalation(
-                _ctx, agent=agent, channel=_dispatch_channel,
+                q().get_task_context(task.task_id, compact=True),
+                claimed_context=_ctx, agent=agent, channel=_dispatch_channel,
             )
         )
         if _escalation_refusal:
@@ -5804,12 +5806,6 @@ def create_app(
                     from_agent=_role_default_agent, to_agent=agent,
                     context_id=_ctx_info["context_id"],
                 )
-            record_context_event(
-                _context_events_path, "task_started",
-                task_id=task.task_id, project=_project, role=role, agent=agent,
-                task_type=task.task_type, context_id=_ctx_info["context_id"],
-                **({"reasoning_effort": _reasoning_effort} if _reasoning_effort else {}),
-            )
         except Exception:
             logger.exception(f"dispatcher: context event emission failed for task={task.task_id}")
 
@@ -5986,6 +5982,7 @@ def create_app(
                 git_branch=_git_branch,
                 status="in_progress",
                 model=_known_model,
+                claimed_context=_ctx,
                 context_id=_ctx_info["context_id"],
                 provider_session_id=(_codex_session
                                      or _ctx_info.get("provider_session_id") or ""),
@@ -6042,6 +6039,15 @@ def create_app(
                     "lock_wait_seconds": _lock_wait_seconds,
                     "lock_defer_count": _lock_defer_count,
                 }
+        except LineageHumanGateError as exc:
+            _lock_stack.close()
+            _fail_if_active(
+                task.task_id, exc.reason,
+                details={"launch_state": "not_launched", "provider_launched": False,
+                         "provider": agent},
+                kind=FailureKind.CONFIG_ERROR.value,
+            )
+            return
         except sqlite3.OperationalError as exc:
             logger.exception(
                 "dispatcher: attribution record failed (attribution_unrecorded) for task=%s",
@@ -6106,7 +6112,8 @@ def create_app(
                 agent=agent, target=f"{agent}:pending",
                 lease_owner=f"{agent}:pending",
                 lease_seconds=timeout_secs, raise_on_locked=True, raise_on_error=True,
-                **({"reasoning_effort": _reasoning_effort} if _reasoning_effort else {}))
+                expected_model=_escalated_model, reasoning_effort=_reasoning_effort,
+                claimed_context=_ctx)
         except AdmissionRefused as exc:
             logger.warning("dispatcher: dispatch refused for %s — %s", task.task_id, exc)
             _release_dispatch_slot(task.task_id, _slot)
@@ -6147,6 +6154,15 @@ def create_app(
             _release_dispatch_slot(task.task_id, _slot)
             _lock_stack.close()
             raise
+        try:
+            record_context_event(
+                _context_events_path, "task_started",
+                task_id=task.task_id, project=_project, role=role, agent=agent,
+                task_type=task.task_type, context_id=_ctx_info["context_id"],
+                **({"reasoning_effort": _reasoning_effort} if _reasoning_effort else {}),
+            )
+        except Exception:
+            logger.exception("dispatcher: task_started emission failed for %s", task.task_id)
         message = _format_task_message(
             task, port, nonce=_dispatch_nonce, project=_server_identity()["project"])
         if _renew_previous_session:
@@ -7528,7 +7544,11 @@ def create_app(
                         if _target_wt:
                             active_worktrees.add(_target_wt)
                         task_slots[task.task_id] = _slot
-                        if _claude_cloud.cloud_shadow_enabled() and role == "reviewer":
+                        if (_claude_cloud.cloud_shadow_enabled() and role == "reviewer"
+                                and not resolve_dispatch_model_escalation(
+                                    task.context, agent=_target_agent,
+                                    channel=_DISPATCH_CHANNEL.get(provider_family(_target_agent)),
+                                )[2]):
                             try:
                                 await asyncio.to_thread(_claude_cloud.launch_shadow_review, q(), task,
                                                         state_path=state_path)
@@ -9161,6 +9181,7 @@ def create_app(
             nonce = retry_on_sqlite_lock(
                 q().record_dispatch,
                 task.task_id, channel="api", agent=agent or None,
+                claimed_context=task.context,
                 target=f"http_poll:{agent or 'anonymous'}",
                 lease_owner=f"http_poll:{agent or 'anonymous'}",
                 lease_seconds=claim_lease_seconds(),

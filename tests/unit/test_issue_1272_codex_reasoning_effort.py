@@ -373,6 +373,13 @@ def test_task_model_escalation_helper_exposes_only_bare_model():
 
 # --- dispatch-level: real argv, attribution, events, resume, fail-closed ------
 
+def _assert_effort_readback(queue, task_id, argv):
+    event, = [e for e in queue.get_exec_state(task_id)["events"] if e["event"] == "dispatched"]
+    effort = event.get("reasoning_effort")
+    flags = [argv[i + 1] for i, arg in enumerate(argv) if arg == "-c"]
+    assert flags == ([f"model_reasoning_effort={effort}"] if effort else [])
+
+
 def test_codex_dispatch_with_effort_argv_attribution_and_events(
     tmp_path, monkeypatch, unused_tcp_port
 ):
@@ -407,6 +414,7 @@ def test_codex_dispatch_with_effort_argv_attribution_and_events(
         "-",
     ]
 
+    _assert_effort_readback(queue, "esc-high", cmds[1])
     # Attribution (DB + JSONL mirror) sees bare model 'gpt-x', never 'gpt-x@high'
     attr = queue.get_attribution("esc-high")
     assert attr is not None
@@ -473,6 +481,7 @@ def test_codex_dispatch_without_at_pin_and_bare_escalation_byte_identical(
     ]
     assert "-c" not in cmds[0] and "-c" not in cmds[1]
     assert queue.get_attribution("pinned")["model"] == "gpt-5.2-codex"
+    _assert_effort_readback(queue, "esc-bare", cmds[1])
     assert queue.get_attribution("esc-bare")["model"] == "gpt-5.3-codex"
 
 
@@ -523,6 +532,7 @@ def test_codex_resume_path_still_gets_effort_override(
         "--dangerously-bypass-approvals-and-sandbox", "--json",
         "-",
     ]
+    _assert_effort_readback(queue, "fix-1", cmds[1])
     assert queue.get_attribution("fix-1")["model"] == "gpt-x"
     assert queue.get_attribution("fix-2")["model"] == ""
     dispatched = [
@@ -931,6 +941,7 @@ def test_headless_absent_codex_override_worktree_holds_without_losing_effort(
         assert spawned[0][:2] == ["claude", "-p"]
         assert "-c" not in spawned[0]
         assert "gpt-x" not in spawned[0]
+        _assert_effort_readback(q, "auth-fallback-claude", spawned[0])
         attr_fb = q.get_attribution("auth-fallback-claude")
         assert attr_fb is not None
         assert attr_fb["agent"] == "claude"
@@ -1009,3 +1020,131 @@ def test_script_tester_refuses_corrupted_escalation_without_nonce_or_run(
         assert res is not None
         assert res.error_info["reason"] == "invalid_model_escalation:effort"
         assert res.error_info["provider_launched"] is False
+
+
+def _pin(value):
+    return {"model_escalation": {"codex": value},
+            "failure_rca": _rca(f"Escalate to {value}.")}
+
+
+@pytest.mark.parametrize("before,after", [
+    ("gpt-x", "gpt-x@high"),
+    ("gpt-x@high", "gpt-x"),
+    ("gpt-x@high", "gpt-y@high"),
+    (None, "gpt-x"),
+])
+def test_headless_dispatch_rejects_pin_drift(tmp_path, monkeypatch, unused_tcp_port, before, after):
+    original = TaskQueue.record_dispatch
+
+    def race(queue, task_id, **kwargs):
+        queue.patch_context(task_id, _pin(after))
+        return original(queue, task_id, **kwargs)
+
+    monkeypatch.setattr(TaskQueue, "record_dispatch", race)
+    spawned, queue, events, _ = _run_codex_dispatches(
+        tmp_path, monkeypatch, unused_tcp_port,
+        tasks=[_impl("drift", **(_pin(before) if before else {}))])
+    assert not spawned
+    assert _count_dispatch_nonces(queue._db_path) == 0
+    assert not any(e["event"] == "dispatched" for e in queue.get_exec_state("drift")["events"])
+    assert not any(e["event_type"] == "task_started" for e in events)
+    error = queue.get_result("drift").error_info
+    assert error["reason"].startswith("invalid_model_escalation:")
+    assert error["provider_launched"] is False
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"reasoning_effort": ""},
+    {"expected_model": ""},
+    {"expected_model": "gpt-y", "reasoning_effort": "high"},
+    {"context_patch": _pin("gpt-y@high")},
+    {"context_patch": {"failure_rca": None}},
+    {"context_patch": {"technical_extra_round": {"failure_rca": {}}}},
+])
+def test_dispatch_rejects_pair_mismatch_or_authority_patch(tmp_db, kwargs):
+    queue = TaskQueue(tmp_db)
+    queue.enqueue(_impl("patch", **_pin("gpt-x@high")))
+    with pytest.raises(LineageHumanGateError):
+        queue.record_dispatch("patch", agent="codex", channel="codex_exec", **kwargs)
+    assert _count_dispatch_nonces(tmp_db) == 0
+    assert not any(e["event"] == "dispatched" for e in queue.get_exec_state("patch")["events"])
+    assert queue.get_task_context("patch")["model_escalation"] == {"codex": "gpt-x@high"}
+
+
+def test_headless_rechecks_before_attribution(tmp_path, monkeypatch, unused_tcp_port):
+    original = TaskQueue.record_attribution
+
+    def race(queue, **kwargs):
+        queue.patch_context(kwargs["task_id"], _pin("gpt-y@high"))
+        return original(queue, **kwargs)
+
+    monkeypatch.setattr(TaskQueue, "record_attribution", race)
+    spawned, queue, _, _ = _run_codex_dispatches(
+        tmp_path, monkeypatch, unused_tcp_port, tasks=[_impl("prep", **_pin("gpt-x@high"))])
+    assert not spawned
+    assert queue.get_attribution("prep") is None
+    assert queue.get_result("prep").error_info["reason"] == "invalid_model_escalation:changed"
+    assert _count_dispatch_nonces(queue.db_path) == 0
+
+
+def test_shadow_rechecks_rca_with_unchanged_pin(tmp_db):
+    queue = TaskQueue(tmp_db)
+    queue.enqueue(TaskRequest(task_id="shadow", task_type="review", description="Review",
+                              branch="agent/test", project="p", context=_pin("gpt-x@high")))
+    task = queue.dequeue(role="reviewer")
+    queue.patch_context("shadow", {"failure_rca": _rca("Use gpt-x@low.")})
+    assert not queue.reserve_cloud_shadow_launch("shadow", claimed_context=task.context)
+    assert "cloud_shadow_launch_reserved_at" not in queue.get_task_context("shadow")
+
+
+def test_valid_shadow_precedes_separate_codex_dispatch(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from agent_crew import claude_cloud as cloud
+    from threading import Event
+
+    queue = TaskQueue(str(tmp_path / "tasks.db"))
+    queue.enqueue(TaskRequest(
+        task_id="comparison", task_type="review", description="Review",
+        branch="agent/test", project="agent_crew",
+        context={"pr_number": 1273, "reviewed_sha": "a" * 40, "repo": REPO,
+                 "implementer_agent": "claude", **_pin("gpt-x@high")}))
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "1")
+    monkeypatch.setenv("AGENT_CREW_DISPATCH_INTERVAL", ".02")
+    monkeypatch.setenv("AGENT_CREW_CLOUD_ENABLED", "1")
+    monkeypatch.setenv("AGENT_CREW_CLOUD_SHADOW", "1")
+    monkeypatch.setattr(server, "_WORKTREE_SYNC_DISABLED", True)
+    monkeypatch.setattr(server, "_ensure_role_protocol", lambda *a, **kw: True)
+    monkeypatch.setattr(cloud, "_validated_cloud_checkout", lambda *a: ("/fixture/claude", REPO))
+    monkeypatch.setattr(cloud, "reconcile_shadow_reviews", lambda *a, **kw: None)
+    monkeypatch.setattr(cloud, "read_cloud_credit_used", lambda: None)
+    launches = []
+    spawned = Event()
+
+    def run(argv, **kwargs):
+        if "--help" in argv:
+            return SimpleNamespace(returncode=0, stdout="  --cloud  Run remotely\n")
+        launches.append(("cloud", argv))
+        return SimpleNamespace(returncode=0, stdout=json.dumps({
+            "session_id": "session_abc12345", "url": "https://claude.ai/code/session_abc12345"}))
+
+    async def fake_exec(*cmd, **kwargs):
+        launches.append(("local", cmd))
+        spawned.set()
+        raise OSError("test stops at spawn")
+
+    monkeypatch.setattr(cloud, "_default_run", run)
+    monkeypatch.setattr(server.asyncio, "create_subprocess_exec", fake_exec)
+    wt = tmp_path / "codex"
+    (wt / ".git").mkdir(parents=True)
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({"project": "agent_crew", "role_agents": {
+        "implementer": "claude", "reviewer": "codex", "tester": "script"}}))
+    app = server.create_app(queue.db_path, state_path=str(state),
+                            worktree_map={"reviewer": str(wt)},
+                            watchdog_disabled=True, anomaly_disabled=True)
+    with TestClient(app):
+        assert spawned.wait(10)
+    assert [provider for provider, _ in launches] == ["cloud", "local"]
+    assert queue.get_attribution("cloud-shadow:comparison")["agent"] == "claude_cloud"
+    assert queue.get_attribution("comparison")["agent"] == "codex"
+    _assert_effort_readback(queue, "comparison", launches[1][1])

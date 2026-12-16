@@ -179,6 +179,7 @@ def build_mcp_server(
             nonce = retry_on_sqlite_lock(
                 queue.record_dispatch,
                 task.task_id, channel="api", agent=agent or None,
+                claimed_context=task.context,
                 target=f"mcp:{agent or 'anonymous'}",
                 lease_owner=f"mcp:{agent or 'anonymous'}",
                 lease_seconds=claim_lease_seconds(),

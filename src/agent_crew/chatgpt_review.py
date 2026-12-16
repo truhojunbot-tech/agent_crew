@@ -763,6 +763,7 @@ def dispatch_chatgpt_review(
         retry_on_sqlite_lock(
             queue.record_dispatch,
             task.task_id, channel=DISPATCH_CHANNEL, agent=PROVIDER_NAME,
+            claimed_context=task.context,
             target=f"{_github._repo_slug(thread_repo)}#{thread_number}",
             lease_owner=f"chatgpt:{task.task_id}",
             # The orphan-lease reaper ends the row timed_out if this
