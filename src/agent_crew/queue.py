@@ -28,6 +28,7 @@ from agent_crew.cea import shadow_decision_log as _shadow_decision_log
 from agent_crew.cea import validator as _cea_validator
 from agent_crew.cea.auth import in_process_caller as _cea_in_process_caller
 from agent_crew.cea.engine import EngineConfig as _CeaEngineConfig, get_engine as _cea_get_engine
+from agent_crew import review_manifest
 from agent_crew import task_state as _task_state
 from agent_crew.cea.intent import (
     CallerProvenance as _CeaProvenance, Intent as _CeaIntent,
@@ -3522,6 +3523,10 @@ class TaskQueue:
                           and receipt.get("decision") == "HUMAN_GATE"
                           and receipt.get("intent_hash")
                           and receipt.get("binding", {}).get("matched_capability"))
+        incomplete_fix = (
+            _successor_provenance is _CEA_SYSTEM_SUCCESSOR_PROVENANCE
+            and task.task_type == "implement" and context.get("fix_round")
+            and (context.get("findings_manifest") or {}).get("status") == "INCOMPLETE_HANDOFF")
         if not gate.proceed and not owner_conflict:
             raise AdmissionRefused(gate)
         if owner_conflict:
@@ -3671,7 +3676,7 @@ class TaskQueue:
                     task.branch,
                     task.priority,
                     json.dumps(context),
-                    "needs_human" if owner_conflict else "pending",
+                    "needs_human" if owner_conflict or incomplete_fix else "pending",
                     time.time(),
                     task.project,
                     receipt_id,
@@ -3679,6 +3684,10 @@ class TaskQueue:
                     or _normalize_pr_number(context.get("pr_number")),
                 ),
             )
+            if incomplete_fix:
+                self._append_exec_event_on(conn, task.task_id, "coordinator_notice_pending",
+                                           admit_at, kind="INCOMPLETE_HANDOFF",
+                                           detail="Incomplete sources. Re-read this held fix before disposition.")
             if _work_intent is not None:
                 self._insert_work_intent_on(conn, _work_intent, task.task_id, admit_at,
                                             blocked=bool(owner_conflict))
@@ -3692,7 +3701,7 @@ class TaskQueue:
             # transaction, through the engine's guarded transition — which is
             # where the lifecycle graph and the lineage claim are kept in step.
             self._cea_transition_in_txn(conn, engine, receipt_id,
-                                        "HELD" if owner_conflict else "QUEUED",
+                                        "HELD" if owner_conflict or incomplete_fix else "QUEUED",
                                         note=f"enqueue: {gate.outcome.value}")
             conn.commit()
         except sqlite3.IntegrityError as e:
@@ -6088,6 +6097,11 @@ class TaskQueue:
                           " IN ('codex_capacity', '" + PREP_TRANSIENT + "')"
                           " AND COALESCE(json_extract(context,"
                           " '$.push_not_before'), 0) > " + repr(_now) + ")")
+        # A running fix can be requeued while a source is missing or unverified.
+        _defer_sql += (" AND COALESCE(json_extract(context,'$.findings_manifest.status'),'')"
+                       " != 'INCOMPLETE_HANDOFF'"
+                       " AND COALESCE(json_extract(context,'$.review_follow_up.verification_failed'), 0)"
+                       " != 1")
         # #311/#314 STOP 전파: 런타임 STOP 활성이면 어떤 task도 claim/start하지 않는다.
         # 이 한 지점이 tmux push(_try_push_next)와 MCP GET /tasks/next를 모두 덮어
         # 큐 드레인·successor/retry stage 시작을 막는다. in-flight는 자기 원자단위까지만.
@@ -6296,6 +6310,21 @@ class TaskQueue:
             return worker_entry
         return dispatched is None
 
+    def has_dispatch_provenance(self, task_id: str) -> bool:
+        """True when ``task_id`` has recorded dispatch provenance (#1050)."""
+        with contextlib.closing(self._connect()) as conn:
+            row = conn.execute("SELECT dispatched_at FROM tasks WHERE task_id=?",
+                               (task_id,)).fetchone()
+            if row is not None and row["dispatched_at"]:
+                return True
+            try:
+                dispatched = conn.execute(
+                    "SELECT 1 FROM task_exec_events WHERE task_id=? AND event='dispatched' "
+                    "LIMIT 1", (task_id,)).fetchone()
+            except sqlite3.OperationalError:
+                return False
+            return dispatched is not None
+
     def submit_result(self, task_id: str, result: TaskResult, *,
                       nonce: Optional[str] = None,
                       presenter: Optional[str] = None,
@@ -6306,7 +6335,9 @@ class TaskQueue:
                       allow_review_replay: bool = False,
                       validate_review: bool = False,
                       adopted_fallback_task_id: Optional[str] = None,
-                      worker_entry: bool = False) -> str:
+                      worker_entry: bool = False,
+                      expected_manifest_snapshot: Optional[tuple] = None,
+                      manifest_close_error: Optional[str] = None) -> str:
         """Submit a task result. Returns the task_type of the completed task
         (so push-model callers can decide what to push next).
 
@@ -6469,6 +6500,7 @@ class TaskQueue:
                 )
             task_type = row["task_type"]
             self._last_previous_status = row["status"]
+            self._last_close_cursor_notices = []
             # ── P2 RESULT call site ──────────────────────────────────────
             # P3: drift here never kills in-flight work — the result is accepted
             # and flagged stale, and containment is on the successors. So this
@@ -6486,6 +6518,36 @@ class TaskQueue:
                 if not result_gate.proceed:
                     conn.execute("ROLLBACK")
                     raise AdmissionRefused(result_gate)
+            follow_up = task_context.get("review_follow_up")
+            if (task_type == "implement" and result.status == "completed"
+                    and prior_status != "completed"
+                    and isinstance(task_context.get("findings_manifest"), dict)):
+                if manifest_close_error:
+                    raise ValueError(f"INCOMPLETE_HANDOFF: {manifest_close_error}")
+                if expected_manifest_snapshot is not None:
+                    exp_manifest, exp_follow_up = expected_manifest_snapshot
+                    if (task_context.get("findings_manifest") != exp_manifest
+                            or follow_up != exp_follow_up):
+                        raise ValueError(
+                            f"INCOMPLETE_HANDOFF: review manifest changed during close for "
+                            f"/tasks/{task_id}; re-read and check again")
+                if task_context["findings_manifest"].get("incomplete"):
+                    raise ValueError("INCOMPLETE_HANDOFF: source verification pending")
+                if isinstance(follow_up, dict) and follow_up.get("verification_failed"):
+                    raise ValueError("INCOMPLETE_HANDOFF: source verification pending")
+                if (isinstance(follow_up, dict)
+                        and follow_up.get("disposition") in ("INCOMPLETE_HANDOFF", "AWAITING_COORDINATOR")):
+                    revision = follow_up["revision"]
+                    if f"review_ack={revision}" not in result.summary.split():
+                        raise ValueError(f"INCOMPLETE_HANDOFF: re-read /tasks/{task_id} and "
+                                         "acknowledge the current review revision")
+                    self.patch_context_in_txn(conn, task_id, {
+                        "review_follow_up": {**follow_up, "disposition": "ACKNOWLEDGED"}})
+                    self._append_exec_event_on(conn, task_id, "review_acknowledged",
+                                               time.time(), revision=revision)
+                self.patch_context_in_txn(conn, task_id, {
+                    "manifest_close_cursor": self._build_manifest_close_cursor(
+                        task_context, time.time())})
             # Keep the complete script record once, atomically with the verdict.
             # Both error_info and cascade replay need IDs/counts and the receipt,
             # but neither consumes the per-node map.
@@ -6584,6 +6646,10 @@ class TaskQueue:
             if task_type == "review" and result.status == "completed":
                 reviewed_for_refresh = self._record_review_quality_on(
                     conn, task_id, task_context, result.verdict, now)
+                if result.verdict in ("approve", "request_changes"):
+                    self._last_close_cursor_notices = self._close_predecessor_manifest_cursors_on(
+                        conn, task_id, task_context, now,
+                        reason="successor_review_verdict")
             self._terminalize_work_intent_on(conn, task_id, task_type, result.status, now)
             self._store_task_telemetry(conn, task_id, telemetry, now)
             # #204: completed_at >= started_at is expected to always hold —
@@ -7647,7 +7713,7 @@ class TaskQueue:
         try:
             row = conn.execute(
                 "SELECT json_extract(fields, '$.detail') FROM task_exec_events "
-                "WHERE task_id=? AND event='coordinator_notice' "
+                "WHERE task_id=? AND event IN ('coordinator_notice','coordinator_notice_pending') "
                 "AND json_extract(fields, '$.kind')=? "
                 "AND json_extract(fields, '$.detail') IS NOT NULL "
                 "ORDER BY event_id LIMIT 1", (task_id, kind)).fetchone()
@@ -7691,7 +7757,7 @@ class TaskQueue:
             rows = conn.execute(
                 "WITH latest AS (SELECT MAX(event_id) AS event_id, task_id, "
                 "json_extract(fields, '$.kind') AS kind FROM task_exec_events "
-                "WHERE event IN ('coordinator_notice', 'coordinator_notice_failed', "
+                "WHERE event IN ('coordinator_notice_pending', 'coordinator_notice', 'coordinator_notice_failed', "
                 "'coordinator_notice_delivered', 'coordinator_notice_gave_up') "
                 "GROUP BY task_id, kind) "
                 "SELECT e.task_id, latest.kind, e.event, e.at FROM latest "
@@ -7701,7 +7767,8 @@ class TaskQueue:
                 "AND u.event='legacy_refusal_unresolved'))"
             ).fetchall()
             now = time.time()
-            return [(row[0], row[1]) for row in rows if row[2] == "coordinator_notice_failed"
+            return [(row[0], row[1]) for row in rows if row[2] in (
+                        "coordinator_notice_pending", "coordinator_notice_failed")
                     or (row[2] == "coordinator_notice" and now - row[3] >= 30)]
         finally:
             conn.close()
@@ -8565,7 +8632,9 @@ class TaskQueue:
                 return False
             cur = conn.execute(
                 "UPDATE tasks SET status='pending', claim_source='' "
-                "WHERE task_id=? AND status='waiting_pool'", (task_id,))
+                "WHERE task_id=? AND status='waiting_pool' "
+                "AND COALESCE(json_extract(context,'$.findings_manifest.status'),'') "
+                "!= 'INCOMPLETE_HANDOFF'", (task_id,))
             if cur.rowcount != 1:
                 conn.rollback()
                 return False
@@ -8757,7 +8826,7 @@ class TaskQueue:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT status, receipt_id, dispatch_pane_id, last_activity_at, "
-                "last_heartbeat_at, context FROM tasks WHERE task_id = ?",
+                "last_heartbeat_at, context, task_type FROM tasks WHERE task_id = ?",
                 (task_id,)).fetchone()
             if row is None:
                 conn.execute("ROLLBACK")
@@ -8814,6 +8883,28 @@ class TaskQueue:
                     (task_id,)).fetchall():
                 _task_state.transition(conn, dependent[0], "orphan_dependent",
                                        ("pending", "in_progress"))
+            if row["task_type"] == "review":
+                try:
+                    cancelled_ctx = json.loads(row["context"] or "{}")
+                except (TypeError, ValueError):
+                    cancelled_ctx = {}
+                prev_id = cancelled_ctx.get("prev_task_id") if isinstance(cancelled_ctx, dict) else None
+                if isinstance(prev_id, str) and prev_id:
+                    other_active = conn.execute(
+                        "SELECT 1 FROM tasks WHERE task_type='review' AND task_id<>? "
+                        "AND status NOT IN ('cancelled') "
+                        "AND json_valid(context) AND json_extract(context, '$.prev_task_id')=? LIMIT 1",
+                        (task_id, prev_id),
+                    ).fetchone()
+                    pending_outbox = conn.execute(
+                        "SELECT 1 FROM cascade_outbox WHERE parent_task_id=? "
+                        "AND state IN ('pending', 'replaying') LIMIT 1",
+                        (prev_id,),
+                    ).fetchone()
+                    if other_active is None and pending_outbox is None:
+                        self._close_predecessor_manifest_cursors_on(
+                            conn, task_id, cancelled_ctx, time.time(),
+                            reason="lineage_ended:review_cancelled")
             conn.commit()
             return True, status, pane
         finally:
@@ -9157,6 +9248,653 @@ class TaskQueue:
             conn.commit()
         finally:
             conn.close()
+
+    _OPEN_MANIFEST_FIX_STATUS_SQL = (
+        "(status IN ('pending','in_progress','waiting_pool') "
+        "OR (status='needs_human' AND ("
+        "json_extract(context,'$.findings_manifest.status')='INCOMPLETE_HANDOFF' "
+        "OR json_extract(context,'$.review_follow_up.disposition') "
+        "IN ('AWAITING_COORDINATOR','INCOMPLETE_HANDOFF'))) "
+        "OR (status='completed' AND "
+        "json_extract(context,'$.manifest_close_cursor.status')='open'))"
+    )
+
+    _TERMINAL_LINEAGE_REFUSAL_REASONS = frozenset({
+        "pr_merged", "pr_closed", "artifact_report", "no_branch_no_pr",
+        "cross_project", "review_round_cap", "no_pr_for_review_exhausted",
+    })
+
+    @staticmethod
+    def _build_manifest_close_cursor(task_context: dict, closed_at: float) -> dict:
+        consumed = task_context.get("findings_manifest") or {}
+        items = consumed.get("items") or ()
+        comment_ids = sorted({
+            item["comment_id"] for item in items
+            if isinstance(item, dict) and isinstance(item.get("comment_id"), int)
+        })
+        boundary_req = (consumed.get("boundary") or {}).get("request_id")
+        max_cid = max(
+            [*comment_ids, *([boundary_req] if isinstance(boundary_req, int) else [])],
+            default=0,
+        )
+        consumed_versions = {}
+        for item in items:
+            if isinstance(item, dict) and isinstance(item.get("comment_id"), int):
+                consumed_versions[str(item["comment_id"])] = {
+                    "updated_at": item.get("updated_at") or "",
+                    "sha256": item.get("sha256") or "",
+                }
+        consumed_sha = hashlib.sha256(
+            json.dumps(consumed, ensure_ascii=False, sort_keys=True).encode()
+        ).hexdigest()
+        return {
+            "status": "open",
+            "review_task_id": task_context.get("prev_task_id") or "",
+            "closed_at": closed_at,
+            "consumed_manifest_sha256": consumed_sha,
+            "consumed_comment_ids": comment_ids,
+            "max_comment_id": max_cid,
+            "consumed_versions": consumed_versions,
+            "verified_after_close": False,
+            "last_verified_at": None,
+            "last_poll_at": None,
+            "last_read_error": None,
+            "last_read_failed_at": None,
+        }
+
+    @staticmethod
+    def _manifest_has_unconsumed_change(consumed: dict, candidate: dict) -> bool:
+        if not isinstance(consumed, dict) or candidate == consumed:
+            return False
+        consumed_items = {}
+        for item in consumed.get("items") or ():
+            cid = item.get("comment_id")
+            if cid is not None:
+                consumed_items[cid] = (item.get("updated_at") or "", item.get("sha256") or "")
+        for item in candidate.get("items") or ():
+            cid = item.get("comment_id")
+            if cid is None:
+                continue
+            prev = consumed_items.get(cid)
+            if prev is None:
+                return True
+            updated_at = item.get("updated_at") or ""
+            sha256 = item.get("sha256") or ""
+            if updated_at != prev[0] or sha256 != prev[1]:
+                return True
+        if set(candidate.get("incomplete") or ()) - set(consumed.get("incomplete") or ()):
+            return True
+        return False
+
+    def _propagate_unresolved_to_successor_reviews_on(
+        self, conn: sqlite3.Connection, fix_task_id: str, unresolved_fu: dict,
+    ) -> None:
+        rows = conn.execute(
+            "SELECT task_id, context FROM tasks WHERE task_type='review' "
+            "AND json_valid(context) AND json_extract(context, '$.prev_task_id')=?",
+            (fix_task_id,),
+        ).fetchall()
+        for rev_row in rows:
+            try:
+                rev_ctx = json.loads(rev_row["context"] or "{}")
+            except (TypeError, ValueError):
+                rev_ctx = {}
+            if rev_ctx.get("unresolved_after_close") == unresolved_fu:
+                continue
+            rev_ctx["unresolved_after_close"] = unresolved_fu
+            conn.execute(
+                "UPDATE tasks SET context=? WHERE task_id=?",
+                (json.dumps(rev_ctx), rev_row["task_id"]),
+            )
+
+    def _close_manifest_close_cursor_on(
+        self,
+        conn: sqlite3.Connection,
+        fix_task_id: str,
+        *,
+        reason: str,
+        closed_by_task_id: str,
+        now: float,
+    ) -> Optional[tuple[str, str, str]]:
+        row = conn.execute(
+            "SELECT context, status FROM tasks WHERE task_id=?",
+            (fix_task_id,),
+        ).fetchone()
+        if row is None or row["status"] != "completed":
+            return None
+        try:
+            ctx = json.loads(row["context"] or "{}")
+        except (TypeError, ValueError):
+            return None
+        cursor = ctx.get("manifest_close_cursor")
+        if not isinstance(cursor, dict) or cursor.get("status") != "open":
+            return None
+        verified = bool(cursor.get("verified_after_close")) and not cursor.get("last_read_error")
+        updated_cursor = {
+            **cursor,
+            "status": "closed",
+            "cursor_closed_at": now,
+            "closed_reason": reason if verified else f"{reason}_unverified",
+            "closed_by_task_id": closed_by_task_id,
+            **({"unverified_at_close": True} if not verified else {}),
+        }
+        ctx["manifest_close_cursor"] = updated_cursor
+        existing_fu = ctx.get("review_follow_up")
+        existing_is_unresolved = (
+            isinstance(existing_fu, dict)
+            and existing_fu.get("disposition") == review_manifest.UNRESOLVED_AFTER_CLOSE
+        )
+        if verified:
+            conn.execute(
+                "UPDATE tasks SET context=? WHERE task_id=?",
+                (json.dumps(ctx), fix_task_id),
+            )
+            if existing_is_unresolved:
+                self._propagate_unresolved_to_successor_reviews_on(conn, fix_task_id, existing_fu)
+            return None
+
+        consumed = ctx.get("findings_manifest") or {}
+        review_id = ctx.get("prev_task_id") or cursor.get("review_task_id") or ""
+        read_error = cursor.get("last_read_error") or "close_interval_not_verified"
+        existing_rev = existing_fu.get("revision", "") if isinstance(existing_fu, dict) else ""
+        unverified_manifest = (
+            dict(existing_fu["unconsumed_manifest"])
+            if existing_is_unresolved and isinstance(existing_fu.get("unconsumed_manifest"), dict)
+            else dict(consumed)
+        )
+        unverified_manifest["status"] = review_manifest.INCOMPLETE
+        unverified_findings = (
+            list(existing_fu.get("unconsumed_findings") or [])
+            if existing_is_unresolved
+            else list(ctx.get("review_findings") or [])
+        )
+        handoff_note = (
+            f"INCOMPLETE_HANDOFF: close interval for {fix_task_id} could not be verified "
+            f"before cursor closed ({read_error})."
+        )
+        if handoff_note not in unverified_findings:
+            unverified_findings.append(handoff_note)
+        existing_conflicts = (
+            list(existing_fu.get("conflicts") or [])
+            if existing_is_unresolved else []
+        )
+        revision = hashlib.sha256(
+            (existing_rev + ":close_interval_unverified:" + read_error + ":"
+             + json.dumps(unverified_manifest, ensure_ascii=False, sort_keys=True)).encode()
+        ).hexdigest()
+        notice_key = f"INCOMPLETE_HANDOFF:{revision}"
+        detail = (
+            f"Close interval for completed fix {fix_task_id} ({review_id}) could not be verified "
+            f"before cursor closed by {closed_by_task_id} ({reason}: {read_error}). "
+            f"Recorded typed UNRESOLVED_AFTER_CLOSE incomplete handoff."
+        )
+        prior_disp = (
+            existing_fu.get("prior_disposition")
+            if existing_is_unresolved
+            else (existing_fu.get("disposition") if isinstance(existing_fu, dict) else None)
+        )
+        unresolved_fu = {
+            "kind": review_manifest.INCOMPLETE,
+            "review_task_id": review_id,
+            "at": now,
+            "revision": revision,
+            "disposition": review_manifest.UNRESOLVED_AFTER_CLOSE,
+            "reason": "close_interval_unverified",
+            "read_error": read_error,
+            "prior_disposition": prior_disp,
+            "consumed_manifest": consumed,
+            "unconsumed_manifest": unverified_manifest,
+            "unconsumed_findings": unverified_findings,
+            "conflicts": existing_conflicts,
+            "has_conflict": bool(existing_conflicts),
+            "incomplete_handoff": True,
+            "unverified_interval": True,
+        }
+        ctx["review_follow_up"] = unresolved_fu
+        self._append_exec_event_on(
+            conn, fix_task_id, "coordinator_notice_pending", now,
+            kind=notice_key, detail=detail)
+        conn.execute(
+            "UPDATE tasks SET context=? WHERE task_id=?",
+            (json.dumps(ctx), fix_task_id),
+        )
+        self._append_exec_event_on(
+            conn, fix_task_id, review_manifest.INCOMPLETE, now,
+            review_task_id=review_id,
+            disposition=review_manifest.UNRESOLVED_AFTER_CLOSE,
+            reason="close_interval_unverified",
+            revision=revision)
+        self._propagate_unresolved_to_successor_reviews_on(conn, fix_task_id, unresolved_fu)
+        return (fix_task_id, notice_key, detail)
+
+    def _close_predecessor_manifest_cursors_on(
+        self,
+        conn: sqlite3.Connection,
+        task_id: str,
+        task_context: dict,
+        now: float,
+        *,
+        reason: str,
+    ) -> list[tuple[str, str, str]]:
+        notices: list[tuple[str, str, str]] = []
+        seen = {task_id}
+        cur_id = task_context.get("prev_task_id") if isinstance(task_context, dict) else None
+        while isinstance(cur_id, str) and cur_id and cur_id not in seen:
+            seen.add(cur_id)
+            parent = conn.execute(
+                "SELECT task_id, task_type, status, context FROM tasks WHERE task_id=?",
+                (cur_id,),
+            ).fetchone()
+            if parent is None:
+                break
+            try:
+                pctx = json.loads(parent["context"] or "{}")
+            except (TypeError, ValueError):
+                pctx = {}
+            if parent["task_type"] == "implement":
+                if (parent["status"] == "completed"
+                        and isinstance(pctx.get("manifest_close_cursor"), dict)
+                        and pctx["manifest_close_cursor"].get("status") == "open"):
+                    emitted = self._close_manifest_close_cursor_on(
+                        conn, parent["task_id"],
+                        reason=reason, closed_by_task_id=task_id, now=now)
+                    if emitted is not None:
+                        notices.append(emitted)
+                break
+            cur_id = pctx.get("prev_task_id")
+        return notices
+
+    def pop_last_close_cursor_notices(self) -> list[tuple[str, str, str]]:
+        notices = list(getattr(self, "_last_close_cursor_notices", []) or [])
+        self._last_close_cursor_notices = []
+        return notices
+
+    def predecessor_open_close_cursor_fixes(self, review_task_id: str) -> list[TaskRequest]:
+        with contextlib.closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT context FROM tasks WHERE task_id=?",
+                (review_task_id,),
+            ).fetchone()
+            if row is None:
+                return []
+            try:
+                ctx = json.loads(row["context"] or "{}")
+            except (TypeError, ValueError):
+                return []
+            seen = {review_task_id}
+            cur_id = ctx.get("prev_task_id") if isinstance(ctx, dict) else None
+            while isinstance(cur_id, str) and cur_id and cur_id not in seen:
+                seen.add(cur_id)
+                parent = conn.execute(
+                    "SELECT * FROM tasks WHERE task_id=?",
+                    (cur_id,),
+                ).fetchone()
+                if parent is None:
+                    break
+                try:
+                    pctx = json.loads(parent["context"] or "{}")
+                except (TypeError, ValueError):
+                    pctx = {}
+                if parent["task_type"] == "implement":
+                    if (parent["status"] == "completed"
+                            and isinstance(pctx.get("findings_manifest"), dict)
+                            and isinstance(pctx.get("manifest_close_cursor"), dict)
+                            and pctx["manifest_close_cursor"].get("status") == "open"):
+                        return [self._task_from_row(parent)]
+                    break
+                cur_id = pctx.get("prev_task_id")
+            return []
+
+    def record_close_cursor_poll(
+        self, task_id: str, now: float, *, verified: bool, error: Optional[str] = None,
+    ) -> bool:
+        """Record the outcome of a post-close source verification attempt."""
+        with contextlib.closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT context, status FROM tasks WHERE task_id=?",
+                (task_id,),
+            ).fetchone()
+            if row is None or row["status"] != "completed":
+                return False
+            try:
+                ctx = json.loads(row["context"] or "{}")
+            except (TypeError, ValueError):
+                return False
+            cursor = ctx.get("manifest_close_cursor")
+            if not isinstance(cursor, dict) or cursor.get("status") != "open":
+                return False
+            updated = {**cursor, "last_poll_at": now}
+            if verified:
+                updated["verified_after_close"] = True
+                updated["last_verified_at"] = now
+                updated["last_read_error"] = None
+            else:
+                updated["last_read_error"] = error or "source_read_failed"
+                updated["last_read_failed_at"] = now
+            ctx["manifest_close_cursor"] = updated
+            conn.execute(
+                "UPDATE tasks SET context=? WHERE task_id=?",
+                (json.dumps(ctx), task_id),
+            )
+            return True
+
+    def close_manifest_close_cursor(
+        self, task_id: str, *, reason: str, closed_by_task_id: str, now: float,
+    ) -> Optional[tuple[str, str]]:
+        """Close an open close cursor atomically; returns (notice_key, detail) if unverified."""
+        with contextlib.closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            emitted = self._close_manifest_close_cursor_on(
+                conn, task_id, reason=reason, closed_by_task_id=closed_by_task_id, now=now)
+            if emitted is None:
+                return None
+            return (emitted[1], emitted[2])
+
+    def manifest_close_cursor_lineage_ended(self, fix_task_id: str) -> Optional[tuple[str, str]]:
+        """Return (reason, closed_by_task_id) when a completed fix's lineage has ended."""
+        with contextlib.closing(self._connect()) as conn:
+            pending_outbox = conn.execute(
+                "SELECT 1 FROM cascade_outbox WHERE parent_task_id=? "
+                "AND state IN ('pending', 'replaying') LIMIT 1",
+                (fix_task_id,),
+            ).fetchone()
+            if pending_outbox is not None:
+                return None
+            revs = conn.execute(
+                "SELECT task_id, status, verdict FROM tasks WHERE task_type='review' "
+                "AND json_valid(context) AND json_extract(context, '$.prev_task_id')=?",
+                (fix_task_id,),
+            ).fetchall()
+            if revs:
+                for rev in revs:
+                    if rev["status"] == "completed" and rev["verdict"] in ("approve", "request_changes"):
+                        return ("successor_review_verdict", rev["task_id"])
+                if all(rev["status"] == "cancelled" for rev in revs):
+                    return ("lineage_ended:review_cancelled", revs[-1]["task_id"])
+                return None
+            row = conn.execute(
+                "SELECT context FROM tasks WHERE task_id=?",
+                (fix_task_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            try:
+                ctx = json.loads(row["context"] or "{}")
+            except (TypeError, ValueError):
+                return None
+            refused = ctx.get("successor_refused")
+            if isinstance(refused, dict):
+                reason = str(refused.get("reason") or "")
+                if (reason in self._TERMINAL_LINEAGE_REFUSAL_REASONS
+                        or reason.startswith("admission:")):
+                    return (f"lineage_ended:{reason}", fix_task_id)
+            return None
+
+    def open_manifest_fixes(self) -> list[TaskRequest]:
+        with contextlib.closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT * FROM tasks WHERE json_valid(context) "
+                f"AND {self._OPEN_MANIFEST_FIX_STATUS_SQL} "
+                "AND task_type='implement' "
+                "AND json_type(context,'$.findings_manifest')='object'")
+            return [self._task_from_row(row) for row in rows]
+
+    def update_open_fix(self, fix, manifest, findings, description, kind, now, revision, detail):
+        """Compare and swap both manifests without resubmitting the recorded verdict.
+
+        If a concurrent completion beat this already-started refresh, or a post-close
+        cursor reconcile observes a late source change, monotonically union into an
+        explicit same-lineage UNRESOLVED_AFTER_CLOSE disposition instead of silently
+        dropping, overwriting, or claiming the late change was consumed.
+        """
+        with contextlib.closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT context, description, status, receipt_id FROM tasks WHERE task_id=?",
+                (fix.task_id,)).fetchone()
+            if not row:
+                return False
+            ctx = json.loads(row["context"])
+            status = row["status"]
+            review_id = ctx.get("prev_task_id")
+            if not review_id or not isinstance(ctx.get("findings_manifest"), dict):
+                return False
+            if status == "completed":
+                consumed = ctx["findings_manifest"]
+                if not self._manifest_has_unconsumed_change(consumed, manifest):
+                    return False
+                existing_fu = ctx.get("review_follow_up")
+                existing_is_unresolved = (
+                    isinstance(existing_fu, dict)
+                    and existing_fu.get("disposition") == review_manifest.UNRESOLVED_AFTER_CLOSE
+                )
+                existing_unconsumed = (
+                    existing_fu.get("unconsumed_manifest") if existing_is_unresolved else None
+                )
+                existing_findings = (
+                    existing_fu.get("unconsumed_findings") if existing_is_unresolved else []
+                )
+                merged_manifest, merged_findings, merged_conflicts, changed = (
+                    review_manifest.merge_unresolved(
+                        consumed, existing_unconsumed, existing_findings,
+                        manifest, findings,
+                        consumed_findings=ctx.get("review_findings") or [],
+                    )
+                )
+                if not changed:
+                    return False
+                existing_rev = existing_fu.get("revision", "") if isinstance(existing_fu, dict) else ""
+                merged_revision = hashlib.sha256(
+                    (existing_rev + ":unresolved_after_close:"
+                     + json.dumps(merged_manifest, ensure_ascii=False, sort_keys=True)
+                     + ":" + json.dumps(merged_findings, ensure_ascii=False)).encode()
+                ).hexdigest()
+                unresolved_kind = review_manifest.INCOMPLETE
+                notice_key = f"{unresolved_kind}:{merged_revision}"
+                conflict_note = (
+                    f" Conflicts={len(merged_conflicts)}."
+                    if merged_conflicts else ""
+                )
+                unresolved_detail = (
+                    "Source changed across close snapshot for completed fix. "
+                    "Late same-round findings were NOT consumed."
+                    + conflict_note + " " + detail
+                )
+                prior_disp = (
+                    existing_fu.get("prior_disposition")
+                    if existing_is_unresolved
+                    else (existing_fu.get("disposition") if isinstance(existing_fu, dict) else None)
+                )
+                unresolved_fu = {
+                    "kind": unresolved_kind,
+                    "review_task_id": review_id,
+                    "at": now,
+                    "revision": merged_revision,
+                    "disposition": review_manifest.UNRESOLVED_AFTER_CLOSE,
+                    "reason": (
+                        "unresolved_merge_conflict"
+                        if merged_conflicts
+                        else "source_changed_across_close"
+                    ),
+                    "prior_disposition": prior_disp,
+                    "consumed_manifest": consumed,
+                    "unconsumed_manifest": merged_manifest,
+                    "unconsumed_findings": merged_findings,
+                    "conflicts": merged_conflicts,
+                    "has_conflict": bool(merged_conflicts),
+                    "incomplete_handoff": bool(
+                        merged_conflicts
+                        or merged_manifest.get("incomplete")
+                        or merged_manifest.get("status") == review_manifest.INCOMPLETE
+                    ),
+                }
+                ctx["review_follow_up"] = unresolved_fu
+                cursor = ctx.get("manifest_close_cursor")
+                if isinstance(cursor, dict) and cursor.get("status") == "open":
+                    ctx["manifest_close_cursor"] = {
+                        **cursor,
+                        "verified_after_close": True,
+                        "last_verified_at": now,
+                        "last_poll_at": now,
+                        "last_read_error": None,
+                    }
+                self._append_exec_event_on(
+                    conn, fix.task_id, "coordinator_notice_pending", now,
+                    kind=notice_key, detail=unresolved_detail)
+                conn.execute("UPDATE tasks SET context=? WHERE task_id=?",
+                             (json.dumps(ctx), fix.task_id))
+                self._append_exec_event_on(
+                    conn, fix.task_id, unresolved_kind, now,
+                    review_task_id=review_id,
+                    disposition=review_manifest.UNRESOLVED_AFTER_CLOSE,
+                    revision=merged_revision,
+                    has_conflict=bool(merged_conflicts))
+                self._propagate_unresolved_to_successor_reviews_on(
+                    conn, fix.task_id, unresolved_fu)
+                return notice_key
+            open_needs_human = (
+                status == "needs_human"
+                and (ctx["findings_manifest"].get("status") == "INCOMPLETE_HANDOFF"
+                     or (isinstance(ctx.get("review_follow_up"), dict)
+                         and ctx["review_follow_up"].get("disposition")
+                         in ("AWAITING_COORDINATOR", "INCOMPLETE_HANDOFF")))
+            )
+            if status not in ("pending", "in_progress", "waiting_pool") and not open_needs_human:
+                return False
+            if row["description"] != fix.description:
+                return False
+            if (ctx.get("findings_manifest") != fix.context["findings_manifest"]
+                    or ctx.get("review_follow_up") != fix.context.get("review_follow_up")):
+                return False
+            self.patch_context_in_txn(conn, review_id, {"findings_manifest": manifest})
+            # The claim can race the page read. Only the locked status tells
+            # us whether the worker could already have an immutable prompt.
+            if status == "in_progress" or manifest["incomplete"]:
+                disposition = "INCOMPLETE_HANDOFF"
+            elif status == "needs_human":
+                disposition = "AWAITING_COORDINATOR"
+                prefix = ("Sources recovered. Held for coordinator disposition. "
+                          if ctx["findings_manifest"].get("incomplete")
+                          else "Sources updated while held for coordinator disposition. ")
+                detail = prefix + detail
+            else:
+                disposition = "READY_FOR_DISPATCH"
+            if manifest["incomplete"] and not ctx["findings_manifest"]["incomplete"]:
+                ctx["last_verified_review"] = {"manifest": ctx["findings_manifest"],
+                                               "findings": ctx["review_findings"]}
+            elif not manifest["incomplete"]:
+                ctx.pop("last_verified_review", None)
+            ctx.update(findings_manifest=manifest, review_findings=findings,
+                       review_follow_up={"kind": kind, "review_task_id": review_id, "at": now,
+                                         "revision": revision, "disposition": disposition})
+            notice_key = f"{kind}:{revision}"
+            self._append_exec_event_on(conn, fix.task_id, "coordinator_notice_pending", now,
+                                       kind=notice_key, detail=detail)
+            conn.execute(
+                "UPDATE tasks SET context=?, description=?, status=CASE "
+                "WHEN status='pending' AND ? THEN 'needs_human' ELSE status END WHERE task_id=?",
+                (json.dumps(ctx), description, bool(manifest["incomplete"]), fix.task_id))
+            if status == "pending" and manifest["incomplete"]:
+                self._cea_transition_in_txn(conn, self.cea_engine(fix.project), row["receipt_id"],
+                                            "HELD", note=kind)
+            self._append_exec_event_on(conn, fix.task_id, kind, now, review_task_id=review_id)
+            return notice_key
+
+    def record_manifest_verification_failure(self, fix: TaskRequest, now: float,
+                                             detail: str) -> Optional[str]:
+        """Persist an explicit unresolved handoff when close-time source verification fails."""
+        with contextlib.closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT context, status FROM tasks WHERE task_id=?",
+                (fix.task_id,)).fetchone()
+            if not row or row["status"] in ("completed", "cancelled", "timed_out", "waiting_pool"):
+                return None
+            ctx = json.loads(row["context"])
+            if ctx.get("findings_manifest") != fix.context.get("findings_manifest"):
+                return None
+            existing_fu = ctx.get("review_follow_up")
+            if isinstance(existing_fu, dict) and existing_fu.get("verification_failed"):
+                return None
+            review_id = ctx.get("prev_task_id") or ""
+            parent = existing_fu.get("revision", "") if isinstance(existing_fu, dict) else ""
+            manifest_json = json.dumps(ctx["findings_manifest"], ensure_ascii=False, sort_keys=True)
+            revision = hashlib.sha256(
+                (parent + ":close_source_read_failed:" + manifest_json).encode()
+            ).hexdigest()
+            notice_key = f"INCOMPLETE_HANDOFF:{revision}"
+            follow_up = {
+                "kind": "INCOMPLETE_HANDOFF",
+                "review_task_id": review_id,
+                "at": now,
+                "revision": revision,
+                "disposition": "INCOMPLETE_HANDOFF",
+                "reason": "close_source_read_failed",
+                "verification_failed": True,
+                "notice_key": notice_key,
+                **({"prior_follow_up": existing_fu} if existing_fu is not None else {}),
+            }
+            ctx["review_follow_up"] = follow_up
+            self._append_exec_event_on(
+                conn, fix.task_id, "coordinator_notice_pending", now,
+                kind=notice_key, detail=detail)
+            conn.execute("UPDATE tasks SET context=? WHERE task_id=?",
+                         (json.dumps(ctx), fix.task_id))
+            self._append_exec_event_on(
+                conn, fix.task_id, "INCOMPLETE_HANDOFF", now,
+                review_task_id=review_id, reason="close_source_read_failed",
+                revision=revision)
+            return notice_key
+
+    def clear_manifest_verification_failure(self, fix: TaskRequest,
+                                            now: float) -> Optional[str]:
+        """Clear a transient close-read hold once the source verifies unchanged."""
+        with contextlib.closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT context, status FROM tasks WHERE task_id=?",
+                (fix.task_id,)).fetchone()
+            if not row or row["status"] in ("completed", "cancelled", "timed_out"):
+                return None
+            ctx = json.loads(row["context"])
+            fu = ctx.get("review_follow_up")
+            if (ctx.get("findings_manifest") != fix.context.get("findings_manifest")
+                    or not isinstance(fu, dict) or not fu.get("verification_failed")):
+                return None
+            prior_fu = fu.get("prior_follow_up")
+            notice_key = ""
+            review_id = ctx.get("prev_task_id") or fu.get("review_task_id") or ""
+            if row["status"] == "needs_human":
+                manifest_json = json.dumps(ctx["findings_manifest"], ensure_ascii=False, sort_keys=True)
+                revision = hashlib.sha256(
+                    (fu.get("revision", "") + ":verified:" + manifest_json).encode()
+                ).hexdigest()
+                notice_key = f"SAME_ROUND_FOLLOW_UP:{revision}"
+                detail = (
+                    f"Sources verified after close read failure. Held for coordinator disposition. "
+                    f"Re-read {fix.task_id} for {review_id}."
+                )
+                ctx["review_follow_up"] = {
+                    "kind": "SAME_ROUND_FOLLOW_UP",
+                    "review_task_id": review_id,
+                    "at": now,
+                    "revision": revision,
+                    "disposition": "AWAITING_COORDINATOR",
+                }
+                self._append_exec_event_on(
+                    conn, fix.task_id, "coordinator_notice_pending", now,
+                    kind=notice_key, detail=detail)
+            elif prior_fu is not None:
+                ctx["review_follow_up"] = prior_fu
+            else:
+                ctx.pop("review_follow_up", None)
+            conn.execute("UPDATE tasks SET context=? WHERE task_id=?",
+                         (json.dumps(ctx), fix.task_id))
+            self._append_exec_event_on(
+                conn, fix.task_id, "manifest_source_verified", now,
+                review_task_id=review_id)
+            return notice_key
 
     def list_in_progress_by_dispatch_channel(self, channel: str) -> List[TaskRequest]:
         """#496: in_progress tasks dispatched over ``channel``, for a

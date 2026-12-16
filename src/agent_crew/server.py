@@ -281,6 +281,8 @@ def _coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
         # Internal lease keys distinguish outcomes. The external kind is a
         # stable coordinator routing contract; keep reasons in the body.
         notice_kind = kind
+        if kind.startswith(("SAME_ROUND_FOLLOW_UP:", "INCOMPLETE_HANDOFF:")):
+            notice_kind = kind.split(":", 1)[0]
         refusal_reason = (kind[len("successor_refused:"):]
                           if kind.startswith("successor_refused:") else
                           recovered_reason[len("successor_refused: "):]
@@ -2989,6 +2991,14 @@ def _format_task_message(task: TaskRequest, port: int,
     ctx = json.dumps(task.context, ensure_ascii=False)
     identity_header = f"-H 'X-Agent-Crew-Project: {project}' " if project else ""
     description = _guard_description(task)
+    if task.task_type == "implement" and (task.context or {}).get("findings_manifest"):
+        description += (
+            f"\nBefore reporting completion, re-read this fix with curl -s {identity_header}"
+            f"http://127.0.0.1:{port}/tasks/{task.task_id} and address updated review_findings. "
+            "If context.findings_manifest.incomplete is nonempty, report needs_human. "
+            "If context.review_follow_up exists, include review_ack=<revision> as a separate "
+            "word in the result summary using context.review_follow_up.revision. "
+            "On INCOMPLETE_HANDOFF re-read and check again.")
     commit_contract = (
         task.task_type == "implement"
         and (task.context or {}).get("artifact_kind") in (None, "", "commit")
@@ -4114,6 +4124,16 @@ def create_app(
                     continue
                 reason = (f"pool grant {grant['grant_id']} "
                           f"authority={grant['authority_ref']}")[:300]
+            if task.context.get("findings_manifest"):
+                # The watchdog retries unresolved reads at the normal interval.
+                if task.context["findings_manifest"].get("incomplete"):
+                    continue
+                try:
+                    if not _chatgpt_review.refresh_manifest_fix(q(), task, None, time.time(), force=True):
+                        continue
+                except Exception:
+                    logger.exception("pool resume: cannot verify findings for %s", task.task_id)
+                    continue
             if q().resume_pool_hold(task.task_id, rule=signal["rule"], reason=reason):
                 logger.info("pool signal %s: resumed %s", signal["rule"], task.task_id)
                 out["resumed"].append(task.task_id)
@@ -9301,6 +9321,18 @@ def create_app(
             except Exception:
                 logger.exception("POST /tasks/%s/result: discuss artifact capture failed",
                                  task_id)
+        _manifest_close = (
+            _chatgpt_review.verify_manifest_fix_at_close(
+                q(), task_id, worker_entry=_worker_entry)
+            if (not _REPLAYING.get() and result.status == "completed"
+                and _task is not None and _task.task_type == "implement")
+            else None
+        )
+        if (not _REPLAYING.get() and result.status == "completed"
+                and _task is not None and _task.task_type == "review"
+                and _task.status != "completed"
+                and _resolve_verdict(result) in ("approve", "request_changes")):
+            _chatgpt_review.verify_predecessor_close_cursor(q(), task_id)
         # #265: worker-reported failures can still be revised by that worker.
         # Queue admission now refuses a timeout, cancel or dispatcher failure
         # under the write lock, so those statuses never reach revision logging.
@@ -9308,7 +9340,8 @@ def create_app(
         _prior = _prior.status if _prior is not None else ""
         _adopted_fallback_id = None
         if (_task is not None and _task.task_type == "implement"
-                and _prior in ("failed", "timed_out") and result.status == "completed"):
+                and _prior in ("failed", "timed_out") and result.status == "completed"
+                and not (_manifest_close and _manifest_close.outcome == "unverified")):
             _fallbacks = q().list_fallback_tasks_for_original(task_id)
             # Only an unfinished, unique fallback may be withdrawn. The queue
             # checks the same lineage under its result write lock; if this
@@ -9349,7 +9382,22 @@ def create_app(
                 ),
                 allow_review_replay=_REPLAYING.get(),
                 validate_review=not _REPLAYING.get(),
-                adopted_fallback_task_id=_adopted_fallback_id)
+                adopted_fallback_task_id=_adopted_fallback_id,
+                expected_manifest_snapshot=(
+                    _manifest_close.snapshot
+                    if _manifest_close and _manifest_close.outcome == "verified" else None
+                ),
+                manifest_close_error=(
+                    _manifest_close.error
+                    if _manifest_close and _manifest_close.outcome == "unverified" else None
+                ))
+            for _cc_fix_id, _cc_kind, _cc_detail in q().pop_last_close_cursor_notices():
+                try:
+                    _chatgpt_review._notice(q(), _cc_fix_id, _cc_kind, _cc_detail)
+                except Exception:
+                    logger.exception(
+                        "POST /tasks/%s/result: close-cursor notice failed for %s",
+                        task_id, _cc_fix_id)
             try:
                 _claude_cloud.record_terminal_cloud_cost(q(), task_id)
             except Exception:
