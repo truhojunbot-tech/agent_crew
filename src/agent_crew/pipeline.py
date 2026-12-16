@@ -37,7 +37,20 @@ from agent_crew.fallback import (
 from agent_crew.failure_kind import FailureKind, exception_failure_kind
 from agent_crew.lineage_human_gate import LineageHumanGateError
 from agent_crew.loop import _resolve_verdict, handle_test_result
-from agent_crew.role_mapping import default_agent_for_role as baseline_agent_for_role
+from agent_crew.role_mapping import (
+    GEMINI_ADVISORY_CONTEXT_KEY,
+    default_agent_for_role as baseline_agent_for_role,
+    is_gemini_advisory_task,
+    is_gemini_family,
+)
+from agent_crew.pool_signal import (
+    gemini_added_passes_enabled,
+    log_gemini_added_pass_skip,
+    read_gemini_pool_gate,
+    resolve_gemini_4_test_model,
+)
+from agent_crew.review_agreement import agreement_log_path, enqueue_review_agreement
+from agent_crew.script_tester import verify_script_test_pass_record
 from agent_crew.protocol import (
     GateRequest,
     TaskRequest,
@@ -1109,7 +1122,9 @@ def _review_round_cap(queue: TaskQueue, predecessor: TaskRequest, review_id: str
     tasks = {task.task_id: task for task in queue.list_tasks_for_lineage(str(root))}
     count = 0
     for task in tasks.values():
-        if task.task_type != "review" or task.status not in ("pending", "in_progress", "completed"):
+        if (task.task_type != "review"
+                or task.status not in ("pending", "in_progress", "completed")
+                or is_gemini_advisory_task(task)):
             continue
         ctx = task.context if isinstance(task.context, dict) else {}
         task_root = ctx.get("lineage_root_task_id") or _lineage_root_task_id(tasks, task)
@@ -2053,6 +2068,10 @@ def auto_enqueue_fix(
         review_task = queue.get_task(review_task_id)
         if review_task is None:
             raise LookupError(f"missing predecessor {review_task_id}")
+        if is_gemini_advisory_task(review_task):
+            logger.info("auto_enqueue_fix: %s is a Gemini advisory pass — no fix round (#1268)",
+                        review_task_id)
+            return None
 
         review_result = queue.get_result(review_task_id)
         if not review_result:
@@ -2762,6 +2781,7 @@ def auto_enqueue_review(
     repo_cwd: str = "",
     coordinator_notify_fn=None,
     reviewer_provider: str = "",
+    state_path: Optional[str] = None,
 ) -> str | ReviewRoundCapReached | None:
     """Create the review task that follows a completed impl task.
 
@@ -3128,6 +3148,24 @@ def auto_enqueue_review(
             logger.info(f"auto_enqueue_review: {review_id} 이미 존재 — 멱등 skip")
         except DuplicateReviewError as exc:
             return exc.existing_task_id
+        try:
+            auto_enqueue_gemini_advisory_review(
+                queue, impl_task,
+                primary_review_id=review_id,
+                primary_provider=provider,
+                implementer_agent=implementer_agent,
+                pr_number=pr_number,
+                reviewed_sha=(review_context.get("reviewed_sha")
+                              or impl_ctx.get("reviewed_sha")
+                              or impl_ctx.get("head_sha") or ""),
+                repo=_impl_repo,
+                fix_round=_round,
+                server_project=server_project,
+                state_path=state_path,
+            )
+        except Exception:
+            logger.exception("auto_enqueue_review: Gemini advisory review enqueue failed for %s",
+                             impl_task_id)
         return review_id
     except PausedError:
         # #314 §4 P0-2: STOP race — successor enqueue가 원자 거부됨. 부모(impl) outbox를 reopen해
@@ -3184,6 +3222,10 @@ def auto_enqueue_test(
         review_task = queue.get_task(review_task_id)
         if review_task is None:
             raise LookupError(f"missing predecessor {review_task_id}")
+        if is_gemini_advisory_task(review_task):
+            logger.info("auto_enqueue_test: %s is a Gemini advisory pass — no test cascade (#1268)",
+                        review_task_id)
+            return None
 
         # Use the defensive verdict resolver from loop.py so reviewers that
         # post `verdict=null` with empty findings still trip the auto-test
@@ -3399,3 +3441,344 @@ def auto_fallback_failed_task(
     The legacy signature remains for HTTP and MCP callers.
     """
     return False
+
+
+# ── #1268: Advisory Gemini review & test passes ─────────────────────────────
+
+GEMINI_ADVISORY_REVIEW_PREFIX = "gemini-advisory-review-"
+GEMINI_ADVISORY_TEST_PREFIX = "gemini-advisory-test-"
+#: Lowest urgency in TaskRequest's valid 1..5 priority range (normal tasks default
+#: to 3): implementers always come first (#1268 Invariant 2).
+GEMINI_ADVISORY_PRIORITY = 5
+
+
+def _verified_task_agent(queue: TaskQueue, task_id: str) -> str:
+    """Return server-recorded attribution or dispatch agent for ``task_id``."""
+    attr = queue.get_attribution(task_id) if hasattr(queue, "get_attribution") else None
+    if isinstance(attr, dict) and isinstance(attr.get("agent"), str) and attr["agent"].strip():
+        return attr["agent"].strip()
+    if hasattr(queue, "get_dispatch_attempt"):
+        _, disp_agent = queue.get_dispatch_attempt(task_id)
+        if isinstance(disp_agent, str) and disp_agent.strip():
+            return disp_agent.strip()
+    return ""
+
+
+def _record_advisory_review_skip(
+    queue: TaskQueue,
+    *,
+    project: str,
+    pr_number: Optional[int],
+    head_sha: str,
+    advisory_id: str,
+    repo: str,
+    skip_reason: str,
+    source_task_id: str,
+) -> None:
+    if pr_number is None or not head_sha or not getattr(queue, "_db_path", ""):
+        return
+    try:
+        enqueue_review_agreement(
+            queue,
+            log_path=agreement_log_path(queue._db_path),
+            project=project,
+            pr_number=pr_number,
+            head_sha=head_sha,
+            side="gemini",
+            verdict="skipped",
+            task_id=advisory_id,
+            finding_count=0,
+            reviewer="gemini",
+            repo=repo,
+            skip_reason=skip_reason,
+        )
+    except Exception:
+        logger.exception("auto_enqueue_gemini_advisory_review: agreement skip record failed for %s",
+                         source_task_id)
+
+
+def auto_enqueue_gemini_advisory_review(
+    queue: TaskQueue,
+    impl_task: TaskRequest,
+    *,
+    primary_review_id: str,
+    primary_provider: str = "",
+    implementer_agent: Optional[str] = None,
+    pr_number: Optional[int] = None,
+    reviewed_sha: str = "",
+    repo: str = "",
+    fix_round: int = 0,
+    server_project: Optional[str] = None,
+    state_path: Optional[str] = None,
+    now: Optional[float] = None,
+) -> Optional[str]:
+    """Enqueue an added, non-blocking Gemini second review behind the pool gate (#1268).
+
+    Invariant 1: never gates or delays the primary review, merge, fix round, or
+    any cap. Carries ``gemini_advisory=True`` and NO lineage link keys
+    (``prev_task_id`` / ``lineage_root_task_id``).
+    Invariant 2: fail-closed pool gate on ``pools.gemini.remaining_fraction``.
+    """
+    db_path = getattr(queue, "_db_path", None)
+    if not gemini_added_passes_enabled(state_path=state_path, db_path=db_path):
+        return None
+    if pr_number is None:
+        return None
+    advisory_id = f"{GEMINI_ADVISORY_REVIEW_PREFIX}{impl_task.task_id}-r{int(fix_round)}"
+    if queue.get_task(advisory_id) is not None:
+        return None
+
+    impl_ctx = impl_task.context if isinstance(impl_task.context, dict) else {}
+    project_name = _successor_project(queue, impl_task, server_project)
+
+    if is_gemini_family(primary_provider):
+        log_gemini_added_pass_skip({"reason": "primary_is_gemini"},
+                                   pass_kind="review", task_id=impl_task.task_id)
+        _record_advisory_review_skip(
+            queue, project=project_name, pr_number=pr_number, head_sha=reviewed_sha,
+            advisory_id=advisory_id, repo=repo, skip_reason="primary_is_gemini",
+            source_task_id=impl_task.task_id,
+        )
+        return None
+
+    verified_impl = _verified_task_agent(queue, impl_task.task_id)
+    declared_impl = str(
+        impl_ctx.get("agent_override")
+        or impl_ctx.get("implementer_agent")
+        or implementer_agent
+        or ""
+    ).strip()
+    if is_gemini_family(verified_impl) or is_gemini_family(declared_impl):
+        log_gemini_added_pass_skip({"reason": "self_review"},
+                                   pass_kind="review", task_id=impl_task.task_id)
+        _record_advisory_review_skip(
+            queue, project=project_name, pr_number=pr_number, head_sha=reviewed_sha,
+            advisory_id=advisory_id, repo=repo, skip_reason="self_review",
+            source_task_id=impl_task.task_id,
+        )
+        return None
+    if not verified_impl:
+        log_gemini_added_pass_skip({"reason": "unverified_implementer"},
+                                   pass_kind="review", task_id=impl_task.task_id)
+        _record_advisory_review_skip(
+            queue, project=project_name, pr_number=pr_number, head_sha=reviewed_sha,
+            advisory_id=advisory_id, repo=repo, skip_reason="unverified_implementer",
+            source_task_id=impl_task.task_id,
+        )
+        return None
+
+    decision = read_gemini_pool_gate(now=now)
+    if not decision["allowed"]:
+        log_gemini_added_pass_skip(decision, pass_kind="review", task_id=impl_task.task_id)
+        _record_advisory_review_skip(
+            queue, project=project_name, pr_number=pr_number, head_sha=reviewed_sha,
+            advisory_id=advisory_id, repo=repo,
+            skip_reason=str(decision.get("reason") or "pool_gate_denied"),
+            source_task_id=impl_task.task_id,
+        )
+        return None
+
+    parent_tier = impl_ctx.get("risk_tier")
+    risk_tier = (parent_tier if type(parent_tier) is int and 0 <= parent_tier <= 3
+                 else 1)
+    advisory_ctx: dict = {
+        GEMINI_ADVISORY_CONTEXT_KEY: True,
+        "advisory_only": True,
+        "advisory_kind": "review",
+        FINDINGS_ONLY_KEY: True,
+        "allow_duplicate_review": True,
+        "agent_override": "gemini",
+        "implementer_agent": verified_impl,
+        "pr_number": int(pr_number),
+        "risk_tier": risk_tier,
+        "advisory_source_task_id": impl_task.task_id,
+        "advisory_primary_review_task_id": primary_review_id,
+        "advisory_source_lineage_root": impl_ctx.get("lineage_root_task_id") or impl_task.task_id,
+        "checklist_layers": ["test_quality", "code_quality", "business_gap"],
+        "instructions": (
+            "[GEMINI-ADVISORY] Non-blocking advisory second review alongside the "
+            "required ChatGPT review. Report objective findings pinned to file:line "
+            f"at PR #{int(pr_number)}'s current head (`gh pr diff {int(pr_number)}`). "
+            "This pass is advisory only and never blocks merge."
+        ),
+    }
+    if repo:
+        advisory_ctx["repo"] = repo
+    if reviewed_sha:
+        advisory_ctx["reviewed_sha"] = reviewed_sha
+    if impl_ctx.get("issue") is not None:
+        advisory_ctx["issue"] = impl_ctx["issue"]
+    if impl_ctx.get("authority_decision_ids"):
+        advisory_ctx["authority_decision_ids"] = impl_ctx["authority_decision_ids"]
+
+    advisory_req = TaskRequest(
+        task_id=advisory_id,
+        task_type="review",  # type: ignore[arg-type]
+        description=(
+            f"[GEMINI-ADVISORY] Advisory second review of PR #{int(pr_number)} "
+            f"for task {impl_task.task_id} (non-blocking)."
+        ),
+        branch=impl_task.branch or "main",
+        priority=GEMINI_ADVISORY_PRIORITY,
+        context=advisory_ctx,
+        project=project_name,
+        pr_number=int(pr_number),
+    )
+    try:
+        queue.enqueue(
+            advisory_req,
+            ingress="cascade.review",
+            _successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE,
+        )
+        logger.info("auto_enqueue_gemini_advisory_review: enqueued %s for PR #%s (primary=%s)",
+                    advisory_id, pr_number, primary_review_id)
+        return advisory_id
+    except TaskAlreadyExistsError:
+        return None
+    except (DuplicateReviewError, PausedError, AdmissionRefused, LineageHumanGateError) as exc:
+        reason = f"enqueue_refused:{type(exc).__name__}"
+        log_gemini_added_pass_skip({"reason": reason}, pass_kind="review", task_id=impl_task.task_id)
+        logger.info("auto_enqueue_gemini_advisory_review: skipped %s — %s", advisory_id, exc)
+        _record_advisory_review_skip(
+            queue, project=project_name, pr_number=pr_number, head_sha=reviewed_sha,
+            advisory_id=advisory_id, repo=repo, skip_reason=reason,
+            source_task_id=impl_task.task_id,
+        )
+        return None
+    except Exception as exc:
+        reason = f"enqueue_error:{type(exc).__name__}"
+        logger.exception("auto_enqueue_gemini_advisory_review: failed for %s", impl_task.task_id)
+        _record_advisory_review_skip(
+            queue, project=project_name, pr_number=pr_number, head_sha=reviewed_sha,
+            advisory_id=advisory_id, repo=repo, skip_reason=reason,
+            source_task_id=impl_task.task_id,
+        )
+        return None
+
+
+def auto_enqueue_gemini_advisory_test(
+    queue: TaskQueue,
+    test_task_id: str,
+    *,
+    result: Optional[TaskResult] = None,
+    server_project: Optional[str] = None,
+    repo: str = "",
+    state_path: Optional[str] = None,
+    now: Optional[float] = None,
+) -> Optional[str]:
+    """Enqueue an added, non-blocking Gemini 4 test pass after the script tester (#1268).
+
+    Invariant 1: called AFTER the script tester passes (and after auto-merge on
+    HTTP), never blocks or delays a merge, and a FAIL finding is recorded only
+    with no fix round.
+    Invariant 2: fail-closed pool gate on ``pools.gemini.remaining_fraction``.
+    Contract: requires a verified script PASS receipt on the pinned head AND an
+    eligible Gemini 4 model, otherwise logs a skip and does not queue.
+    """
+    db_path = getattr(queue, "_db_path", None)
+    if not gemini_added_passes_enabled(state_path=state_path, db_path=db_path):
+        return None
+    test_task = queue.get_task(test_task_id)
+    if test_task is None or is_gemini_advisory_task(test_task):
+        return None
+    test_ctx = test_task.context if isinstance(test_task.context, dict) else {}
+    if test_ctx.get("post_recovery_verification"):
+        return None
+    test_result = result if result is not None else queue.get_result(test_task_id)
+    if (test_result is None or test_result.status != "completed"
+            or handle_test_result(test_result) == "failed"):
+        return None
+
+    expected_head = str(
+        test_ctx.get("reviewed_sha")
+        or test_ctx.get("expected_head_sha")
+        or test_ctx.get("head_sha")
+        or ""
+    ).strip().lower()
+    script_info = ((test_result.error_info or {}).get("script_test")
+                   if isinstance(test_result.error_info, dict) else None)
+    script_ok, script_skip_reason = verify_script_test_pass_record(script_info, expected_head)
+    if not script_ok:
+        log_gemini_added_pass_skip({"reason": script_skip_reason},
+                                   pass_kind="test", task_id=test_task_id)
+        return None
+
+    gemini_4_model = resolve_gemini_4_test_model(state_path=state_path, db_path=db_path)
+    if gemini_4_model is None:
+        log_gemini_added_pass_skip({"reason": "gemini_4_model_unavailable"},
+                                   pass_kind="test", task_id=test_task_id)
+        return None
+
+    advisory_id = f"{GEMINI_ADVISORY_TEST_PREFIX}{test_task_id}"
+    if queue.get_task(advisory_id) is not None:
+        return None
+
+    decision = read_gemini_pool_gate(now=now)
+    if not decision["allowed"]:
+        log_gemini_added_pass_skip(decision, pass_kind="test", task_id=test_task_id)
+        return None
+
+    pr_number = _as_pr_number(test_result.pr_number) or _as_pr_number(test_ctx.get("pr_number"))
+    resolved_repo = repo or str(test_ctx.get("repo") or "")
+    inherited_tier = test_ctx.get("risk_tier")
+    risk_tier = (inherited_tier if type(inherited_tier) is int and 0 <= inherited_tier <= 3
+                 else 1)
+
+    advisory_ctx: dict = {
+        GEMINI_ADVISORY_CONTEXT_KEY: True,
+        "advisory_only": True,
+        "advisory_kind": "test",
+        FINDINGS_ONLY_KEY: True,
+        "allow_duplicate_review": True,
+        "agent_override": "gemini",
+        "advisory_gemini_model": gemini_4_model,
+        "risk_tier": risk_tier,
+        "advisory_source_task_id": test_task_id,
+        "advisory_source_lineage_root": test_ctx.get("lineage_root_task_id") or test_task_id,
+        "reviewed_sha": expected_head,
+    }
+    if pr_number is not None:
+        advisory_ctx["pr_number"] = pr_number
+    if resolved_repo:
+        advisory_ctx["repo"] = resolved_repo
+    if test_ctx.get("base_branch"):
+        advisory_ctx["base_branch"] = test_ctx["base_branch"]
+    if test_ctx.get("prev_task_id"):
+        advisory_ctx["advisory_primary_review_task_id"] = test_ctx["prev_task_id"]
+    if test_ctx.get("authority_decision_ids"):
+        advisory_ctx["authority_decision_ids"] = test_ctx["authority_decision_ids"]
+
+    where = f"PR #{pr_number}" if pr_number is not None else f"branch {test_task.branch!r}"
+    advisory_req = TaskRequest(
+        task_id=advisory_id,
+        task_type="test",  # type: ignore[arg-type]
+        description=(
+            f"[GEMINI-ADVISORY] Added Gemini 4 test pass ({gemini_4_model}) for {where} "
+            f"after script tester {test_task_id} (advisory only; record findings, never "
+            "blocks merge or triggers a fix round)."
+        ),
+        branch=test_task.branch or "main",
+        priority=GEMINI_ADVISORY_PRIORITY,
+        context=advisory_ctx,
+        project=_successor_project(queue, test_task, server_project),
+        pr_number=pr_number,
+    )
+    try:
+        queue.enqueue(
+            advisory_req,
+            ingress="cascade.test",
+            _successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE,
+        )
+        logger.info("auto_enqueue_gemini_advisory_test: enqueued %s (model=%s) after script test %s",
+                    advisory_id, gemini_4_model, test_task_id)
+        return advisory_id
+    except TaskAlreadyExistsError:
+        return None
+    except (DuplicateReviewError, PausedError, AdmissionRefused, LineageHumanGateError) as exc:
+        log_gemini_added_pass_skip({"reason": f"enqueue_refused:{type(exc).__name__}"},
+                                   pass_kind="test", task_id=test_task_id)
+        logger.info("auto_enqueue_gemini_advisory_test: skipped %s — %s", advisory_id, exc)
+        return None
+    except Exception:
+        logger.exception("auto_enqueue_gemini_advisory_test: failed after %s", test_task_id)
+        return None

@@ -14,7 +14,12 @@ import re
 import time
 
 from agent_crew.risk_tier import risk_declaration
-from agent_crew.role_mapping import PANE_PROVIDERS, provider_family
+from agent_crew.role_mapping import PANE_PROVIDERS, is_gemini_advisory_context, provider_family
+
+_NOT_GEMINI_ADVISORY_SQL = (
+    "COALESCE(CASE WHEN json_valid(context) "
+    "THEN json_extract(context, '$.gemini_advisory') END, 0) != 1"
+)
 
 
 class LineageHumanGateError(Exception):
@@ -76,7 +81,7 @@ def active_implement_sibling(conn, *, project, pr_number, task_context, task_id,
     else:
         cursor = conn.execute(
             f"SELECT task_id, task_type, status, pr_number, {_ADMISSION_CONTEXT} FROM tasks "
-            "WHERE project=? ORDER BY created_at, task_id", (project,),
+            f"WHERE project=? AND {_NOT_GEMINI_ADVISORY_SQL} ORDER BY created_at, task_id", (project,),
         )
         for row, text in _admission_rows(cursor):
             by_id[row["task_id"]] = (row, _parse_context(text))
@@ -186,7 +191,8 @@ def refresh_project_rows(conn, project, previous):
     parsed = []
     cursor = conn.execute(
         "SELECT task_id, task_type, status, verdict, created_at, pr_number, "
-        f"receipt_id, {_ADMISSION_CONTEXT} FROM tasks WHERE project=?", (project,))
+        f"receipt_id, {_ADMISSION_CONTEXT} FROM tasks WHERE project=? "
+        f"AND {_NOT_GEMINI_ADVISORY_SQL}", (project,))
     for row, text in _admission_rows(cursor):
         digest = hashlib.sha256(text.encode() if isinstance(text, str) else text or b"").digest()
         row["context_digest"] = digest
@@ -877,7 +883,7 @@ def _review_state(parsed, ref, *, issue, repo, binding=None, comment_records=Non
     low = ref.lower()
     comment = _comment_id(ref)
     for row, ctx, *_ in parsed:
-        if row["task_type"] != "review":
+        if row["task_type"] != "review" or is_gemini_advisory_context(ctx):
             continue
         matched = (
             row["task_id"] == ref
@@ -1054,6 +1060,7 @@ def _legacy_lineage_end_refusal(conn, row, context):
     """Require immutable, case-specific historical cap-refusal provenance."""
     if (row["task_type"] != "review" or row["status"] != "completed"
             or row["verdict"] != "request_changes"
+            or is_gemini_advisory_context(context)
             or row["created_at"] >= LEGACY_LINEAGE_END_CUTOFF):
         return False
     task_id = row["task_id"]
@@ -1097,7 +1104,7 @@ def _legacy_lineage_end_refusal(conn, row, context):
 #: ``commit:<sha>`` / ``config:fix_round.N`` distinguish review rounds of one
 #: PR, ``task://<id>`` is the fallback for a task that declared no target at
 #: all. None of them is evidence that two operations work on different things.
-_NON_SCOPE_ANCHOR_PREFIXES = ("commit:", "config:", "task:")
+_NON_SCOPE_ANCHOR_PREFIXES = ("commit:", "config:", "task:", "advisory:")
 
 
 def _receipt_scope(receipt, verify_receipt):
@@ -1223,6 +1230,8 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
         target_roots.discard(None)
     failed = []
     for row, ctx, *_ in parsed:
+        if is_gemini_advisory_context(ctx):
+            continue
         same_target = target[0] and target[1] and target == (
             ctx.get('repo'), ctx.get('issue', ctx.get('issue_number')))
         if not (same_target or (pr is not None and row['pr_number'] == pr)

@@ -39,6 +39,7 @@ from agent_crew.discuss_artifacts import MISSING_WARNING as DISCUSS_ARTIFACT_MIS
 from agent_crew.failure_kind import exception_failure_kind
 from agent_crew.pipeline import (
     auto_enqueue_fix,
+    auto_enqueue_gemini_advisory_test,
     auto_enqueue_review,
     auto_enqueue_test,
     fix_task_id,
@@ -56,10 +57,13 @@ from agent_crew.queue import (
     LateResultRejected, ParkedResultRejected, PausedError as _PausedError, TaskQueue,
     claim_lease_seconds, is_sqlite_locked_error, retry_on_sqlite_lock,
 )
+from agent_crew.pool_signal import gemini_added_passes_enabled
 from agent_crew.role_mapping import (
     KNOWN_ROLE_AGENTS, RoleResolutionError, TASK_TYPE_TO_ROLE, anonymous_pull_refusal,
-    resolve_agent_role, role_policy_refusal,
+    is_gemini_advisory_context, is_gemini_advisory_task, is_gemini_family,
+    provider_family, resolve_agent_role, role_policy_refusal,
 )
+from agent_crew.review_agreement import agreement_log_path, enqueue_review_agreement
 
 logger = logging.getLogger(__name__)
 
@@ -239,7 +243,8 @@ def build_mcp_server(
         # #889: the same role policy the push dispatcher enforces. The claim
         # has committed, so leave the task needs_human rather than deliver it.
         role_of_task = TASK_TYPE_TO_ROLE.get(task.task_type)
-        refusal = role_policy_refusal(role_of_task, agent, queue.queue_project)
+        refusal = role_policy_refusal(role_of_task, agent, queue.queue_project,
+                                      advisory=is_gemini_advisory_task(task))
         if refusal is not None:
             try:
                 retry_on_sqlite_lock(
@@ -501,12 +506,103 @@ def build_mcp_server(
                     "suppressed_by_pause": True, "cascade_suppressed": True,
                     "detail": "runtime STOP: execution-producing mutation atomically refused"}
 
-        from agent_crew.server import notify_lineage_end
-        notify_lineage_end(queue, task_id, continuation=continuation)
+        if not is_gemini_advisory_context(_task_ctx):
+            from agent_crew.server import notify_lineage_end
+            notify_lineage_end(queue, task_id, continuation=continuation)
         return {"acknowledged": True, "task_id": task_id, "task_type": task_type}
+
+    def _verified_agent(queue: TaskQueue, tid: str) -> str:
+        attr = queue.get_attribution(tid) if hasattr(queue, "get_attribution") else None
+        if isinstance(attr, dict) and isinstance(attr.get("agent"), str) and attr["agent"].strip():
+            return attr["agent"].strip()
+        if hasattr(queue, "get_dispatch_attempt"):
+            _, disp = queue.get_dispatch_attempt(tid)
+            if isinstance(disp, str) and disp.strip():
+                return disp.strip()
+        return ""
+
+    def _schedule_mcp_review_agreement(queue: TaskQueue, task_id: str, result: TaskResult,
+                                       ctx: dict, *, is_advisory: bool) -> None:
+        if not getattr(queue, "_db_path", ""):
+            return
+        agree_pr = result.pr_number or ctx.get("pr_number")
+        agree_sha = (ctx.get("reviewed_sha") or ctx.get("expected_head_sha")
+                     or ctx.get("head_sha") or result.commit or "")
+        if not agree_pr or not agree_sha:
+            return
+        resolved_v = _resolve_verdict(result) if result.status == "completed" else "error"
+        agree_verdict = resolved_v if resolved_v in ("approve", "request_changes") else "error"
+        log_path = agreement_log_path(queue._db_path)
+        project_name = getattr(queue, "queue_project", "") or ""
+        repo_name = str(ctx.get("repo") or "")
+        actual_rev = _verified_agent(queue, task_id)
+        if is_advisory:
+            source_id = ctx.get("advisory_source_task_id")
+            actual_impl = (_verified_agent(queue, source_id)
+                           if isinstance(source_id, str) and source_id else "")
+            declared_impl = str(ctx.get("implementer_agent") or "").strip()
+            if not is_gemini_family(actual_rev):
+                enqueue_review_agreement(
+                    queue, log_path=log_path, project=project_name,
+                    pr_number=agree_pr, head_sha=agree_sha, side="gemini",
+                    verdict="skipped", task_id=task_id, finding_count=0,
+                    reviewer=actual_rev or "unverified", repo=repo_name,
+                    skip_reason="unverified_reviewer",
+                )
+                return
+            if is_gemini_family(actual_impl) or is_gemini_family(declared_impl):
+                enqueue_review_agreement(
+                    queue, log_path=log_path, project=project_name,
+                    pr_number=agree_pr, head_sha=agree_sha, side="gemini",
+                    verdict="skipped", task_id=task_id, finding_count=0,
+                    reviewer=actual_rev, repo=repo_name, skip_reason="self_review",
+                )
+                return
+            if not actual_impl and not declared_impl:
+                enqueue_review_agreement(
+                    queue, log_path=log_path, project=project_name,
+                    pr_number=agree_pr, head_sha=agree_sha, side="gemini",
+                    verdict="skipped", task_id=task_id, finding_count=0,
+                    reviewer=actual_rev, repo=repo_name,
+                    skip_reason="unverified_implementer",
+                )
+                return
+            enqueue_review_agreement(
+                queue, log_path=log_path, project=project_name,
+                pr_number=agree_pr, head_sha=agree_sha, side="gemini",
+                verdict=agree_verdict, task_id=task_id,
+                finding_count=len(result.findings or []),
+                reviewer=actual_rev, repo=repo_name,
+                error=(result.summary if agree_verdict == "error" else None),
+            )
+            return
+        if not (gemini_added_passes_enabled(db_path=queue._db_path)
+                or queue.has_gemini_advisory_review(agree_pr, str(agree_sha))):
+            return
+        # Never count non-ChatGPT or unverified reviewers in the ChatGPT column.
+        if provider_family(actual_rev) != "chatgpt":
+            return
+        enqueue_review_agreement(
+            queue, log_path=log_path, project=project_name,
+            pr_number=agree_pr, head_sha=agree_sha, side="chatgpt",
+            verdict=agree_verdict, task_id=task_id,
+            finding_count=len(result.findings or []),
+            reviewer=actual_rev, repo=repo_name,
+        )
 
     def _cascade_stage(queue, task_id, task_type, result, _task_ctx) -> bool:
         """The stage cascade itself, so the STOP handling above wraps all of it."""
+        _ctx = _task_ctx if isinstance(_task_ctx, dict) else {}
+        _is_advisory = is_gemini_advisory_context(_ctx)
+        if _is_advisory:
+            if task_type == "review":
+                try:
+                    _schedule_mcp_review_agreement(queue, task_id, result, _ctx, is_advisory=True)
+                except Exception:
+                    logger.exception("MCP submit_result: review agreement log failed for %s", task_id)
+            # #1268 Invariant 1: advisory Gemini passes never trigger test, fix,
+            # requeue, fallback, or merge cascades.
+            return False
         if task_type == "implement" and result.status == "completed":
             # #305 (review of PR #307): forward the result. Without it this
             # transport routes from the implement TASK's branch — `main` for
@@ -552,6 +648,11 @@ def build_mcp_server(
             # avoid, only "use what the task context already names."
             auto_enqueue_fix(queue, task_id, repo=(_task_ctx or {}).get("repo") or "",
                              require_repo_default=True)
+        if task_type == "review":
+            try:
+                _schedule_mcp_review_agreement(queue, task_id, result, _ctx, is_advisory=False)
+            except Exception:
+                logger.exception("MCP submit_result: review agreement log failed for %s", task_id)
         actionable_test_failure = (task_type == "test"
                                    and handle_test_result(result) == "failed")
         if actionable_test_failure:
@@ -560,6 +661,15 @@ def build_mcp_server(
             round_number = int((_task_ctx or {}).get("fix_round") or 0) + 1
             if not fix_id and queue.get_task(fix_task_id(task_id, round_number)) is None:
                 logger.info("MCP test failure %s has no fix successor", task_id)
+        elif task_type == "test" and result.status == "completed":
+            try:
+                auto_enqueue_gemini_advisory_test(
+                    queue, task_id, result=result,
+                    repo=str((_task_ctx or {}).get("repo") or ""),
+                )
+            except Exception:
+                logger.exception("MCP submit_result: Gemini advisory test enqueue failed for %s",
+                                 task_id)
         elif result.status == "failed":
             return bool(auto_fallback_failed_task(queue, task_id, result, task_type))
         return False

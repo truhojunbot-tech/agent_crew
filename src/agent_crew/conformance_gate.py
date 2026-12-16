@@ -119,8 +119,9 @@ def test_pass_for_head(queue, review_task_id: str, pr_number: int,
     if (review_ctx.get("pr_number") != pr_number
             or (review_ctx.get("reviewed_sha") or review_ctx.get("expected_head_sha")) != head_sha):
         return False
+    from agent_crew.role_mapping import is_gemini_advisory_task
     for task in queue.list_test_tasks_for_pr(pr_number, review_task_id, head_sha):
-        if task.task_type != "test":
+        if task.task_type != "test" or is_gemini_advisory_task(task):
             continue
         ctx = task.context if isinstance(task.context, dict) else {}
         if (ctx.get("prev_task_id") != review_task_id
