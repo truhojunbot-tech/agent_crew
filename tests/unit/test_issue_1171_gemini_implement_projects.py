@@ -7,6 +7,7 @@ panels, fallback chains and role configs keep the #924b Athena-only refusal.
 
 import asyncio
 import json
+import signal
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
@@ -425,3 +426,165 @@ def test_athena_share_exemption_preserves_provider_cooldown(tmp_path, monkeypatc
         task = queue.dequeue(agent="gemini", role="implementer")
         asyncio.run(app.state.dispatch_task(task, "implementer", dispatch_agent="gemini"))
         assert queue.get_task_status("cooling") == "pending"
+
+
+class _DispatchKillFakeProc:
+    def __init__(self, pid: int, *, hang: bool = False):
+        self.pid = pid
+        self.returncode = None if hang else 0
+        self.killed = False
+        self.waited = False
+        self._hang = hang
+
+    async def wait(self):
+        self.waited = True
+        if self._hang:
+            await asyncio.sleep(30)
+        if self.returncode is None:
+            self.returncode = -9
+        return self.returncode
+
+    def kill(self):
+        self.killed = True
+        self.returncode = -9
+
+
+def _setup_kill_branch_dispatch(tmp_path, monkeypatch, agent: str, task_id: str):
+    """Set up an alpha_engine server with an open Gemini pool signal and claim a task.
+
+    For ``agent == "gemini"``, ``_dispatch_task`` executes the non-Athena Gemini
+    share check before spawn (which previously shadowed ``import signal``).
+    For ``agent == "codex"``, it takes the non-Gemini path.
+    """
+    path = tmp_path / "pace.json"
+    _signal(path, 0.80)
+    monkeypatch.setenv(pool_signal.POOL_SIGNAL_ENV, str(path))
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "0")
+    monkeypatch.setenv("AGENT_CREW_WORKTREE_SYNC_DISABLED", "1")
+    monkeypatch.setattr(server, "_WORKTREE_SYNC_DISABLED", True)
+    monkeypatch.setattr(server, "_ensure_role_protocol", lambda *a, **k: True)
+    monkeypatch.setattr(server, "codex_session_for_cwd", lambda *a: "")
+    monkeypatch.setattr(server, "codex_context_exceeds_cap", lambda *a, **k: (False, {}))
+    monkeypatch.setattr(server, "claude_context_exceeds_cap", lambda *a, **k: (False, {}))
+    monkeypatch.setattr(server, "agy_conversation_size", lambda *a, **k: (0, None))
+
+    base = tmp_path / "alpha_engine"
+    base.mkdir()
+    wt = tmp_path / "wt"
+    wt.mkdir(exist_ok=True)
+    (wt / ".git").mkdir(exist_ok=True)
+    state = base / "state.json"
+    state.write_text(json.dumps({
+        "project": "alpha_engine", "role_agents": ROLES,
+        "worktrees": {a: str(wt) for a in ("claude", "codex", "gemini")}}))
+    db = str(base / "tasks.db")
+    app = server.create_app(
+        db_path=db, state_path=str(state), pane_map={},
+        worktree_map={"implementer": str(wt), "reviewer": str(wt), "tester": str(wt)},
+        project="alpha_engine", watchdog_disabled=True, anomaly_disabled=True,
+        coordinator_notify_fn=lambda _: True,
+    )
+    queue = TaskQueue(db)
+    ctx = {"risk_tier": 1, "agent_override": agent} if agent == "gemini" else {"risk_tier": 1}
+    queue.enqueue(TaskRequest(
+        task_id=task_id, task_type="implement", description="kill-branch-test",
+        branch="agent/1171", project="alpha_engine", context=ctx,
+    ))
+    claimed = queue.dequeue(agent=agent, role="implementer")
+    assert claimed is not None and claimed.task_id == task_id
+    return app, queue, claimed
+
+
+@pytest.mark.parametrize("agent", ["codex", "gemini"])
+def test_dispatch_timeout_kills_process_group_without_signal_shadowing(
+    tmp_path, monkeypatch, agent,
+):
+    """T3: timeout cleanup must SIGKILL the process group on non-Gemini and Gemini paths."""
+    app, queue, claimed = _setup_kill_branch_dispatch(
+        tmp_path, monkeypatch, agent, f"timeout-{agent}",
+    )
+    proc = _DispatchKillFakeProc(pid=42424, hang=True)
+    killpg_calls: list[tuple[int, int]] = []
+    session_kill_calls: list[tuple[int, int]] = []
+    read_pools: list[str] = []
+    real_read = pool_signal.read_pool_signal
+
+    def spy_read(*args, **kwargs):
+        read_pools.append(kwargs.get("pool") or (args[1] if len(args) > 1 else ""))
+        return real_read(*args, **kwargs)
+
+    async def fake_exec(*_cmd, **_kwargs):
+        return proc
+
+    monkeypatch.setattr(pool_signal, "read_pool_signal", spy_read)
+    monkeypatch.setattr(server.asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(server, "_dispatch_timeout_for_role", lambda _role, task_context=None: 0.05)
+    monkeypatch.setattr(server.os, "killpg", lambda pid, sig: killpg_calls.append((pid, sig)))
+    monkeypatch.setattr(
+        server, "kill_session",
+        lambda pid, sig: (session_kill_calls.append((pid, sig)), [pid + 1])[1],
+    )
+
+    with TestClient(app):
+        asyncio.run(app.state.dispatch_task(claimed, "implementer", dispatch_agent=agent))
+
+    if agent == "gemini":
+        assert pool_signal.GEMINI_POOL in read_pools
+    assert killpg_calls == [(42424, signal.SIGKILL)]
+    assert session_kill_calls == [(42424, signal.SIGKILL)]
+    assert proc.killed is True
+    assert queue.get_task_status(claimed.task_id) == "timed_out"
+    task_row = next(t for t in queue.list_tasks() if t.task_id == claimed.task_id)
+    assert task_row.status == "timed_out"
+    assert task_row.error_info["reason"] == "dispatcher_timeout"
+    assert task_row.error_info["session_killed_pids"] == [42425]
+
+
+@pytest.mark.parametrize("agent", ["codex", "gemini"])
+def test_dispatch_attribution_bind_failure_kills_process_group_without_signal_shadowing(
+    tmp_path, monkeypatch, agent,
+):
+    """T3: post-spawn bind failure cleanup must SIGKILL & reap on non-Gemini and Gemini paths."""
+    app, queue, claimed = _setup_kill_branch_dispatch(
+        tmp_path, monkeypatch, agent, f"bind-fail-{agent}",
+    )
+    proc = _DispatchKillFakeProc(pid=55552, hang=False)
+    killpg_calls: list[tuple[int, int]] = []
+    session_kill_calls: list[tuple[int, int]] = []
+    read_pools: list[str] = []
+    real_read = pool_signal.read_pool_signal
+
+    def spy_read(*args, **kwargs):
+        read_pools.append(kwargs.get("pool") or (args[1] if len(args) > 1 else ""))
+        return real_read(*args, **kwargs)
+
+    async def fake_exec(*_cmd, **_kwargs):
+        return proc
+
+    def always_locked_bind(self, *args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(pool_signal, "read_pool_signal", spy_read)
+    monkeypatch.setattr(TaskQueue, "bind_dispatch_target", always_locked_bind)
+    monkeypatch.setattr(server.asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(server.os, "killpg", lambda pid, sig: killpg_calls.append((pid, sig)))
+    monkeypatch.setattr(
+        server, "kill_session",
+        lambda pid, sig: (session_kill_calls.append((pid, sig)), [pid + 1])[1],
+    )
+
+    with TestClient(app):
+        asyncio.run(app.state.dispatch_task(claimed, "implementer", dispatch_agent=agent))
+
+    if agent == "gemini":
+        assert pool_signal.GEMINI_POOL in read_pools
+    assert killpg_calls == [(55552, signal.SIGKILL)]
+    assert session_kill_calls == [(55552, signal.SIGKILL)]
+    assert proc.killed is True
+    assert proc.waited is True
+    assert queue.get_task_status(claimed.task_id) == "failed"
+    result = queue.get_result(claimed.task_id)
+    assert result is not None
+    assert result.error_info["reason"] == "dispatch_target_bind_locked"
+    assert result.error_info["launch_state"] == "launched_unattributed"
+    assert result.error_info["termination_status"] == "terminated_and_reaped"

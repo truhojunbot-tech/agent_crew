@@ -79,7 +79,7 @@ def test_legacy_roles_keep_gemini_implementer_only_on_athena():
 
 # --- HTTP admission / dispatch ----------------------------------------------
 
-def _app(tmp_path, project, roles=ROLES):
+def _app(tmp_path, project, roles=ROLES, *, identity_required=True):
     base = tmp_path / project
     base.mkdir()
     worktree = tmp_path / "wt"
@@ -90,6 +90,7 @@ def _app(tmp_path, project, roles=ROLES):
         "worktrees": {a: str(worktree) for a in ("claude", "codex", "gemini")}}))
     app = server.create_app(db_path=str(base / "tasks.db"), state_path=str(state),
                             pane_map={}, project=project,
+                            identity_required=identity_required,
                             watchdog_disabled=True, anomaly_disabled=True)
     return app, str(base / "tasks.db")
 
@@ -121,8 +122,16 @@ def test_athena_admits_gemini_implement(tmp_path, context):
 
 
 def test_context_naming_athena_does_not_unlock_non_athena_server(tmp_path, monkeypatch):
+    monkeypatch.delenv("AGENT_CREW_PROJECT", raising=False)
     monkeypatch.setenv("AGENT_CREW_POOL_SIGNAL_PATH", str(tmp_path / "missing"))
-    app, db = _app(tmp_path, "alpha")
+    spawned = []
+
+    async def no_spawn(*cmd, **_kwargs):
+        spawned.append(cmd)
+        raise AssertionError("non-Athena gemini implement with missing signal must not spawn")
+
+    monkeypatch.setattr(server.asyncio, "create_subprocess_exec", no_spawn)
+    app, db = _app(tmp_path, "alpha", identity_required=True)
     with TestClient(app) as client:
         resp = _post(client, "alpha", "impl-1102", "implement",
                      {"agent_override": "gemini", "project": "athena"})
@@ -131,9 +140,35 @@ def test_context_naming_athena_does_not_unlock_non_athena_server(tmp_path, monke
             "task_id": "impl-1102b", "task_type": "implement", "description": "d",
             "branch": "agent/1102", "project": "athena",
             "context": {"risk_tier": 1, "agent_override": "gemini"}})
-        assert spoof.status_code >= 400, spoof.text
+        assert spoof.status_code == 409, spoof.text
     queue = TaskQueue(db)
-    assert queue.get_task_status("impl-1102") == "waiting_pool" and queue.get_task("impl-1102b") is None
+    assert queue.get_task_status("impl-1102") == "waiting_pool"
+    assert queue.get_task("impl-1102b") is None
+    assert queue.dequeue(agent="gemini", role="implementer") is None
+    assert spawned == []
+
+
+def test_compat_mode_header_or_body_athena_does_not_lift_non_athena_pool_hold(tmp_path, monkeypatch):
+    monkeypatch.delenv("AGENT_CREW_PROJECT", raising=False)
+    monkeypatch.setenv("AGENT_CREW_POOL_SIGNAL_PATH", str(tmp_path / "missing"))
+    spawned = []
+
+    async def no_spawn(*cmd, **_kwargs):
+        spawned.append(cmd)
+        raise AssertionError("non-Athena gemini implement with missing signal must not spawn")
+
+    monkeypatch.setattr(server.asyncio, "create_subprocess_exec", no_spawn)
+    app, db = _app(tmp_path, "alpha", identity_required=False)
+    with TestClient(app) as client:
+        resp = client.post("/tasks", headers={"X-Agent-Crew-Project": "athena"}, json={
+            "task_id": "impl-1102-compat", "task_type": "implement", "description": "d",
+            "branch": "agent/1102", "project": "athena",
+            "context": {"risk_tier": 1, "agent_override": "gemini", "project": "athena"}})
+        assert resp.status_code == 201, resp.text
+    queue = TaskQueue(db)
+    assert queue.get_task_status("impl-1102-compat") == "waiting_pool"
+    assert queue.dequeue(agent="gemini", role="implementer") is None
+    assert spawned == []
 
 
 def test_athena_still_refuses_gemini_tester(tmp_path):
