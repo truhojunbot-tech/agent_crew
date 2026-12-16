@@ -29,9 +29,9 @@ def test_http_admission_corpus(q, monkeypatch, raw, large):
                                headers={"X-Agent-Crew-Project": "agent_crew"})
 
         assert post(extra("grant")).status_code == 201
-        conflict = post(task("sibling", pr_number=222))
+        conflict = post(task("sibling", pr_number=222, issue=2222))
         assert conflict.status_code == 201, conflict.text
-        duplicate = post(task("duplicate", pr_number=222))
+        duplicate = post(task("duplicate", pr_number=222, issue=2222))
         assert duplicate.status_code == 409
         assert duplicate.json()["detail"]["error"] == "LINEAGE_SIBLING_ACTIVE"
         refused = post(extra("repeat"))
