@@ -360,12 +360,14 @@ def _coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
 _ENQUEUE_LOCK_ATTEMPTS = 3
 _ENQUEUE_LOCK_RETRY_AFTER = "2"
 
-_DEFAULT_GEMINI_MODEL = "Gemini 3.8 Flash (Medium)"
+_DEFAULT_GEMINI_MODEL = _pool_signal.DEFAULT_GEMINI_MODEL
 
 
-def _resolve_gemini_model() -> str:
-    """Use the explicit provider pin or the current headless Gemini default."""
-    return _pool_signal.gemini_model_pin() or _DEFAULT_GEMINI_MODEL
+def _resolve_gemini_model(ctx: object = None,
+                          agent: object = _pool_signal.GEMINI_POOL) -> str:
+    """Use authorized task escalation > explicit provider pin > headless Gemini default."""
+    resolved = _pool_signal.resolve_gemini_task_model(ctx, agent=agent)
+    return resolved if resolved is not None else _DEFAULT_GEMINI_MODEL
 
 
 def _resolve_codex_model() -> str:
@@ -4020,6 +4022,9 @@ def create_app(
         # task payload and must not lift a non-Athena hold (review-impl-1033b-r0).
         if _pool_signal.is_exempt_project(_server_identity()["project"]):
             return None
+        ctx = task.context if isinstance(task.context, dict) else {}
+        if is_gemini_family(ctx.get("agent_override")):
+            return _pool_signal.GEMINI_POOL
         agent, _wt = _resolve_dispatch_target(
             task, _TYPE_TO_ROLE.get(task.task_type, "implementer"))
         return _pool_signal.round_pool(task.task_type, agent)
@@ -4063,10 +4068,20 @@ def create_app(
 
     _pool_state_dir = os.path.dirname(db_path)
 
-    def _read_pool_signal(pool: str = _pool_signal.CLAUDE_POOL) -> dict:
+    def _read_pool_signal(pool: str = _pool_signal.CLAUDE_POOL, *,
+                          task: Optional[TaskRequest] = None,
+                          agent: Optional[str] = None,
+                          gemini_model: object = _pool_signal.GEMINI_MODEL_UNSET) -> dict:
         """Fresh read per gate decision; the last valid state is per project
         and per pool."""
-        signal = _pool_signal.read_pool_signal(state_dir=_pool_state_dir, pool=pool)
+        if pool == _pool_signal.GEMINI_POOL:
+            if gemini_model is _pool_signal.GEMINI_MODEL_UNSET and task is not None:
+                gemini_model = _pool_signal.resolve_gemini_task_model(
+                    task.context, agent=agent or _pool_signal.GEMINI_POOL)
+            signal = _pool_signal.read_pool_signal(
+                state_dir=_pool_state_dir, pool=pool, gemini_model=gemini_model)
+        else:
+            signal = _pool_signal.read_pool_signal(state_dir=_pool_state_dir, pool=pool)
         signal.setdefault("pool", pool)
         return signal
 
@@ -4080,7 +4095,7 @@ def create_app(
         pool = _pool_of(task)
         if pool is None:
             return False
-        signal = _read_pool_signal(pool)
+        signal = _read_pool_signal(pool, task=task)
         if signal["rule"] == _pool_signal.OPEN:
             return False
         grant = _pool_grant_for(task, pool, signal)
@@ -4115,9 +4130,13 @@ def create_app(
                      "parked": [], "resumed": []}
         for task in q().list_tasks(status="pending"):
             pool = _pool_of(task)
-            if (pool is not None and signals[pool]["rule"] != _pool_signal.OPEN
-                    and _pool_grant_for(task, pool, signals[pool]) is None
-                    and _park_for_pool(task, signals[pool])):
+            if pool is None:
+                continue
+            signal = (_read_pool_signal(pool, task=task)
+                      if pool == _pool_signal.GEMINI_POOL else signals[pool])
+            if (signal["rule"] != _pool_signal.OPEN
+                    and _pool_grant_for(task, pool, signal) is None
+                    and _park_for_pool(task, signal)):
                 out["parked"].append(task.task_id)
         cap_parked = {t.task_id for t in q().waiting_pool_rows_by_park_code(
             _pool_signal.REVIEW_OPEN_CAP_REASON)}
@@ -4129,7 +4148,9 @@ def create_app(
                 continue   # #1037: the review cap owns that park
             pool = (_pool_signal.GEMINI_POOL if task.task_id in gemini_parked
                     else _pool_of(task) or _pool_signal.CLAUDE_POOL)
-            signal, reason = signals[pool], signals[pool]["reason"]
+            signal = (_read_pool_signal(pool, task=task)
+                      if pool == _pool_signal.GEMINI_POOL else signals[pool])
+            reason = signal["reason"]
             if signal["rule"] != _pool_signal.OPEN:
                 # #1047: a grant resumes the row under the hold; the
                 # dispatcher spends the use at the spawn.
@@ -5361,10 +5382,15 @@ def create_app(
             return
         if _refuse_self_review(task, agent):
             return
+        _gemini_model: Optional[str] = (
+            _pool_signal.resolve_gemini_task_model(task.context, agent=agent)
+            if is_gemini_family(agent) else None
+        )
         # Explicit retry/failover targets can differ from the queued binding.
         if (is_gemini_family(agent) and task.task_type in _pool_signal.GATED_TASK_TYPES
                 and not _pool_signal.is_exempt_project(_server_identity()["project"])):
-            pool_sig = _read_pool_signal(_pool_signal.GEMINI_POOL)
+            pool_sig = _read_pool_signal(_pool_signal.GEMINI_POOL,
+                                         gemini_model=_gemini_model)
             if pool_sig["rule"] != _pool_signal.OPEN:
                 _park_for_pool(task, pool_sig)
                 return
@@ -5471,11 +5497,18 @@ def create_app(
                     f"dispatcher: could not read lock-wait for {task.task_id}")
         # #202: resolve the explicit provider model once so attribution and
         # argv cannot drift. An unpinned Claude/Codex model remains unknown.
-        _known_model = _task_model_escalation(_ctx, agent) or (
-            _resolve_gemini_model() if is_gemini_family(agent) else
-            _resolve_claude_model(wt) if agent == "claude" else
-            _resolve_codex_model() if agent == "codex" else ""
-        )
+        # For Gemini, reuse the exact resolved target checked by the share gate
+        # above so gate model == dispatched argv model (#1171 × #1216).
+        if is_gemini_family(agent):
+            _known_model = (
+                _gemini_model if _gemini_model is not None
+                else _resolve_gemini_model()
+            )
+        else:
+            _known_model = _task_model_escalation(_ctx, agent) or (
+                _resolve_claude_model(wt) if agent == "claude" else
+                _resolve_codex_model() if agent == "codex" else ""
+            )
 
         # #202: resolve durable context identity before dispatch. A context
         # is scoped by (project, agent, worktree) — not role — since

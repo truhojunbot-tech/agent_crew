@@ -33,7 +33,8 @@ import time
 from datetime import datetime
 from typing import Optional
 
-from agent_crew.role_mapping import provider_family
+from agent_crew.lineage_human_gate import model_escalation_refusal, task_failure_rca
+from agent_crew.role_mapping import is_gemini_family, provider_family
 
 POOL_SIGNAL_ENV = "AGENT_CREW_POOL_SIGNAL_PATH"
 DEFAULT_POOL_SIGNAL_PATH = "~/alfred/quota/pace_signal.json"
@@ -67,6 +68,8 @@ POOLS = (CLAUDE_POOL, CODEX_POOL)
 GEMINI_POOL = "gemini"
 GEMINI_RESERVE = 0.60
 GEMINI_FETCH_MAX_AGE = 30 * 60
+DEFAULT_GEMINI_MODEL = "Gemini 3.8 Flash (Medium)"
+GEMINI_MODEL_UNSET = object()
 # Match quota-ops pace_alert.agy_signal's routable model IDs.
 _GEMINI_4_ID = re.compile(r"^gemini-4-(argon|carbon|neon|hydrogen)(?:-|$)", re.I)
 GEMINI_HOLD = "gemini_window_share_hold"
@@ -170,6 +173,42 @@ def gemini_model_pin() -> str:
     return os.getenv("AGENT_CREW_GEMINI_MODEL", "").strip()
 
 
+def resolve_gemini_task_model(
+    context: object = None,
+    *,
+    agent: object = GEMINI_POOL,
+) -> Optional[str]:
+    """Resolve the authorized Gemini model target for a task (#1171 × #1216).
+
+    Precedence matches dispatch in ``server.py``:
+      1. Authorized ``context.model_escalation`` for the Gemini family (#1216)
+      2. Crew-wide pin ``AGENT_CREW_GEMINI_MODEL``
+      3. Headless default ``DEFAULT_GEMINI_MODEL``
+
+    Returns ``None`` (fail closed) on malformed context, non-Gemini agent,
+    or invalid/unauthorized/ambiguous ``model_escalation``.
+    """
+    if not is_gemini_family(agent):
+        return None
+    if context is not None:
+        if not isinstance(context, dict):
+            return None
+        if "model_escalation" in context:
+            if model_escalation_refusal(context, task_failure_rca(context)) is not None:
+                return None
+            escalation = context["model_escalation"]
+            gemini_models = {
+                model.strip()
+                for key, model in escalation.items()
+                if is_gemini_family(key) and isinstance(model, str) and model.strip()
+            }
+            if len(gemini_models) > 1:
+                return None
+            if len(gemini_models) == 1:
+                return next(iter(gemini_models))
+    return gemini_model_pin() or DEFAULT_GEMINI_MODEL
+
+
 def _matches_gemini_model(bucket: dict, model: str) -> bool:
     if bucket["family"] != GEMINI_POOL:
         return False
@@ -189,7 +228,8 @@ def _matches_gemini_model(bucket: dict, model: str) -> bool:
     return len(names) < len(ids) and all(_GEMINI_4_ID.match(i) for i in ids)
 
 
-def _gemini_window(data: dict, now: float, path: str) -> dict:
+def _gemini_window(data: dict, now: float, path: str,
+                   model: Optional[str] = None) -> dict:
     generated = _parse_ts(data["generated_at"])
     if generated is None or not -FUTURE_SKEW_SECONDS <= now - generated <= FRESHNESS_SECONDS:
         return _unknown("stale or invalid Gemini signal timestamp", path)
@@ -208,9 +248,12 @@ def _gemini_window(data: dict, now: float, path: str) -> dict:
     group = pools["agy_buckets"]
     if group["state"] != "OK" or not isinstance(group["buckets"], list):
         return _unknown("agy_buckets unavailable", path)
-    model = gemini_model_pin()
-    # The unpinned headless default (3.8 Flash) is outside Quota's Gemini 4 scope.
-    if not model:
+    # Fail closed on absent/ambiguous targets and on the unpinned headless
+    # default (3.8 Flash), which is outside Quota's Gemini 4 scope.
+    if not isinstance(model, str) or not model.strip():
+        return _unknown("no routable Gemini 4 model target", path)
+    model = model.strip()
+    if model == DEFAULT_GEMINI_MODEL:
         return _unknown("no routable Gemini 4 pin", path)
     matches = [b for b in group["buckets"] if _matches_gemini_model(b, model)]
     if len(matches) != 1:
@@ -237,18 +280,21 @@ def _gemini_window(data: dict, now: float, path: str) -> dict:
                for row in group["buckets"]):
         return _unknown("effective Gemini observation outside catalogue", path)
     return {"rule": OPEN if fraction >= GEMINI_RESERVE else HOLD,
-            "reason": f"Gemini remaining_fraction={fraction}, reserve={GEMINI_RESERVE}",
-            "path": path, "generated_at": data.get("generated_at")}
+            "reason": f"Gemini ({model}) remaining_fraction={fraction}, reserve={GEMINI_RESERVE}",
+            "path": path, "generated_at": data.get("generated_at"), "model": model}
 
 
-def _read_file(path: str, now: float, pool: str = CLAUDE_POOL) -> dict:
+def _read_file(path: str, now: float, pool: str = CLAUDE_POOL, *,
+               gemini_model: object = GEMINI_MODEL_UNSET) -> dict:
     """One read of the file for ``pool``. ``rule`` is hold | open | unknown,
     or ``None`` for a fresh, valid legacy file whose rule is null (no change)."""
     try:
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
         if pool == GEMINI_POOL:
-            return _gemini_window(data, now, path)
+            target = (resolve_gemini_task_model()
+                      if gemini_model is GEMINI_MODEL_UNSET else gemini_model)
+            return _gemini_window(data, now, path, target)
         balance = data["balance"]
         numbers = balance["numbers"]
         generated_raw = data["generated_at"]
@@ -338,7 +384,8 @@ def _save_last_valid(state_dir: Optional[str], signal: dict,
 
 
 def read_pool_signal(*, state_dir: Optional[str] = None,
-                     now: Optional[float] = None, pool: str = CLAUDE_POOL) -> dict:
+                     now: Optional[float] = None, pool: str = CLAUDE_POOL,
+                     gemini_model: object = GEMINI_MODEL_UNSET) -> dict:
     """Return ``{"rule": "hold"|"open"|"unknown", "reason", "path", "generated_at"}``
     for ``pool``.
 
@@ -350,7 +397,7 @@ def read_pool_signal(*, state_dir: Optional[str] = None,
     now = time.time() if now is None else now
     # UNKNOWN stays UNKNOWN for every pool: only a fresh, valid legacy file
     # without ``admissions_effective`` leaves Codex ungated (review-impl-1033d-r0).
-    signal = _read_file(path, now, pool)
+    signal = _read_file(path, now, pool, gemini_model=gemini_model)
     if pool == GEMINI_POOL:
         signal["pool"] = pool
         if signal["rule"] != OPEN:

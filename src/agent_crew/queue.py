@@ -3735,7 +3735,8 @@ class TaskQueue:
                                         note=f"enqueue: {gate.outcome.value}")
             if not owner_conflict:
                 self._park_gemini_if_held(conn, task.task_id, task.task_type,
-                                          context.get("agent_override"))
+                                          context.get("agent_override"),
+                                          context=context)
             conn.commit()
         except sqlite3.IntegrityError as e:
             # #273: task_id is the primary key, so a duplicate insert raises
@@ -6473,8 +6474,9 @@ class TaskQueue:
                 return None
 
             context = json.loads(row["context"])
+            agent_override = context.get("agent_override") if isinstance(context, dict) else None
             if self._park_gemini_if_held(conn, row["task_id"], row["task_type"],
-                                         context.get("agent_override"), agent):
+                                         agent_override, agent, context=context):
                 conn.commit()
                 return None
 
@@ -8772,13 +8774,17 @@ class TaskQueue:
         finally:
             conn.close()
 
-    def _park_gemini_if_held(self, conn, task_id, task_type, *agents) -> bool:
+    def _park_gemini_if_held(self, conn, task_id, task_type, *agents,
+                             context: object = None) -> bool:
         """Check inside admission and claim transactions, including HTTP and MCP pulls."""
+        gemini_agents = [a for a in agents if is_gemini_family(a)]
         if (task_type not in pool_signal.GATED_TASK_TYPES
-                or not any(is_gemini_family(a) for a in agents)
+                or not gemini_agents
                 or pool_signal.is_exempt_project(self.queue_project)):
             return False
-        signal = pool_signal.read_pool_signal(pool=pool_signal.GEMINI_POOL)
+        model = pool_signal.resolve_gemini_task_model(context, agent=gemini_agents[0])
+        signal = pool_signal.read_pool_signal(
+            pool=pool_signal.GEMINI_POOL, gemini_model=model)
         if signal["rule"] == pool_signal.OPEN:
             return False
         self._park_pool_hold_on(conn, task_id, time.time(), signal["rule"],
