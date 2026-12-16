@@ -330,7 +330,8 @@ def failure_rca_refusal(value, *, finding=None):
         return "missing_failure_rca"
     if finding is not None and value.get("finding") != finding:
         return "invalid_failure_rca:finding_mismatch"
-    if value.get("category") not in _RCA_CATEGORIES:
+    category = value.get("category")
+    if not isinstance(category, str) or category not in _RCA_CATEGORIES:
         return "invalid_failure_rca:category"
     for key in _RCA_TEXT_FIELDS:
         field = value.get(key)

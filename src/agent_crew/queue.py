@@ -8903,6 +8903,8 @@ class TaskQueue:
             conn.close()
 
     def record_pool_grant_use(self, task_id: str, grant: dict, *,
+                              claimed_context: Optional[dict] = None,
+                              agent: Optional[str] = None, channel: Optional[str] = None,
                               now: Optional[float] = None) -> Optional[int]:
         """Spend one dispatch of ``grant`` on ``task_id`` (#1047): append one
         ``pool_grant_used`` event and return the use number, or ``None`` when
@@ -8912,6 +8914,26 @@ class TaskQueue:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            # Grant selection can race a context patch. Bind the charge to
+            # the same claimed escalation and authority under the cap lock.
+            if claimed_context is not None:
+                from agent_crew.lineage_human_gate import (
+                    LineageHumanGateError, resolve_dispatch_model_escalation, task_failure_rca,
+                )
+                row = conn.execute(
+                    "SELECT context FROM tasks WHERE task_id=? AND status='in_progress'",
+                    (task_id,)).fetchone()
+                if row is None:
+                    conn.rollback()
+                    return None
+                current = _stored_context(row["context"], task_id)
+                _, _, refusal = resolve_dispatch_model_escalation(
+                    current, claimed_context=claimed_context, agent=agent, channel=channel)
+                if refusal:
+                    raise LineageHumanGateError(task_id, refusal)
+                if ("model_escalation" in current
+                        and task_failure_rca(current) != task_failure_rca(claimed_context)):
+                    raise LineageHumanGateError(task_id, "invalid_model_escalation:rca_changed")
             used = int(conn.execute(self._POOL_GRANT_USES_SQL,
                                     (grant["grant_id"],)).fetchone()[0])
             if used >= grant["max_dispatches"]:
