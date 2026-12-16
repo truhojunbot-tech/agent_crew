@@ -5364,9 +5364,9 @@ def create_app(
         # Explicit retry/failover targets can differ from the queued binding.
         if (is_gemini_family(agent) and task.task_type in _pool_signal.GATED_TASK_TYPES
                 and not _pool_signal.is_exempt_project(_server_identity()["project"])):
-            signal = _read_pool_signal(_pool_signal.GEMINI_POOL)
-            if signal["rule"] != _pool_signal.OPEN:
-                _park_for_pool(task, signal)
+            pool_sig = _read_pool_signal(_pool_signal.GEMINI_POOL)
+            if pool_sig["rule"] != _pool_signal.OPEN:
+                _park_for_pool(task, pool_sig)
                 return
         if task.task_type == "test" and agent == _script_tester.SCRIPT_TESTER:
             # #772: before any provider cooldown or spawn — no provider runs here.
