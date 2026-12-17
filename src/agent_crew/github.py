@@ -1,7 +1,9 @@
 """GitHub integration for crew run workflow."""
 
+from datetime import datetime
 import json
 import logging
+import math
 import os
 import re
 import subprocess
@@ -256,6 +258,83 @@ def pr_state(pr_number: int, repo: Optional[str] = None,
     if state in ("MERGED", "CLOSED"):
         return "merged" if state == "MERGED" else "closed"
     return "unknown"
+
+
+def _parse_github_iso_timestamp(value) -> Optional[float]:
+    """Parse an ISO-8601 timezone-aware GitHub timestamp to UTC epoch seconds."""
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    if raw.endswith(("Z", "z")):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return None
+    ts = dt.timestamp()
+    return ts if math.isfinite(ts) and ts > 0 else None
+
+
+def pr_landing_metadata(pr_number: int, repo: Optional[str] = None,
+                        timeout: float = 20.0, cwd: Optional[str] = None) -> dict:
+    """Return ``{"state": ..., "head_sha": ..., "merged_at": ...}`` for a PR (#1092).
+
+    Reads ``repos/{repo}/pulls/{pr_number}`` in one REST call (the same
+    endpoint :func:`pr_head_sha` and :func:`receipt_boundary` use) so merge
+    state, merge timestamp, and source ``head.sha`` come from a single
+    snapshot. ``head_sha`` is the PR branch's source HEAD commit, never the
+    squash/merge commit SHA on the base branch. Fails closed to
+    ``{"state": "unknown", "head_sha": "", "merged_at": None}`` on any error
+    or missing/contradictory payload.
+    """
+    unknown = {"state": "unknown", "head_sha": "", "merged_at": None}
+    if type(pr_number) is not int or pr_number <= 0 or not check_gh_installed():
+        return unknown
+    if not repo:
+        repo = get_repo(cwd=cwd)
+    slug = _repo_slug(repo)
+    if not slug:
+        return unknown
+    try:
+        r = subprocess.run(
+            ["gh", "api", f"repos/{slug}/pulls/{pr_number}"],
+            capture_output=True, text=True, timeout=timeout)
+        if r.returncode != 0:
+            return unknown
+        data = json.loads(r.stdout or "{}")
+    except Exception:
+        return unknown
+    if not isinstance(data, dict):
+        return unknown
+    if data.get("number") is not None and data.get("number") != pr_number:
+        return unknown
+    head = data.get("head")
+    raw_sha = head.get("sha") if isinstance(head, dict) else None
+    head_sha = ""
+    if isinstance(raw_sha, str):
+        candidate = raw_sha.strip().lower()
+        if re.fullmatch(r"[0-9a-f]{40}", candidate):
+            head_sha = candidate
+    raw_state = (data.get("state") or "").upper() if isinstance(data.get("state"), str) else ""
+    merged_flag = data.get("merged")
+    merged_at_raw = data.get("merged_at")
+    merged_at = _parse_github_iso_timestamp(merged_at_raw) if merged_at_raw else None
+    if merged_flag is True or merged_at_raw:
+        if (merged_flag is not True or raw_state not in ("CLOSED", "MERGED")
+                or merged_at is None or not head_sha):
+            return unknown
+        return {"state": "merged", "head_sha": head_sha, "merged_at": merged_at}
+    if merged_flag not in (False, None):
+        return unknown
+    if raw_state == "OPEN":
+        return {"state": "open", "head_sha": head_sha, "merged_at": None}
+    if raw_state == "CLOSED":
+        return {"state": "closed", "head_sha": head_sha, "merged_at": None}
+    return unknown
 
 
 COORDINATOR_HOLD_LABEL = "crew:hold"
