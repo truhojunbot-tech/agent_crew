@@ -1,4 +1,4 @@
-"""#1281 (owner 19578, Refs #924): gemini-family may review on agent_crew/alfred/athena.
+"""#1281 (owner 19578, Refs #924): gemini-family may review on every live crew.
 
 The widening is for the review role only (alongside #1171 for implement),
 judged against the server's / queue's own project and the stored task's own
@@ -33,9 +33,27 @@ from agent_crew.role_mapping import (
 
 pytestmark = pytest.mark.gemini_policy
 
-ALLOWED_REVIEW = ["agent_crew", "athena", "alfred"]
-WIDENED_NON_ATHENA = ["agent_crew", "alfred"]
-OUTSIDE = ["alpha_engine", "quota-ops"]
+EXPECTED_REVIEW_PROJECTS = frozenset({
+    "agent_council",
+    "agent_crew",
+    "ai-general-research",
+    "alfred",
+    "alpha_engine",
+    "apify-forge",
+    "athena",
+    "btc-quant-engine",
+    "claude_autonomous_trader",
+    "context-forge-core",
+    "digital-seller",
+    "estate-intel",
+    "halla",
+    "quota-core",
+    "quota-ops",
+    "smart-money-alpha",
+})
+ALLOWED_REVIEW = sorted(EXPECTED_REVIEW_PROJECTS)
+WIDENED_NON_ATHENA = [p for p in ALLOWED_REVIEW if p != "athena"]
+OUTSIDE = ["unlisted_crew", "demo"]
 ROLES = {"implementer": "codex", "reviewer": "claude", "tester": "script"}
 SHA = "a" * 40
 
@@ -108,10 +126,12 @@ def _post(client, project, task_id, task_type, context):
 
 def test_allowlists_are_pinned_module_constants():
     assert GEMINI_ALLOWED_PROJECTS == frozenset({"athena"})
-    assert GEMINI_IMPLEMENT_PROJECTS == frozenset({"athena", "agent_crew", "alfred"})
-    assert GEMINI_REVIEW_PROJECTS == frozenset({"athena", "agent_crew", "alfred"})
+    assert GEMINI_IMPLEMENT_PROJECTS == frozenset({"*"})
+    assert GEMINI_REVIEW_PROJECTS == EXPECTED_REVIEW_PROJECTS
+    assert {"alpha_engine", "quota-ops"}.issubset(GEMINI_REVIEW_PROJECTS)
 
     source = Path(role_mapping.__file__).read_text(encoding="utf-8")
+    assert "19578" in source and "12-17 10:18Z" in source and "12-19 09:37Z" in source
     tree = ast.parse(source)
     found = {}
     for node in tree.body:
@@ -125,8 +145,8 @@ def test_allowlists_are_pinned_module_constants():
                         {"frozenset": frozenset},
                     )
     assert found["GEMINI_ALLOWED_PROJECTS"] == frozenset({"athena"})
-    assert found["GEMINI_IMPLEMENT_PROJECTS"] == frozenset({"athena", "agent_crew", "alfred"})
-    assert found["GEMINI_REVIEW_PROJECTS"] == frozenset({"athena", "agent_crew", "alfred"})
+    assert found["GEMINI_IMPLEMENT_PROJECTS"] == frozenset({"*"})
+    assert found["GEMINI_REVIEW_PROJECTS"] == EXPECTED_REVIEW_PROJECTS
     func = next(n for n in tree.body
                 if isinstance(n, ast.FunctionDef) and n.name == "gemini_allowed_for_project")
     body = ast.get_source_segment(source, func) or ""
@@ -140,7 +160,7 @@ def test_env_does_not_widen_gemini_review_projects(monkeypatch):
         "AGENT_CREW_GEMINI_IMPLEMENT_PROJECTS",
         "GEMINI_REVIEW_PROJECTS",
     ):
-        monkeypatch.setenv(var, "alpha_engine,quota-ops")
+        monkeypatch.setenv(var, ",".join(OUTSIDE))
     for project in OUTSIDE:
         assert not gemini_allowed_for_project(project, task_type="review")
         detail = gemini_athena_only_refusal(project, "gemini", task_type="review")
@@ -148,6 +168,8 @@ def test_env_does_not_widen_gemini_review_projects(monkeypatch):
         assert str(sorted(GEMINI_REVIEW_PROJECTS)) in detail
     assert not gemini_allowed_for_project("agent_crew", task_type="test")
     assert gemini_athena_only_refusal("agent_crew", "gemini", task_type="test")
+    assert not gemini_allowed_for_project("alpha_engine", task_type="test")
+    assert gemini_athena_only_refusal("alpha_engine", "gemini", task_type="test")
 
 
 # --- 2. Role x project allowlist boundary ------------------------------------
@@ -174,7 +196,7 @@ def test_http_admits_gemini_review_on_three_projects(tmp_path, project):
     assert TaskQueue(db).get_task("rev-1281") is not None
 
 
-@pytest.mark.parametrize("project", [*OUTSIDE, "demo", "", None, "agent_crew-dev"])
+@pytest.mark.parametrize("project", [*OUTSIDE, "alpha", "", None, "agent_crew-dev"])
 def test_gemini_refused_for_review_outside_three_projects_naming_allowlist(project):
     assert not gemini_allowed_for_project(project, task_type="review")
     detail = gemini_athena_only_refusal(project, "gemini", task_type="review")
@@ -242,16 +264,29 @@ def test_queue_and_role_configs_keep_other_roles_refused(tmp_path, project, task
     assert exc_panel.value.reason == GEMINI_ATHENA_ONLY
 
 
-def test_implement_still_follows_gemini_implement_projects():
-    for project in GEMINI_IMPLEMENT_PROJECTS:
+def test_implement_still_follows_gemini_implement_projects(monkeypatch):
+    # #1171/#1254/#1264: GEMINI_IMPLEMENT_PROJECTS is frozenset({"*"}) on main
+    # (every named crew may implement; unnamed projects stay refused).
+    for project in ("athena", "agent_crew", "alfred", "alpha_engine", "quota-ops"):
         assert gemini_allowed_for_project(project, task_type="implement")
         assert role_policy_refusal("implementer", "gemini", project) is None
-    for project in OUTSIDE:
-        assert not gemini_allowed_for_project(project, task_type="implement")
-        assert role_policy_refusal("implementer", "gemini", project)
-        detail = gemini_athena_only_refusal(project, "gemini", task_type="implement")
-        assert detail and "implement on" in detail
-        assert str(sorted(GEMINI_IMPLEMENT_PROJECTS)) in detail
+        assert role_policy_refusal("tester", "gemini", project)
+    for unnamed in ("", "   ", None):
+        assert not gemini_allowed_for_project(unnamed, task_type="implement")
+        assert role_policy_refusal("implementer", "gemini", unnamed)
+        detail = gemini_athena_only_refusal(unnamed, "gemini", task_type="implement")
+        assert detail and "need a named project to implement" in detail
+
+    # GEMINI_REVIEW_PROJECTS never grants implement or tester rights outside
+    # GEMINI_IMPLEMENT_PROJECTS: narrowing GEMINI_IMPLEMENT_PROJECTS immediately
+    # refuses implement on alpha_engine even though alpha_engine is in
+    # GEMINI_REVIEW_PROJECTS.
+    monkeypatch.setattr(role_mapping, "GEMINI_IMPLEMENT_PROJECTS", frozenset({"athena"}))
+    assert not gemini_allowed_for_project("alpha_engine", task_type="implement")
+    assert role_policy_refusal("implementer", "gemini", "alpha_engine")
+    assert gemini_athena_only_refusal("alpha_engine", "gemini", task_type="implement")
+    assert role_policy_refusal("tester", "gemini", "alpha_engine")
+    assert gemini_allowed_for_project("alpha_engine", task_type="review")
 
 
 @pytest.mark.parametrize("project", WIDENED_NON_ATHENA)
@@ -269,7 +304,7 @@ def test_review_context_cannot_smuggle_other_gemini_runs(tmp_path, project, key,
 
 
 def test_context_spoofing_does_not_widen_review_or_test(tmp_path):
-    outside_q = _queue(tmp_path, "alpha_engine")
+    outside_q = _queue(tmp_path, "unlisted_crew")
     with pytest.raises(RoleResolutionError) as exc:
         outside_q.enqueue(_task("rev-spoof", "review", agent_override="gemini",
                                 project="agent_crew"))
@@ -311,6 +346,28 @@ def test_gemini_on_agent_crew_claims_only_bound_reviews_not_unbound_or_test(tmp_
 
 
 # --- 3. Independent review binding & end-to-end dispatch on agent_crew -------
+
+@pytest.mark.parametrize("project", ALLOWED_REVIEW)
+def test_claude_head_with_gemini_override_binds_on_every_listed_project(
+    tmp_path, monkeypatch, project
+):
+    """#1281 (owner 19578): Gemini review of a Claude head binds to gemini on
+    every listed live crew project (including alpha_engine and quota-ops)."""
+    monkeypatch.delenv("AGENT_CREW_CLOUD_ENABLED", raising=False)
+    app, db = _app(tmp_path, project, roles=ROLES,
+                   worktree_agents=("claude", "codex", "gemini"))
+    queue = TaskQueue(db)
+    task_id = f"rev-1281-{project}"
+    queue.enqueue(_task(task_id, "review", implementer_agent="claude",
+                        agent_override="gemini"))
+    with TestClient(app):
+        outcome = app.state.bind_independent_reviews()
+    assert outcome == {"bound": [task_id], "blocked": []}
+    ctx = queue.get_task_context(task_id)
+    assert ctx["agent_override"] == "gemini"
+    assert ctx["independent_review_binding"]["provider"] == "gemini"
+    assert ctx["independent_review_binding"]["replaced"] is None
+
 
 def test_agent_crew_claude_head_with_gemini_override_binds_to_gemini_not_codex(
     tmp_path, monkeypatch
@@ -388,19 +445,19 @@ def test_agent_crew_claude_head_with_gemini_override_blocks_without_worktree(
 def test_outside_project_never_treats_gemini_as_independent_review_provider(
     tmp_path, monkeypatch
 ):
-    """Even when state.json has a gemini worktree on alpha_engine, gemini is
-    NOT dispatchable for review outside GEMINI_REVIEW_PROJECTS."""
+    """Even when state.json has a gemini worktree on an unlisted project,
+    gemini is NOT dispatchable for review outside GEMINI_REVIEW_PROJECTS."""
     monkeypatch.delenv("AGENT_CREW_CLOUD_ENABLED", raising=False)
     roles = {"implementer": "claude", "reviewer": "claude", "tester": "script"}
-    app, db = _app(tmp_path, "alpha_engine", roles=roles,
+    app, db = _app(tmp_path, "unlisted_crew", roles=roles,
                    worktree_agents=("claude", "gemini"))
     queue = TaskQueue(db)
-    queue.enqueue(_task("rev-alpha-claude", "review", implementer_agent="claude"))
+    queue.enqueue(_task("rev-unlisted-claude", "review", implementer_agent="claude"))
     with TestClient(app):
         outcome = app.state.bind_independent_reviews()
-    assert outcome == {"bound": [], "blocked": ["rev-alpha-claude"]}
-    assert queue.get_task_status("rev-alpha-claude") == "blocked"
-    assert queue.get_result("rev-alpha-claude").error_info["reason"] == INDEPENDENT_REVIEW_UNAVAILABLE
+    assert outcome == {"bound": [], "blocked": ["rev-unlisted-claude"]}
+    assert queue.get_task_status("rev-unlisted-claude") == "blocked"
+    assert queue.get_result("rev-unlisted-claude").error_info["reason"] == INDEPENDENT_REVIEW_UNAVAILABLE
 
 
 def test_agent_crew_gemini_review_dispatches_end_to_end_to_gemini(tmp_path, monkeypatch):
