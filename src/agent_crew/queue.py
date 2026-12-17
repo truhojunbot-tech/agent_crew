@@ -6993,6 +6993,10 @@ class TaskQueue:
                     outcome = "failed"
                 else:
                     outcome = "not_run"
+            elif (isinstance(result.error_info, dict)
+                  and result.error_info.get("provider_launched") is False
+                  and result.error_info.get("not_run") is True):
+                outcome = "not_run"
             elif result.status == "failed" and isinstance(result.error_info, dict):
                 reason = result.error_info.get("reason")
                 if reason:

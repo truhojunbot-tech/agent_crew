@@ -547,6 +547,30 @@ def declared_supersession_roots(parsed, description, context):
     return found
 
 
+def _unlaunched_argv_refused_tasks(conn, task_ids=None) -> set[str]:
+    """Tasks refused pre-spawn for prompt_too_large_for_argv never ran (#1282)."""
+    if task_ids is not None:
+        ids = list(task_ids)
+        if not ids:
+            return set()
+        rows = conn.execute(
+            "SELECT task_id FROM tasks "
+            "WHERE task_id IN (SELECT value FROM json_each(?)) "
+            "AND status='failed' AND json_valid(error_info) "
+            "AND json_extract(error_info, '$.reason')='prompt_too_large_for_argv' "
+            "AND json_extract(error_info, '$.provider_launched')=0",
+            (json.dumps(ids),),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT task_id FROM tasks "
+            "WHERE status='failed' AND json_valid(error_info) "
+            "AND json_extract(error_info, '$.reason')='prompt_too_large_for_argv' "
+            "AND json_extract(error_info, '$.provider_launched')=0"
+        ).fetchall()
+    return {row["task_id"] for row in rows}
+
+
 def superseded_cap_history(conn, parsed, by_id, roots, *, pr_numbers=()):
     """Cap history of the lineages under ``roots`` (#1216): ``(history, members)``.
 
@@ -565,6 +589,9 @@ def superseded_cap_history(conn, parsed, by_id, roots, *, pr_numbers=()):
         root = _parsed_root(by_id, row["task_id"])
         if root in roots:
             members.setdefault(root, []).append((row, ctx))
+    unlaunched_refused = _unlaunched_argv_refused_tasks(
+        conn, [r["task_id"] for rows in members.values() for r, _ in rows],
+    )
     fix_rounds = 0
     extra_rounds = 0
     corrective_rounds = 0
@@ -577,7 +604,7 @@ def superseded_cap_history(conn, parsed, by_id, roots, *, pr_numbers=()):
             used = ctx.get("fix_round", 0)
             if type(used) is not int or used < 0:
                 raise LineageHumanGateError(row["task_id"], "UNKNOWN_LINEAGE:fix_round")
-            if row["task_id"] in released_tasks:
+            if row["task_id"] in released_tasks or row["task_id"] in unlaunched_refused:
                 continue
             if used > local:
                 local = used
@@ -637,9 +664,13 @@ def _lineage_admissions(conn, roots):
         if fields.get("replacement_kind") == "void_predispatch"
         and fields.get("replaces_admission_event_id") is not None
     }
+    unlaunched_refused = _unlaunched_argv_refused_tasks(
+        conn, [fields.get("admitted_task_id") for _, fields in parsed_rows],
+    )
     return [
         fields for event_id, fields in parsed_rows
         if event_id not in released and event_id not in void_replaced_ids
+        and fields.get("admitted_task_id") not in unlaunched_refused
     ]
 
 
@@ -2508,7 +2539,9 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         decision_id = f"D-17983-DR-{digest}"
 
     released = released_admissions(conn)
-    released_tasks = {fields["admitted_task_id"] for fields in released.values()}
+    unlaunched_refused = _unlaunched_argv_refused_tasks(conn)
+    released_tasks = ({fields["admitted_task_id"] for fields in released.values()}
+                      | unlaunched_refused)
     all_admitted_events = [
         (event["event_id"], event["task_id"], json.loads(event["fields"]))
         for event in conn.execute(
@@ -2572,7 +2605,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     for ev_id, ev_task_id, fields in all_admitted_events:
         if ev_task_id in selected_ids:
             survivor = fields.get("admitted_task_id")
-            if ev_id in released:
+            if ev_id in released or survivor in unlaunched_refused:
                 if fields.get("review_task_id") == review_id:
                     if _finding_id(fields.get("finding")) != finding:
                         return deny("released_admission_finding_mismatch")
