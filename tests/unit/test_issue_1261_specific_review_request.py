@@ -1666,8 +1666,8 @@ def test_combined_envelope_before_freeze_and_lost_response(queue, pr_env, combin
     assert body.split("\n")[-4] == cr.reply_header("current", SHA, request["rid"])
 
 
-def _dispatch_and_read_back(queue):
-    gh = FakeGh()
+def _dispatch_and_read_back(queue, gh=None):
+    gh = gh or FakeGh()
     assert _dispatch(queue, gh, now=1100).action == "dispatched"
     _, request, binding = queue.review_request_state("current", SHA)
     assert binding and cr._valid_request(request)
@@ -1755,3 +1755,161 @@ def test_dispatch_provenance_time(queue, pr_env, notices, monkeypatch, ts, ident
     else:
         assert f"{label}: (invalid)" in body and "!= reviewer family" not in body
         assert f"{identity if identity == 'producer' else 'reviewer'} family UNKNOWN" in body
+
+
+# ---------------------------------------------------------------------------
+# #1261 supersede of #1263 (ChatGPT c7785583182): historical rows are identified
+# but not trusted. A quarantined or unreadable root / predecessor / contributor
+# row, or a historical clock of the wrong type, degrades to the existing
+# incomplete-coverage path instead of aborting the request.
+# ---------------------------------------------------------------------------
+
+def _quarantine(db_path: str, task_id: str, findings: str = "[42]") -> None:
+    """Store a legacy findings value, then run the real legacy migrations on it."""
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("UPDATE tasks SET findings=? WHERE task_id=?", (findings, task_id))
+        conn.execute("DELETE FROM task_metadata_migrations WHERE name IN "
+                     "('legacy_dict_findings_v1', 'legacy_task_rows_v1')")
+        TaskQueue._migrate_legacy_findings(conn)
+        TaskQueue._migrate_legacy_task_rows(conn)
+        conn.commit()
+        assert conn.execute("SELECT quarantine_field FROM tasks WHERE task_id=?",
+                            (task_id,)).fetchone()[0] == "findings"
+
+
+def _no_sibling_adoption(queue, gh):
+    """A reply tagged with the quarantined row is never adopted for ``current``."""
+    gh.reply(REPO, PR, _reply(task_id="prior", sha=SHA))
+    outcome, = [o for o in cr.reconcile_chatgpt_reviews(queue, gh=gh, now=1300)
+                if o.task_id == "current"]
+    assert outcome.action == "still_waiting"
+    assert queue.get_task("current").status == "in_progress"
+    assert not [e for e in queue.get_exec_state("current")["events"]
+                if e["event"] == cr.SIBLING_ADOPTED_EVENT]
+
+
+def test_quarantined_root_is_identified_not_trusted(queue, pr_env, notices):
+    _current_pair(queue, description="Retry only")
+    queue.enqueue(TaskRequest(task_id="original", task_type="implement", description="Require X",
+                              branch="agent/current", project="agent_crew", context={"repo": REPO}))
+    queue.patch_context("original", {"acceptance_verbatim": "Required root clause"})
+    queue.patch_context("source", {"retry_of": "original"})
+    _quarantine(queue._db_path, "original")
+    gh = FakeGh()
+    request = _dispatch_and_read_back(queue, gh)
+    body = request["body"]
+    assert not request["semantic_scope"]["root_known"]
+    history = _section(body, "## PRIOR FINDINGS", "## CHECK LIST")
+    assert "incomplete coverage / UNKNOWN (diagnostic only): original" in history
+    assert "quarantined findings" in history
+    assert "Require X" not in body and "Required root clause" not in body
+    assert "Retry only" not in body
+    assert "## Root acceptance (lineage root unknown)" in body
+    assert "reconcile" in body and "before PASS" in body
+    assert "- task: source |" in body
+    _no_sibling_adoption(queue, gh)
+    assert not [n for n in notices if "intent_failed" in n[1]]
+
+
+def test_same_root_prior_rc_with_quarantined_findings(queue, pr_env, notices):
+    _current_pair(queue)
+    queue.enqueue(TaskRequest(task_id="prior", task_type="review", description="Prior review",
+                              branch="agent/current", project="agent_crew",
+                              context={"repo": REPO, "pr_number": PR, "reviewed_sha": SHA0,
+                                       "prev_task_id": "source"}))
+    queue.submit_result("prior", TaskResult(task_id="prior", status="completed", summary="RC",
+                                            verdict="request_changes", findings=["Quarantined text"]))
+    queue.patch_context("prior", {"chatgpt_reply_comment_id": 76543})
+    _quarantine(queue._db_path, "prior", '["Quarantined text", 42]')
+    gh = FakeGh()
+    assert _dispatch(queue, gh, now=1100).action == "dispatched"
+    _, request, binding = queue.review_request_state("current", SHA)
+    assert binding and cr._valid_request(request) and request["body"] == gh.posted[0][2]
+    queue.requeue("current", reason="recover")
+    assert _dispatch(queue, gh, now=1200).action == "request_adopted"
+    assert len(gh.posted) == 1 and queue.review_request_state("current", SHA)[1] == request
+    body = request["body"]
+    history = _section(body, "## PRIOR FINDINGS", "## CHECK LIST")
+    assert "incomplete coverage / UNKNOWN (diagnostic only): prior | comment=76543" in history
+    assert "Quarantined text" not in body and "42" not in history.split("prior | comment")[0]
+    assert not request["semantic_scope"]["root_known"]
+    assert "## Root acceptance (lineage root source)\nSpec" in body
+    _no_sibling_adoption(queue, gh)
+
+
+@pytest.mark.parametrize("bad", ["invalid", b"\x00"])
+@pytest.mark.parametrize("column", ["result_posted_at", "created_at"])
+def test_mixed_type_history_clocks_order_and_seal(queue, pr_env, bad, column):
+    _current_pair(queue)
+    for name, sha, finding, at in (("early", SHA0, "Early finding", 1000.0),
+                                   ("odd", SHA1, "Odd finding", 2000.0),
+                                   ("late", SHA2, "Late finding", 3000.0)):
+        queue.enqueue(TaskRequest(task_id=name, task_type="review", description="Prior",
+                                  branch="agent/current", project="agent_crew",
+                                  context={"repo": REPO, "pr_number": PR, "reviewed_sha": sha,
+                                           "prev_task_id": "source"}))
+        queue.submit_result(name, TaskResult(task_id=name, status="completed", summary="RC",
+                                             verdict="request_changes", findings=[finding]))
+        _set_task_exec_cols(queue._db_path, name, result_posted_at=at, created_at=at)
+    with sqlite3.connect(queue._db_path) as conn:
+        conn.execute(f"UPDATE tasks SET {column}=? WHERE task_id='odd'", (bad,))
+        if column == "created_at":
+            conn.execute("UPDATE tasks SET result_posted_at=? WHERE task_id='odd'", (bad,))
+        assert conn.execute(f"SELECT typeof({column}) FROM tasks WHERE task_id='odd'"
+                            ).fetchone()[0] == ("text" if bad == "invalid" else "blob")
+    request = _dispatch_and_read_back(queue)
+    history = _section(request["body"], "## PRIOR FINDINGS", "## CHECK LIST")
+    for finding in ("Early finding", "Odd finding", "Late finding"):
+        assert finding in history
+    order = ["Early finding", "Odd finding", "Late finding"]
+    if column == "created_at":  # no valid clock at all: after every dated row
+        order = ["Early finding", "Late finding", "Odd finding"]
+    assert [history.index(f) for f in order] == sorted(history.index(f) for f in order)
+    lines = history.splitlines()
+    assert "order UNKNOWN" in next(line for line in lines if "Odd finding" in line)
+    assert not [line for line in lines if "order UNKNOWN" in line and "Odd finding" not in line]
+
+
+def test_prior_approval_with_invalid_created_at(queue, pr_env):
+    _current_pair(queue)
+    queue.enqueue(TaskRequest(task_id="approval", task_type="review", description="Prior",
+                              branch="agent/current", project="agent_crew",
+                              context={"repo": REPO, "pr_number": PR, "reviewed_sha": SHA0,
+                                       "prev_task_id": "source"}))
+    queue.submit_result("approval", TaskResult(task_id="approval", status="completed",
+                                               summary="ok", verdict="approve", findings=[]))
+    _set_task_exec_cols(queue._db_path, "approval", created_at="invalid", result_posted_at="invalid")
+    request = _dispatch_and_read_back(queue)
+    assert "## Root acceptance (lineage root source)\nSpec" in request["body"]
+
+
+def test_sort_keys_are_typed_and_deterministic():
+    rows = [{"task_id": t, "created_at": c} for t, c in
+            (("c", "invalid"), ("b", 5.0), ("a", None), ("d", b"x"), ("e", 1), ("f", float("nan")))]
+    assert [r["task_id"] for r in sorted(rows, key=cr._row_order_key)] == ["a", "e", "b", "c", "d", "f"]
+
+
+def test_quarantined_predecessor_is_not_replaced_by_an_older_row(queue, pr_env):
+    """An unreadable nearest correction ends the walk: no older implement is
+    promoted to 'This correction' and no older review supplies the diff base."""
+    queue.enqueue(TaskRequest(task_id="root", task_type="implement", description="Root spec",
+                              branch="agent/current", project="agent_crew", context={"repo": REPO}))
+    queue.submit_result("root", TaskResult(task_id="root", status="completed", summary="initial"))
+    queue.enqueue(TaskRequest(task_id="r0", task_type="review", description="r0",
+                              branch="agent/current", project="agent_crew",
+                              context=dict(repo=REPO, prev_task_id="root", reviewed_sha=SHA0, pr_number=PR)))
+    queue.submit_result("r0", TaskResult(task_id="r0", status="completed", summary="RC",
+                                         verdict="request_changes", findings=["Old finding"]))
+    _current_pair(queue, "Fix round")
+    queue.patch_context("source", {"prev_task_id": "r0"})
+    _quarantine(queue._db_path, "source", "[42]")
+    request = _dispatch_and_read_back(queue)
+    body = request["body"]
+    history = _section(body, "## PRIOR FINDINGS", "## CHECK LIST")
+    assert "incomplete coverage / UNKNOWN (diagnostic only): source | quarantined findings" in history
+    assert "## This correction" not in body and "Fix round" not in body
+    assert "## Root acceptance (lineage root root)\nRoot spec" in body
+    assert "Old finding" in history
+    assert "RT1: current evidence" not in body
+    assert not request["semantic_scope"]["root_known"]

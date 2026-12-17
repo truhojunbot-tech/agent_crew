@@ -514,3 +514,27 @@ def test_concurrent_consumers_serialize_at_result_commit(queue, gh, notices, car
               if e["event"] == chatgpt.REVIEW_REPLY_ACCEPTED_EVENT]
     assert [e["reply_comment_id"] for e in events] == [comment]
     assert len(_adopted_events(queue, R1) + _adopted_events(queue, R2)) == 1
+
+
+@pytest.mark.parametrize("case", ["quarantined", "text_clock", "blob_clock"])
+def test_untrusted_sibling_row_after_freeze_adopts_nothing(queue, gh, notices, carrier, case):
+    """#1261 c7785583182: a sibling that became unreadable (legacy migration) or whose
+    result clock is not a number after r1 froze its request is never adopted from,
+    and reconciling it does not raise."""
+    import sqlite3
+    from tests.unit.test_issue_1261_specific_review_request import _quarantine
+
+    posted_at = _close_r0_request_changes(queue, gh, carrier)
+    gh.reply(*_thread(carrier), _reply(task_id=R0, verdict="VERDICT: approve", text="ok"),
+             created_at=posted_at + 100)
+    _open_r1(queue, gh, now=posted_at + 200)
+    if case == "quarantined":
+        _quarantine(queue._db_path, R0, "[42]")
+    else:
+        with sqlite3.connect(queue._db_path) as conn:
+            conn.execute("UPDATE tasks SET result_posted_at=? WHERE task_id=?",
+                         ("invalid" if case == "text_clock" else b"\x00", R0))
+    outcomes, submitted = _reconcile_r1(queue, gh, now=posted_at + 300)
+    assert [o.action for o in outcomes] == ["still_waiting"]
+    assert submitted == [] and _adopted_events(queue) == []
+    assert queue.get_task(R1).status == "in_progress"

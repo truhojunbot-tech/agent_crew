@@ -663,14 +663,60 @@ class _Lineage:
     prev_reviewed_sha: str = ""
 
 
+def _historical_task(row) -> tuple[Optional[TaskRequest], str]:
+    """Identify a historical row without trusting it (#1261, c7785583182).
+
+    A quarantined or otherwise unreadable root, predecessor or contributor is
+    returned as ``(None, reason)``: callers keep its task id and comment id
+    and send it down the incomplete-coverage path. Its findings, scope and
+    description are never read. The live task keeps the strict read."""
+    field = row["quarantine_field"] if "quarantine_field" in row.keys() else None
+    if field:
+        return None, f"quarantined {field}"
+    try:
+        return TaskQueue._task_from_row(row), ""
+    except (TypeError, ValueError):  # MalformedStoredRow is a ValueError
+        return None, "unreadable stored row"
+
+
+def _clock(value: object) -> Optional[float]:
+    """A stored clock usable for ordering, else None. Text is never coerced."""
+    if type(value) in (int, float) and math.isfinite(value):
+        return float(value)
+    return None
+
+
+def _row_order_key(row) -> tuple:
+    """Typed, deterministic order for historical rows. A row whose
+    ``created_at`` is not a number sorts after every dated row, by task id;
+    no timestamp is invented for it."""
+    created = row["created_at"]
+    if created is None:
+        return (0, 0.0, row["task_id"])
+    clock = _clock(created)
+    return (0, clock, row["task_id"]) if clock is not None else (1, 0.0, row["task_id"])
+
+
+def _review_order(row) -> tuple[tuple, bool]:
+    """Sort key for a prior review and whether its stored clocks are uncertain."""
+    posted, created = row["result_posted_at"], row["created_at"]
+    uncertain = any(v is not None and _clock(v) is None for v in (posted, created))
+    primary = _clock(posted) or _clock(created)
+    if primary is None and uncertain:
+        return (1, 0.0, 0.0, row["task_id"]), True
+    return (0, primary or 0.0, _clock(created) or 0.0, row["task_id"]), uncertain
+
+
 def _lineage(task: TaskRequest, evidence, rows) -> _Lineage:
     """Only the canonical root supplies the spec. Follow the predecessor
-    chain separately for the latest correction and its previous review."""
+    chain separately for the latest correction and its previous review.
+    An unreadable root supplies nothing; an unreadable predecessor ends the
+    walk, so no older row is promoted in its place."""
     if not evidence:
         return _Lineage()
     by_id = {row["task_id"]: row for row in rows}
     root_row = by_id.get(evidence["root"])
-    root = TaskQueue._task_from_row(root_row) if root_row is not None else None
+    root = _historical_task(root_row)[0] if root_row is not None else None
     nearest = None
     current = task.task_id
     while current in evidence["edges"]:
@@ -678,7 +724,9 @@ def _lineage(task: TaskRequest, evidence, rows) -> _Lineage:
         current = edge.get("prev_task_id") or edge.get("retry_of")
         if current not in by_id:
             break
-        parent = TaskQueue._task_from_row(by_id[current])
+        parent = _historical_task(by_id[current])[0]
+        if parent is None:
+            break
         if parent.task_type == "implement" and nearest is None:
             nearest = parent
         elif parent.task_type == "review" and nearest is not None:
@@ -1097,7 +1145,7 @@ def _lineage_member_rows(conn, live: TaskRequest, parsed, evidence) -> list:
         f"SELECT * FROM tasks WHERE project=? AND task_id IN ({placeholders})",
         (live.project, *sorted(discovered)),
     ).fetchall()
-    return sorted(rows, key=lambda r: (r["created_at"] or 0.0, r["task_id"]))
+    return sorted(rows, key=_row_order_key)
 
 
 def _provenance_section_bytes(lines: list[str]) -> int:
@@ -1685,12 +1733,9 @@ def _build_prior_findings_lines(conn, live: TaskRequest, lineage_rows: list, sou
         and row["task_type"] == "review"
         and row["verdict"]
     ]
-    review_rows.sort(
-        key=lambda r: (r["result_posted_at"] or r["created_at"] or 0.0,
-                       r["created_at"] or 0.0, r["task_id"])
-    )
+    ordered = sorted((_review_order(row) + (row,) for row in review_rows), key=lambda o: o[0])
     items: list[str] = []
-    for row in review_rows:
+    for _, uncertain, row in ordered:
         raw_col = row["findings"]
         if not raw_col:
             continue
@@ -1710,12 +1755,13 @@ def _build_prior_findings_lines(conn, live: TaskRequest, lineage_rows: list, sou
         cid_str = _resolve_review_comment_id(conn, row, ctx)
 
         sources.append(f"{row['task_id']}.findings (all {len(raw_findings)}, comment={cid_str})")
+        order = " | order UNKNOWN: invalid stored clock" if uncertain else ""
         for entry in raw_findings:
             flattened = _flatten_finding_entry(entry)
             if not flattened:
                 continue
             items.append(
-                f"- [{row['task_id']} | comment={cid_str}] {flattened} "
+                f"- [{row['task_id']} | comment={cid_str}{order}] {flattened} "
                 f"-> answer: [closed / still open / regressed]"
             )
     return items
@@ -1774,10 +1820,19 @@ def _request_body(queue, task, task_repo, pr_number, sha, pull, files, thread, p
                 pending.update(parents.get(node, set()) - candidates)
             diagnostics.append("candidate tasks: " + ", ".join(sorted(candidates)))
         for row in lineage_rows:
+            historical, unreadable = _historical_task(row)
+            if historical is None:
+                # Identified, not trusted: keep the safe refs, withhold the rest.
+                ref = row["task_id"]
+                if row["task_type"] == "review":
+                    ref += " | comment=" + _resolve_review_comment_id(
+                        conn, row, _safe_json_dict(row["context"]))
+                diagnostics.append(f"{ref} | {unreadable}; contents not used")
+                continue
             if not (row["verdict"] or
                     _producer_commit(_safe_json_dict(row["context"])).lower() == sha.lower()):
                 continue
-            member = evidence and _lineage_evidence(conn, TaskQueue._task_from_row(row), parsed)
+            member = evidence and _lineage_evidence(conn, historical, parsed)
             if member:
                 if member["root"] == evidence["root"]:
                     validated.add(row["task_id"])
@@ -1828,7 +1883,8 @@ def _request_body(queue, task, task_repo, pr_number, sha, pull, files, thread, p
         rid=_SLOT, project=task.project or "", task_id=task.task_id, pr_number=pr_number,
         pr_url=pull.get("html_url") or f"https://github.com/{task_repo}/pull/{pr_number}",
         head_sha=sha, base_sha=base, issue_link=issue,
-        acceptance=acceptance or ("UNKNOWN (unverified lineage)" if not evidence else ""),
+        acceptance=acceptance or ("UNKNOWN (unverified lineage)"
+                                  if not evidence or lineage.root is None else ""),
         root_task_id=lineage.root.task_id if lineage.root else "", correction=correction,
         coordinator_scope=coordinator, files=files,
         suite_counts=suite_count_lines(pull.get("body") or ""),
@@ -2718,10 +2774,14 @@ def _adoptable_sibling_reply(conn, task, read):
         if (row["status"] not in TERMINAL_TASK_STATUSES
                 or gate._parsed_root(by_id, name) != evidence["root"]):
             continue
-        sibling = TaskQueue._task_from_row(row)
+        sibling = _historical_task(row)[0]
+        if sibling is None:
+            return None, ""  # its verdict may stand: adopt nothing
         if _pinned(sibling) != (pr, sha):
             continue
-        posted = row["result_posted_at"]
+        posted = _clock(row["result_posted_at"])
+        if posted is None:
+            return None, ""  # the standing verdict's time is unknown
         siblings[name] = sibling, posted
         if sibling.verdict:
             standing = max(standing, posted)
