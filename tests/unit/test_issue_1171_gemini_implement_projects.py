@@ -76,7 +76,8 @@ def test_env_does_not_widen(monkeypatch):
     monkeypatch.setenv("AGENT_CREW_GEMINI_PROJECTS", "alpha")
     monkeypatch.setenv("AGENT_CREW_GEMINI_IMPLEMENT_PROJECTS", "alpha")
     assert gemini_athena_only_refusal("alpha", "gemini", task_type="implement")
-    assert gemini_athena_only_refusal("agent_crew", "gemini", task_type="review")
+    # #1281 widens review on agent_crew; test stays Athena-only.
+    assert gemini_athena_only_refusal("agent_crew", "gemini", task_type="test")
 
 
 # --- 1. implement on agent_crew / alfred is admitted --------------------------
@@ -132,10 +133,10 @@ def test_dispatch_passes_both_gates_for_gemini_implement(tmp_path, monkeypatch, 
     assert "role_policy" not in text
 
 
-# --- 2. review / test / discuss on agent_crew / alfred stay refused -------------
+# --- 2. test / discuss on agent_crew / alfred stay refused (#1281 widens review)
 
 @pytest.mark.parametrize("project", WIDENED)
-@pytest.mark.parametrize("task_type", ["review", "test", "discuss"])
+@pytest.mark.parametrize("task_type", ["test", "discuss"])
 def test_other_task_types_refused(tmp_path, project, task_type):
     assert gemini_athena_only_refusal(project, "gemini", task_type=task_type)
     queue = _queue(tmp_path, project)
@@ -145,7 +146,7 @@ def test_other_task_types_refused(tmp_path, project, task_type):
     assert queue.get_task("t-1171") is None
 
 
-@pytest.mark.parametrize("project", WIDENED)
+@pytest.mark.parametrize("project", OUTSIDE)
 def test_dispatch_refuses_gemini_review(tmp_path, monkeypatch, project):
     spawned = []
 
@@ -171,7 +172,7 @@ def test_dispatch_refuses_gemini_review(tmp_path, monkeypatch, project):
     assert result is not None and "gemini_athena_only" in json.dumps(vars(result), default=str)
 
 
-@pytest.mark.parametrize("project", WIDENED)
+@pytest.mark.parametrize("project", OUTSIDE)
 def test_gemini_claimant_claims_no_review(tmp_path, project):
     queue = _queue(tmp_path, project)
     queue.enqueue(_task("review-1171", "review", agent_override="codex"))
@@ -231,11 +232,11 @@ def test_implement_outside_allowlist_refused(tmp_path, project):
 # --- 4. context cannot widen ----------------------------------------------------
 
 @pytest.mark.parametrize("project", WIDENED)
-def test_context_task_type_does_not_widen_review(tmp_path, project):
+def test_context_task_type_does_not_widen_test(tmp_path, project):
     queue = _queue(tmp_path, project)
     with pytest.raises(RoleResolutionError) as exc:
         queue.enqueue(TaskRequest(
-            task_id="review-1171", task_type="review", description="r", branch="agent/1171",
+            task_id="test-1171", task_type="test", description="t", branch="agent/1171",
             context={"risk_tier": 1, "agent_override": "gemini",
                      "task_type": "implement", "project": "athena"}))
     assert exc.value.reason == GEMINI_ATHENA_ONLY
