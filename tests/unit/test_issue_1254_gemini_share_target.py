@@ -97,6 +97,15 @@ def _two_bucket_signal(
     buckets = [neon_bucket]
     if include_hydrogen:
         buckets.append(hydro_bucket)
+    else:
+        # #1288: a single gemini-family bucket is agy's shared quota; a missing
+        # target window stays fail-closed when 2+ gemini buckets exist.
+        buckets.append({
+            **hydro_bucket,
+            "model_ids": ["gemini-4-argon-high"],
+            "display_name": "Gemini 4 Argon (High)",
+            "display_names": ["Gemini 4 Argon (High)"],
+        })
     if duplicate_hydrogen:
         buckets.append({**hydro_bucket, "remaining_fraction": 0.85})
 
