@@ -2209,3 +2209,70 @@ def test_gh_client_pull_reviews_calls_pulls_reviews_endpoint(monkeypatch):
 
     monkeypatch.setattr(client, "_api", lambda *a, **kw: None)
     assert client.pull_reviews("owner/repo", 12) is None
+
+
+def test_lineage_member_rows_three_member_lineage_content_and_order(queue):
+    """_lineage_member_rows returns identical rows and _row_order_key order for a 3-member lineage."""
+    # Task IDs intentionally sort opposite to created_at so _row_order_key ordering is verified.
+    queue.enqueue(TaskRequest(
+        task_id="lin-z-root", task_type="implement", description="Root impl",
+        branch="agent/lin3", project="proj_lin3",
+        context={"repo": REPO, "issue_number": 1261},
+    ))
+    queue.enqueue(TaskRequest(
+        task_id="lin-m-review", task_type="review", description="Review r0",
+        branch="agent/lin3", project="proj_lin3",
+        context={"repo": REPO, "prev_task_id": "lin-z-root", "pr_number": PR, "reviewed_sha": SHA0},
+    ))
+    queue.enqueue(TaskRequest(
+        task_id="lin-a-fix", task_type="implement", description="Fix r1",
+        branch="agent/lin3", project="proj_lin3",
+        context={"repo": REPO, "prev_task_id": "lin-m-review", "fix_round": 1},
+    ))
+    queue.enqueue(TaskRequest(
+        task_id="lin-live", task_type="review", description="Live review r1",
+        branch="agent/lin3", project="proj_lin3",
+        context={"repo": REPO, "prev_task_id": "lin-a-fix", "pr_number": PR, "reviewed_sha": SHA},
+    ))
+    queue.enqueue(TaskRequest(
+        task_id="lin-descendant", task_type="implement", description="Future fix r2",
+        branch="agent/lin3", project="proj_lin3",
+        context={"repo": REPO, "prev_task_id": "lin-live"},
+    ))
+    queue.enqueue(TaskRequest(
+        task_id="lin-unrelated", task_type="implement", description="Unrelated task",
+        branch="agent/other", project="proj_lin3",
+        context={"repo": REPO},
+    ))
+    queue.enqueue(TaskRequest(
+        task_id="lin-other-proj", task_type="implement", description="Other project task",
+        branch="agent/lin3", project="proj_other",
+        context={"repo": REPO, "prev_task_id": "lin-z-root"},
+    ))
+    _set_task_exec_cols(queue._db_path, "lin-z-root", created_at=100.0)
+    _set_task_exec_cols(queue._db_path, "lin-m-review", created_at=200.0)
+    _set_task_exec_cols(queue._db_path, "lin-a-fix", created_at=300.0)
+    _set_task_exec_cols(queue._db_path, "lin-live", created_at=400.0)
+    _set_task_exec_cols(queue._db_path, "lin-descendant", created_at=500.0)
+
+    with sqlite3.connect(queue._db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        live = queue.get_task("lin-live")
+        parsed = cr.gate._project_rows(conn, "proj_lin3")
+        evidence = cr._lineage_evidence(conn, live, parsed)
+        assert evidence is not None and evidence["root"] == "lin-z-root"
+
+        expected_rows = sorted(
+            conn.execute(
+                "SELECT * FROM tasks WHERE project=? AND task_id IN (?, ?, ?)",
+                ("proj_lin3", "lin-z-root", "lin-m-review", "lin-a-fix"),
+            ).fetchall(),
+            key=cr._row_order_key,
+        )
+        expected_dicts = [dict(r) for r in expected_rows]
+        assert [r["task_id"] for r in expected_rows] == ["lin-z-root", "lin-m-review", "lin-a-fix"]
+
+        for ev in (evidence, None):
+            rows = cr._lineage_member_rows(conn, live, parsed, ev)
+            assert [r["task_id"] for r in rows] == ["lin-z-root", "lin-m-review", "lin-a-fix"]
+            assert [dict(r) for r in rows] == expected_dicts

@@ -1161,10 +1161,9 @@ def _lineage_member_rows(conn, live: TaskRequest, parsed, evidence) -> list:
     discovered = reachable(roots, children) - descendants
     if not discovered:
         return []
-    placeholders = ",".join("?" for _ in discovered)
     rows = conn.execute(
-        f"SELECT * FROM tasks WHERE project=? AND task_id IN ({placeholders})",
-        (live.project, *sorted(discovered)),
+        "SELECT * FROM tasks WHERE project=? AND task_id IN (SELECT value FROM json_each(?))",
+        (live.project, json.dumps(sorted(discovered))),
     ).fetchall()
     return sorted(rows, key=_row_order_key)
 
