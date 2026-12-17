@@ -71,11 +71,13 @@ _ENV_INTAKE = "AGENT_CREW_CHATGPT_REVIEW_INTAKE"
 _ENV_POLL_S = "AGENT_CREW_CHATGPT_REVIEW_POLL_S"
 _ENV_TIMEOUT_S = "AGENT_CREW_CHATGPT_REVIEW_TIMEOUT_S"
 _ENV_REPOST_S = "AGENT_CREW_CHATGPT_REVIEW_REPOST_S"
+_ENV_ALERT_S = "AGENT_CREW_CHATGPT_REVIEW_ALERT_S"
 _ENV_DISPATCH_GRACE_S = "AGENT_CREW_CHATGPT_REVIEW_DISPATCH_GRACE_S"
 DEFAULT_CARRIER = "intake"
 DEFAULT_POLL_SECONDS = 300.0
 DEFAULT_TIMEOUT_SECONDS = 43200.0
 DEFAULT_REPOST_SECONDS = 10800.0
+DEFAULT_ALERT_SECONDS = 3600.0
 DEFAULT_DISPATCH_GRACE_SECONDS = 120.0
 
 _SHA_RE = re.compile(r"[0-9a-fA-F]{40}")
@@ -138,6 +140,14 @@ def timeout_seconds() -> float:
 def repost_seconds() -> float:
     """How long an unanswered request waits before its one re-post (#1011)."""
     return _positive_env(_ENV_REPOST_S, DEFAULT_REPOST_SECONDS)
+
+
+def alert_seconds() -> float:
+    """How long an unanswered request waits before emitting one alert (#1261).
+
+    Shorter than the 12 h timeout by default (1 h) and configurable via
+    ``AGENT_CREW_CHATGPT_REVIEW_ALERT_S``."""
+    return _positive_env(_ENV_ALERT_S, DEFAULT_ALERT_SECONDS)
 
 
 def dispatch_grace_seconds() -> float:
@@ -222,6 +232,17 @@ class GhClient:
                          "--jq", ".[] | {id: .id, body: .body, html_url: .html_url, "
                          "created_at: .created_at, updated_at: .updated_at, "
                          "issue_url: .issue_url, user: .user.login}"])
+        if out is None:
+            return None
+        try:
+            return [json.loads(line) for line in out.splitlines() if line.strip()]
+        except ValueError:
+            return None
+
+    def pull_reviews(self, repo: str, number: int) -> Optional[list[dict]]:
+        out = self._api(["--paginate", f"repos/{_github._repo_slug(repo)}/pulls/{number}/reviews",
+                         "--jq", ".[] | {id: .id, state: .state, body: .body, html_url: .html_url, "
+                         "submitted_at: .submitted_at, commit_id: .commit_id, user: .user.login}"])
         if out is None:
             return None
         try:
@@ -2281,6 +2302,203 @@ def _created_epoch(row: dict) -> Optional[float]:
         return None
 
 
+def _review_epoch(row: dict) -> Optional[float]:
+    """GitHub PR review ``submitted_at`` (or ``created_at`` fallback) as epoch seconds."""
+    for key in ("submitted_at", "created_at"):
+        raw = row.get(key)
+        if isinstance(raw, str) and raw.strip():
+            try:
+                parsed = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+                if parsed.tzinfo:
+                    return parsed.timestamp()
+            except (ValueError, OSError, OverflowError):
+                continue
+    return None
+
+
+def _is_other_protocol_comment(body: str, task_id: str) -> bool:
+    """True for crew protocol comments that belong to another task or are
+    request/disposition messages rather than an off-format reply to ``task_id``."""
+    lines = (body or "").strip().splitlines()
+    first = lines[0].strip() if lines else ""
+    if not first:
+        return False
+    if first.startswith(REQUEST_PREFIX) or first.startswith(DISPOSITION_PREFIX):
+        return True
+    if first.startswith(REPLY_PREFIX):
+        header = _HEADER_RE.fullmatch(first)
+        if header is not None and header.group(1) != task_id:
+            return True
+        if any(tok.startswith("task=") and tok != f"task={task_id}" for tok in first.split()):
+            return True
+    return False
+
+
+def _read_thread_pull_reviews(
+    gh: GhClient, thread: dict, pr_number: Optional[int], request: Optional[dict], context: dict,
+) -> list[dict]:
+    """Read ``pulls/N/reviews`` on the request's thread when that thread is the PR (#1261).
+
+    Returns ``[]`` on an intake issue thread, when a test double omits
+    ``pull_reviews``, or when the endpoint is unavailable (never blocks
+    issue-comment verdict processing)."""
+    pull_reviews_fn = getattr(gh, "pull_reviews", None)
+    if not callable(pull_reviews_fn) or pr_number is None:
+        return []
+    task_repo = str((request or {}).get("repo") or context.get("repo") or "")
+    thread_repo = str(thread.get("repo") or "")
+    if int(thread.get("number") or 0) != pr_number:
+        return []
+    if task_repo and _github._repo_slug(thread_repo) != _github._repo_slug(task_repo):
+        return []
+    rows = pull_reviews_fn(thread_repo, int(thread["number"]))
+    return rows if isinstance(rows, list) else []
+
+
+def _find_offformat_reply(
+    *, later: list[dict], reviews: list[dict], task_id: str,
+    request_created_at: float, deadline: float,
+) -> Optional[dict]:
+    """Return the earliest off-format reply after the request within ``deadline`` (#1261).
+
+    Covers both PR reviews in any submitted state (COMMENTED is never PASS) and
+    issue comments after ``request_id`` that lack a valid protocol header.
+    """
+    candidates: list[tuple[float, int, int, dict]] = []
+    for row in reviews:
+        if not isinstance(row, dict) or not isinstance(row.get("id"), int):
+            continue
+        state = str(row.get("state") or "").upper()
+        if state == "PENDING":
+            continue
+        submitted = _review_epoch(row)
+        if submitted is None or submitted < request_created_at or submitted > deadline:
+            continue
+        candidates.append((submitted, 0, row["id"], {
+            "id": row["id"],
+            "url": str(row.get("html_url") or ""),
+            "kind": "pull_review",
+            "state": state,
+        }))
+    for row in later:
+        body = str(row.get("body") or "")
+        if _is_other_protocol_comment(body, task_id):
+            continue
+        created = _created_epoch(row)
+        if created is None:
+            continue
+        candidates.append((created, 1, row["id"], {
+            "id": row["id"],
+            "url": str(row.get("html_url") or ""),
+            "kind": "issue_comment",
+            "state": "",
+        }))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+    return candidates[0][3]
+
+
+def _record_offformat_reply(
+    queue: TaskQueue, task: TaskRequest, context: dict, candidate: dict, now: float,
+) -> bool:
+    """Record ``chatgpt_offformat_reply`` once on the row and emit one alert (#1261).
+
+    Leaves the row ``in_progress``, records no verdict (COMMENTED is never PASS),
+    and creates no duplicate review task.
+    """
+    if "chatgpt_offformat_reply" in context:
+        return False
+    reply_id = int(candidate["id"])
+    reply_url = str(candidate.get("url") or "")
+    kind = str(candidate.get("kind") or "issue_comment")
+    state = str(candidate.get("state") or "")
+    record = {
+        "id": reply_id,
+        "url": reply_url,
+        "kind": kind,
+        **({"state": state} if state else {}),
+        "detected_at": now,
+    }
+
+    def _reserve() -> bool:
+        with queue._review_write() as conn:
+            row = conn.execute("SELECT status, context FROM tasks WHERE task_id=?",
+                               (task.task_id,)).fetchone()
+            if row is None or row["status"] != "in_progress":
+                return False
+            live_ctx = json.loads(row["context"] or "{}")
+            if not isinstance(live_ctx, dict) or "chatgpt_offformat_reply" in live_ctx:
+                return False
+            conn.execute(
+                "UPDATE tasks SET context=json_set(context, '$.chatgpt_offformat_reply', json(?)) "
+                "WHERE task_id=?",
+                (json.dumps(record), task.task_id),
+            )
+            return True
+
+    if not retry_on_sqlite_lock(_reserve):
+        return False
+    link = reply_url or f"{'review' if kind == 'pull_review' else 'comment'} {reply_id}"
+    if kind == "pull_review":
+        state_part = f" state={state}" if state else ""
+        detail = (
+            f"off-format PR review{state_part} id={reply_id} ({link}): "
+            f"missing {REPLY_PREFIX} header; not a verdict (COMMENTED is never PASS)"
+        )
+    else:
+        detail = (
+            f"off-format reply comment id={reply_id} ({link}): "
+            f"missing {REPLY_PREFIX} header; not a verdict"
+        )
+    logger.warning("chatgpt_review: %s off-format reply detected — %s", task.task_id, detail)
+    _notice(queue, task.task_id, "chatgpt_review_offformat_reply", detail)
+    return True
+
+
+def _alert_no_verdict(
+    queue: TaskQueue, task: TaskRequest, context: dict, thread: dict,
+    requested_at: float, deadline: float, now: float,
+) -> bool:
+    """Emit at most one alert per request when no verdict arrives by ``alert_seconds()`` (#1261).
+
+    Leaves the row ``in_progress``, creates no duplicate review task, and keeps
+    the existing timeout path unchanged.
+    """
+    if "chatgpt_alert_sent_at" in context:
+        return False
+
+    def _reserve() -> bool:
+        with queue._review_write() as conn:
+            row = conn.execute("SELECT status, context FROM tasks WHERE task_id=?",
+                               (task.task_id,)).fetchone()
+            if row is None or row["status"] != "in_progress":
+                return False
+            live_ctx = json.loads(row["context"] or "{}")
+            if not isinstance(live_ctx, dict) or "chatgpt_alert_sent_at" in live_ctx:
+                return False
+            conn.execute(
+                "UPDATE tasks SET context=json_set(context, '$.chatgpt_alert_sent_at', ?) "
+                "WHERE task_id=?",
+                (now, task.task_id),
+            )
+            return True
+
+    if not retry_on_sqlite_lock(_reserve):
+        return False
+    elapsed = int(max(0.0, now - requested_at))
+    timeout_total = int(max(0.0, deadline - requested_at))
+    req_url = str(context.get("chatgpt_request_url")
+                  or f"{thread.get('repo')}#{thread.get('number')}")
+    detail = (
+        f"no terminal verdict after {elapsed}s (alert_deadline={int(alert_seconds())}s, "
+        f"timeout={timeout_total}s) for {req_url}; row remains in_progress, no duplicate task"
+    )
+    logger.warning("chatgpt_review: %s alert deadline reached — %s", task.task_id, detail)
+    _notice(queue, task.task_id, "chatgpt_review_no_verdict_alert", detail)
+    return True
+
+
 @dataclass(frozen=True)
 class ReviewRead:
     request: dict
@@ -2398,6 +2616,7 @@ def reconcile_chatgpt_review(
 
     comments = gh.comments(thread["repo"], int(thread["number"]))
     hold = ""
+    offformat_candidate: Optional[dict] = None
     if comments is None:
         hold = "thread read unavailable"
     else:
@@ -2453,6 +2672,24 @@ def reconcile_chatgpt_review(
                     submit_review_result_fn=submit_review_result_fn, now=now, adopted=adopted, read=read)
                 if outcome is not None:
                     return outcome
+        if not hold and not timed_out:
+            reviews = _read_thread_pull_reviews(gh, thread, pr_number, request, context)
+            orig_row = next((r for r in comments if isinstance(r, dict) and r.get("id") == request_id), None)
+            req_created = _created_epoch(orig_row) if orig_row else None
+            if req_created is None:
+                req_created = float(math.floor(requested_at))
+            offformat_candidate = _find_offformat_reply(
+                later=later,
+                reviews=reviews,
+                task_id=task.task_id,
+                request_created_at=req_created,
+                deadline=deadline,
+            )
+    if offformat_candidate is not None and not timed_out:
+        _record_offformat_reply(queue, task, context, offformat_candidate, now)
+    if (not timed_out and now - requested_at >= alert_seconds()
+            and "chatgpt_alert_sent_at" not in context):
+        _alert_no_verdict(queue, task, context, thread, requested_at, deadline, now)
     if (request and not timed_out and comments is not None and not hold
             and now - requested_at >= repost_seconds()
             and "chatgpt_reposted_at" not in context):

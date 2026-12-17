@@ -1913,3 +1913,299 @@ def test_quarantined_predecessor_is_not_replaced_by_an_older_row(queue, pr_env):
     assert "Old finding" in history
     assert "RT1: current evidence" not in body
     assert not request["semantic_scope"]["root_known"]
+
+
+# ---------------------------------------------------------------------------
+# #1261 coordinator finding 7801653333 (RCA items 2-3):
+# (a) read pulls/N/reviews + detect off-format replies -> record once on row,
+#     emit 1 alert, row stays in_progress, no duplicate task, COMMENTED != PASS.
+# (b) configurable alert deadline shorter than 12h timeout -> 1 alert per
+#     request, no duplicate task, existing timeout path intact.
+# ---------------------------------------------------------------------------
+
+def _task_count(queue: TaskQueue) -> int:
+    with sqlite3.connect(queue._db_path) as conn:
+        return int(conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0])
+
+
+@pytest.mark.parametrize("state", ["COMMENTED", "APPROVED", "CHANGES_REQUESTED"])
+@pytest.mark.parametrize("review_id", [50, 500])  # real GitHub review ids can be < comment ids
+def test_pull_review_after_request_alerts_once_stays_in_progress_never_pass(
+    queue, pr_env, notices, state, review_id,
+):
+    _current_pair(queue)
+    gh = FakeGh()
+    assert _dispatch(queue, gh, now=1000.0).action == "dispatched"
+    before_tasks = _task_count(queue)
+    submitted = []
+
+    review = gh.add_pull_review(
+        REPO, PR,
+        body="Looks good to me — PASS (no protocol header)",
+        state=state,
+        submitted_at=1060.0,
+        review_id=review_id,
+    )
+    outcomes = cr.reconcile_chatgpt_reviews(
+        queue, gh=gh, now=1100.0,
+        submit_review_result_fn=lambda *a, **kw: submitted.append((a, kw)) or {"status": "ok"},
+    )
+    assert [o.action for o in outcomes] == ["still_waiting"]
+    assert submitted == []
+    task = queue.get_task("current")
+    assert task.status == "in_progress"
+    assert task.verdict is None
+    assert _task_count(queue) == before_tasks  # no duplicate review task
+
+    recorded = task.context.get("chatgpt_offformat_reply")
+    assert recorded is not None
+    assert recorded["id"] == review["id"]
+    assert recorded["url"] == review["html_url"]
+    assert recorded["kind"] == "pull_review"
+    assert recorded["state"] == state
+
+    alert_notices = [n for n in notices if n[1] == "chatgpt_review_offformat_reply"]
+    assert len(alert_notices) == 1
+    assert alert_notices[0][0] == "current"
+    assert str(review["id"]) in alert_notices[0][2]
+    assert review["html_url"] in alert_notices[0][2]
+
+
+def test_offformat_issue_comment_after_request_alerts_once_stays_in_progress(
+    queue, pr_env, notices,
+):
+    _current_pair(queue)
+    gh = FakeGh()
+    assert _dispatch(queue, gh, now=1000.0).action == "dispatched"
+    before_tasks = _task_count(queue)
+    submitted = []
+
+    url = f"https://github.com/{REPO}/pull/{PR}#issuecomment-999111"
+    comment = gh.reply(
+        REPO, PR,
+        "LGTM, verified diff manually.\nVERDICT: approve",
+        created_at=1080.0,
+        html_url=url,
+    )
+    outcomes = cr.reconcile_chatgpt_reviews(
+        queue, gh=gh, now=1100.0,
+        submit_review_result_fn=lambda *a, **kw: submitted.append((a, kw)) or {"status": "ok"},
+    )
+    assert [o.action for o in outcomes] == ["still_waiting"]
+    assert submitted == []
+    task = queue.get_task("current")
+    assert task.status == "in_progress"
+    assert task.verdict is None
+    assert _task_count(queue) == before_tasks  # no duplicate review task
+
+    recorded = task.context.get("chatgpt_offformat_reply")
+    assert recorded is not None
+    assert recorded["id"] == comment["id"]
+    assert recorded["url"] == url
+    assert recorded["kind"] == "issue_comment"
+
+    alert_notices = [n for n in notices if n[1] == "chatgpt_review_offformat_reply"]
+    assert len(alert_notices) == 1
+    assert alert_notices[0][0] == "current"
+    assert url in alert_notices[0][2]
+
+
+@pytest.mark.parametrize("via", ["pull_review", "issue_comment"])
+def test_same_offformat_reply_across_three_polls_emits_single_alert(
+    queue, pr_env, notices, via,
+):
+    _current_pair(queue)
+    gh = FakeGh()
+    assert _dispatch(queue, gh, now=1000.0).action == "dispatched"
+    before_tasks = _task_count(queue)
+
+    if via == "pull_review":
+        entry = gh.add_pull_review(
+            REPO, PR, body="COMMENTED review without header",
+            state="COMMENTED", submitted_at=1050.0,
+        )
+    else:
+        entry = gh.reply(
+            REPO, PR, "Prose review comment without header",
+            created_at=1050.0,
+            html_url=f"https://github.com/{REPO}/pull/{PR}#issuecomment-888222",
+        )
+
+    poll_reads = []
+    orig_comments = gh.comments
+    gh.comments = lambda repo, number: poll_reads.append((repo, number)) or orig_comments(repo, number)
+
+    for poll_now in (1100.0, 1500.0, 1900.0):
+        outcomes = cr.reconcile_chatgpt_reviews(
+            queue, gh=gh, now=poll_now,
+            submit_review_result_fn=lambda *a, **kw: pytest.fail("off-format reply must not submit"),
+        )
+        assert [o.action for o in outcomes] == ["still_waiting"]
+
+    assert len(poll_reads) == 3  # 3 actual polls, none skipped by poll_seconds()
+    task = queue.get_task("current")
+    assert task.status == "in_progress"
+    assert task.verdict is None
+    assert _task_count(queue) == before_tasks
+    assert task.context["chatgpt_offformat_reply"]["id"] == entry["id"]
+    alert_notices = [n for n in notices if n[1] == "chatgpt_review_offformat_reply"]
+    assert len(alert_notices) == 1
+
+
+@pytest.mark.parametrize("verdict,text", [
+    ("approve", "All prior findings closed and verified."),
+    ("request_changes", "src/agent_crew/chatgpt_review.py:10 concrete finding text"),
+])
+def test_valid_header_reply_uses_normal_verdict_path_with_no_alert(
+    queue, pr_env, notices, verdict, text,
+):
+    _current_pair(queue)
+    gh = FakeGh()
+    assert _dispatch(queue, gh, now=1000.0).action == "dispatched"
+
+    gh.reply(
+        REPO, PR,
+        _reply(task_id="current", verdict=f"VERDICT: {verdict}", text=text),
+        created_at=1100.0,
+    )
+    outcomes = cr.reconcile_chatgpt_reviews(
+        queue, gh=gh, now=1150.0, submit_review_result_fn=queue.submit_result,
+    )
+    assert [o.action for o in outcomes] == ["review_completed"]
+    task = queue.get_task("current")
+    assert task.status == "completed"
+    assert task.verdict == verdict
+    assert "chatgpt_offformat_reply" not in task.context
+    assert "chatgpt_alert_sent_at" not in task.context
+    assert notices == []
+
+
+def test_valid_header_reply_after_commented_review_still_completes_normally(
+    queue, pr_env, notices,
+):
+    _current_pair(queue)
+    gh = FakeGh()
+    assert _dispatch(queue, gh, now=1000.0).action == "dispatched"
+
+    gh.add_pull_review(
+        REPO, PR, body="Initial notes without header",
+        state="COMMENTED", submitted_at=1050.0,
+    )
+    assert [o.action for o in cr.reconcile_chatgpt_reviews(
+        queue, gh=gh, now=1100.0, submit_review_result_fn=queue.submit_result,
+    )] == ["still_waiting"]
+    assert len([n for n in notices if n[1] == "chatgpt_review_offformat_reply"]) == 1
+
+    gh.reply(
+        REPO, PR,
+        _reply(task_id="current", verdict="VERDICT: approve", text="All closed"),
+        created_at=1450.0,
+    )
+    outcomes = cr.reconcile_chatgpt_reviews(
+        queue, gh=gh, now=1500.0, submit_review_result_fn=queue.submit_result,
+    )
+    assert [o.action for o in outcomes] == ["review_completed"]
+    assert queue.get_task("current").verdict == "approve"
+    assert len([n for n in notices if n[1] == "chatgpt_review_offformat_reply"]) == 1
+
+
+def test_no_reply_past_alert_deadline_emits_one_alert_no_duplicate_task_and_preserves_timeout(
+    queue, notices, monkeypatch,
+):
+    monkeypatch.setenv(cr._ENV_CARRIER, "pr")
+    monkeypatch.setenv(cr._ENV_ALERT_S, "600")
+    monkeypatch.setenv(cr._ENV_REPOST_S, "3000")
+    monkeypatch.setenv(cr._ENV_TIMEOUT_S, "5000")
+
+    _current_pair(queue)
+    gh = FakeGh()
+    assert _dispatch(queue, gh, now=1000.0).action == "dispatched"
+    before_tasks = _task_count(queue)
+
+    # Before alert deadline (elapsed=500s < 600s): no alert.
+    assert [o.action for o in cr.reconcile_chatgpt_reviews(
+        queue, gh=gh, now=1500.0,
+        submit_review_result_fn=lambda *a, **kw: pytest.fail("unexpected verdict"),
+    )] == ["still_waiting"]
+    assert notices == []
+
+    # Past alert deadline (elapsed=900s >= 600s, < 5000s timeout): exactly 1 alert, still in_progress.
+    assert [o.action for o in cr.reconcile_chatgpt_reviews(
+        queue, gh=gh, now=1900.0,
+        submit_review_result_fn=lambda *a, **kw: pytest.fail("unexpected verdict"),
+    )] == ["still_waiting"]
+    task = queue.get_task("current")
+    assert task.status == "in_progress"
+    assert task.verdict is None
+    assert task.context["chatgpt_alert_sent_at"] == 1900.0
+    assert _task_count(queue) == before_tasks  # no duplicate task
+    alert_notices = [n for n in notices if n[1] == "chatgpt_review_no_verdict_alert"]
+    assert len(alert_notices) == 1
+    assert alert_notices[0][0] == "current"
+
+    # Subsequent polls before timeout: still only 1 alert and no duplicate task.
+    for poll_now in (2300.0, 2700.0):
+        assert [o.action for o in cr.reconcile_chatgpt_reviews(
+            queue, gh=gh, now=poll_now,
+            submit_review_result_fn=lambda *a, **kw: pytest.fail("unexpected verdict"),
+        )] == ["still_waiting"]
+    assert len([n for n in notices if n[1] == "chatgpt_review_no_verdict_alert"]) == 1
+    assert _task_count(queue) == before_tasks
+
+    # Existing timeout path remains intact once past timeout (1000 + 5000).
+    assert [o.action for o in cr.reconcile_chatgpt_reviews(
+        queue, gh=gh, now=6001.0,
+        submit_review_result_fn=lambda *a, **kw: pytest.fail("unexpected verdict"),
+    )] == ["timed_out"]
+    assert queue.get_task("current").status == "timed_out"
+    assert [n[1] for n in notices if n[1] == "chatgpt_review_timed_out"] == ["chatgpt_review_timed_out"]
+    assert _task_count(queue) == before_tasks
+
+
+def test_alert_seconds_default_shorter_than_timeout_and_configurable(monkeypatch):
+    monkeypatch.delenv(cr._ENV_ALERT_S, raising=False)
+    monkeypatch.delenv(cr._ENV_TIMEOUT_S, raising=False)
+    assert cr.alert_seconds() == cr.DEFAULT_ALERT_SECONDS
+    assert cr.alert_seconds() < cr.timeout_seconds()
+    monkeypatch.setenv(cr._ENV_ALERT_S, "1800")
+    assert cr.alert_seconds() == 1800.0
+
+
+def test_prerequest_and_pending_pull_reviews_do_not_alert(queue, pr_env, notices):
+    _current_pair(queue)
+    gh = FakeGh()
+    gh.add_pull_review(REPO, PR, body="Old round review", state="COMMENTED", submitted_at=900.0)
+    assert _dispatch(queue, gh, now=1000.0).action == "dispatched"
+    gh.add_pull_review(REPO, PR, body="Unsubmitted draft", state="PENDING", submitted_at=None)
+
+    assert [o.action for o in cr.reconcile_chatgpt_reviews(
+        queue, gh=gh, now=1100.0,
+        submit_review_result_fn=lambda *a, **kw: pytest.fail("unexpected verdict"),
+    )] == ["still_waiting"]
+    assert notices == []
+    assert "chatgpt_offformat_reply" not in queue.get_task("current").context
+
+
+def test_gh_client_pull_reviews_calls_pulls_reviews_endpoint(monkeypatch):
+    client = cr.GhClient()
+    captured = {}
+
+    def fake_api(args, stdin=None):
+        captured["args"] = args
+        return (
+            '{"id": 6389517786, "state": "COMMENTED", "body": "Notes", '
+            '"html_url": "https://github.com/owner/repo/pull/12#pullrequestreview-6389517786", '
+            '"submitted_at": "2026-12-17T10:38:46Z", "commit_id": "' + SHA + '", '
+            '"user": "truhojunbot-tech"}\n'
+        )
+
+    monkeypatch.setattr(client, "_api", fake_api)
+    rows = client.pull_reviews("owner/repo", 12)
+    assert captured["args"][:2] == ["--paginate", "repos/owner/repo/pulls/12/reviews"]
+    assert len(rows) == 1
+    assert rows[0]["id"] == 6389517786
+    assert rows[0]["state"] == "COMMENTED"
+    assert rows[0]["submitted_at"] == "2026-12-17T10:38:46Z"
+
+    monkeypatch.setattr(client, "_api", lambda *a, **kw: None)
+    assert client.pull_reviews("owner/repo", 12) is None
