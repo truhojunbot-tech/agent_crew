@@ -360,12 +360,14 @@ def _coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
 _ENQUEUE_LOCK_ATTEMPTS = 3
 _ENQUEUE_LOCK_RETRY_AFTER = "2"
 
-_DEFAULT_GEMINI_MODEL = "Gemini 3.8 Flash (Medium)"
+_DEFAULT_GEMINI_MODEL = _pool_signal.DEFAULT_GEMINI_MODEL
 
 
-def _resolve_gemini_model() -> str:
-    """Use the explicit provider pin or the current headless Gemini default."""
-    return os.getenv("AGENT_CREW_GEMINI_MODEL", "").strip() or _DEFAULT_GEMINI_MODEL
+def _resolve_gemini_model(ctx: object = None,
+                          agent: object = _pool_signal.GEMINI_POOL) -> str:
+    """Use authorized task escalation > explicit provider pin > headless Gemini default."""
+    resolved = _pool_signal.resolve_gemini_task_model(ctx, agent=agent)
+    return resolved if resolved is not None else _DEFAULT_GEMINI_MODEL
 
 
 def _resolve_codex_model() -> str:
@@ -4013,14 +4015,16 @@ def create_app(
 
     def _pool_of(task: TaskRequest) -> Optional[str]:
         """#1033: the provider pool this row's implement/fix round spends
-        (``claude`` or ``codex``) on a non-Athena project, else ``None``.
-        Reviews, script tests, ChatGPT and gemini are never gated."""
+        on a non-Athena project, else None."""
         if task.task_type not in _pool_signal.GATED_TASK_TYPES:
             return None
         # The exemption is the trusted server identity only: task.project is
         # task payload and must not lift a non-Athena hold (review-impl-1033b-r0).
         if _pool_signal.is_exempt_project(_server_identity()["project"]):
             return None
+        ctx = task.context if isinstance(task.context, dict) else {}
+        if is_gemini_family(ctx.get("agent_override")):
+            return _pool_signal.GEMINI_POOL
         agent, _wt = _resolve_dispatch_target(
             task, _TYPE_TO_ROLE.get(task.task_type, "implementer"))
         return _pool_signal.round_pool(task.task_type, agent)
@@ -4050,8 +4054,8 @@ def create_app(
             return None
 
     def _park_for_pool(task: TaskRequest, signal: dict) -> bool:
-        code = (_pool_signal.UNKNOWN_REASON if signal["rule"] == _pool_signal.UNKNOWN
-                else "POOL_HOLD")
+        code = signal.get("code") or (
+            _pool_signal.UNKNOWN_REASON if signal["rule"] == _pool_signal.UNKNOWN else "POOL_HOLD")
         if not q().park_pool_hold(task.task_id, reason=signal["reason"],
                                   rule=signal["rule"], code=code,
                                   pool=signal.get("pool") or _pool_signal.CLAUDE_POOL):
@@ -4064,10 +4068,20 @@ def create_app(
 
     _pool_state_dir = os.path.dirname(db_path)
 
-    def _read_pool_signal(pool: str = _pool_signal.CLAUDE_POOL) -> dict:
+    def _read_pool_signal(pool: str = _pool_signal.CLAUDE_POOL, *,
+                          task: Optional[TaskRequest] = None,
+                          agent: Optional[str] = None,
+                          gemini_model: object = _pool_signal.GEMINI_MODEL_UNSET) -> dict:
         """Fresh read per gate decision; the last valid state is per project
         and per pool."""
-        signal = _pool_signal.read_pool_signal(state_dir=_pool_state_dir, pool=pool)
+        if pool == _pool_signal.GEMINI_POOL:
+            if gemini_model is _pool_signal.GEMINI_MODEL_UNSET and task is not None:
+                gemini_model = _pool_signal.resolve_gemini_task_model(
+                    task.context, agent=agent or _pool_signal.GEMINI_POOL)
+            signal = _pool_signal.read_pool_signal(
+                state_dir=_pool_state_dir, pool=pool, gemini_model=gemini_model)
+        else:
+            signal = _pool_signal.read_pool_signal(state_dir=_pool_state_dir, pool=pool)
         signal.setdefault("pool", pool)
         return signal
 
@@ -4081,7 +4095,7 @@ def create_app(
         pool = _pool_of(task)
         if pool is None:
             return False
-        signal = _read_pool_signal(pool)
+        signal = _read_pool_signal(pool, task=task)
         if signal["rule"] == _pool_signal.OPEN:
             return False
         grant = _pool_grant_for(task, pool, signal)
@@ -4109,23 +4123,34 @@ def create_app(
         no longer maps to a gated pool follows the Claude pool, as before
         the per-pool round. The resumed row then meets the normal admission
         and STOP checks at dispatch."""
-        signals = {pool: _read_pool_signal(pool) for pool in _pool_signal.POOLS}
+        signals = {pool: _read_pool_signal(pool)
+                   for pool in (*_pool_signal.POOLS, _pool_signal.GEMINI_POOL)}
         out: dict = {"rule": signals[_pool_signal.CLAUDE_POOL]["rule"],
                      "pools": {pool: sig["rule"] for pool, sig in signals.items()},
                      "parked": [], "resumed": []}
         for task in q().list_tasks(status="pending"):
             pool = _pool_of(task)
-            if (pool is not None and signals[pool]["rule"] != _pool_signal.OPEN
-                    and _pool_grant_for(task, pool, signals[pool]) is None
-                    and _park_for_pool(task, signals[pool])):
+            if pool is None:
+                continue
+            signal = (_read_pool_signal(pool, task=task)
+                      if pool == _pool_signal.GEMINI_POOL else signals[pool])
+            if (signal["rule"] != _pool_signal.OPEN
+                    and _pool_grant_for(task, pool, signal) is None
+                    and _park_for_pool(task, signal)):
                 out["parked"].append(task.task_id)
         cap_parked = {t.task_id for t in q().waiting_pool_rows_by_park_code(
             _pool_signal.REVIEW_OPEN_CAP_REASON)}
+        # An explicit dispatch target can differ from the stored binding.
+        gemini_parked = {t.task_id for t in q().waiting_pool_rows_by_park_code(
+            _pool_signal.GEMINI_HOLD)}
         for task in q().list_tasks(status=_pool_signal.WAITING_POOL_STATUS):
             if task.task_id in cap_parked:
                 continue   # #1037: the review cap owns that park
-            pool = _pool_of(task) or _pool_signal.CLAUDE_POOL
-            signal, reason = signals[pool], signals[pool]["reason"]
+            pool = (_pool_signal.GEMINI_POOL if task.task_id in gemini_parked
+                    else _pool_of(task) or _pool_signal.CLAUDE_POOL)
+            signal = (_read_pool_signal(pool, task=task)
+                      if pool == _pool_signal.GEMINI_POOL else signals[pool])
+            reason = signal["reason"]
             if signal["rule"] != _pool_signal.OPEN:
                 # #1047: a grant resumes the row under the hold; the
                 # dispatcher spends the use at the spawn.
@@ -4218,6 +4243,26 @@ def create_app(
 
     app.state.apply_review_open_cap = _apply_review_open_cap
 
+    def _active_provider_cooldown_until(agent: str) -> Optional[float]:
+        """Read active cooldown for ``agent``; Gemini-family routes check both
+        canonical ``gemini`` and any stricter agent-specific hold (#1171)."""
+        provider = QuotaBudgetProvider()
+        keys = (
+            dict.fromkeys(("gemini", agent, str(agent or "").strip().lower()))
+            if is_gemini_family(agent)
+            else (agent,)
+        )
+        strictest: Optional[float] = None
+        for key in keys:
+            if not key:
+                continue
+            until = provider.active_cooldown_until(key)
+            if until is None:
+                continue
+            if strictest is None or math.isnan(until) or until > strictest:
+                strictest = until
+        return strictest
+
     def _hold_or_skip_provider_limit(task: TaskRequest, agent: str,
                                      until: Optional[float]) -> None:
         recorded_until = until if until is None or math.isfinite(until) else "unknown"
@@ -4228,9 +4273,9 @@ def create_app(
 
     def _honor_provider_cooldown(task: TaskRequest, agent: str) -> bool:
         """Hold work before spending this provider's slot."""
-        if task.task_type not in ("implement", "review", "test"):
+        if task.task_type not in ("implement", "fix", "review", "test"):
             return False
-        until = QuotaBudgetProvider().active_cooldown_until(agent)
+        until = _active_provider_cooldown_until(agent)
         if until is None:
             return False
         _hold_or_skip_provider_limit(task, agent, until)
@@ -5357,6 +5402,18 @@ def create_app(
             return
         if _refuse_self_review(task, agent):
             return
+        _gemini_model: Optional[str] = (
+            _pool_signal.resolve_gemini_task_model(task.context, agent=agent)
+            if is_gemini_family(agent) else None
+        )
+        # Explicit retry/failover targets can differ from the queued binding.
+        if (is_gemini_family(agent) and task.task_type in _pool_signal.GATED_TASK_TYPES
+                and not _pool_signal.is_exempt_project(_server_identity()["project"])):
+            pool_sig = _read_pool_signal(_pool_signal.GEMINI_POOL,
+                                         gemini_model=_gemini_model)
+            if pool_sig["rule"] != _pool_signal.OPEN:
+                _park_for_pool(task, pool_sig)
+                return
         if task.task_type == "test" and agent == _script_tester.SCRIPT_TESTER:
             # #772: before any provider cooldown or spawn — no provider runs here.
             def _locked_script_test() -> None:
@@ -5460,11 +5517,18 @@ def create_app(
                     f"dispatcher: could not read lock-wait for {task.task_id}")
         # #202: resolve the explicit provider model once so attribution and
         # argv cannot drift. An unpinned Claude/Codex model remains unknown.
-        _known_model = _task_model_escalation(_ctx, agent) or (
-            _resolve_gemini_model() if is_gemini_family(agent) else
-            _resolve_claude_model(wt) if agent == "claude" else
-            _resolve_codex_model() if agent == "codex" else ""
-        )
+        # For Gemini, reuse the exact resolved target checked by the share gate
+        # above so gate model == dispatched argv model (#1171 × #1216).
+        if is_gemini_family(agent):
+            _known_model = (
+                _gemini_model if _gemini_model is not None
+                else _resolve_gemini_model()
+            )
+        else:
+            _known_model = _task_model_escalation(_ctx, agent) or (
+                _resolve_claude_model(wt) if agent == "claude" else
+                _resolve_codex_model() if agent == "codex" else ""
+            )
 
         # #202: resolve durable context identity before dispatch. A context
         # is scoped by (project, agent, worktree) — not role — since
@@ -6575,6 +6639,84 @@ def create_app(
                 cmd += ["--model", _known_model]  # #1216 per-task escalation / pin
             cmd.append("-")
 
+        # #1171 × #1216 launch-boundary recheck: after the last awaited
+        # preparation and immediately before spawn (no intervening await on the
+        # open path), recheck the exact captured --model against a fresh signal
+        # for non-exempt Gemini work and recheck provider cooldown (including
+        # Athena). On hold/unknown or cooldown, never spawn: return through the
+        # existing typed park/cooldown path, account for the unspawned attempt,
+        # and release reservations/locks.
+        if (is_gemini_family(agent) and task.task_type in _pool_signal.GATED_TASK_TYPES
+                and not _pool_signal.is_exempt_project(_server_identity()["project"])):
+            _launch_gemini_model = (
+                None if _gemini_model is None
+                else cmd[cmd.index("--model") + 1]
+            )
+            _launch_pool_sig = _read_pool_signal(
+                _pool_signal.GEMINI_POOL, gemini_model=_launch_gemini_model)
+            if _launch_pool_sig["rule"] != _pool_signal.OPEN:
+                try:
+                    _parked = _park_for_pool(task, _launch_pool_sig)
+                    if _parked:
+                        try:
+                            q().update_attribution_status(
+                                task.task_id, _pool_signal.WAITING_POOL_STATUS)
+                        except Exception:
+                            logger.exception(
+                                "dispatcher: attribution status update failed on launch park task=%s",
+                                task.task_id)
+                    elif q().get_task_status(task.task_id) == "in_progress":
+                        logger.warning(
+                            "pool signal %s: %s could not be parked at launch boundary; not dispatching",
+                            _launch_pool_sig["rule"], task.task_id)
+                    try:
+                        record_context_event(
+                            _context_events_path, "dispatch_deferred",
+                            task_id=task.task_id, project=_project, role=role, agent=agent,
+                            context_id=_ctx_info["context_id"],
+                            gate="gemini_share", rule=_launch_pool_sig["rule"],
+                            parked=_parked, model=_launch_gemini_model,
+                            launch_state="not_launched", provider_launched=False,
+                        )
+                    except Exception:
+                        logger.exception(
+                            "dispatcher: launch-boundary park event failed for task=%s",
+                            task.task_id)
+                finally:
+                    _release_dispatch_slot(task.task_id, _slot)
+                    _cancel_pending_kill(task.task_id)
+                    _lock_stack.close()
+                return
+        if task.task_type in ("implement", "fix", "review", "test"):
+            _launch_cooldown_until = _active_provider_cooldown_until(agent)
+            if _launch_cooldown_until is not None:
+                try:
+                    _hold_or_skip_provider_limit(task, agent, _launch_cooldown_until)
+                    if q().get_task_status(task.task_id) == "pending":
+                        try:
+                            q().update_attribution_status(task.task_id, "pending")
+                        except Exception:
+                            logger.exception(
+                                "dispatcher: attribution status update failed on launch cooldown task=%s",
+                                task.task_id)
+                    try:
+                        record_context_event(
+                            _context_events_path, "dispatch_deferred",
+                            task_id=task.task_id, project=_project, role=role, agent=agent,
+                            context_id=_ctx_info["context_id"],
+                            gate="provider_cooldown",
+                            launch_state="not_launched", provider_launched=False,
+                        )
+                    except Exception:
+                        logger.exception(
+                            "dispatcher: launch-boundary cooldown event failed for task=%s",
+                            task.task_id)
+                finally:
+                    _release_dispatch_slot(task.task_id, _slot)
+                    _cancel_pending_kill(task.task_id)
+                    _lock_stack.close()
+                return
+
         logger.info(f"dispatcher: {agent} task={task.task_id} role={role} wt={wt} timeout={timeout_secs}s")
         # Only pop the retry counter on a terminal outcome. Flipped to False
         # right before the early `return` on a successful requeue — that
@@ -7348,7 +7490,7 @@ def create_app(
                             # overrides. Local code agents can also take a
                             # cloud-cap implement fallback. Gemini takes an
                             # implement override only where the role policy
-                            # allows it (Athena, #1102); never test work.
+                            # allows it (#1171); never test work.
                             _override_types = (["implement", "review"]
                                                if provider_family(worker) in ("codex", "claude")
                                                or role_policy_refusal(

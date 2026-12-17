@@ -1,4 +1,4 @@
-"""Quota pool admission signal for Claude implement/fix rounds (#1033).
+"""Quota pool admission signal for implement/fix rounds (#1033).
 
 Quota owns the pace signal file (``DEFAULT_POOL_SIGNAL_PATH``); enforcing it
 is the crew runtime's job. Before this, the pipeline auto-spawned review→fix rounds on
@@ -26,13 +26,15 @@ import json
 import logging
 import math
 import os
+import re
 import tempfile
 import threading
 import time
 from datetime import datetime
 from typing import Optional
 
-from agent_crew.role_mapping import provider_family
+from agent_crew.lineage_human_gate import model_escalation_refusal, task_failure_rca
+from agent_crew.role_mapping import is_gemini_family, provider_family
 
 POOL_SIGNAL_ENV = "AGENT_CREW_POOL_SIGNAL_PATH"
 DEFAULT_POOL_SIGNAL_PATH = "~/alfred/quota/pace_signal.json"
@@ -61,6 +63,16 @@ GATED_TASK_TYPES = frozenset({"implement", "fix"})
 #: future-dated file is UNKNOWN for every pool, Codex included.
 CLAUDE_POOL, CODEX_POOL = "claude", "codex"
 POOLS = (CLAUDE_POOL, CODEX_POOL)
+# #1171, owner 19324: reserve 60% of each 5h Gemini window for Athena.
+# Separate from admissions_effective, persisted verdicts and pool grants.
+GEMINI_POOL = "gemini"
+GEMINI_RESERVE = 0.60
+GEMINI_FETCH_MAX_AGE = 30 * 60
+DEFAULT_GEMINI_MODEL = "Gemini 3.8 Flash (Medium)"
+GEMINI_MODEL_UNSET = object()
+# Match quota-ops pace_alert.agy_signal's routable model IDs.
+_GEMINI_4_ID = re.compile(r"^gemini-4-(argon|carbon|neon|hydrogen)(?:-|$)", re.I)
+GEMINI_HOLD = "gemini_window_share_hold"
 #: Typed reason for a park on a present but invalid ``admissions_effective``.
 INVALID_EFFECTIVE_REASON = "POOL_EFFECTIVE_INVALID"
 #: #1037: per-project, per-reviewer-provider cap on open (pending or
@@ -156,12 +168,133 @@ def _read_effective(numbers: dict, pool: str, path: str, generated_at: object) -
             "path": path, "generated_at": generated_at, "pool": pool, "invalid": True}
 
 
-def _read_file(path: str, now: float, pool: str = CLAUDE_POOL) -> dict:
+def gemini_model_pin() -> str:
+    """The same pin for catalogue selection and agy --model."""
+    return os.getenv("AGENT_CREW_GEMINI_MODEL", "").strip()
+
+
+def resolve_gemini_task_model(
+    context: object = None,
+    *,
+    agent: object = GEMINI_POOL,
+) -> Optional[str]:
+    """Resolve the authorized Gemini model target for a task (#1171 × #1216).
+
+    Precedence matches dispatch in ``server.py``:
+      1. Authorized ``context.model_escalation`` for the Gemini family (#1216)
+      2. Crew-wide pin ``AGENT_CREW_GEMINI_MODEL``
+      3. Headless default ``DEFAULT_GEMINI_MODEL``
+
+    Returns ``None`` (fail closed) on malformed context, non-Gemini agent,
+    or invalid/unauthorized/ambiguous ``model_escalation``.
+    """
+    if not is_gemini_family(agent):
+        return None
+    if context is not None:
+        if not isinstance(context, dict):
+            return None
+        if "model_escalation" in context:
+            if model_escalation_refusal(context, task_failure_rca(context)) is not None:
+                return None
+            escalation = context["model_escalation"]
+            gemini_models = {
+                model.strip()
+                for key, model in escalation.items()
+                if is_gemini_family(key) and isinstance(model, str) and model.strip()
+            }
+            if len(gemini_models) > 1:
+                return None
+            if len(gemini_models) == 1:
+                return next(iter(gemini_models))
+    return gemini_model_pin() or DEFAULT_GEMINI_MODEL
+
+
+def _matches_gemini_model(bucket: dict, model: str) -> bool:
+    if bucket["family"] != GEMINI_POOL:
+        return False
+    ids = bucket["model_ids"]
+    names = bucket["display_names"]
+    if not all(isinstance(items, list) and items and all(isinstance(i, str) and i for i in items)
+               for items in (ids, names)):
+        raise TypeError("invalid Gemini model list")
+    if model in ids:
+        return bool(_GEMINI_4_ID.match(model))
+    if model not in names:
+        return False
+    # Quota appends names in ID order but de-duplicates them. After a
+    # collapse only a uniformly routable bucket proves the display pin.
+    if len(names) == len(ids):
+        return bool(_GEMINI_4_ID.match(ids[names.index(model)]))
+    return len(names) < len(ids) and all(_GEMINI_4_ID.match(i) for i in ids)
+
+
+def _gemini_window(data: dict, now: float, path: str,
+                   model: Optional[str] = None) -> dict:
+    generated = _parse_ts(data["generated_at"])
+    if generated is None or not -FUTURE_SKEW_SECONDS <= now - generated <= FRESHNESS_SECONDS:
+        return _unknown("stale or invalid Gemini signal timestamp", path)
+    pools = data["pools"]
+    # Quota resolves account Retry-After and resetless 429 conflicts. Only
+    # its subsequent AVAILABLE verdict can clear them. Its fraction may
+    # describe another model, so never use it for the share threshold.
+    effective = pools[GEMINI_POOL]
+    if effective["state"] != "AVAILABLE":
+        return _unknown(f"Gemini account {effective['state']} reset_at={effective.get('reset_at')}", path)
+    account_reset = _parse_ts(effective["reset_at"])
+    account_fraction = effective["remaining_fraction"]
+    if (account_reset is None or account_reset <= now
+            or type(account_fraction) not in (int, float) or not 0 < account_fraction <= 1):
+        return _unknown("invalid effective Gemini observation", path)
+    group = pools["agy_buckets"]
+    if group["state"] != "OK" or not isinstance(group["buckets"], list):
+        return _unknown("agy_buckets unavailable", path)
+    # Fail closed on absent/ambiguous targets and on the unpinned headless
+    # default (3.8 Flash), which is outside Quota's Gemini 4 scope.
+    if not isinstance(model, str) or not model.strip():
+        return _unknown("no routable Gemini 4 model target", path)
+    model = model.strip()
+    if model == DEFAULT_GEMINI_MODEL:
+        return _unknown("no routable Gemini 4 pin", path)
+    matches = [b for b in group["buckets"] if _matches_gemini_model(b, model)]
+    if len(matches) != 1:
+        return _unknown(f"expected one Gemini bucket for {model}", path)
+    bucket = matches[0]
+    fetched = _parse_ts(bucket["fetched_at"])
+    if (fetched is None or fetched != _parse_ts(group["fetched_at"])
+            or not -FUTURE_SKEW_SECONDS <= now - fetched <= GEMINI_FETCH_MAX_AGE
+            or fetched > generated + FUTURE_SKEW_SECONDS):
+        return _unknown("stale or inconsistent Gemini observation", path)
+    reset = _parse_ts(bucket["reset_at"])
+    if bucket["state"] != "AVAILABLE" or reset is None or reset <= max(now, fetched):
+        return _unknown("Gemini window unavailable or elapsed", path)
+    fraction = bucket["remaining_fraction"]
+    if type(fraction) not in (int, float) or not 0 <= fraction <= 1:
+        return _unknown("invalid Gemini remaining_fraction", path)
+    # The producer's effective AVAILABLE observation comes from a routable
+    # catalogue row, possibly a different window from the dispatch pin.
+    if not any(row["family"] == GEMINI_POOL and row["state"] == "AVAILABLE"
+               and row["remaining_fraction"] == account_fraction
+               and _parse_ts(row["reset_at"]) == account_reset
+               and _parse_ts(row["fetched_at"]) == fetched
+               and any(_GEMINI_4_ID.match(i) for i in row["model_ids"])
+               for row in group["buckets"]):
+        return _unknown("effective Gemini observation outside catalogue", path)
+    return {"rule": OPEN if fraction >= GEMINI_RESERVE else HOLD,
+            "reason": f"Gemini ({model}) remaining_fraction={fraction}, reserve={GEMINI_RESERVE}",
+            "path": path, "generated_at": data.get("generated_at"), "model": model}
+
+
+def _read_file(path: str, now: float, pool: str = CLAUDE_POOL, *,
+               gemini_model: object = GEMINI_MODEL_UNSET) -> dict:
     """One read of the file for ``pool``. ``rule`` is hold | open | unknown,
     or ``None`` for a fresh, valid legacy file whose rule is null (no change)."""
     try:
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
+        if pool == GEMINI_POOL:
+            target = (resolve_gemini_task_model()
+                      if gemini_model is GEMINI_MODEL_UNSET else gemini_model)
+            return _gemini_window(data, now, path, target)
         balance = data["balance"]
         numbers = balance["numbers"]
         generated_raw = data["generated_at"]
@@ -169,7 +302,7 @@ def _read_file(path: str, now: float, pool: str = CLAUDE_POOL) -> dict:
             raise TypeError("balance.numbers is not an object")
     except FileNotFoundError:
         return _unknown("signal file missing", path)
-    except (OSError, ValueError, TypeError, KeyError) as exc:
+    except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
         return _unknown(f"malformed: {type(exc).__name__}: {exc}", path)
     generated = _parse_ts(generated_raw)
     if generated is None:
@@ -251,7 +384,8 @@ def _save_last_valid(state_dir: Optional[str], signal: dict,
 
 
 def read_pool_signal(*, state_dir: Optional[str] = None,
-                     now: Optional[float] = None, pool: str = CLAUDE_POOL) -> dict:
+                     now: Optional[float] = None, pool: str = CLAUDE_POOL,
+                     gemini_model: object = GEMINI_MODEL_UNSET) -> dict:
     """Return ``{"rule": "hold"|"open"|"unknown", "reason", "path", "generated_at"}``
     for ``pool``.
 
@@ -263,7 +397,13 @@ def read_pool_signal(*, state_dir: Optional[str] = None,
     now = time.time() if now is None else now
     # UNKNOWN stays UNKNOWN for every pool: only a fresh, valid legacy file
     # without ``admissions_effective`` leaves Codex ungated (review-impl-1033d-r0).
-    signal = _read_file(path, now, pool)
+    signal = _read_file(path, now, pool, gemini_model=gemini_model)
+    if pool == GEMINI_POOL:
+        signal["pool"] = pool
+        if signal["rule"] != OPEN:
+            signal["code"] = GEMINI_HOLD
+            signal["reason"] = f"{GEMINI_HOLD}: {signal['reason']}"[:300]
+        return signal
     with _state_lock:
         if signal["rule"] in (HOLD, OPEN):
             if not (signal.get("invalid") or signal.get("ungated")):
@@ -293,13 +433,11 @@ def is_claude_round(task_type: object, agent: object) -> bool:
 
 
 def round_pool(task_type: object, agent: object) -> Optional[str]:
-    """The provider pool an implement/fix round spends: ``claude`` for
-    claude_p / claude_cloud, ``codex`` for Codex, else ``None`` (not gated:
-    reviews, script tests, ChatGPT, gemini)."""
+    """The gated provider family for this implement/fix round, if any."""
     if task_type not in GATED_TASK_TYPES:
         return None
     family = provider_family(agent)
-    return family if family in POOLS else None
+    return family if family in (*POOLS, GEMINI_POOL) else None
 
 
 # ── #1047: Quota per-task pool grants ─────────────────────────────────────
@@ -369,7 +507,8 @@ def grant_may_apply(signal: dict) -> bool:
     UNKNOWN (missing, stale, malformed, future-dated file) and the HOLD
     synthesized from an invalid ``admissions_effective`` are not Quota
     verdicts, so no grant lifts them."""
-    return signal.get("rule") == HOLD and not signal.get("invalid")
+    return (signal.get("pool") != GEMINI_POOL and signal.get("rule") == HOLD
+            and not signal.get("invalid"))
 
 
 def match_pool_grant(grants: list, *, project: object, pool: str, task_id: str,
