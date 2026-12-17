@@ -1493,3 +1493,203 @@ def test_dispatcher_spawn_captures_and_binds_pid_identity(tmp_db, tmp_path, monk
     assert queue.get_task("spawn-ident").context["dispatch_pid_identity"] == _verified_identity(
         61234, start_time=888777, attempt=1
     )
+
+
+# ── Fix round 2 (c7787686793): an unavailable probe never hides a hard negative ──
+#
+# Swept sites of this class (each has a counterexample below):
+#   S1 _capture_pid_identity: a missing boot_id / pid_ns probe discarded the
+#      readable start_time / pgid, so a later contradiction was unprovable.
+#   S2 _pid_liveness: a missing current boot_id / pid_ns returned "unknown"
+#      before the readable start_time / pgid were compared.
+#   S3 _pid_liveness: an unreadable <pid>/stat returned "unknown" before a
+#      readable, contradicting boot_id / pid_ns was compared.
+#   S4 watchdog tick: the actual timeout decision must reach "dead" (base
+#      timeout, no lease) for S1-S3, and bounded unknown only without a
+#      contradiction.
+
+_R2_PID = 123
+
+
+def _remove_probe(proc_root, probe: str) -> None:
+    if probe in ("boot_id", "both"):
+        (proc_root / "sys" / "kernel" / "random" / "boot_id").unlink()
+    if probe in ("pid_ns", "both"):
+        (proc_root / "self" / "ns" / "pid").unlink()
+
+
+@pytest.mark.parametrize("probe", ["boot_id", "pid_ns", "both"])
+@pytest.mark.parametrize("change", ["start_time", "pgid", "none"])
+def test_r2_s2_tick_missing_probe_still_compares_start_and_pgid(tmp_path, probe, change):
+    """S2: missing current boot_id/pid_ns never hides a start_time/pgid mismatch;
+    with no mismatch the answer is bounded unknown, never alive."""
+    proc_root = tmp_path / "proc"
+    _write_fake_stat(
+        proc_root, _R2_PID, pgid=(999 if change == "pgid" else _R2_PID),
+        start_time=(222 if change == "start_time" else 111),
+    )
+    _remove_probe(proc_root, probe)
+    got = _pid_liveness(
+        _R2_PID,
+        expected_pgid=_R2_PID,
+        expected_start_time=111,
+        expected_boot_id=DEFAULT_BOOT_ID,
+        expected_pid_ns=DEFAULT_PID_NS,
+        identity_state="verified",
+        proc_root=str(proc_root),
+    )
+    assert got == ("unknown" if change == "none" else "dead")
+
+
+@pytest.mark.parametrize("mismatch", ["boot_id", "pid_ns"])
+def test_r2_s3_unreadable_stat_still_compares_boot_and_ns(tmp_path, mismatch):
+    """S3: an unreadable stat never hides a readable boot_id/pid_ns mismatch."""
+    proc_root = tmp_path / "proc"
+    _init_fake_proc(
+        proc_root,
+        boot_id=("boot-B" if mismatch == "boot_id" else DEFAULT_BOOT_ID),
+        pid_ns=("pid:[2]" if mismatch == "pid_ns" else DEFAULT_PID_NS),
+    )
+    (proc_root / str(_R2_PID)).mkdir()
+    (proc_root / str(_R2_PID) / "stat").write_text("garbage-without-paren\n")
+    kwargs = dict(
+        expected_pgid=_R2_PID, expected_start_time=111,
+        expected_boot_id=DEFAULT_BOOT_ID, expected_pid_ns=DEFAULT_PID_NS,
+        identity_state="verified", proc_root=str(proc_root),
+    )
+    assert _pid_liveness(_R2_PID, **kwargs) == "dead"
+    # Control: same unreadable stat, no contradiction -> bounded unknown.
+    _init_fake_proc(proc_root)
+    assert _pid_liveness(_R2_PID, **kwargs) == "unknown"
+
+
+@pytest.mark.parametrize("probe", ["boot_id", "pid_ns", "both"])
+def test_r2_s1_capture_missing_probe_keeps_readable_start_and_pgid(tmp_path, probe):
+    """S1: capture keeps each readable observation; only complete identity is verified."""
+    proc_root = tmp_path / "proc"
+    _write_fake_stat(proc_root, _R2_PID, pgid=_R2_PID, start_time=111)
+    _remove_probe(proc_root, probe)
+    ident = _capture_pid_identity(_R2_PID, attempt=1, proc_root=str(proc_root))
+    assert ident["pgid"] == _R2_PID
+    assert ident["start_time"] == 111
+    assert ident["state"] != "verified"
+    assert ident["boot_id"] == (None if probe in ("boot_id", "both") else DEFAULT_BOOT_ID)
+    assert ident["pid_ns"] == (None if probe in ("pid_ns", "both") else DEFAULT_PID_NS)
+    # Control: complete probes -> verified, unchanged shape.
+    _init_fake_proc(proc_root)
+    assert _capture_pid_identity(_R2_PID, attempt=1, proc_root=str(proc_root)) == (
+        _verified_identity(_R2_PID, start_time=111, attempt=1)
+    )
+
+
+def _r2_app(tmp_db, proc_root):
+    return create_app(
+        tmp_db, pane_map={}, timeout_seconds=900, alive_timeout_multiplier=3,
+        pid_liveness_fn=_proc_pid_liveness(proc_root),
+        watchdog_disabled=True, anomaly_disabled=True,
+    )
+
+
+@pytest.mark.parametrize("probe", ["boot_id", "pid_ns"])
+@pytest.mark.parametrize("change", ["start_time", "pgid"])
+def test_r2_s4_watchdog_tick_missing_probe_with_contradiction_times_out_at_base(
+    tmp_db, tmp_path, monkeypatch, probe, change
+):
+    """Reviewer repro (a)/(b): PID=PGID=123, attempt 1, start 111->222 (or PGID
+    changed), idle 922s / base 900s, one probe missing at tick -> timed_out."""
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "0")
+    proc_root = tmp_path / "proc"
+    _write_fake_stat(
+        proc_root, _R2_PID, pgid=(999 if change == "pgid" else _R2_PID),
+        start_time=(222 if change == "start_time" else 111),
+    )
+    _remove_probe(proc_root, probe)
+    queue = TaskQueue(tmp_db)
+    _insert_dispatcher_row(
+        queue, "r2-tick", lease_expires_at=4600.0, dispatch_target=f"pid:{_R2_PID}",
+        pid_identity=_verified_identity(_R2_PID, start_time=111),
+    )
+    app = _r2_app(tmp_db, proc_root)
+    with TestClient(app):
+        actions = app.state.watchdog_tick(now=1922.0)
+    assert actions["timed_out"] == ["r2-tick"]
+    assert queue.get_task("r2-tick").error_info["reason"] == "watchdog_dispatcher_idle"
+
+
+@pytest.mark.parametrize("probe", ["boot_id", "pid_ns"])
+def test_r2_s4_watchdog_tick_missing_probe_without_contradiction_is_bounded_unknown(
+    tmp_db, tmp_path, monkeypatch, caplog, probe
+):
+    """No hard negative + unavailable probe -> multiplier + warning, no lease immunity."""
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "0")
+    proc_root = tmp_path / "proc"
+    _write_fake_stat(proc_root, _R2_PID, pgid=_R2_PID, start_time=111)
+    _remove_probe(proc_root, probe)
+    queue = TaskQueue(tmp_db)
+    _insert_dispatcher_row(
+        queue, "r2-unknown", lease_expires_at=4600.0, dispatch_target=f"pid:{_R2_PID}",
+        pid_identity=_verified_identity(_R2_PID, start_time=111),
+    )
+    app = _r2_app(tmp_db, proc_root)
+    with TestClient(app):
+        assert app.state.watchdog_tick(now=1922.0)["timed_out"] == []
+        assert "pid liveness unknown" in caplog.text
+        assert app.state.watchdog_tick(now=3700.0)["timed_out"] == ["r2-unknown"]
+
+
+@pytest.mark.parametrize("probe", ["boot_id", "pid_ns"])
+@pytest.mark.parametrize("change", ["start_time", "pgid", "none"])
+def test_r2_s1_s4_capture_missing_probe_then_restored_and_reused_times_out(
+    tmp_db, tmp_path, monkeypatch, caplog, probe, change
+):
+    """Reviewer repro (c): boot/ns missing at capture, persisted through the real
+    bind, probe restored after restart and the PID reused (start or PGID changed)
+    -> dead at base timeout. No change -> bounded unknown (never learns ownership
+    from the post-restart probe, never gets lease immunity)."""
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "0")
+    proc_root = tmp_path / "proc"
+    _write_fake_stat(proc_root, _R2_PID, pgid=_R2_PID, start_time=111)
+    _remove_probe(proc_root, probe)
+    captured = _capture_pid_identity(_R2_PID, proc_root=str(proc_root))
+
+    queue = TaskQueue(tmp_db)
+    queue.enqueue(TaskRequest(task_id="r2-cap", task_type="implement",
+                              description="work", branch="main"))
+    queue.dequeue(role="implementer", claim_source="dispatcher")
+    queue.record_dispatch("r2-cap", channel="gemini_cli", agent="gemini",
+                          target="gemini:pending", lease_owner="gemini:pending",
+                          lease_seconds=3600)
+    assert queue.bind_dispatch_target(
+        "r2-cap", target=f"pid:{_R2_PID}", lease_owner=f"gemini:pid:{_R2_PID}",
+        pid_identity=captured,
+    ) == 1
+    with sqlite3.connect(tmp_db) as conn:
+        conn.execute(
+            "UPDATE tasks SET last_activity_at=1000, dispatched_at=1000, "
+            "last_heartbeat_at=NULL, lease_expires_at=4600 WHERE task_id='r2-cap'"
+        )
+    stored = queue.get_task("r2-cap").context["dispatch_pid_identity"]
+
+    # Probe restored; PID now belongs to a different process (or is unchanged).
+    _write_fake_stat(
+        proc_root, _R2_PID, pgid=(999 if change == "pgid" else _R2_PID),
+        start_time=(222 if change == "start_time" else 111),
+    )
+    monkeypatch.setattr(server_module, "_PROC_ROOT", str(proc_root))
+    app = create_app(
+        tmp_db, pane_map={}, timeout_seconds=900, alive_timeout_multiplier=3,
+        watchdog_disabled=True, anomaly_disabled=True,
+    )
+    with TestClient(app):
+        first = app.state.watchdog_tick(now=1922.0)
+        if change == "none":
+            assert first["timed_out"] == []
+            assert "pid liveness unknown" in caplog.text
+            assert queue.get_task("r2-cap").context["dispatch_pid_identity"] == stored
+            assert app.state.watchdog_tick(now=3700.0)["timed_out"] == ["r2-cap"]
+        else:
+            assert first["timed_out"] == ["r2-cap"]
+    assert queue.get_task("r2-cap").error_info["reason"] == "watchdog_dispatcher_idle"

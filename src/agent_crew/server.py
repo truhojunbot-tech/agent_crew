@@ -2975,6 +2975,10 @@ def _capture_pid_identity(
     - ``state == "verified"``: ``pgid``, ``start_time``, ``boot_id``, ``pid_ns`` captured
     - ``state == "unreadable"``: procfs stat or boot/ns unreadable at spawn
     - ``state == "dead"``: process already missing or zombie/dead at spawn
+
+    ⛔Each readable observation is kept on its own. A missing boot/ns probe must
+      not discard a readable ``pgid``/``start_time``: those are what later prove
+      the PID was reused (c7787686793).
     """
     if type(pid) is not int or pid <= 0:
         return None
@@ -2993,12 +2997,12 @@ def _capture_pid_identity(
     if state in _DEAD_PROC_STATES:
         record["state"] = "dead"
         return record
-    if pgid <= 0 or start_time < 0 or not boot_id or not pid_ns:
-        record["state"] = "unreadable"
-        return record
-    record["pgid"] = pgid
-    record["start_time"] = start_time
-    record["state"] = "verified"
+    if pgid > 0:
+        record["pgid"] = pgid
+    if start_time >= 0:
+        record["start_time"] = start_time
+    complete = "pgid" in record and "start_time" in record and boot_id and pid_ns
+    record["state"] = "verified" if complete else "unreadable"
     return record
 
 
@@ -3166,7 +3170,23 @@ def _pid_liveness(
     elif isinstance(expected_pid_ns, str):
         expected_pid_ns = expected_pid_ns.strip()
 
+    # ⛔Every comparable hard negative is evaluated before "unknown" is
+    #   possible (c7787686793). An unavailable probe only removes its own
+    #   comparison; it never hides a readable contradiction elsewhere.
     status, parsed = _read_proc_stat(pid, proc_root=proc_root)
+    current_boot_id, current_pid_ns = _read_proc_namespace(proc_root=proc_root)
+    if (
+        expected_boot_id is not None
+        and current_boot_id is not None
+        and current_boot_id != expected_boot_id
+    ):
+        return "dead"
+    if (
+        expected_pid_ns is not None
+        and current_pid_ns is not None
+        and current_pid_ns != expected_pid_ns
+    ):
+        return "dead"
     if status == "unreadable":
         return "unknown"
     if status == "missing" or parsed is None:
@@ -3174,19 +3194,6 @@ def _pid_liveness(
     state, actual_pgid, actual_start_time = parsed
     if state in _DEAD_PROC_STATES:
         return "dead"
-
-    current_boot_id, current_pid_ns = _read_proc_namespace(proc_root=proc_root)
-    if expected_boot_id is not None:
-        if current_boot_id is None:
-            return "unknown"
-        if current_boot_id != expected_boot_id:
-            return "dead"
-    if expected_pid_ns is not None:
-        if current_pid_ns is None:
-            return "unknown"
-        if current_pid_ns != expected_pid_ns:
-            return "dead"
-
     if expected_start_time is not None and actual_start_time != expected_start_time:
         return "dead"
     if expected_pgid is not None and actual_pgid != expected_pgid:
