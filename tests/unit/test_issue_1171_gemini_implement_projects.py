@@ -282,6 +282,14 @@ def test_unverified_window_holds(tmp_path, monkeypatch, case):
     elif case == "unpinned":
         monkeypatch.delenv("AGENT_CREW_GEMINI_MODEL")
     elif case == "wrong_model":
+        # #1288: a single gemini-family bucket is agy's shared quota; an
+        # unmatched pin stays fail-closed when 2+ gemini buckets exist.
+        group["buckets"].append({
+            **bucket,
+            "model_ids": ["gemini-4-hydrogen-high"],
+            "display_name": "Gemini 4 Hydrogen (High)",
+            "display_names": ["Gemini 4 Hydrogen (High)"],
+        })
         monkeypatch.setenv("AGENT_CREW_GEMINI_MODEL", "Gemini 4 Argon (High)")
     elif case == "missing_generated":
         del data["generated_at"]
