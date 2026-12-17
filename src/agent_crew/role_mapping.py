@@ -94,6 +94,28 @@ GEMINI_ATHENA_ONLY = "gemini_athena_only"
 GEMINI_ALLOWED_PROJECTS = frozenset({"athena"})
 #: #1171, owner 19320: every named crew may implement. No config opt-in.
 GEMINI_IMPLEMENT_PROJECTS = frozenset({"*"})
+#: Owner 19578 (12-17 10:18Z, #1281) widens the review role fleet-wide across
+#: every live crew project until the Codex return (12-19 09:37Z). Every other
+#: non-implement role stays on :data:`GEMINI_ALLOWED_PROJECTS`. Also a module
+#: constant no env var or config file may widen (#924c).
+GEMINI_REVIEW_PROJECTS = frozenset({
+    "agent_council",
+    "agent_crew",
+    "ai-general-research",
+    "alfred",
+    "alpha_engine",
+    "apify-forge",
+    "athena",
+    "btc-quant-engine",
+    "claude_autonomous_trader",
+    "context-forge-core",
+    "digital-seller",
+    "estate-intel",
+    "halla",
+    "quota-core",
+    "quota-ops",
+    "smart-money-alpha",
+})
 #: Context keys that name who runs a task (#924b). ``agent`` is the discuss
 #: panel member; the list keys are explicit panels and fallback chains.
 _AGENT_CONTEXT_KEYS = ("agent_override", "agent", "agents", "panel",
@@ -101,8 +123,9 @@ _AGENT_CONTEXT_KEYS = ("agent_override", "agent", "agents", "panel",
 
 
 def gemini_allowed_for_project(project: object, *, task_type: object = None) -> bool:
-    """Gemini may serve ``project`` only when it is Athena (#924b), or
-    implement on :data:`GEMINI_IMPLEMENT_PROJECTS` (#1171).
+    """Gemini may serve ``project`` only when it is Athena (#924b), implement
+    on :data:`GEMINI_IMPLEMENT_PROJECTS` (#1171), or review on
+    :data:`GEMINI_REVIEW_PROJECTS` (#1281).
 
     ``project`` must be the server's / queue's own identity, never a value
     read from task context: a caller does not get to name itself Athena.
@@ -110,7 +133,11 @@ def gemini_allowed_for_project(project: object, *, task_type: object = None) -> 
     """
     name = str(project or "").strip().lower()
     if task_type == "implement":
-        return bool(name) and "*" in GEMINI_IMPLEMENT_PROJECTS
+        return bool(name) and (
+            "*" in GEMINI_IMPLEMENT_PROJECTS or name in GEMINI_IMPLEMENT_PROJECTS
+        )
+    if task_type == "review":
+        return name in GEMINI_REVIEW_PROJECTS
     return name in GEMINI_ALLOWED_PROJECTS
 
 
@@ -138,8 +165,9 @@ def gemini_athena_only_refusal(project: object, agents: object, *,
                                task_type: object = None) -> str | None:
     """Detail of a gemini_athena_only refusal, or ``None`` when allowed.
 
-    ``task_type`` is the task's own stored type (#1171): ``"implement"`` reads
-    :data:`GEMINI_IMPLEMENT_PROJECTS`; anything else, or ``None`` for panels,
+    ``task_type`` is the task's own stored type (#1171, #1281): ``"implement"``
+    reads :data:`GEMINI_IMPLEMENT_PROJECTS`; ``"review"`` reads
+    :data:`GEMINI_REVIEW_PROJECTS`; anything else, or ``None`` for panels,
     fallback chains and role configs, reads :data:`GEMINI_ALLOWED_PROJECTS`.
     """
     if gemini_allowed_for_project(project, task_type=task_type):
@@ -148,7 +176,13 @@ def gemini_athena_only_refusal(project: object, agents: object, *,
     if not gemini:
         return None
     if task_type == "implement":
-        return f"gemini-family agent(s) {gemini} need a named project to implement"
+        if "*" in GEMINI_IMPLEMENT_PROJECTS:
+            return f"gemini-family agent(s) {gemini} need a named project to implement"
+        return (f"gemini-family agent(s) {gemini} may only implement on projects "
+                f"{sorted(GEMINI_IMPLEMENT_PROJECTS)}; this server is {str(project or '')!r}")
+    if task_type == "review":
+        return (f"gemini-family agent(s) {gemini} may only review on projects "
+                f"{sorted(GEMINI_REVIEW_PROJECTS)}; this server is {str(project or '')!r}")
     return (f"gemini-family agent(s) {gemini} may only serve projects "
             f"{sorted(GEMINI_ALLOWED_PROJECTS)}; this server is {str(project or '')!r}")
 

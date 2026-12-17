@@ -6327,19 +6327,38 @@ class TaskQueue:
         that does not hold the reviewer role claim exactly the reviews bound to
         it for independence (``independent_review_binding``), and nothing else.
         """
+        _gemini_override_types: tuple[str, ...] = ()
         if agent and gemini_athena_only_refusal(self.queue_project, agent):
-            # #924b: a gemini-family claimant outside Athena claims nothing --
-            # except, where #1171 lets it implement, implement tasks bound to
-            # it. The claim is narrowed in SQL so the stored row's task_type
-            # decides, never the caller's role or the task context.
-            if (independent_review_only
-                    or (role and _ROLE_TO_TYPE.get(role) != "implement")
-                    or override_task_type not in (None, "implement")
-                    or gemini_athena_only_refusal(self.queue_project, agent,
-                                                  task_type="implement")):
-                logger.warning("dequeue: %s refused — %s", agent, GEMINI_ATHENA_ONLY)
-                return None
-            override_task_type = "implement"
+            # #924b/#1171/#1281: a gemini-family claimant outside Athena claims
+            # nothing -- except task types its project allowlist permits
+            # (implement and/or review), bound to it by agent_override. The
+            # claim is narrowed in SQL so the stored row's task_type decides,
+            # never the caller's role or the task context.
+            allowed_types = tuple(
+                t for t in ("implement", "review")
+                if gemini_athena_only_refusal(self.queue_project, agent,
+                                              task_type=t) is None
+            )
+            role_type = _ROLE_TO_TYPE.get(role) if role else None
+            if independent_review_only:
+                if role != "reviewer" or "review" not in allowed_types:
+                    logger.warning("dequeue: %s refused — %s", agent, GEMINI_ATHENA_ONLY)
+                    return None
+            else:
+                if (not allowed_types
+                        or (role and role_type not in allowed_types)
+                        or (override_task_type is not None
+                            and override_task_type not in allowed_types)
+                        or (role_type and override_task_type
+                            and role_type != override_task_type)):
+                    logger.warning("dequeue: %s refused — %s", agent, GEMINI_ATHENA_ONLY)
+                    return None
+                if override_task_type:
+                    _gemini_override_types = (override_task_type,)
+                elif role_type:
+                    _gemini_override_types = (role_type,)
+                else:
+                    _gemini_override_types = allowed_types
         _now = time.time()
         if skip_deferred:
             _defer_sql = (" AND COALESCE(json_extract(context, '$.push_not_before'), 0) <= "
@@ -6406,8 +6425,14 @@ class TaskQueue:
                 role_bound = agent in ROLE_BOUND_PROVIDERS
                 bound_type = _ROLE_TO_TYPE.get(role) if role_bound else None
                 bound_sql = " AND task_type = ?" if bound_type else ""
-                if override_task_type:
+                bound_params: list[object] = [bound_type] if bound_type else []
+                if _gemini_override_types:
+                    placeholders = ",".join("?" for _ in _gemini_override_types)
+                    bound_sql += f" AND task_type IN ({placeholders})"
+                    bound_params.extend(_gemini_override_types)
+                elif override_task_type:
                     bound_sql += " AND task_type = ?"
+                    bound_params.append(override_task_type)
                 # Review of PR #916 (round 3): the role is the caller's claim,
                 # not a fact. A backend that lost the role since its binding was
                 # written (reviewer handed back to codex) claims nothing as that
@@ -6425,8 +6450,7 @@ class TaskQueue:
                     ORDER BY priority ASC, created_at ASC
                     LIMIT 1
                     """,
-                    (agent, *((bound_type,) if bound_type else ()),
-                     *((override_task_type,) if override_task_type else ()), *skipped),
+                    (agent, *bound_params, *skipped),
                 ).fetchone()
 
             if row is None and role:
@@ -6435,13 +6459,17 @@ class TaskQueue:
                 if task_type_filter is None:
                     conn.execute("ROLLBACK")
                     raise ValueError(f"Unknown role: {role!r}. Must be one of {list(_ROLE_TO_TYPE)}")
-                # #1102/#1171: where the role policy lets gemini implement,
-                # it implements only tasks a per-task agent_override bound to
-                # it (stage 1). Unbound implement work stays the default
-                # implementer's, so stage 2 offers gemini none of it. Elsewhere
+                # #1102/#1171/#1281: where gemini is allowed via per-task
+                # override only (implement everywhere allowed; review on
+                # widened non-Athena projects), it claims only tasks bound to
+                # it by agent_override (stage 1). Unbound work stays the role
+                # holder's, so stage 2 offers gemini none of it. Elsewhere
                 # the #889 claim-then-refuse backstop is unchanged.
-                if (agent and task_type_filter == "implement" and is_gemini_family(agent)
-                        and role_policy_refusal("implementer", agent, self.queue_project) is None):
+                if (agent and is_gemini_family(agent)
+                        and ((task_type_filter == "implement"
+                              and role_policy_refusal("implementer", agent, self.queue_project) is None)
+                             or (task_type_filter == "review"
+                                 and gemini_athena_only_refusal(self.queue_project, agent) is not None))):
                     pass
                 elif agent:
                     row = conn.execute(

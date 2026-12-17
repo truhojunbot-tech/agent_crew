@@ -95,7 +95,8 @@ def test_agent_override_accepted_on_athena(tmp_path, task_type):
 
 def test_context_project_athena_does_not_unlock_non_athena_queue(tmp_path):
     """The project is the queue's own identity, never the task's claim."""
-    queue = _queue(tmp_path, "agent_crew")
+    # #1171/#1281: agent_crew may run gemini implements/reviews; alpha may run none.
+    queue = _queue(tmp_path, "alpha")
     with pytest.raises(RoleResolutionError) as exc:
         queue.enqueue(_task("t-1", "review", agent_override="gemini", project="athena"))
     _refused(exc)
