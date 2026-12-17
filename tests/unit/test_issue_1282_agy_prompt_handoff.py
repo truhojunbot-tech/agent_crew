@@ -174,6 +174,15 @@ def test_gemini_small_prompt_works_as_before(tmp_path, monkeypatch, unused_tcp_p
     assert queue.get_task("small-gemini").status == "completed"
 
 
+def _force_argv_refusal(monkeypatch):
+    # Keep the model routable through the pool gate. Make a real agy flag
+    # exceed the test limit independently of how dispatch resolves the model.
+    monkeypatch.setenv("AGENT_CREW_GEMINI_MODEL", "Gemini 4 Neon (High)")
+    flag = "--dangerously-skip-permissions"
+    monkeypatch.setattr(server, "_MAX_ARGV_ELEMENT_BYTES", len(os.fsencode(flag)) - 1)
+    return flag
+
+
 def test_argv_size_guard_typed_refusal_one_notice_no_slot_consumed(
     tmp_path, monkeypatch, unused_tcp_port
 ):
@@ -228,7 +237,6 @@ def test_argv_size_guard_typed_refusal_one_notice_no_slot_consumed(
         findings=["fix bug"],
         pr_number=42,
     )
-    oversized_arg = "m" * 200_000
     app, queue, task, capture, _ = _setup_cli_dispatch(
         tmp_path, monkeypatch, unused_tcp_port,
         agent="gemini", binary_name="agy", message=SMALL_MESSAGE,
@@ -247,7 +255,7 @@ def test_argv_size_guard_typed_refusal_one_notice_no_slot_consumed(
         notify_fn=record_notice,
     )
     monkeypatch.setattr(server, "_prepare_worktree_for_task", lambda *a, **k: "a" * 40)
-    monkeypatch.setattr(server, "_resolve_gemini_model", lambda: oversized_arg)
+    oversized_arg = _force_argv_refusal(monkeypatch)
     monkeypatch.setattr(server.asyncio, "create_subprocess_exec", fail_if_spawned)
 
     with TestClient(app):
@@ -545,10 +553,9 @@ def test_dispatched_argv_guard_refusal_releases_extra_round_admission(
     }))
     monkeypatch.setenv("AGENT_CREW_WORKTREE_SYNC_DISABLED", "1")
     monkeypatch.setenv("AGENT_CREW_DISPATCH_INTERVAL", "3600")
-    monkeypatch.delenv("AGENT_CREW_GEMINI_MODEL", raising=False)
     monkeypatch.setattr(server, "_format_task_message", lambda *a, **k: SMALL_MESSAGE)
     monkeypatch.setattr(server, "_prepare_worktree_for_task", lambda *a, **k: "a" * 40)
-    monkeypatch.setattr(server, "_resolve_gemini_model", lambda: "m" * 200_000)
+    _force_argv_refusal(monkeypatch)
 
     async def fail_if_spawned(*args, **kwargs):
         raise AssertionError("subprocess must not spawn when argv exceeds the limit")
