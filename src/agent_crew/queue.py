@@ -730,6 +730,60 @@ def verified_lineage_root_id(
     return endpoints[1].task_id
 
 
+def _lineage_links_only(ctx: dict) -> dict:
+    return {key: ctx[key] for key in _LINEAGE_PRIORITY_LINK_KEYS if key in ctx}
+
+
+def lineage_adoption_conflict(
+    queue: object,
+    stored: object,
+    proposed: object,
+    parent: str,
+    *,
+    project: Optional[str] = None,
+    conn: object = None,
+) -> Optional[str]:
+    """The one duplicate-adoption predicate (#1243 c7789138999); ``None`` means compatible.
+
+    Both the survivor's *stored* links and the caller's *proposed* links are
+    checked, so a contradictory root the caller merely omits still refuses.
+    A same-string match is not proof of ancestry: unless both sides carry only
+    ``prev_task_id=parent``, each link set must resolve through real rows to
+    the same direct parent and root. ``fix_round`` present on both sides must
+    agree; an absent stored round is a legacy gap, not a conflict.
+    """
+    if not isinstance(stored, dict) or not isinstance(proposed, dict):
+        return "invalid_context"
+    if proposed.get("prev_task_id") != parent or not isinstance(parent, str) or not parent:
+        return "parent_mismatch"
+    for side, ctx in (("stored", stored), ("proposed", proposed)):
+        if _extract_lineage_links(ctx)[2]:
+            return f"invalid_{side}_lineage"
+    for key in _LINEAGE_PRIORITY_LINK_KEYS:
+        if key in stored and key in proposed and stored[key] != proposed[key]:
+            return f"conflicting_{key}"
+    old_round, new_round = stored.get("fix_round"), proposed.get("fix_round")
+    if old_round is not None and new_round is not None and old_round != new_round:
+        return "conflicting_fix_round"
+    stored_links = _lineage_links_only(stored)
+    proposed_links = _lineage_links_only(proposed)
+    trivial = {"prev_task_id": parent}
+    if proposed_links == trivial and stored_links == trivial:
+        return None
+    ends = {}
+    for side, links in (("proposed", proposed_links), ("stored", stored_links)):
+        if not links:
+            continue  # parentless legacy survivor: the proposed route alone decides
+        resolved = _resolve_verified_lineage_endpoints(
+            queue, context=links, project=project, conn=conn, log_fallback=False)
+        if resolved is None or resolved[0].task_id != parent:
+            return f"unverified_{side}_lineage"
+        ends[side] = resolved[1].task_id
+    if len(set(ends.values())) > 1:
+        return "conflicting_lineage_root"
+    return None
+
+
 def inherited_successor_priority(
     queue: object,
     parent: Optional[TaskRequest] = None,
@@ -3989,11 +4043,14 @@ class TaskQueue:
                         # refused it before the survivor's eventual verdict.
                         # Preserve the same cascade route as a dispatch-time
                         # duplicate before reporting the existing task id.
-                        self._adopt_blocked_review_lineage_in_txn(
+                        lineage_conflict = self._adopt_blocked_review_lineage_in_txn(
                             conn, duplicate_id, task, context)
+                    else:
+                        lineage_conflict = None
                     self._append_exec_event_on(
                         conn, task.task_id, "duplicate_review_refused", time.time(),
-                        existing_task_id=duplicate_id, code=DuplicateReviewError.code)
+                        existing_task_id=duplicate_id, code=DuplicateReviewError.code,
+                        lineage_conflict=lineage_conflict)
                     conn.commit()
                     raise DuplicateReviewError(duplicate_id)
             if unknown_review_head:
@@ -4587,8 +4644,9 @@ class TaskQueue:
             )
             existing = self._duplicate_review_in_txn(conn, request, context, dispatch=True)
             if existing and context.get("allow_duplicate_review") is not True:
+                lineage_conflict = None
                 if row["task_type"] == "review":
-                    self._adopt_blocked_review_lineage_in_txn(
+                    lineage_conflict = self._adopt_blocked_review_lineage_in_txn(
                         conn, existing, request, context)
                 summary = f"DUPLICATE_REVIEW: existing task {existing} reviews this head"
                 context["duplicate_review_survivor"] = existing
@@ -4599,7 +4657,8 @@ class TaskQueue:
                 )
                 self._append_exec_event_on(
                     conn, task_id, "duplicate_review_refused", time.time(),
-                    existing_task_id=existing, code=DuplicateReviewError.code)
+                    existing_task_id=existing, code=DuplicateReviewError.code,
+                    lineage_conflict=lineage_conflict)
                 self._record_end_on(conn, task_id, time.time(), "duplicate_review_refused",
                                     posted=False, existing_task_id=existing)
                 conn.commit()
@@ -4620,88 +4679,66 @@ class TaskQueue:
             conn.close()
 
     def _adopt_blocked_review_lineage_in_txn(
-            self, conn, survivor_id: str, blocked: TaskRequest, blocked_ctx: dict) -> None:
+            self, conn, survivor_id: str, blocked: TaskRequest,
+            blocked_ctx: dict) -> Optional[str]:
         """Give the review that actually runs the suppressed pipeline's route.
 
-        The duplicate check already proved PR and reviewed head match. Keep
-        the admission receipt on the survivor; only the branch and lineage
-        metadata used by the existing result cascade are amended here.
+        The duplicate check already proved PR and reviewed head match; that is
+        not lineage evidence. :func:`lineage_adoption_conflict` must accept the
+        survivor's stored and the blocked review's proposed links before any
+        write, and the route, round and inherited priority land in one UPDATE.
+        The admission receipt stays on the survivor. Returns the typed conflict
+        when adoption is refused (the survivor row is then untouched).
         """
         parent = blocked_ctx.get("prev_task_id")
         if not isinstance(parent, str) or not parent:
-            return
+            return None
         survivor = conn.execute(
-            "SELECT project, task_type, status, branch, context FROM tasks WHERE task_id=?",
+            "SELECT project, task_type, status, branch, priority, context "
+            "FROM tasks WHERE task_id=?",
             (survivor_id,),
         ).fetchone()
         if survivor is None or survivor["task_type"] != "review":
-            return
+            return None
         old_project = _normalize_project(survivor["project"])
         new_project = _normalize_project(getattr(blocked, "project", ""))
         if old_project and new_project and old_project != new_project:
-            return
+            return "conflicting_project"
         try:
             context = json.loads(survivor["context"] or "{}")
         except (TypeError, ValueError):
-            return
+            return "invalid_context"
         if not isinstance(context, dict):
-            return
+            return "invalid_context"
         adopted_from = context.get("duplicate_review_lineage_from")
         if adopted_from and adopted_from != blocked.task_id:
-            return
+            return None  # The first suppressed review already owns the handoff.
         if survivor["status"] == "completed" and conn.execute(
             "SELECT 1 FROM tasks WHERE task_type IN ('implement', 'test') "
             "AND CASE WHEN json_valid(context) "
             "THEN json_extract(context, '$.prev_task_id') END=? LIMIT 1",
             (survivor_id,),
         ).fetchone():
-            return
-        if context.get("prev_task_id") not in (None, "", parent):
-            return
-        verified_root = None
-        root_checked = False
-        for link_key in _LINEAGE_PRIORITY_LINK_KEYS:
-            if link_key not in blocked_ctx:
-                continue
-            val = blocked_ctx[link_key]
-            if not isinstance(val, str) or not val.strip() or val != val.strip():
-                return
-            existing_val = context.get(link_key)
-            if existing_val not in (None, "") and existing_val != val:
-                return
-            if (link_key in _LINEAGE_PRIORITY_PARENT_KEYS
-                    and link_key != "prev_task_id"
-                    and existing_val in (None, "")
-                    and val != parent):
-                return
-            if (link_key in _LINEAGE_PRIORITY_ROOT_KEYS
-                    and existing_val in (None, "")):
-                if not root_checked:
-                    verified_root = verified_lineage_root_id(
-                        self, parent,
-                        project=old_project or new_project or None,
-                        conn=conn,
-                    )
-                    root_checked = True
-                if verified_root != val:
-                    return
+            return None
         old_repo, new_repo = context.get("repo"), blocked_ctx.get("repo")
         if old_repo and new_repo and old_repo != new_repo:
-            return
+            return "conflicting_repo"
+        project = old_project or new_project or None
+        conflict = lineage_adoption_conflict(
+            self, context, blocked_ctx, parent, project=project, conn=conn)
+        if conflict:
+            return conflict
+        legacy_parentless = not _lineage_links_only(context)
         for key in ("prev_task_id", "fix_round", "issue", "issue_number",
                     "issue_title", "issue_body", "issue_url", "repo",
                     "implementer_agent", "reviewer_agent", "no_tester", "base_branch",
-                    "lineage_root_task_id", "coordinator_managed", "coordinator_generation",
+                    *_LINEAGE_PRIORITY_LINK_KEYS,
+                    "coordinator_managed", "coordinator_generation",
                     "risk_declaration", "risk_tier_source"):
             if key == "no_tester" and survivor["status"] == "completed":
                 continue  # A completed approval may already have started a tester.
             if context.get(key) is None and blocked_ctx.get(key) is not None:
                 context[key] = blocked_ctx[key]
-        rounds = [round_ for round_ in (context.get("fix_round"),
-                                         blocked_ctx.get("fix_round"))
-                  if type(round_) is int and round_ >= 0]
-        if rounds:
-            context["fix_round"] = max(rounds)
         tiers = [tier for tier in (context.get("risk_tier"), blocked_ctx.get("risk_tier"))
                  if type(tier) is int and 0 <= tier <= 3]
         if tiers:
@@ -4711,10 +4748,17 @@ class TaskQueue:
         base = context.get("base_branch") or os.getenv("AGENT_CREW_MAIN_BRANCH") or "main"
         if blocked.branch and (not branch or branch == base):
             context["cascade_branch"] = blocked.branch
+        priority = survivor["priority"]
+        # A parentless survivor only had the default or a caller's pin. The
+        # default becomes the lineage priority it now belongs to; a pin stays.
+        if legacy_parentless and priority == _DEFAULT_SUCCESSOR_PRIORITY:
+            priority = inherited_successor_priority(
+                self, parent_task_id=parent, project=project, conn=conn)
         conn.execute(
-            "UPDATE tasks SET context=? WHERE task_id=?",
-            (json.dumps(context), survivor_id),
+            "UPDATE tasks SET context=?, priority=? WHERE task_id=?",
+            (json.dumps(context), priority, survivor_id),
         )
+        return None
 
     @staticmethod
     def _insert_work_intent_on(conn, intent: dict, task_id: Optional[str], now: float, *,

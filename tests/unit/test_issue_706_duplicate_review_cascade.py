@@ -180,8 +180,18 @@ def test_two_pipeline_reviews_do_not_double_cascade(queue):
     assert len(_successors(queue, "implement")) == 1
 
 
-def test_survivor_keeps_later_fix_round_and_higher_tier(queue):
+def test_survivor_refuses_handoff_across_conflicting_fix_rounds(queue):
+    # #1243 c7789138999 (B): taking max() moved the survivor's round 0 -> 1 and
+    # with it the lineage's cap accounting. Conflicting rounds are not one route.
     _paired_reviews(queue, survivor_round=0, blocked_round=1)
+    survivor = queue.get_task("review-survivor")
+    assert survivor.context["fix_round"] == 0
+    assert survivor.context["risk_tier"] == 1
+    assert "duplicate_review_lineage_from" not in survivor.context
+
+
+def test_survivor_without_round_takes_blocked_round_and_higher_tier(queue):
+    _paired_reviews(queue, blocked_round=1)
     survivor = queue.get_task("review-survivor")
     assert survivor.context["fix_round"] == 1
     assert survivor.context["risk_tier"] == 2

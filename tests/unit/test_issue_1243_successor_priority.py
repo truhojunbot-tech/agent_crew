@@ -2510,3 +2510,348 @@ def test_p1_4_discuss_then_run_preexisting_fix_with_distinct_post_to(tmp_path, m
     assert len(created_impls) == 1
     assert queue.get_task("fix-pre-r1").priority == 1
 
+
+
+# --- xr2 (c7789138999): one duplicate-review adoption predicate -------------------------
+
+XR2_PR = 1305
+XR2_BRANCH = "feat/xr2"
+
+
+def _xr2_review(queue: TaskQueue, task_id: str, *, priority: int, context: dict,
+                branch: str = "main") -> str:
+    queue.enqueue(TaskRequest(
+        task_id=task_id, task_type="review", description="review PR", branch=branch,
+        priority=priority, project="agent_crew",
+        context={"pr_number": XR2_PR, "reviewed_sha": HEAD_1, "risk_tier": 1,
+                 "repo": "owner/repo", **context},
+    ))
+    return task_id
+
+
+def _xr2_snapshot(queue: TaskQueue, task_id: str) -> tuple:
+    task = queue.get_task(task_id)
+    return task.priority, dict(task.context), _row_receipt_id(queue, task_id), task.status
+
+
+def _xr2_block(queue: TaskQueue, path: str, blocked_id: str, *, survivor_id: str,
+               priority: int, context: dict) -> None:
+    """Drive the *real* duplicate caller: enqueue refusal or record_prepared_review_base."""
+    from agent_crew.queue import DuplicateReviewError
+
+    blocked_ctx = {"pr_number": XR2_PR, "reviewed_sha": HEAD_1, "risk_tier": 1,
+                   "repo": "owner/repo", **context}
+    if path == "enqueue":
+        with pytest.raises(DuplicateReviewError) as raised:
+            queue.enqueue(TaskRequest(
+                task_id=blocked_id, task_type="review", description="pipeline review",
+                branch=XR2_BRANCH, priority=priority, project="agent_crew",
+                context=blocked_ctx,
+            ))
+        assert raised.value.existing_task_id == survivor_id
+        assert queue.get_task(blocked_id) is None
+        return
+    # Prepared path: the survivor is claimed and pinned first, then the blocked review
+    # (admitted before the head was known) is refused at dispatch.
+    blocked_ctx.pop("reviewed_sha")
+    queue.enqueue(TaskRequest(
+        task_id=blocked_id, task_type="review", description="pipeline review",
+        branch=XR2_BRANCH, priority=priority, project="agent_crew", context=blocked_ctx,
+    ))
+    claimed = []
+    while True:
+        task = queue.dequeue(role="reviewer")
+        if task is None:
+            break
+        claimed.append(task.task_id)
+        if task.task_id == survivor_id:
+            assert queue.record_prepared_review_base(survivor_id, {"reviewed_sha": HEAD_1})
+    assert blocked_id in claimed
+    assert not queue.record_prepared_review_base(blocked_id, {"reviewed_sha": HEAD_1})
+    assert queue.get_task_status(blocked_id) == "blocked"
+
+
+def _xr2_refusal_fields(queue: TaskQueue, blocked_id: str) -> dict:
+    conn = queue._connect()
+    try:
+        rows = conn.execute(
+            "SELECT fields FROM task_exec_events WHERE task_id=? "
+            "AND event='duplicate_review_refused' ORDER BY event_id",
+            (blocked_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+    assert rows
+    merged: dict = {}
+    for row in rows:  # the refusal audit plus the prepared path's end record
+        merged.update(json.loads(row["fields"]))
+    return merged
+
+
+def _xr2_reviews(queue: TaskQueue) -> list[str]:
+    return sorted(t.task_id for t in queue.list_tasks() if t.task_type == "review")
+
+
+@pytest.fixture
+def xr2_queue(tmp_db, monkeypatch):
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    return TaskQueue(tmp_db)
+
+
+@pytest.mark.parametrize("path", ["enqueue", "prepared"])
+def test_xr2_a_parentless_survivor_adopts_route_with_inherited_priority(xr2_queue, path):
+    """(a) V(p3, no parent) adopting prev_task_id=P(p1) must carry P's lineage priority
+    atomically with the route; receipt is kept and no extra review slot is created."""
+    queue = xr2_queue
+    p_id = _root_impl(queue, "xr2a-p1", priority=1, pr_number=XR2_PR, branch=XR2_BRANCH)
+    _complete_impl(queue, p_id, pr_number=XR2_PR, branch=XR2_BRANCH, commit=HEAD_1)
+    v_id = _xr2_review(queue, "xr2a-survivor", priority=3,
+                       context={"coordinator_managed": True})
+    _, _, receipt, _ = _xr2_snapshot(queue, v_id)
+
+    _xr2_block(queue, path, "xr2a-blocked", survivor_id=v_id, priority=1,
+               context={"prev_task_id": p_id, "fix_round": 0})
+
+    v = queue.get_task(v_id)
+    assert v.context.get("prev_task_id") == p_id
+    assert v.context.get("duplicate_review_lineage_from") == "xr2a-blocked"
+    assert v.priority == 1
+    assert v.context.get("fix_round") == 0
+    assert _row_receipt_id(queue, v_id) == receipt
+    expected = [v_id] if path == "enqueue" else sorted([v_id, "xr2a-blocked"])
+    assert _xr2_reviews(queue) == expected
+
+
+@pytest.mark.parametrize("path", ["enqueue", "prepared"])
+@pytest.mark.parametrize("pin", [2, 4])
+def test_xr2_c_parentless_manual_pin_is_never_overwritten(xr2_queue, path, pin):
+    """(c) A genuine (non-default) manual pin on the parentless survivor survives adoption."""
+    queue = xr2_queue
+    p_id = _root_impl(queue, "xr2pin-p1", priority=1, pr_number=XR2_PR, branch=XR2_BRANCH)
+    _complete_impl(queue, p_id, pr_number=XR2_PR, branch=XR2_BRANCH, commit=HEAD_1)
+    v_id = _xr2_review(queue, "xr2pin-survivor", priority=pin, context={})
+
+    _xr2_block(queue, path, "xr2pin-blocked", survivor_id=v_id, priority=1,
+               context={"prev_task_id": p_id})
+
+    v = queue.get_task(v_id)
+    assert v.priority == pin
+    assert v.context.get("prev_task_id") == p_id
+
+
+@pytest.mark.parametrize("path", ["enqueue", "prepared"])
+def test_xr2_b_conflicting_rounds_refuse_without_committing_mutation(xr2_queue, path):
+    """(b) Same parent, V.fix_round=0 vs B.fix_round=2: no round mutation, no adoption,
+    typed conflict recorded on the refusal; the refusal never commits a survivor write."""
+    queue = xr2_queue
+    p_id = _root_impl(queue, "xr2b-p1", priority=1, pr_number=XR2_PR, branch=XR2_BRANCH)
+    _complete_impl(queue, p_id, pr_number=XR2_PR, branch=XR2_BRANCH, commit=HEAD_1)
+    v_id = _xr2_review(queue, "xr2b-survivor", priority=1,
+                       context={"prev_task_id": p_id, "fix_round": 0})
+    before = _xr2_snapshot(queue, v_id)
+
+    _xr2_block(queue, path, "xr2b-blocked", survivor_id=v_id, priority=1,
+               context={"prev_task_id": p_id, "fix_round": 2, "risk_tier": 2})
+
+    after = _xr2_snapshot(queue, v_id)
+    assert after[0] == before[0]
+    assert after[2] == before[2]
+    assert after[1] == before[1]  # context byte-identical: no round, tier or route write
+    assert _xr2_refusal_fields(queue, "xr2b-blocked").get("lineage_conflict") == "conflicting_fix_round"
+
+
+@pytest.mark.parametrize("path", ["enqueue", "prepared"])
+def test_xr2_c_stored_contradictory_root_omitted_by_incoming_is_refused(xr2_queue, path):
+    """C: V.prev_task_id=P but V.lineage_root_task_id=X (unrelated); B declares only P.
+    The stored link set must be verified too; V stays unchanged."""
+    queue = xr2_queue
+    p_id = _root_impl(queue, "xr2c-p", priority=1, pr_number=XR2_PR, branch=XR2_BRANCH)
+    _complete_impl(queue, p_id, pr_number=XR2_PR, branch=XR2_BRANCH, commit=HEAD_1)
+    x_id = _root_impl(queue, "xr2c-x", priority=2, pr_number=1395, branch="feat/xr2-x")
+    v_id = _xr2_review(queue, "xr2c-survivor", priority=1, context={"prev_task_id": p_id})
+    queue.patch_context(v_id, {"lineage_root_task_id": x_id})
+    before = _xr2_snapshot(queue, v_id)
+
+    _xr2_block(queue, path, "xr2c-blocked", survivor_id=v_id, priority=1,
+               context={"prev_task_id": p_id, "fix_round": 1})
+
+    assert _xr2_snapshot(queue, v_id) == (*before[:3], _xr2_snapshot(queue, v_id)[3])
+    assert "duplicate_review_lineage_from" not in queue.get_task(v_id).context
+    assert _xr2_refusal_fields(queue, "xr2c-blocked").get("lineage_conflict") == "unverified_stored_lineage"
+
+
+@pytest.mark.parametrize("path", ["enqueue", "prepared"])
+def test_xr2_missing_parent_row_is_refused_for_parentless_survivor(xr2_queue, path):
+    queue = xr2_queue
+    v_id = _xr2_review(queue, "xr2m-survivor", priority=3, context={})
+    before = _xr2_snapshot(queue, v_id)
+
+    _xr2_block(queue, path, "xr2m-blocked", survivor_id=v_id, priority=1,
+               context={"prev_task_id": "xr2m-missing-parent"})
+
+    assert _xr2_snapshot(queue, v_id)[:3] == before[:3]
+    assert _xr2_refusal_fields(queue, "xr2m-blocked").get("lineage_conflict") == "unverified_proposed_lineage"
+
+
+@pytest.mark.parametrize("path", ["enqueue", "prepared"])
+def test_xr2_incoming_root_must_be_verified_root_of_parent(xr2_queue, path):
+    """B declares prev_task_id=P and an unrelated lineage_root_task_id=X: refuse."""
+    queue = xr2_queue
+    p_id = _root_impl(queue, "xr2r-p", priority=1, pr_number=XR2_PR, branch=XR2_BRANCH)
+    _complete_impl(queue, p_id, pr_number=XR2_PR, branch=XR2_BRANCH, commit=HEAD_1)
+    x_id = _root_impl(queue, "xr2r-x", priority=1, pr_number=1396, branch="feat/xr2r-x")
+    v_id = _xr2_review(queue, "xr2r-survivor", priority=3, context={})
+    before = _xr2_snapshot(queue, v_id)
+
+    _xr2_block(queue, path, "xr2r-blocked", survivor_id=v_id, priority=1,
+               context={"prev_task_id": p_id, "lineage_root_task_id": x_id})
+
+    assert _xr2_snapshot(queue, v_id)[:3] == before[:3]
+
+
+@pytest.mark.parametrize("path", ["enqueue", "prepared"])
+def test_xr2_compatible_same_parent_control_still_deduplicates(xr2_queue, path):
+    """Control: same parent, absent survivor round (verified-absent legacy field) is filled;
+    priority/receipt untouched; one adoption."""
+    queue = xr2_queue
+    p_id = _root_impl(queue, "xr2ok-p", priority=2, pr_number=XR2_PR, branch=XR2_BRANCH)
+    _complete_impl(queue, p_id, pr_number=XR2_PR, branch=XR2_BRANCH, commit=HEAD_1)
+    v_id = _xr2_review(queue, "xr2ok-survivor", priority=2, context={"prev_task_id": p_id})
+    _, _, receipt, _ = _xr2_snapshot(queue, v_id)
+
+    _xr2_block(queue, path, "xr2ok-blocked", survivor_id=v_id, priority=2,
+               context={"prev_task_id": p_id, "lineage_root_task_id": p_id,
+                        "fix_round": 1, "issue": 1305})
+
+    v = queue.get_task(v_id)
+    assert v.context.get("duplicate_review_lineage_from") == "xr2ok-blocked"
+    assert v.context.get("fix_round") == 1
+    assert v.context.get("lineage_root_task_id") == p_id
+    assert v.context.get("issue") == 1305
+    assert v.priority == 2
+    assert _row_receipt_id(queue, v_id) == receipt
+    assert "lineage_conflict" not in _xr2_refusal_fields(queue, "xr2ok-blocked")
+
+
+def test_xr2_completed_survivor_with_successor_is_not_rerouted(xr2_queue):
+    queue = xr2_queue
+    p_id = _root_impl(queue, "xr2done-p", priority=1, pr_number=XR2_PR, branch=XR2_BRANCH)
+    _complete_impl(queue, p_id, pr_number=XR2_PR, branch=XR2_BRANCH, commit=HEAD_1)
+    v_id = _xr2_review(queue, "xr2done-survivor", priority=3, context={})
+    record_dispatch_provenance(queue, v_id)
+    queue.submit_result(v_id, TaskResult(task_id=v_id, status="completed",
+                                         summary="reviewed", verdict="approve",
+                                         findings=[], pr_number=XR2_PR))
+    queue.enqueue(TaskRequest(task_id="xr2done-test", task_type="test", description="t",
+                              branch="main", project="agent_crew",
+                              context={"prev_task_id": v_id, "pr_number": XR2_PR,
+                                       "reviewed_sha": HEAD_1, "repo": "owner/repo"}))
+    before = _xr2_snapshot(queue, v_id)
+    from agent_crew.queue import DuplicateReviewError
+
+    if queue.get_task_status(v_id) == "completed":
+        try:
+            queue.enqueue(TaskRequest(
+                task_id="xr2done-blocked", task_type="review", description="pipeline",
+                branch=XR2_BRANCH, priority=1, project="agent_crew",
+                context={"prev_task_id": p_id, "pr_number": XR2_PR,
+                         "reviewed_sha": HEAD_1, "repo": "owner/repo"}))
+        except DuplicateReviewError:
+            pass
+    assert _xr2_snapshot(queue, v_id) == before
+
+
+@pytest.mark.parametrize("mode", ["early", "duplicate_error", "http_409"])
+def test_xr2_loop_refuses_stored_contradictory_root_before_any_mutation(
+    tmp_path, monkeypatch, mode
+):
+    """Loop early / DuplicateReviewError / HTTP 409 adoption must check the survivor's stored
+    links, and the queue refusal it reacts to must not have committed a mutation."""
+    import urllib.error
+    from agent_crew.loop import _can_adopt_successor
+    from agent_crew.queue import DuplicateReviewError
+
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    db_path = str(tmp_path / "tasks.db")
+    queue = TaskQueue(db_path)
+    p_id = _root_impl(queue, "xr2l-p", priority=1, pr_number=XR2_PR, branch=XR2_BRANCH)
+    _complete_impl(queue, p_id, pr_number=XR2_PR, branch=XR2_BRANCH, commit=HEAD_1)
+    x_id = _root_impl(queue, "xr2l-x", priority=2, pr_number=1397, branch="feat/xr2l-x")
+    v_id = enqueue_review(queue, "Review P", XR2_BRANCH, prev_task_id=p_id,
+                          context={"pr_number": XR2_PR, "reviewed_sha": HEAD_1,
+                                   "risk_tier": 1, "repo": "owner/repo"},
+                          project="agent_crew")
+    queue.patch_context(v_id, {"lineage_root_task_id": x_id})
+    before = _xr2_snapshot(queue, v_id)
+
+    caller_ctx = {"pr_number": XR2_PR, "reviewed_sha": HEAD_1, "risk_tier": 1,
+                  "repo": "owner/repo", "no_tester": True}
+    assert not _can_adopt_successor(queue, queue.get_task(v_id), "review", p_id,
+                                    {**caller_ctx, "prev_task_id": p_id},
+                                    project="agent_crew")
+
+    if mode in ("duplicate_error", "http_409"):
+        real_list = queue.list_tasks
+        stale_once = {"done": False}
+
+        def _stale_list():
+            if not stale_once["done"]:
+                stale_once["done"] = True
+                return []
+            return real_list()
+
+        monkeypatch.setattr(queue, "list_tasks", _stale_list)
+
+    port = 8105 if mode == "http_409" else 0
+    cm = None
+    if mode == "http_409":
+        cm = _install_http_transport_to_app(monkeypatch, _http_app_for_db(db_path, monkeypatch))
+    try:
+        with pytest.raises((DuplicateReviewError, urllib.error.HTTPError)):
+            enqueue_review(queue, "Repeat review P", XR2_BRANCH, prev_task_id=p_id,
+                           context=caller_ctx, port=port, project="agent_crew")
+    finally:
+        if cm is not None:
+            cm.__exit__(None, None, None)
+
+    after = _xr2_snapshot(queue, v_id)
+    assert after[:3] == before[:3]
+    assert "no_tester" not in after[1]
+    monkeypatch.undo()
+    assert _xr2_reviews(TaskQueue(db_path)) == [v_id]
+
+
+@pytest.mark.parametrize("mode", ["direct", "http_409"])
+def test_xr2_loop_parentless_survivor_adopted_with_inherited_priority(
+    tmp_path, monkeypatch, mode
+):
+    """Loop DuplicateReviewError / HTTP 409 after the queue's legacy route transfer: the
+    adopted survivor carries the lineage priority, never priority 3 under a p1 parent."""
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    db_path = str(tmp_path / "tasks.db")
+    queue = TaskQueue(db_path)
+    p_id = _root_impl(queue, "xr2lp-p", priority=1, pr_number=XR2_PR, branch=XR2_BRANCH)
+    _complete_impl(queue, p_id, pr_number=XR2_PR, branch=XR2_BRANCH, commit=HEAD_1)
+    v_id = _xr2_review(queue, "xr2lp-survivor", priority=3, context={})
+    receipt = _row_receipt_id(queue, v_id)
+
+    port = 8105 if mode == "http_409" else 0
+    cm = None
+    if mode == "http_409":
+        cm = _install_http_transport_to_app(monkeypatch, _http_app_for_db(db_path, monkeypatch))
+    try:
+        adopted = enqueue_review(
+            queue, "Pipeline review P", XR2_BRANCH, prev_task_id=p_id,
+            context={"pr_number": XR2_PR, "reviewed_sha": HEAD_1, "risk_tier": 1,
+                     "repo": "owner/repo"},
+            port=port, project="agent_crew")
+    finally:
+        if cm is not None:
+            cm.__exit__(None, None, None)
+
+    assert adopted == v_id
+    v = queue.get_task(v_id)
+    assert v.context.get("prev_task_id") == p_id
+    assert v.priority == 1
+    assert _row_receipt_id(queue, v_id) == receipt
+    assert _xr2_reviews(queue) == [v_id]

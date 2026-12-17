@@ -210,11 +210,8 @@ def _can_adopt_successor(
 ) -> bool:
     """Validate project, parent, head, PR, and lineage alignment before adoption."""
     from agent_crew.queue import (
-        _LINEAGE_PRIORITY_LINK_KEYS,
-        _LINEAGE_PRIORITY_PARENT_KEYS,
-        _LINEAGE_PRIORITY_ROOT_KEYS,
+        lineage_adoption_conflict,
         project_non_system_lineage_context,
-        verified_lineage_root_id,
     )
 
     if existing is None or getattr(existing, "task_type", None) != task_type:
@@ -258,46 +255,14 @@ def _can_adopt_successor(
             and expected_repo.strip().lower() != old_repo.strip().lower()):
         return False
 
-    if ("fix_round" in projected and "fix_round" in old
-            and projected.get("fix_round") != old.get("fix_round")):
+    # The queue's duplicate refusal uses this same predicate before it writes,
+    # so the row read here was never mutated by a refused adoption.
+    proposed = dict(projected)
+    proposed.setdefault("prev_task_id", prev_task_id)
+    if lineage_adoption_conflict(
+            queue, old, proposed, prev_task_id,
+            project=existing_project or expected_project or None):
         return False
-
-    cached_verified_root = None
-    root_checked = False
-    for key in _LINEAGE_PRIORITY_LINK_KEYS:
-        if key not in projected:
-            continue
-        val = projected[key]
-        if not isinstance(val, str) or not val.strip() or val != val.strip():
-            return False
-        if key == "prev_task_id":
-            if val != prev_task_id:
-                return False
-            continue
-        if key in old and old[key] not in (None, ""):
-            if old[key] != val:
-                return False
-            continue
-        if key in _LINEAGE_PRIORITY_PARENT_KEYS:
-            if val != prev_task_id:
-                return False
-        elif key in _LINEAGE_PRIORITY_ROOT_KEYS:
-            existing_roots = {
-                old[rk] for rk in _LINEAGE_PRIORITY_ROOT_KEYS
-                if isinstance(old.get(rk), str) and old[rk].strip()
-            }
-            if existing_roots:
-                if existing_roots != {val}:
-                    return False
-            else:
-                if not root_checked:
-                    cached_verified_root = verified_lineage_root_id(
-                        queue, prev_task_id,
-                        project=existing_project or expected_project or None,
-                    )
-                    root_checked = True
-                if cached_verified_root != val:
-                    return False
 
     return True
 
