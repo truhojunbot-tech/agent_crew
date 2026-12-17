@@ -1914,6 +1914,28 @@ _LATE_RESULT_STATUSES = frozenset({"failed"})
 # escalation 대상(무한 재시도 금지). 비가역 상태(closed)는 횟수와 무관하게 즉시 재시도 안 함.
 _MAX_MERGE_ATTEMPTS = 3
 
+
+class _MergeBookkeepingError(RuntimeError):
+    """#1277: an auto-merge bookkeeping step failed after its lock retries."""
+
+
+class _LockRetryingQueue:
+    """#1277: a TaskQueue view whose every method retries on SQLite lock.
+
+    Handed to the merge-path helpers (conformance gate, review/test evidence
+    lookups) whose own queue reads and writes would otherwise raise
+    ``database is locked`` straight out of ``_auto_merge_pr``.
+    """
+
+    def __init__(self, queue: TaskQueue):
+        self._queue = queue
+
+    def __getattr__(self, name: str):
+        attr = getattr(self._queue, name)
+        if not callable(attr):
+            return attr
+        return lambda *args, **kwargs: retry_on_sqlite_lock(attr, *args, **kwargs)
+
 def _capacity_cooldown_s(refusal: int) -> float:
     """Cooldown before the ``refusal``-th capacity requeue (1-based) (#581).
 
@@ -8085,12 +8107,120 @@ def create_app(
             logger.warning(f"Failed to auto-retry task {task_id}: {e}")
             return False
 
+    def _reserve_merge_op(op_key: str, pr_number: int) -> dict:
+        """external_op_reserve swallows its own errors into state='error'
+        (fail-closed). Retry that state like a lock error (#1277)."""
+        resv: dict = {}
+        for attempt in range(3):
+            resv = q().external_op_reserve(op_key, pr_number=pr_number)
+            if resv.get("admitted") or resv.get("state") != "error":
+                return resv
+            time.sleep(0.05 * (2 ** attempt))
+        return resv
+
     def _auto_merge_pr(pr_number: int, repo: str = "", repo_cwd: str = "",
                        review_task_id: str = "", test_task_id: str = "") -> Optional[bool]:
         """Merge PR via gh CLI after the pipeline approves it (#171).
 
-        Failures are logged and swallowed — a merge error must never break
-        the result-submission response.
+        #1277: an exception here used to escape submit_result after the test
+        row was already ``completed`` — no status publish, no record, no
+        notice (PR #1275 sat ~7h). A crash is now recorded durably on the
+        implement row (``merge_test_gate.error``) with one coordinator notice,
+        and a lock-class crash is retained as an owed merge for replay.
+        """
+        progress: dict = {"stage": "reserve"}
+        try:
+            return _auto_merge_pr_once(pr_number, repo, repo_cwd, review_task_id,
+                                       test_task_id, progress)
+        except Exception as exc:
+            logger.exception("_auto_merge_pr: PR #%s crashed at %s", pr_number,
+                             progress.get("stage"))
+            return _record_auto_merge_crash(pr_number, repo, review_task_id,
+                                            test_task_id, progress, exc)
+
+    def _record_auto_merge_crash(pr_number: int, repo: str, review_task_id: str,
+                                 test_task_id: str, progress: dict,
+                                 exc: Exception) -> Optional[bool]:
+        """Leave a durable record and one notice for a crashed auto-merge (#1277)."""
+        locked = is_sqlite_locked_error(exc) or isinstance(exc, _MergeBookkeepingError)
+        stage = progress.get("stage") or "unknown"
+        head_sha = progress.get("head_sha") or ""
+        reason = (f"auto_merge_crashed stage={stage} "
+                  f"{type(exc).__name__}: {exc}")[:500]
+        op_key = f"merge:pr:{pr_number}"
+        # Counted against the merge attempt cap, under this head, so lock-class
+        # replays stop at _MAX_MERGE_ATTEMPTS instead of looping.
+        try:
+            retry_on_sqlite_lock(q().external_op_mark, op_key, "failed",
+                                 last_error=f"head={head_sha or 'unknown'} {reason}",
+                                 inc_attempt=True, attempts=5)
+        except Exception:
+            logger.exception("_auto_merge_pr: could not mark %s failed", op_key)
+        implement_id = progress.get("implement_task_id") or ""
+        if not implement_id and review_task_id:
+            # Plain prev_task_id walk: the crash may be in the eligible-lineage
+            # read itself, so do not depend on it here.
+            try:
+                current, seen = review_task_id, set()
+                while current and current not in seen and len(seen) < 32:
+                    seen.add(current)
+                    task = retry_on_sqlite_lock(q().get_task, current, compact=True)
+                    if task is None:
+                        break
+                    if task.task_type == "implement":
+                        implement_id = task.task_id
+                        break
+                    ctx = task.context if isinstance(task.context, dict) else {}
+                    current = ctx.get("prev_task_id") or ""
+            except Exception:
+                logger.exception("_auto_merge_pr: implement row unresolved for %s",
+                                 review_task_id)
+        gate = {"merge_test_gate": {"error": reason, "stage": stage,
+                                    "pr_number": int(pr_number), "head_sha": head_sha,
+                                    "test_task_id": test_task_id,
+                                    "replay_owed": bool(locked and test_task_id)}}
+        recorded = False
+        try:
+            if implement_id:
+                recorded = bool(retry_on_sqlite_lock(
+                    q().mark_needs_human, implement_id, reason, gate, attempts=5))
+            elif test_task_id:
+                # No implement row to park: keep the record on the test row
+                # without touching its status (its PASS is the merge evidence).
+                retry_on_sqlite_lock(q().patch_context, test_task_id, gate, attempts=5)
+                recorded = True
+        except Exception:
+            logger.exception("_auto_merge_pr: merge_test_gate record failed for %s",
+                             implement_id or test_task_id)
+        if not recorded:
+            logger.critical("_auto_merge_pr: PR #%s crash NOT durably recorded "
+                            "(implement=%r): %s", pr_number, implement_id, reason)
+        deferred = False
+        if locked and test_task_id:
+            try:
+                deferred = bool(retry_on_sqlite_lock(q().defer_test_merge, test_task_id, {
+                    "pr_number": int(pr_number), "head_sha": head_sha,
+                    "review_task_id": review_task_id, "repo": repo}, attempts=5))
+            except Exception:
+                logger.exception("_auto_merge_pr: could not retain owed merge for %s",
+                                 test_task_id)
+        # fallback_on_claim_lock: the notice claim shares the contended DB; the
+        # coordinator must still hear about it when that claim is what fails.
+        coordinator_notice_once(
+            q(), implement_id or test_task_id or review_task_id, "merge_bookkeeping_failed",
+            f"pr_number={pr_number} head={head_sha or 'unknown'} stage={stage} "
+            f"recorded={recorded} replay_owed={deferred} reason={reason}",
+            coordinator_notify_fn, fallback_on_claim_lock=True)
+        return deferred
+
+    def _auto_merge_pr_once(pr_number: int, repo: str, repo_cwd: str,
+                            review_task_id: str, test_task_id: str,
+                            progress: dict) -> Optional[bool]:
+        """Merge PR via gh CLI after the pipeline approves it (#171).
+
+        #1277: every bookkeeping write here goes through retry_on_sqlite_lock.
+        ``progress`` carries what is known so far (head, implement row) so the
+        crash handler in :func:`_auto_merge_pr` can record where it stopped.
         """
         # #314 재리뷰: STOP 확인과 merge 시작을 원자화한다. external_op_reserve가 같은 BEGIN
         # IMMEDIATE 트랜잭션에서 runtime_stop을 확인해 unpaused일 때만 admit+reserve → STOP이
@@ -8103,9 +8233,14 @@ def create_app(
                                        publish_independent_review_status)
         _merge_repo = repo or (get_repo(cwd=repo_cwd) if repo_cwd else "") or ""
         op_key = f"merge:pr:{pr_number}"
+        mq = _LockRetryingQueue(q())
         leave_to_coordinator = os.getenv("AGENT_CREW_AUTO_MERGE", "").strip().lower() in (
             "0", "false", "no", "off")
-        resv = q().external_op_reserve(op_key, pr_number=int(pr_number))
+        resv = _reserve_merge_op(op_key, int(pr_number))
+        if not resv.get("admitted") and resv.get("state") == "error":
+            # #1277: the reservation txn failed (lock contention, retried).
+            # Not a STOP refusal — a crash the caller must record durably.
+            raise _MergeBookkeepingError(f"external_op_reserve({op_key}) failed")
         if not resv.get("admitted"):
             deferred = False
             if test_task_id and resv.get("state") == "stop_blocked":
@@ -8132,8 +8267,11 @@ def create_app(
             logger.info(f"_auto_merge_pr: {op_key} already done — merge not retried")
             return
         head_sha = pr_head_sha(int(pr_number), repo=_merge_repo) if _merge_repo else ""
+        progress["head_sha"] = head_sha
         if head_sha:
-            resv = q().external_op_reset_failed_head(op_key, head_sha) or resv
+            progress["stage"] = "external_op_reset_failed_head"
+            resv = retry_on_sqlite_lock(q().external_op_reset_failed_head,
+                                        op_key, head_sha) or resv
 
         if (resv.get("state") == "failed" and
                 (resv.get("last_error") or "").startswith(f"head={head_sha} CI red:")):
@@ -8146,7 +8284,7 @@ def create_app(
             return
 
         def fail(reason: str) -> None:
-            q().external_op_mark(op_key, "failed",
+            retry_on_sqlite_lock(q().external_op_mark, op_key, "failed",
                                  last_error=f"head={head_sha or 'unknown'} {reason}",
                                  inc_attempt=True)
 
@@ -8169,7 +8307,7 @@ def create_app(
         # reconciliation: 맹목 재실행이 아니라 실제 상태를 먼저 확인.
         st = pr_state(int(pr_number), repo=_merge_repo)
         if st == "merged":
-            q().external_op_mark(op_key, "done")
+            retry_on_sqlite_lock(q().external_op_mark, op_key, "done")
             capture_merge_best_effort(db_path, review_task_id)
             logger.info(f"_auto_merge_pr: PR #{pr_number} 이미 merged(재확인) → done 기록, 재merge 안 함")
             return
@@ -8196,8 +8334,9 @@ def create_app(
         from agent_crew.conformance_gate import (_conformance_gate_allows_merge,
                                                  test_pass_for_head)
 
-        review_task = q().get_eligible_task(review_task_id)
-        tasks_by_id = _ancestor_tasks_by_id(q(), review_task, eligible_only=True)
+        progress["stage"] = "lineage"
+        review_task = mq.get_eligible_task(review_task_id)
+        tasks_by_id = _ancestor_tasks_by_id(mq, review_task, eligible_only=True)
         implement_task = (tasks_by_id.get(_lineage_root_task_id(tasks_by_id, review_task))
                           if review_task else None)
         # A nonempty predecessor at the stopping point means a missing,
@@ -8208,16 +8347,18 @@ def create_app(
             fail(reason)
             logger.warning("_auto_merge_pr: PR #%s %s", pr_number, reason)
             return
+        progress["implement_task_id"] = implement_task.task_id
+        progress["stage"] = "conformance_gate"
         implement_ctx = (implement_task.context
                          if isinstance(implement_task.context, dict) else {})
         if not _conformance_gate_allows_merge(
-                q(), implement_task.task_id, project=_server_identity()["project"],
+                mq, implement_task.task_id, project=_server_identity()["project"],
                 pr_number=int(pr_number),
                 title=implement_task.description.splitlines()[0][:72],
                 task_desc=implement_task.description, issue=implement_ctx.get("issue"),
                 receipt_dir=os.path.join(os.path.dirname(os.path.abspath(db_path)),
                                          "conformance_receipts"), repo=_merge_repo):
-            gate_record = q().get_task_context(implement_task.task_id).get("conformance_gate", {})
+            gate_record = mq.get_task_context(implement_task.task_id).get("conformance_gate", {})
             reason = gate_record.get("error") or f"conformance gate BLOCK on PR #{pr_number}"
             fail(reason)
             logger.warning("_auto_merge_pr: %s", reason)
@@ -8228,7 +8369,7 @@ def create_app(
         # Require the independent review status on the current PR head for
         # every server-side merge, regardless of caller-controlled context.
         head, reviewer_agent, approved_review_id, reason = independent_review_for_head(
-            q(), int(pr_number), _merge_repo, review_task_id)
+            mq, int(pr_number), _merge_repo, review_task_id)
         if not head:
             fail(reason)
             logger.warning("_auto_merge_pr: PR #%s review status refused: %s", pr_number, reason)
@@ -8239,12 +8380,14 @@ def create_app(
             destination = receipt_destination(_merge_repo, int(pr_number))
             head_only = receipt_destination_head_only(destination)
             if destination["reason"] and not head_only:
-                q().patch_context(implement_task.task_id, {"receipt_destination": destination})
+                retry_on_sqlite_lock(q().patch_context, implement_task.task_id,
+                                     {"receipt_destination": destination})
                 fail(destination["reason"])
                 return
             if head_only:
                 # Proven outside-scope destination: pre-receipt path.
-                q().patch_context(implement_task.task_id, {"receipt_destination": destination})
+                retry_on_sqlite_lock(q().patch_context, implement_task.task_id,
+                                     {"receipt_destination": destination})
                 logger.info("_auto_merge_pr: PR #%s receipt path not used: %s",
                             pr_number, destination["reason"])
         if not head_only:
@@ -8267,7 +8410,8 @@ def create_app(
                 logger.exception("suite receipt inputs unavailable")
                 fail("receipt_inputs_unavailable")
                 return
-        if not test_pass_for_head(q(), review_task_id, int(pr_number), head,
+        progress["stage"] = "test_pass_for_head"
+        if not test_pass_for_head(mq, review_task_id, int(pr_number), head,
                                   expected=expected, refusal=refusal,
                                   head_only=head_only):
             reason = ("structured test PASS for reviewed head missing" if head_only
@@ -8275,9 +8419,10 @@ def create_app(
             if expected is not None:
                 from agent_crew.github import defer_receipt_publication
                 invalidation = defer_receipt_publication(_merge_repo, int(pr_number), expected)
-                q().patch_context(implement_task.task_id, {"receipt_status_invalidation": invalidation})
+                retry_on_sqlite_lock(q().patch_context, implement_task.task_id,
+                                     {"receipt_status_invalidation": invalidation})
             fail(reason)
-            q().mark_needs_human(implement_task.task_id, reason,
+            retry_on_sqlite_lock(q().mark_needs_human, implement_task.task_id, reason,
                                  {"merge_test_gate": {"error": reason,
                                                        "pr_number": int(pr_number),
                                                        "head_sha": head}})
@@ -8294,13 +8439,15 @@ def create_app(
                 from agent_crew.github import defer_receipt_publication
                 defer_receipt_publication(_merge_repo, int(pr_number), expected)
                 fail(boundary["reason"])
-                q().mark_needs_human(implement_task.task_id, boundary["reason"],
+                retry_on_sqlite_lock(q().mark_needs_human, implement_task.task_id,
+                                     boundary["reason"],
                                      {"merge_test_gate": {"error": boundary["reason"],
                                                           "pr_number": int(pr_number), **boundary}})
                 coordinator_notice_once(q(), implement_task.task_id,
                                         "same_base_publication_blocked", boundary["reason"],
                                         coordinator_notify_fn)
                 return
+        progress["stage"] = "publish_independent_review_status"
         if not publish_independent_review_status(
                 _merge_repo, head, approved_review_id, reviewer_agent,
                 pr_number=int(pr_number), expected=expected, refusal=refusal):
@@ -8313,8 +8460,9 @@ def create_app(
             logger.warning(f"_auto_merge_pr: PR #{pr_number} lacks successful "
                            "crew/independent-review status — merge refused")
             return
+        progress["stage"] = "after_publish"
         if leave_to_coordinator:
-            q().external_op_mark(op_key, "skipped")
+            retry_on_sqlite_lock(q().external_op_mark, op_key, "skipped")
             logger.info("_auto_merge_pr: PR #%s merge left to coordinator", pr_number)
             return
         ci_state, ci_detail = head_checks_state(_merge_repo, head)
@@ -8328,19 +8476,20 @@ def create_app(
             match = re.match(rf"head={re.escape(head)} CI pending since=([0-9.]+)", previous)
             since = float(match.group(1)) if match else time.time()
             if time.time() - since >= 120:
-                q().external_op_mark(op_key, "skipped",
+                retry_on_sqlite_lock(q().external_op_mark, op_key, "skipped",
                                      last_error=f"head={head} CI pending timed out: {ci_detail}")
                 logger.info("_auto_merge_pr: PR #%s CI pending beyond 120s; merge left to coordinator",
                             pr_number)
                 return
-            q().external_op_mark(op_key, "reserved",
+            retry_on_sqlite_lock(q().external_op_mark, op_key, "reserved",
                                  last_error=f"head={head} CI pending since={since} "
                                             f"checked={time.time()}: {ci_detail}")
             return
         # #1082: a coordinator hold is re-read last, right before the merge.
         hold = pr_hold_reason(int(pr_number), repo=_merge_repo)
         if hold:
-            q().external_op_mark(op_key, "skipped", last_error=f"head={head} {hold}")
+            retry_on_sqlite_lock(q().external_op_mark, op_key, "skipped",
+                                 last_error=f"head={head} {hold}")
             if implement_task is not None:
                 coordinator_notice_once(
                     q(), implement_task.task_id, "merge_left_to_coordinator",
@@ -8350,11 +8499,12 @@ def create_app(
                            pr_number, hold)
             return
         # st == 'open' → merge 시도
+        progress["stage"] = "merge_pr"
         ok = merge_pr(int(pr_number), merge_method="squash", repo=_merge_repo,
                       **({"expected": expected, "refusal": refusal}
                          if expected is not None else {}))
         if ok:
-            q().external_op_mark(op_key, "done")
+            retry_on_sqlite_lock(q().external_op_mark, op_key, "done")
             capture_merge_best_effort(db_path, review_task_id)
             logger.info(f"_auto_merge_pr: merged PR #{pr_number} (squash) → done(receipt) — #171/§5")
         else:

@@ -5748,36 +5748,55 @@ class TaskQueue:
         held_sql = f" AND task_type NOT IN ({','.join('?' for _ in held)})" if held else ""
         conn = self._connect()
         try:
-            conn.execute("BEGIN IMMEDIATE")
-            ids = []
-            for task_id, task_type, implementer, held_reason in conn.execute(
-                    "SELECT task_id, task_type, json_extract(context, '$.implementer_agent'),"
-                    " json_extract(context, '$.reroute_held_reason')"
-                    " FROM tasks WHERE status = 'pending'"
-                    " AND json_extract(context, '$.agent_override') = ?" + held_sql,
-                    (provider, *held)).fetchall():
+            # #1277: this runs for every role-bound provider on every 2 s
+            # dispatcher tick and almost always finds nothing. Under the
+            # rollback journal even an empty BEGIN IMMEDIATE ... COMMIT takes
+            # RESERVED, then waits (holding PENDING, which shuts out new
+            # readers) for every reader to finish: 566 of 665 lock errors on
+            # 8105. Select first without a write lock; only open the write
+            # transaction when a row actually needs changing, and re-check
+            # each row in the UPDATE itself.
+            rows = conn.execute(
+                "SELECT task_id, task_type, json_extract(context, '$.implementer_agent'),"
+                " json_extract(context, '$.reroute_held_reason')"
+                " FROM tasks WHERE status = 'pending'"
+                " AND json_extract(context, '$.agent_override') = ?" + held_sql,
+                (provider, *held)).fetchall()
+            stamps, candidates = [], []
+            for task_id, task_type, implementer, held_reason in rows:
                 if (task_type == "review" and reviewer_holder and implementer
                         and provider_family(implementer) == provider_family(reviewer_holder)):
                     if held_reason is None:
-                        reason = (f"no_independent_reviewer: reviewer role holder "
-                                  f"{reviewer_holder} matches implementer {implementer}; "
-                                  f"kept agent_override={provider}")
-                        logger.warning("reroute: keeping review %s bound — %s", task_id, reason)
-                        conn.execute(
-                            "UPDATE tasks SET context = json_set(context,"
-                            " '$.reroute_held_reason', ?) WHERE task_id = ?",
-                            (reason, task_id))
+                        stamps.append((task_id, implementer))
                     continue
-                ids.append(task_id)
-            for task_id in ids:
-                conn.execute(
-                    "UPDATE tasks SET context = json_set(json_remove(context, '$.agent_override'),"
-                    " '$.rerouted_from_provider', ?) WHERE task_id = ? AND status = 'pending'",
-                    (provider, task_id))
+                candidates.append(task_id)
+            if not stamps and not candidates:
+                return []
+            ids = []
+            conn.execute("BEGIN IMMEDIATE")
+            for task_id, implementer in stamps:
+                reason = (f"no_independent_reviewer: reviewer role holder "
+                          f"{reviewer_holder} matches implementer {implementer}; "
+                          f"kept agent_override={provider}")
+                if conn.execute(
+                        "UPDATE tasks SET context = json_set(context,"
+                        " '$.reroute_held_reason', ?) WHERE task_id = ? AND status = 'pending'"
+                        " AND json_extract(context, '$.agent_override') = ?"
+                        " AND json_extract(context, '$.reroute_held_reason') IS NULL",
+                        (reason, task_id, provider)).rowcount:
+                    logger.warning("reroute: keeping review %s bound — %s", task_id, reason)
+            for task_id in candidates:
+                if conn.execute(
+                        "UPDATE tasks SET context = json_set(json_remove(context, '$.agent_override'),"
+                        " '$.rerouted_from_provider', ?) WHERE task_id = ? AND status = 'pending'"
+                        " AND json_extract(context, '$.agent_override') = ?",
+                        (provider, task_id, provider)).rowcount:
+                    ids.append(task_id)
             conn.execute("COMMIT")
             return ids
         except Exception:
-            conn.execute("ROLLBACK")
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
             raise
         finally:
             conn.close()
@@ -7191,6 +7210,24 @@ class TaskQueue:
         completion, and it records a later recommendation in separate fields
         rather than laundering the immutable admission-time receipt.
         """
+        inputs = self._shadow_refresh_inputs(task_id)
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            self._refresh_shadow_in_txn(conn, task_id, *inputs, time.time(), outcome,
+                                        only_baseline)
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def _shadow_refresh_inputs(self, task_id: str) -> tuple[dict, Optional[str], object]:
+        """Everything the shadow refresh decides from, read before any write lock."""
         shadow = shadow_recommendation_for_task_id(task_id)
         cited_task_id = None
         if shadow.get("decision_source") != "quota_core_contract":
@@ -7204,82 +7241,73 @@ class TaskQueue:
                       "recommendation": None, "reason": "decision_not_after_result",
                       "contract_sha": shadow.get("contract_sha")}
             cited_task_id = None
-        now = time.time()
-        conn = self._connect()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            self._refresh_shadow_economics(conn, task_id, now, outcome)
-            receipt = conn.execute(
-                "SELECT created_at, shadow_decision_source, shadow_reason, "
-                "evidence_updated_at, shadow_resolved_at "
-                "FROM tokenomics_shadow_receipts WHERE task_id=?", (task_id,)).fetchone()
-            evidence_pending = bool(
-                receipt is not None and receipt["evidence_updated_at"] is not None
-                and receipt["evidence_updated_at"] > (receipt["shadow_resolved_at"] or 0))
-            if receipt is None or receipt["shadow_reason"] == "UNKNOWN_NOT_IN_CONTRACT" or (
-                    only_baseline and receipt["shadow_decision_source"] not in (None, "baseline")
-                    and not evidence_pending):
-                conn.commit()
+        return shadow, cited_task_id, produced_at
+
+    def _refresh_shadow_in_txn(self, conn: sqlite3.Connection, task_id: str, shadow: dict,
+                               cited_task_id: Optional[str], produced_at: object, now: float,
+                               outcome: Optional[str], only_baseline: bool) -> None:
+        """The write half of :meth:`_refresh_shadow_after_commit`; caller owns the txn."""
+        self._refresh_shadow_economics(conn, task_id, now, outcome)
+        receipt = conn.execute(
+            "SELECT created_at, shadow_decision_source, shadow_reason, "
+            "evidence_updated_at, shadow_resolved_at "
+            "FROM tokenomics_shadow_receipts WHERE task_id=?", (task_id,)).fetchone()
+        evidence_pending = bool(
+            receipt is not None and receipt["evidence_updated_at"] is not None
+            and receipt["evidence_updated_at"] > (receipt["shadow_resolved_at"] or 0))
+        if receipt is None or receipt["shadow_reason"] == "UNKNOWN_NOT_IN_CONTRACT" or (
+                only_baseline and receipt["shadow_decision_source"] not in (None, "baseline")
+                and not evidence_pending):
+            return
+        if evidence_pending:
+            try:
+                produced = datetime.fromisoformat(str(produced_at).replace("Z", "+00:00"))
+                produced_s = produced.timestamp() if produced.tzinfo is not None else None
+            except (TypeError, ValueError, OverflowError, OSError):
+                produced_s = None
+            if (shadow["decision_source"] != "quota_core_contract"
+                    or produced_s is None
+                    or produced_s < receipt["evidence_updated_at"]):
+                # Keep the prior decision until quota-core has evaluated
+                # the new verdict evidence. A missing/old contract cannot
+                # resolve the pending evidence update.
                 return
-            if evidence_pending:
-                try:
-                    produced = datetime.fromisoformat(str(produced_at).replace("Z", "+00:00"))
-                    produced_s = produced.timestamp() if produced.tzinfo is not None else None
-                except (TypeError, ValueError, OverflowError, OSError):
-                    produced_s = None
-                if (shadow["decision_source"] != "quota_core_contract"
-                        or produced_s is None
-                        or produced_s < receipt["evidence_updated_at"]):
-                    # Keep the prior decision until quota-core has evaluated
-                    # the new verdict evidence. A missing/old contract cannot
-                    # resolve the pending evidence update.
-                    conn.commit()
-                    return
-            if (now - receipt["created_at"] >= TOKENOMICS_SHADOW_SETTLE_SECONDS
-                    and receipt["shadow_decision_source"] in (None, "baseline")
-                    and shadow.get("reason") in ("task_decision_unavailable",
-                                                "decision_not_after_result")):
-                conn.execute(
-                    """UPDATE tokenomics_shadow_receipts
-                       SET shadow_decision_source='baseline', shadow_reason='UNKNOWN_NOT_IN_CONTRACT',
-                           shadow_resolved_at=?, updated_at=? WHERE task_id=?""",
-                    (now, now, task_id))
-                conn.commit()
-                return
+        if (now - receipt["created_at"] >= TOKENOMICS_SHADOW_SETTLE_SECONDS
+                and receipt["shadow_decision_source"] in (None, "baseline")
+                and shadow.get("reason") in ("task_decision_unavailable",
+                                            "decision_not_after_result")):
             conn.execute(
                 """UPDATE tokenomics_shadow_receipts
-                   SET shadow_decision_source=?, shadow_policy_version=?,
-                       shadow_recommendation_json=?, shadow_contract_sha=?,
-                       shadow_resolved_at=?, shadow_reason=?, updated_at=?,
-                       quality_evidence_state=CASE WHEN ?='quota_core_contract'
-                           THEN ? ELSE quality_evidence_state END,
-                       quality_veto_reason=CASE WHEN ?='quota_core_contract'
-                           THEN ? ELSE quality_veto_reason END,
-                       quality_recommendation_json=CASE WHEN ?='quota_core_contract'
-                           THEN ? ELSE quality_recommendation_json END
-                   WHERE task_id=?""",
-                (shadow["decision_source"], shadow["policy_version"],
-                 (json.dumps({"produced_at": produced_at,
-                              "recommendation": shadow["recommendation"],
-                              **({"cited_task_id": cited_task_id} if cited_task_id else {})})
-                  if shadow["recommendation"] is not None else None), shadow.get("contract_sha"),
-                 now, shadow["reason"], now,
-                 shadow["decision_source"],
-                 shadow.get("quality_evidence_state", "legacy_absent"),
-                 shadow["decision_source"], shadow.get("quality_veto_reason"),
-                 shadow["decision_source"],
-                 json.dumps(shadow.get("raw_recommendation", shadow["recommendation"])),
-                 task_id),
-            )
-            conn.commit()
-        except Exception:
-            try:
-                conn.rollback()
-            except Exception:
-                pass
-            raise
-        finally:
-            conn.close()
+                   SET shadow_decision_source='baseline', shadow_reason='UNKNOWN_NOT_IN_CONTRACT',
+                       shadow_resolved_at=?, updated_at=? WHERE task_id=?""",
+                (now, now, task_id))
+            return
+        conn.execute(
+            """UPDATE tokenomics_shadow_receipts
+               SET shadow_decision_source=?, shadow_policy_version=?,
+                   shadow_recommendation_json=?, shadow_contract_sha=?,
+                   shadow_resolved_at=?, shadow_reason=?, updated_at=?,
+                   quality_evidence_state=CASE WHEN ?='quota_core_contract'
+                       THEN ? ELSE quality_evidence_state END,
+                   quality_veto_reason=CASE WHEN ?='quota_core_contract'
+                       THEN ? ELSE quality_veto_reason END,
+                   quality_recommendation_json=CASE WHEN ?='quota_core_contract'
+                       THEN ? ELSE quality_recommendation_json END
+               WHERE task_id=?""",
+            (shadow["decision_source"], shadow["policy_version"],
+             (json.dumps({"produced_at": produced_at,
+                          "recommendation": shadow["recommendation"],
+                          **({"cited_task_id": cited_task_id} if cited_task_id else {})})
+              if shadow["recommendation"] is not None else None), shadow.get("contract_sha"),
+             now, shadow["reason"], now,
+             shadow["decision_source"],
+             shadow.get("quality_evidence_state", "legacy_absent"),
+             shadow["decision_source"], shadow.get("quality_veto_reason"),
+             shadow["decision_source"],
+             json.dumps(shadow.get("raw_recommendation", shadow["recommendation"])),
+             task_id),
+        )
+
 
     def reresolve_tokenomics_shadow_receipts(self, *,
                                             limit: int = TOKENOMICS_SHADOW_SWEEP_LIMIT) -> int:
@@ -7309,13 +7337,40 @@ class TaskQueue:
             ).fetchall()
         finally:
             conn.close()
-        resolved = 0
+        # #1277: one write transaction for the whole batch instead of one per
+        # row. Each rollback-journal COMMIT waits for every reader to leave;
+        # up to 64 of them per watchdog tick were the second-largest source
+        # of lock errors on 8105. Inputs are read first, outside the lock, and
+        # a SAVEPOINT keeps one bad row from undoing the others.
+        prepared = []
         for row in rows:
             try:
-                self._refresh_shadow_after_commit(row["task_id"], only_baseline=True)
-                resolved += 1
+                prepared.append((row["task_id"], self._shadow_refresh_inputs(row["task_id"])))
             except Exception:
                 logger.exception("tokenomics shadow re-resolution failed for %s", row["task_id"])
+        if not prepared:
+            return 0
+        resolved = 0
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            for task_id, inputs in prepared:
+                conn.execute("SAVEPOINT shadow_row")
+                try:
+                    self._refresh_shadow_in_txn(conn, task_id, *inputs, now, None, True)
+                except Exception:
+                    conn.execute("ROLLBACK TO shadow_row")
+                    logger.exception("tokenomics shadow re-resolution failed for %s", task_id)
+                else:
+                    resolved += 1
+                conn.execute("RELEASE shadow_row")
+            conn.commit()
+        except Exception:
+            with contextlib.suppress(Exception):
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
         return resolved
 
     @staticmethod
