@@ -4870,6 +4870,8 @@ def create_app(
     _role_map_cached_stamp = _role_map_stamp()
     logger.info("dispatcher: effective role map at startup: %s", _DISPATCH_ROLE_TO_AGENT)
 
+    _DISPATCH_DISCUSS_WORKTREES = _load_discuss_worktrees(state_path)
+
     def _refresh_role_map() -> None:
         nonlocal _role_map_cached_stamp, _ROLE_MAP_REFUSAL
         stamp = _role_map_stamp()
@@ -4890,6 +4892,9 @@ def create_app(
             for role in tuple(worktree_map):
                 if role not in refreshed_worktrees:
                     worktree_map.pop(role)
+        refreshed_discuss = _load_discuss_worktrees(state_path)
+        _DISPATCH_DISCUSS_WORKTREES.clear()
+        _DISPATCH_DISCUSS_WORKTREES.update(refreshed_discuss)
         if mapping != _DISPATCH_ROLE_TO_AGENT:
             _DISPATCH_ROLE_TO_AGENT.update(mapping)
             for role in tuple(_DISPATCH_ROLE_TO_AGENT):
@@ -4897,8 +4902,6 @@ def create_app(
                     _DISPATCH_ROLE_TO_AGENT.pop(role)
         logger.info("dispatcher: state changed; effective role map: %s", mapping)
         _notice_role_map_refusal()
-
-    _DISPATCH_DISCUSS_WORKTREES = _load_discuss_worktrees(state_path)
 
     def _reroute_stale_bindings() -> list[str]:
         """#891: re-resolve role-bound providers from the CURRENT role map
@@ -4916,19 +4919,26 @@ def create_app(
         return moved
 
     def _independent_review_providers() -> list[str]:
-        """#986: providers this dispatcher can actually hand a review to now,
+        """#986/#1281: providers this dispatcher can actually hand a review to now,
         in preference order (claude_cloud first when cloud dispatch is on)."""
         out: list[str] = []
         if _claude_cloud.cloud_dispatch_enabled():
             out.append(_claude_cloud.CLOUD_PROVIDER_NAME)
-        for agent in [*_DISPATCH_ROLE_TO_AGENT.values(), *_DISPATCH_DISCUSS_WORKTREES]:
+        project = _server_identity()["project"]
+        candidates = [*_DISPATCH_ROLE_TO_AGENT.values(), *_DISPATCH_DISCUSS_WORKTREES]
+        if gemini_athena_only_refusal(project, "gemini", task_type="review") is None:
+            candidates.append("gemini")
+        for agent in candidates:
             if (not agent or agent in out or agent in ROLE_BOUND_PROVIDERS
                     or agent == _script_tester.SCRIPT_TESTER
-                    or role_policy_refusal("reviewer", agent, _server_identity()["project"])):
+                    or role_policy_refusal("reviewer", agent, project)
+                    or gemini_athena_only_refusal(project, agent, task_type="review")):
                 continue
             # A local provider needs a checkout the dispatcher can resolve.
-            if _DISPATCH_DISCUSS_WORKTREES.get(agent) or any(
-                    worktree_map.get(r) for r, a in _DISPATCH_ROLE_TO_AGENT.items() if a == agent):
+            if (_DISPATCH_DISCUSS_WORKTREES.get(agent)
+                    or worktree_map.get(agent)
+                    or any(worktree_map.get(r)
+                           for r, a in _DISPATCH_ROLE_TO_AGENT.items() if a == agent)):
                 out.append(agent)
         return out
 
@@ -5282,7 +5292,8 @@ def create_app(
         _ctx = task.context if isinstance(task.context, dict) else {}
         _override = (_ctx.get("agent_override") or "").strip().lower() if isinstance(_ctx, dict) else ""
         if _override and _override != agent:
-            wt_override = _DISPATCH_DISCUSS_WORKTREES.get(_override)
+            wt_override = (_DISPATCH_DISCUSS_WORKTREES.get(_override)
+                           or worktree_map.get(_override))
             for _r, _a in _DISPATCH_ROLE_TO_AGENT.items():
                 if _a == _override:
                     _wt_candidate = worktree_map.get(_r)
@@ -7155,7 +7166,9 @@ def create_app(
                     workers.append(agent)
             # Providers with a configured checkout can receive an explicit
             # review override even when they hold no default role (#188/#924).
-            for agent in _DISPATCH_DISCUSS_WORKTREES:
+            for agent in (*_DISPATCH_DISCUSS_WORKTREES,
+                          *(k for k in worktree_map
+                            if k not in TASK_TYPE_TO_ROLE.values())):
                 if agent and agent not in workers:
                     workers.append(agent)
             # Discuss can use an agent with no assigned task role.
@@ -8644,6 +8657,8 @@ def create_app(
             return (isinstance(agent, str) and
                     (agent in _DISPATCH_ROLE_TO_AGENT.values() or
                      agent in _DISPATCH_DISCUSS_WORKTREES or
+                     (agent not in TASK_TYPE_TO_ROLE.values()
+                      and bool(worktree_map.get(agent))) or
                      (not _dispatcher_enabled and bool(pane_map and pane_map.get(agent)))))
 
         ctx = task.context if isinstance(task.context, dict) else {}
