@@ -4243,6 +4243,26 @@ def create_app(
 
     app.state.apply_review_open_cap = _apply_review_open_cap
 
+    def _active_provider_cooldown_until(agent: str) -> Optional[float]:
+        """Read active cooldown for ``agent``; Gemini-family routes check both
+        canonical ``gemini`` and any stricter agent-specific hold (#1171)."""
+        provider = QuotaBudgetProvider()
+        keys = (
+            dict.fromkeys(("gemini", agent, str(agent or "").strip().lower()))
+            if is_gemini_family(agent)
+            else (agent,)
+        )
+        strictest: Optional[float] = None
+        for key in keys:
+            if not key:
+                continue
+            until = provider.active_cooldown_until(key)
+            if until is None:
+                continue
+            if strictest is None or math.isnan(until) or until > strictest:
+                strictest = until
+        return strictest
+
     def _hold_or_skip_provider_limit(task: TaskRequest, agent: str,
                                      until: Optional[float]) -> None:
         recorded_until = until if until is None or math.isfinite(until) else "unknown"
@@ -4253,9 +4273,9 @@ def create_app(
 
     def _honor_provider_cooldown(task: TaskRequest, agent: str) -> bool:
         """Hold work before spending this provider's slot."""
-        if task.task_type not in ("implement", "review", "test"):
+        if task.task_type not in ("implement", "fix", "review", "test"):
             return False
-        until = QuotaBudgetProvider().active_cooldown_until(agent)
+        until = _active_provider_cooldown_until(agent)
         if until is None:
             return False
         _hold_or_skip_provider_limit(task, agent, until)
@@ -6618,6 +6638,84 @@ def create_app(
             if _known_model:
                 cmd += ["--model", _known_model]  # #1216 per-task escalation / pin
             cmd.append("-")
+
+        # #1171 × #1216 launch-boundary recheck: after the last awaited
+        # preparation and immediately before spawn (no intervening await on the
+        # open path), recheck the exact captured --model against a fresh signal
+        # for non-exempt Gemini work and recheck provider cooldown (including
+        # Athena). On hold/unknown or cooldown, never spawn: return through the
+        # existing typed park/cooldown path, account for the unspawned attempt,
+        # and release reservations/locks.
+        if (is_gemini_family(agent) and task.task_type in _pool_signal.GATED_TASK_TYPES
+                and not _pool_signal.is_exempt_project(_server_identity()["project"])):
+            _launch_gemini_model = (
+                None if _gemini_model is None
+                else cmd[cmd.index("--model") + 1]
+            )
+            _launch_pool_sig = _read_pool_signal(
+                _pool_signal.GEMINI_POOL, gemini_model=_launch_gemini_model)
+            if _launch_pool_sig["rule"] != _pool_signal.OPEN:
+                try:
+                    _parked = _park_for_pool(task, _launch_pool_sig)
+                    if _parked:
+                        try:
+                            q().update_attribution_status(
+                                task.task_id, _pool_signal.WAITING_POOL_STATUS)
+                        except Exception:
+                            logger.exception(
+                                "dispatcher: attribution status update failed on launch park task=%s",
+                                task.task_id)
+                    elif q().get_task_status(task.task_id) == "in_progress":
+                        logger.warning(
+                            "pool signal %s: %s could not be parked at launch boundary; not dispatching",
+                            _launch_pool_sig["rule"], task.task_id)
+                    try:
+                        record_context_event(
+                            _context_events_path, "dispatch_deferred",
+                            task_id=task.task_id, project=_project, role=role, agent=agent,
+                            context_id=_ctx_info["context_id"],
+                            gate="gemini_share", rule=_launch_pool_sig["rule"],
+                            parked=_parked, model=_launch_gemini_model,
+                            launch_state="not_launched", provider_launched=False,
+                        )
+                    except Exception:
+                        logger.exception(
+                            "dispatcher: launch-boundary park event failed for task=%s",
+                            task.task_id)
+                finally:
+                    _release_dispatch_slot(task.task_id, _slot)
+                    _cancel_pending_kill(task.task_id)
+                    _lock_stack.close()
+                return
+        if task.task_type in ("implement", "fix", "review", "test"):
+            _launch_cooldown_until = _active_provider_cooldown_until(agent)
+            if _launch_cooldown_until is not None:
+                try:
+                    _hold_or_skip_provider_limit(task, agent, _launch_cooldown_until)
+                    if q().get_task_status(task.task_id) == "pending":
+                        try:
+                            q().update_attribution_status(task.task_id, "pending")
+                        except Exception:
+                            logger.exception(
+                                "dispatcher: attribution status update failed on launch cooldown task=%s",
+                                task.task_id)
+                    try:
+                        record_context_event(
+                            _context_events_path, "dispatch_deferred",
+                            task_id=task.task_id, project=_project, role=role, agent=agent,
+                            context_id=_ctx_info["context_id"],
+                            gate="provider_cooldown",
+                            launch_state="not_launched", provider_launched=False,
+                        )
+                    except Exception:
+                        logger.exception(
+                            "dispatcher: launch-boundary cooldown event failed for task=%s",
+                            task.task_id)
+                finally:
+                    _release_dispatch_slot(task.task_id, _slot)
+                    _cancel_pending_kill(task.task_id)
+                    _lock_stack.close()
+                return
 
         logger.info(f"dispatcher: {agent} task={task.task_id} role={role} wt={wt} timeout={timeout_secs}s")
         # Only pop the retry counter on a terminal outcome. Flipped to False

@@ -11,16 +11,26 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sqlite3
+import tempfile
 from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
 
 from agent_crew import pool_signal, server
+from agent_crew.cea.engine import EngineConfig
+from agent_crew.cea.input_providers.budget import QuotaBudgetProvider
 from agent_crew.mcp_server import build_mcp_server
 from agent_crew.protocol import TaskRequest
 from agent_crew.queue import TaskQueue
+from tests.unit.sev0_cea_acceptance_helpers import (
+    AuthorityState,
+    LiveState,
+    providers as cea_fixture_providers,
+    receipt_for_task,
+)
 
 pytestmark = pytest.mark.gemini_policy
 
@@ -134,8 +144,27 @@ def _two_bucket_signal(
     }
 
 
+def _write_json_atomic(path, payload: dict) -> None:
+    """Atomically replace a JSON file via same-directory temp file + os.replace."""
+    parent = os.path.dirname(str(path)) or "."
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=parent, prefix=".atomic.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
 def _write_signal(path, *args, **kwargs) -> None:
-    path.write_text(json.dumps(_two_bucket_signal(*args, **kwargs)))
+    _write_json_atomic(path, _two_bucket_signal(*args, **kwargs))
 
 
 class _FakeExitZeroProc:
@@ -219,18 +248,91 @@ def _model_from_argv(cmd: list[str]) -> str:
     return cmd[cmd.index("--model") + 1]
 
 
-def _spy_gemini_reads(monkeypatch):
+def _spy_gemini_reads(monkeypatch, trace: list | None = None):
     """Record every gemini_model evaluated by pool_signal.read_pool_signal."""
     recorded: list[object] = []
     real_read = pool_signal.read_pool_signal
 
     def spy(*args, **kwargs):
         if kwargs.get("pool") == pool_signal.GEMINI_POOL:
-            recorded.append(kwargs.get("gemini_model", pool_signal.GEMINI_MODEL_UNSET))
+            model = kwargs.get("gemini_model", pool_signal.GEMINI_MODEL_UNSET)
+            recorded.append(model)
+            if trace is not None:
+                trace.append(("read", model))
         return real_read(*args, **kwargs)
 
     monkeypatch.setattr(pool_signal, "read_pool_signal", spy)
     return recorded
+
+
+def _install_prep_barrier(monkeypatch, trace: list, on_barrier=None):
+    """Install a barrier in real awaited preparation (_ensure_role_protocol)."""
+    def _barrier(*_a, **_k):
+        trace.append(("barrier", "protocol"))
+        if on_barrier is not None:
+            on_barrier()
+        return True
+
+    monkeypatch.setattr(server, "_ensure_role_protocol", _barrier)
+
+
+def _assert_reads_match_argv_with_post_barrier_read(
+    gate_models: list[object], trace: list, expected_model: str
+) -> None:
+    assert gate_models, "expected at least one Gemini share read"
+    assert all(m == expected_model for m in gate_models), (
+        f"every task-specific read must match argv {expected_model!r}: {gate_models!r}"
+    )
+    barrier_indices = [i for i, ev in enumerate(trace) if ev[0] == "barrier"]
+    read_indices = [i for i, ev in enumerate(trace) if ev[0] == "read"]
+    assert barrier_indices, f"preparation barrier never ran: {trace!r}"
+    assert read_indices and read_indices[-1] > barrier_indices[-1], (
+        f"final Gemini share read must occur after preparation barrier: {trace!r}"
+    )
+
+
+def _inject_enforcing_cea(
+    monkeypatch,
+    live: LiveState,
+    *,
+    default_max_attempts: int = 3,
+    role_agents: dict | None = None,
+) -> None:
+    """Force every in-process TaskQueue onto enforcing mode='test' with fixture providers."""
+    import types
+    from agent_crew.cea import wiring as cea_wiring
+
+    orig_init = TaskQueue.__init__
+    effective_roles = dict(ROLES if role_agents is None else role_agents)
+
+    def _init(self, db_path, *a, **kw):
+        kw["cea_config"] = EngineConfig(
+            mode="test",
+            default_max_attempts=default_max_attempts,
+            role_agents=effective_roles,
+        )
+        kw["cea_providers"] = cea_fixture_providers(live)
+        orig_init(self, db_path, *a, **kw)
+
+    monkeypatch.setattr(TaskQueue, "__init__", _init)
+    monkeypatch.setattr(
+        cea_wiring,
+        "install_from_env",
+        lambda *a, **k: types.SimpleNamespace(
+            providers=cea_fixture_providers(live),
+            authority=None,
+            mode="test",
+            statuses=(),
+        ),
+    )
+
+
+def _is_pending_delivery_patch(updates: object) -> bool:
+    return (
+        isinstance(updates, dict)
+        and isinstance(updates.get("memory_delivery"), dict)
+        and updates["memory_delivery"].get("state") == "pending"
+    )
 
 
 # --- 1. Distinct-window fractions in both directions -------------------------
@@ -296,8 +398,10 @@ def test_distinct_window_neon_low_hydrogen_high_opens_and_argv_agrees(tmp_path, 
         return _FakeExitZeroProc()
 
     monkeypatch.setattr(server.asyncio, "create_subprocess_exec", fake_exec)
-    gate_models = _spy_gemini_reads(monkeypatch)
+    trace: list = []
+    gate_models = _spy_gemini_reads(monkeypatch, trace)
     app, db = _make_app(tmp_path, monkeypatch, "alpha_engine")
+    _install_prep_barrier(monkeypatch, trace)
     ctx = {
         "agent_override": "gemini",
         "failure_rca": _rca(HYDROGEN),
@@ -319,11 +423,12 @@ def test_distinct_window_neon_low_hydrogen_high_opens_and_argv_agrees(tmp_path, 
         assert claimed_payload is not None and claimed_payload["task_id"] == "impl-hydro-high"
         claimed = queue.get_task("impl-hydro-high")
         gate_models.clear()
+        trace.clear()
         asyncio.run(app.state.dispatch_task(claimed, "implementer", dispatch_agent="gemini"))
     assert len(spawned) == 1
     dispatched_model = _model_from_argv(spawned[0])
     assert dispatched_model == HYDROGEN
-    assert gate_models == [HYDROGEN]
+    _assert_reads_match_argv_with_post_barrier_read(gate_models, trace, dispatched_model)
 
 
 # --- 2. Same-window and unpinned/default controls ----------------------------
@@ -364,8 +469,10 @@ def test_same_window_and_control_precedence(
         return _FakeExitZeroProc()
 
     monkeypatch.setattr(server.asyncio, "create_subprocess_exec", fake_exec)
-    gate_models = _spy_gemini_reads(monkeypatch)
+    trace: list = []
+    gate_models = _spy_gemini_reads(monkeypatch, trace)
     app, db = _make_app(tmp_path, monkeypatch, "alpha_engine")
+    _install_prep_barrier(monkeypatch, trace)
     with TestClient(app) as client:
         queue = TaskQueue(db)
         resp = _post_task(client, "alpha_engine", f"impl-{case}", ctx)
@@ -378,10 +485,11 @@ def test_same_window_and_control_precedence(
         claimed = queue.dequeue(agent="gemini", role="implementer")
         assert claimed is not None
         gate_models.clear()
+        trace.clear()
         asyncio.run(app.state.dispatch_task(claimed, "implementer", dispatch_agent="gemini"))
     assert len(spawned) == 1
     assert _model_from_argv(spawned[0]) == expected_model
-    assert gate_models == [expected_model]
+    _assert_reads_match_argv_with_post_barrier_read(gate_models, trace, expected_model)
 
 
 @pytest.mark.parametrize("with_escalation, hydro_frac, expect_open", [
@@ -523,8 +631,10 @@ def test_explicit_retry_target_uses_resolved_model_for_gate_and_argv(
         return _FakeExitZeroProc()
 
     monkeypatch.setattr(server.asyncio, "create_subprocess_exec", fake_exec)
-    gate_models = _spy_gemini_reads(monkeypatch)
+    trace: list = []
+    gate_models = _spy_gemini_reads(monkeypatch, trace)
     app, db = _make_app(tmp_path, monkeypatch, "alpha_engine")
+    _install_prep_barrier(monkeypatch, trace)
     # Queued without Gemini agent_override (default implementer is codex),
     # carrying an authorized Gemini escalation.
     ctx = {
@@ -552,11 +662,12 @@ def test_explicit_retry_target_uses_resolved_model_for_gate_and_argv(
         reclaimed = queue.dequeue(agent="codex", role="implementer")
         assert reclaimed is not None
         gate_models.clear()
+        trace.clear()
         asyncio.run(app.state.dispatch_task(reclaimed, "implementer", dispatch_agent=retry_agent))
 
     assert len(spawned) == 1
     assert _model_from_argv(spawned[0]) == HYDROGEN
-    assert gate_models == [HYDROGEN]
+    _assert_reads_match_argv_with_post_barrier_read(gate_models, trace, HYDROGEN)
 
 
 # --- 5. Park / resume across distinct windows in the same queue --------------
@@ -624,8 +735,10 @@ def test_http_and_mcp_admission_claim_dispatch_block_below_reserve_spawn(tmp_pat
         return _FakeExitZeroProc()
 
     monkeypatch.setattr(server.asyncio, "create_subprocess_exec", fake_exec)
-    gate_models = _spy_gemini_reads(monkeypatch)
+    trace: list = []
+    gate_models = _spy_gemini_reads(monkeypatch, trace)
     app, db = _make_app(tmp_path, monkeypatch, "alpha_engine")
+    _install_prep_barrier(monkeypatch, trace)
     mcp = build_mcp_server(db)
     headers = {"X-Agent-Crew-Project": "alpha_engine"}
     hydro_ctx = {
@@ -678,11 +791,12 @@ def test_http_and_mcp_admission_claim_dispatch_block_below_reserve_spawn(tmp_pat
         assert mcp_claimed is not None and mcp_claimed["task_id"] in resumed
         mcp_task = queue.get_task(mcp_claimed["task_id"])
         gate_models.clear()
+        trace.clear()
         asyncio.run(app.state.dispatch_task(mcp_task, "implementer", dispatch_agent="gemini"))
 
     assert len(spawned) == 1
     assert _model_from_argv(spawned[0]) == HYDROGEN
-    assert gate_models == [HYDROGEN]
+    _assert_reads_match_argv_with_post_barrier_read(gate_models, trace, HYDROGEN)
 
 
 # --- 7. Controls: account UNKNOWN holds; Athena exemption keeps cooldown -----
@@ -854,3 +968,575 @@ def test_live_dispatcher_loop_blocks_below_reserve_and_spawns_open_target(tmp_pa
 
     assert len(spawned) == 1
     assert _model_from_argv(spawned[0]) == HYDROGEN
+
+
+# --- 8. Finding 2: canonical Gemini cooldown on every Gemini-family route ----
+
+def test_budget_provider_canonical_gemini_cooldown_retains_stricter_agent_hold(tmp_path):
+    """Canonical gemini cooldown blocks all Gemini aliases; stricter agent hold wins; others unchanged."""
+    path = tmp_path / "cooldown.json"
+    reader = QuotaBudgetProvider(cooldown_file=str(path), clock=lambda: 100.0, env={})
+
+    # Canonical gemini cooldown blocks gemini and every agy/gemini alias, not codex/claude.
+    _write_json_atomic(path, {"gemini": 200.0})
+    assert reader.active_cooldown_until("gemini") == 200.0
+    assert reader.active_cooldown_until("agy") == 200.0
+    assert reader.active_cooldown_until("agy-high") == 200.0
+    assert reader.active_cooldown_until("gemini-pro") == 200.0
+    assert reader.active_cooldown_until("codex") is None
+    assert reader.active_cooldown_until("claude") is None
+    assert reader.active_cooldown_until("claude_cloud") is None
+
+    # Agent-specific hold retained when stricter than canonical (or canonical expired/absent).
+    _write_json_atomic(path, {"gemini": 200.0, "agy": 350.0})
+    assert reader.active_cooldown_until("agy") == 350.0
+    assert reader.active_cooldown_until("gemini") == 200.0
+
+    _write_json_atomic(path, {"gemini": 350.0, "agy": 200.0})
+    assert reader.active_cooldown_until("agy") == 350.0
+
+    _write_json_atomic(path, {"gemini": 50.0, "agy": 300.0})
+    assert reader.active_cooldown_until("agy") == 300.0
+    assert reader.active_cooldown_until("gemini") is None
+
+    _write_json_atomic(path, {"agy": 250.0})
+    assert reader.active_cooldown_until("agy") == 250.0
+    assert reader.active_cooldown_until("gemini") is None
+
+    # Other providers keep exact literal-key semantics (claude does not block claude_cloud).
+    _write_json_atomic(path, {"claude": 500.0})
+    assert reader.active_cooldown_until("claude") == 500.0
+    assert reader.active_cooldown_until("claude_cloud") is None
+
+
+@pytest.mark.parametrize("project", ["athena", "alpha_engine"])
+@pytest.mark.parametrize("retry_agent", ["gemini", "agy"])
+def test_gemini_only_cooldown_blocks_gemini_and_agy_retries_on_athena_and_crew(
+    tmp_path, monkeypatch, project, retry_agent,
+):
+    """Finding 2: a gemini-only cooldown stops both gemini and agy retries on Athena and non-exempt crews."""
+    sig_path = tmp_path / "pace.json"
+    monkeypatch.setenv(pool_signal.POOL_SIGNAL_ENV, str(sig_path))
+    monkeypatch.setenv("AGENT_CREW_GEMINI_MODEL", NEON)
+    # On Athena share is low (.10, exempt); on alpha_engine Hydrogen is open (.90).
+    _write_signal(sig_path, 0.10, 0.10) if project == "athena" else _write_signal(sig_path, 0.40, 0.90)
+
+    cooldown = tmp_path / "cooldown.json"
+    _write_json_atomic(cooldown, {"gemini": datetime.now(timezone.utc).timestamp() + 600})
+    monkeypatch.setenv("AGENT_CREW_CEA_COOLDOWN_FILE", str(cooldown))
+
+    spawned: list[list[str]] = []
+
+    async def fake_exec(*cmd, **_kwargs):
+        spawned.append(list(cmd))
+        return _FakeExitZeroProc()
+
+    monkeypatch.setattr(server.asyncio, "create_subprocess_exec", fake_exec)
+    app, db = _make_app(tmp_path, monkeypatch, project)
+    # Explicit retry path: queued without gemini agent_override (default implementer codex),
+    # carrying an authorized Hydrogen escalation.
+    ctx = {
+        "failure_rca": _rca(HYDROGEN),
+        "model_escalation": {"gemini": HYDROGEN},
+    }
+    task_id = f"cd-{project}-{retry_agent}"
+    with TestClient(app) as client:
+        queue = TaskQueue(db)
+        assert _post_task(client, project, task_id, ctx).status_code == 201
+        claimed = queue.dequeue(agent="codex", role="implementer")
+        assert claimed is not None and claimed.task_id == task_id
+
+        asyncio.run(app.state.dispatch_task(claimed, "implementer", dispatch_agent=retry_agent))
+        assert spawned == []
+        assert queue.get_task_status(task_id) == "pending"
+        assert queue.get_result(task_id) is None
+
+        # Clear canonical cooldown, verify stricter agy-specific hold still blocks agy.
+        if retry_agent == "agy":
+            _write_json_atomic(
+                cooldown,
+                {
+                    "gemini": datetime.now(timezone.utc).timestamp() - 10,
+                    "agy": datetime.now(timezone.utc).timestamp() + 600,
+                },
+            )
+            claimed_agy = queue.dequeue(agent="codex", role="implementer")
+            assert claimed_agy is not None
+            asyncio.run(app.state.dispatch_task(claimed_agy, "implementer", dispatch_agent="agy"))
+            assert spawned == []
+            assert queue.get_task_status(task_id) == "pending"
+
+        # Clear cooldown completely -> recovery yields exactly one Hydrogen launch.
+        cooldown.unlink()
+        reclaimed = queue.dequeue(agent="codex", role="implementer")
+        assert reclaimed is not None
+        asyncio.run(app.state.dispatch_task(reclaimed, "implementer", dispatch_agent=retry_agent))
+
+    assert len(spawned) == 1
+    assert _model_from_argv(spawned[0]) == HYDROGEN
+    attr = TaskQueue(db).get_attribution(task_id)
+    assert attr is not None and attr["model"] == HYDROGEN
+
+
+# --- 9. Finding 1: launch-boundary recheck after real awaited preparation ----
+
+@pytest.mark.parametrize("degradation", [
+    "hydrogen_drops_to_40",
+    "account_unknown",
+    "observation_expired",
+    "ambiguous_duplicate_bucket",
+])
+@pytest.mark.parametrize("barrier_stage", ["protocol", "delivery"])
+def test_launch_boundary_recheck_blocks_mid_prep_signal_degradation_and_recovers(
+    tmp_path, monkeypatch, degradation, barrier_stage,
+):
+    """Finding 1: signal changes after early gate during real awaited prep must not spawn."""
+    sig_path = tmp_path / "pace.json"
+    monkeypatch.setenv(pool_signal.POOL_SIGNAL_ENV, str(sig_path))
+    monkeypatch.setenv("AGENT_CREW_GEMINI_MODEL", NEON)
+    _write_signal(sig_path, 0.90, 0.90)
+
+    spawned: list[list[str]] = []
+
+    async def fake_exec(*cmd, **_kwargs):
+        spawned.append(list(cmd))
+        return _FakeExitZeroProc()
+
+    monkeypatch.setattr(server.asyncio, "create_subprocess_exec", fake_exec)
+    trace: list = []
+    gate_models = _spy_gemini_reads(monkeypatch, trace)
+    app, db = _make_app(tmp_path, monkeypatch, "alpha_engine")
+
+    degraded_once = {"done": False}
+
+    def _degrade_signal_atomically():
+        if degraded_once["done"]:
+            return
+        degraded_once["done"] = True
+        if degradation == "hydrogen_drops_to_40":
+            _write_signal(sig_path, 0.90, 0.40)
+        elif degradation == "account_unknown":
+            _write_signal(sig_path, 0.90, 0.90, account_state="UNKNOWN")
+        elif degradation == "observation_expired":
+            _write_signal(sig_path, 0.90, 0.90, age=1900)
+        elif degradation == "ambiguous_duplicate_bucket":
+            _write_signal(sig_path, 0.90, 0.90, duplicate_hydrogen=True)
+
+    if barrier_stage == "protocol":
+        _install_prep_barrier(monkeypatch, trace, on_barrier=_degrade_signal_atomically)
+    else:
+        _install_prep_barrier(monkeypatch, trace)
+        orig_patch = TaskQueue.patch_context
+
+        def _delivery_barrier(self, task_id, updates):
+            res = orig_patch(self, task_id, updates)
+            if _is_pending_delivery_patch(updates):
+                trace.append(("barrier", "delivery"))
+                _degrade_signal_atomically()
+            return res
+
+        monkeypatch.setattr(TaskQueue, "patch_context", _delivery_barrier)
+
+    ctx = {
+        "agent_override": "gemini",
+        "failure_rca": _rca(HYDROGEN),
+        "model_escalation": {"gemini": HYDROGEN},
+    }
+    task_id = f"late-sig-{degradation}-{barrier_stage}"
+    with TestClient(app) as client:
+        queue = TaskQueue(db)
+        assert _post_task(client, "alpha_engine", task_id, ctx).status_code == 201
+        claimed = queue.dequeue(agent="gemini", role="implementer")
+        assert claimed is not None and claimed.task_id == task_id
+
+        gate_models.clear()
+        trace.clear()
+        asyncio.run(app.state.dispatch_task(claimed, "implementer", dispatch_agent="gemini"))
+
+        # Zero fake launches, typed park, lease ended, unspawned attempt accounted for.
+        assert spawned == []
+        assert task_id not in app.state.active_dispatch_processes
+        assert queue.get_task_status(task_id) == "waiting_pool"
+        assert queue.get_result(task_id) is None
+        exec_state = queue.get_exec_state(task_id)
+        assert exec_state["lease_owner"] is None
+        assert exec_state["lease_expires_at"] is None
+        assert exec_state["result_posted_at"] is None
+        assert not str(exec_state["dispatch_target"] or "").startswith("pid:")
+        requeued_events = [e for e in exec_state["events"] if e["event"] == "requeued"]
+        assert requeued_events
+        assert requeued_events[-1].get("launch_state") == "not_launched"
+        assert requeued_events[-1].get("provider_launched") is False
+        parked_events = [e for e in exec_state["events"] if e["event"] == "pool_hold_parked"]
+        assert parked_events and parked_events[-1]["code"] == pool_signal.GEMINI_HOLD
+        md = (queue.get_task_context(task_id) or {}).get("memory_delivery") or {}
+        assert md.get("state") != "delivered"
+        attr_mid = queue.get_attribution(task_id)
+        assert attr_mid is not None and attr_mid["status"] == "waiting_pool"
+        assert attr_mid["outcome"] == ""
+        _assert_reads_match_argv_with_post_barrier_read(gate_models, trace, HYDROGEN)
+
+        # Sweep under degraded signal keeps row parked.
+        assert app.state.apply_pool_signal()["resumed"] == []
+        assert queue.get_task_status(task_id) == "waiting_pool"
+
+        # Valid recovery (Neon .40, Hydrogen .90) -> exactly one Hydrogen launch.
+        _write_signal(sig_path, 0.40, 0.90)
+        assert app.state.apply_pool_signal()["resumed"] == [task_id]
+        reclaimed = queue.dequeue(agent="gemini", role="implementer")
+        assert reclaimed is not None and reclaimed.task_id == task_id
+        gate_models.clear()
+        trace.clear()
+        asyncio.run(app.state.dispatch_task(reclaimed, "implementer", dispatch_agent="gemini"))
+
+    assert len(spawned) == 1
+    assert _model_from_argv(spawned[0]) == HYDROGEN
+    _assert_reads_match_argv_with_post_barrier_read(gate_models, trace, HYDROGEN)
+    attr_final = TaskQueue(db).get_attribution(task_id)
+    assert attr_final is not None and attr_final["model"] == HYDROGEN
+
+
+@pytest.mark.parametrize("project", ["athena", "alpha_engine"])
+@pytest.mark.parametrize("retry_agent", ["gemini", "agy"])
+def test_launch_boundary_recheck_blocks_late_provider_cooldown_and_recovers(
+    tmp_path, monkeypatch, project, retry_agent,
+):
+    """Finding 1 + 2: provider cooldown starting during awaited delivery stops spawn even on Athena."""
+    sig_path = tmp_path / "pace.json"
+    monkeypatch.setenv(pool_signal.POOL_SIGNAL_ENV, str(sig_path))
+    monkeypatch.setenv("AGENT_CREW_GEMINI_MODEL", NEON)
+    _write_signal(sig_path, 0.10, 0.10) if project == "athena" else _write_signal(sig_path, 0.40, 0.90)
+
+    cooldown = tmp_path / "cooldown.json"
+    monkeypatch.setenv("AGENT_CREW_CEA_COOLDOWN_FILE", str(cooldown))
+
+    spawned: list[list[str]] = []
+
+    async def fake_exec(*cmd, **_kwargs):
+        spawned.append(list(cmd))
+        return _FakeExitZeroProc()
+
+    monkeypatch.setattr(server.asyncio, "create_subprocess_exec", fake_exec)
+    app, db = _make_app(tmp_path, monkeypatch, project)
+
+    # Inject cooldown atomically at the final awaited delivery step (after record_dispatch).
+    injected = {"done": False}
+    orig_patch = TaskQueue.patch_context
+
+    def _delivery_cooldown_barrier(self, task_id, updates):
+        res = orig_patch(self, task_id, updates)
+        if not injected["done"] and _is_pending_delivery_patch(updates):
+            injected["done"] = True
+            _write_json_atomic(
+                cooldown, {"gemini": datetime.now(timezone.utc).timestamp() + 600}
+            )
+        return res
+
+    monkeypatch.setattr(TaskQueue, "patch_context", _delivery_cooldown_barrier)
+
+    ctx = {
+        "failure_rca": _rca(HYDROGEN),
+        "model_escalation": {"gemini": HYDROGEN},
+    }
+    task_id = f"late-cd-{project}-{retry_agent}"
+    with TestClient(app) as client:
+        queue = TaskQueue(db)
+        assert _post_task(client, project, task_id, ctx).status_code == 201
+        claimed = queue.dequeue(agent="codex", role="implementer")
+        assert claimed is not None
+
+        asyncio.run(app.state.dispatch_task(claimed, "implementer", dispatch_agent=retry_agent))
+
+        assert injected["done"] is True
+        assert spawned == []
+        assert task_id not in app.state.active_dispatch_processes
+        assert queue.get_task_status(task_id) == "pending"
+        assert queue.get_result(task_id) is None
+        exec_state = queue.get_exec_state(task_id)
+        assert exec_state["lease_owner"] is None
+        assert exec_state["lease_expires_at"] is None
+        assert exec_state["result_posted_at"] is None
+        assert not str(exec_state["dispatch_target"] or "").startswith("pid:")
+        requeued_events = [e for e in exec_state["events"] if e["event"] == "requeued"]
+        assert requeued_events
+        assert requeued_events[-1].get("reason") == "provider_cooldown"
+        assert requeued_events[-1].get("launch_state") == "not_launched"
+        assert requeued_events[-1].get("provider_launched") is False
+        attr_mid = queue.get_attribution(task_id)
+        assert attr_mid is not None and attr_mid["status"] == "pending"
+        assert attr_mid["outcome"] == ""
+
+        # Clear cooldown -> recovery yields exactly one Hydrogen launch.
+        cooldown.unlink()
+        reclaimed = queue.dequeue(agent="codex", role="implementer")
+        assert reclaimed is not None
+        asyncio.run(app.state.dispatch_task(reclaimed, "implementer", dispatch_agent=retry_agent))
+
+    assert len(spawned) == 1
+    assert _model_from_argv(spawned[0]) == HYDROGEN
+    attr_final = TaskQueue(db).get_attribution(task_id)
+    assert attr_final is not None and attr_final["model"] == HYDROGEN
+
+
+# --- 10. Recovery, STOP, and §8 refusal under CEA enforcement ----------------
+
+def test_launch_boundary_park_stop_and_recovery_under_cea_enforcement(tmp_path, monkeypatch):
+    """Under CEA enforcement (max_attempts=3): mid-prep drop parks HELD(attempt=2), honors STOP, recovers."""
+    sig_path = tmp_path / "pace.json"
+    monkeypatch.setenv(pool_signal.POOL_SIGNAL_ENV, str(sig_path))
+    monkeypatch.setenv("AGENT_CREW_GEMINI_MODEL", NEON)
+    _write_signal(sig_path, 0.90, 0.90)
+
+    live = LiveState(AuthorityState("active"))
+    _inject_enforcing_cea(
+        monkeypatch, live, default_max_attempts=3,
+        role_agents={**ROLES, "implementer": "gemini"},
+    )
+
+    spawned: list[list[str]] = []
+
+    async def fake_exec(*cmd, **_kwargs):
+        spawned.append(list(cmd))
+        return _FakeExitZeroProc()
+
+    monkeypatch.setattr(server.asyncio, "create_subprocess_exec", fake_exec)
+    trace: list = []
+    gate_models = _spy_gemini_reads(monkeypatch, trace)
+    app, db = _make_app(tmp_path, monkeypatch, "alpha_engine")
+
+    dropped = {"done": False}
+    orig_patch = TaskQueue.patch_context
+
+    def _delivery_barrier(self, task_id, updates):
+        res = orig_patch(self, task_id, updates)
+        if _is_pending_delivery_patch(updates):
+            trace.append(("barrier", "delivery"))
+            if not dropped["done"]:
+                dropped["done"] = True
+                _write_signal(sig_path, 0.90, 0.40)
+        return res
+
+    monkeypatch.setattr(TaskQueue, "patch_context", _delivery_barrier)
+
+    stop_active = {"on": False}
+    orig_stop = TaskQueue._stop_active_in_txn
+    monkeypatch.setattr(
+        TaskQueue,
+        "_stop_active_in_txn",
+        lambda self, conn, point=None: True if stop_active["on"] else orig_stop(self, conn, point=point),
+    )
+
+    ctx = {
+        "agent_override": "gemini",
+        "authority_decision_ids": ["T0-1234"],
+        "failure_rca": _rca(HYDROGEN),
+        "model_escalation": {"gemini": HYDROGEN},
+    }
+    task_id = "cea-enforce-recover"
+    with TestClient(app) as client:
+        queue = TaskQueue(db)
+        resp = _post_task(client, "alpha_engine", task_id, ctx)
+        assert resp.status_code == 201, resp.text
+        before_receipt = receipt_for_task(queue, task_id)
+        assert before_receipt is not None
+        assert (before_receipt["state"], before_receipt["attempt"]) == ("QUEUED", 1)
+
+        claimed = queue.dequeue(agent="gemini", role="implementer")
+        assert claimed is not None and claimed.task_id == task_id
+        assert receipt_for_task(queue, task_id)["state"] == "CLAIMED"
+
+        gate_models.clear()
+        trace.clear()
+        asyncio.run(app.state.dispatch_task(claimed, "implementer", dispatch_agent="gemini"))
+
+        assert dropped["done"] is True
+        assert spawned == []
+        assert task_id not in app.state.active_dispatch_processes
+        assert queue.get_task_status(task_id) == "waiting_pool"
+        assert queue.get_result(task_id) is None
+        exec_state = queue.get_exec_state(task_id)
+        assert exec_state["lease_owner"] is None
+        assert exec_state["lease_expires_at"] is None
+        assert not str(exec_state["dispatch_target"] or "").startswith("pid:")
+        held_receipt = receipt_for_task(queue, task_id)
+        assert held_receipt["receipt_id"] == before_receipt["receipt_id"]
+        assert (held_receipt["state"], held_receipt["attempt"]) == ("HELD", 2)
+        _assert_reads_match_argv_with_post_barrier_read(gate_models, trace, HYDROGEN)
+
+        # STOP keeps the parked row parked even after signal recovers.
+        _write_signal(sig_path, 0.40, 0.90)
+        stop_active["on"] = True
+        assert app.state.apply_pool_signal()["resumed"] == []
+        assert queue.get_task_status(task_id) == "waiting_pool"
+
+        # Clear STOP -> resume, reclaim on attempt 2, mint attempt-2 nonce, spawn Hydrogen once.
+        stop_active["on"] = False
+        assert app.state.apply_pool_signal()["resumed"] == [task_id]
+        assert queue.get_task_status(task_id) == "pending"
+        reclaimed = queue.dequeue(agent="gemini", role="implementer")
+        assert reclaimed is not None and reclaimed.task_id == task_id
+        reclaimed_receipt = receipt_for_task(queue, task_id)
+        assert reclaimed_receipt["receipt_id"] == before_receipt["receipt_id"]
+        assert (reclaimed_receipt["state"], reclaimed_receipt["attempt"]) == ("CLAIMED", 2)
+
+        gate_models.clear()
+        trace.clear()
+        asyncio.run(app.state.dispatch_task(reclaimed, "implementer", dispatch_agent="gemini"))
+
+    assert len(spawned) == 1
+    assert _model_from_argv(spawned[0]) == HYDROGEN
+    _assert_reads_match_argv_with_post_barrier_read(gate_models, trace, HYDROGEN)
+    attr = TaskQueue(db).get_attribution(task_id)
+    assert attr is not None and attr["model"] == HYDROGEN
+
+
+def test_launch_boundary_park_honors_section_8_refusal_when_attempt_budget_spent(
+    tmp_path, monkeypatch,
+):
+    """Under CEA enforcement (max_attempts=1): §8 RE_ADMIT supersedes receipt, does not park or spawn."""
+    sig_path = tmp_path / "pace.json"
+    monkeypatch.setenv(pool_signal.POOL_SIGNAL_ENV, str(sig_path))
+    monkeypatch.setenv("AGENT_CREW_GEMINI_MODEL", NEON)
+    _write_signal(sig_path, 0.90, 0.90)
+
+    live = LiveState(AuthorityState("active"))
+    _inject_enforcing_cea(
+        monkeypatch, live, default_max_attempts=1,
+        role_agents={**ROLES, "implementer": "gemini"},
+    )
+
+    spawned: list[list[str]] = []
+
+    async def fake_exec(*cmd, **_kwargs):
+        spawned.append(list(cmd))
+        return _FakeExitZeroProc()
+
+    monkeypatch.setattr(server.asyncio, "create_subprocess_exec", fake_exec)
+    app, db = _make_app(tmp_path, monkeypatch, "alpha_engine")
+
+    dropped = {"done": False}
+    orig_patch = TaskQueue.patch_context
+
+    def _delivery_barrier(self, task_id, updates):
+        res = orig_patch(self, task_id, updates)
+        if not dropped["done"] and _is_pending_delivery_patch(updates):
+            dropped["done"] = True
+            _write_signal(sig_path, 0.90, 0.40)
+        return res
+
+    monkeypatch.setattr(TaskQueue, "patch_context", _delivery_barrier)
+
+    ctx = {
+        "agent_override": "gemini",
+        "authority_decision_ids": ["T0-1234"],
+        "failure_rca": _rca(HYDROGEN),
+        "model_escalation": {"gemini": HYDROGEN},
+    }
+    task_id = "cea-enforce-spent"
+    with TestClient(app) as client:
+        queue = TaskQueue(db)
+        resp = _post_task(client, "alpha_engine", task_id, ctx)
+        assert resp.status_code == 201, resp.text
+        claimed = queue.dequeue(agent="gemini", role="implementer")
+        assert claimed is not None and claimed.task_id == task_id
+
+        asyncio.run(app.state.dispatch_task(claimed, "implementer", dispatch_agent="gemini"))
+
+        assert dropped["done"] is True
+        assert spawned == []
+        assert task_id not in app.state.active_dispatch_processes
+        # §8 refused park on spent attempt budget: receipt SUPERSEDED, row stays in_progress.
+        assert queue.get_task_status(task_id) == "in_progress"
+        assert queue.get_result(task_id) is None
+        after_receipt = receipt_for_task(queue, task_id)
+        assert after_receipt is not None and after_receipt["state"] == "SUPERSEDED"
+        exec_state = queue.get_exec_state(task_id)
+        assert not str(exec_state["dispatch_target"] or "").startswith("pid:")
+        assert exec_state["result_posted_at"] is None
+        unspawned_events = [
+            e for e in exec_state["events"] if e["event"] == "dispatch_unspawned"
+        ]
+        assert unspawned_events
+        assert unspawned_events[-1]["launch_state"] == "not_launched"
+        assert unspawned_events[-1]["provider_launched"] is False
+
+
+def test_launch_boundary_late_cooldown_under_cea_enforcement_recovers_on_athena_agy(
+    tmp_path, monkeypatch,
+):
+    """Under CEA enforcement (max_attempts=3): late gemini cooldown stops agy on Athena and recovers."""
+    sig_path = tmp_path / "pace.json"
+    monkeypatch.setenv(pool_signal.POOL_SIGNAL_ENV, str(sig_path))
+    monkeypatch.setenv("AGENT_CREW_GEMINI_MODEL", NEON)
+    _write_signal(sig_path, 0.10, 0.10)
+
+    cooldown = tmp_path / "cooldown.json"
+    monkeypatch.setenv("AGENT_CREW_CEA_COOLDOWN_FILE", str(cooldown))
+
+    live = LiveState(AuthorityState("active"))
+    _inject_enforcing_cea(monkeypatch, live, default_max_attempts=3)
+
+    spawned: list[list[str]] = []
+
+    async def fake_exec(*cmd, **_kwargs):
+        spawned.append(list(cmd))
+        return _FakeExitZeroProc()
+
+    monkeypatch.setattr(server.asyncio, "create_subprocess_exec", fake_exec)
+    app, db = _make_app(tmp_path, monkeypatch, "athena")
+
+    injected = {"done": False}
+    orig_patch = TaskQueue.patch_context
+
+    def _delivery_barrier(self, task_id, updates):
+        res = orig_patch(self, task_id, updates)
+        if not injected["done"] and _is_pending_delivery_patch(updates):
+            injected["done"] = True
+            _write_json_atomic(
+                cooldown, {"gemini": datetime.now(timezone.utc).timestamp() + 600}
+            )
+        return res
+
+    monkeypatch.setattr(TaskQueue, "patch_context", _delivery_barrier)
+
+    ctx = {
+        "authority_decision_ids": ["T0-1234"],
+        "failure_rca": _rca(HYDROGEN),
+        "model_escalation": {"gemini": HYDROGEN},
+    }
+    task_id = "cea-enforce-athena-agy-cd"
+    with TestClient(app) as client:
+        queue = TaskQueue(db)
+        resp = _post_task(client, "athena", task_id, ctx)
+        assert resp.status_code == 201, resp.text
+        before_receipt = receipt_for_task(queue, task_id)
+        assert before_receipt is not None
+
+        claimed = queue.dequeue(agent="codex", role="implementer")
+        assert claimed is not None and claimed.task_id == task_id
+
+        asyncio.run(app.state.dispatch_task(claimed, "implementer", dispatch_agent="agy"))
+
+        assert injected["done"] is True
+        assert spawned == []
+        assert task_id not in app.state.active_dispatch_processes
+        assert queue.get_task_status(task_id) == "pending"
+        assert queue.get_result(task_id) is None
+        exec_state = queue.get_exec_state(task_id)
+        assert exec_state["lease_owner"] is None
+        assert exec_state["lease_expires_at"] is None
+        assert not str(exec_state["dispatch_target"] or "").startswith("pid:")
+        held_receipt = receipt_for_task(queue, task_id)
+        assert held_receipt["receipt_id"] == before_receipt["receipt_id"]
+        assert (held_receipt["state"], held_receipt["attempt"]) == ("HELD", 2)
+
+        # Clear cooldown -> recover on attempt 2 -> exactly one Hydrogen launch.
+        cooldown.unlink()
+        reclaimed = queue.dequeue(agent="codex", role="implementer")
+        assert reclaimed is not None and reclaimed.task_id == task_id
+        asyncio.run(app.state.dispatch_task(reclaimed, "implementer", dispatch_agent="agy"))
+
+    assert len(spawned) == 1
+    assert _model_from_argv(spawned[0]) == HYDROGEN
+    attr = TaskQueue(db).get_attribution(task_id)
+    assert attr is not None and attr["model"] == HYDROGEN

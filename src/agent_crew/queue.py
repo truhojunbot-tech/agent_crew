@@ -8628,14 +8628,22 @@ class TaskQueue:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT status FROM tasks WHERE task_id = ?",
-                               (task_id,)).fetchone()
+            row = conn.execute(
+                "SELECT status, lease_owner FROM tasks WHERE task_id = ?",
+                (task_id,)).fetchone()
             if row is None or row["status"] != "in_progress":
                 conn.execute("ROLLBACK")
                 return
+            unspawned = bool(row["lease_owner"]
+                             and str(row["lease_owner"]).endswith(":pending"))
             requeued, _gate = self.requeue_through_gate(conn, task_id, path="queue.requeue",
                                                         reason=reason)
             if not requeued:
+                if unspawned:
+                    self._append_exec_event_on(
+                        conn, task_id, "dispatch_unspawned", time.time(),
+                        launch_state="not_launched", provider_launched=False,
+                        **({"reason": reason} if reason else {}))
                 conn.execute("COMMIT")   # keep the refusal's runtime event
                 return
             conn.execute(
@@ -8644,7 +8652,9 @@ class TaskQueue:
                 (task_id,),
             )
             # G12: the lease ends with the claim; the history keeps both.
-            end_fields = {"reason": reason} if reason else {}
+            end_fields: dict = {"reason": reason} if reason else {}
+            if unspawned:
+                end_fields.update(launch_state="not_launched", provider_launched=False)
             self._record_end_on(conn, task_id, time.time(), "requeued", posted=False, **end_fields)
             conn.execute("COMMIT")
         except Exception:
@@ -8810,19 +8820,32 @@ class TaskQueue:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT status FROM tasks WHERE task_id=?",
-                               (task_id,)).fetchone()
+            row = conn.execute(
+                "SELECT status, lease_owner FROM tasks WHERE task_id=?",
+                (task_id,)).fetchone()
             if row is None or row["status"] not in ("pending", "in_progress"):
                 conn.rollback()
                 return False
+            unspawned = bool(row["lease_owner"]
+                             and str(row["lease_owner"]).endswith(":pending"))
             if row["status"] == "in_progress":
                 requeued, gate = self.requeue_through_gate(
                     conn, task_id, path="queue.park_pool_hold", reason="pool_hold")
                 if not requeued or (gate is not None and gate.enforced
                                     and gate.outcome is _CeaOutcome.RE_ADMIT):
+                    if unspawned:
+                        self._append_exec_event_on(
+                            conn, task_id, "dispatch_unspawned", now,
+                            launch_state="not_launched", provider_launched=False,
+                            rule=rule, code=code, reason=reason, pool=pool)
                     conn.commit()   # keep the refusal's runtime event
                     return False
-                self._record_end_on(conn, task_id, now, "requeued", posted=False)
+                end_fields = (
+                    {"launch_state": "not_launched", "provider_launched": False,
+                     "reason": "pool_hold"}
+                    if unspawned else {}
+                )
+                self._record_end_on(conn, task_id, now, "requeued", posted=False, **end_fields)
             self._park_pool_hold_on(conn, task_id, now, rule, code, reason, pool)
             conn.commit()
             return True
