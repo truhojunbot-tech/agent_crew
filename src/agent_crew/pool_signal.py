@@ -256,6 +256,13 @@ def _gemini_window(data: dict, now: float, path: str,
     if model == DEFAULT_GEMINI_MODEL:
         return _unknown("no routable Gemini 4 pin", path)
     matches = [b for b in group["buckets"] if _matches_gemini_model(b, model)]
+    if not matches:
+        # Quota 144224z: agy meters all Gemini as one quota, and Neon is not
+        # reported by name. Fall back only when exactly one gemini-family
+        # bucket exists; zero or 2+ buckets stay fail-closed.
+        gemini_buckets = [b for b in group["buckets"] if b["family"] == GEMINI_POOL]
+        if len(gemini_buckets) == 1:
+            matches = gemini_buckets
     if len(matches) != 1:
         return _unknown(f"expected one Gemini bucket for {model}", path)
     bucket = matches[0]
