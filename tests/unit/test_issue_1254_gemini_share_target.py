@@ -1540,3 +1540,78 @@ def test_launch_boundary_late_cooldown_under_cea_enforcement_recovers_on_athena_
     assert _model_from_argv(spawned[0]) == HYDROGEN
     attr = TaskQueue(db).get_attribution(task_id)
     assert attr is not None and attr["model"] == HYDROGEN
+
+
+def test_carried_gemini_mcp_lease_survives_restart_under_pool_hold(
+    tmp_path, monkeypatch,
+):
+    """#1254 × #1274: MCP Gemini implement pull needs explicit binding, and a
+    carried Gemini MCP lease survives restart/_requeue_orphans/_apply_pool_signal
+    even when the Gemini share signal drops below the 60% reserve.
+    """
+    sig_path = tmp_path / "pace_signal.json"
+    _write_signal(sig_path, 0.85, 0.85)
+    monkeypatch.setenv(pool_signal.POOL_SIGNAL_ENV, str(sig_path))
+    monkeypatch.setenv("AGENT_CREW_GEMINI_MODEL", NEON)
+
+    _, db = _make_app(tmp_path, monkeypatch, "demo")
+    queue = TaskQueue(db)
+    queue.enqueue(TaskRequest(
+        task_id="unbound-impl", task_type="implement", description="unbound",
+        branch="agent/unbound", project="demo", context={"risk_tier": 1},
+    ))
+    queue.enqueue(TaskRequest(
+        task_id="bound-mcp-impl", task_type="implement", description="bound mcp",
+        branch="agent/bound-mcp", project="demo",
+        context={"risk_tier": 1, "agent_override": "gemini"},
+    ))
+    queue.enqueue(TaskRequest(
+        task_id="pending-gemini-impl", task_type="implement", description="pending gemini",
+        branch="agent/pending-gemini", project="demo",
+        context={"risk_tier": 1, "agent_override": "gemini"},
+    ))
+    queue.enqueue(TaskRequest(
+        task_id="disp-orphan", task_type="implement", description="dispatcher orphan",
+        branch="agent/disp-orphan", project="demo", context={"risk_tier": 1},
+    ))
+
+    # Stage 1 claims the bound Gemini task over MCP; Stage 2 never claims unbound implement work.
+    claimed_mcp = queue.dequeue(agent="gemini", role="implementer", claimed_via="mcp")
+    assert claimed_mcp is not None and claimed_mcp.task_id == "bound-mcp-impl"
+    assert queue.get_task_claim_source("bound-mcp-impl") == "mcp"
+    # Mark disp-orphan as a local dispatcher claim so restart _requeue_orphans() resets only it.
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "UPDATE tasks SET status = 'in_progress', claim_source = 'dispatcher' "
+            "WHERE task_id = 'disp-orphan'"
+        )
+
+    # Drop Gemini share below the 60% reserve before simulated restart.
+    _write_signal(sig_path, 0.40, 0.40)
+    assert queue.dequeue(agent="gemini", role="implementer", claimed_via="mcp") is None
+    assert queue.get_task_status("pending-gemini-impl") == "waiting_pool"
+    assert queue.get_task_status("unbound-impl") == "pending"
+
+    # Pause for swap and restart with dispatcher enabled: _requeue_orphans() + _apply_pool_signal() run.
+    queue.set_stop_epoch(True, incident="swap-test", note="pause for restart")
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "1")
+    monkeypatch.setenv("AGENT_CREW_DISPATCH_INTERVAL", "60")
+    app_restarted = server.create_app(
+        db_path=db,
+        state_path=str(tmp_path / "demo" / "state.json"),
+        pane_map={},
+        worktree_map={},
+        project="demo",
+        watchdog_disabled=True,
+        anomaly_disabled=True,
+    )
+    with TestClient(app_restarted):
+        sweep = app_restarted.state.apply_pool_signal()
+        assert sweep["resumed"] == []
+        # Carried Gemini MCP lease stays untouched; dispatcher orphan is reset to pending.
+        assert queue.get_task_status("bound-mcp-impl") == "in_progress"
+        assert queue.get_task_claim_source("bound-mcp-impl") == "mcp"
+        assert queue.get_task_status("disp-orphan") == "pending"
+        assert queue.get_task_claim_source("disp-orphan") == ""
+        assert queue.get_task_status("pending-gemini-impl") == "waiting_pool"
+        assert queue.get_task_status("unbound-impl") == "pending"

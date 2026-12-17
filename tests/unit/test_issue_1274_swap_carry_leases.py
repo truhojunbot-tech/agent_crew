@@ -1156,6 +1156,8 @@ def test_live_server_swap_and_restart_preserves_chatgpt_push_leases_through_requ
     queue.enqueue(TaskRequest(
         task_id="pull-mcp-1", task_type="implement", description="mcp pull worker",
         branch="agent/pull-mcp-1", project="demo",
+        # #1102/#1171: Gemini only claims implement tasks explicitly bound via agent_override.
+        context={"agent_override": "gemini"},
     ))
     queue.enqueue(TaskRequest(
         task_id="orphan-unknown", task_type="implement", description="legacy",
