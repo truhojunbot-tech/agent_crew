@@ -5512,11 +5512,15 @@ class TaskQueue:
         at = time.time() if now is None else now
         # #1311: record_dispatch advances the attempt only after claim. Invalidate
         # the previous child's pending or bound target as we enter in_progress
-        # so its recovery and timeout checks cannot match in that window.
+        # so its recovery and timeout checks cannot match in that window. Use
+        # '' because (NULL, NULL) is a valid pending (target, lease_owner) for
+        # bind_dispatch_target when record_dispatch omitted both arguments.
         conn.execute(
             "UPDATE tasks SET status = 'in_progress', last_activity_at = ?, "
             "dispatch_target = CASE WHEN dispatch_target GLOB 'pid:*' "
-            "OR dispatch_target GLOB '*:pending' THEN NULL ELSE dispatch_target END, "
+            "OR dispatch_target GLOB '*:pending' "
+            "OR (dispatch_attempt > 0 AND dispatch_target IS NULL) "
+            "THEN '' ELSE dispatch_target END, "
             "claim_source = ? WHERE task_id = ?",
             (at, claimed_via, task_id),
         )

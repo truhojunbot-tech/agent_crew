@@ -1628,6 +1628,43 @@ def test_timeout_reassignment_before_terminal_write(tmp_db, monkeypatch, attempt
     assert not slot.cancel_requested
 
 
+@pytest.mark.parametrize("bound", [False, True], ids=["pending", "bound"])
+def test_reclaim_refuses_old_null_pending_bind(tmp_db, monkeypatch, bound):
+    """A delayed bind must not restore the old PID while the attempt is unchanged."""
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    tid = "reclaim-null-pending"
+    queue = TaskQueue(tmp_db)
+    queue.enqueue(TaskRequest(task_id=tid, task_type="implement", description="work", branch="main"))
+    assert queue.dequeue(role="implementer", claim_source="dispatcher").task_id == tid
+
+    # A dispatch with no explicit target permits binding from (NULL, NULL).
+    def dispatch():
+        _, attempt = queue.record_dispatch(tid, channel="codex_exec", agent="codex",
+                                           return_attempt=True)
+        return attempt
+
+    def bind(attempt, pid):
+        return queue.bind_dispatch_target(
+            tid, expected_attempt=attempt, expected_pending=None, target=f"pid:{pid}",
+            lease_owner=f"codex:pid:{pid}", pid_identity=_verified_identity(pid),
+        )
+
+    assert dispatch() == 1
+    if bound:
+        assert bind(1, 123) == 1
+    queue.requeue(tid)
+    assert queue.dequeue(role="implementer", claim_source="dispatcher").task_id == tid
+    before = _binding(tmp_db, tid)
+    assert before[:2] == ("in_progress", 1)
+    assert bind(1, 123) is None
+    assert _binding(tmp_db, tid) == before
+    assert queue.outbox_get(tid) is None
+
+    assert dispatch() == 2
+    assert bind(2, 456) == 2
+    assert _binding(tmp_db, tid)[:4] == ("in_progress", 2, "pid:456", "codex:pid:456")
+
+
 @pytest.mark.parametrize("redispatched", [False, True], ids=["before-dispatch", "after-dispatch"])
 @pytest.mark.parametrize("operation,target", [
     ("recovery", "pid:123"),
@@ -1659,9 +1696,13 @@ def test_stale_pid_observation_after_reclaim(
     snapshot = queue.list_in_progress_with_activity()
     row, = snapshot
     assert (row["dispatch_attempt"], row["dispatch_target"]) == (1, target)
+    old_identity = _binding(tmp_db, tid)[4]
 
     queue.requeue(tid)
     assert queue.dequeue(role="implementer", claim_source="dispatcher").task_id == tid
+    # Reclaim invalidates ownership without advancing the attempt or erasing
+    # the identity evidence before the next dispatch.
+    assert _binding(tmp_db, tid) == ("in_progress", 1, "", None, old_identity)
     if redispatched:
         dispatch()
         assert queue.bind_dispatch_target(
