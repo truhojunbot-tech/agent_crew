@@ -1592,6 +1592,13 @@ class _AdmissionSnapshot:
 _TaskView = TypeVar('_TaskView')
 
 
+@dataclass(frozen=True)
+class PoolRoute:
+    implementer: str
+    reviewer: str
+    pool_reading: dict
+
+
 class TaskQueue:
     @property
     def db_path(self) -> str:
@@ -1602,6 +1609,8 @@ class TaskQueue:
                  read_only: bool = False, runtime_authority=None,
                  cea_config=None, cea_providers=None):
         self._db_path = db_path
+        # Only the serving dispatcher knows the live provider checkouts.
+        self.pool_route: Optional[Callable[[TaskRequest, str], Optional[PoolRoute]]] = None
         self._telemetry_adapter = telemetry_adapter or default_telemetry_adapter()
         # ADR P1/P7: the T1 engine and its input providers. ``None`` means "read
         # the environment" and "no providers wired", and no-providers is not a
@@ -3749,10 +3758,9 @@ class TaskQueue:
             self._cea_transition_in_txn(conn, engine, receipt_id,
                                         "HELD" if owner_conflict else "QUEUED",
                                         note=f"enqueue: {gate.outcome.value}")
-            if not owner_conflict:
-                self._park_gemini_if_held(conn, task.task_id, task.task_type,
-                                          context.get("agent_override"),
-                                          context=context)
+            parked = not owner_conflict and self._park_gemini_if_held(
+                conn, task.task_id, task.task_type, context.get("agent_override"),
+                context=context)
             conn.commit()
         except sqlite3.IntegrityError as e:
             # #273: task_id is the primary key, so a duplicate insert raises
@@ -3844,6 +3852,9 @@ class TaskQueue:
                     self._refresh_shadow_after_commit(task.task_id)
             except Exception:
                 logger.exception("tokenomics successor shadow refresh failed for %s", task.task_id)
+        if parked:
+            self.reroute_stale_provider_bindings(
+                pool_signal.GEMINI_POOL, (), parked_task_id=task.task_id)
         if owner_conflict:
             try:
                 self._request_owner_approval(task, receipt, context=context)
@@ -5742,7 +5753,8 @@ class TaskQueue:
 
     def reroute_stale_provider_bindings(self, provider: str,
                                         held_task_types: tuple[str, ...],
-                                        reviewer_holder: Optional[str] = None) -> list[str]:
+                                        reviewer_holder: Optional[str] = None, *,
+                                        parked_task_id: Optional[str] = None) -> list[str]:
         """Clear ``agent_override=provider`` from pending tasks whose type the
         provider no longer holds, so the current role holder claims them (#891).
 
@@ -5751,7 +5763,18 @@ class TaskQueue:
         independent review into a guaranteed ``reviewer_matches_implementer``
         refusal. Such a review keeps its override and is stamped once with
         ``reroute_held_reason`` naming the missing independent reviewer.
+
+        #1301: for a specific pool park, replace the binding in place. Do
+        not extend the pending sweep's write lock over Quota or lineage reads.
         """
+        if parked_task_id is not None:
+            # The park has committed. Contention must not abort dispatch
+            # or report a failed enqueue. The next tick retries this row.
+            try:
+                return self._reroute_parked_binding(parked_task_id, provider)
+            except Exception:
+                logger.exception("pool reroute deferred for %s", parked_task_id)
+                return []
         held = tuple(held_task_types)
         held_sql = f" AND task_type NOT IN ({','.join('?' for _ in held)})" if held else ""
         conn = self._connect()
@@ -5787,6 +5810,64 @@ class TaskQueue:
         except Exception:
             conn.execute("ROLLBACK")
             raise
+        finally:
+            conn.close()
+
+    def _reroute_parked_binding(self, task_id: str, pool: str) -> list[str]:
+        if self.pool_route is None:
+            return []
+        conn = self._connect()
+        try:
+            def candidate():
+                row = conn.execute(
+                    "SELECT t.*, e.event_id, e.fields FROM tasks t JOIN task_exec_events e "
+                    "ON e.event_id=(SELECT MAX(event_id) FROM task_exec_events "
+                    "WHERE task_id=t.task_id AND event='pool_hold_parked') "
+                    "WHERE t.task_id=? AND t.status='waiting_pool' AND t.quarantine_field='' "
+                    "AND t.task_type IN ('implement','fix') "
+                    "AND json_extract(e.fields,'$.pool')=? "
+                    "AND json_extract(e.fields,'$.code') IN ('POOL_HOLD', ?) "
+                    "AND NOT EXISTS (SELECT 1 FROM task_exec_events WHERE task_id=t.task_id "
+                    "AND event IN ('claimed','dispatched','pushed','started','heartbeat','requeued'))",
+                    (task_id, pool, pool_signal.GEMINI_HOLD)).fetchone()
+                if (row is None or row["claim_source"] or row["last_activity_at"]
+                        or row["dispatch_pane_id"] or row["push_at"]
+                        or any(row[k] is not None for k, _ in _EXEC_STATE_COLUMN_TYPES)):
+                    return None
+                return row
+
+            row = candidate()
+            if row is None:
+                return []
+            task = self._task_from_row(row)
+            if task.context.get("provider_pin"):
+                return []
+            # A signed dispatch binds these exact context fields.
+            _, receipt = self._cea_receipt_for_task_on(conn, task_id)
+            if _signed_receipt.DISPATCH_BINDING in ((receipt or {}).get("provenance") or {}):
+                return []
+            route = self.pool_route(task, pool)
+            if route is None:
+                return []
+            context = dict(task.context, agent_override=route.implementer,
+                           implementer_agent=route.implementer, reviewer_agent=route.reviewer)
+            fields = {"claim_source": "", "context": json.dumps(context)}
+            conn.execute("PRAGMA busy_timeout=0")
+            conn.execute("BEGIN IMMEDIATE")
+            # Includes the park event id, context and receipt. A cancel,
+            # re-park, claim or competing tick invalidates this decision.
+            if (candidate() != row or self._stop_active_in_txn(conn)
+                    or not _task_state.transition(conn, task_id, "provider_rerouted",
+                                                  "waiting_pool", fields)):
+                conn.rollback()
+                return []
+            self._append_exec_event_on(
+                conn, task_id, "provider_rerouted", time.time(),
+                **{"from": task.context.get("agent_override") or pool, "to": route.implementer},
+                reason=json.loads(row["fields"])["reason"], pool_reading=route.pool_reading,
+                reviewer_agent=route.reviewer)
+            conn.commit()
+            return [task_id]
         finally:
             conn.close()
 
@@ -6528,6 +6609,8 @@ class TaskQueue:
             if self._park_gemini_if_held(conn, row["task_id"], row["task_type"],
                                          agent_override, agent, context=context):
                 conn.commit()
+                self.reroute_stale_provider_bindings(
+                    pool_signal.GEMINI_POOL, (), parked_task_id=row["task_id"])
                 return None
 
             # ── P2 CLAIM call site, inside the critical section ──────────
@@ -9025,6 +9108,8 @@ class TaskQueue:
                 self._record_end_on(conn, task_id, now, "requeued", posted=False, **end_fields)
             self._park_pool_hold_on(conn, task_id, now, rule, code, reason, pool)
             conn.commit()
+            if row["status"] == "pending" and rule == pool_signal.HOLD:
+                self.reroute_stale_provider_bindings(pool, (), parked_task_id=task_id)
             return True
         except Exception:
             conn.rollback()
