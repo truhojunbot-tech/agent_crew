@@ -1,10 +1,11 @@
 """Ordered host suite admission with real flocks and controlled wakeups."""
+import fcntl
 import json
 import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from queue import Queue
 from types import SimpleNamespace
@@ -70,19 +71,149 @@ def test_only_head_can_take_free_slot(tickets, monkeypatch, first, second, weigh
     assert json.loads(tickets.read_text()) == []
 
 
-def test_dead_head_does_not_stall_queue(tickets):
-    with host_suite_slot(kind="holder"):
-        subprocess.run(
-            [sys.executable, "-c", """
+@pytest.mark.parametrize("reap", [True, False])
+def test_dead_head_does_not_stall_queue(tickets, reap):
+    if not reap and not Path("/proc/self/stat").exists():
+        pytest.skip("immediate zombie detection requires Linux procfs")
+    script = """
 import os
 from agent_crew.host_suite import host_suite_slot
 with host_suite_slot(kind="script_test", priority=1, sleep=lambda _: os._exit(0)):
     raise AssertionError("entered while held")
-"""], env={**os.environ, "PYTHONPATH": str(Path(st.__file__).parents[1])},
-            check=True, timeout=10)
-        assert len(json.loads(tickets.read_text())) == 1
-    with host_suite_slot(kind="next", sleep=lambda _: pytest.fail("dead head")) as receipt:
-        assert receipt["ticket_position"] == 1
+"""
+    env = {**os.environ, "PYTHONPATH": str(Path(st.__file__).parents[1])}
+    with ExitStack() as stack:
+        with host_suite_slot(kind="holder"):
+            child = stack.enter_context(subprocess.Popen([sys.executable, "-c", script], env=env))
+            if reap:
+                assert child.wait(timeout=10) == 0
+            else:
+                status = os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+                assert status.si_status == 0
+            assert len(json.loads(tickets.read_text())) == 1
+        with host_suite_slot(kind="next", sleep=lambda _: pytest.fail("dead head")) as receipt:
+            assert receipt["ticket_position"] == 1
+    assert json.loads(tickets.read_text()) == []
+
+
+@pytest.mark.parametrize("operation", ["dump", "dumps"], ids=["holder", "dequeue"])
+def test_winner_write_failure_does_not_leave_live_head(tickets, monkeypatch, operation):
+    original = getattr(json, operation)
+
+    def fail_once(*args, **kwargs):
+        monkeypatch.setattr(json, operation, original)
+        if operation == "dump":
+            assert json.loads(tickets.read_text()) == []
+        raise OSError("transient write failure")
+
+    with ExitStack() as holder:
+        holder.enter_context(host_suite_slot(kind="holder"))
+
+        def release(_):
+            assert len(json.loads(tickets.read_text())) == 1
+            holder.close()
+            monkeypatch.setattr(json, operation, fail_once)
+
+        with (pytest.raises(OSError, match="transient write failure"),
+              host_suite_slot(kind="winner", priority=1, sleep=release)):
+            pytest.fail("entered after failed write")
+    with host_suite_slot(kind="next", priority=1, sleep=lambda _: pytest.fail("stale winner")):
+        assert json.loads(tickets.read_text()) == []
+
+
+@pytest.fixture
+def busy_queue(tickets, monkeypatch):
+    flock = fcntl.flock
+
+    def no_blocking_lock(handle, operation):
+        # Fail promptly if a regression would deadlock this process on itself.
+        assert operation != fcntl.LOCK_EX
+        return flock(handle, operation)
+
+    monkeypatch.setattr(fcntl, "flock", no_blocking_lock)
+    with tickets.open("a+") as queue:
+        yield queue
+
+
+@pytest.mark.parametrize("registered", [False, True])
+def test_busy_queue_cannot_block_heartbeat_deferral_or_cleanup(tickets, busy_queue, registered):
+    now = 0
+    checks = []
+    with ExitStack() as holder:
+        if registered:
+            holder.enter_context(host_suite_slot(kind="holder"))
+        else:
+            fcntl.flock(busy_queue, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        def advance(seconds):
+            nonlocal now
+            if registered and not now:
+                assert len(json.loads(tickets.read_text())) == 1
+                fcntl.flock(busy_queue, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                holder.close()
+            now += seconds
+
+        with (pytest.raises(HostSuiteDeferred) as exc,
+              host_suite_slot(kind="waiter", priority=1, clock=lambda: now,
+                              sleep=advance, on_check=checks.append)):
+            pytest.fail("launched through busy queue")
+        assert exc.value.receipt["queue_wait_s"] == 3600
+        assert exc.value.receipt["ticket_position"] == (1 if registered else None)
+        assert [r["queue_wait_s"] for r in checks] == list(range(0, 3601, 120))
+    busy_queue.close()
+    with host_suite_slot(kind="next", clock=lambda: now, sleep=lambda _: pytest.fail("stale head")):
+        assert json.loads(tickets.read_text()) == []
+
+
+@pytest.mark.parametrize("recycled", [False, True], ids=["lease-expiry", "pid-reuse"])
+def test_interrupted_waiter_missing_cleanup(tickets, busy_queue, recycled):
+    now = 0
+
+    def interrupt(seconds):
+        nonlocal now
+        now += seconds
+        if now >= 480:
+            fcntl.flock(busy_queue, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            raise InterruptedError
+
+    with (host_suite_slot(kind="holder"), pytest.raises(InterruptedError),
+          host_suite_slot(kind="waiter", priority=1, clock=lambda: now, sleep=interrupt)):
+        pytest.fail("entered while held")
+    busy_queue.close()
+    row, = json.loads(tickets.read_text())
+    assert now < row["expires_at"] < 3600
+    if recycled:
+        if row["pid_start"] is None:
+            pytest.skip("process start time requires procfs")
+        row["pid_start"] -= 1
+        tickets.write_text(json.dumps([row]))
+    else:
+        now = row["expires_at"]
+    with host_suite_slot(kind="next", clock=lambda: now, sleep=lambda _: pytest.fail("stale pid")):
+        assert json.loads(tickets.read_text()) == []
+
+
+def test_queue_read_crossing_deadline_cannot_launch(tickets, monkeypatch):
+    now = 0
+    load = json.load
+    flock = fcntl.flock
+    checks = []
+
+    def queue_only(handle, operation):
+        assert Path(handle.name) == tickets
+        return flock(handle, operation)
+
+    def slow_read(handle):
+        nonlocal now
+        now = 3660
+        return load(handle)
+
+    monkeypatch.setattr(json, "load", slow_read)
+    monkeypatch.setattr(fcntl, "flock", queue_only)
+    with (pytest.raises(HostSuiteDeferred) as exc,
+          host_suite_slot(kind="waiter", clock=lambda: now, on_check=checks.append)):
+        pytest.fail("launched after deadline")
+    assert checks[-1]["queue_wait_s"] == exc.value.receipt["queue_wait_s"] == 3660
     assert json.loads(tickets.read_text()) == []
 
 
