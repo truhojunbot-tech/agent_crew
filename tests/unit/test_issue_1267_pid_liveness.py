@@ -34,6 +34,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -1665,11 +1666,109 @@ def test_reclaim_refuses_old_null_pending_bind(tmp_db, monkeypatch, bound):
     assert _binding(tmp_db, tid)[:4] == ("in_progress", 2, "pid:456", "codex:pid:456")
 
 
+def test_pid_recovery_checks_generation_even_with_matching_dispatch(tmp_db, monkeypatch):
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    tid = "pid-recovery-generation"
+    queue = TaskQueue(tmp_db)
+    queue.enqueue(TaskRequest(task_id=tid, task_type="implement", description="work", branch="main"))
+    assert queue.dequeue(role="implementer", claim_source="dispatcher").task_id == tid
+    queue.record_dispatch(tid, channel="codex_exec", agent="codex", target="pid:123")
+    row, = queue.list_in_progress_with_activity()
+    recover = partial(queue.update_pid_identity_if_active, tid, attempt=1, target="pid:123",
+                      pid_identity=_verified_identity(123, attempt=1))
+    assert not recover(expected_claim_generation=row["claim_generation"] - 1)
+    assert _binding(tmp_db, tid)[4] is None
+    assert recover(expected_claim_generation=row["claim_generation"])
+    assert json.loads(_binding(tmp_db, tid)[4]) == _verified_identity(123, attempt=1)
+
+
+@pytest.mark.parametrize("successor", [None, "fresh", "same-time", "redispatched"])
+def test_unstarted_reclaim_during_watchdog_tick(tmp_db, monkeypatch, successor):
+    """#1311: two claims before dispatch can have identical attempts, targets and times."""
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "0")
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    monkeypatch.setenv("AGENT_CREW_DISPATCH_CLAIM_RECOVER_SECONDS", "900")
+    tid = "unstarted-reclaim"
+    queue = TaskQueue(tmp_db)
+    queue.enqueue(TaskRequest(task_id=tid, task_type="implement", description="work", branch="main"))
+    claim = queue.claim_through_gate
+
+    def claim_at(at):
+        monkeypatch.setattr(queue, "claim_through_gate", partial(claim, now=at))
+        assert queue.dequeue(role="implementer", claim_source="dispatcher").task_id == tid
+
+    claim_at(1)
+    queue.record_dispatch(tid, channel="codex_exec", agent="codex", target="pid:123",
+                          lease_owner="codex:pid:123", ts=2,
+                          context_patch={"dispatch_pid_identity": _verified_identity(123, attempt=1)})
+    queue.requeue(tid)
+    claim_at(10)
+    snapshot = queue.list_in_progress_with_activity()
+    assert _binding(tmp_db, tid)[:4] == ("in_progress", 1, "", None)
+    if successor:
+        assert queue.requeue_dispatcher_claim(tid)
+        claim_at(10 if successor == "same-time" else 933)
+        if successor == "redispatched":
+            queue.record_dispatch(tid, channel="codex_exec", agent="codex", target="pid:456",
+                                  lease_owner="codex:pid:456", ts=934,
+                                  context_patch={"dispatch_pid_identity": _verified_identity(456, attempt=2)})
+    before = _binding(tmp_db, tid)
+    generation = queue.get_exec_state(tid)["claim_generation"]
+    monkeypatch.setattr(TaskQueue, "list_in_progress_with_activity", lambda self: snapshot)
+    submitted = []
+    submit = TaskQueue.submit_result
+
+    def observe_submit(self, task_id, result, **kwargs):
+        submitted.append(result.status)
+        return submit(self, task_id, result, **kwargs)
+
+    monkeypatch.setattr(TaskQueue, "submit_result", observe_submit)
+    monkeypatch.setattr(os, "killpg", lambda pid, sig: pytest.fail(f"signalled {pid}"))
+    app = create_app(tmp_db, pane_map={}, timeout_seconds=900, watchdog_disabled=True,
+                     anomaly_disabled=True, coordinator_notify_fn=lambda _: True)
+    slot = _DispatchSlot(tid, attempt=before[1])
+    slot.proc = SimpleNamespace(pid=456, returncode=None)
+    app.state.active_dispatch_processes[tid] = slot
+    with TestClient(app):
+        actions = app.state.watchdog_tick(now=932)
+    assert actions["timed_out"] == []
+    assert submitted == []
+    assert queue.outbox_get(tid) is None
+    assert not slot.cancel_requested
+    if successor:
+        assert not actions.get("recovered")
+        assert _binding(tmp_db, tid) == before
+        assert generation != snapshot[0]["claim_generation"]
+        assert queue.get_exec_state(tid)["claim_generation"] == generation
+    else:
+        assert actions["recovered"] == [tid]
+        assert queue.get_task_status(tid) == "pending"
+
+
+def test_current_dispatch_without_target_still_expires(tmp_db, monkeypatch):
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "0")
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    tid = "targetless-expiry"
+    queue = TaskQueue(tmp_db)
+    queue.enqueue(TaskRequest(task_id=tid, task_type="implement", description="work", branch="main"))
+    assert queue.dequeue(role="implementer", claim_source="dispatcher").task_id == tid
+    queue.record_dispatch(tid, channel="codex_exec", agent="codex")
+    row, = queue.list_in_progress_with_activity()
+    app = create_app(tmp_db, pane_map={}, timeout_seconds=900, watchdog_disabled=True,
+                     anomaly_disabled=True, coordinator_notify_fn=lambda _: True)
+    with TestClient(app):
+        actions = app.state.watchdog_tick(now=row["dispatched_at"] + 922)
+    assert actions["timed_out"] == [tid]
+    assert queue.get_task_status(tid) == "timed_out"
+    assert queue.outbox_get(tid) is not None
+
+
 @pytest.mark.parametrize("redispatched", [False, True], ids=["before-dispatch", "after-dispatch"])
 @pytest.mark.parametrize("operation,target", [
     ("recovery", "pid:123"),
     ("timeout", "pid:123"),
     ("timeout", "codex:pending"),
+    ("timeout", None),
 ])
 def test_stale_pid_observation_after_reclaim(
     tmp_db, tmp_path, monkeypatch, operation, target, redispatched,
@@ -1686,7 +1785,11 @@ def test_stale_pid_observation_after_reclaim(
         queue.record_dispatch(tid, channel="codex_exec", agent="codex", target="codex:pending",
                               lease_owner="codex:pending", lease_seconds=3600)
 
-    dispatch()
+    if target is None:
+        queue.record_dispatch(tid, channel="codex_exec", agent="codex")
+        assert _binding(tmp_db, tid)[1:4] == (1, None, None)
+    else:
+        dispatch()
     if target == "pid:123":
         assert queue.bind_dispatch_target(
             tid, expected_attempt=1, expected_pending="codex:pending",
@@ -1695,7 +1798,7 @@ def test_stale_pid_observation_after_reclaim(
         ) == 1
     snapshot = queue.list_in_progress_with_activity()
     row, = snapshot
-    assert (row["dispatch_attempt"], row["dispatch_target"]) == (1, target)
+    assert (row["dispatch_attempt"], row["dispatch_target"]) == (1, target or "")
     old_identity = _binding(tmp_db, tid)[4]
 
     queue.requeue(tid)

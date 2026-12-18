@@ -5027,7 +5027,7 @@ def create_app(
             logger.warning("watchdog: invalid dispatcher claim recovery interval; using 900s")
             recover_after = 900.0
         active_dispatches = getattr(app.state, "dispatcher_active_tasks", {}) or {}
-        recovered = set()
+        discarded_snapshots = set()
         for row in rows:
             claimed_at = row["last_activity_at"]
             if (row["claim_source"] != "dispatcher" or not claimed_at or
@@ -5039,8 +5039,9 @@ def create_app(
             try:
                 if retry_on_sqlite_lock(
                         q().requeue_dispatcher_claim,
-                        row["task_id"], unstarted_before=now - recover_after):
-                    recovered.add(row["task_id"])
+                        row["task_id"], unstarted_before=now - recover_after,
+                        expected_claim_generation=row["claim_generation"]):
+                    discarded_snapshots.add(row["task_id"])
                     actions.setdefault("recovered", []).append(row["task_id"])
                     reason = "dispatcher_unstarted"
                     watchdog_expiry_counts[reason] = watchdog_expiry_counts.get(reason, 0) + 1
@@ -5049,9 +5050,12 @@ def create_app(
                 else:
                     logger.warning("watchdog: unstarted claim recovery refused for %s",
                                    row["task_id"])
+            except DispatchChanged:
+                # The new claim has its own idle deadline, even before dispatch.
+                discarded_snapshots.add(row["task_id"])
             except Exception:
                 logger.exception("watchdog: failed to recover unstarted claim %s", row["task_id"])
-        rows = [row for row in rows if row["task_id"] not in recovered]
+        rows = [row for row in rows if row["task_id"] not in discarded_snapshots]
         try:
             orphan_grace = float(os.getenv("AGENT_CREW_ORPHAN_GRACE_S", "1800"))
             if not math.isfinite(orphan_grace) or orphan_grace < 0:
@@ -5095,6 +5099,7 @@ def create_app(
                     logger.exception("watchdog: orphan pane activity check failed for %s", task_id)
                     continue
             if _fail_if_active(task_id, "orphan_lease_expired", status="timed_out",
+                               expected_claim_generation=row["claim_generation"],
                                expected_dispatch=(row.get("dispatch_attempt"), _row_target),
                                details={"lease_expires_at": lease_end,
                                         "grace_seconds": orphan_grace}):
@@ -5144,6 +5149,7 @@ def create_app(
                 idle_for = max(0.0, now - last_activity)
                 if idle_for >= budget and _fail_if_active(
                         task_id, "watchdog_script_test_timeout", status="timed_out",
+                        expected_claim_generation=row["claim_generation"],
                         details={"idle_seconds": round(idle_for, 1),
                                  "threshold_seconds": budget}):
                     actions["timed_out"].append(task_id)
@@ -5221,6 +5227,7 @@ def create_app(
                                 if not _contradicts:
                                     if not q().update_pid_identity_if_active(
                                         task_id,
+                                        expected_claim_generation=row["claim_generation"],
                                         attempt=_row_attempt,
                                         target=f"pid:{_pid_target}",
                                         pid_identity=_recovered,
@@ -5282,6 +5289,7 @@ def create_app(
                        "pane_id": pane_id, "later_task_id": later}
             if _fail_if_active(task_id, f"watchdog_{reason}",
                                status="timed_out", details=details,
+                               expected_claim_generation=row["claim_generation"],
                                expected_dispatch=(row.get("dispatch_attempt"), _row_target)):
                 actions["timed_out"].append(task_id)
                 watchdog_expiry_counts[reason] = watchdog_expiry_counts.get(reason, 0) + 1
@@ -5675,6 +5683,7 @@ def create_app(
 
     def _fail_if_active(task_id: str, reason: str, *, status: str = "failed",
                         expected_dispatch: Optional[tuple[Optional[int], str]] = None,
+                        expected_claim_generation: Optional[int] = None,
                         details: Optional[dict] = None,
                         kind: Optional[str] = None) -> bool:
         """End a task only when it is still in_progress (agent may have submitted first).
@@ -5712,6 +5721,7 @@ def create_app(
                     q().submit_result, task_id, terminal_result,
                     expected_status="in_progress",
                     expected_dispatch=expected_dispatch,
+                    expected_claim_generation=expected_claim_generation,
                     dispatcher_failed=status == "failed")
                 try:
                     _claude_cloud.record_terminal_cloud_cost(q(), task_id)

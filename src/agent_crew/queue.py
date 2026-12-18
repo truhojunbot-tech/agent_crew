@@ -681,7 +681,7 @@ _TYPE_TO_ROLE = {
 
 # Bump when tasks.db DDL or CLI write semantics change. The CLI and server
 # compare this protocol version before the CLI opens a served DB for writing.
-QUEUE_SCHEMA_VERSION = 12
+QUEUE_SCHEMA_VERSION = 13
 
 _DDL_GATES = """
 CREATE TABLE IF NOT EXISTS gates (
@@ -813,6 +813,7 @@ _EXEC_STATE_COLUMN_TYPES = (
     ("last_heartbeat_at", "REAL"),
     ("last_heartbeat_source", "TEXT"),
     ("result_posted_at", "REAL"),
+    ("claim_generation", "INTEGER"),
 )
 _DDL_MIGRATE_EXEC_STATE_COLUMNS = tuple(
     f"ALTER TABLE tasks ADD COLUMN {name} {sql_type} DEFAULT NULL"
@@ -5510,13 +5511,13 @@ class TaskQueue:
             logger.warning("cea: claim refused for %s — %s", task_id, gate.reason)
             return False, gate
         at = time.time() if now is None else now
-        # #1311: record_dispatch advances the attempt only after claim. Invalidate
-        # the previous child's pending or bound target as we enter in_progress
-        # so its recovery and timeout checks cannot match in that window. Use
-        # '' because (NULL, NULL) is a valid pending (target, lease_owner) for
-        # bind_dispatch_target when record_dispatch omitted both arguments.
+        # #1311: multiple claims can precede the next dispatch attempt. Advance
+        # the generation with the claim itself, outside the best-effort claim
+        # history savepoint. Also invalidate delayed binds: (NULL, NULL) is a
+        # valid pending (target, lease_owner) when dispatch omitted both.
         conn.execute(
             "UPDATE tasks SET status = 'in_progress', last_activity_at = ?, "
+            "claim_generation = COALESCE(claim_generation, 0) + 1, "
             "dispatch_target = CASE WHEN dispatch_target GLOB 'pid:*' "
             "OR dispatch_target GLOB '*:pending' "
             "OR (dispatch_attempt > 0 AND dispatch_target IS NULL) "
@@ -6559,6 +6560,7 @@ class TaskQueue:
                       consume_receipt: bool = True,
                       expected_status: Optional[str] = None,
                       expected_dispatch: Optional[tuple[Optional[int], str]] = None,
+                      expected_claim_generation: Optional[int] = None,
                       dispatcher_failed: bool = False,
                       allow_review_replay: bool = False,
                       validate_review: bool = False,
@@ -6584,6 +6586,8 @@ class TaskQueue:
         caller can refuse to overwrite a concurrently terminal result.
         expected_dispatch also fences a dispatcher result to the observed
         (attempt, target) when a retry is already in progress.
+        The watchdog also supplies ``expected_claim_generation`` because two
+        successive claims can have the same (attempt, target) before dispatch.
         ``before_commit`` runs after all normal result writes but before their
         commit, so companion evidence can be atomic with the result.  Set
         ``consume_receipt=False`` only for a terminal result that truthfully
@@ -6611,7 +6615,7 @@ class TaskQueue:
             # 상태와 원자적으로 확정돼, 서버가 별도로 pause를 재확인하며 생기는 divergence가 사라진다.
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT task_type, status, context, dispatch_attempt, dispatch_target "
+                "SELECT task_type, status, context, dispatch_attempt, dispatch_target, claim_generation "
                 "FROM tasks WHERE task_id = ?",
                 (task_id,)).fetchone()
             if row is None:
@@ -6727,6 +6731,10 @@ class TaskQueue:
                 raise RuntimeError(
                     f"task {task_id!r} status is {row['status']!r}, expected {expected_status!r}"
                 )
+            if (expected_claim_generation is not None
+                    and (row["claim_generation"] or 0) != expected_claim_generation):
+                conn.rollback()
+                raise DispatchChanged(task_id)
             if expected_dispatch is not None and expected_dispatch != (
                 row["dispatch_attempt"], row["dispatch_target"] or ""
             ):
@@ -8319,11 +8327,12 @@ class TaskQueue:
         attempt: int,
         target: str,
         pid_identity: dict,
+        expected_claim_generation: int = 0,
     ) -> bool:
         """CAS-persist a recovered verified ``dispatch_pid_identity`` (#1267).
 
         Only updates while the row is still ``in_progress`` on the exact same
-        ``dispatch_attempt`` and ``dispatch_target``, so recovery from a
+        claim, ``dispatch_attempt`` and ``dispatch_target``, so recovery from a
         trusted current-attempt child handle can never overwrite a retry or
         terminal row.
         """
@@ -8335,13 +8344,14 @@ class TaskQueue:
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute(
-                    "SELECT status, dispatch_attempt, dispatch_target, context "
+                    "SELECT status, claim_generation, dispatch_attempt, dispatch_target, context "
                     "FROM tasks WHERE task_id = ?",
                     (task_id,),
                 ).fetchone()
                 if (
                     row is None
                     or row["status"] != "in_progress"
+                    or (row["claim_generation"] or 0) != expected_claim_generation
                     or row["dispatch_attempt"] != attempt
                     or (row["dispatch_target"] or "") != target
                 ):
@@ -8994,20 +9004,26 @@ class TaskQueue:
 
     def requeue_dispatcher_claim(self, task_id: str, *,
                                  unstarted_before: Optional[float] = None,
+                                 expected_claim_generation: Optional[int] = None,
                                  reason: Optional[str] = None) -> bool:
         """Recover a dispatcher claim; optionally require an old, unstarted attempt.
 
         The optional check runs under the same write lock as the requeue so a
         concurrent dispatch cannot gain a lease between selection and recovery.
+        Raise DispatchChanged if the watchdog observed a different claim so
+        it can discard the old idle deadline as well.
         """
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT status, claim_source, last_activity_at, last_heartbeat_at, dispatched_at, "
-                "lease_owner, lease_expires_at FROM tasks WHERE task_id = ?",
+                "lease_owner, lease_expires_at, claim_generation FROM tasks WHERE task_id = ?",
                 (task_id,),
             ).fetchone()
+            if (row is not None and expected_claim_generation is not None
+                    and (row["claim_generation"] or 0) != expected_claim_generation):
+                raise DispatchChanged(task_id)
             if row is None or row["status"] != "in_progress" or row["claim_source"] != "dispatcher":
                 conn.execute("ROLLBACK")
                 return False
@@ -10259,7 +10275,7 @@ class TaskQueue:
         try:
             rows = conn.execute(
                 "SELECT task_id, task_type, context, last_activity_at, last_heartbeat_at, "
-                "push_at, project, claim_source, dispatched_at, dispatch_agent, "
+                "push_at, project, claim_source, claim_generation, dispatched_at, dispatch_agent, "
                 "dispatch_target, dispatch_pane_id, dispatch_attempt, lease_owner, lease_expires_at "
                 "FROM tasks WHERE status = 'in_progress' AND quarantine_field=''"
             ).fetchall()
@@ -10273,6 +10289,8 @@ class TaskQueue:
                     "push_at": r["push_at"] or 0.0,
                     "project": r["project"] if r["project"] else "",
                     "claim_source": r["claim_source"] or "",
+                    # A running row from before the migration is generation zero.
+                    "claim_generation": r["claim_generation"] or 0,
                     "dispatched_at": r["dispatched_at"] or 0.0,
                     "dispatch_agent": r["dispatch_agent"] or "",
                     "dispatch_target": r["dispatch_target"] or "",
