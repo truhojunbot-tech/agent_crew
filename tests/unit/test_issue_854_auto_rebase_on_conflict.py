@@ -48,11 +48,11 @@ def harness(tmp_path, monkeypatch):
         yield client, queue, notices, head
 
 
-def _app(db, notices=None):
+def _app(db, notices=None, *, notify_fn=None):
     return create_app(db, project="agent_crew", pane_map={},
                       watchdog_disabled=True, anomaly_disabled=True,
                       identity_required=False,
-                      coordinator_notify_fn=(None if notices is None else
+                      coordinator_notify_fn=(notify_fn if notices is None else
                                              lambda message: notices.append(message) or True))
 
 
@@ -315,27 +315,34 @@ def test_stale_ack_pending_after_delivered_needs_no_watchdog_work(harness):
     assert sum(e["event"] == "coordinator_notice_delivered" for e in events) == 1
 
 
-@pytest.mark.parametrize("raises", [False, True])
-def test_conflict_notice_transport_failure_retries_on_watchdog(harness, raises):
+@pytest.mark.parametrize("recover", [True, False])
+def test_conflict_callback_explicit_not_sent_allows_bounded_retry(harness, recover):
     from agent_crew.notify import DeliveryOutcome
-    from agent_crew.server import coordinator_notice_once
 
-    client, queue, notices, _ = harness
+    _, queue, _, _ = harness
+    _exhaust_budget(queue)
+    record_dispatch_provenance(queue, "test-original")
     attempts = []
 
-    def unavailable(message):
+    def pre_write_check(message):
         attempts.append(message)
-        if raises:
-            raise ConnectionRefusedError("refused before sending")
+        if recover and len(attempts) > 1:
+            return True
         return DeliveryOutcome.NOT_SENT
 
-    kind = "successor_refused:conflict_rebase:fix_budget_exhausted"
-    coordinator_notice_once(queue, "test-original", kind, "refused", unavailable)
-    assert queue.retryable_coordinator_notices() == [("test-original", kind)]
-    client.app.state.watchdog_tick(time.time())
-    client.app.state.watchdog_tick(time.time())
-    assert len(attempts) == 1 and notices == attempts
+    with TestClient(_app(queue.db_path, notify_fn=pre_write_check)) as client:
+        assert _conflict(client).status_code == 200
+        assert queue.retryable_coordinator_notices() == [("test-original", CAP_NOTICE)]
+        for _ in range(4):
+            client.app.state.watchdog_tick(time.time())
+    assert len(attempts) == (2 if recover else 3)
+    assert len(set(attempts)) == 1
     assert queue.retryable_coordinator_notices() == []
+    events = [e["event"] for e in queue.get_exec_state("test-original")["events"]
+              if e.get("kind") == CAP_NOTICE]
+    assert events.count("coordinator_notice_failed") == (1 if recover else 3)
+    assert events[-1] == ("coordinator_notice_delivered" if recover else "coordinator_notice_gave_up")
+    assert _refusals(queue) == ["successor_refused: fix_budget_exhausted"]
 
 
 @pytest.mark.parametrize("reason", ["fix_budget_exhausted", "UNKNOWN_LINEAGE:fix_round"])
@@ -709,35 +716,57 @@ def test_conflict_sink_proof_controls_retry(harness, monkeypatch, sink):
         assert "coordinator_notice_failed" not in events
 
 
-@pytest.mark.parametrize("raises", [False, True])
-def test_uncertain_custom_sink_waits_for_receiver_confirmation(harness, monkeypatch, raises):
+@pytest.mark.parametrize("receipt_error", [ConnectionRefusedError, OSError, None])
+def test_uncertain_custom_sink_waits_for_receiver_confirmation(harness, monkeypatch, receipt_error):
     from agent_crew import server
 
-    client, queue, notices, _ = harness
+    _, queue, notices, _ = harness
     _exhaust_budget(queue)
     record_dispatch_provenance(queue, "test-original")
-    notify = server.coordinator_notice_once
+    admissions = []
+    enqueue = TaskQueue.enqueue
+
+    def track_enqueue(self, task, **kwargs):
+        admissions.append(task.task_id)
+        return enqueue(self, task, **kwargs)
 
     def accepted(message):
         notices.append(message)
-        if raises:
-            raise OSError("response lost after write")
+        if len(notices) > 1:
+            return True  # A blind retry would cause a second acceptance.
+        if receipt_error:
+            raise receipt_error("receipt lookup failed after write")
         return False  # Legacy boolean failure gives no proof of non-delivery.
 
-    def send(queue, task_id, kind, detail, notify_fn):
-        notify(queue, task_id, kind, detail, accepted)
+    def no_fallback(message):
+        pytest.fail("attempted a second sink after callback acceptance")
 
-    with monkeypatch.context() as patch:
-        patch.setattr(server, "coordinator_notice_once", send)
-        assert _conflict(client).status_code == 200
-    client.app.state.watchdog_tick(time.time())
-    _assert_unresolved(client, queue)
+    monkeypatch.setattr(TaskQueue, "enqueue", track_enqueue)
+    monkeypatch.setattr(server, "_command_notice_outcome", no_fallback)
+    monkeypatch.setattr(server, "conflict_telegram_outcome", no_fallback)
+    with TestClient(_app(queue.db_path, notify_fn=accepted)) as client:
+        # Interrupt after the callback so startup has a real cascade to replay.
+        with monkeypatch.context() as patch:
+            patch.setattr(TaskQueue, "outbox_mark_applied", lambda *args: False)
+            assert _conflict(client).status_code == 503
+        assert queue.outbox_get("test-original")["state"] == "pending"
+        evidence = _refusals(queue)
+        assert evidence == ["successor_refused: fix_budget_exhausted"]
 
-    # Simulate reconciliation against the receiver. Only a positive
-    # confirmation can close the uncertainty, even on repeated updates.
-    for _ in range(2):
-        queue.finish_coordinator_notice("test-original", CAP_NOTICE, delivered=True)
-        client.app.state.coordinator_notice("test-original", CAP_NOTICE)
+    with TestClient(_app(queue.db_path, notify_fn=accepted)) as restarted:
+        assert queue.outbox_get("test-original")["state"] == "applied"
+        assert restarted.post("/admin/replay-suppressed").json()["replayed"] == []
+        for _ in range(3):
+            restarted.app.state.watchdog_tick(time.time())
+        assert len(notices) == 1
+        assert len(admissions) == 1
+        assert _refusals(queue) == evidence
+        _assert_unresolved(restarted, queue)
+
+        # Repeated receiver confirmations must close the uncertainty only once.
+        for _ in range(2):
+            queue.finish_coordinator_notice("test-original", CAP_NOTICE, delivered=True)
+            restarted.app.state.coordinator_notice("test-original", CAP_NOTICE)
     events = [e["event"] for e in queue.get_exec_state("test-original")["events"]
               if e.get("kind") == CAP_NOTICE]
     assert events[-2:] == ["coordinator_notice_unresolved", "coordinator_notice_delivered"]

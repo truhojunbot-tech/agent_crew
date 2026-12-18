@@ -243,9 +243,8 @@ def _deliver_conflict_notice(message: str, notify_fn) -> DeliveryOutcome:
         if outcome is DeliveryOutcome.NOT_SENT:
             return conflict_telegram_outcome(message)
         return outcome
-    except ConnectionRefusedError:
-        return DeliveryOutcome.NOT_SENT
     except Exception:
+        # Even a connection refusal can come from a post-write receipt lookup.
         return DeliveryOutcome.AMBIGUOUS
 
 
@@ -3310,7 +3309,7 @@ def create_app(
     shadow_memory_enabled: Optional[bool] = None,
     shadow_memory_timeout_seconds: Optional[float] = None,
     identity_required: Optional[bool] = None,
-    coordinator_notify_fn: Optional[Callable[[str], bool]] = None,
+    coordinator_notify_fn: Optional[Callable[[str], bool | DeliveryOutcome]] = None,
 ) -> FastAPI:
     """
     pane_map is retained for monitoring older pane claims during upgrade.
@@ -3342,6 +3341,9 @@ def create_app(
         file; an absent or unusable file falls back to NullMemoryProvider.
     shadow_memory_enabled: explicit opt-in for shadow retrieval. Disabled by
         default, so even an injected provider receives zero calls until enabled.
+    coordinator_notify_fn: boolean notice callback. For conflict refusals it
+        may also return DeliveryOutcome. Only an explicit NOT_SENT proves the
+        callback did not write the message and permits retry.
     """
     logger.info("Context Pack effective enabled=%s (AGENT_CREW_CONTEXT_PACK=%r)",
                 _cpack.enabled(), os.environ.get("AGENT_CREW_CONTEXT_PACK"))
