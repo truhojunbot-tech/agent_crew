@@ -3334,7 +3334,8 @@ class TaskQueue:
     def _implement_admission_reads(self, conn, task: TaskRequest, context: dict, *,
                                    scope: str, verified_owner: bool, previous=None,
                                    work_intent=None, admitted_receipt=None, comment_records=None,
-                                   pr_states=None, allow_pr_state_lookup: bool = False):
+                                   pr_states=None, allow_pr_state_lookup: bool = False,
+                                   current_pr_head: str = ""):
         """The implement gates' decision, writing nothing:
         (grant, survivor, rows, inherit).
 
@@ -3377,7 +3378,8 @@ class TaskQueue:
             issue_number=context.get("issue", context.get("issue_number")),
             task_context=context, task_id=task.task_id,
             verified_owner=verified_owner, parsed=parsed, record=False,
-            comment_records=comment_records)
+            comment_records=comment_records,
+            current_pr_head=current_pr_head)
         # Declared supersession needs the same RCA record and inherits that
         # lineage's cap history. Inherited history, never root independence.
         inherit = admit_superseding_root(
@@ -3397,6 +3399,7 @@ class TaskQueue:
                             capacity_predecessor: str,
                             work_intent=None, admitted_receipt=None, comment_records=None,
                             pr_states=None,
+                            current_pr_head: str = "",
                             previous: Optional["_AdmissionSnapshot"] = None,
                             ) -> Optional["_AdmissionSnapshot"]:
         """#1194: decide admission from one consistent state, before the lock.
@@ -3438,7 +3441,8 @@ class TaskQueue:
                         previous=previous.parsed if previous is not None else None,
                         work_intent=work_intent, admitted_receipt=admitted_receipt,
                         comment_records=comment_records, pr_states=pr_states,
-                        allow_pr_state_lookup=True))
+                        allow_pr_state_lookup=True,
+                        current_pr_head=current_pr_head))
                 if snapshot.survivor:
                     return snapshot.taken(conn, started)
             if task.task_type in ("review", "test"):
@@ -3503,6 +3507,8 @@ class TaskQueue:
         :class:`AdmissionRefused` without writing a task row.
         """
         context = dict(self._enqueue_context(task) if context is None else context)
+        # #1253: admission_head_sha is strictly server-stamped from the live head.
+        context.pop("admission_head_sha", None)
         from agent_crew.union_tests import validate as validate_constituents
         validate_constituents(self, task, context)
         missing_root_risk = (_is_root_task(
@@ -3583,6 +3589,11 @@ class TaskQueue:
         ):
             resolved_review_sha = self._resolve_review_head(task, context)
             unknown_review_head = not resolved_review_sha
+        resolved_implement_head = ""
+        if task.task_type == "implement" and any(
+            k in context for k in ("prev_task_id", "technical_extra_round", "replaces_task_id")
+        ):
+            resolved_implement_head = self._resolve_implement_head(task, context)
         from agent_crew.lineage_human_gate import read_comment_design_records
         comment_records = read_comment_design_records(context)
         pr_states: dict[tuple[str, int], dict] = {}
@@ -3603,7 +3614,8 @@ class TaskQueue:
                     resolved_review_sha=resolved_review_sha,
                     capacity_predecessor=_capacity_predecessor, previous=snapshot,
                     work_intent=_work_intent, admitted_receipt=receipt,
-                    comment_records=comment_records, pr_states=pr_states)
+                    comment_records=comment_records, pr_states=pr_states,
+                    current_pr_head=resolved_implement_head)
                 # #313/#314 P0-1: 실행생성 mutation(INSERT) 자체를 pause와 원자적으로 admission.
                 # BEGIN IMMEDIATE로 write-lock을 쥔 뒤 pause를 확인한다 → submit_result의 사전 체크와
                 # commit 사이에 STOP이 authoritative가 됐어도 여기서 잡혀 successor가 생성되지 않는다.
@@ -3631,7 +3643,8 @@ class TaskQueue:
                         verified_owner=verified_owner,
                         previous=snapshot.parsed if snapshot is not None else None,
                         work_intent=_work_intent, admitted_receipt=receipt,
-                        comment_records=comment_records, pr_states=pr_states)
+                        comment_records=comment_records, pr_states=pr_states,
+                        current_pr_head=resolved_implement_head)
                 if survivor:
                     # The grant is not written yet, so the refusal evidence
                     # commits alone, as it did after discarding the grant.
@@ -3647,6 +3660,9 @@ class TaskQueue:
                     # Server-stamped: the inherited count is read from the
                     # superseded lineage, never from the request.
                     context.update(inherit)
+                if resolved_implement_head:
+                    # #1253: server-stamped live PR head at admission.
+                    context["admission_head_sha"] = resolved_implement_head
             admit_at = time.time()
             reservation_ttl = self.review_reservation_ttl()
             expired_reservations: list = []
@@ -3747,9 +3763,10 @@ class TaskQueue:
                                         "HELD" if owner_conflict else "QUEUED",
                                         note=f"enqueue: {gate.outcome.value}")
             if not owner_conflict:
+                _target_agent = context.get("agent_override") or context.get("implementer_agent")
                 self._park_gemini_if_held(conn, task.task_id, task.task_type,
-                                          context.get("agent_override"),
-                                          context=context)
+                                          _target_agent,
+                                          context=context, stage="admission")
             conn.commit()
         except sqlite3.IntegrityError as e:
             # #273: task_id is the primary key, so a duplicate insert raises
@@ -4121,6 +4138,21 @@ class TaskQueue:
             return cls.REVIEW_RESERVATION_TTL
         return (value if math.isfinite(value) and value > 0
                 else cls.REVIEW_RESERVATION_TTL)
+
+    def _resolve_implement_head(self, task: TaskRequest, context: dict) -> str:
+        """Resolve the live PR head SHA at implement admission (#1253).
+
+        Returns ``""`` when no PR is attached or lookup is unavailable so
+        ordinary admission stays non-blocking (and never prompts git over
+        HTTPS) while replacement head continuity remains fail-closed.
+        """
+        if (_normalize_pr_number(context.get("pr_number")) is None
+                and _normalize_pr_number(task.pr_number) is None):
+            return ""
+        try:
+            return self._resolve_review_head(task, context)
+        except Exception:
+            return ""
 
     def _resolve_review_head(self, task: TaskRequest, context: dict) -> str:
         """Resolve an unpinned review against this queue's repository identity."""
@@ -6517,7 +6549,8 @@ class TaskQueue:
             context = json.loads(row["context"])
             agent_override = context.get("agent_override") if isinstance(context, dict) else None
             if self._park_gemini_if_held(conn, row["task_id"], row["task_type"],
-                                         agent_override, agent, context=context):
+                                         agent_override, agent, context=context,
+                                         stage="claim"):
                 conn.commit()
                 return None
 
@@ -8826,32 +8859,76 @@ class TaskQueue:
             conn.close()
 
     def _park_gemini_if_held(self, conn, task_id, task_type, *agents,
-                             context: object = None) -> bool:
-        """Check inside admission and claim transactions, including HTTP and MCP pulls."""
+                             context: object = None, stage: str = "") -> bool:
+        """Check live Gemini capacity FIRST (no project exemption), then
+        reserve-share hold (Athena exempt) inside admission and claim
+        transactions, including HTTP and MCP pulls (#1171, #1253 C3)."""
         gemini_agents = [a for a in agents if is_gemini_family(a)]
-        if (task_type not in pool_signal.GATED_TASK_TYPES
-                or not gemini_agents
-                or pool_signal.is_exempt_project(self.queue_project)):
+        if task_type not in pool_signal.GATED_TASK_TYPES or not gemini_agents:
             return False
         model = pool_signal.resolve_gemini_task_model(context, agent=gemini_agents[0])
-        signal = pool_signal.read_pool_signal(
-            pool=pool_signal.GEMINI_POOL, gemini_model=model)
-        if signal["rule"] == pool_signal.OPEN:
-            return False
-        self._park_pool_hold_on(conn, task_id, time.time(), signal["rule"],
-                                signal["code"], signal["reason"], signal["pool"])
-        return True
+        decision = pool_signal.evaluate_gemini_gate(
+            project=self.queue_project,
+            context=context,
+            gemini_model=model,
+        )
+        if decision["action"] == "park":
+            self._park_pool_hold_on(
+                conn, task_id, time.time(), decision["rule"],
+                decision["code"], decision["reason"], decision["pool"],
+                extra_fields=decision.get("event_fields"),
+            )
+            return True
+        if decision.get("record_unknown"):
+            cap = decision["capacity"]
+            self._append_exec_event_on(
+                conn, task_id, pool_signal.CAPACITY_UNKNOWN_EVENT, time.time(),
+                family=cap.get("family") or pool_signal.GEMINI_POOL,
+                reason=cap.get("reason") or "",
+                observed_at=cap.get("observed_at"),
+                model=cap.get("model"),
+                **({"stage": stage} if stage else {}),
+            )
+        return False
 
-    def _park_pool_hold_on(self, conn, task_id, now, rule, code, reason, pool):
+    def record_capacity_unknown(self, task_id: str, capacity: dict, *,
+                                stage: str = "") -> None:
+        """Record a typed ``capacity_unknown`` observation for a fail-open
+        exempt-project dispatch (#1253 C3)."""
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            self._append_exec_event_on(
+                conn, task_id, pool_signal.CAPACITY_UNKNOWN_EVENT, time.time(),
+                family=capacity.get("family") or pool_signal.GEMINI_POOL,
+                reason=capacity.get("reason") or "",
+                observed_at=capacity.get("observed_at"),
+                model=capacity.get("model"),
+                **({"stage": stage} if stage else {}),
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def _park_pool_hold_on(self, conn, task_id, now, rule, code, reason, pool, *,
+                           extra_fields: Optional[dict] = None):
         conn.execute(
             "UPDATE tasks SET status='waiting_pool', claim_source='' "
             "WHERE task_id=? AND status IN ('pending', 'in_progress')", (task_id,))
-        self._append_exec_event_on(conn, task_id, "pool_hold_parked", now,
-                                   rule=rule, code=code, reason=reason, pool=pool)
+        fields = {"rule": rule, "code": code, "reason": reason, "pool": pool}
+        if isinstance(extra_fields, dict):
+            for k, v in extra_fields.items():
+                if k not in fields and v is not None:
+                    fields[k] = v
+        self._append_exec_event_on(conn, task_id, "pool_hold_parked", now, **fields)
 
     def park_pool_hold(self, task_id: str, *, reason: str, rule: str = "hold",
                        code: str = "POOL_HOLD", pool: str = "claude",
-                       now: Optional[float] = None) -> bool:
+                       now: Optional[float] = None,
+                       extra_fields: Optional[dict] = None) -> bool:
         """Park an implement/fix row as ``waiting_pool`` under a Quota
         pool hold or an UNKNOWN signal (#1033). Not needs_human, not failed:
         the row resumes on its own on a fresh valid open. A claimed row is returned through the
@@ -8887,7 +8964,8 @@ class TaskQueue:
                     if unspawned else {}
                 )
                 self._record_end_on(conn, task_id, now, "requeued", posted=False, **end_fields)
-            self._park_pool_hold_on(conn, task_id, now, rule, code, reason, pool)
+            self._park_pool_hold_on(conn, task_id, now, rule, code, reason, pool,
+                                    extra_fields=extra_fields)
             conn.commit()
             return True
         except Exception:
@@ -8920,6 +8998,28 @@ class TaskQueue:
         except Exception:
             conn.rollback()
             raise
+        finally:
+            conn.close()
+
+    def waiting_pool_park_info(self) -> dict[str, dict]:
+        """Latest ``pool_hold_parked`` event fields per ``waiting_pool`` task (#1253 C3)."""
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT t.task_id, ("
+                "SELECT e.fields FROM task_exec_events e "
+                "WHERE e.task_id=t.task_id AND e.event='pool_hold_parked' "
+                "ORDER BY e.event_id DESC LIMIT 1) AS park_fields "
+                "FROM tasks t WHERE t.status='waiting_pool' AND t.quarantine_field=''"
+            ).fetchall()
+            out: dict[str, dict] = {}
+            for r in rows:
+                try:
+                    parsed = json.loads(r["park_fields"] or "{}")
+                except (TypeError, ValueError):
+                    parsed = {}
+                out[r["task_id"]] = parsed if isinstance(parsed, dict) else {}
+            return out
         finally:
             conn.close()
 
@@ -9081,7 +9181,8 @@ class TaskQueue:
         admission = json.loads(event["fields"])
         # A replacement consumes the release once; cancelling it cannot grant
         # another replacement, even if it too never dispatched.
-        if admission.get("replaces_admission_event_id") is not None:
+        if (admission.get("replaces_admission_event_id") is not None
+                or admission.get("replaces_task_id") is not None):
             return None
         if conn.execute(
                 "SELECT 1 FROM task_exec_events WHERE event='lineage_extra_round_released' "

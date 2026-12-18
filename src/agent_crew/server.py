@@ -4013,6 +4013,20 @@ def create_app(
 
     app.state.resume_codex_quota_holds = _resume_codex_quota_holds
 
+    def _task_provider_pool(task: TaskRequest) -> Optional[str]:
+        """#1253 C3: the provider family this implement/fix round targets,
+        regardless of project share-hold exemptions."""
+        if task.task_type not in _pool_signal.GATED_TASK_TYPES:
+            return None
+        ctx = task.context if isinstance(task.context, dict) else {}
+        if is_gemini_family(ctx.get("agent_override")):
+            return _pool_signal.GEMINI_POOL
+        if not ctx.get("agent_override") and is_gemini_family(ctx.get("implementer_agent")):
+            return _pool_signal.GEMINI_POOL
+        agent, _wt = _resolve_dispatch_target(
+            task, _TYPE_TO_ROLE.get(task.task_type, "implementer"))
+        return _pool_signal.round_pool(task.task_type, agent)
+
     def _pool_of(task: TaskRequest) -> Optional[str]:
         """#1033: the provider pool this row's implement/fix round spends
         on a non-Athena project, else None."""
@@ -4022,12 +4036,7 @@ def create_app(
         # task payload and must not lift a non-Athena hold (review-impl-1033b-r0).
         if _pool_signal.is_exempt_project(_server_identity()["project"]):
             return None
-        ctx = task.context if isinstance(task.context, dict) else {}
-        if is_gemini_family(ctx.get("agent_override")):
-            return _pool_signal.GEMINI_POOL
-        agent, _wt = _resolve_dispatch_target(
-            task, _TYPE_TO_ROLE.get(task.task_type, "implementer"))
-        return _pool_signal.round_pool(task.task_type, agent)
+        return _task_provider_pool(task)
 
     def _pool_grant_for(task: TaskRequest, pool: str, signal: dict) -> Optional[dict]:
         """#1047: the Quota grant that lets this gated round through a
@@ -4058,7 +4067,8 @@ def create_app(
             _pool_signal.UNKNOWN_REASON if signal["rule"] == _pool_signal.UNKNOWN else "POOL_HOLD")
         if not q().park_pool_hold(task.task_id, reason=signal["reason"],
                                   rule=signal["rule"], code=code,
-                                  pool=signal.get("pool") or _pool_signal.CLAUDE_POOL):
+                                  pool=signal.get("pool") or _pool_signal.CLAUDE_POOL,
+                                  extra_fields=signal.get("event_fields")):
             return False
         logger.info("pool signal %s: parked %s as %s — %s", signal["rule"], task.task_id,
                     _pool_signal.WAITING_POOL_STATUS, signal["reason"])
@@ -4085,6 +4095,34 @@ def create_app(
         signal.setdefault("pool", pool)
         return signal
 
+    def _evaluate_gemini_gate(task: TaskRequest, *,
+                              agent: Optional[str] = None,
+                              gemini_model: object = _pool_signal.GEMINI_MODEL_UNSET,
+                              stage: str = "",
+                              record_unknown: bool = True) -> Optional[dict]:
+        """#1253 C3: evaluate live Gemini capacity FIRST (no project exemption),
+        then reserve-share hold (with Athena exemption unchanged).
+
+        Returns the park decision dict if the task must park, else ``None``.
+        """
+        if gemini_model is _pool_signal.GEMINI_MODEL_UNSET:
+            gemini_model = _pool_signal.resolve_gemini_task_model(
+                task.context, agent=agent or _pool_signal.GEMINI_POOL)
+        decision = _pool_signal.evaluate_gemini_gate(
+            project=_server_identity()["project"],
+            context=task.context,
+            gemini_model=gemini_model,
+            state_dir=_pool_state_dir,
+        )
+        if decision["action"] == "park":
+            return decision
+        if record_unknown and decision.get("record_unknown"):
+            try:
+                q().record_capacity_unknown(task.task_id, decision["capacity"], stage=stage)
+            except Exception:
+                logger.exception("capacity_unknown event write failed for %s", task.task_id)
+        return None
+
     def _pool_gate_dispatch(task: TaskRequest, *, spawn: bool = True) -> bool:
         """Last check on a claimed row before a gated spawn. True = parked.
         Only a fresh valid ``open`` for the round's pool dispatches; hold
@@ -4092,6 +4130,16 @@ def create_app(
         ``spawn`` a granted dispatch spends one use (``pool_grant_used``)
         before the spawn; the start-site check (``spawn=False``) only leaves
         a granted row pending."""
+        if _task_provider_pool(task) == _pool_signal.GEMINI_POOL:
+            decision = _evaluate_gemini_gate(
+                task, stage="dispatch_gate" if spawn else "start_gate")
+            if decision is None:
+                return False
+            if not _park_for_pool(task, decision) and q().get_task_status(
+                    task.task_id) == "in_progress":
+                logger.warning("pool signal %s: %s could not be parked; not dispatching",
+                               decision["rule"], task.task_id)
+            return True
         pool = _pool_of(task)
         if pool is None:
             return False
@@ -4117,39 +4165,67 @@ def create_app(
         return True
 
     def _apply_pool_signal() -> dict:
-        """#1033: per pool, on hold or UNKNOWN park pending implement/fix rows
-        of that pool; on a fresh valid open resume that pool's parked rows
-        exactly once (the status predicate is the claim). A parked row that
-        no longer maps to a gated pool follows the Claude pool, as before
-        the per-pool round. The resumed row then meets the normal admission
-        and STOP checks at dispatch."""
+        """#1033 / #1253 C3: per pool, on hold/exhausted/UNKNOWN park pending
+        implement/fix rows of that pool; on fresh positive capacity / valid open
+        resume that pool's parked rows exactly once. Gemini rows never fall back
+        to Claude and exhausted holds never resume on UNKNOWN or elapsed time."""
         signals = {pool: _read_pool_signal(pool)
                    for pool in (*_pool_signal.POOLS, _pool_signal.GEMINI_POOL)}
         out: dict = {"rule": signals[_pool_signal.CLAUDE_POOL]["rule"],
                      "pools": {pool: sig["rule"] for pool, sig in signals.items()},
                      "parked": [], "resumed": []}
+        exempt = _pool_signal.is_exempt_project(_server_identity()["project"])
         for task in q().list_tasks(status="pending"):
+            if _task_provider_pool(task) == _pool_signal.GEMINI_POOL:
+                decision = _evaluate_gemini_gate(task, record_unknown=False)
+                if decision is not None and _park_for_pool(task, decision):
+                    out["parked"].append(task.task_id)
+                continue
             pool = _pool_of(task)
             if pool is None:
                 continue
-            signal = (_read_pool_signal(pool, task=task)
-                      if pool == _pool_signal.GEMINI_POOL else signals[pool])
+            signal = signals[pool]
             if (signal["rule"] != _pool_signal.OPEN
                     and _pool_grant_for(task, pool, signal) is None
                     and _park_for_pool(task, signal)):
                 out["parked"].append(task.task_id)
-        cap_parked = {t.task_id for t in q().waiting_pool_rows_by_park_code(
-            _pool_signal.REVIEW_OPEN_CAP_REASON)}
-        # An explicit dispatch target can differ from the stored binding.
-        gemini_parked = {t.task_id for t in q().waiting_pool_rows_by_park_code(
-            _pool_signal.GEMINI_HOLD)}
+        park_info = q().waiting_pool_park_info()
         for task in q().list_tasks(status=_pool_signal.WAITING_POOL_STATUS):
-            if task.task_id in cap_parked:
+            info = park_info.get(task.task_id) or {}
+            park_code = info.get("code") or ""
+            if park_code == _pool_signal.REVIEW_OPEN_CAP_REASON:
                 continue   # #1037: the review cap owns that park
-            pool = (_pool_signal.GEMINI_POOL if task.task_id in gemini_parked
+            park_pool = info.get("pool") or info.get("family") or ""
+            task_pool = _task_provider_pool(task)
+            if (park_code in (_pool_signal.GEMINI_HOLD, _pool_signal.PROVIDER_CAPACITY_EXHAUSTED)
+                    or park_pool == _pool_signal.GEMINI_POOL
+                    or task_pool == _pool_signal.GEMINI_POOL):
+                # #1253 C3: Gemini rows NEVER fall back to Claude on resume.
+                # Require fresh positive CAPACITY_AVAILABLE; UNKNOWN or elapsed
+                # reset_at alone never releases an exhausted/restricted hold.
+                model = (info.get("model")
+                         if isinstance(info.get("model"), str) and info.get("model").strip()
+                         else _pool_signal.resolve_gemini_task_model(
+                             task.context, agent=_pool_signal.GEMINI_POOL))
+                cap = _pool_signal.provider_capacity(
+                    _pool_signal.GEMINI_POOL, gemini_model=model)
+                if cap["state"] != _pool_signal.CAPACITY_AVAILABLE:
+                    continue
+                if not exempt:
+                    signal = _read_pool_signal(
+                        _pool_signal.GEMINI_POOL, task=task, gemini_model=model)
+                    if signal["rule"] != _pool_signal.OPEN:
+                        continue
+                    resume_rule, resume_reason = signal["rule"], signal["reason"]
+                else:
+                    resume_rule, resume_reason = _pool_signal.CAPACITY_AVAILABLE, cap["reason"]
+                if q().resume_pool_hold(task.task_id, rule=resume_rule, reason=resume_reason):
+                    logger.info("pool signal %s: resumed %s", resume_rule, task.task_id)
+                    out["resumed"].append(task.task_id)
+                continue
+            pool = (park_pool if park_pool in _pool_signal.POOLS
                     else _pool_of(task) or _pool_signal.CLAUDE_POOL)
-            signal = (_read_pool_signal(pool, task=task)
-                      if pool == _pool_signal.GEMINI_POOL else signals[pool])
+            signal = signals[pool]
             reason = signal["reason"]
             if signal["rule"] != _pool_signal.OPEN:
                 # #1047: a grant resumes the row under the hold; the
@@ -5418,11 +5494,11 @@ def create_app(
             if is_gemini_family(agent) else None
         )
         # Explicit retry/failover targets can differ from the queued binding.
-        if (is_gemini_family(agent) and task.task_type in _pool_signal.GATED_TASK_TYPES
-                and not _pool_signal.is_exempt_project(_server_identity()["project"])):
-            pool_sig = _read_pool_signal(_pool_signal.GEMINI_POOL,
-                                         gemini_model=_gemini_model)
-            if pool_sig["rule"] != _pool_signal.OPEN:
+        # #1253 C3: capacity check runs FIRST with no project exemption.
+        if is_gemini_family(agent) and task.task_type in _pool_signal.GATED_TASK_TYPES:
+            pool_sig = _evaluate_gemini_gate(
+                task, agent=agent, gemini_model=_gemini_model, stage="dispatch")
+            if pool_sig is not None:
                 _park_for_pool(task, pool_sig)
                 return
         if task.task_type == "test" and agent == _script_tester.SCRIPT_TESTER:
@@ -6657,15 +6733,14 @@ def create_app(
         # Athena). On hold/unknown or cooldown, never spawn: return through the
         # existing typed park/cooldown path, account for the unspawned attempt,
         # and release reservations/locks.
-        if (is_gemini_family(agent) and task.task_type in _pool_signal.GATED_TASK_TYPES
-                and not _pool_signal.is_exempt_project(_server_identity()["project"])):
+        if is_gemini_family(agent) and task.task_type in _pool_signal.GATED_TASK_TYPES:
             _launch_gemini_model = (
                 None if _gemini_model is None
                 else cmd[cmd.index("--model") + 1]
             )
-            _launch_pool_sig = _read_pool_signal(
-                _pool_signal.GEMINI_POOL, gemini_model=_launch_gemini_model)
-            if _launch_pool_sig["rule"] != _pool_signal.OPEN:
+            _launch_pool_sig = _evaluate_gemini_gate(
+                task, agent=agent, gemini_model=_launch_gemini_model, stage="launch")
+            if _launch_pool_sig is not None:
                 try:
                     _parked = _park_for_pool(task, _launch_pool_sig)
                     if _parked:
@@ -6685,7 +6760,10 @@ def create_app(
                             _context_events_path, "dispatch_deferred",
                             task_id=task.task_id, project=_project, role=role, agent=agent,
                             context_id=_ctx_info["context_id"],
-                            gate="gemini_share", rule=_launch_pool_sig["rule"],
+                            gate=("gemini_capacity"
+                                  if _launch_pool_sig.get("code") == _pool_signal.PROVIDER_CAPACITY_EXHAUSTED
+                                  else "gemini_share"),
+                            rule=_launch_pool_sig["rule"],
                             parked=_parked, model=_launch_gemini_model,
                             launch_state="not_launched", provider_launched=False,
                         )
@@ -8823,6 +8901,11 @@ def create_app(
             # superseded lineage; a client cannot declare its own.
             raise HTTPException(status_code=422,
                                 detail="reserved_context_key:cap_inherited_from")
+        if "admission_head_sha" in ctx:
+            # #1253: admission records the live PR head at enqueue; a client
+            # cannot declare or spoof its own.
+            raise HTTPException(status_code=422,
+                                detail="reserved_context_key:admission_head_sha")
         if "model_escalation" in ctx:
             # #1216: a per-task model is valid only as an RCA's corrective
             # strategy. Refused here for every task type; the lineage gate

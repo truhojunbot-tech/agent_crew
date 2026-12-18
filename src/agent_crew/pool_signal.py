@@ -68,6 +68,15 @@ POOLS = (CLAUDE_POOL, CODEX_POOL)
 GEMINI_POOL = "gemini"
 GEMINI_RESERVE = 0.60
 GEMINI_FETCH_MAX_AGE = 30 * 60
+# #1253 C3: live Gemini capacity floor (at or below this fraction, or on a
+# producer exhausted/rate-limited state with a future reset_at, park before spawn).
+GEMINI_EXHAUSTED_FLOOR = 0.02
+CAPACITY_AVAILABLE = "available"
+CAPACITY_EXHAUSTED = "exhausted"
+CAPACITY_UNKNOWN = "unknown"
+PROVIDER_CAPACITY_EXHAUSTED = "PROVIDER_CAPACITY_EXHAUSTED"
+CAPACITY_UNKNOWN_EVENT = "capacity_unknown"
+_GEMINI_EXHAUSTED_STATES = frozenset({"EXHAUSTED", "RATE_LIMITED", "LIMITED", "DEPLETED"})
 DEFAULT_GEMINI_MODEL = "Gemini 3.8 Flash (Medium)"
 GEMINI_MODEL_UNSET = object()
 # Match quota-ops pace_alert.agy_signal's routable model IDs.
@@ -228,6 +237,30 @@ def _matches_gemini_model(bucket: dict, model: str) -> bool:
     return len(names) < len(ids) and all(_GEMINI_4_ID.match(i) for i in ids)
 
 
+def _select_gemini_bucket(group: object, model: Optional[str]) -> tuple[Optional[dict], Optional[str]]:
+    """Select the single matching Gemini 4 bucket using the #1171/#1288 rules."""
+    if not isinstance(group, dict) or group.get("state") != "OK" or not isinstance(group.get("buckets"), list):
+        return None, "agy_buckets unavailable"
+    # Fail closed on absent/ambiguous targets and on the unpinned headless
+    # default (3.8 Flash), which is outside Quota's Gemini 4 scope.
+    if not isinstance(model, str) or not model.strip():
+        return None, "no routable Gemini 4 model target"
+    target = model.strip()
+    if target == DEFAULT_GEMINI_MODEL:
+        return None, "no routable Gemini 4 pin"
+    matches = [b for b in group["buckets"] if _matches_gemini_model(b, target)]
+    if not matches:
+        # Quota 144224z: agy meters all Gemini as one quota, and Neon is not
+        # reported by name. Fall back only when exactly one gemini-family
+        # bucket exists; zero or 2+ buckets stay fail-closed.
+        gemini_buckets = [b for b in group["buckets"] if b["family"] == GEMINI_POOL]
+        if len(gemini_buckets) == 1:
+            matches = gemini_buckets
+    if len(matches) != 1:
+        return None, f"expected one Gemini bucket for {target}"
+    return matches[0], None
+
+
 def _gemini_window(data: dict, now: float, path: str,
                    model: Optional[str] = None) -> dict:
     generated = _parse_ts(data["generated_at"])
@@ -246,26 +279,10 @@ def _gemini_window(data: dict, now: float, path: str,
             or type(account_fraction) not in (int, float) or not 0 < account_fraction <= 1):
         return _unknown("invalid effective Gemini observation", path)
     group = pools["agy_buckets"]
-    if group["state"] != "OK" or not isinstance(group["buckets"], list):
-        return _unknown("agy_buckets unavailable", path)
-    # Fail closed on absent/ambiguous targets and on the unpinned headless
-    # default (3.8 Flash), which is outside Quota's Gemini 4 scope.
-    if not isinstance(model, str) or not model.strip():
-        return _unknown("no routable Gemini 4 model target", path)
+    bucket, bucket_err = _select_gemini_bucket(group, model)
+    if bucket is None:
+        return _unknown(bucket_err or "expected one Gemini bucket", path)
     model = model.strip()
-    if model == DEFAULT_GEMINI_MODEL:
-        return _unknown("no routable Gemini 4 pin", path)
-    matches = [b for b in group["buckets"] if _matches_gemini_model(b, model)]
-    if not matches:
-        # Quota 144224z: agy meters all Gemini as one quota, and Neon is not
-        # reported by name. Fall back only when exactly one gemini-family
-        # bucket exists; zero or 2+ buckets stay fail-closed.
-        gemini_buckets = [b for b in group["buckets"] if b["family"] == GEMINI_POOL]
-        if len(gemini_buckets) == 1:
-            matches = gemini_buckets
-    if len(matches) != 1:
-        return _unknown(f"expected one Gemini bucket for {model}", path)
-    bucket = matches[0]
     fetched = _parse_ts(bucket["fetched_at"])
     if (fetched is None or fetched != _parse_ts(group["fetched_at"])
             or not -FUTURE_SKEW_SECONDS <= now - fetched <= GEMINI_FETCH_MAX_AGE
@@ -289,6 +306,296 @@ def _gemini_window(data: dict, now: float, path: str,
     return {"rule": OPEN if fraction >= GEMINI_RESERVE else HOLD,
             "reason": f"Gemini ({model}) remaining_fraction={fraction}, reserve={GEMINI_RESERVE}",
             "path": path, "generated_at": data.get("generated_at"), "model": model}
+
+
+def _capacity_result(state: str, *, family: str, reason: str, path: str,
+                     reset_at: Optional[str] = None,
+                     observed_at: Optional[str] = None,
+                     model: Optional[str] = None) -> dict:
+    out = {
+        "state": state,
+        "family": family,
+        "reset_at": reset_at,
+        "observed_at": observed_at,
+        "reason": reason[:300],
+        "path": path,
+        "model": model,
+    }
+    if state == CAPACITY_EXHAUSTED:
+        out["code"] = PROVIDER_CAPACITY_EXHAUSTED
+    return out
+
+
+def _gemini_capacity(data: dict, now: float, path: str,
+                     model: Optional[str] = None) -> dict:
+    """Compute live Gemini capacity (available|exhausted|unknown) from the
+    same parsed signal :func:`_gemini_window` validates (#1253 C3).
+
+    ``exhausted`` ONLY on a positive, typed observation:
+    - the effective or pinned-bucket state is exhausted/rate-limited with a
+      future ``reset_at``; or
+    - the pinned bucket's ``remaining_fraction <= GEMINI_EXHAUSTED_FLOOR`` with
+      a future ``reset_at``.
+
+    Stale, missing, malformed, or elapsed-reset input is ``unknown``, never
+    ``exhausted`` and never ``available``.
+    """
+    generated_raw = data["generated_at"]
+    generated = _parse_ts(generated_raw)
+    if generated is None or not -FUTURE_SKEW_SECONDS <= now - generated <= FRESHNESS_SECONDS:
+        return _capacity_result(
+            CAPACITY_UNKNOWN, family=GEMINI_POOL, path=path, model=model,
+            reason=f"{UNKNOWN_REASON}: stale or invalid Gemini signal timestamp",
+        )
+    pools = data["pools"]
+    effective = pools[GEMINI_POOL]
+    eff_state = str(effective.get("state") or "").strip().upper()
+    if eff_state in _GEMINI_EXHAUSTED_STATES:
+        eff_reset_raw = effective.get("reset_at")
+        eff_reset = _parse_ts(eff_reset_raw)
+        if eff_reset is not None and eff_reset > now:
+            return _capacity_result(
+                CAPACITY_EXHAUSTED, family=GEMINI_POOL, path=path, model=model,
+                reset_at=eff_reset_raw, observed_at=generated_raw,
+                reason=f"{PROVIDER_CAPACITY_EXHAUSTED}: Gemini account {eff_state} reset_at={eff_reset_raw}",
+            )
+        return _capacity_result(
+            CAPACITY_UNKNOWN, family=GEMINI_POOL, path=path, model=model,
+            reset_at=eff_reset_raw if isinstance(eff_reset_raw, str) else None,
+            observed_at=generated_raw,
+            reason=f"{UNKNOWN_REASON}: Gemini account {eff_state} reset_at elapsed or missing",
+        )
+    if eff_state != "AVAILABLE":
+        return _capacity_result(
+            CAPACITY_UNKNOWN, family=GEMINI_POOL, path=path, model=model,
+            observed_at=generated_raw,
+            reason=f"{UNKNOWN_REASON}: Gemini account {eff_state} reset_at={effective.get('reset_at')}",
+        )
+    group = pools["agy_buckets"]
+    bucket, bucket_err = _select_gemini_bucket(group, model)
+    if bucket is None:
+        return _capacity_result(
+            CAPACITY_UNKNOWN, family=GEMINI_POOL, path=path, model=model,
+            observed_at=generated_raw,
+            reason=f"{UNKNOWN_REASON}: {bucket_err or 'expected one Gemini bucket'}",
+        )
+    target = model.strip()
+    fetched_raw = bucket["fetched_at"]
+    fetched = _parse_ts(fetched_raw)
+    if (fetched is None or fetched != _parse_ts(group["fetched_at"])
+            or not -FUTURE_SKEW_SECONDS <= now - fetched <= GEMINI_FETCH_MAX_AGE
+            or fetched > generated + FUTURE_SKEW_SECONDS):
+        return _capacity_result(
+            CAPACITY_UNKNOWN, family=GEMINI_POOL, path=path, model=target,
+            observed_at=fetched_raw if isinstance(fetched_raw, str) else generated_raw,
+            reason=f"{UNKNOWN_REASON}: stale or inconsistent Gemini observation",
+        )
+    bucket_state = str(bucket.get("state") or "").strip().upper()
+    reset_raw = bucket.get("reset_at")
+    reset = _parse_ts(reset_raw)
+    if bucket_state in _GEMINI_EXHAUSTED_STATES:
+        if reset is not None and reset > max(now, fetched):
+            return _capacity_result(
+                CAPACITY_EXHAUSTED, family=GEMINI_POOL, path=path, model=target,
+                reset_at=reset_raw, observed_at=fetched_raw,
+                reason=f"{PROVIDER_CAPACITY_EXHAUSTED}: Gemini ({target}) {bucket_state} reset_at={reset_raw}",
+            )
+        return _capacity_result(
+            CAPACITY_UNKNOWN, family=GEMINI_POOL, path=path, model=target,
+            reset_at=reset_raw if isinstance(reset_raw, str) else None,
+            observed_at=fetched_raw,
+            reason=f"{UNKNOWN_REASON}: Gemini ({target}) {bucket_state} reset_at elapsed or missing",
+        )
+    if bucket_state != "AVAILABLE" or reset is None or reset <= max(now, fetched):
+        return _capacity_result(
+            CAPACITY_UNKNOWN, family=GEMINI_POOL, path=path, model=target,
+            observed_at=fetched_raw,
+            reason=f"{UNKNOWN_REASON}: Gemini window unavailable or elapsed",
+        )
+    fraction = bucket["remaining_fraction"]
+    if type(fraction) not in (int, float) or not 0 <= fraction <= 1:
+        return _capacity_result(
+            CAPACITY_UNKNOWN, family=GEMINI_POOL, path=path, model=target,
+            observed_at=fetched_raw,
+            reason=f"{UNKNOWN_REASON}: invalid Gemini remaining_fraction",
+        )
+    if fraction <= GEMINI_EXHAUSTED_FLOOR:
+        return _capacity_result(
+            CAPACITY_EXHAUSTED, family=GEMINI_POOL, path=path, model=target,
+            reset_at=reset_raw, observed_at=fetched_raw,
+            reason=(f"{PROVIDER_CAPACITY_EXHAUSTED}: Gemini ({target}) "
+                    f"remaining_fraction={fraction} <= floor={GEMINI_EXHAUSTED_FLOOR}"),
+        )
+    account_reset = _parse_ts(effective["reset_at"])
+    account_fraction = effective["remaining_fraction"]
+    if (account_reset is None or account_reset <= now
+            or type(account_fraction) not in (int, float) or not 0 < account_fraction <= 1):
+        return _capacity_result(
+            CAPACITY_UNKNOWN, family=GEMINI_POOL, path=path, model=target,
+            observed_at=fetched_raw,
+            reason=f"{UNKNOWN_REASON}: invalid effective Gemini observation",
+        )
+    if not any(row["family"] == GEMINI_POOL and row["state"] == "AVAILABLE"
+               and row["remaining_fraction"] == account_fraction
+               and _parse_ts(row["reset_at"]) == account_reset
+               and _parse_ts(row["fetched_at"]) == fetched
+               and any(_GEMINI_4_ID.match(i) for i in row["model_ids"])
+               for row in group["buckets"]):
+        return _capacity_result(
+            CAPACITY_UNKNOWN, family=GEMINI_POOL, path=path, model=target,
+            observed_at=fetched_raw,
+            reason=f"{UNKNOWN_REASON}: effective Gemini observation outside catalogue",
+        )
+    return _capacity_result(
+        CAPACITY_AVAILABLE, family=GEMINI_POOL, path=path, model=target,
+        reset_at=reset_raw, observed_at=fetched_raw,
+        reason=f"Gemini ({target}) remaining_fraction={fraction}",
+    )
+
+
+def provider_capacity(family: str, now: Optional[float] = None, *,
+                      gemini_model: object = GEMINI_MODEL_UNSET) -> dict:
+    """Live provider capacity for ``family``: ``available`` | ``exhausted`` | ``unknown``.
+
+    Reuses the exact parsed signal file from :func:`read_pool_signal` (#1253 C3).
+    """
+    path = pool_signal_path()
+    now = time.time() if now is None else now
+    if family != GEMINI_POOL:
+        return _capacity_result(
+            CAPACITY_UNKNOWN, family=str(family), path=path,
+            reason=f"{UNKNOWN_REASON}: no live capacity reader for {family}",
+        )
+    target = (resolve_gemini_task_model()
+              if gemini_model is GEMINI_MODEL_UNSET else gemini_model)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return _gemini_capacity(data, now, path, target)
+    except FileNotFoundError:
+        return _capacity_result(
+            CAPACITY_UNKNOWN, family=GEMINI_POOL, path=path, model=target,
+            reason=f"{UNKNOWN_REASON}: signal file missing",
+        )
+    except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
+        return _capacity_result(
+            CAPACITY_UNKNOWN, family=GEMINI_POOL, path=path, model=target,
+            reason=f"{UNKNOWN_REASON}: malformed: {type(exc).__name__}: {exc}",
+        )
+
+
+def is_restricted_replacement(context: object) -> bool:
+    """True when a task is a cited/authorized replacement (#1253 C3).
+
+    UNKNOWN cannot prove positive capacity for a restricted replacement.
+    """
+    if not isinstance(context, dict):
+        return False
+    if context.get("replaces_task_id"):
+        return True
+    grant = context.get("technical_extra_round")
+    return isinstance(grant, dict) and bool(grant.get("replaces_task_id"))
+
+
+def evaluate_gemini_gate(
+    *,
+    project: object,
+    context: object = None,
+    gemini_model: object = GEMINI_MODEL_UNSET,
+    state_dir: Optional[str] = None,
+    now: Optional[float] = None,
+) -> dict:
+    """Evaluate Gemini live capacity FIRST (no project exemption), then
+    reserve-share hold (with Athena exemption unchanged) (#1253 C3).
+    """
+    cap = provider_capacity(GEMINI_POOL, now=now, gemini_model=gemini_model)
+    exempt = is_exempt_project(project)
+    restricted = is_restricted_replacement(context)
+    if cap["state"] == CAPACITY_EXHAUSTED:
+        return {
+            "action": "park",
+            "capacity": cap,
+            "record_unknown": False,
+            "rule": CAPACITY_EXHAUSTED,
+            "code": PROVIDER_CAPACITY_EXHAUSTED,
+            "reason": cap["reason"],
+            "pool": GEMINI_POOL,
+            "event_fields": {
+                "family": GEMINI_POOL,
+                "reset_at": cap.get("reset_at"),
+                "observed_at": cap.get("observed_at"),
+                **({"model": cap["model"]} if cap.get("model") else {}),
+            },
+        }
+    if cap["state"] == CAPACITY_UNKNOWN:
+        if exempt and not restricted:
+            return {
+                "action": "proceed",
+                "capacity": cap,
+                "record_unknown": True,
+            }
+        if restricted:
+            return {
+                "action": "park",
+                "capacity": cap,
+                "record_unknown": False,
+                "rule": UNKNOWN,
+                "code": UNKNOWN_REASON,
+                "reason": cap["reason"],
+                "pool": GEMINI_POOL,
+                "event_fields": {
+                    "family": GEMINI_POOL,
+                    "reset_at": cap.get("reset_at"),
+                    "observed_at": cap.get("observed_at"),
+                    **({"model": cap["model"]} if cap.get("model") else {}),
+                },
+            }
+        sig = read_pool_signal(
+            state_dir=state_dir, now=now, pool=GEMINI_POOL,
+            gemini_model=gemini_model,
+        )
+        return {
+            "action": "park",
+            "capacity": cap,
+            "record_unknown": False,
+            "rule": sig["rule"],
+            "code": sig.get("code") or GEMINI_HOLD,
+            "reason": sig["reason"],
+            "pool": GEMINI_POOL,
+            "event_fields": {
+                "family": GEMINI_POOL,
+                **({"model": cap["model"]} if cap.get("model") else {}),
+            },
+        }
+    if exempt:
+        return {
+            "action": "proceed",
+            "capacity": cap,
+            "record_unknown": False,
+        }
+    sig = read_pool_signal(
+        state_dir=state_dir, now=now, pool=GEMINI_POOL,
+        gemini_model=gemini_model,
+    )
+    if sig["rule"] == OPEN:
+        return {
+            "action": "proceed",
+            "capacity": cap,
+            "record_unknown": False,
+        }
+    return {
+        "action": "park",
+        "capacity": cap,
+        "record_unknown": False,
+        "rule": sig["rule"],
+        "code": sig.get("code") or GEMINI_HOLD,
+        "reason": sig["reason"],
+        "pool": GEMINI_POOL,
+        "event_fields": {
+            "family": GEMINI_POOL,
+            **({"model": sig["model"]} if sig.get("model") else {}),
+        },
+    }
 
 
 def _read_file(path: str, now: float, pool: str = CLAUDE_POOL, *,
