@@ -81,6 +81,7 @@ def test_result_http_uses_no_full_task_scan_including_fallback_check(
     queue.enqueue(TaskRequest("impl-result", "implement", "change", branch="feature"))
     queue.enqueue(TaskRequest("fallback-done", "implement", "fallback", branch="feature",
                               context={"original_task_id": "impl-result"}))
+    record_dispatch_provenance(queue, "impl-result")
     with sqlite3.connect(tmp_db) as conn:
         conn.execute("UPDATE tasks SET status='failed' WHERE task_id='impl-result'")
         conn.execute("UPDATE tasks SET status='completed', context=? WHERE task_id='fallback-done'",
@@ -96,7 +97,6 @@ def test_result_http_uses_no_full_task_scan_including_fallback_check(
         monkeypatch.setattr(TaskQueue, "list_tasks", forbid_list)
         monkeypatch.setattr("agent_crew.server._pipeline_auto_enqueue_review",
                             lambda *_args, **_kwargs: None)
-        record_dispatch_provenance(queue, "impl-result")
         result = client.post("/tasks/impl-result/result", json={
             "task_id": "impl-result", "status": "completed", "summary": "corrected"})
     assert result.status_code == 200, result.text

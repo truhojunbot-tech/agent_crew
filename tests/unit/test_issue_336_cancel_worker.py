@@ -141,8 +141,8 @@ def test_result_after_cancel_is_rejected_without_cascade(tmp_db):
     queue.dequeue(role="implementer")
     app = _app(tmp_db)
     with TestClient(app) as client:
-        assert client.delete("/tasks/late").status_code == 200
         record_dispatch_provenance(queue, "late")
+        assert client.delete("/tasks/late").status_code == 200
         response = client.post("/tasks/late/result", json={
             "task_id": "late", "status": "completed", "summary": "worker kept running",
         })

@@ -365,8 +365,9 @@ def _swap_fixture(tmp_path, monkeypatch, *, db_outside=False):
     with sqlite3.connect(db) as conn:
         conn.execute('CREATE TABLE runtime_stop (id INTEGER PRIMARY KEY, paused INTEGER)')
         conn.execute('INSERT INTO runtime_stop VALUES (1, 1)')
-        conn.execute('CREATE TABLE tasks (task_id TEXT PRIMARY KEY, status TEXT)')
-        conn.execute("INSERT INTO tasks VALUES ('done-1', 'completed')")
+        conn.execute('CREATE TABLE tasks (task_id TEXT PRIMARY KEY, status TEXT, '
+                     'task_type TEXT, dispatch_channel TEXT)')
+        conn.execute("INSERT INTO tasks (task_id, status) VALUES ('done-1', 'completed')")
     (directory / 'state.json').write_text(json.dumps({'port': 8765, 'db': str(db)}))
     (directory / 'pause.json').write_text('{"paused": true}')
     (directory / 'cea.env').write_text('AGENT_CREW_CEA_MODE=shadow\n')
@@ -460,7 +461,7 @@ def test_main_preflight_and_post_count_mismatch(tmp_path, monkeypatch):
     assert not (evidence / 'env.pre.nul').exists()
     assert (evidence / 'env.pre.sha256').exists()
     with sqlite3.connect(db) as conn:
-        conn.execute("INSERT INTO tasks VALUES ('failed-1', 'failed')")
+        conn.execute("INSERT INTO tasks (task_id, status) VALUES ('failed-1', 'failed')")
     with pytest.raises(RuntimeError, match='counts changed'):
         swap.main(['demo', 'a' * 40, 'post'])
 
@@ -558,7 +559,7 @@ def test_pending_only_preflight_and_post_requires_same_ids(tmp_path, monkeypatch
     import sqlite3
     swap, _, db = _swap_fixture(tmp_path, monkeypatch)
     with sqlite3.connect(db) as conn:
-        conn.execute("INSERT INTO tasks VALUES ('pending-1', 'pending')")
+        conn.execute("INSERT INTO tasks (task_id, status) VALUES ('pending-1', 'pending')")
     monkeypatch.setattr(swap, 'api', lambda port, path, project, **_kwargs: {'stop': {'paused': True}, 'build': {'commit': 'a' * 40}} if path == '/health' else [{'task_id': 'pending-1', 'status': 'pending'}])
     assert swap.main(['demo', 'a' * 40, 'preflight']) == 0
     evidence = tmp_path / '.sev0-evidence' / 'crew-swap-demo-aaaaaaa'
@@ -569,7 +570,7 @@ def test_pending_only_preflight_and_post_requires_same_ids(tmp_path, monkeypatch
     assert json.loads((evidence / 'pending.post.json').read_text()) == ['pending-1']
     with sqlite3.connect(db) as conn:
         conn.execute("DELETE FROM tasks WHERE task_id='pending-1'")
-        conn.execute("INSERT INTO tasks VALUES ('pending-2', 'pending')")
+        conn.execute("INSERT INTO tasks (task_id, status) VALUES ('pending-2', 'pending')")
     with pytest.raises(RuntimeError, match='pending task IDs changed'):
         swap.main(['demo', 'a' * 40, 'post'])
 

@@ -111,10 +111,10 @@ def test_identical_completed_review_is_acknowledged_without_new_result(tmp_db):
     _review(queue)
     payload = {"task_id": "review-425", "status": "completed", "summary": SUMMARY,
                "verdict": "request_changes", "findings": [FINDING], "pr_number": 425}
+    record_dispatch_provenance(queue, "review-425")
     queue.submit_result("review-425", TaskResult(**payload))
     before = queue.outbox_get("review-425")
     with TestClient(create_app(tmp_db)) as client:
-        record_dispatch_provenance(queue, "review-425")
         response = client.post("/tasks/review-425/result", json=payload)
     assert response.status_code == 200
     assert response.json()["duplicate"] is True
@@ -137,11 +137,11 @@ def test_http_replay_context_may_resubmit_completed_review(tmp_db):
     _review(queue)
     payload = {"task_id": "review-425", "status": "completed", "summary": SUMMARY,
                "verdict": "request_changes", "findings": [FINDING], "pr_number": 425}
+    record_dispatch_provenance(queue, "review-425")
     queue.submit_result("review-425", TaskResult(**payload))
     with TestClient(create_app(tmp_db)) as client:
         token = _REPLAYING.set(True)
         try:
-            record_dispatch_provenance(queue, "review-425")
             response = client.post("/tasks/review-425/result", json=payload)
         finally:
             _REPLAYING.reset(token)
@@ -199,9 +199,9 @@ def test_mcp_malformed_finding_explains_expected_shape(tmp_db):
 def test_mcp_late_short_review_records_evidence_before_validation(tmp_db):
     queue = TaskQueue(tmp_db)
     _review(queue)
+    record_dispatch_provenance(queue, "review-425")
     assert queue.cancel("review-425")
     submit = build_mcp_server(tmp_db)._tool_manager._tools["submit_result"].fn
-    record_dispatch_provenance(queue, "review-425")
     late = submit(task_id="review-425", status="completed", summary="probe",
                   verdict="request_changes", findings=["x"], pr_number=425)
     assert late["acknowledged"] is False

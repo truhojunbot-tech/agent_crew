@@ -21,7 +21,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from typing import Callable, Literal, Optional
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import quote
 
 from fastapi import Body, FastAPI, Header, HTTPException, Query, Request, Response
 from pydantic import BaseModel
@@ -84,8 +84,7 @@ from agent_crew.pipeline import (
     resolve_rebase_floor_sha,
 )
 from agent_crew import provenance as _prov
-from agent_crew.process_cleanup import kill_session, quiesce_session
-from agent_crew.lineage_human_gate import has_overlapping_writer
+from agent_crew.process_cleanup import kill_session
 from agent_crew.protocol import (
     GateRequest, TaskRequest, TaskResult, RESULT_BRANCH_CONTEXT_KEY,
     RESULT_COMMIT_CONTEXT_KEY, normalize_pr_number,
@@ -361,12 +360,34 @@ def _coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
 _ENQUEUE_LOCK_ATTEMPTS = 3
 _ENQUEUE_LOCK_RETRY_AFTER = "2"
 
-_DEFAULT_GEMINI_MODEL = "Gemini 3.8 Flash (Medium)"
+_DEFAULT_GEMINI_MODEL = _pool_signal.DEFAULT_GEMINI_MODEL
 
 
-def _resolve_gemini_model() -> str:
-    """Use the explicit provider pin or the current headless Gemini default."""
-    return os.getenv("AGENT_CREW_GEMINI_MODEL", "").strip() or _DEFAULT_GEMINI_MODEL
+def _resolve_gemini_model(ctx: object = None,
+                          agent: object = _pool_signal.GEMINI_POOL) -> str:
+    """Use authorized task escalation > explicit provider pin > headless Gemini default."""
+    resolved = _pool_signal.resolve_gemini_task_model(ctx, agent=agent)
+    return resolved if resolved is not None else _DEFAULT_GEMINI_MODEL
+
+
+def _resolve_codex_model() -> str:
+    """The explicit crew-wide Codex pin, or empty: an unpinned model stays unknown."""
+    return os.getenv("AGENT_CREW_CODEX_MODEL", "").strip()
+
+
+def _task_model_escalation(ctx, agent) -> str:
+    """#1216: the model an RCA-backed escalation pins for THIS dispatch only.
+
+    ``context.model_escalation`` maps a provider family to a model. Admission
+    only accepts it next to an RCA whose corrective strategy names the model,
+    and successors never inherit it, so it cannot leak into the worktree's
+    later tasks the way a crew-wide pin would.
+    """
+    escalation = ctx.get("model_escalation") if isinstance(ctx, dict) else None
+    if not isinstance(escalation, dict):
+        return ""
+    model = escalation.get(provider_family(agent))
+    return model.strip() if isinstance(model, str) else ""
 
 
 def _resolve_claude_model(worktree: str) -> str:
@@ -1301,99 +1322,6 @@ _WIP_STASH_EXCLUDES = (
     ":(exclude).claude/CLAUDE.md", ":(exclude)AGENTS.md", ":(exclude)GEMINI.md",
     ":(exclude).gemini/settings.json",
 )
-
-
-def _lineage_clean_snapshot(wt: str, branch: str, base: str) -> str:
-    """Fingerprint an unchanged prepared checkout and its exact published branch.
-
-    HEAD alone misses a commit followed by reset, and endpoint ls-remote alone
-    misses a push followed by force-push back to base. Include worktree and
-    remote-tracking reflogs, stash refs, and (for local filesystem origins)
-    the origin branch ref metadata/reflog. Missing evidence never permits reuse.
-    """
-    if not branch or not _object_id_or_empty(base):
-        return ""
-
-    def git_in(repo_dir: str, *args):
-        return subprocess.run(
-            ["git", "-C", repo_dir, *args], check=True, capture_output=True, text=True,
-            timeout=15, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-        ).stdout.rstrip("\n")
-
-    def git(*args):
-        return git_in(wt, *args)
-
-    def read_optional(path: str) -> bytes:
-        try:
-            with open(path, "rb") as stream:
-                return stream.read()
-        except FileNotFoundError:
-            return b""
-
-    def stat_optional(path: str):
-        try:
-            st = os.stat(path)
-            return [st.st_ino, st.st_mtime_ns, st.st_size]
-        except FileNotFoundError:
-            return None
-
-    try:
-        ref = f"refs/heads/{branch}"
-        remote_ref = f"refs/remotes/origin/{branch}"
-        git("check-ref-format", ref)
-        if git("rev-parse", "HEAD") != base or git(
-                "status", "--porcelain", "--untracked-files=all", "--", ".", *_WIP_STASH_EXCLUDES):
-            return ""
-        origin = git("remote", "get-url", "--all", "origin")
-        if not origin or "\n" in origin or origin != git("remote", "get-url", "--push", "--all", "origin"):
-            return ""
-        if git("ls-remote", "--exit-code", "--refs", "origin", ref) != f"{base}\t{ref}":
-            return ""
-        local = git("for-each-ref", "--format=%(objectname) %(refname)", ref)
-        if local and local != f"{base} {ref}":
-            return ""
-        remote_tracking = git("for-each-ref", "--format=%(objectname) %(refname)", remote_ref)
-        log = git("rev-parse", "--path-format=absolute", "--git-path", "logs/HEAD")
-        with open(log, "rb") as stream:
-            history = stream.read()
-        if not history or history.rstrip(b"\n").rsplit(b"\n", 1)[-1].split()[1] != base.encode():
-            return ""
-        local_reflog = read_optional(
-            git("rev-parse", "--path-format=absolute", "--git-path", f"logs/{ref}"))
-        remote_reflog = read_optional(
-            git("rev-parse", "--path-format=absolute", "--git-path", f"logs/{remote_ref}"))
-
-        origin_path = None
-        if origin.startswith("file://"):
-            origin_path = unquote(urlparse(origin).path)
-        elif "://" not in origin and not re.match(r"^[^/]+:", origin):
-            origin_path = os.path.normpath(os.path.join(wt, origin))
-        origin_state = None
-        if origin_path is not None:
-            origin_git_dir = git_in(origin_path, "rev-parse", "--absolute-git-dir")
-            origin_state = [
-                stat_optional(os.path.join(origin_git_dir, ref)),
-                stat_optional(os.path.join(origin_git_dir, "packed-refs")),
-                hashlib.sha256(read_optional(os.path.join(origin_git_dir, "logs", ref))).hexdigest(),
-                hashlib.sha256(
-                    read_optional(os.path.join(origin_git_dir, "reftable", "tables.list"))
-                ).hexdigest(),
-            ]
-
-        digest = hashlib.sha256(history)
-        digest.update(b"\0")
-        digest.update(local_reflog)
-        digest.update(b"\0")
-        digest.update(remote_reflog)
-        digest.update(b"\0")
-        digest.update(json.dumps([
-            wt, origin, local, remote_tracking,
-            git("for-each-ref", "refs/stash"),
-            origin_state,
-        ]).encode())
-        return digest.hexdigest()
-    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
-        return ""
 
 
 def _stash_dirty_worktree(worktree_path: str, task_id: str) -> Optional[str]:
@@ -4043,7 +3971,7 @@ def create_app(
         """#1000: chatgpt reviews wait on a GitHub thread, not a pane. Each
         row throttles its own reads to AGENT_CREW_CHATGPT_REVIEW_POLL_S."""
         _chatgpt_review.reconcile_chatgpt_reviews(
-            q(), submit_review_result_fn=lambda task_id, result, *, before_commit: submit_result(
+            q(), submit_review_result_fn=lambda task_id, result, *, before_commit=None: submit_result(
                 task_id, result, x_agent_crew_project=_server_identity()["project"],
                 before_commit=before_commit))
 
@@ -4087,14 +4015,16 @@ def create_app(
 
     def _pool_of(task: TaskRequest) -> Optional[str]:
         """#1033: the provider pool this row's implement/fix round spends
-        (``claude`` or ``codex``) on a non-Athena project, else ``None``.
-        Reviews, script tests, ChatGPT and gemini are never gated."""
+        on a non-Athena project, else None."""
         if task.task_type not in _pool_signal.GATED_TASK_TYPES:
             return None
         # The exemption is the trusted server identity only: task.project is
         # task payload and must not lift a non-Athena hold (review-impl-1033b-r0).
         if _pool_signal.is_exempt_project(_server_identity()["project"]):
             return None
+        ctx = task.context if isinstance(task.context, dict) else {}
+        if is_gemini_family(ctx.get("agent_override")):
+            return _pool_signal.GEMINI_POOL
         agent, _wt = _resolve_dispatch_target(
             task, _TYPE_TO_ROLE.get(task.task_type, "implementer"))
         return _pool_signal.round_pool(task.task_type, agent)
@@ -4124,8 +4054,8 @@ def create_app(
             return None
 
     def _park_for_pool(task: TaskRequest, signal: dict) -> bool:
-        code = (_pool_signal.UNKNOWN_REASON if signal["rule"] == _pool_signal.UNKNOWN
-                else "POOL_HOLD")
+        code = signal.get("code") or (
+            _pool_signal.UNKNOWN_REASON if signal["rule"] == _pool_signal.UNKNOWN else "POOL_HOLD")
         if not q().park_pool_hold(task.task_id, reason=signal["reason"],
                                   rule=signal["rule"], code=code,
                                   pool=signal.get("pool") or _pool_signal.CLAUDE_POOL):
@@ -4138,10 +4068,20 @@ def create_app(
 
     _pool_state_dir = os.path.dirname(db_path)
 
-    def _read_pool_signal(pool: str = _pool_signal.CLAUDE_POOL) -> dict:
+    def _read_pool_signal(pool: str = _pool_signal.CLAUDE_POOL, *,
+                          task: Optional[TaskRequest] = None,
+                          agent: Optional[str] = None,
+                          gemini_model: object = _pool_signal.GEMINI_MODEL_UNSET) -> dict:
         """Fresh read per gate decision; the last valid state is per project
         and per pool."""
-        signal = _pool_signal.read_pool_signal(state_dir=_pool_state_dir, pool=pool)
+        if pool == _pool_signal.GEMINI_POOL:
+            if gemini_model is _pool_signal.GEMINI_MODEL_UNSET and task is not None:
+                gemini_model = _pool_signal.resolve_gemini_task_model(
+                    task.context, agent=agent or _pool_signal.GEMINI_POOL)
+            signal = _pool_signal.read_pool_signal(
+                state_dir=_pool_state_dir, pool=pool, gemini_model=gemini_model)
+        else:
+            signal = _pool_signal.read_pool_signal(state_dir=_pool_state_dir, pool=pool)
         signal.setdefault("pool", pool)
         return signal
 
@@ -4155,7 +4095,7 @@ def create_app(
         pool = _pool_of(task)
         if pool is None:
             return False
-        signal = _read_pool_signal(pool)
+        signal = _read_pool_signal(pool, task=task)
         if signal["rule"] == _pool_signal.OPEN:
             return False
         grant = _pool_grant_for(task, pool, signal)
@@ -4183,23 +4123,34 @@ def create_app(
         no longer maps to a gated pool follows the Claude pool, as before
         the per-pool round. The resumed row then meets the normal admission
         and STOP checks at dispatch."""
-        signals = {pool: _read_pool_signal(pool) for pool in _pool_signal.POOLS}
+        signals = {pool: _read_pool_signal(pool)
+                   for pool in (*_pool_signal.POOLS, _pool_signal.GEMINI_POOL)}
         out: dict = {"rule": signals[_pool_signal.CLAUDE_POOL]["rule"],
                      "pools": {pool: sig["rule"] for pool, sig in signals.items()},
                      "parked": [], "resumed": []}
         for task in q().list_tasks(status="pending"):
             pool = _pool_of(task)
-            if (pool is not None and signals[pool]["rule"] != _pool_signal.OPEN
-                    and _pool_grant_for(task, pool, signals[pool]) is None
-                    and _park_for_pool(task, signals[pool])):
+            if pool is None:
+                continue
+            signal = (_read_pool_signal(pool, task=task)
+                      if pool == _pool_signal.GEMINI_POOL else signals[pool])
+            if (signal["rule"] != _pool_signal.OPEN
+                    and _pool_grant_for(task, pool, signal) is None
+                    and _park_for_pool(task, signal)):
                 out["parked"].append(task.task_id)
         cap_parked = {t.task_id for t in q().waiting_pool_rows_by_park_code(
             _pool_signal.REVIEW_OPEN_CAP_REASON)}
+        # An explicit dispatch target can differ from the stored binding.
+        gemini_parked = {t.task_id for t in q().waiting_pool_rows_by_park_code(
+            _pool_signal.GEMINI_HOLD)}
         for task in q().list_tasks(status=_pool_signal.WAITING_POOL_STATUS):
             if task.task_id in cap_parked:
                 continue   # #1037: the review cap owns that park
-            pool = _pool_of(task) or _pool_signal.CLAUDE_POOL
-            signal, reason = signals[pool], signals[pool]["reason"]
+            pool = (_pool_signal.GEMINI_POOL if task.task_id in gemini_parked
+                    else _pool_of(task) or _pool_signal.CLAUDE_POOL)
+            signal = (_read_pool_signal(pool, task=task)
+                      if pool == _pool_signal.GEMINI_POOL else signals[pool])
+            reason = signal["reason"]
             if signal["rule"] != _pool_signal.OPEN:
                 # #1047: a grant resumes the row under the hold; the
                 # dispatcher spends the use at the spawn.
@@ -4292,6 +4243,26 @@ def create_app(
 
     app.state.apply_review_open_cap = _apply_review_open_cap
 
+    def _active_provider_cooldown_until(agent: str) -> Optional[float]:
+        """Read active cooldown for ``agent``; Gemini-family routes check both
+        canonical ``gemini`` and any stricter agent-specific hold (#1171)."""
+        provider = QuotaBudgetProvider()
+        keys = (
+            dict.fromkeys(("gemini", agent, str(agent or "").strip().lower()))
+            if is_gemini_family(agent)
+            else (agent,)
+        )
+        strictest: Optional[float] = None
+        for key in keys:
+            if not key:
+                continue
+            until = provider.active_cooldown_until(key)
+            if until is None:
+                continue
+            if strictest is None or math.isnan(until) or until > strictest:
+                strictest = until
+        return strictest
+
     def _hold_or_skip_provider_limit(task: TaskRequest, agent: str,
                                      until: Optional[float]) -> None:
         recorded_until = until if until is None or math.isfinite(until) else "unknown"
@@ -4302,9 +4273,9 @@ def create_app(
 
     def _honor_provider_cooldown(task: TaskRequest, agent: str) -> bool:
         """Hold work before spending this provider's slot."""
-        if task.task_type not in ("implement", "review", "test"):
+        if task.task_type not in ("implement", "fix", "review", "test"):
             return False
-        until = QuotaBudgetProvider().active_cooldown_until(agent)
+        until = _active_provider_cooldown_until(agent)
         if until is None:
             return False
         _hold_or_skip_provider_limit(task, agent, until)
@@ -4944,6 +4915,8 @@ def create_app(
     _role_map_cached_stamp = _role_map_stamp()
     logger.info("dispatcher: effective role map at startup: %s", _DISPATCH_ROLE_TO_AGENT)
 
+    _DISPATCH_DISCUSS_WORKTREES = _load_discuss_worktrees(state_path)
+
     def _refresh_role_map() -> None:
         nonlocal _role_map_cached_stamp, _ROLE_MAP_REFUSAL
         stamp = _role_map_stamp()
@@ -4964,6 +4937,9 @@ def create_app(
             for role in tuple(worktree_map):
                 if role not in refreshed_worktrees:
                     worktree_map.pop(role)
+        refreshed_discuss = _load_discuss_worktrees(state_path)
+        _DISPATCH_DISCUSS_WORKTREES.clear()
+        _DISPATCH_DISCUSS_WORKTREES.update(refreshed_discuss)
         if mapping != _DISPATCH_ROLE_TO_AGENT:
             _DISPATCH_ROLE_TO_AGENT.update(mapping)
             for role in tuple(_DISPATCH_ROLE_TO_AGENT):
@@ -4971,8 +4947,6 @@ def create_app(
                     _DISPATCH_ROLE_TO_AGENT.pop(role)
         logger.info("dispatcher: state changed; effective role map: %s", mapping)
         _notice_role_map_refusal()
-
-    _DISPATCH_DISCUSS_WORKTREES = _load_discuss_worktrees(state_path)
 
     def _reroute_stale_bindings() -> list[str]:
         """#891: re-resolve role-bound providers from the CURRENT role map
@@ -4990,19 +4964,26 @@ def create_app(
         return moved
 
     def _independent_review_providers() -> list[str]:
-        """#986: providers this dispatcher can actually hand a review to now,
+        """#986/#1281: providers this dispatcher can actually hand a review to now,
         in preference order (claude_cloud first when cloud dispatch is on)."""
         out: list[str] = []
         if _claude_cloud.cloud_dispatch_enabled():
             out.append(_claude_cloud.CLOUD_PROVIDER_NAME)
-        for agent in [*_DISPATCH_ROLE_TO_AGENT.values(), *_DISPATCH_DISCUSS_WORKTREES]:
+        project = _server_identity()["project"]
+        candidates = [*_DISPATCH_ROLE_TO_AGENT.values(), *_DISPATCH_DISCUSS_WORKTREES]
+        if gemini_athena_only_refusal(project, "gemini", task_type="review") is None:
+            candidates.append("gemini")
+        for agent in candidates:
             if (not agent or agent in out or agent in ROLE_BOUND_PROVIDERS
                     or agent == _script_tester.SCRIPT_TESTER
-                    or role_policy_refusal("reviewer", agent, _server_identity()["project"])):
+                    or role_policy_refusal("reviewer", agent, project)
+                    or gemini_athena_only_refusal(project, agent, task_type="review")):
                 continue
             # A local provider needs a checkout the dispatcher can resolve.
-            if _DISPATCH_DISCUSS_WORKTREES.get(agent) or any(
-                    worktree_map.get(r) for r, a in _DISPATCH_ROLE_TO_AGENT.items() if a == agent):
+            if (_DISPATCH_DISCUSS_WORKTREES.get(agent)
+                    or worktree_map.get(agent)
+                    or any(worktree_map.get(r)
+                           for r, a in _DISPATCH_ROLE_TO_AGENT.items() if a == agent)):
                 out.append(agent)
         return out
 
@@ -5356,7 +5337,8 @@ def create_app(
         _ctx = task.context if isinstance(task.context, dict) else {}
         _override = (_ctx.get("agent_override") or "").strip().lower() if isinstance(_ctx, dict) else ""
         if _override and _override != agent:
-            wt_override = _DISPATCH_DISCUSS_WORKTREES.get(_override)
+            wt_override = (_DISPATCH_DISCUSS_WORKTREES.get(_override)
+                           or worktree_map.get(_override))
             for _r, _a in _DISPATCH_ROLE_TO_AGENT.items():
                 if _a == _override:
                     _wt_candidate = worktree_map.get(_r)
@@ -5431,6 +5413,18 @@ def create_app(
             return
         if _refuse_self_review(task, agent):
             return
+        _gemini_model: Optional[str] = (
+            _pool_signal.resolve_gemini_task_model(task.context, agent=agent)
+            if is_gemini_family(agent) else None
+        )
+        # Explicit retry/failover targets can differ from the queued binding.
+        if (is_gemini_family(agent) and task.task_type in _pool_signal.GATED_TASK_TYPES
+                and not _pool_signal.is_exempt_project(_server_identity()["project"])):
+            pool_sig = _read_pool_signal(_pool_signal.GEMINI_POOL,
+                                         gemini_model=_gemini_model)
+            if pool_sig["rule"] != _pool_signal.OPEN:
+                _park_for_pool(task, pool_sig)
+                return
         if task.task_type == "test" and agent == _script_tester.SCRIPT_TESTER:
             # #772: before any provider cooldown or spawn — no provider runs here.
             def _locked_script_test() -> None:
@@ -5534,10 +5528,18 @@ def create_app(
                     f"dispatcher: could not read lock-wait for {task.task_id}")
         # #202: resolve the explicit provider model once so attribution and
         # argv cannot drift. An unpinned Claude/Codex model remains unknown.
-        _known_model = (
-            _resolve_gemini_model() if is_gemini_family(agent) else
-            _resolve_claude_model(wt) if agent == "claude" else ""
-        )
+        # For Gemini, reuse the exact resolved target checked by the share gate
+        # above so gate model == dispatched argv model (#1171 × #1216).
+        if is_gemini_family(agent):
+            _known_model = (
+                _gemini_model if _gemini_model is not None
+                else _resolve_gemini_model()
+            )
+        else:
+            _known_model = _task_model_escalation(_ctx, agent) or (
+                _resolve_claude_model(wt) if agent == "claude" else
+                _resolve_codex_model() if agent == "codex" else ""
+            )
 
         # #202: resolve durable context identity before dispatch. A context
         # is scoped by (project, agent, worktree) — not role — since
@@ -6640,12 +6642,91 @@ def create_app(
             #   state while telemetry still reported this project's logical
             #   context — an identity and economics mismatch, and a
             #   cross-project content leak.
+            cmd = ["codex", "exec"]
             if _codex_session:
-                cmd = ["codex", "exec", "resume", _codex_session,
-                       "--dangerously-bypass-approvals-and-sandbox", "--json", "-"]
-            else:
-                cmd = ["codex", "exec",
-                       "--dangerously-bypass-approvals-and-sandbox", "--json", "-"]
+                cmd += ["resume", _codex_session]
+            cmd += ["--dangerously-bypass-approvals-and-sandbox", "--json"]
+            if _known_model:
+                cmd += ["--model", _known_model]  # #1216 per-task escalation / pin
+            cmd.append("-")
+
+        # #1171 × #1216 launch-boundary recheck: after the last awaited
+        # preparation and immediately before spawn (no intervening await on the
+        # open path), recheck the exact captured --model against a fresh signal
+        # for non-exempt Gemini work and recheck provider cooldown (including
+        # Athena). On hold/unknown or cooldown, never spawn: return through the
+        # existing typed park/cooldown path, account for the unspawned attempt,
+        # and release reservations/locks.
+        if (is_gemini_family(agent) and task.task_type in _pool_signal.GATED_TASK_TYPES
+                and not _pool_signal.is_exempt_project(_server_identity()["project"])):
+            _launch_gemini_model = (
+                None if _gemini_model is None
+                else cmd[cmd.index("--model") + 1]
+            )
+            _launch_pool_sig = _read_pool_signal(
+                _pool_signal.GEMINI_POOL, gemini_model=_launch_gemini_model)
+            if _launch_pool_sig["rule"] != _pool_signal.OPEN:
+                try:
+                    _parked = _park_for_pool(task, _launch_pool_sig)
+                    if _parked:
+                        try:
+                            q().update_attribution_status(
+                                task.task_id, _pool_signal.WAITING_POOL_STATUS)
+                        except Exception:
+                            logger.exception(
+                                "dispatcher: attribution status update failed on launch park task=%s",
+                                task.task_id)
+                    elif q().get_task_status(task.task_id) == "in_progress":
+                        logger.warning(
+                            "pool signal %s: %s could not be parked at launch boundary; not dispatching",
+                            _launch_pool_sig["rule"], task.task_id)
+                    try:
+                        record_context_event(
+                            _context_events_path, "dispatch_deferred",
+                            task_id=task.task_id, project=_project, role=role, agent=agent,
+                            context_id=_ctx_info["context_id"],
+                            gate="gemini_share", rule=_launch_pool_sig["rule"],
+                            parked=_parked, model=_launch_gemini_model,
+                            launch_state="not_launched", provider_launched=False,
+                        )
+                    except Exception:
+                        logger.exception(
+                            "dispatcher: launch-boundary park event failed for task=%s",
+                            task.task_id)
+                finally:
+                    _release_dispatch_slot(task.task_id, _slot)
+                    _cancel_pending_kill(task.task_id)
+                    _lock_stack.close()
+                return
+        if task.task_type in ("implement", "fix", "review", "test"):
+            _launch_cooldown_until = _active_provider_cooldown_until(agent)
+            if _launch_cooldown_until is not None:
+                try:
+                    _hold_or_skip_provider_limit(task, agent, _launch_cooldown_until)
+                    if q().get_task_status(task.task_id) == "pending":
+                        try:
+                            q().update_attribution_status(task.task_id, "pending")
+                        except Exception:
+                            logger.exception(
+                                "dispatcher: attribution status update failed on launch cooldown task=%s",
+                                task.task_id)
+                    try:
+                        record_context_event(
+                            _context_events_path, "dispatch_deferred",
+                            task_id=task.task_id, project=_project, role=role, agent=agent,
+                            context_id=_ctx_info["context_id"],
+                            gate="provider_cooldown",
+                            launch_state="not_launched", provider_launched=False,
+                        )
+                    except Exception:
+                        logger.exception(
+                            "dispatcher: launch-boundary cooldown event failed for task=%s",
+                            task.task_id)
+                finally:
+                    _release_dispatch_slot(task.task_id, _slot)
+                    _cancel_pending_kill(task.task_id)
+                    _lock_stack.close()
+                return
 
         logger.info(f"dispatcher: {agent} task={task.task_id} role={role} wt={wt} timeout={timeout_secs}s")
         # Only pop the retry counter on a terminal outcome. Flipped to False
@@ -6654,41 +6735,9 @@ def create_app(
         # was erased every attempt and _MAX_TRANSIENT_RETRY never actually
         # capped anything (#201).
         _terminal = True
-        _quota_failed = False
-        _track_lineage_cleanup = (
-            task.task_type == "implement"
-            and isinstance(task.context, dict)
-            and "technical_extra_round" in task.context
-            and declared_artifact_kind(task) in (None, "commit")
-        )
-        _baseline = None
-        _spawned_proc = None
-        _attempt_fence_marker = None
         _task_log_tail = ""
         _prompt_path = None
         try:
-            # #1253: a quota exit is only replaceable when this exact attempt
-            # started and finished clean. Never infer a baseline after exit.
-            if (not _WORKTREE_SYNC_DISABLED and _track_lineage_cleanup
-                    and task.context.get("worktree_base_status") == "known"):
-                try:
-                    state = q().get_exec_state(task.task_id)
-                    if state["dispatch_attempt"] == 1:
-                        fingerprint = await asyncio.to_thread(
-                            _lineage_clean_snapshot, wt, task.branch, _reviewed_sha)
-                        if fingerprint:
-                            _prepared_at = time.time()
-                            _baseline = dict(
-                                attempt=1,
-                                dispatched_at=state["dispatched_at"],
-                                prepared_at=_prepared_at,
-                                branch=task.branch,
-                                base=_reviewed_sha,
-                                fingerprint=fingerprint,
-                            )
-                            q().record_exec_event(task.task_id, "lineage_prepared", **_baseline)
-                except Exception:
-                    logger.exception("cannot verify prepared lineage task=%s", task.task_id)
             import datetime as _dt
             with open(log_path, "a") as log_f:
                 log_f.write(
@@ -6710,9 +6759,6 @@ def create_app(
                 # don't load the server's 3.10 stdlib under a 3.12 interpreter
                 # (causes "SRE module mismatch" crash on subprocess startup).
                 _dispatch_env = worker_environment(os.environ, wt)
-                _attempt_fence_value = f"{task.task_id}:{_dispatch_nonce}"
-                _dispatch_env["AGENT_CREW_ATTEMPT_FENCE"] = _attempt_fence_value
-                _attempt_fence_marker = f"AGENT_CREW_ATTEMPT_FENCE={_attempt_fence_value}".encode()
                 # start_new_session=True puts proc in its own process group so
                 # we can kill the whole tree on timeout — agent CLIs (gemini,
                 # agy, codex) spawn helper children that survive a plain
@@ -6738,7 +6784,6 @@ def create_app(
                             stdout=log_f, stderr=log_f, cwd=wt, env=_dispatch_env,
                             start_new_session=True,
                         )
-                        _spawned_proc = proc
                 except OSError as exc:
                     if task.task_type != "test":
                         raise
@@ -7048,8 +7093,8 @@ def create_app(
                     f"dispatcher: {_provider_failure['provider_code']} on task={task.task_id} — "
                     "failing without retry (quota reset / migration required)"
                 )
-                _quota_failed = _fail_if_active(
-                    task.task_id, _failure_kind, details=_provider_failure, kind=_failure_kind)
+                _fail_if_active(task.task_id, _failure_kind,
+                                details=_provider_failure, kind=_failure_kind)
             elif _failure_kind == FailureKind.CONFIG_ERROR.value:
                 _fail_if_active(task.task_id, "config_error",
                                 status="needs_human" if task.task_type == "test" else "failed",
@@ -7086,71 +7131,6 @@ def create_app(
             if _prompt_path:
                 with contextlib.suppress(OSError):
                     os.unlink(_prompt_path)
-            # #1253 C1 residual: fence and confirm quiescence of the attempt's
-            # entire process group/session BEFORE releasing the active slot,
-            # resetting the worktree, or publishing any no-work/cleanup proof.
-            _quiescence = None
-            _quiesced_at = None
-            if _quota_failed and _spawned_proc is not None:
-                if getattr(_spawned_proc, "returncode", None) is None:
-                    with contextlib.suppress(ProcessLookupError, PermissionError):
-                        os.killpg(_spawned_proc.pid, signal.SIGKILL)
-                        kill_session(_spawned_proc.pid, signal.SIGKILL)
-                    with contextlib.suppress(ProcessLookupError):
-                        _spawned_proc.kill()
-                    try:
-                        await asyncio.wait_for(_spawned_proc.wait(), timeout=_BIND_REAP_TIMEOUT_S)
-                    except Exception:
-                        logger.exception(
-                            "dispatcher: failed to reap quota-failed child pid=%s task=%s",
-                            getattr(_spawned_proc, "pid", None), task.task_id,
-                        )
-                if getattr(_spawned_proc, "returncode", None) is not None:
-                    try:
-                        _quiescence = await asyncio.to_thread(
-                            quiesce_session,
-                            _spawned_proc.pid,
-                            timeout_s=_BIND_REAP_TIMEOUT_S,
-                            env_marker=_attempt_fence_marker,
-                        )
-                        if _quiescence.get("quiescent"):
-                            _quiesced_at = time.time()
-                    except Exception as _q_exc:
-                        logger.exception(
-                            "dispatcher: session quiescence check failed task=%s pid=%s",
-                            task.task_id, getattr(_spawned_proc, "pid", None),
-                        )
-                        _quiescence = {
-                            "quiescent": False,
-                            "reason": f"quiesce_exception:{type(_q_exc).__name__}",
-                            "sid": getattr(_spawned_proc, "pid", None),
-                            "killed_pids": [],
-                            "surviving_pids": [],
-                        }
-                else:
-                    _quiescence = {
-                        "quiescent": False,
-                        "reason": "leader_not_reaped",
-                        "sid": getattr(_spawned_proc, "pid", None),
-                        "killed_pids": [],
-                        "surviving_pids": [getattr(_spawned_proc, "pid", None)],
-                    }
-                if _quiescence.get("killed_pids"):
-                    logger.warning(
-                        "dispatcher lineage quiesce: task=%s sid=%s killed_pids=%s",
-                        task.task_id, _quiescence.get("sid"), _quiescence.get("killed_pids"),
-                    )
-                if not _quiescence.get("quiescent"):
-                    logger.error(
-                        "dispatcher lineage quiesce failed: task=%s sid=%s reason=%s surviving=%s",
-                        task.task_id, _quiescence.get("sid"),
-                        _quiescence.get("reason"), _quiescence.get("surviving_pids"),
-                    )
-                    _record_orphaned_worker(
-                        task.task_id, _spawned_proc,
-                        reason="lineage_quiescence_failed",
-                        outcome=str(_quiescence.get("reason") or "session_not_quiescent"),
-                    )
             with _active_dispatch_lock:
                 _active_dispatch_processes.pop(task.task_id, None)
             # The process is reaped; a cancel's pending SIGKILL now has no
@@ -7184,7 +7164,6 @@ def create_app(
             # Stash it first, named after the task; completed tasks are reset
             # exactly as before.
             _reset_safe = False
-            _wip = None
             try:
                 if wt and q().get_task_status(task.task_id) != "completed":
                     _wip = await asyncio.to_thread(_stash_dirty_worktree, wt, task.task_id)
@@ -7205,15 +7184,13 @@ def create_app(
                     _reset_safe = True
             except Exception:
                 logger.exception(f"dispatcher: wip stash failed for {role} task={task.task_id}")
-            checkout = None
-            clean = None
             if _reset_safe:
                 try:
-                    checkout = await asyncio.to_thread(subprocess.run,
+                    await asyncio.to_thread(subprocess.run,
                         ["git", "-C", wt, "checkout", "."],
                         capture_output=True,
                     )
-                    clean = await asyncio.to_thread(subprocess.run,
+                    await asyncio.to_thread(subprocess.run,
                         [
                             "git", "-C", wt, "clean", "-fd",
                             "-e", ".claude/CLAUDE.md",
@@ -7225,100 +7202,6 @@ def create_app(
                     logger.debug(f"dispatcher: worktree reset after task={task.task_id} role={role}")
                 except Exception:
                     logger.exception(f"dispatcher: worktree reset failed for {role} task={task.task_id}")
-            if _quota_failed and _track_lineage_cleanup:
-                _refusal_state = "UNKNOWN"
-                _refusal_reason = ""
-                if _WORKTREE_SYNC_DISABLED:
-                    _refusal_reason = "worktree_sync_disabled"
-                elif not _baseline:
-                    _refusal_reason = (
-                        "worktree_base_unknown"
-                        if (task.context or {}).get("worktree_base_status") != "known"
-                        else "commit_window_unprepared"
-                    )
-                elif not _quiescence or not _quiescence.get("quiescent"):
-                    _sub = (_quiescence or {}).get("reason") or "not_checked"
-                    _refusal_reason = f"quiescence_unverified:{_sub}"
-                elif _wip is None:
-                    _refusal_reason = "cleanup_stash_failed"
-                elif _wip != "":
-                    _refusal_state = "WORK_OBSERVED"
-                    _refusal_reason = "worktree_dirty_wip_stashed"
-                elif (not _reset_safe or checkout is None or clean is None
-                      or checkout.returncode != 0 or clean.returncode != 0
-                      or clean.stdout or clean.stderr):
-                    _refusal_reason = "cleanup_reset_incomplete"
-                else:
-                    try:
-                        final = await asyncio.to_thread(
-                            _lineage_clean_snapshot, wt, task.branch, _reviewed_sha)
-                    except Exception:
-                        logger.exception("cannot verify cleaned lineage task=%s", task.task_id)
-                        final = ""
-                    _cleaned_at = time.time()
-                    if not final:
-                        _refusal_reason = "commit_window_unverifiable"
-                    elif final != _baseline["fingerprint"]:
-                        _refusal_state = "WORK_OBSERVED"
-                        _refusal_reason = "commit_window_changed"
-                    elif (_quiesced_at is None
-                          or not (_baseline["dispatched_at"] <= _baseline["prepared_at"]
-                                  <= _quiesced_at <= _cleaned_at)):
-                        _refusal_reason = "commit_window_nonmonotonic"
-                    else:
-                        _pr_num = task.pr_number
-                        if type(_pr_num) is not int or _pr_num <= 0:
-                            _ctx_pr = (task.context or {}).get("pr_number")
-                            _pr_num = _ctx_pr if type(_ctx_pr) is int and _ctx_pr > 0 else None
-                        try:
-                            with q()._connect() as _wconn:
-                                _concurrent = has_overlapping_writer(
-                                    _wconn,
-                                    project=_project,
-                                    task_id=task.task_id,
-                                    branch=task.branch,
-                                    pr_number=_pr_num,
-                                    window_start=_baseline["dispatched_at"],
-                                    window_end=_cleaned_at,
-                                )
-                        except Exception:
-                            logger.exception("cannot verify exclusive writer task=%s", task.task_id)
-                            _concurrent = None
-                        if _concurrent is None:
-                            _refusal_reason = "commit_window_writer_check_failed"
-                        elif _concurrent:
-                            _refusal_reason = "commit_window_concurrent_writer"
-                        else:
-                            try:
-                                q().record_exec_event(
-                                    task.task_id, "lineage_cleanup_verified",
-                                    **_baseline,
-                                    quiescence_verified=True,
-                                    quiescence_method=_quiescence["method"],
-                                    quiescence_sid=_quiescence["sid"],
-                                    quiescence_killed_pids=_quiescence["killed_pids"],
-                                    quiescence_surviving_pids=[],
-                                    leader_reaped=True,
-                                    window_opened_at=_baseline["prepared_at"],
-                                    window_quiesced_at=_quiesced_at,
-                                    window_closed_at=_cleaned_at,
-                                    exclusive_writer=True,
-                                )
-                            except Exception:
-                                logger.exception("cannot record lineage cleanup proof task=%s", task.task_id)
-                if _refusal_reason:
-                    try:
-                        q().record_exec_event(
-                            task.task_id, "lineage_cleanup_refused",
-                            state=_refusal_state,
-                            reason=_refusal_reason,
-                            attempt=(_baseline or {}).get("attempt"),
-                            dispatched_at=(_baseline or {}).get("dispatched_at"),
-                            branch=task.branch,
-                            quiescence=_quiescence,
-                        )
-                    except Exception:
-                        logger.exception("cannot record lineage cleanup refusal task=%s", task.task_id)
             # Re-apply agent_crew protocol files for every role we host. Idempotent —
             # implementer's .claude/CLAUDE.md is overwritten; AGENTS.md/GEMINI.md get
             # the marker block re-merged onto the project's content.
@@ -7425,7 +7308,9 @@ def create_app(
                     workers.append(agent)
             # Providers with a configured checkout can receive an explicit
             # review override even when they hold no default role (#188/#924).
-            for agent in _DISPATCH_DISCUSS_WORKTREES:
+            for agent in (*_DISPATCH_DISCUSS_WORKTREES,
+                          *(k for k in worktree_map
+                            if k not in TASK_TYPE_TO_ROLE.values())):
                 if agent and agent not in workers:
                     workers.append(agent)
             # Discuss can use an agent with no assigned task role.
@@ -7618,7 +7503,7 @@ def create_app(
                             # overrides. Local code agents can also take a
                             # cloud-cap implement fallback. Gemini takes an
                             # implement override only where the role policy
-                            # allows it (Athena, #1102); never test work.
+                            # allows it (#1171); never test work.
                             _override_types = (["implement", "review"]
                                                if provider_family(worker) in ("codex", "claude")
                                                or role_policy_refusal(
@@ -8914,6 +8799,8 @@ def create_app(
             return (isinstance(agent, str) and
                     (agent in _DISPATCH_ROLE_TO_AGENT.values() or
                      agent in _DISPATCH_DISCUSS_WORKTREES or
+                     (agent not in TASK_TYPE_TO_ROLE.values()
+                      and bool(worktree_map.get(agent))) or
                      (not _dispatcher_enabled and bool(pane_map and pane_map.get(agent)))))
 
         ctx = task.context if isinstance(task.context, dict) else {}
@@ -8931,6 +8818,20 @@ def create_app(
             # quarantined as a malformed row at fix time instead of refused here.
             raise HTTPException(status_code=422,
                                 detail="fix_round_grant must be an integer >= 0")
+        if "cap_inherited_from" in ctx:
+            # #1216: admission computes the inherited cap history from the
+            # superseded lineage; a client cannot declare its own.
+            raise HTTPException(status_code=422,
+                                detail="reserved_context_key:cap_inherited_from")
+        if "model_escalation" in ctx:
+            # #1216: a per-task model is valid only as an RCA's corrective
+            # strategy. Refused here for every task type; the lineage gate
+            # re-checks it for roots and extra rounds.
+            from agent_crew.lineage_human_gate import (
+                model_escalation_refusal, task_failure_rca)
+            _escalation_refusal = model_escalation_refusal(ctx, task_failure_rca(ctx))
+            if _escalation_refusal:
+                raise HTTPException(status_code=422, detail=_escalation_refusal)
         if (ctx.get("directive") or ctx.get("op")) and not ctx.get("external_operation_id"):
             raise HTTPException(status_code=422, detail="directive requires external_operation_id")
         is_rebase_directive = (task.task_type == "implement" and
@@ -9462,6 +9363,11 @@ def create_app(
 
         System-ended rows return HTTP 409. A late original whose fallback
         owns the lineage returns an acknowledged, ignored result instead.
+
+        ``before_commit`` is handed to :meth:`TaskQueue.submit_result`: a
+        reconciler's companion evidence then commits or rolls back with the
+        result row itself (#1216 rev3.1 D2), and nothing below -- cascade,
+        attribution, notices -- runs when it raised.
         """
         _require_project_identity(x_agent_crew_project)
         logger.info(f"POST /tasks/{task_id}/result: status={result.status}")
