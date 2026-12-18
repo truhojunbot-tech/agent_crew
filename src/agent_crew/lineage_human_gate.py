@@ -2473,10 +2473,12 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                 or ctx_replaces != ctx_replaces.strip() or ctx_replaces == task_id):
             return deny("invalid_replaces_task_id")
 
+    # A malformed context could hide a child. Preserve the #1194 SQLite
+    # error so the uniqueness check cannot admit a second successor.
     review_children = [
         child["task_id"] for child in conn.execute(
             "SELECT task_id FROM tasks "
-            "WHERE json_valid(context) AND json_extract(context, '$.prev_task_id')=? "
+            "WHERE json_extract(context, '$.prev_task_id')=? "
             "ORDER BY created_at, task_id", (review_id,),
         )
     ]

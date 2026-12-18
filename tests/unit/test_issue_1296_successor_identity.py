@@ -1,4 +1,5 @@
 """Successor slots require the same PR and signed, single-use named grants."""
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -10,8 +11,15 @@ from agent_crew.protocol import TaskResult
 from agent_crew.queue import TaskQueue
 from agent_crew.server import create_app
 from tests.unit.test_issue_1081cr_lineage_admission import (
-    GRANT, REPO, exhausted, extra, signed_queue, task,
-    q,  # noqa: F401
+    GRANT,
+    REPO,
+    exhausted,
+    extra,
+    signed_queue,
+    task,
+)
+from tests.unit.test_issue_1081cr_lineage_admission import (
+    q as q,  # noqa: PLC0414 - expose the shared pytest fixture
 )
 
 HEAD_A = "a" * 40
@@ -216,6 +224,27 @@ def test_wrong_principal(q, monkeypatch, tmp_path):
     queue = signed_queue(q, tmp_path, binding=BINDING, principals=["coordinator"])
     with pytest.raises(gate.LineageHumanGateError, match="design_authority"):
         queue.enqueue(named())
+
+
+def test_malformed_context_blocks_replacement_without_spending_grant(q, tmp_path, monkeypatch):
+    failed_child(q, monkeypatch)
+    queue = signed_queue(q, tmp_path, binding=BINDING, principals=["alfred"])
+    with q._connect() as conn:
+        conn.execute(
+            "INSERT INTO tasks (task_id, task_type, description, context, status, created_at, "
+            "project, receipt_id) VALUES ('broken', 'implement', 'd', 'not json', 'completed', "
+            "1.0, 'agent_crew', 'r-broken')"
+        )
+
+    request = named()
+    receipt = queue.authorize_task(request).receipt
+    with pytest.raises(sqlite3.OperationalError, match="malformed JSON"):
+        queue.enqueue_with_receipt(request, receipt)
+    assert queue.get_task("rep") is None
+
+    with q._connect() as conn:
+        conn.execute("UPDATE tasks SET context='{}' WHERE task_id='broken'")
+    assert queue.enqueue_with_receipt(request, receipt) == "rep"
 
 
 def test_signed_once(q, tmp_path, monkeypatch):
