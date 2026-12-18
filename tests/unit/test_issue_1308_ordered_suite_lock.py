@@ -135,14 +135,76 @@ def busy_queue(tickets, monkeypatch):
         yield queue
 
 
+@pytest.mark.parametrize("crew_priority", [3, 1], ids=["priority", "fifo"])
+@pytest.mark.parametrize("misses", [0, 1, 2])
+def test_queue_collisions_preserve_live_head(tickets, busy_queue, crew_priority, misses):
+    now = 0
+    wake = {"athena": Queue(), "crew": Queue()}
+    events = Queue()
+
+    def waiter(project, priority):
+        def sleep(seconds):
+            events.put(now + seconds)
+            if not wake[project].get(timeout=5):
+                raise InterruptedError
+
+        gate = st.HostLoadGate(clock=lambda: now, sleep=sleep)
+        record = {"project": project, "task_id": project, "priority": priority}
+        with st._full_suite_slot(gate, record):
+            events.put(None)  # Entered instead of sleeping.
+
+    def poll(project, at):
+        nonlocal now
+        now = at
+        wake[project].put(True)
+        return events.get(timeout=5)
+
+    with ThreadPoolExecutor(max_workers=2) as pool, ExitStack() as cleanup:
+        for queue in wake.values():
+            cleanup.callback(queue.put, False)
+        with host_suite_slot(kind="holder", clock=lambda: now):
+            athena = pool.submit(waiter, "athena", 1)
+            assert events.get(timeout=5) == 120
+            original, = json.loads(tickets.read_text())
+            now = 1
+            crew = pool.submit(waiter, "crew", crew_priority)
+            assert events.get(timeout=5) == 121
+
+            for index, check in enumerate((120, 240)):
+                if index < misses:
+                    fcntl.flock(busy_queue, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    retry_at = poll("athena", check)
+                    fcntl.flock(busy_queue, fcntl.LOCK_UN)
+                    assert check < retry_at <= check + 1
+                else:
+                    retry_at = check
+                assert poll("athena", retry_at) == check + 120
+                head, _ = json.loads(tickets.read_text())
+                assert head["expires_at"] >= check + 240
+                assert poll("crew", check + 1) == check + 121
+            now = 300
+
+        # Delay Athena's t=360 wake so Crew gets the first chance to prune it.
+        assert poll("crew", 361) is not None, "Crew overtook the live head"
+        head, _ = json.loads(tickets.read_text())
+        assert (head["id"], head["enqueued_at"]) == (original["id"], original["enqueued_at"])
+        assert poll("athena", 361.01) is None
+        athena.result(timeout=5)
+        assert poll("crew", 481) is None
+        crew.result(timeout=5)
+    assert json.loads(tickets.read_text()) == []
+
+
 @pytest.mark.parametrize("registered", [False, True])
 def test_busy_queue_cannot_block_heartbeat_deferral_or_cleanup(tickets, busy_queue, registered):
     now = 0
     checks = []
+    lock = Path(os.environ["AGENT_CREW_HOST_SUITE_LOCK"])
     with ExitStack() as holder:
-        if registered:
-            holder.enter_context(host_suite_slot(kind="holder"))
-        else:
+        holder.enter_context(host_suite_slot(kind="holder"))
+        inode = lock.stat().st_ino
+        metadata = lock.read_text()
+        if not registered:
             fcntl.flock(busy_queue, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
         def advance(seconds):
@@ -160,8 +222,11 @@ def test_busy_queue_cannot_block_heartbeat_deferral_or_cleanup(tickets, busy_que
         assert exc.value.receipt["queue_wait_s"] == 3600
         assert exc.value.receipt["ticket_position"] == (1 if registered else None)
         assert [r["queue_wait_s"] for r in checks] == list(range(0, 3601, 120))
+        assert lock.stat().st_ino == inode
+        assert lock.read_text() == ("" if registered else metadata)
     busy_queue.close()
     with host_suite_slot(kind="next", clock=lambda: now, sleep=lambda _: pytest.fail("stale head")):
+        assert lock.stat().st_ino == inode
         assert json.loads(tickets.read_text()) == []
 
 

@@ -12,8 +12,9 @@ from uuid import uuid4
 logger = logging.getLogger(__name__)
 
 _POLL_S = 120.0
+_QUEUE_RETRY_S = 1.0
 _WAIT_S = 3600.0
-_LEASE_S = 3 * _POLL_S  # Allow two missed checks before pruning a live PID.
+_LEASE_S = 3 * _POLL_S  # Renew after one poll, leaving two polls of slack.
 
 
 class HostSuiteDeferred(RuntimeError):
@@ -140,13 +141,15 @@ def host_suite_slot(*, kind, port=None, project=None, task_id=None, priority=Non
     position = None
     acquired = False
     admitted = False
+    next_check = started
+    retrying_queue = False
     with path.open("a+") as handle:
         try:
             while True:
                 with _locked_queue(queue_path, clock) as tickets:
-                    now = clock()
-                    if tickets is not None and now < deadline:
-                        position = _register(tickets, ticket, now, deadline)
+                    checked_at = clock()
+                    if tickets is not None and checked_at < deadline:
+                        position = _register(tickets, ticket, checked_at, deadline)
                         acquired = position == 1 and clock() < deadline and _try_lock(handle)
                         if acquired:
                             tickets.pop(0)
@@ -156,7 +159,7 @@ def host_suite_slot(*, kind, port=None, project=None, task_id=None, priority=Non
                     handle.truncate()
                     json.dump({"pid": os.getpid(), "port": port, "kind": kind}, handle)
                     handle.flush()
-                else:
+                elif tickets is not None or checked_at >= next_check:
                     handle.seek(0)
                     try:
                         holder = json.load(handle)
@@ -169,12 +172,19 @@ def host_suite_slot(*, kind, port=None, project=None, task_id=None, priority=Non
                            "host_suite_contended": not admitted, "ticket_position": position}
                 if admitted:
                     break
-                if on_check:
-                    on_check(receipt)
-                if now >= deadline:
-                    raise HostSuiteDeferred(receipt)
-                logger.info("host suite slot busy: %s", receipt)
-                sleep(max(0.0, min(_POLL_S, deadline - clock())))
+                if not retrying_queue or now >= next_check:
+                    if on_check:
+                        on_check(receipt)
+                    if now >= deadline:
+                        raise HostSuiteDeferred(receipt)
+                    logger.info("host suite slot busy: %s", receipt)
+                    next_check = min(deadline, checked_at + _POLL_S)
+
+                # A busy metadata writer didn't renew our lease. Retry without
+                # moving the next suite poll or sending extra heartbeats.
+                retrying_queue = tickets is None
+                delay = max(0.0, next_check - clock())
+                sleep(min(_QUEUE_RETRY_S, delay) if retrying_queue else delay)
             yield receipt
         finally:
             if not admitted and position is not None:
