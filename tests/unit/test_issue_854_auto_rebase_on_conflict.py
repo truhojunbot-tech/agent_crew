@@ -3,6 +3,7 @@
 import json
 import sqlite3
 import subprocess
+import time
 
 import pytest
 from fastapi.testclient import TestClient
@@ -195,6 +196,118 @@ def test_restart_between_receipt_and_outbox_completion(harness, monkeypatch, del
     with TestClient(_app(queue.db_path, notices)) as restarted:
         assert restarted.post("/admin/replay-suppressed").json()["replayed"] == []
     _assert_refusal_and_grant(queue, notices, context)
+
+
+@pytest.mark.parametrize("reason", ["fix_budget_exhausted", "UNKNOWN_LINEAGE:fix_round"])
+@pytest.mark.parametrize("fault", ["first_ack", "ack_unavailable", "lost_ack"])
+def test_conflict_notice_after_send(harness, monkeypatch, reason, fault):
+    from agent_crew.cea import store
+
+    client, queue, notices, _ = harness
+    assert queue.dequeue(role="tester", agent="codex").task_id == "test-original"
+    nonce, = record_dispatch_provenance(queue, "test-original", agent="codex")
+    binding = {"nonce": nonce, "presenter": "codex"}
+    assert client.post("/tasks/test-original/start", json=binding).json()["nonce_spent"]
+    monkeypatch.setattr(store, "consume_nonce", lambda *a, **kw: pytest.fail("nonce reused"))
+    admissions = []
+
+    def refuse(self, task, **kwargs):
+        admissions.append(task.task_id)
+        raise LineageHumanGateError("earlier", reason)
+
+    monkeypatch.setattr(TaskQueue, "enqueue", refuse)
+    kind = f"successor_refused:conflict_rebase:{reason}"
+    append = TaskQueue._append_exec_event_on
+    acks = []
+
+    def interrupt_ack(conn, task_id, event, at, **fields):
+        if event == "coordinator_notice_delivered" and fields["kind"] == kind:
+            assert notices
+            acks.append(task_id)
+            if fault == "lost_ack":
+                # Leave exactly the durable state at process death after sending.
+                return
+            if fault == "ack_unavailable" or len(acks) == 1:
+                conn.execute("""
+                    CREATE TEMP TRIGGER abort_ack BEFORE INSERT ON task_exec_events
+                    WHEN NEW.event='coordinator_notice_delivered'
+                    BEGIN SELECT RAISE(ABORT, 'ack failed'); END
+                """)
+        append(conn, task_id, event, at, **fields)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(TaskQueue, "_append_exec_event_on", staticmethod(interrupt_ack))
+        if fault == "lost_ack":
+            # Interrupt before the outbox is applied, so startup replays it too.
+            patch.setattr(TaskQueue, "outbox_mark_applied", lambda *a: False)
+        response = _conflict(client, binding=binding)
+        assert response.status_code == (503 if fault == "lost_ack" else 200), response.text
+    assert acks and len(notices) == 1
+    with sqlite3.connect(queue.db_path) as conn:
+        conn.execute("UPDATE task_exec_events SET at=at-31 WHERE event='coordinator_notice'")
+    pending = [("test-original", kind)] if fault == "ack_unavailable" else []
+    assert queue.retryable_coordinator_notices() == pending
+
+    with TestClient(_app(queue.db_path, notices)) as restarted:
+        restarted.app.state.watchdog_tick(time.time())
+        restarted.app.state.watchdog_tick(time.time())
+        assert restarted.post("/admin/replay-suppressed").json()["replayed"] == []
+    assert len(notices) == 1 and "kind=successor_refused" in notices[0] and reason in notices[0]
+    assert len(admissions) == 1 and not _rebase_rounds(queue)
+    assert _refusals(queue) == ([] if reason.startswith("UNKNOWN_LINEAGE")
+                                else [f"successor_refused: {reason}"])
+    assert queue.outbox_get("test-original")["state"] == "applied"
+    assert queue.retryable_coordinator_notices() == []
+    events = [e["event"] for e in queue.get_exec_state("test-original")["events"]
+              if e.get("kind") == kind]
+    assert events.count("coordinator_notice") == 1
+    assert "coordinator_notice_failed" not in events
+    if fault == "lost_ack":
+        assert events[-1] == "coordinator_notice"  # no invented confirmation
+    else:
+        assert events.count("coordinator_notice_delivered") == 1
+
+
+def test_conflict_notice_ack_retry_after_commit_is_idempotent(harness, monkeypatch):
+    client, queue, notices, _ = harness
+    _exhaust_budget(queue)
+    record_dispatch_provenance(queue, "test-original")
+    finish = TaskQueue.finish_coordinator_notice
+
+    def lost_response(self, task_id, kind, *, delivered):
+        monkeypatch.setattr(TaskQueue, "finish_coordinator_notice", finish)
+        finish(self, task_id, kind, delivered=delivered)
+        raise RuntimeError("ack committed but response lost")
+
+    monkeypatch.setattr(TaskQueue, "finish_coordinator_notice", lost_response)
+    assert _conflict(client).status_code == 200
+    client.app.state.watchdog_tick(time.time())
+    assert len(notices) == 1
+    events = [e["event"] for e in queue.get_exec_state("test-original")["events"]]
+    assert events.count("coordinator_notice_delivered") == 1
+    assert "coordinator_notice_failed" not in events
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_conflict_notice_transport_failure_retries_on_watchdog(harness, raises):
+    from agent_crew.server import coordinator_notice_once
+
+    client, queue, notices, _ = harness
+    attempts = []
+
+    def unavailable(message):
+        attempts.append(message)
+        if raises:
+            raise OSError("transport unavailable")
+        return False
+
+    kind = "successor_refused:conflict_rebase:fix_budget_exhausted"
+    coordinator_notice_once(queue, "test-original", kind, "refused", unavailable)
+    assert queue.retryable_coordinator_notices() == [("test-original", kind)]
+    client.app.state.watchdog_tick(time.time())
+    client.app.state.watchdog_tick(time.time())
+    assert len(attempts) == 1 and notices == attempts
+    assert queue.retryable_coordinator_notices() == []
 
 
 @pytest.mark.parametrize("reason", ["fix_budget_exhausted", "UNKNOWN_LINEAGE:fix_round"])

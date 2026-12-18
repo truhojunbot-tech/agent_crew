@@ -829,6 +829,15 @@ CREATE TABLE IF NOT EXISTS task_exec_events (
 """
 
 _COORDINATOR_NOTICE_MAX_ATTEMPTS = 3
+CONFLICT_REBASE_NOTICE_PREFIX = "successor_refused:conflict_rebase:"
+
+
+def _notice_claim_expired(kind: str, claimed_at: float, now: float) -> bool:
+    # The transports cannot deduplicate an uncertain send. For conflict
+    # refusals the durable (task_id, scoped kind) claim consumes the send
+    # unless a transport failure explicitly reopens it, even across restart.
+    return now - claimed_at >= 30 and not kind.startswith(CONFLICT_REBASE_NOTICE_PREFIX)
+
 
 #: Lease for a claim no dispatcher subprocess owns — MCP, HTTP poll, tmux pane
 #: (#887). Without one the orphan sweep never looks at the row, and a pane the
@@ -7883,8 +7892,9 @@ class TaskQueue:
             row = conn.execute(
                 "SELECT json_extract(fields, '$.kind') FROM task_exec_events "
                 "WHERE task_id=? AND event='coordinator_notice_pending' "
-                "AND json_extract(fields, '$.kind') GLOB 'successor_refused:conflict_rebase:*' "
-                "ORDER BY event_id DESC LIMIT 1", (task_id,)).fetchone()
+                "AND json_extract(fields, '$.kind') GLOB ? "
+                "ORDER BY event_id DESC LIMIT 1",
+                (task_id, CONFLICT_REBASE_NOTICE_PREFIX + "*")).fetchone()
             return row[0] if row else None
         finally:
             conn.close()
@@ -7908,14 +7918,27 @@ class TaskQueue:
             latest = conn.execute(
                 "SELECT event, at FROM task_exec_events WHERE task_id=? "
                 "AND event IN ('coordinator_notice', 'coordinator_notice_failed', "
-                "'coordinator_notice_delivered', 'coordinator_notice_gave_up') "
+                "'coordinator_notice_ack_pending', 'coordinator_notice_delivered', "
+                "'coordinator_notice_gave_up') "
                 "AND json_extract(fields, '$.kind')=? ORDER BY event_id DESC LIMIT 1",
                 (task_id, kind),
             ).fetchone()
             now = time.time()
+            if latest and latest[0] == "coordinator_notice_ack_pending":
+                # Confirmed transport. Finish the interrupted write under the
+                # same lock as the claim check, without granting another send.
+                try:
+                    self._ack_conflict_notice_on(conn, task_id, kind)
+                    conn.commit()
+                except sqlite3.Error:
+                    conn.rollback()
+                    logger.exception("conflict notice ack still pending task=%s kind=%s",
+                                     task_id, kind)
+                return False
             if latest and (latest[0] in ("coordinator_notice_delivered",
                                       "coordinator_notice_gave_up") or
-                           (latest[0] == "coordinator_notice" and now - latest[1] < 30)):
+                           (latest[0] == "coordinator_notice"
+                            and not _notice_claim_expired(kind, latest[1], now))):
                 conn.execute("ROLLBACK")
                 return False
             attempts = conn.execute(
@@ -7990,11 +8013,25 @@ class TaskQueue:
         finally:
             conn.close()
 
+    def _ack_conflict_notice_on(self, conn, task_id: str, kind: str) -> None:
+        # A previous commit may have succeeded even if the caller saw an error.
+        if not conn.execute(
+            "SELECT 1 FROM task_exec_events WHERE task_id=? "
+            "AND event='coordinator_notice_delivered' AND json_extract(fields, '$.kind')=?",
+            (task_id, kind),
+        ).fetchone():
+            self._append_exec_event_on(conn, task_id, "coordinator_notice_delivered",
+                                       time.time(), kind=kind)
+
     def finish_coordinator_notice(self, task_id: str, kind: str, *, delivered: bool) -> bool:
         """Record delivery and return whether a failed notice remains retryable."""
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            if delivered and kind.startswith(CONFLICT_REBASE_NOTICE_PREFIX):
+                self._ack_conflict_notice_on(conn, task_id, kind)
+                conn.commit()
+                return False
             self._append_exec_event_on(
                 conn, task_id,
                 "coordinator_notice_delivered" if delivered else "coordinator_notice_failed",
@@ -8020,14 +8057,15 @@ class TaskQueue:
             conn.close()
 
     def retryable_coordinator_notices(self) -> list[tuple[str, str]]:
-        """Return queued, failed or expired notices. Successful notices stay closed."""
+        """Return pending sends, pending acknowledgements and eligible retries."""
         conn = self._connect()
         try:
             rows = conn.execute(
                 "WITH latest AS (SELECT MAX(event_id) AS event_id, task_id, "
                 "json_extract(fields, '$.kind') AS kind FROM task_exec_events "
                 "WHERE event IN ('coordinator_notice_pending', 'coordinator_notice', 'coordinator_notice_failed', "
-                "'coordinator_notice_delivered', 'coordinator_notice_gave_up') "
+                "'coordinator_notice_ack_pending', 'coordinator_notice_delivered', "
+                "'coordinator_notice_gave_up') "
                 "GROUP BY task_id, kind) "
                 "SELECT e.task_id, latest.kind, e.event, e.at FROM latest "
                 "JOIN task_exec_events e ON e.event_id=latest.event_id "
@@ -8037,8 +8075,9 @@ class TaskQueue:
             ).fetchall()
             now = time.time()
             return [(row[0], row[1]) for row in rows
-                    if row[2] in ("coordinator_notice_pending", "coordinator_notice_failed")
-                    or (row[2] == "coordinator_notice" and now - row[3] >= 30)]
+                    if row[2] in ("coordinator_notice_pending", "coordinator_notice_failed",
+                                  "coordinator_notice_ack_pending")
+                    or (row[2] == "coordinator_notice" and _notice_claim_expired(row[1], row[3], now))]
         finally:
             conn.close()
 

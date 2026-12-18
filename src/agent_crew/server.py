@@ -105,7 +105,7 @@ from agent_crew.queue import (AdmissionRefused, CompletedReviewRejected, Duplica
                               RequestSqliteTiming, request_sqlite_timing)
 from agent_crew.queue import CANCEL_REASON_ATTEMPT as _CANCEL_REASON_ATTEMPT
 from agent_crew.queue import CANCEL_REASON_STALE_LEASE as _CANCEL_REASON_STALE_LEASE
-from agent_crew.queue import INDEPENDENT_REVIEW_UNAVAILABLE
+from agent_crew.queue import CONFLICT_REBASE_NOTICE_PREFIX, INDEPENDENT_REVIEW_UNAVAILABLE
 from agent_crew import claude_cloud as _claude_cloud
 from agent_crew import chatgpt_review as _chatgpt_review
 from agent_crew import script_tester as _script_tester
@@ -230,6 +230,20 @@ _notice_inflight: set[tuple[str, str, str]] = set()
 _notice_inflight_guard = threading.Lock()
 
 
+def _ack_conflict_notice(queue: TaskQueue, task_id: str, kind: str) -> None:
+    """The send succeeded. Only its acknowledgement may be retried."""
+    for attempt in range(2):
+        try:
+            queue.finish_coordinator_notice(task_id, kind, delivered=True)
+            return
+        except Exception:
+            logger.exception("conflict notice ack failed task=%s kind=%s attempt=%s",
+                             task_id, kind, attempt + 1)
+    # Leave acknowledgement work for the watchdog. Even if storage is
+    # unavailable for this marker, the original claim still prevents resend.
+    queue.record_exec_event(task_id, "coordinator_notice_ack_pending", kind=kind)
+
+
 def coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
                             detail: str = "", notify_fn=None, *,
                             fallback_on_claim_lock: bool = False) -> None:
@@ -316,6 +330,10 @@ def _coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
             delivered = bool(notify_fn(message))
         else:
             delivered = _deliver_coordinator_notice(message)
+        if delivered and kind.startswith(CONFLICT_REBASE_NOTICE_PREFIX):
+            claimed = False
+            _ack_conflict_notice(queue, task_id, kind)
+            return
         retryable = queue.finish_coordinator_notice(task_id, kind, delivered=delivered)
         claimed = False
         if not delivered:
@@ -323,7 +341,7 @@ def _coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
                            task_id, kind, "retryable" if retryable else "gave up")
     except Exception as exc:
         logger.exception("coordinator notice failed task=%s kind=%s", task_id, kind)
-        if not claimed and kind.startswith("successor_refused:conflict_rebase:"):
+        if not claimed and kind.startswith(CONFLICT_REBASE_NOTICE_PREFIX):
             # Keep the cascade replayable until the durable delivery lease
             # takes over. A failed claim has consumed no send attempt.
             raise
@@ -8016,7 +8034,7 @@ def create_app(
             logger.warning("auto rebase: enqueue refused for %s: %s", test_task_id, exc)
             # The outcome and the scoped notice must survive together. Let a
             # failed transaction propagate to the outbox owner for replay.
-            notice = (f"successor_refused:conflict_rebase:{reason}",
+            notice = (f"{CONFLICT_REBASE_NOTICE_PREFIX}{reason}",
                       f"{terminal} {exc} — rebase not enqueued")
             if reason in ("fix_budget_exhausted", "fix_rounds_exhausted", "fix_grant_exhausted"):
                 retry_on_sqlite_lock(q().record_successor_refusal, test_task_id, reason,
