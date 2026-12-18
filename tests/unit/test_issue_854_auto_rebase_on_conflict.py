@@ -6,6 +6,7 @@ import subprocess
 import pytest
 from fastapi.testclient import TestClient
 
+from agent_crew.lineage_human_gate import LineageHumanGateError
 from agent_crew.pipeline import verify_rebase_artifact
 from agent_crew.protocol import TaskRequest, TaskResult
 from agent_crew.queue import TaskQueue
@@ -63,6 +64,67 @@ def _rebase_rounds(queue):
             and task.context.get("auto_rebase_of")]
 
 
+def _refusals(queue):
+    return [event["terminal_reason"] for event in queue.get_exec_state("test-original")["events"]
+            if event["event"] == "successor_refused"]
+
+
+def test_conflict_budget_refusal_survives_replay_and_allows_extra_round(harness):
+    from tests.unit.test_issue_1081cr_lineage_admission import GRANT, RCA
+
+    client, queue, notices, _ = harness
+    context = {"repo": "owner/repo", "issue": 854, "pr_number": PR, "risk_tier": 2}
+    queue.enqueue(TaskRequest(
+        task_id="review-earlier", task_type="review", description="Earlier review",
+        branch="fix/854-conflict", project="agent_crew", context=context))
+    queue.submit_result("review-earlier", TaskResult(
+        task_id="review-earlier", status="completed", summary="Review", pr_number=PR,
+        verdict="request_changes", findings=["HIGH file.py:1 - conflict"]))
+    queue.merge_task_context("test-original", {"prev_task_id": "review-earlier"})
+    queue.record_successor_refusal("review-earlier", "fix_rounds_exhausted")
+
+    for _ in range(2):
+        record_dispatch_provenance(queue, "test-original")
+        response = _conflict(client)
+        assert response.status_code == 200, response.text
+
+    terminal = "successor_refused: fix_budget_exhausted"
+    assert _rebase_rounds(queue) == []
+    assert queue.get_task("test-original").context["lineage_terminal_reason"] == terminal
+    assert _refusals(queue) == [terminal]
+    assert len(notices) == 1 and "kind=successor_refused" in notices[0]
+    assert "fix_budget_exhausted" in notices[0]
+
+    grant = {**GRANT, "issue": "owner/repo#854",
+             "failure_rca": {**RCA, "evidence_ref": "test-original"}}
+    assert queue.enqueue(TaskRequest(
+        task_id="merge-main", task_type="implement", description="Merge main",
+        branch="fix/854-conflict", project="agent_crew",
+        context={**context, "prev_task_id": "test-original",
+                 "technical_extra_round": grant})) == "merge-main"
+
+
+@pytest.mark.parametrize("reason", ["fix_rounds_exhausted", "fix_grant_exhausted",
+                                    "UNKNOWN_LINEAGE:fix_round"])
+def test_conflict_gate_notifies_but_only_caps_leave_receipts(harness, monkeypatch, reason):
+    client, queue, notices, _ = harness
+
+    def refuse(*args, **kwargs):
+        raise LineageHumanGateError("earlier", reason)
+
+    monkeypatch.setattr(TaskQueue, "enqueue", refuse)
+    record_dispatch_provenance(queue, "test-original")
+    response = _conflict(client)
+
+    assert response.status_code == 200, response.text
+    assert _rebase_rounds(queue) == []
+    terminal = None if reason.startswith("UNKNOWN_LINEAGE") else f"successor_refused: {reason}"
+    assert queue.get_task("test-original").context.get("lineage_terminal_reason") == terminal
+    assert _refusals(queue) == ([terminal] if terminal else [])
+    assert len(notices) == 1 and "kind=successor_refused" in notices[0]
+    assert reason in notices[0]
+
+
 def test_conflict_enqueues_one_rebase_round_without_failure_notice(harness):
     client, queue, notices, _ = harness
 
@@ -86,6 +148,7 @@ def test_conflict_enqueues_one_rebase_round_without_failure_notice(harness):
     assert task.context["risk_tier"] == 2
     assert "origin/main" in task.description
     assert "force-push" in task.description
+    assert _refusals(queue) == []
     assert notices == []
 
     record_dispatch_provenance(queue, "test-original")

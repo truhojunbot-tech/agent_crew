@@ -7990,6 +7990,24 @@ def create_app(
             except Exception:
                 logger.exception("auto rebase: outbox reopen failed for %s", test_task_id)
             raise
+        except LineageHumanGateError as exc:
+            reason = exc.reason
+            terminal = f"successor_refused: {reason}"
+            logger.warning("auto rebase: enqueue refused for %s: %s", test_task_id, exc)
+            try:
+                if reason in ("fix_budget_exhausted", "fix_rounds_exhausted", "fix_grant_exhausted"):
+                    retry_on_sqlite_lock(q().record_successor_refusal, test_task_id, reason)
+                else:
+                    # Suppress the duplicate lineage_end notice without creating grant evidence.
+                    retry_on_sqlite_lock(q().merge_task_context, test_task_id,
+                                         {"cascade_outcome": terminal})
+            except Exception:
+                logger.exception("auto rebase: refusal marker failed for %s", test_task_id)
+            # Scope the lease to rebase so the tester's ordinary fix_rounds_exhausted
+            # routing to lineage_end does not apply here.
+            _coordinator_notice(test_task_id, f"successor_refused:conflict_rebase:{reason}",
+                                f"{terminal} {exc} — rebase not enqueued")
+            return None
         except Exception:
             logger.exception("auto rebase: enqueue failed for %s", test_task_id)
             return None
