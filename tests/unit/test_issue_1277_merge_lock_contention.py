@@ -175,14 +175,16 @@ def test_transient_lock_on_every_bookkeeping_write_is_absorbed(tmp_path, monkeyp
     assert _gate(queue) is None
 
 
-def test_reserve_error_state_is_retried(tmp_path, monkeypatch):
+def test_locked_reserve_error_state_is_retried(tmp_path, monkeypatch):
     queue, post, published, merged, notices = _harness(tmp_path, monkeypatch)
     real = TaskQueue.external_op_reserve
     calls = {"n": 0}
 
     def flaky(self, op_key, pr_number=None):
         calls["n"] += 1
-        return _reserve_error(self, op_key) if calls["n"] == 1 else real(self, op_key, pr_number)
+        if calls["n"] == 1:
+            return {**_reserve_error(self, op_key), "locked": True}
+        return real(self, op_key, pr_number)
 
     monkeypatch.setattr(TaskQueue, "external_op_reserve", flaky)
     assert post().status_code == 200
@@ -286,3 +288,232 @@ def test_shadow_sweep_row_failure_does_not_undo_the_batch(tmp_path, monkeypatch)
                for i in range(3)}
     assert reasons[0] == reasons[2] == "UNKNOWN_NOT_IN_CONTRACT"
     assert reasons[1] != "UNKNOWN_NOT_IN_CONTRACT"
+
+
+def _restart(queue, sweeps=0):
+    app = create_app(queue._db_path, pane_map={}, project="agent_crew",
+                     push_fn=lambda *a, **k: None, watchdog_disabled=True,
+                     anomaly_disabled=True)
+    with TestClient(app) as client:  # startup runs the first sweep
+        for _ in range(sweeps):
+            assert client.post("/admin/replay-suppressed").status_code == 200
+
+
+def _short_timeout(monkeypatch):
+    connect = TaskQueue._connect
+
+    def fast(self):
+        conn = connect(self)
+        conn.execute("PRAGMA busy_timeout=1")
+        return conn
+
+    monkeypatch.setattr(TaskQueue, "_connect", fast)
+
+
+def _failures(notices):
+    return [n for n in notices if n[1] == "merge_bookkeeping_failed"]
+
+
+def test_writer_blocks_even_recovery_then_restart(tmp_path, monkeypatch):
+    queue, post, published, merged, notices = _harness(tmp_path, monkeypatch)
+    _short_timeout(monkeypatch)
+    holder = sqlite3.connect(queue._db_path, check_same_thread=False)
+    reserve = TaskQueue.external_op_reserve
+    observed = []
+
+    def lock_after_reserve(self, *args, **kwargs):
+        res = reserve(self, *args, **kwargs)
+        holder.execute("BEGIN IMMEDIATE")
+        observed.append(queue.outbox_get("test-1277")["state"])
+        return res
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(TaskQueue, "external_op_reserve", lock_after_reserve)
+            assert post().status_code == 200
+            assert not published and not merged.is_set()
+    finally:
+        holder.close()
+    with sqlite3.connect(queue._db_path) as db:
+        db.execute("UPDATE cascade_outbox SET lease_expires_at=0 WHERE parent_task_id='test-1277'")
+    _restart(queue, sweeps=2)
+    assert observed == ["replaying"]
+    assert len(published) == 1 and merged.is_set()
+    assert queue.outbox_get("test-1277")["state"] == "applied"
+    assert not _failures(notices)
+
+
+def test_busy_begin_in_defer_retries(tmp_path, monkeypatch):
+    from agent_crew.queue import retry_on_sqlite_lock
+    queue, post, *_ = _harness(tmp_path, monkeypatch)
+    assert post().status_code == 200
+    _short_timeout(monkeypatch)
+    holder = sqlite3.connect(queue._db_path)
+    holder.execute("BEGIN IMMEDIATE")
+    calls = []
+
+    def defer():
+        calls.append(1)
+        try:
+            return queue.defer_test_merge("test-1277", {"pr_number": 1277})
+        finally:
+            holder.rollback()
+
+    try:
+        assert retry_on_sqlite_lock(defer)
+        assert len(calls) == 2
+    finally:
+        holder.close()
+
+
+@pytest.mark.parametrize("stop", [True, False])
+@pytest.mark.parametrize("fault", [_locked, lambda *a, **k: False])
+def test_failed_defer_is_recorded(tmp_path, monkeypatch, stop, fault):
+    queue, post, published, merged, notices = _harness(tmp_path, monkeypatch)
+    reads = []
+    if stop:
+        monkeypatch.setattr(TaskQueue, "external_op_reserve",
+                            lambda *a, **k: {"admitted": False, "state": "stop_blocked"})
+        monkeypatch.setattr(github, "pr_head_sha", lambda *a, **k: reads.append(1) or HEAD)
+    monkeypatch.setattr(github, "pr_state", lambda *a, **k: "unknown")
+    monkeypatch.setattr(TaskQueue, "defer_test_merge", fault)
+    assert post().status_code == 200
+    assert not published and not merged.is_set()
+    assert _gate(queue) and _gate(queue)["error"]
+    assert len(_failures(notices)) == 1
+    assert not reads
+    assert _gate(queue)["replay_owed"] == (queue.outbox_get("test-1277")["state"] == "pending")
+
+
+@pytest.mark.parametrize("step", ["publish_independent_review_status",
+                                  "independent_review_succeeded"])
+def test_publication_failure_has_durable_notice(tmp_path, monkeypatch, step):
+    queue, post, published, merged, notices = _harness(tmp_path, monkeypatch)
+    monkeypatch.setattr(github, step, lambda *a, **k: False)
+    assert post().status_code == 200
+    assert not merged.is_set()
+    assert _gate(queue) and _gate(queue)["stage"] == step
+    assert not _gate(queue)["replay_owed"]
+    assert len(_failures(notices)) == 1
+    # Delivery was stubbed out. The next watchdog must still find the obligation.
+    assert ("impl-1277", "merge_bookkeeping_failed") in queue.retryable_coordinator_notices()
+
+
+@pytest.mark.parametrize("prior", [None, "done", "CI red: unit", "capped"])
+def test_unadmitted_failure_preserves_receipt(tmp_path, monkeypatch, prior):
+    queue, post, published, merged, notices = _harness(tmp_path, monkeypatch)
+    key = "merge:pr:1277"
+    if prior:
+        queue.external_op_reserve(key, 1277)
+        for _ in range(3 if prior == "capped" else 1):
+            queue.external_op_mark(key, "done" if prior == "done" else "failed",
+                                   last_error=f"head={HEAD} {prior}", inc_attempt=True)
+    before = queue.external_op_get(key)
+    monkeypatch.setattr(TaskQueue, "external_op_reserve", _reserve_error)
+    assert post().status_code == 200
+    assert queue.external_op_get(key) == before
+    assert not _gate(queue)["replay_owed"]  # no evidence of SQLITE_BUSY
+    assert _gate(queue)["head_sha"] == HEAD
+    assert not published and not merged.is_set()
+
+
+@pytest.mark.parametrize("step", ["external_op_reset_failed_head", "external_op_reserve"])
+def test_repeated_failure_is_bounded_even_before_receipt(tmp_path, monkeypatch, step):
+    queue, post, published, merged, notices = _harness(tmp_path, monkeypatch)
+    calls = _lock_n_times(monkeypatch, step, 100)
+    assert post().status_code == 200
+    _restart(queue, sweeps=4)
+    assert queue.outbox_get("test-1277")["state"] == "applied"
+    assert calls["n"] == 3 * 3
+    assert not _gate(queue)["replay_owed"]
+    assert len(_failures(notices)) == 1
+    op = queue.external_op_get("merge:pr:1277")
+    if step == "external_op_reserve":
+        assert op is None
+    else:
+        assert op["attempt"] == 3
+    assert not published and not merged.is_set()
+
+
+@pytest.mark.parametrize("state", ["merged", "open", "closed", "manual"])
+def test_recovery_closes_only_its_own_hold(tmp_path, monkeypatch, state):
+    queue, post, published, merged, notices = _harness(tmp_path, monkeypatch)
+    with monkeypatch.context() as patch:
+        patch.setattr(TaskQueue, "external_op_reset_failed_head", _locked)
+        assert post().status_code == 200
+    assert _gate(queue)["replay_owed"]
+    if state == "manual":
+        queue.mark_needs_human("impl-1277", "separate hold", {"manual": True})
+    monkeypatch.setattr(github, "pr_state", lambda *a, **k: "merged" if state == "manual" else state)
+    _restart(queue, sweeps=1)
+    assert queue.outbox_get("test-1277")["state"] == "applied"
+    assert _gate(queue)["error"] and not _gate(queue)["replay_owed"]
+    assert "suppressed_merge" not in queue.get_task_context("test-1277")
+    impl = queue.get_task("impl-1277")
+    if state == "manual":
+        assert impl.status == "needs_human" and impl.summary == "separate hold"
+    else:
+        assert impl.status == "completed" and impl.summary == "done"
+    assert len(_failures(notices)) == 1
+
+
+@pytest.mark.parametrize("start,end", [("claude", "gemini"), ("gemini", "claude")])
+def test_reroute_rechecks_implementer_under_write_lock(tmp_path, monkeypatch, start, end):
+    queue = TaskQueue(str(tmp_path / "tasks.db"))
+    queue.enqueue(TaskRequest("review-race", "review", "work", branch="agent/race",
+                              context={"agent_override": "codex", "implementer_agent": start}))
+    connect = queue._connect
+
+    def before_begin(sql):
+        if sql == "BEGIN IMMEDIATE":
+            with sqlite3.connect(queue._db_path) as db:
+                db.execute("UPDATE tasks SET context=json_set(context, '$.implementer_agent', ?)",
+                           (end,))
+
+    def traced():
+        conn = connect()
+        conn.set_trace_callback(before_begin)
+        return conn
+
+    monkeypatch.setattr(queue, "_connect", traced)
+    moved = queue.reroute_stale_provider_bindings("codex", ("implement",), "gemini")
+    ctx = queue.get_task_context("review-race")
+    assert ctx["implementer_agent"] == end
+    if end == "gemini":
+        assert not moved and ctx["agent_override"] == "codex" and ctx["reroute_held_reason"]
+    else:
+        assert moved == ["review-race"] and "reroute_held_reason" not in ctx
+
+
+def test_pending_notice_survives_restart_and_is_delivered_once(tmp_path, monkeypatch):
+    from agent_crew.server import coordinator_notice_once as deliver
+
+    queue, post, _, _, notices = _harness(tmp_path, monkeypatch)
+    monkeypatch.setattr(github, "publish_independent_review_status", lambda *a, **k: False)
+    assert post().status_code == 200
+    assert len(notices) == 1
+    key = ("impl-1277", "merge_bookkeeping_failed")
+    reopened = TaskQueue(queue._db_path)
+    assert key in reopened.retryable_coordinator_notices()
+    delivered = []
+    for _ in range(2):
+        deliver(reopened, *key, "delivery retry", lambda msg: delivered.append(msg) or True)
+    assert len(delivered) == 1 and "stage=publish_independent_review_status" in delivered[0]
+    assert key not in reopened.retryable_coordinator_notices()
+
+
+@pytest.mark.parametrize("prior", ["done", "CI red: unit", "capped"])
+def test_reserve_lock_does_not_reopen_terminal_receipt(tmp_path, monkeypatch, prior):
+    queue, post, published, merged, notices = _harness(tmp_path, monkeypatch)
+    key = "merge:pr:1277"
+    queue.external_op_reserve(key, 1277)
+    for _ in range(3 if prior == "capped" else 1):
+        queue.external_op_mark(key, "done" if prior == "done" else "failed",
+                               last_error=f"head={HEAD} {prior}", inc_attempt=True)
+    before = queue.external_op_get(key)
+    monkeypatch.setattr(TaskQueue, "external_op_reserve", _locked)
+    assert post().status_code == 200
+    assert queue.external_op_get(key) == before
+    assert queue.outbox_get("test-1277")["state"] == "applied"
+    assert not _gate(queue)["replay_owed"]
+    assert not published and not merged.is_set()

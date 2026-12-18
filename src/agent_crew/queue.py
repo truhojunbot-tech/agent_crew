@@ -123,10 +123,29 @@ class _TimedConnection(sqlite3.Connection):
         return super().close()
 
 
+def merge_receipt_stop(op, head_sha: str, cap: int) -> str:
+    """Existing receipt protections apply both before reset and before rearming."""
+    if not op:
+        return ""
+    if op["state"] == "done":
+        return "merged"
+    error = op["last_error"] or ""
+    if op["state"] == "skipped" and error.startswith(f"head={head_sha} CI pending timed out"):
+        return "ci_timeout"
+    if op["state"] != "failed" or (head_sha and not error.startswith(f"head={head_sha} ")):
+        return ""
+    if error.startswith(f"head={head_sha} CI red:"):
+        return "ci_red"
+    return "merge_attempt_cap" if op["attempt"] >= cap else ""
+
+
 def is_sqlite_locked_error(exc: BaseException) -> bool:
     """True when ``exc`` is SQLite lock contention (database/table locked)."""
     if not isinstance(exc, sqlite3.OperationalError):
         return False
+    code = getattr(exc, "sqlite_errorcode", 0)
+    if code and (code & 0xff) in (5, 6):  # SQLITE_BUSY / SQLITE_LOCKED, including extended codes
+        return True
     msg = str(exc).lower()
     return "database is locked" in msg or "database table is locked" in msg
 
@@ -5754,44 +5773,41 @@ class TaskQueue:
             # RESERVED, then waits (holding PENDING, which shuts out new
             # readers) for every reader to finish: 566 of 665 lock errors on
             # 8105. Select first without a write lock; only open the write
-            # transaction when a row actually needs changing, and re-check
-            # each row in the UPDATE itself.
-            rows = conn.execute(
+            # transaction for a nonempty candidate set. Re-read the full
+            # decision under RESERVED: either the type or the implementer
+            # family may have changed since the unlocked probe.
+            query = (
                 "SELECT task_id, task_type, json_extract(context, '$.implementer_agent'),"
                 " json_extract(context, '$.reroute_held_reason')"
                 " FROM tasks WHERE status = 'pending'"
-                " AND json_extract(context, '$.agent_override') = ?" + held_sql,
-                (provider, *held)).fetchall()
-            stamps, candidates = [], []
-            for task_id, task_type, implementer, held_reason in rows:
-                if (task_type == "review" and reviewer_holder and implementer
-                        and provider_family(implementer) == provider_family(reviewer_holder)):
-                    if held_reason is None:
-                        stamps.append((task_id, implementer))
-                    continue
-                candidates.append(task_id)
-            if not stamps and not candidates:
+                " AND json_extract(context, '$.agent_override') = ?" + held_sql)
+            params = (provider, *held)
+
+            def needs_hold(task_type, implementer):
+                return (task_type == "review" and reviewer_holder and implementer
+                        and provider_family(implementer) == provider_family(reviewer_holder))
+
+            if not any(reason is None or not needs_hold(kind, impl)
+                       for _, kind, impl, reason in conn.execute(query, params)):
                 return []
             ids = []
             conn.execute("BEGIN IMMEDIATE")
-            for task_id, implementer in stamps:
-                reason = (f"no_independent_reviewer: reviewer role holder "
-                          f"{reviewer_holder} matches implementer {implementer}; "
-                          f"kept agent_override={provider}")
-                if conn.execute(
-                        "UPDATE tasks SET context = json_set(context,"
-                        " '$.reroute_held_reason', ?) WHERE task_id = ? AND status = 'pending'"
-                        " AND json_extract(context, '$.agent_override') = ?"
-                        " AND json_extract(context, '$.reroute_held_reason') IS NULL",
-                        (reason, task_id, provider)).rowcount:
+            for task_id, kind, implementer, held_reason in conn.execute(query, params).fetchall():
+                if needs_hold(kind, implementer):
+                    if held_reason is not None:
+                        continue
+                    reason = (f"no_independent_reviewer: reviewer role holder "
+                              f"{reviewer_holder} matches implementer {implementer}; "
+                              f"kept agent_override={provider}")
+                    conn.execute(
+                        "UPDATE tasks SET context=json_set(context, '$.reroute_held_reason', ?) "
+                        "WHERE task_id=?", (reason, task_id))
                     logger.warning("reroute: keeping review %s bound — %s", task_id, reason)
-            for task_id in candidates:
-                if conn.execute(
-                        "UPDATE tasks SET context = json_set(json_remove(context, '$.agent_override'),"
-                        " '$.rerouted_from_provider', ?) WHERE task_id = ? AND status = 'pending'"
-                        " AND json_extract(context, '$.agent_override') = ?",
-                        (provider, task_id, provider)).rowcount:
-                    ids.append(task_id)
+                    continue
+                conn.execute(
+                    "UPDATE tasks SET context=json_set(json_remove(context, '$.agent_override'),"
+                    " '$.rerouted_from_provider', ?) WHERE task_id=?", (provider, task_id))
+                ids.append(task_id)
             conn.execute("COMMIT")
             return ids
         except Exception:
@@ -6581,6 +6597,7 @@ class TaskQueue:
                       allow_review_replay: bool = False,
                       validate_review: bool = False,
                       adopted_fallback_task_id: Optional[str] = None,
+                      merge_owner: str = "",
                       worker_entry: bool = False) -> str:
         """Submit a task result. Returns the task_type of the completed task
         (so push-model callers can decide what to push next).
@@ -6891,12 +6908,27 @@ class TaskQueue:
             _suppressed = _state != "ACTIVE"
             self._last_cascade_suppressed = _suppressed
             self._last_stop_epoch = int(_stop["epoch"])
-            conn.execute(
+            # #1277: a live test cascade owns a recoverable lease from
+            # the instant its PASS commits. Never expose an applied row in
+            # the window before reservation, publication or error handling.
+            pr = _normalize_pr_number(result.pr_number or task_context.get("pr_number"))
+            arm_merge = merge_owner and task_type == "test" and result.status == "completed" and pr
+            if arm_merge and prior_status != "completed":
+                # A corrected result supersedes a prior failure outbox. A
+                # duplicate PASS must never replace an existing merge lease.
+                conn.execute("DELETE FROM cascade_outbox WHERE parent_task_id=? "
+                             "AND json_extract(result_json, '$.status')!='completed'", (task_id,))
+            owner = merge_owner if arm_merge and not _suppressed else None
+            inserted = conn.execute(
                 "INSERT OR IGNORE INTO cascade_outbox "
-                "(parent_task_id, task_type, result_json, stop_epoch, state, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "(parent_task_id, task_type, result_json, stop_epoch, state, created_at, updated_at, "
+                "lease_owner, lease_expires_at, attempt_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (task_id, task_type, _result_to_json(result), int(_stop["epoch"]),
-                 "pending" if _suppressed else "applied", now, now))
+                 "pending" if _suppressed else "replaying" if owner else "applied", now, now,
+                 owner, time.time() + self.CASCADE_LEASE_TTL if owner else None, owner)).rowcount
+            if inserted and arm_merge:
+                self._arm_test_merge(conn, task_id, task_context, pr, result.error_info,
+                                     attempt=int(bool(owner)))
             if result_gate is not None:
                 # §3: the result is recorded, so the receipt is CONSUMED — the
                 # terminal state that makes P4's replay refusal a fact. In the
@@ -7556,6 +7588,16 @@ class TaskQueue:
         finally:
             conn.close()
 
+    def _arm_test_merge(self, conn, task_id, ctx, pr, info, *, attempt):
+        script = info.get("script_test") if isinstance(info, dict) else None
+        head = script.get("head_sha") if isinstance(script, dict) else ""
+        self.patch_context_in_txn(conn, task_id, {"suppressed_merge": {
+            "pr_number": pr, "repo": ctx.get("repo") or "",
+            "review_task_id": ctx.get("prev_task_id") or "",
+            "head_sha": head or ctx.get("reviewed_sha") or ctx.get("expected_head_sha") or "",
+            "attempt": attempt,
+        }})
+
     def outbox_claim(self, parent_task_id: str, owner: str,
                      ttl: Optional[float] = None) -> Optional[dict]:
         """lease CAS로 outbox 행을 claim. pending이거나 **만료된 replaying**(crash 회수)일 때만
@@ -7578,6 +7620,24 @@ class TaskQueue:
             row = conn.execute(
                 "SELECT * FROM cascade_outbox WHERE parent_task_id=?", (parent_task_id,)
             ).fetchone()
+            if row["task_type"] == "test":
+                # Charge the claim before any fallible bookkeeping, including
+                # reserve itself. A crashed owner cannot reset this budget.
+                test = conn.execute("SELECT context, status FROM tasks WHERE task_id=?",
+                                    (parent_task_id,)).fetchone()
+                if test and test["status"] == "completed":
+                    ctx = json.loads(test["context"])
+                    merge = ctx.get("suppressed_merge")
+                    if isinstance(merge, dict):
+                        merge["attempt"] = merge.get("attempt", 0) + 1
+                        self.patch_context_in_txn(conn, parent_task_id, {"suppressed_merge": merge})
+                    else:
+                        # Pre-upgrade PASS committed under STOP, without a target.
+                        result = json.loads(row["result_json"])
+                        pr = _normalize_pr_number(result.get("pr_number") or ctx.get("pr_number"))
+                        if pr and result.get("status") == "completed":
+                            self._arm_test_merge(conn, parent_task_id, ctx, pr,
+                                                 result.get("error_info"), attempt=1)
             conn.execute("COMMIT")
             return dict(row) if row else None
         except Exception:
@@ -7656,32 +7716,123 @@ class TaskQueue:
         finally:
             conn.close()
 
-    def defer_test_merge(self, task_id: str, merge: dict) -> bool:
+    def defer_test_merge(self, task_id: str, merge: dict, *, owner: str = "") -> bool:
         """Atomically retain an owed merge and reopen its result for replay."""
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT context FROM tasks WHERE task_id=? AND task_type='test'",
-                               (task_id,)).fetchone()
-            if row is None:
-                conn.execute("ROLLBACK")
-                return False
-            context = json.loads(row["context"] or "{}")
-            context["suppressed_merge"] = merge
-            conn.execute("UPDATE tasks SET context=? WHERE task_id=?",
-                         (json.dumps(context), task_id))
             updated = conn.execute(
                 "UPDATE cascade_outbox SET state='pending', lease_owner=NULL, "
                 "attempt_id=NULL, lease_expires_at=NULL, updated_at=? "
-                "WHERE parent_task_id=? AND state IN ('applied','replaying')",
-                (time.time(), task_id)).rowcount
+                "WHERE parent_task_id=? AND task_type='test' AND "
+                "((state='replaying' AND lease_owner=?) OR (state='applied' AND ?=''))",
+                (time.time(), task_id, owner, owner)).rowcount
             if not updated:
-                conn.execute("ROLLBACK")
+                conn.rollback()
                 return False
-            conn.execute("COMMIT")
+            self.patch_context_in_txn(conn, task_id, {"suppressed_merge": merge})
+            conn.commit()
             return True
         except Exception:
-            conn.execute("ROLLBACK")
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def finish_test_merge(self, task_id: str, owner: str, *, outcome: str, cap: int,
+                          failure: Optional[dict] = None, retry: bool = False,
+                          implement_id: str = "", receipt: Optional[dict] = None,
+                          refusal: str = "") -> tuple[bool, Optional[tuple[str, str, str]]]:
+        """Commit the lease disposition, gate and durable notice together (#1277).
+
+        A failed transaction leaves the original lease reclaimable. Only its
+        current owner can settle it or change the associated implementation.
+        """
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT json_extract(context, '$.suppressed_merge') "
+                               "FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            merge = json.loads(row[0])
+            pr, head = merge["pr_number"], merge.get("head_sha") or ""
+            if retry:
+                current = conn.execute("SELECT * FROM external_op WHERE op_key=?",
+                                       (f"merge:pr:{pr}",)).fetchone()
+                if merge_receipt_stop(current, head, cap):
+                    retry = False
+            changed = conn.execute(
+                "UPDATE cascade_outbox SET state=?, lease_owner=NULL, attempt_id=NULL, "
+                "lease_expires_at=NULL, updated_at=? WHERE parent_task_id=? "
+                "AND state='replaying' AND lease_owner=?",
+                ("pending" if retry else "applied", time.time(), task_id, owner)).rowcount
+            if not changed:
+                raise RuntimeError("test merge lease lost")
+            target = merge.get("gate_task_id") or implement_id or task_id
+            notice = None
+            if failure or merge.get("gate_task_id"):
+                previous = conn.execute("SELECT status, summary, context FROM tasks WHERE task_id=?",
+                                        (target,)).fetchone()
+                ctx = json.loads(previous["context"])
+                gate = ctx.get("merge_test_gate") or {}
+                ours = (gate.get("test_task_id") == task_id and gate.get("pr_number") == pr
+                        and gate.get("head_sha") == head and gate.get("replay_owed"))
+                status, summary = previous["status"], previous["summary"]
+                if failure:
+                    # Never overwrite a later receipt, or anything from an
+                    # unsuccessful reservation. The caller excludes CI vetoes
+                    # and exhausted heads before arming this compare-and-set.
+                    if receipt:
+                        conn.execute(
+                            "UPDATE external_op SET state='failed', attempt=attempt+1, last_error=? "
+                            "WHERE op_key=? AND state=? AND attempt=? AND last_error IS ?",
+                            (f"head={head or 'unknown'} {failure['error']}", f"merge:pr:{pr}",
+                             receipt["state"], receipt["attempt"], receipt["last_error"]))
+                    if not merge.get("gate_task_id"):
+                        detail = (f"pr_number={pr} head={head or 'unknown'} stage={failure['stage']} "
+                                  f"recorded=True replay_owed={retry} reason={failure['error']}")
+                        notice = (target, "merge_bookkeeping_failed", detail)
+                    merge["gate_task_id"] = target
+                    if ours or not gate or gate.get("resolved"):
+                        original = gate.get("previous_summary") if ours else summary
+                        parked = target != task_id and (status == "completed" or
+                            (ours and gate.get("parked") and status == "needs_human"
+                             and summary == gate["error"]))
+                        if parked:
+                            status, summary = "needs_human", failure["error"]
+                        ctx["merge_test_gate"] = {
+                            **failure, "pr_number": pr, "head_sha": head, "test_task_id": task_id,
+                            "replay_owed": retry, "parked": bool(parked), "previous_summary": original}
+                    self._append_exec_event_on(conn, target, "merge_bookkeeping_failed", time.time(),
+                                               test_task_id=task_id, pr_number=pr, head_sha=head,
+                                               replay_owed=retry, **failure)
+                elif ours:
+                    gate.update(replay_owed=False, resolved=outcome)
+                    if gate.get("parked") and status == "needs_human" and summary == gate["error"]:
+                        status, summary = "completed", gate["previous_summary"]
+                conn.execute("UPDATE tasks SET status=?, summary=?, context=? WHERE task_id=?",
+                             (status, summary, json.dumps(ctx), target))
+            if retry:
+                self.patch_context_in_txn(conn, task_id, {"suppressed_merge": merge})
+            else:
+                conn.execute("UPDATE tasks SET context=json_remove(context, '$.suppressed_merge') "
+                             "WHERE task_id=?", (task_id,))
+            if refusal and not notice:
+                notice = (task_id, "merge_replay_refused", f"pr_number={pr} reason_code={refusal}")
+            if notice:
+                # Notice leases are per task/kind. A later PASS on this
+                # implementation must not inherit an earlier delivery.
+                if target != task_id and notice[0] == target and conn.execute(
+                        "SELECT 1 FROM task_exec_events WHERE task_id=? AND event IN "
+                        "('coordinator_notice_pending','coordinator_notice') "
+                        "AND json_extract(fields, '$.kind')=? LIMIT 1", (target, notice[1])).fetchone():
+                    notice = (task_id, notice[1], notice[2])
+                self._append_exec_event_on(conn, notice[0], "coordinator_notice_pending",
+                                           time.time(), kind=notice[1], detail=notice[2])
+            conn.commit()
+            return retry, notice
+        except Exception:
+            conn.rollback()
             raise
         finally:
             conn.close()
@@ -7724,14 +7875,11 @@ class TaskQueue:
             d["reserved"] = newly
             d["admitted"] = True
             return d
-        except Exception:
-            try:
-                conn.execute("ROLLBACK")
-            except Exception:
-                pass
-            # fail-closed: 예약 트랜잭션 실패 시 mutation을 admit하지 않는다.
-            logger.exception(f"external_op_reserve({op_key}) 실패 → admitted=False(fail-closed)")
-            return {"admitted": False, "state": "error", "reserved": False}
+        except Exception as exc:
+            conn.rollback()
+            logger.exception("external_op_reserve(%s) failed closed", op_key)
+            return {"admitted": False, "state": "error", "reserved": False,
+                    "locked": is_sqlite_locked_error(exc)}
         finally:
             conn.close()
 
@@ -7958,7 +8106,7 @@ class TaskQueue:
         try:
             row = conn.execute(
                 "SELECT json_extract(fields, '$.detail') FROM task_exec_events "
-                "WHERE task_id=? AND event='coordinator_notice' "
+                "WHERE task_id=? AND event IN ('coordinator_notice','coordinator_notice_pending') "
                 "AND json_extract(fields, '$.kind')=? "
                 "AND json_extract(fields, '$.detail') IS NOT NULL "
                 "ORDER BY event_id LIMIT 1", (task_id, kind)).fetchone()
@@ -8002,7 +8150,7 @@ class TaskQueue:
             rows = conn.execute(
                 "WITH latest AS (SELECT MAX(event_id) AS event_id, task_id, "
                 "json_extract(fields, '$.kind') AS kind FROM task_exec_events "
-                "WHERE event IN ('coordinator_notice', 'coordinator_notice_failed', "
+                "WHERE event IN ('coordinator_notice_pending', 'coordinator_notice', 'coordinator_notice_failed', "
                 "'coordinator_notice_delivered', 'coordinator_notice_gave_up') "
                 "GROUP BY task_id, kind) "
                 "SELECT e.task_id, latest.kind, e.event, e.at FROM latest "
@@ -8012,7 +8160,7 @@ class TaskQueue:
                 "AND u.event='legacy_refusal_unresolved'))"
             ).fetchall()
             now = time.time()
-            return [(row[0], row[1]) for row in rows if row[2] == "coordinator_notice_failed"
+            return [(row[0], row[1]) for row in rows if row[2] in ("coordinator_notice_pending", "coordinator_notice_failed")
                     or (row[2] == "coordinator_notice" and now - row[3] >= 30)]
         finally:
             conn.close()
