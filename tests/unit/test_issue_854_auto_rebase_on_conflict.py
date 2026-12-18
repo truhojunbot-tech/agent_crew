@@ -1,5 +1,6 @@
 """#854: a script-test squash conflict gets one reviewed rebase round."""
 
+import json
 import sqlite3
 import subprocess
 
@@ -31,10 +32,7 @@ def harness(tmp_path, monkeypatch):
     monkeypatch.setattr(github, "pr_head_sha", lambda *args, **kwargs: head["sha"])
     db = str(tmp_path / "tasks.db")
     notices = []
-    app = create_app(db, project="agent_crew", pane_map={},
-                     watchdog_disabled=True, anomaly_disabled=True,
-                     identity_required=False,
-                     coordinator_notify_fn=lambda message: notices.append(message) or True)
+    app = _app(db, notices)
     queue = TaskQueue(db)
     queue.enqueue(TaskRequest(
         task_id="test-original", task_type="test", description="Test PR",
@@ -47,9 +45,16 @@ def harness(tmp_path, monkeypatch):
         yield client, queue, notices, head
 
 
-def _conflict(client, task_id="test-original", head=HEAD_1, reason="merge_conflict"):
+def _app(db, notices):
+    return create_app(db, project="agent_crew", pane_map={},
+                      watchdog_disabled=True, anomaly_disabled=True,
+                      identity_required=False,
+                      coordinator_notify_fn=lambda message: notices.append(message) or True)
+
+
+def _conflict(client, task_id="test-original", head=HEAD_1, reason="merge_conflict", binding=None):
     return client.post(f"/tasks/{task_id}/result", json={
-        "task_id": task_id, "status": "failed",
+        "task_id": task_id, "status": "failed", "executor_binding": binding,
         "summary": f"script test FAILED ({reason})", "pr_number": PR,
         "error_info": {"reason": f"script_test_{reason}", "final": True,
                        "script_test": {"outcome": "FAILED", "reason": reason,
@@ -69,10 +74,7 @@ def _refusals(queue):
             if event["event"] == "successor_refused"]
 
 
-def test_conflict_budget_refusal_survives_replay_and_allows_extra_round(harness):
-    from tests.unit.test_issue_1081cr_lineage_admission import GRANT, RCA
-
-    client, queue, notices, _ = harness
+def _exhaust_budget(queue):
     context = {"repo": "owner/repo", "issue": 854, "pr_number": PR, "risk_tier": 2}
     queue.enqueue(TaskRequest(
         task_id="review-earlier", task_type="review", description="Earlier review",
@@ -83,17 +85,20 @@ def test_conflict_budget_refusal_survives_replay_and_allows_extra_round(harness)
     queue.merge_task_context("test-original", {"prev_task_id": "review-earlier"})
     queue.record_successor_refusal("review-earlier", "fix_rounds_exhausted")
 
-    for _ in range(2):
-        record_dispatch_provenance(queue, "test-original")
-        response = _conflict(client)
-        assert response.status_code == 200, response.text
+    return context
 
+
+def _assert_refusal_and_grant(queue, notices, context):
+    from tests.unit.test_issue_1081cr_lineage_admission import GRANT, RCA
+
+    assert queue.outbox_get("test-original")["state"] == "applied"
     terminal = "successor_refused: fix_budget_exhausted"
     assert _rebase_rounds(queue) == []
     assert queue.get_task("test-original").context["lineage_terminal_reason"] == terminal
     assert _refusals(queue) == [terminal]
     assert len(notices) == 1 and "kind=successor_refused" in notices[0]
     assert "fix_budget_exhausted" in notices[0]
+    assert queue.retryable_coordinator_notices() == []
 
     grant = {**GRANT, "issue": "owner/repo#854",
              "failure_rca": {**RCA, "evidence_ref": "test-original"}}
@@ -102,6 +107,153 @@ def test_conflict_budget_refusal_survives_replay_and_allows_extra_round(harness)
         branch="fix/854-conflict", project="agent_crew",
         context={**context, "prev_task_id": "test-original",
                  "technical_extra_round": grant})) == "merge-main"
+
+
+def test_conflict_budget_refusal_survives_replay_and_allows_extra_round(harness):
+    client, queue, notices, _ = harness
+    context = _exhaust_budget(queue)
+    for _ in range(2):
+        record_dispatch_provenance(queue, "test-original")
+        response = _conflict(client)
+        assert response.status_code == 200, response.text
+    _assert_refusal_and_grant(queue, notices, context)
+
+
+def test_receipt_lock_exhaustion_keeps_exact_conflict_pending_until_replay(harness, monkeypatch):
+    client, queue, notices, _ = harness
+    context = _exhaust_budget(queue)
+    attempts = []
+
+    def locked(self, task_id, reason, **kwargs):
+        attempts.append((task_id, reason))
+        raise sqlite3.OperationalError("database is locked")
+
+    assert queue.dequeue(role="tester", agent="codex").task_id == "test-original"
+    nonce, = record_dispatch_provenance(queue, "test-original", agent="codex")
+    binding = {"nonce": nonce, "presenter": "codex"}
+    started = client.post("/tasks/test-original/start", json=binding).json()
+    assert started["go"] and started["nonce_spent"]
+    with monkeypatch.context() as patch:
+        patch.setattr(TaskQueue, "record_successor_refusal", locked)
+        response = _conflict(client, binding=binding)
+        assert response.status_code == 503, response.text
+        assert attempts == [("test-original", "fix_budget_exhausted")] * 3
+        stored = queue.outbox_get("test-original")
+        assert stored["state"] == "pending"
+        assert nonce not in stored["result_json"]
+        task = queue.get_task("test-original")
+        assert task.status == "failed"
+        assert json.loads(stored["result_json"])["error_info"] == task.error_info
+        assert task.error_info["script_test"]["head_sha"] == HEAD_1
+        assert client.post("/admin/replay-suppressed").json()["replayed"] == []
+        assert len(attempts) == 6
+        assert queue.outbox_get("test-original")["state"] == "pending"
+        assert _refusals(queue) == []
+        assert "lineage_terminal_reason" not in queue.get_task("test-original").context
+        assert notices == []
+
+    # The worker's CEA nonce is spent. Only the cascade may run again.
+    def no_resubmit(*args, **kwargs):
+        pytest.fail("replay attempted to submit the terminal result again")
+
+    monkeypatch.setattr(TaskQueue, "submit_result", no_resubmit)
+    assert client.post("/admin/replay-suppressed").json()["replayed"] == ["test-original"]
+    assert client.post("/admin/replay-suppressed").json()["replayed"] == []
+    assert queue.outbox_get("test-original")["result_json"] == stored["result_json"]
+    _assert_refusal_and_grant(queue, notices, context)
+
+
+@pytest.mark.parametrize("delivered", [False, True])
+def test_restart_between_receipt_and_outbox_completion(harness, monkeypatch, delivered):
+    from agent_crew import server
+
+    client, queue, notices, head = harness
+    context = _exhaust_budget(queue)
+    record_dispatch_provenance(queue, "test-original")
+    send = server.coordinator_notice_once
+
+    def interrupt(*args, **kwargs):
+        if delivered:
+            send(*args, **kwargs)
+        raise RuntimeError("interrupted during notice delivery")
+
+    with monkeypatch.context() as patch:
+        if delivered:
+            patch.setattr(server, "coordinator_notice_once", interrupt)
+        else:
+            patch.setattr(TaskQueue, "claim_coordinator_notice", interrupt)
+        response = _conflict(client)
+        assert response.status_code == 503, response.text
+    assert _refusals(queue) == ["successor_refused: fix_budget_exhausted"]
+    assert len(notices) == int(delivered)
+    notice = ("test-original", "successor_refused:conflict_rebase:fix_budget_exhausted")
+    assert queue.retryable_coordinator_notices() == ([] if delivered else [notice])
+    assert queue.outbox_get("test-original")["state"] == "pending"
+
+    # Only delivery is owed, even if the PR has since moved.
+    head["sha"] = HEAD_2
+    with TestClient(_app(queue.db_path, notices)) as restarted:
+        assert restarted.post("/admin/replay-suppressed").json()["replayed"] == []
+    _assert_refusal_and_grant(queue, notices, context)
+
+
+@pytest.mark.parametrize("reason", ["fix_budget_exhausted", "UNKNOWN_LINEAGE:fix_round"])
+def test_notice_write_failure_rolls_back_the_whole_refusal(harness, monkeypatch, reason):
+    client, queue, notices, _ = harness
+
+    def refuse(*args, **kwargs):
+        raise LineageHumanGateError("earlier", reason)
+
+    monkeypatch.setattr(TaskQueue, "enqueue", refuse)
+    record_dispatch_provenance(queue, "test-original")
+    with sqlite3.connect(queue.db_path) as conn:
+        conn.execute("""
+            CREATE TRIGGER interrupt_notice BEFORE INSERT ON task_exec_events
+            WHEN NEW.event='coordinator_notice_pending'
+            BEGIN SELECT RAISE(ABORT, 'notice storage failed'); END
+        """)
+    assert _conflict(client).status_code == 503
+    assert queue.outbox_get("test-original")["state"] == "pending"
+    context = queue.get_task_context("test-original")
+    assert "lineage_terminal_reason" not in context and "cascade_outcome" not in context
+    assert _refusals(queue) == [] and notices == []
+    with sqlite3.connect(queue.db_path) as conn:
+        conn.execute("DROP TRIGGER interrupt_notice")
+    assert client.post("/admin/replay-suppressed").json()["replayed"] == ["test-original"]
+    assert len(notices) == 1 and reason in notices[0]
+    assert _refusals(queue) == ([] if reason.startswith("UNKNOWN_LINEAGE")
+                                else [f"successor_refused: {reason}"])
+
+
+def test_unreleased_lease_rechecks_stop_and_head_before_retry(harness, monkeypatch):
+    client, queue, notices, head = harness
+    _exhaust_budget(queue)
+    record_dispatch_provenance(queue, "test-original")
+
+    def unavailable(*args, **kwargs):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(TaskQueue, "record_successor_refusal", unavailable)
+        patch.setattr(TaskQueue, "outbox_finish_claim", unavailable)
+        assert _conflict(client).status_code == 503
+    assert queue.outbox_get("test-original")["state"] == "replaying"
+    assert client.post("/admin/replay-suppressed").json()["replayed"] == []
+    with sqlite3.connect(queue.db_path) as conn:
+        conn.execute("UPDATE cascade_outbox SET lease_expires_at=0 WHERE parent_task_id='test-original'")
+    queue.set_stop_epoch(True)
+    assert client.post("/admin/replay-suppressed").json()["status"] == "skipped"
+    assert notices == []
+    epoch = queue.get_stop_epoch()["epoch"]
+    assert queue.resume_stop(generation=epoch + 1, who="owner:test", decision_id="D-51-9")["resumed"]
+    head["sha"] = ""
+    assert client.post("/admin/replay-suppressed").json()["replayed"] == []
+    assert queue.outbox_get("test-original")["state"] == "pending"
+    assert notices == []
+    head["sha"] = HEAD_2
+    client.post("/admin/replay-suppressed")
+    assert _refusals(queue) == [] and _rebase_rounds(queue) == []
+    assert len(notices) == 1 and "lineage_end" in notices[0]
 
 
 @pytest.mark.parametrize("reason", ["fix_rounds_exhausted", "fix_grant_exhausted",

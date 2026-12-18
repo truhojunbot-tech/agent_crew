@@ -6188,8 +6188,9 @@ class TaskQueue:
             conn.close()
 
     def record_successor_refusal(self, task_id: str, reason: str = "", *,
-                                 backfill: bool = False) -> Optional[str]:
-        """Cascade-owned evidence: marker and event commit together (#1081 c-r)."""
+                                 backfill: bool = False,
+                                 notice: tuple[str, str] | None = None) -> Optional[str]:
+        """Commit the marker, event and any owed delivery together (#1081, #1313)."""
         from agent_crew.lineage_human_gate import durable_cap_refusal
 
         terminal = f"successor_refused: {reason}"
@@ -6261,13 +6262,16 @@ class TaskQueue:
                     terminal_reason=terminal,
                     **({"backfill": True, "evidence_event_ids": evidence_ids}
                        if backfill else {}))
+            if notice:
+                self._queue_coordinator_notice_on(conn, task_id, *notice)
             conn.commit()
             return ("PROVEN_REFUSAL" if reason != "REFUSAL_RECEIPT_MISSING"
                     else "REFUSAL_RECEIPT_MISSING")
         finally:
             conn.close()
 
-    def merge_task_context(self, task_id: str, updates: dict) -> None:
+    def merge_task_context(self, task_id: str, updates: dict, *,
+                           notice: tuple[str, str] | None = None) -> None:
         """Best-effort-safe JSON merge for result metadata written after submit.
 
         This intentionally has no STOP admission or cascade behaviour: callers
@@ -6281,6 +6285,8 @@ class TaskQueue:
                 "UPDATE tasks SET context = json_patch(context, ?) WHERE task_id = ?",
                 (json.dumps(updates), task_id),
             )
+            if notice:
+                self._queue_coordinator_notice_on(conn, task_id, *notice)
             conn.commit()
         finally:
             conn.close()
@@ -6600,6 +6606,7 @@ class TaskQueue:
                       expected_status: Optional[str] = None,
                       dispatcher_failed: bool = False,
                       allow_review_replay: bool = False,
+                      cascade_owner: str | None = None,
                       validate_review: bool = False,
                       adopted_fallback_task_id: Optional[str] = None,
                       worker_entry: bool = False) -> str:
@@ -6618,6 +6625,9 @@ class TaskQueue:
           row (``context.cea_result``) and the result is accepted, which is the
         measurement we are here to take. What it must never be is a gate that
         reports PROCEED because nobody presented anything.
+
+        ``cascade_owner`` leases the live cascade until the caller marks it
+        applied. Under STOP the row remains pending without a lease.
 
         ``expected_status`` is an in-transaction compare-and-set guard; a
         caller can refuse to overwrite a concurrently terminal result.
@@ -6912,12 +6922,18 @@ class TaskQueue:
             _suppressed = _state != "ACTIVE"
             self._last_cascade_suppressed = _suppressed
             self._last_stop_epoch = int(_stop["epoch"])
+            # A live conflict cascade owns a recoverable lease from the first
+            # commit. Even a lock that also prevents releasing it cannot lose
+            # the result or make an unfinished refusal look applied (#1313).
+            owner = None if _suppressed else cascade_owner
+            outbox_state = "pending" if _suppressed else ("replaying" if owner else "applied")
             conn.execute(
                 "INSERT OR IGNORE INTO cascade_outbox "
-                "(parent_task_id, task_type, result_json, stop_epoch, state, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "(parent_task_id, task_type, result_json, stop_epoch, state, created_at, updated_at, "
+                "lease_owner, lease_expires_at, attempt_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (task_id, task_type, _result_to_json(result), int(_stop["epoch"]),
-                 "pending" if _suppressed else "applied", now, now))
+                 outbox_state, now, now, owner, now + self.CASCADE_LEASE_TTL if owner else None,
+                 uuid.uuid4().hex if owner else None))
             if result_gate is not None:
                 # §3: the result is recorded, so the receipt is CONSUMED — the
                 # terminal state that makes P4's replay refusal a fact. In the
@@ -7850,6 +7866,29 @@ class TaskQueue:
                        task_id, claim[0])
         return None
 
+    def _queue_coordinator_notice_on(self, conn, task_id: str, kind: str, detail: str) -> None:
+        """Persist delivery intent without consuming a notice attempt or reopening a lease."""
+        if not conn.execute(
+            "SELECT 1 FROM task_exec_events WHERE task_id=? "
+            "AND event IN ('coordinator_notice_pending', 'coordinator_notice') "
+            "AND json_extract(fields, '$.kind')=?", (task_id, kind),
+        ).fetchone():
+            self._append_exec_event_on(conn, task_id, "coordinator_notice_pending",
+                                       time.time(), kind=kind, detail=detail)
+
+    def conflict_rebase_notice(self, task_id: str) -> str | None:
+        """A committed refusal leaves only delivery to replay, never another enqueue."""
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT json_extract(fields, '$.kind') FROM task_exec_events "
+                "WHERE task_id=? AND event='coordinator_notice_pending' "
+                "AND json_extract(fields, '$.kind') GLOB 'successor_refused:conflict_rebase:*' "
+                "ORDER BY event_id DESC LIMIT 1", (task_id,)).fetchone()
+            return row[0] if row else None
+        finally:
+            conn.close()
+
     def claim_coordinator_notice(self, task_id: str, kind: str, *, detail: str | None = None) -> bool:
         """Lease a terminal-stall notice using the existing exec event log.
 
@@ -7943,7 +7982,7 @@ class TaskQueue:
         try:
             row = conn.execute(
                 "SELECT json_extract(fields, '$.detail') FROM task_exec_events "
-                "WHERE task_id=? AND event='coordinator_notice' "
+                "WHERE task_id=? AND event IN ('coordinator_notice', 'coordinator_notice_pending') "
                 "AND json_extract(fields, '$.kind')=? "
                 "AND json_extract(fields, '$.detail') IS NOT NULL "
                 "ORDER BY event_id LIMIT 1", (task_id, kind)).fetchone()
@@ -7981,13 +8020,13 @@ class TaskQueue:
             conn.close()
 
     def retryable_coordinator_notices(self) -> list[tuple[str, str]]:
-        """Return failed or expired notice leases; successful notices stay closed."""
+        """Return queued, failed or expired notices. Successful notices stay closed."""
         conn = self._connect()
         try:
             rows = conn.execute(
                 "WITH latest AS (SELECT MAX(event_id) AS event_id, task_id, "
                 "json_extract(fields, '$.kind') AS kind FROM task_exec_events "
-                "WHERE event IN ('coordinator_notice', 'coordinator_notice_failed', "
+                "WHERE event IN ('coordinator_notice_pending', 'coordinator_notice', 'coordinator_notice_failed', "
                 "'coordinator_notice_delivered', 'coordinator_notice_gave_up') "
                 "GROUP BY task_id, kind) "
                 "SELECT e.task_id, latest.kind, e.event, e.at FROM latest "
@@ -7997,7 +8036,8 @@ class TaskQueue:
                 "AND u.event='legacy_refusal_unresolved'))"
             ).fetchall()
             now = time.time()
-            return [(row[0], row[1]) for row in rows if row[2] == "coordinator_notice_failed"
+            return [(row[0], row[1]) for row in rows
+                    if row[2] in ("coordinator_notice_pending", "coordinator_notice_failed")
                     or (row[2] == "coordinator_notice" and now - row[3] >= 30)]
         finally:
             conn.close()
