@@ -752,3 +752,219 @@ def test_http_retire_lineage_endpoint(tmp_path, monkeypatch):
         assert r_idem.status_code == 200
         assert r_idem.json()['already_retired'] is True
         assert r_idem.json()['retired'] is False
+
+
+# ── Reopened PR / renewed activity invalidates stale retirement (#1290 review) ─
+
+
+def test_reopened_pr_renewed_activity_invalidates_stale_retirement(q, monkeypatch, trace):
+    """Retiring PR #919 then reopening it and completing a linked fix + new
+    request_changes review MUST invalidate the stale retirement evidence:
+    - retry retirement performs fresh closure verification OUTSIDE the write lock
+      and refuses while PR #919 is open (never returning already_retired=True);
+    - unbound same-issue tasks remain refused until fresh closed-unmerged
+      re-retirement succeeds;
+    - once PR #919 is closed unmerged again, fresh re-retirement succeeds outside
+      the write lock and unblocks unbound same-issue admission.
+    """
+    q.enqueue(_make_task('root-919', repo=ATHENA_REPO, issue=878, pr_number=919))
+    _complete(q, 'root-919', pr_number=919)
+    q.enqueue(_make_task('rev-919-1', 'review', repo=ATHENA_REPO, issue=878,
+                         pr_number=919, prev_task_id='root-919'))
+    _complete(q, 'rev-919-1', pr_number=919, verdict='request_changes')
+
+    pr_state = {'meta': _closed_unmerged(CLOSED_AT)}
+    observed = []
+
+    def guarded_closure(pr_number, repo=None, timeout=20.0, cwd=None):
+        observed.append((repo, int(pr_number), pr_state['meta']['state'], trace.write_open()))
+        return pr_state['meta']
+
+    monkeypatch.setattr(github, 'pr_closure_metadata', guarded_closure)
+
+    # 1. Initial retirement succeeds outside write lock.
+    res1 = q.retire_closed_lineage('rev-919-1', authority='alfred')
+    assert res1['root_task_id'] == 'root-919'
+    assert res1['retired'] is True
+    assert res1['already_retired'] is False
+    assert res1['closed_at'] == CLOSED_AT
+    assert observed == [(ATHENA_REPO, 919, 'closed', False)]
+    assert len(_retirement_events(q, 'root-919')) == 1
+
+    # 2. Reopen PR #919 and complete a linked fix + second request_changes review.
+    pr_state['meta'] = _open_pr()
+    q.enqueue(_make_task('fix-919-1', 'implement', repo=ATHENA_REPO, issue=878,
+                         pr_number=919, prev_task_id='rev-919-1', fix_round=1))
+    _complete(q, 'fix-919-1', pr_number=919)
+    q.enqueue(_make_task('rev-919-2', 'review', repo=ATHENA_REPO, issue=878,
+                         pr_number=919, prev_task_id='fix-919-1'))
+    _complete(q, 'rev-919-2', pr_number=919, verdict='request_changes')
+
+    # 3. Retrying retirement MUST NOT return already_retired=True; it must query
+    #    GitHub outside the write lock and refuse because PR #919 is open.
+    observed.clear()
+    trace.statements.clear()
+    with pytest.raises(LineageHumanGateError) as exc:
+        q.retire_closed_lineage('rev-919-2', authority='alfred')
+    assert exc.value.reason == 'retirement_pr_open:919'
+    assert observed == [(ATHENA_REPO, 919, 'open', False)]
+    assert len(_retirement_events(q, 'root-919')) == 1
+
+    # Same if called via the root task_id.
+    observed.clear()
+    with pytest.raises(LineageHumanGateError) as exc:
+        q.retire_closed_lineage('root-919', authority='alfred')
+    assert exc.value.reason == 'retirement_pr_open:919'
+    assert observed == [(ATHENA_REPO, 919, 'open', False)]
+
+    # 4. Unbound same-issue tasks MUST be refused (no closure lookups during enqueue).
+    observed.clear()
+    unbound_no_intent = _make_task('unbound-919-a', repo=ATHENA_REPO, issue=878, pr_number=None)
+    denied(q, unbound_no_intent, 'UNKNOWN_LINEAGE:work_intent_unresolved')
+    _admit_intent(q, 'op-after-reopen-919', repo=ATHENA_REPO, issue=878)
+    unbound_with_intent = _make_task(
+        'unbound-919-b', repo=ATHENA_REPO, issue=878, pr_number=None,
+        external_operation_id='op-after-reopen-919',
+        changed_paths=['tests/fixtures/reopen.json'],
+    )
+    denied(q, unbound_with_intent, 'UNKNOWN_LINEAGE:correction_intent_unresolved')
+    assert observed == []
+
+    # 5. Once PR #919 is closed unmerged again, fresh verification outside the
+    #    write lock re-retires the lineage and unblocks unbound admission.
+    pr_state['meta'] = _closed_unmerged(CLOSED_AT_2)
+    trace.statements.clear()
+    res2 = q.retire_closed_lineage('rev-919-2', authority='alfred', reason='PR #919 closed again')
+    assert res2['root_task_id'] == 'root-919'
+    assert res2['retired'] is True
+    assert res2['already_retired'] is False
+    assert res2['closed_at'] == CLOSED_AT_2
+    assert observed == [(ATHENA_REPO, 919, 'closed', False)]
+    assert len(begins(trace)) >= 1
+    assert len(_retirement_events(q, 'root-919')) == 2
+
+    # Idempotent again after fresh re-retirement (zero GitHub calls).
+    observed.clear()
+    res3 = q.retire_closed_lineage('root-919', authority='alfred')
+    assert res3['retired'] is False
+    assert res3['already_retired'] is True
+    assert res3['closed_at'] == CLOSED_AT_2
+    assert observed == []
+
+    # Unbound task is now admitted with zero closure lookups.
+    assert q.enqueue(unbound_with_intent) == 'unbound-919-b'
+    assert observed == []
+
+
+def test_unlinked_same_pr_activity_after_retirement_invalidates_stale_evidence(q, monkeypatch):
+    """Even an unlinked task completed on the same (repo, PR) after retirement
+    invalidates stale retirement evidence until fresh closed-unmerged verification."""
+    q.enqueue(_make_task('root-ext', repo=ATHENA_REPO, issue=895, pr_number=945))
+    _complete(q, 'root-ext', pr_number=945)
+    q.enqueue(_make_task('rev-ext', 'review', repo=ATHENA_REPO, issue=895,
+                         pr_number=945, prev_task_id='root-ext'))
+    _complete(q, 'rev-ext', pr_number=945, verdict='request_changes')
+
+    _mock_closure(monkeypatch, {(ATHENA_REPO, 945): _closed_unmerged(CLOSED_AT)})
+    assert q.retire_closed_lineage('root-ext')['retired'] is True
+
+    # Unlinked same-PR implement task runs on reopened PR #945 (no prev/root link).
+    q.enqueue(_make_task('ext-fix-945', 'implement', repo=ATHENA_REPO, issue=895, pr_number=945))
+    _complete(q, 'ext-fix-945', pr_number=945)
+
+    # Stale retirement must no longer skip root-ext.
+    denied(
+        q,
+        _make_task('unbound-after-ext', repo=ATHENA_REPO, issue=895, pr_number=None),
+        'UNKNOWN_LINEAGE:work_intent_unresolved',
+    )
+
+    # Retrying retirement while PR #945 is open must fail closed.
+    calls = _mock_closure(monkeypatch, {(ATHENA_REPO, 945): _open_pr()})
+    with pytest.raises(LineageHumanGateError) as exc:
+        q.retire_closed_lineage('root-ext')
+    assert exc.value.reason == 'retirement_pr_open:945'
+    assert calls == [(ATHENA_REPO, 945)]
+
+
+def test_minimal_retirement_event_invalidated_by_renewed_activity(q, monkeypatch):
+    """A minimal lineage_retired row (without state_digest/covered_task_ids) is
+    also invalidated when renewed activity occurs on the lineage."""
+    q.enqueue(_make_task('root-min', repo=ATHENA_REPO, issue=896, pr_number=946))
+    _complete(q, 'root-min', pr_number=946)
+    q.enqueue(_make_task('rev-min-1', 'review', repo=ATHENA_REPO, issue=896,
+                         pr_number=946, prev_task_id='root-min'))
+    _complete(q, 'rev-min-1', pr_number=946, verdict='request_changes')
+
+    with q._connect() as conn:
+        conn.execute(
+            "INSERT INTO task_exec_events (task_id, event, at, fields) VALUES (?, ?, ?, ?)",
+            ('root-min', LINEAGE_RETIRED_EVENT, time.time(),
+             json.dumps({'pr_number': 946, 'closed_at': CLOSED_AT, 'merged': False})),
+        )
+
+    # Renewed linked fix + request_changes review after the minimal retirement row.
+    q.enqueue(_make_task('fix-min-1', 'implement', repo=ATHENA_REPO, issue=896,
+                         pr_number=946, prev_task_id='rev-min-1', fix_round=1))
+    _complete(q, 'fix-min-1', pr_number=946)
+    q.enqueue(_make_task('rev-min-2', 'review', repo=ATHENA_REPO, issue=896,
+                         pr_number=946, prev_task_id='fix-min-1'))
+    _complete(q, 'rev-min-2', pr_number=946, verdict='request_changes')
+
+    denied(
+        q,
+        _make_task('unbound-after-min', repo=ATHENA_REPO, issue=896, pr_number=None),
+        'UNKNOWN_LINEAGE:work_intent_unresolved',
+    )
+    calls = _mock_closure(monkeypatch, {(ATHENA_REPO, 946): _open_pr()})
+    with pytest.raises(LineageHumanGateError) as exc:
+        q.retire_closed_lineage('rev-min-2')
+    assert exc.value.reason == 'retirement_pr_open:946'
+    assert calls == [(ATHENA_REPO, 946)]
+
+
+def test_concurrent_activity_during_github_lookup_refuses_stale_commit(q, monkeypatch):
+    """If renewed activity arrives while prepare_lineage_retirement is verifying
+    GitHub outside the lock, record_lineage_retirement must fail closed instead
+    of committing a stale retirement event."""
+    q.enqueue(_make_task('root-race', repo=ATHENA_REPO, issue=897, pr_number=947))
+    _complete(q, 'root-race', pr_number=947)
+    q.enqueue(_make_task('rev-race-1', 'review', repo=ATHENA_REPO, issue=897,
+                         pr_number=947, prev_task_id='root-race'))
+    _complete(q, 'rev-race-1', pr_number=947, verdict='request_changes')
+
+    def racing_closure(pr_number, repo=None, timeout=20.0, cwd=None):
+        # Concurrent linked fix completes while GitHub lookup is in flight.
+        q.enqueue(_make_task('fix-race-1', 'implement', repo=ATHENA_REPO, issue=897,
+                             pr_number=947, prev_task_id='rev-race-1', fix_round=1))
+        _complete(q, 'fix-race-1', pr_number=947)
+        return _closed_unmerged(CLOSED_AT)
+
+    monkeypatch.setattr(github, 'pr_closure_metadata', racing_closure)
+    with pytest.raises(LineageHumanGateError) as exc:
+        q.retire_closed_lineage('rev-race-1')
+    assert exc.value.reason == 'retirement_lineage_changed'
+    assert _retirement_events(q, 'root-race') == []
+
+
+def test_backwards_closed_at_on_reretirement_fails_closed(q, monkeypatch):
+    """Re-retiring with an earlier closed_at than prior retirement evidence fails closed."""
+    q.enqueue(_make_task('root-back', repo=ATHENA_REPO, issue=898, pr_number=948))
+    _complete(q, 'root-back', pr_number=948)
+    q.enqueue(_make_task('rev-back-1', 'review', repo=ATHENA_REPO, issue=898,
+                         pr_number=948, prev_task_id='root-back'))
+    _complete(q, 'rev-back-1', pr_number=948, verdict='request_changes')
+
+    _mock_closure(monkeypatch, {(ATHENA_REPO, 948): _closed_unmerged(CLOSED_AT_2)})
+    assert q.retire_closed_lineage('rev-back-1')['retired'] is True
+
+    q.enqueue(_make_task('fix-back-1', 'implement', repo=ATHENA_REPO, issue=898,
+                         pr_number=948, prev_task_id='rev-back-1', fix_round=1))
+    _complete(q, 'fix-back-1', pr_number=948)
+
+    # GitHub returning an older closed_at than previously recorded fails closed.
+    _mock_closure(monkeypatch, {(ATHENA_REPO, 948): _closed_unmerged(CLOSED_AT)})
+    with pytest.raises(LineageHumanGateError) as exc:
+        q.retire_closed_lineage('root-back')
+    assert exc.value.reason == 'retirement_pr_state_unverified:948'
+    assert len(_retirement_events(q, 'root-back')) == 1
