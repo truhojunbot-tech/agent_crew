@@ -78,7 +78,7 @@ def test_superseded_dispatch_is_reaped_even_when_pane_liveness_unknown(tmp_db, m
         _claimed(queue, "old", dispatched_at=1000.0)
         _claimed(queue, "new", dispatched_at=2000.0)
         with sqlite3.connect(tmp_db) as db:
-            db.execute("UPDATE tasks SET dispatch_target='%2915' WHERE task_id='old'")
+            db.execute("UPDATE tasks SET dispatch_target='%2915' WHERE task_id IN ('old', 'new')")
         actions = app.state.watchdog_tick(now=2100.0)
     assert actions["timed_out"] == ["old"]
     assert queue.get_task("old").error_info["reason"] == "watchdog_dispatcher_superseded"
@@ -124,6 +124,8 @@ def test_later_dispatch_on_same_role_pane_expires_earlier_at_once(tmp_db, monkey
     with TestClient(app):
         _claimed(queue, "old")
         _claimed(queue, "new", dispatched_at=1100.0)
+        with sqlite3.connect(tmp_db) as db:
+            db.execute("UPDATE tasks SET dispatch_target='%2915' WHERE task_id IN ('old', 'new')")
         actions = app.state.watchdog_tick(now=1200.0)
     assert actions["timed_out"] == ["old"]
     assert queue.get_task_status("old") == "timed_out"
@@ -141,7 +143,8 @@ def test_later_dispatch_on_another_pane_does_not_expire_earlier(tmp_db, monkeypa
         _claimed(queue, "old")
         _claimed(queue, "other-pane", dispatched_at=1100.0)
         with sqlite3.connect(tmp_db) as db:
-            db.execute("UPDATE tasks SET context=? WHERE task_id='other-pane'",
+            db.execute("UPDATE tasks SET dispatch_target='%2915' WHERE task_id='old'")
+            db.execute("UPDATE tasks SET dispatch_target='%2999', context=? WHERE task_id='other-pane'",
                        (json.dumps({"agent_override": "gemini"}),))
         actions = app.state.watchdog_tick(now=1200.0)
     assert actions["timed_out"] == []
