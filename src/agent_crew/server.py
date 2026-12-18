@@ -57,6 +57,7 @@ from agent_crew.failure_kind import FailureKind, failure_kind, provider_failure_
 from agent_crew import tokenomics_canary as _canary
 from agent_crew.github import get_repo, _repo_slug
 from agent_crew.task_context import TASK_CONTEXT_KEYS
+from agent_crew.notify import DeliveryOutcome, conflict_telegram_outcome
 from agent_crew.loop import _resolve_verdict, handle_test_result
 from agent_crew.pipeline import (
     requeue_review_at_head as _pipeline_requeue_review_at_head,
@@ -204,21 +205,54 @@ def coordinator_notice_sink() -> str:
     return "telegram" if os.getenv("TELEGRAM_CHAT_ID", "").strip() else "none"
 
 
+def _command_notice_outcome(message: str) -> DeliveryOutcome:
+    try:
+        argv = shlex.split(os.getenv("AGENT_CREW_COORDINATOR_NOTICE_CMD", ""))
+    except ValueError:
+        logger.warning("invalid coordinator notice command")
+        return DeliveryOutcome.NOT_SENT
+    if not argv:
+        return DeliveryOutcome.NOT_SENT
+    try:
+        result = subprocess.run(argv, input=message, text=True,
+                                timeout=15, capture_output=True)
+    except (FileNotFoundError, PermissionError, NotADirectoryError):
+        # The executable could not start.
+        return DeliveryOutcome.NOT_SENT
+    except (ValueError, OSError, subprocess.TimeoutExpired):
+        logger.warning("coordinator notice command outcome unknown")
+        return DeliveryOutcome.AMBIGUOUS
+    if result.returncode == 0:
+        return DeliveryOutcome.CONFIRMED
+    logger.warning("coordinator notice command exited with rc=%s", result.returncode)
+    return DeliveryOutcome.AMBIGUOUS
+
+
+def _deliver_conflict_notice(message: str, notify_fn) -> DeliveryOutcome:
+    """Never try a second sink if the first may have accepted the message."""
+    try:
+        if notify_fn is not None:
+            result = notify_fn(message)
+            if isinstance(result, DeliveryOutcome):
+                return result
+            if result is True:
+                return DeliveryOutcome.CONFIRMED
+            # A boolean False from a custom sink does not prove non-delivery.
+            return DeliveryOutcome.AMBIGUOUS
+        outcome = _command_notice_outcome(message)
+        if outcome is DeliveryOutcome.NOT_SENT:
+            return conflict_telegram_outcome(message)
+        return outcome
+    except ConnectionRefusedError:
+        return DeliveryOutcome.NOT_SENT
+    except Exception:
+        return DeliveryOutcome.AMBIGUOUS
+
+
 def _deliver_coordinator_notice(message: str) -> bool:
-    """Try the configured command first, then the existing Telegram route."""
-    raw = os.getenv("AGENT_CREW_COORDINATOR_NOTICE_CMD", "")
-    if raw.strip():
-        try:
-            argv = shlex.split(raw)
-            if argv:
-                result = subprocess.run(argv, input=message, text=True,
-                                        timeout=15, capture_output=True)
-                if result.returncode == 0:
-                    return True
-                logger.warning("coordinator notice command exited with rc=%s",
-                               result.returncode)
-        except (ValueError, OSError, subprocess.TimeoutExpired):
-            logger.exception("coordinator notice command failed")
+    """Other notice kinds retain the existing best-effort fallback."""
+    if _command_notice_outcome(message) is DeliveryOutcome.CONFIRMED:
+        return True
     from agent_crew.notify import notify_console, notify_telegram
     delivered = bool(notify_telegram(message))
     if not delivered:
@@ -241,7 +275,7 @@ def _ack_conflict_notice(queue: TaskQueue, task_id: str, kind: str) -> None:
                              task_id, kind, attempt + 1)
     # Leave acknowledgement work for the watchdog. Even if storage is
     # unavailable for this marker, the original claim still prevents resend.
-    queue.record_exec_event(task_id, "coordinator_notice_ack_pending", kind=kind)
+    queue.defer_conflict_notice_ack(task_id, kind)
 
 
 def coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
@@ -325,15 +359,22 @@ def _coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
                        f"session_url={ctx.get('cloud_session_url') or ''} {safe_detail}")[:1000]
         if not queue.claim_coordinator_notice(task_id, kind, detail=safe_detail):
             return
+        if kind.startswith(CONFLICT_REBASE_NOTICE_PREFIX):
+            # Never release this claim through the generic exception handler.
+            # A failed disposition write leaves the lease for reconciliation.
+            outcome = _deliver_conflict_notice(message, notify_fn)
+            if outcome is DeliveryOutcome.CONFIRMED:
+                _ack_conflict_notice(queue, task_id, kind)
+            elif outcome is DeliveryOutcome.NOT_SENT:
+                queue.finish_coordinator_notice(task_id, kind, delivered=False)
+            else:
+                queue.record_unresolved_conflict_notice(task_id, kind)
+            return
         claimed = True
         if notify_fn is not None:
             delivered = bool(notify_fn(message))
         else:
             delivered = _deliver_coordinator_notice(message)
-        if delivered and kind.startswith(CONFLICT_REBASE_NOTICE_PREFIX):
-            claimed = False
-            _ack_conflict_notice(queue, task_id, kind)
-            return
         retryable = queue.finish_coordinator_notice(task_id, kind, delivered=delivered)
         claimed = False
         if not delivered:
@@ -342,8 +383,7 @@ def _coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
     except Exception as exc:
         logger.exception("coordinator notice failed task=%s kind=%s", task_id, kind)
         if not claimed and kind.startswith(CONFLICT_REBASE_NOTICE_PREFIX):
-            # Keep the cascade replayable until the durable delivery lease
-            # takes over. A failed claim has consumed no send attempt.
+            # Replay consults the durable claim before attempting any send.
             raise
         if (fallback_on_claim_lock and not claimed
                 and isinstance(exc, sqlite3.OperationalError)

@@ -829,14 +829,8 @@ CREATE TABLE IF NOT EXISTS task_exec_events (
 """
 
 _COORDINATOR_NOTICE_MAX_ATTEMPTS = 3
+_COORDINATOR_NOTICE_LEASE_S = 30
 CONFLICT_REBASE_NOTICE_PREFIX = "successor_refused:conflict_rebase:"
-
-
-def _notice_claim_expired(kind: str, claimed_at: float, now: float) -> bool:
-    # The transports cannot deduplicate an uncertain send. For conflict
-    # refusals the durable (task_id, scoped kind) claim consumes the send
-    # unless a transport failure explicitly reopens it, even across restart.
-    return now - claimed_at >= 30 and not kind.startswith(CONFLICT_REBASE_NOTICE_PREFIX)
 
 
 #: Lease for a claim no dispatcher subprocess owns — MCP, HTTP poll, tmux pane
@@ -7899,6 +7893,40 @@ class TaskQueue:
         finally:
             conn.close()
 
+    @staticmethod
+    def _latest_notice_on(conn, task_id: str, kind: str):
+        return conn.execute(
+            "SELECT event, at, event_id FROM task_exec_events WHERE task_id=? "
+            "AND event IN ('coordinator_notice', 'coordinator_notice_failed', "
+            "'coordinator_notice_ack_pending', 'coordinator_notice_delivered', "
+            "'coordinator_notice_unresolved', 'coordinator_notice_gave_up') "
+            "AND json_extract(fields, '$.kind')=? ORDER BY event_id DESC LIMIT 1",
+            (task_id, kind),
+        ).fetchone()
+
+    def _unresolved_notice_on(self, conn, task_id, kind, claim_id, reason):
+        # GET /tasks/{id} exposes this one reconciliation row alongside the
+        # original payload. It is neither a receipt nor permission to resend.
+        self._append_exec_event_on(
+            conn, task_id, "coordinator_notice_unresolved", time.time(),
+            kind=kind, claim_event_id=claim_id, reason=reason,
+            outcome="AMBIGUOUS", disposition="UNRESOLVED")
+        logger.warning("conflict notice UNRESOLVED task=%s kind=%s claim=%s reason=%s",
+                       task_id, kind, claim_id, reason)
+
+    def record_unresolved_conflict_notice(self, task_id: str, kind: str, *,
+                                          expired_claim_id: int | None = None) -> None:
+        """Recheck under the claim lock so a stale sweep cannot undo an ack."""
+        with contextlib.closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            latest = self._latest_notice_on(conn, task_id, kind)
+            if not latest or latest["event"] != "coordinator_notice":
+                return
+            if expired_claim_id is not None and latest["event_id"] != expired_claim_id:
+                return
+            reason = "lease_expired" if expired_claim_id is not None else "transport_uncertain"
+            self._unresolved_notice_on(conn, task_id, kind, latest["event_id"], reason)
+
     def claim_coordinator_notice(self, task_id: str, kind: str, *, detail: str | None = None) -> bool:
         """Lease a terminal-stall notice using the existing exec event log.
 
@@ -7915,16 +7943,9 @@ class TaskQueue:
             ).fetchone():
                 conn.rollback()
                 return False
-            latest = conn.execute(
-                "SELECT event, at FROM task_exec_events WHERE task_id=? "
-                "AND event IN ('coordinator_notice', 'coordinator_notice_failed', "
-                "'coordinator_notice_ack_pending', 'coordinator_notice_delivered', "
-                "'coordinator_notice_gave_up') "
-                "AND json_extract(fields, '$.kind')=? ORDER BY event_id DESC LIMIT 1",
-                (task_id, kind),
-            ).fetchone()
+            latest = self._latest_notice_on(conn, task_id, kind)
             now = time.time()
-            if latest and latest[0] == "coordinator_notice_ack_pending":
+            if latest and latest["event"] == "coordinator_notice_ack_pending":
                 # Confirmed transport. Finish the interrupted write under the
                 # same lock as the claim check, without granting another send.
                 try:
@@ -7935,12 +7956,20 @@ class TaskQueue:
                     logger.exception("conflict notice ack still pending task=%s kind=%s",
                                      task_id, kind)
                 return False
-            if latest and (latest[0] in ("coordinator_notice_delivered",
-                                      "coordinator_notice_gave_up") or
-                           (latest[0] == "coordinator_notice"
-                            and not _notice_claim_expired(kind, latest[1], now))):
-                conn.execute("ROLLBACK")
+            if latest and latest["event"] in ("coordinator_notice_delivered",
+                                              "coordinator_notice_unresolved",
+                                              "coordinator_notice_gave_up"):
+                conn.rollback()
                 return False
+            if latest and latest["event"] == "coordinator_notice":
+                if now - latest["at"] < _COORDINATOR_NOTICE_LEASE_S:
+                    conn.rollback()
+                    return False
+                if kind.startswith(CONFLICT_REBASE_NOTICE_PREFIX):
+                    self._unresolved_notice_on(conn, task_id, kind, latest["event_id"],
+                                               "lease_expired")
+                    conn.commit()
+                    return False
             attempts = conn.execute(
                 "SELECT COUNT(*) FROM task_exec_events WHERE task_id=? "
                 "AND event='coordinator_notice' "
@@ -7965,6 +7994,10 @@ class TaskQueue:
 
     def recovered_refusal_notice(self, task_id: str, kind: str) -> tuple[str, str | None]:
         """Resolve a typed replay to the original lease and delivery history."""
+        # Conflict intent already has an atomic, scoped identity. Never alias
+        # its lease to an unrelated legacy generic refusal on the same task.
+        if kind.startswith(CONFLICT_REBASE_NOTICE_PREFIX):
+            return kind, None
         if kind != "successor_refused" and not kind.startswith("successor_refused:"):
             return kind, None
         conn = self._connect()
@@ -8013,25 +8046,36 @@ class TaskQueue:
         finally:
             conn.close()
 
-    def _ack_conflict_notice_on(self, conn, task_id: str, kind: str) -> None:
-        # A previous commit may have succeeded even if the caller saw an error.
+    def defer_conflict_notice_ack(self, task_id: str, kind: str) -> None:
+        """Both ack calls may have committed before losing their responses."""
+        with contextlib.closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._ack_conflict_notice_on(conn, task_id, kind, pending=True)
+
+    def _ack_conflict_notice_on(self, conn, task_id: str, kind: str, *, pending=False) -> None:
         if not conn.execute(
             "SELECT 1 FROM task_exec_events WHERE task_id=? "
             "AND event='coordinator_notice_delivered' AND json_extract(fields, '$.kind')=?",
             (task_id, kind),
         ).fetchone():
-            self._append_exec_event_on(conn, task_id, "coordinator_notice_delivered",
-                                       time.time(), kind=kind)
+            event = "coordinator_notice_ack_pending" if pending else "coordinator_notice_delivered"
+            self._append_exec_event_on(conn, task_id, event, time.time(), kind=kind)
 
     def finish_coordinator_notice(self, task_id: str, kind: str, *, delivered: bool) -> bool:
         """Record delivery and return whether a failed notice remains retryable."""
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
-            if delivered and kind.startswith(CONFLICT_REBASE_NOTICE_PREFIX):
-                self._ack_conflict_notice_on(conn, task_id, kind)
-                conn.commit()
-                return False
+            if kind.startswith(CONFLICT_REBASE_NOTICE_PREFIX):
+                if delivered:
+                    self._ack_conflict_notice_on(conn, task_id, kind)
+                    conn.commit()
+                    return False
+                # A late failure cannot reopen an already reconciled claim.
+                latest = self._latest_notice_on(conn, task_id, kind)
+                if not latest or latest["event"] != "coordinator_notice":
+                    conn.rollback()
+                    return False
             self._append_exec_event_on(
                 conn, task_id,
                 "coordinator_notice_delivered" if delivered else "coordinator_notice_failed",
@@ -8057,7 +8101,7 @@ class TaskQueue:
             conn.close()
 
     def retryable_coordinator_notices(self) -> list[tuple[str, str]]:
-        """Return pending sends, pending acknowledgements and eligible retries."""
+        """Reconcile expired conflict claims and return only actionable retries."""
         conn = self._connect()
         try:
             rows = conn.execute(
@@ -8065,19 +8109,32 @@ class TaskQueue:
                 "json_extract(fields, '$.kind') AS kind FROM task_exec_events "
                 "WHERE event IN ('coordinator_notice_pending', 'coordinator_notice', 'coordinator_notice_failed', "
                 "'coordinator_notice_ack_pending', 'coordinator_notice_delivered', "
-                "'coordinator_notice_gave_up') "
-                "GROUP BY task_id, kind) "
-                "SELECT e.task_id, latest.kind, e.event, e.at FROM latest "
+                "'coordinator_notice_unresolved', 'coordinator_notice_gave_up') "
+                # A pre-upgrade ack_pending may follow a committed delivery.
+                "GROUP BY task_id, kind HAVING kind NOT GLOB ? "
+                "OR MAX(event='coordinator_notice_delivered')=0) "
+                "SELECT e.task_id, latest.kind, e.event, e.at, e.event_id FROM latest "
                 "JOIN task_exec_events e ON e.event_id=latest.event_id "
                 "WHERE NOT (latest.kind='successor_refused' AND EXISTS ("
                 "SELECT 1 FROM task_exec_events u WHERE u.task_id=latest.task_id "
-                "AND u.event='legacy_refusal_unresolved'))"
+                "AND u.event='legacy_refusal_unresolved'))",
+                (CONFLICT_REBASE_NOTICE_PREFIX + "*",)
             ).fetchall()
             now = time.time()
-            return [(row[0], row[1]) for row in rows
-                    if row[2] in ("coordinator_notice_pending", "coordinator_notice_failed",
-                                  "coordinator_notice_ack_pending")
-                    or (row[2] == "coordinator_notice" and _notice_claim_expired(row[1], row[3], now))]
+            retryable = []
+            for task_id, kind, event, at, event_id in rows:
+                if event == "coordinator_notice":
+                    if now - at < _COORDINATOR_NOTICE_LEASE_S:
+                        continue
+                    if kind.startswith(CONFLICT_REBASE_NOTICE_PREFIX):
+                        self.record_unresolved_conflict_notice(
+                            task_id, kind, expired_claim_id=event_id)
+                        continue
+                elif event not in ("coordinator_notice_pending", "coordinator_notice_failed",
+                                   "coordinator_notice_ack_pending"):
+                    continue
+                retryable.append((task_id, kind))
+            return retryable
         finally:
             conn.close()
 

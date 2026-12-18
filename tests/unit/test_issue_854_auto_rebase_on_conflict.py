@@ -5,6 +5,7 @@ import sqlite3
 import subprocess
 import time
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -19,6 +20,7 @@ from tests.dispatch_provenance import record_dispatch_provenance
 PR = 854
 HEAD_1 = "a" * 40
 HEAD_2 = "b" * 40
+CAP_NOTICE = "successor_refused:conflict_rebase:fix_budget_exhausted"
 
 
 @pytest.fixture
@@ -46,11 +48,12 @@ def harness(tmp_path, monkeypatch):
         yield client, queue, notices, head
 
 
-def _app(db, notices):
+def _app(db, notices=None):
     return create_app(db, project="agent_crew", pane_map={},
                       watchdog_disabled=True, anomaly_disabled=True,
                       identity_required=False,
-                      coordinator_notify_fn=lambda message: notices.append(message) or True)
+                      coordinator_notify_fn=(None if notices is None else
+                                             lambda message: notices.append(message) or True))
 
 
 def _conflict(client, task_id="test-original", head=HEAD_1, reason="merge_conflict", binding=None):
@@ -263,33 +266,58 @@ def test_conflict_notice_after_send(harness, monkeypatch, reason, fault):
     assert events.count("coordinator_notice") == 1
     assert "coordinator_notice_failed" not in events
     if fault == "lost_ack":
-        assert events[-1] == "coordinator_notice"  # no invented confirmation
+        assert events.count("coordinator_notice_unresolved") == 1
+        assert "coordinator_notice_delivered" not in events
     else:
         assert events.count("coordinator_notice_delivered") == 1
 
 
-def test_conflict_notice_ack_retry_after_commit_is_idempotent(harness, monkeypatch):
+@pytest.mark.parametrize("lost_responses", [1, 2])
+def test_conflict_notice_ack_retry_after_commit_is_idempotent(harness, monkeypatch, lost_responses):
     client, queue, notices, _ = harness
     _exhaust_budget(queue)
     record_dispatch_provenance(queue, "test-original")
     finish = TaskQueue.finish_coordinator_notice
 
     def lost_response(self, task_id, kind, *, delivered):
-        monkeypatch.setattr(TaskQueue, "finish_coordinator_notice", finish)
+        nonlocal lost_responses
+        lost_responses -= 1
+        if not lost_responses:
+            monkeypatch.setattr(TaskQueue, "finish_coordinator_notice", finish)
         finish(self, task_id, kind, delivered=delivered)
         raise RuntimeError("ack committed but response lost")
 
     monkeypatch.setattr(TaskQueue, "finish_coordinator_notice", lost_response)
     assert _conflict(client).status_code == 200
-    client.app.state.watchdog_tick(time.time())
+    assert lost_responses == 0
+    assert queue.retryable_coordinator_notices() == []
+    with TestClient(_app(queue.db_path, notices)) as restarted:
+        restarted.app.state.watchdog_tick(time.time())
     assert len(notices) == 1
     events = [e["event"] for e in queue.get_exec_state("test-original")["events"]]
     assert events.count("coordinator_notice_delivered") == 1
     assert "coordinator_notice_failed" not in events
+    assert "coordinator_notice_ack_pending" not in events
+
+
+def test_stale_ack_pending_after_delivered_needs_no_watchdog_work(harness):
+    client, queue, notices, _ = harness
+    _exhaust_budget(queue)
+    record_dispatch_provenance(queue, "test-original")
+    assert _conflict(client).status_code == 200
+    queue.record_exec_event("test-original", "coordinator_notice_ack_pending", kind=CAP_NOTICE)
+    with TestClient(_app(queue.db_path, notices)) as restarted:
+        for _ in range(2):
+            assert queue.retryable_coordinator_notices() == []
+            restarted.app.state.watchdog_tick(time.time())
+    assert len(notices) == 1
+    events = queue.get_exec_state("test-original")["events"]
+    assert sum(e["event"] == "coordinator_notice_delivered" for e in events) == 1
 
 
 @pytest.mark.parametrize("raises", [False, True])
 def test_conflict_notice_transport_failure_retries_on_watchdog(harness, raises):
+    from agent_crew.notify import DeliveryOutcome
     from agent_crew.server import coordinator_notice_once
 
     client, queue, notices, _ = harness
@@ -298,8 +326,8 @@ def test_conflict_notice_transport_failure_retries_on_watchdog(harness, raises):
     def unavailable(message):
         attempts.append(message)
         if raises:
-            raise OSError("transport unavailable")
-        return False
+            raise ConnectionRefusedError("refused before sending")
+        return DeliveryOutcome.NOT_SENT
 
     kind = "successor_refused:conflict_rebase:fix_budget_exhausted"
     coordinator_notice_once(queue, "test-original", kind, "refused", unavailable)
@@ -547,3 +575,171 @@ def test_rebase_round_commit_passes_existing_artifact_verifier(tmp_path):
 
     assert passed, detail
     assert "origin/main" in detail
+
+
+def _assert_unresolved(client, queue):
+    events = client.get("/tasks/test-original").json()["execution"]["events"]
+    scoped = [e for e in events if e.get("kind") == CAP_NOTICE]
+    assert [e["event"] for e in scoped] == [
+        "coordinator_notice_pending", "coordinator_notice", "coordinator_notice_unresolved"]
+    assert scoped[-1]["disposition"] == "UNRESOLVED"
+    assert scoped[-1]["outcome"] == "AMBIGUOUS"
+    assert scoped[-1]["claim_event_id"] == scoped[1]["event_id"]
+    assert queue.retryable_coordinator_notices() == []
+    assert _refusals(queue) == ["successor_refused: fix_budget_exhausted"]
+    assert not _rebase_rounds(queue)
+
+
+@pytest.mark.parametrize("fault", ["command_timeout", "command_nonzero", "telegram_timeout",
+                                   "telegram_write_error", "telegram_bad_response"])
+def test_ambiguous_sink_never_falls_back_or_retries(harness, monkeypatch, fault):
+    _, queue, _, _ = harness
+    _exhaust_budget(queue)
+    record_dispatch_provenance(queue, "test-original")
+    accepted = []
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "test")
+    if fault.startswith("command"):
+        monkeypatch.setenv("AGENT_CREW_COORDINATOR_NOTICE_CMD", "test-sink")
+        run = subprocess.run
+
+        def command(argv, **kwargs):
+            if argv != ["test-sink"]:
+                return run(argv, **kwargs)
+            accepted.append(kwargs["input"])
+            if fault == "command_timeout":
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+            return subprocess.CompletedProcess(argv, 1)
+
+        monkeypatch.setattr(subprocess, "run", command)
+
+    def telegram(url, *, json, timeout):
+        accepted.append(json["text"])
+        if fault == "telegram_timeout":
+            raise httpx.ReadTimeout("accepted but response lost")
+        if fault == "telegram_write_error":
+            raise httpx.WriteError("connection dropped")
+        return httpx.Response(200, text="missing confirmation")
+
+    monkeypatch.setattr(httpx, "post", telegram)
+    with TestClient(_app(queue.db_path)) as client:
+        assert _conflict(client).status_code == 200
+        _assert_unresolved(client, queue)
+    with TestClient(_app(queue.db_path)) as restarted:
+        for _ in range(2):
+            restarted.app.state.watchdog_tick(time.time())
+            restarted.app.state.coordinator_notice("test-original", CAP_NOTICE)
+        _assert_unresolved(restarted, queue)
+    assert len(accepted) == 1 and "fix_budget_exhausted" in accepted[0]
+
+
+@pytest.mark.parametrize("sent", [False, True])
+def test_expired_conflict_claim_reconciled_once_without_resend(harness, monkeypatch, sent):
+    client, queue, notices, _ = harness
+    _exhaust_budget(queue)
+    record_dispatch_provenance(queue, "test-original")
+    claim = TaskQueue.claim_coordinator_notice
+
+    def crash(self, task_id, kind, **kwargs):
+        assert claim(self, task_id, kind, **kwargs)
+        if sent:
+            notices.append(kwargs["detail"])
+        raise RuntimeError("process interrupted without recording outcome")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(TaskQueue, "claim_coordinator_notice", crash)
+        assert _conflict(client).status_code == 503
+    assert queue.retryable_coordinator_notices() == []
+    assert _refusals(queue) == ["successor_refused: fix_budget_exhausted"]
+
+    def expire_claim():
+        with sqlite3.connect(queue.db_path) as conn:
+            conn.execute("UPDATE task_exec_events SET at=at-31 WHERE event='coordinator_notice'")
+
+    # Exercise both recovery paths. A lease can expire before startup
+    # replay or after replay has handed delivery over to the watchdog.
+    if sent:
+        expire_claim()
+    with TestClient(_app(queue.db_path, notices)) as restarted:
+        assert len(notices) == int(sent)
+        if sent:
+            _assert_unresolved(restarted, queue)
+        else:
+            expire_claim()
+        for _ in range(2):
+            restarted.app.state.watchdog_tick(time.time())
+        _assert_unresolved(restarted, queue)
+        assert len(notices) == int(sent)
+
+
+@pytest.mark.parametrize("sink", ["missing", "refused", "confirmed", "command_missing"])
+def test_conflict_sink_proof_controls_retry(harness, monkeypatch, sink):
+    _, queue, _, _ = harness
+    _exhaust_budget(queue)
+    record_dispatch_provenance(queue, "test-original")
+    posts = []
+    if sink != "missing":
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test")
+        monkeypatch.setenv("TELEGRAM_CHAT_ID", "test")
+    if sink == "command_missing":
+        monkeypatch.setenv("AGENT_CREW_COORDINATOR_NOTICE_CMD", "/nonexistent/test-sink")
+
+    def telegram(url, *, json, timeout):
+        posts.append(json["text"])
+        if sink == "refused":
+            raise httpx.ConnectError("connection refused")
+        return httpx.Response(200, json={"ok": True})
+
+    monkeypatch.setattr(httpx, "post", telegram)
+    with TestClient(_app(queue.db_path)) as client:
+        assert _conflict(client).status_code == 200
+        for _ in range(4):
+            client.app.state.watchdog_tick(time.time())
+    assert _refusals(queue) == ["successor_refused: fix_budget_exhausted"]
+    events = [e["event"] for e in queue.get_exec_state("test-original")["events"]
+              if e.get("kind") == CAP_NOTICE]
+    assert queue.retryable_coordinator_notices() == []
+    if sink in ("missing", "refused"):
+        assert len(posts) == (0 if sink == "missing" else 3)
+        assert events.count("coordinator_notice_failed") == 3
+        assert events[-1] == "coordinator_notice_gave_up"
+    else:
+        assert len(posts) == 1
+        assert events.count("coordinator_notice_delivered") == 1
+        assert "coordinator_notice_failed" not in events
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_uncertain_custom_sink_waits_for_receiver_confirmation(harness, monkeypatch, raises):
+    from agent_crew import server
+
+    client, queue, notices, _ = harness
+    _exhaust_budget(queue)
+    record_dispatch_provenance(queue, "test-original")
+    notify = server.coordinator_notice_once
+
+    def accepted(message):
+        notices.append(message)
+        if raises:
+            raise OSError("response lost after write")
+        return False  # Legacy boolean failure gives no proof of non-delivery.
+
+    def send(queue, task_id, kind, detail, notify_fn):
+        notify(queue, task_id, kind, detail, accepted)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(server, "coordinator_notice_once", send)
+        assert _conflict(client).status_code == 200
+    client.app.state.watchdog_tick(time.time())
+    _assert_unresolved(client, queue)
+
+    # Simulate reconciliation against the receiver. Only a positive
+    # confirmation can close the uncertainty, even on repeated updates.
+    for _ in range(2):
+        queue.finish_coordinator_notice("test-original", CAP_NOTICE, delivered=True)
+        client.app.state.coordinator_notice("test-original", CAP_NOTICE)
+    events = [e["event"] for e in queue.get_exec_state("test-original")["events"]
+              if e.get("kind") == CAP_NOTICE]
+    assert events[-2:] == ["coordinator_notice_unresolved", "coordinator_notice_delivered"]
+    assert len(notices) == 1
+    assert queue.retryable_coordinator_notices() == []
