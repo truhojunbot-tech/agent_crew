@@ -34,6 +34,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -1284,7 +1285,8 @@ def test_bind_dispatch_target_persists_attempt_and_record_dispatch_clears_pid_id
                           target="gemini:pending", lease_owner="gemini:pending",
                           lease_seconds=3600)
     bound_attempt = queue.bind_dispatch_target(
-        "t-ident", target="pid:54321", lease_owner="gemini:pid:54321",
+        "t-ident", expected_attempt=1, expected_pending="gemini:pending",
+        target="pid:54321", lease_owner="gemini:pid:54321",
         pid_identity={
             "pid": 54321, "pgid": 54321, "start_time": 777888,
             "boot_id": DEFAULT_BOOT_ID, "pid_ns": DEFAULT_PID_NS, "state": "verified",
@@ -1422,8 +1424,8 @@ def test_pid_liveness_exception_falls_back_to_multiplier_without_lease_immunity(
         assert app.state.watchdog_tick(now=3700.0)["timed_out"] == ["pid-boom"]
 
 
-def test_dispatcher_spawn_captures_and_binds_pid_identity(tmp_db, tmp_path, monkeypatch):
-    """Dispatcher spawn captures full boot/ns/attempt-bound identity and persists it via bind_dispatch_target."""
+@pytest.fixture
+def spawn_case(tmp_db, tmp_path, monkeypatch):
     monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
     monkeypatch.setenv("AGENT_CREW_DISPATCHER", "0")
     monkeypatch.setattr(server_module, "_WORKTREE_SYNC_DISABLED", True)
@@ -1439,30 +1441,25 @@ def test_dispatcher_spawn_captures_and_binds_pid_identity(tmp_db, tmp_path, monk
     _write_fake_stat(proc_root, 61234, comm="codex", state="S", pgid=61234, start_time=888777)
     monkeypatch.setattr(server_module, "_PROC_ROOT", str(proc_root))
 
-    bound_identities = []
-    real_bind = TaskQueue.bind_dispatch_target
-
-    def spy_bind(self, *args, **kwargs):
-        bound_identities.append(kwargs.get("pid_identity"))
-        return real_bind(self, *args, **kwargs)
-
     class _FakeProc:
         pid = 61234
         returncode = None
         stdin = None
+        killed = waited = False
 
         async def wait(self):
-            self.returncode = 0
-            return 0
+            self.waited = True
+            self.returncode = self.returncode or 0
+            return self.returncode
 
         def kill(self):
+            self.killed = True
             self.returncode = -9
 
-    async def fake_spawn(*cmd, **kwargs):
-        return _FakeProc()
-
-    monkeypatch.setattr(TaskQueue, "bind_dispatch_target", spy_bind)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_spawn)
+    proc = _FakeProc()
+    proc.signalled = []
+    monkeypatch.setattr(os, "killpg", lambda pid, sig: proc.signalled.append(pid))
+    monkeypatch.setattr(server_module, "kill_session", lambda pid, sig: [])
     monkeypatch.setattr("agent_crew.memory_delivery.prove_delivery", lambda *a, **k: {"state": "ok"})
 
     app = create_app(
@@ -1479,6 +1476,173 @@ def test_dispatcher_spawn_captures_and_binds_pid_identity(tmp_db, tmp_path, monk
     ))
     claim = queue.dequeue(role="implementer", agent="codex",
                           claimed_via="dispatcher", claim_source="dispatcher")
+    return app, claim, proc
+
+
+def _binding(db, tid):
+    with sqlite3.connect(db) as conn:
+        return conn.execute(
+            "SELECT status, dispatch_attempt, dispatch_target, lease_owner, "
+            "json_extract(context, '$.dispatch_pid_identity') FROM tasks WHERE task_id=?",
+            (tid,),
+        ).fetchone()
+
+
+def _replace_worker(app, db, tid, *, attempt=2, pid=456):
+    slot = _DispatchSlot(tid, attempt=attempt)
+    slot.proc = SimpleNamespace(pid=pid, returncode=None)
+    app.state.active_dispatch_processes[tid] = slot
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "UPDATE tasks SET dispatch_attempt=?, dispatch_target=?, lease_owner=?, "
+            "context=json_set(context, '$.dispatch_pid_identity', json(?)), "
+            "last_activity_at=1000, dispatched_at=1000, last_heartbeat_at=NULL, "
+            "lease_expires_at=4600 WHERE task_id=?",
+            (attempt, f"pid:{pid}", f"codex:pid:{pid}",
+             json.dumps(_verified_identity(pid, attempt=attempt)), tid),
+        )
+    return slot
+
+
+@pytest.mark.parametrize("change", ["bound", "pending", "owner", "target"])
+def test_late_bind_after_reassignment(spawn_case, tmp_db, tmp_path, monkeypatch, change):
+    app, claim, proc = spawn_case
+    tid = claim.task_id
+    registry = app.state.active_dispatch_processes
+    observed = {}
+
+    async def delayed_spawn(*args, **kwargs):
+        observed["attempt"] = registry[tid].attempt
+        if change == "bound":
+            observed["slot"] = _replace_worker(app, tmp_db, tid)
+        else:
+            # Change one guard at a time, leaving the other pending fields intact.
+            assignment = {"pending": "dispatch_attempt=2", "owner": "lease_owner='other'",
+                          "target": "dispatch_target='other'"}[change]
+            with sqlite3.connect(tmp_db) as conn:
+                conn.execute(f"UPDATE tasks SET {assignment} WHERE task_id=?", (tid,))
+            observed["slot"] = registry[tid] = _DispatchSlot(tid, attempt=2)
+        observed["binding"] = _binding(tmp_db, tid)
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", delayed_spawn)
+    with TestClient(app):
+        asyncio.run(app.state.dispatch_task(claim, "implementer"))
+        assert _binding(tmp_db, tid) == observed["binding"]
+        assert observed["attempt"] == 1
+        assert registry[tid] is observed["slot"]
+        assert not registry[tid].cancel_requested
+        assert proc.killed and proc.waited
+        assert proc.signalled == [proc.pid]
+        if change == "bound":
+            # Reuse of the old PID cannot expire 456, and a live old PID
+            # cannot protect 456 once the new worker is dead.
+            root = tmp_path / "proc"
+            _write_fake_stat(root, proc.pid, start_time=222)
+            _write_fake_stat(root, 456, start_time=123456)
+            assert app.state.watchdog_tick(now=1922)["timed_out"] == []
+            _write_fake_stat(root, proc.pid, start_time=888777)
+            _write_fake_stat(root, 456, state="Z")
+            registry[tid].proc.returncode = 1
+            assert app.state.watchdog_tick(now=3700)["timed_out"] == [tid]
+
+
+def test_late_bind_after_completion(spawn_case, tmp_db, monkeypatch):
+    app, claim, proc = spawn_case
+    tid = claim.task_id
+    before = []
+
+    async def delayed_spawn(*args, **kwargs):
+        with sqlite3.connect(tmp_db) as conn:
+            conn.execute("UPDATE tasks SET status='completed' WHERE task_id=?", (tid,))
+        before.append(_binding(tmp_db, tid))
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", delayed_spawn)
+    with TestClient(app):
+        asyncio.run(app.state.dispatch_task(claim, "implementer"))
+    assert _binding(tmp_db, tid) == before[0]
+    assert tid not in app.state.active_dispatch_processes
+    assert proc.killed and proc.waited
+
+
+def test_rejected_recovery_discards_verdict(tmp_db, tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "0")
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    tid = "recovery-race"
+    _insert_dispatcher_row(TaskQueue(tmp_db), tid, dispatch_target="pid:123")
+    _write_fake_stat(tmp_path / "proc", 123)
+    monkeypatch.setattr(server_module, "_PROC_ROOT", str(tmp_path / "proc"))
+    probes = []
+    real_probe = server_module._pid_liveness
+
+    def probe(pid, **kwargs):
+        probes.append(pid)
+        return real_probe(pid, **kwargs)
+
+    monkeypatch.setattr(server_module, "_pid_liveness", probe)
+    app = create_app(tmp_db, pane_map={}, watchdog_disabled=True, anomaly_disabled=True)
+    old = _DispatchSlot(tid, attempt=1)
+    old.proc = SimpleNamespace(pid=123, returncode=None)
+    app.state.active_dispatch_processes[tid] = old
+    successor = []
+
+    def lose_recovery(self, task_id, **kwargs):
+        successor.append((_replace_worker(app, tmp_db, tid), _binding(tmp_db, tid)))
+        return False
+
+    monkeypatch.setattr(TaskQueue, "update_pid_identity_if_active", lose_recovery)
+    with TestClient(app):
+        assert app.state.watchdog_tick(now=3700)["timed_out"] == []
+    assert probes == []
+    assert _binding(tmp_db, tid) == successor[0][1]
+    assert app.state.active_dispatch_processes[tid] is successor[0][0]
+
+
+@pytest.mark.parametrize("attempt,pid", [(2, 456), (2, 123), (1, 456)])
+def test_timeout_reassignment_before_terminal_write(tmp_db, monkeypatch, attempt, pid):
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "0")
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    tid = "timeout-race"
+    _insert_dispatcher_row(TaskQueue(tmp_db), tid, dispatch_target="pid:123")
+    app = create_app(tmp_db, pane_map={}, timeout_seconds=900, pid_liveness_fn=lambda *a, **k: "dead",
+                     watchdog_disabled=True, anomaly_disabled=True)
+    submit = TaskQueue.submit_result
+    successor = []
+
+    def race(self, task_id, result, **kwargs):
+        slot = _replace_worker(app, tmp_db, tid, attempt=attempt, pid=pid)
+        successor.append((slot, _binding(tmp_db, tid)))
+        return submit(self, task_id, result, **kwargs)
+
+    def unexpected_signal(pid, sig):
+        pytest.fail(f"stale timeout signalled pid {pid}")
+
+    monkeypatch.setattr(TaskQueue, "submit_result", race)
+    monkeypatch.setattr(os, "killpg", unexpected_signal)
+    with TestClient(app):
+        assert app.state.watchdog_tick(now=1922)["timed_out"] == []
+    slot, binding = successor[0]
+    assert _binding(tmp_db, tid) == binding
+    assert app.state.active_dispatch_processes[tid] is slot
+    assert not slot.cancel_requested
+
+
+def test_dispatcher_spawn_captures_and_binds_pid_identity(spawn_case, tmp_db, monkeypatch):
+    app, claim, proc = spawn_case
+    queue = TaskQueue(tmp_db)
+    bound_identities = []
+    real_bind = TaskQueue.bind_dispatch_target
+
+    def spy_bind(self, *args, **kwargs):
+        bound_identities.append(kwargs.get("pid_identity"))
+        return real_bind(self, *args, **kwargs)
+
+    async def fake_spawn(*cmd, **kwargs):
+        return proc
+
+    monkeypatch.setattr(TaskQueue, "bind_dispatch_target", spy_bind)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_spawn)
     with TestClient(app):
         asyncio.run(app.state.dispatch_task(claim, "implementer"))
 
@@ -1663,7 +1827,8 @@ def test_r2_s1_s4_capture_missing_probe_then_restored_and_reused_times_out(
                           target="gemini:pending", lease_owner="gemini:pending",
                           lease_seconds=3600)
     assert queue.bind_dispatch_target(
-        "r2-cap", target=f"pid:{_R2_PID}", lease_owner=f"gemini:pid:{_R2_PID}",
+        "r2-cap", expected_attempt=1, expected_pending="gemini:pending",
+        target=f"pid:{_R2_PID}", lease_owner=f"gemini:pid:{_R2_PID}",
         pid_identity=captured,
     ) == 1
     with sqlite3.connect(tmp_db) as conn:

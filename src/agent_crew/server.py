@@ -92,7 +92,7 @@ from agent_crew.protocol import (
 from agent_crew.queue import (AdmissionRefused, CompletedReviewRejected, DuplicateReviewError,
                               DuplicateReviewResult, InvalidReviewResult, InvalidRiskTierError,
                               PausedError, ResultBeforeCommit,
-                              LateResultRejected,
+                              DispatchChanged, LateResultRejected,
                               ParkedResultRejected,
                               TaskAlreadyExistsError,
                               is_sqlite_locked_error,
@@ -1869,7 +1869,7 @@ class _DispatchSlot:
     slot reads like the process it stands in for.
     """
 
-    __slots__ = ("task_id", "proc", "cancel_requested", "cancel_reason", "attempt")
+    __slots__ = ("task_id", "proc", "cancel_requested", "cancel_reason", "attempt", "owner")
 
     def __init__(self, task_id: str, *, attempt: Optional[int] = None):
         self.task_id = task_id
@@ -1877,6 +1877,7 @@ class _DispatchSlot:
         self.cancel_requested = False
         self.cancel_reason = ""
         self.attempt = attempt
+        self.owner = None
 
     @property
     def pid(self):
@@ -3798,17 +3799,22 @@ def create_app(
           dispatcher's post-spawn re-check under the same lock does the killing.
         """
         slot = _DispatchSlot(task_id)
+        slot.owner = asyncio.current_task()
         with _active_dispatch_lock:
             _active_dispatch_processes[task_id] = slot
         return slot
 
-    def _release_dispatch_slot(task_id: str, slot: "_DispatchSlot") -> None:
+    def _release_dispatch_slot(task_id: str, slot: "_DispatchSlot") -> bool:
         """Drop ``slot`` from the registry — only if it is still the one there,
         so a later dispatch's entry is never popped by an earlier one's cleanup.
         """
         with _active_dispatch_lock:
-            if _active_dispatch_processes.get(task_id) is slot:
-                _active_dispatch_processes.pop(task_id, None)
+            if _active_dispatch_processes.get(task_id) is not slot:
+                return False
+            _active_dispatch_processes.pop(task_id)
+            if slot.proc is not None:
+                _cancel_pending_kill(task_id)
+            return True
 
     def _drop_unspawned_reservation(task_id: str) -> None:
         """Backstop for the dispatch teardown: a reservation whose child never
@@ -3819,7 +3825,8 @@ def create_app(
         """
         with _active_dispatch_lock:
             entry = _active_dispatch_processes.get(task_id)
-            if isinstance(entry, _DispatchSlot) and entry.proc is None:
+            if (isinstance(entry, _DispatchSlot) and entry.proc is None
+                    and entry.owner is asyncio.current_task()):
                 _active_dispatch_processes.pop(task_id, None)
 
     async def _claim_spawned_child(task_id: str, slot: "_DispatchSlot", proc) -> bool:
@@ -3868,7 +3875,10 @@ def create_app(
             q().record_worker_orphaned(task_id, pid=getattr(proc, "pid", None),
                                        reason=reason, outcome=outcome)
 
-    def _stop_worker_for_ended_task(task_id: str, *, reason: str) -> str:
+    def _stop_worker_for_ended_task(
+        task_id: str, *, reason: str,
+        expected_dispatch: Optional[tuple[Optional[int], str]] = None,
+    ) -> str:
         """I-B for a task whose authoritative end has already committed.
 
         One code path for the HTTP DELETE and for a stale-lease expiry, so the
@@ -3879,6 +3889,13 @@ def create_app(
         """
         with _active_dispatch_lock:
             entry = _active_dispatch_processes.get(task_id)
+            # A successor may reserve its slot after the timeout commits.
+            if expected_dispatch is not None and isinstance(entry, _DispatchSlot):
+                attempt, target = expected_dispatch
+                if entry.attempt != attempt or (
+                    _parse_pid_target(target) is not None and target != f"pid:{entry.pid}"
+                ):
+                    return "dispatch_changed"
             if entry is not None:
                 _stopped_entries[task_id] = entry
             if isinstance(entry, _DispatchSlot):
@@ -5078,6 +5095,7 @@ def create_app(
                     logger.exception("watchdog: orphan pane activity check failed for %s", task_id)
                     continue
             if _fail_if_active(task_id, "orphan_lease_expired", status="timed_out",
+                               expected_dispatch=(row.get("dispatch_attempt"), _row_target),
                                details={"lease_expires_at": lease_end,
                                         "grace_seconds": orphan_grace}):
                 expired_orphans.add(task_id)
@@ -5135,7 +5153,8 @@ def create_app(
             if row.get("claim_source") != "dispatcher":
                 continue
             task_id = row["task_id"]
-            _pid_target = _parse_pid_target(row.get("dispatch_target"))
+            _row_target = row.get("dispatch_target", "")
+            _pid_target = _parse_pid_target(_row_target)
             pane_id = None if _pid_target is not None else _resolve_pane_for_row(row)
             later = (
                 next(
@@ -5200,12 +5219,14 @@ def create_app(
                                     )
                                 )
                                 if not _contradicts:
-                                    q().update_pid_identity_if_active(
+                                    if not q().update_pid_identity_if_active(
                                         task_id,
                                         attempt=_row_attempt,
                                         target=f"pid:{_pid_target}",
                                         pid_identity=_recovered,
-                                    )
+                                    ):
+                                        # The snapshot lost ownership. Discard this tick's verdict.
+                                        continue
                                     _ident = _recorded_pid_identity(
                                         {
                                             "context": {"dispatch_pid_identity": _recovered},
@@ -5260,7 +5281,8 @@ def create_app(
                        "threshold_seconds": effective_timeout,
                        "pane_id": pane_id, "later_task_id": later}
             if _fail_if_active(task_id, f"watchdog_{reason}",
-                               status="timed_out", details=details):
+                               status="timed_out", details=details,
+                               expected_dispatch=(row.get("dispatch_attempt"), _row_target)):
                 actions["timed_out"].append(task_id)
                 watchdog_expiry_counts[reason] = watchdog_expiry_counts.get(reason, 0) + 1
                 logger.error("WATCHDOG TIMEOUT: task_id=%s reason=%s "
@@ -5652,6 +5674,7 @@ def create_app(
                 "prep_retry_count": int(ctx.get("prep_retry_count") or 0)}
 
     def _fail_if_active(task_id: str, reason: str, *, status: str = "failed",
+                        expected_dispatch: Optional[tuple[Optional[int], str]] = None,
                         details: Optional[dict] = None,
                         kind: Optional[str] = None) -> bool:
         """End a task only when it is still in_progress (agent may have submitted first).
@@ -5688,6 +5711,7 @@ def create_app(
                 retry_on_sqlite_lock(
                     q().submit_result, task_id, terminal_result,
                     expected_status="in_progress",
+                    expected_dispatch=expected_dispatch,
                     dispatcher_failed=status == "failed")
                 try:
                     _claude_cloud.record_terminal_cloud_cost(q(), task_id)
@@ -5696,7 +5720,8 @@ def create_app(
                 if status in ("timed_out", "needs_human"):
                     # Revoke the old attempt before the dispatch coroutine can
                     # release its execution slot for a successor (#773).
-                    _stop_worker_for_ended_task(task_id, reason=reason)
+                    _stop_worker_for_ended_task(task_id, reason=reason,
+                                                expected_dispatch=expected_dispatch)
                     if status == "needs_human":
                         _lineage_end_notice(task_id)
                     else:
@@ -5721,6 +5746,8 @@ def create_app(
                 if _attr:
                     append_attribution_jsonl(_attr_jsonl_path, _attr)
                 return q().get_task_status(task_id) == status
+            except DispatchChanged:
+                return False
             except Exception:
                 logger.exception(f"_fail_if_active: could not fail task {task_id}")
         return False
@@ -6478,12 +6505,21 @@ def create_app(
         # the wall-clock kill below must agree on the same budget.
         timeout_secs = _dispatch_timeout_for_role(role, _ctx)
         _slot = _reserve_dispatch_slot(task.task_id)
+        _pending = f"{agent}:pending"
         try:
-            _dispatch_nonce = await _retry_locked_dispatch_write(q().record_dispatch,
-                task.task_id, channel=_DISPATCH_CHANNEL.get(agent, f"{agent}_cli"),
-                agent=agent, target=f"{agent}:pending",
-                lease_owner=f"{agent}:pending",
-                lease_seconds=timeout_secs, raise_on_locked=True, raise_on_error=True)
+            _dispatch = await _retry_locked_dispatch_write(
+                q().record_dispatch, task.task_id,
+                channel=_DISPATCH_CHANNEL.get(agent, f"{agent}_cli"),
+                agent=agent, target=_pending, lease_owner=_pending,
+                lease_seconds=timeout_secs, raise_on_locked=True, raise_on_error=True,
+                return_attempt=True)
+            if _dispatch is None:
+                _release_dispatch_slot(task.task_id, _slot)
+                _lock_stack.close()
+                return
+            _dispatch_nonce, _attempt = _dispatch
+            with _active_dispatch_lock:
+                _slot.attempt = _attempt
         except AdmissionRefused as exc:
             logger.warning("dispatcher: dispatch refused for %s — %s", task.task_id, exc)
             _release_dispatch_slot(task.task_id, _slot)
@@ -7056,6 +7092,8 @@ def create_app(
         _terminal = True
         _task_log_tail = ""
         _prompt_path = None
+        _lost_bind = False
+        _expected_dispatch = (_attempt, _pending)
         try:
             import datetime as _dt
             with open(log_path, "a") as log_f:
@@ -7125,6 +7163,8 @@ def create_app(
                 _bind_kwargs = dict(
                     target=f"pid:{proc.pid}",
                     lease_owner=f"{agent}:pid:{proc.pid}",
+                    expected_attempt=_attempt,
+                    expected_pending=_pending,
                     raise_on_locked=True,
                     raise_on_error=True,
                 )
@@ -7135,22 +7175,28 @@ def create_app(
                     task.task_id,
                     **_bind_kwargs,
                 )
-                if type(_bound_attempt) is int and _bound_attempt > 0:
-                    with _active_dispatch_lock:
-                        _slot.attempt = _bound_attempt
+                if _bound_attempt != _attempt:
+                    raise DispatchChanged(task.task_id)
+                _expected_dispatch = (_attempt, f"pid:{proc.pid}")
             except Exception as exc:
-                logger.exception("dispatcher: bind_dispatch_target failed for %s pid=%s",
-                                 task.task_id, proc.pid)
+                _lost_bind = isinstance(exc, DispatchChanged)
+                if _lost_bind:
+                    logger.info("dispatcher: stale bind task=%s attempt=%s pid=%s",
+                                task.task_id, _attempt, proc.pid)
+                else:
+                    logger.exception("dispatcher: bind_dispatch_target failed for %s pid=%s",
+                                     task.task_id, proc.pid)
+                # Only the local child belongs to this attempt. The registry
+                # may already contain a live replacement for the same task.
                 _bind_session_killed: list[int] = []
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                    _bind_session_killed = kill_session(proc.pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    pass
-                try:
-                    proc.kill()
-                except ProcessLookupError:
-                    pass
+                # Keep the original session cleanup on persistence errors.
+                # A stale child that already exited may have a recycled PID.
+                if not _lost_bind or getattr(proc, "returncode", None) is None:
+                    with contextlib.suppress(ProcessLookupError, PermissionError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                        _bind_session_killed = kill_session(proc.pid, signal.SIGKILL)
+                    with contextlib.suppress(ProcessLookupError, PermissionError):
+                        proc.kill()
                 _reaped = False
                 _reap_error = ""
                 try:
@@ -7168,6 +7214,8 @@ def create_app(
                         "dispatcher: failed to reap launched-unattributed child pid=%s for %s",
                         proc.pid, task.task_id,
                     )
+                if _lost_bind:
+                    return
                 _base_bind_reason = (
                     "dispatch_target_bind_locked"
                     if is_sqlite_locked_error(exc)
@@ -7195,7 +7243,7 @@ def create_app(
                     _bind_details["reap_error"] = _reap_error
                 _fail_if_active(
                     task.task_id, _bind_reason,
-                    status=_bind_status,
+                    status=_bind_status, expected_dispatch=_expected_dispatch,
                     details=_bind_details,
                 )
                 return
@@ -7338,6 +7386,7 @@ def create_app(
                 # The task receipt, error_info, and event all carry the fired
                 # limit and output age for post-mortem inspection.
                 _fail_if_active(task.task_id, _timeout_reason, status="timed_out",
+                                expected_dispatch=_expected_dispatch,
                                 details={"session_killed_pids": session_killed,
                                          "last_output_age_s": round(_last_output_age, 3),
                                          "timeout_limit_s": (timeout_secs if _timeout_reason == "dispatcher_timeout"
@@ -7453,19 +7502,18 @@ def create_app(
                 # POST can still be in flight. "We did not observe a result" is
                 # not "the work failed".
                 _fail_if_active(task.task_id, "no_result_submitted", status="timed_out",
+                                expected_dispatch=_expected_dispatch,
                                 details=_codex_no_result_details)
         except Exception:
             logger.exception(f"dispatcher: error task={task.task_id}")
-            _fail_if_active(task.task_id, "dispatcher_exception")
+            if not _lost_bind:
+                _fail_if_active(task.task_id, "dispatcher_exception",
+                                expected_dispatch=_expected_dispatch)
         finally:
             if _prompt_path:
                 with contextlib.suppress(OSError):
                     os.unlink(_prompt_path)
-            with _active_dispatch_lock:
-                _active_dispatch_processes.pop(task.task_id, None)
-            # The process is reaped; a cancel's pending SIGKILL now has no
-            # legitimate target and must not outlive it (review of 720ac76).
-            _cancel_pending_kill(task.task_id)
+            _released = _release_dispatch_slot(task.task_id, _slot)
             # #272: release the test-stage lock before anything else in the
             # teardown can raise — a leaked flock would block every later test
             # on this worktree until the process exits.
@@ -7495,7 +7543,10 @@ def create_app(
             # exactly as before.
             _reset_safe = False
             try:
-                if wt and q().get_task_status(task.task_id) != "completed":
+                if _lost_bind or not _released:
+                    # A later dispatch may already be using this worktree.
+                    logger.debug("dispatcher: skipping stale cleanup for %s", task.task_id)
+                elif wt and q().get_task_status(task.task_id) != "completed":
                     _wip = await asyncio.to_thread(_stash_dirty_worktree, wt, task.task_id)
                     if _wip is None:
                         logger.error("dispatcher: stash failed for %s task=%s in %s; "
@@ -7537,7 +7588,7 @@ def create_app(
             # the marker block re-merged onto the project's content.
             try:
                 _port_file = os.path.join(os.path.dirname(db_path), "port")
-                if os.path.exists(_port_file):
+                if _released and not _lost_bind and os.path.exists(_port_file):
                     _proj = (
                         task.project
                         or os.path.basename(os.path.dirname(db_path))
