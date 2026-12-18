@@ -155,6 +155,10 @@ _ROWS = (
                         "requeue gate admits"),
          set_columns=("claim_source", "last_activity_at")),
     # ── parking ────────────────────────────────────────────────────────
+    _row("park_wip_restore", {"in_progress"}, {"needs_human"},
+         ["queue.py:park_wip_restore"], routed=True,
+         preconditions=("WIP restore failed before dispatch",),
+         set_columns=("claim_source", "summary", "error_info")),
     _row("park_codex_quota", {"in_progress"}, {"blocked"},
          ["queue.py:park_codex_quota"],
          preconditions=("WHERE status='in_progress'",),

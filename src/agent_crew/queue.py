@@ -4620,7 +4620,7 @@ class TaskQueue:
             return
         placeholders = ",".join("?" for _ in task_ids)
         rows = conn.execute(
-            f"SELECT task_id, task_type, status, verdict, context FROM tasks "
+            f"SELECT task_id, task_type, status, verdict, context, result_posted_at FROM tasks "
             f"WHERE task_id IN ({placeholders})",
             tuple(task_ids),
         ).fetchall()
@@ -4672,6 +4672,15 @@ class TaskQueue:
             # (for example request_changes awaiting its fix) also stay BOUND.
             active = {row["task_id"] for row in by_id.values()
                       if row["status"] in ("pending", "in_progress")}
+            # #1299: a sibling's result must not turn an unstarted restore
+            # into a failed round. Only a dispatcher park has this event.
+            for row in by_id.values():
+                if (row["status"] == "needs_human" and row["result_posted_at"] is None
+                        and conn.execute(
+                            "SELECT 1 FROM task_exec_events WHERE task_id=? "
+                            "AND event='wip_restore_conflict' LIMIT 1",
+                            (row["task_id"],)).fetchone()):
+                    active.add(row["task_id"])
             unsuccessful = {
                 row["task_id"]: row["status"] for row in by_id.values()
                 if row["task_id"] not in superseded
@@ -8702,6 +8711,30 @@ class TaskQueue:
             with contextlib.suppress(Exception):
                 conn.execute("ROLLBACK")
             raise
+        finally:
+            conn.close()
+
+    def park_wip_restore(self, task_id: str, stash: str, error: str) -> bool:
+        """#1299: release an unstarted claim without posting a terminal result."""
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT error_info FROM tasks WHERE task_id=?",
+                               (task_id,)).fetchone()
+            info = json.loads(row["error_info"] or "{}") if row else {}
+            info.pop("final", None)
+            info.update(reason="wip_restore_conflict", wip_stash=stash, wip_restore_error=error,
+                        launch_state="not_launched", provider_launched=False)
+            changed = _task_state.transition(
+                conn, task_id, "park_wip_restore", {"in_progress"},
+                {"claim_source": "", "summary": f"wip_restore_conflict wip_stash={stash}",
+                 "error_info": json.dumps(info)})
+            if changed:
+                self._record_end_on(conn, task_id, time.time(), "wip_restore_conflict",
+                                    posted=False, strict=True, wip_stash=stash,
+                                    launch_state="not_launched", provider_launched=False)
+            conn.commit()
+            return bool(changed)
         finally:
             conn.close()
 
