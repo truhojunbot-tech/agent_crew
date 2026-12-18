@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sqlite3
 import subprocess
 import time
 
@@ -10,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from agent_crew import server
 from agent_crew.protocol import TaskRequest, TaskResult
-from agent_crew.queue import TaskQueue, _CEA_SYSTEM_SUCCESSOR_PROVENANCE
+from agent_crew.queue import _CEA_SYSTEM_SUCCESSOR_PROVENANCE, TaskQueue
 
 
 def _git(path, *args):
@@ -40,6 +41,8 @@ def _stash(wt, task_id):
 
 
 def _dispatch_app(tmp_path, monkeypatch, wt, pushes, notices=None, *, real_prep=False):
+    # These tests drive dispatch and probe scans explicitly.
+    monkeypatch.setenv("AGENT_CREW_DISPATCH_INTERVAL", "60")
     monkeypatch.setenv("AGENT_CREW_DELIVERY", "push")
     monkeypatch.setattr(server, "_resolve_tmux_pane_target", lambda target: target)
     monkeypatch.setattr(server, "_pane_alive_for_push", lambda pane: True)
@@ -74,7 +77,7 @@ def _dispatch_one(app, queue, monkeypatch, task_id):
     class ProviderBoundary(Exception):
         pass
 
-    task = queue.dequeue(role="implementer")
+    task = queue.dequeue(role="implementer", claim_source="dispatcher")
     assert task is not None and task.task_id == task_id
     with monkeypatch.context() as patcher:
         patcher.setattr(server, "_ensure_role_protocol",
@@ -116,14 +119,15 @@ def _park(queue, task_id, sha=None):
         queue.annotate_error_info(task_id, {"wip_stash": sha})
 
 
-@pytest.mark.parametrize("pushed,advanced,branch", [
-    (False, False, "agent/impl-1299"),
-    (True, False, "agent/impl-1299"),
-    (True, True, "agent/impl-1299"),
-    (True, True, "athena-ops/1382"),
+@pytest.mark.parametrize("pushed,advanced,branch,dirty", [
+    (False, False, "agent/impl-1299", True),
+    (True, False, "agent/impl-1299", True),
+    (True, True, "agent/impl-1299", True),
+    (True, True, "athena-ops/1382", True),
+    (True, True, "agent/impl-1299", False),
 ])
-def test_resume_at_parked_merge_with_untracked_only_stash(
-        tmp_path, monkeypatch, pushed, advanced, branch):
+def test_resume_at_parked_merge_with_or_without_untracked_files(
+        tmp_path, monkeypatch, pushed, advanced, branch, dirty):
     repo = _worktree(tmp_path)
     origin = tmp_path / "origin.git"
     _git(repo, "init", "--bare", "-q", str(origin))
@@ -138,9 +142,15 @@ def test_resume_at_parked_merge_with_untracked_only_stash(
     parked = _git(repo, "rev-parse", "HEAD")
     if pushed:
         _git(repo, "push", "origin", branch)
-    (repo / "new_test.py").write_text("assert value == 3\n")
-    sha = server._stash_dirty_worktree(str(repo), "impl-held")
-    assert sha and _git(repo, "rev-parse", f"{sha}^1") == parked
+    task = _task("impl-held", {"worktree_base_sha": base, "base_branch": "main"})
+    task.branch = branch
+    if dirty:
+        (repo / "new_test.py").write_text("assert value == 3\n")
+    saved = server._preserve_task_wip(str(repo), task)
+    if dirty:
+        assert _git(repo, "rev-parse", f"{saved['wip_stash']}^1") == parked
+    else:
+        assert not saved.get("wip_stash") and saved["wip_head"] == parked
     if advanced:
         (repo / "app.py").write_text("value = 4\n")
         _git(repo, "commit", "-qam", "remote moved")
@@ -150,10 +160,9 @@ def test_resume_at_parked_merge_with_untracked_only_stash(
     wt = tmp_path / "slot-2"
     _git(repo, "worktree", "add", "--detach", str(wt), base)
     app, queue = _dispatch_app(tmp_path, monkeypatch, wt, [], real_prep=True)
-    task = _task("impl-held", {"worktree_base_sha": base, "base_branch": "main"})
-    task.branch = branch
     queue.enqueue(task)
-    _park(queue, task.task_id, sha)
+    _park(queue, task.task_id)
+    queue.annotate_error_info(task.task_id, saved)
 
     with TestClient(app):
         assert app.state.resume_codex_quota_holds() == [task.task_id]
@@ -161,29 +170,33 @@ def test_resume_at_parked_merge_with_untracked_only_stash(
 
     assert _git(wt, "rev-parse", "HEAD") == parked
     assert (wt / "app.py").read_text() == "value = 3\n"
-    assert (wt / "new_test.py").read_text() == "assert value == 3\n"
+    if dirty:
+        assert (wt / "new_test.py").read_text() == "assert value == 3\n"
+    else:
+        assert _git(wt, "status", "--porcelain") == ""
     assert queue.get_task_context(task.task_id)["worktree_base_sha"] == base
-    assert queue.get_task(task.task_id).error_info["wip_restored"] == sha
+    expected = saved["wip_stash"] if dirty else parked
+    assert queue.get_task(task.task_id).error_info["wip_restored"] == expected
     if branch.startswith("agent/"):
         assert _git(wt, "branch", "--show-current") == branch
     else:
         assert _git(wt, "rev-parse", branch) == remote
     if advanced:
         result = subprocess.run(["git", "-C", str(wt), "push", "origin", f"HEAD:{branch}"],
-                                capture_output=True, text=True)
+                                check=False, capture_output=True, text=True)
         assert result.returncode != 0 and "non-fast-forward" in result.stderr
 
 
-@pytest.mark.parametrize("failure", ["missing_parent", "checkout", "apply"])
+@pytest.mark.parametrize("failure", ["missing_parent", "missing_head", "checkout", "apply"])
 def test_failed_restore_parks_without_result_and_replaces_probe(tmp_path, monkeypatch, failure):
     wt = _worktree(tmp_path)
     base = _git(wt, "rev-parse", "HEAD")
     _git(wt, "checkout", "--detach")
     _git(wt, "commit", "--allow-empty", "-qm", "parked")
-    sha = _stash(wt, "impl-conflict")
-    parent = _git(wt, "rev-parse", f"{sha}^1")
+    parent = _git(wt, "rev-parse", "HEAD")
+    sha = parent if failure == "missing_head" else _stash(wt, "impl-conflict")
     _git(wt, "checkout", "main")
-    if failure == "missing_parent":
+    if failure in ("missing_parent", "missing_head"):
         (wt / ".git" / "objects" / parent[:2] / parent[2:]).unlink()
     elif failure == "checkout":
         _git(wt, "worktree", "add", "-b", "agent/1299", str(tmp_path / "busy"), base)
@@ -201,7 +214,11 @@ def test_failed_restore_parks_without_result_and_replaces_probe(tmp_path, monkey
                  "task_type": "implement", "description": "resume",
                  "context": {"worktree_base_sha": base}},
     })
-    _park(queue, "impl-conflict", sha)
+    if failure == "missing_head":
+        _park(queue, "impl-conflict")
+        queue.annotate_error_info("impl-conflict", {"wip_head": parent})
+    else:
+        _park(queue, "impl-conflict", sha)
     for tid in ("impl-next", "impl-last"):
         queue.enqueue(_task(tid))
         _park(queue, tid)
@@ -212,7 +229,12 @@ def test_failed_restore_parks_without_result_and_replaces_probe(tmp_path, monkey
         row = queue.get_task("impl-conflict")
         assert row.status == "needs_human"
         assert row.error_info["reason"] == "wip_restore_conflict"
-        assert row.error_info["wip_stash"] == sha
+        if failure == "missing_head":
+            assert row.error_info["wip_head"] == parent
+            assert not row.error_info.get("wip_stash")
+            assert f"wip_head={parent}" in row.summary
+        else:
+            assert row.error_info["wip_stash"] == sha
         assert row.error_info["wip_restore_error"]
         assert row.error_info["provider_launched"] is False
         assert sha in row.summary
@@ -224,7 +246,8 @@ def test_failed_restore_parks_without_result_and_replaces_probe(tmp_path, monkey
         assert state["result_posted_at"] is None
         assert not any(e["event"] == "result" for e in state["events"])
         assert len(notices) == 1 and sha in notices[0] and "lineage_end" not in notices[0]
-        assert _git(wt, "rev-parse", "refs/stash") == sha
+        if failure != "missing_head":
+            assert _git(wt, "rev-parse", "refs/stash") == sha
         assert _git(wt, "status", "--porcelain") == ""
         if failure == "apply":
             assert _git(wt, "rev-parse", "HEAD") == parent
@@ -240,6 +263,115 @@ def test_failed_restore_parks_without_result_and_replaces_probe(tmp_path, monkey
         queue.submit_result("impl-next", TaskResult(task_id="impl-next", status="completed",
                                                     summary="replacement probe succeeded"))
         assert app.state.resume_codex_quota_holds() == ["impl-last"]
+
+
+@pytest.mark.parametrize("write,locks", [
+    ("wip_restored", 1), ("wip_restored", 3), ("worktree_base_sha", 3),
+])
+def test_restore_db_lock_is_retryable(tmp_path, monkeypatch, write, locks):
+    wt = _worktree(tmp_path)
+    base = _git(wt, "rev-parse", "HEAD")
+    _git(wt, "checkout", "--detach")
+    _git(wt, "commit", "--allow-empty", "-qm", "parked")
+    parked = _git(wt, "rev-parse", "HEAD")
+    sha = _stash(wt, "impl-lock")
+    _git(wt, "checkout", "main")
+    app, queue = _dispatch_app(tmp_path, monkeypatch, wt, [], real_prep=True)
+    queue.enqueue(_task("impl-lock", {"worktree_base_sha": base}))
+    queue.annotate_error_info("impl-lock", {"wip_stash": sha})
+    method = "annotate_error_info" if write == "wip_restored" else "patch_context"
+    original = getattr(TaskQueue, method)
+    hits = 0
+
+    def locked(self, task_id, extra, **kwargs):
+        nonlocal hits
+        if write in extra and hits < locks:
+            hits += 1
+            raise sqlite3.OperationalError("database is locked")
+        return original(self, task_id, extra, **kwargs)
+
+    monkeypatch.setattr(TaskQueue, method, locked)
+    with TestClient(app):
+        launched = _dispatch_one(app, queue, monkeypatch, "impl-lock")
+        assert hits == locks
+        if locks == 3:
+            assert not launched
+            assert queue.get_task_status("impl-lock") == "pending"
+            info = queue.get_task("impl-lock").error_info
+            assert info["wip_stash"] == sha and not info.get("wip_restored")
+            assert _git(wt, "rev-parse", "HEAD") == parked
+            assert (wt / "new_test.py").exists()
+            launched = _dispatch_one(app, queue, monkeypatch, "impl-lock")
+        assert launched
+    assert _git(wt, "rev-parse", "HEAD") == parked
+    assert (wt / "app.py").read_text() == "value = 2\n"
+    assert (wt / "new_test.py").exists()
+    assert queue.get_task("impl-lock").error_info["wip_restored"] == sha
+    assert queue.get_task_context("impl-lock")["worktree_base_sha"] == base
+
+
+def test_unspawned_recovery_after_prep_keeps_wip_retryable(tmp_path, monkeypatch):
+    wt = _worktree(tmp_path)
+    sha = _stash(wt, "impl-requeue")
+    app, queue = _dispatch_app(tmp_path, monkeypatch, wt, [])
+    queue.enqueue(_task("impl-requeue"))
+    queue.annotate_error_info("impl-requeue", {"wip_stash": sha})
+
+    def locked(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    with TestClient(app):
+        task = queue.dequeue(role="implementer", claim_source="dispatcher")
+        with monkeypatch.context() as patcher:
+            patcher.setattr(TaskQueue, "record_attribution", locked)
+            asyncio.run(app.state.dispatch_task(task, "implementer"))
+        assert queue.get_task_status("impl-requeue") == "pending"
+        assert _dispatch_one(app, queue, monkeypatch, "impl-requeue")
+    assert (wt / "new_test.py").exists()
+    assert queue.get_task("impl-requeue").error_info["wip_restored"] == sha
+
+
+@pytest.mark.parametrize("slot", ["role", "primary", "secondary"])
+def test_clean_orphan_resumes_detached_commit_after_gc(tmp_path, monkeypatch, slot):
+    wt = _worktree(tmp_path)
+    base = _git(wt, "rev-parse", "HEAD")
+    parked_wt = wt
+    if slot == "secondary":
+        parked_wt = tmp_path / "wt-2"
+        _git(wt, "worktree", "add", "--detach", str(parked_wt), base)
+    else:
+        _git(wt, "checkout", "--detach")
+    (parked_wt / "app.py").write_text("value = 42\n")
+    _git(parked_wt, "commit", "-qam", "unpublished")
+    parked = _git(parked_wt, "rev-parse", "HEAD")
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "1")
+    app, queue = _dispatch_app(tmp_path, monkeypatch, wt, [], real_prep=True)
+    context = {"worktree_base_sha": base}
+    if slot == "role":
+        context["role"] = "implementer"
+    queue.enqueue(_task("impl-orphan", context))
+    queue.dequeue(role="implementer", claim_source="dispatcher")
+    if slot != "role":
+        queue.record_attribution("impl-orphan", role="implementer", worktree_path=str(wt),
+                                 status="in_progress")
+        if slot == "secondary":
+            queue.record_attribution("impl-orphan", role="implementer", worktree_path=str(parked_wt),
+                                     status="in_progress")
+
+    with TestClient(app):
+        assert queue.get_task_status("impl-orphan") == "pending"
+        _git(parked_wt, "checkout", "--detach", base)
+        _git(wt, "reflog", "expire", "--expire=now", "--all")
+        _git(wt, "gc", "--prune=now")
+        assert _dispatch_one(app, queue, monkeypatch, "impl-orphan")
+
+    assert _git(wt, "rev-parse", "HEAD") == parked
+    assert (wt / "app.py").read_text() == "value = 42\n"
+    info = queue.get_task("impl-orphan").error_info
+    assert info["wip_head"] == info["wip_restored"] == parked
+    assert info["wip_worktree"] == str(parked_wt)
+    assert not info.get("wip_stash")
+    assert queue.get_task_context("impl-orphan")["worktree_base_sha"] == base
 
 
 def test_no_stash_still_pushes(tmp_path, monkeypatch):
@@ -325,9 +457,13 @@ def test_restored_stash_is_not_applied_twice(tmp_path, monkeypatch):
     assert (wt / "new_test.py").exists()
 
 
-def test_headless_dispatch_restores_before_worker_launch(tmp_path, monkeypatch, free_tcp_port):
+@pytest.mark.parametrize("commit_before_hold", [False, True])
+def test_headless_dispatch_restores_before_worker_launch(
+        tmp_path, monkeypatch, free_tcp_port, commit_before_hold):
     wt = _worktree(tmp_path)
+    base = _git(wt, "rev-parse", "HEAD")
     sha = _stash(wt, "impl-headless")
+    parked = []
     state = tmp_path / "state.json"
     state.write_text(json.dumps({
         "role_agents": {"implementer": "codex", "reviewer": "claude", "tester": "script"},
@@ -343,8 +479,16 @@ def test_headless_dispatch_restores_before_worker_launch(tmp_path, monkeypatch, 
 
     async def worker(*args, **kwargs):
         observed.append(((wt / "app.py").read_text(), (wt / "new_test.py").exists()))
-        TaskQueue(db).submit_result("impl-headless", TaskResult(
-            task_id="impl-headless", status="failed", summary="worker done"))
+        if commit_before_hold:
+            _git(wt, "add", "app.py", "new_test.py")
+            _git(wt, "commit", "-qm", "finished before quota hold")
+            parked.append(_git(wt, "rev-parse", "HEAD"))
+            assert TaskQueue(db).park_codex_quota(
+                "impl-headless", failed_at=time.time() - 60, reset_at=time.time() - 1,
+                account_fingerprint="old")
+        else:
+            TaskQueue(db).submit_result("impl-headless", TaskResult(
+                task_id="impl-headless", status="failed", summary="worker done"))
 
         class Process:
             returncode = 0
@@ -365,6 +509,7 @@ def test_headless_dispatch_restores_before_worker_launch(tmp_path, monkeypatch, 
         return Process()
 
     monkeypatch.setenv("AGENT_CREW_DISPATCHER", "1")
+    monkeypatch.setenv("AGENT_CREW_DISPATCH_INTERVAL", "60")
     monkeypatch.setattr(server, "_prepare_worktree_for_task", prepare)
     monkeypatch.setattr(server, "_ensure_role_protocol", lambda *args, **kwargs: True)
     monkeypatch.setattr(server.asyncio, "create_subprocess_exec", worker)
@@ -374,11 +519,20 @@ def test_headless_dispatch_restores_before_worker_launch(tmp_path, monkeypatch, 
                             state_path=str(state), project="demo",
                             watchdog_disabled=True, anomaly_disabled=True)
     queue = TaskQueue(db)
-    queue.enqueue(_task("impl-headless"))
+    queue.enqueue(_task("impl-headless", {"worktree_base_sha": base}))
     queue.annotate_error_info("impl-headless", {"wip_stash": sha})
 
     with TestClient(app):
         task = queue.dequeue(role="implementer")
         asyncio.run(app.state.dispatch_task(task, "implementer"))
+
+        if commit_before_hold:
+            assert app.state.resume_codex_quota_holds() == ["impl-headless"]
+            _git(wt, "checkout", "main")
+            assert _dispatch_one(app, queue, monkeypatch, "impl-headless")
+            assert _git(wt, "rev-parse", "HEAD") == parked[0]
+            assert queue.get_task_context("impl-headless")["worktree_base_sha"] == base
+            assert queue.get_task("impl-headless").error_info["wip_head"] == parked[0]
+            assert _git(wt, "status", "--porcelain") == ""
 
     assert observed == [("value = 2\n", True)]

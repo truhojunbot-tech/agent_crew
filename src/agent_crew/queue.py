@@ -8714,7 +8714,8 @@ class TaskQueue:
         finally:
             conn.close()
 
-    def park_wip_restore(self, task_id: str, stash: str, error: str) -> bool:
+    def park_wip_restore(self, task_id: str, sha: str, error: str, *,
+                         head_only: bool = False) -> bool:
         """#1299: release an unstarted claim without posting a terminal result."""
         conn = self._connect()
         try:
@@ -8723,15 +8724,17 @@ class TaskQueue:
                                (task_id,)).fetchone()
             info = json.loads(row["error_info"] or "{}") if row else {}
             info.pop("final", None)
-            info.update(reason="wip_restore_conflict", wip_stash=stash, wip_restore_error=error,
+            key = "wip_head" if head_only else "wip_stash"
+            info[key] = sha
+            info.update(reason="wip_restore_conflict", wip_restore_error=error,
                         launch_state="not_launched", provider_launched=False)
             changed = _task_state.transition(
                 conn, task_id, "park_wip_restore", {"in_progress"},
-                {"claim_source": "", "summary": f"wip_restore_conflict wip_stash={stash}",
+                {"claim_source": "", "summary": f"wip_restore_conflict {key}={sha}",
                  "error_info": json.dumps(info)})
             if changed:
                 self._record_end_on(conn, task_id, time.time(), "wip_restore_conflict",
-                                    posted=False, strict=True, wip_stash=stash,
+                                    posted=False, strict=True, **{key: sha},
                                     launch_state="not_launched", provider_launched=False)
             conn.commit()
             return bool(changed)
@@ -9053,8 +9056,12 @@ class TaskQueue:
             if not admitted:
                 conn.execute("COMMIT")
                 return False
+            # #1299: prep can finish before a later dispatch write locks.
+            # Return the saved WIP to the next claim in this same transaction.
             conn.execute(
-                "UPDATE tasks SET status = 'pending', claim_source = '' "
+                "UPDATE tasks SET status = 'pending', claim_source = '', "
+                "error_info = CASE WHEN json_valid(error_info) AND instr(error_info, 'wip_restored') "
+                "THEN json_remove(error_info, '$.wip_restored') ELSE error_info END "
                 "WHERE task_id = ? AND status = 'in_progress' "
                 "AND claim_source = 'dispatcher'",
                 (task_id,),
@@ -10373,7 +10380,8 @@ class TaskQueue:
         execution time. The first INSERT sets it (to the caller's value, or
         `now` if the caller didn't have one — dispatch time, not queue-
         creation time); every subsequent UPSERT for that task_id leaves the
-        column untouched.
+        column untouched. Worktree and log paths follow the current slot
+        so a restart can recover the right checkout (#1299).
         """
         codex_logs_path = (
             os.path.join(worktree_path, ".codex_local", "logs_2.sqlite")
@@ -10417,6 +10425,7 @@ class TaskQueue:
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(task_id) DO UPDATE SET
                     status=excluded.status, updated_at=excluded.updated_at,
+                    worktree_path=excluded.worktree_path, codex_logs_path=excluded.codex_logs_path,
                     model=excluded.model, context_id=excluded.context_id,
                     provider_session_id=excluded.provider_session_id,
                     context_policy=excluded.context_policy,
