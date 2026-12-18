@@ -9018,6 +9018,23 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    @app.post("/lineages/{task_id}/retire", status_code=200)
+    def retire_lineage(task_id: str, body: dict = Body(default_factory=dict),
+                       x_agent_crew_project: Optional[str] = Header(default=None)):
+        _require_project_identity(x_agent_crew_project)
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=422, detail="request body must be a JSON object")
+        authority = body.get("authority", "coordinator")
+        reason = body.get("reason", "")
+        if not isinstance(authority, str) or not authority.strip() or authority != authority.strip():
+            raise HTTPException(status_code=422, detail="authority must be nonempty text")
+        if reason is not None and not isinstance(reason, str):
+            raise HTTPException(status_code=422, detail="reason must be text")
+        return q().retire_closed_lineage(
+            task_id, project=_server_identity()["project"],
+            authority=authority, reason=reason or "",
+        )
+
     @app.post("/tasks", status_code=201)
     def post_task(task: TaskRequest,
                   x_agent_crew_project: Optional[str] = Header(default=None)):

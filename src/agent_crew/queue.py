@@ -3391,6 +3391,38 @@ class TaskQueue:
             inherit = {**(inherit or {}), "lineage_root_task_id": context["lineage_root_task_id"]}
         return grant, survivor, parsed, inherit
 
+    def retire_closed_lineage(self, task_id: str, *, project: Optional[str] = None,
+                              authority: str = "coordinator", reason: str = "",
+                              pr_closure_lookup=None) -> dict:
+        """Retire a failed correction whose PRs are all verified closed unmerged (#1290).
+
+        Verifies closed-unmerged PR state via GitHub OUTSIDE any SQLite write
+        lock, then re-checks preconditions and appends a per-root
+        ``lineage_retired`` row into ``task_exec_events`` under
+        ``BEGIN IMMEDIATE``. Idempotent.
+        """
+        from agent_crew.lineage_human_gate import (
+            LineageHumanGateError, retire_closed_lineage as _retire_closed_lineage,
+        )
+        conn = self._connect()
+        try:
+            target_project = project
+            if target_project is None:
+                row = conn.execute(
+                    "SELECT project FROM tasks WHERE task_id=?", (task_id,),
+                ).fetchone()
+                if row is None or not row["project"]:
+                    raise LineageHumanGateError(
+                        task_id, "UNKNOWN_LINEAGE:retirement_root_unresolved")
+                target_project = row["project"]
+            return _retire_closed_lineage(
+                conn, project=target_project, task_id=task_id,
+                authority=authority, reason=reason,
+                pr_closure_lookup=pr_closure_lookup,
+            )
+        finally:
+            conn.close()
+
     def _admission_precheck(self, conn, task: TaskRequest, context: dict, *,
                             scope: str, verified_owner: bool,
                             resolved_review_sha: str,

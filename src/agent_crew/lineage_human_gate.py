@@ -959,6 +959,9 @@ def admit_superseding_root(conn, *, project, description, task_context, task_id,
         parsed = _project_rows(conn, project)
     by_id = {row["task_id"]: (row, ctx) for row, ctx, *_ in parsed}
     declared, unresolved = resolve_lineage_roots(parsed, by_id, prs, roots)
+    retired_records = _retired_lineage_records(conn, project=project)
+    if any(r in retired_records for r in declared):
+        return deny("UNKNOWN_LINEAGE:retired_lineage_superseded")
     prev_root = _parsed_root(by_id, context.get("prev_task_id"))
     if prev_root is not None and not unresolved:
         inherited = by_id[prev_root][1].get("cap_inherited_from")
@@ -995,6 +998,8 @@ def admit_superseding_root(conn, *, project, description, task_context, task_id,
         return deny("invalid_failure_rca:lineage_unresolved:" + ",".join(unresolved))
     if not linked <= declared:
         return deny("invalid_failure_rca:lineage_mismatch")
+    if any(r in retired_records for r in (declared | linked)):
+        return deny("UNKNOWN_LINEAGE:retired_lineage_superseded")
     if pr_ok:
         prs.add(link_pr)
     history, members = superseded_cap_history(conn, parsed, by_id, declared | linked,
@@ -1293,6 +1298,418 @@ def _lookup_pr_metadata(repo, pr_number):
     except Exception:
         return {"state": "unknown", "head_sha": "", "merged_at": None}
     return _normalize_pr_metadata(meta)
+
+
+#: Append-only authority event in ``task_exec_events`` retiring a failed
+#: correction whose PRs are all verified closed unmerged (#1290).
+LINEAGE_RETIRED_EVENT = "lineage_retired"
+
+
+def _parse_retirement_timestamp(value):
+    """Validate a retirement ``closed_at`` timestamp (ISO-8601 UTC or epoch seconds).
+
+    Returns ``(iso_utc, epoch_seconds)`` or ``(None, None)``.
+    """
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if math.isfinite(value) and value > 0:
+            ts = float(value)
+            iso = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            return iso, ts
+        return None, None
+    if isinstance(value, str) and value.strip():
+        from agent_crew.github import _parse_github_iso_timestamp
+        ts = _parse_github_iso_timestamp(value)
+        if ts is not None:
+            return value.strip(), ts
+    return None, None
+
+
+def _normalize_pr_closure_metadata(meta):
+    """Validate a PR closure dict from :func:`agent_crew.github.pr_closure_metadata`."""
+    unknown = {"state": "unknown", "merged": None, "closed_at": None}
+    if not isinstance(meta, dict):
+        return unknown
+    state = meta.get("state")
+    if state not in ("open", "merged", "closed", "unknown"):
+        return unknown
+    merged = meta.get("merged")
+    if state == "closed":
+        if merged is not False:
+            return unknown
+        iso, ts = _parse_retirement_timestamp(meta.get("closed_at"))
+        if iso is None or ts is None:
+            return unknown
+        return {"state": "closed", "merged": False, "closed_at": iso}
+    if state == "open":
+        if merged not in (False, None):
+            return unknown
+        return {"state": "open", "merged": False, "closed_at": None}
+    if state == "merged":
+        if merged is not True:
+            return unknown
+        iso, _ = _parse_retirement_timestamp(meta.get("closed_at"))
+        return {"state": "merged", "merged": True, "closed_at": iso}
+    return unknown
+
+
+def _lookup_pr_closure_metadata(repo, pr_number):
+    """Read PR closure metadata via :func:`agent_crew.github.pr_closure_metadata`, failing closed."""
+    from agent_crew.github import pr_closure_metadata
+    try:
+        meta = pr_closure_metadata(int(pr_number), repo=repo, timeout=5.0)
+    except TypeError:
+        try:
+            meta = pr_closure_metadata(int(pr_number), repo=repo)
+        except Exception:
+            return {"state": "unknown", "merged": None, "closed_at": None}
+    except Exception:
+        return {"state": "unknown", "merged": None, "closed_at": None}
+    return _normalize_pr_closure_metadata(meta)
+
+
+def _parse_retirement_event(event_task_id, raw_fields, *, project=None):
+    """Parse and validate one ``lineage_retired`` event row (#1290).
+
+    Returns ``(status, record)`` where ``status`` is:
+    - ``"skip"``: valid row belonging to another project;
+    - ``"corrupt"``: malformed or contradictory row (fail closed for this root);
+    - ``"ok"``: ``record`` is ``{"repo": str|None, "prs": {pr_num: closed_at_iso}, "fields": dict}``.
+    """
+    try:
+        fields = json.loads(raw_fields)
+    except (TypeError, ValueError):
+        return "corrupt", None
+    if not isinstance(fields, dict):
+        return "corrupt", None
+    if "root_task_id" in fields and fields["root_task_id"] != event_task_id:
+        return "corrupt", None
+    if "project" in fields:
+        ev_project = fields["project"]
+        if not isinstance(ev_project, str) or not ev_project.strip() or ev_project != ev_project.strip():
+            return "corrupt", None
+        if project is not None and ev_project != project:
+            return "skip", None
+    repo = fields.get("repo")
+    if repo is not None:
+        if not isinstance(repo, str) or not repo.strip() or repo != repo.strip():
+            return "corrupt", None
+    if "merged" in fields and fields["merged"] is not False:
+        return "corrupt", None
+    prs_map = {}
+    raw_prs = fields.get("prs")
+    if raw_prs is not None:
+        if not isinstance(raw_prs, list) or not raw_prs:
+            return "corrupt", None
+        for item in raw_prs:
+            if not isinstance(item, dict):
+                return "corrupt", None
+            pr_num = item.get("pr_number")
+            if type(pr_num) is not int or pr_num <= 0 or pr_num in prs_map:
+                return "corrupt", None
+            if item.get("merged") is not False:
+                return "corrupt", None
+            iso, ts = _parse_retirement_timestamp(item.get("closed_at"))
+            if iso is None or ts is None:
+                return "corrupt", None
+            prs_map[pr_num] = iso
+        if "pr_number" in fields:
+            top_pr = fields["pr_number"]
+            if type(top_pr) is not int or top_pr not in prs_map:
+                return "corrupt", None
+            if "closed_at" in fields:
+                top_iso, top_ts = _parse_retirement_timestamp(fields["closed_at"])
+                _, mapped_ts = _parse_retirement_timestamp(prs_map[top_pr])
+                if top_iso is None or top_ts != mapped_ts:
+                    return "corrupt", None
+    else:
+        top_pr = fields.get("pr_number")
+        if type(top_pr) is not int or top_pr <= 0:
+            return "corrupt", None
+        if fields.get("merged") is not False:
+            return "corrupt", None
+        iso, ts = _parse_retirement_timestamp(fields.get("closed_at"))
+        if iso is None or ts is None:
+            return "corrupt", None
+        prs_map[top_pr] = iso
+    return "ok", {"repo": repo, "prs": prs_map, "fields": fields}
+
+
+def _retired_lineage_records(conn, *, project=None):
+    """Valid per-root ``lineage_retired`` records from ``task_exec_events`` (#1290).
+
+    Any corrupt or contradictory row for a root disqualifies that root
+    (fail closed) without affecting unrelated roots.
+    """
+    retired = {}
+    corrupt = set()
+    for event in conn.execute(
+        "SELECT event_id, task_id, at, fields FROM task_exec_events "
+        "WHERE event='lineage_retired' ORDER BY event_id"
+    ):
+        root = event["task_id"]
+        status, rec = _parse_retirement_event(root, event["fields"], project=project)
+        if status == "skip":
+            continue
+        if status == "corrupt":
+            corrupt.add(root)
+            retired.pop(root, None)
+            continue
+        if root in corrupt:
+            continue
+        existing = retired.get(root)
+        if existing is None:
+            retired[root] = {
+                "repo": rec["repo"],
+                "prs": dict(rec["prs"]),
+                "fields": rec["fields"],
+            }
+        else:
+            if (existing["repo"] is not None and rec["repo"] is not None
+                    and existing["repo"] != rec["repo"]):
+                corrupt.add(root)
+                retired.pop(root, None)
+                continue
+            conflict = False
+            for pr_num, iso in rec["prs"].items():
+                if pr_num in existing["prs"]:
+                    _, ts_old = _parse_retirement_timestamp(existing["prs"][pr_num])
+                    _, ts_new = _parse_retirement_timestamp(iso)
+                    if ts_old != ts_new:
+                        conflict = True
+                        break
+            if conflict:
+                corrupt.add(root)
+                retired.pop(root, None)
+                continue
+            if existing["repo"] is None:
+                existing["repo"] = rec["repo"]
+            existing["prs"].update(rec["prs"])
+            existing["fields"] = rec["fields"]
+    return retired
+
+
+def _root_repo_and_active_map(parsed, roots_by_id):
+    """Return ``(root_repos, root_active)`` derived from ``parsed`` and ``roots_by_id``."""
+    root_repos = {}
+    root_active = set()
+    for row, ctx, *_ in parsed:
+        root = roots_by_id.get(row["task_id"])
+        if root is None:
+            continue
+        if row["status"] in _ACTIVE_TASK_STATUSES:
+            root_active.add(root)
+        raw_repo = ctx.get("repo")
+        if isinstance(raw_repo, str) and raw_repo.strip() and raw_repo == raw_repo.strip():
+            root_repos.setdefault(root, set()).add(raw_repo)
+    return root_repos, root_active
+
+
+def _retired_reappeared_in_supersession(root, *, retired_records, superseded_by):
+    """True iff a retired root appears in ``superseded_by`` on ``root``'s chain (#1290)."""
+    if root is None or not retired_records or not superseded_by:
+        return False
+    if any(node in retired_records and node in superseded_by
+           for node in _lineage_chain_roots(root, superseded_by=superseded_by)):
+        return True
+    reverse = {}
+    for prior, children in superseded_by.items():
+        for child in children:
+            reverse.setdefault(child, set()).add(prior)
+    seen, stack = set(), [root]
+    while stack:
+        node = stack.pop()
+        if node in seen:
+            continue
+        seen.add(node)
+        if node != root and node in retired_records:
+            return True
+        stack.extend(reverse.get(node, ()))
+    return False
+
+
+def _is_retired_root(root, *, retired_records, superseded_by, tainted_roots,
+                     root_prs, root_repos, root_active, target_repo=None):
+    """True iff ``root`` has valid closed-unmerged retirement evidence covering ALL its PRs."""
+    if root is None or root in tainted_roots or root in root_active:
+        return False
+    if root in superseded_by:
+        return False
+    record = retired_records.get(root)
+    if record is None:
+        return False
+    if _retired_reappeared_in_supersession(
+        root, retired_records=retired_records, superseded_by=superseded_by,
+    ):
+        return False
+    repos = root_repos.get(root, set())
+    if len(repos) != 1:
+        return False
+    lineage_repo = next(iter(repos))
+    if record["repo"] is not None and record["repo"] != lineage_repo:
+        return False
+    if target_repo and lineage_repo != target_repo:
+        return False
+    prs = root_prs.get(root, set())
+    if not prs or not prs <= set(record["prs"]):
+        return False
+    return True
+
+
+def _read_work_intents(conn, project):
+    intents = [dict(row) for row in conn.execute(
+        "SELECT * FROM work_intents WHERE project=?", (project,))]
+    for intent in intents:
+        try:
+            ids = json.loads(intent["task_ids"])
+        except (TypeError, ValueError) as exc:
+            raise LineageHumanGateError(project, "UNKNOWN_LINEAGE:work_intent_binding") from exc
+        if not isinstance(ids, list) or any(not isinstance(node, str) or not node for node in ids):
+            raise LineageHumanGateError(project, "UNKNOWN_LINEAGE:work_intent_binding")
+        intent["task_ids"] = ids
+    return intents
+
+
+def _retirement_target(conn, *, project, task_id):
+    """Resolve and validate ``task_id``'s lineage root and PR set for retirement (#1290)."""
+    parsed = _project_rows(conn, project)
+    by_id = {row["task_id"]: (row, ctx) for row, ctx, *_ in parsed}
+    if task_id not in by_id:
+        raise LineageHumanGateError(task_id, "UNKNOWN_LINEAGE:retirement_root_unresolved")
+    intents = _read_work_intents(conn, project)
+    roots_by_id, _, superseded_by, tainted_roots, root_prs = _build_landed_index(
+        by_id, parsed, intents=intents)
+    root = roots_by_id.get(task_id)
+    if root is None or root not in by_id:
+        raise LineageHumanGateError(task_id, "UNKNOWN_LINEAGE:retirement_root_unresolved")
+    if root in tainted_roots:
+        raise LineageHumanGateError(root, "UNKNOWN_LINEAGE:retirement_root_tainted")
+    if root in superseded_by:
+        raise LineageHumanGateError(root, "UNKNOWN_LINEAGE:retired_lineage_superseded")
+    root_repos, root_active = _root_repo_and_active_map(parsed, roots_by_id)
+    if root in root_active:
+        raise LineageHumanGateError(root, "retirement_lineage_active")
+    repos = root_repos.get(root, set())
+    if len(repos) != 1:
+        raise LineageHumanGateError(root, "UNKNOWN_LINEAGE:retirement_repo_unresolved")
+    repo = next(iter(repos))
+    prs = sorted(root_prs.get(root, set()))
+    if not prs:
+        raise LineageHumanGateError(root, "UNKNOWN_LINEAGE:retirement_pr_unresolved")
+    retired_records = _retired_lineage_records(conn, project=project)
+    if _retired_reappeared_in_supersession(
+        root, retired_records=retired_records, superseded_by=superseded_by,
+    ):
+        raise LineageHumanGateError(root, "UNKNOWN_LINEAGE:retired_lineage_superseded")
+    already = _is_retired_root(
+        root, retired_records=retired_records, superseded_by=superseded_by,
+        tainted_roots=tainted_roots, root_prs=root_prs,
+        root_repos=root_repos, root_active=root_active, target_repo=repo,
+    )
+    existing_fields = retired_records[root]["fields"] if already else None
+    return root, repo, prs, existing_fields
+
+
+def prepare_lineage_retirement(conn, *, project, task_id, authority="coordinator",
+                               reason="", pr_closure_lookup=None):
+    """Validate and verify GitHub closed-unmerged PR states OUTSIDE any write lock (#1290)."""
+    if not isinstance(authority, str) or not authority.strip() or authority != authority.strip():
+        raise LineageHumanGateError(task_id, "invalid_retirement_authority")
+    if reason is None:
+        reason = ""
+    if not isinstance(reason, str):
+        raise LineageHumanGateError(task_id, "invalid_retirement_reason")
+    root, repo, prs, existing_fields = _retirement_target(conn, project=project, task_id=task_id)
+    if existing_fields is not None:
+        return root, existing_fields, True
+    lookup = pr_closure_lookup or _lookup_pr_closure_metadata
+    pr_evidence = []
+    for pr_num in prs:
+        try:
+            raw_meta = lookup(repo, pr_num)
+        except Exception as exc:
+            raise LineageHumanGateError(root, f"retirement_pr_state_unverified:{pr_num}") from exc
+        meta = _normalize_pr_closure_metadata(raw_meta)
+        if meta["state"] == "open":
+            raise LineageHumanGateError(root, f"retirement_pr_open:{pr_num}")
+        if meta["state"] == "merged" or meta["merged"] is True:
+            raise LineageHumanGateError(root, f"retirement_pr_merged:{pr_num}")
+        if meta["state"] != "closed" or meta["merged"] is not False or not meta["closed_at"]:
+            raise LineageHumanGateError(root, f"retirement_pr_state_unverified:{pr_num}")
+        pr_evidence.append({
+            "pr_number": pr_num,
+            "closed_at": meta["closed_at"],
+            "merged": False,
+        })
+    fields = {
+        "evidence_version": 1,
+        "project": project,
+        "repo": repo,
+        "root_task_id": root,
+        "pr_number": pr_evidence[-1]["pr_number"],
+        "closed_at": pr_evidence[-1]["closed_at"],
+        "merged": False,
+        "prs": pr_evidence,
+        "authority": authority,
+        **({"reason": reason.strip()} if reason.strip() else {}),
+    }
+    return root, fields, False
+
+
+def record_lineage_retirement(conn, *, project, task_id, root, fields):
+    """Re-verify under ``BEGIN IMMEDIATE`` and append ``lineage_retired`` idempotently (#1290).
+
+    Must never perform network/GitHub calls.
+    """
+    current_root, repo, prs, existing_fields = _retirement_target(
+        conn, project=project, task_id=task_id)
+    if current_root != root:
+        raise LineageHumanGateError(task_id, "UNKNOWN_LINEAGE:retirement_root_changed")
+    if existing_fields is not None:
+        return current_root, existing_fields, False
+    status, parsed_rec = _parse_retirement_event(root, json.dumps(fields), project=project)
+    if status != "ok" or parsed_rec["repo"] != repo or not set(prs) <= set(parsed_rec["prs"]):
+        raise LineageHumanGateError(root, "retirement_pr_set_changed")
+    conn.execute(
+        "INSERT INTO task_exec_events (task_id, event, at, fields) VALUES (?, ?, ?, ?)",
+        (root, LINEAGE_RETIRED_EVENT, time.time(), json.dumps(fields)),
+    )
+    return root, fields, True
+
+
+def retire_closed_lineage(conn, *, project, task_id, authority="coordinator",
+                          reason="", pr_closure_lookup=None):
+    """Verify closed-unmerged PRs outside the lock, then record ``lineage_retired`` (#1290)."""
+    root, fields, already_retired = prepare_lineage_retirement(
+        conn, project=project, task_id=task_id,
+        authority=authority, reason=reason,
+        pr_closure_lookup=pr_closure_lookup,
+    )
+    if already_retired:
+        return {
+            "root_task_id": root,
+            "retired": False,
+            "already_retired": True,
+            **fields,
+        }
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        root, recorded, newly_recorded = record_lineage_retirement(
+            conn, project=project, task_id=task_id, root=root, fields=fields,
+        )
+        if newly_recorded:
+            conn.commit()
+        else:
+            conn.rollback()
+    except BaseException:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    return {
+        "root_task_id": root,
+        "retired": newly_recorded,
+        "already_retired": not newly_recorded,
+        **recorded,
+    }
 
 
 def _has_directed_cycle(nodes, adj):
@@ -1824,6 +2241,9 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
         return pr_states
     resolved_ids = {row['task_id'] for row, _ in resolved}
     resolved_roots = {roots_by_id.get(node) for node in resolved_ids} - {None}
+    retired_records = None
+    root_repos = None
+    root_active = None
     needed = set()
     for row, ctx, *_ in parsed:
         same_target = bool(target[0] and target[1] and target == (
@@ -1846,6 +2266,16 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
                 or _legacy_lineage_end_refusal(conn, row, ctx)
                 or (row['task_type'] in ('review', 'test')
                     and (row['verdict'] == 'request_changes' or row['status'] == 'failed'))):
+            continue
+        if retired_records is None:
+            retired_records = _retired_lineage_records(conn, project=project)
+            if retired_records:
+                root_repos, root_active = _root_repo_and_active_map(parsed, roots_by_id)
+        if retired_records and _is_retired_root(
+            row_root, retired_records=retired_records, superseded_by=superseded_by,
+            tainted_roots=tainted_roots, root_prs=root_prs,
+            root_repos=root_repos, root_active=root_active, target_repo=target[0],
+        ):
             continue
         checks = _landing_checks(
             row_root, row, candidates=candidates,
@@ -1950,8 +2380,11 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
         r['task_type'] == 'review' and r['status'] == 'completed' and r['verdict'] == 'approve'
         for r, *_ in parsed
     )
+    retired_records = None
     landed_index = None
     resolved_roots = None
+    root_repos = None
+    root_active = None
     failed = []
     for row, ctx, *_ in parsed:
         same_target = target[0] and target[1] and target == (
@@ -1966,10 +2399,15 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
                 or _legacy_lineage_end_refusal(conn, row, ctx)
                 or (row['task_type'] in ('review', 'test')
                     and (row['verdict'] == 'request_changes' or row['status'] == 'failed'))):
-            if has_approve and pr_states and not error and not same_pr and not in_bound:
+            if retired_records is None:
+                retired_records = _retired_lineage_records(conn, project=project)
+            can_skip_landed = bool(has_approve and pr_states)
+            can_skip_retired = bool(retired_records)
+            if (can_skip_landed or can_skip_retired) and not error and not same_pr and not in_bound:
                 if landed_index is None:
                     landed_index = _build_landed_index(by_id, parsed, intents=intents)
                     resolved_roots = {landed_index[0].get(node) for node in resolved_ids} - {None}
+                    root_repos, root_active = _root_repo_and_active_map(parsed, landed_index[0])
                 roots_by_id, candidates, superseded_by, tainted_roots, root_prs = landed_index
                 row_root = roots_by_id.get(row['task_id'])
                 row_pr, _ = _checked_row_pr(row, ctx)
@@ -1980,12 +2418,26 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
                 if (not bound_by_pr and not (chain_roots & roots)
                         and row['task_id'] not in resolved_ids
                         and not (chain_roots & resolved_roots)):
-                    checks = _landing_checks(
-                        row_root, row, candidates=candidates,
+                    if can_skip_retired and _retired_reappeared_in_supersession(
+                        row_root, retired_records=retired_records,
+                        superseded_by=superseded_by,
+                    ):
+                        raise LineageHumanGateError(
+                            row['task_id'], 'UNKNOWN_LINEAGE:retired_lineage_superseded')
+                    if can_skip_retired and _is_retired_root(
+                        row_root, retired_records=retired_records,
                         superseded_by=superseded_by, tainted_roots=tainted_roots,
-                        target_repo=target[0])
-                    if _is_landed_with_metadata(checks, pr_states):
+                        root_prs=root_prs, root_repos=root_repos,
+                        root_active=root_active, target_repo=target[0],
+                    ):
                         continue
+                    if can_skip_landed:
+                        checks = _landing_checks(
+                            row_root, row, candidates=candidates,
+                            superseded_by=superseded_by, tainted_roots=tainted_roots,
+                            target_repo=target[0])
+                        if _is_landed_with_metadata(checks, pr_states):
+                            continue
             failed.append(row['task_id'])
     if not failed:
         return context
