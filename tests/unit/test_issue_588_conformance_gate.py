@@ -15,6 +15,7 @@ from click.testing import CliRunner
 
 from agent_crew import cli as cli_module
 from agent_crew.cli import _conformance_gate_allows_merge, crew
+from agent_crew.conformance_gate import ConformancePersistenceFailure
 from agent_crew.protocol import TaskRequest, TaskResult
 from agent_crew.queue import TaskQueue
 
@@ -334,6 +335,30 @@ def test_crew_run_no_tester_does_not_merge_even_with_gate_verdict(
     assert merges == []
     assert q.get_task_context(impl_id)["conformance_gate"]["verdict"] == verdict
     assert len(comments) == (1 if verdict == "REVIEW" else 0)
+
+
+@pytest.mark.parametrize("verdict", ["ALLOW", "BLOCK"])
+def test_missing_task_is_not_a_recorded_verdict(tmp_path, monkeypatch, gate, comments, verdict):
+    monkeypatch.setenv("FAKE_GATE_MODE", verdict)
+    decision = _gate(TaskQueue(str(tmp_path / "tasks.db")), tmp_path)
+    assert isinstance(decision, ConformancePersistenceFailure)
+    assert not decision and not comments
+
+
+def test_crew_run_refuses_unrecorded_review(tmp_path, monkeypatch, gate, comments):
+    monkeypatch.setenv("FAKE_GATE_MODE", "REVIEW")
+    patch = TaskQueue.patch_context
+
+    def fail_receipt(self, task_id, extra):
+        if "conformance_gate" in extra:
+            raise OSError("receipt write failed")
+        return patch(self, task_id, extra)
+
+    monkeypatch.setattr(TaskQueue, "patch_context", fail_receipt)
+    merges, _, _, output = _run_auto_merge(tmp_path, monkeypatch)
+    assert not merges and not comments
+    assert "receipt write failed" in output and "not merging PR #42" in output
+    assert "Conformance gate BLOCK" not in output
 
 
 def test_crew_run_block_does_not_merge(tmp_path, monkeypatch, gate, comments):

@@ -6018,18 +6018,19 @@ class TaskQueue:
         json.dumps(merged, allow_nan=False)
         return merged
 
-    def patch_context(self, task_id: str, extra: dict) -> None:
-        """Merge ``extra`` into the existing context of a pending task."""
+    def patch_context(self, task_id: str, extra: dict) -> bool:
+        """Merge ``extra`` into task context and report whether a row was updated."""
         conn = self._connect()
         try:
             merged = self._merged_context_on(conn, task_id, extra)
             if merged is None:
-                return
-            conn.execute(
+                return False
+            changed = conn.execute(
                 "UPDATE tasks SET context=? WHERE task_id=?",
                 (json.dumps(merged), task_id),
-            )
+            ).rowcount
             conn.commit()
+            return changed == 1
         finally:
             conn.close()
 

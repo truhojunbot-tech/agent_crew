@@ -1922,7 +1922,7 @@ class _MergeBookkeepingError(RuntimeError):
 class _LockRetryingQueue:
     """#1277: a TaskQueue view whose every method retries on SQLite lock.
 
-    Handed to the merge-path helpers (conformance gate, review/test evidence
+    Handed to the merge-path helpers (review/test evidence
     lookups) whose own queue reads and writes would otherwise raise
     ``database is locked`` straight out of ``_auto_merge_pr``.
     """
@@ -8310,7 +8310,8 @@ def create_app(
                 progress["refusal"] = "merge_attempt_cap"
                 return
             return defer()
-        from agent_crew.conformance_gate import (_conformance_gate_allows_merge,
+        from agent_crew.conformance_gate import (ConformancePersistenceFailure,
+                                                 _conformance_gate_allows_merge,
                                                  test_pass_for_head)
 
         progress["stage"] = "lineage"
@@ -8330,13 +8331,17 @@ def create_app(
         progress["stage"] = "conformance_gate"
         implement_ctx = (implement_task.context
                          if isinstance(implement_task.context, dict) else {})
-        if not _conformance_gate_allows_merge(
-                mq, implement_task.task_id, project=_server_identity()["project"],
-                pr_number=int(pr_number),
-                title=implement_task.description.splitlines()[0][:72],
-                task_desc=implement_task.description, issue=implement_ctx.get("issue"),
-                receipt_dir=os.path.join(os.path.dirname(os.path.abspath(db_path)),
-                                         "conformance_receipts"), repo=_merge_repo):
+        decision = _conformance_gate_allows_merge(
+            q(), implement_task.task_id, project=_server_identity()["project"],
+            pr_number=int(pr_number),
+            title=implement_task.description.splitlines()[0][:72],
+            task_desc=implement_task.description, issue=implement_ctx.get("issue"),
+            receipt_dir=os.path.join(os.path.dirname(os.path.abspath(db_path)),
+                                     "conformance_receipts"), repo=_merge_repo)
+        if isinstance(decision, ConformancePersistenceFailure):
+            # The leased crash handler needs the original SQLITE_BUSY/LOCKED.
+            raise decision.error
+        if not decision:
             gate_record = mq.get_task_context(implement_task.task_id).get("conformance_gate", {})
             reason = gate_record.get("error") or f"conformance gate BLOCK on PR #{pr_number}"
             fail(reason)

@@ -13,8 +13,10 @@ an idle ``reroute_stale_provider_bindings`` and the tokenomics shadow sweep.
 
 import json
 import sqlite3
+import subprocess
 import threading
 import time
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -48,14 +50,27 @@ def _lock_n_times(monkeypatch, name, times):
     return calls
 
 
-def _harness(tmp_path, monkeypatch):
+def _harness(tmp_path, monkeypatch, *, verdict="ALLOW", gate_calls=None):
     monkeypatch.setenv(script_tester.RECEIPT_ROLLBACK_ENV, "1")
     monkeypatch.setenv("AGENT_CREW_DISPATCHER", "0")
     monkeypatch.delenv("AGENT_CREW_AUTO_MERGE", raising=False)
     monkeypatch.setattr("agent_crew.server._pipeline_reresolve_pending_rounds_caps",
                         lambda *a, **k: None)
-    monkeypatch.setattr("agent_crew.conformance_gate._conformance_gate_allows_merge",
-                        lambda *a, **k: True)
+    # Run the real gate and receipt writers. Only its external inputs are fake.
+    monkeypatch.setenv("AGENT_CREW_CONFORMANCE_GATE_CMD", "test-gate")
+    real_run = subprocess.run
+
+    def run(cmd, *args, **kwargs):
+        if cmd[:3] == ["gh", "pr", "diff"]:
+            return subprocess.CompletedProcess(cmd, 0, "diff --git a/x.py b/x.py\n", "")
+        if cmd[:2] == ["test-gate", "capability-conformance-check"]:
+            if gate_calls is not None:
+                gate_calls.append(verdict)
+            Path(cmd[cmd.index("--receipt") + 1]).write_text(json.dumps({"verdict": verdict}))
+            return subprocess.CompletedProcess(cmd, 10 if verdict == "BLOCK" else 0, "", "")
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr(github, "pr_head_sha", lambda *a, **k: HEAD)
     monkeypatch.setattr(github, "pr_state", lambda *a, **k: "open")
     monkeypatch.setattr(github, "independent_review_for_head",
@@ -312,6 +327,85 @@ def _short_timeout(monkeypatch):
 
 def _failures(notices):
     return [n for n in notices if n[1] == "merge_bookkeeping_failed"]
+
+
+def _lock_gate_write(queue, monkeypatch, method, attempts, post):
+    """Hold a real second writer until the last busy write, then allow settlement."""
+    _short_timeout(monkeypatch)
+    holder = sqlite3.connect(queue._db_path, check_same_thread=False)
+    write = getattr(TaskQueue, method)
+    failures = []
+
+    def contend(self, task_id, *args):
+        if task_id != "impl-1277" or "conformance_gate" not in args[-1]:
+            return write(self, task_id, *args)
+        if not failures:
+            holder.execute("BEGIN IMMEDIATE")
+        try:
+            return write(self, task_id, *args)
+        except sqlite3.OperationalError as exc:
+            failures.append(str(exc))
+            if len(failures) == attempts:
+                holder.rollback()
+            raise
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(TaskQueue, method, contend)
+            assert post().status_code == 200
+    finally:
+        holder.close()
+    assert failures == [LOCKED] * attempts
+
+
+@pytest.mark.parametrize("verdict,method", [("ALLOW", "patch_context"), ("BLOCK", "mark_needs_human")])
+def test_conformance_write_exhaustion_replays_after_restart(tmp_path, monkeypatch, verdict, method):
+    calls = []
+    queue, post, published, merged, notices = _harness(
+        tmp_path, monkeypatch, verdict=verdict, gate_calls=calls)
+    _lock_gate_write(queue, monkeypatch, method, 3, post)
+    assert not published and not merged.is_set()
+    assert "conformance_gate" not in queue.get_task_context("impl-1277")
+    assert queue.outbox_get("test-1277")["state"] == "pending"
+    assert queue.get_task_context("test-1277")["suppressed_merge"]["head_sha"] == HEAD
+    gate = _gate(queue)
+    assert gate["replay_owed"] and gate["stage"] == "conformance_gate"
+    assert "OperationalError: database is locked" in gate["error"]
+    assert gate["error"] in queue.external_op_get("merge:pr:1277")["last_error"]
+    assert len(_failures(notices)) == 1
+    assert ("impl-1277", "merge_bookkeeping_failed") in queue.retryable_coordinator_notices()
+
+    _restart(queue, sweeps=3)
+    assert calls == [verdict, verdict]
+    assert len(_failures(notices)) == 1
+    assert queue.outbox_get("test-1277")["state"] == "applied"
+    assert "suppressed_merge" not in queue.get_task_context("test-1277")
+    assert not _gate(queue)["replay_owed"]
+    impl = queue.get_task("impl-1277")
+    assert impl.context["conformance_gate"]["verdict"] == verdict
+    if verdict == "ALLOW":
+        assert len(published) == 1 and merged.is_set()
+        assert impl.status == "completed" and impl.summary == "done"
+    else:
+        assert not published and not merged.is_set()
+        assert impl.status == "needs_human" and "conformance gate BLOCK" in impl.summary
+
+
+def test_one_busy_conformance_write_publishes_once(tmp_path, monkeypatch):
+    queue, post, published, merged, notices = _harness(tmp_path, monkeypatch)
+    _lock_gate_write(queue, monkeypatch, "patch_context", 1, post)
+    assert len(published) == 1 and merged.is_set()
+    assert queue.get_task_context("impl-1277")["conformance_gate"]["merge_allowed"]
+    assert not _failures(notices)
+
+
+def test_recorded_conformance_block_parks_without_replay(tmp_path, monkeypatch):
+    queue, post, published, merged, notices = _harness(tmp_path, monkeypatch, verdict="BLOCK")
+    assert post().status_code == 200
+    assert queue.get_task_status("impl-1277") == "needs_human"
+    assert queue.get_task_context("impl-1277")["conformance_gate"]["verdict"] == "BLOCK"
+    assert queue.outbox_get("test-1277")["state"] == "applied"
+    assert not published and not merged.is_set() and not _failures(notices)
 
 
 def test_writer_blocks_even_recovery_then_restart(tmp_path, monkeypatch):
