@@ -793,7 +793,7 @@ def decision_id(*parts):
 BINDING = (REPO, '1081', 'root', 'review3', '333', 'third', '7671297929')
 
 
-def signed_queue(q, tmp_path, *, binding=BINDING, fault=None, competing=False):
+def signed_queue(q, tmp_path, *, binding=BINDING, fault=None, competing=False, principals=()):
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from agent_crew.cea.engine import EngineConfig
@@ -808,6 +808,7 @@ def signed_queue(q, tmp_path, *, binding=BINDING, fault=None, competing=False):
                   authority_kind='technical_self_approval', expires_at=time.time() + 3600,
                   scope=dict(projects=['agent_crew'], capabilities=[cap],
                              project='agent_crew', capability_id=cap))
+    record['principals'] = list(principals)
     # Unrelated ordinary authority keeps J2 satisfied even without a design decision.
     ordinary = dict(decision_id='T0-1234', body_hash='b' * 64)
     doc = dict(generation=7, produced_at=time.time(), tier='T0', decisions=[ordinary, record])

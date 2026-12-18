@@ -8823,6 +8823,11 @@ def create_app(
             # superseded lineage; a client cannot declare its own.
             raise HTTPException(status_code=422,
                                 detail="reserved_context_key:cap_inherited_from")
+        if "admission_head_sha" in ctx:
+            # #1253: admission records the live PR head at enqueue; a client
+            # cannot declare or spoof its own.
+            raise HTTPException(status_code=422,
+                                detail="reserved_context_key:admission_head_sha")
         if "model_escalation" in ctx:
             # #1216: a per-task model is valid only as an RCA's corrective
             # strategy. Refused here for every task type; the lineage gate

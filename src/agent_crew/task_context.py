@@ -13,6 +13,10 @@ TASK_CONTEXT_KEYS = frozenset({
     # #1216: superseding roots and corrective rounds. ``cap_inherited_from`` is
     # server-stamped at admission and refused on the HTTP boundary.
     'cap_inherited_from',
+    # #1253: ``admission_head_sha`` is server-stamped at admission (refused on
+    # the HTTP boundary); ``replaces_task_id`` names the exact void/spent child.
+    'admission_head_sha',
+    'replaces_task_id',
     'failure_rca',
     'model_escalation',
     'supersedes',
