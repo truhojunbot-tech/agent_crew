@@ -5787,12 +5787,19 @@ class TaskQueue:
                 return (task_type == "review" and reviewer_holder and implementer
                         and provider_family(implementer) == provider_family(reviewer_holder))
 
-            if not any(reason is None or not needs_hold(kind, impl)
-                       for _, kind, impl, reason in conn.execute(query, params)):
-                return []
+            for locked in (False, True):
+                if locked:
+                    conn.execute("BEGIN IMMEDIATE")
+                # Release the probe cursor before taking the write lock,
+                # even when any() stops at the first actionable row.
+                with contextlib.closing(conn.execute(query, params)) as rows:
+                    if locked:
+                        candidates = rows.fetchall()
+                    elif not any(reason is None or not needs_hold(kind, impl)
+                                 for _, kind, impl, reason in rows):
+                        return []
             ids = []
-            conn.execute("BEGIN IMMEDIATE")
-            for task_id, kind, implementer, held_reason in conn.execute(query, params).fetchall():
+            for task_id, kind, implementer, held_reason in candidates:
                 if needs_hold(kind, implementer):
                     if held_reason is not None:
                         continue
@@ -7773,11 +7780,12 @@ class TaskQueue:
             if failure or merge.get("gate_task_id"):
                 previous = conn.execute("SELECT status, summary, context FROM tasks WHERE task_id=?",
                                         (target,)).fetchone()
-                ctx = json.loads(previous["context"])
-                gate = ctx.get("merge_test_gate") or {}
+                gate = json.loads(previous["context"]).get("merge_test_gate") or {}
                 ours = (gate.get("test_task_id") == task_id and gate.get("pr_number") == pr
                         and gate.get("head_sha") == head and gate.get("replay_owed"))
                 status, summary = previous["status"], previous["summary"]
+                event = None
+                gate_update = None
                 if failure:
                     # Never overwrite a later receipt, or anything from an
                     # unsuccessful reservation. The caller excludes CI vetoes
@@ -7799,19 +7807,22 @@ class TaskQueue:
                             (ours and gate.get("parked") and status == "needs_human"
                              and summary == gate["error"]))
                         if parked:
-                            status, summary = "needs_human", failure["error"]
-                        ctx["merge_test_gate"] = {
+                            event, summary = "premerge_gate_park", failure["error"]
+                        gate_update = {
                             **failure, "pr_number": pr, "head_sha": head, "test_task_id": task_id,
                             "replay_owed": retry, "parked": bool(parked), "previous_summary": original}
                     self._append_exec_event_on(conn, target, "merge_bookkeeping_failed", time.time(),
                                                test_task_id=task_id, pr_number=pr, head_sha=head,
                                                replay_owed=retry, **failure)
                 elif ours:
-                    gate.update(replay_owed=False, resolved=outcome)
+                    gate_update = {**gate, "replay_owed": False, "resolved": outcome}
                     if gate.get("parked") and status == "needs_human" and summary == gate["error"]:
-                        status, summary = "completed", gate["previous_summary"]
-                conn.execute("UPDATE tasks SET status=?, summary=?, context=? WHERE task_id=?",
-                             (status, summary, json.dumps(ctx), target))
+                        event, summary = "premerge_gate_restore", gate["previous_summary"]
+                if gate_update is not None:
+                    self.patch_context_in_txn(conn, target, {"merge_test_gate": gate_update})
+                if event and not _task_state.transition(conn, target, event, (status,),
+                                                        {"summary": summary}):
+                    raise RuntimeError(f"merge gate transition refused: {event} for {target}")
             if retry:
                 self.patch_context_in_txn(conn, task_id, {"suppressed_merge": merge})
             else:

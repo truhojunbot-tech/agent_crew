@@ -193,7 +193,14 @@ _ROWS = (
          context_written=("<caller extra keys>",),
          # mark_needs_human has no status guard: any terminal row is parked.
          legacy_reopens={(t, "needs_human") for t in TERMINAL_STATUSES},
-         notes="#588: parks an already-completed task after a PRE_MERGE BLOCK"),
+         notes="#588: parks after a PRE_MERGE BLOCK. #1277: finish_test_merge also "
+               "uses this transition for a merge bookkeeping hold."),
+    _row("premerge_gate_restore", {"needs_human"}, {"completed"},
+         ["queue.py:finish_test_merge"], routed=True,
+         preconditions=("replay owns the parked gate for this test, PR and head",
+                        "summary still matches the gate error"),
+         set_columns=("summary",),
+         context_written=("merge_test_gate",)),
     _row("quarantine_legacy_row", STATUSES, {"needs_human"},
          ["queue.py:_migrate_legacy_task_rows"],
          preconditions=("schema migration found an unparseable legacy field",),

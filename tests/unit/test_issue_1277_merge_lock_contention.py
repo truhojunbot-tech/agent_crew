@@ -19,7 +19,7 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
-from agent_crew import github, script_tester
+from agent_crew import github, script_tester, task_state
 from agent_crew.protocol import TaskRequest, TaskResult
 from agent_crew.queue import TaskQueue
 from agent_crew.server import create_app
@@ -433,6 +433,28 @@ def test_repeated_failure_is_bounded_even_before_receipt(tmp_path, monkeypatch, 
     else:
         assert op["attempt"] == 3
     assert not published and not merged.is_set()
+
+
+@pytest.mark.parametrize("recovering", [False, True])
+def test_refused_gate_transition_rolls_back_merge_settlement(tmp_path, monkeypatch, recovering):
+    queue, *_ = _harness(tmp_path, monkeypatch)
+    queue.submit_result("test-1277", TaskResult("test-1277", "completed", "passed"),
+                        merge_owner="live")
+    failure = {"stage": "reserve", "error": LOCKED}
+    if recovering:
+        queue.finish_test_merge("test-1277", "live", outcome="failed", cap=3,
+                                failure=failure, retry=True, implement_id="impl-1277")
+        assert queue.outbox_claim("test-1277", "replay")
+    lease = queue.outbox_get("test-1277")
+    gate = _gate(queue)
+    monkeypatch.setattr(task_state, "transition", lambda *a, **k: False)
+    with pytest.raises(RuntimeError, match="merge gate transition refused"):
+        queue.finish_test_merge("test-1277", lease["lease_owner"], cap=3,
+                                outcome="merged" if recovering else "failed",
+                                failure=None if recovering else failure, implement_id="impl-1277")
+    assert queue.outbox_get("test-1277") == lease
+    assert _gate(queue) == gate
+    assert queue.get_task("impl-1277").status == ("needs_human" if recovering else "completed")
 
 
 @pytest.mark.parametrize("state", ["merged", "open", "closed", "manual"])
