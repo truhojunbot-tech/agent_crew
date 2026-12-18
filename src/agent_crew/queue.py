@@ -40,7 +40,7 @@ from agent_crew.cea.validator import ValidationOutcome as _CeaOutcome
 from agent_crew import pool_signal
 from agent_crew.context_identity import CONTEXT_SCHEMA_VERSION
 from agent_crew.protocol import (
-    GateRequest, TaskRequest, TaskResult, RESULT_BRANCH_CONTEXT_KEY,
+    DefaultPriority, GateRequest, TaskRequest, TaskResult, RESULT_BRANCH_CONTEXT_KEY,
     RESULT_COMMIT_CONTEXT_KEY, normalize_pr_number as _normalize_pr_number,
     validate_review_result,
 )
@@ -3472,6 +3472,36 @@ class TaskQueue:
             if conn.in_transaction:
                 conn.rollback()
 
+    @staticmethod
+    def _enqueue_priority(conn, task: TaskRequest, context: dict) -> int:
+        """Use only the stored same-project parent and root for an unpinned row."""
+        if not isinstance(task.priority, DefaultPriority):
+            return task.priority
+
+        # A retry can retain prev_task_id from the previous pipeline stage.
+        # Its direct parent is the retried task.
+        def parent_id(ctx):
+            return _cea_lineage_parent_from_ctx(ctx) or ctx.get("prev_task_id")
+
+        previous = parent_id(context)
+        parent_priority = None
+        seen = {task.task_id}
+        while isinstance(previous, str) and previous and previous not in seen:
+            seen.add(previous)
+            row = conn.execute(
+                "SELECT priority, context FROM tasks WHERE task_id=? AND project=?",
+                (previous, task.project),
+            ).fetchone()
+            if row is None or type(row["priority"]) is not int or not 1 <= row["priority"] <= 5:
+                break
+            if parent_priority is None:
+                parent_priority = row["priority"]
+            previous = parent_id(TaskQueue._row_context(row))
+            if not previous:
+                return min(parent_priority, row["priority"])
+        # No reachable root: use only a verified local parent, if any.
+        return parent_priority if parent_priority is not None else task.priority
+
     def enqueue_with_receipt(self, task: TaskRequest, receipt: dict, *,
                              context: Optional[dict] = None,
                              _capacity_predecessor: str = "",
@@ -3721,7 +3751,7 @@ class TaskQueue:
                     task.task_type,
                     task.description,
                     task.branch,
-                    task.priority,
+                    self._enqueue_priority(conn, task, context),
                     json.dumps(context),
                     "needs_human" if owner_conflict else "pending",
                     time.time(),
@@ -4031,7 +4061,7 @@ class TaskQueue:
                 successor = TaskRequest(
                     task_id=successor_id, task_type=task.task_type,
                     description=task.description, branch=task.branch,
-                    priority=task.priority, context=successor_context,
+                    priority=DefaultPriority(task.priority), context=successor_context,
                     project=task.project, pr_number=task.pr_number)
                 approved: bool | None = None
                 enqueued = False

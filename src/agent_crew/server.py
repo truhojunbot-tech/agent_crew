@@ -86,7 +86,7 @@ from agent_crew.pipeline import (
 from agent_crew import provenance as _prov
 from agent_crew.process_cleanup import kill_session
 from agent_crew.protocol import (
-    GateRequest, TaskRequest, TaskResult, RESULT_BRANCH_CONTEXT_KEY,
+    DefaultPriority, GateRequest, TaskRequest, TaskResult, RESULT_BRANCH_CONTEXT_KEY,
     RESULT_COMMIT_CONTEXT_KEY, normalize_pr_number,
 )
 from agent_crew.queue import (AdmissionRefused, CompletedReviewRejected, DuplicateReviewError,
@@ -7977,7 +7977,7 @@ def create_app(
         try:
             q().enqueue(TaskRequest(
                 task_id=rebase_id, task_type="implement", description=description,
-                branch=branch, priority=3, context=context, project=parent.project),
+                branch=branch, context=context, project=parent.project),
                 ingress="cascade.fix",
                 _successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE)
         except TaskAlreadyExistsError:
@@ -8034,7 +8034,7 @@ def create_app(
         successor = TaskRequest(
             task_id=f"retry-{root}-a{cap['count']}",
             task_type=original.task_type, description=original.description,
-            branch=original.branch, priority=original.priority, context=ctx,
+            branch=original.branch, priority=DefaultPriority(original.priority), context=ctx,
             project=(str(getattr(original, "project", "") or "").strip()
                      or _successor_project_for(task_id, ctx)),
         )
@@ -8193,7 +8193,7 @@ def create_app(
                 task_type=task_type,  # type: ignore
                 description=original_task.description,
                 branch=original_task.branch,
-                priority=original_task.priority + 1,  # Bump priority for retries
+                priority=DefaultPriority.for_retry(original_task.priority),
                 context=retry_context,
                 # s4j: a retry is the same work, so the same project. The row is
                 # right here — `original_task` — so prefer it over the lookup.
