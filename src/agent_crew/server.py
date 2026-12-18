@@ -97,7 +97,7 @@ from agent_crew.queue import (AdmissionRefused, CompletedReviewRejected, Duplica
                               TaskAlreadyExistsError,
                               is_sqlite_locked_error,
                               retry_on_sqlite_lock,
-                              TaskQueue, WorkIntentTargetConflict, QUEUE_SCHEMA_VERSION,
+                              PoolRoute, TaskQueue, WorkIntentTargetConflict, QUEUE_SCHEMA_VERSION,
                               _CEA_SYSTEM_SUCCESSOR_PROVENANCE,
                               validate_http_root_risk, validate_local_inputs,
                               claim_lease_seconds,
@@ -3700,6 +3700,7 @@ def create_app(
             db_path=db_path, project=project, logger=logger)
         state["cea_wiring"] = _cea_wiring
         state["queue"] = TaskQueue(db_path, cea_providers=_cea_wiring.providers)
+        state["queue"].pool_route = _pool_route
         if coordinator_notice_sink() == "none":
             logger.error("coordinator notice sink is none; stalled lineages cannot notify a coordinator")
         for task_id, field in state["queue"].quarantined_task_fields():
@@ -4053,18 +4054,22 @@ def create_app(
             logger.exception("pool grant lookup failed for %s; no grant", task.task_id)
             return None
 
-    def _park_for_pool(task: TaskRequest, signal: dict) -> bool:
+    def _park_for_pool(task: TaskRequest, signal: dict) -> Optional[str]:
+        """Return the park outcome after any immediate reroute."""
         code = signal.get("code") or (
             _pool_signal.UNKNOWN_REASON if signal["rule"] == _pool_signal.UNKNOWN else "POOL_HOLD")
         if not q().park_pool_hold(task.task_id, reason=signal["reason"],
                                   rule=signal["rule"], code=code,
                                   pool=signal.get("pool") or _pool_signal.CLAUDE_POOL):
-            return False
+            return None
+        status = q().get_task_status(task.task_id)
+        if status != _pool_signal.WAITING_POOL_STATUS:
+            return status if status == "pending" else None
         logger.info("pool signal %s: parked %s as %s — %s", signal["rule"], task.task_id,
                     _pool_signal.WAITING_POOL_STATUS, signal["reason"])
         _coordinator_notice(task.task_id, "pool_hold_parked",
                             f"reason={signal['reason']}")
-        return True
+        return status
 
     _pool_state_dir = os.path.dirname(db_path)
 
@@ -4084,6 +4089,75 @@ def create_app(
             signal = _pool_signal.read_pool_signal(state_dir=_pool_state_dir, pool=pool)
         signal.setdefault("pool", pool)
         return signal
+
+    def _pool_route(task: TaskRequest, source: str) -> Optional[PoolRoute]:
+        """Choose an admitted local override and preserve independent review (#1301)."""
+        project = _server_identity()["project"]
+        _refresh_role_map()
+        if (_ROLE_MAP_REFUSAL or _pool_signal.is_exempt_project(project)
+                or _pool_of(task) != source):
+            return None
+        held = _read_pool_signal(source, task=task)
+        if (held["rule"] != _pool_signal.HOLD or held.get("invalid")
+                or _pool_grant_for(task, source, held)):
+            return None
+
+        # A legacy ungated Codex or last-valid Claude signal isn't an
+        # admissions_effective decision. Gemini has its own model window.
+        readings = {source: held}
+        opened, granted = set(), set()
+        for pool in (*_pool_signal.POOLS, _pool_signal.GEMINI_POOL):
+            if pool == source:
+                continue
+            signal = readings[pool] = _read_pool_signal(pool, task=task)
+            if signal["rule"] == _pool_signal.OPEN:
+                if signal.get("effective") or pool == _pool_signal.GEMINI_POOL:
+                    opened.add(pool)
+            elif grant := _pool_grant_for(task, pool, signal):
+                # Only the existing spawn gate spends this task's grant.
+                signal["grant_id"] = grant["grant_id"]
+                granted.add(pool)
+        admitted = opened | granted
+        if not admitted:
+            return None
+
+        prior = set()
+        ancestors = _ancestor_tasks_by_id(q(), task)
+        root = task.context.get("lineage_root_task_id")
+        if isinstance(root, str) and root and root not in ancestors:
+            if root_task := q().get_eligible_task(root):
+                ancestors[root] = root_task
+        for parent in ancestors.values():
+            if parent.task_id == task.task_id or parent.task_type not in _pool_signal.GATED_TASK_TYPES:
+                continue
+            attribution = q().get_attribution(parent.task_id) or {}
+            prior.add(provider_family(attribution.get("agent") or parent.context.get("agent_override")
+                                      or parent.context.get("implementer_agent")))
+        holder = _DISPATCH_ROLE_TO_AGENT.get("reviewer")
+        current = task.context.get("reviewer_agent")
+        reviewers = _independent_review_providers()
+        # Use a checkout the dispatcher can actually claim. Role-bound
+        # backends and ChatGPT are never implementation fallback targets.
+        candidates = dict.fromkeys((*_DISPATCH_ROLE_TO_AGENT.values(),
+                                    *_DISPATCH_DISCUSS_WORKTREES, *worktree_map))
+        for agent in candidates:
+            family = provider_family(agent)
+            if (family not in admitted or agent in ROLE_BOUND_PROVIDERS
+                    or role_policy_refusal("implementer", agent, project)
+                    or gemini_athena_only_refusal(project, agent, task_type=task.task_type)
+                    or not (_DISPATCH_DISCUSS_WORKTREES.get(agent) or _agent_worktree(
+                        worktree_map, agent, "implementer", role_to_agent=_DISPATCH_ROLE_TO_AGENT))):
+                continue
+            # Keep an existing independent choice. A new review needs its
+            # own open pool, never a grant bound to the implementation.
+            reviewer = next((r for r in (current, holder, *reviewers)
+                             if r in reviewers and provider_family(r) not in prior | {family}
+                             and (r not in ROLE_BOUND_PROVIDERS or r == holder)
+                             and (r == current or provider_family(r) in opened)), None)
+            if reviewer:
+                return PoolRoute(agent, reviewer, {
+                    p: {k: v for k, v in s.items() if k != "path"} for p, s in readings.items()})
+        return None
 
     def _pool_gate_dispatch(task: TaskRequest, *, spawn: bool = True) -> bool:
         """Last check on a claimed row before a gated spawn. True = parked.
@@ -4122,7 +4196,8 @@ def create_app(
         exactly once (the status predicate is the claim). A parked row that
         no longer maps to a gated pool follows the Claude pool, as before
         the per-pool round. The resumed row then meets the normal admission
-        and STOP checks at dispatch."""
+        and STOP checks at dispatch. A successful pre-claim reroute counts
+        as resumed, including on the tick which parked the original binding."""
         signals = {pool: _read_pool_signal(pool)
                    for pool in (*_pool_signal.POOLS, _pool_signal.GEMINI_POOL)}
         out: dict = {"rule": signals[_pool_signal.CLAUDE_POOL]["rule"],
@@ -4135,9 +4210,13 @@ def create_app(
             signal = (_read_pool_signal(pool, task=task)
                       if pool == _pool_signal.GEMINI_POOL else signals[pool])
             if (signal["rule"] != _pool_signal.OPEN
-                    and _pool_grant_for(task, pool, signal) is None
-                    and _park_for_pool(task, signal)):
-                out["parked"].append(task.task_id)
+                    and _pool_grant_for(task, pool, signal) is None):
+                status = _park_for_pool(task, signal)
+                if status == _pool_signal.WAITING_POOL_STATUS:
+                    out["parked"].append(task.task_id)
+                elif status == "pending":
+                    out["resumed"].append(task.task_id)
+        just_parked = set(out["parked"])
         cap_parked = {t.task_id for t in q().waiting_pool_rows_by_park_code(
             _pool_signal.REVIEW_OPEN_CAP_REASON)}
         # An explicit dispatch target can differ from the stored binding.
@@ -4156,6 +4235,11 @@ def create_app(
                 # dispatcher spends the use at the spawn.
                 grant = _pool_grant_for(task, pool, signal)
                 if grant is None:
+                    if (signal["rule"] == _pool_signal.HOLD
+                            and task.task_id not in just_parked
+                            and q().reroute_stale_provider_bindings(
+                                pool, (), parked_task_id=task.task_id)):
+                        out["resumed"].append(task.task_id)
                     continue
                 reason = (f"pool grant {grant['grant_id']} "
                           f"authority={grant['authority_ref']}")[:300]
