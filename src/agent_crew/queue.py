@@ -5510,8 +5510,13 @@ class TaskQueue:
             logger.warning("cea: claim refused for %s — %s", task_id, gate.reason)
             return False, gate
         at = time.time() if now is None else now
+        # #1311: record_dispatch advances the attempt only after claim. Invalidate
+        # the previous child's pending or bound target as we enter in_progress
+        # so its recovery and timeout checks cannot match in that window.
         conn.execute(
             "UPDATE tasks SET status = 'in_progress', last_activity_at = ?, "
+            "dispatch_target = CASE WHEN dispatch_target GLOB 'pid:*' "
+            "OR dispatch_target GLOB '*:pending' THEN NULL ELSE dispatch_target END, "
             "claim_source = ? WHERE task_id = ?",
             (at, claimed_via, task_id),
         )

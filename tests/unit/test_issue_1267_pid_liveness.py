@@ -41,7 +41,7 @@ from fastapi.testclient import TestClient
 
 import agent_crew.server as server_module
 from agent_crew.protocol import TaskRequest
-from agent_crew.queue import TaskQueue
+from agent_crew.queue import DispatchChanged, TaskQueue
 from agent_crew.server import (
     _DispatchSlot,
     _capture_pid_identity,
@@ -1626,6 +1626,99 @@ def test_timeout_reassignment_before_terminal_write(tmp_db, monkeypatch, attempt
     assert _binding(tmp_db, tid) == binding
     assert app.state.active_dispatch_processes[tid] is slot
     assert not slot.cancel_requested
+
+
+@pytest.mark.parametrize("redispatched", [False, True], ids=["before-dispatch", "after-dispatch"])
+@pytest.mark.parametrize("operation,target", [
+    ("recovery", "pid:123"),
+    ("timeout", "pid:123"),
+    ("timeout", "codex:pending"),
+])
+def test_stale_pid_observation_after_reclaim(
+    tmp_db, tmp_path, monkeypatch, operation, target, redispatched,
+):
+    """#1311: resume a watchdog tick that read attempt 1 before a real requeue."""
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "0")
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    tid = "reclaim-race"
+    queue = TaskQueue(tmp_db)
+    queue.enqueue(TaskRequest(task_id=tid, task_type="implement", description="work", branch="main"))
+    assert queue.dequeue(role="implementer", claim_source="dispatcher").task_id == tid
+
+    def dispatch():
+        queue.record_dispatch(tid, channel="codex_exec", agent="codex", target="codex:pending",
+                              lease_owner="codex:pending", lease_seconds=3600)
+
+    dispatch()
+    if target == "pid:123":
+        assert queue.bind_dispatch_target(
+            tid, expected_attempt=1, expected_pending="codex:pending",
+            target=target, lease_owner="codex:pid:123",
+            pid_identity={"pid": 123, "state": "unreadable"},
+        ) == 1
+    snapshot = queue.list_in_progress_with_activity()
+    row, = snapshot
+    assert (row["dispatch_attempt"], row["dispatch_target"]) == (1, target)
+
+    queue.requeue(tid)
+    assert queue.dequeue(role="implementer", claim_source="dispatcher").task_id == tid
+    if redispatched:
+        dispatch()
+        assert queue.bind_dispatch_target(
+            tid, expected_attempt=2, expected_pending="codex:pending",
+            target="pid:456", lease_owner="codex:pid:456", pid_identity=_verified_identity(456),
+        ) == 2
+    before = _binding(tmp_db, tid)
+    assert before[:2] == ("in_progress", 2 if redispatched else 1)
+    assert queue.outbox_get(tid) is None
+
+    monkeypatch.setattr(TaskQueue, "list_in_progress_with_activity", lambda self: snapshot)
+    refused = []
+    if operation == "recovery":
+        _write_fake_stat(tmp_path / "proc", 123)
+        monkeypatch.setattr(server_module, "_PROC_ROOT", str(tmp_path / "proc"))
+        recover = TaskQueue.update_pid_identity_if_active
+
+        def observe_recovery(self, task_id, **kwargs):
+            accepted = recover(self, task_id, **kwargs)
+            refused.append(accepted is False)
+            return accepted
+
+        monkeypatch.setattr(TaskQueue, "update_pid_identity_if_active", observe_recovery)
+    else:
+        submit = TaskQueue.submit_result
+
+        def observe_timeout(self, task_id, result, **kwargs):
+            try:
+                return submit(self, task_id, result, **kwargs)
+            except DispatchChanged:
+                refused.append(result.status == "timed_out")
+                raise
+
+        monkeypatch.setattr(TaskQueue, "submit_result", observe_timeout)
+
+    signals = []
+
+    def unexpected_signal(pid, sig):
+        signals.append((pid, sig))
+        raise ProcessLookupError
+
+    monkeypatch.setattr(os, "killpg", unexpected_signal)
+    app = create_app(tmp_db, pane_map={}, timeout_seconds=900, watchdog_disabled=True,
+                     anomaly_disabled=True, coordinator_notify_fn=lambda _: True,
+                     pid_liveness_fn=None if operation == "recovery" else lambda *a, **k: "dead")
+    # Retain the old handle so recovery can run and a stale timeout could signal it.
+    slot = _DispatchSlot(tid, attempt=1)
+    slot.proc = SimpleNamespace(pid=123, returncode=None)
+    app.state.active_dispatch_processes[tid] = slot
+    with TestClient(app):
+        actions = app.state.watchdog_tick(now=row["dispatched_at"] + 922)
+    assert refused == [True]
+    assert actions["timed_out"] == []
+    assert _binding(tmp_db, tid) == before
+    assert queue.outbox_get(tid) is None
+    assert not slot.cancel_requested
+    assert signals == []
 
 
 def test_dispatcher_spawn_captures_and_binds_pid_identity(spawn_case, tmp_db, monkeypatch):
