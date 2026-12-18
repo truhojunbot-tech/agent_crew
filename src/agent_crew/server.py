@@ -1324,7 +1324,14 @@ _WIP_STASH_EXCLUDES = (
 )
 
 
-def _stash_dirty_worktree(worktree_path: str, task_id: str) -> Optional[str]:
+def _wip_ref(task_id: str, token: str) -> str:
+    # One immutable recovery ref per save, including retries of the same task.
+    key = hashlib.sha256(task_id.encode()).hexdigest()
+    return f"refs/agent-crew/wip/{key}-{token}"
+
+
+def _stash_dirty_worktree(worktree_path: str, task_id: str,
+                          token: str = "") -> Optional[str]:
     """#482: save uncommitted provider work before a destructive reset.
 
     A failed task (e.g. codex hitting its usage limit right before `git
@@ -1347,22 +1354,34 @@ def _stash_dirty_worktree(worktree_path: str, task_id: str) -> Optional[str]:
             return None
         if not status.stdout.strip():
             return ""
-        before = subprocess.run(
-            ["git", "-C", worktree_path, "rev-parse", "-q", "--verify", "refs/stash"],
-            capture_output=True, text=True, timeout=15,
-        ).stdout.strip()
+        head = _object_id_or_empty(_worktree_head(worktree_path))
+        if not head:
+            return None
+        token = token or uuid.uuid4().hex
+        message = f"agent_crew wip {task_id} {token}"
         push = subprocess.run(
-            ["git", "-C", worktree_path, "stash", "push", "-u",
-             "-m", f"agent_crew wip {task_id}", *pathspec],
+            ["git", "-C", worktree_path, "stash", "push", "-u", "-m", message, *pathspec],
             capture_output=True, text=True, timeout=30,
         )
-        after = subprocess.run(
-            ["git", "-C", worktree_path, "rev-parse", "-q", "--verify", "refs/stash"],
-            capture_output=True, text=True, timeout=15,
-        ).stdout.strip()
+        # refs/stash is shared by *all* linked worktrees. Even comparing
+        # parents is insufficient when two workers started at the same HEAD.
+        entries = _git_out(worktree_path, "stash", "list", "--format=%H%x09%P%x09%s",
+                           f"--grep={token}")
+        matches = [line.split("\t", 2) for line in (entries or "").splitlines()
+                   if line.endswith(": " + message)]
+        if len(matches) != 1:
+            logger.error("ambiguous stash for task=%s token=%s", task_id, token)
+            return None
+        after, parents, _ = matches[0]
+        if (not _object_id_or_empty(after) or parents.split()[:1] != [head]
+                or _worktree_head(worktree_path) != head
+                or _git_out(worktree_path, "update-ref", "--no-deref",
+                            _wip_ref(task_id, token), after, "") is None):
+            logger.error("cannot verify and pin stash for task=%s token=%s", task_id, token)
+            return None
         ignored_warning_only = ("ignored" in (push.stderr or "").lower()
                                 and not re.search(r"(?im)^\s*(?:fatal|error):", push.stderr or ""))
-        if not after or after == before or (push.returncode != 0 and not ignored_warning_only):
+        if push.returncode != 0 and not ignored_warning_only:
             logger.warning("stash of dirty worktree %s for task=%s failed: %s",
                            worktree_path, task_id, push.stderr.strip())
             return None
@@ -1379,14 +1398,14 @@ def _stash_dirty_worktree(worktree_path: str, task_id: str) -> Optional[str]:
                     logger.warning("could not clear stashed worktree %s for task=%s: %s",
                                    worktree_path, task_id, cleanup.stderr.strip())
                     return None
-            remaining = subprocess.run(
-                ["git", "-C", worktree_path, "status", "--porcelain", *pathspec],
-                capture_output=True, text=True, timeout=30,
-            )
-            if remaining.returncode != 0 or remaining.stdout.strip():
-                logger.warning("stashed worktree %s remains dirty for task=%s",
-                               worktree_path, task_id)
-                return None
+        remaining = subprocess.run(
+            ["git", "-C", worktree_path, "status", "--porcelain", *pathspec],
+            capture_output=True, text=True, timeout=30,
+        )
+        if remaining.returncode != 0 or remaining.stdout.strip():
+            logger.warning("stashed worktree %s remains dirty for task=%s",
+                           worktree_path, task_id)
+            return None
         logger.warning("preserved uncommitted work of task=%s in %s as stash %s",
                        task_id, worktree_path, after)
         return after
@@ -1398,30 +1417,32 @@ def _stash_dirty_worktree(worktree_path: str, task_id: str) -> Optional[str]:
 
 def _preserve_task_wip(worktree_path: str, task: TaskRequest) -> dict | None:
     """Save the current attempt's WIP. None forbids cleanup, {} means no change."""
-    stash = _stash_dirty_worktree(worktree_path, task.task_id)
+    pending = (task.error_info or {}).get("wip_save_pending")
+    token = pending or uuid.uuid4().hex
+    stash = _stash_dirty_worktree(worktree_path, task.task_id, token)
     if stash is None:
         return None
-    head = None
-    if not stash:
+    if stash:
+        head = (_git_out(worktree_path, "rev-parse", "--verify", f"{stash}^1") or "").strip()
+        if not head or head != _worktree_head(worktree_path):
+            return None
+    else:
         base = _object_id_or_empty((task.context or {}).get("worktree_base_sha"))
-        if task.task_type not in ("implement", "fix") or not base:
+        if task.task_type not in ("implement", "fix") or not (base or pending):
             return {}
         head = _object_id_or_empty(_worktree_head(worktree_path))
         if not head:
             logger.error("cannot read park-time HEAD for task=%s", task.task_id)
             return None
-        if head == base.lower():
+        if head == base.lower() and not pending:
             return {}
-        # #1299: a clean detached commit has no stash parent to keep it
-        # reachable after this slot is reused. Use a private, ref-safe name.
-        key = hashlib.sha256(task.task_id.encode()).hexdigest()
-        ref = f"refs/agent-crew/wip/{key}"
-        if _git_out(worktree_path, "update-ref", "--no-deref", ref, head) is None:
+        # A clean detached commit has no stash parent to keep it reachable.
+        ref = _wip_ref(task.task_id, token)
+        if _git_out(worktree_path, "update-ref", "--no-deref", ref, head, "") is None:
             logger.error("cannot anchor HEAD %s for task=%s", head, task.task_id)
             return None
-    # Replace a prior attempt's marker even if it parked at the same HEAD.
     return {"wip_stash": stash or None, "wip_head": head, "wip_restored": None,
-            "wip_worktree": worktree_path}
+            "wip_token": token, "wip_worktree": worktree_path}
 
 
 class WipRestoreConflict(RuntimeError):
@@ -1436,11 +1457,13 @@ def _restore_task_wip(queue: TaskQueue, task: TaskRequest, worktree_path: str) -
     current = queue.get_task(task.task_id) or task
     info = current.error_info if isinstance(current.error_info, dict) else {}
     saved = info
+    owner = task.task_id
     context = current.context if isinstance(current.context, dict) else {}
     source_id = context.get("retry_of")
     if (not (info.get("wip_stash") or info.get("wip_head"))
             and isinstance(source_id, str) and source_id != task.task_id):
         source = queue.get_task(source_id)
+        owner = source_id
         saved = source.error_info if source and isinstance(source.error_info, dict) else {}
     stash = saved.get("wip_stash")
     sha = stash or saved.get("wip_head")
@@ -1463,6 +1486,12 @@ def _restore_task_wip(queue: TaskQueue, task: TaskRequest, worktree_path: str) -
         # even if none was pushed. Never substitute a remote or the artifact base.
         revision = f"{sha}^1" if stash else sha
         parked = git("rev-parse", "--verify", f"{revision}^{{commit}}")
+        token = saved.get("wip_token")
+        if token is not None:
+            if (not re.fullmatch(r"[0-9a-f]{32}", token)
+                    or git("rev-parse", "--verify", _wip_ref(owner, token)) != sha
+                    or saved.get("wip_head") != parked):
+                raise ValueError("parked WIP does not match its recovery ref or HEAD")
         if task.task_type in ("implement", "fix"):
             if not _stash_before_checkout(worktree_path, task.task_id, "implementer"):
                 raise RuntimeError("cannot prepare worktree for WIP restore")
@@ -3688,24 +3717,19 @@ def create_app(
     #: G_DT: tmux pushes refused because the pane runs no agent, by verdict.
     delivery_guard_refusals: dict[str, int] = {}
 
-    def _orphan_worktree(task: TaskRequest, role: str) -> str | None:
-        """Use the dispatched slot even when the task did not declare its role."""
-        if not worktree_map:
+    def _orphan_worktree(task: TaskRequest) -> str | None:
+        """A role identifies a provider, never a lease on its checkout."""
+        slot = state["queue"].orphan_worktree(task.task_id)
+        if not slot or os.path.realpath(slot) in state["queue"].held_wip_worktrees():
             return None
-        if task.task_type == "implement":
-            attr = state["queue"].get_attribution(task.task_id) or {}
-            slot = attr.get("worktree_path")
-            if slot and attr.get("status") == "in_progress":
-                # Only clean a configured worktree or a verified #875 slot.
-                if slot in worktree_map.values():
-                    return slot
-                for base in worktree_map.values():
-                    if (base and re.fullmatch(re.escape(base.rstrip(os.sep)) + r"-[0-9]+", slot)
-                            and _is_linked_worktree_of(base, slot)):
-                        return slot
-                logger.warning("unrecognized orphan worktree %s for %s", slot, task.task_id)
-                return None
-        return worktree_map.get(role)
+        if slot in worktree_map.values():
+            return slot
+        for base in worktree_map.values():
+            if (base and re.fullmatch(re.escape(base.rstrip(os.sep)) + r"-[0-9]+", slot)
+                    and _is_linked_worktree_of(base, slot)):
+                return slot
+        logger.warning("unrecognized orphan worktree %s for %s", slot, task.task_id)
+        return None
 
     def _requeue_orphans() -> None:
         """On startup, reset this dispatcher's in-progress claims to pending.
@@ -3723,7 +3747,7 @@ def create_app(
         logger.info(f"dispatcher: re-queuing {len(orphans)} orphaned in_progress task(s)")
         for task in orphans:
             role = task.context.get("role", "")
-            wt = _orphan_worktree(task, role)
+            wt = _orphan_worktree(task)
             if wt and os.path.isdir(wt):
                 # #482/#1299: preserve the attempt before the slot is reused.
                 _wip = _preserve_task_wip(wt, task)
@@ -5488,6 +5512,9 @@ def create_app(
             agent = dispatch_agent
         if dispatch_worktree:
             wt = dispatch_worktree
+        if wt and os.path.realpath(wt) in q().held_wip_worktrees():
+            await _recover_unspawned_dispatch(task.task_id, "wip_save_pending")
+            return
         if _refuse_gemini_outside_athena(task, agent):
             return
         if _refuse_role_policy(task, agent):
@@ -7015,7 +7042,10 @@ def create_app(
                 log_path, since_offset=_task_log_start_offset, agent=agent,
                 failed_at=_provider_failed_at)
             _failure_kind = failure_kind(_provider_failure)
-            if _provider_failure:
+            # The quota park writes the hold and save token together. Do not
+            # let a redundant diagnostic annotation fail the task before it.
+            if _provider_failure and not (
+                    agent == "codex" and _failure_kind == FailureKind.PROVIDER_LIMIT.value):
                 await _retry_locked_dispatch_write(
                     q().annotate_error_info, task.task_id, _provider_failure)
             # #202: best-effort provider_session_id capture + compaction
@@ -7152,8 +7182,9 @@ def create_app(
                 _retry_after = _provider_failure.get("retry_after")
                 reset_at = (failed_at + _retry_after
                             if isinstance(_retry_after, (int, float)) else None)
-                if q().park_codex_quota(
-                    task.task_id, failed_at=failed_at, reset_at=reset_at,
+                if await _retry_locked_dispatch_write(
+                    q().park_codex_quota, task.task_id, worktree_path=wt,
+                    failed_at=failed_at, reset_at=reset_at,
                     account_fingerprint=cache.get("account_fingerprint")):
                     logger.warning("dispatcher: codex quota exhausted task=%s reset_at=%s; held",
                                    task.task_id, reset_at)
@@ -7264,7 +7295,10 @@ def create_app(
             # before reusing a slot. Completed tasks are reset as before.
             _reset_safe = False
             try:
-                if wt and q().get_task_status(task.task_id) != "completed":
+                current = q().get_task(task.task_id, compact=True)
+                if wt and current and current.status != "completed":
+                    task.error_info = current.error_info
+                    save_token = (current.error_info or {}).get("wip_save_pending")
                     _wip = await asyncio.to_thread(_preserve_task_wip, wt, task)
                     if _wip is None:
                         logger.error("dispatcher: stash failed for %s task=%s in %s; "
@@ -7272,13 +7306,14 @@ def create_app(
                                      task.task_id, wt)
                         await _retry_locked_dispatch_write(
                             q().annotate_error_info, task.task_id, {
-                                "wip_stash_error": "manual_recovery_required", "wip_worktree": wt})
+                                "wip_stash_error": "manual_recovery_required", "wip_worktree": wt},
+                            wip_save_token=save_token)
                     else:
-                        if _wip:
+                        if _wip or save_token:
                             await _retry_locked_dispatch_write(
-                                q().annotate_error_info, task.task_id, _wip)
+                                q().annotate_error_info, task.task_id, _wip, wip_save_token=save_token)
                         _reset_safe = True
-                else:
+                elif current and current.status == "completed":
                     _reset_safe = True
             except Exception:
                 logger.exception(f"dispatcher: wip stash failed for {role} task={task.task_id}")
@@ -7311,8 +7346,9 @@ def create_app(
                         or os.path.basename(os.path.dirname(db_path))
                         or "project"
                     )
+                    held_slots = q().held_wip_worktrees()
                     for _r, _wt in worktree_map.items():
-                        if not _wt:
+                        if not _wt or os.path.realpath(_wt) in held_slots:
                             continue
                         _agent = _DISPATCH_ROLE_TO_AGENT.get(_r, "")
                         await asyncio.to_thread(
@@ -7499,16 +7535,28 @@ def create_app(
                             active_workers.discard(slot)
 
                     _slot_counts = _agent_slot_counts()
+                    held_slots = q().held_wip_worktrees()
+
+                    def slot_busy(path: str) -> bool:
+                        return path in active_worktrees or os.path.realpath(path) in held_slots
+
                     for worker in _workers:
                         # #875: a worker is skipped only when every one of its
                         # slots is held. Default (no env) is one slot: unchanged.
                         _worker_slots = _slot_counts.get(worker, 1)
+                        # Avoid repeatedly claiming and requeuing a probe when
+                        # the worker has no checkout available for it.
+                        primary = _agent_worktree(
+                            worktree_map, worker, role_to_agent=_DISPATCH_ROLE_TO_AGENT)
                         if all(_agent_slot_key(worker, _k) in active_workers
+                               or (primary and os.path.realpath(
+                                   _agent_slot_worktree(primary, _k)) in held_slots)
                                for _k in range(1, _worker_slots + 1)):
                             continue
                         # Slot 1 busy ⇒ only implement/review/fix may take an
                         # extra slot; do not claim a test task just to requeue it.
-                        _primary_busy = worker in active_workers
+                        _primary_busy = (worker in active_workers
+                                         or (primary and os.path.realpath(primary) in held_slots))
                         _worker_roles = _AGENT_TO_ROLES.get(worker, [])
                         _cloud_local_fallback = False
                         if (worker == _claude_cloud.CLOUD_PROVIDER_NAME and
@@ -7629,7 +7677,7 @@ def create_app(
                         _slot_wt: Optional[str] = None
                         _base_wt = _target_wt
                         if ((_slot in active_workers or
-                                (_target_wt and _target_wt in active_worktrees)) and
+                                (_target_wt and slot_busy(_target_wt))) and
                                 _target_wt and _dispatch_agent is None and
                                 task.task_type in ("implement", "review", "fix") and
                                 _slot not in (_script_tester.SCRIPT_TESTER,
@@ -7640,7 +7688,7 @@ def create_app(
                             for _k in range(2, _slot_counts.get(_slot, 1) + 1):
                                 _k_key = _agent_slot_key(_slot, _k)
                                 _k_wt = _agent_slot_worktree(_target_wt, _k)
-                                if _k_key not in active_workers and _k_wt not in active_worktrees:
+                                if _k_key not in active_workers and not slot_busy(_k_wt):
                                     _slot, _target_wt, _slot_wt = _k_key, _k_wt, _k_wt
                                     break
                         if _slot in active_workers:
@@ -7651,7 +7699,7 @@ def create_app(
                             )
                             await _retry_locked_dispatch_write(q().requeue, task.task_id)
                             continue
-                        if _target_wt and _target_wt in active_worktrees:
+                        if _target_wt and slot_busy(_target_wt):
                             # 같은 worktree 에 두 writer 를 붙이지 않는다.
                             logger.info(
                                 f"dispatcher: deferring task={task.task_id} role={role} "
@@ -7738,7 +7786,7 @@ def create_app(
                             )
                             await _retry_locked_dispatch_write(q().requeue, task.task_id)
                             continue
-                        if _target_wt and _target_wt in active_worktrees:
+                        if _target_wt and slot_busy(_target_wt):
                             logger.info(
                                 f"dispatcher: deferring discuss task={task.task_id} agent={agent} "
                                 f"— worktree lease {_target_wt} is held"

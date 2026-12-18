@@ -377,11 +377,16 @@ def test_binding_retry_reopens_blocked_intent_to_bound(tmp_path):
     assert rebound["blocker"] is None
 
 
-def test_sibling_result_does_not_terminalize_a_parked_wip_restore(tmp_path):
+@pytest.mark.parametrize("saving", [False, True])
+def test_sibling_result_does_not_terminalize_a_parked_wip_restore(tmp_path, saving):
     queue = TaskQueue(str(tmp_path / "tasks.db"))
     queue.admit_work_intent(_intent(task=_task()))
     assert queue.dequeue(role="implementer").task_id == "impl-793"
-    assert queue.park_wip_restore("impl-793", "a" * 40, "missing parent")
+    if saving:
+        assert queue.park_codex_quota("impl-793", failed_at=1, reset_at=2,
+                                      account_fingerprint=None, worktree_path=str(tmp_path))
+    else:
+        assert queue.park_wip_restore("impl-793", "a" * 40, "missing parent")
     queue.enqueue(TaskRequest(**_lineage_task("review-1", "review", "impl-793")),
                   ingress="http.tasks")
     _complete(queue, "review-1", verdict="approve")

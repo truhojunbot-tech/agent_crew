@@ -12,6 +12,7 @@ so a mocked `subprocess.run` cannot show it.
 import asyncio
 import json
 import os
+import re
 import subprocess
 
 import pytest
@@ -60,6 +61,13 @@ def _stashes(wt) -> list[str]:
     return [s for s in _git(wt, "stash", "list").splitlines() if s]
 
 
+def _assert_named_stash(wt, branch, task_id):
+    entries = _stashes(wt)
+    assert len(entries) == 1
+    prefix = f"stash@{{0}}: On {branch}: agent_crew wip {task_id} "
+    assert re.fullmatch(re.escape(prefix) + r"[0-9a-f]{32}", entries[0])
+
+
 def _is_clean(wt) -> bool:
     return _git(wt, "status", "--porcelain", "--", ".", ":(exclude).claude/CLAUDE.md",
                 ":(exclude)AGENTS.md", ":(exclude)GEMINI.md").strip() == ""
@@ -75,7 +83,7 @@ def test_dirty_worktree_is_stashed_with_the_task_id(tmp_path):
     ref = _stash_dirty_worktree(str(wt), "impl-tok31")
 
     assert ref and ref == _git(wt, "rev-parse", "refs/stash").strip()
-    assert _stashes(wt) == ["stash@{0}: On main: agent_crew wip impl-tok31"]
+    _assert_named_stash(wt, "main", "impl-tok31")
     assert _is_clean(wt)
     # Both the tracked edit and the untracked file are recoverable.
     _git(wt, "stash", "pop")
@@ -215,7 +223,7 @@ def test_failed_task_leaves_a_named_stash_and_a_clean_tree(tmp_path, monkeypatch
     wt, row = _dispatch(tmp_path, monkeypatch, unused_tcp_port, outcome="exit_1")
 
     assert row.status == "failed"
-    assert _stashes(wt) == ["stash@{0}: On (no branch): agent_crew wip t-1"]
+    _assert_named_stash(wt, "(no branch)", "t-1")
     assert _is_clean(wt), "the reset must still run so the next task starts clean"
     assert row.error_info["reason"] == "exit_1"
     assert row.error_info["wip_stash"] == _git(wt, "rev-parse", "refs/stash").strip()
@@ -257,6 +265,7 @@ def test_orphan_requeue_stashes_only_a_dirty_worktree(tmp_db, tmp_path, monkeypa
     q.enqueue(TaskRequest(task_id="orphan-1", task_type="implement", description="d",
                           branch="main", context={"role": "implementer"}))
     assert q.dequeue(role="implementer", claim_source="dispatcher").task_id == "orphan-1"
+    q.record_attribution("orphan-1", worktree_path=str(wt), status="in_progress")
     if dirty:
         _dirty(wt)
 
@@ -270,7 +279,7 @@ def test_orphan_requeue_stashes_only_a_dirty_worktree(tmp_db, tmp_path, monkeypa
     assert body["status"] == "pending"
     assert _is_clean(wt)
     if dirty:
-        assert _stashes(wt) == ["stash@{0}: On main: agent_crew wip orphan-1"]
+        _assert_named_stash(wt, "main", "orphan-1")
         assert body["error_info"]["wip_stash"] == _git(wt, "rev-parse", "refs/stash").strip()
     else:
         assert _stashes(wt) == []
@@ -287,6 +296,7 @@ def test_orphan_stash_failure_requires_recovery_without_reset(tmp_db, tmp_path, 
     q.enqueue(TaskRequest(task_id="orphan-1", task_type="implement", description="d",
                           branch="main", context={"role": "implementer"}))
     assert q.dequeue(role="implementer", claim_source="dispatcher").task_id == "orphan-1"
+    q.record_attribution("orphan-1", worktree_path=str(wt), status="in_progress")
     _dirty(wt)
     (wt / ".git" / "refs" / "stash.lock").write_text("locked")
 

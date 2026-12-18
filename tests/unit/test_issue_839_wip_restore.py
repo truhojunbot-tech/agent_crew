@@ -72,7 +72,7 @@ def _task(task_id, context=None):
                        branch="main", project="demo", context=context or {})
 
 
-def _dispatch_one(app, queue, monkeypatch, task_id):
+def _dispatch_one(app, queue, monkeypatch, task_id, slot=None):
     """Exercise the headless prep and restore path without launching a worker."""
     class ProviderBoundary(Exception):
         pass
@@ -83,7 +83,7 @@ def _dispatch_one(app, queue, monkeypatch, task_id):
         patcher.setattr(server, "_ensure_role_protocol",
                         lambda *a, **k: (_ for _ in ()).throw(ProviderBoundary()))
         try:
-            asyncio.run(app.state.dispatch_task(task, "implementer"))
+            asyncio.run(app.state.dispatch_task(task, "implementer", dispatch_worktree=slot))
         except ProviderBoundary:
             return True
     return False
@@ -331,7 +331,7 @@ def test_unspawned_recovery_after_prep_keeps_wip_retryable(tmp_path, monkeypatch
     assert queue.get_task("impl-requeue").error_info["wip_restored"] == sha
 
 
-@pytest.mark.parametrize("slot", ["role", "primary", "secondary"])
+@pytest.mark.parametrize("slot", ["primary", "secondary"])
 def test_clean_orphan_resumes_detached_commit_after_gc(tmp_path, monkeypatch, slot):
     wt = _worktree(tmp_path)
     base = _git(wt, "rev-parse", "HEAD")
@@ -347,16 +347,13 @@ def test_clean_orphan_resumes_detached_commit_after_gc(tmp_path, monkeypatch, sl
     monkeypatch.setenv("AGENT_CREW_DISPATCHER", "1")
     app, queue = _dispatch_app(tmp_path, monkeypatch, wt, [], real_prep=True)
     context = {"worktree_base_sha": base}
-    if slot == "role":
-        context["role"] = "implementer"
     queue.enqueue(_task("impl-orphan", context))
     queue.dequeue(role="implementer", claim_source="dispatcher")
-    if slot != "role":
-        queue.record_attribution("impl-orphan", role="implementer", worktree_path=str(wt),
+    queue.record_attribution("impl-orphan", role="implementer", worktree_path=str(wt),
+                             status="in_progress")
+    if slot == "secondary":
+        queue.record_attribution("impl-orphan", role="implementer", worktree_path=str(parked_wt),
                                  status="in_progress")
-        if slot == "secondary":
-            queue.record_attribution("impl-orphan", role="implementer", worktree_path=str(parked_wt),
-                                     status="in_progress")
 
     with TestClient(app):
         assert queue.get_task_status("impl-orphan") == "pending"
@@ -536,3 +533,302 @@ def test_headless_dispatch_restores_before_worker_launch(
             assert _git(wt, "status", "--porcelain") == ""
 
     assert observed == [("value = 2\n", True)]
+
+
+def _parked_changes(wt):
+    base = _git(wt, "rev-parse", "HEAD")
+    _git(wt, "checkout", "--detach")
+    _git(wt, "commit", "--allow-empty", "-qm", "A local")
+    (wt / "app.py").write_text("staged\n")
+    _git(wt, "add", "app.py")
+    (wt / "app.py").write_text("unstaged\n")
+    (wt / "only-A").write_text("A")
+    return base, _snapshot(wt)
+
+
+def _snapshot(wt):
+    return (_git(wt, "rev-parse", "HEAD"), _git(wt, "write-tree"),
+            (wt / "app.py").read_text(), _git(wt, "status", "--porcelain"),
+            (wt / "only-A").read_text() if (wt / "only-A").exists() else None)
+
+
+@pytest.mark.parametrize("same_parent", [True, False])
+def test_interleaved_linked_stash_is_never_adopted(tmp_path, monkeypatch, same_parent):
+    wt = _worktree(tmp_path)
+    base, original = _parked_changes(wt)
+    other = tmp_path / "wt-2"
+    _git(wt, "worktree", "add", "--detach", str(other), original[0] if same_parent else base)
+    (other / "only-B").write_text("B")
+    run = subprocess.run
+    interleaved = []
+
+    def interleave(cmd, **kwargs):
+        result = run(cmd, **kwargs)
+        if cmd[:5] == ["git", "-C", str(wt), "stash", "push"] and not interleaved:
+            interleaved.append(_git(wt, "rev-parse", "refs/stash"))
+            assert server._stash_before_checkout(str(other), "B", "implementer")
+        return result
+
+    monkeypatch.setattr(subprocess, "run", interleave)
+    task = _task("impl-A", {"worktree_base_sha": base})
+    saved = server._preserve_task_wip(str(wt), task)
+    assert interleaved == [saved["wip_stash"]]
+    assert _git(wt, "rev-parse", "refs/stash") != saved["wip_stash"]
+    _git(wt, "checkout", "--detach", base)
+    _git(wt, "stash", "clear")
+    _git(wt, "reflog", "expire", "--expire=now", "--all")
+    _git(wt, "gc", "--prune=now")
+    queue = TaskQueue(str(tmp_path / "tasks.db"))
+    queue.enqueue(task)
+    queue.annotate_error_info(task.task_id, saved)
+    assert server._restore_task_wip(queue, task, str(wt)) == saved["wip_stash"]
+    assert _snapshot(wt) == original
+    assert not (wt / "only-B").exists()
+
+
+class _Worker:
+    pid = 839
+    returncode = 0
+
+    async def wait(self):
+        return self.returncode
+
+    async def communicate(self):
+        return b"", b""
+
+
+@pytest.mark.parametrize("gate", ["cooldown", "pool"])
+@pytest.mark.parametrize("different_slot", [False, True])
+def test_late_launch_gate_reclaim_restores_wip(tmp_path, monkeypatch, gate, different_slot):
+    wt = _worktree(tmp_path)
+    base, original = _parked_changes(wt)
+    task = _task("impl-late", {"worktree_base_sha": base})
+    saved = server._preserve_task_wip(str(wt), task)
+    _git(wt, "checkout", "--detach", base)
+    target = wt
+    if different_slot:
+        target = tmp_path / "wt-2"
+        _git(wt, "worktree", "add", "--detach", str(target), base)
+    app, queue = _dispatch_app(tmp_path, monkeypatch, wt, [], real_prep=True)
+    queue.enqueue(task)
+    queue.annotate_error_info(task.task_id, saved)
+    launches = []
+    deferred = False
+
+    def after_prep(*args, **kwargs):
+        nonlocal deferred
+        deferred = not queue.get_exec_state(task.task_id)["dispatch_attempt"]
+        return True
+
+    async def launch(*args, **kwargs):
+        launches.append((kwargs["cwd"], _snapshot(target)))
+        queue.submit_result(task.task_id, TaskResult(task_id=task.task_id, status="completed",
+                                                    summary="done"))
+        return _Worker()
+
+    monkeypatch.setattr(server.asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(server, "_ensure_role_protocol", after_prep)
+    monkeypatch.setattr(server.QuotaBudgetProvider, "active_cooldown_until",
+                        lambda *a: time.time() + 60 if deferred and gate == "cooldown" else None)
+    monkeypatch.setattr(server._pool_signal, "read_pool_signal", lambda **k: {
+        "rule": "hold" if deferred and gate == "pool" else server._pool_signal.OPEN,
+        "reason": "test"})
+    agent = "codex" if gate == "cooldown" else "gemini"
+    with TestClient(app):
+        claimed = queue.dequeue(role="implementer", claim_source="dispatcher")
+        asyncio.run(app.state.dispatch_task(claimed, "implementer", dispatch_agent=agent))
+        assert not launches and _snapshot(wt) == original
+        assert not queue.get_task(task.task_id).error_info.get("wip_restored")
+        assert queue.get_task_status(task.task_id) == ("pending" if gate == "cooldown" else "waiting_pool")
+        deferred = False
+        if gate == "pool":
+            assert queue.resume_pool_hold(task.task_id, rule="open")
+        claimed = queue.dequeue(role="implementer", claim_source="dispatcher")
+        asyncio.run(app.state.dispatch_task(claimed, "implementer", dispatch_agent=agent,
+                                            dispatch_worktree=str(target)))
+        assert launches == [(str(target), original)]
+        # The nonce gate records both reservations. Only the second launches.
+        events = queue.get_exec_state(task.task_id)["events"]
+        assert len([e for e in events if e["event"] == "dispatched"]) == 2
+        assert len([e for e in events if e.get("provider_launched") is False]) == 1
+        assert queue.get_result(task.task_id).status == "completed"
+
+
+@pytest.mark.parametrize("dirty", [False, True])
+def test_orphan_reclaim_does_not_touch_previous_slot(tmp_path, monkeypatch, dirty):
+    wt = _worktree(tmp_path)
+    base, original = _parked_changes(wt)
+    task = _task("impl-A", {"worktree_base_sha": base, "role": "implementer"})
+    other = tmp_path / "wt-2"
+    _git(wt, "worktree", "add", "--detach", str(other), base)
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "1")
+    app, queue = _dispatch_app(tmp_path, monkeypatch, wt, [], real_prep=True)
+    queue.enqueue(task)
+    queue.dequeue(role="implementer", claim_source="dispatcher")
+    queue.record_attribution(task.task_id, worktree_path=str(wt), status="in_progress")
+    assert queue.park_codex_quota(task.task_id, failed_at=1, reset_at=2, account_fingerprint=None)
+    parked = queue.get_task(task.task_id)
+    saved = server._preserve_task_wip(str(wt), parked)
+    queue.annotate_error_info(task.task_id, saved, wip_save_token=parked.error_info["wip_save_pending"])
+    queue.enqueue(_task("impl-B"))
+    queue.dequeue(role="implementer", claim_source="http_poll")
+    queue.record_attribution("impl-B", worktree_path=str(wt), status="in_progress")
+    _git(wt, "commit", "--allow-empty", "-qm", "B local")
+    if dirty:
+        (wt / "app.py").write_text("B changed\n")
+    before = _snapshot(wt)
+    assert queue.resume_codex_quota(task.task_id, probe=True, now=time.time())
+    assert queue.dequeue(role="implementer", claim_source="dispatcher").task_id == task.task_id
+    # Restart before A can publish attribution for its new slot.
+    with TestClient(app):
+        assert _snapshot(wt) == before
+        assert queue.get_task_status(task.task_id) == "pending"
+        assert queue.get_task(task.task_id).error_info["wip_stash"] == saved["wip_stash"]
+        assert server._restore_task_wip(queue, task, str(other)) == saved["wip_stash"]
+        assert _snapshot(other) == original
+
+
+@pytest.mark.parametrize("failure", ["none", "interrupted", "stash", "locked"])
+def test_unpublished_quota_save_holds_slot_and_skips_probe(tmp_path, monkeypatch, failure):
+    wt = _worktree(tmp_path)
+    notices = []
+    app, queue = _dispatch_app(tmp_path, monkeypatch, wt, [], notices)
+    tid = "impl-saving"
+    _stash_for_next = _stash(wt, "impl-next")
+    queue.enqueue(_task(tid))
+    save = server._preserve_task_wip
+    annotate = TaskQueue.annotate_error_info
+    barrier = []
+    locks = []
+
+    async def launch(*args, **kwargs):
+        _parked_changes(wt)
+        if failure == "stash":
+            (wt / ".git/refs/stash.lock").write_text("busy")
+        kwargs["stdout"].write(b'{"type":"error","message":"You have hit your usage limit."}\n')
+        return _Worker()
+
+    def while_saving(path, task):
+        barrier.append((queue.get_task_status(tid), app.state.resume_codex_quota_holds()))
+        if failure == "interrupted":
+            raise RuntimeError("interrupted before Git save")
+        return save(path, task)
+
+    def locked(self, task_id, extra, **kwargs):
+        if failure == "locked" and task_id == tid and extra.get("wip_stash"):
+            locks.append(task_id)
+            raise sqlite3.OperationalError("database is locked")
+        return annotate(self, task_id, extra, **kwargs)
+
+    monkeypatch.setattr(server.asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(server, "_preserve_task_wip", while_saving)
+    monkeypatch.setattr(TaskQueue, "annotate_error_info", locked)
+    monkeypatch.setattr(server, "_codex_quota_ready", lambda *a: True)
+    monkeypatch.setattr(server, "provider_failure_from_log", lambda *a, **k: {
+        "kind": "provider_limit", "provider_code": "codex_quota_exhausted"})
+    with TestClient(app):
+        claimed = queue.dequeue(role="implementer", claim_source="dispatcher")
+        asyncio.run(app.state.dispatch_task(claimed, "implementer", dispatch_agent="codex"))
+        assert barrier == [("blocked", [])]
+        assert queue.get_task_status(tid) == "blocked"
+        if failure == "none":
+            assert queue.get_task(tid).error_info["wip_stash"]
+            assert app.state.resume_codex_quota_holds() == [tid]
+            return
+        if failure == "locked":
+            assert locks == [tid] * 3
+            token = queue.get_task(tid).error_info["wip_save_pending"]
+            assert _git(wt, "show", server._wip_ref(tid, token) + "^3:only-A") == "A"
+        else:
+            assert (wt / "only-A").read_text() == "A"
+        queue.enqueue(_task("impl-next"))
+        _park(queue, "impl-next", _stash_for_next)
+
+    other = tmp_path / "wt-2"
+    _git(wt, "worktree", "add", "--detach", str(other), "main")
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "1")
+    restarted, queue = _dispatch_app(tmp_path, monkeypatch, wt, [], notices, real_prep=True)
+    with TestClient(restarted):
+        assert not queue.resume_codex_quota(tid, probe=True, now=time.time())
+        assert restarted.state.resume_codex_quota_holds() == ["impl-next"]
+        before = _snapshot(wt)
+        assert not _dispatch_one(restarted, queue, monkeypatch, "impl-next")
+        assert _snapshot(wt) == before
+        assert queue.get_task_status(tid) == "blocked"
+        assert queue.get_task_status("impl-next") == "pending"
+        assert _dispatch_one(restarted, queue, monkeypatch, "impl-next", str(other))
+        assert queue.get_exec_state(tid)["dispatch_attempt"] == 1
+        assert queue.get_result(tid) is None
+        assert queue.get_exec_state(tid)["result_posted_at"] is None
+        assert "final" not in queue.get_task(tid).error_info
+        assert not any("lineage_end" in n for n in notices)
+
+
+@pytest.mark.parametrize("mismatch", ["parent", "pin"])
+def test_wrong_recovery_identity_parks_before_checkout(tmp_path, monkeypatch, mismatch):
+    wt = _worktree(tmp_path)
+    base, _ = _parked_changes(wt)
+    task = _task("impl-identity", {"worktree_base_sha": base})
+    saved = server._preserve_task_wip(str(wt), task)
+    _git(wt, "checkout", "--detach", base)
+    if mismatch == "parent":
+        saved["wip_head"] = base
+    else:
+        _git(wt, "update-ref", server._wip_ref(task.task_id, saved["wip_token"]), base)
+    (wt / "app.py").write_text("previous occupant\n")
+    before = _snapshot(wt)
+    app, queue = _dispatch_app(tmp_path, monkeypatch, wt, [], real_prep=True)
+    queue.enqueue(task)
+    queue.annotate_error_info(task.task_id, saved)
+    with TestClient(app):
+        assert not _dispatch_one(app, queue, monkeypatch, task.task_id)
+    assert queue.get_task_status(task.task_id) == "needs_human"
+    assert _snapshot(wt) == before
+    assert queue.get_task(task.task_id).error_info["wip_stash"] == saved["wip_stash"]
+
+
+def test_role_without_current_attribution_cannot_clean_a_slot(tmp_path, monkeypatch):
+    wt = _worktree(tmp_path)
+    base, original = _parked_changes(wt)
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "1")
+    app, queue = _dispatch_app(tmp_path, monkeypatch, wt, [])
+    queue.enqueue(_task("impl-unprepared", {"role": "implementer", "worktree_base_sha": base}))
+    queue.dequeue(role="implementer", claim_source="dispatcher")
+    with TestClient(app):
+        assert queue.get_task_status("impl-unprepared") == "pending"
+        assert _snapshot(wt) == original
+        assert _git(wt, "stash", "list") == ""
+
+
+def test_duplicate_save_token_refuses_to_choose_a_stash(tmp_path, monkeypatch):
+    wt = _worktree(tmp_path)
+    _parked_changes(wt)
+    other = tmp_path / "wt-2"
+    _git(wt, "worktree", "add", "--detach", str(other), "HEAD")
+    (other / "only-B").write_text("B")
+    run = subprocess.run
+
+    def duplicate(cmd, **kwargs):
+        result = run(cmd, **kwargs)
+        if cmd[:5] == ["git", "-C", str(wt), "stash", "push"]:
+            _git(other, "stash", "push", "-u", "-m", cmd[cmd.index("-m") + 1])
+        return result
+
+    monkeypatch.setattr(subprocess, "run", duplicate)
+    assert server._preserve_task_wip(str(wt), _task("impl-A")) is None
+    assert _git(wt, "show", "stash@{1}^3:only-A") == "A"
+    assert _git(wt, "show", "stash@{0}^3:only-B") == "B"
+
+
+def test_legacy_stash_error_blocks_even_direct_resume(tmp_path, monkeypatch):
+    wt = _worktree(tmp_path)
+    app, queue = _dispatch_app(tmp_path, monkeypatch, wt, [])
+    for task_id in ("impl-unresolved", "impl-probe"):
+        queue.enqueue(_task(task_id))
+        _park(queue, task_id)
+    queue.annotate_error_info("impl-unresolved", {"wip_stash_error": "manual_recovery_required",
+                                                 "wip_worktree": str(wt)})
+    with TestClient(app):
+        assert not queue.resume_codex_quota("impl-unresolved", probe=True, now=time.time())
+        assert app.state.resume_codex_quota_holds() == ["impl-probe"]
+        assert queue.held_wip_worktrees() == {str(wt)}
