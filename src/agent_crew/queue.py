@@ -8731,7 +8731,7 @@ class TaskQueue:
             conn.close()
 
     def park_wip_restore(self, task_id: str, sha: str, error: str, *,
-                         head_only: bool = False) -> bool:
+                         head_only: bool = False, save_token: str | None = None) -> bool:
         """#1299: release an unstarted claim without posting a terminal result."""
         conn = self._connect()
         try:
@@ -8741,7 +8741,14 @@ class TaskQueue:
             info = json.loads(row["error_info"] or "{}") if row else {}
             info.pop("final", None)
             key = "wip_head" if head_only else "wip_stash"
-            info[key] = sha
+            if save_token:
+                # A restarted restore still owns its last verified snapshot.
+                # Keep the unfinished replacement's token and slot, too.
+                if info.get("wip_save_pending") != save_token or info.get(key) != sha:
+                    raise ValueError(f"stale orphan WIP save for {task_id}")
+                info["wip_stash_error"] = "manual_recovery_required"
+            else:
+                info[key] = sha
             info.update(reason="wip_restore_conflict", wip_restore_error=error,
                         launch_state="not_launched", provider_launched=False)
             changed = _task_state.transition(
@@ -8757,18 +8764,52 @@ class TaskQueue:
         finally:
             conn.close()
 
+    @staticmethod
+    def _orphan_slot_on(conn, task_id: str):
+        return conn.execute(
+            "SELECT a.worktree_path, t.error_info FROM tasks t JOIN task_attribution a USING(task_id) "
+            "WHERE t.task_id=? AND t.status='in_progress' AND t.claim_source='dispatcher' "
+            "AND a.status='in_progress' AND a.updated_at >= t.claimed_at "
+            "AND NOT EXISTS (SELECT 1 FROM task_attribution b JOIN tasks u USING(task_id) "
+            "WHERE b.task_id<>t.task_id AND b.worktree_path=a.worktree_path "
+            "AND u.status='in_progress' AND b.status='in_progress')", (task_id,)).fetchone()
+
     def orphan_worktree(self, task_id: str) -> Optional[str]:
         """Only a current dispatcher claim with exclusive attribution owns a slot."""
         conn = self._connect()
         try:
-            row = conn.execute(
-                "SELECT a.worktree_path FROM tasks t JOIN task_attribution a USING(task_id) "
-                "WHERE t.task_id=? AND t.status='in_progress' AND t.claim_source='dispatcher' "
-                "AND a.status='in_progress' AND a.updated_at >= t.claimed_at "
-                "AND NOT EXISTS (SELECT 1 FROM task_attribution b JOIN tasks u USING(task_id) "
-                "WHERE b.task_id<>t.task_id AND b.worktree_path=a.worktree_path "
-                "AND u.status='in_progress' AND b.status='in_progress')", (task_id,)).fetchone()
+            row = self._orphan_slot_on(conn, task_id)
             return row["worktree_path"] if row else None
+        finally:
+            conn.close()
+
+    def begin_orphan_wip_save(self, task_id: str, slot: str, snapshot: str) -> dict | None:
+        """Recheck ownership and reserve the slot before Git moves any files."""
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = self._orphan_slot_on(conn, task_id)
+            if not row or row["worktree_path"] != slot:
+                return None
+            info = json.loads(row["error_info"] or "{}")
+            if info.get("wip_save_pending") or (info.get("wip_stash") or info.get("wip_head")) != snapshot:
+                return None
+            info.update(wip_save_pending=uuid.uuid4().hex, wip_worktree=slot)
+            conn.execute("UPDATE tasks SET error_info=? WHERE task_id=?", (json.dumps(info), task_id))
+            conn.commit()
+            return info
+        finally:
+            conn.close()
+
+    def worktree_in_use(self, worktree: str) -> bool:
+        """Check durable claims, including workers outside this dispatch loop."""
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT a.worktree_path FROM task_attribution a JOIN tasks t USING(task_id) "
+                "WHERE t.status='in_progress' AND a.status='in_progress'")
+            return any(os.path.realpath(row["worktree_path"]) == worktree
+                       for row in rows if row["worktree_path"])
         finally:
             conn.close()
 
@@ -8778,7 +8819,7 @@ class TaskQueue:
         try:
             rows = conn.execute(
                 "SELECT json_extract(error_info, '$.wip_worktree') AS slot FROM tasks "
-                "WHERE status IN ('blocked','needs_human') AND json_valid(error_info) "
+                "WHERE status IN ('in_progress','blocked','needs_human') AND json_valid(error_info) "
                 "AND (json_extract(error_info, '$.wip_save_pending') IS NOT NULL "
                 "OR json_extract(error_info, '$.wip_stash_error') IS NOT NULL)")
             return {os.path.realpath(row["slot"]) for row in rows if row["slot"]}
@@ -10139,10 +10180,12 @@ class TaskQueue:
                     "SELECT task_id, status, summary, verdict, findings, pr_number, error_info, "
                     "CASE WHEN json_valid(context) THEN json_remove(context, '$.script_test.head.node_outcomes') "
                     "ELSE context END AS context FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
-            # A quota park is an unfinished attempt, including while saving.
-            if (row and row["status"] == "blocked"
-                    and json.loads(row["error_info"] or "{}").get("codex_quota_hold")):
-                return None
+            # An unfinished quota park or orphan save has no provider result.
+            if row and row["status"] in ("blocked", "needs_human"):
+                info = json.loads(row["error_info"] or "{}")
+                if ((row["status"] == "blocked" and info.get("codex_quota_hold"))
+                        or (info.get("wip_save_pending") and info.get("reason") == "wip_restore_conflict")):
+                    return None
             # ⛔`blocked` is terminal and belongs here. A task that was never
             #   dispatched will never POST, so omitting it left a waiting
             #   client polling a result that could not arrive until its own
@@ -11445,6 +11488,13 @@ class TaskQueue:
                         or (extra.get("wip_token") and extra["wip_token"] != wip_save_token)):
                     raise ValueError(f"stale WIP save for {task_id}")
                 if not extra.get("wip_stash_error"):
+                    # If startup stops after publication but before requeue,
+                    # the cleaned slot must never replace the published stash.
+                    conn.execute(
+                        "UPDATE task_attribution SET status='pending' "
+                        "WHERE task_id=? AND status='in_progress' AND EXISTS "
+                        "(SELECT 1 FROM tasks WHERE task_id=? AND status='in_progress' "
+                        "AND claim_source='dispatcher')", (task_id, task_id))
                     # A verified clean save must also retire any older snapshot.
                     info = {k: v for k, v in info.items() if not k.startswith("wip_")}
             info.update(extra)

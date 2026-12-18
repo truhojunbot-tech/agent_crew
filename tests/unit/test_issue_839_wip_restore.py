@@ -119,15 +119,17 @@ def _park(queue, task_id, sha=None):
         queue.annotate_error_info(task_id, {"wip_stash": sha})
 
 
-@pytest.mark.parametrize("pushed,advanced,branch,dirty", [
-    (False, False, "agent/impl-1299", True),
-    (True, False, "agent/impl-1299", True),
-    (True, True, "agent/impl-1299", True),
-    (True, True, "athena-ops/1382", True),
-    (True, True, "agent/impl-1299", False),
+@pytest.mark.parametrize("pushed,advanced,branch,dirty,attached", [
+    (False, False, "agent/impl-1299", True, False),
+    (True, False, "agent/impl-1299", True, False),
+    (True, True, "agent/impl-1299", True, False),
+    (True, True, "athena-ops/1382", True, False),
+    (True, True, "agent/impl-1299", False, False),
+    (False, False, "agent/impl-1299", True, True),
+    (False, False, "agent/impl-1299", False, True),
 ])
 def test_resume_at_parked_merge_with_or_without_untracked_files(
-        tmp_path, monkeypatch, pushed, advanced, branch, dirty):
+        tmp_path, monkeypatch, pushed, advanced, branch, dirty, attached):
     repo = _worktree(tmp_path)
     origin = tmp_path / "origin.git"
     _git(repo, "init", "--bare", "-q", str(origin))
@@ -146,6 +148,11 @@ def test_resume_at_parked_merge_with_or_without_untracked_files(
     task.branch = branch
     if dirty:
         (repo / "new_test.py").write_text("assert value == 3\n")
+    if attached and dirty:
+        (repo / "app.py").write_text("staged\n")
+        _git(repo, "add", "app.py")
+        (repo / "app.py").write_text("unstaged\n")
+    original = _snapshot(repo)
     saved = server._preserve_task_wip(str(repo), task)
     if dirty:
         assert _git(repo, "rev-parse", f"{saved['wip_stash']}^1") == parked
@@ -156,7 +163,9 @@ def test_resume_at_parked_merge_with_or_without_untracked_files(
         _git(repo, "commit", "-qam", "remote moved")
         _git(repo, "push", "origin", branch)
     remote = _git(repo, "rev-parse", f"origin/{branch}")
-    _git(repo, "checkout", "main")
+    if not attached:
+        _git(repo, "checkout", "main")
+    before = _snapshot(repo)
     wt = tmp_path / "slot-2"
     _git(repo, "worktree", "add", "--detach", str(wt), base)
     app, queue = _dispatch_app(tmp_path, monkeypatch, wt, [], real_prep=True)
@@ -169,7 +178,12 @@ def test_resume_at_parked_merge_with_or_without_untracked_files(
         assert _dispatch_one(app, queue, monkeypatch, task.task_id)
 
     assert _git(wt, "rev-parse", "HEAD") == parked
-    assert (wt / "app.py").read_text() == "value = 3\n"
+    assert _snapshot(wt) == original
+    assert _snapshot(repo) == before
+    if attached:
+        assert _git(repo, "branch", "--show-current") == branch
+        assert not _git(wt, "branch", "--show-current")
+        assert queue.get_task_status(task.task_id) == "in_progress"
     if dirty:
         assert (wt / "new_test.py").read_text() == "assert value == 3\n"
     else:
@@ -177,7 +191,9 @@ def test_resume_at_parked_merge_with_or_without_untracked_files(
     assert queue.get_task_context(task.task_id)["worktree_base_sha"] == base
     expected = saved["wip_stash"] if dirty else parked
     assert queue.get_task(task.task_id).error_info["wip_restored"] == expected
-    if branch.startswith("agent/"):
+    if attached:
+        assert _git(repo, "rev-parse", branch) == parked
+    elif branch.startswith("agent/"):
         assert _git(wt, "branch", "--show-current") == branch
     else:
         assert _git(wt, "rev-parse", branch) == remote
@@ -535,9 +551,12 @@ def test_headless_dispatch_restores_before_worker_launch(
     assert observed == [("value = 2\n", True)]
 
 
-def _parked_changes(wt):
+def _parked_changes(wt, branch=None):
     base = _git(wt, "rev-parse", "HEAD")
-    _git(wt, "checkout", "--detach")
+    if branch:
+        _git(wt, "checkout", "-b", branch)
+    else:
+        _git(wt, "checkout", "--detach")
     _git(wt, "commit", "--allow-empty", "-qm", "A local")
     (wt / "app.py").write_text("staged\n")
     _git(wt, "add", "app.py")
@@ -599,12 +618,16 @@ class _Worker:
 
 @pytest.mark.parametrize("gate", ["cooldown", "pool"])
 @pytest.mark.parametrize("different_slot", [False, True])
-def test_late_launch_gate_reclaim_restores_wip(tmp_path, monkeypatch, gate, different_slot):
+@pytest.mark.parametrize("branch", [None, "agent/impl-late"])
+def test_late_launch_gate_reclaim_restores_wip(tmp_path, monkeypatch, gate, different_slot, branch):
     wt = _worktree(tmp_path)
-    base, original = _parked_changes(wt)
+    base, original = _parked_changes(wt, branch)
     task = _task("impl-late", {"worktree_base_sha": base})
+    if branch:
+        task.branch = branch
     saved = server._preserve_task_wip(str(wt), task)
-    _git(wt, "checkout", "--detach", base)
+    if not branch:
+        _git(wt, "checkout", "--detach", base)
     target = wt
     if different_slot:
         target = tmp_path / "wt-2"
@@ -638,6 +661,7 @@ def test_late_launch_gate_reclaim_restores_wip(tmp_path, monkeypatch, gate, diff
         claimed = queue.dequeue(role="implementer", claim_source="dispatcher")
         asyncio.run(app.state.dispatch_task(claimed, "implementer", dispatch_agent=agent))
         assert not launches and _snapshot(wt) == original
+        assert _git(wt, "branch", "--show-current") == (branch or "")
         assert not queue.get_task(task.task_id).error_info.get("wip_restored")
         assert queue.get_task_status(task.task_id) == ("pending" if gate == "cooldown" else "waiting_pool")
         deferred = False
@@ -647,6 +671,10 @@ def test_late_launch_gate_reclaim_restores_wip(tmp_path, monkeypatch, gate, diff
         asyncio.run(app.state.dispatch_task(claimed, "implementer", dispatch_agent=agent,
                                             dispatch_worktree=str(target)))
         assert launches == [(str(target), original)]
+        if different_slot:
+            assert not _git(target, "branch", "--show-current")
+            assert _git(wt, "branch", "--show-current") == (branch or "")
+            assert _snapshot(wt) == original
         # The nonce gate records both reservations. Only the second launches.
         events = queue.get_exec_state(task.task_id)["events"]
         assert len([e for e in events if e["event"] == "dispatched"]) == 2
@@ -832,3 +860,128 @@ def test_legacy_stash_error_blocks_even_direct_resume(tmp_path, monkeypatch):
         assert not queue.resume_codex_quota("impl-unresolved", probe=True, now=time.time())
         assert app.state.resume_codex_quota_holds() == ["impl-probe"]
         assert queue.held_wip_worktrees() == {str(wt)}
+
+
+@pytest.mark.parametrize("occupant", ["unrelated", "attributed", "leased", "held"])
+def test_occupied_task_branch_is_not_an_idle_prior_slot(tmp_path, monkeypatch, occupant):
+    wt = _worktree(tmp_path)
+    branch = "agent/impl-owner"
+    base, _ = _parked_changes(wt, branch)
+    task = _task("impl-owner", {"worktree_base_sha": base})
+    task.branch = branch
+    saved = server._preserve_task_wip(str(wt), task)
+    target = tmp_path / "wt-2"
+    _git(wt, "worktree", "add", "--detach", str(target), base)
+    owner = wt
+    if occupant == "unrelated":
+        owner = tmp_path / "unrelated"
+        _git(wt, "checkout", "--detach")
+        _git(wt, "worktree", "add", str(owner), branch)
+    (owner / "app.py").write_text("occupied\n")
+    before = _snapshot(owner)
+    app, queue = _dispatch_app(tmp_path, monkeypatch, wt, [], real_prep=True)
+    if occupant in ("attributed", "held"):
+        queue.enqueue(_task("impl-other"))
+        queue.dequeue(role="implementer", claim_source="http_poll")
+        queue.record_attribution("impl-other", worktree_path=str(owner), status="in_progress")
+        if occupant == "held":
+            assert queue.park_codex_quota("impl-other", failed_at=1, reset_at=2,
+                                          account_fingerprint=None)
+    queue.enqueue(task)
+    queue.annotate_error_info(task.task_id, saved)
+    with TestClient(app):
+        if occupant == "leased":
+            app.state.dispatcher_active_worktrees = {str(owner)}
+        assert not _dispatch_one(app, queue, monkeypatch, task.task_id, str(target))
+        assert queue.get_task_status(task.task_id) == "needs_human"
+    assert _snapshot(owner) == before
+    assert _git(owner, "branch", "--show-current") == branch
+    assert _git(target, "rev-parse", "HEAD") == base
+
+
+@pytest.mark.parametrize("failure", ["stash", "publication", "interrupted", "published", "none"])
+def test_resumed_orphan_save_before_launch(tmp_path, monkeypatch, failure):
+    wt = _worktree(tmp_path)
+    origin = tmp_path / "origin.git"
+    _git(wt, "init", "--bare", "-q", str(origin))
+    _git(wt, "remote", "add", "origin", str(origin))
+    _git(wt, "push", "origin", "main")
+    base, original = _parked_changes(wt)
+    other = tmp_path / "wt-2"
+    _git(wt, "worktree", "add", "--detach", str(other), base)
+    tid = "impl-resumed"
+    notices = []
+    app, queue = _dispatch_app(tmp_path, monkeypatch, wt, [], notices, real_prep=True)
+    queue.admit_work_intent({
+        "external_operation_id": "op-resumed", "project": "demo", "repo": "owner/demo",
+        "issue": 1299, "coordinator_identity": "owner", "coordinator_session": "test",
+        "priority": 1, "risk_tier": 2, "execution_slo_s": 60,
+        "task": {"task_id": tid, "project": "demo", "branch": "agent/impl-resumed",
+                 "task_type": "implement", "description": "resume",
+                 "context": {"worktree_base_sha": base}},
+    })
+    _park(queue, tid)
+    saved = server._preserve_task_wip(str(wt), queue.get_task(tid))
+    queue.annotate_error_info(tid, saved)
+    queue.enqueue(_task("impl-next"))
+    _park(queue, "impl-next")
+    with TestClient(app):
+        assert app.state.resume_codex_quota_holds() == [tid]
+        assert _dispatch_one(app, queue, monkeypatch, tid, str(other))
+        assert _snapshot(other) == original
+        queue.record_attribution(tid, worktree_path=str(other), status="in_progress")
+    if failure == "stash":
+        (wt / ".git/refs/stash.lock").write_text("locked")
+    elif failure in ("interrupted", "published"):
+        # Stop between Git save and publication, or publication and requeue.
+        task = queue.get_task(tid)
+        task.error_info = queue.begin_orphan_wip_save(tid, str(other), saved["wip_stash"])
+        assert queue.held_wip_worktrees() == {str(other)}
+        replacement = server._preserve_task_wip(str(other), task)
+        if failure == "published":
+            queue.annotate_error_info(tid, replacement, wip_save_token=task.error_info["wip_save_pending"])
+    elif failure == "publication":
+        annotate = TaskQueue.annotate_error_info
+
+        def locked(self, task_id, extra, **kwargs):
+            if task_id == tid and extra.get("wip_stash"):
+                raise sqlite3.OperationalError("database is locked")
+            return annotate(self, task_id, extra, **kwargs)
+
+        monkeypatch.setattr(TaskQueue, "annotate_error_info", locked)
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "1")
+    restarted, queue = _dispatch_app(tmp_path, monkeypatch, wt, [], notices, real_prep=True)
+    with TestClient(restarted):
+        row = queue.get_task(tid)
+        if failure in ("none", "published"):
+            assert row.status == "pending"
+            assert not queue.held_wip_worktrees()
+            assert _dispatch_one(restarted, queue, monkeypatch, tid)
+            assert _snapshot(wt) == original
+            return
+        assert row.status == "needs_human"
+        info = row.error_info
+        for key in ("wip_stash", "wip_head", "wip_token"):
+            assert info[key] == saved[key]
+        assert _git(wt, "rev-parse", server._wip_ref(tid, saved["wip_token"])) == saved["wip_stash"]
+        assert info["wip_save_pending"] != saved["wip_token"]
+        assert info["wip_worktree"] == str(other)
+        assert info["provider_launched"] is False and "final" not in info
+        assert queue.held_wip_worktrees() == {str(other)}
+        assert not queue.get_task_claim_source(tid)
+        assert queue.get_result(tid) is None
+        assert not queue.resume_codex_quota(tid, probe=True, now=time.time())
+        state = queue.get_exec_state(tid)
+        assert state["dispatch_attempt"] == 1 and state["result_posted_at"] is None
+        assert not any(e["event"] in ("result", "lineage_end") for e in state["events"])
+        assert not any("lineage_end" in n for n in notices)
+        assert queue.get_work_intent("op-resumed")["state"] == "BOUND"
+        if failure == "stash":
+            assert _snapshot(other) == original
+        else:
+            assert _git(wt, "show", server._wip_ref(tid, info["wip_save_pending"]) + "^3:only-A") == "A"
+        before = _snapshot(other)
+        assert restarted.state.resume_codex_quota_holds() == ["impl-next"]
+        assert not _dispatch_one(restarted, queue, monkeypatch, "impl-next", str(other))
+        assert _snapshot(other) == before
+        assert _dispatch_one(restarted, queue, monkeypatch, "impl-next")

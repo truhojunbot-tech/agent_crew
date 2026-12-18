@@ -1452,7 +1452,8 @@ class WipRestoreConflict(RuntimeError):
         super().__init__(message)
 
 
-def _restore_task_wip(queue: TaskQueue, task: TaskRequest, worktree_path: str) -> str:
+def _restore_task_wip(queue: TaskQueue, task: TaskRequest, worktree_path: str, *,
+                      active_worktrees: tuple[str, ...] = ()) -> str:
     """Restore Git state. The dispatcher records consumption after base preparation."""
     current = queue.get_task(task.task_id) or task
     info = current.error_info if isinstance(current.error_info, dict) else {}
@@ -1501,11 +1502,21 @@ def _restore_task_wip(queue: TaskQueue, task: TaskRequest, worktree_path: str) -
                 # #280/#300: leave caller refs and unrelated local work intact.
                 safe, local = _owned_branch_reset_is_safe(
                     worktree_path, branch, context.get("base_branch") or "main")
-                if safe or _is_ancestor(worktree_path, local, parked):
-                    # Git 2.34 permits checkout -B across occupied worktrees.
-                    owner = git("branch", "--list", "--format=%(worktreepath)", branch)
-                    if owner and os.path.realpath(owner) != os.path.realpath(worktree_path):
+                # Git 2.34 permits checkout -B across occupied worktrees. Leave
+                # our own idle checkout attached and restore detached here.
+                checkout_path = git("branch", "--list", "--format=%(worktreepath)", branch)
+                prior = os.path.realpath(checkout_path) if checkout_path else None
+                if prior and prior != os.path.realpath(worktree_path):
+                    # A late launch gate may have deferred the task in a
+                    # different slot from the one that created the snapshot.
+                    attribution = queue.get_attribution(task.task_id) or {}
+                    previous = (saved.get("wip_worktree"), attribution.get("worktree_path"))
+                    if (not token or owner != task.task_id or local != parked
+                            or not any(p and os.path.realpath(p) == prior for p in previous)
+                            or any(os.path.realpath(p) == prior for p in active_worktrees)
+                            or prior in queue.held_wip_worktrees() or queue.worktree_in_use(prior)):
                         raise RuntimeError(f"{branch} is checked out in another worktree")
+                elif safe or _is_ancestor(worktree_path, local, parked):
                     checkout = ("-B", branch)
             git("checkout", "--no-overwrite-ignore", *checkout, parked)
         # A review/test has already prepared its immutable PR pin.
@@ -3731,6 +3742,17 @@ def create_app(
         logger.warning("unrecognized orphan worktree %s for %s", slot, task.task_id)
         return None
 
+    def _hold_orphan_save(task: TaskRequest) -> None:
+        """Keep the old snapshot and the unfinished save together across restart."""
+        info = task.error_info
+        sha = info.get("wip_stash") or info["wip_head"]
+        if retry_on_sqlite_lock(
+                state["queue"].park_wip_restore, task.task_id, sha,
+                "orphan WIP save incomplete; manual recovery required",
+                head_only=not info.get("wip_stash"), save_token=info["wip_save_pending"]):
+            _coordinator_notice(task.task_id, "wip_restore_conflict",
+                                f"needs_human snapshot={sha} worktree={info['wip_worktree']}")
+
     def _requeue_orphans() -> None:
         """On startup, reset this dispatcher's in-progress claims to pending.
 
@@ -3747,11 +3769,37 @@ def create_app(
         logger.info(f"dispatcher: re-queuing {len(orphans)} orphaned in_progress task(s)")
         for task in orphans:
             role = task.context.get("role", "")
+            info = task.error_info or {}
+            resumed = info.get("wip_stash") or info.get("wip_head")
+            if resumed and info.get("wip_save_pending"):
+                # A previous startup may already have moved the files into a
+                # private stash. Never replace that save with a clean checkout.
+                _hold_orphan_save(task)
+                continue
             wt = _orphan_worktree(task)
             if wt and os.path.isdir(wt):
                 # #482/#1299: preserve the attempt before the slot is reused.
-                _wip = _preserve_task_wip(wt, task)
-                if _wip is None:
+                pending = None
+                if resumed:
+                    pending = retry_on_sqlite_lock(
+                        tq.begin_orphan_wip_save, task.task_id, wt, resumed)
+                    if not pending:
+                        continue
+                    task.error_info = pending
+                try:
+                    saved = _preserve_task_wip(wt, task)
+                    if saved:
+                        retry_on_sqlite_lock(tq.annotate_error_info, task.task_id, saved,
+                                             wip_save_token=pending["wip_save_pending"] if pending else None)
+                except Exception:
+                    logger.exception("dispatcher: could not save WIP for %s", task.task_id)
+                    if pending:
+                        _hold_orphan_save(task)
+                    continue
+                if pending and not saved:
+                    _hold_orphan_save(task)
+                    continue
+                if saved is None:
                     logger.error("dispatcher: stash failed for orphan %s in %s; "
                                  "manual recovery required; refusing reset and requeue",
                                  task.task_id, wt)
@@ -3760,12 +3808,6 @@ def create_app(
                         "wip_worktree": wt,
                     })
                     continue
-                if _wip:
-                    try:
-                        retry_on_sqlite_lock(tq.annotate_error_info, task.task_id, _wip)
-                    except Exception:
-                        logger.exception("dispatcher: could not record WIP for %s", task.task_id)
-                        continue
                 try:
                     subprocess.run(
                         ["git", "checkout", "."],
@@ -5918,8 +5960,9 @@ def create_app(
         #   about to not happen. Refusing early leaves no row to correct.
         if not _WORKTREE_SYNC_DISABLED:
             try:
-                restored = (role == "implementer"
-                            and await asyncio.to_thread(_restore_task_wip, q(), task, wt))
+                restored = (role == "implementer" and await asyncio.to_thread(
+                    _restore_task_wip, q(), task, wt,
+                    active_worktrees=tuple(getattr(app.state, "dispatcher_active_worktrees", ()))))
                 if restored:
                     # Keep the original artifact comparison base. Checking it
                     # out again would undo the parked commits we just restored.
