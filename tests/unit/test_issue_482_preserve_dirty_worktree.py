@@ -12,6 +12,9 @@ so a mocked `subprocess.run` cannot show it.
 import asyncio
 import json
 import os
+import shlex
+import signal
+import sqlite3
 import subprocess
 
 import pytest
@@ -152,7 +155,8 @@ def test_pre_dispatch_refuses_failed_stash_in_real_worktree(tmp_path):
 # ── the real post-task reset path ─────────────────────────────────────
 
 
-def _dispatch(tmp_path, monkeypatch, unused_tcp_port, *, outcome, stash_failure=False):
+def _dispatch(tmp_path, monkeypatch, unused_tcp_port, *, outcome, stash_failure=False,
+              before_bind=None, after_bind=None, provider_error=None, worker_events=None):
     """Drive `_dispatch_task` end to end; the fake worker dirties the worktree
     while it "runs", exactly like codex editing files before exiting."""
     from fastapi.testclient import TestClient
@@ -160,36 +164,56 @@ def _dispatch(tmp_path, monkeypatch, unused_tcp_port, *, outcome, stash_failure=
     from agent_crew import server as sv
     from agent_crew.server import create_app
 
-    wt = _repo(tmp_path / "claude")
+    agent = "codex" if provider_error else "claude"
+    wt = _repo(tmp_path / agent)
     state = tmp_path / "state.json"
     state.write_text(json.dumps({
-        "role_agents": {"implementer": "claude", "reviewer": "codex", "tester": "script"},
-        "worktrees": {"claude": str(wt)}}))
+        "role_agents": {"implementer": agent, "reviewer": "claude" if provider_error else "codex", "tester": "script"},
+        "worktrees": {agent: str(wt)}}))
     db = str(tmp_path / "t.db")
+
+    def emit_exit(log_path):
+        # A fast POST precedes the CLI's final session and usage output.
+        with open(log_path, "a") as log:
+            print(json.dumps({"type": "result", "session_id": "abcd1234",
+                              "usage": {"output_tokens": 137}}), file=log)
 
     async def _fake_exec(*cmd, **kwargs):
         _dirty(wt)
+        if provider_error:
+            event = json.dumps({"type": "error", "code": provider_error})
+            kwargs["stdout"].write((event + "\n").encode())
+            kwargs["stdout"].flush()
         if stash_failure:
             (wt / ".git" / "refs" / "stash.lock").write_text("locked")
         if outcome == "completed":
             TaskQueue(db).submit_result("t-1", TaskResult(
                 task_id="t-1", status="completed", summary="done"))
+        prompt = kwargs["stdin"].read().decode() if before_bind or after_bind else ""
+        if before_bind:
+            before_bind(q, client, prompt)
 
         class _P:
-            returncode = 1 if outcome == "exit_1" else 0
+            returncode = None if worker_events is not None else int(outcome == "exit_1")
             pid = 4242
 
             async def communicate(self):
                 return (b"", b"")
 
             async def wait(self):
+                if worker_events is not None:
+                    worker_events.append("wait")
+                    self.returncode = int(outcome == "exit_1")
+                    emit_exit(kwargs["stdout"].name)
+                if after_bind:
+                    after_bind(q, client, prompt)
                 return self.returncode
 
             def kill(self):
-                pass
+                signal_group(self.pid, signal.SIGKILL)
 
             def terminate(self):
-                pass
+                signal_group(self.pid, signal.SIGTERM)
 
         return _P()
 
@@ -197,11 +221,16 @@ def _dispatch(tmp_path, monkeypatch, unused_tcp_port, *, outcome, stash_failure=
     monkeypatch.setenv("AGENT_CREW_WORKTREE_SYNC_DISABLED", "1")
     monkeypatch.setattr("agent_crew.server.asyncio.create_subprocess_exec", _fake_exec)
     monkeypatch.setattr(sv, "_dispatch_timeout_for_role", lambda role, task_context=None: 5)
-    monkeypatch.setattr(sv.os, "killpg", lambda *a, **k: None)
+
+    def signal_group(pid, sig):
+        if worker_events is not None:
+            worker_events.append((pid, sig))
+
+    monkeypatch.setattr(sv.os, "killpg", signal_group)
 
     app = create_app(db_path=db, pane_map={}, port=unused_tcp_port, state_path=str(state),
                      project="p", watchdog_disabled=True, anomaly_disabled=True)
-    with TestClient(app):
+    with TestClient(app) as client:
         q = TaskQueue(db)
         q.enqueue(TaskRequest(task_id="t-1", task_type="implement",
                               description="do it", branch="main"))
@@ -243,6 +272,192 @@ def test_successful_task_is_reset_as_before_without_a_stash(tmp_path, monkeypatc
     assert not (wt / "test_shadow.py").exists()
 
 
+def _worker_result(prompt):
+    # Use the actual result command handed to this worker.
+    command = shlex.split(next(line for line in prompt.splitlines()
+                               if line.startswith("curl ") and "/t-1/result " in line))
+    headers = dict(command[i + 1].split(": ", 1)
+                   for i, arg in enumerate(command) if arg == "-H")
+    body = json.loads(command[command.index("-d") + 1])
+    body.update(summary="done", branch="main", commit="a" * 40)
+    return headers, body
+
+
+def _dispatch_snapshot(db):
+    with sqlite3.connect(db) as conn:
+        return [conn.execute(f"SELECT * FROM {table}").fetchall() for table in (
+            "tasks", "task_attribution", "task_exec_events", "cascade_outbox", "context_state")]
+
+
+@pytest.mark.parametrize("race", ["completed", "failed", "reclaim", "reclaim_finished", "cancel", "storage"])
+def test_live_worker_between_pid_bind_and_proof(tmp_path, monkeypatch, unused_tcp_port, race):
+    from agent_crew import memory_delivery
+    from agent_crew import server as sv
+
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    monkeypatch.setenv("AGENT_CREW_DISPATCH_INTERVAL", "60")
+    monkeypatch.setattr(sv, "artifact_gate_applies", lambda *a: False)
+    monkeypatch.setattr(sv._contract_emit, "schedule_emit", lambda *a: None)
+    events, snapshots, responses = [], [], []
+    db = tmp_path / "t.db"
+    prove = memory_delivery.prove_delivery
+
+    def before_bind(queue, client, prompt):
+        def race_proof(*args, **kwargs):
+            proof = prove(*args, **kwargs)
+            assert queue.get_dispatch_target("t-1") == "pid:4242"
+            if race in {"completed", "failed"}:
+                headers, body = _worker_result(prompt)
+                body["status"] = race
+                responses.append(client.post("/tasks/t-1/result", headers=headers, json=body))
+            elif race in {"reclaim", "reclaim_finished"}:
+                queue.requeue("t-1")
+                assert queue.dequeue(role="implementer", claim_source="dispatcher")
+                if race == "reclaim_finished":
+                    # Even a terminal row must be compared with the old identity.
+                    queue.submit_result("t-1", TaskResult(task_id="t-1", status="completed", summary="new"))
+                snapshots.append(_dispatch_snapshot(db))
+            elif race == "cancel":
+                assert queue.cancel("t-1")
+            else:
+                with sqlite3.connect(db) as conn:
+                    conn.execute("""CREATE TRIGGER fail_proof BEFORE UPDATE OF context ON tasks
+                        WHEN json_extract(NEW.context, '$.memory_delivery.state') = 'delivered'
+                        BEGIN SELECT RAISE(ABORT, 'proof write failed'); END""")
+            events.append("proof")
+            return proof
+
+        monkeypatch.setattr(memory_delivery, "prove_delivery", race_proof)
+
+    wt, row = _dispatch(tmp_path, monkeypatch, unused_tcp_port, outcome="exit_0",
+                        before_bind=before_bind, worker_events=events)
+    queue = TaskQueue(str(db))
+    if race in {"reclaim", "reclaim_finished"}:
+        assert events == ["proof", (4242, signal.SIGTERM), "wait"]
+        assert snapshots == [_dispatch_snapshot(db)]
+        assert row.status == ("completed" if race == "reclaim_finished" else "in_progress")
+        assert not _is_clean(wt) and not _stashes(wt)
+        return
+    assert row.context["memory_delivery"]["state"] == "pending"
+    if race in {"cancel", "storage"}:
+        assert events == ["proof", (4242, signal.SIGTERM), "wait"]
+        assert row.status == ("cancelled" if race == "cancel" else "failed")
+        assert queue.get_attribution("t-1")["output_tokens"] is None
+        return
+
+    response, = responses
+    assert response.status_code == 200, response.text
+    assert row.status == race
+    assert events == ["proof", "wait"]
+    assert queue.get_attribution("t-1")["output_tokens"] == 137
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT provider_session_id FROM context_state").fetchone() == ("abcd1234",)
+    assert _is_clean(wt)
+    if race == "completed":
+        assert not _stashes(wt)
+    else:
+        assert row.error_info["wip_stash"] == _git(wt, "rev-parse", "refs/stash").strip()
+        assert "shadow_enabled" in _git(wt, "show", "refs/stash:app.py")
+
+
+@pytest.mark.parametrize("when,outcome", [
+    ("before_bind", "exit_0"), ("after_bind", "exit_0"), ("after_bind", "exit_1"),
+])
+@pytest.mark.parametrize("reclaimed", [False, True])
+def test_worker_result_and_cleanup_follow_the_same_dispatch(
+    tmp_path, monkeypatch, unused_tcp_port, when, outcome, reclaimed,
+):
+    """Keep the old local slot even on reclaim, as with another dispatcher."""
+    from agent_crew import server as sv
+
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    monkeypatch.setattr(sv, "artifact_gate_applies", lambda *a: False)
+    monkeypatch.setattr(sv._contract_emit, "schedule_emit", lambda *a: None)
+    responses = []
+    rewrites = []
+
+    def post_result(queue, client, prompt):
+        headers, body = _worker_result(prompt)
+
+        def reclaim():
+            queue.requeue("t-1")
+            assert queue.dequeue(role="implementer", claim_source="dispatcher").task_id == "t-1"
+
+        if reclaimed and when == "after_bind":
+            # Race the endpoint's initial status read. The transactional
+            # check must still refuse the POST, even before redispatch.
+            submit = TaskQueue.submit_result
+
+            def race(self, task_id, result, **kwargs):
+                if result.status == "completed":
+                    reclaim()
+                return submit(self, task_id, result, **kwargs)
+
+            monkeypatch.setattr(TaskQueue, "submit_result", race)
+        elif reclaimed:
+            reclaim()
+        (tmp_path / "port").write_text(str(unused_tcp_port))
+        monkeypatch.setattr(sv.instructions, "write", lambda *a, **kw: rewrites.append(a))
+        responses.append(client.post("/tasks/t-1/result", headers=headers, json=body))
+
+    wt, row = _dispatch(tmp_path, monkeypatch, unused_tcp_port, outcome=outcome,
+                        **{when: post_result})
+    response, = responses
+    assert _stashes(wt) == []
+    if reclaimed:
+        assert response.status_code == 409, response.text
+        assert "earlier claim" in response.json()["detail"]
+        assert row.status == "in_progress"
+        assert TaskQueue(str(tmp_path / "t.db")).outbox_get("t-1") is None
+        assert (wt / "test_shadow.py").exists()
+        assert (wt / "app.py").read_text() == "x = 2  # shadow_enabled\n"
+        assert not rewrites
+    else:
+        assert response.status_code == 200, response.text
+        assert row.status == "completed"
+        assert _is_clean(wt)
+        assert rewrites
+
+
+@pytest.mark.parametrize("code", ["TIMEOUT", "SERVICE_UNAVAILABLE", "CODEX_CAPACITY", "QUOTA_EXHAUSTED"])
+@pytest.mark.parametrize("replacement", ["claimed", "redispatched", "current"])
+def test_after_bind_provider_error_owns_only_its_claim(
+    tmp_path, monkeypatch, unused_tcp_port, code, replacement,
+):
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    monkeypatch.setenv("AGENT_CREW_DISPATCH_INTERVAL", "60")
+    snapshots = []
+
+    db = tmp_path / "t.db"
+
+    def after_bind(queue, client, prompt):
+        assert queue.get_dispatch_target("t-1") == "pid:4242"
+        if replacement != "current":
+            queue.requeue("t-1")
+            assert queue.dequeue(role="implementer", claim_source="dispatcher")
+            if replacement == "redispatched":
+                queue.record_dispatch("t-1", channel="codex_exec", target="pid:456",
+                                      lease_owner="codex:pid:456", lease_seconds=300)
+        snapshots.append(_dispatch_snapshot(db))
+
+    wt, row = _dispatch(tmp_path, monkeypatch, unused_tcp_port, outcome="exit_1",
+                        after_bind=after_bind, provider_error=code)
+    assert len(snapshots) == 1
+    if replacement != "current":
+        assert _dispatch_snapshot(db) == snapshots[0]
+        assert row.status == "in_progress"
+        assert not _is_clean(wt) and not _stashes(wt)
+    else:
+        assert _is_clean(wt) and _stashes(wt)
+        if code == "QUOTA_EXHAUSTED":
+            assert row.status == "blocked" and "codex_quota_hold" in row.error_info
+        else:
+            assert row.status == "pending"
+            key = "provider_capacity_count" if code == "CODEX_CAPACITY" else "transient_retry_attempt"
+            assert row.context[key] == 1
+            assert row.error_info["provider_code"] == code.lower()
+
+
 # ── the startup orphan re-queue path ──────────────────────────────────
 
 
@@ -280,6 +495,7 @@ def test_orphan_requeue_stashes_only_a_dirty_worktree(tmp_db, tmp_path, monkeypa
 
 def test_orphan_stash_failure_requires_recovery_without_reset(tmp_db, tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
+
     from agent_crew.server import create_app
 
     wt = _repo(tmp_path / "wt")

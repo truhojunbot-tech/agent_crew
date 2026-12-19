@@ -116,11 +116,14 @@ def test_stalled_dispatch_notifies_once_and_fences_late_result(tmp_db, monkeypat
                      identity_required=False,
                      coordinator_notify_fn=lambda message: notices.append(message) or True)
     with TestClient(app):
-        slot = _DispatchSlot("impl-773")
+        # The stalled worker exited without posting. Its slot must still
+        # match the bound dispatch for the watchdog to request cancellation.
+        slot = _DispatchSlot("impl-773", attempt=1)
+        slot.proc = SimpleNamespace(pid=123, returncode=0)
         app.state.active_dispatch_processes["impl-773"] = slot
         with sqlite3.connect(tmp_db) as db:
             db.execute("UPDATE tasks SET status='in_progress', claim_source='dispatcher', "
-                       "last_activity_at=1000, dispatched_at=1000, "
+                       "last_activity_at=1000, dispatched_at=1000, dispatch_attempt=1, "
                        "dispatch_agent='codex', dispatch_target='pid:123' WHERE task_id='impl-773'")
         assert app.state.watchdog_tick(1901)["timed_out"] == ["impl-773"]
         assert slot.cancel_requested

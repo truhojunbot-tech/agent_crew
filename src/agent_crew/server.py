@@ -93,8 +93,8 @@ from agent_crew.protocol import (
 from agent_crew.queue import (AdmissionRefused, CompletedReviewRejected, DuplicateReviewError,
                               DuplicateReviewResult, InvalidReviewResult, InvalidRiskTierError,
                               PausedError, ResultBeforeCommit,
-                              LateResultRejected,
-                              ParkedResultRejected,
+                              DispatchChanged, DispatchFinished, LateResultRejected,
+                              ParkedResultRejected, TERMINAL_TASK_STATUSES,
                               TaskAlreadyExistsError,
                               is_sqlite_locked_error,
                               retry_on_sqlite_lock,
@@ -1495,6 +1495,8 @@ def _restore_task_wip(queue: TaskQueue, task: TaskRequest, worktree_path: str) -
         task.error_info = {**info, "wip_restored": sha}
         logger.info("restored WIP stash %s for task=%s in %s", sha, task.task_id, worktree_path)
         return sha
+    except DispatchChanged:
+        raise
     except Exception as exc:
         for args in (("reset", "--hard", "HEAD"), ("clean", "-fd")):
             try:
@@ -1932,13 +1934,15 @@ class _DispatchSlot:
     slot reads like the process it stands in for.
     """
 
-    __slots__ = ("task_id", "proc", "cancel_requested", "cancel_reason")
+    __slots__ = ("task_id", "proc", "cancel_requested", "cancel_reason", "attempt", "owner")
 
-    def __init__(self, task_id: str):
+    def __init__(self, task_id: str, *, attempt: Optional[int] = None):
         self.task_id = task_id
         self.proc = None
         self.cancel_requested = False
         self.cancel_reason = ""
+        self.attempt = attempt
+        self.owner = None
 
     @property
     def pid(self):
@@ -2918,6 +2922,363 @@ def _pane_liveness(pane_id: str) -> str:
     return "dead" if cmd in _DEAD_PANE_COMMANDS else "alive"
 
 
+_PROC_ROOT = "/proc"
+#: Linux ``/proc/<pid>/stat`` process states representing an exited process.
+_DEAD_PROC_STATES = frozenset({"Z", "X", "x"})
+
+
+def _parse_pid_target(target: object) -> Optional[int]:
+    """Extract a positive integer PID from ``pid:<n>``, else ``None``."""
+    if not isinstance(target, str) or not target.startswith("pid:"):
+        return None
+    raw = target[4:]
+    if not raw or not raw.isascii() or not raw.isdigit():
+        return None
+    pid = int(raw)
+    return pid if pid > 0 else None
+
+
+def _proc_root_readable(proc_root: Optional[str] = None) -> bool:
+    """Return True iff ``proc_root`` looks like a readable procfs directory."""
+    root = _PROC_ROOT if proc_root is None else proc_root
+    if not os.path.isdir(root):
+        return False
+    if root == "/proc":
+        try:
+            with open("/proc/self/stat", "r"):
+                return True
+        except OSError:
+            return False
+    try:
+        os.listdir(root)
+    except OSError:
+        return False
+    return True
+
+
+def _read_proc_stat(
+    pid: int, *, proc_root: Optional[str] = None
+) -> tuple[str, Optional[tuple[str, int, int]]]:
+    """Read ``(state, pgid, start_time)`` from ``<proc_root>/<pid>/stat``.
+
+    Returns ``("ok", (state, pgid, start_time))``, ``("missing", None)``, or
+    ``("unreadable", None)``.
+    """
+    root = _PROC_ROOT if proc_root is None else proc_root
+    stat_path = os.path.join(root, str(pid), "stat")
+    try:
+        with open(stat_path, "r") as fh:
+            raw = fh.read()
+    except (FileNotFoundError, ProcessLookupError):
+        return ("missing", None) if _proc_root_readable(root) else ("unreadable", None)
+    except PermissionError:
+        if root == "/proc" and _proc_root_readable(root):
+            try:
+                owner_uid = os.stat(os.path.join(root, str(pid))).st_uid
+                if owner_uid != os.getuid():
+                    return ("missing", None)
+            except FileNotFoundError:
+                return ("missing", None)
+            except OSError:
+                pass
+        return ("unreadable", None)
+    except OSError:
+        return ("unreadable", None)
+    rparen = raw.rfind(")")
+    if rparen == -1:
+        return ("unreadable", None)
+    fields = raw[rparen + 1:].split()
+    if len(fields) <= 19:
+        return ("unreadable", None)
+    state = fields[0]
+    try:
+        pgid = int(fields[2])
+        start_time = int(fields[19])
+    except ValueError:
+        return ("unreadable", None)
+    return ("ok", (state, pgid, start_time))
+
+
+def _read_proc_namespace(
+    proc_root: Optional[str] = None,
+) -> tuple[Optional[str], Optional[str]]:
+    """Read ``(boot_id, pid_ns)`` from procfs, returning ``None`` for unreadable fields."""
+    root = _PROC_ROOT if proc_root is None else proc_root
+    boot_id: Optional[str] = None
+    boot_path = os.path.join(root, "sys", "kernel", "random", "boot_id")
+    try:
+        with open(boot_path, "r") as fh:
+            raw_boot = fh.read().strip()
+        if raw_boot:
+            boot_id = raw_boot
+    except OSError:
+        pass
+    pid_ns: Optional[str] = None
+    ns_path = os.path.join(root, "self", "ns", "pid")
+    try:
+        if os.path.islink(ns_path):
+            raw_ns = os.readlink(ns_path).strip()
+        else:
+            with open(ns_path, "r") as fh:
+                raw_ns = fh.read().strip()
+        if raw_ns:
+            pid_ns = raw_ns
+    except OSError:
+        pass
+    return boot_id, pid_ns
+
+
+def _capture_pid_identity(
+    pid: int,
+    *,
+    attempt: Optional[int] = None,
+    proc_root: Optional[str] = None,
+) -> Optional[dict]:
+    """Snapshot process identity for a freshly spawned worker (#1267).
+
+    Returns a structured dict for any positive integer PID so bind/watchdog can
+    distinguish:
+    - ``state == "verified"``: ``pgid``, ``start_time``, ``boot_id``, ``pid_ns`` captured
+    - ``state == "unreadable"``: procfs stat or boot/ns unreadable at spawn
+    - ``state == "dead"``: process already missing or zombie/dead at spawn
+
+    ⛔Each readable observation is kept on its own. A missing boot/ns probe must
+      not discard a readable ``pgid``/``start_time``: those are what later prove
+      the PID was reused (c7787686793).
+    """
+    if type(pid) is not int or pid <= 0:
+        return None
+    boot_id, pid_ns = _read_proc_namespace(proc_root=proc_root)
+    status, parsed = _read_proc_stat(pid, proc_root=proc_root)
+    record: dict = {"pid": pid, "boot_id": boot_id, "pid_ns": pid_ns}
+    if type(attempt) is int and attempt > 0:
+        record["attempt"] = attempt
+    if status == "missing":
+        record["state"] = "dead"
+        return record
+    if status != "ok" or parsed is None:
+        record["state"] = "unreadable"
+        return record
+    state, pgid, start_time = parsed
+    if state in _DEAD_PROC_STATES:
+        record["state"] = "dead"
+        return record
+    if pgid > 0:
+        record["pgid"] = pgid
+    if start_time >= 0:
+        record["start_time"] = start_time
+    complete = "pgid" in record and "start_time" in record and boot_id and pid_ns
+    record["state"] = "verified" if complete else "unreadable"
+    return record
+
+
+def _recorded_pid_identity(row: dict, pid: int) -> dict:
+    """Validate recorded ``dispatch_pid_identity`` against ``pid`` and attempt.
+
+    Separates stale/missing/unreadable/partial records from verified identity so
+    watchdog never conflates lack of proof with proven PID reuse, and never
+    treats a stale attempt or different PID's record as proof of liveness.
+    """
+    empty: dict = {
+        "binding": "missing",
+        "state": "missing",
+        "pgid": None,
+        "start_time": None,
+        "boot_id": None,
+        "pid_ns": None,
+        "attempt": None,
+        "malformed": False,
+    }
+    ctx = row.get("context")
+    if not isinstance(ctx, dict):
+        return empty
+    if "dispatch_pid_identity" not in ctx or ctx["dispatch_pid_identity"] is None:
+        return empty
+    ident = ctx["dispatch_pid_identity"]
+    if not isinstance(ident, dict):
+        return {**empty, "state": "partial", "malformed": True}
+
+    rec_pid = ident.get("pid")
+    if type(rec_pid) is not int or rec_pid != pid:
+        return {**empty, "binding": "stale", "state": "stale"}
+
+    row_attempt = row.get("dispatch_attempt")
+    row_attempt_valid = type(row_attempt) is int and row_attempt > 0
+    malformed = False
+    rec_attempt: Optional[int] = None
+    if "attempt" in ident and ident["attempt"] is not None:
+        raw_attempt = ident["attempt"]
+        if type(raw_attempt) is int and raw_attempt > 0:
+            rec_attempt = raw_attempt
+            if row_attempt_valid and rec_attempt != row_attempt:
+                return {**empty, "binding": "stale", "state": "stale"}
+        else:
+            malformed = True
+
+    rec_pgid: Optional[int] = None
+    if "pgid" in ident and ident["pgid"] is not None:
+        raw_pgid = ident["pgid"]
+        if type(raw_pgid) is int and raw_pgid > 0:
+            rec_pgid = raw_pgid
+        else:
+            malformed = True
+
+    rec_start: Optional[int] = None
+    if "start_time" in ident and ident["start_time"] is not None:
+        raw_start = ident["start_time"]
+        if type(raw_start) is int and raw_start >= 0:
+            rec_start = raw_start
+        else:
+            malformed = True
+
+    rec_boot_id: Optional[str] = None
+    if "boot_id" in ident and ident["boot_id"] is not None:
+        raw_boot = ident["boot_id"]
+        if isinstance(raw_boot, str) and raw_boot.strip():
+            rec_boot_id = raw_boot.strip()
+        else:
+            malformed = True
+
+    rec_pid_ns: Optional[str] = None
+    if "pid_ns" in ident and ident["pid_ns"] is not None:
+        raw_ns = ident["pid_ns"]
+        if isinstance(raw_ns, str) and raw_ns.strip():
+            rec_pid_ns = raw_ns.strip()
+        else:
+            malformed = True
+
+    raw_state = ident.get("state")
+    if raw_state is not None and raw_state not in ("verified", "unreadable", "dead"):
+        malformed = True
+
+    attempt_bound = row_attempt_valid and rec_attempt == row_attempt
+    if raw_state == "dead":
+        eff_state = "dead"
+    elif raw_state == "unreadable":
+        eff_state = "unreadable"
+    elif (
+        not malformed
+        and raw_state in (None, "verified")
+        and rec_pgid is not None
+        and rec_start is not None
+        and rec_boot_id is not None
+        and rec_pid_ns is not None
+        and attempt_bound
+    ):
+        eff_state = "verified"
+    else:
+        eff_state = "partial"
+
+    return {
+        "binding": "matched",
+        "state": eff_state,
+        "pgid": rec_pgid,
+        "start_time": rec_start,
+        "boot_id": rec_boot_id,
+        "pid_ns": rec_pid_ns,
+        "attempt": rec_attempt,
+        "malformed": malformed,
+    }
+
+
+def _pid_liveness(
+    pid: int,
+    *,
+    expected_pgid: Optional[int] = None,
+    expected_start_time: Optional[int] = None,
+    expected_boot_id: Optional[str] = None,
+    expected_pid_ns: Optional[str] = None,
+    identity_state: Optional[str] = None,
+    proc_root: Optional[str] = None,
+) -> str:
+    """``alive`` | ``dead`` | ``unknown`` for a headless ``pid:<n>`` worker (#1267).
+
+    - ``alive``: PID exists in readable procfs, is not zombie/dead, and matches
+      full boot/namespace-bound identity (``pgid``, ``start_time``, ``boot_id``,
+      ``pid_ns``) with a verified record.
+    - ``dead``: proven dead or reused (invalid PID, captured dead state,
+      missing/zombie/hidepid-other-uid in readable procfs, or mismatch on any
+      valid recorded ``boot_id``, ``pid_ns``, ``start_time``, or ``pgid``).
+    - ``unknown``: procfs unreadable, or process exists and no recorded field
+      mismatched, but proof is incomplete/unproven (e.g. spawn capture failed,
+      partial/legacy record, or stale binding).  Watchdog applies the bounded
+      multiplier with a warning and NEVER grants lease immunity or learns
+      ownership from an arbitrary PID.
+    """
+    if type(pid) is not int or pid <= 0:
+        return "dead"
+    if identity_state == "dead":
+        return "dead"
+
+    bad_expected = False
+    if expected_start_time is not None and (
+        type(expected_start_time) is not int or expected_start_time < 0
+    ):
+        bad_expected = True
+        expected_start_time = None
+    if expected_pgid is not None and (
+        type(expected_pgid) is not int or expected_pgid <= 0
+    ):
+        bad_expected = True
+        expected_pgid = None
+    if expected_boot_id is not None and (
+        not isinstance(expected_boot_id, str) or not expected_boot_id.strip()
+    ):
+        bad_expected = True
+        expected_boot_id = None
+    elif isinstance(expected_boot_id, str):
+        expected_boot_id = expected_boot_id.strip()
+    if expected_pid_ns is not None and (
+        not isinstance(expected_pid_ns, str) or not expected_pid_ns.strip()
+    ):
+        bad_expected = True
+        expected_pid_ns = None
+    elif isinstance(expected_pid_ns, str):
+        expected_pid_ns = expected_pid_ns.strip()
+
+    # ⛔Every comparable hard negative is evaluated before "unknown" is
+    #   possible (c7787686793). An unavailable probe only removes its own
+    #   comparison; it never hides a readable contradiction elsewhere.
+    status, parsed = _read_proc_stat(pid, proc_root=proc_root)
+    current_boot_id, current_pid_ns = _read_proc_namespace(proc_root=proc_root)
+    if (
+        expected_boot_id is not None
+        and current_boot_id is not None
+        and current_boot_id != expected_boot_id
+    ):
+        return "dead"
+    if (
+        expected_pid_ns is not None
+        and current_pid_ns is not None
+        and current_pid_ns != expected_pid_ns
+    ):
+        return "dead"
+    if status == "unreadable":
+        return "unknown"
+    if status == "missing" or parsed is None:
+        return "dead"
+    state, actual_pgid, actual_start_time = parsed
+    if state in _DEAD_PROC_STATES:
+        return "dead"
+    if expected_start_time is not None and actual_start_time != expected_start_time:
+        return "dead"
+    if expected_pgid is not None and actual_pgid != expected_pgid:
+        return "dead"
+
+    if (
+        bad_expected
+        or identity_state in ("unreadable", "partial", "missing", "stale")
+        or expected_start_time is None
+        or expected_pgid is None
+        or expected_boot_id is None
+        or expected_pid_ns is None
+        or current_boot_id is None
+        or current_pid_ns is None
+    ):
+        return "unknown"
+    return "alive"
+
+
 
 
 def _roles_for_agent(agent: str, role_to_agent=None) -> list:
@@ -3053,7 +3414,8 @@ def _adr001_project(crew_project: str) -> str:
 
 
 def _format_task_message(task: TaskRequest, port: int,
-                         nonce: Optional[str] = None, *, project: str = "") -> str:
+                         nonce: Optional[str] = None, *, project: str = "",
+                         claim_generation: Optional[int] = None) -> str:
     """The block a worker receives — and, when one was minted, its dispatch nonce.
 
     ADR P4/§2.2: the nonce is single-use, presented once at ``/start`` for a
@@ -3064,13 +3426,17 @@ def _format_task_message(task: TaskRequest, port: int,
     refused for ``NONCE_MISSING`` while under ``shadow`` the gate recorded a
     proof nobody had presented (codex cross-repo review of ``8993bdb``, P1 #2).
 
-    ``nonce=None`` reproduces the pre-2b block byte for byte. That is the honest
+    Without a nonce or generation this reproduces the pre-2b block byte for byte. That is the honest
     shape for a task with no receipt, and for a runtime whose engine minted
     nothing: a block that told the worker to present a nonce it was never given
     would just move the lie one hop downstream.
     """
     ctx = json.dumps(task.context, ensure_ascii=False)
     identity_header = f"-H 'X-Agent-Crew-Project: {project}' " if project else ""
+    # A headless worker can finish on either side of the pending -> pid
+    # bind. Its claim generation stays valid across that transition.
+    claim_header = (f"-H 'X-Agent-Crew-Claim-Generation: {claim_generation}' "
+                    if claim_generation is not None else "")
     description = _guard_description(task)
     commit_contract = (
         task.task_type == "implement"
@@ -3121,7 +3487,7 @@ def _format_task_message(task: TaskRequest, port: int,
         + start_step
         + result_instruction
         + f"curl -s -X POST http://127.0.0.1:{port}/tasks/{task.task_id}/result "
-        f"{identity_header}"
+        f"{identity_header}{claim_header}"
         f"-H 'Content-Type: application/json' "
         f"-d '{result_body}'"
     )
@@ -3295,6 +3661,7 @@ def create_app(
     project: Optional[str] = None,
     pane_busy_fn: Optional[Callable[[str], bool]] = None,
     pane_liveness_fn=None,
+    pid_liveness_fn=None,
     alive_timeout_multiplier: Optional[float] = None,
     watchdog_interval: Optional[float] = None,
     reminder_seconds: Optional[float] = None,
@@ -3431,6 +3798,8 @@ def create_app(
         timeout_seconds = float(os.getenv("AGENT_CREW_TIMEOUT_SECONDS", "900"))
     if pane_liveness_fn is None:
         pane_liveness_fn = _pane_liveness
+    if pid_liveness_fn is None:
+        pid_liveness_fn = _pid_liveness
     if alive_timeout_multiplier is None:
         # #231: how much longer a *demonstrably running* agent may stay quiet
         # before the watchdog reaps it. A leash, not an exemption — this
@@ -3503,17 +3872,22 @@ def create_app(
           dispatcher's post-spawn re-check under the same lock does the killing.
         """
         slot = _DispatchSlot(task_id)
+        slot.owner = asyncio.current_task()
         with _active_dispatch_lock:
             _active_dispatch_processes[task_id] = slot
         return slot
 
-    def _release_dispatch_slot(task_id: str, slot: "_DispatchSlot") -> None:
+    def _release_dispatch_slot(task_id: str, slot: "_DispatchSlot") -> bool:
         """Drop ``slot`` from the registry — only if it is still the one there,
         so a later dispatch's entry is never popped by an earlier one's cleanup.
         """
         with _active_dispatch_lock:
-            if _active_dispatch_processes.get(task_id) is slot:
-                _active_dispatch_processes.pop(task_id, None)
+            if _active_dispatch_processes.get(task_id) is not slot:
+                return False
+            _active_dispatch_processes.pop(task_id)
+            if slot.proc is not None:
+                _cancel_pending_kill(task_id)
+            return True
 
     def _drop_unspawned_reservation(task_id: str) -> None:
         """Backstop for the dispatch teardown: a reservation whose child never
@@ -3524,10 +3898,12 @@ def create_app(
         """
         with _active_dispatch_lock:
             entry = _active_dispatch_processes.get(task_id)
-            if isinstance(entry, _DispatchSlot) and entry.proc is None:
+            if (isinstance(entry, _DispatchSlot) and entry.proc is None
+                    and entry.owner is asyncio.current_task()):
                 _active_dispatch_processes.pop(task_id, None)
 
-    async def _claim_spawned_child(task_id: str, slot: "_DispatchSlot", proc) -> bool:
+    async def _claim_spawned_child(task_id: str, slot: "_DispatchSlot", proc, *,
+                                   queue: Optional[TaskQueue] = None) -> bool:
         """Publish ``proc`` into its reserved slot and answer: was it already
         cancelled?  True means the child has been stopped (or recorded ORPHANED)
         and the caller must NOT await it as a live worker.
@@ -3561,19 +3937,23 @@ def create_app(
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(proc.wait(), timeout=_cancel_kill_grace + 5.0)
             if getattr(proc, "returncode", None) is None:
-                _record_orphaned_worker(task_id, proc, reason=reason,
+                _record_orphaned_worker(task_id, proc, queue=queue, reason=reason,
                                         outcome="survived_termination")
         else:
-            _record_orphaned_worker(task_id, proc, reason=reason, outcome=outcome)
+            _record_orphaned_worker(task_id, proc, queue=queue, reason=reason, outcome=outcome)
         return True
 
-    def _record_orphaned_worker(task_id: str, proc, *, reason: str, outcome: str) -> None:
+    def _record_orphaned_worker(task_id: str, proc, *, reason: str, outcome: str,
+                                queue: Optional[TaskQueue] = None) -> None:
         """Note a still-running child we could not signal, with its pid."""
         with contextlib.suppress(Exception):
-            q().record_worker_orphaned(task_id, pid=getattr(proc, "pid", None),
+            (queue or q()).record_worker_orphaned(task_id, pid=getattr(proc, "pid", None),
                                        reason=reason, outcome=outcome)
 
-    def _stop_worker_for_ended_task(task_id: str, *, reason: str) -> str:
+    def _stop_worker_for_ended_task(
+        task_id: str, *, reason: str,
+        expected_dispatch: Optional[tuple[Optional[int], str]] = None,
+    ) -> str:
         """I-B for a task whose authoritative end has already committed.
 
         One code path for the HTTP DELETE and for a stale-lease expiry, so the
@@ -3584,6 +3964,13 @@ def create_app(
         """
         with _active_dispatch_lock:
             entry = _active_dispatch_processes.get(task_id)
+            # A successor may reserve its slot after the timeout commits.
+            if expected_dispatch is not None and isinstance(entry, _DispatchSlot):
+                attempt, target = expected_dispatch
+                if entry.attempt != attempt or (
+                    _parse_pid_target(target) is not None and target != f"pid:{entry.pid}"
+                ):
+                    return "dispatch_changed"
             if entry is not None:
                 _stopped_entries[task_id] = entry
             if isinstance(entry, _DispatchSlot):
@@ -3618,7 +4005,6 @@ def create_app(
         signal a ``pid:`` worker.  Each tick checks the active slots' rows and
         hands a terminal one to ``_stop_worker_for_ended_task`` exactly once.
         """
-        from agent_crew.queue import TERMINAL_TASK_STATUSES
         with _active_dispatch_lock:
             entries = dict(_active_dispatch_processes)
         for tid in [t for t in _stopped_entries if entries.get(t) is not _stopped_entries[t]]:
@@ -3935,6 +4321,10 @@ def create_app(
     def q() -> TaskQueue:
         return state["queue"]
 
+    def _claim_queue(task: TaskRequest) -> TaskQueue:
+        # These helpers also serve pane delivery and unclaimed pool scans.
+        return q().for_dispatch(task) if hasattr(task, "_dispatch_identity") else q()
+
     def _coordinator_notice(task_id: str, kind: str, detail: str = "") -> None:
         """Wake the coordinator once after confirmed delivery."""
         coordinator_notice_once(q(), task_id, kind, detail, coordinator_notify_fn)
@@ -3965,7 +4355,7 @@ def create_app(
             return False
         reason = f"reviewer_matches_implementer: {agent}"
         logger.error("dispatcher: refusing review task=%s — %s", task.task_id, reason)
-        _fail_if_active(task.task_id, reason, status="needs_human",
+        _fail_claim(task, reason, status="needs_human",
                         details={"implementer_agent": implementer,
                                  "reviewer_agent": agent})
         return True
@@ -3977,7 +4367,7 @@ def create_app(
         if reason is None:
             return False
         logger.error("dispatcher: refusing task=%s — %s", task.task_id, reason)
-        _fail_if_active(task.task_id, reason, status="needs_human",
+        _fail_claim(task, reason, status="needs_human",
                         details={"role": role, "agent": agent})
         return True
 
@@ -3995,7 +4385,7 @@ def create_app(
             return False
         logger.error("dispatcher: refusing task=%s — %s: %s",
                      task.task_id, GEMINI_ATHENA_ONLY, detail)
-        _fail_if_active(task.task_id, GEMINI_ATHENA_ONLY, details={"detail": detail},
+        _fail_claim(task, GEMINI_ATHENA_ONLY, details={"detail": detail},
                         kind=FailureKind.CONFIG_ERROR.value)
         return True
 
@@ -4122,9 +4512,9 @@ def create_app(
         """Return the park outcome after any immediate reroute."""
         code = signal.get("code") or (
             _pool_signal.UNKNOWN_REASON if signal["rule"] == _pool_signal.UNKNOWN else "POOL_HOLD")
-        if not q().park_pool_hold(task.task_id, reason=signal["reason"],
-                                  rule=signal["rule"], code=code,
-                                  pool=signal.get("pool") or _pool_signal.CLAUDE_POOL):
+        if not _claim_queue(task).park_pool_hold(
+                task.task_id, reason=signal["reason"], rule=signal["rule"], code=code,
+                pool=signal.get("pool") or _pool_signal.CLAUDE_POOL):
             return None
         status = q().get_task_status(task.task_id)
         if status != _pool_signal.WAITING_POOL_STATUS:
@@ -4240,7 +4630,7 @@ def create_app(
         if grant is not None:
             if not spawn:
                 return False
-            used = q().record_pool_grant_use(task.task_id, grant)
+            used = _claim_queue(task).record_pool_grant_use(task.task_id, grant)
             if used is not None:
                 logger.info("pool signal %s: %s dispatched under grant %s (%s) use %d/%d",
                             signal["rule"], task.task_id, grant["grant_id"],
@@ -4414,7 +4804,7 @@ def create_app(
     def _hold_or_skip_provider_limit(task: TaskRequest, agent: str,
                                      until: Optional[float]) -> None:
         recorded_until = until if until is None or math.isfinite(until) else "unknown"
-        q().requeue(task.task_id, reason="provider_cooldown")
+        _claim_queue(task).requeue(task.task_id, reason="provider_cooldown")
         logger.warning(
             "provider cooldown: provider=%s since=unknown until=%s task=%s "
             "tasks_held=1", agent, recorded_until, task.task_id)
@@ -4522,12 +4912,12 @@ def create_app(
                         "sync_base_status": record.get("status", "unknown"),
                     })
             if role in ("reviewer", "tester"):
-                if not retry_on_sqlite_lock(q().record_prepared_review_base, task.task_id, base_context):
+                if not retry_on_sqlite_lock(_claim_queue(task).record_prepared_review_base, task.task_id, base_context):
                     if role == "reviewer":
                         _cascade_completed_duplicate_survivor(task.task_id)
                     return False
             else:
-                retry_on_sqlite_lock(q().patch_context, task.task_id, base_context)
+                retry_on_sqlite_lock(_claim_queue(task).patch_context, task.task_id, base_context)
             task.context = {**(task.context or {}), **base_context}
             return True
         except Exception as exc:
@@ -4584,7 +4974,7 @@ def create_app(
             task_id=task.task_id, status="completed", summary=_canary.SUPPRESSED_REASON,
             verdict="request_changes", findings=findings, pr_number=pr_number,
         )
-        if not q().suppress_review_atomically(
+        if not _claim_queue(task).suppress_review_atomically(
             task.task_id, result, decision_source=decision.decision_source,
             recommendation=decision.recommendation(),
             counterfactual=decision.counterfactual, reason=decision.reason,
@@ -4685,7 +5075,7 @@ def create_app(
             _recommendation["transition_pending"] = True
         try:
             retry_on_sqlite_lock(
-                q().record_tokenomics_canary_receipt,
+                _claim_queue(task).record_tokenomics_canary_receipt,
                 task.task_id,
                 decision_source=decision.decision_source,
                 recommendation=_recommendation,
@@ -4713,7 +5103,7 @@ def create_app(
             try:
                 _recommendation["transition_pending"] = False
                 retry_on_sqlite_lock(
-                    q().record_tokenomics_canary_receipt,
+                    _claim_queue(task).record_tokenomics_canary_receipt,
                     task.task_id, decision_source=decision.decision_source,
                     recommendation=_recommendation, applied=False,
                     counterfactual=decision.counterfactual,
@@ -4750,9 +5140,22 @@ def create_app(
         return
 
     def _resolve_pane_for_row(row: dict) -> Optional[str]:
-        """Find the pane assigned to an in_progress task row. Mirrors the routing
-        used by _try_push_next / _try_push_discuss so the watchdog inspects
-        the same pane that received the task."""
+        """Find the pane assigned to an in_progress task row.
+
+        Actual bound targets take precedence over ``pane_map`` inference:
+        - Explicit headless targets (``pid:<n>``) never resolve to a tmux pane.
+        - Explicit pane targets (``dispatch_target`` or ``dispatch_pane_id``
+          starting with ``%``) return that pane directly.
+        - Unbound rows fall back to ``pane_map`` routing.
+        """
+        target = row.get("dispatch_target") or ""
+        if _parse_pid_target(target) is not None:
+            return None
+        if isinstance(target, str) and target.startswith("%"):
+            return target
+        bound_pane = row.get("dispatch_pane_id") or ""
+        if isinstance(bound_pane, str) and bound_pane.startswith("%"):
+            return bound_pane
         if not pane_map:
             return None
         ctx = row.get("context") or {}
@@ -4829,7 +5232,7 @@ def create_app(
             logger.warning("watchdog: invalid dispatcher claim recovery interval; using 900s")
             recover_after = 900.0
         active_dispatches = getattr(app.state, "dispatcher_active_tasks", {}) or {}
-        recovered = set()
+        discarded_snapshots = set()
         for row in rows:
             claimed_at = row["last_activity_at"]
             if (row["claim_source"] != "dispatcher" or not claimed_at or
@@ -4841,8 +5244,9 @@ def create_app(
             try:
                 if retry_on_sqlite_lock(
                         q().requeue_dispatcher_claim,
-                        row["task_id"], unstarted_before=now - recover_after):
-                    recovered.add(row["task_id"])
+                        row["task_id"], unstarted_before=now - recover_after,
+                        expected_claim_generation=row["claim_generation"]):
+                    discarded_snapshots.add(row["task_id"])
                     actions.setdefault("recovered", []).append(row["task_id"])
                     reason = "dispatcher_unstarted"
                     watchdog_expiry_counts[reason] = watchdog_expiry_counts.get(reason, 0) + 1
@@ -4851,9 +5255,12 @@ def create_app(
                 else:
                     logger.warning("watchdog: unstarted claim recovery refused for %s",
                                    row["task_id"])
+            except DispatchChanged:
+                # The new claim has its own idle deadline, even before dispatch.
+                discarded_snapshots.add(row["task_id"])
             except Exception:
                 logger.exception("watchdog: failed to recover unstarted claim %s", row["task_id"])
-        rows = [row for row in rows if row["task_id"] not in recovered]
+        rows = [row for row in rows if row["task_id"] not in discarded_snapshots]
         try:
             orphan_grace = float(os.getenv("AGENT_CREW_ORPHAN_GRACE_S", "1800"))
             if not math.isfinite(orphan_grace) or orphan_grace < 0:
@@ -4885,7 +5292,10 @@ def create_app(
                                                      getattr(proc, "returncode", None) is None)
             if live_child:
                 continue
-            pane_id = row.get("dispatch_pane_id") or row.get("dispatch_target", "")
+            _row_target = row.get("dispatch_target", "")
+            pane_id = "" if _parse_pid_target(_row_target) is not None else (
+                row.get("dispatch_pane_id") or _row_target
+            )
             if pane_id.startswith("%"):
                 try:
                     if pane_busy_fn and pane_busy_fn(pane_id):
@@ -4894,6 +5304,8 @@ def create_app(
                     logger.exception("watchdog: orphan pane activity check failed for %s", task_id)
                     continue
             if _fail_if_active(task_id, "orphan_lease_expired", status="timed_out",
+                               expected_claim_generation=row["claim_generation"],
+                               expected_dispatch=(row.get("dispatch_attempt"), _row_target),
                                details={"lease_expires_at": lease_end,
                                         "grace_seconds": orphan_grace}):
                 expired_orphans.add(task_id)
@@ -4942,6 +5354,7 @@ def create_app(
                 idle_for = max(0.0, now - last_activity)
                 if idle_for >= budget and _fail_if_active(
                         task_id, "watchdog_script_test_timeout", status="timed_out",
+                        expected_claim_generation=row["claim_generation"],
                         details={"idle_seconds": round(idle_for, 1),
                                  "threshold_seconds": budget}):
                     actions["timed_out"].append(task_id)
@@ -4951,17 +5364,108 @@ def create_app(
             if row.get("claim_source") != "dispatcher":
                 continue
             task_id = row["task_id"]
-            pane_id = _resolve_pane_for_row(row)
-            later = next((candidate["task_id"] for candidate in
-                          q().later_dispatcher_tasks_same_role(task_id)
-                          if _resolve_pane_for_row(candidate) == pane_id), None) if pane_id else None
+            _row_target = row.get("dispatch_target", "")
+            _pid_target = _parse_pid_target(_row_target)
+            pane_id = None if _pid_target is not None else _resolve_pane_for_row(row)
+            later = (
+                next(
+                    (
+                        candidate["task_id"]
+                        for candidate in q().later_dispatcher_tasks_same_role(task_id)
+                        if _resolve_pane_for_row(candidate) == pane_id
+                    ),
+                    None,
+                )
+                if pane_id
+                else None
+            )
             # Dispatcher output or process heartbeats extend the idle lease;
             # last_activity_at alone is not refreshed for these claims.
             last_activity = max(row["last_activity_at"], row.get("last_heartbeat_at") or 0.0,
                                 row.get("dispatched_at") or 0.0) or now
             idle_for = max(0.0, now - last_activity)
             effective_timeout = timeout_seconds
-            if pane_id:
+            _pid_alive = False
+            if _pid_target is not None:
+                _row_attempt = row.get("dispatch_attempt")
+                _ident = _recorded_pid_identity(row, _pid_target)
+                _trusted_proc = None
+                if type(_row_attempt) is int and _row_attempt > 0:
+                    with _active_dispatch_lock:
+                        _entry = _active_dispatch_processes.get(task_id)
+                        if (
+                            isinstance(_entry, _DispatchSlot)
+                            and _entry.proc is not None
+                            and _entry.pid == _pid_target
+                            and _entry.attempt == _row_attempt
+                        ):
+                            _trusted_proc = _entry.proc
+                try:
+                    if (
+                        _trusted_proc is not None
+                        and getattr(_trusted_proc, "returncode", None) is not None
+                    ):
+                        _pid_state = "dead"
+                    else:
+                        if (
+                            _trusted_proc is not None
+                            and pid_liveness_fn is _pid_liveness
+                            and _ident["state"] in ("unreadable", "missing", "partial", "stale")
+                        ):
+                            _recovered = _capture_pid_identity(
+                                _pid_target, attempt=_row_attempt
+                            )
+                            if _recovered is not None and _recovered.get("state") == "verified":
+                                _contradicts = (
+                                    _ident["binding"] == "matched"
+                                    and (
+                                        (_ident["boot_id"] is not None
+                                         and _recovered["boot_id"] != _ident["boot_id"])
+                                        or (_ident["pid_ns"] is not None
+                                            and _recovered["pid_ns"] != _ident["pid_ns"])
+                                        or (_ident["start_time"] is not None
+                                            and _recovered["start_time"] != _ident["start_time"])
+                                        or (_ident["pgid"] is not None
+                                            and _recovered["pgid"] != _ident["pgid"])
+                                    )
+                                )
+                                if not _contradicts:
+                                    if not q().update_pid_identity_if_active(
+                                        task_id,
+                                        expected_claim_generation=row["claim_generation"],
+                                        attempt=_row_attempt,
+                                        target=f"pid:{_pid_target}",
+                                        pid_identity=_recovered,
+                                    ):
+                                        # The snapshot lost ownership. Discard this tick's verdict.
+                                        continue
+                                    _ident = _recorded_pid_identity(
+                                        {
+                                            "context": {"dispatch_pid_identity": _recovered},
+                                            "dispatch_attempt": _row_attempt,
+                                        },
+                                        _pid_target,
+                                    )
+                        _pid_state = pid_liveness_fn(
+                            _pid_target,
+                            expected_pgid=_ident["pgid"],
+                            expected_start_time=_ident["start_time"],
+                            expected_boot_id=_ident["boot_id"],
+                            expected_pid_ns=_ident["pid_ns"],
+                            identity_state=_ident["state"],
+                        )
+                    if _pid_state == "alive":
+                        _pid_alive = True
+                        effective_timeout *= alive_timeout_multiplier
+                    elif _pid_state != "dead":
+                        logger.warning("watchdog: pid liveness unknown task=%s pid=%s state=%s",
+                                       task_id, _pid_target, _ident["state"])
+                        effective_timeout *= alive_timeout_multiplier
+                except Exception:
+                    logger.exception("watchdog: dispatcher pid liveness failed for pid:%s",
+                                     _pid_target)
+                    effective_timeout *= alive_timeout_multiplier
+            elif pane_id:
                 try:
                     _pane_state = pane_liveness_fn(pane_id)
                     if _pane_state == "alive":
@@ -4973,15 +5477,25 @@ def create_app(
                 except Exception:
                     logger.exception("watchdog: dispatcher pane liveness failed for %s", pane_id)
                     effective_timeout *= alive_timeout_multiplier
+            lease_end = row.get("lease_expires_at")
+            _lease_protects_idle = (
+                _pid_alive
+                and isinstance(lease_end, (int, float))
+                and not isinstance(lease_end, bool)
+                and math.isfinite(lease_end)
+                and now < lease_end
+            )
             reason = ("dispatcher_superseded" if later else
-                      "dispatcher_idle" if idle_for >= effective_timeout else "")
+                      "dispatcher_idle" if (idle_for >= effective_timeout and not _lease_protects_idle) else "")
             if not reason:
                 continue
             details = {"idle_seconds": round(idle_for, 1),
                        "threshold_seconds": effective_timeout,
                        "pane_id": pane_id, "later_task_id": later}
             if _fail_if_active(task_id, f"watchdog_{reason}",
-                               status="timed_out", details=details):
+                               status="timed_out", details=details,
+                               expected_claim_generation=row["claim_generation"],
+                               expected_dispatch=(row.get("dispatch_attempt"), _row_target)):
                 actions["timed_out"].append(task_id)
                 watchdog_expiry_counts[reason] = watchdog_expiry_counts.get(reason, 0) + 1
                 logger.error("WATCHDOG TIMEOUT: task_id=%s reason=%s "
@@ -5187,6 +5701,7 @@ def create_app(
 
     def _run_script_test_task(task: TaskRequest) -> None:
         """Run one claimed test task by script and submit it like any result."""
+        dq = q().for_dispatch(task)
         state = {}
         if state_path and os.path.exists(state_path):
             try:
@@ -5198,16 +5713,22 @@ def create_app(
         # subprocess; the executor is this server, not a provider.
         test_config = _script_tester.resolve_test_config(state, "")
         try:
-            nonce = retry_on_sqlite_lock(
-                q().record_dispatch, task.task_id, channel="api",
+            recorded = retry_on_sqlite_lock(
+                dq.record_dispatch, task.task_id, channel="api",
                 agent=_script_tester.SCRIPT_TESTER,
-                target="script_tester",
+                target="script_tester", return_identity=True,
                 raise_on_locked=True,
                 raise_on_error=True,
                 context_patch={
                     "script_test_timeout_s": test_config.timeout_s,
                     "script_test_rerun_budget_s":
                         test_config.rerun_budget_s})
+            if recorded is None:
+                return
+            nonce, attempt, generation = recorded
+            dq = dq.advance_dispatch(task, attempt, "script_tester")
+        except DispatchChanged:
+            return
         except AdmissionRefused as exc:
             logger.warning("script test: dispatch refused for %s — %s", task.task_id, exc)
             return
@@ -5215,16 +5736,16 @@ def create_app(
             logger.exception("script test: dispatch record failed for %s", task.task_id)
             if is_sqlite_locked_error(exc):
                 try:
-                    retry_on_sqlite_lock(q().requeue, task.task_id, reason="record_dispatch_locked")
+                    retry_on_sqlite_lock(dq.requeue, task.task_id, reason="record_dispatch_locked")
                 except Exception:
                     logger.exception("script test: requeue after dispatch lock failed for %s", task.task_id)
             else:
-                _fail_if_active(task.task_id, "dispatch_record_failed",
+                _fail_claim(task, "dispatch_record_failed",
                                 details={"error": str(exc)[:300], "exception_type": type(exc).__name__})
             return
         if nonce:
             started = retry_on_sqlite_lock(
-                q().start_execution, task.task_id, nonce,
+                dq.start_execution, task.task_id, nonce,
                 presenter=_script_tester.SCRIPT_TESTER)
             if isinstance(started, dict) and started.get("go") is False:
                 logger.warning("script test: start refused for %s — %s", task.task_id,
@@ -5233,7 +5754,7 @@ def create_app(
         repo_path = _any_worktree_path()
         try:
             retry_on_sqlite_lock(
-                q().record_attribution,
+                dq.record_attribution,
                 task_id=task.task_id, project=_server_identity()["project"],
                 agent=_script_tester.SCRIPT_TESTER, role="tester", task_type="test",
                 worktree_path=repo_path, git_branch=task.branch or "",
@@ -5243,11 +5764,11 @@ def create_app(
             logger.exception("script test: attribution record failed for %s", task.task_id)
             if is_sqlite_locked_error(exc):
                 try:
-                    retry_on_sqlite_lock(q().requeue, task.task_id, reason="attribution_unrecorded")
+                    retry_on_sqlite_lock(dq.requeue, task.task_id, reason="attribution_unrecorded")
                 except Exception:
                     logger.exception("script test: requeue after attribution lock failed for %s", task.task_id)
             else:
-                _fail_if_active(task.task_id, "attribution_unrecorded",
+                _fail_claim(task, "attribution_unrecorded",
                                 details={"error": str(exc)[:300], "exception_type": type(exc).__name__})
             return
         # #1082: a loaded host holds the full suite. The row stays in_progress;
@@ -5255,13 +5776,13 @@ def create_app(
         # wait, and one typed event marks the start of each wait.
         load_gate = _script_tester.HostLoadGate.from_env(
             port=port,
-            on_wait_start=lambda fields: q().record_exec_event(
+            on_wait_start=lambda fields: dq.record_exec_event(
                 task.task_id, _script_tester.HOST_BUSY_WAIT_EVENT, **fields),
-            on_check=lambda _reading: q().record_heartbeat(
+            on_check=lambda _reading: dq.record_heartbeat(
                 task.task_id, source=_script_tester.HOST_BUSY_WAIT_EVENT),
             on_deferred=lambda fields: (
-                q().patch_context(task.task_id, {"script_test_deferred": fields}),
-                q().record_exec_event(task.task_id, "host_suite_deferred", **fields)))
+                dq.patch_context(task.task_id, {"script_test_deferred": fields}),
+                dq.record_exec_event(task.task_id, "host_suite_deferred", **fields)))
         result = _script_tester.execute_test_task(
             task, repo=repo_path, state=state,
             cache_dir=os.path.join(os.path.dirname(db_path), "script_test_cache"),
@@ -5269,7 +5790,7 @@ def create_app(
         script_record = result.error_info["script_test"]
         if script_record.get("effective_test_scope"):
             retry_on_sqlite_lock(
-                q().record_test_economics,
+                dq.record_test_economics,
                 task.task_id,
                 effective_test_scope=script_record["effective_test_scope"],
                 test_scope_source=script_record["test_scope_source"],
@@ -5284,19 +5805,20 @@ def create_app(
             # no-command skip has no such observation and keeps tokens NULL.
             from agent_crew.telemetry import TaskTelemetry
             retry_on_sqlite_lock(
-                q().record_task_telemetry, task.task_id, TaskTelemetry(
+                dq.record_task_telemetry, task.task_id, TaskTelemetry(
                     uncached_input_tokens=0, cache_write_tokens=0, cache_read_tokens=0,
                     output_tokens=0, reasoning_tokens=0,
                 ))
         # Results with a node map store the full record in the result transaction.
         head = script_record.get("head")
         if not isinstance(head, dict) or not isinstance(head.get("node_outcomes"), dict):
-            retry_on_sqlite_lock(q().patch_context, task.task_id, {"script_test": script_record})
+            retry_on_sqlite_lock(dq.patch_context, task.task_id, {"script_test": script_record})
         logger.info("script test: task=%s status=%s %s", task.task_id, result.status,
                     result.summary)
         if nonce:
             result.executor_binding = {"nonce": nonce, "presenter": _script_tester.SCRIPT_TESTER}
-        submit_result(task.task_id, result,
+        submit_result(task.task_id, result, expected_claim_generation=generation,
+                      expected_dispatch=(attempt, "script_tester"),
                       x_agent_crew_project=_server_identity()["project"])
 
     def _drain_script_tests() -> None:
@@ -5312,7 +5834,7 @@ def create_app(
                     _run_script_test_task(task)
                 except Exception:
                     logger.exception("script test: task %s raised", task.task_id)
-                    _fail_if_active(task.task_id, "script_test_exception")
+                    _fail_claim(task, "script_test_exception")
         finally:
             _script_test_lock.release()
 
@@ -5361,7 +5883,7 @@ def create_app(
             return False
         try:
             requeued = retry_on_sqlite_lock(
-                q().defer_prep_retry, task.task_id, delay_s=_PREP_RETRY_BACKOFF_S,
+                _claim_queue(task).defer_prep_retry, task.task_id, delay_s=_PREP_RETRY_BACKOFF_S,
                 prep_error=str(prep_error))
         except Exception as exc:
             logger.exception("prep retry: requeue failed task_id=%s", task.task_id)
@@ -5382,7 +5904,16 @@ def create_app(
         return {"prep_error": ctx.get("prep_error"),
                 "prep_retry_count": int(ctx.get("prep_retry_count") or 0)}
 
+    def _fail_claim(task: TaskRequest, reason: str, **kwargs) -> bool:
+        identity = _claim_queue(task).dispatch_identity
+        return _fail_if_active(
+            task.task_id, reason,
+            expected_dispatch=identity.dispatch if identity else None,
+            expected_claim_generation=identity.generation if identity else None, **kwargs)
+
     def _fail_if_active(task_id: str, reason: str, *, status: str = "failed",
+                        expected_dispatch: Optional[tuple[Optional[int], str]] = None,
+                        expected_claim_generation: Optional[int] = None,
                         details: Optional[dict] = None,
                         kind: Optional[str] = None) -> bool:
         """End a task only when it is still in_progress (agent may have submitted first).
@@ -5419,6 +5950,8 @@ def create_app(
                 retry_on_sqlite_lock(
                     q().submit_result, task_id, terminal_result,
                     expected_status="in_progress",
+                    expected_dispatch=expected_dispatch,
+                    expected_claim_generation=expected_claim_generation,
                     dispatcher_failed=status == "failed")
                 try:
                     _claude_cloud.record_terminal_cloud_cost(q(), task_id)
@@ -5427,7 +5960,8 @@ def create_app(
                 if status in ("timed_out", "needs_human"):
                     # Revoke the old attempt before the dispatch coroutine can
                     # release its execution slot for a successor (#773).
-                    _stop_worker_for_ended_task(task_id, reason=reason)
+                    _stop_worker_for_ended_task(task_id, reason=reason,
+                                                expected_dispatch=expected_dispatch)
                     if status == "needs_human":
                         _lineage_end_notice(task_id)
                     else:
@@ -5452,6 +5986,8 @@ def create_app(
                 if _attr:
                     append_attribution_jsonl(_attr_jsonl_path, _attr)
                 return q().get_task_status(task_id) == status
+            except DispatchChanged:
+                return False
             except Exception:
                 logger.exception(f"_fail_if_active: could not fail task {task_id}")
         return False
@@ -5507,15 +6043,21 @@ def create_app(
                     raise
                 await asyncio.sleep(0.05 * (2 ** attempt))
 
-    async def _recover_unspawned_dispatch(task_id: str, reason: str) -> None:
+    async def _recover_unspawned_dispatch(task: TaskRequest, reason: str) -> None:
+        task_id = task.task_id
+        dq = q().for_dispatch(task)
         for attempt in range(3):
             try:
-                if q().requeue_dispatcher_claim(task_id, reason=reason):
+                if dq.requeue_dispatcher_claim(
+                        task_id, reason=reason,
+                        expected_claim_generation=dq.dispatch_identity.generation):
                     logger.error("dispatcher: recovered unspawned task=%s reason=%s",
                                  task_id, reason)
                 else:
                     logger.warning("dispatcher: unspawned claim recovery refused task=%s reason=%s",
                                    task_id, reason)
+                return
+            except DispatchChanged:
                 return
             except sqlite3.OperationalError as exc:
                 if not is_sqlite_locked_error(exc) or attempt == 2:
@@ -5526,19 +6068,32 @@ def create_app(
                 logger.exception("dispatcher: requeue failed for %s", task_id)
                 return
 
-    async def _recover_dispatch_exception(task_id: str, exc: Exception) -> None:
+    async def _recover_dispatch_exception(task: TaskRequest, exc: Exception) -> None:
+        task_id = task.task_id
         with _active_dispatch_lock:
             entry = _active_dispatch_processes.get(task_id)
             unspawned = entry is None or (isinstance(entry, _DispatchSlot) and entry.proc is None)
         if unspawned:
             if is_sqlite_locked_error(exc):
-                await _recover_unspawned_dispatch(task_id, "dispatch_exception_locked")
+                await _recover_unspawned_dispatch(task, "dispatch_exception_locked")
             else:
-                _fail_if_active(task_id, "dispatch_exception")
+                _fail_claim(task, "dispatch_exception")
 
     async def _dispatch_task(task: TaskRequest, role: str,
                              dispatch_agent: Optional[str] = None,
                              dispatch_worktree: Optional[str] = None) -> None:
+        with contextlib.ExitStack() as stack:
+            try:
+                await _dispatch_claim(task, role, dispatch_agent, dispatch_worktree,
+                                      q().for_dispatch(task), stack)
+            except DispatchChanged:
+                logger.info("dispatcher: superseded claim task=%s", task.task_id)
+            finally:
+                _drop_unspawned_reservation(task.task_id)
+
+    async def _dispatch_claim(task: TaskRequest, role: str,
+                              dispatch_agent: Optional[str], dispatch_worktree: Optional[str],
+                              dq: TaskQueue, _lock_stack: contextlib.ExitStack) -> None:
         """Spawn a headless agent subprocess for one task and await its exit.
 
         ``dispatch_worktree`` is the #875 slot checkout the dispatcher leased
@@ -5596,7 +6151,7 @@ def create_app(
         logger.debug(f"dispatcher: _dispatch_task enter role={role!r} worktree_map_keys={list(worktree_map.keys())} task={task.task_id} agent={agent}")
         if not wt:
             logger.error(f"dispatcher: no worktree for role={role!r} worktree_map={worktree_map!r} task={task.task_id}")
-            _fail_if_active(task.task_id, "no_worktree")
+            _fail_claim(task, "no_worktree")
             return
 
         _project = task.project or os.path.basename(db_path.rstrip("/").rsplit("/", 2)[-2])
@@ -5620,21 +6175,20 @@ def create_app(
         #   — the exact conflation #278 exists to remove. A deferred attempt now
         #   writes no attribution, claims no context generation, and emits no
         #   `task_started`; it emits a deferral event instead.
-        _lock_stack = contextlib.ExitStack()
         _lock_wait_seconds, _lock_defer_count = 0.0, 0
         if task.task_type == "test":
             try:
                 _test_lock_acquired = _lock_stack.enter_context(test_stage_lock(wt))
             except TestStageLockUnavailable:
                 logger.exception("dispatcher: test-stage lock unavailable task=%s", task.task_id)
-                _fail_if_active(task.task_id, "test_stage_lock_unavailable",
+                _fail_claim(task, "test_stage_lock_unavailable",
                                 kind=FailureKind.CONFIG_ERROR.value)
                 return
             if not _test_lock_acquired:
                 _lock_stack.close()
                 try:
                     _defers, _first_at = await _retry_locked_dispatch_write(
-                        q().note_test_lock_defer, task.task_id)
+                        dq.note_test_lock_defer, task.task_id)
                 except Exception:
                     logger.exception(
                         f"dispatcher: could not count the lock deferral for {task.task_id}")
@@ -5656,17 +6210,17 @@ def create_app(
                     logger.exception(
                         f"dispatcher: deferral event failed for {task.task_id}")
                 try:
-                    await _retry_locked_dispatch_write(q().requeue, task.task_id)
+                    await _retry_locked_dispatch_write(dq.requeue, task.task_id)
                 except sqlite3.OperationalError as exc:
                     if is_sqlite_locked_error(exc):
-                        await _recover_unspawned_dispatch(task.task_id, "test_lock_requeue_locked")
+                        await _recover_unspawned_dispatch(task, "test_lock_requeue_locked")
                     else:
                         raise
                 return
             # Acquired. Any earlier deferrals on this task are scheduler delay,
             # and this is the moment their total is finally knowable.
             try:
-                _prior = q().get_task_context(task.task_id) or {}
+                _prior = dq.get_task_context(task.task_id) or {}
                 _lock_defer_count = _prior.get("test_lock_defer_count") or 0
                 _first_at = _prior.get("test_lock_first_deferred_at") or 0.0
                 if _lock_defer_count and _first_at:
@@ -5727,7 +6281,7 @@ def create_app(
             #   one because an unrelated newer rollout was large. Peeked
             #   without minting a context, since the cap decision feeds the
             #   `force_reset` that minting depends on.
-            _codex_planned = (q().peek_context_provider_session_id(
+            _codex_planned = (dq.peek_context_provider_session_id(
                 _project, agent, wt) or "").strip()
             if not _codex_planned:
                 _codex_planned = codex_session_for_cwd(wt)
@@ -5744,10 +6298,10 @@ def create_app(
             # task in this context belongs to another one.
             if not _force_context_reset:
                 try:
-                    _codex_prev_task = q().peek_context_last_task_id(_project, agent, wt)
+                    _codex_prev_task = dq.peek_context_last_task_id(_project, agent, wt)
                     if (_codex_prev_task
-                            and q().task_lineage_root_id(_codex_prev_task)
-                            != q().task_lineage_root_id(task.task_id)):
+                            and dq.task_lineage_root_id(_codex_prev_task)
+                            != dq.task_lineage_root_id(task.task_id)):
                         _force_context_reset = True
                         _lineage_reset = True
                         logger.info(
@@ -5773,7 +6327,7 @@ def create_app(
             _ctx_over, _ctx_cap_info = claude_context_exceeds_cap(wt)
             _previous_task_id = ""
             try:
-                _previous_task_id = q().peek_context_last_task_id(_project, agent, wt)
+                _previous_task_id = dq.peek_context_last_task_id(_project, agent, wt)
                 # review-2912af95: compare even when the previous task IS this
                 # task. Capacity/transient paths re-dispatch the same task_id,
                 # and its earlier attribution row holds the model that last
@@ -5782,7 +6336,7 @@ def create_app(
                 # pin, telemetry may backfill the observed model into that row;
                 # comparing it with the empty pin would reset every dispatch.
                 if _previous_task_id and _known_model:
-                    _previous_model = (q().get_attribution(_previous_task_id) or {}).get("model") or ""
+                    _previous_model = (dq.get_attribution(_previous_task_id) or {}).get("model") or ""
                     if _previous_model != _known_model:
                         _force_context_reset = True
             except Exception:
@@ -5811,7 +6365,7 @@ def create_app(
             )
         try:
             _ctx_info = await _retry_locked_dispatch_write(
-                q().get_or_create_context,
+                dq.get_or_create_context,
                 project=_project, agent=agent, worktree_path=wt, role=role,
                 task_id=task.task_id, force_reset=_force_context_reset,
             )
@@ -5819,15 +6373,15 @@ def create_app(
             logger.exception("dispatcher: context identity write failed for %s", task.task_id)
             _lock_stack.close()
             if is_sqlite_locked_error(exc):
-                await _recover_unspawned_dispatch(task.task_id, "context_state_locked")
+                await _recover_unspawned_dispatch(task, "context_state_locked")
             else:
-                _fail_if_active(task.task_id, "dispatch_context_failed",
+                _fail_claim(task, "dispatch_context_failed",
                                 details={"error": str(exc)[:300], "exception_type": type(exc).__name__})
             return
         except Exception as exc:
             logger.exception("dispatcher: context identity write failed for %s", task.task_id)
             _lock_stack.close()
-            _fail_if_active(task.task_id, "dispatch_context_failed",
+            _fail_claim(task, "dispatch_context_failed",
                             details={"error": str(exc)[:300], "exception_type": type(exc).__name__})
             return
         _context_key = _ctx_info["context_key"]
@@ -5972,7 +6526,7 @@ def create_app(
                 # #896: retries spent — needs_human even with a fallback SHA.
                 if _transient_prep_exhausted(task):
                     _lock_stack.close()
-                    _fail_if_active(task.task_id, "prepared_base_not_recorded",
+                    _fail_claim(task, "prepared_base_not_recorded",
                                     status="needs_human",
                                     details=_prep_failure_details(task))
                     return
@@ -5983,17 +6537,17 @@ def create_app(
                 if not _record_prepared_base(task, role, _reviewed_sha, "dispatcher",
                                              worktree_path=wt):
                     _lock_stack.close()
-                    _fail_if_active(task.task_id, "prepared_base_not_recorded",
+                    _fail_claim(task, "prepared_base_not_recorded",
                                     status="needs_human")
                     return
                 if (task.context or {}).get("prep_error") and not _reviewed_sha:
                     _lock_stack.close()
-                    _fail_if_active(task.task_id, "prepared_base_not_recorded",
+                    _fail_claim(task, "prepared_base_not_recorded",
                                     status="needs_human",
                                     details=_prep_failure_details(task))
                     return
                 if _reviewed_sha:
-                    await asyncio.to_thread(_restore_task_wip, q(), task, wt)
+                    await asyncio.to_thread(_restore_task_wip, dq, task, wt)
                 logger.info(
                     f"dispatcher: worktree prepared for {role} "
                     f"task_id={task.task_id} branch={task.branch or '(none)'} "
@@ -6002,7 +6556,7 @@ def create_app(
             except WipRestoreConflict as exc:
                 logger.error("dispatcher: WIP restore failed task_id=%s: %s", task.task_id, exc)
                 _lock_stack.close()
-                _fail_if_active(task.task_id, "wip_restore_conflict",
+                _fail_claim(task, "wip_restore_conflict",
                                 details={"wip_stash": exc.sha, "wip_restore_error": str(exc)})
                 return
             except WorktreePrepRefused as exc:
@@ -6016,7 +6570,7 @@ def create_app(
                     f"— {exc}"
                 )
                 _lock_stack.close()
-                _fail_if_active(task.task_id, getattr(exc, "reason", "worktree_prep_refused"),
+                _fail_claim(task, getattr(exc, "reason", "worktree_prep_refused"),
                                 status="needs_human")
                 return
             except sqlite3.OperationalError as exc:
@@ -6025,13 +6579,13 @@ def create_app(
                         f"dispatcher: worktree prep DB error for {role} task_id={task.task_id}"
                     )
                     _lock_stack.close()
-                    _fail_if_active(task.task_id, "prepared_base_not_recorded",
+                    _fail_claim(task, "prepared_base_not_recorded",
                                     details={"error": str(exc)[:300], "exception_type": type(exc).__name__})
                     return
                 logger.exception(
                     f"dispatcher: worktree prep DB locked for {role} task_id={task.task_id}"
                 )
-                await _recover_unspawned_dispatch(task.task_id, "worktree_prep_db_locked")
+                await _recover_unspawned_dispatch(task, "worktree_prep_db_locked")
                 _lock_stack.close()
                 return
             except Exception:
@@ -6056,7 +6610,7 @@ def create_app(
             base_branch=str((task.context or {}).get("base_branch") or ""),
         ):
             _lock_stack.close()
-            _fail_if_active(task.task_id, "missing_role_protocol")
+            _fail_claim(task, "missing_role_protocol")
             return
 
         # Record durable attribution before dispatch so quota systems can map
@@ -6104,7 +6658,7 @@ def create_app(
                         "host (#262)", wt)
 
             await _retry_locked_dispatch_write(
-                q().record_attribution,
+                dq.record_attribution,
                 task_id=task.task_id,
                 project=_project,
                 agent=agent,
@@ -6130,7 +6684,7 @@ def create_app(
                 # tasks in this worktree. Persist its pre-invocation byte
                 # offset so result handling reads only this task's suffix.
                 await _retry_locked_dispatch_write(
-                    q().patch_context, task.task_id, {"claude_transcript_start":
+                    dq.patch_context, task.task_id, {"claude_transcript_start":
                         claude_task_start_boundary(
                             wt, provider_session_id=_ctx_info.get("provider_session_id") or "")})
             # #278: the tester treatment, as a structured field rather than a
@@ -6141,7 +6695,7 @@ def create_app(
             if task.task_type == "test":
                 _scope = _load_test_scope(wt, _project)
                 _admitted = await _retry_locked_dispatch_write(
-                    q().cea_admitted_test_scope, task.task_id)
+                    dq.cea_admitted_test_scope, task.task_id)
                 if _admitted is not None:
                     _scope = {**_scope, "full_suite": False,
                               "source": _admitted["source_kind"],
@@ -6156,7 +6710,7 @@ def create_app(
                 _scope_name = _effective_scope(_scope)
                 _scope_hash = _scope_fingerprint(_scope)
                 await _retry_locked_dispatch_write(
-                    q().record_test_economics,
+                    dq.record_test_economics,
                     task.task_id,
                     effective_test_scope=_scope_name,
                     test_scope_source=_scope.get("source_kind", "builtin"),
@@ -6177,12 +6731,12 @@ def create_app(
                 task.task_id,
             )
             if is_sqlite_locked_error(exc):
-                await _recover_unspawned_dispatch(task.task_id, "attribution_unrecorded")
+                await _recover_unspawned_dispatch(task, "attribution_unrecorded")
                 _lock_stack.close()
             else:
                 _lock_stack.close()
-                _fail_if_active(
-                    task.task_id, "attribution_unrecorded",
+                _fail_claim(
+                    task, "attribution_unrecorded",
                     details={"launch_state": "not_launched", "provider_launched": False,
                              "error": str(exc)[:300], "exception_type": type(exc).__name__},
                 )
@@ -6193,8 +6747,8 @@ def create_app(
                 task.task_id,
             )
             _lock_stack.close()
-            _fail_if_active(
-                task.task_id, "attribution_unrecorded",
+            _fail_claim(
+                task, "attribution_unrecorded",
                 details={"launch_state": "not_launched", "provider_launched": False,
                          "error": str(exc)[:300], "exception_type": type(exc).__name__},
             )
@@ -6209,7 +6763,7 @@ def create_app(
                     context_id=_ctx_info["context_id"],
                     **_test_scope_event_fields,
                 )
-            _attr_row = await _retry_locked_dispatch_write(q().get_attribution, task.task_id)
+            _attr_row = await _retry_locked_dispatch_write(dq.get_attribution, task.task_id)
             if _attr_row:
                 append_attribution_jsonl(_attr_jsonl_path, _attr_row)
         except Exception:
@@ -6228,13 +6782,24 @@ def create_app(
         # Resolved once (main's per-task `dispatch_timeout_s`): the lease and
         # the wall-clock kill below must agree on the same budget.
         timeout_secs = _dispatch_timeout_for_role(role, _ctx)
+        dq.require_active_dispatch()
         _slot = _reserve_dispatch_slot(task.task_id)
+        _pending = f"{agent}:pending"
         try:
-            _dispatch_nonce = await _retry_locked_dispatch_write(q().record_dispatch,
-                task.task_id, channel=_DISPATCH_CHANNEL.get(agent, f"{agent}_cli"),
-                agent=agent, target=f"{agent}:pending",
-                lease_owner=f"{agent}:pending",
-                lease_seconds=timeout_secs, raise_on_locked=True, raise_on_error=True)
+            _dispatch = await _retry_locked_dispatch_write(
+                dq.record_dispatch, task.task_id,
+                channel=_DISPATCH_CHANNEL.get(agent, f"{agent}_cli"),
+                agent=agent, target=_pending, lease_owner=_pending,
+                lease_seconds=timeout_secs, raise_on_locked=True, raise_on_error=True,
+                return_identity=True)
+            if _dispatch is None:
+                _release_dispatch_slot(task.task_id, _slot)
+                _lock_stack.close()
+                return
+            _dispatch_nonce, _attempt, _claim_generation = _dispatch
+            dq = dq.advance_dispatch(task, _attempt, _pending)
+            with _active_dispatch_lock:
+                _slot.attempt = _attempt
         except AdmissionRefused as exc:
             logger.warning("dispatcher: dispatch refused for %s — %s", task.task_id, exc)
             _release_dispatch_slot(task.task_id, _slot)
@@ -6243,14 +6808,14 @@ def create_app(
         except sqlite3.Error as exc:
             logger.exception("dispatcher: record_dispatch failed for %s", task.task_id)
             if is_sqlite_locked_error(exc):
-                await _recover_unspawned_dispatch(task.task_id, "record_dispatch_locked")
+                await _recover_unspawned_dispatch(task, "record_dispatch_locked")
                 _release_dispatch_slot(task.task_id, _slot)
                 _lock_stack.close()
             else:
                 _release_dispatch_slot(task.task_id, _slot)
                 _lock_stack.close()
-                _fail_if_active(
-                    task.task_id, "dispatch_record_failed",
+                _fail_claim(
+                    task, "dispatch_record_failed",
                     details={"launch_state": "not_launched", "provider_launched": False,
                              "error": str(exc)[:300], "exception_type": type(exc).__name__},
                 )
@@ -6260,11 +6825,12 @@ def create_app(
             _lock_stack.close()
             raise
         message = _format_task_message(
-            task, port, nonce=_dispatch_nonce, project=_server_identity()["project"])
+            task, port, nonce=_dispatch_nonce, project=_server_identity()["project"],
+            claim_generation=_claim_generation)
         if _renew_previous_session:
             _summary = codex_latest_compaction_summary(_renew_previous_session)
             _seed = "summary_and_checkpoint" if _summary else "checkpoint_only"
-            _previous_context = (q().get_task_context(_ctx_info["previous_task_id"])
+            _previous_context = (dq.get_task_context(_ctx_info["previous_task_id"])
                                  if _ctx_info.get("previous_task_id") else {})
             _chain_root = (_ctx.get("chain_root") or _ctx.get("prev_task_id")
                            or task.task_id)
@@ -6311,7 +6877,7 @@ def create_app(
             )
             message = _renew_block + "\n\n" + message
             try:
-                await _retry_locked_dispatch_write(q().patch_context, task.task_id, {
+                await _retry_locked_dispatch_write(dq.patch_context, task.task_id, {
                     "context_renewal": {"mode": _codex_mode, "seed": _seed,
                                         "previous_session_id": _renew_previous_session,
                                         "chain_root": _chain_root},
@@ -6319,14 +6885,14 @@ def create_app(
             except sqlite3.OperationalError as exc:
                 logger.exception("dispatcher: context renewal failed for %s", task.task_id)
                 if is_sqlite_locked_error(exc):
-                    await _recover_unspawned_dispatch(task.task_id, "patch_context_locked")
+                    await _recover_unspawned_dispatch(task, "patch_context_locked")
                     _release_dispatch_slot(task.task_id, _slot)
                     _lock_stack.close()
                 else:
                     _release_dispatch_slot(task.task_id, _slot)
                     _lock_stack.close()
-                    _fail_if_active(
-                        task.task_id, "dispatch_context_failed",
+                    _fail_claim(
+                        task, "dispatch_context_failed",
                         details={"launch_state": "not_launched", "provider_launched": False,
                                  "error": str(exc)[:300], "exception_type": type(exc).__name__},
                     )
@@ -6335,8 +6901,8 @@ def create_app(
                 logger.exception("dispatcher: context renewal failed for %s", task.task_id)
                 _release_dispatch_slot(task.task_id, _slot)
                 _lock_stack.close()
-                _fail_if_active(
-                    task.task_id, "dispatch_context_failed",
+                _fail_claim(
+                    task, "dispatch_context_failed",
                     details={"launch_state": "not_launched", "provider_launched": False,
                              "error": str(exc)[:300], "exception_type": type(exc).__name__},
                 )
@@ -6367,7 +6933,7 @@ def create_app(
             _served = {"status": "DISABLED"}
         try:
             await _retry_locked_dispatch_write(
-                q().patch_context, task.task_id, {"memory_served": _served})
+                dq.patch_context, task.task_id, {"memory_served": _served})
             record_context_event(
                 _context_events_path, "memory_served_live",
                 task_id=task.task_id, project=_project,
@@ -6390,7 +6956,7 @@ def create_app(
                    and _parent_id not in _seen_parents and len(_pack_parents) < 8):
                 _seen_parents.add(_parent_id)
                 try:
-                    _parent_ctx = await asyncio.to_thread(q().get_task_context, _parent_id) or {}
+                    _parent_ctx = await asyncio.to_thread(dq.get_task_context, _parent_id) or {}
                 except Exception:
                     logger.exception("dispatcher: context pack lineage lookup failed for %s", task.task_id)
                     break
@@ -6462,7 +7028,7 @@ def create_app(
                 # recorded on the task, so a terminal outcome can be attributed
                 # back to the exact context it was given.
                 await _retry_locked_dispatch_write(
-                    q().patch_context, task.task_id, {
+                    dq.patch_context, task.task_id, {
                         "context_pack_id": _pack.pack_id,
                         "context_pack_hash": _pack.pack_hash,
                         "context_pack_degraded": _pack.degraded,
@@ -6476,7 +7042,7 @@ def create_app(
                 # alter dispatch, admission, STOP, or the rendered message.
                 try:
                     await _retry_locked_dispatch_write(
-                        q().record_required_context_recalled,
+                        dq.record_required_context_recalled,
                         task.task_id, None)
                 except Exception:
                     logger.exception(
@@ -6594,7 +7160,7 @@ def create_app(
         if _lineage_known and not _causal_predecessors:
             try:
                 await _retry_locked_dispatch_write(
-                    q().record_required_context_recalled,
+                    dq.record_required_context_recalled,
                     task.task_id, None, recall_not_applicable=True)
             except Exception:
                 logger.exception("dispatcher: root recall evidence failed for %s", task.task_id)
@@ -6701,7 +7267,7 @@ def create_app(
                 # Durable telemetry only. The task object used to render `message`
                 # remains untouched, so this write cannot influence this dispatch.
                 await _retry_locked_dispatch_write(
-                    q().patch_context, task.task_id, {"shadow_memory": {
+                    dq.patch_context, task.task_id, {"shadow_memory": {
                         key: value for key, value in _shadow_event.items()
                         if key not in {"task_id", "project", "role", "agent", "context_id", "context_generation"}
                     }})
@@ -6727,13 +7293,13 @@ def create_app(
             _dispatch_nonce, "argv" if is_gemini_family(agent) else "stdin_file",
             message.encode(), _delivery_identities, _causal_predecessors)
         await _retry_locked_dispatch_write(
-            q().patch_context, task.task_id, {"memory_delivery": _delivery_observation})
+            dq.patch_context, task.task_id, {"memory_delivery": _delivery_observation})
         if _causal_predecessors:
             # Recall stays unknown until credit_result proves delivery. Root
             # tasks were already marked not applicable above, and only when
             # their lineage was actually known.
             await _retry_locked_dispatch_write(
-                q().record_required_context_recalled, task.task_id, None)
+                dq.record_required_context_recalled, task.task_id, None)
         # Per-role log file so `tail -f dispatch_{role}.log` in the pane
         # shows a continuous stream across all tasks for that role.
         log_path = os.path.join(os.path.dirname(db_path), f"dispatch_{role}.log")
@@ -6818,13 +7384,13 @@ def create_app(
                     _parked = _park_for_pool(task, _launch_pool_sig)
                     if _parked:
                         try:
-                            q().update_attribution_status(
+                            dq.update_attribution_status(
                                 task.task_id, _pool_signal.WAITING_POOL_STATUS)
                         except Exception:
                             logger.exception(
                                 "dispatcher: attribution status update failed on launch park task=%s",
                                 task.task_id)
-                    elif q().get_task_status(task.task_id) == "in_progress":
+                    elif dq.get_task_status(task.task_id) == "in_progress":
                         logger.warning(
                             "pool signal %s: %s could not be parked at launch boundary; not dispatching",
                             _launch_pool_sig["rule"], task.task_id)
@@ -6843,7 +7409,6 @@ def create_app(
                             task.task_id)
                 finally:
                     _release_dispatch_slot(task.task_id, _slot)
-                    _cancel_pending_kill(task.task_id)
                     _lock_stack.close()
                 return
         if task.task_type in ("implement", "fix", "review", "test"):
@@ -6851,9 +7416,9 @@ def create_app(
             if _launch_cooldown_until is not None:
                 try:
                     _hold_or_skip_provider_limit(task, agent, _launch_cooldown_until)
-                    if q().get_task_status(task.task_id) == "pending":
+                    if dq.get_task_status(task.task_id) == "pending":
                         try:
-                            q().update_attribution_status(task.task_id, "pending")
+                            dq.update_attribution_status(task.task_id, "pending")
                         except Exception:
                             logger.exception(
                                 "dispatcher: attribution status update failed on launch cooldown task=%s",
@@ -6872,10 +7437,10 @@ def create_app(
                             task.task_id)
                 finally:
                     _release_dispatch_slot(task.task_id, _slot)
-                    _cancel_pending_kill(task.task_id)
                     _lock_stack.close()
                 return
 
+        dq.require_active_dispatch()
         logger.info(f"dispatcher: {agent} task={task.task_id} role={role} wt={wt} timeout={timeout_secs}s")
         # Only pop the retry counter on a terminal outcome. Flipped to False
         # right before the early `return` on a successful requeue — that
@@ -6885,6 +7450,17 @@ def create_app(
         _terminal = True
         _task_log_tail = ""
         _prompt_path = None
+        _lost_bind = False
+        _reaped = False
+        _expected_dispatch = (_attempt, _pending)
+
+        def _fail_dispatch(reason: str, **kwargs) -> bool:
+            # Even a nonzero exit can follow a refused stale result. Never
+            # turn the replacement claim into a failure on the way out.
+            return _fail_if_active(
+                task.task_id, reason, expected_dispatch=_expected_dispatch,
+                expected_claim_generation=_claim_generation, **kwargs)
+
         try:
             import datetime as _dt
             with open(log_path, "a") as log_f:
@@ -6935,14 +7511,14 @@ def create_app(
                 except OSError as exc:
                     if task.task_type != "test":
                         raise
-                    _fail_if_active(task.task_id, "config_error", status="needs_human",
-                                    details={"provider": agent, "launch_error": str(exc)[:300]})
+                    _fail_dispatch("config_error", status="needs_human",
+                                   details={"provider": agent, "launch_error": str(exc)[:300]})
                     return
             # ⛔I-B: publish the child into its reservation and decide, under the
             #   same lock, whether a cancel has already landed. A cancel that
             #   committed in the handoff window is not allowed to end with the
             #   dispatcher awaiting the child it just authorized away.
-            if await _claim_spawned_child(task.task_id, _slot, proc):
+            if await _claim_spawned_child(task.task_id, _slot, proc, queue=dq):
                 return
             # G12 / #1179: bind pid/lease under bounded lock retry; fail closed
             # after spawn. Because the subprocess already launched, NEVER claim
@@ -6950,26 +7526,45 @@ def create_app(
             # process group/session, and prove bounded reaping or report
             # termination_unresolved (needs_human).
             try:
-                await _retry_locked_dispatch_write(
-                    q().bind_dispatch_target,
-                    task.task_id, target=f"pid:{proc.pid}",
+                _pid_identity = _capture_pid_identity(proc.pid)
+                _bind_kwargs = dict(
+                    target=f"pid:{proc.pid}",
                     lease_owner=f"{agent}:pid:{proc.pid}",
-                    raise_on_locked=True, raise_on_error=True,
+                    expected_attempt=_attempt,
+                    expected_pending=_pending,
+                    raise_on_locked=True,
+                    raise_on_error=True,
                 )
+                if _pid_identity is not None:
+                    _bind_kwargs["pid_identity"] = _pid_identity
+                _bound_attempt = await _retry_locked_dispatch_write(
+                    dq.bind_dispatch_target,
+                    task.task_id,
+                    **_bind_kwargs,
+                )
+                if _bound_attempt != _attempt:
+                    raise DispatchChanged(task.task_id)
+                _expected_dispatch = (_attempt, f"pid:{proc.pid}")
+                dq = dq.advance_dispatch(task, *_expected_dispatch)
             except Exception as exc:
-                logger.exception("dispatcher: bind_dispatch_target failed for %s pid=%s",
-                                 task.task_id, proc.pid)
+                _lost_bind = isinstance(exc, DispatchChanged)
+                if _lost_bind:
+                    logger.info("dispatcher: bind refused task=%s attempt=%s pid=%s",
+                                task.task_id, _attempt, proc.pid)
+                else:
+                    logger.exception("dispatcher: bind_dispatch_target failed for %s pid=%s",
+                                     task.task_id, proc.pid)
+                # Only the local child belongs to this attempt. The registry
+                # may already contain a live replacement for the same task.
                 _bind_session_killed: list[int] = []
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                    _bind_session_killed = kill_session(proc.pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    pass
-                try:
-                    proc.kill()
-                except ProcessLookupError:
-                    pass
-                _reaped = False
+                # Keep the original session cleanup on persistence errors.
+                # A stale child that already exited may have a recycled PID.
+                if not _lost_bind or getattr(proc, "returncode", None) is None:
+                    with contextlib.suppress(ProcessLookupError, PermissionError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                        _bind_session_killed = kill_session(proc.pid, signal.SIGKILL)
+                    with contextlib.suppress(ProcessLookupError, PermissionError):
+                        proc.kill()
                 _reap_error = ""
                 try:
                     await asyncio.wait_for(proc.wait(), timeout=_BIND_REAP_TIMEOUT_S)
@@ -6986,6 +7581,8 @@ def create_app(
                         "dispatcher: failed to reap launched-unattributed child pid=%s for %s",
                         proc.pid, task.task_id,
                     )
+                if _lost_bind:
+                    return
                 _base_bind_reason = (
                     "dispatch_target_bind_locked"
                     if is_sqlite_locked_error(exc)
@@ -7011,18 +7608,17 @@ def create_app(
                 }
                 if _reap_error:
                     _bind_details["reap_error"] = _reap_error
-                _fail_if_active(
-                    task.task_id, _bind_reason,
-                    status=_bind_status,
-                    details=_bind_details,
-                )
+                _fail_dispatch(_bind_reason, status=_bind_status, details=_bind_details)
                 return
             try:
                 from agent_crew.memory_delivery import prove_delivery
                 _delivery_proof = prove_delivery(
                     _delivery_observation, proc.pid, prompt_path=_prompt_path)
-                await _retry_locked_dispatch_write(
-                    q().patch_context, task.task_id, {"memory_delivery": _delivery_proof})
+                # A result can commit after PID binding but before this write.
+                # Skip only that late proof and still observe the child's exit.
+                with contextlib.suppress(DispatchFinished):
+                    await _retry_locked_dispatch_write(
+                        dq.patch_context, task.task_id, {"memory_delivery": _delivery_proof})
             except Exception:
                 # Ownership precedes all fallible post-spawn persistence.
                 # Reuse cancellation's group termination, escalation and reap
@@ -7030,13 +7626,13 @@ def create_app(
                 with _active_dispatch_lock:
                     _slot.cancel_requested = True
                     _slot.cancel_reason = "delivery_setup_failed"
-                await _claim_spawned_child(task.task_id, _slot, proc)
+                await _claim_spawned_child(task.task_id, _slot, proc, queue=dq)
                 raise
             _idle_timeout_secs = _dispatch_idle_timeout()
             _timeout_reason, _last_output_age = await _wait_for_dispatch_activity(
                 proc, log_path, _task_log_start_offset,
                 hard_timeout_s=timeout_secs, idle_timeout_s=_idle_timeout_secs,
-                on_progress=lambda: q().record_heartbeat(
+                on_progress=lambda: dq.record_heartbeat(
                     task.task_id, source="output_progress"),
             )
             session_killed = []
@@ -7062,9 +7658,11 @@ def create_app(
                 log_path, since_offset=_task_log_start_offset, agent=agent,
                 failed_at=_provider_failed_at)
             _failure_kind = failure_kind(_provider_failure)
-            if _provider_failure:
-                await _retry_locked_dispatch_write(
-                    q().annotate_error_info, task.task_id, _provider_failure)
+            # Discard stale exit observations before telemetry. Each write
+            # below rechecks the same snapshot under its own write lock.
+            if dq.get_task_status(task.task_id, expected_dispatch=_expected_dispatch,
+                                  expected_claim_generation=_claim_generation) is None:
+                return
             # #202: best-effort provider_session_id capture + compaction
             # detection, scoped to just this task's own output (same
             # since_offset technique as #200, so a previous task's leftover
@@ -7079,7 +7677,7 @@ def create_app(
                     _discovered_session_id = extract_claude_session_id(_task_log_tail)
                     if _discovered_session_id and _discovered_session_id != _ctx_info.get("provider_session_id"):
                         await _retry_locked_dispatch_write(
-                            q().update_context_provider_session_id, _context_key, _discovered_session_id)
+                            dq.update_context_provider_session_id, _context_key, _discovered_session_id)
                 elif is_gemini_family(agent):
                     # agy's cwd mapping now points to the conversation this
                     # dispatch created. Bind it to the existing identity rows.
@@ -7088,9 +7686,9 @@ def create_app(
                             and _discovered_session_id
                             and _discovered_session_id != _agy_before_conversation_id):
                         await _retry_locked_dispatch_write(
-                            q().update_context_provider_session_id, _context_key, _discovered_session_id)
+                            dq.update_context_provider_session_id, _context_key, _discovered_session_id)
                         await _retry_locked_dispatch_write(
-                            q().update_attribution_provider_session_id, task.task_id, _discovered_session_id)
+                            dq.update_attribution_provider_session_id, task.task_id, _discovered_session_id)
                 elif agent == "codex":
                     # #262: close the loop. The run just now wrote a rollout for
                     # THIS worktree, so it is at the top of codex's newest day —
@@ -7102,14 +7700,14 @@ def create_app(
                                     or codex_session_for_cwd(wt))
                     if _codex_after and _codex_after != _ctx_info.get("provider_session_id"):
                         await _retry_locked_dispatch_write(
-                            q().update_context_provider_session_id, _context_key, _codex_after)
+                            dq.update_context_provider_session_id, _context_key, _codex_after)
                         logger.info(
                             "dispatcher: recorded codex session %s for %s (#262)",
                             _codex_after[:8], wt)
                     if _renew_previous_session:
                         if _codex_after and _codex_after != _renew_previous_session:
                             await _retry_locked_dispatch_write(
-                                q().update_attribution_provider_session_id, task.task_id, _codex_after)
+                                dq.update_attribution_provider_session_id, task.task_id, _codex_after)
                         _renew_fields = {
                             "mode": _codex_mode, "seed": _seed,
                             "previous_session_id": _renew_previous_session,
@@ -7117,7 +7715,8 @@ def create_app(
                             "task_id": task.task_id, "chain_root": _chain_root,
                         }
                         await _retry_locked_dispatch_write(
-                            q().patch_context, task.task_id, {"context_renewal": _renew_fields})
+                            dq.patch_context, task.task_id, {"context_renewal": _renew_fields},
+                                after_result=True)
                         record_context_event(_context_events_path, "context_renewed",
                                              project=_project, agent=agent, role=role,
                                              **_renew_fields)
@@ -7131,10 +7730,10 @@ def create_app(
                 logger.exception(f"dispatcher: context observation failed for task={task.task_id}")
             try:
                 await _retry_locked_dispatch_write(
-                    _record_exit_response_telemetry, q(), task.task_id, agent, _task_log_tail,
+                    _record_exit_response_telemetry, dq, task.task_id, agent, _task_log_tail,
                     project=_project)
                 _telemetry_attr = await _retry_locked_dispatch_write(
-                    q().get_attribution, task.task_id)
+                    dq.get_attribution, task.task_id)
                 if _telemetry_attr:
                     append_attribution_jsonl(_attr_jsonl_path, _telemetry_attr)
             except Exception:
@@ -7150,31 +7749,31 @@ def create_app(
                     "codex_context_cap_mb": _codex_cap_mb,
                 }
             if _timeout_reason == "stdin_closed_before_write":
-                _fail_if_active(task.task_id, _timeout_reason,
-                                details={"failure_class": "infra"})
+                _fail_dispatch(_timeout_reason, details={"failure_class": "infra"})
             elif _timeout_reason:
                 # The task receipt, error_info, and event all carry the fired
                 # limit and output age for post-mortem inspection.
-                _fail_if_active(task.task_id, _timeout_reason, status="timed_out",
-                                details={"session_killed_pids": session_killed,
-                                         "last_output_age_s": round(_last_output_age, 3),
-                                         "timeout_limit_s": (timeout_secs if _timeout_reason == "dispatcher_timeout"
-                                                             else _idle_timeout_secs),
-                                         **_codex_no_result_details})
+                _fail_dispatch(_timeout_reason, status="timed_out",
+                               details={"session_killed_pids": session_killed,
+                                        "last_output_age_s": round(_last_output_age, 3),
+                                        "timeout_limit_s": (timeout_secs if _timeout_reason == "dispatcher_timeout"
+                                                            else _idle_timeout_secs),
+                                        **_codex_no_result_details})
             elif _failure_kind == FailureKind.CAPACITY.value:
                 # #581: an external outage, not a task failure. Cool down and
                 # requeue, forever; never the transient budget, never another
                 # provider or model (owner policy: codex exhaustion is HOLD).
                 try:
-                    _cap_n = int(q().get_task_context(task.task_id)
+                    _cap_n = int(dq.get_task_context(task.task_id)
                                  .get("provider_capacity_count") or 0) + 1
                     _delay = _capacity_cooldown_s(_cap_n)
                     _cap = await _retry_locked_dispatch_write(
-                        q().defer_provider_capacity,
+                        dq.defer_provider_capacity,
                         task.task_id, delay_s=_delay,
-                        blocked_after_s=_CAPACITY_BLOCKED_AFTER_S, provider_tag=_provider_failure["provider_code"])
+                        blocked_after_s=_CAPACITY_BLOCKED_AFTER_S, provider_tag=_provider_failure["provider_code"],
+                        provider_failure=_provider_failure)
                     if _cap is not None and _cap["readmit"]:
-                        _succ = _readmit_provider_capacity(task.task_id, _cap, _delay, _provider_failure["provider_code"])
+                        _succ = _readmit_provider_capacity(dq, task.task_id, _cap, _delay, _provider_failure["provider_code"])
                         logger.warning(
                             "dispatcher: provider_capacity (%s) on task=%s — receipt spent; "
                             "re-admitted as %s, not before +%.0fs",
@@ -7189,50 +7788,48 @@ def create_app(
                             " — provider_capacity_blocked" if _cap["blocked"] else "")
                     _terminal = False
                     return
+                except DispatchChanged:
+                    return
                 except Exception:
                     logger.exception(
                         f"dispatcher: capacity requeue failed for task={task.task_id}")
-                _fail_if_active(task.task_id, "provider_capacity_requeue_failed")
+                _fail_dispatch("provider_capacity_requeue_failed")
             elif agent == "codex" and _failure_kind == FailureKind.PROVIDER_LIMIT.value:
                 failed_at = _provider_failed_at
                 cache = _codex_quota_cache()
                 _retry_after = _provider_failure.get("retry_after")
                 reset_at = (failed_at + _retry_after
                             if isinstance(_retry_after, (int, float)) else None)
-                if q().park_codex_quota(
+                if dq.park_codex_quota(
                     task.task_id, failed_at=failed_at, reset_at=reset_at,
                     account_fingerprint=cache.get("account_fingerprint")):
                     logger.warning("dispatcher: codex quota exhausted task=%s reset_at=%s; held",
                                    task.task_id, reset_at)
                     _terminal = False
                     return
-                _fail_if_active(task.task_id, "codex_quota_park_failed")
+                _fail_dispatch("codex_quota_park_failed")
             elif _failure_kind in {FailureKind.TRANSIENT.value, FailureKind.TIMEOUT.value}:
-                _n = int((q().get_task_context(task.task_id) or {}).get("transient_retry_attempt") or 0) + 1
-                if _n <= _MAX_TRANSIENT_RETRY:
-                    try:
-                        await _retry_locked_dispatch_write(
-                            q().patch_context, task.task_id, {"transient_retry_attempt": _n})
-                        await _retry_locked_dispatch_write(q().requeue, task.task_id)
-                        logger.warning(
-                            f"dispatcher: transient {_provider_failure['provider_code']} on "
-                            f"task={task.task_id} — requeued "
-                            f"(attempt {_n}/{_MAX_TRANSIENT_RETRY})"
-                        )
+                try:
+                    _n = await _retry_locked_dispatch_write(
+                        dq.requeue, task.task_id, provider_failure=_provider_failure,
+                        retry_limit=_MAX_TRANSIENT_RETRY)
+                    if _n is None:
+                        return
+                    if _n <= _MAX_TRANSIENT_RETRY:
+                        logger.warning("dispatcher: transient %s on task=%s — requeued (attempt %d/%d)",
+                                       _provider_failure["provider_code"], task.task_id,
+                                       _n, _MAX_TRANSIENT_RETRY)
                         _terminal = False
                         return
-                    except Exception:
-                        logger.exception(
-                            f"dispatcher: requeue failed for task={task.task_id}"
-                        )
-                else:
-                    logger.error(
-                        f"dispatcher: transient {_provider_failure['provider_code']} on "
-                        f"task={task.task_id} — giving up after "
-                        f"{_MAX_TRANSIENT_RETRY} retries"
-                    )
-                _fail_if_active(task.task_id, "transient_max_retries",
-                                details=_provider_failure, kind=_failure_kind)
+                    logger.error("dispatcher: transient %s on task=%s — giving up after %d retries",
+                                 _provider_failure["provider_code"], task.task_id,
+                                 _MAX_TRANSIENT_RETRY)
+                except DispatchChanged:
+                    return
+                except Exception:
+                    logger.exception("dispatcher: requeue failed for task=%s", task.task_id)
+                _fail_dispatch("transient_max_retries",
+                               details=_provider_failure, kind=_failure_kind)
             elif _failure_kind == FailureKind.PROVIDER_LIMIT.value:
                 # Quota / tier failures — won't recover in minutes, no point
                 # retrying. Surface the cause clearly so operators see why
@@ -7241,15 +7838,15 @@ def create_app(
                     f"dispatcher: {_provider_failure['provider_code']} on task={task.task_id} — "
                     "failing without retry (quota reset / migration required)"
                 )
-                _fail_if_active(task.task_id, _failure_kind,
-                                details=_provider_failure, kind=_failure_kind)
+                _fail_dispatch(_failure_kind,
+                               details=_provider_failure, kind=_failure_kind)
             elif _failure_kind == FailureKind.CONFIG_ERROR.value:
-                _fail_if_active(task.task_id, "config_error",
-                                status="needs_human" if task.task_type == "test" else "failed",
-                                details=_provider_failure, kind=_failure_kind)
+                _fail_dispatch("config_error",
+                               status="needs_human" if task.task_type == "test" else "failed",
+                               details=_provider_failure, kind=_failure_kind)
             elif _failure_kind == FailureKind.AGENT_FAILED.value:
-                _fail_if_active(task.task_id, "provider_error",
-                                details=_provider_failure, kind=_failure_kind)
+                _fail_dispatch("provider_error",
+                               details=_provider_failure, kind=_failure_kind)
             elif proc.returncode != 0:
                 if task.task_type == "test":
                     _silent_exit = not _task_log_tail.strip()
@@ -7258,32 +7855,31 @@ def create_app(
                     # Keep that terminal status for attribution, but mark its
                     # result as not-run so a CLI loop cannot treat it as a test
                     # verdict and re-implement the unchanged PR.
-                    _fail_if_active(
-                        task.task_id, _reason,
+                    _fail_dispatch(
+                        _reason,
                         status="failed" if _silent_exit else "needs_human",
                         details={"provider": agent, "provider_exit_code": proc.returncode,
                                  "not_run": True, **_codex_no_result_details})
                 else:
-                    _fail_if_active(task.task_id, f"exit_{proc.returncode}",
-                                    details=_codex_no_result_details)
+                    _fail_dispatch(f"exit_{proc.returncode}",
+                                   details=_codex_no_result_details)
             else:
                 # Same reasoning: the process is gone without a result, but the
                 # POST can still be in flight. "We did not observe a result" is
                 # not "the work failed".
-                _fail_if_active(task.task_id, "no_result_submitted", status="timed_out",
-                                details=_codex_no_result_details)
+                _fail_dispatch("no_result_submitted", status="timed_out",
+                               details=_codex_no_result_details)
+        except DispatchChanged:
+            return
         except Exception:
             logger.exception(f"dispatcher: error task={task.task_id}")
-            _fail_if_active(task.task_id, "dispatcher_exception")
+            if not _lost_bind:
+                _fail_dispatch("dispatcher_exception")
         finally:
             if _prompt_path:
                 with contextlib.suppress(OSError):
                     os.unlink(_prompt_path)
-            with _active_dispatch_lock:
-                _active_dispatch_processes.pop(task.task_id, None)
-            # The process is reaped; a cancel's pending SIGKILL now has no
-            # legitimate target and must not outlive it (review of 720ac76).
-            _cancel_pending_kill(task.task_id)
+            _released = _release_dispatch_slot(task.task_id, _slot)
             # #272: release the test-stage lock before anything else in the
             # teardown can raise — a leaked flock would block every later test
             # on this worktree until the process exits.
@@ -7312,21 +7908,35 @@ def create_app(
             # Stash it first, named after the task; completed tasks are reset
             # exactly as before.
             _reset_safe = False
+            _owns_cleanup = False
             try:
-                if wt and q().get_task_status(task.task_id) != "completed":
+                # A fast result ends the lease before PID binding. A refused
+                # bind alone cannot distinguish that from reassignment.
+                _cleanup_status = dq.get_task_status(
+                    task.task_id, expected_dispatch=_expected_dispatch,
+                    expected_claim_generation=_claim_generation,
+                ) if _released else None
+                _owns_cleanup = _cleanup_status is not None
+                if _lost_bind:
+                    _owns_cleanup = _reaped and _cleanup_status in (
+                        TERMINAL_TASK_STATUSES | {"needs_human", "blocked"})
+                if not _owns_cleanup:
+                    # A later dispatch may already be using this worktree.
+                    logger.debug("dispatcher: skipping stale cleanup for %s", task.task_id)
+                elif wt and _cleanup_status != "completed":
                     _wip = await asyncio.to_thread(_stash_dirty_worktree, wt, task.task_id)
                     if _wip is None:
                         logger.error("dispatcher: stash failed for %s task=%s in %s; "
                                      "manual recovery required; refusing reset", role,
                                      task.task_id, wt)
                         await _retry_locked_dispatch_write(
-                            q().annotate_error_info, task.task_id, {
+                            dq.annotate_error_info, task.task_id, {
                                 "wip_stash_error": "manual_recovery_required", "wip_worktree": wt})
                     else:
                         _reset_safe = True
                     if _wip:
                         await _retry_locked_dispatch_write(
-                            q().annotate_error_info, task.task_id, {
+                            dq.annotate_error_info, task.task_id, {
                                 "wip_stash": _wip, "wip_worktree": wt})
                 else:
                     _reset_safe = True
@@ -7355,7 +7965,7 @@ def create_app(
             # the marker block re-merged onto the project's content.
             try:
                 _port_file = os.path.join(os.path.dirname(db_path), "port")
-                if os.path.exists(_port_file):
+                if _owns_cleanup and os.path.exists(_port_file):
                     _proj = (
                         task.project
                         or os.path.basename(os.path.dirname(db_path))
@@ -7699,7 +8309,7 @@ def create_app(
                                 f"dispatcher: deferring task={task.task_id} — execution slot "
                                 f"{_slot} is held (task_type={task.task_type})"
                             )
-                            await _retry_locked_dispatch_write(q().requeue, task.task_id)
+                            await _retry_locked_dispatch_write(q().for_dispatch(task).requeue, task.task_id)
                             continue
                         if _target_wt and _target_wt in active_worktrees:
                             # 같은 worktree 에 두 writer 를 붙이지 않는다.
@@ -7707,7 +8317,7 @@ def create_app(
                                 f"dispatcher: deferring task={task.task_id} role={role} "
                                 f"agent={_target_agent} — worktree lease {_target_wt} is held"
                             )
-                            await _retry_locked_dispatch_write(q().requeue, task.task_id)
+                            await _retry_locked_dispatch_write(q().for_dispatch(task).requeue, task.task_id)
                             continue
                         # #1033: parked waiting_pool (hold or unknown signal). After
                         # the slot/lease deferrals so a #1047 grant use is spent only
@@ -7741,7 +8351,7 @@ def create_app(
                                     # Not a task failure: leave it pending for a
                                     # slot (or slot 1) that can actually take it.
                                     await _recover_unspawned_dispatch(
-                                        t.task_id, "slot_worktree_unavailable")
+                                        t, "slot_worktree_unavailable")
                                     return
                                 if sw:
                                     await app.state.dispatch_task(
@@ -7750,7 +8360,7 @@ def create_app(
                                     await app.state.dispatch_task(t, r, dispatch_agent=a)
                             except Exception as exc:
                                 logger.exception("dispatcher: task %s raised", t.task_id)
-                                await _recover_dispatch_exception(t.task_id, exc)
+                                await _recover_dispatch_exception(t, exc)
                             finally:
                                 _drop_unspawned_reservation(t.task_id)
                                 active_workers.discard(s)
@@ -7786,14 +8396,14 @@ def create_app(
                                 f"dispatcher: deferring discuss task={task.task_id} "
                                 f"— execution slot {_slot} is held"
                             )
-                            await _retry_locked_dispatch_write(q().requeue, task.task_id)
+                            await _retry_locked_dispatch_write(q().for_dispatch(task).requeue, task.task_id)
                             continue
                         if _target_wt and _target_wt in active_worktrees:
                             logger.info(
                                 f"dispatcher: deferring discuss task={task.task_id} agent={agent} "
                                 f"— worktree lease {_target_wt} is held"
                             )
-                            await _retry_locked_dispatch_write(q().requeue, task.task_id)
+                            await _retry_locked_dispatch_write(q().for_dispatch(task).requeue, task.task_id)
                             continue
                         active_workers.add(_slot)
                         if _target_wt:
@@ -7808,7 +8418,7 @@ def create_app(
                                 await _dispatch_task(t, r)
                             except Exception as exc:
                                 logger.exception("dispatcher: discuss task %s raised", t.task_id)
-                                await _recover_dispatch_exception(t.task_id, exc)
+                                await _recover_dispatch_exception(t, exc)
                             finally:
                                 _drop_unspawned_reservation(t.task_id)
                                 active_workers.discard(s)
@@ -8184,7 +8794,7 @@ def create_app(
             logger.exception("auto rebase: push failed for %s", rebase_id)
         return rebase_id
 
-    def _readmit_provider_capacity(task_id: str, cap: dict, delay_s: float, tag: str) -> str:
+    def _readmit_provider_capacity(dq: TaskQueue, task_id: str, cap: dict, delay_s: float, tag: str) -> str:
         """Re-admit capacity-refused work whose receipt §8 superseded (#581).
 
         Under enforcement the attempt budget (default one) is spent by the
@@ -8200,7 +8810,8 @@ def create_app(
         stays one per streak) and not `retry_attempt` — the transient budget is
         not spent. The old row is cancelled only after the successor exists.
         """
-        original = q().get_task(task_id)
+        dq.require_active_dispatch()
+        original = dq.get_task(task_id)
         if original is None:
             return ""
         ctx = _successor_context(original.context)
@@ -8223,11 +8834,11 @@ def create_app(
         )
         from agent_crew.queue import TaskAlreadyExistsError as _TAE
         try:
-            q().enqueue(successor, ingress="retry.failed_task",
+            dq.enqueue(successor, ingress="retry.failed_task",
                         _successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE)
         except _TAE:
             logger.info("dispatcher: capacity successor %s already exists", successor.task_id)
-        q().cancel(task_id, reason=f"provider_capacity_readmitted:{successor.task_id}",
+        dq.cancel(task_id, reason=f"provider_capacity_readmitted:{successor.task_id}",
                    expected_status="in_progress")
         return successor.task_id
 
@@ -8995,6 +9606,9 @@ def create_app(
         if "memory_delivery" in ctx:
             # #716: the delivery proof is server-owned; credit_result trusts it.
             raise HTTPException(status_code=422, detail="reserved_context_key:memory_delivery")
+        if "dispatch_pid_identity" in ctx:
+            # #1267: the worker pid identity is server-owned; watchdog trusts it.
+            raise HTTPException(status_code=422, detail="reserved_context_key:dispatch_pid_identity")
         if "fix_round_grant" in ctx and (type(ctx["fix_round_grant"]) is not int
                                          or ctx["fix_round_grant"] < 0):
             # #1039: the grant is a round budget; anything else would be
@@ -9533,7 +10147,8 @@ def create_app(
 
     @app.post("/tasks/{task_id}/result", status_code=200)
     def submit_worker_result(task_id: str, result: TaskResult,
-                             x_agent_crew_project: Optional[str] = Header(default=None)):
+                             x_agent_crew_project: Optional[str] = Header(default=None),
+                             x_agent_crew_claim_generation: Optional[int] = Header(default=None, ge=0)):
         """The worker-facing result entry point (#1050, Alfred option (a)).
 
         A worker cannot report on a row it was never handed, so this route —
@@ -9541,11 +10156,13 @@ def create_app(
         provenance. Server-internal callers use :func:`submit_result` directly.
         """
         return submit_result(task_id, result, x_agent_crew_project=x_agent_crew_project,
-                             _worker_entry=True)
+                             _worker_entry=True, expected_claim_generation=x_agent_crew_claim_generation)
 
     def submit_result(task_id: str, result: TaskResult,
                       x_agent_crew_project: Optional[str] = None, *,
                       _worker_entry: bool = False,
+                      expected_claim_generation: Optional[int] = None,
+                      expected_dispatch: Optional[tuple[int, str]] = None,
                       before_commit: Optional[ResultBeforeCommit] = None):
         """Accept active results; keep rejected late payloads as exec events.
 
@@ -9690,8 +10307,12 @@ def create_app(
         # #265: worker-reported failures can still be revised by that worker.
         # Queue admission now refuses a timeout, cancel or dispatcher failure
         # under the write lock, so those statuses never reach revision logging.
-        _prior = q().get_task(task_id, compact=True)
-        _prior = _prior.status if _prior is not None else ""
+        # A stale POST must not cancel a newer claim's fallback before
+        # submit_result checks the generation under its write lock.
+        _prior = q().get_task_status(
+            task_id, expected_claim_generation=expected_claim_generation)
+        if _prior is None and _task is not None and expected_claim_generation is not None:
+            raise HTTPException(status_code=409, detail="Result belongs to an earlier claim")
         _adopted_fallback_id = None
         if (_task is not None and _task.task_type == "implement"
                 and _prior in ("failed", "timed_out") and result.status == "completed"):
@@ -9723,6 +10344,8 @@ def create_app(
                 q().submit_result, task_id, result, nonce=_nonce,
                 presenter=_presenter,
                 worker_entry=_worker_entry,
+                expected_dispatch=expected_dispatch,
+                expected_claim_generation=expected_claim_generation,
                 before_commit=(before_commit if result.status == "completed"
                                and not _pr_mismatch and _artifact_held is None else None),
                 # This one held result is an invitation
@@ -9796,6 +10419,8 @@ def create_app(
                 except Exception:
                     logger.exception(
                         f"POST /tasks/{task_id}/result: late-result event failed")
+        except DispatchChanged:
+            raise HTTPException(status_code=409, detail="Result belongs to an earlier claim")
         except AdmissionRefused as exc:
             # P2 RESULT refused under enforce — nothing was written. 409, with
             # the validator's own reason: a worker that presented an unspent

@@ -81,3 +81,18 @@ def test_late_original_without_fallback_keeps_existing_revision(tmp_db):
     assert response.json().get("status") != "ignored_late_result"
     assert queue.get_task_status("impl-root") == "completed"
     assert len([t for t in queue.list_tasks() if t.task_type == "review"]) == 1
+
+
+def test_stale_claim_cannot_cancel_newer_claims_fallback(tmp_db):
+    queue = _prepare(tmp_db, "in_progress")
+    app = create_app(tmp_db, watchdog_disabled=True, anomaly_disabled=True)
+    with TestClient(app) as client:
+        response = client.post("/tasks/impl-root/result", headers={
+            "X-Agent-Crew-Claim-Generation": "0",
+        }, json={
+            "task_id": "impl-root", "status": "completed", "summary": "stale",
+            "commit": "a" * 40,
+        })
+    assert response.status_code == 409, response.text
+    assert queue.get_task_status("impl-root") == "failed"
+    assert queue.get_task_status("fallback-impl-root-d1") == "in_progress"

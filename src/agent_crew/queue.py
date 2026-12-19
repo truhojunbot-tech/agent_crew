@@ -185,6 +185,43 @@ class AdmissionRefused(Exception):
         super().__init__(f"{gate.point.value} refused: {gate.reason}")
 
 
+_DispatchResult = Optional[str | tuple[Optional[str], int] | tuple[Optional[str], int, int]]
+
+
+@dataclass(frozen=True)
+class DispatchIdentity:
+    task_id: str
+    generation: int
+    dispatch: tuple[Optional[int], str]
+
+    @classmethod
+    def capture(cls, conn, task_id: str) -> "DispatchIdentity":
+        """Capture the claim before releasing the dequeue write lock."""
+        row = conn.execute(
+            "SELECT claim_generation, dispatch_attempt, dispatch_target FROM tasks WHERE task_id=?",
+            (task_id,)).fetchone()
+        return cls(task_id, row["claim_generation"] or 0,
+                   (row["dispatch_attempt"], row["dispatch_target"] or ""))
+
+
+class DispatchChanged(RuntimeError):
+    """The observed attempt can no longer accept this dispatcher write."""
+
+
+class DispatchFinished(DispatchChanged):
+    """The same generation, attempt and target already completed or failed."""
+
+
+def _dispatch_matches(row: sqlite3.Row, expected_dispatch: Optional[tuple[Optional[int], str]],
+                      expected_claim_generation: Optional[int]) -> bool:
+    """Compare the same dispatch identity for terminal writes and teardown."""
+    if (expected_claim_generation is not None
+            and (row["claim_generation"] or 0) != expected_claim_generation):
+        return False
+    return expected_dispatch is None or expected_dispatch == (
+        row["dispatch_attempt"], row["dispatch_target"] or "")
+
+
 class LateResultRejected(RuntimeError):
     """Retain a late payload as evidence without reopening a decided lineage."""
     code = "LATE_RESULT_REJECTED"
@@ -678,7 +715,7 @@ _TYPE_TO_ROLE = {
 
 # Bump when tasks.db DDL or CLI write semantics change. The CLI and server
 # compare this protocol version before the CLI opens a served DB for writing.
-QUEUE_SCHEMA_VERSION = 12
+QUEUE_SCHEMA_VERSION = 13
 
 _DDL_GATES = """
 CREATE TABLE IF NOT EXISTS gates (
@@ -810,6 +847,7 @@ _EXEC_STATE_COLUMN_TYPES = (
     ("last_heartbeat_at", "REAL"),
     ("last_heartbeat_source", "TEXT"),
     ("result_posted_at", "REAL"),
+    ("claim_generation", "INTEGER"),
 )
 _DDL_MIGRATE_EXEC_STATE_COLUMNS = tuple(
     f"ALTER TABLE tasks ADD COLUMN {name} {sql_type} DEFAULT NULL"
@@ -1600,6 +1638,57 @@ class PoolRoute:
 
 
 class TaskQueue:
+    dispatch_identity: Optional[DispatchIdentity] = None
+
+    def for_dispatch(self, task: TaskRequest) -> "TaskQueue":
+        """Bind writes to an immutable snapshot without changing the shared queue.
+
+        The claim is private to the dequeued object, never part of the wire
+        dataclass or worker-controlled context. Retries keep this queue view.
+        """
+        identity = getattr(task, "_dispatch_identity", None)
+        if not isinstance(identity, DispatchIdentity) or identity.task_id != task.task_id:
+            raise DispatchChanged(task.task_id)
+        scoped = copy.copy(self)
+        scoped.dispatch_identity = identity
+        return scoped
+
+    def advance_dispatch(self, task: TaskRequest, attempt: int, target: str) -> "TaskQueue":
+        """Use only the attempt/target returned by our own committed dispatch or bind."""
+        task._dispatch_identity = replace(self.dispatch_identity, dispatch=(attempt, target))
+        return self.for_dispatch(task)
+
+    def require_active_dispatch(self) -> None:
+        """Stop before launch or admission if this snapshot is already obsolete."""
+        identity = self.dispatch_identity
+        if identity is not None and self.get_task_status(
+            identity.task_id, expected_dispatch=identity.dispatch,
+            expected_claim_generation=identity.generation,
+        ) != "in_progress":
+            raise DispatchChanged(identity.task_id)
+
+    def _check_dispatch_on(self, conn, *, active: bool = True) -> None:
+        """Fence the caller's write, including ancillary tables, under the same lock.
+
+        Final telemetry and stash metadata may follow this attempt's result.
+        Only those observers can use active=False. A later claim always loses
+        the comparison, including before its first dispatch.
+        """
+        identity = self.dispatch_identity
+        if identity is None:
+            return
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT status, dispatch_attempt, dispatch_target, claim_generation "
+            "FROM tasks WHERE task_id=?", (identity.task_id,)).fetchone()
+        if row is None or not _dispatch_matches(row, identity.dispatch, identity.generation):
+            raise DispatchChanged(identity.task_id)
+        if active and row["status"] != "in_progress":
+            if row["status"] in {"completed", "failed"}:
+                raise DispatchFinished(identity.task_id)
+            raise DispatchChanged(identity.task_id)
+
     @property
     def db_path(self) -> str:
         """Path for post-commit observers shared by HTTP and MCP transports."""
@@ -3299,6 +3388,14 @@ class TaskQueue:
         intent = intent_for_task(task, context=context, queue_identity=scope)
         conn = self._connect()
         try:
+            if self.dispatch_identity is not None:
+                # Remote CEA owns a separate audit transaction. Never hold a
+                # local write lock across RPC. Admission rechecks before INSERT.
+                from agent_crew.cea.service import UnixSocketEngineClient
+                if isinstance(engine, UnixSocketEngineClient):
+                    self.require_active_dispatch()
+                else:
+                    self._check_dispatch_on(conn)
             auth = engine.authorize(conn, intent, caller, retry=retry)
             conn.commit()
         finally:
@@ -3632,6 +3729,7 @@ class TaskQueue:
                 # BEGIN IMMEDIATE로 write-lock을 쥔 뒤 pause를 확인한다 → submit_result의 사전 체크와
                 # commit 사이에 STOP이 authoritative가 됐어도 여기서 잡혀 successor가 생성되지 않는다.
                 conn.execute("BEGIN IMMEDIATE")
+                self._check_dispatch_on(conn)
                 if (snapshot is None or snapshot.unchanged(conn)
                         or attempt == _ADMISSION_SNAPSHOT_ATTEMPTS - 1):
                     break
@@ -3694,6 +3792,7 @@ class TaskQueue:
                     # the admission transaction. Record it on a clean one.
                     conn.rollback()
                     conn.execute("BEGIN IMMEDIATE")
+                    self._check_dispatch_on(conn)
                     if task.task_type == "review":
                         # This review has no row to mark blocked: admission
                         # refused it before the survivor's eventual verdict.
@@ -3828,6 +3927,7 @@ class TaskQueue:
             now = time.time()
             conn = self._connect()
             try:
+                self._check_dispatch_on(conn)
                 conn.execute(
                     """INSERT OR IGNORE INTO tokenomics_shadow_receipts
                        (task_id, decision_source, policy_version, recommendation_json,
@@ -4305,6 +4405,7 @@ class TaskQueue:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            self._check_dispatch_on(conn)
             row = conn.execute(
                 "SELECT task_type, description, branch, project, pr_number, "
                 "context, status FROM tasks WHERE task_id=?",
@@ -5263,6 +5364,7 @@ class TaskQueue:
         caller = _cea_in_process_caller(provenance)
         conn = self._connect()
         try:
+            self._check_dispatch_on(conn)
             auth = engine.refuse(conn, intent, caller, code=code, text=text)
             conn.commit()
         finally:
@@ -5574,8 +5676,17 @@ class TaskQueue:
             logger.warning("cea: claim refused for %s — %s", task_id, gate.reason)
             return False, gate
         at = time.time() if now is None else now
+        # #1311: multiple claims can precede the next dispatch attempt. Advance
+        # the generation with the claim itself, outside the best-effort claim
+        # history savepoint. Also invalidate delayed binds: (NULL, NULL) is a
+        # valid pending (target, lease_owner) when dispatch omitted both.
         conn.execute(
             "UPDATE tasks SET status = 'in_progress', last_activity_at = ?, "
+            "claim_generation = COALESCE(claim_generation, 0) + 1, "
+            "dispatch_target = CASE WHEN dispatch_target GLOB 'pid:*' "
+            "OR dispatch_target GLOB '*:pending' "
+            "OR (dispatch_attempt > 0 AND dispatch_target IS NULL) "
+            "THEN '' ELSE dispatch_target END, "
             "claim_source = ? WHERE task_id = ?",
             (at, claimed_via, task_id),
         )
@@ -6101,10 +6212,11 @@ class TaskQueue:
         json.dumps(merged, allow_nan=False)
         return merged
 
-    def patch_context(self, task_id: str, extra: dict) -> None:
+    def patch_context(self, task_id: str, extra: dict, *, after_result: bool = False) -> None:
         """Merge ``extra`` into the existing context of a pending task."""
         conn = self._connect()
         try:
+            self._check_dispatch_on(conn, active=not after_result)
             merged = self._merged_context_on(conn, task_id, extra)
             if merged is None:
                 return
@@ -6658,9 +6770,10 @@ class TaskQueue:
             if not claimed:
                 conn.execute("ROLLBACK")
                 return None
+            identity = DispatchIdentity.capture(conn, row["task_id"])
             conn.execute("COMMIT")
 
-            return TaskRequest(
+            task = TaskRequest(
                 task_id=row["task_id"],
                 task_type=row["task_type"],
                 description=row["description"],
@@ -6669,6 +6782,8 @@ class TaskQueue:
                 context=context,
                 project=row["project"] if row["project"] else "",
             )
+            task._dispatch_identity = identity
+            return task
         except Exception:
             try:
                 conn.execute("ROLLBACK")
@@ -6726,6 +6841,8 @@ class TaskQueue:
                       before_commit: Optional[ResultBeforeCommit] = None,
                       consume_receipt: bool = True,
                       expected_status: Optional[str] = None,
+                      expected_dispatch: Optional[tuple[Optional[int], str]] = None,
+                      expected_claim_generation: Optional[int] = None,
                       dispatcher_failed: bool = False,
                       allow_review_replay: bool = False,
                       cascade_owner: str | None = None,
@@ -6753,6 +6870,10 @@ class TaskQueue:
 
         ``expected_status`` is an in-transaction compare-and-set guard; a
         caller can refuse to overwrite a concurrently terminal result.
+        expected_dispatch also fences a dispatcher result to the observed
+        (attempt, target) when a retry is already in progress.
+        The watchdog also supplies ``expected_claim_generation`` because two
+        successive claims can have the same (attempt, target) before dispatch.
         ``before_commit`` runs after all normal result writes but before their
         commit, so companion evidence can be atomic with the result.  Set
         ``consume_receipt=False`` only for a terminal result that truthfully
@@ -6779,8 +6900,10 @@ class TaskQueue:
             # 이렇게 해야 outbox의 state(pending=억제 / applied=라이브처리)가 결과 저장 시점의 STOP
             # 상태와 원자적으로 확정돼, 서버가 별도로 pause를 재확인하며 생기는 divergence가 사라진다.
             conn.execute("BEGIN IMMEDIATE")
+            self._check_dispatch_on(conn)
             row = conn.execute(
-                "SELECT task_type, status, context FROM tasks WHERE task_id = ?",
+                "SELECT task_type, status, context, dispatch_attempt, dispatch_target, claim_generation "
+                "FROM tasks WHERE task_id = ?",
                 (task_id,)).fetchone()
             if row is None:
                 raise ValueError(f"Task not found: {task_id!r}")
@@ -6895,6 +7018,9 @@ class TaskQueue:
                 raise RuntimeError(
                     f"task {task_id!r} status is {row['status']!r}, expected {expected_status!r}"
                 )
+            if not _dispatch_matches(row, expected_dispatch, expected_claim_generation):
+                conn.rollback()
+                raise DispatchChanged(task_id)
             task_type = row["task_type"]
             self._last_previous_status = row["status"]
             # ── P2 RESULT call site ──────────────────────────────────────
@@ -7127,6 +7253,7 @@ class TaskQueue:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            self._check_dispatch_on(conn, active=False)
             now = time.time()
             self._store_task_telemetry(conn, task_id, telemetry, now,
                                        only_missing=only_missing)
@@ -7271,6 +7398,7 @@ class TaskQueue:
             raise ValueError("root recall is not applicable, so observation must be None")
         conn = self._connect()
         try:
+            self._check_dispatch_on(conn)
             conn.execute(
                 "UPDATE task_attribution SET required_context_recalled=?, "
                 "recall_not_applicable=?, updated_at=? WHERE task_id=?",
@@ -7386,6 +7514,7 @@ class TaskQueue:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            self._check_dispatch_on(conn, active=False)
             self._refresh_shadow_economics(conn, task_id, now, outcome)
             receipt = conn.execute(
                 "SELECT created_at, shadow_decision_source, shadow_reason, "
@@ -8382,7 +8511,10 @@ class TaskQueue:
                         ts: Optional[float] = None,
                         raise_on_locked: bool = False,
                         raise_on_error: bool = False,
-                        context_patch: Optional[dict] = None) -> Optional[str]:
+                        context_patch: Optional[dict] = None,
+                        return_attempt: bool = False,
+                        return_identity: bool = False,
+                        ) -> _DispatchResult:
         """Record that a claimed task was handed to a worker — the P2 DISPATCH point.
 
         ``channel`` uses D6's vocabulary: ``tmux_pane``, ``claude_p``,
@@ -8401,6 +8533,11 @@ class TaskQueue:
         sites have nothing to check, which is exactly what ``enforce`` must
         refuse and what ``shadow`` is here to count.
 
+        With return_attempt=True, a committed dispatch returns (nonce,
+        attempt) even if no nonce was minted. A skipped dispatch returns None.
+        return_identity=True also includes the claim generation, so a delayed
+        spawn never reads a newer claim to construct its result command.
+
         ⛔The nonce is minted only *after* the gate answers PROCEED. Minting
           first would leave a live nonce behind for a dispatch that was refused,
           and ``UNIQUE(receipt_id, attempt)`` would then refuse the legitimate
@@ -8409,7 +8546,7 @@ class TaskQueue:
         at = time.time() if ts is None else ts
         expires = at + lease_seconds if lease_seconds is not None else None
 
-        def _dispatch_once() -> Optional[str]:
+        def _dispatch_once() -> _DispatchResult:
             nonce: Optional[str] = None
             conn = self._connect()
             try:
@@ -8417,8 +8554,9 @@ class TaskQueue:
                 # RELEASE must never publish a nonce/receipt ahead of the task,
                 # context and dispatched event that authorize provider handoff.
                 conn.execute("BEGIN IMMEDIATE")
+                self._check_dispatch_on(conn)
                 dispatch_row = conn.execute(
-                    "SELECT status FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+                    "SELECT status, claim_generation FROM tasks WHERE task_id=?", (task_id,)).fetchone()
                 if dispatch_row is None or dispatch_row["status"] in TERMINAL_TASK_STATUSES:
                     conn.rollback()
                     return None
@@ -8489,7 +8627,8 @@ class TaskQueue:
                 )
                 if cur.rowcount:
                     conn.execute(
-                        "UPDATE tasks SET context=json_remove(context, '$.memory_delivery') WHERE task_id=?",
+                        "UPDATE tasks SET context=json_remove(context, '$.memory_delivery', "
+                        "'$.dispatch_pid_identity') WHERE task_id=?",
                         (task_id,))
                     conn.execute(
                         "UPDATE task_attribution SET required_context_recalled=NULL WHERE task_id=?",
@@ -8509,8 +8648,13 @@ class TaskQueue:
                         conn, task_id, "dispatched", at, channel=channel, agent=agent,
                         target=target, attempt=attempt, lease_owner=lease_owner,
                         lease_expires_at=expires)
+                else:
+                    conn.rollback()
+                    return None
                 conn.commit()
-                return nonce
+                if return_identity:
+                    return nonce, attempt, dispatch_row["claim_generation"] or 0
+                return (nonce, attempt) if return_attempt else nonce
             except Exception:
                 # An uncertain rollback must propagate to strict callers too;
                 # never hide it behind the original refusal or write failure.
@@ -8526,6 +8670,8 @@ class TaskQueue:
             return retry_on_sqlite_lock(_dispatch_once)
         except AdmissionRefused:
             raise
+        except DispatchChanged:
+            raise
         except sqlite3.OperationalError as exc:
             logger.exception("exec-state: dispatch record failed task_id=%s", task_id)
             if (raise_on_locked and is_sqlite_locked_error(exc)) or raise_on_error:
@@ -8537,24 +8683,37 @@ class TaskQueue:
         return None
 
     def bind_dispatch_target(self, task_id: str, *, target: str,
+                             expected_attempt: int, expected_pending: Optional[str],
                              lease_owner: Optional[str] = None,
+                             pid_identity: Optional[dict] = None,
                              raise_on_locked: bool = False,
-                             raise_on_error: bool = False) -> None:
-        """Name the executor of a dispatch that was already decided.
+                             raise_on_error: bool = False) -> Optional[int]:
+        """Bind a child only to the pending dispatch that authorized its spawn.
 
-        The DISPATCH gate answers before a subprocess exists, because the nonce
-        it mints has to be *in* the prompt that spawns it. So the pid is bound
-        afterwards. Callers that own a retry/fail-closed boundary pass
-        ``raise_on_locked=True, raise_on_error=True``; direct callers still get
-        bounded retry on SQLite lock contention rather than silently losing the pid.
+        The dispatcher writes the same pending value for target and owner.
+        Compare both on every lock retry. Return the committed attempt on
+        success, or None if ownership was lost. Strict callers receive errors.
         """
-        def _write_once() -> None:
+        if type(expected_attempt) is not int or expected_attempt <= 0:
+            return None
+
+        def _write_once() -> Optional[int]:
             conn = self._connect()
             try:
-                conn.execute(
-                    "UPDATE tasks SET dispatch_target = ?, lease_owner = COALESCE(?, lease_owner)"
-                    " WHERE task_id = ?", (target, lease_owner, task_id))
+                self._check_dispatch_on(conn)
+                identity = (json.dumps(dict(pid_identity, attempt=expected_attempt))
+                            if pid_identity is not None else None)
+                cur = conn.execute(
+                    "UPDATE tasks SET dispatch_target = ?, lease_owner = COALESCE(?, lease_owner), "
+                    "context = CASE WHEN ? IS NULL THEN json_remove(context, '$.dispatch_pid_identity') "
+                    "ELSE json_set(context, '$.dispatch_pid_identity', json(?)) END "
+                    "WHERE task_id = ? AND status = 'in_progress' AND dispatch_attempt = ? "
+                    "AND dispatch_target IS ? AND lease_owner IS ?",
+                    (target, lease_owner, identity, identity, task_id, expected_attempt,
+                     expected_pending, expected_pending),
+                )
                 conn.commit()
+                return expected_attempt if cur.rowcount else None
             except Exception:
                 with contextlib.suppress(Exception):
                     conn.rollback()
@@ -8564,9 +8723,10 @@ class TaskQueue:
 
         try:
             if raise_on_locked or raise_on_error:
-                _write_once()
-            else:
-                retry_on_sqlite_lock(_write_once)
+                return _write_once()
+            return retry_on_sqlite_lock(_write_once)
+        except DispatchChanged:
+            return None
         except sqlite3.OperationalError as exc:
             logger.exception("exec-state: dispatch target bind failed task_id=%s", task_id)
             if (raise_on_locked and is_sqlite_locked_error(exc)) or raise_on_error:
@@ -8575,6 +8735,69 @@ class TaskQueue:
             logger.exception("exec-state: dispatch target bind failed task_id=%s", task_id)
             if raise_on_error:
                 raise
+        return None
+
+    def update_pid_identity_if_active(
+        self,
+        task_id: str,
+        *,
+        attempt: int,
+        target: str,
+        pid_identity: dict,
+        expected_claim_generation: int = 0,
+    ) -> bool:
+        """CAS-persist a recovered verified ``dispatch_pid_identity`` (#1267).
+
+        Only updates while the row is still ``in_progress`` on the exact same
+        claim, ``dispatch_attempt`` and ``dispatch_target``, so recovery from a
+        trusted current-attempt child handle can never overwrite a retry or
+        terminal row.
+        """
+        if type(attempt) is not int or attempt <= 0 or not target:
+            return False
+
+        def _write_once() -> bool:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT status, claim_generation, dispatch_attempt, dispatch_target, context "
+                    "FROM tasks WHERE task_id = ?",
+                    (task_id,),
+                ).fetchone()
+                if (
+                    row is None
+                    or row["status"] != "in_progress"
+                    or (row["claim_generation"] or 0) != expected_claim_generation
+                    or row["dispatch_attempt"] != attempt
+                    or (row["dispatch_target"] or "") != target
+                ):
+                    conn.rollback()
+                    return False
+                task_context = json.loads(row["context"] or "{}")
+                stored_ident = dict(pid_identity)
+                stored_ident["attempt"] = attempt
+                task_context["dispatch_pid_identity"] = stored_ident
+                cur = conn.execute(
+                    "UPDATE tasks SET context = ? WHERE task_id = ? "
+                    "AND status = 'in_progress' AND dispatch_attempt = ? "
+                    "AND dispatch_target = ?",
+                    (json.dumps(task_context), task_id, attempt, target),
+                )
+                conn.commit()
+                return bool(cur.rowcount)
+            except Exception:
+                with contextlib.suppress(Exception):
+                    conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+        try:
+            return retry_on_sqlite_lock(_write_once)
+        except Exception:
+            logger.exception("exec-state: pid identity recovery failed task_id=%s", task_id)
+            return False
 
     def start_execution(self, task_id: str, nonce: Optional[str], *,
                         presenter: Optional[str] = None) -> dict:
@@ -8595,6 +8818,7 @@ class TaskQueue:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            self._check_dispatch_on(conn)
             task_row = conn.execute("SELECT status, receipt_id FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
             if task_row is not None and task_row["status"] == "cancelled":
                 conn.execute("ROLLBACK")
@@ -8670,7 +8894,7 @@ class TaskQueue:
         finally:
             conn.close()
 
-    def record_heartbeat(self, task_id: str, *, source: str, ts: Optional[float] = None) -> None:
+    def record_heartbeat(self, task_id: str, *, source: str, ts: Optional[float] = None) -> bool:
         """Latest observed sign of life. Snapshot only — a heartbeat every
         tick in the history would bury the transitions it exists for.
 
@@ -8680,22 +8904,33 @@ class TaskQueue:
         """
         at = time.time() if ts is None else ts
 
-        def _write_once() -> None:
+        def _write_once() -> bool:
             conn = self._connect()
             try:
-                conn.execute(
-                    "UPDATE tasks SET last_heartbeat_at = ?, last_heartbeat_source = ?"
-                    " WHERE task_id = ? AND status = 'in_progress'",
-                    (at, source, task_id),
-                )
+                identity = self.dispatch_identity
+                if identity is None:
+                    cur = conn.execute(
+                        "UPDATE tasks SET last_heartbeat_at=?, last_heartbeat_source=? "
+                        "WHERE task_id=? AND status='in_progress'", (at, source, task_id))
+                else:
+                    if task_id != identity.task_id:
+                        return False
+                    cur = conn.execute(
+                        "UPDATE tasks SET last_heartbeat_at=?, last_heartbeat_source=? "
+                        "WHERE task_id=? AND status='in_progress' "
+                        "AND COALESCE(claim_generation, 0)=? AND dispatch_attempt IS ? "
+                        "AND COALESCE(dispatch_target, '')=?",
+                        (at, source, task_id, identity.generation, *identity.dispatch))
                 conn.commit()
+                return cur.rowcount == 1
             finally:
                 conn.close()
 
         try:
-            retry_on_sqlite_lock(_write_once)
+            return retry_on_sqlite_lock(_write_once)
         except Exception:
             logger.exception("exec-state: heartbeat record failed task_id=%s", task_id)
+            return False
 
     def get_exec_state(self, task_id: str) -> Optional[dict]:
         """Snapshot columns plus the ordered event history, for GET /tasks/{id}."""
@@ -8788,6 +9023,7 @@ class TaskQueue:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            self._check_dispatch_on(conn)
             row = conn.execute("SELECT status FROM tasks WHERE task_id = ?",
                                (task_id,)).fetchone()
             if row is None or row["status"] != "in_progress":
@@ -8831,7 +9067,8 @@ class TaskQueue:
             conn.close()
 
     def defer_provider_capacity(self, task_id: str, *, delay_s: float, blocked_after_s: float,
-                                provider_tag: str = "codex_capacity") -> Optional[dict]:
+                                provider_tag: str = "codex_capacity",
+                                provider_failure: Optional[dict] = None) -> Optional[dict]:
         """Requeue a task its provider refused for capacity, not before ``delay_s`` (#581).
 
         Capacity is an external outage, not a task failure: there is no
@@ -8856,11 +9093,14 @@ class TaskQueue:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT status, context FROM tasks WHERE task_id = ?",
+            self._check_dispatch_on(conn)
+            row = conn.execute("SELECT status, context, error_info FROM tasks WHERE task_id = ?",
                                (task_id,)).fetchone()
             if row is None or row["status"] != "in_progress":
                 conn.execute("ROLLBACK")
                 return None
+            if provider_failure is not None:
+                self._merge_error_on(conn, task_id, row["error_info"], provider_failure)
             now = time.time()
             ctx = json.loads(row["context"] or "{}")
             count = int(ctx.get("provider_capacity_count") or 0) + 1
@@ -8914,7 +9154,9 @@ class TaskQueue:
         finally:
             conn.close()
 
-    def requeue(self, task_id: str, *, reason: str = "") -> None:
+    def requeue(self, task_id: str, *, reason: str = "",
+                provider_failure: Optional[dict] = None,
+                retry_limit: int = 0) -> Optional[int]:
         """Roll an in_progress task back to pending so it can be dequeued again.
 
         A §8 re-admission: the receipt moves with the row
@@ -8924,12 +9166,22 @@ class TaskQueue:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            self._check_dispatch_on(conn)
             row = conn.execute(
-                "SELECT status, lease_owner FROM tasks WHERE task_id = ?",
+                "SELECT status, lease_owner, error_info, context FROM tasks WHERE task_id = ?",
                 (task_id,)).fetchone()
             if row is None or row["status"] != "in_progress":
                 conn.execute("ROLLBACK")
                 return
+            retry_count = None
+            if provider_failure is not None:
+                ctx = _stored_context(row["context"], task_id)
+                retry_count = int(ctx.get("transient_retry_attempt") or 0) + 1
+                if retry_count > retry_limit:
+                    conn.rollback()
+                    return retry_count
+                self._merge_error_on(conn, task_id, row["error_info"], provider_failure)
+                self.patch_context_in_txn(conn, task_id, {"transient_retry_attempt": retry_count})
             unspawned = bool(row["lease_owner"]
                              and str(row["lease_owner"]).endswith(":pending"))
             requeued, _gate = self.requeue_through_gate(conn, task_id, path="queue.requeue",
@@ -8953,6 +9205,7 @@ class TaskQueue:
                 end_fields.update(launch_state="not_launched", provider_launched=False)
             self._record_end_on(conn, task_id, time.time(), "requeued", posted=False, **end_fields)
             conn.execute("COMMIT")
+            return retry_count
         except Exception:
             with contextlib.suppress(Exception):
                 conn.execute("ROLLBACK")
@@ -8967,6 +9220,7 @@ class TaskQueue:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            self._check_dispatch_on(conn)
             row = conn.execute("SELECT status FROM tasks WHERE task_id=?",
                                (task_id,)).fetchone()
             if row is None or row["status"] != "in_progress":
@@ -9116,6 +9370,7 @@ class TaskQueue:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            self._check_dispatch_on(conn)
             row = conn.execute(
                 "SELECT status, lease_owner FROM tasks WHERE task_id=?",
                 (task_id,)).fetchone()
@@ -9220,6 +9475,7 @@ class TaskQueue:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            self._check_dispatch_on(conn)
             used = int(conn.execute(self._POOL_GRANT_USES_SQL,
                                     (grant["grant_id"],)).fetchone()[0])
             if used >= grant["max_dispatches"]:
@@ -9243,20 +9499,27 @@ class TaskQueue:
 
     def requeue_dispatcher_claim(self, task_id: str, *,
                                  unstarted_before: Optional[float] = None,
+                                 expected_claim_generation: Optional[int] = None,
                                  reason: Optional[str] = None) -> bool:
         """Recover a dispatcher claim; optionally require an old, unstarted attempt.
 
         The optional check runs under the same write lock as the requeue so a
         concurrent dispatch cannot gain a lease between selection and recovery.
+        Raise DispatchChanged if the watchdog observed a different claim so
+        it can discard the old idle deadline as well.
         """
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            self._check_dispatch_on(conn)
             row = conn.execute(
                 "SELECT status, claim_source, last_activity_at, last_heartbeat_at, dispatched_at, "
-                "lease_owner, lease_expires_at FROM tasks WHERE task_id = ?",
+                "lease_owner, lease_expires_at, claim_generation FROM tasks WHERE task_id = ?",
                 (task_id,),
             ).fetchone()
+            if (row is not None and expected_claim_generation is not None
+                    and (row["claim_generation"] or 0) != expected_claim_generation):
+                raise DispatchChanged(task_id)
             if row is None or row["status"] != "in_progress" or row["claim_source"] != "dispatcher":
                 conn.execute("ROLLBACK")
                 return False
@@ -9421,6 +9684,7 @@ class TaskQueue:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            self._check_dispatch_on(conn)
             row = conn.execute(
                 "SELECT status, receipt_id, dispatch_pane_id, last_activity_at, "
                 "last_heartbeat_at, context FROM tasks WHERE task_id = ?",
@@ -9518,6 +9782,7 @@ class TaskQueue:
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                self._check_dispatch_on(conn, active=False)
                 self._append_exec_event_on(conn, task_id, self.WORKER_ORPHANED_EVENT,
                                            time.time(), state="ORPHANED", pid=pid,
                                            reason=reason or None, outcome=outcome or None)
@@ -9549,6 +9814,7 @@ class TaskQueue:
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                self._check_dispatch_on(conn)
                 self._append_exec_event_on(conn, task_id, event, event_at, **fields)
                 conn.execute("COMMIT")
             except Exception:
@@ -9940,8 +10206,9 @@ class TaskQueue:
             if not claimed:
                 conn.execute("ROLLBACK")
                 return None
+            identity = DispatchIdentity.capture(conn, chosen["task_id"])
             conn.execute("COMMIT")
-            return TaskRequest(
+            task = TaskRequest(
                 task_id=chosen["task_id"],
                 task_type=chosen["task_type"],
                 description=chosen["description"],
@@ -9950,6 +10217,8 @@ class TaskQueue:
                 context=json.loads(chosen["context"]),
                 project=chosen["project"] if chosen["project"] else "",
             )
+            task._dispatch_identity = identity
+            return task
         except Exception:
             try:
                 conn.execute("ROLLBACK")
@@ -10379,14 +10648,23 @@ class TaskQueue:
         finally:
             conn.close()
 
-    def get_task_status(self, task_id: str) -> Optional[str]:
-        """Return the current DB status of a task, or None if not found (#159)."""
+    def get_task_status(self, task_id: str, *,
+                        expected_dispatch: Optional[tuple[int, str]] = None,
+                        expected_claim_generation: Optional[int] = None) -> Optional[str]:
+        """Return status, or None for a missing task or superseded dispatch.
+
+        A result clears lease_owner but keeps the attempt and target. Check
+        them with the generation in one snapshot before worktree cleanup.
+        """
         conn = self._connect()
         try:
             row = conn.execute(
-                "SELECT status FROM tasks WHERE task_id = ?", (task_id,)
+                "SELECT status, dispatch_attempt, dispatch_target, claim_generation "
+                "FROM tasks WHERE task_id = ?", (task_id,)
             ).fetchone()
-            return row["status"] if row else None
+            if row is None or not _dispatch_matches(row, expected_dispatch, expected_claim_generation):
+                return None
+            return row["status"]
         finally:
             conn.close()
 
@@ -10508,8 +10786,8 @@ class TaskQueue:
         try:
             rows = conn.execute(
                 "SELECT task_id, task_type, context, last_activity_at, last_heartbeat_at, "
-                "push_at, project, claim_source, dispatched_at, dispatch_agent, "
-                "dispatch_target, dispatch_pane_id, lease_owner, lease_expires_at "
+                "push_at, project, claim_source, claim_generation, dispatched_at, dispatch_agent, "
+                "dispatch_target, dispatch_pane_id, dispatch_attempt, lease_owner, lease_expires_at "
                 "FROM tasks WHERE status = 'in_progress' AND quarantine_field=''"
             ).fetchall()
             return [
@@ -10522,10 +10800,13 @@ class TaskQueue:
                     "push_at": r["push_at"] or 0.0,
                     "project": r["project"] if r["project"] else "",
                     "claim_source": r["claim_source"] or "",
+                    # A running row from before the migration is generation zero.
+                    "claim_generation": r["claim_generation"] or 0,
                     "dispatched_at": r["dispatched_at"] or 0.0,
                     "dispatch_agent": r["dispatch_agent"] or "",
                     "dispatch_target": r["dispatch_target"] or "",
                     "dispatch_pane_id": r["dispatch_pane_id"] or "",
+                    "dispatch_attempt": r["dispatch_attempt"],
                     "lease_owner": r["lease_owner"],
                     "lease_expires_at": r["lease_expires_at"],
                 }
@@ -10535,28 +10816,45 @@ class TaskQueue:
             conn.close()
 
     def later_dispatcher_tasks_same_role(self, task_id: str) -> List[dict]:
-        """List launched successors on the same dispatcher role and agent."""
+        """List launched pane successors on the same dispatcher role and agent.
+
+        Explicit headless ``pid:<n>`` targets never participate in same-pane
+        supersession (neither as the superseded row nor as a superseding
+        candidate) so parallel headless workers on the same role never reap
+        each other.
+        """
         conn = self._connect()
         try:
             rows = conn.execute(
-                "SELECT newer.task_id, newer.task_type, newer.context "
+                "SELECT newer.task_id, newer.task_type, newer.context, "
+                "newer.dispatch_target, newer.dispatch_pane_id "
                 "FROM tasks AS older JOIN tasks AS newer "
                 "ON newer.task_type=older.task_type "
                 "AND newer.dispatch_agent=older.dispatch_agent "
                 "WHERE older.task_id=? AND older.claim_source='dispatcher' "
                 "AND older.dispatch_agent IS NOT NULL "
+                "AND COALESCE(older.dispatch_target, '') NOT LIKE 'pid:%' "
                 "AND newer.claim_source='dispatcher' "
                 # A re-claimed row retains its previous dispatched_at. Compare
                 # against the current claim too, so an intervening dispatch
                 # cannot supersede an active retry before record_dispatch.
                 "AND newer.dispatched_at>MAX(COALESCE(older.dispatched_at,0), "
                 "COALESCE(older.last_activity_at,0)) "
-                "AND newer.dispatch_target LIKE 'pid:%' "
+                "AND COALESCE(newer.dispatch_target, '') NOT LIKE 'pid:%' "
+                "AND (substr(COALESCE(newer.dispatch_target, ''), 1, 1) = '%' "
+                "OR substr(COALESCE(newer.dispatch_pane_id, ''), 1, 1) = '%') "
                 "ORDER BY newer.dispatched_at ASC", (task_id,)
             ).fetchall()
-            return [{"task_id": row["task_id"], "task_type": row["task_type"],
-                     "context": json.loads(row["context"] or "{}")}
-                    for row in rows]
+            return [
+                {
+                    "task_id": row["task_id"],
+                    "task_type": row["task_type"],
+                    "context": json.loads(row["context"] or "{}"),
+                    "dispatch_target": row["dispatch_target"] or "",
+                    "dispatch_pane_id": row["dispatch_pane_id"] or "",
+                }
+                for row in rows
+            ]
         finally:
             conn.close()
 
@@ -10607,6 +10905,7 @@ class TaskQueue:
         now = time.time()
         conn = self._connect()
         try:
+            self._check_dispatch_on(conn)
             # Snapshot the coordinator authority beside the worker receipt.  The
             # worker fields above remain worker-only; a successor can therefore
             # distinguish "who dispatched" from "who executed" without prose.
@@ -10705,6 +11004,7 @@ class TaskQueue:
         """
         conn = self._connect()
         try:
+            self._check_dispatch_on(conn)
             conn.execute(
                 """
                 UPDATE task_attribution
@@ -10738,6 +11038,7 @@ class TaskQueue:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            self._check_dispatch_on(conn)
             row = conn.execute(
                 "SELECT context FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
             if row is None:
@@ -10770,6 +11071,7 @@ class TaskQueue:
         """Update the status field of an existing attribution record."""
         conn = self._connect()
         try:
+            self._check_dispatch_on(conn, active=False)
             conn.execute(
                 "UPDATE task_attribution SET status=?, updated_at=? WHERE task_id=?",
                 (status, time.time(), task_id),
@@ -10822,6 +11124,7 @@ class TaskQueue:
         now = time.time()
         conn = self._connect()
         try:
+            self._check_dispatch_on(conn)
             row = conn.execute(
                 "SELECT * FROM context_state WHERE context_key = ?", (context_key,)
             ).fetchone()
@@ -10955,6 +11258,7 @@ class TaskQueue:
         left null when the provider doesn't expose one reliably."""
         conn = self._connect()
         try:
+            self._check_dispatch_on(conn, active=False)
             conn.execute(
                 "UPDATE context_state SET provider_session_id=?, updated_at=? WHERE context_key=?",
                 (provider_session_id, time.time(), context_key),
@@ -10967,6 +11271,7 @@ class TaskQueue:
         """Attach a newly observed fresh provider session to its dispatch receipt."""
         conn = self._connect()
         try:
+            self._check_dispatch_on(conn, active=False)
             conn.execute(
                 "UPDATE task_attribution SET provider_session_id=?, updated_at=? WHERE task_id=?",
                 (provider_session_id, time.time(), task_id),
@@ -11105,6 +11410,7 @@ class TaskQueue:
                 if state in _cea_store.TERMINAL_STATES:
                     return state
                 conn.execute("BEGIN IMMEDIATE")
+                self._check_dispatch_on(conn, active=False)
                 self._cea_transition_in_txn(conn, self.cea_engine(), receipt_id,
                                             "REVOKED", note=note)
                 conn.commit()
@@ -11150,6 +11456,7 @@ class TaskQueue:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            self._check_dispatch_on(conn)
             conn.execute(
                 """INSERT OR IGNORE INTO tokenomics_shadow_receipts
                    (task_id, decision_source, policy_version, recommendation_json,
@@ -11575,6 +11882,18 @@ class TaskQueue:
         return {"observed_tasks": observed, "unobserved_tasks": len(rows) - observed,
                 "total_tokens": total, "by_issue": by_issue}
 
+    @staticmethod
+    def _merge_error_on(conn, task_id: str, raw, extra: dict) -> None:
+        try:
+            info = json.loads(raw) if raw else {}
+        except (TypeError, ValueError):
+            info = {}
+        if not isinstance(info, dict):
+            info = {"previous": info}
+        info.update(extra)
+        conn.execute("UPDATE tasks SET error_info = ? WHERE task_id = ?",
+                     (json.dumps(info), task_id))
+
     def annotate_error_info(self, task_id: str, extra: dict, *,
                             cascade_outcome: Optional[str] = None) -> None:
         """Merge ``extra`` into a task's error_info without touching its status.
@@ -11586,20 +11905,13 @@ class TaskQueue:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            self._check_dispatch_on(conn, active=False)
             row = conn.execute("SELECT error_info FROM tasks WHERE task_id = ?",
                                (task_id,)).fetchone()
             if row is None:
                 conn.execute("ROLLBACK")
                 return
-            try:
-                info = json.loads(row["error_info"]) if row["error_info"] else {}
-            except (TypeError, ValueError):
-                info = {}
-            if not isinstance(info, dict):
-                info = {"previous": info}
-            info.update(extra)
-            conn.execute("UPDATE tasks SET error_info = ? WHERE task_id = ?",
-                         (json.dumps(info), task_id))
+            self._merge_error_on(conn, task_id, row["error_info"], extra)
             if cascade_outcome is not None:
                 conn.execute(
                     "UPDATE tasks SET context=json_patch(context, ?) WHERE task_id=?",

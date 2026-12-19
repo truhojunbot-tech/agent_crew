@@ -114,6 +114,9 @@ TASK_CONTEXT_KEYS = frozenset({
     'dependencies',
     'delta_review',
     'directive',
+    # Server-owned process identity (#1267): captured at subprocess spawn and
+    # written by bind_dispatch_target only; reserved at admission.
+    'dispatch_pid_identity',
     'dispatch_timeout_s',
     'duplicate_review_lineage_from',
     'duplicate_review_survivor',

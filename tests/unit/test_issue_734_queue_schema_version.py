@@ -9,7 +9,8 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from agent_crew.queue import QUEUE_SCHEMA_VERSION, TaskQueue
+from agent_crew.protocol import TaskRequest
+from agent_crew.queue import QUEUE_SCHEMA_VERSION, DispatchChanged, TaskQueue
 from agent_crew.server import create_app
 
 
@@ -28,6 +29,7 @@ SCHEMA_SIGNATURES = {
     10: "d6f9f7976fd8dae601d9db7470d7e017dc1c4f0e5f99835e7c011c0ff68b819a",
     11: "ce08127508b03a036c110a30e3cbe6dbaa8f185513b2c2dbaa17b8fbf6315f6a",
     12: "cfb2bb014c64d1f3886dc40cd680caf1f52d35cc38eb0cd9ed2be9d2993487e5",
+    13: "fb180015bb2eda0455b8dcc1b6c325d90d8a753a5f4e1fb850090056363daa63",
 }
 _SOURCE_ROOT = Path(__file__).resolve().parents[2] / "src" / "agent_crew"
 _DDL_SOURCES = {
@@ -147,3 +149,24 @@ def test_version_11_attribution_migrates_to_12_idempotently(tmp_path):
     assert reopened["selected_test_files"] == '["tests/test_example.py"]'
     assert reopened["selection_hash"] == "digest"
     assert reopened["scope_fallback"] == "unmapped_change:src/example.py"
+
+
+def test_version_12_running_claim_gets_fenced_on_reclaim(tmp_db, monkeypatch):
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    queue = TaskQueue(tmp_db)
+    tid = "legacy-running"
+    queue.enqueue(TaskRequest(task_id=tid, task_type="implement", description="work", branch="main"))
+    assert queue.dequeue(role="implementer", claim_source="dispatcher").task_id == tid
+    with sqlite3.connect(tmp_db) as conn:
+        conn.execute("ALTER TABLE tasks DROP COLUMN claim_generation")
+
+    queue = TaskQueue(tmp_db)
+    legacy, = queue.list_in_progress_with_activity()
+    assert legacy["claim_generation"] == 0
+    assert queue.requeue_dispatcher_claim(tid, expected_claim_generation=0)
+    assert queue.dequeue(role="implementer", claim_source="dispatcher").task_id == tid
+    current, = TaskQueue(tmp_db).list_in_progress_with_activity()
+    assert current["claim_generation"] == 1
+    with pytest.raises(DispatchChanged):
+        queue.requeue_dispatcher_claim(tid, expected_claim_generation=0)
+    assert queue.get_task_status(tid) == "in_progress"
