@@ -50,7 +50,7 @@ from typing import Callable, List, Optional
 
 from agent_crew import github as _github
 from agent_crew.failure_kind import FailureKind
-from agent_crew.protocol import TaskRequest, TaskResult
+from agent_crew.protocol import DefaultPriority, TaskRequest, TaskResult
 from agent_crew.role_mapping import provider_family
 from agent_crew.queue import (AdmissionRefused, TaskAlreadyExistsError, TaskQueue,
                               _CEA_SYSTEM_SUCCESSOR_PROVENANCE,
@@ -1037,7 +1037,7 @@ def _enqueue_cloud_retry_once(queue: TaskQueue, task: TaskRequest,
     retry = TaskRequest(
         task_id=retry_id, task_type=task.task_type,
         description=task.description, branch=task.branch,
-        priority=task.priority + 1, context=retry_context,
+        priority=DefaultPriority.for_retry(task.priority), context=retry_context,
         project=task.project,
     )
     try:
