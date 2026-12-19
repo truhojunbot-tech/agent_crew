@@ -38,6 +38,9 @@ from agent_crew.cea.intent import (
 from agent_crew.cea.store import ensure_schema as _cea_ensure_schema
 from agent_crew.cea.validator import ValidationOutcome as _CeaOutcome
 from agent_crew import pool_signal
+from agent_crew.lineage_human_gate import (
+    LineageHumanGateError, check_design_route, design_route_binding,
+)
 from agent_crew.context_identity import CONTEXT_SCHEMA_VERSION
 from agent_crew.protocol import (
     DefaultPriority, GateRequest, TaskRequest, TaskResult, RESULT_BRANCH_CONTEXT_KEY,
@@ -3404,6 +3407,11 @@ class TaskQueue:
             task_id=task.task_id, pr=pr_number, work_intent=work_intent,
             admitted_receipt=admitted_receipt, verify_receipt=self.cea_engine(scope).verify,
             inherited_roots=inherited_roots, pr_states=pr_states)
+        # A system retry may have re-derived agent_override from implementer_agent.
+        # Check the parent's durable grant before making any admission writes.
+        retry_parent = _cea_lineage_parent_from_ctx(context)
+        if retry_parent:
+            check_design_route(conn, retry_parent, context, context.get("agent_override"))
         grant = admit_lineage_extra_round(
             conn, project=scope, pr_number=pr_number,
             issue_number=context.get("issue", context.get("issue_number")),
@@ -3717,6 +3725,12 @@ class TaskQueue:
                 if grant is not None:
                     policy = self._design_snapshot(task, context, scope) if design else None
                     record_lineage_extra_round(conn, grant, verified_snapshot=policy)
+                elif parent_id := _cea_lineage_parent_from_ctx(context):
+                    binding = design_route_binding(conn, parent_id)
+                    if binding:
+                        self._append_exec_event_on(
+                            conn, task.task_id, "design_corrective_binding", time.time(),
+                            admission_event_id=binding[0])
                 if inherit:
                     # Server-stamped: the inherited count is read from the
                     # superseded lineage, never from the request.
@@ -5562,6 +5576,12 @@ class TaskQueue:
         # before any state change or subprocess spawn.
         row = conn.execute("SELECT task_type, branch, description, context, receipt_id, project "
                            "FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+        if row and row["task_type"] == "implement":
+            try:
+                check_design_route(conn, task_id, json.loads(row["context"]), agent)
+            except LineageHumanGateError as exc:
+                logger.warning("claim refused: %s", exc)
+                return False, None
         try:
             receipt_id, signed = self._cea_receipt_for_task_on(conn, task_id)
         except (ValueError, TypeError, KeyError):
@@ -5897,6 +5917,9 @@ class TaskQueue:
                         return []
             ids = []
             for task_id, kind, implementer, held_reason in candidates:
+                # Clearing this binding would allow pickup by an unknown role holder.
+                if kind == "implement" and design_route_binding(conn, task_id):
+                    continue
                 if needs_hold(kind, implementer):
                     if held_reason is not None:
                         continue
@@ -5964,9 +5987,16 @@ class TaskQueue:
             conn.execute("BEGIN IMMEDIATE")
             # Includes the park event id, context and receipt. A cancel,
             # re-park, claim or competing tick invalidates this decision.
-            if (candidate() != row or self._stop_active_in_txn(conn)
-                    or not _task_state.transition(conn, task_id, "provider_rerouted",
-                                                  "waiting_pool", fields)):
+            if candidate() != row or self._stop_active_in_txn(conn):
+                conn.rollback()
+                return []
+            try:
+                check_design_route(conn, task_id, context, route.implementer)
+            except LineageHumanGateError as exc:
+                logger.warning("pool reroute held: %s", exc)
+                conn.rollback()
+                return []
+            if not _task_state.transition(conn, task_id, "provider_rerouted", "waiting_pool", fields):
                 conn.rollback()
                 return []
             self._append_exec_event_on(
@@ -6177,9 +6207,17 @@ class TaskQueue:
         """Merge ``extra`` into task context and report whether a row was updated."""
         conn = self._connect()
         try:
+            rerouting = bool({"agent_override", "implementer_agent", "reviewer_agent",
+                              "model_escalation"} & extra.keys())
+            if rerouting:
+                conn.execute("BEGIN IMMEDIATE")
             merged = self._merged_context_on(conn, task_id, extra)
             if merged is None:
                 return False
+            if rerouting and check_design_route(conn, task_id, merged, merged.get("agent_override")):
+                _, receipt = self._cea_receipt_for_task_on(conn, task_id)
+                if _signed_receipt.DISPATCH_BINDING in ((receipt or {}).get("provenance") or {}):
+                    raise LineageHumanGateError(task_id, "corrective_round:signed_binding")
             changed = conn.execute(
                 "UPDATE tasks SET context=? WHERE task_id=?",
                 (json.dumps(merged), task_id),
@@ -7084,6 +7122,14 @@ class TaskQueue:
             # Bind the dispatcher refusal to this reservation in the same
             # transaction. Worker error_info cannot mint this evidence (#1282).
             end_fields = {}
+            if (task_type == "implement" and result.status == "completed" and nonce
+                    and task_context.get("capability_id") == "lineage_design_round"):
+                # Receipt attempts and dispatch counters can diverge on requeue.
+                # Bind the result only to its own spent EXECUTE_START nonce.
+                spent = _cea_store.nonce_row(conn, nonce)
+                end_fields["receipt_attempt"] = (
+                    spent["attempt"] if _cea_store.consumed_by_execute_start(spent)
+                    and spent["receipt_id"] == _receipt_id else 0)
             if (dispatcher_failed and prior_status == "in_progress" and result.status == "failed"
                     and outcome == "not_run" and row["result_posted_at"] is None
                     and not result.commit and not result.verdict and not result.findings
@@ -8676,10 +8722,24 @@ class TaskQueue:
                 # context and dispatched event that authorize provider handoff.
                 conn.execute("BEGIN IMMEDIATE")
                 dispatch_row = conn.execute(
-                    "SELECT status FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+                    "SELECT status, task_type, context, receipt_id FROM tasks WHERE task_id=?",
+                    (task_id,)).fetchone()
                 if dispatch_row is None or dispatch_row["status"] in TERMINAL_TASK_STATUSES:
                     conn.rollback()
                     return None
+                design_dispatch = False
+                if dispatch_row["task_type"] == "implement":
+                    effective = json.loads(dispatch_row["context"])
+                    design_dispatch = effective.get("capability_id") == "lineage_design_round"
+                    effective.update(context_patch or {})
+                    try:
+                        check_design_route(conn, task_id, effective, agent)
+                    except LineageHumanGateError as exc:
+                        point = _cea_validator.ValidationPoint.DISPATCH
+                        result = _cea_validator.ValidationResult(
+                            point, _CeaOutcome.HELD, exc.reason, dispatch_row["receipt_id"])
+                        raise AdmissionRefused(_cea_callsites.GateOutcome(
+                            point, result, proceed=False, enforced=True)) from exc
                 receipt_id, receipt = self._cea_receipt_for_task_on(conn, task_id)
                 if receipt is None:
                     # A pre-2c row: there is no receipt, so DISPATCH cannot be asked
@@ -8766,6 +8826,7 @@ class TaskQueue:
                     self._append_exec_event_on(
                         conn, task_id, "dispatched", at, channel=channel, agent=agent,
                         target=target, attempt=attempt, lease_owner=lease_owner,
+                        receipt_attempt=receipt["attempt"] if design_dispatch and nonce else None,
                         lease_expires_at=expires)
                 conn.commit()
                 return nonce

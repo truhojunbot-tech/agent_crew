@@ -1,6 +1,20 @@
 """#1339: one Alfred-authorized correction of a signed design's own review."""
+import json
+from dataclasses import replace
+
 import pytest
 
+from agent_crew import claude_cloud
+from agent_crew.lineage_human_gate import LineageHumanGateError
+from agent_crew.pipeline import _carry_lineage_intent, successor_context
+from agent_crew.protocol import TaskResult
+from agent_crew.queue import (
+    _CEA_SYSTEM_SUCCESSOR_PROVENANCE,
+    AdmissionRefused,
+    PoolRoute,
+    TaskQueue,
+)
+from tests.unit.test_issue_797_cloud_cap_fallback import _state
 from tests.unit.test_issue_1081cr_lineage_admission import (
     denied,
     design,
@@ -8,6 +22,7 @@ from tests.unit.test_issue_1081cr_lineage_admission import (
     refuse,
     review,
     signed_queue,
+    task,
     two_plain,
 )
 from tests.unit.test_issue_1081cr_lineage_admission import (
@@ -30,12 +45,33 @@ def offline_comments(monkeypatch):
     monkeypatch.setattr('agent_crew.github.pr_has_comment_containing', lambda *a, **kw: False)
 
 
+def dispatch_design(q, agent):
+    assert q.dequeue(agent=agent, role='implementer').task_id == 'third'
+    return q.record_dispatch('third', agent=agent, channel='api', raise_on_error=True)
+
+
+def complete_design(q, nonce, pr=OLD_PR):
+    if nonce:
+        assert q.start_execution('third', nonce)['nonce_spent']
+    q.submit_result('third', TaskResult(task_id='third', status='completed', summary='result',
+                                       pr_number=pr), nonce=nonce)
+    q.enqueue(task('review4', 'review', prev_task_id='third', pr_number=pr))
+    q.submit_result('review4', TaskResult(task_id='review4', status='completed', summary='result',
+                                         pr_number=pr, verdict='request_changes',
+                                         findings=['HIGH queue.py:1 - finding']))
+    refuse(q, 'review4')
+
+
 @pytest.fixture
-def design_queue(q, tmp_path):
+def design_queue(q, tmp_path, request):
     two_plain(q)
     signed_queue(q, tmp_path).enqueue(design('third', 'review3'))
-    review(q, 'third', 'review4')
-    refuse(q, 'review4')
+    nonce = None
+    for prior in getattr(request, 'param', ('claude',)):
+        if q.get_task('third').status == 'in_progress':
+            q.requeue('third')
+        nonce = dispatch_design(q, prior)
+    complete_design(q, nonce)
     return q
 
 
@@ -111,8 +147,7 @@ def test_design_pr_can_differ_from_original_lineage_pr(q, tmp_path):
     request = design('third', 'review3')
     request.context.pop('pr_number')  # The design implementation opens its own PR.
     signed_queue(q, tmp_path).enqueue(request)
-    review_of(q, 'third', 'review4', NEW_PR)
-    refuse(q, 'review4')
+    complete_design(q, dispatch_design(q, 'claude'), NEW_PR)
     denied(q, correction(pr=OLD_PR), 'conflicting_lineage_pr')
     assert q.enqueue(correction(pr=NEW_PR)) == 'corr'
 
@@ -122,3 +157,167 @@ def test_other_grant_kinds_stay_exhausted(design_queue):
                     design('another', 'review4', comment=7671297930, finding='c444')):
         request.context['technical_extra_round'].update(authorizer='alfred', task_id=request.task_id)
         denied(design_queue, request, 'extra_rounds_exhausted')
+
+
+@pytest.mark.parametrize('design_queue', [('codex',)], indirect=True)
+def test_producer_cannot_triage_even_with_different_corrective_implementer(design_queue):
+    request = correction()
+    request.context['technical_extra_round']['failure_rca']['triager_family'] = 'codex_exec'
+    denied(design_queue, request, 'corrective_round:triager_not_independent')
+
+
+@pytest.mark.parametrize('design_queue', [(), ('codex', 'claude')], indirect=True)
+def test_missing_or_ambiguous_design_producer(design_queue):
+    denied(design_queue, correction(), 'corrective_round:design_producer_unknown')
+
+
+def test_conflicting_dispatch_snapshot(design_queue):
+    with design_queue._connect() as conn:
+        conn.execute("UPDATE tasks SET dispatch_agent='gemini' WHERE task_id='third'")
+    denied(design_queue, correction(), 'corrective_round:design_producer_unknown')
+
+
+@pytest.mark.parametrize('override,implementer', [(None, 'claude'), ('claude', 'codex')])
+def test_binding_required(design_queue, override, implementer):
+    request = correction()
+    request.context['implementer_agent'] = implementer
+    if override is None:
+        del request.context['agent_override']
+    denied(design_queue, request, 'corrective_round:implementer_binding')
+
+
+def test_stale_binding_cannot_enable_default_pickup(design_queue):
+    q = design_queue
+    q.enqueue(correction())
+    assert q.reroute_stale_provider_bindings('claude', ()) == []
+    assert q.dequeue(agent='codex', role='implementer') is None
+    assert q.dequeue(agent='claude', role='implementer').task_id == 'corr'
+
+
+def test_cloud_cap_cannot_route_to_triager(design_queue, tmp_path, monkeypatch):
+    q = design_queue
+    request = correction()
+    request.context.update(agent_override='claude_cloud', implementer_agent='claude_cloud')
+    q.enqueue(request)
+    monkeypatch.setattr('agent_crew.server.coordinator_notice_once', lambda *a, **kw: None)
+    claude_cloud._route_capped_implement(q, state_path=_state(tmp_path), metric='daily',
+                                         count=1, limit=1, role_to_agent={'implementer': 'claude_cloud'})
+    task = q.get_task('corr')
+    assert task.status == 'pending'
+    assert task.context['agent_override'] == 'claude_cloud'
+    assert task.context['cloud_cap_no_local_notified']
+
+
+@pytest.mark.parametrize('target', ['codex', 'gemini', 'unknown'])
+def test_pool_cannot_switch_to_triager_or_unpinned_family(design_queue, target):
+    q = design_queue
+    q.enqueue(correction())
+    q.pool_route = lambda *_: PoolRoute(target, 'chatgpt', {})
+    assert q.park_pool_hold('corr', reason='test')
+    assert q.get_task('corr').status == 'waiting_pool'
+    assert q.get_task('corr').context['agent_override'] == 'claude'
+
+
+def test_final_claim_uses_stored_grant_even_if_context_changes(design_queue):
+    q = design_queue
+    q.enqueue(correction())
+    # Simulate a stale writer changing both the routing and the mutable RCA.
+    ctx = q.get_task('corr').context
+    ctx.update(agent_override='codex', implementer_agent='codex', model_escalation={'codex': 'gpt-5'})
+    ctx['technical_extra_round']['failure_rca'].update(triager_family='gemini',
+                                                      corrective_strategy='Use gpt-5')
+    with q._connect() as conn:
+        conn.execute("UPDATE tasks SET context=? WHERE task_id='corr'", (json.dumps(ctx),))
+    assert q.dequeue(agent='codex', role='implementer') is None
+    assert q.get_task('corr').status == 'pending'
+
+
+def test_dispatch_must_still_match_binding(design_queue):
+    q = design_queue
+    q.enqueue(correction())
+    assert q.dequeue(agent='claude', role='implementer').task_id == 'corr'
+    with pytest.raises(AdmissionRefused):
+        q.record_dispatch('corr', channel='api', agent='codex')
+    assert q.get_dispatch_attempt('corr') == (None, '')
+    assert q.record_dispatch('corr', channel='api', agent='claude')
+
+
+def test_reassigned_producer_bound_by_spent_result_nonce(q, tmp_path):
+    two_plain(q)
+    signed = signed_queue(q, tmp_path)
+    retryable = TaskQueue(q.db_path, cea_config=replace(signed.cea_config(), default_max_attempts=2),
+                          cea_providers=signed._cea_providers)
+    retryable.enqueue(design('third', 'review3'))
+    dispatch_design(q, 'codex')
+    retryable.requeue('third')
+    nonce = dispatch_design(retryable, 'claude')
+    assert nonce
+    complete_design(q, nonce)
+    assert q.enqueue(correction()) == 'corr'
+
+
+def test_pool_can_move_to_independent_pinned_family(design_queue):
+    q = design_queue
+    request = correction()
+    request.context['model_escalation']['gemini'] = 'gemini-3-pro'
+    request.context['technical_extra_round']['failure_rca']['corrective_strategy'] += (
+        ' Use gemini-3-pro if Claude is unavailable.')
+    q.enqueue(request)
+    q.pool_route = lambda *_: PoolRoute('gemini', 'chatgpt', {})
+    assert q.park_pool_hold('corr', reason='test')
+    assert q.get_task('corr').status == 'pending'
+    assert q.dequeue(agent='gemini', role='implementer').task_id == 'corr'
+    assert q.record_dispatch('corr', channel='api', agent='gemini')
+
+
+def test_retry_cannot_rederive_triager_from_changed_parent(design_queue):
+    q = design_queue
+    q.enqueue(correction())
+    parent = q.get_task('corr')
+    parent.context['implementer_agent'] = 'codex'
+    ctx = successor_context(parent.context)
+    ctx.update(retry_of='corr', prev_task_id='corr', original_task_id='corr')
+    _carry_lineage_intent(ctx, parent, 'implementer')
+    assert ctx['agent_override'] == 'codex'
+    with pytest.raises(LineageHumanGateError, match='triager_not_independent'):
+        q.enqueue(task('retry-corr-a1', **ctx), ingress='retry.failed_task',
+                  _successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE)
+    assert q.get_task('retry-corr-a1') is None
+
+
+def test_single_legacy_dispatch_requires_matching_completed_result(design_queue):
+    q = design_queue
+    with q._connect() as conn:
+        conn.execute("UPDATE task_exec_events SET fields=json_remove(fields,'$.receipt_attempt') "
+                     "WHERE task_id='third' AND event IN ('dispatched','result')")
+        conn.execute("UPDATE tasks SET result_posted_at=result_posted_at+1 WHERE task_id='third'")
+    denied(q, correction(), 'corrective_round:design_producer_unknown')
+    with q._connect() as conn:
+        conn.execute("UPDATE tasks SET result_posted_at=(SELECT at FROM task_exec_events "
+                     "WHERE task_id='third' AND event='result') WHERE task_id='third'")
+    assert q.enqueue(correction()) == 'corr'
+
+
+def test_no_default_role_pickup_after_binding_loss(design_queue):
+    q = design_queue
+    q.enqueue(correction())
+    with q._connect() as conn:
+        conn.execute("UPDATE tasks SET context=json_remove(context,'$.agent_override') "
+                     "WHERE task_id='corr'")
+    assert q.dequeue(agent='codex', role='implementer') is None
+    assert q.dequeue(role='implementer') is None
+    assert q.get_task('corr').status == 'pending'
+
+
+def test_route_patch_and_dispatch_recheck_reviewer_and_model(design_queue):
+    q = design_queue
+    q.enqueue(correction())
+    assert q.dequeue(agent='claude', role='implementer').task_id == 'corr'
+    for patch in ({'reviewer_agent': 'claude_cloud'}, {'model_escalation': {}},
+                  {'model_escalation': {'claude': 'unapproved'}}):
+        with pytest.raises(LineageHumanGateError):
+            q.patch_context('corr', patch)
+        with pytest.raises(AdmissionRefused):
+            q.record_dispatch('corr', channel='api', agent='claude', context_patch=patch)
+    assert q.get_dispatch_attempt('corr') == (None, '')
+    assert q.record_dispatch('corr', channel='api', agent='claude')

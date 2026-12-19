@@ -1228,6 +1228,107 @@ def admit_superseding_root(conn, *, project, description, task_context, task_id,
     return {"cap_inherited_from": history}
 
 
+def _design_producer(conn, design_id):
+    """Resolve the completed attempt, never a requested or default provider.
+
+    Older result events have no receipt attempt. Only a single, uninterrupted
+    dispatch is unambiguous there. After reassignment require the result's
+    consumed nonce to identify the final dispatch's receipt attempt.
+    """
+    row = conn.execute(
+        "SELECT dispatch_attempt, dispatch_agent, dispatched_at, result_posted_at, claimed_by_agent "
+        "FROM tasks WHERE task_id=? AND task_type='implement' AND status='completed'",
+        (design_id,)).fetchone()
+    if not row:
+        return None
+    attempts = 0
+    dispatch = result = dispatched_at = None
+    for event in conn.execute(
+            "SELECT event, at, fields FROM task_exec_events WHERE task_id=? "
+            "AND event IN ('claimed','dispatched','result','requeued','dispatcher_failed',"
+            "'dispatch_unspawned') ORDER BY event_id", (design_id,)):
+        if result is not None:
+            return None
+        fields = _parse_context(event["fields"])
+        if event["event"] == "dispatched":
+            attempts += 1
+            if type(fields.get("attempt")) is not int or fields["attempt"] != attempts:
+                return None
+            dispatch = fields
+            dispatched_at = event["at"]
+        elif event["event"] == "result":
+            if (not dispatch or event["at"] != row["result_posted_at"]
+                    or fields.get("status") != "completed" or fields.get("outcome") != "completed"):
+                return None
+            result = fields
+        else:
+            dispatch = None
+    if (not result or attempts != row["dispatch_attempt"] or dispatched_at != row["dispatched_at"]
+            or dispatched_at > row["result_posted_at"] or dispatch.get("agent") != row["dispatch_agent"]):
+        return None
+    if attempts > 1 or "receipt_attempt" in result or "receipt_attempt" in dispatch:
+        bound = result.get("receipt_attempt")
+        if type(bound) is not int or bound < 1 or bound != dispatch.get("receipt_attempt"):
+            return None
+    family = provider_family(dispatch.get("agent"))
+    if row["claimed_by_agent"] and family != provider_family(row["claimed_by_agent"]):
+        return None
+    return family if family in PANE_PROVIDERS else None
+
+
+def _design_route_refusal(context, rca, agent):
+    """The same family and per-model checks at admission, routing and dispatch."""
+    override = context.get("agent_override")
+    implementer = context.get("implementer_agent")
+    if not override and not implementer:
+        return "corrective_round:reviewer_independence_unknown"
+    family = provider_family(override)
+    if (family not in PANE_PROVIDERS or provider_family(agent) != family
+            or (implementer is not None and provider_family(implementer) != family)):
+        return "corrective_round:implementer_binding"
+    triager = provider_family(rca.get("triager_family"))
+    if triager not in (*PANE_PROVIDERS, "chatgpt"):
+        return "corrective_round:triager_independence_unknown"
+    if triager == family:
+        return "corrective_round:triager_not_independent"
+    reviewer = provider_family(context.get("reviewer_agent"))
+    if reviewer not in (*PANE_PROVIDERS, "chatgpt"):
+        return "corrective_round:reviewer_independence_unknown"
+    if reviewer == family:
+        return "corrective_round:reviewer_not_independent"
+    escalation = context.get("model_escalation")
+    if not isinstance(escalation, dict) or family not in escalation:
+        return "corrective_round:model_escalation_required"
+    return model_escalation_refusal(context, rca)
+
+
+def design_route_binding(conn, task_id):
+    """Indexed child-to-grant link. Mutable task context cannot erase the RCA."""
+    rows = conn.execute(
+        "SELECT a.event_id, a.fields FROM task_exec_events b LEFT JOIN task_exec_events a "
+        "ON a.event_id=json_extract(b.fields,'$.admission_event_id') "
+        "AND a.event='lineage_extra_round_admitted' "
+        "WHERE b.task_id=? AND b.event='design_corrective_binding'", (task_id,)).fetchall()
+    if not rows:
+        return None
+    if len(rows) != 1 or not rows[0]["fields"]:
+        raise LineageHumanGateError(task_id, "corrective_round:ambiguous_binding")
+    grant = _parse_context(rows[0]["fields"])
+    rca = grant.get("failure_rca")
+    if grant.get("grant_kind") != "corrective_round" or not isinstance(rca, dict):
+        raise LineageHumanGateError(task_id, "corrective_round:ambiguous_binding")
+    return rows[0]["event_id"], rca
+
+
+def check_design_route(conn, task_id, context, agent):
+    binding = design_route_binding(conn, task_id)
+    if binding:
+        reason = _design_route_refusal(context, binding[1], agent)
+        if reason:
+            raise LineageHumanGateError(task_id, reason)
+    return binding
+
+
 def _corrective_round_refusal(context, rca, *, parsed, issue, repo, comment_records=None,
                               conn=None):
     """#1216 §5: what a corrective admission past an exhausted cap must carry.
@@ -2777,12 +2878,14 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                     or successor_pr_identity(predecessor[0]["pr_number"], predecessor[1]) != (repo, pr)
                     or successor_pr_identity(pr, context) != (repo, pr)):
                 return deny("conflicting_lineage_pr")
-            triager = provider_family(rca.get("triager_family"))
-            if triager not in (*PANE_PROVIDERS, "chatgpt"):
-                return deny("corrective_round:triager_independence_unknown")
-            implementer = context.get("agent_override") or context.get("implementer_agent")
-            if triager == provider_family(implementer):
+            producer = _design_producer(conn, design_id)
+            if not producer:
+                return deny("corrective_round:design_producer_unknown")
+            if producer == provider_family(rca.get("triager_family")):
                 return deny("corrective_round:triager_not_independent")
+            reason = _design_route_refusal(context, rca, context.get("agent_override"))
+            if reason:
+                return deny(reason)
         elif total >= 3:
             return deny("extra_rounds_exhausted")
         corrective_refusal = _corrective_round_refusal(
@@ -2823,6 +2926,9 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     for key in ("design_decision_id", "replacement_kind", "replaces_admission_event_id",
                 "design_policy_hash", "design_policy_generation"):
         grant.pop(key, None)
+    grant.pop("corrective_design_task_id", None)
+    if corrective and has_design:
+        grant["corrective_design_task_id"] = design_id
     if decision_id:
         grant["design_decision_id"] = decision_id
     extra_replacement_fields = {}
@@ -2877,10 +2983,15 @@ def record_lineage_extra_round(conn, admission, *, verified_snapshot=None):
             refuse("invalid_decision")
         fields = dict(fields, design_policy_hash=verified_snapshot.hash,
                       design_policy_generation=verified_snapshot.generation)
-    conn.execute(
+    admission_id = conn.execute(
         "INSERT INTO task_exec_events (task_id, event, at, fields) VALUES (?, ?, ?, ?)",
         (root, "lineage_extra_round_admitted", time.time(), json.dumps(fields)),
-    )
+    ).lastrowid
+    if "corrective_design_task_id" in fields:
+        conn.execute(
+            "INSERT INTO task_exec_events (task_id, event, at, fields) VALUES (?, ?, ?, ?)",
+            (fields["admitted_task_id"], "design_corrective_binding", time.time(),
+             json.dumps({"admission_event_id": admission_id})))
 
 
 def _technical_refusal(context: dict) -> str | None:
