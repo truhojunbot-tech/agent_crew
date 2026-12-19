@@ -61,6 +61,7 @@ INGRESSES: tuple[Ingress, ...] = (
     Ingress("loop.test", CallerProvenance.MANUAL, "loop.enqueue_test"),
     Ingress("cascade.review", CallerProvenance.CASCADE, "pipeline.auto_enqueue_review"),
     Ingress("cascade.test", CallerProvenance.CASCADE, "pipeline.auto_enqueue_test"),
+    Ingress("cascade.integration", CallerProvenance.CASCADE, "auto_batch — admitted union producer"),
     Ingress("cascade.fix", CallerProvenance.CASCADE, "pipeline.auto_enqueue_fix"),
     Ingress("cascade.fallback", CallerProvenance.CASCADE, "pipeline — fallback successor"),
     Ingress("retry.failed_task", CallerProvenance.RETRY, "server._auto_retry_failed_task"),

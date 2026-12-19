@@ -195,3 +195,54 @@ single-module PR completes under ten minutes, and compare their median elapsed
 runtime with the preceding seven days. Report collection and selected execution
 times separately where useful, and keep zero-selection runs distinct. Local
 regression tests do not establish these live latency acceptance measurements.
+
+## Integration batching (#1229)
+
+`AGENT_CREW_AUTO_BATCH` is a typed boolean (`true`/`1`, `false`/`0`), default
+**OFF**; invalid values disable batching. Enable only for the `agent_crew`
+project after reviewing the offline fixtures and rollout evidence. No live
+configuration is changed by this implementation.
+
+At the first host-slot acquisition, the executor may group its own unstarted
+suite with up to seven pending tests in the same repository and project. Each
+requires an accepted independent approval bound to the exact PR, SHA, admission
+scope and accepted author artifact. The real builder is admitted, claimed and
+started before any checkout, merge or remote mutation. It retains the original
+lineage, strongest risk/authority scope and existing round limits. The builder
+fetches current main, merges exact objects in a detached worktree with rerere
+disabled, aborts conflicts and verifies ancestry. It publishes an
+`Integration-of: #N@sha ...` PR with `Refs` references. The accepted producer
+result enters the normal ChatGPT review → script test → receipt-bound merge
+cascade. Ambiguous publication is reconciled against exact remote PR metadata;
+an interrupted producer is held without manufacturing completion or a new root.
+
+While review is pending, constituent tests remain recoverable pending rows with
+an `integration_review` deferral. Only an actual admitted union test with an
+accepted union approval invokes #1148 supersession, limited to exact source IDs.
+The lock owner requeues only its own unstarted attempt; status/head compare-and-set
+checks preserve other executors. The existing script drain recovers cancelled,
+refused or missing reviews/tests, and abandons a handoff after ten minutes if no
+replacement test exists. Late abandoned reviews cannot enqueue another suite.
+Partial supersession is reconciled using the real union test. Original test IDs,
+producer identity and batch events remain in tasks.db.
+
+Only a pinned suite's actual new-test failure permits one diagnostic isolation:
+the last merged constituent is omitted and the rest enter a fresh admitted union
+review and suite within the same lineage and round limits. This is **not evidence
+that the omitted PR caused the failure**. Infrastructure errors, timeouts,
+authority holds and review failures retain ordinary recovery and do not spend
+isolation. Notifications identify exact source test IDs to recover/re-enqueue.
+Conflicting constituents keep their original tests.
+
+The union merge uses a merge commit and requires a pinned suite receipt; legacy
+receipt rollback cannot auto-merge a batch. Closure requires the accepted review,
+validated receipt, exact actual merged union head and ancestry of every member
+through the merge commit into current main. A generic merged status or completed
+merge operation cannot authorize closure. Changed constituent heads remain open;
+ambiguous close responses are read back, and a head moved during close triggers
+a guarded reopen and recovery notice.
+
+Rollout acceptance requires a separate 48-hour observation of tasks.db lock
+acquisitions and P1 wait percentiles. Local fixtures cannot establish the
+requested p90 ≤ 60 minutes or the 48-hour no-separate-suites criterion. Keep the
+flag off until the coordinator elects to collect that evidence.
