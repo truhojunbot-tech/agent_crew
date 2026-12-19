@@ -205,7 +205,11 @@ class DispatchIdentity:
 
 
 class DispatchChanged(RuntimeError):
-    """A dispatcher write lost ownership of the attempt it observed."""
+    """The observed attempt can no longer accept this dispatcher write."""
+
+
+class DispatchFinished(DispatchChanged):
+    """The same generation, attempt and target already completed or failed."""
 
 
 def _dispatch_matches(row: sqlite3.Row, expected_dispatch: Optional[tuple[Optional[int], str]],
@@ -1678,8 +1682,11 @@ class TaskQueue:
         row = conn.execute(
             "SELECT status, dispatch_attempt, dispatch_target, claim_generation "
             "FROM tasks WHERE task_id=?", (identity.task_id,)).fetchone()
-        if (row is None or (active and row["status"] != "in_progress")
-                or not _dispatch_matches(row, identity.dispatch, identity.generation)):
+        if row is None or not _dispatch_matches(row, identity.dispatch, identity.generation):
+            raise DispatchChanged(identity.task_id)
+        if active and row["status"] != "in_progress":
+            if row["status"] in {"completed", "failed"}:
+                raise DispatchFinished(identity.task_id)
             raise DispatchChanged(identity.task_id)
 
     @property
