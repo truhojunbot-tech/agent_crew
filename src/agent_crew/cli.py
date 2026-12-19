@@ -4081,13 +4081,13 @@ def poll(repo: str, db: str, project: str, base: str, branch: str,
                    "for review, or the review id for test).")
 @click.option("--risk-tier", type=click.IntRange(0, 3), default=None,
               help="Root risk tier 0-3 (or AGENT_CREW_DEFAULT_RISK_TIER)")
-@click.option("--priority", default=3, type=int, show_default=True)
+@click.option("--priority", type=int, help="Pin priority (defaults to inherited priority or 3).")
 @click.option("--task-id", default="",
               help="Override task_id (default: <type>-<random8hex>)")
 def enqueue(task_type: str, description: str, project: str, db: str, base: str,
             branch: str, pr_number: int, reviewed_sha: str,
             artifact_kind: str | None, risk_tier: int | None,
-            prev_task_id: str, priority: int,
+            prev_task_id: str, priority: int | None,
             task_id: str):
     """Enqueue a single TASK_TYPE task without entering the loop.
 
@@ -4180,10 +4180,11 @@ def enqueue(task_type: str, description: str, project: str, db: str, base: str,
         "task_type": task_type,
         "description": description,
         "branch": branch,
-        "priority": priority,
         "context": context,
         "project": project,
     }
+    if priority is not None:
+        payload["priority"] = priority
     if task_type in {"review", "test"}:
         payload["pr_number"] = pr_number
 
