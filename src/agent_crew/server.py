@@ -57,6 +57,7 @@ from agent_crew.failure_kind import FailureKind, failure_kind, provider_failure_
 from agent_crew import tokenomics_canary as _canary
 from agent_crew.github import get_repo, _repo_slug
 from agent_crew.task_context import TASK_CONTEXT_KEYS
+from agent_crew.notify import DeliveryOutcome, conflict_telegram_outcome
 from agent_crew.loop import _resolve_verdict, handle_test_result
 from agent_crew.pipeline import (
     requeue_review_at_head as _pipeline_requeue_review_at_head,
@@ -105,7 +106,7 @@ from agent_crew.queue import (AdmissionRefused, CompletedReviewRejected, Duplica
                               RequestSqliteTiming, request_sqlite_timing)
 from agent_crew.queue import CANCEL_REASON_ATTEMPT as _CANCEL_REASON_ATTEMPT
 from agent_crew.queue import CANCEL_REASON_STALE_LEASE as _CANCEL_REASON_STALE_LEASE
-from agent_crew.queue import INDEPENDENT_REVIEW_UNAVAILABLE
+from agent_crew.queue import CONFLICT_REBASE_NOTICE_PREFIX, INDEPENDENT_REVIEW_UNAVAILABLE
 from agent_crew import claude_cloud as _claude_cloud
 from agent_crew import chatgpt_review as _chatgpt_review
 from agent_crew import script_tester as _script_tester
@@ -204,21 +205,53 @@ def coordinator_notice_sink() -> str:
     return "telegram" if os.getenv("TELEGRAM_CHAT_ID", "").strip() else "none"
 
 
+def _command_notice_outcome(message: str) -> DeliveryOutcome:
+    try:
+        argv = shlex.split(os.getenv("AGENT_CREW_COORDINATOR_NOTICE_CMD", ""))
+    except ValueError:
+        logger.warning("invalid coordinator notice command")
+        return DeliveryOutcome.NOT_SENT
+    if not argv:
+        return DeliveryOutcome.NOT_SENT
+    try:
+        result = subprocess.run(argv, input=message, text=True,
+                                timeout=15, capture_output=True)
+    except (FileNotFoundError, PermissionError, NotADirectoryError):
+        # The executable could not start.
+        return DeliveryOutcome.NOT_SENT
+    except (ValueError, OSError, subprocess.TimeoutExpired):
+        logger.warning("coordinator notice command outcome unknown")
+        return DeliveryOutcome.AMBIGUOUS
+    if result.returncode == 0:
+        return DeliveryOutcome.CONFIRMED
+    logger.warning("coordinator notice command exited with rc=%s", result.returncode)
+    return DeliveryOutcome.AMBIGUOUS
+
+
+def _deliver_conflict_notice(message: str, notify_fn) -> DeliveryOutcome:
+    """Never try a second sink if the first may have accepted the message."""
+    try:
+        if notify_fn is not None:
+            result = notify_fn(message)
+            if isinstance(result, DeliveryOutcome):
+                return result
+            if result is True:
+                return DeliveryOutcome.CONFIRMED
+            # A boolean False from a custom sink does not prove non-delivery.
+            return DeliveryOutcome.AMBIGUOUS
+        outcome = _command_notice_outcome(message)
+        if outcome is DeliveryOutcome.NOT_SENT:
+            return conflict_telegram_outcome(message)
+        return outcome
+    except Exception:
+        # Even a connection refusal can come from a post-write receipt lookup.
+        return DeliveryOutcome.AMBIGUOUS
+
+
 def _deliver_coordinator_notice(message: str) -> bool:
-    """Try the configured command first, then the existing Telegram route."""
-    raw = os.getenv("AGENT_CREW_COORDINATOR_NOTICE_CMD", "")
-    if raw.strip():
-        try:
-            argv = shlex.split(raw)
-            if argv:
-                result = subprocess.run(argv, input=message, text=True,
-                                        timeout=15, capture_output=True)
-                if result.returncode == 0:
-                    return True
-                logger.warning("coordinator notice command exited with rc=%s",
-                               result.returncode)
-        except (ValueError, OSError, subprocess.TimeoutExpired):
-            logger.exception("coordinator notice command failed")
+    """Other notice kinds retain the existing best-effort fallback."""
+    if _command_notice_outcome(message) is DeliveryOutcome.CONFIRMED:
+        return True
     from agent_crew.notify import notify_console, notify_telegram
     delivered = bool(notify_telegram(message))
     if not delivered:
@@ -228,6 +261,20 @@ def _deliver_coordinator_notice(message: str) -> bool:
 
 _notice_inflight: set[tuple[str, str, str]] = set()
 _notice_inflight_guard = threading.Lock()
+
+
+def _ack_conflict_notice(queue: TaskQueue, task_id: str, kind: str) -> None:
+    """The send succeeded. Only its acknowledgement may be retried."""
+    for attempt in range(2):
+        try:
+            queue.finish_coordinator_notice(task_id, kind, delivered=True)
+            return
+        except Exception:
+            logger.exception("conflict notice ack failed task=%s kind=%s attempt=%s",
+                             task_id, kind, attempt + 1)
+    # Leave acknowledgement work for the watchdog. Even if storage is
+    # unavailable for this marker, the original claim still prevents resend.
+    queue.defer_conflict_notice_ack(task_id, kind)
 
 
 def coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
@@ -311,6 +358,17 @@ def _coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
                        f"session_url={ctx.get('cloud_session_url') or ''} {safe_detail}")[:1000]
         if not queue.claim_coordinator_notice(task_id, kind, detail=safe_detail):
             return
+        if kind.startswith(CONFLICT_REBASE_NOTICE_PREFIX):
+            # Never release this claim through the generic exception handler.
+            # A failed disposition write leaves the lease for reconciliation.
+            outcome = _deliver_conflict_notice(message, notify_fn)
+            if outcome is DeliveryOutcome.CONFIRMED:
+                _ack_conflict_notice(queue, task_id, kind)
+            elif outcome is DeliveryOutcome.NOT_SENT:
+                queue.finish_coordinator_notice(task_id, kind, delivered=False)
+            else:
+                queue.record_unresolved_conflict_notice(task_id, kind)
+            return
         claimed = True
         if notify_fn is not None:
             delivered = bool(notify_fn(message))
@@ -323,6 +381,9 @@ def _coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
                            task_id, kind, "retryable" if retryable else "gave up")
     except Exception as exc:
         logger.exception("coordinator notice failed task=%s kind=%s", task_id, kind)
+        if not claimed and kind.startswith(CONFLICT_REBASE_NOTICE_PREFIX):
+            # Replay consults the durable claim before attempting any send.
+            raise
         if (fallback_on_claim_lock and not claimed
                 and isinstance(exc, sqlite3.OperationalError)
                 and "locked" in str(exc).lower()):
@@ -3248,7 +3309,7 @@ def create_app(
     shadow_memory_enabled: Optional[bool] = None,
     shadow_memory_timeout_seconds: Optional[float] = None,
     identity_required: Optional[bool] = None,
-    coordinator_notify_fn: Optional[Callable[[str], bool]] = None,
+    coordinator_notify_fn: Optional[Callable[[str], bool | DeliveryOutcome]] = None,
 ) -> FastAPI:
     """
     pane_map is retained for monitoring older pane claims during upgrade.
@@ -3280,6 +3341,9 @@ def create_app(
         file; an absent or unusable file falls back to NullMemoryProvider.
     shadow_memory_enabled: explicit opt-in for shadow retrieval. Disabled by
         default, so even an injected provider receives zero calls until enabled.
+    coordinator_notify_fn: boolean notice callback. For conflict refusals it
+        may also return DeliveryOutcome. Only an explicit NOT_SENT proves the
+        callback did not write the message and permits retry.
     """
     logger.info("Context Pack effective enabled=%s (AGENT_CREW_CONTEXT_PACK=%r)",
                 _cpack.enabled(), os.environ.get("AGENT_CREW_CONTEXT_PACK"))
@@ -7958,6 +8022,12 @@ def create_app(
                                            coordinator_notify_fn)
         return None
 
+    def _is_conflict_rebase_result(task_type: str, result: TaskResult) -> bool:
+        return (task_type == "test" and result.status == "failed"
+                and handle_test_result(result) != "failed"
+                and _script_tester.is_script_test_result(result)
+                and result.error_info.get("reason") == "script_test_merge_conflict")
+
     def _auto_enqueue_conflict_rebase(test_task_id: str, result: TaskResult) -> Optional[str]:
         """Rebase the exact PR head a script test could not squash (#854)."""
         if os.getenv("AGENT_CREW_AUTO_REBASE_ON_CONFLICT", "1") == "0":
@@ -8004,10 +8074,14 @@ def create_app(
         try:
             base = pr_base_branch(pr_number, repo=repo)
         except Exception:
+            if _REPLAYING.get():
+                raise
             logger.warning("auto rebase: test %s cannot determine PR base for PR #%s",
                            test_task_id, pr_number, exc_info=True)
             return None
         if not isinstance(base, str) or not base.strip():
+            if _REPLAYING.get():
+                raise RuntimeError("conflict replay: PR base unavailable")
             logger.warning("auto rebase: test %s cannot determine PR base for PR #%s",
                            test_task_id, pr_number)
             return None
@@ -8019,10 +8093,16 @@ def create_app(
             logger.warning("auto rebase: test %s lacks a safe PR lineage", test_task_id)
             return None
         from agent_crew.github import pr_head_sha, pr_state
-        if pr_state(pr_number, repo=repo) != "open":
+        state = pr_state(pr_number, repo=repo)
+        if state != "open":
+            if _REPLAYING.get() and state not in ("closed", "merged"):
+                raise RuntimeError("conflict replay: PR state unavailable")
             logger.warning("auto rebase: PR #%s is not confirmed open", pr_number)
             return None
-        if pr_head_sha(pr_number, repo=repo) != source:
+        current_head = pr_head_sha(pr_number, repo=repo)
+        if _REPLAYING.get() and not current_head:
+            raise RuntimeError("conflict replay: PR head unavailable")
+        if current_head != source:
             logger.warning("auto rebase: PR #%s no longer points at %s", pr_number, source)
             return None
 
@@ -8074,7 +8154,26 @@ def create_app(
             except Exception:
                 logger.exception("auto rebase: outbox reopen failed for %s", test_task_id)
             raise
+        except LineageHumanGateError as exc:
+            reason = exc.reason
+            terminal = f"successor_refused: {reason}"
+            logger.warning("auto rebase: enqueue refused for %s: %s", test_task_id, exc)
+            # The outcome and the scoped notice must survive together. Let a
+            # failed transaction propagate to the outbox owner for replay.
+            notice = (f"{CONFLICT_REBASE_NOTICE_PREFIX}{reason}",
+                      f"{terminal} {exc} — rebase not enqueued")
+            if reason in ("fix_budget_exhausted", "fix_rounds_exhausted", "fix_grant_exhausted"):
+                retry_on_sqlite_lock(q().record_successor_refusal, test_task_id, reason,
+                                     notice=notice)
+            else:
+                # Suppress lineage_end without creating grant evidence.
+                retry_on_sqlite_lock(q().merge_task_context, test_task_id,
+                                     {"cascade_outcome": terminal}, notice=notice)
+            _coordinator_notice(test_task_id, *notice)
+            return None
         except Exception:
+            if _REPLAYING.get():
+                raise
             logger.exception("auto rebase: enqueue failed for %s", test_task_id)
             return None
         try:
@@ -9612,6 +9711,8 @@ def create_app(
         # dispatch agent only when the worker did not name itself — an asserted
         # identity either way under P2a, and the receipt records that it is.
         _nonce, _presenter = result.take_executor_binding()
+        conflict_owner = (f"conflict-{uuid.uuid4().hex}" if _task is not None
+                          and _is_conflict_rebase_result(_task.task_type, result) else None)
         try:
             task_type = retry_on_sqlite_lock(
                 q().submit_result, task_id, result, nonce=_nonce,
@@ -9629,6 +9730,7 @@ def create_app(
                     _artifact_held is not None and
                     _artifact_held.startswith(MISSING_IMPLEMENT_REF_DETAIL)
                 ),
+                cascade_owner=conflict_owner,
                 allow_review_replay=_REPLAYING.get(),
                 validate_review=not _REPLAYING.get(),
                 adopted_fallback_task_id=_adopted_fallback_id)
@@ -9818,6 +9920,9 @@ def create_app(
                            f"stop_epoch={_pepoch}). result는 저장됨, 후속 stage 미생성.")
             return {"status": "ok", "task_id": task_id, "suppressed_by_pause": True,
                     "pause_generation": _pepoch, "cascade_suppressed": True}
+        if conflict_owner and (_ob["state"] != "replaying" or _ob["lease_owner"] != conflict_owner):
+            # INSERT OR IGNORE retained a previous result or its active lease.
+            return {"status": "ok", "duplicate": True}
         if _artifact_held is not None:
             logger.warning("POST /tasks/%s/result: no artifact — %s", task_id, _artifact_held)
             held = {"status": "ok", "task_id": task_id, "held": "no_artifact",
@@ -9862,7 +9967,6 @@ def create_app(
             # Failure handling uses typed evidence for same-role retry or hold.
             # #772: re-running a deterministic script repeats the same verdict.
             _test_verdict = handle_test_result(result) if task_type == "test" else None
-            _test_info = result.error_info if isinstance(result.error_info, dict) else {}
             if task_type == "test" and _test_verdict == "failed":
                 logger.info(f"POST /tasks/{task_id}/result: actionable test failure; enqueueing fix")
                 _fix_id = _auto_enqueue_fix(task_id, repo=str((ctx or {}).get("repo") or ""))
@@ -9875,13 +9979,24 @@ def create_app(
                         _existing_fix = None
                     if _existing_fix is None:
                         logger.info("test failure %s has no fix successor", task_id)
+            elif conflict_owner:
+                try:
+                    _auto_enqueue_conflict_rebase(task_id, result)
+                    if not retry_on_sqlite_lock(q().outbox_mark_applied, task_id, conflict_owner):
+                        raise RuntimeError("conflict cascade lease lost")
+                except _PausedError:
+                    raise  # STOP already reopened the outbox.
+                except Exception as exc:
+                    logger.exception("conflict cascade unfinished for %s", task_id)
+                    try:
+                        retry_on_sqlite_lock(q().outbox_finish_claim, task_id, conflict_owner,
+                                             state="pending")
+                    except Exception:
+                        logger.exception("conflict lease will expire for %s", task_id)
+                    raise HTTPException(status_code=503, detail=(
+                        "Result stored. Conflict cascade pending replay.")) from exc
             elif result.status == "failed" and _script_tester.is_script_test_result(result):
-                if (_test_info.get("reason") == "script_test_merge_conflict"
-                        and _auto_enqueue_conflict_rebase(task_id, result)):
-                    logger.info("POST /tasks/%s/result: script merge conflict; rebase enqueued",
-                                task_id)
-                else:
-                    logger.info(f"POST /tasks/{task_id}/result: script test failed; no retry")
+                logger.info(f"POST /tasks/{task_id}/result: script test failed; no retry")
             elif result.status == "failed":
                 logger.info(f"POST /tasks/{task_id}/result: task failed with status=failed, evaluating fallback/retry")
                 if _auto_fallback_failed_task(task_id, result, task_type):
@@ -10126,6 +10241,15 @@ def create_app(
                 owed = (ctx.get("suppressed_merge")
                         if rec.get("task_type") == "test" else None)
                 created = float(claim["created_at"])
+                # Once refused, the only outstanding action is a notification.
+                # Never re-evaluate admission or depend on a still-open PR for it.
+                notice = (q().conflict_rebase_notice(parent)
+                          if rec.get("task_type") == "test" else None)
+                if notice:
+                    _coordinator_notice(parent, notice, "delivery retry")
+                    if q().outbox_mark_applied(parent, owner):
+                        done.append(parent)
+                    continue
                 if not math.isfinite(created) or created > time.time():
                     disposition, reason = "pending", "invalid_created_at"
                 elif time.time() - created > max_age and not isinstance(owed, dict):
@@ -10205,7 +10329,21 @@ def create_app(
             _rtok = _REPLAYING.set(True)
             try:
                 rd = json.loads(claim.get("result_json") or "{}")
-                response = submit_result(parent, TaskResult(**rd),
+                stored_result = TaskResult(**rd)
+                if _is_conflict_rebase_result(task.task_type, stored_result):
+                    # The accepted result has consumed its CEA receipt. Resume
+                    # only the cascade, using the original head and live gate.
+                    if (task.status != "failed" or task.error_info != stored_result.error_info
+                            or stored_result.task_id != parent or task.pr_number != stored_result.pr_number
+                            or hold_mismatched_pr_result(parent, stored_result, ctx)[1]):
+                        q().outbox_finish_claim(parent, owner, state="expired")
+                        continue
+                    _auto_enqueue_conflict_rebase(parent, stored_result)
+                    _lineage_end_notice(parent)
+                    if q().outbox_mark_applied(parent, owner):
+                        done.append(parent)
+                    continue
+                response = submit_result(parent, stored_result,
                                          x_agent_crew_project=_server_identity()["project"])
                 if isinstance(response, dict) and response.get("suppressed_by_pause"):
                     q().outbox_finish_claim(parent, owner, state="pending")
