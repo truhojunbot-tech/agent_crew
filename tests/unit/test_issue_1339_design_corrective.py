@@ -5,6 +5,7 @@ from dataclasses import replace
 import pytest
 
 from agent_crew import claude_cloud
+from agent_crew.cea.store import consumed_by_execute_start
 from agent_crew.lineage_human_gate import (
     LineageHumanGateError,
     _design_producer,
@@ -105,6 +106,102 @@ def test_one_corrective_counts_locally_and_on_supersession(design_queue):
     denied(q, correction('again', 'review-super', 'c555', NEW_PR), 'corrective_rounds_exhausted')
 
 
+def remove_admission(q, task_id):
+    with q._connect() as conn:
+        event = conn.execute(
+            "SELECT event_id, task_id, event, at, fields FROM task_exec_events "
+            "WHERE event='lineage_extra_round_admitted' "
+            "AND json_extract(fields,'$.admitted_task_id')=?", (task_id,)).fetchone()
+        conn.execute("DELETE FROM task_exec_events WHERE event_id=?", (event['event_id'],))
+        return tuple(event)
+
+
+def restore_admission(q, event):
+    with q._connect() as conn:
+        conn.execute("INSERT INTO task_exec_events (event_id,task_id,event,at,fields) "
+                     "VALUES (?,?,?,?,?)", event)
+
+
+def assert_no_admission(q, task_id):
+    assert q.get_task(task_id) is None
+    with q._connect() as conn:
+        assert not conn.execute(
+            "SELECT 1 FROM task_exec_events WHERE event='lineage_extra_round_admitted' "
+            "AND json_extract(fields,'$.admitted_task_id')=?", (task_id,)).fetchone()
+        assert not conn.execute("SELECT 1 FROM design_corrective_admissions WHERE task_id=?",
+                                (task_id,)).fetchone()
+        assert not conn.execute(
+            "SELECT 1 FROM authorization_receipts r LEFT JOIN dispatch_nonces n USING(receipt_id) "
+            "WHERE r.task_id=? AND (r.state='QUEUED' OR n.nonce IS NOT NULL)", (task_id,)).fetchone()
+
+
+@pytest.mark.parametrize('authorizer', ['alfred', 'coordinator'])
+def test_missing_design_event_cannot_downgrade_to_legacy(design_queue, authorizer):
+    q = design_queue
+    event = remove_admission(q, 'third')
+    request = correction()
+    request.context['technical_extra_round']['authorizer'] = authorizer
+    denied(q, request, 'UNKNOWN_LINEAGE:cap_history')
+    assert_no_admission(q, 'corr')
+    restore_admission(q, event)
+    assert q.enqueue(correction('restored')) == 'restored'
+    with q._connect() as conn:
+        assert design_route_binding(conn, 'restored')['design_task_id'] == 'third'
+
+
+@pytest.mark.parametrize('design_queue', [('codex',)], indirect=True)
+def test_design_receipt_survives_missing_event_and_context(design_queue):
+    q = design_queue
+    event = remove_admission(q, 'third')
+    with q._connect() as conn:
+        conn.execute("UPDATE tasks SET context=json_remove(context,'$.capability_id',"
+                     "'$.technical_extra_round') WHERE task_id='third'")
+    denied(q, correction(), 'UNKNOWN_LINEAGE:cap_history')
+    assert_no_admission(q, 'corr')
+    restore_admission(q, event)
+    denied(q, correction(), 'corrective_round:triager_not_independent')
+
+
+def test_contradictory_design_event_holds_before_enqueue(design_queue):
+    q = design_queue
+    with q._connect() as conn:
+        conn.execute("UPDATE task_exec_events SET fields=json_remove(fields,'$.design_reconciliation') "
+                     "WHERE event='lineage_extra_round_admitted' "
+                     "AND json_extract(fields,'$.admitted_task_id')='third'")
+    denied(q, correction(), 'UNKNOWN_LINEAGE:cap_history')
+    assert_no_admission(q, 'corr')
+
+
+def test_spent_receipt_still_names_design_after_child_link_loss(design_queue):
+    q = design_queue
+    q.enqueue(correction())
+    review(q, 'corr', 'review5')
+    remove_admission(q, 'corr')
+    with q._connect() as conn:
+        conn.execute("UPDATE tasks SET context=json_remove(context,'$.prev_task_id',"
+                     "'$.lineage_root_task_id','$.technical_extra_round') WHERE task_id='corr'")
+    denied(q, correction('again', finding='c555'), 'UNKNOWN_LINEAGE:cap_history')
+    assert_no_admission(q, 'again')
+
+
+def test_lost_spent_corrective_event_holds_local_and_inherited_budget(design_queue):
+    q = design_queue
+    q.enqueue(correction())
+    review(q, 'corr', 'review5')
+    refuse(q, 'review5')
+    event = remove_admission(q, 'corr')
+    denied(q, correction('again', 'review5', 'c555'), 'UNKNOWN_LINEAGE:cap_history')
+    assert_no_admission(q, 'again')
+    supersede = root('super', SUPERSEDING, fix_round_grant=0,
+                     failure_rca={**ROOT_RCA, 'evidence_ref': 'review5'})
+    denied(q, supersede, 'UNKNOWN_LINEAGE:cap_history')
+    assert_no_admission(q, 'super')
+    restore_admission(q, event)
+    denied(q, correction('again', 'review5', 'c555'), 'corrective_rounds_exhausted')
+    assert q.enqueue(supersede) == 'super'
+    assert q.get_task('super').context['cap_inherited_from']['corrective_rounds'] == 1
+
+
 def test_admission_receipt_carries_independent_grant(design_queue):
     q = design_queue
     request = correction()
@@ -163,7 +260,7 @@ def test_recorder_loss_keeps_receipt_authoritative(design_queue, loss):
         if loss == 'marker':
             conn.execute("UPDATE tasks SET context=json_remove(context,'$.technical_extra_round') "
                          "WHERE task_id='corr'")
-        assert _design_producer(conn, 'third') == 'claude'
+        assert _design_producer(conn, 'third', consumed_by_execute_start) == 'claude'
     if loss == 'reopen':
         q = TaskQueue(q.db_path)
     assert_route_held(q, 'codex', 'corrective_round:triager_not_independent')
@@ -437,7 +534,7 @@ def test_single_legacy_dispatch_requires_matching_completed_result(design_queue)
     with q._connect() as conn:
         conn.execute("UPDATE tasks SET result_posted_at=(SELECT created_at FROM cascade_outbox "
                      "WHERE parent_task_id='third') WHERE task_id='third'")
-        assert _design_producer(conn, 'third') == 'claude'
+        assert _design_producer(conn, 'third', consumed_by_execute_start) == 'claude'
         conn.execute("DROP TABLE authorization_receipts")
         conn.execute("ALTER TABLE saved_receipts RENAME TO authorization_receipts")
     assert q.enqueue(correction()) == 'corr'

@@ -35,12 +35,12 @@ from agent_crew.cea.intent import (
     Target as _CeaTarget, WorkClass as _CeaWorkClass,
     canonical_anchors as _cea_canonical_anchors,
     canonical_scope_anchor as _cea_canonical_scope_anchor)
+from agent_crew.cea.schema import canonical_json as _cea_canonical_json
 from agent_crew.cea.store import ensure_schema as _cea_ensure_schema
 from agent_crew.cea.validator import ValidationOutcome as _CeaOutcome
 from agent_crew import pool_signal
 from agent_crew.lineage_human_gate import (
     DESIGN_CORRECTIVE_V1, LineageHumanGateError, check_design_route, design_route_binding,
-    index_design_binding,
 )
 from agent_crew.context_identity import CONTEXT_SCHEMA_VERSION
 from agent_crew.protocol import (
@@ -264,6 +264,22 @@ _TASK_TYPE_WORK_CLASS = {
     "discuss": _CeaWorkClass.OPS,
     "ops": _CeaWorkClass.OPS,
 }
+
+
+def _index_design_binding(conn, task_id, admitted, binding):
+    """Require the exact enqueue receipt before its enclosing transaction commits."""
+    missing = LineageHumanGateError(task_id, "corrective_round:binding_missing")
+    if not conn.in_transaction or not admitted or admitted.get("task_id") != task_id:
+        raise missing
+    try:
+        conn.execute(
+            "INSERT INTO design_corrective_admissions(task_id, receipt_id, receipt_sha256) "
+            "VALUES (?, ?, ?)", (task_id, admitted["receipt_id"],
+                                 hashlib.sha256(_cea_canonical_json(admitted).encode()).hexdigest()))
+    except sqlite3.Error as exc:
+        raise missing from exc
+    if design_route_binding(conn, task_id) != binding:
+        raise missing
 
 
 def _cea_str_tuple(value) -> tuple:
@@ -701,7 +717,7 @@ _TYPE_TO_ROLE = {
 
 # Bump when tasks.db DDL or CLI write semantics change. The CLI and server
 # compare this protocol version before the CLI opens a served DB for writing.
-QUEUE_SCHEMA_VERSION = 12
+QUEUE_SCHEMA_VERSION = 13
 
 _DDL_GATES = """
 CREATE TABLE IF NOT EXISTS gates (
@@ -3437,7 +3453,7 @@ class TaskQueue:
             issue_number=context.get("issue", context.get("issue_number")),
             task_context=context, task_id=task.task_id,
             verified_owner=verified_owner, parsed=parsed, record=False,
-            comment_records=comment_records,
+            comment_records=comment_records, verify_execute_start=_cea_store.consumed_by_execute_start,
             current_pr_head=current_pr_head)
         # Declared supersession needs the same RCA record and inherits that
         # lineage's cap history. Inherited history, never root independence.
@@ -3874,7 +3890,7 @@ class TaskQueue:
                 note=DESIGN_CORRECTIVE_V1 if binding else f"enqueue: {gate.outcome.value}",
                 mutate=mutate)
             if binding:
-                index_design_binding(conn, task.task_id, admitted, binding)
+                _index_design_binding(conn, task.task_id, admitted, binding)
             parked = not owner_conflict and self._park_gemini_if_held(
                 conn, task.task_id, task.task_type, context.get("agent_override"),
                 context=context)
