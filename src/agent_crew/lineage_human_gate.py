@@ -2752,14 +2752,38 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         a.get("grant_kind") == "corrective_round" for a in admissions)
     if corrective and has_corrective:
         return deny("corrective_rounds_exhausted")
-    if total >= 3:
-        return deny("extra_rounds_exhausted")
     if reconciliation is not None:
         if (inherited_extra or total != 2 or has_design or has_corrective
                 or any(a.get("grant_kind") != "technical_extra_round" for a in admissions)):
             return deny("extra_rounds_exhausted")
     elif corrective:
         if has_design:
+            # #1339: only the signed design's own refused review can open
+            # this slot. Use the effective ledger after releases, and the PR
+            # the design actually produced (which may differ from root's).
+            design = admissions[-1]
+            if (total != 3 or "design_reconciliation" not in design
+                    or grant["authorizer"] != "alfred"):
+                return deny("extra_rounds_exhausted")
+            if grant.get("task_id") != task_id:
+                return deny("invalid_technical_extra_round:task_id")
+            design_id = design["admitted_task_id"]
+            rca = grant["failure_rca"]
+            if (predecessor[0]["task_type"] != "review"
+                    or predecessor[1].get("prev_task_id") != design_id
+                    or rca["evidence_ref"] != review_id):
+                return deny("invalid_failure_rca:evidence_ref")
+            if (not same_child_pr(design_id)
+                    or successor_pr_identity(predecessor[0]["pr_number"], predecessor[1]) != (repo, pr)
+                    or successor_pr_identity(pr, context) != (repo, pr)):
+                return deny("conflicting_lineage_pr")
+            triager = provider_family(rca.get("triager_family"))
+            if triager not in (*PANE_PROVIDERS, "chatgpt"):
+                return deny("corrective_round:triager_independence_unknown")
+            implementer = context.get("agent_override") or context.get("implementer_agent")
+            if triager == provider_family(implementer):
+                return deny("corrective_round:triager_not_independent")
+        elif total >= 3:
             return deny("extra_rounds_exhausted")
         corrective_refusal = _corrective_round_refusal(
             context, grant["failure_rca"], parsed=parsed, issue=issue, repo=repo,
