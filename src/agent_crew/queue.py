@@ -124,10 +124,29 @@ class _TimedConnection(sqlite3.Connection):
         return super().close()
 
 
+def merge_receipt_stop(op, head_sha: str, cap: int) -> str:
+    """Existing receipt protections apply both before reset and before rearming."""
+    if not op:
+        return ""
+    if op["state"] == "done":
+        return "merged"
+    error = op["last_error"] or ""
+    if op["state"] == "skipped" and error.startswith(f"head={head_sha} CI pending timed out"):
+        return "ci_timeout"
+    if op["state"] != "failed" or (head_sha and not error.startswith(f"head={head_sha} ")):
+        return ""
+    if error.startswith(f"head={head_sha} CI red:"):
+        return "ci_red"
+    return "merge_attempt_cap" if op["attempt"] >= cap else ""
+
+
 def is_sqlite_locked_error(exc: BaseException) -> bool:
     """True when ``exc`` is SQLite lock contention (database/table locked)."""
     if not isinstance(exc, sqlite3.OperationalError):
         return False
+    code = getattr(exc, "sqlite_errorcode", 0)
+    if code and (code & 0xff) in (5, 6):  # SQLITE_BUSY / SQLITE_LOCKED, including extended codes
+        return True
     msg = str(exc).lower()
     return "database is locked" in msg or "database table is locked" in msg
 
@@ -5845,36 +5864,59 @@ class TaskQueue:
         held_sql = f" AND task_type NOT IN ({','.join('?' for _ in held)})" if held else ""
         conn = self._connect()
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            # #1277: this runs for every role-bound provider on every 2 s
+            # dispatcher tick and almost always finds nothing. Under the
+            # rollback journal even an empty BEGIN IMMEDIATE ... COMMIT takes
+            # RESERVED, then waits (holding PENDING, which shuts out new
+            # readers) for every reader to finish: 566 of 665 lock errors on
+            # 8105. Select first without a write lock; only open the write
+            # transaction for a nonempty candidate set. Re-read the full
+            # decision under RESERVED: either the type or the implementer
+            # family may have changed since the unlocked probe.
+            query = (
+                "SELECT task_id, task_type, json_extract(context, '$.implementer_agent'),"
+                " json_extract(context, '$.reroute_held_reason')"
+                " FROM tasks WHERE status = 'pending'"
+                " AND json_extract(context, '$.agent_override') = ?" + held_sql)
+            params = (provider, *held)
+
+            def needs_hold(task_type, implementer):
+                return (task_type == "review" and reviewer_holder and implementer
+                        and provider_family(implementer) == provider_family(reviewer_holder))
+
+            for locked in (False, True):
+                if locked:
+                    conn.execute("BEGIN IMMEDIATE")
+                # Release the probe cursor before taking the write lock,
+                # even when any() stops at the first actionable row.
+                with contextlib.closing(conn.execute(query, params)) as rows:
+                    if locked:
+                        candidates = rows.fetchall()
+                    elif not any(reason is None or not needs_hold(kind, impl)
+                                 for _, kind, impl, reason in rows):
+                        return []
             ids = []
-            for task_id, task_type, implementer, held_reason in conn.execute(
-                    "SELECT task_id, task_type, json_extract(context, '$.implementer_agent'),"
-                    " json_extract(context, '$.reroute_held_reason')"
-                    " FROM tasks WHERE status = 'pending'"
-                    " AND json_extract(context, '$.agent_override') = ?" + held_sql,
-                    (provider, *held)).fetchall():
-                if (task_type == "review" and reviewer_holder and implementer
-                        and provider_family(implementer) == provider_family(reviewer_holder)):
-                    if held_reason is None:
-                        reason = (f"no_independent_reviewer: reviewer role holder "
-                                  f"{reviewer_holder} matches implementer {implementer}; "
-                                  f"kept agent_override={provider}")
-                        logger.warning("reroute: keeping review %s bound — %s", task_id, reason)
-                        conn.execute(
-                            "UPDATE tasks SET context = json_set(context,"
-                            " '$.reroute_held_reason', ?) WHERE task_id = ?",
-                            (reason, task_id))
+            for task_id, kind, implementer, held_reason in candidates:
+                if needs_hold(kind, implementer):
+                    if held_reason is not None:
+                        continue
+                    reason = (f"no_independent_reviewer: reviewer role holder "
+                              f"{reviewer_holder} matches implementer {implementer}; "
+                              f"kept agent_override={provider}")
+                    conn.execute(
+                        "UPDATE tasks SET context=json_set(context, '$.reroute_held_reason', ?) "
+                        "WHERE task_id=?", (reason, task_id))
+                    logger.warning("reroute: keeping review %s bound — %s", task_id, reason)
                     continue
-                ids.append(task_id)
-            for task_id in ids:
                 conn.execute(
-                    "UPDATE tasks SET context = json_set(json_remove(context, '$.agent_override'),"
-                    " '$.rerouted_from_provider', ?) WHERE task_id = ? AND status = 'pending'",
-                    (provider, task_id))
+                    "UPDATE tasks SET context=json_set(json_remove(context, '$.agent_override'),"
+                    " '$.rerouted_from_provider', ?) WHERE task_id=?", (provider, task_id))
+                ids.append(task_id)
             conn.execute("COMMIT")
             return ids
         except Exception:
-            conn.execute("ROLLBACK")
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
             raise
         finally:
             conn.close()
@@ -6131,18 +6173,19 @@ class TaskQueue:
         json.dumps(merged, allow_nan=False)
         return merged
 
-    def patch_context(self, task_id: str, extra: dict) -> None:
-        """Merge ``extra`` into the existing context of a pending task."""
+    def patch_context(self, task_id: str, extra: dict) -> bool:
+        """Merge ``extra`` into task context and report whether a row was updated."""
         conn = self._connect()
         try:
             merged = self._merged_context_on(conn, task_id, extra)
             if merged is None:
-                return
-            conn.execute(
+                return False
+            changed = conn.execute(
                 "UPDATE tasks SET context=? WHERE task_id=?",
                 (json.dumps(merged), task_id),
-            )
+            ).rowcount
             conn.commit()
+            return changed == 1
         finally:
             conn.close()
 
@@ -6761,6 +6804,7 @@ class TaskQueue:
                       cascade_owner: str | None = None,
                       validate_review: bool = False,
                       adopted_fallback_task_id: Optional[str] = None,
+                      merge_owner: str = "",
                       worker_entry: bool = False) -> str:
         """Submit a task result. Returns the task_type of the completed task
         (so push-model callers can decide what to push next).
@@ -7087,18 +7131,33 @@ class TaskQueue:
             _suppressed = _state != "ACTIVE"
             self._last_cascade_suppressed = _suppressed
             self._last_stop_epoch = int(_stop["epoch"])
-            # A live conflict cascade owns a recoverable lease from the first
-            # commit. Even a lock that also prevents releasing it cannot lose
-            # the result or make an unfinished refusal look applied (#1313).
-            owner = None if _suppressed else cascade_owner
+            # #1277: a live test cascade owns a recoverable lease from
+            # the instant its PASS commits. Never expose an applied row in
+            # the window before reservation, publication or error handling.
+            pr = _normalize_pr_number(result.pr_number or task_context.get("pr_number"))
+            arm_merge = merge_owner and task_type == "test" and result.status == "completed" and pr
+            if arm_merge and prior_status != "completed":
+                # A corrected result supersedes a prior failure outbox. A
+                # duplicate PASS must never replace an existing merge lease.
+                conn.execute("DELETE FROM cascade_outbox WHERE parent_task_id=? "
+                             "AND json_extract(result_json, '$.status')!='completed'", (task_id,))
+            # A failed conflict cascade (#1313) and a PASS (#1277) each
+            # need their own recoverable lease from the first commit.
+            owner = None if _suppressed else (merge_owner if arm_merge else cascade_owner)
             outbox_state = "pending" if _suppressed else ("replaying" if owner else "applied")
-            conn.execute(
+            lease_expires_at = attempt_id = None
+            if owner:
+                lease_expires_at = (time.time() if arm_merge else now) + self.CASCADE_LEASE_TTL
+                attempt_id = owner if arm_merge else uuid.uuid4().hex
+            inserted = conn.execute(
                 "INSERT OR IGNORE INTO cascade_outbox "
                 "(parent_task_id, task_type, result_json, stop_epoch, state, created_at, updated_at, "
                 "lease_owner, lease_expires_at, attempt_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (task_id, task_type, _result_to_json(result), int(_stop["epoch"]),
-                 outbox_state, now, now, owner, now + self.CASCADE_LEASE_TTL if owner else None,
-                 uuid.uuid4().hex if owner else None))
+                 outbox_state, now, now, owner, lease_expires_at, attempt_id)).rowcount
+            if inserted and arm_merge:
+                self._arm_test_merge(conn, task_id, task_context, pr, result.error_info,
+                                     attempt=int(bool(owner)))
             if result_gate is not None:
                 # §3: the result is recorded, so the receipt is CONSUMED — the
                 # terminal state that makes P4's replay refusal a fact. In the
@@ -7412,6 +7471,24 @@ class TaskQueue:
         completion, and it records a later recommendation in separate fields
         rather than laundering the immutable admission-time receipt.
         """
+        inputs = self._shadow_refresh_inputs(task_id)
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            self._refresh_shadow_in_txn(conn, task_id, *inputs, time.time(), outcome,
+                                        only_baseline)
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def _shadow_refresh_inputs(self, task_id: str) -> tuple[dict, Optional[str], object]:
+        """Everything the shadow refresh decides from, read before any write lock."""
         shadow = shadow_recommendation_for_task_id(task_id)
         cited_task_id = None
         if shadow.get("decision_source") != "quota_core_contract":
@@ -7425,82 +7502,73 @@ class TaskQueue:
                       "recommendation": None, "reason": "decision_not_after_result",
                       "contract_sha": shadow.get("contract_sha")}
             cited_task_id = None
-        now = time.time()
-        conn = self._connect()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            self._refresh_shadow_economics(conn, task_id, now, outcome)
-            receipt = conn.execute(
-                "SELECT created_at, shadow_decision_source, shadow_reason, "
-                "evidence_updated_at, shadow_resolved_at "
-                "FROM tokenomics_shadow_receipts WHERE task_id=?", (task_id,)).fetchone()
-            evidence_pending = bool(
-                receipt is not None and receipt["evidence_updated_at"] is not None
-                and receipt["evidence_updated_at"] > (receipt["shadow_resolved_at"] or 0))
-            if receipt is None or receipt["shadow_reason"] == "UNKNOWN_NOT_IN_CONTRACT" or (
-                    only_baseline and receipt["shadow_decision_source"] not in (None, "baseline")
-                    and not evidence_pending):
-                conn.commit()
+        return shadow, cited_task_id, produced_at
+
+    def _refresh_shadow_in_txn(self, conn: sqlite3.Connection, task_id: str, shadow: dict,
+                               cited_task_id: Optional[str], produced_at: object, now: float,
+                               outcome: Optional[str], only_baseline: bool) -> None:
+        """The write half of :meth:`_refresh_shadow_after_commit`; caller owns the txn."""
+        self._refresh_shadow_economics(conn, task_id, now, outcome)
+        receipt = conn.execute(
+            "SELECT created_at, shadow_decision_source, shadow_reason, "
+            "evidence_updated_at, shadow_resolved_at "
+            "FROM tokenomics_shadow_receipts WHERE task_id=?", (task_id,)).fetchone()
+        evidence_pending = bool(
+            receipt is not None and receipt["evidence_updated_at"] is not None
+            and receipt["evidence_updated_at"] > (receipt["shadow_resolved_at"] or 0))
+        if receipt is None or receipt["shadow_reason"] == "UNKNOWN_NOT_IN_CONTRACT" or (
+                only_baseline and receipt["shadow_decision_source"] not in (None, "baseline")
+                and not evidence_pending):
+            return
+        if evidence_pending:
+            try:
+                produced = datetime.fromisoformat(str(produced_at).replace("Z", "+00:00"))
+                produced_s = produced.timestamp() if produced.tzinfo is not None else None
+            except (TypeError, ValueError, OverflowError, OSError):
+                produced_s = None
+            if (shadow["decision_source"] != "quota_core_contract"
+                    or produced_s is None
+                    or produced_s < receipt["evidence_updated_at"]):
+                # Keep the prior decision until quota-core has evaluated
+                # the new verdict evidence. A missing/old contract cannot
+                # resolve the pending evidence update.
                 return
-            if evidence_pending:
-                try:
-                    produced = datetime.fromisoformat(str(produced_at).replace("Z", "+00:00"))
-                    produced_s = produced.timestamp() if produced.tzinfo is not None else None
-                except (TypeError, ValueError, OverflowError, OSError):
-                    produced_s = None
-                if (shadow["decision_source"] != "quota_core_contract"
-                        or produced_s is None
-                        or produced_s < receipt["evidence_updated_at"]):
-                    # Keep the prior decision until quota-core has evaluated
-                    # the new verdict evidence. A missing/old contract cannot
-                    # resolve the pending evidence update.
-                    conn.commit()
-                    return
-            if (now - receipt["created_at"] >= TOKENOMICS_SHADOW_SETTLE_SECONDS
-                    and receipt["shadow_decision_source"] in (None, "baseline")
-                    and shadow.get("reason") in ("task_decision_unavailable",
-                                                "decision_not_after_result")):
-                conn.execute(
-                    """UPDATE tokenomics_shadow_receipts
-                       SET shadow_decision_source='baseline', shadow_reason='UNKNOWN_NOT_IN_CONTRACT',
-                           shadow_resolved_at=?, updated_at=? WHERE task_id=?""",
-                    (now, now, task_id))
-                conn.commit()
-                return
+        if (now - receipt["created_at"] >= TOKENOMICS_SHADOW_SETTLE_SECONDS
+                and receipt["shadow_decision_source"] in (None, "baseline")
+                and shadow.get("reason") in ("task_decision_unavailable",
+                                            "decision_not_after_result")):
             conn.execute(
                 """UPDATE tokenomics_shadow_receipts
-                   SET shadow_decision_source=?, shadow_policy_version=?,
-                       shadow_recommendation_json=?, shadow_contract_sha=?,
-                       shadow_resolved_at=?, shadow_reason=?, updated_at=?,
-                       quality_evidence_state=CASE WHEN ?='quota_core_contract'
-                           THEN ? ELSE quality_evidence_state END,
-                       quality_veto_reason=CASE WHEN ?='quota_core_contract'
-                           THEN ? ELSE quality_veto_reason END,
-                       quality_recommendation_json=CASE WHEN ?='quota_core_contract'
-                           THEN ? ELSE quality_recommendation_json END
-                   WHERE task_id=?""",
-                (shadow["decision_source"], shadow["policy_version"],
-                 (json.dumps({"produced_at": produced_at,
-                              "recommendation": shadow["recommendation"],
-                              **({"cited_task_id": cited_task_id} if cited_task_id else {})})
-                  if shadow["recommendation"] is not None else None), shadow.get("contract_sha"),
-                 now, shadow["reason"], now,
-                 shadow["decision_source"],
-                 shadow.get("quality_evidence_state", "legacy_absent"),
-                 shadow["decision_source"], shadow.get("quality_veto_reason"),
-                 shadow["decision_source"],
-                 json.dumps(shadow.get("raw_recommendation", shadow["recommendation"])),
-                 task_id),
-            )
-            conn.commit()
-        except Exception:
-            try:
-                conn.rollback()
-            except Exception:
-                pass
-            raise
-        finally:
-            conn.close()
+                   SET shadow_decision_source='baseline', shadow_reason='UNKNOWN_NOT_IN_CONTRACT',
+                       shadow_resolved_at=?, updated_at=? WHERE task_id=?""",
+                (now, now, task_id))
+            return
+        conn.execute(
+            """UPDATE tokenomics_shadow_receipts
+               SET shadow_decision_source=?, shadow_policy_version=?,
+                   shadow_recommendation_json=?, shadow_contract_sha=?,
+                   shadow_resolved_at=?, shadow_reason=?, updated_at=?,
+                   quality_evidence_state=CASE WHEN ?='quota_core_contract'
+                       THEN ? ELSE quality_evidence_state END,
+                   quality_veto_reason=CASE WHEN ?='quota_core_contract'
+                       THEN ? ELSE quality_veto_reason END,
+                   quality_recommendation_json=CASE WHEN ?='quota_core_contract'
+                       THEN ? ELSE quality_recommendation_json END
+               WHERE task_id=?""",
+            (shadow["decision_source"], shadow["policy_version"],
+             (json.dumps({"produced_at": produced_at,
+                          "recommendation": shadow["recommendation"],
+                          **({"cited_task_id": cited_task_id} if cited_task_id else {})})
+              if shadow["recommendation"] is not None else None), shadow.get("contract_sha"),
+             now, shadow["reason"], now,
+             shadow["decision_source"],
+             shadow.get("quality_evidence_state", "legacy_absent"),
+             shadow["decision_source"], shadow.get("quality_veto_reason"),
+             shadow["decision_source"],
+             json.dumps(shadow.get("raw_recommendation", shadow["recommendation"])),
+             task_id),
+        )
+
 
     def reresolve_tokenomics_shadow_receipts(self, *,
                                             limit: int = TOKENOMICS_SHADOW_SWEEP_LIMIT) -> int:
@@ -7530,13 +7598,40 @@ class TaskQueue:
             ).fetchall()
         finally:
             conn.close()
-        resolved = 0
+        # #1277: one write transaction for the whole batch instead of one per
+        # row. Each rollback-journal COMMIT waits for every reader to leave;
+        # up to 64 of them per watchdog tick were the second-largest source
+        # of lock errors on 8105. Inputs are read first, outside the lock, and
+        # a SAVEPOINT keeps one bad row from undoing the others.
+        prepared = []
         for row in rows:
             try:
-                self._refresh_shadow_after_commit(row["task_id"], only_baseline=True)
-                resolved += 1
+                prepared.append((row["task_id"], self._shadow_refresh_inputs(row["task_id"])))
             except Exception:
                 logger.exception("tokenomics shadow re-resolution failed for %s", row["task_id"])
+        if not prepared:
+            return 0
+        resolved = 0
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            for task_id, inputs in prepared:
+                conn.execute("SAVEPOINT shadow_row")
+                try:
+                    self._refresh_shadow_in_txn(conn, task_id, *inputs, now, None, True)
+                except Exception:
+                    conn.execute("ROLLBACK TO shadow_row")
+                    logger.exception("tokenomics shadow re-resolution failed for %s", task_id)
+                else:
+                    resolved += 1
+                conn.execute("RELEASE shadow_row")
+            conn.commit()
+        except Exception:
+            with contextlib.suppress(Exception):
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
         return resolved
 
     @staticmethod
@@ -7722,6 +7817,16 @@ class TaskQueue:
         finally:
             conn.close()
 
+    def _arm_test_merge(self, conn, task_id, ctx, pr, info, *, attempt):
+        script = info.get("script_test") if isinstance(info, dict) else None
+        head = script.get("head_sha") if isinstance(script, dict) else ""
+        self.patch_context_in_txn(conn, task_id, {"suppressed_merge": {
+            "pr_number": pr, "repo": ctx.get("repo") or "",
+            "review_task_id": ctx.get("prev_task_id") or "",
+            "head_sha": head or ctx.get("reviewed_sha") or ctx.get("expected_head_sha") or "",
+            "attempt": attempt,
+        }})
+
     def outbox_claim(self, parent_task_id: str, owner: str,
                      ttl: Optional[float] = None) -> Optional[dict]:
         """lease CAS로 outbox 행을 claim. pending이거나 **만료된 replaying**(crash 회수)일 때만
@@ -7744,6 +7849,24 @@ class TaskQueue:
             row = conn.execute(
                 "SELECT * FROM cascade_outbox WHERE parent_task_id=?", (parent_task_id,)
             ).fetchone()
+            if row["task_type"] == "test":
+                # Charge the claim before any fallible bookkeeping, including
+                # reserve itself. A crashed owner cannot reset this budget.
+                test = conn.execute("SELECT context, status FROM tasks WHERE task_id=?",
+                                    (parent_task_id,)).fetchone()
+                if test and test["status"] == "completed":
+                    ctx = json.loads(test["context"])
+                    merge = ctx.get("suppressed_merge")
+                    if isinstance(merge, dict):
+                        merge["attempt"] = merge.get("attempt", 0) + 1
+                        self.patch_context_in_txn(conn, parent_task_id, {"suppressed_merge": merge})
+                    else:
+                        # Pre-upgrade PASS committed under STOP, without a target.
+                        result = json.loads(row["result_json"])
+                        pr = _normalize_pr_number(result.get("pr_number") or ctx.get("pr_number"))
+                        if pr and result.get("status") == "completed":
+                            self._arm_test_merge(conn, parent_task_id, ctx, pr,
+                                                 result.get("error_info"), attempt=1)
             conn.execute("COMMIT")
             return dict(row) if row else None
         except Exception:
@@ -7822,32 +7945,127 @@ class TaskQueue:
         finally:
             conn.close()
 
-    def defer_test_merge(self, task_id: str, merge: dict) -> bool:
+    def defer_test_merge(self, task_id: str, merge: dict, *, owner: str = "") -> bool:
         """Atomically retain an owed merge and reopen its result for replay."""
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT context FROM tasks WHERE task_id=? AND task_type='test'",
-                               (task_id,)).fetchone()
-            if row is None:
-                conn.execute("ROLLBACK")
-                return False
-            context = json.loads(row["context"] or "{}")
-            context["suppressed_merge"] = merge
-            conn.execute("UPDATE tasks SET context=? WHERE task_id=?",
-                         (json.dumps(context), task_id))
             updated = conn.execute(
                 "UPDATE cascade_outbox SET state='pending', lease_owner=NULL, "
                 "attempt_id=NULL, lease_expires_at=NULL, updated_at=? "
-                "WHERE parent_task_id=? AND state IN ('applied','replaying')",
-                (time.time(), task_id)).rowcount
+                "WHERE parent_task_id=? AND task_type='test' AND "
+                "((state='replaying' AND lease_owner=?) OR (state='applied' AND ?=''))",
+                (time.time(), task_id, owner, owner)).rowcount
             if not updated:
-                conn.execute("ROLLBACK")
+                conn.rollback()
                 return False
-            conn.execute("COMMIT")
+            self.patch_context_in_txn(conn, task_id, {"suppressed_merge": merge})
+            conn.commit()
             return True
         except Exception:
-            conn.execute("ROLLBACK")
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def finish_test_merge(self, task_id: str, owner: str, *, outcome: str, cap: int,
+                          failure: Optional[dict] = None, retry: bool = False,
+                          implement_id: str = "", receipt: Optional[dict] = None,
+                          refusal: str = "") -> tuple[bool, Optional[tuple[str, str, str]]]:
+        """Commit the lease disposition, gate and durable notice together (#1277).
+
+        A failed transaction leaves the original lease reclaimable. Only its
+        current owner can settle it or change the associated implementation.
+        """
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT json_extract(context, '$.suppressed_merge') "
+                               "FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            merge = json.loads(row[0])
+            pr, head = merge["pr_number"], merge.get("head_sha") or ""
+            if retry:
+                current = conn.execute("SELECT * FROM external_op WHERE op_key=?",
+                                       (f"merge:pr:{pr}",)).fetchone()
+                if merge_receipt_stop(current, head, cap):
+                    retry = False
+            changed = conn.execute(
+                "UPDATE cascade_outbox SET state=?, lease_owner=NULL, attempt_id=NULL, "
+                "lease_expires_at=NULL, updated_at=? WHERE parent_task_id=? "
+                "AND state='replaying' AND lease_owner=?",
+                ("pending" if retry else "applied", time.time(), task_id, owner)).rowcount
+            if not changed:
+                raise RuntimeError("test merge lease lost")
+            target = merge.get("gate_task_id") or implement_id or task_id
+            notice = None
+            if failure or merge.get("gate_task_id"):
+                previous = conn.execute("SELECT status, summary, context FROM tasks WHERE task_id=?",
+                                        (target,)).fetchone()
+                gate = json.loads(previous["context"]).get("merge_test_gate") or {}
+                ours = (gate.get("test_task_id") == task_id and gate.get("pr_number") == pr
+                        and gate.get("head_sha") == head and gate.get("replay_owed"))
+                status, summary = previous["status"], previous["summary"]
+                event = None
+                gate_update = None
+                if failure:
+                    # Never overwrite a later receipt, or anything from an
+                    # unsuccessful reservation. The caller excludes CI vetoes
+                    # and exhausted heads before arming this compare-and-set.
+                    if receipt:
+                        conn.execute(
+                            "UPDATE external_op SET state='failed', attempt=attempt+1, last_error=? "
+                            "WHERE op_key=? AND state=? AND attempt=? AND last_error IS ?",
+                            (f"head={head or 'unknown'} {failure['error']}", f"merge:pr:{pr}",
+                             receipt["state"], receipt["attempt"], receipt["last_error"]))
+                    if not merge.get("gate_task_id"):
+                        detail = (f"pr_number={pr} head={head or 'unknown'} stage={failure['stage']} "
+                                  f"recorded=True replay_owed={retry} reason={failure['error']}")
+                        notice = (target, "merge_bookkeeping_failed", detail)
+                    merge["gate_task_id"] = target
+                    if ours or not gate or gate.get("resolved"):
+                        original = gate.get("previous_summary") if ours else summary
+                        parked = target != task_id and (status == "completed" or
+                            (ours and gate.get("parked") and status == "needs_human"
+                             and summary == gate["error"]))
+                        if parked:
+                            event, summary = "premerge_gate_park", failure["error"]
+                        gate_update = {
+                            **failure, "pr_number": pr, "head_sha": head, "test_task_id": task_id,
+                            "replay_owed": retry, "parked": bool(parked), "previous_summary": original}
+                    self._append_exec_event_on(conn, target, "merge_bookkeeping_failed", time.time(),
+                                               test_task_id=task_id, pr_number=pr, head_sha=head,
+                                               replay_owed=retry, **failure)
+                elif ours:
+                    gate_update = {**gate, "replay_owed": False, "resolved": outcome}
+                    if gate.get("parked") and status == "needs_human" and summary == gate["error"]:
+                        event, summary = "premerge_gate_restore", gate["previous_summary"]
+                if gate_update is not None:
+                    self.patch_context_in_txn(conn, target, {"merge_test_gate": gate_update})
+                if event and not _task_state.transition(conn, target, event, (status,),
+                                                        {"summary": summary}):
+                    raise RuntimeError(f"merge gate transition refused: {event} for {target}")
+            if retry:
+                self.patch_context_in_txn(conn, task_id, {"suppressed_merge": merge})
+            else:
+                conn.execute("UPDATE tasks SET context=json_remove(context, '$.suppressed_merge') "
+                             "WHERE task_id=?", (task_id,))
+            if refusal and not notice:
+                notice = (task_id, "merge_replay_refused", f"pr_number={pr} reason_code={refusal}")
+            if notice:
+                # Notice leases are per task/kind. A later PASS on this
+                # implementation must not inherit an earlier delivery.
+                if target != task_id and notice[0] == target and conn.execute(
+                        "SELECT 1 FROM task_exec_events WHERE task_id=? AND event IN "
+                        "('coordinator_notice_pending','coordinator_notice') "
+                        "AND json_extract(fields, '$.kind')=? LIMIT 1", (target, notice[1])).fetchone():
+                    notice = (task_id, notice[1], notice[2])
+                self._append_exec_event_on(conn, notice[0], "coordinator_notice_pending",
+                                           time.time(), kind=notice[1], detail=notice[2])
+            conn.commit()
+            return retry, notice
+        except Exception:
+            conn.rollback()
             raise
         finally:
             conn.close()
@@ -7890,14 +8108,11 @@ class TaskQueue:
             d["reserved"] = newly
             d["admitted"] = True
             return d
-        except Exception:
-            try:
-                conn.execute("ROLLBACK")
-            except Exception:
-                pass
-            # fail-closed: 예약 트랜잭션 실패 시 mutation을 admit하지 않는다.
-            logger.exception(f"external_op_reserve({op_key}) 실패 → admitted=False(fail-closed)")
-            return {"admitted": False, "state": "error", "reserved": False}
+        except Exception as exc:
+            conn.rollback()
+            logger.exception("external_op_reserve(%s) failed closed", op_key)
+            return {"admitted": False, "state": "error", "reserved": False,
+                    "locked": is_sqlite_locked_error(exc)}
         finally:
             conn.close()
 
