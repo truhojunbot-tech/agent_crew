@@ -34,6 +34,7 @@ def _iso(ts):
 class FakeGh:
     def __init__(self):
         self.threads: dict[tuple[str, int], list[dict]] = {}
+        self.reviews: dict[tuple[str, int], list[dict]] = {}
         self.posted: list[tuple[str, int, str]] = []
         self.next_id = 100
         self.login = "truhojunbot-tech"
@@ -48,6 +49,30 @@ class FakeGh:
 
     def comments(self, repo, number):
         return list(self.threads.get((repo, number), []))
+
+    def pull_reviews(self, repo, number):
+        return list(self.reviews.get((repo, number), []))
+
+    def add_pull_review(self, repo, number, body="", *, state="COMMENTED",
+                        submitted_at=None, user="truhojunbot-tech",
+                        review_id=None, html_url=None, commit_id=SHA):
+        if review_id is None:
+            self.next_id += 1
+            review_id = self.next_id
+        row = {
+            "id": review_id,
+            "state": state,
+            "body": body,
+            "html_url": html_url if html_url is not None else (
+                f"https://github.com/{repo}/pull/{number}#pullrequestreview-{review_id}"
+            ),
+            "submitted_at": (None if state == "PENDING" and submitted_at is None
+                             else _iso(time.time() if submitted_at is None else submitted_at)),
+            "commit_id": commit_id,
+            "user": user,
+        }
+        self.reviews.setdefault((repo, number), []).append(row)
+        return row
 
     def viewer_login(self):
         return self.login
@@ -71,15 +96,18 @@ class FakeGh:
                 return header + " " + fields[-1] + "\n" + rest
         return body
 
-    def reply(self, repo, number, body, created_at=None, user="truhojunbot-tech"):
+    def reply(self, repo, number, body, created_at=None, user="truhojunbot-tech", html_url=None):
         body = self.addressed(body)
         # ChatGPT posts under the crew's own login (estate#1).
         self.next_id += 1
-        self.threads.setdefault((repo, number), []).append({
+        row = {
             "id": self.next_id, "body": body, "user": user,
-            "created_at": _iso(time.time() if created_at is None else created_at)})
-        row = self.threads[repo, number][-1]
+            "created_at": _iso(time.time() if created_at is None else created_at)}
+        if html_url is not None:
+            row["html_url"] = html_url
         row["updated_at"] = row["created_at"]
+        self.threads.setdefault((repo, number), []).append(row)
+        return row
 
 
 @pytest.fixture
