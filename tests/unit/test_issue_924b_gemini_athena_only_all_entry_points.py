@@ -74,10 +74,9 @@ def test_non_gemini_is_not_family(name):
     assert not is_gemini_family(name)
 
 
-@pytest.mark.parametrize("task_type", TASK_TYPES)
+@pytest.mark.parametrize("task_type", ["review", "test", "discuss"])
 @pytest.mark.parametrize("name", ["gemini", "agy"])
 def test_agent_override_refused_outside_athena(tmp_path, task_type, name):
-    # #1171: agent_crew may run gemini implements; alpha may run none.
     queue = _queue(tmp_path, "alpha")
     with pytest.raises(RoleResolutionError) as exc:
         queue.enqueue(_task("t-1", task_type, agent_override=name))
@@ -96,7 +95,8 @@ def test_agent_override_accepted_on_athena(tmp_path, task_type):
 
 def test_context_project_athena_does_not_unlock_non_athena_queue(tmp_path):
     """The project is the queue's own identity, never the task's claim."""
-    queue = _queue(tmp_path, "agent_crew")
+    # #1171/#1281: agent_crew may run gemini implements/reviews; alpha may run none.
+    queue = _queue(tmp_path, "alpha")
     with pytest.raises(RoleResolutionError) as exc:
         queue.enqueue(_task("t-1", "review", agent_override="gemini", project="athena"))
     _refused(exc)
@@ -244,12 +244,13 @@ def test_dispatch_backstop_refuses_gemini_without_provider_call(tmp_path, monkey
                             project="demo", watchdog_disabled=True, anomaly_disabled=True)
     with TestClient(app):
         queue = TaskQueue(db)
-        queue.enqueue(TaskRequest(task_id="impl-924b", task_type="implement",
+        queue.enqueue(TaskRequest(task_id="review-924b", task_type="review", pr_number=924,
+                                  context={"reviewed_sha": "a" * 40},
                                   description="impl", branch="agent/924b", project="demo"))
-        claimed = queue.dequeue(role="implementer")
+        claimed = queue.dequeue(role="reviewer")
         assert claimed is not None
-        asyncio.run(app.state.dispatch_task(claimed, "implementer", dispatch_agent="gemini"))
-        result = queue.get_result("impl-924b")
+        asyncio.run(app.state.dispatch_task(claimed, "reviewer", dispatch_agent="gemini"))
+        result = queue.get_result("review-924b")
     assert spawned == []
     assert result is not None and result.status in ("failed", "needs_human")
     assert GEMINI_ATHENA_ONLY in json.dumps(vars(result), default=str)

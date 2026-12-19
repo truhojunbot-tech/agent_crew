@@ -111,14 +111,14 @@ def test_refused_explicit_tester_refuses_entire_mapping(tester):
             effective_role_mapping(state, project="demo")
 
 
-def test_unmapped_gemini_override_claims_review_only(tmp_path):
-    """#924b: outside Athena a gemini override is refused, not claimed."""
+def test_gemini_override_claims_only_implementation_outside_athena(tmp_path):
     queue = TaskQueue(str(tmp_path / "tasks.db"))
-    for task_id, task_type in (("old-implement", "implement"), ("review", "review")):
-        with pytest.raises(RoleResolutionError, match="gemini_athena_only"):
-            queue.enqueue(TaskRequest(task_id=task_id, task_type=task_type,
-                                      description=task_id, branch="main",
-                                      context={"agent_override": "gemini", "risk_tier": 1}))
-
+    context = {"agent_override": "gemini", "risk_tier": 1}
+    queue.enqueue(TaskRequest(task_id="impl", task_type="implement",
+                              description="impl", branch="main", context=context))
+    with pytest.raises(RoleResolutionError, match="gemini_athena_only"):
+        queue.enqueue(TaskRequest(task_id="review", task_type="review",
+                                  description="review", branch="main", context=context))
     assert queue.dequeue(agent="gemini", override_task_type="review") is None
     assert queue.get_task("review") is None
+    assert queue.dequeue(agent="gemini", override_task_type="implement").task_id == "impl"

@@ -93,10 +93,27 @@ class QuotaBudgetProvider:
             doc = json.load(fh)
         if not isinstance(doc, dict):
             raise ValueError("cooldown file must contain a provider mapping")
-        v = doc.get(provider)
-        if isinstance(v, dict):
-            v = v.get("until")
-        return float(v) if isinstance(v, (int, float)) else None
+        from agent_crew.role_mapping import is_gemini_family
+
+        keys = (
+            dict.fromkeys(("gemini", provider, str(provider or "").strip().lower()))
+            if is_gemini_family(provider)
+            else (provider,)
+        )
+        strictest: Optional[float] = None
+        for key in keys:
+            if not key:
+                continue
+            v = doc.get(key)
+            if isinstance(v, dict):
+                v = v.get("until")
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                val = float(v)
+                if math.isnan(val):
+                    raise ValueError(f"cooldown timestamp for {key!r} is NaN")
+                if strictest is None or val > strictest:
+                    strictest = val
+        return strictest
 
     def active_cooldown_until(self, provider: str) -> Optional[float]:
         """Read the authoritative cooldown at dispatch time, without quota-cache lag.
