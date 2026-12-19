@@ -6810,7 +6810,8 @@ class TaskQueue:
             # 상태와 원자적으로 확정돼, 서버가 별도로 pause를 재확인하며 생기는 divergence가 사라진다.
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT task_type, status, context FROM tasks WHERE task_id = ?",
+                "SELECT task_type, status, context, dispatch_attempt, result_posted_at "
+                "FROM tasks WHERE task_id = ?",
                 (task_id,)).fetchone()
             if row is None:
                 raise ValueError(f"Task not found: {task_id!r}")
@@ -7023,6 +7024,10 @@ class TaskQueue:
                     outcome = "failed"
                 else:
                     outcome = "not_run"
+            elif (isinstance(result.error_info, dict)
+                  and result.error_info.get("provider_launched") is False
+                  and result.error_info.get("not_run") is True):
+                outcome = "not_run"
             elif result.status == "failed" and isinstance(result.error_info, dict):
                 reason = result.error_info.get("reason")
                 if reason:
@@ -7032,12 +7037,20 @@ class TaskQueue:
                 "UPDATE task_attribution SET status=?, outcome=?, completed_at=?, updated_at=? WHERE task_id=?",
                 (result.status, outcome, now, now, task_id),
             )
+            # Bind the dispatcher refusal to this reservation in the same
+            # transaction. Worker error_info cannot mint this evidence (#1282).
+            end_fields = {}
+            if (dispatcher_failed and prior_status == "in_progress" and result.status == "failed"
+                    and outcome == "not_run" and row["result_posted_at"] is None
+                    and not result.commit and not result.verdict and not result.findings
+                    and result.error_info.get("reason") == "prompt_too_large_for_argv"):
+                end_fields["argv_refusal_attempt"] = row["dispatch_attempt"]
             # G12 / D6: same funnel, same transaction — agent POSTs and
             # internal failures (_fail_if_active) both end the lease here.
             self._record_end_on(conn, task_id, now,
                                 "dispatcher_failed" if dispatcher_failed else "result",
                                 posted=True, strict=dispatcher_failed,
-                                status=result.status, outcome=outcome)
+                                status=result.status, outcome=outcome, **end_fields)
             reviewed_for_refresh = None
             if task_type == "review" and result.status == "completed":
                 reviewed_for_refresh = self._record_review_quality_on(
