@@ -40,7 +40,7 @@ from agent_crew.cea.validator import ValidationOutcome as _CeaOutcome
 from agent_crew import pool_signal
 from agent_crew.context_identity import CONTEXT_SCHEMA_VERSION
 from agent_crew.protocol import (
-    GateRequest, TaskRequest, TaskResult, RESULT_BRANCH_CONTEXT_KEY,
+    DefaultPriority, GateRequest, TaskRequest, TaskResult, RESULT_BRANCH_CONTEXT_KEY,
     RESULT_COMMIT_CONTEXT_KEY, normalize_pr_number as _normalize_pr_number,
     validate_review_result,
 )
@@ -605,7 +605,7 @@ PROVIDER_CAPACITY = "provider_capacity"
 #: #896 deferral reason for a worktree prep that hit a transient git failure.
 #: Like provider capacity, its ``push_not_before`` binds every claimant.
 PREP_TRANSIENT = "prep_transient"
-_CLAIMANT_DEFERRALS = ("codex_capacity", PREP_TRANSIENT)
+_CLAIMANT_DEFERRALS = ("codex_capacity", PREP_TRANSIENT, "integration_review")
 
 
 def _unknown_risk_declaration() -> dict:
@@ -2896,6 +2896,10 @@ class TaskQueue:
                         context["risk_tier"] = parent_tier
             return context
 
+        from agent_crew.task_context import AUTO_BATCH_CONTEXT_KEYS
+        reserved = AUTO_BATCH_CONTEXT_KEYS.intersection(context)
+        if reserved:
+            raise ValueError(f"reserved_context_key:{min(reserved)}")
         dropped = [key for key in _CEA_LINEAGE_PARENT_KEYS if key in context]
         for key in dropped:
             context.pop(key, None)
@@ -3488,6 +3492,36 @@ class TaskQueue:
             if conn.in_transaction:
                 conn.rollback()
 
+    @staticmethod
+    def _enqueue_priority(conn, task: TaskRequest, context: dict) -> int:
+        """Use only the stored same-project parent and root for an unpinned row."""
+        if not isinstance(task.priority, DefaultPriority):
+            return task.priority
+
+        # A retry can retain prev_task_id from the previous pipeline stage.
+        # Its direct parent is the retried task.
+        def parent_id(ctx):
+            return _cea_lineage_parent_from_ctx(ctx) or ctx.get("prev_task_id")
+
+        previous = parent_id(context)
+        parent_priority = None
+        seen = {task.task_id}
+        while isinstance(previous, str) and previous and previous not in seen:
+            seen.add(previous)
+            row = conn.execute(
+                "SELECT priority, context FROM tasks WHERE task_id=? AND project=?",
+                (previous, task.project),
+            ).fetchone()
+            if row is None or type(row["priority"]) is not int or not 1 <= row["priority"] <= 5:
+                break
+            if parent_priority is None:
+                parent_priority = row["priority"]
+            previous = parent_id(TaskQueue._row_context(row))
+            if not previous:
+                return min(parent_priority, row["priority"])
+        # No reachable root: use only a verified local parent, if any.
+        return parent_priority if parent_priority is not None else task.priority
+
     def enqueue_with_receipt(self, task: TaskRequest, receipt: dict, *,
                              context: Optional[dict] = None,
                              _capacity_predecessor: str = "",
@@ -3641,6 +3675,12 @@ class TaskQueue:
             if self._stop_active_in_txn(conn, point=_cea_validator.ValidationPoint.ENQUEUE):
                 conn.execute("ROLLBACK")
                 raise PausedError(f"enqueue blocked by runtime STOP (task_id={task.task_id})")
+            if task.task_type == "test" and context.get("auto_batch_sources"):
+                parent = conn.execute("SELECT context FROM tasks WHERE task_id=?",
+                                      (context.get("prev_task_id"),)).fetchone()
+                if parent and json.loads(parent["context"] or "{}").get("auto_batch_abandoned"):
+                    from agent_crew.union_tests import InvalidConstituentsError
+                    raise InvalidConstituentsError("union handoff abandoned; original tests resumed")
             fresh = snapshot is not None and snapshot.unchanged(conn)
             if task.task_type == "implement":
                 from agent_crew.lineage_human_gate import (
@@ -3749,7 +3789,7 @@ class TaskQueue:
                     task.task_type,
                     task.description,
                     task.branch,
-                    task.priority,
+                    self._enqueue_priority(conn, task, context),
                     json.dumps(context),
                     "needs_human" if owner_conflict else "pending",
                     time.time(),
@@ -4061,7 +4101,7 @@ class TaskQueue:
                 successor = TaskRequest(
                     task_id=successor_id, task_type=task.task_type,
                     description=task.description, branch=task.branch,
-                    priority=task.priority, context=successor_context,
+                    priority=DefaultPriority(task.priority), context=successor_context,
                     project=task.project, pr_number=task.pr_number)
                 approved: bool | None = None
                 enqueued = False
@@ -6491,7 +6531,7 @@ class TaskQueue:
                           + repr(_now))
         else:
             _defer_sql = (" AND NOT (COALESCE(json_extract(context, '$.push_refusal_reason'), '')"
-                          " IN ('codex_capacity', '" + PREP_TRANSIENT + "')"
+                          " IN ('codex_capacity', 'integration_review', '" + PREP_TRANSIENT + "')"
                           " AND COALESCE(json_extract(context,"
                           " '$.push_not_before'), 0) > " + repr(_now) + ")")
         # #311/#314 STOP 전파: 런타임 STOP 활성이면 어떤 task도 claim/start하지 않는다.
@@ -8774,6 +8814,101 @@ class TaskQueue:
             raise
         finally:
             conn.close()
+
+    def _bound_wait_review_on(self, conn, row, wait):
+        from agent_crew.auto_batch import bound_wait_review
+
+        def read(task_id):
+            record = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            return self._task_from_row(record) if record else None
+
+        return bound_wait_review(self._task_from_row(row), wait, read)
+
+    def hold_integration_wait(self, source: TaskRequest, reason: str) -> None:
+        """Keep the original evidence and never park a concurrently released or claimed row."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT context FROM tasks WHERE task_id=? AND status='pending'",
+                               (source.task_id,)).fetchone()
+            if not row:
+                return
+            ctx = self._row_context(row)
+            if ("auto_batch_wait" not in ctx
+                    or ctx["auto_batch_wait"] != source.context["auto_batch_wait"]
+                    or ctx.get("auto_batch_producer") != source.context.get("auto_batch_producer")):
+                return
+            conn.execute("UPDATE tasks SET status='needs_human', summary=? WHERE task_id=?",
+                         (reason, source.task_id))
+            self._append_exec_event_on(conn, source.task_id, "integration_wait_held",
+                                       time.time(), reason=reason)
+            conn.commit()
+
+    def defer_integration_wait(self, task_id: str, wait: dict, *, expected_status: str,
+                               expected_head_sha: str) -> bool:
+        """CAS deferral only; source tests remain recoverable until real replacement."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            if not row or row["status"] != expected_status:
+                return False
+            ctx = json.loads(row["context"] or "{}")
+            if (ctx.get("expected_head_sha") or ctx.get("reviewed_sha")) != expected_head_sha:
+                return False
+            review = self._bound_wait_review_on(conn, row, wait)
+            if review is None or review.context.get("auto_batch_abandoned"):
+                return False
+            ctx.update(auto_batch_wait=wait, push_refusal_reason="integration_review",
+                       push_not_before=wait["expires_at"])
+            conn.execute("UPDATE tasks SET context=? WHERE task_id=?", (json.dumps(ctx), task_id))
+            self._append_exec_event_on(conn, task_id, "integration_review_wait", time.time(), **wait)
+            conn.commit()
+            return True
+
+    def release_integration_wait(self, task_id: str, review_id: str, *,
+                                 replacement_unusable: bool = False) -> bool:
+        """Return a waiting source to its normal test path.
+
+        ``replacement_unusable`` is passed only after #1148 supersession of the
+        live replacement cancelled nothing for this source: a row by that name
+        is not coverage, so its status must not keep the source waiting. The
+        union review is then left alone, since it may still cover others.
+
+        The release disposition is source-specific and complete: the
+        ``auto_batch_producer`` marker goes with the wait, so the next claim
+        of this source cannot rejoin the review it was just released from
+        (#1229 r3). The producer, its review and any running union test are
+        untouched; they may still cover other sources.
+        """
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM tasks WHERE task_id=? AND status='pending'", (task_id,)).fetchone()
+            if not row:
+                return False
+            ctx = json.loads(row["context"] or "{}")
+            review = self._bound_wait_review_on(conn, row, ctx.get("auto_batch_wait"))
+            if review is None or review.task_id != review_id:
+                return False
+            replacement = conn.execute("SELECT status FROM tasks WHERE task_id=?",
+                                       (f"test-{review_id}",)).fetchone()
+            if (not replacement_unusable and replacement
+                    and replacement["status"] in ("pending", "in_progress")):
+                return False
+            if not replacement_unusable:
+                review_context = review.context
+                review_context["auto_batch_abandoned"] = True
+                conn.execute("UPDATE tasks SET context=? WHERE task_id=?",
+                             (json.dumps(review_context), review_id))
+            ctx.pop("auto_batch_wait", None)
+            producer = ctx.pop("auto_batch_producer", None)
+            if ctx.get("push_refusal_reason") == "integration_review":
+                ctx.pop("push_refusal_reason", None)
+                ctx.pop("push_not_before", None)
+            conn.execute("UPDATE tasks SET context=? WHERE task_id=?", (json.dumps(ctx), task_id))
+            self._append_exec_event_on(conn, task_id, "integration_review_released", time.time(),
+                                       review_id=review_id, producer=producer,
+                                       replacement_unusable=replacement_unusable)
+            conn.commit()
+            return True
 
     def defer_prep_retry(self, task_id: str, *, delay_s: float, prep_error: str) -> bool:
         """Requeue a task whose worktree prep failed transiently, once (#896).

@@ -6,7 +6,19 @@ Nested objects (for example cea_enqueue) have their own schema and are not
 validated as top-level task context here.
 """
 
+AUTO_BATCH_CONTEXT_KEYS = frozenset({
+    'auto_batch_attempt',
+    'auto_batch_source_tasks',
+    'auto_batch_sources',
+    'auto_batch_artifact',
+    'auto_batch_wait',
+    'auto_batch_producer',
+    'auto_batch_abandoned',
+    'auto_batch_merge_evidence',
+})
+
 TASK_CONTEXT_KEYS = frozenset({
+    *AUTO_BATCH_CONTEXT_KEYS,
     'suppressed_merge',
     'constituent_prs',
     'cancel_reason',

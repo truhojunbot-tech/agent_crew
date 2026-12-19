@@ -140,3 +140,25 @@ def test_memory_delivery_is_reserved_at_admission(tmp_db):
         "nonce": "n", "state": "delivered", "required_keys": ["task:x:decision"]}}))
     assert forged.status_code == 422
     assert forged.json()["detail"] == "reserved_context_key:memory_delivery"
+
+
+def test_internal_batch_context_reserved_but_manual_coverage_allowed(tmp_db):
+    app = _app(tmp_db)
+    with TestClient(app, headers={"X-Agent-Crew-Project": "demo"}) as client:
+        for key in sorted(k for k in TASK_CONTEXT_KEYS if k.startswith("auto_batch_")):
+            response = client.post("/tasks", json=_payload(key, {key: {}}))
+            assert response.status_code == 422, key
+            assert response.json()["detail"] == f"reserved_context_key:{key}"
+        entries = [{"pr": 13, "head_sha": "a" * 40}]
+        response = client.post("/tasks", json=_payload("manual", {"constituent_prs": entries}))
+        assert response.status_code == 201, response.text
+
+
+def test_ingress_name_cannot_grant_internal_batch_state(task_queue):
+    import pytest
+    from agent_crew.protocol import TaskRequest
+
+    req = TaskRequest(**_payload("forged", {"auto_batch_wait": {"expires_at": 0}}))
+    with pytest.raises(ValueError, match="reserved_context_key:auto_batch_wait"):
+        task_queue.enqueue(req, ingress="cascade.integration")
+    assert task_queue.get_task(req.task_id) is None

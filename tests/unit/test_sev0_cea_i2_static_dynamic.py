@@ -449,7 +449,7 @@ def test_static_requeue_callers_are_inventoried():
     #     server.py:8842 (HTTP GET /tasks/next record_dispatch_locked)
     # #1010 adds two pre-post requeues, both before any request is posted:
     #   - chatgpt_review.py request_thread_unreadable, request_intent_locked
-    assert calls == {"chatgpt_review.py": 5, "claude_cloud.py": 6, "cli.py": 1,
+    assert calls == {"auto_batch.py": 4, "chatgpt_review.py": 5, "claude_cloud.py": 6, "cli.py": 1,
                      "mcp_server.py": 1, "server.py": 13}, calls
 
 
@@ -623,3 +623,61 @@ def test_retry_is_a_new_admission_not_a_requeue():
     assert re.search(
         r'enqueue\(retry_req,\s*ingress="retry.failed_task",\s*'
         r'_successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE\)', body)
+
+
+@pytest.mark.parametrize("path", ["claim_mismatch", "reconcile", "join", "handoff"])
+@pytest.mark.parametrize("attempts", [1, 3])
+def test_integration_requeues_readmit_claimed_receipt(tmp_path, monkeypatch, path, attempts):
+    """Drive each builder/slot requeue through the real queue and receipt gate."""
+    from types import SimpleNamespace
+    from agent_crew import auto_batch
+    from tests.unit.sev0_cea_acceptance_helpers import integration_sources
+
+    q = queue_for(tmp_path, AuthorityState("active"), name="integration.db",
+                  config=EngineConfig(mode="test", default_max_attempts=attempts))
+    owner, entries = integration_sources(q, monkeypatch)
+    claimed = q.dequeue(agent="script", role="tester")
+    assert claimed.task_id == owner.task_id
+    before = receipt_for_task(q, owner.task_id)
+    assert before["state"] == "CLAIMED"
+    monkeypatch.setenv(auto_batch.ENV, "true")
+    if path == "claim_mismatch":
+        with monkeypatch.context() as patch:
+            patch.setattr(q, "dequeue", lambda **kw: claimed)
+            with pytest.raises(RuntimeError, match="producer claim refused"):
+                auto_batch.publish_review(q, owner, ".", entries)
+    else:
+        # Isolate the slot handoff from git and durable wait reconciliation.
+        review = SimpleNamespace(task_id="review", context={"constituent_prs": entries})
+        proof = owner.context["auto_batch_sources"][0]
+        monkeypatch.setattr(auto_batch, "recover_waits", lambda queue: None)
+        monkeypatch.setattr(auto_batch, "eligibility", lambda *a: (proof, None))
+        monkeypatch.setattr(q, "defer_integration_wait", lambda *a, **kw: True)
+        if path == "reconcile":
+            owner.context["auto_batch_wait"] = {"review_id": review.task_id, "expires_at": 0}
+        elif path == "join":
+            owner.context["auto_batch_producer"] = "producer"
+            producer = SimpleNamespace(status="completed", context={
+                "auto_batch_artifact": {"entries": entries}, "auto_batch_sources": [proof]})
+            read = q.get_task
+            monkeypatch.setattr(q, "get_task", lambda tid: producer if tid == "producer" else read(tid))
+            monkeypatch.setattr(auto_batch, "_review_for_artifact", lambda *a: review)
+        else:
+            selected = [(q.get_task(s["task_id"]), e)
+                        for s, e in zip(owner.context["auto_batch_sources"], entries)]
+            monkeypatch.setattr(auto_batch, "candidates", lambda *a: selected)
+            monkeypatch.setattr(auto_batch, "publish_review", lambda *a: (review, []))
+        with pytest.raises(auto_batch.BatchHandoff):
+            auto_batch.at_acquire(q, owner, ".")
+    assert q.get_task_status(owner.task_id) == "pending"
+    after = receipt_for_task(q, owner.task_id)
+    assert after["receipt_id"] == before["receipt_id"]
+    reclaimed = q.dequeue(agent="script", role="tester", override_task_type="test",
+                          skip_task_ids={"source-2"})
+    if attempts == 1:
+        assert after["state"] == "SUPERSEDED"
+        assert reclaimed is None
+    else:
+        assert (after["state"], after["attempt"]) == ("HELD", 2)
+        assert reclaimed.task_id == owner.task_id
+        assert receipt_for_task(q, owner.task_id)["state"] == "CLAIMED"
