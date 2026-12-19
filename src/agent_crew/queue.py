@@ -9648,7 +9648,8 @@ class TaskQueue:
         are not proof: legacy tasks without that history are ineligible.
         """
         row = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
-        if row is None or row["status"] not in (("cancelled",) if backfill else ("pending", "queued")):
+        eligible = ("cancelled",) if backfill else ("pending", "queued", pool_signal.WAITING_POOL_STATUS)
+        if row is None or row["status"] not in eligible:
             return None
         if backfill and row["project"] != "agent_crew":
             return None
