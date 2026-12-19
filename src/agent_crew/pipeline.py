@@ -39,6 +39,7 @@ from agent_crew.lineage_human_gate import LineageHumanGateError
 from agent_crew.loop import _resolve_verdict, handle_test_result
 from agent_crew.role_mapping import default_agent_for_role as baseline_agent_for_role
 from agent_crew.protocol import (
+    DefaultPriority,
     GateRequest,
     TaskRequest,
     TaskResult,
@@ -1199,7 +1200,6 @@ def requeue_review_at_head(queue: TaskQueue, review_task_id: str, pr_number, hea
             description=f"Review PR #{pr_number} at {head[:12]} "
                         f"(re-dispatched: {review_task_id} reviewed an older head)",
             branch=base.get("branch") or "main",
-            priority=3,
             context=context,
             # s4j: a re-dispatched review is the same project as the review
             # it supersedes.
@@ -2910,7 +2910,7 @@ def auto_enqueue_review(
                             f"Original task: {impl_task.description}"
                         ),
                         branch=impl_task.branch,
-                        priority=impl_task.priority + 1,
+                        priority=DefaultPriority.for_retry(impl_task.priority),
                         context=retry_context,
                         project=_successor_project(queue, impl_task, server_project),
                     )
