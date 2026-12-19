@@ -638,6 +638,92 @@ def test_end_to_end_malformed_pools_gemini_athena_restricted_nonexempt_and_exhau
         assert alpha_app.state.apply_pool_signal()["resumed"] == []
 
 
+@pytest.mark.parametrize("park_pin,release_pin", [
+    pytest.param(NEON, None, id="pin-removed"),
+    pytest.param(None, NEON, id="pin-added"),
+    pytest.param(NEON, NEON, id="pin-unchanged"),
+])
+def test_exhausted_hold_follows_current_gemini_pin(tmp_path, monkeypatch, park_pin, release_pin):
+    sig_path = tmp_path / "pace.json"
+    monkeypatch.setenv(pool_signal.POOL_SIGNAL_ENV, str(sig_path))
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "0")
+
+    def set_pin(pin):
+        if pin is None:
+            monkeypatch.delenv("AGENT_CREW_GEMINI_MODEL", raising=False)
+        else:
+            monkeypatch.setenv("AGENT_CREW_GEMINI_MODEL", pin)
+
+    set_pin(park_pin)
+    sig_path.write_text(json.dumps(_signal_with_bucket_state(account_state="EXHAUSTED")))
+    app, db = _make_app(tmp_path, monkeypatch, "athena")
+    task_id = "athena-pin-change"
+    with TestClient(app) as client:
+        queue = TaskQueue(db)
+        assert _post_task(client, "athena", task_id, {"agent_override": "gemini"}).status_code == 201
+        _assert_zero_dispatch_spend(db, queue, task_id)
+        park = queue.waiting_pool_park_info()[task_id]
+        assert park["code"] == pool_signal.PROVIDER_CAPACITY_EXHAUSTED
+        assert park["family"] == pool_signal.GEMINI_POOL
+        assert park["model"] == (park_pin or pool_signal.DEFAULT_GEMINI_MODEL)
+
+        set_pin(release_pin)
+        _write_signal(sig_path, 0.90)
+        if release_pin is None:
+            # Ordinary Athena claims allow UNKNOWN, but an exhausted hold cannot.
+            capacity = pool_signal.provider_capacity(pool_signal.GEMINI_POOL)
+            assert capacity["state"] == pool_signal.CAPACITY_UNKNOWN
+            assert app.state.apply_pool_signal()["resumed"] == []
+            _assert_zero_dispatch_spend(db, queue, task_id)
+            set_pin(NEON)
+
+        assert app.state.apply_pool_signal()["resumed"] == [task_id]
+        assert app.state.apply_pool_signal()["resumed"] == []
+        claimed = queue.dequeue(agent="gemini", role="implementer")
+        assert claimed is not None and claimed.task_id == task_id
+        events = queue.get_exec_state(task_id)["events"]
+        assert [e["model"] for e in events if e["event"] == "pool_hold_parked"] == [park["model"]]
+        assert sum(e["event"] == "pool_hold_resumed" for e in events) == 1
+        assert not any(e["event"] == pool_signal.CAPACITY_UNKNOWN_EVENT for e in events)
+
+
+@pytest.mark.parametrize("project,held_fractions,recovery", [
+    ("athena", (0.01,), 0.30),
+    ("alpha_engine", (0.01, 0.30), 0.80),
+])
+def test_changed_pin_checks_live_capacity_and_share_on_same_window(
+    tmp_path, monkeypatch, project, held_fractions, recovery,
+):
+    sig_path = tmp_path / "pace.json"
+    monkeypatch.setenv(pool_signal.POOL_SIGNAL_ENV, str(sig_path))
+    monkeypatch.setenv("AGENT_CREW_GEMINI_MODEL", NEON)
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "0")
+    sig_path.write_text(json.dumps(_signal_with_bucket_state(account_state="EXHAUSTED")))
+    app, db = _make_app(tmp_path, monkeypatch, project)
+    task_id = "hydrogen-pin-change"
+
+    def write_windows(hydrogen_fraction):
+        signal = _signal_with_bucket_state(account_fraction=0.90, neon_fraction=0.90)
+        buckets = signal["pools"]["agy_buckets"]["buckets"]
+        buckets.append({**buckets[0], "model_ids": ["gemini-4-hydrogen-high"],
+                        "display_names": [HYDROGEN], "remaining_fraction": hydrogen_fraction})
+        sig_path.write_text(json.dumps(signal))
+
+    with TestClient(app) as client:
+        queue = TaskQueue(db)
+        response = _post_task(client, project, task_id, {"agent_override": "gemini"})
+        assert response.status_code == 201, response.text
+        assert queue.waiting_pool_park_info()[task_id]["model"] == NEON
+        monkeypatch.setenv("AGENT_CREW_GEMINI_MODEL", HYDROGEN)
+        # Neon is healthy throughout. Only Athena is exempt from the reserve.
+        for fraction in held_fractions:
+            write_windows(fraction)
+            assert app.state.apply_pool_signal()["resumed"] == []
+            _assert_zero_dispatch_spend(db, queue, task_id)
+        write_windows(recovery)
+        assert app.state.apply_pool_signal()["resumed"] == [task_id]
+
+
 def test_non_exempt_exhausted_precedes_share_hold_and_recovers_only_above_reserve(
     tmp_path, monkeypatch,
 ):

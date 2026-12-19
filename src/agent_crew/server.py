@@ -4207,10 +4207,10 @@ def create_app(
                 # #1297: Gemini rows NEVER fall back to Claude on resume.
                 # Require fresh positive CAPACITY_AVAILABLE; UNKNOWN or elapsed
                 # reset_at alone never releases an exhausted/restricted hold.
-                model = (info.get("model")
-                         if isinstance(info.get("model"), str) and info.get("model").strip()
-                         else _pool_signal.resolve_gemini_task_model(
-                             task.context, agent=_pool_signal.GEMINI_POOL))
+                # The park event records the old model for attribution. Resolve
+                # the current dispatch target once for both capacity and share.
+                model = _pool_signal.resolve_gemini_task_model(
+                    task.context, agent=_pool_signal.GEMINI_POOL)
                 cap = _pool_signal.provider_capacity(
                     _pool_signal.GEMINI_POOL, gemini_model=model)
                 if cap["state"] != _pool_signal.CAPACITY_AVAILABLE:
