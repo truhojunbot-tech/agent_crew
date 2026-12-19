@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from fastapi.testclient import TestClient
 
-from agent_crew import pool_signal, server
+from agent_crew import memory_delivery, pool_signal, server
 from agent_crew.cea.engine import EngineConfig
 from agent_crew.cea.input_providers.budget import QuotaBudgetProvider
 from agent_crew.mcp_server import build_mcp_server
@@ -336,12 +336,16 @@ def _inject_enforcing_cea(
     )
 
 
-def _is_pending_delivery_patch(updates: object) -> bool:
-    return (
-        isinstance(updates, dict)
-        and isinstance(updates.get("memory_delivery"), dict)
-        and updates["memory_delivery"].get("state") == "pending"
-    )
+def _install_delivery_barrier(monkeypatch, on_barrier):
+    """Change the signal after rendering the exact delivery, before its atomic commit."""
+    pending = memory_delivery.pending
+
+    def _barrier(*args, **kwargs):
+        observation = pending(*args, **kwargs)
+        on_barrier()
+        return observation
+
+    monkeypatch.setattr(memory_delivery, "pending", _barrier)
 
 
 # --- 1. Distinct-window fractions in both directions -------------------------
@@ -1135,16 +1139,12 @@ def test_launch_boundary_recheck_blocks_mid_prep_signal_degradation_and_recovers
         _install_prep_barrier(monkeypatch, trace, on_barrier=_degrade_signal_atomically)
     else:
         _install_prep_barrier(monkeypatch, trace)
-        orig_patch = TaskQueue.patch_context
 
-        def _delivery_barrier(self, task_id, updates):
-            res = orig_patch(self, task_id, updates)
-            if _is_pending_delivery_patch(updates):
-                trace.append(("barrier", "delivery"))
-                _degrade_signal_atomically()
-            return res
+        def _degrade_at_delivery():
+            trace.append(("barrier", "delivery"))
+            _degrade_signal_atomically()
 
-        monkeypatch.setattr(TaskQueue, "patch_context", _delivery_barrier)
+        _install_delivery_barrier(monkeypatch, _degrade_at_delivery)
 
     ctx = {
         "agent_override": "gemini",
@@ -1162,12 +1162,14 @@ def test_launch_boundary_recheck_blocks_mid_prep_signal_degradation_and_recovers
         trace.clear()
         asyncio.run(app.state.dispatch_task(claimed, "implementer", dispatch_agent="gemini"))
 
-        # Zero fake launches, typed park, lease ended, unspawned attempt accounted for.
+        # Zero fake launches, typed park, no dispatch or lease.
         assert spawned == []
         assert task_id not in app.state.active_dispatch_processes
         assert queue.get_task_status(task_id) == "waiting_pool"
         assert queue.get_result(task_id) is None
         exec_state = queue.get_exec_state(task_id)
+        assert exec_state["dispatch_attempt"] is None
+        assert not any(e["event"] == "dispatched" for e in exec_state["events"])
         assert exec_state["lease_owner"] is None
         assert exec_state["lease_expires_at"] is None
         assert exec_state["result_posted_at"] is None
@@ -1210,7 +1212,7 @@ def test_launch_boundary_recheck_blocks_mid_prep_signal_degradation_and_recovers
 def test_launch_boundary_recheck_blocks_late_provider_cooldown_and_recovers(
     tmp_path, monkeypatch, project, retry_agent,
 ):
-    """Finding 1 + 2: provider cooldown starting during awaited delivery stops spawn even on Athena."""
+    """Finding 1 + 2: provider cooldown starting during delivery preparation stops spawn even on Athena."""
     sig_path = tmp_path / "pace.json"
     monkeypatch.setenv(pool_signal.POOL_SIGNAL_ENV, str(sig_path))
     monkeypatch.setenv("AGENT_CREW_GEMINI_MODEL", NEON)
@@ -1228,20 +1230,17 @@ def test_launch_boundary_recheck_blocks_late_provider_cooldown_and_recovers(
     monkeypatch.setattr(server.asyncio, "create_subprocess_exec", fake_exec)
     app, db = _make_app(tmp_path, monkeypatch, project)
 
-    # Inject cooldown atomically at the final awaited delivery step (after record_dispatch).
+    # Inject cooldown after prompt preparation, before dispatch commits.
     injected = {"done": False}
-    orig_patch = TaskQueue.patch_context
 
-    def _delivery_cooldown_barrier(self, task_id, updates):
-        res = orig_patch(self, task_id, updates)
-        if not injected["done"] and _is_pending_delivery_patch(updates):
+    def _delivery_cooldown_barrier():
+        if not injected["done"]:
             injected["done"] = True
             _write_json_atomic(
                 cooldown, {"gemini": datetime.now(timezone.utc).timestamp() + 600}
             )
-        return res
 
-    monkeypatch.setattr(TaskQueue, "patch_context", _delivery_cooldown_barrier)
+    _install_delivery_barrier(monkeypatch, _delivery_cooldown_barrier)
 
     ctx = {
         "failure_rca": _rca(HYDROGEN),
@@ -1304,7 +1303,10 @@ def test_launch_boundary_park_stop_and_recovery_under_cea_enforcement(tmp_path, 
 
     spawned: list[list[str]] = []
 
-    async def fake_exec(*cmd, **_kwargs):
+    prompts: list[str] = []
+
+    async def fake_exec(*cmd, **kwargs):
+        prompts.append(kwargs["stdin"].read().decode())
         spawned.append(list(cmd))
         return _FakeExitZeroProc()
 
@@ -1314,18 +1316,14 @@ def test_launch_boundary_park_stop_and_recovery_under_cea_enforcement(tmp_path, 
     app, db = _make_app(tmp_path, monkeypatch, "alpha_engine")
 
     dropped = {"done": False}
-    orig_patch = TaskQueue.patch_context
 
-    def _delivery_barrier(self, task_id, updates):
-        res = orig_patch(self, task_id, updates)
-        if _is_pending_delivery_patch(updates):
-            trace.append(("barrier", "delivery"))
-            if not dropped["done"]:
-                dropped["done"] = True
-                _write_signal(sig_path, 0.90, 0.40)
-        return res
+    def _delivery_barrier():
+        trace.append(("barrier", "delivery"))
+        if not dropped["done"]:
+            dropped["done"] = True
+            _write_signal(sig_path, 0.90, 0.40)
 
-    monkeypatch.setattr(TaskQueue, "patch_context", _delivery_barrier)
+    _install_delivery_barrier(monkeypatch, _delivery_barrier)
 
     stop_active = {"on": False}
     orig_stop = TaskQueue._stop_active_in_txn
@@ -1370,6 +1368,9 @@ def test_launch_boundary_park_stop_and_recovery_under_cea_enforcement(tmp_path, 
         held_receipt = receipt_for_task(queue, task_id)
         assert held_receipt["receipt_id"] == before_receipt["receipt_id"]
         assert (held_receipt["state"], held_receipt["attempt"]) == ("HELD", 2)
+        assert not held_receipt.get("dispatch_nonces")
+        assert exec_state["dispatch_attempt"] is None
+        assert "memory_delivery" not in queue.get_task_context(task_id)
         _assert_reads_match_argv_with_post_barrier_read(gate_models, trace, HYDROGEN)
 
         # STOP keeps the parked row parked even after signal recovers.
@@ -1393,6 +1394,11 @@ def test_launch_boundary_park_stop_and_recovery_under_cea_enforcement(tmp_path, 
         asyncio.run(app.state.dispatch_task(reclaimed, "implementer", dispatch_agent="gemini"))
 
     assert len(spawned) == 1
+    assert queue.get_exec_state(task_id)["dispatch_attempt"] == 1
+    nonce, = receipt_for_task(queue, task_id)["dispatch_nonces"]
+    assert nonce["attempt"] == 2
+    assert f"dispatch_nonce: {nonce['nonce']}" in prompts[0]
+    assert queue.get_task_context(task_id)["memory_delivery"]["nonce"] == nonce["nonce"]
     assert _model_from_argv(spawned[0]) == HYDROGEN
     _assert_reads_match_argv_with_post_barrier_read(gate_models, trace, HYDROGEN)
     attr = TaskQueue(db).get_attribution(task_id)
@@ -1424,16 +1430,13 @@ def test_launch_boundary_park_honors_section_8_refusal_when_attempt_budget_spent
     app, db = _make_app(tmp_path, monkeypatch, "alpha_engine")
 
     dropped = {"done": False}
-    orig_patch = TaskQueue.patch_context
 
-    def _delivery_barrier(self, task_id, updates):
-        res = orig_patch(self, task_id, updates)
-        if not dropped["done"] and _is_pending_delivery_patch(updates):
+    def _delivery_barrier():
+        if not dropped["done"]:
             dropped["done"] = True
             _write_signal(sig_path, 0.90, 0.40)
-        return res
 
-    monkeypatch.setattr(TaskQueue, "patch_context", _delivery_barrier)
+    _install_delivery_barrier(monkeypatch, _delivery_barrier)
 
     ctx = {
         "agent_override": "gemini",
@@ -1495,18 +1498,15 @@ def test_launch_boundary_late_cooldown_under_cea_enforcement_recovers_on_athena_
     app, db = _make_app(tmp_path, monkeypatch, "athena")
 
     injected = {"done": False}
-    orig_patch = TaskQueue.patch_context
 
-    def _delivery_barrier(self, task_id, updates):
-        res = orig_patch(self, task_id, updates)
-        if not injected["done"] and _is_pending_delivery_patch(updates):
+    def _delivery_barrier():
+        if not injected["done"]:
             injected["done"] = True
             _write_json_atomic(
                 cooldown, {"gemini": datetime.now(timezone.utc).timestamp() + 600}
             )
-        return res
 
-    monkeypatch.setattr(TaskQueue, "patch_context", _delivery_barrier)
+    _install_delivery_barrier(monkeypatch, _delivery_barrier)
 
     ctx = {
         "authority_decision_ids": ["T0-1234"],
