@@ -14,7 +14,6 @@ import pytest
 pytestmark = pytest.mark.usefixtures("pinned_task_transport")
 
 from agent_crew.pipeline import (
-    MAX_FINDING_CHARS,
     auto_enqueue_fix,
     extract_acceptance_sections,
 )
@@ -127,13 +126,22 @@ def test_second_round_walks_prev_chain_without_lineage_key(q):
     assert HEADING in fix2.description
 
 
-def test_long_finding_still_capped_with_pointer(q):
+def test_fix_carries_full_findings_and_review_source(q):
     _root(q, ACCEPTANCE)
-    review_id = _review(q, findings=("F" * (MAX_FINDING_CHARS + 500),))
+    findings = [f"finding {i}" for i in range(21)]
+    findings.append("  " + "F" * 1500 + "\nRegression tail — preserve this  \n")
+    request = "https://github.com/org/repo/pull/1233#issuecomment-10"
+    reply = "https://github.com/org/repo/pull/1233#issuecomment-11"
+    sha = "ab" * 20
+    review_id = _review(q, findings=findings, context={
+        "reviewed_sha": sha, "chatgpt_request_url": request, "chatgpt_reply_url": reply,
+    })
     fix = _fix(q, review_id)
-    assert "F" * MAX_FINDING_CHARS in fix.description
-    assert "F" * (MAX_FINDING_CHARS + 1) not in fix.description
-    assert f"[... truncated; full text in review task {review_id}]" in fix.description
+    expected = "\n".join(f"- {finding}" for finding in findings)
+    assert expected.encode() in fix.description.encode()
+    assert fix.context["review_findings"] == findings
+    for source in (request, reply, sha):
+        assert source in fix.description
 
 
 def test_missing_root_row_still_enqueues_findings_with_warning(q, caplog):

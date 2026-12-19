@@ -4,6 +4,7 @@ import json
 import os
 import re
 import subprocess
+from dataclasses import dataclass
 
 import click
 
@@ -112,15 +113,14 @@ def test_pass_for_head(queue, review_task_id: str, pr_number: int,
         return False
     if not review_task_id or not head_sha:
         return False
-    tasks = {task.task_id: task for task in queue.list_tasks()}
-    review = tasks.get(review_task_id)
+    review = queue.get_eligible_task(review_task_id)
     if review is None or review.task_type != "review":
         return False
     review_ctx = review.context if isinstance(review.context, dict) else {}
     if (review_ctx.get("pr_number") != pr_number
             or (review_ctx.get("reviewed_sha") or review_ctx.get("expected_head_sha")) != head_sha):
         return False
-    for task in tasks.values():
+    for task in queue.list_test_tasks_for_pr(pr_number, review_task_id, head_sha):
         if task.task_type != "test":
             continue
         ctx = task.context if isinstance(task.context, dict) else {}
@@ -128,10 +128,9 @@ def test_pass_for_head(queue, review_task_id: str, pr_number: int,
                 or ctx.get("pr_number") != pr_number
                 or (ctx.get("reviewed_sha") or ctx.get("expected_head_sha")) != head_sha):
             continue
-        result = queue.get_result(task.task_id)
-        info = result.error_info if result and isinstance(result.error_info, dict) else {}
+        info = task.error_info if isinstance(task.error_info, dict) else {}
         record = info.get("script_test")
-        if (result and result.status == "completed" and result.pr_number == pr_number
+        if (task.status == "completed" and task.pr_number == pr_number
                 and isinstance(record, dict)
                 and record.get("outcome") == "PASSED"
                 and record.get("head_sha") == head_sha):
@@ -143,10 +142,37 @@ def test_pass_for_head(queue, review_task_id: str, pr_number: int,
     return False
 
 
+@dataclass(frozen=True)
+class ConformancePersistenceFailure:
+    """No durable verdict. Preserve the original exception for leased replay."""
+
+    error: Exception
+
+    def __bool__(self) -> bool:
+        return False
+
+
+def _record_conformance_gate(queue, task_id: str, record: dict,
+                             block_reason: str = "") -> bool | ConformancePersistenceFailure:
+    from agent_crew.queue import retry_on_sqlite_lock
+
+    extra = {"conformance_gate": record}
+    try:
+        if record["merge_allowed"]:
+            written = retry_on_sqlite_lock(queue.patch_context, task_id, extra)
+        else:
+            written = retry_on_sqlite_lock(queue.mark_needs_human, task_id, block_reason, extra)
+        if not written:
+            raise RuntimeError(f"conformance receipt not saved for {task_id}")
+    except Exception as exc:
+        return ConformancePersistenceFailure(exc)
+    return record["merge_allowed"]
+
+
 def _conformance_gate_allows_merge(queue, task_id: str, *, project: str,
                                    pr_number: int, title: str, task_desc: str,
                                    issue: int | None, receipt_dir: str,
-                                   repo: str) -> bool:
+                                   repo: str) -> bool | ConformancePersistenceFailure:
     """#588: run the ADR-004 conformance gate (``--enforce``) before auto-merge.
 
     ``AGENT_CREW_CONFORMANCE_GATE_CMD`` must name the gate command prefix;
@@ -157,23 +183,27 @@ def _conformance_gate_allows_merge(queue, task_id: str, *, project: str,
     * REVIEW — merge, and post the receipt as a PR comment for the reviewer.
       Gate errors, timeouts, and unavailable evidence block merge.
     * BLOCK (exit 10) — do not merge; the task goes to ``needs_human``.
+
+    Pass the raw queue. This helper owns the SQLite retry budget. Only a
+    recorded decision returns a bool, so a failed write cannot imply BLOCK.
     """
+    from agent_crew.queue import is_sqlite_locked_error, retry_on_sqlite_lock
+
     prefix = os.environ.get("AGENT_CREW_CONFORMANCE_GATE_CMD", "").strip()
     if not prefix:
         reason = "conformance gate not configured"
-        queue.mark_needs_human(task_id, reason,
-                               {"conformance_gate": {"error": reason,
-                                                     "merge_allowed": False,
-                                                     "pr_number": pr_number}})
-        return False
+        return _record_conformance_gate(queue, task_id, {
+            "error": reason, "merge_allowed": False, "pr_number": pr_number}, reason)
     import hashlib
     import shlex
     from agent_crew import github
     ctx: dict = {}
     evidence_error = ""
     try:
-        ctx = queue.get_task_context(task_id) or {}
+        ctx = retry_on_sqlite_lock(queue.get_task_context, task_id, compact=True) or {}
     except Exception as exc:
+        if is_sqlite_locked_error(exc):
+            return ConformancePersistenceFailure(exc)
         evidence_error = f"task context unavailable: {exc}"
     try:
         head_sha = github.pr_head_sha(pr_number, repo=repo, timeout=5)
@@ -348,22 +378,10 @@ def _conformance_gate_allows_merge(queue, task_id: str, *, project: str,
     if error:
         record["error"] = error
     click.echo(f"  Conformance gate: {verdict} — receipt {receipt_path}")
-    persisted = False
-    try:
-        from agent_crew.queue import retry_on_sqlite_lock
-        if not merge_allowed:
-            retry_on_sqlite_lock(
-                queue.mark_needs_human,
-                task_id, f"conformance gate {error or verdict} on PR #{pr_number}; receipt {receipt_path}",
-                {"conformance_gate": record})
-        else:
-            retry_on_sqlite_lock(queue.patch_context, task_id, {"conformance_gate": record})
-        persisted = True
-    except Exception as exc:
-        click.echo(f"Warning: could not record conformance gate receipt: {exc}")
-    if not persisted:
-        return False
-    if verdict == "REVIEW" and merge_allowed:
+    decision = _record_conformance_gate(
+        queue, task_id, record,
+        f"conformance gate {error or verdict} on PR #{pr_number}; receipt {receipt_path}")
+    if verdict == "REVIEW" and decision:
         body = (f"**Conformance gate (ADR-004, PRE_MERGE): REVIEW** — merging, "
                 f"reviewer must address this receipt.\n\n"
                 f"task `{task_id}` · receipt `{receipt_path}` · sha256 `{record['receipt_sha256']}`"
@@ -371,4 +389,4 @@ def _conformance_gate_allows_merge(queue, task_id: str, *, project: str,
                 + f"\n\n```json\n{receipt_bytes.decode('utf-8', 'replace')[:6000]}\n```")
         if not github.post_pr_comment(pr_number, body, repo=repo):
             click.echo("Warning: could not post conformance gate receipt to the PR")
-    return merge_allowed
+    return decision

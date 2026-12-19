@@ -54,7 +54,7 @@ ALLOWLIST = Counter({
     ("queue.py", "requeue"): 1,
     ("queue.py", "park_codex_quota"): 1,
     ("queue.py", "resume_codex_quota"): 1,
-    ("queue.py", "park_pool_hold"): 1,
+    ("queue.py", "_park_pool_hold_on"): 1,
     ("queue.py", "resume_pool_hold"): 1,
     ("queue.py", "requeue_dispatcher_claim"): 1,
     ("queue.py", "reset_stale_to_pending"): 1,
@@ -73,6 +73,10 @@ DYNAMIC_ALLOWLIST = {
         1, "INSERT INTO authorization_receipts, columns from RECEIPT_COLUMNS"),
     ("decision_rule_gate.py", "resolve_ranked_rule"): (
         1, "read-only exact-rowid scope applicability query"),
+    ("lineage_human_gate.py", "active_implement_sibling"): (
+        1, "read-only sibling SELECT on tasks with constant _ADMISSION_CONTEXT projection"),
+    ("lineage_human_gate.py", "refresh_project_rows"): (
+        1, "read-only project SELECT on tasks with constant _ADMISSION_CONTEXT projection"),
     ("memory_hybrid.py", "_rejoin_authority"): (
         1, "read-only exact-rowid scope applicability query"),
     ("memory_hybrid.py", "_candidates"): (
@@ -105,6 +109,7 @@ DYNAMIC_ALLOWLIST = {
     ("queue.py", "count_pool_grant_uses"): (1, "SELECT from class attribute _POOL_GRANT_USES_SQL"),
     ("queue.py", "record_pool_grant_use"): (1, "SELECT from class attribute _POOL_GRANT_USES_SQL"),
     ("queue.py", "dequeue"): (5, "SELECT * FROM tasks claim queries with f-string filters"),
+    ("queue.py", "_task_rows"): (1, "SELECT task projection with constant filters and bound values"),
     ("queue.py", "get_exec_state"): (1, "SELECT on tasks, columns from EXEC_STATE_COLUMNS"),
     ("queue.py", "reroute_stale_provider_bindings"): (1, "SELECT on tasks with held-type NOT IN"),
     ("queue.py", "standing_request_changes_review"): (2, "SELECTs on tasks, ORDER BY _VERDICT_AT_SQL"),
@@ -784,7 +789,7 @@ def test_every_dynamic_allowlist_entry_has_a_reason_and_exact_count(schema):
     assert {w: len(locs) for w, locs in dynamic.items()} == {
         w: n for w, (n, _) in DYNAMIC_ALLOWLIST.items()}
     assert all(why.strip() for _, why in DYNAMIC_ALLOWLIST.values())
-    assert sum(n for n, _ in DYNAMIC_ALLOWLIST.values()) == 44
+    assert sum(n for n, _ in DYNAMIC_ALLOWLIST.values()) == 47
 
 
 

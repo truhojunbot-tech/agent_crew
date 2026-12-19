@@ -39,6 +39,7 @@ def test_second_suite_waits_for_first(slot_path):
     with host_suite_slot(kind="script_test", port=8106,
                          clock=clock.clock, sleep=release) as receipt:
         assert receipt == {"queue_wait_s": 120.0, "host_suite_contended": False,
+                           "ticket_position": 1,
                            "holder": {"pid": os.getpid(), "port": 8105,
                                       "kind": "premerge_gate"}}
         assert json.loads(slot_path.read_text())["port"] == 8106

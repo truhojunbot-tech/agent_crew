@@ -61,7 +61,7 @@ def _review(q, *, findings=(FINDING,), summary="request_changes: fix the cap",
             verdict="request_changes", status="completed", pr_number=None,
             context=None, project="", branch=BRANCH):
     review_id = f"review-{uuid.uuid4().hex[:8]}"
-    ctx = {"prev_task_id": "impl-1", "risk_tier": 1}
+    ctx = {"risk_tier": 1}
     if pr_number is not None:
         ctx["pr_number"] = pr_number
     ctx.update(context or {})
@@ -293,6 +293,7 @@ def test_the_counter_survives_the_round_trip_through_a_new_review(q, monkeypatch
     """
     # This test exercises the review-to-fix cap, independently of the newer
     # per-provider review admission cap.
+    monkeypatch.setenv("AGENT_CREW_REVIEW_FIX_MAX_ROUNDS", "3")
     monkeypatch.delenv("AGENT_CREW_REVIEW_MAX_ROUNDS_CLAUDE", raising=False)
     review_id = _review(q, pr_number=241)
     rounds = []
@@ -316,26 +317,25 @@ def test_the_counter_survives_the_round_trip_through_a_new_review(q, monkeypatch
     assert len([t for t in q.list_tasks() if t.task_type == "implement"]) == 3
 
 
-# ── 5. bounded, but never silently ────────────────────────────────────
+# ── 5. full findings ────────────────────────────────────
 
 
-def test_a_long_finding_is_truncated_visibly(q):
+def test_a_long_finding_is_preserved(q):
     review_id = _review(q, findings=["X" * 5000])
 
     desc = _task(q, auto_enqueue_fix(q, review_id, pr_state_fn=_open)).description
 
-    assert "truncated" in desc
-    assert review_id in desc, "it must say where the full text lives"
+    assert "X" * 5000 in desc
+    assert review_id in desc
 
 
-def test_excess_findings_are_counted_not_dropped(q):
+def test_all_findings_reach_description(q):
     review_id = _review(q, findings=[f"finding {i}" for i in range(30)])
 
     fix = _task(q, auto_enqueue_fix(q, review_id, pr_state_fn=_open))
 
-    assert "finding 0" in fix.description
-    assert "10 further findings omitted" in fix.description
-    # ...and nothing is lost: the full list is still in the context.
+    for i in range(30):
+        assert f"- finding {i}" in fix.description.splitlines()
     assert len(fix.context["review_findings"]) == 30
 
 

@@ -781,7 +781,7 @@ def test_the_pipeline_cascade_creates_the_fix_from_a_suppressed_review(tmp_db):
     from agent_crew.pipeline import auto_enqueue_fix
 
     queue = _seed_standing_request_changes(tmp_db)
-    rereview = _review("review-impl-77-r1", parent="impl-77", sha=SHA_A)
+    rereview = _review("review-impl-77-r1", parent="rev-standing", sha=SHA_A)
     rereview.context["allow_duplicate_review"] = True
     queue.enqueue(rereview)
     queue.submit_result("review-impl-77-r1", TaskResult(

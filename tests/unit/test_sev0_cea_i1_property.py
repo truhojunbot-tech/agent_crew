@@ -58,14 +58,14 @@ from tests.unit.sev0_cea_acceptance_helpers import (
 #: §7 modules the task names for the static sweep. ``mcp_server.py`` and
 #: ``protocol.py`` are included on purpose: they must contribute *zero* ingress
 #: call sites (adapters.py documents MCP as deliberately absent).
-SWEPT = ("server.py", "mcp_server.py", "pipeline.py", "claude_cloud.py", "loop.py", "watch.py",
-         "triage.py", "discussion.py", "protocol.py", "cli.py", "queue.py")
+SWEPT = ("server.py", "mcp_server.py", "pipeline.py", "auto_batch.py", "claude_cloud.py", "loop.py",
+         "watch.py", "triage.py", "discussion.py", "protocol.py", "cli.py", "queue.py")
 
 #: The adapter list as documented in the ADR §2.2 / adapters.INGRESSES docstring.
 DOCUMENTED = {
     "http.tasks", "cli.enqueue", "cli.discuss",
     "loop.implement", "loop.review", "loop.test",
-    "cascade.review", "cascade.test", "cascade.fix", "cascade.fallback",
+    "cascade.review", "cascade.test", "cascade.integration", "cascade.fix", "cascade.fallback",
     "retry.failed_task", "watchdog.stale_review", "cron.watch", "cron.triage",
 }
 # The adapter remains registered for historical receipts, but #308 removed
@@ -277,6 +277,7 @@ TRANSPORTS = {"http.tasks": "http", "cli.enqueue": "cli", "loop.implement": "loo
               "cron.watch": "cron_watch",
               # 4d-r3: the active successors from the s4d-r2 census
               "cascade.test": "cascade_test", "cascade.fix": "cascade_fix",
+              "cascade.integration": "cascade_integration",
               "cron.triage": "cron_triage",
               "loop.review": "loop_review", "loop.test": "loop_test",
               "retry.failed_task": "retry_http", "watchdog.stale_review": "stale_review_http"}
@@ -430,6 +431,37 @@ def _drive_r3(kind, db, live, monkeypatch):
         seed_finished_parent(db, live, task("rev-p", task_type="review", branch="feat/x"),
                              verdict="approve")
         auto_enqueue_test(TaskQueue(db), "rev-p", pr_state_fn=lambda *a, **k: "OPEN")
+    elif kind == "cascade_integration":
+        from pathlib import Path
+        from types import SimpleNamespace
+        from agent_crew import auto_batch
+
+        # Supply the pinned inputs to the dormant producer. Exercise its real
+        # scope, request and admission, then stop before any build or push.
+        Path(db).with_name("state.json").write_text(json.dumps({"project": "agent_crew"}))
+        repo = "example/agent_crew"
+        entries = [{"pr": 1, "head_sha": "a" * 40}, {"pr": 2, "head_sha": "b" * 40}]
+        proofs = {}
+        for entry in entries:
+            tid = f"source-{entry['pr']}"
+            source = task(tid, task_type="test", branch=f"feat/{tid}",
+                          context={"repo": repo, "pr_number": entry["pr"],
+                                   "reviewed_sha": entry["head_sha"]})
+            seed_finished_parent(db, live, source,
+                                 status="in_progress" if entry["pr"] == 1 else "pending")
+            proofs[tid] = dict(entry, task_id=tid, identity={"target": {"scope_anchors": [tid]}})
+        q = TaskQueue(db)
+        owner = q.get_task("source-1")
+        owner.context["auto_batch_sources"] = list(proofs.values())
+        monkeypatch.setattr(auto_batch, "source_proof", lambda queue, row: proofs[row.task_id])
+        monkeypatch.setattr(auto_batch, "_git",
+                            lambda *a: SimpleNamespace(stdout=f"https://github.com/{repo}"))
+        monkeypatch.setattr(q, "dequeue", lambda **kw: None)
+        try:
+            with pytest.raises(RuntimeError, match="integration producer claim refused"):
+                auto_batch.publish_review(q, owner, ".", entries)
+        except AdmissionRefused:
+            pass
     elif kind == "cascade_fix":
         from agent_crew.pipeline import auto_enqueue_fix
         seed_finished_parent(db, live, task("rev-p", task_type="review", branch="feat/x"),
@@ -611,6 +643,17 @@ def test_i1_transport_persisted_decision_equals_http(tmp_path, monkeypatch, kind
         assert got["caller_identity_status"] == "UNVERIFIED"
         n = len(spy.calls)
         response = _via_http(tmp_path, req, f"base-{kind}-{req.task_id}.db")
+        if kind == "cascade_integration":
+            # #889 forbids HTTP callers from assigning the internal script
+            # implementer. Pin that refusal, then replay the same P4 identity
+            # with server-selected roles and compare both persisted receipts.
+            from dataclasses import replace
+            assert req.context["agent_override"] == req.context["implementer_agent"] == "script"
+            assert response.status_code == 422 and "role_policy" in response.text, response.text
+            assert len(spy.calls) == n
+            roles = {"agent_override", "implementer_agent", "reviewer_agent"}
+            replay = replace(req, context={k: v for k, v in req.context.items() if k not in roles})
+            response = _via_http(tmp_path, replay, f"roles-{kind}-{req.task_id}.db")
         if req.task_type in {"review", "test"} and not (
                 req.pr_number or (isinstance(req.context, dict)
                                   and req.context.get("pr_number"))):
@@ -619,6 +662,7 @@ def test_i1_transport_persisted_decision_equals_http(tmp_path, monkeypatch, kind
             assert response.status_code == 422, response.text
             assert len(spy.calls) == n
             continue
+        assert len(spy.calls) > n, response.text
         _, _, b_adm, b_rid, b_db = spy.calls[n]
         base = persisted_receipt(b_db, b_rid)
         assert _view(admitted, got) == _view(b_adm, base), (

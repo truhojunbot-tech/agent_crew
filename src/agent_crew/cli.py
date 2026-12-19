@@ -17,7 +17,7 @@ from click.core import ParameterSource
 from agent_crew import setup as setup_module
 from agent_crew.cea_launch import client_command, parse_env_file, resolve_cea_file
 from agent_crew.conformance_gate import (
-    _conformance_gate_allows_merge, _registry_capability_for_paths,
+    ConformancePersistenceFailure, _conformance_gate_allows_merge, _registry_capability_for_paths,
     test_pass_for_head,
 )
 from agent_crew.pipeline import ARTIFACT_KINDS
@@ -2897,11 +2897,16 @@ def _run_loop(task: str, db: str, project: str, allow_cross_project: bool, base:
         if not resolved_repo:
             click.echo("Warning: cannot auto-merge — repo not determined")
             return
-        if not _conformance_gate_allows_merge(
-                queue, impl_id, project=_adapter_project(queue, project),
-                pr_number=pr_number, title=task.split('\n')[0][:72], task_desc=task,
-                issue=issue, repo=resolved_repo, receipt_dir=os.path.join(
-                    os.path.dirname(os.path.abspath(db)), "conformance_receipts")):
+        decision = _conformance_gate_allows_merge(
+            queue, impl_id, project=_adapter_project(queue, project),
+            pr_number=pr_number, title=task.split('\n')[0][:72], task_desc=task,
+            issue=issue, repo=resolved_repo, receipt_dir=os.path.join(
+                os.path.dirname(os.path.abspath(db)), "conformance_receipts"))
+        if isinstance(decision, ConformancePersistenceFailure):
+            click.echo(f"Warning: could not record conformance gate receipt: {decision.error} "
+                       f"— not merging PR #{pr_number}.")
+            return
+        if not decision:
             click.echo(f"  Conformance gate BLOCK — not merging PR #{pr_number}; "
                        f"task {impl_id} needs_human.")
             return
@@ -4081,13 +4086,13 @@ def poll(repo: str, db: str, project: str, base: str, branch: str,
                    "for review, or the review id for test).")
 @click.option("--risk-tier", type=click.IntRange(0, 3), default=None,
               help="Root risk tier 0-3 (or AGENT_CREW_DEFAULT_RISK_TIER)")
-@click.option("--priority", default=3, type=int, show_default=True)
+@click.option("--priority", type=int, help="Pin priority (defaults to inherited priority or 3).")
 @click.option("--task-id", default="",
               help="Override task_id (default: <type>-<random8hex>)")
 def enqueue(task_type: str, description: str, project: str, db: str, base: str,
             branch: str, pr_number: int, reviewed_sha: str,
             artifact_kind: str | None, risk_tier: int | None,
-            prev_task_id: str, priority: int,
+            prev_task_id: str, priority: int | None,
             task_id: str):
     """Enqueue a single TASK_TYPE task without entering the loop.
 
@@ -4180,10 +4185,11 @@ def enqueue(task_type: str, description: str, project: str, db: str, base: str,
         "task_type": task_type,
         "description": description,
         "branch": branch,
-        "priority": priority,
         "context": context,
         "project": project,
     }
+    if priority is not None:
+        payload["priority"] = priority
     if task_type in {"review", "test"}:
         payload["pr_number"] = pr_number
 

@@ -85,6 +85,12 @@ RECEIPT_LIFECYCLE_ONLY = "RECEIPT_LIFECYCLE_ONLY"
 #: as ``False`` to ``compare_and_set`` callers.
 EFFECTIVE_HEAD_MISMATCH = "EFFECTIVE_HEAD_MISMATCH"
 RECEIPT_CONTRACT = "agent_crew.adoption_receipt/v1"
+#: The withdrawal stamp a supersession writes on the deprecated row (#716 B06).
+WITHDRAWAL_CONTRACT = "agent_crew.adoption_withdrawal/v1"
+#: A deprecated receipted row without a withdrawal stamp: deprecated before
+#: the stamp existed. Its withdrawal time is unknown and never guessed.
+WITHDRAWAL_MISSING = "WITHDRAWAL_MISSING"
+WITHDRAWAL_INVALID = "WITHDRAWAL_INVALID"
 
 #: Fields a receipt carries, exactly. ``adopted_at`` is the lifecycle's clock,
 #: sampled under the write lock in the transaction that commits the adoption:
@@ -93,6 +99,14 @@ RECEIPT_CONTRACT = "agent_crew.adoption_receipt/v1"
 _RECEIPT_FIELDS = frozenset({
     "contract", "proposal_id", "procedure_id", "approver", "approver_role",
     "proposer", "adopted_at", "version", "procedure_version", "procedure_sha256"})
+
+#: Fields a withdrawal carries, exactly. ``at`` is the lifecycle's clock sampled
+#: under the write lock in the transaction that deprecates the row, the same
+#: sample as the superseding adoption's ``adopted_at``; ``version`` is the
+#: deprecated row's version.
+_WITHDRAWAL_FIELDS = frozenset({
+    "contract", "action", "at", "version", "by", "role", "superseded_by"})
+_WITHDRAWAL_ACTION = "superseded"
 
 #: Procedure fields that record lifecycle and history, not the adopted rule.
 #: Every other stored procedure field is hashed into ``procedure_sha256``.
@@ -203,6 +217,61 @@ def validated_adoption_receipt(value: dict, now: Optional[float] = None) -> dict
     if not adopted <= (now or time.time()):
         raise ProcedureHeldOut(RECEIPT_NOT_EFFECTIVE, "adoption time is ahead of the reader")
     return receipt
+
+
+def validated_withdrawal(value: dict) -> Optional[dict]:
+    """The row's withdrawal stamp, checked against the row itself (#716 B06).
+
+    None for a row that is not withdrawn (not deprecated). A deprecated row
+    must carry a valid adoption receipt and a withdrawal with exactly its
+    fields and contract that agrees with the row: action ``superseded``,
+    ``superseded_by``, the deprecation disposition (by, role, time), the
+    superseded history entry, a version after the receipt's, and a time not
+    before the adoption. Raises `ProcedureHeldOut` with ``WITHDRAWAL_MISSING``
+    (deprecated before the stamp existed: never backfilled or guessed) or
+    ``WITHDRAWAL_INVALID``.
+    """
+    lifecycle = value.get("lifecycle") if isinstance(value, dict) else None
+    if not isinstance(lifecycle, dict):
+        raise ProcedureHeldOut(WITHDRAWAL_INVALID, "row has no lifecycle")
+    stamp = lifecycle.get("withdrawal")
+    if lifecycle.get("status") != _procedural_memory.DEPRECATED:
+        if stamp is not None:
+            raise ProcedureHeldOut(WITHDRAWAL_INVALID, "withdrawal on a row that is not deprecated")
+        return None
+    receipt = validated_adoption_receipt(value, now=_PROCEDURE_MAX_EXPIRES)
+    if stamp is None:
+        raise ProcedureHeldOut(WITHDRAWAL_MISSING, "deprecated without a withdrawal stamp")
+    if not isinstance(stamp, dict) or set(stamp) != _WITHDRAWAL_FIELDS:
+        raise ProcedureHeldOut(WITHDRAWAL_INVALID, "withdrawal fields")
+    at, by, role = stamp["at"], stamp["by"], stamp["role"]
+    disposition = lifecycle.get("disposition")
+    superseded = [(h.get("to"), h.get("at"), h.get("by"))
+                  for h in lifecycle.get("history") or []
+                  if isinstance(h, dict) and h.get("action") == _WITHDRAWAL_ACTION]
+    mismatched = [name for name, ok in (
+        ("contract", stamp["contract"] == WITHDRAWAL_CONTRACT),
+        ("action", stamp["action"] == _WITHDRAWAL_ACTION),
+        ("at", _receipt_time(at) and at >= receipt["adopted_at"]),
+        ("version", not isinstance(stamp["version"], bool)
+         and isinstance(stamp["version"], int) and stamp["version"] > receipt["version"]),
+        ("by", isinstance(by, str) and bool(by)),
+        ("role", isinstance(role, str) and bool(role)),
+        ("superseded_by", isinstance(stamp["superseded_by"], str)
+         and bool(stamp["superseded_by"])
+         and stamp["superseded_by"] == lifecycle.get("superseded_by")),
+        ("procedure", (lifecycle.get("procedure") or {}).get("state")
+         == _procedural_memory.DEPRECATED),
+        ("disposition", isinstance(disposition, dict)
+         and disposition.get("action") == _WITHDRAWAL_ACTION
+         and disposition.get("by") == by and disposition.get("role") == role
+         and disposition.get("at") == at),
+        ("history", superseded == [(_procedural_memory.DEPRECATED, at, by)]),
+    ) if not ok]
+    if mismatched:
+        raise ProcedureHeldOut(WITHDRAWAL_INVALID, "withdrawal disagrees with the row: "
+                               + ", ".join(mismatched))
+    return stamp
 
 
 def servable_procedure(value: dict, now: Optional[float] = None):
@@ -601,6 +670,11 @@ def _receipt_bytes(value) -> Optional[str]:
     return None if receipt is None else json.dumps(receipt, sort_keys=True)
 
 
+def _withdrawal_of(value):
+    lifecycle = value.get("lifecycle") if isinstance(value, dict) else None
+    return lifecycle.get("withdrawal") if isinstance(lifecycle, dict) else None
+
+
 def _refuse_receipt_change(head_value, record: MemoryRecord) -> None:
     """The generic write rule for adoption receipts (#716): generic writes never adopt.
 
@@ -611,9 +685,13 @@ def _refuse_receipt_change(head_value, record: MemoryRecord) -> None:
     any change to it — its receipt, the content the receipt binds, or anything
     else — is ``RECEIPT_IMMUTABLE``. A receipt where the head had none (or no
     head) is ``RECEIPT_LIFECYCLE_ONLY``, however self-consistent it looks. The
-    only receipt writer is `_lifecycle_compare_and_set`.
+    only receipt writer is `_lifecycle_compare_and_set`. A new or changed
+    withdrawal stamp is ``RECEIPT_LIFECYCLE_ONLY`` too: the lifecycle's
+    deprecation is its only writer.
     """
     old, new = _receipt_bytes(head_value), _receipt_bytes(record.value)
+    if _withdrawal_of(record.value) not in (None, _withdrawal_of(head_value)):
+        raise MemoryWriteRefused(RECEIPT_LIFECYCLE_ONLY, f"{record.key!r}: withdrawal")
     if old is not None:
         if new != old:
             raise MemoryWriteRefused(RECEIPT_IMMUTABLE, repr(record.key))
@@ -626,7 +704,7 @@ def _refuse_receipt_change(head_value, record: MemoryRecord) -> None:
 
 #: Lifecycle fields a deprecation (supersession) may change on a receipted row.
 _DEPRECATION_LIFECYCLE_FIELDS = frozenset({
-    "status", "superseded_by", "procedure", "disposition", "history"})
+    "status", "superseded_by", "procedure", "disposition", "history", "withdrawal"})
 
 
 def _lifecycle_write_rule(prior_value, record: MemoryRecord) -> None:
@@ -638,13 +716,17 @@ def _lifecycle_write_rule(prior_value, record: MemoryRecord) -> None:
     procedure it adopts). Deprecation of a receipted row: byte-identical
     receipt, active -> deprecated, procedure changed only in its lifecycle
     fields (hash unchanged), other lifecycle fields untouched, history only
-    appended. A write that neither carries nor had a receipt is a plain
-    transition.
+    appended, and exactly one new withdrawal stamp at this write's version that
+    passes `validated_withdrawal`. A write that neither carries nor had a
+    receipt is a plain transition, and may not carry a withdrawal.
     """
     prior_life = prior_value.get("lifecycle") if isinstance(prior_value, dict) else None
     new_life = record.value.get("lifecycle") if isinstance(record.value, dict) else None
     old, new = _receipt_bytes(prior_value), _receipt_bytes(record.value)
     if old is None and new is None:
+        if _withdrawal_of(record.value) is not None:
+            raise MemoryWriteRefused(WITHDRAWAL_INVALID,
+                                     f"{record.key!r}: a withdrawal needs a receipted row")
         return
     if not (isinstance(prior_life, dict) and isinstance(new_life, dict)):
         raise MemoryWriteRefused(RECEIPT_INVALID, f"{record.key!r}: not a lifecycle row")
@@ -653,6 +735,9 @@ def _lifecycle_write_rule(prior_value, record: MemoryRecord) -> None:
     except ProcedureHeldOut as exc:
         raise MemoryWriteRefused(RECEIPT_INVALID, f"{record.key!r}: {exc}") from None
     if old is None:
+        if "withdrawal" in new_life:
+            raise MemoryWriteRefused(WITHDRAWAL_INVALID,
+                                     f"{record.key!r}: an adoption carries no withdrawal")
         if (prior_life.get("status") != _procedural_memory.CANDIDATE
                 or new_life.get("status") != _PROCEDURE_ACTIVE
                 or _stored_receipt(record.value)["version"] != record.version):
@@ -675,6 +760,14 @@ def _lifecycle_write_rule(prior_value, record: MemoryRecord) -> None:
             == prior_history and len(new_history) > len(prior_history)):
         raise MemoryWriteRefused(RECEIPT_IMMUTABLE, f"{record.key!r}: a receipted row may "
                                  "only be deprecated, keeping its receipt and content")
+    # The deprecation writes the withdrawal stamp once, at this write's version.
+    try:
+        stamp = validated_withdrawal(record.value)
+    except ProcedureHeldOut as exc:
+        raise MemoryWriteRefused(exc.reason, f"{record.key!r}: {exc}") from None
+    if "withdrawal" in prior_life or stamp["version"] != record.version:
+        raise MemoryWriteRefused(WITHDRAWAL_INVALID,
+                                 f"{record.key!r}: a withdrawal is written once, at its version")
 
 
 def _lifecycle_compare_and_set(writer: "MemoryWriter", build) -> bool:

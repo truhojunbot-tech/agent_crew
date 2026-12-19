@@ -282,3 +282,26 @@ it yet. That is the next step, not this one.
   s4m does not touch, and they encode the pre-consumer expectation that
   survived the step that made `server.py` a consumer. They need their own
   decision about expected behaviour.
+
+## 10. Auto-batch admission and requeues (#1229)
+
+Auto-batch defaults to OFF. Without accepted-attempt evidence from #1179 A06B,
+each source stays on its normal test path.
+
+**I1 (§7).** `auto_batch.publish_review` creates the integration producer through
+`TaskQueue.enqueue` with ingress `cascade.integration` and provenance `CASCADE`.
+Admission precedes the builder claim, checkout and publication. The I1 transport
+test supplies two pinned source proofs and stops at the claim. It checks that
+HTTP rejects the internal `script` implementer assignment under #889, then lets
+HTTP select roles and compares the persisted intent hash, decision, reason and
+admission outcome under active, quarantined and budget-exhausted authority.
+
+**I2 (§8).** All four calls in `auto_batch.py` use `TaskQueue.requeue` and its
+receipt gate. Each returns an existing claim to the queue.
+
+| Caller | Reason | Claim returned |
+|---|---|---|
+| `publish_review` | `integration_builder_claim_mismatch` | Unexpected task claimed by the builder |
+| `at_acquire` | `integration_wait_reconcile` | Slot owner with a recorded wait to reconcile |
+| `at_acquire` | `integration_wait_join` | Slot owner rejoining an existing review after proof verification |
+| `at_acquire` | `integration_wait:<review_id>` | Slot owner handed off to a new integration review |

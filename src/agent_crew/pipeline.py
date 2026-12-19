@@ -39,6 +39,7 @@ from agent_crew.lineage_human_gate import LineageHumanGateError
 from agent_crew.loop import _resolve_verdict, handle_test_result
 from agent_crew.role_mapping import default_agent_for_role as baseline_agent_for_role
 from agent_crew.protocol import (
+    DefaultPriority,
     GateRequest,
     TaskRequest,
     TaskResult,
@@ -194,7 +195,7 @@ def _rounds_cap_wait_seconds() -> float:
         return 120.0
 
 
-#: Bounds on how much review text is copied into the fix task description.
+#: Bounds only for the GitHub exhaustion comment.
 MAX_EMBEDDED_FINDINGS = 20
 MAX_FINDING_CHARS = 1000
 
@@ -1072,10 +1073,10 @@ def _approved_test_fix_sha(queue: TaskQueue, fix: TaskRequest) -> str:
             or fix_round > review_fix_max_rounds()):
         return ""
     parent_id = context.get("prev_task_id")
-    test = queue.get_task(parent_id) if isinstance(parent_id, str) else None
+    test = queue.get_task(parent_id, compact=True) if isinstance(parent_id, str) else None
     if test is None or test.task_type != "test":
         return ""
-    test_result = queue.get_result(test.task_id)
+    test_result = queue.get_result(test.task_id, compact=True)
     if test_result is None or handle_test_result(test_result) != "failed":
         return ""
     test_context = test.context if isinstance(test.context, dict) else {}
@@ -1205,7 +1206,6 @@ def requeue_review_at_head(queue: TaskQueue, review_task_id: str, pr_number, hea
             description=f"Review PR #{pr_number} at {head[:12]} "
                         f"(re-dispatched: {review_task_id} reviewed an older head)",
             branch=base.get("branch") or "main",
-            priority=3,
             context=context,
             # s4j: a re-dispatched review is the same project as the review
             # it supersedes.
@@ -1354,6 +1354,30 @@ def _lineage_root_task_id(tasks_by_id: dict, task) -> str:
 FIX_ROUND_GRANT_KEY = "fix_round_grant"
 
 
+def lineage_inherited_fix_rounds(tasks_by_id: dict, task) -> int:
+    """Fix rounds the lineage root inherited from the PR it supersedes (#1216).
+
+    Admission stamps ``cap_inherited_from`` on a superseding root; the rounds
+    its predecessor lineage already spent are subtracted from this lineage's
+    cap so a fresh root is not a cap reset. ``0`` for an ordinary lineage.
+    """
+    current = task
+    seen: set = set()
+    while current is not None and current.task_id not in seen:
+        seen.add(current.task_id)
+        ctx = current.context if isinstance(current.context, dict) else {}
+        inherited = ctx.get("cap_inherited_from")
+        if isinstance(inherited, dict):
+            rounds = inherited.get("fix_rounds")
+            if type(rounds) is not int or rounds < 0:
+                raise MalformedStoredRow(
+                    f"malformed cap_inherited_from for task {current.task_id}")
+            return rounds
+        prev = ctx.get("prev_task_id")
+        current = tasks_by_id.get(prev) if isinstance(prev, str) else None
+    return 0
+
+
 def lineage_fix_round_grant(tasks_by_id: dict, task) -> Optional[int]:
     """Smallest ``fix_round_grant`` anywhere on the lineage, or ``None`` (#1039).
 
@@ -1380,7 +1404,7 @@ def lineage_fix_round_grant(tasks_by_id: dict, task) -> Optional[int]:
     return grant
 
 
-def _ancestor_tasks_by_id(queue: TaskQueue, task) -> dict:
+def _ancestor_tasks_by_id(queue: TaskQueue, task, *, eligible_only: bool = False) -> dict:
     """Load only the requested task's lineage, never unrelated stored rows."""
     tasks = {}
     current = task
@@ -1388,7 +1412,10 @@ def _ancestor_tasks_by_id(queue: TaskQueue, task) -> dict:
         tasks[current.task_id] = current
         ctx = current.context if isinstance(current.context, dict) else {}
         prev = ctx.get("prev_task_id")
-        current = queue.get_task(prev) if isinstance(prev, str) else None
+        if not isinstance(prev, str) or prev in tasks:
+            break
+        current = (queue.get_eligible_task(prev) if eligible_only
+                   else queue.get_task(prev, compact=True))
     return tasks
 
 
@@ -1851,27 +1878,9 @@ def fix_task_id(review_task_id: str, fix_round: int) -> str:
     return f"fix-{review_task_id}-r{int(fix_round)}"
 
 
-def _findings_block(findings: list, review_task_id: str) -> str:
-    """Render review findings for the fix task description.
-
-    Bounded — but never silently. A dropped finding is a defect the fix task
-    would not know to address, so what was omitted is stated along with where
-    to read the rest.
-    """
-    items = [str(f).strip() for f in (findings or []) if str(f).strip()]
-    shown = items[:MAX_EMBEDDED_FINDINGS]
-    lines = []
-    for f in shown:
-        if len(f) > MAX_FINDING_CHARS:
-            f = (f[:MAX_FINDING_CHARS]
-                 + f" [... truncated; full text in review task {review_task_id}]")
-        lines.append(f"- {f}")
-    if len(items) > len(shown):
-        lines.append(
-            f"- [... {len(items) - len(shown)} further findings omitted here — "
-            f"read them all via GET /tasks/{review_task_id}]"
-        )
-    return "\n".join(lines)
+def _findings_block(findings: list) -> str:
+    """Keep every actionable finding verbatim in fix and follow-up review tasks."""
+    return "\n".join(f"- {finding}" for finding in findings if str(finding).strip())
 
 
 #: Root-context keys that state how the work is accepted. A fix round is judged
@@ -2162,6 +2171,10 @@ def auto_enqueue_fix(
         fix_round_grant = lineage_fix_round_grant(tasks_by_id, review_task)
         if fix_round_grant is not None:
             baseline_cap = min(baseline_cap, fix_round_grant)
+        # #1216: a superseding root counts against the lineage it replaced.
+        inherited_rounds = lineage_inherited_fix_rounds(tasks_by_id, review_task)
+        if inherited_rounds:
+            baseline_cap = max(0, baseline_cap - inherited_rounds)
         # A prior evaluation may already have held this lineage at the canary
         # cap. That decision is durable: replay must not recompute against a
         # newer clock or a changed/missing contract and enqueue the held fix.
@@ -2354,7 +2367,8 @@ def auto_enqueue_fix(
                     queue, review_task_id,
                     "fix_grant_exhausted" if grant_exhausted else "fix_rounds_exhausted",
                     f"round={fix_round} max={max_rounds}"
-                    + (f" grant={fix_round_grant}" if fix_round_grant is not None else ""),
+                    + (f" grant={fix_round_grant}" if fix_round_grant is not None else "")
+                    + (f" inherited_rounds={inherited_rounds}" if inherited_rounds else ""),
                     coordinator_notify_fn)
             if canary_fired:
                 _record_successor_refused(queue, review_task_id, "owner_gate:canary_HELD",
@@ -2399,7 +2413,7 @@ def auto_enqueue_fix(
                     finding = f"new failure: {node_id}"
                     if finding not in findings:
                         findings.append(finding)
-        findings_text = _findings_block(findings, review_task_id)
+        findings_text = _findings_block(findings)
         summary = (review_result.summary or "").strip()
         if not findings_text and not summary:
             logger.warning(
@@ -2417,6 +2431,13 @@ def auto_enqueue_fix(
             f"{'test failure' if failed_test else 'request_changes'} "
             f"(automated fix round {fix_round}/{max_rounds}).",
         ]
+        for label, key in (("Source request", "chatgpt_request"),
+                           ("Review reply", "chatgpt_reply")):
+            source = review_ctx.get(f"{key}_url") or review_ctx.get(f"{key}_comment_id")
+            if source:
+                parts.append(f"{label}: {source}")
+        if review_ctx.get("reviewed_sha"):
+            parts.append(f"Reviewed head: {review_ctx['reviewed_sha']}")
         if summary:
             parts.append(f"\nReviewer summary: {summary}")
         if findings_text:
@@ -2902,7 +2923,7 @@ def auto_enqueue_review(
                             f"Original task: {impl_task.description}"
                         ),
                         branch=impl_task.branch,
-                        priority=impl_task.priority + 1,
+                        priority=DefaultPriority.for_retry(impl_task.priority),
                         context=retry_context,
                         project=_successor_project(queue, impl_task, server_project),
                     )
@@ -3028,7 +3049,7 @@ def auto_enqueue_review(
                         f"\n\nPRIOR REVIEW FINDINGS (round {round_no}, from "
                         f"{prior_review.task_id}) - verify each is resolved at the "
                         "current head; state per finding resolved/unresolved:\n"
-                        + _findings_block(prior_result.findings or [], prior_review.task_id)
+                        + _findings_block(prior_result.findings or [])
                     )
         if enforce_risk_tier:
             review_context.update(risk)

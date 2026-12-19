@@ -299,6 +299,7 @@ def test_a_late_result_is_recorded_as_an_event(tmp_db, tmp_path, monkeypatch, *,
     db = str(tmp_path / "t.db")
     q = TaskQueue(db)
     tid = _in_progress(q)
+    record_dispatch_provenance(q, tid)
     q.submit_result(tid, TaskResult(task_id=tid, status="timed_out",
                                     summary="dispatcher_timeout",
                                     error_info={"reason": "dispatcher_timeout"}))
@@ -306,7 +307,6 @@ def test_a_late_result_is_recorded_as_an_event(tmp_db, tmp_path, monkeypatch, *,
     app = create_app(db_path=db, pane_map={}, port=unused_tcp_port, watchdog_disabled=True,
                      anomaly_disabled=True)
     with TestClient(app) as c:
-        record_dispatch_provenance(q, tid)
         r = c.post(f"/tasks/{tid}/result",
                    json={"task_id": tid, "status": "completed",
                          "summary": "actually finished", "verdict": None,
@@ -408,6 +408,7 @@ def test_the_late_result_is_evidence_only(tmp_db, tmp_path, *, unused_tcp_port):
     db = str(tmp_path / "t.db")
     q = TaskQueue(db)
     tid = _in_progress(q)
+    record_dispatch_provenance(q, tid)
     q.submit_result(tid, TaskResult(task_id=tid, status="timed_out",
                                     summary="dispatcher_timeout",
                                     error_info={"reason": "dispatcher_timeout"}))
@@ -415,7 +416,6 @@ def test_the_late_result_is_evidence_only(tmp_db, tmp_path, *, unused_tcp_port):
     app = create_app(db_path=db, pane_map={}, port=unused_tcp_port, watchdog_disabled=True,
                      anomaly_disabled=True)
     with TestClient(app) as c:
-        record_dispatch_provenance(q, tid)
         response = c.post(f"/tasks/{tid}/result",
                json={"task_id": tid, "status": "completed",
                      "summary": "Root-caused the starvation", "verdict": None,
