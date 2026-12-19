@@ -59,13 +59,13 @@ from tests.unit.sev0_cea_acceptance_helpers import (
 #: ``protocol.py`` are included on purpose: they must contribute *zero* ingress
 #: call sites (adapters.py documents MCP as deliberately absent).
 SWEPT = ("server.py", "mcp_server.py", "pipeline.py", "claude_cloud.py", "loop.py", "watch.py",
-         "triage.py", "discussion.py", "protocol.py", "cli.py", "queue.py")
+         "triage.py", "discussion.py", "protocol.py", "cli.py", "queue.py", "auto_batch.py")
 
 #: The adapter list as documented in the ADR §2.2 / adapters.INGRESSES docstring.
 DOCUMENTED = {
     "http.tasks", "cli.enqueue", "cli.discuss",
     "loop.implement", "loop.review", "loop.test",
-    "cascade.review", "cascade.test", "cascade.fix", "cascade.fallback",
+    "cascade.review", "cascade.test", "cascade.fix", "cascade.fallback", "cascade.integration",
     "retry.failed_task", "watchdog.stale_review", "cron.watch", "cron.triage",
 }
 # The adapter remains registered for historical receipts, but #308 removed
@@ -274,7 +274,7 @@ DOCUMENTED_MCP_TOOLS = {"get_next_task", "get_next_discuss_task", "submit_result
 #: here are the remaining sub-items (reported, not silently passed).
 TRANSPORTS = {"http.tasks": "http", "cli.enqueue": "cli", "loop.implement": "loop",
               "cli.discuss": "discussion", "cascade.review": "cascade_review",
-              "cron.watch": "cron_watch",
+              "cron.watch": "cron_watch", "cascade.integration": "cascade_integration",
               # 4d-r3: the active successors from the s4d-r2 census
               "cascade.test": "cascade_test", "cascade.fix": "cascade_fix",
               "cron.triage": "cron_triage",
@@ -425,7 +425,28 @@ def _drive_r3(kind, db, live, monkeypatch):
     """4d-r3 transports. Parents are seeded under ACTIVE by the helpers; the
     transport itself runs under the target authority state."""
     from agent_crew.queue import AdmissionRefused, TaskQueue
-    if kind == "cascade_test":
+    if kind == "cascade_integration":
+        from agent_crew import auto_batch
+        from tests.unit.sev0_cea_acceptance_helpers import integration_sources
+
+        q = TaskQueue(db)
+        target, live.s = live.s, AuthorityState("active")
+        owner, entries = integration_sources(q, monkeypatch)
+        live.s = target
+
+        # Exercise the actual producer through admission, stop before execution.
+        class Admitted(Exception):
+            pass
+
+        def stop_before_claim(**kwargs):
+            raise Admitted
+
+        monkeypatch.setattr(q, "dequeue", stop_before_claim)
+        try:
+            auto_batch.publish_review(q, owner, ".", entries)
+        except (Admitted, AdmissionRefused):
+            pass
+    elif kind == "cascade_test":
         from agent_crew.pipeline import auto_enqueue_test
         seed_finished_parent(db, live, task("rev-p", task_type="review", branch="feat/x"),
                              verdict="approve")
@@ -609,6 +630,17 @@ def test_i1_transport_persisted_decision_equals_http(tmp_path, monkeypatch, kind
         assert got is not None, f"{kind}: no persisted receipt (P2 audit row missing)"
         assert not validate_receipt(got), validate_receipt(got)
         assert got["caller_identity_status"] == "UNVERIFIED"
+        if kind == "cascade_integration":
+            from dataclasses import replace
+            from agent_crew.task_context import AUTO_BATCH_CONTEXT_KEYS
+
+            assert got["caller_provenance"] == adapters.provenance_of(ingress_id).value
+            assert admitted is (state.label == "active")
+            assert req.context["auto_batch_source_tasks"] == ["source-1", "source-2"]
+            # HTTP rejects private batch state and script-only builder routing.
+            # Replay the public intent, retaining the exact coverage and scope.
+            private = AUTO_BATCH_CONTEXT_KEYS | {"agent_override", "implementer_agent", "reviewer_agent"}
+            req = replace(req, context={k: v for k, v in req.context.items() if k not in private})
         n = len(spy.calls)
         response = _via_http(tmp_path, req, f"base-{kind}-{req.task_id}.db")
         if req.task_type in {"review", "test"} and not (

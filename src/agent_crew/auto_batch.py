@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -440,33 +441,107 @@ def publish_review(queue, owner, repo_path, entries, *, attempt=0):
 WAIT_SECONDS = 600
 
 
+def bound_wait_review(source, wait, get_task):
+    """Verify persisted membership without requiring fresh approval to resume a suite.
+
+    The queue also calls this with a transaction-local reader before changing
+    either row. Live approval and ancestry are checked separately by #1148.
+    """
+    ctx = source.context
+    if source.task_type != "test" or not isinstance(wait, dict):
+        return None
+    review_id, expires = wait.get("review_id"), wait.get("expires_at")
+    producer_id = ctx.get("auto_batch_producer")
+    if (not isinstance(review_id, str) or not review_id
+            or not isinstance(producer_id, str) or not producer_id
+            or type(expires) not in (int, float) or expires < 0
+            or (isinstance(expires, float) and not math.isfinite(expires))):
+        return None
+    producer, review = get_task(producer_id), get_task(review_id)
+    if (not producer or producer.task_type != "implement" or producer.status != "completed"
+            or not review or review.task_type != "review" or review.branch != producer.branch
+            or not source.project or source.project != producer.project or source.project != review.project):
+        return None
+    build, union = producer.context, review.context
+    artifact, sources = build.get("auto_batch_artifact"), build.get("auto_batch_sources")
+    if (not isinstance(artifact, dict) or not isinstance(sources, list)
+            or not ctx.get("repo") or ctx["repo"] != build.get("repo") or ctx["repo"] != union.get("repo")
+            or union.get("prev_task_id") != producer_id or union.get("auto_batch_sources") != sources
+            or not isinstance(build.get("auto_batch_source_tasks"), list)
+            or source.task_id not in build["auto_batch_source_tasks"]
+            or build["auto_batch_source_tasks"] != union.get("auto_batch_source_tasks")
+            or type(artifact.get("pr")) is not int or artifact["pr"] != review.pr_number
+            or artifact["pr"] != producer.pr_number or artifact["pr"] != union.get("pr_number")
+            or not isinstance(artifact.get("head"), str) or not SHA.fullmatch(artifact["head"])
+            or artifact["head"] != union.get("reviewed_sha")
+            or artifact["head"] != union_tests._head(union)
+            or artifact["head"] != build.get("result_commit")
+            or not isinstance(artifact.get("entries"), list)
+            or artifact["entries"] != union.get("constituent_prs")
+            or artifact["entries"] != build.get("constituent_prs")):
+        return None
+    head = union_tests._head(ctx).lower()
+    entry = {"pr": source.pr_number, "head_sha": head}
+    if (type(source.pr_number) is not int or source.pr_number != ctx.get("pr_number")
+            or not SHA.fullmatch(head) or head != ctx.get("reviewed_sha")
+            or entry not in artifact["entries"]):
+        return None
+    for proof in sources:
+        if (isinstance(proof, dict) and proof.get("task_id") == source.task_id
+                and proof.get("pr") == source.pr_number and proof.get("head_sha") == head
+                and proof.get("review_id") and proof["review_id"] == ctx.get("prev_task_id")):
+            return review
+    return None
+
+
+def _recover_wait(queue, source):
+    wait = source.context["auto_batch_wait"]
+    review = bound_wait_review(source, wait, queue.get_task)
+    if review is None:
+        queue.hold_integration_wait(source, "INVALID_INTEGRATION_WAIT")
+        return
+    test = queue.get_task(f"test-{review.task_id}")
+    if test and test.status in ("pending", "in_progress"):
+        # Never run supersession for a coincidentally named, unrelated task.
+        if (test.task_type != "test" or test.project != review.project
+                or test.pr_number != review.pr_number
+                or test.context.get("prev_task_id") != review.task_id
+                or test.context.get("repo") != review.context["repo"]
+                or union_tests._head(test.context) != review.context["reviewed_sha"]
+                or test.context.get("auto_batch_sources") != review.context["auto_batch_sources"]
+                or test.context.get("constituent_prs") != review.context["constituent_prs"]):
+            queue.hold_integration_wait(source, "INVALID_INTEGRATION_REPLACEMENT")
+            return
+        if source.task_id in union_tests.supersede(queue, test):
+            return
+        if queue.release_integration_wait(source.task_id, review.task_id, replacement_unusable=True):
+            notice(queue, source, f"Union test {test.task_id} does not cover source "
+                   f"{source.task_id}; original testing resumes.")
+        return
+    if (review.status not in ("pending", "in_progress", "completed")
+            or review.context.get("auto_batch_abandoned")
+            or (review.status == "completed" and review.verdict != "approve")
+            or wait["expires_at"] <= time.time()):
+        if queue.release_integration_wait(source.task_id, review.task_id):
+            notice(queue, source, f"Union review/test unavailable; source {source.task_id} remains queued. "
+                   "No replacement test was accepted; original testing resumes.")
+    elif (source.context.get("push_refusal_reason") != "integration_review"
+          or source.context.get("push_not_before") != wait["expires_at"]):
+        # A future wait without its matching backoff would be claimed and
+        # requeued again on every iteration of the same drain.
+        queue.hold_integration_wait(source, "INVALID_INTEGRATION_WAIT")
+
+
 def recover_waits(queue):
-    """Finite typed deferrals are reconciled by the existing script drain."""
+    """Reconcile existing deferrals independently, even after rollout is disabled."""
     for source in queue.list_tasks(status="pending"):
-        wait = source.context.get("auto_batch_wait")
-        if not wait:
+        if "auto_batch_wait" not in source.context:
             continue
-        review = queue.get_task(wait["review_id"])
-        test = queue.get_task(f"test-{wait['review_id']}")
-        if test and test.status in ("pending", "in_progress"):
-            # Real admitted replacement only; retries complete partial #1148.
-            # A row by that name is not coverage: if supersede did not cancel
-            # this source (invalid union, failed proof or ancestry), the
-            # source keeps its normal test path.
-            if source.task_id in union_tests.supersede(queue, test):
-                continue
-            if queue.release_integration_wait(source.task_id, wait["review_id"],
-                                              replacement_unusable=True):
-                notice(queue, source, f"Union test {test.task_id} does not cover source "
-                       f"{source.task_id}; original testing resumes.")
-            continue
-        if (review is None or review.status not in ("pending", "in_progress", "completed")
-                or review.context.get("auto_batch_abandoned")
-                or (review.status == "completed" and review.verdict != "approve")
-                or wait["expires_at"] <= time.time()):
-            if queue.release_integration_wait(source.task_id, wait["review_id"]):
-                notice(queue, source, f"Union review/test unavailable; source {source.task_id} remains queued. "
-                       "No replacement test was accepted; original testing resumes.")
+        try:
+            _recover_wait(queue, source)
+        except Exception:
+            logger.exception("Integration recovery failed for %s", source.task_id)
+            queue.hold_integration_wait(source, "INTEGRATION_RECOVERY_FAILED")
 
 
 def at_acquire(queue, owner, repo_path):
@@ -474,12 +549,12 @@ def at_acquire(queue, owner, repo_path):
     if owner.context.get("constituent_prs"):
         union_tests.supersede(queue, queue.get_task(owner.task_id))
         return
-    if not enabled():
-        return
-    if owner.context.get("auto_batch_wait"):
+    if "auto_batch_wait" in owner.context:
         queue.requeue(owner.task_id, reason="integration_wait_reconcile")
         recover_waits(queue)
-        raise BatchHandoff(owner.context["auto_batch_wait"]["review_id"])
+        raise BatchHandoff(owner.task_id)
+    if not enabled():
+        return
     recover_waits(queue)
     if owner.context.get("auto_batch_producer"):
         # A source claimed during formation reaches this only before its own

@@ -2896,6 +2896,10 @@ class TaskQueue:
                         context["risk_tier"] = parent_tier
             return context
 
+        from agent_crew.task_context import AUTO_BATCH_CONTEXT_KEYS
+        reserved = AUTO_BATCH_CONTEXT_KEYS.intersection(context)
+        if reserved:
+            raise ValueError(f"reserved_context_key:{min(reserved)}")
         dropped = [key for key in _CEA_LINEAGE_PARENT_KEYS if key in context]
         for key in dropped:
             context.pop(key, None)
@@ -8811,16 +8815,47 @@ class TaskQueue:
         finally:
             conn.close()
 
+    def _bound_wait_review_on(self, conn, row, wait):
+        from agent_crew.auto_batch import bound_wait_review
+
+        def read(task_id):
+            record = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            return self._task_from_row(record) if record else None
+
+        return bound_wait_review(self._task_from_row(row), wait, read)
+
+    def hold_integration_wait(self, source: TaskRequest, reason: str) -> None:
+        """Keep the original evidence and never park a concurrently released or claimed row."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT context FROM tasks WHERE task_id=? AND status='pending'",
+                               (source.task_id,)).fetchone()
+            if not row:
+                return
+            ctx = self._row_context(row)
+            if ("auto_batch_wait" not in ctx
+                    or ctx["auto_batch_wait"] != source.context["auto_batch_wait"]
+                    or ctx.get("auto_batch_producer") != source.context.get("auto_batch_producer")):
+                return
+            conn.execute("UPDATE tasks SET status='needs_human', summary=? WHERE task_id=?",
+                         (reason, source.task_id))
+            self._append_exec_event_on(conn, source.task_id, "integration_wait_held",
+                                       time.time(), reason=reason)
+            conn.commit()
+
     def defer_integration_wait(self, task_id: str, wait: dict, *, expected_status: str,
                                expected_head_sha: str) -> bool:
         """CAS deferral only; source tests remain recoverable until real replacement."""
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT status, context FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            row = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
             if not row or row["status"] != expected_status:
                 return False
             ctx = json.loads(row["context"] or "{}")
             if (ctx.get("expected_head_sha") or ctx.get("reviewed_sha")) != expected_head_sha:
+                return False
+            review = self._bound_wait_review_on(conn, row, wait)
+            if review is None or review.context.get("auto_batch_abandoned"):
                 return False
             ctx.update(auto_batch_wait=wait, push_refusal_reason="integration_review",
                        push_not_before=wait["expires_at"])
@@ -8846,20 +8881,20 @@ class TaskQueue:
         """
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT context FROM tasks WHERE task_id=? AND status='pending'", (task_id,)).fetchone()
+            row = conn.execute("SELECT * FROM tasks WHERE task_id=? AND status='pending'", (task_id,)).fetchone()
             if not row:
                 return False
             ctx = json.loads(row["context"] or "{}")
-            if ctx.get("auto_batch_wait", {}).get("review_id") != review_id:
+            review = self._bound_wait_review_on(conn, row, ctx.get("auto_batch_wait"))
+            if review is None or review.task_id != review_id:
                 return False
             replacement = conn.execute("SELECT status FROM tasks WHERE task_id=?",
                                        (f"test-{review_id}",)).fetchone()
             if (not replacement_unusable and replacement
                     and replacement["status"] in ("pending", "in_progress")):
                 return False
-            review = conn.execute("SELECT context FROM tasks WHERE task_id=?", (review_id,)).fetchone()
-            if review and not replacement_unusable:
-                review_context = json.loads(review["context"] or "{}")
+            if not replacement_unusable:
+                review_context = review.context
                 review_context["auto_batch_abandoned"] = True
                 conn.execute("UPDATE tasks SET context=? WHERE task_id=?",
                              (json.dumps(review_context), review_id))

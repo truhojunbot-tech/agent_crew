@@ -3116,7 +3116,7 @@ def auto_enqueue_review(
         review_req = TaskRequest(
             task_id=review_id,
             task_type="review",  # type: ignore[arg-type]
-            priority=impl_task.priority,
+            priority=DefaultPriority(impl_task.priority),
             description=compact_desc,
             branch=impl_task.branch,
             context=review_context,
@@ -3339,7 +3339,7 @@ def auto_enqueue_test(
         test_req = TaskRequest(
             task_id=test_id,
             task_type="test",  # type: ignore[arg-type]
-            priority=review_task.priority,
+            priority=DefaultPriority(review_task.priority),
             description=compact_desc,
             branch=cascade_branch,
             context=test_context,

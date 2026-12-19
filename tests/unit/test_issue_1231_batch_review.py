@@ -459,3 +459,77 @@ def test_real_test_admission_wins_race_with_wait_release(setup, monkeypatch):
     assert not q.release_integration_wait("test-1", task.context["prev_task_id"])
     assert q.get_task("test-1").context.get("auto_batch_wait")
     assert not q.get_task(task.context["prev_task_id"]).context.get("auto_batch_abandoned")
+
+
+@pytest.mark.parametrize("wait", [{"expires_at": 0}, {"review_id": "review-1", "expires_at": 0},
+                                  {"review_id": "review-1", "expires_at": "later"}, []])
+def test_restart_holds_invalid_wait_and_drains_healthy_suite(setup, monkeypatch, wait):
+    from fastapi.testclient import TestClient
+    from agent_crew.protocol import TaskResult
+    from agent_crew.server import create_app
+
+    q, repo, git, heads, add, notices, calls = setup
+    add(1)
+    add(2)
+    q.patch_context("test-1", {"auto_batch_wait": wait})
+    monkeypatch.setenv(batch.ENV, "false")
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "0")
+    ran = []
+
+    def execute(task, **kwargs):
+        ran.append(task.task_id)
+        return TaskResult(task.task_id, "needs_human", "fixture", error_info={"script_test": {}})
+
+    monkeypatch.setattr("agent_crew.script_tester.execute_test_task", execute)
+    app = create_app(q._db_path, project="agent_crew", pane_map={}, watchdog_disabled=True,
+                     anomaly_disabled=True, coordinator_notify_fn=lambda msg: True)
+    with TestClient(app):
+        app.state.drain_script_tests()
+    assert not q.get_task("review-1").context.get("auto_batch_abandoned")
+    assert ran == ["test-2"]
+    held = q.get_task("test-1")
+    assert held.status == "needs_human" and held.summary == "INVALID_INTEGRATION_WAIT"
+    assert held.context["auto_batch_wait"] == wait
+
+
+def test_restart_after_disable_recovers_bound_wait_only(setup, monkeypatch):
+    from agent_crew.queue import TaskQueue
+
+    q, repo, git, heads, add, notices, calls = setup
+    owner = add(1, status="in_progress")
+    add(2)
+    with pytest.raises(batch.BatchHandoff):
+        batch.at_acquire(q, owner, str(repo))
+    wait = q.get_task("test-2").context["auto_batch_wait"]
+    original = q.get_task("test-2").context["auto_batch_producer"]
+    add(3)
+    q.patch_context("test-3", {"auto_batch_wait": dict(wait, expires_at=0),
+                              "auto_batch_producer": original})
+    monkeypatch.setenv(batch.ENV, "false")
+    restarted = TaskQueue(q._db_path)
+    assert not restarted.release_integration_wait("test-3", wait["review_id"])
+    batch.recover_waits(restarted)
+    assert restarted.get_task("test-3").status == "needs_human"
+    assert not restarted.get_task(wait["review_id"]).context.get("auto_batch_abandoned")
+    assert restarted.get_task("test-2").context["auto_batch_wait"] == wait
+    restarted.cancel(wait["review_id"])
+    batch.recover_waits(restarted)
+    for tid in ("test-1", "test-2"):
+        source = restarted.get_task(tid)
+        assert source.status == "pending"
+        assert "auto_batch_wait" not in source.context
+        assert "auto_batch_producer" not in source.context
+
+
+def test_future_wait_without_dequeue_deferral_cannot_spin_the_drain(setup, monkeypatch):
+    q, repo, git, heads, add, notices, calls = setup
+    owner = add(1, status="in_progress")
+    add(2)
+    with pytest.raises(batch.BatchHandoff):
+        batch.at_acquire(q, owner, str(repo))
+    monkeypatch.setenv(batch.ENV, "false")
+    q.patch_context("test-1", {"push_not_before": 0})
+    batch.recover_waits(q)
+    assert q.get_task("test-1").summary == "INVALID_INTEGRATION_WAIT"
+    assert q.get_task("test-2").status == "pending"
+    assert q.dequeue(agent="script", role="tester") is None

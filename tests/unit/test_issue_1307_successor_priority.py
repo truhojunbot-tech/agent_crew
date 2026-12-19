@@ -116,3 +116,39 @@ def test_missing_retry_parent_keeps_original_fallback(task_queue):
     missing = TaskRequest("missing", "implement", "work", priority=3, context={"risk_tier": 1})
     retry = _enqueue_cloud_retry_once(task_queue, missing, "timeout")
     assert task_queue.get_task(retry).priority == 4
+
+
+@pytest.mark.parametrize("stage", ["review", "test"])
+def test_automatic_successor_outranks_priority_two_waiter(task_queue, tmp_path, monkeypatch, stage):
+    from agent_crew.host_suite import host_suite_slot
+
+    q = task_queue
+    q.enqueue(TaskRequest("root", "implement", "root", priority=1))
+    parent_type = "implement" if stage == "review" else "review"
+    q.enqueue(TaskRequest("parent", parent_type, "parent", branch="agent/urgent", priority=3,
+                          context={"prev_task_id": "root", "pr_number": 1307}))
+    q.submit_result("parent", TaskResult("parent", "completed", "done", pr_number=1307,
+                                        verdict="approve" if stage == "test" else None))
+    child_id = (auto_enqueue_review(q, "parent", 1307, pr_state_fn=_open) if stage == "review"
+                else auto_enqueue_test(q, "parent", pr_state_fn=_open))
+    assert q.get_task("parent").priority == 3
+    child = q.get_task(child_id)
+    assert child.priority == 1
+
+    monkeypatch.setenv("AGENT_CREW_HOST_SUITE_LOCK", str(tmp_path / "suite.lock"))
+    monkeypatch.delenv("AGENT_CREW_HOST_SUITE_PROJECT_WEIGHT", raising=False)
+    positions = []
+
+    def observe(receipt):
+        positions.append(receipt["ticket_position"])
+        raise InterruptedError
+
+    def register_child(_):
+        with host_suite_slot(kind="script_test", task_id=child_id, priority=child.priority,
+                             on_check=observe):
+            pytest.fail("holder still owns the lock")
+
+    with host_suite_slot(kind="holder"), pytest.raises(InterruptedError):
+        with host_suite_slot(kind="script_test", task_id="older", priority=2, sleep=register_child):
+            pytest.fail("holder still owns the lock")
+    assert positions == [1]

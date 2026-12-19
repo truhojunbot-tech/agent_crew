@@ -277,3 +277,29 @@ def dispatch_and_start(db_path: str, live: LiveState, req: TaskRequest, *, role:
         return nonce
     finally:
         live.s = target
+
+
+def integration_sources(q, monkeypatch):
+    """Enter publish_review with two pinned inputs, before any real git work."""
+    from types import SimpleNamespace
+    from agent_crew import auto_batch
+
+    sources, entries = [], []
+    repo = "example/agent_crew"
+    for pr in (1, 2):
+        entry = {"pr": pr, "head_sha": str(pr) * 40}
+        entries.append(entry)
+        req = task(f"source-{pr}", task_type="test", project=q.queue_project, context={
+            "repo": repo, "pr_number": pr, "reviewed_sha": entry["head_sha"],
+            "authority_decision_ids": ["T0-1234"], "issue": pr})
+        q.enqueue(req, ingress="http.tasks")
+        sources.append(dict(entry, task_id=req.task_id, identity={
+            "authority_decision_ids": ["T0-1234"],
+            "target": {"scope_anchors": [f"commit:{entry['head_sha']}"]}}))
+    owner = q.get_task("source-1")
+    owner.context["auto_batch_sources"] = sources
+    monkeypatch.setattr(auto_batch, "source_proof", lambda queue, row: next(
+        s for s in sources if row.task_id == s["task_id"]))
+    monkeypatch.setattr(auto_batch, "_git", lambda *args: SimpleNamespace(
+        stdout=f"https://github.com/{repo}.git"))
+    return owner, entries

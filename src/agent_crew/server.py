@@ -56,7 +56,7 @@ from agent_crew.discuss_artifacts import MISSING_WARNING as DISCUSS_ARTIFACT_MIS
 from agent_crew.failure_kind import FailureKind, failure_kind, provider_failure_from_log
 from agent_crew import tokenomics_canary as _canary
 from agent_crew.github import get_repo, _repo_slug
-from agent_crew.task_context import TASK_CONTEXT_KEYS
+from agent_crew.task_context import AUTO_BATCH_CONTEXT_KEYS, TASK_CONTEXT_KEYS
 from agent_crew.notify import DeliveryOutcome, conflict_telegram_outcome
 from agent_crew.loop import _resolve_verdict, handle_test_result
 from agent_crew.pipeline import (
@@ -9024,6 +9024,9 @@ def create_app(
         unknown = sorted(set(ctx) - TASK_CONTEXT_KEYS)
         if unknown:
             raise HTTPException(status_code=422, detail=f"unknown_context_key:{unknown[0]}")
+        reserved = AUTO_BATCH_CONTEXT_KEYS.intersection(ctx)
+        if reserved:
+            raise HTTPException(status_code=422, detail=f"reserved_context_key:{min(reserved)}")
         if "suppressed_merge" in ctx:
             raise HTTPException(status_code=422, detail="reserved_context_key:suppressed_merge")
         if "memory_delivery" in ctx:

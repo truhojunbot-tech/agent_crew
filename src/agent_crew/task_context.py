@@ -6,9 +6,7 @@ Nested objects (for example cea_enqueue) have their own schema and are not
 validated as top-level task context here.
 """
 
-TASK_CONTEXT_KEYS = frozenset({
-    'suppressed_merge',
-    'constituent_prs',
+AUTO_BATCH_CONTEXT_KEYS = frozenset({
     'auto_batch_attempt',
     'auto_batch_source_tasks',
     'auto_batch_sources',
@@ -17,6 +15,12 @@ TASK_CONTEXT_KEYS = frozenset({
     'auto_batch_producer',
     'auto_batch_abandoned',
     'auto_batch_merge_evidence',
+})
+
+TASK_CONTEXT_KEYS = frozenset({
+    *AUTO_BATCH_CONTEXT_KEYS,
+    'suppressed_merge',
+    'constituent_prs',
     'cancel_reason',
     # #1216: superseding roots and corrective rounds. ``cap_inherited_from`` is
     # server-stamped at admission and refused on the HTTP boundary.
