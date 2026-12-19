@@ -3,6 +3,7 @@ import contextlib
 import contextvars
 import dataclasses
 import datetime
+import errno
 import json
 import logging
 import math
@@ -20,7 +21,7 @@ import hashlib
 import time
 import uuid
 from contextlib import asynccontextmanager
-from typing import Callable, Literal, Optional
+from typing import Callable, Literal, Optional, Sequence
 from urllib.parse import quote
 
 from fastapi import Body, FastAPI, Header, HTTPException, Query, Request, Response
@@ -2076,6 +2077,26 @@ def _dispatch_idle_timeout() -> float:
     return value if math.isfinite(value) and value > 0 else 600.0
 
 
+# Linux caps any single argv string (including its trailing NUL byte) at
+# MAX_ARG_STRLEN = PAGE_SIZE * 32 = 128 KiB (131072 bytes → 131071 payload
+# bytes max). Refuse any spawn whose argv crosses this limit with a typed
+# reason rather than letting execve raise an untyped OSError(E2BIG) (#1282).
+_MAX_ARGV_ELEMENT_BYTES = 128 * 1024 - 1
+
+
+def _oversized_argv_element(
+    cmd: Sequence[str], *, limit: Optional[int] = None,
+) -> Optional[tuple[int, int]]:
+    """Return ``(size, limit)`` when any argv element exceeds the OS limit."""
+    effective_limit = _MAX_ARGV_ELEMENT_BYTES if limit is None else int(limit)
+    oversized = 0
+    for arg in cmd:
+        size = len(os.fsencode(arg))
+        if size > effective_limit and size > oversized:
+            oversized = size
+    return (oversized, effective_limit) if oversized else None
+
+
 def _write_dispatch_prompt_file(state_dir: str, task_id: str, data: bytes) -> str:
     """Write a dispatch prompt to a 0600 file under the state dir (#1026).
 
@@ -3161,7 +3182,7 @@ _LINEAGE_REASON_CODES = frozenset({
     "wip_restore_conflict", "missing_role_protocol", "no_worktree",
     "pane_target_unresolvable", "pane_not_owned", "dispatch_exception",
     "dispatcher_exception", "script_test_exception", "transient_max_retries",
-    "stdin_closed_before_write",
+    "stdin_closed_before_write", "prompt_too_large_for_argv",
     "provider_capacity_requeue_failed", "codex_quota_park_failed",
     "provider_error", "provider_test_not_run", "no_result_submitted",
     "cloud_submit_timeout", "cloud_launch_interactive_prompt",
@@ -5405,6 +5426,9 @@ def create_app(
                 if details and details.get("launch_state") == "launched_unattributed":
                     _term = details.get("termination_status") or "unknown"
                     summary = f"launched-unattributed: {reason} ({_term})"
+                elif (reason == "prompt_too_large_for_argv" and details
+                      and "size" in details and "limit" in details):
+                    summary = f"{reason} (size={details['size']}, limit={details['limit']})"
                 if details and "last_output_age_s" in details:
                     summary += f" (last output {details['last_output_age_s']:.1f}s ago)"
                 terminal_result = TaskResult(
@@ -6724,7 +6748,7 @@ def create_app(
                 logger.exception("dispatcher: predecessor delivery capture failed for %s", task.task_id)
         from agent_crew.memory_delivery import pending as _delivery_pending
         _delivery_observation = _delivery_pending(
-            _dispatch_nonce, "argv" if is_gemini_family(agent) else "stdin_file",
+            _dispatch_nonce, "stdin_file",
             message.encode(), _delivery_identities, _causal_predecessors)
         await _retry_locked_dispatch_write(
             q().patch_context, task.task_id, {"memory_delivery": _delivery_observation})
@@ -6773,9 +6797,12 @@ def create_app(
             # (_known_model resolved earlier,
             # before dispatch, so the attribution record and this cmd can't
             # drift apart — #202.)
-            cmd = ["agy", "-p", message]
-            cmd += ["--dangerously-skip-permissions", "--model", _known_model,
-                    "--output-format", "stream-json"]
+            # #1282: deliver the prompt via the #1026 private stdin file instead
+            # of `-p <message>`. Linux caps one argv element at 128 KiB
+            # (MAX_ARG_STRLEN), and `agy` in text input mode (the default) reads
+            # the prompt from stdin when `-p` is omitted.
+            cmd = ["agy", "--dangerously-skip-permissions", "--model", _known_model,
+                   "--output-format", "stream-json"]
         else:  # codex — resume last session for context continuity; falls back to fresh if none exists
             # #260: policy-aware for the same reason as claude above. Codex has
             # no per-worktree store to size — `~/.codex/sessions` is partitioned
@@ -6886,6 +6913,28 @@ def create_app(
         _task_log_tail = ""
         _prompt_path = None
         try:
+            _oversized = _oversized_argv_element(cmd)
+            if _oversized is not None:
+                _argv_size, _argv_limit = _oversized
+                logger.error(
+                    "dispatcher: refusing spawn for %s task=%s — "
+                    "prompt_too_large_for_argv (size=%d, limit=%d)",
+                    agent, task.task_id, _argv_size, _argv_limit,
+                )
+                _fail_if_active(
+                    task.task_id, "prompt_too_large_for_argv",
+                    status="failed",
+                    details={
+                        "size": _argv_size,
+                        "limit": _argv_limit,
+                        "provider": agent,
+                        "launch_state": "not_launched",
+                        "provider_launched": False,
+                        "not_run": True,
+                    },
+                    kind=FailureKind.CONFIG_ERROR.value,
+                )
+                return
             import datetime as _dt
             with open(log_path, "a") as log_f:
                 log_f.write(
@@ -6918,21 +6967,44 @@ def create_app(
                 #   handle is closed and every dispatch dies with
                 #   "I/O operation on closed file" (review of 720ac76). The
                 #   child keeps its own dup, so closing ours on exit is safe.
-                # #1026: the prompt reaches stdin from a private file opened
-                #   before the spawn. A pipe written after the spawn depended
-                #   on the loop running within `claude -p`'s 3 s stdin wait.
-                if not is_gemini_family(agent):
-                    _prompt_path = _write_dispatch_prompt_file(
-                        os.path.dirname(db_path), task.task_id, message.encode())
+                # #1026 / #1282: the prompt reaches stdin from a private file
+                #   opened before the spawn for every CLI provider (claude,
+                #   codex, and gemini/agy). A pipe written after the spawn
+                #   depended on the loop running within the CLI's stdin wait.
+                _prompt_path = _write_dispatch_prompt_file(
+                    os.path.dirname(db_path), task.task_id, message.encode())
                 try:
-                    with (open(_prompt_path, "rb") if _prompt_path
-                          else contextlib.nullcontext()) as _prompt_f:
+                    with open(_prompt_path, "rb") as _prompt_f:
                         proc = await asyncio.create_subprocess_exec(
                             *cmd, stdin=_prompt_f,
                             stdout=log_f, stderr=log_f, cwd=wt, env=_dispatch_env,
                             start_new_session=True,
                         )
                 except OSError as exc:
+                    if exc.errno == errno.E2BIG:
+                        _max_arg = max((len(os.fsencode(arg)) for arg in cmd), default=0)
+                        _total_argv = sum(len(os.fsencode(arg)) + 1 for arg in cmd)
+                        _argv_size = (_max_arg if _max_arg > _MAX_ARGV_ELEMENT_BYTES
+                                      else _total_argv)
+                        logger.error(
+                            "dispatcher: E2BIG on spawn for %s task=%s — "
+                            "prompt_too_large_for_argv (size=%d, limit=%d)",
+                            agent, task.task_id, _argv_size, _MAX_ARGV_ELEMENT_BYTES,
+                        )
+                        _fail_if_active(
+                            task.task_id, "prompt_too_large_for_argv",
+                            status="failed",
+                            details={
+                                "size": _argv_size,
+                                "limit": _MAX_ARGV_ELEMENT_BYTES,
+                                "provider": agent,
+                                "launch_state": "not_launched",
+                                "provider_launched": False,
+                                "not_run": True,
+                            },
+                            kind=FailureKind.CONFIG_ERROR.value,
+                        )
+                        return
                     if task.task_type != "test":
                         raise
                     _fail_if_active(task.task_id, "config_error", status="needs_human",
@@ -8271,6 +8343,14 @@ def create_app(
                         task_id, result.commit,
                     )
                     return False
+            _refusal_reason = (
+                (result.error_info.get("reason") if isinstance(result.error_info, dict) else None)
+                or (original_task.error_info.get("reason")
+                    if isinstance(original_task.error_info, dict) else None)
+            )
+            if _refusal_reason == "prompt_too_large_for_argv":
+                logger.info("_auto_retry_failed_task: skipping %s (%s)", task_id, _refusal_reason)
+                return False
             kind = failure_kind(result.error_info) or failure_kind(original_task.error_info)
             if (task_type == "implement" and kind not in {
                     FailureKind.TRANSIENT.value, FailureKind.TIMEOUT.value,
@@ -9006,6 +9086,11 @@ def create_app(
             # superseded lineage; a client cannot declare its own.
             raise HTTPException(status_code=422,
                                 detail="reserved_context_key:cap_inherited_from")
+        if "admission_head_sha" in ctx:
+            # #1253: admission records the live PR head at enqueue; a client
+            # cannot declare or spoof its own.
+            raise HTTPException(status_code=422,
+                                detail="reserved_context_key:admission_head_sha")
         if "model_escalation" in ctx:
             # #1216: a per-task model is valid only as an RCA's corrective
             # strategy. Refused here for every task type; the lineage gate
