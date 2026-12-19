@@ -605,7 +605,7 @@ PROVIDER_CAPACITY = "provider_capacity"
 #: #896 deferral reason for a worktree prep that hit a transient git failure.
 #: Like provider capacity, its ``push_not_before`` binds every claimant.
 PREP_TRANSIENT = "prep_transient"
-_CLAIMANT_DEFERRALS = ("codex_capacity", PREP_TRANSIENT)
+_CLAIMANT_DEFERRALS = ("codex_capacity", PREP_TRANSIENT, "integration_review")
 
 
 def _unknown_risk_declaration() -> dict:
@@ -3671,6 +3671,12 @@ class TaskQueue:
             if self._stop_active_in_txn(conn, point=_cea_validator.ValidationPoint.ENQUEUE):
                 conn.execute("ROLLBACK")
                 raise PausedError(f"enqueue blocked by runtime STOP (task_id={task.task_id})")
+            if task.task_type == "test" and context.get("auto_batch_sources"):
+                parent = conn.execute("SELECT context FROM tasks WHERE task_id=?",
+                                      (context.get("prev_task_id"),)).fetchone()
+                if parent and json.loads(parent["context"] or "{}").get("auto_batch_abandoned"):
+                    from agent_crew.union_tests import InvalidConstituentsError
+                    raise InvalidConstituentsError("union handoff abandoned; original tests resumed")
             fresh = snapshot is not None and snapshot.unchanged(conn)
             if task.task_type == "implement":
                 from agent_crew.lineage_human_gate import (
@@ -6521,7 +6527,7 @@ class TaskQueue:
                           + repr(_now))
         else:
             _defer_sql = (" AND NOT (COALESCE(json_extract(context, '$.push_refusal_reason'), '')"
-                          " IN ('codex_capacity', '" + PREP_TRANSIENT + "')"
+                          " IN ('codex_capacity', 'integration_review', '" + PREP_TRANSIENT + "')"
                           " AND COALESCE(json_extract(context,"
                           " '$.push_not_before'), 0) > " + repr(_now) + ")")
         # #311/#314 STOP 전파: 런타임 STOP 활성이면 어떤 task도 claim/start하지 않는다.
@@ -8804,6 +8810,70 @@ class TaskQueue:
             raise
         finally:
             conn.close()
+
+    def defer_integration_wait(self, task_id: str, wait: dict, *, expected_status: str,
+                               expected_head_sha: str) -> bool:
+        """CAS deferral only; source tests remain recoverable until real replacement."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT status, context FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            if not row or row["status"] != expected_status:
+                return False
+            ctx = json.loads(row["context"] or "{}")
+            if (ctx.get("expected_head_sha") or ctx.get("reviewed_sha")) != expected_head_sha:
+                return False
+            ctx.update(auto_batch_wait=wait, push_refusal_reason="integration_review",
+                       push_not_before=wait["expires_at"])
+            conn.execute("UPDATE tasks SET context=? WHERE task_id=?", (json.dumps(ctx), task_id))
+            self._append_exec_event_on(conn, task_id, "integration_review_wait", time.time(), **wait)
+            conn.commit()
+            return True
+
+    def release_integration_wait(self, task_id: str, review_id: str, *,
+                                 replacement_unusable: bool = False) -> bool:
+        """Return a waiting source to its normal test path.
+
+        ``replacement_unusable`` is passed only after #1148 supersession of the
+        live replacement cancelled nothing for this source: a row by that name
+        is not coverage, so its status must not keep the source waiting. The
+        union review is then left alone, since it may still cover others.
+
+        The release disposition is source-specific and complete: the
+        ``auto_batch_producer`` marker goes with the wait, so the next claim
+        of this source cannot rejoin the review it was just released from
+        (#1229 r3). The producer, its review and any running union test are
+        untouched; they may still cover other sources.
+        """
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT context FROM tasks WHERE task_id=? AND status='pending'", (task_id,)).fetchone()
+            if not row:
+                return False
+            ctx = json.loads(row["context"] or "{}")
+            if ctx.get("auto_batch_wait", {}).get("review_id") != review_id:
+                return False
+            replacement = conn.execute("SELECT status FROM tasks WHERE task_id=?",
+                                       (f"test-{review_id}",)).fetchone()
+            if (not replacement_unusable and replacement
+                    and replacement["status"] in ("pending", "in_progress")):
+                return False
+            review = conn.execute("SELECT context FROM tasks WHERE task_id=?", (review_id,)).fetchone()
+            if review and not replacement_unusable:
+                review_context = json.loads(review["context"] or "{}")
+                review_context["auto_batch_abandoned"] = True
+                conn.execute("UPDATE tasks SET context=? WHERE task_id=?",
+                             (json.dumps(review_context), review_id))
+            ctx.pop("auto_batch_wait", None)
+            producer = ctx.pop("auto_batch_producer", None)
+            if ctx.get("push_refusal_reason") == "integration_review":
+                ctx.pop("push_refusal_reason", None)
+                ctx.pop("push_not_before", None)
+            conn.execute("UPDATE tasks SET context=? WHERE task_id=?", (json.dumps(ctx), task_id))
+            self._append_exec_event_on(conn, task_id, "integration_review_released", time.time(),
+                                       review_id=review_id, producer=producer,
+                                       replacement_unusable=replacement_unusable)
+            conn.commit()
+            return True
 
     def defer_prep_retry(self, task_id: str, *, delay_s: float, prep_error: str) -> bool:
         """Requeue a task whose worktree prep failed transiently, once (#896).
