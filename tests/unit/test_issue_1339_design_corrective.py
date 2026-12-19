@@ -5,7 +5,11 @@ from dataclasses import replace
 import pytest
 
 from agent_crew import claude_cloud
-from agent_crew.lineage_human_gate import LineageHumanGateError
+from agent_crew.lineage_human_gate import (
+    LineageHumanGateError,
+    _design_producer,
+    design_route_binding,
+)
 from agent_crew.pipeline import _carry_lineage_intent, successor_context
 from agent_crew.protocol import TaskResult
 from agent_crew.queue import (
@@ -105,6 +109,26 @@ def test_cancel_before_dispatch_restores_corrective(design_queue):
     q.enqueue(correction())
     assert q.cancel_with_binding('corr')[0]
     assert q.enqueue(correction('replacement')) == 'replacement'
+
+
+def test_missing_history_holds_corrective_binding(design_queue):
+    q = design_queue
+    q.enqueue(correction())
+    with q._connect() as conn:
+        conn.execute("DROP TABLE task_exec_events")
+        with pytest.raises(LineageHumanGateError, match='corrective_round:binding_unreadable') as exc:
+            design_route_binding(conn, 'corr')
+        assert exc.value.blocking_task_id == 'corr'
+        assert _design_producer(conn, 'third') is None
+    assert q.dequeue(agent='claude', role='implementer') is None
+    assert q.get_task('corr').status == 'pending'
+
+
+def test_missing_history_allows_unmarked_claim(q):
+    q.enqueue(task('ordinary'))
+    with q._connect() as conn:
+        conn.execute("DROP TABLE task_exec_events")
+    assert q.dequeue(agent='codex', role='implementer').task_id == 'ordinary'
 
 
 @pytest.mark.parametrize('field,value,reason', [

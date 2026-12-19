@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 import re
+import sqlite3
 import time
 
 from agent_crew.protocol import RESULT_COMMIT_CONTEXT_KEY, normalize_pr_number
@@ -1228,6 +1229,24 @@ def admit_superseding_root(conn, *, project, description, task_context, task_id,
     return {"cap_inherited_from": history}
 
 
+def _design_history(conn, task_id, sql):
+    """G12: consult the stored grant marker only when history is unreadable."""
+    try:
+        return conn.execute(sql, (task_id,)).fetchall()
+    except sqlite3.Error as exc:
+        # A recorder outage must not block ordinary work. A corrective task
+        # still needs its recorded binding, even if the proposed route changed.
+        try:
+            row = conn.execute(
+                "SELECT json_extract(context, '$.technical_extra_round.grant_kind') "
+                "FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+        except sqlite3.Error as marker_error:
+            raise LineageHumanGateError(task_id, "corrective_round:binding_unreadable") from marker_error
+        if row and row[0] == "corrective_round":
+            raise LineageHumanGateError(task_id, "corrective_round:binding_unreadable") from exc
+        return []
+
+
 def _design_producer(conn, design_id):
     """Resolve the completed attempt, never a requested or default provider.
 
@@ -1243,10 +1262,11 @@ def _design_producer(conn, design_id):
         return None
     attempts = 0
     dispatch = result = dispatched_at = None
-    for event in conn.execute(
+    for event in _design_history(
+            conn, design_id,
             "SELECT event, at, fields FROM task_exec_events WHERE task_id=? "
             "AND event IN ('claimed','dispatched','result','requeued','dispatcher_failed',"
-            "'dispatch_unspawned') ORDER BY event_id", (design_id,)):
+            "'dispatch_unspawned') ORDER BY event_id"):
         if result is not None:
             return None
         fields = _parse_context(event["fields"])
@@ -1304,11 +1324,12 @@ def _design_route_refusal(context, rca, agent):
 
 def design_route_binding(conn, task_id):
     """Indexed child-to-grant link. Mutable task context cannot erase the RCA."""
-    rows = conn.execute(
+    rows = _design_history(
+        conn, task_id,
         "SELECT a.event_id, a.fields FROM task_exec_events b LEFT JOIN task_exec_events a "
         "ON a.event_id=json_extract(b.fields,'$.admission_event_id') "
         "AND a.event='lineage_extra_round_admitted' "
-        "WHERE b.task_id=? AND b.event='design_corrective_binding'", (task_id,)).fetchall()
+        "WHERE b.task_id=? AND b.event='design_corrective_binding'")
     if not rows:
         return None
     if len(rows) != 1 or not rows[0]["fields"]:
