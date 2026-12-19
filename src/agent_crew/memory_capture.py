@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 
 
 CANONICAL_PROJECTS = frozenset({
-    "alfred", "agent_crew", "quota-ops", "quota-core", "alpha_engine", "halla",
+    "alfred", "athena", "agent_crew", "quota-ops", "quota-core", "alpha_engine", "halla",
     "btc-quant-engine",
     "agent_council", "apify-forge", "claude_autonomous_trader", "ht-8004",
 })
@@ -223,6 +223,8 @@ def capture_task_outcome_record(storage: SQLiteMemoryStorage, db_path: str,
                 "completed", "failed", "needs_human", "timed_out"}:
             return None
         context = _task_context(row["context"])
+        project = canonical_project(row["project"] or Path(db_path).parent.name,
+                                    repo=str(context.get("repo") or ""))
         lineage = [row]
         seen = {task_id}
         parent = context.get("prev_task_id")
@@ -232,12 +234,19 @@ def capture_task_outcome_record(storage: SQLiteMemoryStorage, db_path: str,
                 "SELECT task_id,task_type,description,context,status,project,summary,"
                 "verdict,findings,pr_number FROM tasks WHERE task_id=?", (parent,),
             ).fetchone()
-            if previous is None or canonical_project(
-                    previous["project"] or Path(db_path).parent.name) != canonical_project(
-                    row["project"] or Path(db_path).parent.name):
+            if previous is None:
+                break
+            prior = _task_context(previous["context"])
+            try:
+                previous_project = canonical_project(
+                    previous["project"] or Path(db_path).parent.name,
+                    repo=str(prior.get("repo") or ""))
+            except ValueError:
+                break  # Never infer an ambiguous ancestor from the child's repository.
+            if previous_project != project:
                 break
             lineage.append(previous)
-            parent = _task_context(previous["context"]).get("prev_task_id")
+            parent = prior.get("prev_task_id")
         root = lineage[-1]
         root_context = _task_context(root["context"])
         issue = _optional_issue(context.get("issue") or root_context.get("issue")
@@ -260,8 +269,6 @@ def capture_task_outcome_record(storage: SQLiteMemoryStorage, db_path: str,
                 pass  # Older crew databases have no merge receipts.
         if row["task_type"] != "review" and merge_state != "merged":
             return None
-    project = canonical_project(row["project"] or Path(db_path).parent.name,
-                                repo=str(context.get("repo") or ""))
     try:
         findings = json.loads(row["findings"] or "[]")
     except (TypeError, ValueError):
@@ -278,6 +285,8 @@ def capture_task_outcome_record(storage: SQLiteMemoryStorage, db_path: str,
                        ([f"{project} PR #{pr_number}"] if pr_number else []),
         "source_ref": f"crew-task:{project}:{task_id}",
     }
+    excerpt = " ".join([*value["source_refs"], value["verdict"], value["summary"]])
+    value["text"] = _pointer_text(" ".join(excerpt.split()) or value["source_ref"], 512)
     record = MemoryRecord("episodic", f"task_outcome:{project}:{task_id}", value,
                           MemoryScope(project=project))
     if write:
@@ -303,19 +312,16 @@ def backfill_task_outcomes(storage: SQLiteMemoryStorage,
             batches: dict[str, list[MemoryRecord]] = {}
             for task_id in task_ids:
                 try:
-                    source_project = db.execute(
-                        "SELECT project FROM tasks WHERE task_id=?", (task_id,),
-                    ).fetchone()[0]
-                    project = canonical_project(source_project or Path(db_path).parent.name)
-                    key = f"task_outcome:{project}:{task_id}"
-                    heads = storage._family_rows(memory, key, layer="episodic", project=project)
-                    before = (heads[0][2],) if heads else None
                     record = capture_task_outcome_record(storage, db_path, task_id,
                                                          write=False, source_db=db)
                 except ValueError as exc:
                     logger.warning("task outcome backfill skipped %s: %s", task_id, exc)
                     continue
-                if record is not None and (before is None or json.loads(before[0]) != record.value):
+                if record is None:
+                    continue
+                heads = storage._family_rows(memory, record.key, layer="episodic",
+                                             project=record.scope.project)
+                if not heads or json.loads(heads[0][2]) != record.value:
                     changed += 1
                     batch = batches.setdefault(record.scope.project, [])
                     batch.append(record)
