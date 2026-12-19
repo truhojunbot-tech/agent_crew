@@ -12,6 +12,7 @@ so a mocked `subprocess.run` cannot show it.
 import asyncio
 import json
 import os
+import shlex
 import subprocess
 
 import pytest
@@ -152,7 +153,8 @@ def test_pre_dispatch_refuses_failed_stash_in_real_worktree(tmp_path):
 # ── the real post-task reset path ─────────────────────────────────────
 
 
-def _dispatch(tmp_path, monkeypatch, unused_tcp_port, *, outcome, stash_failure=False):
+def _dispatch(tmp_path, monkeypatch, unused_tcp_port, *, outcome, stash_failure=False,
+              before_bind=None, after_bind=None):
     """Drive `_dispatch_task` end to end; the fake worker dirties the worktree
     while it "runs", exactly like codex editing files before exiting."""
     from fastapi.testclient import TestClient
@@ -174,6 +176,9 @@ def _dispatch(tmp_path, monkeypatch, unused_tcp_port, *, outcome, stash_failure=
         if outcome == "completed":
             TaskQueue(db).submit_result("t-1", TaskResult(
                 task_id="t-1", status="completed", summary="done"))
+        prompt = kwargs["stdin"].read().decode() if before_bind or after_bind else ""
+        if before_bind:
+            before_bind(q, client, prompt)
 
         class _P:
             returncode = 1 if outcome == "exit_1" else 0
@@ -183,6 +188,8 @@ def _dispatch(tmp_path, monkeypatch, unused_tcp_port, *, outcome, stash_failure=
                 return (b"", b"")
 
             async def wait(self):
+                if after_bind:
+                    after_bind(q, client, prompt)
                 return self.returncode
 
             def kill(self):
@@ -201,7 +208,7 @@ def _dispatch(tmp_path, monkeypatch, unused_tcp_port, *, outcome, stash_failure=
 
     app = create_app(db_path=db, pane_map={}, port=unused_tcp_port, state_path=str(state),
                      project="p", watchdog_disabled=True, anomaly_disabled=True)
-    with TestClient(app):
+    with TestClient(app) as client:
         q = TaskQueue(db)
         q.enqueue(TaskRequest(task_id="t-1", task_type="implement",
                               description="do it", branch="main"))
@@ -241,6 +248,71 @@ def test_successful_task_is_reset_as_before_without_a_stash(tmp_path, monkeypatc
     assert _stashes(wt) == []
     assert _is_clean(wt)
     assert not (wt / "test_shadow.py").exists()
+
+
+@pytest.mark.parametrize("when,outcome", [
+    ("before_bind", "exit_0"), ("after_bind", "exit_0"), ("after_bind", "exit_1"),
+])
+@pytest.mark.parametrize("reclaimed", [False, True])
+def test_worker_result_and_cleanup_follow_the_same_dispatch(
+    tmp_path, monkeypatch, unused_tcp_port, when, outcome, reclaimed,
+):
+    """Keep the old local slot even on reclaim, as with another dispatcher."""
+    from agent_crew import server as sv
+
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    monkeypatch.setattr(sv, "artifact_gate_applies", lambda *a: False)
+    monkeypatch.setattr(sv._contract_emit, "schedule_emit", lambda *a: None)
+    responses = []
+    rewrites = []
+
+    def post_result(queue, client, prompt):
+        # Use the actual result command handed to this worker.
+        command = shlex.split(next(line for line in prompt.splitlines()
+                                   if line.startswith("curl ") and "/t-1/result " in line))
+        headers = dict(command[i + 1].split(": ", 1)
+                       for i, arg in enumerate(command) if arg == "-H")
+        body = json.loads(command[command.index("-d") + 1])
+        body.update(summary="done", branch="main", commit="a" * 40)
+
+        def reclaim():
+            queue.requeue("t-1")
+            assert queue.dequeue(role="implementer", claim_source="dispatcher").task_id == "t-1"
+
+        if reclaimed and when == "after_bind":
+            # Race the endpoint's initial status read. The transactional
+            # check must still refuse the POST, even before redispatch.
+            submit = TaskQueue.submit_result
+
+            def race(self, task_id, result, **kwargs):
+                if result.status == "completed":
+                    reclaim()
+                return submit(self, task_id, result, **kwargs)
+
+            monkeypatch.setattr(TaskQueue, "submit_result", race)
+        elif reclaimed:
+            reclaim()
+        (tmp_path / "port").write_text(str(unused_tcp_port))
+        monkeypatch.setattr(sv.instructions, "write", lambda *a, **kw: rewrites.append(a))
+        responses.append(client.post("/tasks/t-1/result", headers=headers, json=body))
+
+    wt, row = _dispatch(tmp_path, monkeypatch, unused_tcp_port, outcome=outcome,
+                        **{when: post_result})
+    response, = responses
+    assert _stashes(wt) == []
+    if reclaimed:
+        assert response.status_code == 409, response.text
+        assert "earlier claim" in response.json()["detail"]
+        assert row.status == "in_progress"
+        assert TaskQueue(str(tmp_path / "t.db")).outbox_get("t-1") is None
+        assert (wt / "test_shadow.py").exists()
+        assert (wt / "app.py").read_text() == "x = 2  # shadow_enabled\n"
+        assert not rewrites
+    else:
+        assert response.status_code == 200, response.text
+        assert row.status == "completed"
+        assert _is_clean(wt)
+        assert rewrites
 
 
 # ── the startup orphan re-queue path ──────────────────────────────────

@@ -185,8 +185,21 @@ class AdmissionRefused(Exception):
         super().__init__(f"{gate.point.value} refused: {gate.reason}")
 
 
+_DispatchResult = Optional[str | tuple[Optional[str], int] | tuple[Optional[str], int, int]]
+
+
 class DispatchChanged(RuntimeError):
     """A dispatcher write lost ownership of the attempt it observed."""
+
+
+def _dispatch_matches(row: sqlite3.Row, expected_dispatch: Optional[tuple[Optional[int], str]],
+                      expected_claim_generation: Optional[int]) -> bool:
+    """Compare the same dispatch identity for terminal writes and teardown."""
+    if (expected_claim_generation is not None
+            and (row["claim_generation"] or 0) != expected_claim_generation):
+        return False
+    return expected_dispatch is None or expected_dispatch == (
+        row["dispatch_attempt"], row["dispatch_target"] or "")
 
 
 class LateResultRejected(RuntimeError):
@@ -6880,13 +6893,7 @@ class TaskQueue:
                 raise RuntimeError(
                     f"task {task_id!r} status is {row['status']!r}, expected {expected_status!r}"
                 )
-            if (expected_claim_generation is not None
-                    and (row["claim_generation"] or 0) != expected_claim_generation):
-                conn.rollback()
-                raise DispatchChanged(task_id)
-            if expected_dispatch is not None and expected_dispatch != (
-                row["dispatch_attempt"], row["dispatch_target"] or ""
-            ):
+            if not _dispatch_matches(row, expected_dispatch, expected_claim_generation):
                 conn.rollback()
                 raise DispatchChanged(task_id)
             task_type = row["task_type"]
@@ -8378,7 +8385,8 @@ class TaskQueue:
                         raise_on_error: bool = False,
                         context_patch: Optional[dict] = None,
                         return_attempt: bool = False,
-                        ) -> Optional[str | tuple[Optional[str], int]]:
+                        return_identity: bool = False,
+                        ) -> _DispatchResult:
         """Record that a claimed task was handed to a worker — the P2 DISPATCH point.
 
         ``channel`` uses D6's vocabulary: ``tmux_pane``, ``claude_p``,
@@ -8399,7 +8407,8 @@ class TaskQueue:
 
         With return_attempt=True, a committed dispatch returns (nonce,
         attempt) even if no nonce was minted. A skipped dispatch returns None.
-        This lets a delayed spawn bind without re-reading a newer attempt.
+        return_identity=True also includes the claim generation, so a delayed
+        spawn never reads a newer claim to construct its result command.
 
         ⛔The nonce is minted only *after* the gate answers PROCEED. Minting
           first would leave a live nonce behind for a dispatch that was refused,
@@ -8409,7 +8418,7 @@ class TaskQueue:
         at = time.time() if ts is None else ts
         expires = at + lease_seconds if lease_seconds is not None else None
 
-        def _dispatch_once() -> Optional[str | tuple[Optional[str], int]]:
+        def _dispatch_once() -> _DispatchResult:
             nonce: Optional[str] = None
             conn = self._connect()
             try:
@@ -8418,7 +8427,7 @@ class TaskQueue:
                 # context and dispatched event that authorize provider handoff.
                 conn.execute("BEGIN IMMEDIATE")
                 dispatch_row = conn.execute(
-                    "SELECT status FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+                    "SELECT status, claim_generation FROM tasks WHERE task_id=?", (task_id,)).fetchone()
                 if dispatch_row is None or dispatch_row["status"] in TERMINAL_TASK_STATUSES:
                     conn.rollback()
                     return None
@@ -8514,6 +8523,8 @@ class TaskQueue:
                     conn.rollback()
                     return None
                 conn.commit()
+                if return_identity:
+                    return nonce, attempt, dispatch_row["claim_generation"] or 0
                 return (nonce, attempt) if return_attempt else nonce
             except Exception:
                 # An uncertain rollback must propagate to strict callers too;
@@ -10463,14 +10474,23 @@ class TaskQueue:
         finally:
             conn.close()
 
-    def get_task_status(self, task_id: str) -> Optional[str]:
-        """Return the current DB status of a task, or None if not found (#159)."""
+    def get_task_status(self, task_id: str, *,
+                        expected_dispatch: Optional[tuple[int, str]] = None,
+                        expected_claim_generation: Optional[int] = None) -> Optional[str]:
+        """Return status, or None for a missing task or superseded dispatch.
+
+        A result clears lease_owner but keeps the attempt and target. Check
+        them with the generation in one snapshot before worktree cleanup.
+        """
         conn = self._connect()
         try:
             row = conn.execute(
-                "SELECT status FROM tasks WHERE task_id = ?", (task_id,)
+                "SELECT status, dispatch_attempt, dispatch_target, claim_generation "
+                "FROM tasks WHERE task_id = ?", (task_id,)
             ).fetchone()
-            return row["status"] if row else None
+            if row is None or not _dispatch_matches(row, expected_dispatch, expected_claim_generation):
+                return None
+            return row["status"]
         finally:
             conn.close()
 
