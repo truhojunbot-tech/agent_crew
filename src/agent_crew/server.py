@@ -93,7 +93,7 @@ from agent_crew.protocol import (
 from agent_crew.queue import (AdmissionRefused, CompletedReviewRejected, DuplicateReviewError,
                               DuplicateReviewResult, InvalidReviewResult, InvalidRiskTierError,
                               PausedError, ResultBeforeCommit,
-                              DispatchChanged, LateResultRejected,
+                              DispatchChanged, DispatchFinished, LateResultRejected,
                               ParkedResultRejected, TERMINAL_TASK_STATUSES,
                               TaskAlreadyExistsError,
                               is_sqlite_locked_error,
@@ -7614,8 +7614,11 @@ def create_app(
                 from agent_crew.memory_delivery import prove_delivery
                 _delivery_proof = prove_delivery(
                     _delivery_observation, proc.pid, prompt_path=_prompt_path)
-                await _retry_locked_dispatch_write(
-                    dq.patch_context, task.task_id, {"memory_delivery": _delivery_proof})
+                # A result can commit after PID binding but before this write.
+                # Skip only that late proof and still observe the child's exit.
+                with contextlib.suppress(DispatchFinished):
+                    await _retry_locked_dispatch_write(
+                        dq.patch_context, task.task_id, {"memory_delivery": _delivery_proof})
             except Exception:
                 # Ownership precedes all fallible post-spawn persistence.
                 # Reuse cancellation's group termination, escalation and reap

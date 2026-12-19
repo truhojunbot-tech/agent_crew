@@ -4,9 +4,10 @@ import ast
 import inspect
 from pathlib import Path
 
+import pytest
+
 from agent_crew import server
 from agent_crew.queue import TaskQueue
-
 
 # Follow local helpers, including functions passed to thread and retry wrappers.
 # These boundaries run after a successful decision, or in a separate scheduler.
@@ -29,11 +30,63 @@ _TRANSACTIONS = {
 }
 
 
+def _queue_parameters(fn):
+    positional = fn.args.posonlyargs + fn.args.args
+    return {arg.arg: i if i < len(positional) else None
+            for i, arg in enumerate(positional + fn.args.kwonlyargs)
+            if arg.annotation and ast.unparse(arg.annotation) in {"TaskQueue", "Optional[TaskQueue]"}}
+
+
+def _bound_receivers(nodes, parameters):
+    # A parameter is trusted only because we check every dispatch caller below.
+    # Locals must originate at the claim. Reject even one unverified rebinding.
+    bound = set(parameters)
+    assignments = {target: node.value for node in nodes if isinstance(node, ast.Assign)
+                   for target in node.targets if isinstance(target, ast.Name)}
+    unsafe = set()
+    for node in nodes:
+        if not isinstance(node, ast.Name) or not isinstance(node.ctx, ast.Store):
+            continue
+        value = assignments.get(node)
+        if value and ast.unparse(value) == "q().for_dispatch(task)":
+            bound.add(node.id)
+        elif not (isinstance(value, ast.Call) and ast.unparse(value.func) == f"{node.id}.advance_dispatch"
+                  and value.args and ast.unparse(value.args[0]) == "task"):
+            unsafe.add(node.id)
+    return (bound - unsafe) | {"q().for_dispatch(task)", "_claim_queue(task)"}
+
+
+def _passes_bound_queue(ref, call, parameters, bound):
+    if not isinstance(call, ast.Call):
+        return False
+    args = call.args
+    if ref is not call.func:
+        # A callback passed through a thread or retry wrapper.
+        if not args or args[0] is not ref or ast.unparse(call.func) not in {
+            "asyncio.to_thread", "_retry_locked_dispatch_write", "retry_on_sqlite_lock",
+        }:
+            return False
+        args = args[1:]
+    keywords = {k.arg: k.value for k in call.keywords}
+    for param, index in parameters.items():
+        value = args[index] if index is not None and index < len(args) else keywords.get(param)
+        if value is None or ast.unparse(value) not in bound:
+            return False
+    return True
+
+
 def _unfenced(source):
     tree = ast.parse(source)
     functions = {n.name: n for n in ast.walk(tree)
                  if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
-    pending = {"_dispatch_task", "_recover_dispatch_exception", "_pool_gate_dispatch"}
+    # Only the worker loops own dequeued tasks. Exclude unrelated periodic
+    # maintenance and scan both the normal and discussion deferrals.
+    loop = functions["_dispatcher_loop"]
+    loop.body = [n for n in ast.walk(loop) if isinstance(n, ast.For)
+                 and ast.unparse(n.iter) in {"_workers", "_discuss_workers"}]
+    assert len(loop.body) == 2
+    parameters = {name: _queue_parameters(fn) for name, fn in functions.items()}
+    pending = {"_dispatcher_loop", "_dispatch_task", "_recover_dispatch_exception", "_pool_gate_dispatch"}
     seen = set()
     errors = []
     while pending:
@@ -41,16 +94,23 @@ def _unfenced(source):
         if name in seen or name in _BOUNDARIES:
             continue
         seen.add(name)
-        for node in ast.walk(functions[name]):
+        nodes = list(ast.walk(functions[name]))
+        parents = {child: n for n in nodes for child in ast.iter_child_nodes(n)}
+        bound = _bound_receivers(nodes, parameters[name])
+        for node in nodes:
             if isinstance(node, ast.Name) and node.id in functions:
                 pending.add(node.id)
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-                if (node.func.id in {"_fail_if_active", "submit_result"}
-                        or (node.func.id == "retry_on_sqlite_lock" and node.args
-                            and ast.unparse(node.args[0]) == "q().submit_result")):
-                    keys = {k.arg for k in node.keywords}
-                    if not {"expected_dispatch", "expected_claim_generation"} <= keys:
-                        errors.append((name, node.lineno, node.func.id))
+                params = parameters[node.id]
+                if (params and node.id not in _BOUNDARIES
+                        and not _passes_bound_queue(node, parents[node], params, bound)):
+                    errors.append((name, node.lineno, node.id))
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                    and (node.func.id in {"_fail_if_active", "submit_result"}
+                         or (node.func.id == "retry_on_sqlite_lock" and node.args
+                             and ast.unparse(node.args[0]) == "q().submit_result"))):
+                keys = {k.arg for k in node.keywords}
+                if not {"expected_dispatch", "expected_claim_generation"} <= keys:
+                    errors.append((name, node.lineno, node.func.id))
             if not isinstance(node, ast.Attribute):
                 continue
             method = node.attr
@@ -63,7 +123,11 @@ def _unfenced(source):
                 continue
             if name == "_fail_if_active" and method == "submit_result":
                 continue  # explicit expected_dispatch and generation checked below
-            if receiver not in {"dq", "_claim_queue(task)", "queue", "queue or q()"}:
+            if name == "_dispatcher_loop" and method in {"dequeue", "dequeue_discuss_for_agent"}:
+                continue  # creates the claim
+            if name == "_record_orphaned_worker" and receiver == "queue or q()":
+                receiver = "queue"  # dispatch callers must supply this optional argument
+            if receiver not in bound:
                 errors.append((name, node.lineno, receiver + "." + method))
                 continue
             if method == "record_heartbeat":
@@ -88,3 +152,28 @@ def test_dispatch_write_inventory():
         unsafe()
         dq.require_active_dispatch()""", 1)
     assert any(site.endswith(".annotate_error_info") for _, _, site in _unfenced(mutation))
+
+
+@pytest.mark.parametrize("old,new,site,count", [
+    ("q().for_dispatch(task).requeue", "q().requeue", "q().requeue", 4),
+    ("_restore_task_wip, dq,", "_restore_task_wip, q(),", "_restore_task_wip", 1),
+    ("_record_exit_response_telemetry, dq,", "_record_exit_response_telemetry, q(),",
+     "_record_exit_response_telemetry", 1),
+    ("        dq.require_active_dispatch()\n        logger.info",
+     ("        queue = q()\n        queue.annotate_error_info(task.task_id, {})\n"
+      "        dq.require_active_dispatch()\n        logger.info"),
+     "queue.annotate_error_info", 1),
+    ("_claim_spawned_child(task.task_id, _slot, proc, queue=dq)",
+     "_claim_spawned_child(task.task_id, _slot, proc, queue=q())", "_claim_spawned_child", 2),
+], ids=["deferrals", "restore", "exit-telemetry", "local-queue", "child-handoff"])
+def test_dispatch_guard_rejects_unbound_queue(old, new, site, count):
+    source = Path(server.__file__).read_text()
+    assert source.count(old) == count
+    # Mutate one call at a time so another site cannot mask a blind spot.
+    start = 0
+    for _ in range(count):
+        offset = source.index(old, start)
+        start = offset + len(old)
+        mutated = source[:offset] + new + source[start:]
+        line = source.count("\n", 0, offset) + 1 + new[:new.index(site)].count("\n")
+        assert any(n == line and detail == site for _, n, detail in _unfenced(mutated)), (site, line)
