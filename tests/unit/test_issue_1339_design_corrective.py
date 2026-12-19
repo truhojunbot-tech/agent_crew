@@ -41,6 +41,7 @@ from tests.unit.test_issue_1216_supersede_rca_gate import (
     corrective,
     review_of,
     root,
+    two_rounds_spent,
 )
 
 
@@ -104,6 +105,22 @@ def test_one_corrective_counts_locally_and_on_supersession(design_queue):
     denied(q, correction('again', 'review-super', 'c555', NEW_PR), 'corrective_rounds_exhausted')
 
 
+def test_admission_receipt_carries_independent_grant(design_queue):
+    q = design_queue
+    request = correction()
+    q.enqueue(request)
+    with q._connect() as conn:
+        binding = design_route_binding(conn, 'corr')
+        assert binding == {
+            'grant_kind': 'corrective_round', 'grant_task_id': 'corr', 'finding': '444',
+            'failure_rca': request.context['technical_extra_round']['failure_rca'],
+            'design_task_id': 'third', 'design_producer_family': 'claude',
+            'triager_family': 'codex', 'requested_implementer': 'claude',
+        }
+        assert not conn.execute(
+            "SELECT 1 FROM task_exec_events WHERE event='design_corrective_binding'").fetchone()
+
+
 def test_cancel_before_dispatch_restores_corrective(design_queue):
     q = design_queue
     q.enqueue(correction())
@@ -111,17 +128,115 @@ def test_cancel_before_dispatch_restores_corrective(design_queue):
     assert q.enqueue(correction('replacement')) == 'replacement'
 
 
-def test_missing_history_holds_corrective_binding(design_queue):
+def assert_route_held(q, agent, reason):
+    before = q.get_task('corr').context
+    with pytest.raises(LineageHumanGateError, match=reason):
+        q.patch_context('corr', {'agent_override': agent, 'implementer_agent': agent})
+    assert q.get_task('corr').context == before
+    # A refused patch leaves the original override in place at claim and dispatch.
+    if reason == 'corrective_round:triager_not_independent':
+        reason = 'corrective_round:implementer_binding'
+    with q._connect() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        claimed, gate = q.claim_through_gate(conn, 'corr', agent=agent, role='implementer')
+        assert not claimed and gate.reason == reason
+    with pytest.raises(AdmissionRefused, match=reason):
+        q.record_dispatch('corr', channel='api', agent=agent)
+    with q._connect() as conn:
+        row = conn.execute("SELECT status, claimed_at, dispatch_attempt, receipt_id "
+                           "FROM tasks WHERE task_id='corr'").fetchone()
+        assert tuple(row[:3]) == ('pending', None, None)
+        assert not conn.execute("SELECT 1 FROM dispatch_nonces WHERE receipt_id=?", (row[3],)).fetchone()
+
+
+@pytest.mark.parametrize('loss', ['reopen', 'link', 'marker'])
+def test_recorder_loss_keeps_receipt_authoritative(design_queue, loss):
     q = design_queue
     q.enqueue(correction())
     with q._connect() as conn:
-        conn.execute("DROP TABLE task_exec_events")
-        with pytest.raises(LineageHumanGateError, match='corrective_round:binding_unreadable') as exc:
-            design_route_binding(conn, 'corr')
-        assert exc.value.blocking_task_id == 'corr'
-        assert _design_producer(conn, 'third') is None
+        if loss == 'link':
+            conn.execute("DELETE FROM task_exec_events WHERE event='design_corrective_binding' "
+                         "OR (event='lineage_extra_round_admitted' AND "
+                         "json_extract(fields,'$.admitted_task_id')='corr')")
+        else:
+            conn.execute("DROP TABLE task_exec_events")
+        if loss == 'marker':
+            conn.execute("UPDATE tasks SET context=json_remove(context,'$.technical_extra_round') "
+                         "WHERE task_id='corr'")
+        assert _design_producer(conn, 'third') == 'claude'
+    if loss == 'reopen':
+        q = TaskQueue(q.db_path)
+    assert_route_held(q, 'codex', 'corrective_round:triager_not_independent')
+    assert q.dequeue(agent='claude', role='implementer').task_id == 'corr'
+
+
+@pytest.mark.parametrize('loss', ['missing', 'empty', 'ambiguous'])
+def test_corrective_receipt_outage_and_restoration(design_queue, loss):
+    q = design_queue
+    q.enqueue(correction())
+    with q._connect() as conn:
+        conn.execute("UPDATE tasks SET context=json_remove(context,'$.technical_extra_round') "
+                     "WHERE task_id='corr'")
+        conn.execute("ALTER TABLE authorization_receipts RENAME TO saved_receipts")
+        if loss != 'missing':
+            conn.execute("CREATE TABLE authorization_receipts AS SELECT * FROM saved_receipts WHERE 0")
+        if loss == 'ambiguous':
+            for _ in range(2):
+                conn.execute("INSERT INTO authorization_receipts SELECT * FROM saved_receipts")
+    assert_route_held(q, 'claude', 'corrective_round:binding_missing')
+    assert_route_held(q, 'codex', 'corrective_round:binding_missing')
+    assert q.reroute_stale_provider_bindings('claude', ()) == []
+    assert q.get_task('corr').context['agent_override'] == 'claude'
+    ctx = successor_context(q.get_task('corr').context)
+    ctx.update(retry_of='corr', prev_task_id='corr', original_task_id='corr')
+    with pytest.raises(LineageHumanGateError, match='corrective_round:binding_missing'):
+        q.enqueue(task('retry-corr-a1', **ctx), ingress='retry.failed_task',
+                  _successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE)
+    assert q.get_task('retry-corr-a1') is None
     assert q.dequeue(agent='claude', role='implementer') is None
-    assert q.get_task('corr').status == 'pending'
+    with q._connect() as conn:
+        conn.execute("DROP TABLE IF EXISTS authorization_receipts")
+        conn.execute("ALTER TABLE saved_receipts RENAME TO authorization_receipts")
+    assert_route_held(q, 'codex', 'corrective_round:triager_not_independent')
+    assert q.dequeue(agent='claude', role='implementer').task_id == 'corr'
+    assert q.record_dispatch('corr', channel='api', agent='claude')
+
+
+def test_receipt_table_recreated_empty_keeps_corrective_hold(design_queue):
+    q = design_queue
+    q.enqueue(correction())
+    with q._connect() as conn:
+        conn.execute("DROP TABLE authorization_receipts")
+    q = TaskQueue(q.db_path)
+    assert_route_held(q, 'claude', 'corrective_round:binding_missing')
+
+
+def test_pre_v1_1216_correction_has_no_design_receipt(q):
+    two_rounds_spent(q)
+    q.enqueue(corrective(model_escalation={'claude': 'claude-fable-5-1'}))
+    with q._connect() as conn:
+        # Simulate a database from before the v1 design admission index.
+        conn.execute("DROP TABLE design_corrective_admissions")
+    q = TaskQueue(q.db_path)
+    with q._connect() as conn:
+        conn.execute("DROP TABLE authorization_receipts")
+        assert design_route_binding(conn, 'corr') is None
+    assert q.dequeue(agent='claude', role='implementer').task_id == 'corr'
+
+
+def test_receipt_write_failure_rolls_back_task_and_grant(design_queue):
+    q = design_queue
+    with q._connect() as conn:
+        conn.execute("""CREATE TRIGGER refuse_binding BEFORE INSERT ON authorization_receipts
+                        WHEN NEW.task_id='corr' AND NEW.state='QUEUED'
+                        BEGIN SELECT RAISE(ABORT, 'receipt unavailable'); END""")
+    with pytest.raises(LineageHumanGateError, match='corrective_round:binding_missing'):
+        q.enqueue(correction())
+    assert q.get_task('corr') is None
+    with q._connect() as conn:
+        assert design_route_binding(conn, 'corr') is None
+        conn.execute('DROP TRIGGER refuse_binding')
+    assert q.enqueue(correction('replacement')) == 'replacement'
 
 
 def test_missing_history_allows_unmarked_claim(q):
@@ -312,13 +427,19 @@ def test_retry_cannot_rederive_triager_from_changed_parent(design_queue):
 def test_single_legacy_dispatch_requires_matching_completed_result(design_queue):
     q = design_queue
     with q._connect() as conn:
-        conn.execute("UPDATE task_exec_events SET fields=json_remove(fields,'$.receipt_attempt') "
-                     "WHERE task_id='third' AND event IN ('dispatched','result')")
+        # Simulate pre-v1 lifecycle rows with no producer annotations.
+        conn.execute("ALTER TABLE authorization_receipts RENAME TO saved_receipts")
+        conn.execute("CREATE TABLE authorization_receipts AS SELECT * FROM saved_receipts")
+        conn.execute("UPDATE authorization_receipts SET receipt_json=json_remove(receipt_json, "
+                     "'$.provenance.design_dispatch','$.provenance.design_result') WHERE task_id='third'")
         conn.execute("UPDATE tasks SET result_posted_at=result_posted_at+1 WHERE task_id='third'")
     denied(q, correction(), 'corrective_round:design_producer_unknown')
     with q._connect() as conn:
-        conn.execute("UPDATE tasks SET result_posted_at=(SELECT at FROM task_exec_events "
-                     "WHERE task_id='third' AND event='result') WHERE task_id='third'")
+        conn.execute("UPDATE tasks SET result_posted_at=(SELECT created_at FROM cascade_outbox "
+                     "WHERE parent_task_id='third') WHERE task_id='third'")
+        assert _design_producer(conn, 'third') == 'claude'
+        conn.execute("DROP TABLE authorization_receipts")
+        conn.execute("ALTER TABLE saved_receipts RENAME TO authorization_receipts")
     assert q.enqueue(correction()) == 'corr'
 
 

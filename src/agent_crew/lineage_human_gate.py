@@ -14,6 +14,8 @@ import re
 import sqlite3
 import time
 
+from agent_crew.cea.schema import canonical_json
+from agent_crew.cea.store import consumed_by_execute_start
 from agent_crew.protocol import RESULT_COMMIT_CONTEXT_KEY, normalize_pr_number
 from agent_crew.risk_tier import risk_declaration
 from agent_crew.role_mapping import PANE_PROVIDERS, provider_family
@@ -1229,71 +1231,55 @@ def admit_superseding_root(conn, *, project, description, task_context, task_id,
     return {"cap_inherited_from": history}
 
 
-def _design_history(conn, task_id, sql):
-    """G12: consult the stored grant marker only when history is unreadable."""
-    try:
-        return conn.execute(sql, (task_id,)).fetchall()
-    except sqlite3.Error as exc:
-        # A recorder outage must not block ordinary work. A corrective task
-        # still needs its recorded binding, even if the proposed route changed.
-        try:
-            row = conn.execute(
-                "SELECT json_extract(context, '$.technical_extra_round.grant_kind') "
-                "FROM tasks WHERE task_id=?", (task_id,)).fetchone()
-        except sqlite3.Error as marker_error:
-            raise LineageHumanGateError(task_id, "corrective_round:binding_unreadable") from marker_error
-        if row and row[0] == "corrective_round":
-            raise LineageHumanGateError(task_id, "corrective_round:binding_unreadable") from exc
-        return []
-
-
 def _design_producer(conn, design_id):
-    """Resolve the completed attempt, never a requested or default provider.
-
-    Older result events have no receipt attempt. Only a single, uninterrupted
-    dispatch is unambiguous there. After reassignment require the result's
-    consumed nonce to identify the final dispatch's receipt attempt.
-    """
-    row = conn.execute(
-        "SELECT dispatch_attempt, dispatch_agent, dispatched_at, result_posted_at, claimed_by_agent "
-        "FROM tasks WHERE task_id=? AND task_type='implement' AND status='completed'",
-        (design_id,)).fetchone()
-    if not row:
+    """Prove the completed dispatch independently of the optional G12 history."""
+    rows = conn.execute(
+        "SELECT t.dispatch_attempt, t.dispatch_agent, t.dispatched_at, t.claimed_by_agent, "
+        "t.claimed_at, t.result_posted_at, r.receipt_json, r.attempt, r.receipt_id "
+        "FROM tasks t JOIN authorization_receipts r ON r.receipt_id=t.receipt_id "
+        "AND r.task_id=t.task_id WHERE t.task_id=? AND t.task_type='implement' "
+        "AND t.status='completed' AND r.state='CONSUMED' LIMIT 2",
+        (design_id,)).fetchall()
+    if len(rows) != 1:
         return None
-    attempts = 0
-    dispatch = result = dispatched_at = None
-    for event in _design_history(
-            conn, design_id,
-            "SELECT event, at, fields FROM task_exec_events WHERE task_id=? "
-            "AND event IN ('claimed','dispatched','result','requeued','dispatcher_failed',"
-            "'dispatch_unspawned') ORDER BY event_id"):
-        if result is not None:
+    row = rows[0]
+    receipt = _parse_context(row["receipt_json"])
+    if (receipt.get("task_id") != design_id or receipt.get("state") != "CONSUMED"
+            or receipt.get("receipt_id") != row["receipt_id"] or receipt.get("attempt") != row["attempt"]):
+        return None
+    if (not row["dispatch_attempt"] or not row["dispatched_at"]
+            or not row["result_posted_at"] or row["dispatched_at"] > row["result_posted_at"]
+            or (row["claimed_at"] and row["claimed_at"] > row["dispatched_at"])):
+        return None
+    family = provider_family(row["dispatch_agent"])
+    if family not in PANE_PROVIDERS or (
+            row["claimed_by_agent"] and family != provider_family(row["claimed_by_agent"])):
+        return None
+    provenance = receipt.get("provenance") or {}
+    if not isinstance(provenance, dict):
+        return None
+    dispatch = provenance.get("design_dispatch")
+    result = provenance.get("design_result")
+    if dispatch is None and result is None:
+        # Before v1 no receipt identified the producing attempt after a
+        # reassignment. Only a single claim/dispatch with a matching result
+        # and spent execute-start nonce is unambiguous.
+        if row["dispatch_attempt"] != 1 or not row["claimed_by_agent"]:
             return None
-        fields = _parse_context(event["fields"])
-        if event["event"] == "dispatched":
-            attempts += 1
-            if type(fields.get("attempt")) is not int or fields["attempt"] != attempts:
-                return None
-            dispatch = fields
-            dispatched_at = event["at"]
-        elif event["event"] == "result":
-            if (not dispatch or event["at"] != row["result_posted_at"]
-                    or fields.get("status") != "completed" or fields.get("outcome") != "completed"):
-                return None
-            result = fields
-        else:
-            dispatch = None
-    if (not result or attempts != row["dispatch_attempt"] or dispatched_at != row["dispatched_at"]
-            or dispatched_at > row["result_posted_at"] or dispatch.get("agent") != row["dispatch_agent"]):
-        return None
-    if attempts > 1 or "receipt_attempt" in result or "receipt_attempt" in dispatch:
-        bound = result.get("receipt_attempt")
-        if type(bound) is not int or bound < 1 or bound != dispatch.get("receipt_attempt"):
+        posted = conn.execute(
+            "SELECT result_json FROM cascade_outbox WHERE parent_task_id=? AND created_at=?",
+            (design_id, row["result_posted_at"])).fetchone()
+        legacy = _parse_context(posted["result_json"]) if posted else {}
+        if legacy.get("task_id") != design_id or legacy.get("status") != "completed":
             return None
-    family = provider_family(dispatch.get("agent"))
-    if row["claimed_by_agent"] and family != provider_family(row["claimed_by_agent"]):
+    elif (dispatch != {"agent": row["dispatch_agent"], "at": row["dispatched_at"],
+                       "attempt": row["dispatch_attempt"], "receipt_attempt": row["attempt"]}
+          or result != {"at": row["result_posted_at"], "receipt_attempt": row["attempt"]}):
         return None
-    return family if family in PANE_PROVIDERS else None
+    spent = conn.execute(
+        "SELECT used_at, used_by FROM dispatch_nonces WHERE receipt_id=? AND attempt=?",
+        (row["receipt_id"], row["attempt"])).fetchone()
+    return family if spent and consumed_by_execute_start(dict(spent)) else None
 
 
 def _design_route_refusal(context, rca, agent):
@@ -1322,29 +1308,76 @@ def _design_route_refusal(context, rca, agent):
     return model_escalation_refusal(context, rca)
 
 
+# Admission format cutoff: the first build after 27728bcb (#1339 design
+# round). No backfill from context or G12. Pre-v1 #1216 grants have neither
+# a v1 enqueue receipt nor an entry in the durable admission index.
+DESIGN_CORRECTIVE_V1 = "design_corrective_v1"
+
+
+def index_design_binding(conn, task_id, admitted, binding):
+    """Require the exact enqueue receipt before its enclosing transaction commits."""
+    missing = LineageHumanGateError(task_id, "corrective_round:binding_missing")
+    if not conn.in_transaction or not admitted or admitted.get("task_id") != task_id:
+        raise missing
+    try:
+        conn.execute(
+            "INSERT INTO design_corrective_admissions(task_id, receipt_id, receipt_sha256) "
+            "VALUES (?, ?, ?)", (task_id, admitted["receipt_id"],
+                                 hashlib.sha256(canonical_json(admitted).encode()).hexdigest()))
+    except sqlite3.Error as exc:
+        raise missing from exc
+    if design_route_binding(conn, task_id) != binding:
+        raise missing
+
+
 def design_route_binding(conn, task_id):
-    """Indexed child-to-grant link. Mutable task context cannot erase the RCA."""
-    rows = _design_history(
-        conn, task_id,
-        "SELECT a.event_id, a.fields FROM task_exec_events b LEFT JOIN task_exec_events a "
-        "ON a.event_id=json_extract(b.fields,'$.admission_event_id') "
-        "AND a.event='lineage_extra_round_admitted' "
-        "WHERE b.task_id=? AND b.event='design_corrective_binding'")
-    if not rows:
+    """Only the task's unique §3 enqueue revision authorizes corrective routes.
+
+    The independent index remembers that a receipt is required even across
+    loss/recreation of the store. Later lifecycle revisions are not grants.
+    """
+    missing = LineageHumanGateError(task_id, "corrective_round:binding_missing")
+    try:
+        index = conn.execute(
+            "SELECT a.receipt_id, a.receipt_sha256, t.receipt_id AS current_id "
+            "FROM design_corrective_admissions a LEFT JOIN tasks t USING(task_id) "
+            "WHERE a.task_id=?", (task_id,)).fetchone()
+    except sqlite3.Error as exc:
+        raise missing from exc
+    try:
+        rows = conn.execute(
+            "SELECT receipt_id, receipt_json, provenance FROM authorization_receipts "
+            "WHERE task_id=? AND note=? LIMIT 2", (task_id, DESIGN_CORRECTIVE_V1)).fetchall()
+    except sqlite3.Error as exc:
+        if index:
+            raise missing from exc
         return None
-    if len(rows) != 1 or not rows[0]["fields"]:
-        raise LineageHumanGateError(task_id, "corrective_round:ambiguous_binding")
-    grant = _parse_context(rows[0]["fields"])
-    rca = grant.get("failure_rca")
-    if grant.get("grant_kind") != "corrective_round" or not isinstance(rca, dict):
-        raise LineageHumanGateError(task_id, "corrective_round:ambiguous_binding")
-    return rows[0]["event_id"], rca
+    if not index and not rows:
+        return None
+    if (not index or len(rows) != 1 or index["current_id"] != index["receipt_id"]
+            or rows[0]["receipt_id"] != index["receipt_id"]):
+        raise missing
+    raw = rows[0]["receipt_json"]
+    if not isinstance(raw, str) or hashlib.sha256(raw.encode()).hexdigest() != index["receipt_sha256"]:
+        raise missing
+    receipt = _parse_context(raw)
+    provenance = _parse_context(rows[0]["provenance"])
+    binding = provenance.get(DESIGN_CORRECTIVE_V1)
+    if (receipt.get("task_id") != task_id or receipt.get("receipt_id") != index["receipt_id"]
+            or receipt.get("provenance") != provenance or not isinstance(binding, dict)
+            or binding.get("grant_kind") != "corrective_round"
+            or not isinstance(binding.get("failure_rca"), dict)
+            or binding.get("design_producer_family") not in PANE_PROVIDERS
+            or binding.get("triager_family") != provider_family(binding["failure_rca"].get("triager_family"))
+            or binding["triager_family"] == binding["design_producer_family"]):
+        raise missing
+    return binding
 
 
 def check_design_route(conn, task_id, context, agent):
     binding = design_route_binding(conn, task_id)
     if binding:
-        reason = _design_route_refusal(context, binding[1], agent)
+        reason = _design_route_refusal(context, binding["failure_rca"], agent)
         if reason:
             raise LineageHumanGateError(task_id, reason)
     return binding
@@ -2948,8 +2981,10 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                 "design_policy_hash", "design_policy_generation"):
         grant.pop(key, None)
     grant.pop("corrective_design_task_id", None)
+    grant.pop("design_producer_family", None)
     if corrective and has_design:
         grant["corrective_design_task_id"] = design_id
+        grant["design_producer_family"] = producer
     if decision_id:
         grant["design_decision_id"] = decision_id
     extra_replacement_fields = {}
@@ -3004,15 +3039,10 @@ def record_lineage_extra_round(conn, admission, *, verified_snapshot=None):
             refuse("invalid_decision")
         fields = dict(fields, design_policy_hash=verified_snapshot.hash,
                       design_policy_generation=verified_snapshot.generation)
-    admission_id = conn.execute(
+    conn.execute(
         "INSERT INTO task_exec_events (task_id, event, at, fields) VALUES (?, ?, ?, ?)",
         (root, "lineage_extra_round_admitted", time.time(), json.dumps(fields)),
-    ).lastrowid
-    if "corrective_design_task_id" in fields:
-        conn.execute(
-            "INSERT INTO task_exec_events (task_id, event, at, fields) VALUES (?, ?, ?, ?)",
-            (fields["admitted_task_id"], "design_corrective_binding", time.time(),
-             json.dumps({"admission_event_id": admission_id})))
+    )
 
 
 def _technical_refusal(context: dict) -> str | None:

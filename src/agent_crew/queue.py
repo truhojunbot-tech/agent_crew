@@ -39,7 +39,8 @@ from agent_crew.cea.store import ensure_schema as _cea_ensure_schema
 from agent_crew.cea.validator import ValidationOutcome as _CeaOutcome
 from agent_crew import pool_signal
 from agent_crew.lineage_human_gate import (
-    LineageHumanGateError, check_design_route, design_route_binding,
+    DESIGN_CORRECTIVE_V1, LineageHumanGateError, check_design_route, design_route_binding,
+    index_design_binding,
 )
 from agent_crew.context_identity import CONTEXT_SCHEMA_VERSION
 from agent_crew.protocol import (
@@ -1736,6 +1737,19 @@ class TaskQueue:
         # + the nullable tasks.receipt_id column. Nothing reads them yet — step 2
         # wires the five validator call sites (ADR P2).
         _cea_ensure_schema(conn)
+        # #1339 v1 admission index survives loss of the receipt store itself.
+        # No foreign key cascade, no retrofit of legacy #1216 rows.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS design_corrective_admissions ("
+            "task_id TEXT PRIMARY KEY, receipt_id TEXT NOT NULL UNIQUE, receipt_sha256 TEXT NOT NULL)")
+        conn.execute(
+            "CREATE TRIGGER IF NOT EXISTS design_corrective_no_update "
+            "BEFORE UPDATE ON design_corrective_admissions BEGIN "
+            "SELECT RAISE(ABORT, 'design corrective admissions are append-only'); END")
+        conn.execute(
+            "CREATE TRIGGER IF NOT EXISTS design_corrective_no_delete "
+            "BEFORE DELETE ON design_corrective_admissions BEGIN "
+            "SELECT RAISE(ABORT, 'design corrective admissions are append-only'); END")
         conn.execute(_DDL_CASCADE_OUTBOX)
         conn.execute(_DDL_EXTERNAL_OP)
         conn.execute(_DDL_WORK_INTENTS)
@@ -3321,6 +3335,12 @@ class TaskQueue:
         intent = intent_for_task(task, context=context, queue_identity=scope)
         conn = self._connect()
         try:
+            if retry and task.task_type == "implement":
+                # Refuse a lost parent binding before retry authorization can
+                # change the parent's receipt or attempt count.
+                route = context if context is not None else task.context
+                if parent_id := _cea_lineage_parent_from_ctx(route):
+                    check_design_route(conn, parent_id, route, route.get("agent_override"))
             auth = engine.authorize(conn, intent, caller, retry=retry)
             conn.commit()
         finally:
@@ -3383,6 +3403,11 @@ class TaskQueue:
             admit_superseding_root, declared_supersession_roots,
             read_landed_pr_states, refresh_project_rows, _intent_lineage,
         )
+        # A system retry may have re-derived agent_override from implementer_agent.
+        # Check the parent's durable grant before making any admission writes.
+        retry_parent = _cea_lineage_parent_from_ctx(context)
+        if retry_parent:
+            check_design_route(conn, retry_parent, context, context.get("agent_override"))
         pr_number = (_normalize_pr_number(task.pr_number)
                      or _normalize_pr_number(context.get("pr_number")))
         # One read serves both gates when they scan the same project; the
@@ -3407,11 +3432,6 @@ class TaskQueue:
             task_id=task.task_id, pr=pr_number, work_intent=work_intent,
             admitted_receipt=admitted_receipt, verify_receipt=self.cea_engine(scope).verify,
             inherited_roots=inherited_roots, pr_states=pr_states)
-        # A system retry may have re-derived agent_override from implementer_agent.
-        # Check the parent's durable grant before making any admission writes.
-        retry_parent = _cea_lineage_parent_from_ctx(context)
-        if retry_parent:
-            check_design_route(conn, retry_parent, context, context.get("agent_override"))
         grant = admit_lineage_extra_round(
             conn, project=scope, pr_number=pr_number,
             issue_number=context.get("issue", context.get("issue_number")),
@@ -3698,6 +3718,7 @@ class TaskQueue:
             if self._stop_active_in_txn(conn, point=_cea_validator.ValidationPoint.ENQUEUE):
                 conn.execute("ROLLBACK")
                 raise PausedError(f"enqueue blocked by runtime STOP (task_id={task.task_id})")
+            binding = None
             fresh = snapshot is not None and snapshot.unchanged(conn)
             if task.task_type == "implement":
                 from agent_crew.lineage_human_gate import (
@@ -3722,15 +3743,22 @@ class TaskQueue:
                         existing_task_id=survivor, code=LineageSiblingActiveError.code)
                     conn.commit()
                     raise LineageSiblingActiveError(survivor)
+                if parent_id := _cea_lineage_parent_from_ctx(context):
+                    binding = check_design_route(conn, parent_id, context, context.get("agent_override"))
                 if grant is not None:
                     policy = self._design_snapshot(task, context, scope) if design else None
                     record_lineage_extra_round(conn, grant, verified_snapshot=policy)
-                elif parent_id := _cea_lineage_parent_from_ctx(context):
-                    binding = design_route_binding(conn, parent_id)
-                    if binding:
-                        self._append_exec_event_on(
-                            conn, task.task_id, "design_corrective_binding", time.time(),
-                            admission_event_id=binding[0])
+                    fields = grant[1]
+                    if "corrective_design_task_id" in fields:
+                        binding = {
+                            "grant_kind": fields["grant_kind"], "grant_task_id": task.task_id,
+                            "finding": fields["finding"], "failure_rca": fields["failure_rca"],
+                            "triager_family": provider_family(fields["failure_rca"]["triager_family"]),
+                            "design_task_id": fields["corrective_design_task_id"],
+                            "design_producer_family": fields["design_producer_family"],
+                        }
+                if binding:
+                    binding = dict(binding, requested_implementer=context["agent_override"])
                 if inherit:
                     # Server-stamped: the inherited count is read from the
                     # superseded lineage, never from the request.
@@ -3834,9 +3862,19 @@ class TaskQueue:
             # §3: the row exists, so the receipt is QUEUED. Inside the same
             # transaction, through the engine's guarded transition — which is
             # where the lifecycle graph and the lineage claim are kept in step.
-            self._cea_transition_in_txn(conn, engine, receipt_id,
-                                        "HELD" if owner_conflict else "QUEUED",
-                                        note=f"enqueue: {gate.outcome.value}")
+            mutate = None
+            if binding:
+                current = _cea_store.current_receipt(conn, receipt_id)
+                if not current or current.get("task_id") != task.task_id:
+                    raise LineageHumanGateError(task.task_id, "corrective_round:binding_missing")
+                mutate = {"provenance": {**(current.get("provenance") or {}),
+                                         DESIGN_CORRECTIVE_V1: binding}}
+            admitted = self._cea_transition_in_txn(
+                conn, engine, receipt_id, "HELD" if owner_conflict else "QUEUED",
+                note=DESIGN_CORRECTIVE_V1 if binding else f"enqueue: {gate.outcome.value}",
+                mutate=mutate)
+            if binding:
+                index_design_binding(conn, task.task_id, admitted, binding)
             parked = not owner_conflict and self._park_gemini_if_held(
                 conn, task.task_id, task.task_type, context.get("agent_override"),
                 context=context)
@@ -5337,10 +5375,11 @@ class TaskQueue:
     @staticmethod
     def _cea_transition_in_txn(conn, engine, receipt_id: Optional[str], state: str,
                                *, note: Optional[str] = None,
-                               mutate: Optional[dict] = None) -> None:
-        """Move a receipt's lifecycle inside the caller's transaction.
+                               mutate: Optional[dict] = None) -> Optional[dict]:
+        """Return the appended lifecycle revision, or None on recording failure.
 
-        Best-effort **by design**, and only in this direction: a lifecycle row
+        Corrective admission requires the returned revision for its index.
+        For ordinary work this stays best-effort by design: a lifecycle row
         that cannot be written must not roll back work the validator already
         approved, and an engine reached over a socket keeps its receipts in its
         own store, where this process cannot append at all. The refusal path is
@@ -5349,7 +5388,7 @@ class TaskQueue:
         if not receipt_id or not hasattr(engine, "transition"):
             return
         try:
-            engine.transition(conn, receipt_id, state, note=note, mutate=mutate)
+            return engine.transition(conn, receipt_id, state, note=note, mutate=mutate)
         except Exception:
             logger.warning("cea: receipt %s could not be moved to %s", receipt_id, state,
                            exc_info=True)
@@ -5365,7 +5404,15 @@ class TaskQueue:
         receipt_id = (row["receipt_id"] if row is not None else None) or None
         if not receipt_id:
             return None, None
-        return receipt_id, _cea_store.current_receipt(conn, receipt_id)
+        try:
+            return receipt_id, _cea_store.current_receipt(conn, receipt_id)
+        except sqlite3.OperationalError as exc:
+            if str(exc) != "no such table: authorization_receipts":
+                raise
+            # Apply the same legacy/no-receipt policy as an empty store.
+            # Indexed corrective admissions cannot take this path.
+            design_route_binding(conn, task_id)
+            return receipt_id, None
 
     def _cea_result_gate_on(self, conn, receipt: dict, *, nonce: Optional[str],
                             presenter: Optional[str], config):
@@ -5432,6 +5479,8 @@ class TaskQueue:
         except (TypeError, ValueError):
             ctx = {}
         ctx.update(extra)
+        if TaskQueue._ROUTE_FIELDS.intersection(extra):
+            TaskQueue._check_route_patch(conn, task_id, ctx)
         conn.execute("UPDATE tasks SET context = ? WHERE task_id = ?",
                      (json.dumps(ctx), task_id))
 
@@ -5581,7 +5630,10 @@ class TaskQueue:
                 check_design_route(conn, task_id, json.loads(row["context"]), agent)
             except LineageHumanGateError as exc:
                 logger.warning("claim refused: %s", exc)
-                return False, None
+                point = _cea_validator.ValidationPoint.CLAIM
+                result = _cea_validator.ValidationResult(
+                    point, _CeaOutcome.HELD, exc.reason, row["receipt_id"])
+                return False, _cea_callsites.GateOutcome(point, result, proceed=False, enforced=True)
         try:
             receipt_id, signed = self._cea_receipt_for_task_on(conn, task_id)
         except (ValueError, TypeError, KeyError):
@@ -5918,8 +5970,13 @@ class TaskQueue:
             ids = []
             for task_id, kind, implementer, held_reason in candidates:
                 # Clearing this binding would allow pickup by an unknown role holder.
-                if kind == "implement" and design_route_binding(conn, task_id):
-                    continue
+                if kind == "implement":
+                    try:
+                        if design_route_binding(conn, task_id):
+                            continue
+                    except LineageHumanGateError as exc:
+                        logger.warning("stale reroute held: %s", exc)
+                        continue
                 if needs_hold(kind, implementer):
                     if held_reason is not None:
                         continue
@@ -5974,7 +6031,11 @@ class TaskQueue:
             if task.context.get("provider_pin"):
                 return []
             # A signed dispatch binds these exact context fields.
-            _, receipt = self._cea_receipt_for_task_on(conn, task_id)
+            try:
+                _, receipt = self._cea_receipt_for_task_on(conn, task_id)
+            except LineageHumanGateError as exc:
+                logger.warning("pool reroute held: %s", exc)
+                return []
             if _signed_receipt.DISPATCH_BINDING in ((receipt or {}).get("provenance") or {}):
                 return []
             route = self.pool_route(task, pool)
@@ -6203,21 +6264,29 @@ class TaskQueue:
         json.dumps(merged, allow_nan=False)
         return merged
 
+    _ROUTE_FIELDS = frozenset({"agent_override", "implementer_agent", "reviewer_agent",
+                               "model_escalation"})
+
+    @staticmethod
+    def _check_route_patch(conn, task_id, merged):
+        if check_design_route(conn, task_id, merged, merged.get("agent_override")):
+            row = conn.execute("SELECT receipt_id FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            receipt = _cea_store.current_receipt(conn, row["receipt_id"])
+            if _signed_receipt.DISPATCH_BINDING in ((receipt or {}).get("provenance") or {}):
+                raise LineageHumanGateError(task_id, "corrective_round:signed_binding")
+
     def patch_context(self, task_id: str, extra: dict) -> bool:
         """Merge ``extra`` into task context and report whether a row was updated."""
         conn = self._connect()
         try:
-            rerouting = bool({"agent_override", "implementer_agent", "reviewer_agent",
-                              "model_escalation"} & extra.keys())
+            rerouting = self._ROUTE_FIELDS.intersection(extra)
             if rerouting:
                 conn.execute("BEGIN IMMEDIATE")
             merged = self._merged_context_on(conn, task_id, extra)
             if merged is None:
                 return False
-            if rerouting and check_design_route(conn, task_id, merged, merged.get("agent_override")):
-                _, receipt = self._cea_receipt_for_task_on(conn, task_id)
-                if _signed_receipt.DISPATCH_BINDING in ((receipt or {}).get("provenance") or {}):
-                    raise LineageHumanGateError(task_id, "corrective_round:signed_binding")
+            if rerouting:
+                self._check_route_patch(conn, task_id, merged)
             changed = conn.execute(
                 "UPDATE tasks SET context=? WHERE task_id=?",
                 (json.dumps(merged), task_id),
@@ -7211,8 +7280,14 @@ class TaskQueue:
                 # CONSUMED for a result that did not commit.
                 self.patch_context_in_txn(conn, task_id, {"cea_result": result_gate.as_record()})
                 if consume_receipt:
+                    mutate = None
+                    if "receipt_attempt" in end_fields:
+                        provenance = dict(_receipt.get("provenance") or {})
+                        provenance["design_result"] = {
+                            "at": now, "receipt_attempt": end_fields["receipt_attempt"]}
+                        mutate = {"provenance": provenance}
                     self._cea_transition_in_txn(conn, self.cea_engine(), result_gate.receipt_id,
-                                                "CONSUMED",
+                                                "CONSUMED", mutate=mutate,
                                                 note=f"result: {result_gate.outcome.value}")
             if before_commit is not None:
                 before_commit(conn, result_gate, now)
@@ -8722,7 +8797,8 @@ class TaskQueue:
                 # context and dispatched event that authorize provider handoff.
                 conn.execute("BEGIN IMMEDIATE")
                 dispatch_row = conn.execute(
-                    "SELECT status, task_type, context, receipt_id FROM tasks WHERE task_id=?",
+                    "SELECT status, task_type, context, receipt_id, dispatch_attempt "
+                    "FROM tasks WHERE task_id=?",
                     (task_id,)).fetchone()
                 if dispatch_row is None or dispatch_row["status"] in TERMINAL_TASK_STATUSES:
                     conn.rollback()
@@ -8771,6 +8847,15 @@ class TaskQueue:
                         conn.execute("SAVEPOINT cea_mint_nonce")
                         minted = False
                         try:
+                            if design_dispatch:
+                                # Bind actual producer and attempt to the nonce revision.
+                                provenance = dict(receipt.get("provenance") or {})
+                                provenance["design_dispatch"] = {
+                                    "agent": agent, "at": at,
+                                    "attempt": (dispatch_row["dispatch_attempt"] or 0) + 1,
+                                    "receipt_attempt": receipt["attempt"],
+                                }
+                                receipt = dict(receipt, provenance=provenance)
                             _updated, _minted_nonce = engine.mint_dispatch_nonce(conn, receipt)
                             minted = True
                             conn.execute("RELEASE SAVEPOINT cea_mint_nonce")
