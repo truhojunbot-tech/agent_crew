@@ -8129,7 +8129,9 @@ class TaskQueue:
                         ts: Optional[float] = None,
                         raise_on_locked: bool = False,
                         raise_on_error: bool = False,
-                        context_patch: Optional[dict] = None) -> Optional[str]:
+                        context_patch: Optional[dict] = None,
+                        prepare_handoff: Optional[Callable[[Optional[str]], Optional[dict]]] = None
+                        ) -> Optional[str]:
         """Record that a claimed task was handed to a worker — the P2 DISPATCH point.
 
         ``channel`` uses D6's vocabulary: ``tmux_pane``, ``claude_p``,
@@ -8140,6 +8142,12 @@ class TaskQueue:
         pane (#231), and the lease is the backstop when the pane cannot be.
         ``context_patch`` is committed with the dispatch channel so a
         reconciler cannot observe a cloud fix dispatch without its launch head.
+
+        ``prepare_handoff`` runs synchronously with the provisional nonce inside
+        the write transaction, before accounting for the attempt. It returns
+        context to bind to this dispatch, or None to roll back the entire
+        handoff (including the nonce). It must not write via another connection
+        and may run again on a lock retry.
 
         Returns the **single-use dispatch nonce** minted for this attempt, or
         ``None`` when none was minted (no receipt, or the gate refused). The
@@ -8166,7 +8174,8 @@ class TaskQueue:
                 conn.execute("BEGIN IMMEDIATE")
                 dispatch_row = conn.execute(
                     "SELECT status FROM tasks WHERE task_id=?", (task_id,)).fetchone()
-                if dispatch_row is None or dispatch_row["status"] in TERMINAL_TASK_STATUSES:
+                if (dispatch_row is None or dispatch_row["status"] in TERMINAL_TASK_STATUSES
+                        or (prepare_handoff is not None and dispatch_row["status"] != "in_progress")):
                     conn.rollback()
                     return None
                 receipt_id, receipt = self._cea_receipt_for_task_on(conn, task_id)
@@ -8227,6 +8236,13 @@ class TaskQueue:
                                 conn, receipt, exc
                             ):
                                 raise
+                patch = context_patch
+                if prepare_handoff is not None:
+                    handoff = prepare_handoff(nonce)
+                    if handoff is None:
+                        conn.rollback()
+                        return None
+                    patch = {**(patch or {}), **handoff}
                 cur = conn.execute(
                     "UPDATE tasks SET dispatched_at = ?, dispatch_channel = ?, dispatch_agent = ?,"
                     " dispatch_target = ?, dispatch_attempt = COALESCE(dispatch_attempt, 0) + 1,"
@@ -8241,12 +8257,12 @@ class TaskQueue:
                     conn.execute(
                         "UPDATE task_attribution SET required_context_recalled=NULL WHERE task_id=?",
                         (task_id,))
-                    if context_patch:
+                    if patch:
                         row = conn.execute(
                             "SELECT context FROM tasks WHERE task_id = ?", (task_id,)
                         ).fetchone()
                         task_context = json.loads(row["context"] or "{}")
-                        task_context.update(context_patch)
+                        task_context.update(patch)
                         conn.execute("UPDATE tasks SET context = ? WHERE task_id = ?",
                                      (json.dumps(task_context), task_id))
                     attempt = conn.execute(
@@ -8921,7 +8937,7 @@ class TaskQueue:
                     conn, task_id, path="queue.park_pool_hold", reason="pool_hold")
                 if not requeued or (gate is not None and gate.enforced
                                     and gate.outcome is _CeaOutcome.RE_ADMIT):
-                    if unspawned:
+                    if not_launched:
                         self._append_exec_event_on(
                             conn, task_id, "dispatch_unspawned", now,
                             launch_state="not_launched", provider_launched=False,

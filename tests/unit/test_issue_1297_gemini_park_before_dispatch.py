@@ -179,13 +179,18 @@ def _assert_zero_dispatch_spend(db_path: str, queue: TaskQueue, task_id: str) ->
             (task_id,),
         ).fetchone()[0]
         assert dispatched_count == 0
+        assert conn.execute(
+            "SELECT COUNT(*) FROM dispatch_nonces WHERE receipt_id = "
+            "(SELECT receipt_id FROM tasks WHERE task_id=?)", (task_id,),
+        ).fetchone()[0] == 0
 
 
 # ── Invariant 1: Park spends nothing (before record_dispatch) ────────────────
 
 
+@pytest.mark.parametrize("prep_step", ["_ensure_role_protocol", "_format_task_message", "lock_retry"])
 def test_mid_prep_exhaustion_parks_before_record_dispatch_with_zero_attempts_and_resumes_same_id(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, prep_step,
 ):
     """Invariant 1 (c7841123323 HIGH): mid-preparation Gemini exhaustion parks
     AFTER preparation and BEFORE record_dispatch -> dispatch_attempt == 0,
@@ -235,18 +240,36 @@ def test_mid_prep_exhaustion_parks_before_record_dispatch_with_zero_attempts_and
 
         degraded = {"done": False}
 
-        def degrade_mid_prep(*_a, **_k):
+        def degrade_once():
             if not degraded["done"]:
                 degraded["done"] = True
                 sig_path.write_text(json.dumps(
                     _signal_with_bucket_state(neon_state="AVAILABLE", neon_fraction=0.01)
                 ))
-            return True
 
-        monkeypatch.setattr(server, "_ensure_role_protocol", degrade_mid_prep)
+        if prep_step == "lock_retry":
+            append_event = TaskQueue._append_exec_event_on
+
+            def fail_first_dispatch(conn, task_id, event, at, **fields):
+                if event == "dispatched" and not degraded["done"]:
+                    degrade_once()
+                    raise sqlite3.OperationalError("database is locked")
+                return append_event(conn, task_id, event, at, **fields)
+
+            monkeypatch.setattr(TaskQueue, "_append_exec_event_on", staticmethod(fail_first_dispatch))
+        else:
+            prepare = getattr(server, prep_step)
+
+            def degrade_mid_prep(*args, **kwargs):
+                result = prepare(*args, **kwargs)
+                degrade_once()
+                return result
+
+            monkeypatch.setattr(server, prep_step, degrade_mid_prep)
         asyncio.run(app.state.dispatch_task(reclaimed, "implementer", dispatch_agent="gemini"))
         assert degraded["done"] is True
         assert spawned == []
+        assert "athena-failover" not in app.state.active_dispatch_processes
 
         # CRITICAL Invariant 1 check BEFORE recovery: zero dispatch attempts,
         # no dispatch_target=gemini:pending, zero dispatched events!
@@ -415,16 +438,25 @@ MALFORMED_POOLS_GEMINI_CASES = [
 ]
 
 
-@pytest.mark.parametrize("bad_gemini", MALFORMED_POOLS_GEMINI_CASES)
+@pytest.mark.parametrize("bucket_state,fraction", [
+    ("AVAILABLE", 0.90), ("AVAILABLE", 0.01), ("EXHAUSTED", 0.0),
+])
+@pytest.mark.parametrize("bad_gemini", MALFORMED_POOLS_GEMINI_CASES + [
+    pytest.param({"state": "AVAILABLE"}, id="missing_account_fields"),
+    pytest.param({"state": "AVAILABLE", "reset_at": "invalid", "remaining_fraction": 0.5},
+                 id="invalid_account_reset"),
+    pytest.param({"state": "AVAILABLE", "reset_at": _iso(3600), "remaining_fraction": True},
+                 id="invalid_account_fraction"),
+])
 def test_malformed_pools_gemini_returns_typed_unknown_without_raising(
-    tmp_path, monkeypatch, bad_gemini,
+    tmp_path, monkeypatch, bucket_state, fraction, bad_gemini,
 ):
     """Invariant 2 (c7841123323 MEDIUM): fresh JSON with pools.gemini set to null
     or wrong type never raises AttributeError/TypeError and returns typed UNKNOWN."""
     sig_path = tmp_path / "pace.json"
     monkeypatch.setenv(pool_signal.POOL_SIGNAL_ENV, str(sig_path))
     monkeypatch.setenv("AGENT_CREW_GEMINI_MODEL", NEON)
-    payload = _signal_with_bucket_state(neon_state="AVAILABLE", neon_fraction=0.90)
+    payload = _signal_with_bucket_state(neon_state=bucket_state, neon_fraction=fraction)
     payload["pools"]["gemini"] = bad_gemini
     sig_path.write_text(json.dumps(payload))
 

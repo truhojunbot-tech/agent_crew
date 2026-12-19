@@ -4116,12 +4116,16 @@ def create_app(
         )
         if decision["action"] == "park":
             return decision
-        if record_unknown and decision.get("record_unknown"):
+        if record_unknown:
+            _record_gemini_unknown(task, decision, stage)
+        return None
+
+    def _record_gemini_unknown(task: TaskRequest, decision: dict, stage: str) -> None:
+        if decision.get("record_unknown"):
             try:
                 q().record_capacity_unknown(task.task_id, decision["capacity"], stage=stage)
             except Exception:
                 logger.exception("capacity_unknown event write failed for %s", task.task_id)
-        return None
 
     def _pool_gate_dispatch(task: TaskRequest, *, spawn: bool = True) -> bool:
         """Last check on a claimed row before a gated spawn. True = parked.
@@ -6148,7 +6152,8 @@ def create_app(
         # and BEFORE durable dispatch accounting (`record_dispatch`) so a
         # mid-preparation park spends zero attempts (`dispatch_attempt == 0`)
         # and writes no `dispatched` event.
-        if is_gemini_family(agent) and task.task_type in _pool_signal.GATED_TASK_TYPES:
+        _gate_at_launch = is_gemini_family(agent) and task.task_type in _pool_signal.GATED_TASK_TYPES
+        if _gate_at_launch:
             _pre_dispatch_gemini_model = (
                 None if _gemini_model is None else _known_model
             )
@@ -6191,11 +6196,6 @@ def create_app(
                     _lock_stack.close()
                 return
 
-        # ⛔DISPATCH decides here, before the prompt exists, because the nonce it
-        #   mints must be *inside* that prompt — a subprocess cannot be handed
-        #   one afterwards. The pid is bound once the process exists
-        #   (`bind_dispatch_target`); binding a target is telemetry, deciding a
-        #   dispatch is not.
         # ⛔The reservation goes in BEFORE the dispatch commits — see
         #   `_reserve_dispatch_slot`. From here on every exit path must release
         #   it: the refusal below does so explicitly, everything after the spawn
@@ -6204,38 +6204,57 @@ def create_app(
         # the wall-clock kill below must agree on the same budget.
         timeout_secs = _dispatch_timeout_for_role(role, _ctx)
         _slot = _reserve_dispatch_slot(task.task_id)
-        try:
-            _dispatch_nonce = await _retry_locked_dispatch_write(q().record_dispatch,
+        _dispatch_nonce = None
+        _launch_decision = None
+
+        def _record_once(**kwargs):
+            # A cancelled claim on retry must not inherit a rolled-back approval.
+            nonlocal _launch_decision
+            _launch_decision = None
+            return q().record_dispatch(
                 task.task_id, channel=_DISPATCH_CHANNEL.get(agent, f"{agent}_cli"),
-                agent=agent, target=f"{agent}:pending",
-                lease_owner=f"{agent}:pending",
-                lease_seconds=timeout_secs, raise_on_locked=True, raise_on_error=True)
-        except AdmissionRefused as exc:
-            logger.warning("dispatcher: dispatch refused for %s — %s", task.task_id, exc)
-            _release_dispatch_slot(task.task_id, _slot)
-            _lock_stack.close()
-            return
-        except sqlite3.Error as exc:
-            logger.exception("dispatcher: record_dispatch failed for %s", task.task_id)
-            if is_sqlite_locked_error(exc):
-                await _recover_unspawned_dispatch(task.task_id, "record_dispatch_locked")
+                agent=agent, target=f"{agent}:pending", lease_owner=f"{agent}:pending",
+                lease_seconds=timeout_secs, raise_on_locked=True, raise_on_error=True,
+                **kwargs)
+
+        async def _record_handoff(**kwargs) -> bool:
+            nonlocal _dispatch_nonce
+            try:
+                _dispatch_nonce = await _retry_locked_dispatch_write(_record_once, **kwargs)
+                return True
+            except AdmissionRefused as exc:
+                logger.warning("dispatcher: dispatch refused for %s — %s", task.task_id, exc)
                 _release_dispatch_slot(task.task_id, _slot)
                 _lock_stack.close()
-            else:
+                return False
+            except sqlite3.Error as exc:
+                logger.exception("dispatcher: record_dispatch failed for %s", task.task_id)
+                if is_sqlite_locked_error(exc):
+                    await _recover_unspawned_dispatch(task.task_id, "record_dispatch_locked")
+                    _release_dispatch_slot(task.task_id, _slot)
+                    _lock_stack.close()
+                else:
+                    _release_dispatch_slot(task.task_id, _slot)
+                    _lock_stack.close()
+                    _fail_if_active(
+                        task.task_id, "dispatch_record_failed",
+                        details={"launch_state": "not_launched", "provider_launched": False,
+                                 "error": str(exc)[:300], "exception_type": type(exc).__name__},
+                    )
+                return False
+            except Exception:
                 _release_dispatch_slot(task.task_id, _slot)
                 _lock_stack.close()
-                _fail_if_active(
-                    task.task_id, "dispatch_record_failed",
-                    details={"launch_state": "not_launched", "provider_launched": False,
-                             "error": str(exc)[:300], "exception_type": type(exc).__name__},
-                )
-            return
-        except Exception:
-            _release_dispatch_slot(task.task_id, _slot)
-            _lock_stack.close()
-            raise
-        message = _format_task_message(
-            task, port, nonce=_dispatch_nonce, project=_server_identity()["project"])
+                raise
+
+        # Gemini builds only the prompt prefix during awaited preparation.
+        # Render the task block with the provisional nonce at the launch gate.
+        message = ""
+        if not _gate_at_launch:
+            if not await _record_handoff():
+                return
+            message = _format_task_message(
+                task, port, nonce=_dispatch_nonce, project=_server_identity()["project"])
         if _renew_previous_session:
             _summary = codex_latest_compaction_summary(_renew_previous_session)
             _seed = "summary_and_checkpoint" if _summary else "checkpoint_only"
@@ -6698,11 +6717,12 @@ def create_app(
             except Exception:
                 logger.exception("dispatcher: predecessor delivery capture failed for %s", task.task_id)
         from agent_crew.memory_delivery import pending as _delivery_pending
-        _delivery_observation = _delivery_pending(
-            _dispatch_nonce, "argv" if is_gemini_family(agent) else "stdin_file",
-            message.encode(), _delivery_identities, _causal_predecessors)
-        await _retry_locked_dispatch_write(
-            q().patch_context, task.task_id, {"memory_delivery": _delivery_observation})
+        if not _gate_at_launch:
+            _delivery_observation = _delivery_pending(
+                _dispatch_nonce, "argv" if is_gemini_family(agent) else "stdin_file",
+                message.encode(), _delivery_identities, _causal_predecessors)
+            await _retry_locked_dispatch_write(
+                q().patch_context, task.task_id, {"memory_delivery": _delivery_observation})
         if _causal_predecessors:
             # Recall stays unknown until credit_result proves delivery. Root
             # tasks were already marked not applicable above, and only when
@@ -6773,21 +6793,39 @@ def create_app(
                 cmd += ["--model", _known_model]  # #1216 per-task escalation / pin
             cmd.append("-")
 
-        # #1171 × #1216 launch-boundary recheck: after the last awaited
-        # preparation and immediately before spawn (no intervening await on the
-        # open path), recheck the exact captured --model against a fresh signal
-        # for non-exempt Gemini work and recheck provider cooldown (including
-        # Athena). On hold/unknown or cooldown, never spawn: return through the
-        # existing typed park/cooldown path, account for the unspawned attempt,
-        # and release reservations/locks.
-        if is_gemini_family(agent) and task.task_type in _pool_signal.GATED_TASK_TYPES:
+        # #1297: bind the exact argv and its delivery evidence to the same
+        # transaction as the attempt. A late park rolls back the provisional
+        # nonce before the park writes through its own connection. Each SQLite
+        # retry renders from the same prefix and rechecks the live signal.
+        if _gate_at_launch:
             _launch_gemini_model = (
-                None if _gemini_model is None
-                else cmd[cmd.index("--model") + 1]
+                None if _gemini_model is None else cmd[cmd.index("--model") + 1]
             )
-            _launch_pool_sig = _evaluate_gemini_gate(
-                task, agent=agent, gemini_model=_launch_gemini_model, stage="launch")
-            if _launch_pool_sig is not None:
+            _prefix = message
+
+            def _prepare_gemini_handoff(nonce: Optional[str]) -> Optional[dict]:
+                nonlocal _delivery_observation, _launch_decision
+                prompt = _prefix + _format_task_message(
+                    task, port, nonce=nonce, project=_server_identity()["project"])
+                cmd[cmd.index("-p") + 1] = prompt
+                _delivery_observation = _delivery_pending(
+                    nonce, "argv", prompt.encode(), _delivery_identities, _causal_predecessors)
+                _launch_decision = _pool_signal.evaluate_gemini_gate(
+                    project=_server_identity()["project"], context=task.context,
+                    gemini_model=_launch_gemini_model, state_dir=_pool_state_dir)
+                if _launch_decision["action"] == "park":
+                    return None
+                return {"memory_delivery": _delivery_observation}
+
+            if not await _record_handoff(prepare_handoff=_prepare_gemini_handoff):
+                return
+            if _launch_decision is None:
+                # The claim became terminal before dispatch.
+                _release_dispatch_slot(task.task_id, _slot)
+                _lock_stack.close()
+                return
+            if _launch_decision["action"] == "park":
+                _launch_pool_sig = _launch_decision
                 try:
                     _parked = _park_for_pool(task, _launch_pool_sig)
                     if _parked:
@@ -6823,6 +6861,7 @@ def create_app(
                     _cancel_pending_kill(task.task_id)
                     _lock_stack.close()
                 return
+            _record_gemini_unknown(task, _launch_decision, "launch")
         if task.task_type in ("implement", "fix", "review", "test"):
             _launch_cooldown_until = _active_provider_cooldown_until(agent)
             if _launch_cooldown_until is not None:

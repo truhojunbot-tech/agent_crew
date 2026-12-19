@@ -455,6 +455,15 @@ def _gemini_capacity(data: object, now: float, path: str,
     bucket_state = bucket_state_raw.strip().upper()
     reset_raw = bucket.get("reset_at")
     reset = _parse_ts(reset_raw)
+    account_reset = _parse_ts(effective.get("reset_at"))
+    account_fraction = effective.get("remaining_fraction")
+    if (account_reset is None or account_reset <= now
+            or type(account_fraction) not in (int, float) or not 0 < account_fraction <= 1):
+        return _capacity_result(
+            CAPACITY_UNKNOWN, family=GEMINI_POOL, path=path, model=target,
+            observed_at=fetched_raw,
+            reason=f"{UNKNOWN_REASON}: invalid effective Gemini observation",
+        )
     if bucket_state in _GEMINI_EXHAUSTED_STATES:
         if reset is not None and reset > max(now, fetched):
             return _capacity_result(
@@ -487,15 +496,6 @@ def _gemini_capacity(data: object, now: float, path: str,
             reset_at=reset_raw, observed_at=fetched_raw,
             reason=(f"{PROVIDER_CAPACITY_EXHAUSTED}: Gemini ({target}) "
                     f"remaining_fraction={fraction} <= floor={GEMINI_EXHAUSTED_FLOOR}"),
-        )
-    account_reset = _parse_ts(effective.get("reset_at"))
-    account_fraction = effective.get("remaining_fraction")
-    if (account_reset is None or account_reset <= now
-            or type(account_fraction) not in (int, float) or not 0 < account_fraction <= 1):
-        return _capacity_result(
-            CAPACITY_UNKNOWN, family=GEMINI_POOL, path=path, model=target,
-            observed_at=fetched_raw,
-            reason=f"{UNKNOWN_REASON}: invalid effective Gemini observation",
         )
     if not _catalogue_matches_effective(
         group["buckets"],
