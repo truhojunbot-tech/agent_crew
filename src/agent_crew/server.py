@@ -1495,6 +1495,8 @@ def _restore_task_wip(queue: TaskQueue, task: TaskRequest, worktree_path: str) -
         task.error_info = {**info, "wip_restored": sha}
         logger.info("restored WIP stash %s for task=%s in %s", sha, task.task_id, worktree_path)
         return sha
+    except DispatchChanged:
+        raise
     except Exception as exc:
         for args in (("reset", "--hard", "HEAD"), ("clean", "-fd")):
             try:
@@ -3900,7 +3902,8 @@ def create_app(
                     and entry.owner is asyncio.current_task()):
                 _active_dispatch_processes.pop(task_id, None)
 
-    async def _claim_spawned_child(task_id: str, slot: "_DispatchSlot", proc) -> bool:
+    async def _claim_spawned_child(task_id: str, slot: "_DispatchSlot", proc, *,
+                                   queue: Optional[TaskQueue] = None) -> bool:
         """Publish ``proc`` into its reserved slot and answer: was it already
         cancelled?  True means the child has been stopped (or recorded ORPHANED)
         and the caller must NOT await it as a live worker.
@@ -3934,16 +3937,17 @@ def create_app(
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(proc.wait(), timeout=_cancel_kill_grace + 5.0)
             if getattr(proc, "returncode", None) is None:
-                _record_orphaned_worker(task_id, proc, reason=reason,
+                _record_orphaned_worker(task_id, proc, queue=queue, reason=reason,
                                         outcome="survived_termination")
         else:
-            _record_orphaned_worker(task_id, proc, reason=reason, outcome=outcome)
+            _record_orphaned_worker(task_id, proc, queue=queue, reason=reason, outcome=outcome)
         return True
 
-    def _record_orphaned_worker(task_id: str, proc, *, reason: str, outcome: str) -> None:
+    def _record_orphaned_worker(task_id: str, proc, *, reason: str, outcome: str,
+                                queue: Optional[TaskQueue] = None) -> None:
         """Note a still-running child we could not signal, with its pid."""
         with contextlib.suppress(Exception):
-            q().record_worker_orphaned(task_id, pid=getattr(proc, "pid", None),
+            (queue or q()).record_worker_orphaned(task_id, pid=getattr(proc, "pid", None),
                                        reason=reason, outcome=outcome)
 
     def _stop_worker_for_ended_task(
@@ -4317,6 +4321,10 @@ def create_app(
     def q() -> TaskQueue:
         return state["queue"]
 
+    def _claim_queue(task: TaskRequest) -> TaskQueue:
+        # These helpers also serve pane delivery and unclaimed pool scans.
+        return q().for_dispatch(task) if hasattr(task, "_dispatch_identity") else q()
+
     def _coordinator_notice(task_id: str, kind: str, detail: str = "") -> None:
         """Wake the coordinator once after confirmed delivery."""
         coordinator_notice_once(q(), task_id, kind, detail, coordinator_notify_fn)
@@ -4347,7 +4355,7 @@ def create_app(
             return False
         reason = f"reviewer_matches_implementer: {agent}"
         logger.error("dispatcher: refusing review task=%s — %s", task.task_id, reason)
-        _fail_if_active(task.task_id, reason, status="needs_human",
+        _fail_claim(task, reason, status="needs_human",
                         details={"implementer_agent": implementer,
                                  "reviewer_agent": agent})
         return True
@@ -4359,7 +4367,7 @@ def create_app(
         if reason is None:
             return False
         logger.error("dispatcher: refusing task=%s — %s", task.task_id, reason)
-        _fail_if_active(task.task_id, reason, status="needs_human",
+        _fail_claim(task, reason, status="needs_human",
                         details={"role": role, "agent": agent})
         return True
 
@@ -4377,7 +4385,7 @@ def create_app(
             return False
         logger.error("dispatcher: refusing task=%s — %s: %s",
                      task.task_id, GEMINI_ATHENA_ONLY, detail)
-        _fail_if_active(task.task_id, GEMINI_ATHENA_ONLY, details={"detail": detail},
+        _fail_claim(task, GEMINI_ATHENA_ONLY, details={"detail": detail},
                         kind=FailureKind.CONFIG_ERROR.value)
         return True
 
@@ -4504,9 +4512,9 @@ def create_app(
         """Return the park outcome after any immediate reroute."""
         code = signal.get("code") or (
             _pool_signal.UNKNOWN_REASON if signal["rule"] == _pool_signal.UNKNOWN else "POOL_HOLD")
-        if not q().park_pool_hold(task.task_id, reason=signal["reason"],
-                                  rule=signal["rule"], code=code,
-                                  pool=signal.get("pool") or _pool_signal.CLAUDE_POOL):
+        if not _claim_queue(task).park_pool_hold(
+                task.task_id, reason=signal["reason"], rule=signal["rule"], code=code,
+                pool=signal.get("pool") or _pool_signal.CLAUDE_POOL):
             return None
         status = q().get_task_status(task.task_id)
         if status != _pool_signal.WAITING_POOL_STATUS:
@@ -4622,7 +4630,7 @@ def create_app(
         if grant is not None:
             if not spawn:
                 return False
-            used = q().record_pool_grant_use(task.task_id, grant)
+            used = _claim_queue(task).record_pool_grant_use(task.task_id, grant)
             if used is not None:
                 logger.info("pool signal %s: %s dispatched under grant %s (%s) use %d/%d",
                             signal["rule"], task.task_id, grant["grant_id"],
@@ -4796,7 +4804,7 @@ def create_app(
     def _hold_or_skip_provider_limit(task: TaskRequest, agent: str,
                                      until: Optional[float]) -> None:
         recorded_until = until if until is None or math.isfinite(until) else "unknown"
-        q().requeue(task.task_id, reason="provider_cooldown")
+        _claim_queue(task).requeue(task.task_id, reason="provider_cooldown")
         logger.warning(
             "provider cooldown: provider=%s since=unknown until=%s task=%s "
             "tasks_held=1", agent, recorded_until, task.task_id)
@@ -4904,12 +4912,12 @@ def create_app(
                         "sync_base_status": record.get("status", "unknown"),
                     })
             if role in ("reviewer", "tester"):
-                if not retry_on_sqlite_lock(q().record_prepared_review_base, task.task_id, base_context):
+                if not retry_on_sqlite_lock(_claim_queue(task).record_prepared_review_base, task.task_id, base_context):
                     if role == "reviewer":
                         _cascade_completed_duplicate_survivor(task.task_id)
                     return False
             else:
-                retry_on_sqlite_lock(q().patch_context, task.task_id, base_context)
+                retry_on_sqlite_lock(_claim_queue(task).patch_context, task.task_id, base_context)
             task.context = {**(task.context or {}), **base_context}
             return True
         except Exception as exc:
@@ -4966,7 +4974,7 @@ def create_app(
             task_id=task.task_id, status="completed", summary=_canary.SUPPRESSED_REASON,
             verdict="request_changes", findings=findings, pr_number=pr_number,
         )
-        if not q().suppress_review_atomically(
+        if not _claim_queue(task).suppress_review_atomically(
             task.task_id, result, decision_source=decision.decision_source,
             recommendation=decision.recommendation(),
             counterfactual=decision.counterfactual, reason=decision.reason,
@@ -5067,7 +5075,7 @@ def create_app(
             _recommendation["transition_pending"] = True
         try:
             retry_on_sqlite_lock(
-                q().record_tokenomics_canary_receipt,
+                _claim_queue(task).record_tokenomics_canary_receipt,
                 task.task_id,
                 decision_source=decision.decision_source,
                 recommendation=_recommendation,
@@ -5095,7 +5103,7 @@ def create_app(
             try:
                 _recommendation["transition_pending"] = False
                 retry_on_sqlite_lock(
-                    q().record_tokenomics_canary_receipt,
+                    _claim_queue(task).record_tokenomics_canary_receipt,
                     task.task_id, decision_source=decision.decision_source,
                     recommendation=_recommendation, applied=False,
                     counterfactual=decision.counterfactual,
@@ -5693,6 +5701,7 @@ def create_app(
 
     def _run_script_test_task(task: TaskRequest) -> None:
         """Run one claimed test task by script and submit it like any result."""
+        dq = q().for_dispatch(task)
         state = {}
         if state_path and os.path.exists(state_path):
             try:
@@ -5704,16 +5713,22 @@ def create_app(
         # subprocess; the executor is this server, not a provider.
         test_config = _script_tester.resolve_test_config(state, "")
         try:
-            nonce = retry_on_sqlite_lock(
-                q().record_dispatch, task.task_id, channel="api",
+            recorded = retry_on_sqlite_lock(
+                dq.record_dispatch, task.task_id, channel="api",
                 agent=_script_tester.SCRIPT_TESTER,
-                target="script_tester",
+                target="script_tester", return_identity=True,
                 raise_on_locked=True,
                 raise_on_error=True,
                 context_patch={
                     "script_test_timeout_s": test_config.timeout_s,
                     "script_test_rerun_budget_s":
                         test_config.rerun_budget_s})
+            if recorded is None:
+                return
+            nonce, attempt, generation = recorded
+            dq = dq.advance_dispatch(task, attempt, "script_tester")
+        except DispatchChanged:
+            return
         except AdmissionRefused as exc:
             logger.warning("script test: dispatch refused for %s — %s", task.task_id, exc)
             return
@@ -5721,16 +5736,16 @@ def create_app(
             logger.exception("script test: dispatch record failed for %s", task.task_id)
             if is_sqlite_locked_error(exc):
                 try:
-                    retry_on_sqlite_lock(q().requeue, task.task_id, reason="record_dispatch_locked")
+                    retry_on_sqlite_lock(dq.requeue, task.task_id, reason="record_dispatch_locked")
                 except Exception:
                     logger.exception("script test: requeue after dispatch lock failed for %s", task.task_id)
             else:
-                _fail_if_active(task.task_id, "dispatch_record_failed",
+                _fail_claim(task, "dispatch_record_failed",
                                 details={"error": str(exc)[:300], "exception_type": type(exc).__name__})
             return
         if nonce:
             started = retry_on_sqlite_lock(
-                q().start_execution, task.task_id, nonce,
+                dq.start_execution, task.task_id, nonce,
                 presenter=_script_tester.SCRIPT_TESTER)
             if isinstance(started, dict) and started.get("go") is False:
                 logger.warning("script test: start refused for %s — %s", task.task_id,
@@ -5739,7 +5754,7 @@ def create_app(
         repo_path = _any_worktree_path()
         try:
             retry_on_sqlite_lock(
-                q().record_attribution,
+                dq.record_attribution,
                 task_id=task.task_id, project=_server_identity()["project"],
                 agent=_script_tester.SCRIPT_TESTER, role="tester", task_type="test",
                 worktree_path=repo_path, git_branch=task.branch or "",
@@ -5749,11 +5764,11 @@ def create_app(
             logger.exception("script test: attribution record failed for %s", task.task_id)
             if is_sqlite_locked_error(exc):
                 try:
-                    retry_on_sqlite_lock(q().requeue, task.task_id, reason="attribution_unrecorded")
+                    retry_on_sqlite_lock(dq.requeue, task.task_id, reason="attribution_unrecorded")
                 except Exception:
                     logger.exception("script test: requeue after attribution lock failed for %s", task.task_id)
             else:
-                _fail_if_active(task.task_id, "attribution_unrecorded",
+                _fail_claim(task, "attribution_unrecorded",
                                 details={"error": str(exc)[:300], "exception_type": type(exc).__name__})
             return
         # #1082: a loaded host holds the full suite. The row stays in_progress;
@@ -5761,13 +5776,13 @@ def create_app(
         # wait, and one typed event marks the start of each wait.
         load_gate = _script_tester.HostLoadGate.from_env(
             port=port,
-            on_wait_start=lambda fields: q().record_exec_event(
+            on_wait_start=lambda fields: dq.record_exec_event(
                 task.task_id, _script_tester.HOST_BUSY_WAIT_EVENT, **fields),
-            on_check=lambda _reading: q().record_heartbeat(
+            on_check=lambda _reading: dq.record_heartbeat(
                 task.task_id, source=_script_tester.HOST_BUSY_WAIT_EVENT),
             on_deferred=lambda fields: (
-                q().patch_context(task.task_id, {"script_test_deferred": fields}),
-                q().record_exec_event(task.task_id, "host_suite_deferred", **fields)))
+                dq.patch_context(task.task_id, {"script_test_deferred": fields}),
+                dq.record_exec_event(task.task_id, "host_suite_deferred", **fields)))
         result = _script_tester.execute_test_task(
             task, repo=repo_path, state=state,
             cache_dir=os.path.join(os.path.dirname(db_path), "script_test_cache"),
@@ -5775,7 +5790,7 @@ def create_app(
         script_record = result.error_info["script_test"]
         if script_record.get("effective_test_scope"):
             retry_on_sqlite_lock(
-                q().record_test_economics,
+                dq.record_test_economics,
                 task.task_id,
                 effective_test_scope=script_record["effective_test_scope"],
                 test_scope_source=script_record["test_scope_source"],
@@ -5790,19 +5805,20 @@ def create_app(
             # no-command skip has no such observation and keeps tokens NULL.
             from agent_crew.telemetry import TaskTelemetry
             retry_on_sqlite_lock(
-                q().record_task_telemetry, task.task_id, TaskTelemetry(
+                dq.record_task_telemetry, task.task_id, TaskTelemetry(
                     uncached_input_tokens=0, cache_write_tokens=0, cache_read_tokens=0,
                     output_tokens=0, reasoning_tokens=0,
                 ))
         # Results with a node map store the full record in the result transaction.
         head = script_record.get("head")
         if not isinstance(head, dict) or not isinstance(head.get("node_outcomes"), dict):
-            retry_on_sqlite_lock(q().patch_context, task.task_id, {"script_test": script_record})
+            retry_on_sqlite_lock(dq.patch_context, task.task_id, {"script_test": script_record})
         logger.info("script test: task=%s status=%s %s", task.task_id, result.status,
                     result.summary)
         if nonce:
             result.executor_binding = {"nonce": nonce, "presenter": _script_tester.SCRIPT_TESTER}
-        submit_result(task.task_id, result,
+        submit_result(task.task_id, result, expected_claim_generation=generation,
+                      expected_dispatch=(attempt, "script_tester"),
                       x_agent_crew_project=_server_identity()["project"])
 
     def _drain_script_tests() -> None:
@@ -5818,7 +5834,7 @@ def create_app(
                     _run_script_test_task(task)
                 except Exception:
                     logger.exception("script test: task %s raised", task.task_id)
-                    _fail_if_active(task.task_id, "script_test_exception")
+                    _fail_claim(task, "script_test_exception")
         finally:
             _script_test_lock.release()
 
@@ -5867,7 +5883,7 @@ def create_app(
             return False
         try:
             requeued = retry_on_sqlite_lock(
-                q().defer_prep_retry, task.task_id, delay_s=_PREP_RETRY_BACKOFF_S,
+                _claim_queue(task).defer_prep_retry, task.task_id, delay_s=_PREP_RETRY_BACKOFF_S,
                 prep_error=str(prep_error))
         except Exception as exc:
             logger.exception("prep retry: requeue failed task_id=%s", task.task_id)
@@ -5887,6 +5903,13 @@ def create_app(
         ctx = task.context or {}
         return {"prep_error": ctx.get("prep_error"),
                 "prep_retry_count": int(ctx.get("prep_retry_count") or 0)}
+
+    def _fail_claim(task: TaskRequest, reason: str, **kwargs) -> bool:
+        identity = _claim_queue(task).dispatch_identity
+        return _fail_if_active(
+            task.task_id, reason,
+            expected_dispatch=identity.dispatch if identity else None,
+            expected_claim_generation=identity.generation if identity else None, **kwargs)
 
     def _fail_if_active(task_id: str, reason: str, *, status: str = "failed",
                         expected_dispatch: Optional[tuple[Optional[int], str]] = None,
@@ -6020,15 +6043,21 @@ def create_app(
                     raise
                 await asyncio.sleep(0.05 * (2 ** attempt))
 
-    async def _recover_unspawned_dispatch(task_id: str, reason: str) -> None:
+    async def _recover_unspawned_dispatch(task: TaskRequest, reason: str) -> None:
+        task_id = task.task_id
+        dq = q().for_dispatch(task)
         for attempt in range(3):
             try:
-                if q().requeue_dispatcher_claim(task_id, reason=reason):
+                if dq.requeue_dispatcher_claim(
+                        task_id, reason=reason,
+                        expected_claim_generation=dq.dispatch_identity.generation):
                     logger.error("dispatcher: recovered unspawned task=%s reason=%s",
                                  task_id, reason)
                 else:
                     logger.warning("dispatcher: unspawned claim recovery refused task=%s reason=%s",
                                    task_id, reason)
+                return
+            except DispatchChanged:
                 return
             except sqlite3.OperationalError as exc:
                 if not is_sqlite_locked_error(exc) or attempt == 2:
@@ -6039,19 +6068,32 @@ def create_app(
                 logger.exception("dispatcher: requeue failed for %s", task_id)
                 return
 
-    async def _recover_dispatch_exception(task_id: str, exc: Exception) -> None:
+    async def _recover_dispatch_exception(task: TaskRequest, exc: Exception) -> None:
+        task_id = task.task_id
         with _active_dispatch_lock:
             entry = _active_dispatch_processes.get(task_id)
             unspawned = entry is None or (isinstance(entry, _DispatchSlot) and entry.proc is None)
         if unspawned:
             if is_sqlite_locked_error(exc):
-                await _recover_unspawned_dispatch(task_id, "dispatch_exception_locked")
+                await _recover_unspawned_dispatch(task, "dispatch_exception_locked")
             else:
-                _fail_if_active(task_id, "dispatch_exception")
+                _fail_claim(task, "dispatch_exception")
 
     async def _dispatch_task(task: TaskRequest, role: str,
                              dispatch_agent: Optional[str] = None,
                              dispatch_worktree: Optional[str] = None) -> None:
+        with contextlib.ExitStack() as stack:
+            try:
+                await _dispatch_claim(task, role, dispatch_agent, dispatch_worktree,
+                                      q().for_dispatch(task), stack)
+            except DispatchChanged:
+                logger.info("dispatcher: superseded claim task=%s", task.task_id)
+            finally:
+                _drop_unspawned_reservation(task.task_id)
+
+    async def _dispatch_claim(task: TaskRequest, role: str,
+                              dispatch_agent: Optional[str], dispatch_worktree: Optional[str],
+                              dq: TaskQueue, _lock_stack: contextlib.ExitStack) -> None:
         """Spawn a headless agent subprocess for one task and await its exit.
 
         ``dispatch_worktree`` is the #875 slot checkout the dispatcher leased
@@ -6109,7 +6151,7 @@ def create_app(
         logger.debug(f"dispatcher: _dispatch_task enter role={role!r} worktree_map_keys={list(worktree_map.keys())} task={task.task_id} agent={agent}")
         if not wt:
             logger.error(f"dispatcher: no worktree for role={role!r} worktree_map={worktree_map!r} task={task.task_id}")
-            _fail_if_active(task.task_id, "no_worktree")
+            _fail_claim(task, "no_worktree")
             return
 
         _project = task.project or os.path.basename(db_path.rstrip("/").rsplit("/", 2)[-2])
@@ -6133,21 +6175,20 @@ def create_app(
         #   — the exact conflation #278 exists to remove. A deferred attempt now
         #   writes no attribution, claims no context generation, and emits no
         #   `task_started`; it emits a deferral event instead.
-        _lock_stack = contextlib.ExitStack()
         _lock_wait_seconds, _lock_defer_count = 0.0, 0
         if task.task_type == "test":
             try:
                 _test_lock_acquired = _lock_stack.enter_context(test_stage_lock(wt))
             except TestStageLockUnavailable:
                 logger.exception("dispatcher: test-stage lock unavailable task=%s", task.task_id)
-                _fail_if_active(task.task_id, "test_stage_lock_unavailable",
+                _fail_claim(task, "test_stage_lock_unavailable",
                                 kind=FailureKind.CONFIG_ERROR.value)
                 return
             if not _test_lock_acquired:
                 _lock_stack.close()
                 try:
                     _defers, _first_at = await _retry_locked_dispatch_write(
-                        q().note_test_lock_defer, task.task_id)
+                        dq.note_test_lock_defer, task.task_id)
                 except Exception:
                     logger.exception(
                         f"dispatcher: could not count the lock deferral for {task.task_id}")
@@ -6169,17 +6210,17 @@ def create_app(
                     logger.exception(
                         f"dispatcher: deferral event failed for {task.task_id}")
                 try:
-                    await _retry_locked_dispatch_write(q().requeue, task.task_id)
+                    await _retry_locked_dispatch_write(dq.requeue, task.task_id)
                 except sqlite3.OperationalError as exc:
                     if is_sqlite_locked_error(exc):
-                        await _recover_unspawned_dispatch(task.task_id, "test_lock_requeue_locked")
+                        await _recover_unspawned_dispatch(task, "test_lock_requeue_locked")
                     else:
                         raise
                 return
             # Acquired. Any earlier deferrals on this task are scheduler delay,
             # and this is the moment their total is finally knowable.
             try:
-                _prior = q().get_task_context(task.task_id) or {}
+                _prior = dq.get_task_context(task.task_id) or {}
                 _lock_defer_count = _prior.get("test_lock_defer_count") or 0
                 _first_at = _prior.get("test_lock_first_deferred_at") or 0.0
                 if _lock_defer_count and _first_at:
@@ -6240,7 +6281,7 @@ def create_app(
             #   one because an unrelated newer rollout was large. Peeked
             #   without minting a context, since the cap decision feeds the
             #   `force_reset` that minting depends on.
-            _codex_planned = (q().peek_context_provider_session_id(
+            _codex_planned = (dq.peek_context_provider_session_id(
                 _project, agent, wt) or "").strip()
             if not _codex_planned:
                 _codex_planned = codex_session_for_cwd(wt)
@@ -6257,10 +6298,10 @@ def create_app(
             # task in this context belongs to another one.
             if not _force_context_reset:
                 try:
-                    _codex_prev_task = q().peek_context_last_task_id(_project, agent, wt)
+                    _codex_prev_task = dq.peek_context_last_task_id(_project, agent, wt)
                     if (_codex_prev_task
-                            and q().task_lineage_root_id(_codex_prev_task)
-                            != q().task_lineage_root_id(task.task_id)):
+                            and dq.task_lineage_root_id(_codex_prev_task)
+                            != dq.task_lineage_root_id(task.task_id)):
                         _force_context_reset = True
                         _lineage_reset = True
                         logger.info(
@@ -6286,7 +6327,7 @@ def create_app(
             _ctx_over, _ctx_cap_info = claude_context_exceeds_cap(wt)
             _previous_task_id = ""
             try:
-                _previous_task_id = q().peek_context_last_task_id(_project, agent, wt)
+                _previous_task_id = dq.peek_context_last_task_id(_project, agent, wt)
                 # review-2912af95: compare even when the previous task IS this
                 # task. Capacity/transient paths re-dispatch the same task_id,
                 # and its earlier attribution row holds the model that last
@@ -6295,7 +6336,7 @@ def create_app(
                 # pin, telemetry may backfill the observed model into that row;
                 # comparing it with the empty pin would reset every dispatch.
                 if _previous_task_id and _known_model:
-                    _previous_model = (q().get_attribution(_previous_task_id) or {}).get("model") or ""
+                    _previous_model = (dq.get_attribution(_previous_task_id) or {}).get("model") or ""
                     if _previous_model != _known_model:
                         _force_context_reset = True
             except Exception:
@@ -6324,7 +6365,7 @@ def create_app(
             )
         try:
             _ctx_info = await _retry_locked_dispatch_write(
-                q().get_or_create_context,
+                dq.get_or_create_context,
                 project=_project, agent=agent, worktree_path=wt, role=role,
                 task_id=task.task_id, force_reset=_force_context_reset,
             )
@@ -6332,15 +6373,15 @@ def create_app(
             logger.exception("dispatcher: context identity write failed for %s", task.task_id)
             _lock_stack.close()
             if is_sqlite_locked_error(exc):
-                await _recover_unspawned_dispatch(task.task_id, "context_state_locked")
+                await _recover_unspawned_dispatch(task, "context_state_locked")
             else:
-                _fail_if_active(task.task_id, "dispatch_context_failed",
+                _fail_claim(task, "dispatch_context_failed",
                                 details={"error": str(exc)[:300], "exception_type": type(exc).__name__})
             return
         except Exception as exc:
             logger.exception("dispatcher: context identity write failed for %s", task.task_id)
             _lock_stack.close()
-            _fail_if_active(task.task_id, "dispatch_context_failed",
+            _fail_claim(task, "dispatch_context_failed",
                             details={"error": str(exc)[:300], "exception_type": type(exc).__name__})
             return
         _context_key = _ctx_info["context_key"]
@@ -6485,7 +6526,7 @@ def create_app(
                 # #896: retries spent — needs_human even with a fallback SHA.
                 if _transient_prep_exhausted(task):
                     _lock_stack.close()
-                    _fail_if_active(task.task_id, "prepared_base_not_recorded",
+                    _fail_claim(task, "prepared_base_not_recorded",
                                     status="needs_human",
                                     details=_prep_failure_details(task))
                     return
@@ -6496,17 +6537,17 @@ def create_app(
                 if not _record_prepared_base(task, role, _reviewed_sha, "dispatcher",
                                              worktree_path=wt):
                     _lock_stack.close()
-                    _fail_if_active(task.task_id, "prepared_base_not_recorded",
+                    _fail_claim(task, "prepared_base_not_recorded",
                                     status="needs_human")
                     return
                 if (task.context or {}).get("prep_error") and not _reviewed_sha:
                     _lock_stack.close()
-                    _fail_if_active(task.task_id, "prepared_base_not_recorded",
+                    _fail_claim(task, "prepared_base_not_recorded",
                                     status="needs_human",
                                     details=_prep_failure_details(task))
                     return
                 if _reviewed_sha:
-                    await asyncio.to_thread(_restore_task_wip, q(), task, wt)
+                    await asyncio.to_thread(_restore_task_wip, dq, task, wt)
                 logger.info(
                     f"dispatcher: worktree prepared for {role} "
                     f"task_id={task.task_id} branch={task.branch or '(none)'} "
@@ -6515,7 +6556,7 @@ def create_app(
             except WipRestoreConflict as exc:
                 logger.error("dispatcher: WIP restore failed task_id=%s: %s", task.task_id, exc)
                 _lock_stack.close()
-                _fail_if_active(task.task_id, "wip_restore_conflict",
+                _fail_claim(task, "wip_restore_conflict",
                                 details={"wip_stash": exc.sha, "wip_restore_error": str(exc)})
                 return
             except WorktreePrepRefused as exc:
@@ -6529,7 +6570,7 @@ def create_app(
                     f"— {exc}"
                 )
                 _lock_stack.close()
-                _fail_if_active(task.task_id, getattr(exc, "reason", "worktree_prep_refused"),
+                _fail_claim(task, getattr(exc, "reason", "worktree_prep_refused"),
                                 status="needs_human")
                 return
             except sqlite3.OperationalError as exc:
@@ -6538,13 +6579,13 @@ def create_app(
                         f"dispatcher: worktree prep DB error for {role} task_id={task.task_id}"
                     )
                     _lock_stack.close()
-                    _fail_if_active(task.task_id, "prepared_base_not_recorded",
+                    _fail_claim(task, "prepared_base_not_recorded",
                                     details={"error": str(exc)[:300], "exception_type": type(exc).__name__})
                     return
                 logger.exception(
                     f"dispatcher: worktree prep DB locked for {role} task_id={task.task_id}"
                 )
-                await _recover_unspawned_dispatch(task.task_id, "worktree_prep_db_locked")
+                await _recover_unspawned_dispatch(task, "worktree_prep_db_locked")
                 _lock_stack.close()
                 return
             except Exception:
@@ -6569,7 +6610,7 @@ def create_app(
             base_branch=str((task.context or {}).get("base_branch") or ""),
         ):
             _lock_stack.close()
-            _fail_if_active(task.task_id, "missing_role_protocol")
+            _fail_claim(task, "missing_role_protocol")
             return
 
         # Record durable attribution before dispatch so quota systems can map
@@ -6617,7 +6658,7 @@ def create_app(
                         "host (#262)", wt)
 
             await _retry_locked_dispatch_write(
-                q().record_attribution,
+                dq.record_attribution,
                 task_id=task.task_id,
                 project=_project,
                 agent=agent,
@@ -6643,7 +6684,7 @@ def create_app(
                 # tasks in this worktree. Persist its pre-invocation byte
                 # offset so result handling reads only this task's suffix.
                 await _retry_locked_dispatch_write(
-                    q().patch_context, task.task_id, {"claude_transcript_start":
+                    dq.patch_context, task.task_id, {"claude_transcript_start":
                         claude_task_start_boundary(
                             wt, provider_session_id=_ctx_info.get("provider_session_id") or "")})
             # #278: the tester treatment, as a structured field rather than a
@@ -6654,7 +6695,7 @@ def create_app(
             if task.task_type == "test":
                 _scope = _load_test_scope(wt, _project)
                 _admitted = await _retry_locked_dispatch_write(
-                    q().cea_admitted_test_scope, task.task_id)
+                    dq.cea_admitted_test_scope, task.task_id)
                 if _admitted is not None:
                     _scope = {**_scope, "full_suite": False,
                               "source": _admitted["source_kind"],
@@ -6669,7 +6710,7 @@ def create_app(
                 _scope_name = _effective_scope(_scope)
                 _scope_hash = _scope_fingerprint(_scope)
                 await _retry_locked_dispatch_write(
-                    q().record_test_economics,
+                    dq.record_test_economics,
                     task.task_id,
                     effective_test_scope=_scope_name,
                     test_scope_source=_scope.get("source_kind", "builtin"),
@@ -6690,12 +6731,12 @@ def create_app(
                 task.task_id,
             )
             if is_sqlite_locked_error(exc):
-                await _recover_unspawned_dispatch(task.task_id, "attribution_unrecorded")
+                await _recover_unspawned_dispatch(task, "attribution_unrecorded")
                 _lock_stack.close()
             else:
                 _lock_stack.close()
-                _fail_if_active(
-                    task.task_id, "attribution_unrecorded",
+                _fail_claim(
+                    task, "attribution_unrecorded",
                     details={"launch_state": "not_launched", "provider_launched": False,
                              "error": str(exc)[:300], "exception_type": type(exc).__name__},
                 )
@@ -6706,8 +6747,8 @@ def create_app(
                 task.task_id,
             )
             _lock_stack.close()
-            _fail_if_active(
-                task.task_id, "attribution_unrecorded",
+            _fail_claim(
+                task, "attribution_unrecorded",
                 details={"launch_state": "not_launched", "provider_launched": False,
                          "error": str(exc)[:300], "exception_type": type(exc).__name__},
             )
@@ -6722,7 +6763,7 @@ def create_app(
                     context_id=_ctx_info["context_id"],
                     **_test_scope_event_fields,
                 )
-            _attr_row = await _retry_locked_dispatch_write(q().get_attribution, task.task_id)
+            _attr_row = await _retry_locked_dispatch_write(dq.get_attribution, task.task_id)
             if _attr_row:
                 append_attribution_jsonl(_attr_jsonl_path, _attr_row)
         except Exception:
@@ -6741,11 +6782,12 @@ def create_app(
         # Resolved once (main's per-task `dispatch_timeout_s`): the lease and
         # the wall-clock kill below must agree on the same budget.
         timeout_secs = _dispatch_timeout_for_role(role, _ctx)
+        dq.require_active_dispatch()
         _slot = _reserve_dispatch_slot(task.task_id)
         _pending = f"{agent}:pending"
         try:
             _dispatch = await _retry_locked_dispatch_write(
-                q().record_dispatch, task.task_id,
+                dq.record_dispatch, task.task_id,
                 channel=_DISPATCH_CHANNEL.get(agent, f"{agent}_cli"),
                 agent=agent, target=_pending, lease_owner=_pending,
                 lease_seconds=timeout_secs, raise_on_locked=True, raise_on_error=True,
@@ -6755,6 +6797,7 @@ def create_app(
                 _lock_stack.close()
                 return
             _dispatch_nonce, _attempt, _claim_generation = _dispatch
+            dq = dq.advance_dispatch(task, _attempt, _pending)
             with _active_dispatch_lock:
                 _slot.attempt = _attempt
         except AdmissionRefused as exc:
@@ -6765,14 +6808,14 @@ def create_app(
         except sqlite3.Error as exc:
             logger.exception("dispatcher: record_dispatch failed for %s", task.task_id)
             if is_sqlite_locked_error(exc):
-                await _recover_unspawned_dispatch(task.task_id, "record_dispatch_locked")
+                await _recover_unspawned_dispatch(task, "record_dispatch_locked")
                 _release_dispatch_slot(task.task_id, _slot)
                 _lock_stack.close()
             else:
                 _release_dispatch_slot(task.task_id, _slot)
                 _lock_stack.close()
-                _fail_if_active(
-                    task.task_id, "dispatch_record_failed",
+                _fail_claim(
+                    task, "dispatch_record_failed",
                     details={"launch_state": "not_launched", "provider_launched": False,
                              "error": str(exc)[:300], "exception_type": type(exc).__name__},
                 )
@@ -6787,7 +6830,7 @@ def create_app(
         if _renew_previous_session:
             _summary = codex_latest_compaction_summary(_renew_previous_session)
             _seed = "summary_and_checkpoint" if _summary else "checkpoint_only"
-            _previous_context = (q().get_task_context(_ctx_info["previous_task_id"])
+            _previous_context = (dq.get_task_context(_ctx_info["previous_task_id"])
                                  if _ctx_info.get("previous_task_id") else {})
             _chain_root = (_ctx.get("chain_root") or _ctx.get("prev_task_id")
                            or task.task_id)
@@ -6834,7 +6877,7 @@ def create_app(
             )
             message = _renew_block + "\n\n" + message
             try:
-                await _retry_locked_dispatch_write(q().patch_context, task.task_id, {
+                await _retry_locked_dispatch_write(dq.patch_context, task.task_id, {
                     "context_renewal": {"mode": _codex_mode, "seed": _seed,
                                         "previous_session_id": _renew_previous_session,
                                         "chain_root": _chain_root},
@@ -6842,14 +6885,14 @@ def create_app(
             except sqlite3.OperationalError as exc:
                 logger.exception("dispatcher: context renewal failed for %s", task.task_id)
                 if is_sqlite_locked_error(exc):
-                    await _recover_unspawned_dispatch(task.task_id, "patch_context_locked")
+                    await _recover_unspawned_dispatch(task, "patch_context_locked")
                     _release_dispatch_slot(task.task_id, _slot)
                     _lock_stack.close()
                 else:
                     _release_dispatch_slot(task.task_id, _slot)
                     _lock_stack.close()
-                    _fail_if_active(
-                        task.task_id, "dispatch_context_failed",
+                    _fail_claim(
+                        task, "dispatch_context_failed",
                         details={"launch_state": "not_launched", "provider_launched": False,
                                  "error": str(exc)[:300], "exception_type": type(exc).__name__},
                     )
@@ -6858,8 +6901,8 @@ def create_app(
                 logger.exception("dispatcher: context renewal failed for %s", task.task_id)
                 _release_dispatch_slot(task.task_id, _slot)
                 _lock_stack.close()
-                _fail_if_active(
-                    task.task_id, "dispatch_context_failed",
+                _fail_claim(
+                    task, "dispatch_context_failed",
                     details={"launch_state": "not_launched", "provider_launched": False,
                              "error": str(exc)[:300], "exception_type": type(exc).__name__},
                 )
@@ -6890,7 +6933,7 @@ def create_app(
             _served = {"status": "DISABLED"}
         try:
             await _retry_locked_dispatch_write(
-                q().patch_context, task.task_id, {"memory_served": _served})
+                dq.patch_context, task.task_id, {"memory_served": _served})
             record_context_event(
                 _context_events_path, "memory_served_live",
                 task_id=task.task_id, project=_project,
@@ -6913,7 +6956,7 @@ def create_app(
                    and _parent_id not in _seen_parents and len(_pack_parents) < 8):
                 _seen_parents.add(_parent_id)
                 try:
-                    _parent_ctx = await asyncio.to_thread(q().get_task_context, _parent_id) or {}
+                    _parent_ctx = await asyncio.to_thread(dq.get_task_context, _parent_id) or {}
                 except Exception:
                     logger.exception("dispatcher: context pack lineage lookup failed for %s", task.task_id)
                     break
@@ -6985,7 +7028,7 @@ def create_app(
                 # recorded on the task, so a terminal outcome can be attributed
                 # back to the exact context it was given.
                 await _retry_locked_dispatch_write(
-                    q().patch_context, task.task_id, {
+                    dq.patch_context, task.task_id, {
                         "context_pack_id": _pack.pack_id,
                         "context_pack_hash": _pack.pack_hash,
                         "context_pack_degraded": _pack.degraded,
@@ -6999,7 +7042,7 @@ def create_app(
                 # alter dispatch, admission, STOP, or the rendered message.
                 try:
                     await _retry_locked_dispatch_write(
-                        q().record_required_context_recalled,
+                        dq.record_required_context_recalled,
                         task.task_id, None)
                 except Exception:
                     logger.exception(
@@ -7117,7 +7160,7 @@ def create_app(
         if _lineage_known and not _causal_predecessors:
             try:
                 await _retry_locked_dispatch_write(
-                    q().record_required_context_recalled,
+                    dq.record_required_context_recalled,
                     task.task_id, None, recall_not_applicable=True)
             except Exception:
                 logger.exception("dispatcher: root recall evidence failed for %s", task.task_id)
@@ -7224,7 +7267,7 @@ def create_app(
                 # Durable telemetry only. The task object used to render `message`
                 # remains untouched, so this write cannot influence this dispatch.
                 await _retry_locked_dispatch_write(
-                    q().patch_context, task.task_id, {"shadow_memory": {
+                    dq.patch_context, task.task_id, {"shadow_memory": {
                         key: value for key, value in _shadow_event.items()
                         if key not in {"task_id", "project", "role", "agent", "context_id", "context_generation"}
                     }})
@@ -7250,13 +7293,13 @@ def create_app(
             _dispatch_nonce, "argv" if is_gemini_family(agent) else "stdin_file",
             message.encode(), _delivery_identities, _causal_predecessors)
         await _retry_locked_dispatch_write(
-            q().patch_context, task.task_id, {"memory_delivery": _delivery_observation})
+            dq.patch_context, task.task_id, {"memory_delivery": _delivery_observation})
         if _causal_predecessors:
             # Recall stays unknown until credit_result proves delivery. Root
             # tasks were already marked not applicable above, and only when
             # their lineage was actually known.
             await _retry_locked_dispatch_write(
-                q().record_required_context_recalled, task.task_id, None)
+                dq.record_required_context_recalled, task.task_id, None)
         # Per-role log file so `tail -f dispatch_{role}.log` in the pane
         # shows a continuous stream across all tasks for that role.
         log_path = os.path.join(os.path.dirname(db_path), f"dispatch_{role}.log")
@@ -7341,13 +7384,13 @@ def create_app(
                     _parked = _park_for_pool(task, _launch_pool_sig)
                     if _parked:
                         try:
-                            q().update_attribution_status(
+                            dq.update_attribution_status(
                                 task.task_id, _pool_signal.WAITING_POOL_STATUS)
                         except Exception:
                             logger.exception(
                                 "dispatcher: attribution status update failed on launch park task=%s",
                                 task.task_id)
-                    elif q().get_task_status(task.task_id) == "in_progress":
+                    elif dq.get_task_status(task.task_id) == "in_progress":
                         logger.warning(
                             "pool signal %s: %s could not be parked at launch boundary; not dispatching",
                             _launch_pool_sig["rule"], task.task_id)
@@ -7366,7 +7409,6 @@ def create_app(
                             task.task_id)
                 finally:
                     _release_dispatch_slot(task.task_id, _slot)
-                    _cancel_pending_kill(task.task_id)
                     _lock_stack.close()
                 return
         if task.task_type in ("implement", "fix", "review", "test"):
@@ -7374,9 +7416,9 @@ def create_app(
             if _launch_cooldown_until is not None:
                 try:
                     _hold_or_skip_provider_limit(task, agent, _launch_cooldown_until)
-                    if q().get_task_status(task.task_id) == "pending":
+                    if dq.get_task_status(task.task_id) == "pending":
                         try:
-                            q().update_attribution_status(task.task_id, "pending")
+                            dq.update_attribution_status(task.task_id, "pending")
                         except Exception:
                             logger.exception(
                                 "dispatcher: attribution status update failed on launch cooldown task=%s",
@@ -7395,10 +7437,10 @@ def create_app(
                             task.task_id)
                 finally:
                     _release_dispatch_slot(task.task_id, _slot)
-                    _cancel_pending_kill(task.task_id)
                     _lock_stack.close()
                 return
 
+        dq.require_active_dispatch()
         logger.info(f"dispatcher: {agent} task={task.task_id} role={role} wt={wt} timeout={timeout_secs}s")
         # Only pop the retry counter on a terminal outcome. Flipped to False
         # right before the early `return` on a successful requeue — that
@@ -7476,7 +7518,7 @@ def create_app(
             #   same lock, whether a cancel has already landed. A cancel that
             #   committed in the handoff window is not allowed to end with the
             #   dispatcher awaiting the child it just authorized away.
-            if await _claim_spawned_child(task.task_id, _slot, proc):
+            if await _claim_spawned_child(task.task_id, _slot, proc, queue=dq):
                 return
             # G12 / #1179: bind pid/lease under bounded lock retry; fail closed
             # after spawn. Because the subprocess already launched, NEVER claim
@@ -7496,13 +7538,14 @@ def create_app(
                 if _pid_identity is not None:
                     _bind_kwargs["pid_identity"] = _pid_identity
                 _bound_attempt = await _retry_locked_dispatch_write(
-                    q().bind_dispatch_target,
+                    dq.bind_dispatch_target,
                     task.task_id,
                     **_bind_kwargs,
                 )
                 if _bound_attempt != _attempt:
                     raise DispatchChanged(task.task_id)
                 _expected_dispatch = (_attempt, f"pid:{proc.pid}")
+                dq = dq.advance_dispatch(task, *_expected_dispatch)
             except Exception as exc:
                 _lost_bind = isinstance(exc, DispatchChanged)
                 if _lost_bind:
@@ -7572,7 +7615,7 @@ def create_app(
                 _delivery_proof = prove_delivery(
                     _delivery_observation, proc.pid, prompt_path=_prompt_path)
                 await _retry_locked_dispatch_write(
-                    q().patch_context, task.task_id, {"memory_delivery": _delivery_proof})
+                    dq.patch_context, task.task_id, {"memory_delivery": _delivery_proof})
             except Exception:
                 # Ownership precedes all fallible post-spawn persistence.
                 # Reuse cancellation's group termination, escalation and reap
@@ -7580,13 +7623,13 @@ def create_app(
                 with _active_dispatch_lock:
                     _slot.cancel_requested = True
                     _slot.cancel_reason = "delivery_setup_failed"
-                await _claim_spawned_child(task.task_id, _slot, proc)
+                await _claim_spawned_child(task.task_id, _slot, proc, queue=dq)
                 raise
             _idle_timeout_secs = _dispatch_idle_timeout()
             _timeout_reason, _last_output_age = await _wait_for_dispatch_activity(
                 proc, log_path, _task_log_start_offset,
                 hard_timeout_s=timeout_secs, idle_timeout_s=_idle_timeout_secs,
-                on_progress=lambda: q().record_heartbeat(
+                on_progress=lambda: dq.record_heartbeat(
                     task.task_id, source="output_progress"),
             )
             session_killed = []
@@ -7612,9 +7655,11 @@ def create_app(
                 log_path, since_offset=_task_log_start_offset, agent=agent,
                 failed_at=_provider_failed_at)
             _failure_kind = failure_kind(_provider_failure)
-            if _provider_failure:
-                await _retry_locked_dispatch_write(
-                    q().annotate_error_info, task.task_id, _provider_failure)
+            # Discard stale exit observations before telemetry. Each write
+            # below rechecks the same snapshot under its own write lock.
+            if dq.get_task_status(task.task_id, expected_dispatch=_expected_dispatch,
+                                  expected_claim_generation=_claim_generation) is None:
+                return
             # #202: best-effort provider_session_id capture + compaction
             # detection, scoped to just this task's own output (same
             # since_offset technique as #200, so a previous task's leftover
@@ -7629,7 +7674,7 @@ def create_app(
                     _discovered_session_id = extract_claude_session_id(_task_log_tail)
                     if _discovered_session_id and _discovered_session_id != _ctx_info.get("provider_session_id"):
                         await _retry_locked_dispatch_write(
-                            q().update_context_provider_session_id, _context_key, _discovered_session_id)
+                            dq.update_context_provider_session_id, _context_key, _discovered_session_id)
                 elif is_gemini_family(agent):
                     # agy's cwd mapping now points to the conversation this
                     # dispatch created. Bind it to the existing identity rows.
@@ -7638,9 +7683,9 @@ def create_app(
                             and _discovered_session_id
                             and _discovered_session_id != _agy_before_conversation_id):
                         await _retry_locked_dispatch_write(
-                            q().update_context_provider_session_id, _context_key, _discovered_session_id)
+                            dq.update_context_provider_session_id, _context_key, _discovered_session_id)
                         await _retry_locked_dispatch_write(
-                            q().update_attribution_provider_session_id, task.task_id, _discovered_session_id)
+                            dq.update_attribution_provider_session_id, task.task_id, _discovered_session_id)
                 elif agent == "codex":
                     # #262: close the loop. The run just now wrote a rollout for
                     # THIS worktree, so it is at the top of codex's newest day —
@@ -7652,14 +7697,14 @@ def create_app(
                                     or codex_session_for_cwd(wt))
                     if _codex_after and _codex_after != _ctx_info.get("provider_session_id"):
                         await _retry_locked_dispatch_write(
-                            q().update_context_provider_session_id, _context_key, _codex_after)
+                            dq.update_context_provider_session_id, _context_key, _codex_after)
                         logger.info(
                             "dispatcher: recorded codex session %s for %s (#262)",
                             _codex_after[:8], wt)
                     if _renew_previous_session:
                         if _codex_after and _codex_after != _renew_previous_session:
                             await _retry_locked_dispatch_write(
-                                q().update_attribution_provider_session_id, task.task_id, _codex_after)
+                                dq.update_attribution_provider_session_id, task.task_id, _codex_after)
                         _renew_fields = {
                             "mode": _codex_mode, "seed": _seed,
                             "previous_session_id": _renew_previous_session,
@@ -7667,7 +7712,8 @@ def create_app(
                             "task_id": task.task_id, "chain_root": _chain_root,
                         }
                         await _retry_locked_dispatch_write(
-                            q().patch_context, task.task_id, {"context_renewal": _renew_fields})
+                            dq.patch_context, task.task_id, {"context_renewal": _renew_fields},
+                                after_result=True)
                         record_context_event(_context_events_path, "context_renewed",
                                              project=_project, agent=agent, role=role,
                                              **_renew_fields)
@@ -7681,10 +7727,10 @@ def create_app(
                 logger.exception(f"dispatcher: context observation failed for task={task.task_id}")
             try:
                 await _retry_locked_dispatch_write(
-                    _record_exit_response_telemetry, q(), task.task_id, agent, _task_log_tail,
+                    _record_exit_response_telemetry, dq, task.task_id, agent, _task_log_tail,
                     project=_project)
                 _telemetry_attr = await _retry_locked_dispatch_write(
-                    q().get_attribution, task.task_id)
+                    dq.get_attribution, task.task_id)
                 if _telemetry_attr:
                     append_attribution_jsonl(_attr_jsonl_path, _telemetry_attr)
             except Exception:
@@ -7715,15 +7761,16 @@ def create_app(
                 # requeue, forever; never the transient budget, never another
                 # provider or model (owner policy: codex exhaustion is HOLD).
                 try:
-                    _cap_n = int(q().get_task_context(task.task_id)
+                    _cap_n = int(dq.get_task_context(task.task_id)
                                  .get("provider_capacity_count") or 0) + 1
                     _delay = _capacity_cooldown_s(_cap_n)
                     _cap = await _retry_locked_dispatch_write(
-                        q().defer_provider_capacity,
+                        dq.defer_provider_capacity,
                         task.task_id, delay_s=_delay,
-                        blocked_after_s=_CAPACITY_BLOCKED_AFTER_S, provider_tag=_provider_failure["provider_code"])
+                        blocked_after_s=_CAPACITY_BLOCKED_AFTER_S, provider_tag=_provider_failure["provider_code"],
+                        provider_failure=_provider_failure)
                     if _cap is not None and _cap["readmit"]:
-                        _succ = _readmit_provider_capacity(task.task_id, _cap, _delay, _provider_failure["provider_code"])
+                        _succ = _readmit_provider_capacity(dq, task.task_id, _cap, _delay, _provider_failure["provider_code"])
                         logger.warning(
                             "dispatcher: provider_capacity (%s) on task=%s — receipt spent; "
                             "re-admitted as %s, not before +%.0fs",
@@ -7738,6 +7785,8 @@ def create_app(
                             " — provider_capacity_blocked" if _cap["blocked"] else "")
                     _terminal = False
                     return
+                except DispatchChanged:
+                    return
                 except Exception:
                     logger.exception(
                         f"dispatcher: capacity requeue failed for task={task.task_id}")
@@ -7748,7 +7797,7 @@ def create_app(
                 _retry_after = _provider_failure.get("retry_after")
                 reset_at = (failed_at + _retry_after
                             if isinstance(_retry_after, (int, float)) else None)
-                if q().park_codex_quota(
+                if dq.park_codex_quota(
                     task.task_id, failed_at=failed_at, reset_at=reset_at,
                     account_fingerprint=cache.get("account_fingerprint")):
                     logger.warning("dispatcher: codex quota exhausted task=%s reset_at=%s; held",
@@ -7757,29 +7806,25 @@ def create_app(
                     return
                 _fail_dispatch("codex_quota_park_failed")
             elif _failure_kind in {FailureKind.TRANSIENT.value, FailureKind.TIMEOUT.value}:
-                _n = int((q().get_task_context(task.task_id) or {}).get("transient_retry_attempt") or 0) + 1
-                if _n <= _MAX_TRANSIENT_RETRY:
-                    try:
-                        await _retry_locked_dispatch_write(
-                            q().patch_context, task.task_id, {"transient_retry_attempt": _n})
-                        await _retry_locked_dispatch_write(q().requeue, task.task_id)
-                        logger.warning(
-                            f"dispatcher: transient {_provider_failure['provider_code']} on "
-                            f"task={task.task_id} — requeued "
-                            f"(attempt {_n}/{_MAX_TRANSIENT_RETRY})"
-                        )
+                try:
+                    _n = await _retry_locked_dispatch_write(
+                        dq.requeue, task.task_id, provider_failure=_provider_failure,
+                        retry_limit=_MAX_TRANSIENT_RETRY)
+                    if _n is None:
+                        return
+                    if _n <= _MAX_TRANSIENT_RETRY:
+                        logger.warning("dispatcher: transient %s on task=%s — requeued (attempt %d/%d)",
+                                       _provider_failure["provider_code"], task.task_id,
+                                       _n, _MAX_TRANSIENT_RETRY)
                         _terminal = False
                         return
-                    except Exception:
-                        logger.exception(
-                            f"dispatcher: requeue failed for task={task.task_id}"
-                        )
-                else:
-                    logger.error(
-                        f"dispatcher: transient {_provider_failure['provider_code']} on "
-                        f"task={task.task_id} — giving up after "
-                        f"{_MAX_TRANSIENT_RETRY} retries"
-                    )
+                    logger.error("dispatcher: transient %s on task=%s — giving up after %d retries",
+                                 _provider_failure["provider_code"], task.task_id,
+                                 _MAX_TRANSIENT_RETRY)
+                except DispatchChanged:
+                    return
+                except Exception:
+                    logger.exception("dispatcher: requeue failed for task=%s", task.task_id)
                 _fail_dispatch("transient_max_retries",
                                details=_provider_failure, kind=_failure_kind)
             elif _failure_kind == FailureKind.PROVIDER_LIMIT.value:
@@ -7821,6 +7866,8 @@ def create_app(
                 # not "the work failed".
                 _fail_dispatch("no_result_submitted", status="timed_out",
                                details=_codex_no_result_details)
+        except DispatchChanged:
+            return
         except Exception:
             logger.exception(f"dispatcher: error task={task.task_id}")
             if not _lost_bind:
@@ -7862,7 +7909,7 @@ def create_app(
             try:
                 # A fast result ends the lease before PID binding. A refused
                 # bind alone cannot distinguish that from reassignment.
-                _cleanup_status = q().get_task_status(
+                _cleanup_status = dq.get_task_status(
                     task.task_id, expected_dispatch=_expected_dispatch,
                     expected_claim_generation=_claim_generation,
                 ) if _released else None
@@ -7880,13 +7927,13 @@ def create_app(
                                      "manual recovery required; refusing reset", role,
                                      task.task_id, wt)
                         await _retry_locked_dispatch_write(
-                            q().annotate_error_info, task.task_id, {
+                            dq.annotate_error_info, task.task_id, {
                                 "wip_stash_error": "manual_recovery_required", "wip_worktree": wt})
                     else:
                         _reset_safe = True
                     if _wip:
                         await _retry_locked_dispatch_write(
-                            q().annotate_error_info, task.task_id, {
+                            dq.annotate_error_info, task.task_id, {
                                 "wip_stash": _wip, "wip_worktree": wt})
                 else:
                     _reset_safe = True
@@ -8259,7 +8306,7 @@ def create_app(
                                 f"dispatcher: deferring task={task.task_id} — execution slot "
                                 f"{_slot} is held (task_type={task.task_type})"
                             )
-                            await _retry_locked_dispatch_write(q().requeue, task.task_id)
+                            await _retry_locked_dispatch_write(q().for_dispatch(task).requeue, task.task_id)
                             continue
                         if _target_wt and _target_wt in active_worktrees:
                             # 같은 worktree 에 두 writer 를 붙이지 않는다.
@@ -8267,7 +8314,7 @@ def create_app(
                                 f"dispatcher: deferring task={task.task_id} role={role} "
                                 f"agent={_target_agent} — worktree lease {_target_wt} is held"
                             )
-                            await _retry_locked_dispatch_write(q().requeue, task.task_id)
+                            await _retry_locked_dispatch_write(q().for_dispatch(task).requeue, task.task_id)
                             continue
                         # #1033: parked waiting_pool (hold or unknown signal). After
                         # the slot/lease deferrals so a #1047 grant use is spent only
@@ -8301,7 +8348,7 @@ def create_app(
                                     # Not a task failure: leave it pending for a
                                     # slot (or slot 1) that can actually take it.
                                     await _recover_unspawned_dispatch(
-                                        t.task_id, "slot_worktree_unavailable")
+                                        t, "slot_worktree_unavailable")
                                     return
                                 if sw:
                                     await app.state.dispatch_task(
@@ -8310,7 +8357,7 @@ def create_app(
                                     await app.state.dispatch_task(t, r, dispatch_agent=a)
                             except Exception as exc:
                                 logger.exception("dispatcher: task %s raised", t.task_id)
-                                await _recover_dispatch_exception(t.task_id, exc)
+                                await _recover_dispatch_exception(t, exc)
                             finally:
                                 _drop_unspawned_reservation(t.task_id)
                                 active_workers.discard(s)
@@ -8346,14 +8393,14 @@ def create_app(
                                 f"dispatcher: deferring discuss task={task.task_id} "
                                 f"— execution slot {_slot} is held"
                             )
-                            await _retry_locked_dispatch_write(q().requeue, task.task_id)
+                            await _retry_locked_dispatch_write(q().for_dispatch(task).requeue, task.task_id)
                             continue
                         if _target_wt and _target_wt in active_worktrees:
                             logger.info(
                                 f"dispatcher: deferring discuss task={task.task_id} agent={agent} "
                                 f"— worktree lease {_target_wt} is held"
                             )
-                            await _retry_locked_dispatch_write(q().requeue, task.task_id)
+                            await _retry_locked_dispatch_write(q().for_dispatch(task).requeue, task.task_id)
                             continue
                         active_workers.add(_slot)
                         if _target_wt:
@@ -8368,7 +8415,7 @@ def create_app(
                                 await _dispatch_task(t, r)
                             except Exception as exc:
                                 logger.exception("dispatcher: discuss task %s raised", t.task_id)
-                                await _recover_dispatch_exception(t.task_id, exc)
+                                await _recover_dispatch_exception(t, exc)
                             finally:
                                 _drop_unspawned_reservation(t.task_id)
                                 active_workers.discard(s)
@@ -8744,7 +8791,7 @@ def create_app(
             logger.exception("auto rebase: push failed for %s", rebase_id)
         return rebase_id
 
-    def _readmit_provider_capacity(task_id: str, cap: dict, delay_s: float, tag: str) -> str:
+    def _readmit_provider_capacity(dq: TaskQueue, task_id: str, cap: dict, delay_s: float, tag: str) -> str:
         """Re-admit capacity-refused work whose receipt §8 superseded (#581).
 
         Under enforcement the attempt budget (default one) is spent by the
@@ -8760,7 +8807,8 @@ def create_app(
         stays one per streak) and not `retry_attempt` — the transient budget is
         not spent. The old row is cancelled only after the successor exists.
         """
-        original = q().get_task(task_id)
+        dq.require_active_dispatch()
+        original = dq.get_task(task_id)
         if original is None:
             return ""
         ctx = _successor_context(original.context)
@@ -8783,11 +8831,11 @@ def create_app(
         )
         from agent_crew.queue import TaskAlreadyExistsError as _TAE
         try:
-            q().enqueue(successor, ingress="retry.failed_task",
+            dq.enqueue(successor, ingress="retry.failed_task",
                         _successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE)
         except _TAE:
             logger.info("dispatcher: capacity successor %s already exists", successor.task_id)
-        q().cancel(task_id, reason=f"provider_capacity_readmitted:{successor.task_id}",
+        dq.cancel(task_id, reason=f"provider_capacity_readmitted:{successor.task_id}",
                    expected_status="in_progress")
         return successor.task_id
 
@@ -10106,6 +10154,7 @@ def create_app(
                       x_agent_crew_project: Optional[str] = None, *,
                       _worker_entry: bool = False,
                       expected_claim_generation: Optional[int] = None,
+                      expected_dispatch: Optional[tuple[int, str]] = None,
                       before_commit: Optional[ResultBeforeCommit] = None):
         """Accept active results; keep rejected late payloads as exec events.
 
@@ -10287,6 +10336,7 @@ def create_app(
                 q().submit_result, task_id, result, nonce=_nonce,
                 presenter=_presenter,
                 worker_entry=_worker_entry,
+                expected_dispatch=expected_dispatch,
                 expected_claim_generation=expected_claim_generation,
                 before_commit=(before_commit if result.status == "completed"
                                and not _pr_mismatch and _artifact_held is None else None),

@@ -13,6 +13,7 @@ import asyncio
 import json
 import os
 import shlex
+import sqlite3
 import subprocess
 
 import pytest
@@ -154,7 +155,7 @@ def test_pre_dispatch_refuses_failed_stash_in_real_worktree(tmp_path):
 
 
 def _dispatch(tmp_path, monkeypatch, unused_tcp_port, *, outcome, stash_failure=False,
-              before_bind=None, after_bind=None):
+              before_bind=None, after_bind=None, provider_error=None):
     """Drive `_dispatch_task` end to end; the fake worker dirties the worktree
     while it "runs", exactly like codex editing files before exiting."""
     from fastapi.testclient import TestClient
@@ -162,15 +163,20 @@ def _dispatch(tmp_path, monkeypatch, unused_tcp_port, *, outcome, stash_failure=
     from agent_crew import server as sv
     from agent_crew.server import create_app
 
-    wt = _repo(tmp_path / "claude")
+    agent = "codex" if provider_error else "claude"
+    wt = _repo(tmp_path / agent)
     state = tmp_path / "state.json"
     state.write_text(json.dumps({
-        "role_agents": {"implementer": "claude", "reviewer": "codex", "tester": "script"},
-        "worktrees": {"claude": str(wt)}}))
+        "role_agents": {"implementer": agent, "reviewer": "claude" if provider_error else "codex", "tester": "script"},
+        "worktrees": {agent: str(wt)}}))
     db = str(tmp_path / "t.db")
 
     async def _fake_exec(*cmd, **kwargs):
         _dirty(wt)
+        if provider_error:
+            event = json.dumps({"type": "error", "code": provider_error})
+            kwargs["stdout"].write((event + "\n").encode())
+            kwargs["stdout"].flush()
         if stash_failure:
             (wt / ".git" / "refs" / "stash.lock").write_text("locked")
         if outcome == "completed":
@@ -313,6 +319,48 @@ def test_worker_result_and_cleanup_follow_the_same_dispatch(
         assert row.status == "completed"
         assert _is_clean(wt)
         assert rewrites
+
+
+@pytest.mark.parametrize("code", ["TIMEOUT", "SERVICE_UNAVAILABLE", "CODEX_CAPACITY", "QUOTA_EXHAUSTED"])
+@pytest.mark.parametrize("replacement", ["claimed", "redispatched", "current"])
+def test_after_bind_provider_error_owns_only_its_claim(
+    tmp_path, monkeypatch, unused_tcp_port, code, replacement,
+):
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    monkeypatch.setenv("AGENT_CREW_DISPATCH_INTERVAL", "60")
+    snapshots = []
+
+    def snapshot():
+        with sqlite3.connect(tmp_path / "t.db") as conn:
+            return [conn.execute(f"SELECT * FROM {table}").fetchall() for table in (
+                "tasks", "task_attribution", "task_exec_events", "cascade_outbox", "context_state")]
+
+    def after_bind(queue, client, prompt):
+        assert queue.get_dispatch_target("t-1") == "pid:4242"
+        if replacement != "current":
+            queue.requeue("t-1")
+            assert queue.dequeue(role="implementer", claim_source="dispatcher")
+            if replacement == "redispatched":
+                queue.record_dispatch("t-1", channel="codex_exec", target="pid:456",
+                                      lease_owner="codex:pid:456", lease_seconds=300)
+        snapshots.append(snapshot())
+
+    wt, row = _dispatch(tmp_path, monkeypatch, unused_tcp_port, outcome="exit_1",
+                        after_bind=after_bind, provider_error=code)
+    assert len(snapshots) == 1
+    if replacement != "current":
+        assert snapshot() == snapshots[0]
+        assert row.status == "in_progress"
+        assert not _is_clean(wt) and not _stashes(wt)
+    else:
+        assert _is_clean(wt) and _stashes(wt)
+        if code == "QUOTA_EXHAUSTED":
+            assert row.status == "blocked" and "codex_quota_hold" in row.error_info
+        else:
+            assert row.status == "pending"
+            key = "provider_capacity_count" if code == "CODEX_CAPACITY" else "transient_retry_attempt"
+            assert row.context[key] == 1
+            assert row.error_info["provider_code"] == code.lower()
 
 
 # ── the startup orphan re-queue path ──────────────────────────────────

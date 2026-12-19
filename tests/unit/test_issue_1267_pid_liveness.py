@@ -2095,3 +2095,121 @@ def test_r2_s1_s4_capture_missing_probe_then_restored_and_reused_times_out(
         else:
             assert first["timed_out"] == ["r2-cap"]
     assert queue.get_task("r2-cap").error_info["reason"] == "watchdog_dispatcher_idle"
+
+
+@pytest.mark.parametrize("failure", ["locked", "error", "retry"])
+def test_delayed_prep_cannot_recover_or_fail_new_claim(
+    spawn_case, tmp_db, tmp_path, monkeypatch, failure,
+):
+    _, claim, _ = spawn_case
+    tid = claim.task_id
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({"codex_session_mode": "renew_rehydrate"}))
+    app = create_app(tmp_db, pane_map={}, worktree_map={"implementer": str(tmp_path)},
+                     state_path=str(state), watchdog_disabled=True, anomaly_disabled=True)
+    monkeypatch.setattr(server_module, "codex_session_for_cwd", lambda *a: "previous")
+    monkeypatch.setattr(server_module, "codex_latest_compaction_summary", lambda *a: "")
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", lambda *a, **k: pytest.fail("stale spawn"))
+    queue = TaskQueue(tmp_db)
+    original = TaskQueue.patch_context
+    attempts = []
+    snapshot = []
+
+    def delayed(self, task_id, extra):
+        if "context_renewal" in extra:
+            if not attempts:
+                assert queue.get_dispatch_target(tid) == "codex:pending"
+                queue.requeue(tid)
+                assert queue.dequeue(role="implementer", claim_source="dispatcher")
+                snapshot.append((queue.get_exec_state(tid), queue.get_task_context(tid)))
+            attempts.append(task_id)
+            if failure == "error":
+                raise ValueError("prep failed")
+            if failure == "locked" or len(attempts) == 1:
+                raise sqlite3.OperationalError("database is locked")
+        return original(self, task_id, extra)
+
+    monkeypatch.setattr(TaskQueue, "patch_context", delayed)
+    with TestClient(app):
+        asyncio.run(app.state.dispatch_task(claim, "implementer", dispatch_agent="codex"))
+    assert len(attempts) == {"locked": 3, "error": 1, "retry": 2}[failure]
+    assert snapshot == [(queue.get_exec_state(tid), queue.get_task_context(tid))]
+    assert queue.get_task_status(tid) == "in_progress"
+    assert queue.outbox_get(tid) is None
+    assert tid not in app.state.active_dispatch_processes
+
+
+def test_progress_heartbeat_rejects_previous_claim(spawn_case, tmp_db, monkeypatch):
+    app, claim, proc = spawn_case
+    queue = TaskQueue(tmp_db)
+    tid = claim.task_id
+    observed = []
+
+    async def spawn(*args, **kwargs):
+        return proc
+
+    async def wait(*args, on_progress, **kwargs):
+        on_progress()
+        observed.append(queue.get_exec_state(tid)["last_heartbeat_source"])
+        queue.requeue(tid)
+        replacement = queue.dequeue(role="implementer", claim_source="dispatcher")
+        before = queue.get_exec_state(tid)
+        observed.append(on_progress())
+        observed.append(before == queue.get_exec_state(tid))
+        observed.append(queue.for_dispatch(replacement).record_heartbeat(tid, source="new", ts=123))
+        proc.returncode = 0
+        return None, 0
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(server_module, "_wait_for_dispatch_activity", wait)
+    with TestClient(app):
+        asyncio.run(app.state.dispatch_task(claim, "implementer"))
+    assert observed == ["output_progress", False, True, True]
+    assert queue.get_exec_state(tid)["last_heartbeat_at"] == 123
+    assert queue.get_task_status(tid) == "in_progress"
+
+
+def test_retry_rolls_back_error_count_and_lease_as_one(spawn_case, tmp_db, monkeypatch):
+    _, claim, _ = spawn_case
+    queue = TaskQueue(tmp_db).for_dispatch(claim)
+    tid = claim.task_id
+    before = queue.get_task(tid)
+    execution = queue.get_exec_state(tid)
+
+    def abort(*args, **kwargs):
+        raise sqlite3.OperationalError("injected after retry bookkeeping")
+
+    monkeypatch.setattr(queue, "requeue_through_gate", abort)
+    with pytest.raises(sqlite3.OperationalError, match="injected"):
+        queue.requeue(tid, provider_failure={"kind": "timeout"}, retry_limit=3)
+    assert queue.get_task(tid) == before
+    assert queue.get_exec_state(tid) == execution
+
+
+def test_stale_dispatch_queue_refuses_every_write_after_reclaim(spawn_case, tmp_db):
+    _, claim, _ = spawn_case
+    queue = TaskQueue(tmp_db)
+    tid = claim.task_id
+    old = queue.for_dispatch(claim)
+    queue.requeue(tid)
+    assert queue.dequeue(role="implementer", claim_source="dispatcher")
+    # Both claims have (NULL, empty target). Only the generation distinguishes them.
+    before = queue.get_task(tid)
+    execution = queue.get_exec_state(tid)
+    for write in (
+        lambda: old.record_dispatch(tid, channel="codex_exec", raise_on_error=True),
+        lambda: old.patch_context(tid, {"memory_delivery": {"state": "old"}}),
+        lambda: old.annotate_error_info(tid, {"wip_stash": "old"}),
+        lambda: old.requeue(tid, provider_failure={"kind": "transient"}, retry_limit=3),
+        lambda: old.park_codex_quota(tid, failed_at=1, reset_at=2, account_fingerprint=None),
+        lambda: old.defer_provider_capacity(tid, delay_s=1, blocked_after_s=2),
+        lambda: old.cancel(tid, reason="provider_capacity_readmitted:old"),
+        lambda: old.enqueue(TaskRequest("retry-stale", "implement", "stale", branch="main")),
+    ):
+        with pytest.raises(DispatchChanged):
+            write()
+    assert not old.record_heartbeat(tid, source="old")
+    assert queue.get_task(tid) == before
+    assert queue.get_exec_state(tid) == execution
+    assert queue.get_task("retry-stale") is None
+    assert queue.outbox_get(tid) is None
