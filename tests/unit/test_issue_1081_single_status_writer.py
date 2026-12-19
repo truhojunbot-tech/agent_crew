@@ -54,7 +54,7 @@ ALLOWLIST = Counter({
     ("queue.py", "requeue"): 1,
     ("queue.py", "park_codex_quota"): 1,
     ("queue.py", "resume_codex_quota"): 1,
-    ("queue.py", "park_pool_hold"): 1,
+    ("queue.py", "_park_pool_hold_on"): 1,
     ("queue.py", "resume_pool_hold"): 1,
     ("queue.py", "requeue_dispatcher_claim"): 1,
     ("queue.py", "reset_stale_to_pending"): 1,
