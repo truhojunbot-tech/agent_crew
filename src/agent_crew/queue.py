@@ -3262,7 +3262,7 @@ class TaskQueue:
     def _design_request(self, task, context, scope):
         extra = (context or {}).get("technical_extra_round")
         if (task.task_type != "implement" or not isinstance(extra, dict)
-                or "design_reconciliation" not in extra):
+                or not ("design_reconciliation" in extra or "replaces_task_id" in extra)):
             return False
         config = self.cea_config(scope)
         if config.endpoint or config.broker_socket:
@@ -3346,7 +3346,8 @@ class TaskQueue:
     def _implement_admission_reads(self, conn, task: TaskRequest, context: dict, *,
                                    scope: str, verified_owner: bool, previous=None,
                                    work_intent=None, admitted_receipt=None, comment_records=None,
-                                   pr_states=None, allow_pr_state_lookup: bool = False):
+                                   pr_states=None, allow_pr_state_lookup: bool = False,
+                                   current_pr_head: str = ""):
         """The implement gates' decision, writing nothing:
         (grant, survivor, rows, inherit).
 
@@ -3389,7 +3390,8 @@ class TaskQueue:
             issue_number=context.get("issue", context.get("issue_number")),
             task_context=context, task_id=task.task_id,
             verified_owner=verified_owner, parsed=parsed, record=False,
-            comment_records=comment_records)
+            comment_records=comment_records,
+            current_pr_head=current_pr_head)
         # Declared supersession needs the same RCA record and inherits that
         # lineage's cap history. Inherited history, never root independence.
         inherit = admit_superseding_root(
@@ -3409,6 +3411,7 @@ class TaskQueue:
                             capacity_predecessor: str,
                             work_intent=None, admitted_receipt=None, comment_records=None,
                             pr_states=None,
+                            current_pr_head: str = "",
                             previous: Optional["_AdmissionSnapshot"] = None,
                             ) -> Optional["_AdmissionSnapshot"]:
         """#1194: decide admission from one consistent state, before the lock.
@@ -3450,7 +3453,8 @@ class TaskQueue:
                         previous=previous.parsed if previous is not None else None,
                         work_intent=work_intent, admitted_receipt=admitted_receipt,
                         comment_records=comment_records, pr_states=pr_states,
-                        allow_pr_state_lookup=True))
+                        allow_pr_state_lookup=True,
+                        current_pr_head=current_pr_head))
                 if snapshot.survivor:
                     return snapshot.taken(conn, started)
             if task.task_type in ("review", "test"):
@@ -3515,6 +3519,8 @@ class TaskQueue:
         :class:`AdmissionRefused` without writing a task row.
         """
         context = dict(self._enqueue_context(task) if context is None else context)
+        # #1253: admission_head_sha is strictly server-stamped from the live head.
+        context.pop("admission_head_sha", None)
         from agent_crew.union_tests import validate as validate_constituents
         validate_constituents(self, task, context)
         missing_root_risk = (_is_root_task(
@@ -3595,6 +3601,11 @@ class TaskQueue:
         ):
             resolved_review_sha = self._resolve_review_head(task, context)
             unknown_review_head = not resolved_review_sha
+        resolved_implement_head = ""
+        if task.task_type == "implement" and any(
+            k in context for k in ("prev_task_id", "technical_extra_round", "replaces_task_id")
+        ):
+            resolved_implement_head = self._resolve_implement_head(task, context)
         from agent_crew.lineage_human_gate import read_comment_design_records
         comment_records = read_comment_design_records(context)
         pr_states: dict[tuple[str, int], dict] = {}
@@ -3615,7 +3626,8 @@ class TaskQueue:
                     resolved_review_sha=resolved_review_sha,
                     capacity_predecessor=_capacity_predecessor, previous=snapshot,
                     work_intent=_work_intent, admitted_receipt=receipt,
-                    comment_records=comment_records, pr_states=pr_states)
+                    comment_records=comment_records, pr_states=pr_states,
+                    current_pr_head=resolved_implement_head)
                 # #313/#314 P0-1: 실행생성 mutation(INSERT) 자체를 pause와 원자적으로 admission.
                 # BEGIN IMMEDIATE로 write-lock을 쥔 뒤 pause를 확인한다 → submit_result의 사전 체크와
                 # commit 사이에 STOP이 authoritative가 됐어도 여기서 잡혀 successor가 생성되지 않는다.
@@ -3643,7 +3655,8 @@ class TaskQueue:
                         verified_owner=verified_owner,
                         previous=snapshot.parsed if snapshot is not None else None,
                         work_intent=_work_intent, admitted_receipt=receipt,
-                        comment_records=comment_records, pr_states=pr_states)
+                        comment_records=comment_records, pr_states=pr_states,
+                        current_pr_head=resolved_implement_head)
                 if survivor:
                     # The grant is not written yet, so the refusal evidence
                     # commits alone, as it did after discarding the grant.
@@ -3659,6 +3672,9 @@ class TaskQueue:
                     # Server-stamped: the inherited count is read from the
                     # superseded lineage, never from the request.
                     context.update(inherit)
+                if resolved_implement_head:
+                    # #1253: server-stamped live PR head at admission.
+                    context["admission_head_sha"] = resolved_implement_head
             admit_at = time.time()
             reservation_ttl = self.review_reservation_ttl()
             expired_reservations: list = []
@@ -4135,6 +4151,26 @@ class TaskQueue:
             return cls.REVIEW_RESERVATION_TTL
         return (value if math.isfinite(value) and value > 0
                 else cls.REVIEW_RESERVATION_TTL)
+
+    def _resolve_implement_head(self, task: TaskRequest, context: dict) -> str:
+        """Resolve the live PR head SHA at implement admission (#1253).
+
+        Returns ``""`` when no PR is attached or lookup is unavailable so
+        ordinary admission stays non-blocking (and never prompts git over
+        HTTPS) while replacement head continuity remains fail-closed.
+        """
+        from agent_crew.lineage_human_gate import successor_pr_identity
+
+        identity = successor_pr_identity(task.pr_number, context)
+        if identity is None:
+            return ""
+        # _resolve_review_head prefers a configured repository over context.
+        if self._project_repos and identity[0] not in self._project_repos:
+            return ""
+        try:
+            return self._resolve_review_head(task, context)
+        except Exception:
+            return ""
 
     def _resolve_review_head(self, task: TaskRequest, context: dict) -> str:
         """Resolve an unpinned review against this queue's repository identity."""
