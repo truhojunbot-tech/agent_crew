@@ -3,6 +3,7 @@ import contextlib
 import contextvars
 import dataclasses
 import datetime
+import errno
 import json
 import logging
 import math
@@ -20,7 +21,7 @@ import hashlib
 import time
 import uuid
 from contextlib import asynccontextmanager
-from typing import Callable, Literal, Optional
+from typing import Callable, Literal, Optional, Sequence
 from urllib.parse import quote
 
 from fastapi import Body, FastAPI, Header, HTTPException, Query, Request, Response
@@ -57,6 +58,7 @@ from agent_crew.failure_kind import FailureKind, failure_kind, provider_failure_
 from agent_crew import tokenomics_canary as _canary
 from agent_crew.github import get_repo, _repo_slug
 from agent_crew.task_context import TASK_CONTEXT_KEYS
+from agent_crew.notify import DeliveryOutcome, conflict_telegram_outcome
 from agent_crew.loop import _resolve_verdict, handle_test_result
 from agent_crew.pipeline import (
     requeue_review_at_head as _pipeline_requeue_review_at_head,
@@ -86,7 +88,7 @@ from agent_crew.pipeline import (
 from agent_crew import provenance as _prov
 from agent_crew.process_cleanup import kill_session
 from agent_crew.protocol import (
-    GateRequest, TaskRequest, TaskResult, RESULT_BRANCH_CONTEXT_KEY,
+    DefaultPriority, GateRequest, TaskRequest, TaskResult, RESULT_BRANCH_CONTEXT_KEY,
     RESULT_COMMIT_CONTEXT_KEY, normalize_pr_number,
 )
 from agent_crew.queue import (AdmissionRefused, CompletedReviewRejected, DuplicateReviewError,
@@ -97,7 +99,7 @@ from agent_crew.queue import (AdmissionRefused, CompletedReviewRejected, Duplica
                               TaskAlreadyExistsError,
                               is_sqlite_locked_error,
                               retry_on_sqlite_lock,
-                              TaskQueue, WorkIntentTargetConflict, QUEUE_SCHEMA_VERSION,
+                              PoolRoute, TaskQueue, WorkIntentTargetConflict, QUEUE_SCHEMA_VERSION,
                               _CEA_SYSTEM_SUCCESSOR_PROVENANCE,
                               validate_http_root_risk, validate_local_inputs,
                               claim_lease_seconds,
@@ -105,7 +107,7 @@ from agent_crew.queue import (AdmissionRefused, CompletedReviewRejected, Duplica
                               RequestSqliteTiming, request_sqlite_timing)
 from agent_crew.queue import CANCEL_REASON_ATTEMPT as _CANCEL_REASON_ATTEMPT
 from agent_crew.queue import CANCEL_REASON_STALE_LEASE as _CANCEL_REASON_STALE_LEASE
-from agent_crew.queue import INDEPENDENT_REVIEW_UNAVAILABLE
+from agent_crew.queue import CONFLICT_REBASE_NOTICE_PREFIX, INDEPENDENT_REVIEW_UNAVAILABLE
 from agent_crew import claude_cloud as _claude_cloud
 from agent_crew import chatgpt_review as _chatgpt_review
 from agent_crew import script_tester as _script_tester
@@ -204,21 +206,53 @@ def coordinator_notice_sink() -> str:
     return "telegram" if os.getenv("TELEGRAM_CHAT_ID", "").strip() else "none"
 
 
+def _command_notice_outcome(message: str) -> DeliveryOutcome:
+    try:
+        argv = shlex.split(os.getenv("AGENT_CREW_COORDINATOR_NOTICE_CMD", ""))
+    except ValueError:
+        logger.warning("invalid coordinator notice command")
+        return DeliveryOutcome.NOT_SENT
+    if not argv:
+        return DeliveryOutcome.NOT_SENT
+    try:
+        result = subprocess.run(argv, input=message, text=True,
+                                timeout=15, capture_output=True)
+    except (FileNotFoundError, PermissionError, NotADirectoryError):
+        # The executable could not start.
+        return DeliveryOutcome.NOT_SENT
+    except (ValueError, OSError, subprocess.TimeoutExpired):
+        logger.warning("coordinator notice command outcome unknown")
+        return DeliveryOutcome.AMBIGUOUS
+    if result.returncode == 0:
+        return DeliveryOutcome.CONFIRMED
+    logger.warning("coordinator notice command exited with rc=%s", result.returncode)
+    return DeliveryOutcome.AMBIGUOUS
+
+
+def _deliver_conflict_notice(message: str, notify_fn) -> DeliveryOutcome:
+    """Never try a second sink if the first may have accepted the message."""
+    try:
+        if notify_fn is not None:
+            result = notify_fn(message)
+            if isinstance(result, DeliveryOutcome):
+                return result
+            if result is True:
+                return DeliveryOutcome.CONFIRMED
+            # A boolean False from a custom sink does not prove non-delivery.
+            return DeliveryOutcome.AMBIGUOUS
+        outcome = _command_notice_outcome(message)
+        if outcome is DeliveryOutcome.NOT_SENT:
+            return conflict_telegram_outcome(message)
+        return outcome
+    except Exception:
+        # Even a connection refusal can come from a post-write receipt lookup.
+        return DeliveryOutcome.AMBIGUOUS
+
+
 def _deliver_coordinator_notice(message: str) -> bool:
-    """Try the configured command first, then the existing Telegram route."""
-    raw = os.getenv("AGENT_CREW_COORDINATOR_NOTICE_CMD", "")
-    if raw.strip():
-        try:
-            argv = shlex.split(raw)
-            if argv:
-                result = subprocess.run(argv, input=message, text=True,
-                                        timeout=15, capture_output=True)
-                if result.returncode == 0:
-                    return True
-                logger.warning("coordinator notice command exited with rc=%s",
-                               result.returncode)
-        except (ValueError, OSError, subprocess.TimeoutExpired):
-            logger.exception("coordinator notice command failed")
+    """Other notice kinds retain the existing best-effort fallback."""
+    if _command_notice_outcome(message) is DeliveryOutcome.CONFIRMED:
+        return True
     from agent_crew.notify import notify_console, notify_telegram
     delivered = bool(notify_telegram(message))
     if not delivered:
@@ -228,6 +262,20 @@ def _deliver_coordinator_notice(message: str) -> bool:
 
 _notice_inflight: set[tuple[str, str, str]] = set()
 _notice_inflight_guard = threading.Lock()
+
+
+def _ack_conflict_notice(queue: TaskQueue, task_id: str, kind: str) -> None:
+    """The send succeeded. Only its acknowledgement may be retried."""
+    for attempt in range(2):
+        try:
+            queue.finish_coordinator_notice(task_id, kind, delivered=True)
+            return
+        except Exception:
+            logger.exception("conflict notice ack failed task=%s kind=%s attempt=%s",
+                             task_id, kind, attempt + 1)
+    # Leave acknowledgement work for the watchdog. Even if storage is
+    # unavailable for this marker, the original claim still prevents resend.
+    queue.defer_conflict_notice_ack(task_id, kind)
 
 
 def coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
@@ -311,6 +359,17 @@ def _coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
                        f"session_url={ctx.get('cloud_session_url') or ''} {safe_detail}")[:1000]
         if not queue.claim_coordinator_notice(task_id, kind, detail=safe_detail):
             return
+        if kind.startswith(CONFLICT_REBASE_NOTICE_PREFIX):
+            # Never release this claim through the generic exception handler.
+            # A failed disposition write leaves the lease for reconciliation.
+            outcome = _deliver_conflict_notice(message, notify_fn)
+            if outcome is DeliveryOutcome.CONFIRMED:
+                _ack_conflict_notice(queue, task_id, kind)
+            elif outcome is DeliveryOutcome.NOT_SENT:
+                queue.finish_coordinator_notice(task_id, kind, delivered=False)
+            else:
+                queue.record_unresolved_conflict_notice(task_id, kind)
+            return
         claimed = True
         if notify_fn is not None:
             delivered = bool(notify_fn(message))
@@ -323,6 +382,9 @@ def _coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
                            task_id, kind, "retryable" if retryable else "gave up")
     except Exception as exc:
         logger.exception("coordinator notice failed task=%s kind=%s", task_id, kind)
+        if not claimed and kind.startswith(CONFLICT_REBASE_NOTICE_PREFIX):
+            # Replay consults the durable claim before attempting any send.
+            raise
         if (fallback_on_claim_lock and not claimed
                 and isinstance(exc, sqlite3.OperationalError)
                 and "locked" in str(exc).lower()):
@@ -2015,6 +2077,26 @@ def _dispatch_idle_timeout() -> float:
     return value if math.isfinite(value) and value > 0 else 600.0
 
 
+# Linux caps any single argv string (including its trailing NUL byte) at
+# MAX_ARG_STRLEN = PAGE_SIZE * 32 = 128 KiB (131072 bytes → 131071 payload
+# bytes max). Refuse any spawn whose argv crosses this limit with a typed
+# reason rather than letting execve raise an untyped OSError(E2BIG) (#1282).
+_MAX_ARGV_ELEMENT_BYTES = 128 * 1024 - 1
+
+
+def _oversized_argv_element(
+    cmd: Sequence[str], *, limit: Optional[int] = None,
+) -> Optional[tuple[int, int]]:
+    """Return ``(size, limit)`` when any argv element exceeds the OS limit."""
+    effective_limit = _MAX_ARGV_ELEMENT_BYTES if limit is None else int(limit)
+    oversized = 0
+    for arg in cmd:
+        size = len(os.fsencode(arg))
+        if size > effective_limit and size > oversized:
+            oversized = size
+    return (oversized, effective_limit) if oversized else None
+
+
 def _write_dispatch_prompt_file(state_dir: str, task_id: str, data: bytes) -> str:
     """Write a dispatch prompt to a 0600 file under the state dir (#1026).
 
@@ -3100,7 +3182,7 @@ _LINEAGE_REASON_CODES = frozenset({
     "wip_restore_conflict", "missing_role_protocol", "no_worktree",
     "pane_target_unresolvable", "pane_not_owned", "dispatch_exception",
     "dispatcher_exception", "script_test_exception", "transient_max_retries",
-    "stdin_closed_before_write",
+    "stdin_closed_before_write", "prompt_too_large_for_argv",
     "provider_capacity_requeue_failed", "codex_quota_park_failed",
     "provider_error", "provider_test_not_run", "no_result_submitted",
     "cloud_submit_timeout", "cloud_launch_interactive_prompt",
@@ -3248,7 +3330,7 @@ def create_app(
     shadow_memory_enabled: Optional[bool] = None,
     shadow_memory_timeout_seconds: Optional[float] = None,
     identity_required: Optional[bool] = None,
-    coordinator_notify_fn: Optional[Callable[[str], bool]] = None,
+    coordinator_notify_fn: Optional[Callable[[str], bool | DeliveryOutcome]] = None,
 ) -> FastAPI:
     """
     pane_map is retained for monitoring older pane claims during upgrade.
@@ -3280,6 +3362,9 @@ def create_app(
         file; an absent or unusable file falls back to NullMemoryProvider.
     shadow_memory_enabled: explicit opt-in for shadow retrieval. Disabled by
         default, so even an injected provider receives zero calls until enabled.
+    coordinator_notify_fn: boolean notice callback. For conflict refusals it
+        may also return DeliveryOutcome. Only an explicit NOT_SENT proves the
+        callback did not write the message and permits retry.
     """
     logger.info("Context Pack effective enabled=%s (AGENT_CREW_CONTEXT_PACK=%r)",
                 _cpack.enabled(), os.environ.get("AGENT_CREW_CONTEXT_PACK"))
@@ -3700,6 +3785,7 @@ def create_app(
             db_path=db_path, project=project, logger=logger)
         state["cea_wiring"] = _cea_wiring
         state["queue"] = TaskQueue(db_path, cea_providers=_cea_wiring.providers)
+        state["queue"].pool_route = _pool_route
         if coordinator_notice_sink() == "none":
             logger.error("coordinator notice sink is none; stalled lineages cannot notify a coordinator")
         for task_id, field in state["queue"].quarantined_task_fields():
@@ -4062,19 +4148,23 @@ def create_app(
             logger.exception("pool grant lookup failed for %s; no grant", task.task_id)
             return None
 
-    def _park_for_pool(task: TaskRequest, signal: dict) -> bool:
+    def _park_for_pool(task: TaskRequest, signal: dict) -> Optional[str]:
+        """Return the park outcome after any immediate reroute."""
         code = signal.get("code") or (
             _pool_signal.UNKNOWN_REASON if signal["rule"] == _pool_signal.UNKNOWN else "POOL_HOLD")
         if not q().park_pool_hold(task.task_id, reason=signal["reason"],
                                   rule=signal["rule"], code=code,
                                   pool=signal.get("pool") or _pool_signal.CLAUDE_POOL,
                                   extra_fields=signal.get("event_fields")):
-            return False
+            return None
+        status = q().get_task_status(task.task_id)
+        if status != _pool_signal.WAITING_POOL_STATUS:
+            return status if status == "pending" else None
         logger.info("pool signal %s: parked %s as %s — %s", signal["rule"], task.task_id,
                     _pool_signal.WAITING_POOL_STATUS, signal["reason"])
         _coordinator_notice(task.task_id, "pool_hold_parked",
                             f"reason={signal['reason']}")
-        return True
+        return status
 
     _pool_state_dir = os.path.dirname(db_path)
 
@@ -4127,6 +4217,75 @@ def create_app(
             except Exception:
                 logger.exception("capacity_unknown event write failed for %s", task.task_id)
 
+    def _pool_route(task: TaskRequest, source: str) -> Optional[PoolRoute]:
+        """Choose an admitted local override and preserve independent review (#1301)."""
+        project = _server_identity()["project"]
+        _refresh_role_map()
+        if (_ROLE_MAP_REFUSAL or _pool_signal.is_exempt_project(project)
+                or _pool_of(task) != source):
+            return None
+        held = _read_pool_signal(source, task=task)
+        if (held["rule"] != _pool_signal.HOLD or held.get("invalid")
+                or _pool_grant_for(task, source, held)):
+            return None
+
+        # A legacy ungated Codex or last-valid Claude signal isn't an
+        # admissions_effective decision. Gemini has its own model window.
+        readings = {source: held}
+        opened, granted = set(), set()
+        for pool in (*_pool_signal.POOLS, _pool_signal.GEMINI_POOL):
+            if pool == source:
+                continue
+            signal = readings[pool] = _read_pool_signal(pool, task=task)
+            if signal["rule"] == _pool_signal.OPEN:
+                if signal.get("effective") or pool == _pool_signal.GEMINI_POOL:
+                    opened.add(pool)
+            elif grant := _pool_grant_for(task, pool, signal):
+                # Only the existing spawn gate spends this task's grant.
+                signal["grant_id"] = grant["grant_id"]
+                granted.add(pool)
+        admitted = opened | granted
+        if not admitted:
+            return None
+
+        prior = set()
+        ancestors = _ancestor_tasks_by_id(q(), task)
+        root = task.context.get("lineage_root_task_id")
+        if isinstance(root, str) and root and root not in ancestors:
+            if root_task := q().get_eligible_task(root):
+                ancestors[root] = root_task
+        for parent in ancestors.values():
+            if parent.task_id == task.task_id or parent.task_type not in _pool_signal.GATED_TASK_TYPES:
+                continue
+            attribution = q().get_attribution(parent.task_id) or {}
+            prior.add(provider_family(attribution.get("agent") or parent.context.get("agent_override")
+                                      or parent.context.get("implementer_agent")))
+        holder = _DISPATCH_ROLE_TO_AGENT.get("reviewer")
+        current = task.context.get("reviewer_agent")
+        reviewers = _independent_review_providers()
+        # Use a checkout the dispatcher can actually claim. Role-bound
+        # backends and ChatGPT are never implementation fallback targets.
+        candidates = dict.fromkeys((*_DISPATCH_ROLE_TO_AGENT.values(),
+                                    *_DISPATCH_DISCUSS_WORKTREES, *worktree_map))
+        for agent in candidates:
+            family = provider_family(agent)
+            if (family not in admitted or agent in ROLE_BOUND_PROVIDERS
+                    or role_policy_refusal("implementer", agent, project)
+                    or gemini_athena_only_refusal(project, agent, task_type=task.task_type)
+                    or not (_DISPATCH_DISCUSS_WORKTREES.get(agent) or _agent_worktree(
+                        worktree_map, agent, "implementer", role_to_agent=_DISPATCH_ROLE_TO_AGENT))):
+                continue
+            # Keep an existing independent choice. A new review needs its
+            # own open pool, never a grant bound to the implementation.
+            reviewer = next((r for r in (current, holder, *reviewers)
+                             if r in reviewers and provider_family(r) not in prior | {family}
+                             and (r not in ROLE_BOUND_PROVIDERS or r == holder)
+                             and (r == current or provider_family(r) in opened)), None)
+            if reviewer:
+                return PoolRoute(agent, reviewer, {
+                    p: {k: v for k, v in s.items() if k != "path"} for p, s in readings.items()})
+        return None
+
     def _pool_gate_dispatch(task: TaskRequest, *, spawn: bool = True) -> bool:
         """Last check on a claimed row before a gated spawn. True = parked.
         Only a fresh valid ``open`` for the round's pool dispatches; hold
@@ -4169,10 +4328,10 @@ def create_app(
         return True
 
     def _apply_pool_signal() -> dict:
-        """#1033 / #1297: per pool, on hold/exhausted/UNKNOWN park pending
-        implement/fix rows of that pool; on fresh positive capacity / valid open
-        resume that pool's parked rows exactly once. Gemini rows never fall back
-        to Claude and exhausted holds never resume on UNKNOWN or elapsed time."""
+        """Park pending implement/fix rows by pool and resume each once.
+        Gemini requires fresh capacity and, outside Athena, an open share
+        window. A successful pre-claim reroute counts as resumed, including
+        on the tick which parked the original binding (#1301)."""
         signals = {pool: _read_pool_signal(pool)
                    for pool in (*_pool_signal.POOLS, _pool_signal.GEMINI_POOL)}
         out: dict = {"rule": signals[_pool_signal.CLAUDE_POOL]["rule"],
@@ -4181,18 +4340,22 @@ def create_app(
         exempt = _pool_signal.is_exempt_project(_server_identity()["project"])
         for task in q().list_tasks(status="pending"):
             if _task_provider_pool(task) == _pool_signal.GEMINI_POOL:
-                decision = _evaluate_gemini_gate(task, record_unknown=False)
-                if decision is not None and _park_for_pool(task, decision):
-                    out["parked"].append(task.task_id)
-                continue
-            pool = _pool_of(task)
-            if pool is None:
-                continue
-            signal = signals[pool]
-            if (signal["rule"] != _pool_signal.OPEN
-                    and _pool_grant_for(task, pool, signal) is None
-                    and _park_for_pool(task, signal)):
+                signal = _evaluate_gemini_gate(task, record_unknown=False)
+                if signal is None:
+                    continue
+            else:
+                pool = _pool_of(task)
+                if pool is None:
+                    continue
+                signal = signals[pool]
+                if signal["rule"] == _pool_signal.OPEN or _pool_grant_for(task, pool, signal):
+                    continue
+            status = _park_for_pool(task, signal)
+            if status == _pool_signal.WAITING_POOL_STATUS:
                 out["parked"].append(task.task_id)
+            elif status == "pending":
+                out["resumed"].append(task.task_id)
+        just_parked = set(out["parked"])
         park_info = q().waiting_pool_park_info()
         for task in q().list_tasks(status=_pool_signal.WAITING_POOL_STATUS):
             info = park_info.get(task.task_id) or {}
@@ -4219,6 +4382,11 @@ def create_app(
                     signal = _read_pool_signal(
                         _pool_signal.GEMINI_POOL, task=task, gemini_model=model)
                     if signal["rule"] != _pool_signal.OPEN:
+                        if (signal["rule"] == _pool_signal.HOLD
+                                and task.task_id not in just_parked
+                                and q().reroute_stale_provider_bindings(
+                                    _pool_signal.GEMINI_POOL, (), parked_task_id=task.task_id)):
+                            out["resumed"].append(task.task_id)
                         continue
                     resume_rule, resume_reason = signal["rule"], signal["reason"]
                 else:
@@ -4236,6 +4404,11 @@ def create_app(
                 # dispatcher spends the use at the spawn.
                 grant = _pool_grant_for(task, pool, signal)
                 if grant is None:
+                    if (signal["rule"] == _pool_signal.HOLD
+                            and task.task_id not in just_parked
+                            and q().reroute_stale_provider_bindings(
+                                pool, (), parked_task_id=task.task_id)):
+                        out["resumed"].append(task.task_id)
                     continue
                 reason = (f"pool grant {grant['grant_id']} "
                           f"authority={grant['authority_ref']}")[:300]
@@ -5337,6 +5510,9 @@ def create_app(
                 if details and details.get("launch_state") == "launched_unattributed":
                     _term = details.get("termination_status") or "unknown"
                     summary = f"launched-unattributed: {reason} ({_term})"
+                elif (reason == "prompt_too_large_for_argv" and details
+                      and "size" in details and "limit" in details):
+                    summary = f"{reason} (size={details['size']}, limit={details['limit']})"
                 if details and "last_output_age_s" in details:
                     summary += f" (last output {details['last_output_age_s']:.1f}s ago)"
                 terminal_result = TaskResult(
@@ -6163,7 +6339,8 @@ def create_app(
             )
             if _pre_dispatch_pool_sig is not None:
                 try:
-                    _parked = _park_for_pool(task, _pre_dispatch_pool_sig)
+                    _parked = (_park_for_pool(task, _pre_dispatch_pool_sig)
+                               == _pool_signal.WAITING_POOL_STATUS)
                     if _parked:
                         try:
                             q().update_attribution_status(
@@ -6719,7 +6896,7 @@ def create_app(
         from agent_crew.memory_delivery import pending as _delivery_pending
         if not _gate_at_launch:
             _delivery_observation = _delivery_pending(
-                _dispatch_nonce, "argv" if is_gemini_family(agent) else "stdin_file",
+                _dispatch_nonce, "stdin_file",
                 message.encode(), _delivery_identities, _causal_predecessors)
             await _retry_locked_dispatch_write(
                 q().patch_context, task.task_id, {"memory_delivery": _delivery_observation})
@@ -6768,9 +6945,12 @@ def create_app(
             # (_known_model resolved earlier,
             # before dispatch, so the attribution record and this cmd can't
             # drift apart — #202.)
-            cmd = ["agy", "-p", message]
-            cmd += ["--dangerously-skip-permissions", "--model", _known_model,
-                    "--output-format", "stream-json"]
+            # #1282: deliver the prompt via the #1026 private stdin file instead
+            # of `-p <message>`. Linux caps one argv element at 128 KiB
+            # (MAX_ARG_STRLEN), and `agy` in text input mode (the default) reads
+            # the prompt from stdin when `-p` is omitted.
+            cmd = ["agy", "--dangerously-skip-permissions", "--model", _known_model,
+                   "--output-format", "stream-json"]
         else:  # codex — resume last session for context continuity; falls back to fresh if none exists
             # #260: policy-aware for the same reason as claude above. Codex has
             # no per-worktree store to size — `~/.codex/sessions` is partitioned
@@ -6793,7 +6973,7 @@ def create_app(
                 cmd += ["--model", _known_model]  # #1216 per-task escalation / pin
             cmd.append("-")
 
-        # #1297: bind the exact argv and its delivery evidence to the same
+        # #1297: bind the exact stdin prompt and its delivery evidence to the same
         # transaction as the attempt. A late park rolls back the provisional
         # nonce before the park writes through its own connection. Each SQLite
         # retry renders from the same prefix and rechecks the live signal.
@@ -6804,12 +6984,11 @@ def create_app(
             _prefix = message
 
             def _prepare_gemini_handoff(nonce: Optional[str]) -> Optional[dict]:
-                nonlocal _delivery_observation, _launch_decision
-                prompt = _prefix + _format_task_message(
+                nonlocal message, _delivery_observation, _launch_decision
+                message = _prefix + _format_task_message(
                     task, port, nonce=nonce, project=_server_identity()["project"])
-                cmd[cmd.index("-p") + 1] = prompt
                 _delivery_observation = _delivery_pending(
-                    nonce, "argv", prompt.encode(), _delivery_identities, _causal_predecessors)
+                    nonce, "stdin_file", message.encode(), _delivery_identities, _causal_predecessors)
                 _launch_decision = _pool_signal.evaluate_gemini_gate(
                     project=_server_identity()["project"], context=task.context,
                     gemini_model=_launch_gemini_model, state_dir=_pool_state_dir)
@@ -6827,7 +7006,8 @@ def create_app(
             if _launch_decision["action"] == "park":
                 _launch_pool_sig = _launch_decision
                 try:
-                    _parked = _park_for_pool(task, _launch_pool_sig)
+                    _parked = (_park_for_pool(task, _launch_pool_sig)
+                               == _pool_signal.WAITING_POOL_STATUS)
                     if _parked:
                         try:
                             q().update_attribution_status(
@@ -6902,6 +7082,28 @@ def create_app(
         _task_log_tail = ""
         _prompt_path = None
         try:
+            _oversized = _oversized_argv_element(cmd)
+            if _oversized is not None:
+                _argv_size, _argv_limit = _oversized
+                logger.error(
+                    "dispatcher: refusing spawn for %s task=%s — "
+                    "prompt_too_large_for_argv (size=%d, limit=%d)",
+                    agent, task.task_id, _argv_size, _argv_limit,
+                )
+                _fail_if_active(
+                    task.task_id, "prompt_too_large_for_argv",
+                    status="failed",
+                    details={
+                        "size": _argv_size,
+                        "limit": _argv_limit,
+                        "provider": agent,
+                        "launch_state": "not_launched",
+                        "provider_launched": False,
+                        "not_run": True,
+                    },
+                    kind=FailureKind.CONFIG_ERROR.value,
+                )
+                return
             import datetime as _dt
             with open(log_path, "a") as log_f:
                 log_f.write(
@@ -6934,21 +7136,44 @@ def create_app(
                 #   handle is closed and every dispatch dies with
                 #   "I/O operation on closed file" (review of 720ac76). The
                 #   child keeps its own dup, so closing ours on exit is safe.
-                # #1026: the prompt reaches stdin from a private file opened
-                #   before the spawn. A pipe written after the spawn depended
-                #   on the loop running within `claude -p`'s 3 s stdin wait.
-                if not is_gemini_family(agent):
-                    _prompt_path = _write_dispatch_prompt_file(
-                        os.path.dirname(db_path), task.task_id, message.encode())
+                # #1026 / #1282: the prompt reaches stdin from a private file
+                #   opened before the spawn for every CLI provider (claude,
+                #   codex, and gemini/agy). A pipe written after the spawn
+                #   depended on the loop running within the CLI's stdin wait.
+                _prompt_path = _write_dispatch_prompt_file(
+                    os.path.dirname(db_path), task.task_id, message.encode())
                 try:
-                    with (open(_prompt_path, "rb") if _prompt_path
-                          else contextlib.nullcontext()) as _prompt_f:
+                    with open(_prompt_path, "rb") as _prompt_f:
                         proc = await asyncio.create_subprocess_exec(
                             *cmd, stdin=_prompt_f,
                             stdout=log_f, stderr=log_f, cwd=wt, env=_dispatch_env,
                             start_new_session=True,
                         )
                 except OSError as exc:
+                    if exc.errno == errno.E2BIG:
+                        _max_arg = max((len(os.fsencode(arg)) for arg in cmd), default=0)
+                        _total_argv = sum(len(os.fsencode(arg)) + 1 for arg in cmd)
+                        _argv_size = (_max_arg if _max_arg > _MAX_ARGV_ELEMENT_BYTES
+                                      else _total_argv)
+                        logger.error(
+                            "dispatcher: E2BIG on spawn for %s task=%s — "
+                            "prompt_too_large_for_argv (size=%d, limit=%d)",
+                            agent, task.task_id, _argv_size, _MAX_ARGV_ELEMENT_BYTES,
+                        )
+                        _fail_if_active(
+                            task.task_id, "prompt_too_large_for_argv",
+                            status="failed",
+                            details={
+                                "size": _argv_size,
+                                "limit": _MAX_ARGV_ELEMENT_BYTES,
+                                "provider": agent,
+                                "launch_state": "not_launched",
+                                "provider_launched": False,
+                                "not_run": True,
+                            },
+                            kind=FailureKind.CONFIG_ERROR.value,
+                        )
+                        return
                     if task.task_type != "test":
                         raise
                     _fail_if_active(task.task_id, "config_error", status="needs_human",
@@ -8038,6 +8263,12 @@ def create_app(
                                            coordinator_notify_fn)
         return None
 
+    def _is_conflict_rebase_result(task_type: str, result: TaskResult) -> bool:
+        return (task_type == "test" and result.status == "failed"
+                and handle_test_result(result) != "failed"
+                and _script_tester.is_script_test_result(result)
+                and result.error_info.get("reason") == "script_test_merge_conflict")
+
     def _auto_enqueue_conflict_rebase(test_task_id: str, result: TaskResult) -> Optional[str]:
         """Rebase the exact PR head a script test could not squash (#854)."""
         if os.getenv("AGENT_CREW_AUTO_REBASE_ON_CONFLICT", "1") == "0":
@@ -8084,10 +8315,14 @@ def create_app(
         try:
             base = pr_base_branch(pr_number, repo=repo)
         except Exception:
+            if _REPLAYING.get():
+                raise
             logger.warning("auto rebase: test %s cannot determine PR base for PR #%s",
                            test_task_id, pr_number, exc_info=True)
             return None
         if not isinstance(base, str) or not base.strip():
+            if _REPLAYING.get():
+                raise RuntimeError("conflict replay: PR base unavailable")
             logger.warning("auto rebase: test %s cannot determine PR base for PR #%s",
                            test_task_id, pr_number)
             return None
@@ -8099,10 +8334,16 @@ def create_app(
             logger.warning("auto rebase: test %s lacks a safe PR lineage", test_task_id)
             return None
         from agent_crew.github import pr_head_sha, pr_state
-        if pr_state(pr_number, repo=repo) != "open":
+        state = pr_state(pr_number, repo=repo)
+        if state != "open":
+            if _REPLAYING.get() and state not in ("closed", "merged"):
+                raise RuntimeError("conflict replay: PR state unavailable")
             logger.warning("auto rebase: PR #%s is not confirmed open", pr_number)
             return None
-        if pr_head_sha(pr_number, repo=repo) != source:
+        current_head = pr_head_sha(pr_number, repo=repo)
+        if _REPLAYING.get() and not current_head:
+            raise RuntimeError("conflict replay: PR head unavailable")
+        if current_head != source:
             logger.warning("auto rebase: PR #%s no longer points at %s", pr_number, source)
             return None
 
@@ -8141,7 +8382,7 @@ def create_app(
         try:
             q().enqueue(TaskRequest(
                 task_id=rebase_id, task_type="implement", description=description,
-                branch=branch, priority=3, context=context, project=parent.project),
+                branch=branch, context=context, project=parent.project),
                 ingress="cascade.fix",
                 _successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE)
         except TaskAlreadyExistsError:
@@ -8154,7 +8395,26 @@ def create_app(
             except Exception:
                 logger.exception("auto rebase: outbox reopen failed for %s", test_task_id)
             raise
+        except LineageHumanGateError as exc:
+            reason = exc.reason
+            terminal = f"successor_refused: {reason}"
+            logger.warning("auto rebase: enqueue refused for %s: %s", test_task_id, exc)
+            # The outcome and the scoped notice must survive together. Let a
+            # failed transaction propagate to the outbox owner for replay.
+            notice = (f"{CONFLICT_REBASE_NOTICE_PREFIX}{reason}",
+                      f"{terminal} {exc} — rebase not enqueued")
+            if reason in ("fix_budget_exhausted", "fix_rounds_exhausted", "fix_grant_exhausted"):
+                retry_on_sqlite_lock(q().record_successor_refusal, test_task_id, reason,
+                                     notice=notice)
+            else:
+                # Suppress lineage_end without creating grant evidence.
+                retry_on_sqlite_lock(q().merge_task_context, test_task_id,
+                                     {"cascade_outcome": terminal}, notice=notice)
+            _coordinator_notice(test_task_id, *notice)
+            return None
         except Exception:
+            if _REPLAYING.get():
+                raise
             logger.exception("auto rebase: enqueue failed for %s", test_task_id)
             return None
         try:
@@ -8198,7 +8458,7 @@ def create_app(
         successor = TaskRequest(
             task_id=f"retry-{root}-a{cap['count']}",
             task_type=original.task_type, description=original.description,
-            branch=original.branch, priority=original.priority, context=ctx,
+            branch=original.branch, priority=DefaultPriority(original.priority), context=ctx,
             project=(str(getattr(original, "project", "") or "").strip()
                      or _successor_project_for(task_id, ctx)),
         )
@@ -8252,6 +8512,14 @@ def create_app(
                         task_id, result.commit,
                     )
                     return False
+            _refusal_reason = (
+                (result.error_info.get("reason") if isinstance(result.error_info, dict) else None)
+                or (original_task.error_info.get("reason")
+                    if isinstance(original_task.error_info, dict) else None)
+            )
+            if _refusal_reason == "prompt_too_large_for_argv":
+                logger.info("_auto_retry_failed_task: skipping %s (%s)", task_id, _refusal_reason)
+                return False
             kind = failure_kind(result.error_info) or failure_kind(original_task.error_info)
             if (task_type == "implement" and kind not in {
                     FailureKind.TRANSIENT.value, FailureKind.TIMEOUT.value,
@@ -8357,7 +8625,7 @@ def create_app(
                 task_type=task_type,  # type: ignore
                 description=original_task.description,
                 branch=original_task.branch,
-                priority=original_task.priority + 1,  # Bump priority for retries
+                priority=DefaultPriority.for_retry(original_task.priority),
                 context=retry_context,
                 # s4j: a retry is the same work, so the same project. The row is
                 # right here — `original_task` — so prefer it over the lookup.
@@ -8987,6 +9255,11 @@ def create_app(
             # superseded lineage; a client cannot declare its own.
             raise HTTPException(status_code=422,
                                 detail="reserved_context_key:cap_inherited_from")
+        if "admission_head_sha" in ctx:
+            # #1253: admission records the live PR head at enqueue; a client
+            # cannot declare or spoof its own.
+            raise HTTPException(status_code=422,
+                                detail="reserved_context_key:admission_head_sha")
         if "model_escalation" in ctx:
             # #1216: a per-task model is valid only as an RCA's corrective
             # strategy. Refused here for every task type; the lineage gate
@@ -9692,6 +9965,8 @@ def create_app(
         # dispatch agent only when the worker did not name itself — an asserted
         # identity either way under P2a, and the receipt records that it is.
         _nonce, _presenter = result.take_executor_binding()
+        conflict_owner = (f"conflict-{uuid.uuid4().hex}" if _task is not None
+                          and _is_conflict_rebase_result(_task.task_type, result) else None)
         try:
             task_type = retry_on_sqlite_lock(
                 q().submit_result, task_id, result, nonce=_nonce,
@@ -9709,6 +9984,7 @@ def create_app(
                     _artifact_held is not None and
                     _artifact_held.startswith(MISSING_IMPLEMENT_REF_DETAIL)
                 ),
+                cascade_owner=conflict_owner,
                 allow_review_replay=_REPLAYING.get(),
                 validate_review=not _REPLAYING.get(),
                 adopted_fallback_task_id=_adopted_fallback_id)
@@ -9898,6 +10174,9 @@ def create_app(
                            f"stop_epoch={_pepoch}). result는 저장됨, 후속 stage 미생성.")
             return {"status": "ok", "task_id": task_id, "suppressed_by_pause": True,
                     "pause_generation": _pepoch, "cascade_suppressed": True}
+        if conflict_owner and (_ob["state"] != "replaying" or _ob["lease_owner"] != conflict_owner):
+            # INSERT OR IGNORE retained a previous result or its active lease.
+            return {"status": "ok", "duplicate": True}
         if _artifact_held is not None:
             logger.warning("POST /tasks/%s/result: no artifact — %s", task_id, _artifact_held)
             held = {"status": "ok", "task_id": task_id, "held": "no_artifact",
@@ -9942,7 +10221,6 @@ def create_app(
             # Failure handling uses typed evidence for same-role retry or hold.
             # #772: re-running a deterministic script repeats the same verdict.
             _test_verdict = handle_test_result(result) if task_type == "test" else None
-            _test_info = result.error_info if isinstance(result.error_info, dict) else {}
             if task_type == "test" and _test_verdict == "failed":
                 logger.info(f"POST /tasks/{task_id}/result: actionable test failure; enqueueing fix")
                 _fix_id = _auto_enqueue_fix(task_id, repo=str((ctx or {}).get("repo") or ""))
@@ -9955,13 +10233,24 @@ def create_app(
                         _existing_fix = None
                     if _existing_fix is None:
                         logger.info("test failure %s has no fix successor", task_id)
+            elif conflict_owner:
+                try:
+                    _auto_enqueue_conflict_rebase(task_id, result)
+                    if not retry_on_sqlite_lock(q().outbox_mark_applied, task_id, conflict_owner):
+                        raise RuntimeError("conflict cascade lease lost")
+                except _PausedError:
+                    raise  # STOP already reopened the outbox.
+                except Exception as exc:
+                    logger.exception("conflict cascade unfinished for %s", task_id)
+                    try:
+                        retry_on_sqlite_lock(q().outbox_finish_claim, task_id, conflict_owner,
+                                             state="pending")
+                    except Exception:
+                        logger.exception("conflict lease will expire for %s", task_id)
+                    raise HTTPException(status_code=503, detail=(
+                        "Result stored. Conflict cascade pending replay.")) from exc
             elif result.status == "failed" and _script_tester.is_script_test_result(result):
-                if (_test_info.get("reason") == "script_test_merge_conflict"
-                        and _auto_enqueue_conflict_rebase(task_id, result)):
-                    logger.info("POST /tasks/%s/result: script merge conflict; rebase enqueued",
-                                task_id)
-                else:
-                    logger.info(f"POST /tasks/{task_id}/result: script test failed; no retry")
+                logger.info(f"POST /tasks/{task_id}/result: script test failed; no retry")
             elif result.status == "failed":
                 logger.info(f"POST /tasks/{task_id}/result: task failed with status=failed, evaluating fallback/retry")
                 if _auto_fallback_failed_task(task_id, result, task_type):
@@ -10206,6 +10495,15 @@ def create_app(
                 owed = (ctx.get("suppressed_merge")
                         if rec.get("task_type") == "test" else None)
                 created = float(claim["created_at"])
+                # Once refused, the only outstanding action is a notification.
+                # Never re-evaluate admission or depend on a still-open PR for it.
+                notice = (q().conflict_rebase_notice(parent)
+                          if rec.get("task_type") == "test" else None)
+                if notice:
+                    _coordinator_notice(parent, notice, "delivery retry")
+                    if q().outbox_mark_applied(parent, owner):
+                        done.append(parent)
+                    continue
                 if not math.isfinite(created) or created > time.time():
                     disposition, reason = "pending", "invalid_created_at"
                 elif time.time() - created > max_age and not isinstance(owed, dict):
@@ -10285,7 +10583,21 @@ def create_app(
             _rtok = _REPLAYING.set(True)
             try:
                 rd = json.loads(claim.get("result_json") or "{}")
-                response = submit_result(parent, TaskResult(**rd),
+                stored_result = TaskResult(**rd)
+                if _is_conflict_rebase_result(task.task_type, stored_result):
+                    # The accepted result has consumed its CEA receipt. Resume
+                    # only the cascade, using the original head and live gate.
+                    if (task.status != "failed" or task.error_info != stored_result.error_info
+                            or stored_result.task_id != parent or task.pr_number != stored_result.pr_number
+                            or hold_mismatched_pr_result(parent, stored_result, ctx)[1]):
+                        q().outbox_finish_claim(parent, owner, state="expired")
+                        continue
+                    _auto_enqueue_conflict_rebase(parent, stored_result)
+                    _lineage_end_notice(parent)
+                    if q().outbox_mark_applied(parent, owner):
+                        done.append(parent)
+                    continue
+                response = submit_result(parent, stored_result,
                                          x_agent_crew_project=_server_identity()["project"])
                 if isinstance(response, dict) and response.get("suppressed_by_pause"):
                     q().outbox_finish_claim(parent, owner, state="pending")

@@ -1303,7 +1303,10 @@ def test_launch_boundary_park_stop_and_recovery_under_cea_enforcement(tmp_path, 
 
     spawned: list[list[str]] = []
 
-    async def fake_exec(*cmd, **_kwargs):
+    prompts: list[str] = []
+
+    async def fake_exec(*cmd, **kwargs):
+        prompts.append(kwargs["stdin"].read().decode())
         spawned.append(list(cmd))
         return _FakeExitZeroProc()
 
@@ -1394,7 +1397,7 @@ def test_launch_boundary_park_stop_and_recovery_under_cea_enforcement(tmp_path, 
     assert queue.get_exec_state(task_id)["dispatch_attempt"] == 1
     nonce, = receipt_for_task(queue, task_id)["dispatch_nonces"]
     assert nonce["attempt"] == 2
-    assert f"dispatch_nonce: {nonce['nonce']}" in spawned[0][spawned[0].index("-p") + 1]
+    assert f"dispatch_nonce: {nonce['nonce']}" in prompts[0]
     assert queue.get_task_context(task_id)["memory_delivery"]["nonce"] == nonce["nonce"]
     assert _model_from_argv(spawned[0]) == HYDROGEN
     _assert_reads_match_argv_with_post_barrier_read(gate_models, trace, HYDROGEN)

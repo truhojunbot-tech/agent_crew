@@ -716,6 +716,7 @@ def _admit_full_suite(load_gate: Optional[HostLoadGate], record: Optional[dict])
 
 @contextmanager
 def _full_suite_slot(load_gate: Optional[HostLoadGate], record: Optional[dict]):
+    ticket = {key: record.get(key) for key in ("project", "task_id", "priority")} if record else {}
     timing = ({"clock": load_gate.clock, "sleep": load_gate.sleep,
                "on_check": load_gate.on_check, "port": load_gate.port}
               if load_gate is not None else {})
@@ -723,7 +724,7 @@ def _full_suite_slot(load_gate: Optional[HostLoadGate], record: Optional[dict]):
         # Resume once in the same task/executor binding; never enter unlocked.
         for attempt in range(2):
             try:
-                receipt = stack.enter_context(host_suite_slot(kind="script_test", **timing))
+                receipt = stack.enter_context(host_suite_slot(kind="script_test", **ticket, **timing))
                 break
             except HostSuiteDeferred as exc:
                 if record is not None:
@@ -998,13 +999,14 @@ def rerun_passed(run: RunOutcome, node_id: str) -> bool:
 def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional[Mapping],
                     cache_dir: str, runner: Callable = run_command,
                     load_gate: Optional[HostLoadGate] = None, project: str = "",
-                    force_full: bool = False) -> dict:
+                    force_full: bool = False, task_id: str = "", priority: int = 3) -> dict:
     """Run the stage and return its durable record (``outcome`` is the verdict).
 
     Full suites (head and uncached base) wait on ``load_gate`` and run with
     their xdist workers capped; isolated reruns use the plain environment.
     """
     record: dict = {"executor": SCRIPT_TESTER, "provider_calls": 0,
+                    "project": project, "task_id": task_id, "priority": priority,
                     "base_sha": base_sha, "head_sha": head_sha, "rebased": True,
                     "pre_existing": [], "new_failures": [], "flaky": [], "reruns": {}}
     try:
@@ -1320,6 +1322,7 @@ def execute_test_task(task, *, repo: str, state: Optional[Mapping], cache_dir: s
         force_full = integration_test_task(task, repo, project)
         record = run_script_test(repo, base_sha=base_sha, head_sha=head_sha, state=state,
                                  cache_dir=cache_dir, runner=runner, load_gate=load_gate,
+                                 task_id=task.task_id, priority=getattr(task, "priority", 3),
                                  project=project, force_full=force_full)
         record["base_branch"] = base_branch
         if record.get("outcome") == PASSED and head_has_workflows(repo, head_sha):

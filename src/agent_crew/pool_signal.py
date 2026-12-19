@@ -173,7 +173,7 @@ def _read_effective(numbers: dict, pool: str, path: str, generated_at: object) -
                   + (f" source={source}" if source else "")
                   + f": {per_pool('admissions_effective_reason')}")
         return {"rule": rule, "reason": reason[:300], "path": path,
-                "generated_at": generated_at, "pool": pool}
+                "generated_at": generated_at, "pool": pool, "effective": True}
     return {"rule": HOLD, "reason": f"{INVALID_EFFECTIVE_REASON}: {detail}; parked as hold"[:300],
             "path": path, "generated_at": generated_at, "pool": pool, "invalid": True}
 
