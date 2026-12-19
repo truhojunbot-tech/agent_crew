@@ -1,9 +1,9 @@
 """#1282: deliver agy prompts via the #1026 stdin file and guard oversized argv."""
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import errno
 import json
 import os
-import stat
 import sys
 
 import pytest
@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 
 from agent_crew import server
 from agent_crew.lineage_human_gate import (
+    LineageHumanGateError,
     _lineage_admissions,
     _project_rows,
     superseded_cap_history,
@@ -21,9 +22,10 @@ from tests.unit.test_issue_1081cr_lineage_admission import (
     denied,
     exhausted,
     extra,
-    q,
+    q as q,
     refuse,
     review,
+    signed_queue,
 )
 
 LARGE_MESSAGE = (
@@ -377,9 +379,23 @@ def test_oversized_argv_element_boundary():
     )
 
 
-def _fail_argv_refused(queue: TaskQueue, task_id: str) -> None:
+HEAD_A = "a" * 40
+
+
+@pytest.fixture
+def argv_queue(q, monkeypatch):
+    monkeypatch.setattr("agent_crew.github.pr_has_comment_containing", lambda *a, **kw: False)
+    monkeypatch.setattr(TaskQueue, "_resolve_review_head", lambda *a: HEAD_A)
+    exhausted(q)
+    return q
+
+
+def _fail_argv_refused(queue: TaskQueue, task_id: str, *, dispatcher=True, **flags) -> None:
     claimed = queue.dequeue()
     assert claimed is not None and claimed.task_id == task_id
+    queue.record_dispatch(task_id, channel="gemini_cli", agent="gemini",
+                          target="gemini:pending", lease_owner="gemini:pending",
+                          raise_on_error=True)
     queue.submit_result(
         task_id,
         TaskResult(
@@ -396,10 +412,11 @@ def _fail_argv_refused(queue: TaskQueue, task_id: str) -> None:
                 "provider_launched": False,
                 "not_run": True,
                 "kind": "config_error",
+                **flags,
             },
         ),
         expected_status="in_progress",
-        dispatcher_failed=True,
+        dispatcher_failed=dispatcher,
     )
 
 
@@ -428,10 +445,8 @@ def _admitted_event_rows(queue: TaskQueue, root: str = "root") -> list[tuple[int
         conn.close()
 
 
-def test_argv_refused_extra_round_releases_admission_and_grants_same_finding_replacement(q):
-    from agent_crew.lineage_human_gate import LineageHumanGateError
-
-    exhausted(q)
+def test_argv_refused_extra_round_releases_admission_and_grants_same_finding_replacement(argv_queue):
+    q = argv_queue
     assert q.enqueue(extra("extra1")) == "extra1"
     events_before = _admitted_event_rows(q)
     assert len(events_before) == 1
@@ -477,8 +492,8 @@ def test_argv_refused_extra_round_releases_admission_and_grants_same_finding_rep
     denied(q, extra("extra3", "review3", "c333"), "extra_rounds_exhausted")
 
 
-def test_argv_refused_extra_round_denies_different_finding_replacement(q):
-    exhausted(q)
+def test_argv_refused_extra_round_denies_different_finding_replacement(argv_queue):
+    q = argv_queue
     assert q.enqueue(extra("extra1", finding="c7207904048")) == "extra1"
     _fail_argv_refused(q, "extra1")
 
@@ -538,11 +553,21 @@ def test_non_argv_refusal_failure_still_counts_against_extra_round_admission(q, 
     assert err.admitted_task_id == "extra1"
 
 
-def test_dispatched_argv_guard_refusal_releases_extra_round_admission(
-    q, tmp_path, monkeypatch, unused_tcp_port
+@pytest.mark.parametrize("scenario", ["guard", "e2big", "retry_e2big"])
+def test_dispatched_argv_guard_refusal_releases_only_unspent_admission(
+    argv_queue, tmp_path, monkeypatch, unused_tcp_port, scenario
 ):
-    exhausted(q)
-    assert q.enqueue(extra("extra1")) == "extra1"
+    retry = scenario == "retry_e2big"
+    q = argv_queue
+    assert q.enqueue(extra("xr1", fix_round=1)) == "xr1"
+    if retry:
+        assert q.dequeue(role="implementer").task_id == "xr1"
+        nonce = q.record_dispatch("xr1", channel="gemini_cli", agent="gemini",
+                                  target="gemini:pending", lease_owner="gemini:pending")
+        q.bind_dispatch_target("xr1", target="pid:12345", lease_owner="gemini:pid:12345")
+        assert q.start_execution("xr1", nonce)["go"]
+        q.patch_context("xr1", {"transient_retry_attempt": 1})
+        q.requeue("xr1")
 
     wt = tmp_path / "wt"
     wt.mkdir(exist_ok=True)
@@ -555,9 +580,12 @@ def test_dispatched_argv_guard_refusal_releases_extra_round_admission(
     monkeypatch.setenv("AGENT_CREW_DISPATCH_INTERVAL", "3600")
     monkeypatch.setattr(server, "_format_task_message", lambda *a, **k: SMALL_MESSAGE)
     monkeypatch.setattr(server, "_prepare_worktree_for_task", lambda *a, **k: "a" * 40)
-    _force_argv_refusal(monkeypatch)
+    if scenario == "guard":
+        _force_argv_refusal(monkeypatch)
 
     async def fail_if_spawned(*args, **kwargs):
+        if scenario != "guard":
+            raise OSError(errno.E2BIG, "Argument list too long")
         raise AssertionError("subprocess must not spawn when argv exceeds the limit")
 
     monkeypatch.setattr(server.asyncio, "create_subprocess_exec", fail_if_spawned)
@@ -571,21 +599,132 @@ def test_dispatched_argv_guard_refusal_releases_extra_round_admission(
         coordinator_notify_fn=lambda _msg: True,
     )
     claimed = q.dequeue(role="implementer")
-    assert claimed is not None and claimed.task_id == "extra1"
+    assert claimed is not None and claimed.task_id == "xr1"
     with TestClient(app):
         asyncio.run(app.state.dispatch_task(claimed, "implementer"))
 
-    stored = q.get_task("extra1")
+    stored = q.get_task("xr1")
     assert stored is not None and stored.status == "failed"
     assert stored.error_info["reason"] == "prompt_too_large_for_argv"
     assert stored.error_info["provider_launched"] is False
 
-    admissions, history = _lineage_cap_state(q)
-    assert admissions == []
-    assert history["extra_rounds"] == 0
+    if retry:
+        assert q.get_dispatch_attempt("xr1")[0] == 2
+        _assert_spent(q)
+        # A signed exception still spends a second round and remains single use.
+        from tests.unit.test_issue_1296_successor_identity import BINDING, named
+
+        signed = signed_queue(q, tmp_path, binding=BINDING, principals=["alfred"])
+        assert signed.enqueue(named()) == "rep"
+        assert _lineage_cap_state(signed)[1]["extra_rounds"] == 2
+        denied(q, extra("another", replaces_task_id="xr1"), "replaces_task_id_already_used")
+        return
+    _assert_counts(q, 0)
+    q = TaskQueue(q.db_path)
+    _assert_counts(q, 0)
     denied(
         q,
         extra("extra1-wrong-finding", finding="c9999999999"),
         "released_admission_finding_mismatch",
     )
     assert q.enqueue(extra("extra1-replacement")) == "extra1-replacement"
+
+
+def _assert_counts(queue, expected):
+    admissions, history = _lineage_cap_state(queue)
+    assert (history["fix_rounds"], history["extra_rounds"]) == (expected, expected)
+    assert len(admissions) == expected
+
+
+def _assert_spent(queue):
+    for current in (queue, TaskQueue(queue.db_path)):
+        _assert_counts(current, 1)
+        denied(current, extra("plain"), "review_already_used")
+
+
+@pytest.mark.parametrize("case", [
+    "moved", "unknown_live", "unstamped", "conflicting_pr", "missing_pr",
+    "missing_repo", "other_repo", "other_pr",
+])
+def test_implicit_argv_transfer_requires_verified_identity(argv_queue, monkeypatch, case):
+    q = argv_queue
+    if case == "unstamped":
+        monkeypatch.setattr(TaskQueue, "_resolve_review_head", lambda *a: "")
+    q.enqueue(extra("xr1", fix_round=1))
+    _fail_argv_refused(q, "xr1")
+    live = {"moved": "b" * 40, "unknown_live": ""}.get(case, HEAD_A)
+    monkeypatch.setattr(TaskQueue, "_resolve_review_head", lambda *a: live)
+    edits = {
+        "conflicting_pr": "pr_number=2222",
+        "missing_pr": "pr_number=NULL, context=json_remove(context,'$.pr_number')",
+        "missing_repo": "context=json_remove(context,'$.repo')",
+        "other_repo": "context=json_set(context,'$.repo','other/repo')",
+    }
+    if case in edits:
+        with q._connect() as conn:
+            conn.execute("UPDATE tasks SET " + edits[case] + " WHERE task_id='xr1'")
+    q = TaskQueue(q.db_path)
+    _assert_counts(q, 0)
+    denied(q, extra("plain", pr_number=2222 if case == "other_pr" else 1090))
+    assert len(_admitted_event_rows(q)) == 1
+    _assert_counts(q, 0)
+
+
+def test_implicit_argv_transfer_has_one_winner_after_restart(argv_queue):
+    argv_queue.enqueue(extra("xr1", fix_round=1))
+    _fail_argv_refused(argv_queue, "xr1")
+    q = TaskQueue(argv_queue.db_path)
+
+    def attempt(name):
+        try:
+            return TaskQueue(q.db_path).enqueue(extra(name, fix_round=1))
+        except LineageHumanGateError as exc:
+            assert exc.reason == "review_already_used"
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(attempt, ("left", "right")))
+    assert results.count(None) == 1
+    first, second = _admitted_event_rows(q)
+    assert second[1]["replaces_admission_event_id"] == first[0]
+    assert second[1]["admitted_task_id"] in results
+    _assert_spent(q)
+
+
+@pytest.mark.parametrize("case", [
+    "worker", "numeric_false", "numeric_true", "launched", "started", "late_result",
+    "commit", "pid", "missing_dispatch", "missing_failure", "wrong_attempt",
+    "used_nonce", "delivered",
+])
+def test_argv_release_requires_dispatcher_proof_and_no_work(argv_queue, case):
+    q = argv_queue
+    q.enqueue(extra("extra1", fix_round=1))
+    flags = {
+        "numeric_false": {"provider_launched": 0},
+        "numeric_true": {"not_run": 1},
+        "launched": {"launch_state": "launched"},
+    }
+    _fail_argv_refused(q, "extra1", dispatcher=case != "worker", **flags.get(case, {}))
+    if case in ("started", "late_result"):
+        q.record_exec_event("extra1", case)
+    elif case == "commit":
+        q.patch_context("extra1", {"commit_sha": HEAD_A})
+    elif case == "pid":
+        q.bind_dispatch_target("extra1", target="pid:12345")
+    elif case == "delivered":
+        q.patch_context("extra1", {"memory_delivery": {"state": "delivered"}})
+    elif case == "used_nonce":
+        with q._connect() as conn:
+            assert conn.execute(
+                "UPDATE dispatch_nonces SET used_at='spent' WHERE receipt_id="
+                "(SELECT receipt_id FROM tasks WHERE task_id='extra1')").rowcount == 1
+    elif case == "wrong_attempt":
+        with q._connect() as conn:
+            assert conn.execute(
+                "UPDATE task_exec_events SET fields=json_set(fields,'$.argv_refusal_attempt',2) "
+                "WHERE task_id='extra1' AND event='dispatcher_failed'").rowcount == 1
+    elif case in ("missing_dispatch", "missing_failure"):
+        event = "dispatched" if case == "missing_dispatch" else "dispatcher_failed"
+        with q._connect() as conn:
+            conn.execute("DELETE FROM task_exec_events WHERE task_id='extra1' AND event=?", (event,))
+    _assert_spent(q)

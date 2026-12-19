@@ -20,6 +20,7 @@ from agent_crew.role_mapping import PANE_PROVIDERS, provider_family
 
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _SUMMARY_COMMIT_RE = re.compile(r"\b[0-9a-fA-F]{7,64}\b")
+_COMMIT_KEYS = ("commit", "commit_sha", RESULT_COMMIT_CONTEXT_KEY)
 _PREDISPATCH_BLOCKING_EVENTS = frozenset({
     "dispatched", "pushed", "started", "heartbeat",
 })
@@ -547,28 +548,86 @@ def declared_supersession_roots(parsed, description, context):
     return found
 
 
-def _unlaunched_argv_refused_tasks(conn, task_ids=None) -> set[str]:
-    """Tasks refused pre-spawn for prompt_too_large_for_argv never ran (#1282)."""
-    if task_ids is not None:
-        ids = list(task_ids)
-        if not ids:
-            return set()
-        rows = conn.execute(
-            "SELECT task_id FROM tasks "
-            "WHERE task_id IN (SELECT value FROM json_each(?)) "
-            "AND status='failed' AND json_valid(error_info) "
-            "AND json_extract(error_info, '$.reason')='prompt_too_large_for_argv' "
-            "AND json_extract(error_info, '$.provider_launched')=0",
-            (json.dumps(ids),),
-        ).fetchall()
-    else:
-        rows = conn.execute(
-            "SELECT task_id FROM tasks "
-            "WHERE status='failed' AND json_valid(error_info) "
-            "AND json_extract(error_info, '$.reason')='prompt_too_large_for_argv' "
-            "AND json_extract(error_info, '$.provider_launched')=0"
-        ).fetchall()
-    return {row["task_id"] for row in rows}
+def _unlaunched_argv_refused_tasks(conn, task_ids) -> set[str]:
+    """Release only a proven first, unlaunched CLI reservation (#1282).
+
+    A later E2BIG cannot undo an earlier dispatch on the same row. An unused
+    nonce and a pending target are normal before the argv guard runs.
+    """
+    ids = list(task_ids)
+    if not ids:
+        return set()
+    rows = conn.execute(
+        "SELECT task_id, context, error_info, summary, dispatch_agent, dispatch_target, "
+        "dispatched_at, result_posted_at FROM tasks "
+        "WHERE task_id IN (SELECT value FROM json_each(?)) AND status='failed' "
+        "AND dispatch_attempt=1 AND last_heartbeat_at IS NULL "
+        "AND coalesce(push_at, 0)=0 AND coalesce(dispatch_pane_id, '')='' "
+        "AND json_valid(error_info) "
+        "AND json_extract(error_info, '$.reason')='prompt_too_large_for_argv' "
+        "AND NOT EXISTS (SELECT 1 FROM dispatch_nonces WHERE receipt_id=tasks.receipt_id "
+        "AND (used_at IS NOT NULL OR used_by IS NOT NULL))",
+        (json.dumps(ids),),
+    )
+    return {row["task_id"] for row in rows if _proved_argv_refusal(conn, row)}
+
+
+def _proved_argv_refusal(conn, row):
+    ctx = _parse_context(row["context"])
+    error = _parse_context(row["error_info"])
+    agent = row["dispatch_agent"]
+    delivery = ctx.get("memory_delivery", {})
+    if (not isinstance(delivery, dict) or delivery.get("state") not in (None, "pending")
+            or ctx.get("transient_retry_attempt")):
+        return False
+    if (not ctx or not agent or error.get("reason") != "prompt_too_large_for_argv"
+            or error.get("provider") != agent
+            or row["dispatch_target"] != f"{agent}:pending"
+            or error.get("kind") != "config_error" or error.get("final") is not True
+            or error.get("launch_state") != "not_launched"
+            or error.get("provider_launched") is not False or error.get("not_run") is not True
+            or any(ctx.get(k) or error.get(k) for k in _COMMIT_KEYS)):
+        return False
+    # The decimal byte count can itself look like a short commit SHA.
+    expected = f"prompt_too_large_for_argv (size={error.get('size')}, limit={error.get('limit')})"
+    if (type(error.get("size")) is not int or type(error.get("limit")) is not int
+            or error["size"] < 0 or error["limit"] < 1):
+        return False
+    if row["summary"] != expected and _SUMMARY_COMMIT_RE.search(row["summary"] or ""):
+        return False
+
+    reserved = refused = False
+    for event in conn.execute(
+            "SELECT event, at, fields FROM task_exec_events WHERE task_id=? ORDER BY event_id",
+            (row["task_id"],)):
+        name = event["event"]
+        try:
+            fields = json.loads(event["fields"])
+        except (TypeError, ValueError):
+            return False
+        if (not isinstance(fields, dict) or any(fields.get(k) for k in _COMMIT_KEYS)
+                or name in _RESULT_OR_COMMIT_EVENTS
+                or fields.get("provider_launched", False) is not False
+                or fields.get("launch_state", "not_launched") != "not_launched"):
+            return False
+        if name == "dispatched":
+            if (reserved or event["at"] != row["dispatched_at"]
+                    or type(fields.get("attempt")) is not int or fields["attempt"] != 1
+                    or fields.get("agent") != agent or fields.get("target") != row["dispatch_target"]):
+                return False
+            reserved = True
+        elif name == "dispatcher_failed":
+            if (not reserved or refused or event["at"] != row["result_posted_at"]
+                    or fields.get("status") != "failed" or fields.get("outcome") != "not_run"
+                    or type(fields.get("argv_refusal_attempt")) is not int
+                    or fields["argv_refusal_attempt"] != 1):
+                return False
+            refused = True
+        elif name in _PREDISPATCH_BLOCKING_EVENTS or name in _PREDISPATCH_TERMINAL_EVENTS:
+            return False
+        elif name == "requeued" and reserved:
+            return False
+    return refused
 
 
 def superseded_cap_history(conn, parsed, by_id, roots, *, pr_numbers=()):
@@ -695,15 +754,7 @@ def _norm_sha(value) -> str | None:
     return sha if _COMMIT_SHA_RE.fullmatch(sha) else None
 
 
-def _replacement_refusal(conn, child, *, named, review_ctx, current_pr_head):
-    """Check one identity-matched child against its durable execution evidence.
-
-    A void restores the unspent slot. A signed exception spends another round
-    and may also use the dispatch baseline on rows predating admission stamps.
-    """
-    row, ctx = child
-    if row["status"] != "failed":
-        return "not_failed"
+def _replacement_head_refusal(ctx, current_pr_head, *, named=False, review_ctx=None):
     live = _norm_sha(current_pr_head)
     if not live:
         return "unknown_pr_head"
@@ -714,6 +765,21 @@ def _replacement_refusal(conn, child, *, named, review_ctx, current_pr_head):
             anchors = [review_ctx.get(k) for k in ("reviewed_sha", "expected_head_sha", "head_sha")]
     if not any(anchors) or any(_norm_sha(v) != live for v in anchors if v is not None):
         return "unknown_or_moved_pr_head"
+    return None
+
+
+def _replacement_refusal(conn, child, *, named, review_ctx, current_pr_head):
+    """Check one identity-matched child against its durable execution evidence.
+
+    A void restores the unspent slot. A signed exception spends another round
+    and may also use the dispatch baseline on rows predating admission stamps.
+    """
+    row, ctx = child
+    if row["status"] != "failed":
+        return "not_failed"
+    reason = _replacement_head_refusal(ctx, current_pr_head, named=named, review_ctx=review_ctx)
+    if reason:
+        return reason
 
     evidence = conn.execute(
         "SELECT error_info, summary, dispatched_at, dispatch_channel, dispatch_agent, "
@@ -727,8 +793,7 @@ def _replacement_refusal(conn, child, *, named, review_ctx, current_pr_head):
         return "invalid_error_info"
     if not isinstance(error, dict):
         return "invalid_error_info"
-    commit_keys = ("commit", "commit_sha", RESULT_COMMIT_CONTEXT_KEY)
-    if any(ctx.get(k) for k in commit_keys) or _SUMMARY_COMMIT_RE.search(evidence["summary"] or ""):
+    if any(ctx.get(k) for k in _COMMIT_KEYS) or _SUMMARY_COMMIT_RE.search(evidence["summary"] or ""):
         return "commit_recorded"
 
     events = set()
@@ -740,7 +805,7 @@ def _replacement_refusal(conn, child, *, named, review_ctx, current_pr_head):
             fields = json.loads(event["fields"])
         except (TypeError, ValueError):
             return "invalid_event_fields"
-        if not isinstance(fields, dict) or any(fields.get(k) for k in commit_keys):
+        if not isinstance(fields, dict) or any(fields.get(k) for k in _COMMIT_KEYS):
             return "invalid_or_commit_event"
         # _record_end_on writes both timestamps from the exact same value.
         if (event["event"] == "dispatcher_failed" and fields.get("status") == "failed"
@@ -2539,7 +2604,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         decision_id = f"D-17983-DR-{digest}"
 
     released = released_admissions(conn)
-    unlaunched_refused = _unlaunched_argv_refused_tasks(conn)
+    unlaunched_refused = _unlaunched_argv_refused_tasks(conn, selected_ids | set(review_children))
     released_tasks = ({fields["admitted_task_id"] for fields in released.values()}
                       | unlaunched_refused)
     all_admitted_events = [
@@ -2611,6 +2676,8 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                         return deny("released_admission_finding_mismatch")
                     if not same_child_pr(survivor):
                         return deny("invalid_replaces_task_id")
+                    if survivor in unlaunched_refused and survivor not in review_children:
+                        return deny("invalid_replaces_task_id")
                     replacement = ev_id
             elif ev_id in durably_void_replaced_event_ids:
                 pass  # Slot restored, but signed decision and reconciliation stay spent.
@@ -2646,6 +2713,15 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                                         fields.get("admitted_task_id"))
     # Positive uniqueness guard, not a claim that child absence finishes a round.
     for child_id in review_children:
+        # A no-work refusal doesn't spend a round. Even without a named
+        # target, transfer to a new child requires the same PR and head.
+        if child_id in unlaunched_refused:
+            if not same_child_pr(child_id):
+                return deny("invalid_replaces_task_id")
+            reason = _replacement_head_refusal(by_id[child_id][1], current_pr_head)
+            if reason:
+                return deny(f"invalid_replacement_target:{reason}")
+            continue
         if child_id in released_tasks or child_id in durably_void_replaced_tasks:
             continue
         if child_id in (predispatch_replacement_target, named_replacement_target):
