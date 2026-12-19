@@ -63,6 +63,7 @@ PROVIDER_NAME = "chatgpt"
 DISPATCH_CHANNEL = "chatgpt_review"
 REQUEST_PREFIX = "[REVIEW REQUEST]"
 REPLY_PREFIX = "[CHATGPT][CREW-REVIEW]"
+EDITED_REPLY_NOTICE = "chatgpt_review_reply_edited"
 VERDICTS = ("approve", "request_changes")
 
 _ENV_CARRIER = "AGENT_CREW_CHATGPT_REVIEW_CARRIER"
@@ -1060,7 +1061,7 @@ def reconcile_chatgpt_review(
     gh: Optional[GhClient] = None, now: Optional[float] = None,
 ) -> ChatGPTOutcome:
     """Read the request thread at most every ``poll_seconds`` and act on the
-    first reply that names this task."""
+    first unedited reply that names this task."""
     gh = gh or GhClient()
     now = time.time() if now is None else now
     context = task.context if isinstance(task.context, dict) else {}
@@ -1173,8 +1174,13 @@ def reconcile_chatgpt_review(
                 return _end(queue, task, "needs_human", "chatgpt_review_legacy_request",
                             f"legacy review {parsed.verdict or parsed.reason} ({link})")
             if not _unedited(row):
-                hold = "reply edit state unknown" if _updated(row) is None else "edited review reply"
-                break
+                if _updated(row) is None:
+                    hold = "reply edit state unknown"
+                    break
+                # Keep the hold unless a later unedited reply answers this request.
+                hold = "edited review reply"
+                _notice(queue, task.task_id, f"{EDITED_REPLY_NOTICE}:{row['id']}", link)
+                continue
             if parsed.kind == "rejected":
                 return _end(queue, task, "needs_human", "chatgpt_review_reply_rejected",
                             f"{parsed.reason} ({link})")
