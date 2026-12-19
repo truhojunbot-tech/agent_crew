@@ -4242,7 +4242,14 @@ def create_app(
                                       or parent.context.get("implementer_agent")))
         holder = _DISPATCH_ROLE_TO_AGENT.get("reviewer")
         current = task.context.get("reviewer_agent")
-        reviewers = _independent_review_providers()
+        # ChatGPT is review-only. Require an explicit open even when it is
+        # the current reviewer, without admitting it for implementation.
+        if holder == _chatgpt_review.PROVIDER_NAME:
+            signal = readings[holder] = _pool_signal.read_pool_signal(pool=holder)
+            if signal["rule"] == _pool_signal.OPEN and signal.get("effective"):
+                opened.add(holder)
+        reviewers = _independent_review_providers(
+            chatgpt_open=_chatgpt_review.PROVIDER_NAME in opened)
         # Use a checkout the dispatcher can actually claim. Role-bound
         # backends and ChatGPT are never implementation fallback targets.
         candidates = dict.fromkeys((*_DISPATCH_ROLE_TO_AGENT.values(),
@@ -5154,12 +5161,14 @@ def create_app(
                            "their role (role map: %s)", moved, _DISPATCH_ROLE_TO_AGENT)
         return moved
 
-    def _independent_review_providers() -> list[str]:
+    def _independent_review_providers(*, chatgpt_open: bool = False) -> list[str]:
         """#986/#1281: providers this dispatcher can actually hand a review to now,
         in preference order (claude_cloud first when cloud dispatch is on)."""
         out: list[str] = []
         if _claude_cloud.cloud_dispatch_enabled():
             out.append(_claude_cloud.CLOUD_PROVIDER_NAME)
+        if chatgpt_open:
+            out.append(_chatgpt_review.PROVIDER_NAME)
         project = _server_identity()["project"]
         candidates = [*_DISPATCH_ROLE_TO_AGENT.values(), *_DISPATCH_DISCUSS_WORKTREES]
         if gemini_athena_only_refusal(project, "gemini", task_type="review") is None:
