@@ -3108,6 +3108,13 @@ def auto_enqueue_review(
             compact_desc = (
                 f"Review branch {impl_task.branch!r} for task {impl_task_id}."
             )
+        if impl_ctx.get("artifact_kind") == "rebase" and impl_ctx.get("auto_rebase_of"):
+            # The ChatGPT carrier includes explicit scope from the description.
+            compact_desc += (
+                f" Verify that conflict resolution preserves the approved behaviour of "
+                f"{impl_ctx.get('rebase_source_sha')} on the new base. "
+                "Return request_changes for any behaviour change."
+            )
 
         # #314 §4 P0-1: 결정론 successor id(stable transition key) — UUID 금지. crash 후 replay가
         # 같은 (impl parent, review, fix_round)에 대해 동일 id를 만들어 PK dedup으로 at-most-once.

@@ -3928,7 +3928,7 @@ def create_app(
     from fastapi.responses import JSONResponse as _JSONResponse
     from agent_crew.queue import PausedError as _PausedError
 
-    from agent_crew.lineage_human_gate import LineageHumanGateError
+    from agent_crew.lineage_human_gate import LineageHumanGateError, reviewed_base_sha
 
     @app.exception_handler(LineageHumanGateError)
     async def lineage_human_gate_handler(request, exc):
@@ -8198,9 +8198,6 @@ def create_app(
         while current is not None and current.task_id not in seen and len(seen) < 64:
             seen.add(current.task_id)
             context = current.context if isinstance(current.context, dict) else {}
-            if context.get("auto_rebase_of"):
-                logger.info("auto rebase: lineage of %s already has a rebase round", test_task_id)
-                return None
             lineage.append((current, context))
             previous = context.get("prev_task_id")
             current = q().get_task(previous, compact=True) if isinstance(previous, str) and previous else None
@@ -8263,11 +8260,33 @@ def create_app(
         if not re.fullmatch(r"[0-9a-f]{40}", floor):
             floor = ""
 
+        # #1328: prove strict forward movement outside the admission lock.
+        # The script tester fetched the conflicting base into this checkout.
+        # The gate rechecks the stored review and test against both SHAs.
+        review = lineage[1][0] if len(lineage) > 1 else None
+        approved = (review is not None and review.task_type == "review"
+                    and review.status == "completed" and review.verdict == "approve")
+        if not approved and inherited("auto_rebase_of"):
+            return None  # Keep #854's stop for unreviewed repeats.
+        previous_base = reviewed_base_sha(lineage[1][1]) if approved else None
+        advanced_from = ""
+        if previous_base and floor and previous_base != floor:
+            try:
+                checkout = _any_worktree_path()
+                if checkout and _is_ancestor(checkout, previous_base, floor):
+                    advanced_from = previous_base
+            except (OSError, subprocess.SubprocessError):
+                logger.warning("auto rebase: cannot prove base advance for %s", test_task_id)
+
         rebase_id = f"rebase-pr{pr_number}-{source}"
         existing = q().get_task(rebase_id)
         if existing is not None:
             old = existing.context if isinstance(existing.context, dict) else {}
-            return rebase_id if old.get("auto_rebase_of") == test_task_id else None
+            if old.get("auto_rebase_of") == test_task_id:
+                return rebase_id
+            # Another test of the same head still owes the typed floor check.
+            if advanced_from and old.get("rebase_onto_sha") != floor:
+                rebase_id += f"-{floor}"
 
         context = {"prev_task_id": test_task_id, "auto_rebase_of": test_task_id,
                    "artifact_kind": "rebase",
@@ -8286,7 +8305,7 @@ def create_app(
         description = (
             f"Rebase PR #{pr_number} on branch {branch!r} onto origin/{base} "
             f"after script test {test_task_id} could not squash head {source}. "
-            "Resolve conflicts preserving both sides' intent, re-run targeted tests, "
+            "Resolve only the conflicts. Keep approved behaviour unchanged, re-run targeted tests, "
             "and force-push the same branch. Do not open a new PR."
         )
         try:
@@ -8294,6 +8313,7 @@ def create_app(
                 task_id=rebase_id, task_type="implement", description=description,
                 branch=branch, context=context, project=parent.project),
                 ingress="cascade.fix",
+                _conflict_rebase_base=advanced_from,
                 _successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE)
         except TaskAlreadyExistsError:
             existing = q().get_task(rebase_id)
@@ -8307,6 +8327,9 @@ def create_app(
             raise
         except LineageHumanGateError as exc:
             reason = exc.reason
+            if (reason == "conflict_rebase_floor_exhausted" and exc.admitted_task_id == rebase_id
+                    and q().get_task_context(rebase_id).get("auto_rebase_of") == test_task_id):
+                return rebase_id  # Concurrent replay of this same test.
             terminal = f"successor_refused: {reason}"
             logger.warning("auto rebase: enqueue refused for %s: %s", test_task_id, exc)
             # The outcome and the scoped notice must survive together. Let a

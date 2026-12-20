@@ -3403,6 +3403,7 @@ class TaskQueue:
 
     def _implement_admission_reads(self, conn, task: TaskRequest, context: dict, *,
                                    scope: str, verified_owner: bool, previous=None,
+                                   conflict_rebase_base: Optional[str] = None,
                                    work_intent=None, admitted_receipt=None, comment_records=None,
                                    pr_states=None, allow_pr_state_lookup: bool = False,
                                    current_pr_head: str = ""):
@@ -3453,6 +3454,7 @@ class TaskQueue:
             issue_number=context.get("issue", context.get("issue_number")),
             task_context=context, task_id=task.task_id,
             verified_owner=verified_owner, parsed=parsed, record=False,
+            conflict_rebase_base=conflict_rebase_base,
             comment_records=comment_records, verify_execute_start=_cea_store.consumed_by_execute_start,
             current_pr_head=current_pr_head)
         # Declared supersession needs the same RCA record and inherits that
@@ -3470,6 +3472,7 @@ class TaskQueue:
 
     def _admission_precheck(self, conn, task: TaskRequest, context: dict, *,
                             scope: str, verified_owner: bool,
+                            conflict_rebase_base: Optional[str] = None,
                             resolved_review_sha: str,
                             capacity_predecessor: str,
                             work_intent=None, admitted_receipt=None, comment_records=None,
@@ -3513,6 +3516,7 @@ class TaskQueue:
                 snapshot.grant, snapshot.survivor, snapshot.parsed, snapshot.inherit = (
                     self._implement_admission_reads(
                         conn, task, context, scope=scope, verified_owner=verified_owner,
+                        conflict_rebase_base=conflict_rebase_base,
                         previous=previous.parsed if previous is not None else None,
                         work_intent=work_intent, admitted_receipt=admitted_receipt,
                         comment_records=comment_records, pr_states=pr_states,
@@ -3583,6 +3587,7 @@ class TaskQueue:
 
     def enqueue_with_receipt(self, task: TaskRequest, receipt: dict, *,
                              context: Optional[dict] = None,
+                             _conflict_rebase_base: Optional[str] = None,
                              _capacity_predecessor: str = "",
                              _successor_provenance: object | None = None,
                              _work_intent: Optional[dict] = None) -> str:
@@ -3612,6 +3617,10 @@ class TaskQueue:
         :class:`AdmissionRefused` without writing a task row.
         """
         context = dict(self._enqueue_context(task) if context is None else context)
+        # #1328: only the server's conflict cascade can attest a base advance.
+        # Never infer it from a caller's rebase context or a copied retry.
+        if _successor_provenance is not _CEA_SYSTEM_SUCCESSOR_PROVENANCE:
+            _conflict_rebase_base = None
         # #1253: admission_head_sha is strictly server-stamped from the live head.
         context.pop("admission_head_sha", None)
         from agent_crew.union_tests import validate as validate_constituents
@@ -3716,6 +3725,7 @@ class TaskQueue:
             for attempt in range(_ADMISSION_SNAPSHOT_ATTEMPTS):
                 snapshot = self._admission_precheck(
                     conn, task, context, scope=scope or "", verified_owner=verified_owner,
+                    conflict_rebase_base=_conflict_rebase_base,
                     resolved_review_sha=resolved_review_sha,
                     capacity_predecessor=_capacity_predecessor, previous=snapshot,
                     work_intent=_work_intent, admitted_receipt=receipt,
@@ -3752,6 +3762,7 @@ class TaskQueue:
                 else:
                     grant, survivor, _, inherit = self._implement_admission_reads(
                         conn, task, context, scope=scope or "",
+                        conflict_rebase_base=_conflict_rebase_base,
                         verified_owner=verified_owner,
                         previous=snapshot.parsed if snapshot is not None else None,
                         work_intent=_work_intent, admitted_receipt=receipt,
@@ -5193,6 +5204,7 @@ class TaskQueue:
 
     def enqueue(self, task: TaskRequest, *, ingress: Optional[str] = None,
                 provenance: Optional["_CeaProvenance"] = None,
+                _conflict_rebase_base: Optional[str] = None,
                 _successor_provenance: object | None = None,
                 _work_intent: Optional[dict] = None) -> str:
         """Admit a task and write its row — the one path every §7 adapter takes.
@@ -5331,6 +5343,7 @@ class TaskQueue:
                 capacity_predecessor = str(context.get("original_task_id") or "")
             admitted_id = self.enqueue_with_receipt(
                 task, auth.receipt, context=context,
+                _conflict_rebase_base=_conflict_rebase_base if ingress == "cascade.fix" else None,
                 _capacity_predecessor=capacity_predecessor,
                 _successor_provenance=_successor_provenance,
                 _work_intent=_work_intent)
