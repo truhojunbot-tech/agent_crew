@@ -251,8 +251,8 @@ def capture_task_outcome_record(storage: SQLiteMemoryStorage, db_path: str,
         if pr_number:
             try:
                 merged = db.execute(
-                    "SELECT state FROM external_op WHERE op_key=?",
-                    (f"merge:pr:{pr_number}",),
+                    "SELECT state FROM external_op WHERE state='done' AND (op_key=? OR op_key GLOB ?)",
+                    (f"merge:pr:{pr_number}", f"merge:pr:{pr_number}:pass:[0-9]*"),
                 ).fetchone()
                 if merged and merged["state"] == "done":
                     merge_state = "merged"

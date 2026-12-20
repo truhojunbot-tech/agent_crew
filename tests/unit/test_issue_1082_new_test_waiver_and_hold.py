@@ -210,19 +210,21 @@ def test_server_unlabelled_pr_merges(tmp_path, monkeypatch):     # g
     assert not [n for n in notices if n[1] == "merge_left_to_coordinator"]
 
 
-@pytest.mark.parametrize(("labels", "held"), [
-    ({"crew:hold"}, True), (None, True), (set(), False)])
-def test_cli_merge_hold(monkeypatch, capsys, labels, held):
-    monkeypatch.setattr(github, "pr_label_names", lambda *a, **k: labels)
-    assert cli_module._merge_held(1082, "owner/repo") is held
-    out = capsys.readouterr().out
-    assert ("merge left to coordinator" in out) is held
+@pytest.mark.parametrize("labels", [{"crew:hold"}, None, set()])
+def test_cli_reports_server_hold_without_another_merge(tmp_path, monkeypatch, labels):
+    queue, merged, notices = _server(tmp_path, monkeypatch, labels)
+    binding = queue.get_test_pass("test-1082")
+    result = cli_module._request_test_merge(0, "", binding, queue, "impl-1082")
+    assert result["state"] == ("done" if labels == set() else "skipped")
+    assert ("coordinator_hold" in result["detail"]) == (labels != set())
 
 
-def test_cli_auto_merge_checks_hold_before_gh_merge():
+def test_cli_delegates_publication_and_merge():
     source = open(cli_module.__file__).read()
     body = source[source.index("def _auto_merge_pr("):]
-    assert body.index("_merge_held(pr_number, resolved_repo)") < body.index("github.merge_pr(")
+    assert "_request_test_merge(" in body
+    assert "github.merge_pr(" not in body
+    assert "github.publish_independent_review_status(" not in body
 
 
 # --- per-node base pass evidence (review of PR #1114) ------------------------

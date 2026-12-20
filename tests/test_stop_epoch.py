@@ -430,13 +430,13 @@ class TestExternalOpReceipt(Base):
         self.assertEqual(r["state"], "done", "done receipt → 호출측이 merge 재실행 안 함")
         self.assertIsNotNone(q.external_op_get("merge:pr:42")["done_at"])
 
-    def test_failed_attempt_increments(self):
+    def test_failed_attempt_is_terminal(self):
         q = TaskQueue(self.db)
         q.external_op_reserve("merge:pr:7", pr_number=7)
         q.external_op_mark("merge:pr:7", "failed", last_error="gh 실패", inc_attempt=True)
         q.external_op_mark("merge:pr:7", "failed", last_error="gh 실패", inc_attempt=True)
         row = q.external_op_get("merge:pr:7")
-        self.assertEqual(row["attempt"], 2)
+        self.assertEqual(row["attempt"], 1)
         self.assertEqual(row["state"], "failed")
 
     def test_reserve_blocked_when_paused_atomic_admission(self):

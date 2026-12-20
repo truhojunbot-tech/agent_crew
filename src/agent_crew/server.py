@@ -98,7 +98,7 @@ from agent_crew.queue import (AdmissionRefused, CompletedReviewRejected, Duplica
                               LateResultRejected,
                               ParkedResultRejected,
                               StaleTestReviewError, TaskAlreadyExistsError,
-                              is_sqlite_locked_error, merge_receipt_stop,
+                              is_sqlite_locked_error, merge_receipt_stop, MergeClaim, MergeFailure,
                               retry_on_sqlite_lock,
                               PoolRoute, TaskQueue, WorkIntentTargetConflict, QUEUE_SCHEMA_VERSION,
                               _CEA_SYSTEM_SUCCESSOR_PROVENANCE,
@@ -8587,8 +8587,8 @@ def create_app(
             logger.warning(f"Failed to auto-retry task {task_id}: {e}")
             return False
 
-    def _reserve_merge_op(op_key: str, pr_number: int) -> dict:
-        resv = q().external_op_reserve(op_key, pr_number=pr_number)
+    def _reserve_merge_op(op_key: str, pr_number: int, claim: MergeClaim) -> dict:
+        resv = q().external_op_reserve(op_key, pr_number=pr_number, claim=claim, cap=_MAX_MERGE_ATTEMPTS)
         if resv.get("state") == "error":
             if resv.get("locked"):
                 raise sqlite3.OperationalError("database is locked during merge reservation")
@@ -8611,7 +8611,7 @@ def create_app(
 
     def _auto_merge_pr(pr_number: int, repo: str = "", repo_cwd: str = "",
                        review_task_id: str = "", test_task_id: str = "", *,
-                       owner: str = "", merge: Optional[dict] = None,
+                       owner: str = "", attempt_id: str = "", merge: Optional[dict] = None,
                        replay: bool = False, refused: str = "",
                        ci_op: Optional[dict] = None) -> bool:
         """Run one leased PASS continuation or a post-publication CI check.
@@ -8624,7 +8624,9 @@ def create_app(
         attempt = 1 if ci_op is not None else merge.get("attempt", 1)
         progress = {"stage": "reserve", "merge": merge, "owner": owner, "ci_op": ci_op,
                     "replay": replay, "outcome": "refused", "refusal": refused}
-        failure, retry, implement_id = None, False, ""
+        progress["claim"] = MergeClaim(test_task_id, merge.get("pass_id"), owner, attempt_id, ci_op)
+        progress["disposition"] = MergeFailure.TERMINAL
+        failure, implement_id = None, ""
         try:
             if not refused:
                 if attempt > _MAX_MERGE_ATTEMPTS:
@@ -8634,15 +8636,14 @@ def create_app(
                     return True  # defer committed the pending transition
                 failure = progress.get("failure")
                 if failure:
-                    implement_id = progress["implement_task_id"]
+                    implement_id = progress.get("implement_task_id", "")
         except Exception as exc:
             logger.exception("_auto_merge_pr: PR #%s crashed at %s", pr_number, progress["stage"])
             stage = progress["stage"]
             failure = {"stage": stage, "error": (
                 f"auto_merge_crashed stage={stage} {type(exc).__name__}: {exc}")[:500]}
-            receipt = progress.get("receipt") or {}
-            retry = (is_sqlite_locked_error(exc) and attempt < _MAX_MERGE_ATTEMPTS
-                     and receipt.get("attempt", 0) + 1 < _MAX_MERGE_ATTEMPTS)
+            if is_sqlite_locked_error(exc):
+                progress["disposition"] = MergeFailure.RETRYABLE
             implement_id = progress.get("implement_task_id") or merge.get("gate_task_id")
             if not implement_id:
                 try:
@@ -8651,26 +8652,22 @@ def create_app(
                     logger.exception("cannot resolve implement row for %s", review_task_id)
 
         mq = _LockRetryingQueue(q())
-        if ci_op is not None:
-            if not failure:
-                if progress.get("ci_terminal") and not progress.get("hold_notice"):
-                    _lineage_end_notice(test_task_id)
-                return False
-            # No PASS lease remains. A stale or duplicate CI worker cannot
-            # settle a different receipt, even for the same PR and head.
-            if not progress.get("receipt"):
-                return False
-            retry = False
+        if ci_op is not None and not failure and not progress["refusal"]:
+            if progress.get("ci_terminal") and not progress.get("hold_notice"):
+                _lineage_end_notice(test_task_id)
+            return False
 
         refusal = progress["refusal"]
-        if replay and progress["outcome"] == "refused" and not failure:
+        if (replay and progress["outcome"] == "refused" and not failure
+                and not progress.get("stale") and not progress.get("settled")):
             refusal = refusal or "merge_gate_refused"
+        if refusal and not failure and not merge.get("gate_task_id"):
+            failure = {"kind": "merge_replay_refused", "stage": progress["stage"], "error": refusal}
         try:
             retry, notice = mq.finish_test_merge(
                 test_task_id, owner, outcome=progress["outcome"], failure=failure,
-                cap=_MAX_MERGE_ATTEMPTS,
-                implement_id=implement_id, retry=retry, receipt=progress.get("receipt"),
-                refusal=refusal, ci_op=ci_op)
+                cap=_MAX_MERGE_ATTEMPTS, disposition=progress["disposition"],
+                implement_id=implement_id, claim=progress["claim"], refusal=refusal)
         except Exception:
             logger.exception("merge settlement failed for %s; retaining claim", test_task_id)
             return True
@@ -8678,8 +8675,8 @@ def create_app(
             coordinator_notice_once(mq, *notice, coordinator_notify_fn)
         # A terminal failure already has a durable notice. Suppress a
         # second lineage_end wake-up for the same result.
-        return retry or bool((notice or progress.get("ci_pending") or progress.get("stale"))
-                             and not replay)
+        return retry or bool((notice or failure or progress.get("ci_pending") or progress.get("stale")
+                              or progress.get("hold_notice") or merge.get("gate_task_id")) and not replay)
 
     def _auto_merge_pr_once(pr_number: int, repo: str, repo_cwd: str,
                             review_task_id: str, test_task_id: str,
@@ -8709,60 +8706,60 @@ def create_app(
         pass_id = merge["pass_id"]
 
         def current():
-            if ci_op is not None:
-                valid = mq.ci_wait_current(ci_op)
-            else:
-                valid = mq.external_op_get(op_key)["owner_pass_id"] == pass_id
+            valid = mq.merge_current(op_key, progress["claim"])
             if not valid:
                 progress["stale"] = True
             return valid
 
         def mark(state, **kwargs):
-            applied = mq.external_op_mark(op_key, state, pass_id=pass_id, ci_op=ci_op, **kwargs)
+            applied = mq.external_op_mark(op_key, state, claim=progress["claim"], **kwargs)
             progress["ci_terminal"] = applied and state != "reserved"
             if not applied:
                 progress["stale"] = True
             return applied
 
-        def defer(*, stopped=False):
-            if not progress["owner"] or not test_task_id:
-                return False
-            progress["stage"] = "defer_test_merge"
-            target = dict(merge)
-            if stopped:
-                # A genuine STOP is not a failed attempt. Use the pinned
-                # PASS head; STOP forbids even a remote head lookup here.
+        def fail(reason, kind="merge_refused", disposition=MergeFailure.TERMINAL):
+            progress["failure"] = {"stage": progress["stage"], "kind": kind, "error": reason}
+            progress["disposition"] = disposition
+
+        resv = retry_on_sqlite_lock(_reserve_merge_op, op_key, int(pr_number), progress["claim"])
+        if not resv.get("admitted"):
+            if resv.get("state") == "stale":
+                progress["stale"] = True
+                return
+            if resv.get("state") == "stop_blocked":
+                if ci_op is not None:
+                    return
+                progress["stage"] = "defer_test_merge"
+                target = dict(merge)
                 if target.get("attempt", 1) > 1:
                     target["attempt"] -= 1
                 else:
                     target.pop("attempt", None)
-            if not mq.defer_test_merge(test_task_id, target, owner=progress["owner"]):
-                raise _MergeBookkeepingError("owed merge outbox not updated")
-            return True
-
-        resv = retry_on_sqlite_lock(_reserve_merge_op, op_key, int(pr_number))
-        if not resv.get("admitted"):
-            if resv.get("state") == "stop_blocked":
-                return defer(stopped=True)
+                if not mq.defer_test_merge(test_task_id, target, owner=progress["owner"],
+                                           attempt_id=progress["claim"].attempt_id):
+                    raise _MergeBookkeepingError("owed merge outbox not updated")
+                return True
             raise _MergeBookkeepingError("merge reservation unavailable")
-        if ci_op is None:
-            resv, notice = mq.claim_merge_pass(op_key, pass_id, progress["owner"])
-            if notice:
-                coordinator_notice_once(mq, *notice, coordinator_notify_fn)
-            if resv["owner_pass_id"] != pass_id:
-                progress["stale"] = True
-                return
-            if resv.get("ci_state") == "settled":
-                # Terminal mark committed before the previous lease died.
-                progress["outcome"] = "merged" if resv["state"] == "done" else "published"
-                return
-            if resv.get("ci_state") == "pending":
-                # Publication already succeeded. Recover that exact wait;
-                # the outbox lease still needs settlement by the caller.
-                ci_op = {"pass_id": pass_id, "test_task_id": test_task_id,
-                         "last_error": resv["ci_detail"], "attempt": resv["attempt"]}
-        if ci_op is not None and not current():
+        if resv.get("notice"):
+            coordinator_notice_once(mq, *resv["notice"], coordinator_notify_fn)
+        if (resv["owner_pass_id"] or 0) > pass_id:
+            progress["stale"] = True
             return
+        if resv["state"] in ("failed", "skipped") or resv.get("ci_state") == "settled":
+            progress["settled"] = True
+            if resv["owner_pass_id"] != pass_id:
+                progress["refusal"] = merge_receipt_stop(resv, merge["head_sha"], _MAX_MERGE_ATTEMPTS)
+            return
+        if ci_op is not None:
+            ci_op = {**ci_op, "last_error": resv["last_error"]}
+            progress["claim"] = MergeClaim.scan(ci_op)
+        elif resv.get("ci_state") == "pending":
+            # A recovered wait needs BOTH the new lease and the original wait token.
+            ci_op = {**resv, "pass_id": pass_id, "test_task_id": test_task_id,
+                     "last_error": resv["ci_detail"]}
+            progress["claim"] = MergeClaim(test_task_id, pass_id, progress["owner"],
+                                           progress["claim"].attempt_id, ci_op)
         _batch_task = mq.get_task(test_task_id) if test_task_id else None
         _is_batch = _batch_task is not None and "auto_batch_attempt" in _batch_task.context
 
@@ -8774,7 +8771,7 @@ def create_app(
 
         def reconcile_done():
             if not batch_covered():
-                mark("failed", last_error="batch_coverage_unproven")
+                fail("batch_coverage_unproven")
                 return
             progress["outcome"] = "merged"
 
@@ -8788,49 +8785,27 @@ def create_app(
         pinned = merge.get("head_sha")
         if progress["replay"] and pinned:
             if not head_sha:
-                raise _MergeBookkeepingError("pr_head_unknown")
+                return fail("pr_head_unknown", "merge_replay_refused", MergeFailure.RETRYABLE)
             if pinned != head_sha:
                 progress["refusal"] = "head_changed"
                 return
-
-        def protected(op):
-            stop = merge_receipt_stop(op, head_sha, _MAX_MERGE_ATTEMPTS)
-            if stop == "merged":
-                reconcile_done()
-            elif stop and progress["replay"]:
-                progress["refusal"] = stop
-            return bool(stop)
-
-        if protected(resv):
+        progress["stage"] = "merge_current"
+        if not current():
             return
-        if ci_op is not None:
-            progress["receipt"] = resv
-        elif head_sha:
-            # Only a current, admitted, unprotected receipt may be charged
-            # for a crash. Don't overwrite another head if reset itself fails.
-            if (resv["state"] == "reserved" or
-                    (resv.get("last_error") or "").startswith(f"head={head_sha} ")):
-                progress["receipt"] = resv
-            progress["stage"] = "external_op_reset_failed_head"
-            resv = mq.external_op_reset_failed_head(op_key, head_sha, pass_id=pass_id) or resv
-            if resv["owner_pass_id"] != pass_id:
-                progress["stale"] = True
-                return
-            if protected(resv):
-                progress.pop("receipt", None)
-                return
-            progress["receipt"] = resv
-
-        def fail(reason: str) -> None:
-            mark("failed", last_error=f"head={head_sha or 'unknown'} {reason}", inc_attempt=True)
 
         if not _merge_repo:
             fail("repo identity unresolved (no explicit repo, no "
                  "project worktree) — fail-closed, no merge attempted")
+            if not review_task_id and _batch_task:
+                # Standalone tests have no review successor. Retain #943's
+                # allowlisted lineage notice alongside the local error.
+                progress["failure"].update(
+                    kind="lineage_end", notice_detail=_lineage_end_task_detail(mq, _batch_task))
             logger.warning(f"_auto_merge_pr: repo identity 미확정 — merge 억제(PR #{pr_number}, "
                            f"mutation 0)")
             return
         # reconciliation: 맹목 재실행이 아니라 실제 상태를 먼저 확인.
+        progress["stage"] = "pr_state"
         st = pr_state(int(pr_number), repo=_merge_repo)
         if not current():
             return
@@ -8845,16 +8820,10 @@ def create_app(
             return
         if st == "closed":
             progress["refusal"] = "pr_closed"
-            if not progress["replay"]:
-                fail("PR closed(비가역) — 자동 merge 불가")
             return
         if st == "unknown":
-            fail(f"kind={FailureKind.TRANSIENT.value} pr_state_unknown")
-            if (resv["attempt"] + 1 >= _MAX_MERGE_ATTEMPTS or
-                    merge.get("attempt", 1) >= _MAX_MERGE_ATTEMPTS):
-                progress["refusal"] = "merge_attempt_cap"
-                return
-            return defer()
+            return fail(f"kind={FailureKind.TRANSIENT.value} pr_state_unknown",
+                        "merge_replay_refused", MergeFailure.RETRYABLE)
         from agent_crew.conformance_gate import (ConformancePersistenceFailure,
                                                  _conformance_gate_allows_merge,
                                                  pass_refusal, test_pass_for_head)
@@ -8889,6 +8858,7 @@ def create_app(
         if not decision:
             gate_record = mq.get_task_context(implement_task.task_id).get("conformance_gate", {})
             reason = gate_record.get("error") or f"conformance gate BLOCK on PR #{pr_number}"
+            progress["refusal"] = "merge_gate_refused"
             fail(reason)
             logger.warning("_auto_merge_pr: %s", reason)
             return
@@ -8908,8 +8878,6 @@ def create_app(
             progress["failure"] = {"kind": "merge_review_refused",
                                    "stage": progress["stage"], "error": reason,
                                    "review_task_id": review_task_id}
-            if not progress.get("receipt"):
-                fail(reason)
             logger.warning("_auto_merge_pr: PR #%s review status refused: %s", pr_number, reason)
             return
 
@@ -8958,7 +8926,7 @@ def create_app(
                         return
                     from agent_crew.github import defer_receipt_publication
                     invalidation = defer_receipt_publication(
-                        _merge_repo, int(pr_number), {"head_sha": pinned, "base_sha": tested_base})
+                        _merge_repo, int(pr_number), {"head_sha": pinned, "base_sha": tested_base}, current)
                     mq.patch_context(implement_task.task_id, {"receipt_status_invalidation": invalidation})
                     return refuse_pass({"reason": "base_changed", "tested_base_sha": tested_base,
                                         "current_base_sha": base_sha}, "merge_test_pass_missing")
@@ -8977,7 +8945,7 @@ def create_app(
                 if not current():
                     return
                 from agent_crew.github import defer_receipt_publication
-                invalidation = defer_receipt_publication(_merge_repo, int(pr_number), expected)
+                invalidation = defer_receipt_publication(_merge_repo, int(pr_number), expected, current)
                 retry_on_sqlite_lock(q().patch_context, implement_task.task_id,
                                      {"receipt_status_invalidation": invalidation})
             refuse_pass({**refusal, "reason": reason}, "merge_test_pass_missing")
@@ -8991,7 +8959,7 @@ def create_app(
                 if not current():
                     return
                 from agent_crew.github import defer_receipt_publication
-                defer_receipt_publication(_merge_repo, int(pr_number), expected)
+                defer_receipt_publication(_merge_repo, int(pr_number), expected, current)
                 refuse_pass(boundary)
                 return
         if not current():
@@ -8999,9 +8967,11 @@ def create_app(
         progress["stage"] = "publish_independent_review_status"
         if ci_op is None and not publish_independent_review_status(
                 _merge_repo, head, approved_review_id, reviewer_agent,
-                pr_number=int(pr_number), expected=expected, refusal=refusal):
+                pr_number=int(pr_number), expected=expected, refusal=refusal, authorized=current):
             if refusal.get("reason") in ("base_changed", "head_changed"):
                 return refuse_pass(refusal)
+            if progress.get("stale"):
+                return
             raise _MergeBookkeepingError(refusal.get("reason") or "review status publish failed")
         progress["stage"] = "independent_review_succeeded"
         if not independent_review_succeeded(int(pr_number), _merge_repo,
@@ -9021,7 +8991,10 @@ def create_app(
             return
         if ci_state in ("red", "error", "infra_unavailable"):
             reason = f"CI {ci_state}: {ci_detail}"
-            fail(reason)
+            # CI diagnoses the tested PASS. Do not park a shared implementation
+            # and obscure another PASS's independent disposition.
+            progress["implement_task_id"] = test_task_id
+            fail(reason, "merge_ci_refused")
             logger.warning("_auto_merge_pr: PR #%s %s — merge refused", pr_number, reason)
             return
         if ci_state == "pending":
@@ -9065,8 +9038,8 @@ def create_app(
             return
         progress["stage"] = "merge_pr"
         ok = merge_pr(int(pr_number), merge_method="merge" if _is_batch else "squash", repo=_merge_repo,
-                      **({"expected": expected, "refusal": refusal}
-                         if expected is not None else {}))
+                      authorized=current, **({"expected": expected, "refusal": refusal}
+                                             if expected is not None else {}))
         if ok:
             if not batch_covered():
                 fail("batch_merged_artifact_unproven")
@@ -9079,6 +9052,8 @@ def create_app(
         else:
             if refusal.get("reason") in ("base_changed", "head_changed"):
                 return refuse_pass(refusal)
+            if progress.get("stale"):
+                return
             fail(refusal.get("reason") or "gh pr merge 실패")
             logger.warning(f"_auto_merge_pr: gh pr merge #{pr_number} 실패 — failed 기록(재시도 가능)")
 
@@ -9914,6 +9889,28 @@ def create_app(
             logger.exception(f"POST /tasks/{task_id}/start failed")
             raise HTTPException(status_code=500, detail=str(exc))
 
+    @app.post("/tasks/{task_id}/merge")
+    def request_test_merge(task_id: str, body: dict,
+                           x_agent_crew_project: Optional[str] = Header(default=None)):
+        """CLI joins the server continuation. No caller-supplied merge evidence."""
+        _require_project_identity(x_agent_crew_project)
+        mq = _LockRetryingQueue(q())
+        binding = mq.get_test_pass(task_id)
+        if not binding or any(binding[k] != body.get(k) for k in ("pass_id", "pr_number")):
+            raise HTTPException(status_code=409, detail="PASS_BINDING_UNKNOWN")
+        review = binding["review_task_id"]
+        impl = _merge_implement_id(review)
+        owner = f"merge-{uuid.uuid4().hex}"
+        result = mq.request_test_merge(binding, impl, owner=owner)
+        if result["state"] == "claimed":
+            continuation = _auto_merge_pr(
+                binding["pr_number"], repo=binding["repo"], repo_cwd=_any_worktree_path(),
+                review_task_id=review, test_task_id=task_id, merge=binding,
+                owner=owner, attempt_id=owner)
+            _lineage_end_notice(task_id, continuation=continuation)
+            result = mq.request_test_merge(binding, impl)
+        return result
+
     @app.post("/tasks/{task_id}/result", status_code=200)
     def submit_worker_result(task_id: str, result: TaskResult,
                              x_agent_crew_project: Optional[str] = Header(default=None)):
@@ -10590,7 +10587,7 @@ def create_app(
                     _lineage_continues_without_task = _auto_merge_pr(
                         int(merge["pr_number"]), repo=merge["repo"], repo_cwd=_any_worktree_path(),
                         review_task_id=merge["review_task_id"], test_task_id=task_id,
-                        owner=merge_owner, merge=merge)
+                        owner=merge_owner, attempt_id=_ob["attempt_id"], merge=merge)
             _lineage_end_notice(task_id, continuation=_lineage_continues_without_task)
             # Task done → that role is now idle → push the next pending task of the same role.
             role = _TYPE_TO_ROLE.get(task_type)
@@ -10652,11 +10649,12 @@ def create_app(
                     if not _auto_merge_pr(
                             int(owed["pr_number"]), repo=owed.get("repo") or ctx.get("repo") or "",
                             repo_cwd=_any_worktree_path(), review_task_id=owed.get("review_task_id") or "",
-                            test_task_id=parent, owner=owner, merge=owed, replay=True, refused=refused):
+                            test_task_id=parent, owner=owner, attempt_id=claim["attempt_id"],
+                            merge=owed, replay=True, refused=refused):
                         done.append(parent)
                         op = mq.external_op_get(f"merge:pr:{owed['pr_number']}")
                         if (op and op["state"] == "done"
-                                and op["owner_pass_id"] == owed.get("pass_id")):
+                                and op["owner_pass_id"] == owed.get("pass_id") and not owed.get("gate_task_id")):
                             _lineage_end_notice(parent)
                     continue
                 created = float(claim["created_at"])

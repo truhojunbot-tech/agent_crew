@@ -16,6 +16,7 @@ import time
 import uuid
 from dataclasses import dataclass, field as dataclass_field, replace
 from datetime import datetime, timezone
+from enum import Enum
 from typing import Callable, List, Mapping, Optional, Sequence, TypeVar
 
 from agent_crew.anomaly import _extract_repo_from_url, auto_detect_expected_repos
@@ -126,6 +127,41 @@ class _TimedConnection(sqlite3.Connection):
     def close(self):
         self._finish_write_lock()
         return super().close()
+
+
+class MergeFailure(Enum):
+    RETRYABLE = "retryable"
+    TERMINAL = "terminal"
+
+
+@dataclass(frozen=True)
+class MergeClaim:
+    """A leased continuation, or the exact wait observed by an applied CI scan."""
+    task_id: str
+    pass_id: Optional[int]  # absent only for pre-upgrade refusals
+    owner: str = ""
+    attempt_id: str = ""
+    wait: Optional[dict] = None
+
+    @classmethod
+    def scan(cls, wait):
+        return cls(wait["test_task_id"], wait["pass_id"], wait=wait)
+
+
+# A fresh PASS can create a *new* operation after failure (#631). No event
+# updates a terminal operation, including a claim by a later lease.
+MERGE_TRANSITIONS = {
+    None: {"reserve": "reserved"},
+    "reserved": {"claim": "reserved", "retry": "reserved", "wait": "reserved",
+                 "done": "done", "failed": "failed", "skipped": "skipped"},
+    "failed": {}, "done": {}, "skipped": {},
+}
+CI_TRANSITIONS = {
+    None: {"wait": "pending", "supersede": "superseded"},
+    "pending": {"wait": "pending", "retry": "pending", "supersede": "superseded",
+                "done": "settled", "failed": "settled", "skipped": "settled"},
+    "settled": {}, "superseded": {},
+}
 
 
 def merge_receipt_stop(op, head_sha: str, cap: int) -> str:
@@ -8212,7 +8248,7 @@ class TaskQueue:
         finally:
             conn.close()
 
-    def defer_test_merge(self, task_id: str, merge: dict, *, owner: str = "") -> bool:
+    def defer_test_merge(self, task_id: str, merge: dict, *, owner: str = "", attempt_id: str = "") -> bool:
         """Atomically retain an owed merge and reopen its result for replay."""
         conn = self._connect()
         try:
@@ -8221,8 +8257,9 @@ class TaskQueue:
                 "UPDATE cascade_outbox SET state='pending', lease_owner=NULL, "
                 "attempt_id=NULL, lease_expires_at=NULL, updated_at=? "
                 "WHERE parent_task_id=? AND task_type='test' AND "
-                "((state='replaying' AND lease_owner=?) OR (state='applied' AND ?=''))",
-                (time.time(), task_id, owner, owner)).rowcount
+                "((state='replaying' AND lease_owner=? AND attempt_id=? AND lease_expires_at>?) "
+                "OR (state='applied' AND ?=''))",
+                (time.time(), task_id, owner, attempt_id, time.time(), owner)).rowcount
             if not updated:
                 conn.rollback()
                 return False
@@ -8251,73 +8288,129 @@ class TaskQueue:
         finally:
             conn.close()
 
-    def finish_test_merge(self, task_id: str, owner: str, *, outcome: str, cap: int,
-                          failure: Optional[dict] = None, retry: bool = False,
-                          implement_id: str = "", receipt: Optional[dict] = None,
-                          refusal: str = "", ci_op: Optional[dict] = None,
-                          cli_pass_id: Optional[int] = None,
-                          ) -> tuple[bool, Optional[tuple[str, str, str]]]:
-        """Commit a PASS disposition, gate and durable notice together (#1277).
+    def request_test_merge(self, binding, implement_id, *, owner=""):
+        """Return this PASS's result, leasing only a previously unarmed PASS.
 
-        A CI refusal consumes the exact pending receipt instead of the already
-        settled outbox lease. A failed transaction leaves either claim retryable.
+        A normal HTTP submission already owns a lease when the CLI sees PASS.
+        Neither a pending replay nor a published wait may be claimed here.
         """
+        task_id, pid = binding["test_task_id"], binding["pass_id"]
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE" if owner else "BEGIN")
+            if self._test_pass_on(conn, task_id) != binding:
+                return {"state": "refused", "detail": "PASS_BINDING_UNKNOWN"}
+            gate = self._pass_gate_on(conn, task_id, implement_id, pid)
+            if gate and not gate.get("resolved"):
+                return {"state": "pending" if gate.get("replay_owed") else "failed",
+                        "detail": gate["error"]}
+            op = self._op_on(conn, f"merge:pr:{binding['pr_number']}")
+            if op and op["owner_pass_id"] == pid:
+                return {"state": op["state"], "detail": op["last_error"] or ""}
+            if op and (op["owner_pass_id"] or 0) > pid:
+                prior = conn.execute("SELECT state,last_error FROM external_op WHERE owner_pass_id=?",
+                                     (pid,)).fetchone()
+                if prior:
+                    return {"state": prior["state"], "detail": prior["last_error"] or ""}
+            row = conn.execute(
+                "SELECT x.state,t.status FROM cascade_outbox x JOIN tasks t ON t.task_id=x.parent_task_id "
+                "WHERE x.parent_task_id=? AND x.task_type='test'", (task_id,)).fetchone()
+            if not row or row["status"] != "completed":
+                return {"state": "refused", "detail": "PASS unavailable"}
+            if row["state"] != "applied":
+                return {"state": row["state"], "detail": "server owns merge"}
+            if op and op["state"] == "done" and (op["owner_pass_id"] or 0) < pid:
+                return {"state": "done", "detail": "PR already merged"}
+            wait = conn.execute("SELECT state,last_error FROM test_pass_ci WHERE pass_id=?",
+                                (pid,)).fetchone()
+            if wait:
+                return {"state": wait["state"], "detail": wait["last_error"]}
+            if not owner:
+                return {"state": "unclaimed", "detail": "merge requires a running server"}
+            now = time.time()
+            conn.execute("UPDATE cascade_outbox SET state='replaying',lease_owner=?,attempt_id=?,"
+                         "lease_expires_at=?,updated_at=? WHERE parent_task_id=? AND state='applied'",
+                         (owner, owner, now + self.CASCADE_LEASE_TTL, now, task_id))
+            self._arm_test_merge(conn, binding, attempt=1)
+            conn.commit()
+            return {"state": "claimed"}
+        finally:
+            conn.close()
+
+    def finish_test_merge(self, task_id: str, owner: str, *, outcome: str, cap: int,
+                          failure: Optional[dict] = None, implement_id: str = "",
+                          disposition: MergeFailure = MergeFailure.TERMINAL,
+                          refusal: str = "", claim: MergeClaim,
+                          ) -> tuple[bool, Optional[tuple[str, str, str]]]:
+        """Commit disposition, gate, notice and lease release together (#1277)."""
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
-            leased = ci_op is None and cli_pass_id is None
+            leased = bool(owner)
+            if claim.task_id != task_id or owner != claim.owner:
+                raise ValueError("mismatched merge claim")
             if leased:
+                if not self._lease_on(conn, claim):
+                    raise RuntimeError("test merge lease lost")
                 row = conn.execute("SELECT json_extract(context, '$.suppressed_merge') "
                                    "FROM tasks WHERE task_id=?", (task_id,)).fetchone()
                 merge = json.loads(row[0])
             else:
-                if owner or retry or not failure:
-                    raise ValueError("invalid PASS refusal")
                 merge = self._test_pass_on(conn, task_id)
-                expected = ci_op["pass_id"] if ci_op is not None else cli_pass_id
-                if not merge or merge["pass_id"] != expected:
-                    return False, None
-                if ci_op is not None and not self._ci_wait_current_on(conn, ci_op):
-                    return False, None
-                if cli_pass_id is not None and self._pass_gate_on(conn, task_id, implement_id, expected):
-                    return False, None
+            if not merge or merge.get("pass_id") != claim.pass_id:
+                return False, None
             pr, head = merge["pr_number"], merge.get("head_sha") or ""
             pass_id = merge.get("pass_id")
             key = f"merge:pr:{pr}"
-            current = conn.execute("SELECT * FROM external_op WHERE op_key=?", (key,)).fetchone()
-            incumbent = current["owner_pass_id"] if current else None
+            current = self._op_on(conn, key)
+            incumbent = current and current["owner_pass_id"]
             stale = pass_id and incumbent and pass_id < incumbent
-            # An outbox replay may be recovering an already-published wait.
-            # Close it with the refusal even when admission failed before a
-            # new receipt was returned (cancelled parent, changed head, etc.).
-            if pass_id and incumbent == pass_id and (failure or refusal):
-                waiting = conn.execute(
-                    "UPDATE test_pass_ci SET state='settled' WHERE pass_id=? AND state='pending'",
-                    (pass_id,)).rowcount
-                if waiting:
-                    retry = False
-                    receipt = current
-                if receipt:
-                    error = failure["error"] if failure else refusal
-                    conn.execute(
-                        "UPDATE external_op SET state='failed', attempt=attempt+1, last_error=? "
-                        "WHERE op_key=? AND owner_pass_id=? AND state=? AND attempt=? AND last_error IS ?",
-                        (f"head={head or 'unknown'} {error}", key, pass_id,
-                         receipt["state"], receipt["attempt"], receipt["last_error"]))
+            retry = (disposition is MergeFailure.RETRYABLE and not stale
+                     and (not leased or merge.get("attempt", 1) < cap)
+                     and (not current or current["attempt"] + 1 < cap)
+                     and (not current or current["state"] == "reserved")
+                     and not merge_receipt_stop(current, head, cap))
+            if stale:
+                result = self._merge_transition(conn, key, "supersede", claim=claim)
+                notice = result and result[1]
+            elif failure or refusal:
+                if pass_id and incumbent == pass_id:
+                    if current["state"] != "reserved":
+                        # Recovery observes a committed outcome. Never convert a
+                        # successful operation into a failure on a later fault.
+                        retry, failure, refusal = False, None, ""
+                    else:
+                        if leased and not claim.wait:
+                            # A replay can be refused before admission (e.g.
+                            # cancellation). It still owns the original wait.
+                            wait = conn.execute("SELECT last_error FROM test_pass_ci "
+                                                "WHERE pass_id=? AND state='pending'", (pass_id,)).fetchone()
+                            if wait:
+                                claim = replace(claim, wait={**current, "last_error": wait[0],
+                                                              "test_task_id": task_id, "pass_id": pass_id})
+                        error = failure["error"] if failure else refusal
+                        result = self._merge_transition(
+                            conn, key, "retry" if retry else "failed", claim=claim,
+                            detail=f"head={head or 'unknown'} {error}", charge=True)
+                        if not result:
+                            return False, None
+                elif not leased:
+                    return False, None
+                if retry and failure and (claim.wait or failure.get("kind") == "merge_replay_refused"):
+                    # Transient PR reads have no human action until exhausted.
+                    failure = None
+                elif not retry and failure and disposition is MergeFailure.RETRYABLE:
+                    refusal = "merge_attempt_cap"
             if leased:
-                if stale or (retry and merge_receipt_stop(current, head, cap)):
-                    retry = False
                 changed = conn.execute(
                     "UPDATE cascade_outbox SET state=?, lease_owner=NULL, attempt_id=NULL, "
                     "lease_expires_at=NULL, updated_at=? WHERE parent_task_id=? "
-                    "AND state='replaying' AND lease_owner=?",
-                    ("pending" if retry else "applied", time.time(), task_id, owner)).rowcount
+                    "AND state='replaying' AND lease_owner=? AND attempt_id=?",
+                    ("pending" if retry else "applied", time.time(), task_id, owner,
+                     claim.attempt_id)).rowcount
                 if not changed:
                     raise RuntimeError("test merge lease lost")
             if stale:
-                successor = conn.execute("SELECT * FROM test_pass_binding WHERE pass_id=?",
-                                         (incumbent,)).fetchone()
-                notice = self._supersede_pass(conn, pass_id, successor)
                 if leased:
                     conn.execute("UPDATE tasks SET context=json_remove(context, '$.suppressed_merge') "
                                  "WHERE task_id=?", (task_id,))
@@ -8352,7 +8445,9 @@ class TaskQueue:
                             detail = (f"pr_number={pr} head={head or 'unknown'} stage={failure['stage']} "
                                       f"recorded=True replay_owed={retry} reason={failure['error']} "
                                       f"test_task_id={task_id} review_task_id={merge.get('review_task_id')}")
-                            notice = (target, kind, detail)
+                            if refusal:
+                                detail += f" reason_code={refusal}"
+                            notice = (target, kind, failure.get("notice_detail", detail))
                         merge["gate_task_id"] = target
                         original = gate.get("previous_summary") if ours else summary
                         parked = target != task_id and (status == "completed" or
@@ -8377,12 +8472,12 @@ class TaskQueue:
                 if event and not _task_state.transition(conn, target, event, (status,),
                                                         {"summary": summary}):
                     raise RuntimeError(f"merge gate transition refused: {event} for {target}")
-            if retry:
+            if retry and leased:
                 self.patch_context_in_txn(conn, task_id, {"suppressed_merge": merge})
             elif leased:
                 conn.execute("UPDATE tasks SET context=json_remove(context, '$.suppressed_merge') "
                              "WHERE task_id=?", (task_id,))
-            if refusal and not notice:
+            if refusal and not notice and not merge.get("gate_task_id"):
                 notice = (task_id, "merge_replay_refused", f"pr_number={pr} reason_code={refusal}")
             if notice:
                 # Notice leases are per task/kind. A later PASS on this
@@ -8392,8 +8487,7 @@ class TaskQueue:
                         "('coordinator_notice_pending','coordinator_notice') "
                         "AND json_extract(fields, '$.kind')=? LIMIT 1", (target, notice[1])).fetchone():
                     notice = (task_id, notice[1], notice[2])
-                self._append_exec_event_on(conn, notice[0], "coordinator_notice_pending",
-                                           time.time(), kind=notice[1], detail=notice[2])
+                notice = self._merge_notice_on(conn, pass_id, notice)
             conn.commit()
             return retry, notice
         except Exception:
@@ -8404,42 +8498,170 @@ class TaskQueue:
 
     # ── #314 §5: external mutation receipt (merge idempotency) ────────────
 
-    def external_op_reserve(self, op_key: str, pr_number: Optional[int] = None) -> dict:
-        """외부 GitHub mutation 시작 전 **원자적 STOP admission + reservation**(§5/재리뷰).
+    @staticmethod
+    def _op_on(conn, key):
+        if key.startswith("merge:pr:") and ":pass:" not in key:
+            # The first receipt retains its v14 key. Later operations never
+            # overwrite a failed receipt, even when the head has changed.
+            row = conn.execute(
+                "SELECT * FROM external_op WHERE op_key=? OR op_key GLOB ? "
+                "ORDER BY owner_pass_id DESC LIMIT 1", (key, key + ":pass:[0-9]*")).fetchone()
+        else:
+            row = conn.execute("SELECT * FROM external_op WHERE op_key=?", (key,)).fetchone()
+        return dict(row) if row else None
 
-        같은 BEGIN IMMEDIATE 트랜잭션에서 runtime_stop을 확인해, unpaused일 때만 reservation과
-        admitted_epoch를 기록하고 COMMIT한다. STOP이 이 reservation보다 먼저 linearize되면(=이미
-        commit되어 있으면) 같은 write-lock 도메인에서 반드시 보여 admitted=False로 차단된다 → merge/
-        comment 같은 remote mutation이 시작되지 않는다. reservation이 먼저 linearize됐다면 그 atomic
-        remote operation만 완료가 허용된다(reviewer 규칙 그대로).
+    @staticmethod
+    def _lease_on(conn, claim):
+        return conn.execute(
+            "SELECT 1 FROM cascade_outbox WHERE parent_task_id=? AND task_type='test' "
+            "AND state='replaying' AND lease_owner=? AND attempt_id=? AND lease_expires_at>?",
+            (claim.task_id, claim.owner, claim.attempt_id, time.time())).fetchone() is not None
 
-        반환:
-          - paused/판정불가 → {"admitted": False, "state": "stop_blocked"|"error"} (mutation 금지)
-          - unpaused → 기존/신규 행 dict + {"admitted": True, "reserved": 신규여부}. 호출측은
-            state('reserved'/'done'/'failed')로 reconciliation."""
+    def _merge_transition(self, conn, key, event, *, claim=None, detail=None,
+                          charge=False, pr_number=None, epoch=None, cap=3):
+        """Sole writer of merge receipts and CI waits. Caller holds BEGIN IMMEDIATE.
+
+        Validate the immutable binding, lease (including reclaim by the same
+        owner), PR owner and wait snapshot under the same lock as both writes.
+        Return the resulting receipt and any supersession notice, or None
+        for a lost comparison. Never hold a transaction across GitHub calls.
+        """
+        op = self._op_on(conn, key)
+        previous = op and op["owner_pass_id"]
+        state = op and op["state"]
+        notice = wait = None
+        pid = claim.pass_id if claim else None
+        if claim:
+            binding = self._test_pass_on(conn, claim.task_id)
+            if (not binding or binding["pass_id"] != pid
+                    or key != f"merge:pr:{binding['pr_number']}"):
+                return None
+            pr_number = binding["pr_number"]
+            wait = conn.execute("SELECT state,last_error FROM test_pass_ci WHERE pass_id=?",
+                                (pid,)).fetchone()
+            if claim.owner:
+                if not self._lease_on(conn, claim):
+                    return None
+            elif not claim.wait or not conn.execute(
+                    "SELECT 1 FROM cascade_outbox WHERE parent_task_id=? AND state='applied'",
+                    (claim.task_id,)).fetchone():
+                return None
+            if claim.wait is not None:
+                if (claim.wait.get("pass_id") != pid or claim.wait.get("test_task_id") != claim.task_id
+                        or previous != pid or state != "reserved" or not wait or wait["state"] != "pending"
+                        or wait["last_error"] != claim.wait["last_error"]
+                        or op["last_error"] != wait["last_error"]
+                        or op["attempt"] != claim.wait["attempt"]):
+                    return None
+            elif wait and event not in ("reserve", "supersede"):
+                return None
+        elif previous is not None:
+            return (op, None) if event == "reserve" else None
+
+        def update_ci(pass_id, action, old, error):
+            target = CI_TRANSITIONS[old][action]
+            if old is None:
+                conn.execute("INSERT INTO test_pass_ci(pass_id,state,last_error) VALUES (?,?,?)",
+                             (pass_id, target, error))
+            elif not conn.execute(
+                    "UPDATE test_pass_ci SET state=?,last_error=? WHERE pass_id=? AND state=?",
+                    (target, error, pass_id, old)).rowcount:
+                raise RuntimeError("CI wait changed during merge transition")
+
+        def supersede(loser, successor):
+            row = conn.execute("SELECT state FROM test_pass_ci WHERE pass_id=?", (loser,)).fetchone()
+            old = row and row["state"]
+            if "supersede" not in CI_TRANSITIONS[old]:
+                return None
+            reason = f"PASS_SUPERSEDED by test_task_id={successor['test_task_id']}"
+            update_ci(loser, "supersede", old, reason)
+            return self._supersession_notice(conn, loser, successor, reason)
+
+        if event == "supersede":
+            if not previous or previous <= pid:
+                return None
+            successor = conn.execute("SELECT * FROM test_pass_binding WHERE pass_id=?",
+                                     (previous,)).fetchone()
+            # A prior terminal PASS keeps its own disposition on replay.
+            if not conn.execute("SELECT 1 FROM external_op WHERE owner_pass_id=? "
+                                "AND state IN ('done','failed','skipped')", (pid,)).fetchone():
+                notice = supersede(pid, successor)
+            return op, notice
+
+        if event == "reserve" and claim and not claim.owner:
+            # Consume the observed scan token before leaving for GitHub.
+            # Another dispatcher holding that same snapshot cannot follow it.
+            event = "wait"
+            prefix = wait["last_error"].split(" checked=", 1)[0]
+            detail = f"{prefix} checked={time.time()}: checking CI"
+        elif event == "reserve":
+            if op and (not claim or (previous and previous >= pid) or state == "done"
+                       or merge_receipt_stop(op, binding["head_sha"], cap)):
+                if wait:
+                    op.update(ci_state=wait["state"], ci_detail=wait["last_error"])
+                return op, None
+            if wait:
+                return None
+            if state == "reserved":
+                if previous:
+                    notice = supersede(previous, binding)
+                event = "claim"
+            elif op:
+                key = f"{key}:pass:{pid}"
+                state = None
+        elif previous != pid or state != "reserved":
+            return None
+        if event == "check":
+            return op, None
+
+        target = MERGE_TRANSITIONS[state].get(event)
+        if target is None:
+            return None
+        if event == "reserve":
+            attempts = 0
+            if op and (op["last_error"] or "").startswith(f"head={binding['head_sha']} "):
+                attempts = op["attempt"]
+            conn.execute("INSERT INTO external_op "
+                         "(op_key,state,pr_number,attempt,admitted_epoch,reserved_at,owner_pass_id) "
+                         "VALUES (?,?,?,?,?,?,?)",
+                         (key, target, pr_number, attempts, epoch, time.time(), pid))
+        else:
+            key = op["op_key"]
+            if event == "retry" and wait:
+                # Preserve the publication deadline and throttle subsequent scans.
+                prefix = wait["last_error"].split(" checked=", 1)[0]
+                detail = f"{prefix} checked={time.time()}: {detail}"
+            changed = conn.execute(
+                "UPDATE external_op SET owner_pass_id=?,state=?,last_error=?,attempt=attempt+?,done_at=? "
+                "WHERE op_key=? AND state=? AND owner_pass_id IS ? AND attempt=? AND last_error IS ?",
+                (pid, target, detail, int(charge), time.time() if target == "done" else None,
+                 key, state, previous, op["attempt"], op["last_error"])).rowcount
+            if not changed:
+                raise RuntimeError("merge receipt changed during transition")
+            if claim and (event == "wait" or wait):
+                update_ci(pid, event, wait and wait["state"], detail or target)
+        return self._op_on(conn, key), notice
+
+    def external_op_reserve(self, op_key: str, pr_number: Optional[int] = None, *,
+                            claim: Optional[MergeClaim] = None, cap: int = 3) -> dict:
+        """STOP admission and the PASS reservation share one write lock (#314)."""
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
-            # 같은 txn: STOP이 먼저 commit됐으면 반드시 보인다. pause.json은 여기서
-            # 행으로 화해되고, 판단은 그 행만 본다(P6: 게이트-타임 2차 권위 없음).
             state = self._runtime_state_in_txn(conn)
             stop = self._read_stop_row(conn)
             if state != "ACTIVE":
-                conn.execute("ROLLBACK")
+                conn.rollback()
                 return {"admitted": False, "state": "stop_blocked", "reserved": False,
                         "reason": f"runtime STOP epoch={stop['epoch']}"}
-            cur = conn.execute(
-                "INSERT OR IGNORE INTO external_op "
-                "(op_key, state, pr_number, attempt, admitted_epoch, reserved_at) "
-                "VALUES (?, 'reserved', ?, 0, ?, ?)",
-                (op_key, pr_number, int(stop["epoch"]), time.time()))
-            newly = cur.rowcount == 1
-            row = conn.execute("SELECT * FROM external_op WHERE op_key=?", (op_key,)).fetchone()
-            conn.execute("COMMIT")
-            d = dict(row)
-            d["reserved"] = newly
-            d["admitted"] = True
-            return d
+            before = self._op_on(conn, op_key)
+            result = self._merge_transition(conn, op_key, "reserve", claim=claim,
+                                            pr_number=pr_number, epoch=int(stop["epoch"]), cap=cap)
+            if not result:
+                return {"admitted": False, "state": "stale", "reserved": False}
+            op, notice = result
+            conn.commit()
+            return {**op, "reserved": before is None, "admitted": True, "notice": notice}
         except Exception as exc:
             conn.rollback()
             logger.exception("external_op_reserve(%s) failed closed", op_key)
@@ -8448,17 +8670,9 @@ class TaskQueue:
         finally:
             conn.close()
 
-    def _supersede_pass(self, conn, pass_id, successor):
-        """One durable disposition even if the losing checks have not returned yet."""
+    def _supersession_notice(self, conn, pass_id, successor, reason):
         row = conn.execute("SELECT * FROM test_pass_binding WHERE pass_id=?", (pass_id,)).fetchone()
         task_id = row["test_task_id"]
-        reason = f"PASS_SUPERSEDED by test_task_id={successor['test_task_id']}"
-        changed = conn.execute(
-            "INSERT INTO test_pass_ci(pass_id,state,last_error) VALUES (?, 'superseded', ?) "
-            "ON CONFLICT(pass_id) DO UPDATE SET state='superseded' WHERE state='pending'",
-            (pass_id, reason)).rowcount
-        if not changed:
-            return None
         gate = {k: row[k] for k in ("pass_id", "test_task_id", "review_task_id",
                                     "pr_number", "head_sha", "tested_base_sha")}
         gate.update(stage="ci_wait", kind="merge_pass_superseded", reason="PASS_SUPERSEDED",
@@ -8468,101 +8682,52 @@ class TaskQueue:
                   f"review_task_id={row['review_task_id']} reason={reason}")
         kind = gate["kind"]
         self._append_exec_event_on(conn, task_id, kind, time.time(), **gate)
+        return self._merge_notice_on(conn, pass_id, (task_id, kind, detail))
+
+    def _merge_notice_on(self, conn, pass_id, notice):
+        if pass_id and conn.execute(
+                "SELECT 1 FROM task_exec_events WHERE event='coordinator_notice_pending' "
+                "AND json_extract(fields,'$.pass_id')=? LIMIT 1", (pass_id,)).fetchone():
+            return None
+        task_id, kind, detail = notice
         self._append_exec_event_on(conn, task_id, "coordinator_notice_pending",
-                                   time.time(), kind=kind, detail=detail)
-        return task_id, kind, detail
+                                   time.time(), kind=kind, detail=detail, pass_id=pass_id)
+        return notice
 
-    def claim_merge_pass(self, op_key: str, pass_id: int, owner: str) -> tuple[dict, Optional[tuple]]:
-        """Transfer the PR reservation and retire its old wait under one write lock.
-
-        PASS ids are ordered by the result commit, independently of the order
-        of GitHub responses. Only the live outbox lease can advance ownership.
-        """
+    def merge_current(self, op_key: str, claim: MergeClaim) -> bool:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
-            binding = conn.execute(
-                "SELECT b.* FROM test_pass_binding b JOIN cascade_outbox c "
-                "ON c.parent_task_id=b.test_task_id WHERE b.pass_id=? "
-                "AND c.state='replaying' AND c.lease_owner=?", (pass_id, owner)).fetchone()
-            if not binding or op_key != f"merge:pr:{binding['pr_number']}":
-                raise ValueError("invalid PASS or expired merge lease")
-            op = dict(conn.execute("SELECT * FROM external_op WHERE op_key=?", (op_key,)).fetchone())
-            previous = op["owner_pass_id"]
-            notice = None
-            if previous is None or previous < pass_id:
-                if previous and conn.execute(
-                        "SELECT 1 FROM test_pass_ci WHERE pass_id=? AND state='pending'",
-                        (previous,)).fetchone():
-                    notice = self._supersede_pass(conn, previous, binding)
-                conn.execute("UPDATE external_op SET owner_pass_id=? WHERE op_key=?", (pass_id, op_key))
-                op["owner_pass_id"] = pass_id
-            wait = conn.execute("SELECT state,last_error FROM test_pass_ci WHERE pass_id=?",
-                                (pass_id,)).fetchone()
-            if wait:
-                op["ci_state"], op["ci_detail"] = wait
-            conn.commit()
-            return op, notice
+            return self._merge_transition(conn, op_key, "check", claim=claim) is not None
         finally:
             conn.close()
 
-    @staticmethod
-    def _ci_wait_current_on(conn, op):
-        return conn.execute(
-            "SELECT 1 FROM test_pass_ci c JOIN test_pass_binding b USING(pass_id) "
-            "JOIN external_op o ON o.op_key='merge:pr:'||b.pr_number AND o.owner_pass_id=c.pass_id "
-            "WHERE c.pass_id=? AND c.state='pending' AND c.last_error=? AND b.test_task_id=? "
-            "AND o.state='reserved' AND o.last_error=c.last_error AND o.attempt=?",
-            (op["pass_id"], op["last_error"], op["test_task_id"], op["attempt"])).fetchone() is not None
-
     def external_op_mark(self, op_key: str, state: str, *, last_error: Optional[str] = None,
                          inc_attempt: bool = False, pass_id: Optional[int] = None,
-                         ci_op: Optional[dict] = None) -> bool:
-        """CAS the PR outcome and its wait together. A stale worker owns neither."""
+                         ci_op: Optional[dict] = None, claim: Optional[MergeClaim] = None) -> bool:
+        if state not in ("reserved", "failed", "done", "skipped"):
+            return False
+        if ci_op is not None:
+            if op_key != ci_op["op_key"] or claim is not None:
+                return False
+            claim = MergeClaim.scan(ci_op)
+            op_key = f"merge:pr:{ci_op['pr_number']}"
+        if pass_id is not None and (not claim or pass_id != claim.pass_id):
+            return False
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
-            if ci_op is not None:
-                pass_id = ci_op["pass_id"]
-                if not self._ci_wait_current_on(conn, ci_op):
-                    return False
-            elif pass_id is not None and conn.execute(
-                    "SELECT 1 FROM test_pass_ci WHERE pass_id=?", (pass_id,)).fetchone():
-                # Once registered, only a recheck of the exact wait may write.
-                return False
-            changed = conn.execute(
-                "UPDATE external_op SET state=?, last_error=?, attempt=attempt+?, done_at=? "
-                "WHERE op_key=? AND owner_pass_id IS ?",
-                (state, last_error, int(inc_attempt), time.time() if state == "done" else None,
-                 op_key, pass_id)).rowcount
-            if not changed:
-                return False
-            if pass_id is not None:
-                if state == "reserved":
-                    conn.execute(
-                        "INSERT INTO test_pass_ci(pass_id,state,last_error) VALUES (?, 'pending', ?) "
-                        "ON CONFLICT(pass_id) DO UPDATE SET last_error=excluded.last_error "
-                        "WHERE state='pending'", (pass_id, last_error))
-                else:
-                    conn.execute("UPDATE test_pass_ci SET state='settled' "
-                                 "WHERE pass_id=? AND state='pending'", (pass_id,))
+            result = self._merge_transition(conn, op_key, "wait" if state == "reserved" else state,
+                                            claim=claim, detail=last_error, charge=inc_attempt)
             conn.commit()
-            return True
+            return result is not None
         finally:
             conn.close()
 
     def external_op_get(self, op_key: str) -> Optional[dict]:
         conn = self._connect()
         try:
-            row = conn.execute("SELECT * FROM external_op WHERE op_key=?", (op_key,)).fetchone()
-            return dict(row) if row else None
-        finally:
-            conn.close()
-
-    def ci_wait_current(self, op: dict) -> bool:
-        conn = self._connect()
-        try:
-            return self._ci_wait_current_on(conn, op)
+            return self._op_on(conn, op_key)
         finally:
             conn.close()
 
@@ -8574,28 +8739,11 @@ class TaskQueue:
                 "SELECT b.pass_id,b.test_task_id,b.review_task_id,b.pr_number,b.repo,b.head_sha,"
                 "b.tested_base_sha,c.last_error,o.op_key,o.state,o.attempt "
                 "FROM test_pass_ci c JOIN test_pass_binding b USING(pass_id) "
-                "JOIN external_op o ON o.op_key='merge:pr:'||b.pr_number "
+                "JOIN external_op o ON o.owner_pass_id=c.pass_id "
                 "JOIN cascade_outbox x ON x.parent_task_id=b.test_task_id "
-                "WHERE c.state='pending' AND o.owner_pass_id=c.pass_id AND x.state='applied' "
+                "WHERE c.state='pending' AND x.state='applied' "
                 "AND o.state='reserved' AND o.last_error=c.last_error").fetchall()
             return [dict(row) for row in rows]
-        finally:
-            conn.close()
-
-    def external_op_reset_failed_head(self, op_key: str, head_sha: str, *,
-                                      pass_id: Optional[int] = None) -> Optional[dict]:
-        """Give a new PR head its own retry budget in the existing merge receipt."""
-        conn = self._connect()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT * FROM external_op WHERE op_key=?", (op_key,)).fetchone()
-            if (row and row["owner_pass_id"] == pass_id and row["state"] == "failed"
-                    and head_sha and not (row["last_error"] or "").startswith(f"head={head_sha} ")):
-                conn.execute("UPDATE external_op SET state='reserved', attempt=0, "
-                             "last_error=NULL WHERE op_key=?", (op_key,))
-                row = conn.execute("SELECT * FROM external_op WHERE op_key=?", (op_key,)).fetchone()
-            conn.commit()
-            return dict(row) if row else None
         finally:
             conn.close()
 

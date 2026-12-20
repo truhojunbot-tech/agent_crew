@@ -316,7 +316,10 @@ def test_http_generic_done_or_merged_without_receipt_cannot_close(setup, monkeyp
     monkeypatch.setattr("agent_crew.github.pr_state", lambda *a, **k: "merged")
     post_result(setup, monkeypatch, task, result)
     assert not any(c[:2] == ("pr", "close") for c in calls)
-    assert q.external_op_get(f"merge:pr:{task.pr_number}")["state"] == "failed"
+    # A generic done receipt remains immutable. Coverage failure is a PASS gate.
+    assert q.external_op_get(f"merge:pr:{task.pr_number}")["state"] == (
+        "done" if mode == "done" else "failed")
+    assert "unproven" in q.get_task_context(task.task_id)["merge_test_gate"]["error"]
 
 
 def test_http_pinned_merge_checks_actual_artifact_before_closure(setup, monkeypatch):

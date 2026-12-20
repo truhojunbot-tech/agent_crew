@@ -7,7 +7,7 @@ import math
 import os
 import re
 import subprocess
-from typing import Optional
+from typing import Callable, Optional
 from urllib.parse import quote
 
 from agent_crew.role_mapping import provider_family
@@ -810,7 +810,8 @@ def receipt_boundary(repo: str, pr_number: Optional[int], expected: Optional[dic
     return evidence
 
 
-def defer_receipt_publication(repo: str, pr_number: Optional[int], expected: dict) -> dict:
+def defer_receipt_publication(repo: str, pr_number: Optional[int], expected: dict,
+                              authorized: Optional[Callable[[], bool]] = None) -> dict:
     """Invalidate a prior success when receipt validation or freshness fails."""
     evidence = receipt_boundary(repo, pr_number, expected)
     evidence["reason"] = evidence["reason"] or "receipt_invalid"
@@ -818,6 +819,8 @@ def defer_receipt_publication(repo: str, pr_number: Optional[int], expected: dic
     repo = _repo_slug(repo)
     sha = expected.get("head_sha", "")
     if not repo or not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", sha):
+        return evidence
+    if authorized is not None and not authorized():
         return evidence
     # Invalidate a previously persisted success even when the identity lookup
     # fails. Failure to write pending remains a local refusal, never a PASS.
@@ -838,7 +841,7 @@ def merge_pr(
     merge_method: str = "squash",
     repo: Optional[str] = None,
     *, expected: Optional[dict] = None, refusal: Optional[dict] = None,
-    delete_branch: bool = False,
+    delete_branch: bool = False, authorized: Optional[Callable[[], bool]] = None,
 ) -> bool:
     """Merge a fresh receipt-bound head via gh CLI.
 
@@ -855,6 +858,8 @@ def merge_pr(
     if boundary is not None and boundary["reason"]:
         if refusal is not None:
             refusal.update(boundary)
+        return False
+    if authorized is not None and not authorized():
         return False
     try:
         result = subprocess.run(
@@ -1067,7 +1072,8 @@ def independent_review_for_head(queue, pr_number: int, repo: str,
 def publish_independent_review_status(repo: str, sha: str, review_task_id: str,
                                       reviewer_agent: str, *, pr_number: Optional[int] = None,
                                       expected: Optional[dict] = None,
-                                      refusal: Optional[dict] = None) -> bool:
+                                      refusal: Optional[dict] = None,
+                                      authorized: Optional[Callable[[], bool]] = None) -> bool:
     """Publish approval only while validated receipt identities are current.
 
     Destinations outside the receipt path (see ``receipt_destination``) keep
@@ -1078,13 +1084,15 @@ def publish_independent_review_status(repo: str, sha: str, review_task_id: str,
             not review_task_id or not reviewer_agent or not check_gh_installed()):
         return False
     boundary = _receipt_path_refusal(repo, pr_number, expected)
+    if authorized is not None and not authorized():
+        return False
     if boundary is not None:
         if expected and expected.get("head_sha") != sha:
             boundary["reason"] = "head_changed"
         if boundary["reason"]:
             if refusal is not None:
                 refusal.update(boundary)
-            defer_receipt_publication(repo, pr_number, expected or {"head_sha": sha})
+            defer_receipt_publication(repo, pr_number, expected or {"head_sha": sha}, authorized)
             return False
     description = f"{reviewer_agent} approved ({review_task_id})"[:140]
     try:

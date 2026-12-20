@@ -148,37 +148,24 @@ def test_direct_publisher_never_writes_receipt_mode_success(monkeypatch):
     assert not any("state=success" in call for call in calls)
 
 
-@pytest.mark.usefixtures("admit_crew_run")
-def test_cli_base_moves_after_validation(tmp_path, monkeypatch):
-    from agent_crew import cli
-    from tests.unit.test_issue_588_conformance_gate import _run_auto_merge
+@pytest.mark.parametrize("effect", ["publish", "merge"])
+def test_lost_authority_during_final_boundary_prevents_write(monkeypatch, effect):
     monkeypatch.delenv(st.RECEIPT_ROLLBACK_ENV, raising=False)
-    (tmp_path / "state.json").write_text("{}")
-    monkeypatch.setattr(cli, "_conformance_gate_allows_merge", lambda *a, **kw: True)
-    inputs = {"head_sha": "a" * 40, "base_sha": "b" * 40}
-    live = {"base": inputs["base_sha"]}
-    def validate(*a, **kw):
-        live["base"] = "c" * 40
-        return True
-    monkeypatch.setattr(cli, "test_pass_for_head", validate)
-    monkeypatch.setattr(st, "pr_base_branch", lambda *a: "main")
-    monkeypatch.setattr(st, "resolve_refs", lambda *a, **kw: (live["base"], inputs["head_sha"]))
-    monkeypatch.setattr(st, "expected_receipt", lambda *a: inputs)
-    actual_run = github.subprocess.run
+    monkeypatch.setattr(github, "check_gh_installed", lambda: True)
     calls = []
-    route = fake_gh(lambda: {"base": {"sha": live["base"]},
-                             "head": {"sha": inputs["head_sha"]}}, calls)
-    def api(args, *a, **kw):
-        if args[:2] == ["gh", "api"]:
-            return route(args, *a, **kw)
-        return actual_run(args, *a, **kw)
-    monkeypatch.setattr(github.subprocess, "run", api)
-    events = []
-    merges, queue, impl, output = _run_auto_merge(tmp_path, monkeypatch, events=events)
-    assert merges == [] and "status" not in events
-    assert "base_changed" in output
-    assert queue.get_task_context(impl)["merge_test_gate"]["error"] == "base_changed"
-    assert any("state=pending" in call for call in calls)
+    authorized = [True]
+    def boundary(*args):
+        authorized[0] = False
+        return {"reason": ""}
+    monkeypatch.setattr(github, "receipt_boundary", boundary)
+    monkeypatch.setattr(github.subprocess, "run", lambda *a, **kw: calls.append(a))
+    inputs = {"head_sha": "a" * 40, "base_sha": "b" * 40}
+    kwargs = {"expected": inputs, "authorized": lambda: authorized[0]}
+    if effect == "publish":
+        assert not real_publish("o/r", inputs["head_sha"], "review", "codex", pr_number=1, **kwargs)
+    else:
+        assert not real_merge(1, repo="o/r", **kwargs)
+    assert not authorized[0] and not calls
 
 
 @pytest.mark.parametrize("change", [None, "base", "head"])
@@ -463,20 +450,11 @@ def test_cli_destination_decision_and_publisher_identity(tmp_path, monkeypatch, 
     from tests.unit.test_issue_588_conformance_gate import _run_auto_merge
     monkeypatch.delenv(st.RECEIPT_ROLLBACK_ENV, raising=False)
     monkeypatch.setattr(cli, "_conformance_gate_allows_merge", lambda *a, **kw: True)
-    # A head-only PASS is deliberately available to expose unsafe fallback.
-    monkeypatch.setattr(cli, "test_pass_for_head", lambda *a, **kw: True)
-    monkeypatch.setattr(github, "merge_pr", real_merge)
+    # A CLI run with no test cannot acquire publication authority, even on a
+    # non-strict destination. Server destination decisions are exercised above.
     published = []
-    def publish(*args, **kwargs):
-        published.append(kwargs)
-        return True
     merges, queue, impl, output = _run_auto_merge(
-        tmp_path, monkeypatch, destination={"reason": reason}, publisher=publish)
-    assert queue.get_task_context(impl)["receipt_destination"]["reason"] == reason
-    if reason == "destination_not_strict":
-        assert len(merges) == 1
-        assert published[0]["pr_number"] == 42
-        assert published[0]["expected"] is None
-    else:
-        assert reason in output
-        assert not merges and not published
+        tmp_path, monkeypatch, destination={"reason": reason},
+        publisher=lambda *a, **kw: published.append(kw) or True)
+    assert "no test PASS" in output
+    assert not merges and not published

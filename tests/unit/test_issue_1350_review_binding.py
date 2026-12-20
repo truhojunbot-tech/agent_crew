@@ -2,6 +2,7 @@
 
 import json
 import re
+import random
 import sqlite3
 import threading
 
@@ -10,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from agent_crew import github, pipeline, script_tester
 from agent_crew.protocol import TaskRequest, TaskResult
-from agent_crew.queue import StaleTestReviewError, TaskQueue
+from agent_crew.queue import MERGE_TRANSITIONS, MergeClaim, StaleTestReviewError, TaskQueue
 from agent_crew.server import create_app
 from tests.dispatch_provenance import record_dispatch_provenance
 
@@ -285,7 +286,7 @@ def test_ci_recheck_keeps_original_pass(queue, merge_calls, receipt, monkeypatch
     assert merge_calls == ["latest"]
     # A duplicate recheck cannot consume the same pending receipt twice.
     assert queue.finish_test_merge(
-        "suite", "", outcome="refused", cap=3, ci_op=op, implement_id="impl",
+        "suite", "", outcome="refused", cap=3, claim=MergeClaim.scan(op), implement_id="impl",
         failure={"stage": "recheck", "error": "duplicate"}) == (False, None)
     gate = queue.get_task_context("impl")["merge_test_gate"]
     assert len(notices) == 1
@@ -321,7 +322,7 @@ def test_overlapping_ci_wait_supersedes_only_first_pass(queue, merge_calls, rece
         assert (gate["test_task_id"], gate["review_task_id"]) == ("suite", "latest")
         assert first["pass_id"] != second["pass_id"] == queue.get_test_pass("second")["pass_id"]
         assert queue.finish_test_merge(
-            "suite", "", outcome="refused", cap=3, ci_op=first, implement_id="impl",
+            "suite", "", outcome="refused", cap=3, claim=MergeClaim.scan(first), implement_id="impl",
             failure={"stage": "recheck", "error": "late"}) == (False, None)
         queue.external_op_mark(first["op_key"], "done", ci_op=first)
         assert queue.pending_ci_merge_ops() == [second]
@@ -498,7 +499,7 @@ def test_crash_after_wait_before_outbox_settlement(queue, receipt, merge_calls, 
 
 
 @pytest.mark.usefixtures("admit_crew_run")
-@pytest.mark.parametrize("change", ["base", "review", "server"])
+@pytest.mark.parametrize("change", ["base", "review", "server", "red", "superseded"])
 def test_crew_run_records_one_pinned_refusal(queue, receipt, merge_calls, tmp_path, monkeypatch, change):
     from click.testing import CliRunner
     from agent_crew import cli
@@ -514,32 +515,50 @@ def test_crew_run_records_one_pinned_refusal(queue, receipt, merge_calls, tmp_pa
     monkeypatch.setattr(github, "check_gh_installed", lambda: True)
     monkeypatch.setattr("agent_crew.server._deliver_coordinator_notice",
                         lambda msg: notices.append(msg) or True)
-    if change == "review":
-        _review(queue, "newer")
-    else:
-        inputs["base_sha"] = MOVED
-    if change == "server":
-        with _client(queue, notices) as client:
-            _pass(client, queue, record=record)
-    else:
-        queue.submit_result("suite", TaskResult("suite", "completed", "PASS", pr_number=1350,
-                                                error_info={"script_test": record}))
-    for _ in range(2):
-        result = CliRunner().invoke(cli.crew, [
-            "run", "work", "--db", queue.db_path, "--auto-merge", "--repo", "owner/repo",
-            "--issue", "1350", "--risk-tier", "1", "--timeout", "2"])
-        assert result.exit_code == 0, (result.output, result.exception)
-        gate = queue.get_task_context("impl")["merge_test_gate"]
-        assert gate["pass_id"] == queue.get_test_pass("suite")["pass_id"]
-        assert (gate["test_task_id"], gate["review_task_id"], gate["head_sha"]) == ("suite", "latest", HEAD)
-        assert gate["error"] in result.output
+    with _client(queue, notices) as client:
+        monkeypatch.setattr(cli, "_request_test_merge", lambda port, project, binding, *args:
+                            client.post("/tasks/suite/merge", headers=HEADERS, json=binding).json())
         if change == "review":
-            assert "newer" in gate["error"]
+            _review(queue, "newer")
+        elif change in ("base", "server"):
+            inputs["base_sha"] = MOVED
+        if change in ("server", "red"):
+            monkeypatch.setattr(github, "head_checks_state", lambda *a: ("red", "unit"))
+            _pass(client, queue, record=record)
         else:
-            assert (gate["tested_base_sha"], gate["current_base_sha"]) == (BASE, MOVED)
-            assert BASE in gate["error"] and MOVED in gate["error"]
-    assert len(notices) == 1 and gate["error"] in notices[0]
-    assert not merge_calls
+            queue.submit_result("suite", TaskResult("suite", "completed", "PASS", pr_number=1350,
+                                                    error_info={"script_test": record}))
+        if change == "superseded":
+            # A newer server PASS takes ownership during the CLI request's last read.
+            def overtake(*args):
+                _review(queue, "newer")
+                queue.enqueue(_suite("newer", "second", allow_duplicate_review=True))
+                monkeypatch.setattr(github, "receipt_boundary", lambda *a: {"reason": ""})
+                monkeypatch.setattr(github, "head_checks_state", lambda *a: ("red", "unit"))
+                _pass(client, queue, "second", record=record)
+                return {"reason": ""}
+            monkeypatch.setattr(github, "receipt_boundary", overtake)
+        for _ in range(2):
+            result = CliRunner().invoke(cli.crew, [
+                "run", "work", "--db", queue.db_path, "--auto-merge", "--repo", "owner/repo",
+                "--issue", "1350", "--risk-tier", "1", "--timeout", "2"])
+            assert result.exit_code == 0, (result.output, result.exception)
+            gate = queue.test_pass_gate(queue.get_test_pass("suite"), "impl")
+            assert gate["pass_id"] == queue.get_test_pass("suite")["pass_id"]
+            assert (gate["test_task_id"], gate["review_task_id"], gate["head_sha"]) == ("suite", "latest", HEAD)
+            assert gate["error"] in result.output
+            if change == "superseded":
+                assert "PASS_SUPERSEDED" in gate["error"]
+            elif change == "red":
+                assert "CI red: unit" in gate["error"]
+            elif change == "review":
+                assert "newer" in gate["error"]
+            else:
+                assert (gate["tested_base_sha"], gate["current_base_sha"]) == (BASE, MOVED)
+                assert BASE in gate["error"] and MOVED in gate["error"]
+    assert sum(gate["error"] in n for n in notices) == 1
+    assert len(notices) == (2 if change == "superseded" else 1)
+    assert merge_calls == {"red": ["latest"], "superseded": ["newer"]}.get(change, [])
 
 
 def test_wait_and_final_mark_roll_back_together(queue, merge_calls, monkeypatch):
@@ -564,3 +583,156 @@ def test_wait_and_final_mark_roll_back_together(queue, merge_calls, monkeypatch)
     assert not queue.external_op_mark(key, "failed", ci_op=wait)
     assert queue.external_op_get(key)["state"] == "done"
     assert not queue.pending_ci_merge_ops()
+
+
+def _expire(queue):
+    with sqlite3.connect(queue.db_path) as conn:
+        conn.execute("UPDATE cascade_outbox SET lease_expires_at=0 WHERE parent_task_id='suite'")
+
+
+@pytest.mark.parametrize("checks,terminal", [("green", "done"), ("red", "failed")])
+def test_reclaimed_same_pass_rejects_late_pending(queue, merge_calls, monkeypatch, checks, terminal):
+    queue.enqueue(_suite("latest"))
+    snapshots, notices = [], []
+    with _client(queue, notices) as client:
+        def late(*args):
+            _expire(queue)
+            monkeypatch.setattr(github, "head_checks_state", lambda *a: (checks, "reclaimed"))
+            assert client.post("/admin/replay-suppressed").status_code == 200
+            snapshots.append(queue.external_op_get("merge:pr:1350"))
+            return "pending", "expired"
+
+        monkeypatch.setattr(github, "head_checks_state", late)
+        _pass(client, queue)
+        op, = snapshots
+        assert op["state"] == terminal
+        assert queue.external_op_get("merge:pr:1350") == op
+        assert not queue.pending_ci_merge_ops()
+        assert queue.outbox_get("suite")["state"] == "applied"
+        assert len(notices) == 1
+        assert merge_calls.count("merge") == int(checks == "green")
+
+
+@pytest.mark.parametrize("exhaust", [False, True])
+def test_wait_recovery_unknown_retains_authority(queue, merge_calls, monkeypatch, exhaust):
+    notices = []
+    queue.enqueue(_suite("latest"))
+    with _client(queue, notices) as client:
+        def crash(*args, **kwargs):
+            raise RuntimeError("simulated crash after registration")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(TaskQueue, "finish_test_merge", crash)
+            patch.setattr(github, "head_checks_state", lambda *a: ("pending", "unit"))
+            _pass(client, queue)
+        _expire(queue)
+        before = queue.external_op_get("merge:pr:1350")
+        since = re.search(r"since=[0-9.]+", before["last_error"])[0]
+        monkeypatch.setattr(github, "pr_state", lambda *a, **kw: "unknown")
+        assert client.post("/admin/replay-suppressed").status_code == 200
+        assert queue.outbox_get("suite")["state"] == "pending"
+        op = queue.external_op_get("merge:pr:1350")
+        assert op["state"] == "reserved" and since in op["last_error"]
+        with sqlite3.connect(queue.db_path) as conn:
+            assert conn.execute("SELECT state,last_error FROM test_pass_ci").fetchall() == [
+                ("pending", op["last_error"])]
+        assert not notices
+        if not exhaust:
+            monkeypatch.setattr(github, "pr_state", lambda *a, **kw: "open")
+        for _ in range(3):
+            assert client.post("/admin/replay-suppressed").status_code == 200
+        op = queue.external_op_get("merge:pr:1350")
+        assert queue.outbox_get("suite")["state"] == "applied"
+        assert not queue.pending_ci_merge_ops()
+        assert len(notices) == 1
+        if exhaust:
+            assert op["state"] == "failed" and "pr_state_unknown" in op["last_error"]
+            assert "pr_state_unknown" in notices[0]
+            assert "pr_state_unknown" in queue.test_pass_gate(queue.get_test_pass("suite"), "impl")["error"]
+            assert merge_calls == ["latest"]
+        else:
+            assert op["state"] == "done"
+            assert merge_calls == ["latest", "merge"]
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_merge_transition_interleavings(queue, merge_calls, monkeypatch, seed):
+    """Shuffle first-pass responses, replay, CI and CLI requests with a fixed seed."""
+    rng = random.Random(seed)
+    key = "merge:pr:1350"
+    queue.enqueue(_suite("latest"))
+    queue.submit_result("suite", TaskResult(
+        "suite", "completed", "PASS", pr_number=1350,
+        error_info={"script_test": {"outcome": "PASSED", "head_sha": HEAD}}), merge_owner="worker")
+    binding = queue.get_test_pass("suite")
+    pid = binding["pass_id"]
+    first = MergeClaim("suite", pid, "worker", "worker")
+    assert queue.external_op_reserve(key, 1350, claim=first)["admitted"]
+    _expire(queue)
+    # Deliberately reuse the owner string. The attempt ID must still fence A.
+    lease = queue.outbox_claim("suite", "worker")
+    second = MergeClaim("suite", pid, "worker", lease["attempt_id"])
+    assert queue.external_op_reserve(key, 1350, claim=second)["admitted"]
+    assert not queue.merge_current(key, first)
+    assert queue.merge_current(key, second)
+    notices, terminal = [], None
+    checks = "green" if seed % 2 == 0 else "red"
+    monkeypatch.setattr(github, "head_checks_state", lambda *a: (checks, "unit"))
+    actions = ["first", "replay", "cli", "wait", "expire"] * 5
+    rng.shuffle(actions)
+    with _client(queue, notices) as client:
+        for action in actions + ["expire", "replay", "first", "cli"]:
+            if action == "first":
+                assert not queue.external_op_mark(key, rng.choice(["done", "reserved", "failed"]),
+                                                  claim=first, last_error="late")
+            elif action == "expire":
+                _expire(queue)
+            elif action == "replay":
+                assert client.post("/admin/replay-suppressed").status_code == 200
+            elif action == "wait":
+                queue.external_op_mark(key, "reserved", claim=second,
+                                       last_error=f"head={HEAD} CI pending since=1 checked=1: old")
+            else:
+                response = client.post("/tasks/suite/merge", headers=HEADERS,
+                                       json={"pass_id": pid, "pr_number": 1350})
+                assert response.status_code == 200
+                assert response.json()["state"] == queue.external_op_get(key)["state"]
+            now = queue.external_op_get(key)
+            if terminal:
+                assert now == terminal
+            if now["state"] in ("done", "failed"):
+                assert MERGE_TRANSITIONS[now["state"]] == {}
+                terminal = now
+                assert not queue.pending_ci_merge_ops()
+            assert len(notices) <= 1
+    assert terminal["state"] == ("done" if checks == "green" else "failed")
+    assert len(notices) == 1
+    assert merge_calls.count("merge") == int(checks == "green")
+
+
+def test_two_ci_workers_cannot_consume_one_scan(queue, merge_calls, monkeypatch):
+    monkeypatch.setattr(github, "head_checks_state", lambda *a: ("pending", "unit"))
+    queue.enqueue(_suite("latest"))
+    with _client(queue, []) as client:
+        _pass(client, queue)
+    wait, = queue.pending_ci_merge_ops()
+    key = wait["op_key"]
+    old = MergeClaim.scan(wait)
+    assert queue.external_op_reserve(key, 1350, claim=old)["admitted"]
+    assert not queue.external_op_reserve(key, 1350, claim=old)["admitted"]
+    assert not queue.external_op_mark(key, "done", claim=old)
+    current, = queue.pending_ci_merge_ops()
+    assert current["last_error"].split(" checked=")[0] == wait["last_error"].split(" checked=")[0]
+    assert queue.merge_current(key, MergeClaim.scan(current))
+
+
+def test_merge_sql_has_one_writer():
+    import inspect
+    from agent_crew import queue as module
+
+    source = inspect.getsource(module)
+    transition = inspect.getsource(TaskQueue._merge_transition)
+    writes = re.compile(r"\b(?:insert(?: or \w+)? into|update|delete from|replace into) "
+                        r"(?:external_op|test_pass_ci)\b", re.I)
+    assert writes.search(transition)
+    assert not writes.search(source.replace(transition, ""))

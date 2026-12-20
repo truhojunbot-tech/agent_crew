@@ -61,12 +61,12 @@ def _submit_with_stop_race(client, queue, monkeypatch):
     original = TaskQueue.external_op_reserve
     flipped = False
 
-    def stop_before_merge(self, key, pr_number=None):
+    def stop_before_merge(self, key, pr_number=None, **kwargs):
         nonlocal flipped
         if key == "merge:pr:959" and not flipped:
             flipped = True
             self.set_stop_epoch(True)
-        return original(self, key, pr_number)
+        return original(self, key, pr_number, **kwargs)
 
     monkeypatch.setattr(TaskQueue, "external_op_reserve", stop_before_merge)
     record_dispatch_provenance(queue, "test-959")

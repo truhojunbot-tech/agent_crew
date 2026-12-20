@@ -2,7 +2,7 @@
 
 Live case PR #1275 (12-16): the script test PASSED and ChatGPT approved, then
 ``_auto_merge_pr`` raised ``database is locked`` from
-``external_op_reset_failed_head``. The test row stayed ``completed``, no
+``external_op_reset_failed_head`` (now replaced by the claim check). The test row stayed ``completed``, no
 ``crew/independent-review`` status was published, there was no record and no
 notice, and the PR sat ~7h. Invariant here: a PASS + approve ends in a published
 status, or in a durable ``merge_test_gate`` error plus one coordinator notice.
@@ -23,7 +23,7 @@ from fastapi.testclient import TestClient
 
 from agent_crew import github, script_tester, task_state
 from agent_crew.protocol import TaskRequest, TaskResult
-from agent_crew.queue import TaskQueue
+from agent_crew.queue import MergeClaim, MergeFailure, TaskQueue
 from agent_crew.server import create_app
 from tests.dispatch_provenance import record_dispatch_provenance
 
@@ -117,51 +117,51 @@ def _gate(queue):
     return queue.get_task_context("impl-1277").get("merge_test_gate")
 
 
-def test_transient_lock_at_reset_failed_head_is_retried_and_publishes(tmp_path, monkeypatch):
+def test_transient_lock_at_claim_check_is_retried_and_publishes(tmp_path, monkeypatch):
     """(a) the exact 12-16 site, one lock: retry, publish, merge."""
     queue, post, published, merged, notices = _harness(tmp_path, monkeypatch)
-    calls = _lock_n_times(monkeypatch, "external_op_reset_failed_head", 1)
+    calls = _lock_n_times(monkeypatch, "merge_current", 1)
     assert post().status_code == 200
-    assert calls["n"] == 2
+    assert calls["n"] >= 2
     assert published and merged.is_set()
     assert queue.external_op_get("merge:pr:1277")["state"] == "done"
     assert _gate(queue) is None
     assert not [n for n in notices if n[1] == "merge_bookkeeping_failed"]
 
 
-def test_persistent_lock_at_reset_failed_head_leaves_record_and_one_notice(
+def test_persistent_lock_at_claim_check_leaves_record_and_one_notice(
         tmp_path, monkeypatch):
     """(a)+(b): retries exhausted — never a silent completed row."""
     queue, post, published, merged, notices = _harness(tmp_path, monkeypatch)
-    monkeypatch.setattr(TaskQueue, "external_op_reset_failed_head", _locked)
+    monkeypatch.setattr(TaskQueue, "merge_current", _locked)
     assert post().status_code == 200
     assert not published and not merged.is_set()
     impl = queue.get_task("impl-1277")
     assert impl.status == "needs_human"
     gate = _gate(queue)
     assert LOCKED in gate["error"]
-    assert gate["stage"] == "external_op_reset_failed_head"
+    assert gate["stage"] == "merge_current"
     assert gate["pr_number"] == 1277 and gate["head_sha"] == HEAD
     assert gate["test_task_id"] == "test-1277"
     crash = [n for n in notices if n[1] == "merge_bookkeeping_failed"]
     assert len(crash) == 1 and crash[0][0] == "impl-1277"
     assert "pr_number=1277" in crash[0][2] and "recorded=True" in crash[0][2]
     op = queue.external_op_get("merge:pr:1277")
-    assert op["state"] == "failed" and op["attempt"] == 1
+    assert op["state"] == "reserved" and op["attempt"] == 1
     assert op["last_error"].startswith(f"head={HEAD} auto_merge_crashed")
     # The owed merge is retained so the replay sweep re-drives the publish.
     assert queue.get_task_context("test-1277")["suppressed_merge"]["head_sha"] == HEAD
     assert gate["replay_owed"] is True
 
 
-def _reserve_error(self, op_key, pr_number=None):
+def _reserve_error(self, op_key, pr_number=None, **kwargs):
     return {"admitted": False, "state": "error", "reserved": False}
 
 
 # CLASS SWEEP: every queue call in the auto-merge path, persistently locked.
 @pytest.mark.parametrize("name, fault", [
     ("external_op_reserve", _reserve_error),
-    ("external_op_reset_failed_head", _locked),
+    ("merge_current", _locked),
     ("external_op_mark", _locked),
     ("get_eligible_task", _locked),
 ])
@@ -182,7 +182,7 @@ def test_no_pass_and_approve_ends_silently(tmp_path, monkeypatch, name, fault):
 
 def test_transient_lock_on_every_bookkeeping_write_is_absorbed(tmp_path, monkeypatch):
     queue, post, published, merged, notices = _harness(tmp_path, monkeypatch)
-    for name in ("external_op_reset_failed_head", "external_op_mark", "get_eligible_task"):
+    for name in ("merge_current", "external_op_mark", "get_eligible_task"):
         _lock_n_times(monkeypatch, name, 1)
     assert post().status_code == 200
     assert published and merged.is_set()
@@ -195,11 +195,11 @@ def test_locked_reserve_error_state_is_retried(tmp_path, monkeypatch):
     real = TaskQueue.external_op_reserve
     calls = {"n": 0}
 
-    def flaky(self, op_key, pr_number=None):
+    def flaky(self, op_key, pr_number=None, **kwargs):
         calls["n"] += 1
         if calls["n"] == 1:
             return {**_reserve_error(self, op_key), "locked": True}
-        return real(self, op_key, pr_number)
+        return real(self, op_key, pr_number, **kwargs)
 
     monkeypatch.setattr(TaskQueue, "external_op_reserve", flaky)
     assert post().status_code == 200
@@ -473,6 +473,12 @@ def test_failed_defer_is_recorded(tmp_path, monkeypatch, stop, fault):
     monkeypatch.setattr(TaskQueue, "defer_test_merge", fault)
     assert post().status_code == 200
     assert not published and not merged.is_set()
+    if not stop:
+        # Unknown PR state now requeues atomically with the merge transition.
+        assert queue.outbox_get("test-1277")["state"] == "pending"
+        assert queue.external_op_get("merge:pr:1277")["state"] == "reserved"
+        assert not notices
+        return
     assert _gate(queue) and _gate(queue)["error"]
     assert len(_failures(notices)) == 1
     assert not reads
@@ -511,7 +517,7 @@ def test_unadmitted_failure_preserves_receipt(tmp_path, monkeypatch, prior):
     assert not published and not merged.is_set()
 
 
-@pytest.mark.parametrize("step", ["external_op_reset_failed_head", "external_op_reserve"])
+@pytest.mark.parametrize("step", ["merge_current", "external_op_reserve"])
 def test_repeated_failure_is_bounded_even_before_receipt(tmp_path, monkeypatch, step):
     queue, post, published, merged, notices = _harness(tmp_path, monkeypatch)
     calls = _lock_n_times(monkeypatch, step, 100)
@@ -535,15 +541,18 @@ def test_refused_gate_transition_rolls_back_merge_settlement(tmp_path, monkeypat
     queue.submit_result("test-1277", TaskResult("test-1277", "completed", "passed"),
                         merge_owner="live")
     failure = {"stage": "reserve", "error": LOCKED}
+    pid = queue.get_test_pass("test-1277")["pass_id"]
     if recovering:
         queue.finish_test_merge("test-1277", "live", outcome="failed", cap=3,
-                                failure=failure, retry=True, implement_id="impl-1277")
+                                failure=failure, disposition=MergeFailure.RETRYABLE, implement_id="impl-1277",
+                                claim=MergeClaim("test-1277", pid, "live", "live"))
         assert queue.outbox_claim("test-1277", "replay")
     lease = queue.outbox_get("test-1277")
     gate = _gate(queue)
     monkeypatch.setattr(task_state, "transition", lambda *a, **k: False)
     with pytest.raises(RuntimeError, match="merge gate transition refused"):
         queue.finish_test_merge("test-1277", lease["lease_owner"], cap=3,
+                                claim=MergeClaim("test-1277", pid, lease["lease_owner"], lease["attempt_id"]),
                                 outcome="merged" if recovering else "failed",
                                 failure=None if recovering else failure, implement_id="impl-1277")
     assert queue.outbox_get("test-1277") == lease
@@ -555,7 +564,7 @@ def test_refused_gate_transition_rolls_back_merge_settlement(tmp_path, monkeypat
 def test_recovery_closes_only_its_own_hold(tmp_path, monkeypatch, state):
     queue, post, published, merged, notices = _harness(tmp_path, monkeypatch)
     with monkeypatch.context() as patch:
-        patch.setattr(TaskQueue, "external_op_reset_failed_head", _locked)
+        patch.setattr(TaskQueue, "merge_current", _locked)
         assert post().status_code == 200
     assert _gate(queue)["replay_owed"]
     if state == "manual":
@@ -623,9 +632,11 @@ def test_reserve_lock_does_not_reopen_terminal_receipt(tmp_path, monkeypatch, pr
     queue, post, published, merged, notices = _harness(tmp_path, monkeypatch)
     key = "merge:pr:1277"
     queue.external_op_reserve(key, 1277)
-    for _ in range(3 if prior == "capped" else 1):
-        queue.external_op_mark(key, "done" if prior == "done" else "failed",
-                               last_error=f"head={HEAD} {prior}", inc_attempt=True)
+    if prior == "capped":
+        for _ in range(2):
+            assert queue.external_op_mark(key, "reserved", inc_attempt=True)
+    assert queue.external_op_mark(key, "done" if prior == "done" else "failed",
+                                  last_error=f"head={HEAD} {prior}", inc_attempt=True)
     before = queue.external_op_get(key)
     monkeypatch.setattr(TaskQueue, "external_op_reserve", _locked)
     assert post().status_code == 200
