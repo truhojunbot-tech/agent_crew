@@ -697,7 +697,7 @@ _TYPE_TO_ROLE = {
 
 # Bump when tasks.db DDL or CLI write semantics change. The CLI and server
 # compare this protocol version before the CLI opens a served DB for writing.
-QUEUE_SCHEMA_VERSION = 12
+QUEUE_SCHEMA_VERSION = 13
 
 _DDL_GATES = """
 CREATE TABLE IF NOT EXISTS gates (
@@ -829,6 +829,10 @@ _EXEC_STATE_COLUMN_TYPES = (
     ("last_heartbeat_at", "REAL"),
     ("last_heartbeat_source", "TEXT"),
     ("result_posted_at", "REAL"),
+    ("dispatch_attempt_at_claim", "INTEGER"),
+    ("result_producer_attempt", "TEXT"),
+    ("result_producer_agent", "TEXT"),
+    ("submitted_commit", "TEXT"),
 )
 _DDL_MIGRATE_EXEC_STATE_COLUMNS = tuple(
     f"ALTER TABLE tasks ADD COLUMN {name} {sql_type} DEFAULT NULL"
@@ -1448,6 +1452,14 @@ def _result_to_json(result) -> str:
     return json.dumps(data, ensure_ascii=False, allow_nan=False)
 
 
+@dataclass
+class StoredTaskResult(TaskResult):
+    """Read-side evidence only. Worker payloads cannot supply these fields."""
+
+    producer_attempt: Optional[str] = None
+    producer_agent: Optional[str] = None
+
+
 class MalformedStoredRow(ValueError):
     """Stored task data is invalid; callers must stop rather than infer defaults."""
 
@@ -1652,10 +1664,12 @@ class TaskQueue:
         # to grant them against the signed snapshot.
         self._runtime_authority = (runtime_authority or _DEFAULT_RUNTIME_AUTHORITY
                                    or RefuseAllLoosening())
+        self._legacy_results = False
         if read_only:
-            conn = self._connect()
             # Status/reporting must not acquire schema/STOP authority.
-            conn.close()
+            with contextlib.closing(self._connect()) as conn:
+                self._legacy_results = "submitted_commit" not in {
+                    column[1] for column in conn.execute("PRAGMA table_info(tasks)")}
             return
         for attempt in range(5):
             conn = self._connect()
@@ -5631,7 +5645,8 @@ class TaskQueue:
         at = time.time() if now is None else now
         conn.execute(
             "UPDATE tasks SET status = 'in_progress', last_activity_at = ?, "
-            "claim_source = ? WHERE task_id = ?",
+            "claim_source = ?, dispatch_attempt_at_claim = COALESCE(dispatch_attempt, 0) "
+            "WHERE task_id = ?",
             (at, claimed_via, task_id),
         )
         self._record_claim_on(conn, task_id, at, role=role or None,
@@ -6799,6 +6814,36 @@ class TaskQueue:
             return worker_entry
         return dispatched is None
 
+    @staticmethod
+    def _result_producer_on(conn, row, nonce):
+        """Resolve only the accepted dispatch, under the result write lock (#1348)."""
+        attempt, agent = row["dispatch_attempt"], row["dispatch_agent"]
+        if nonce:
+            # Even in CEA off mode an unknown or foreign nonce must never
+            # inherit the current lease. An earlier worker may still post.
+            claim = conn.execute(
+                "SELECT dispatch_attempt, dispatch_agent FROM dispatch_nonces "
+                "WHERE nonce=? AND receipt_id=?", (nonce, row["receipt_id"])).fetchone()
+            if not claim or not claim["dispatch_attempt"] or not claim["dispatch_agent"]:
+                return None, None
+            if claim["dispatch_attempt"] != attempt:
+                return str(claim["dispatch_attempt"]), claim["dispatch_agent"]
+            agent = claim["dispatch_agent"]
+        elif (row["status"] not in ("in_progress", "pending")
+              or row["dispatch_attempt_at_claim"] is None
+              or not attempt or attempt <= row["dispatch_attempt_at_claim"]):
+            # A fresh dequeue retains the previous dispatch snapshot until
+            # handoff. It cannot vouch for a result from the new claim.
+            return None, None
+        if not agent:
+            return None, None
+        if not row["lease_owner"] and (
+                row["status"] == "pending" or (row["dispatch_target"] or "").startswith("pid:")):
+            return "recovered", agent
+        if nonce or row["lease_owner"]:
+            return str(attempt), agent
+        return None, None
+
     def submit_result(self, task_id: str, result: TaskResult, *,
                       nonce: Optional[str] = None,
                       presenter: Optional[str] = None,
@@ -6860,7 +6905,9 @@ class TaskQueue:
             # 상태와 원자적으로 확정돼, 서버가 별도로 pause를 재확인하며 생기는 divergence가 사라진다.
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT task_type, status, context, dispatch_attempt, result_posted_at "
+                "SELECT task_type, status, context, dispatch_attempt, result_posted_at, "
+                "receipt_id, dispatch_agent, dispatch_target, dispatch_attempt_at_claim, "
+                "lease_owner, result_producer_attempt, result_producer_agent, submitted_commit, summary "
                 "FROM tasks WHERE task_id = ?",
                 (task_id,)).fetchone()
             if row is None:
@@ -7021,6 +7068,16 @@ class TaskQueue:
                     or (task_type in ("test", "discuss") and result.status == "completed")) and result.error_info:
                 # #1025: a completed discuss keeps its capture warnings.
                 error_info_json = json.dumps(result.error_info)
+            # Freeze the producer and its reported commit together, before
+            # _record_end_on releases the lease. The transports' context ref
+            # patches happen later and may fail. Replay has no new worker.
+            if (prior_status == result.status and row["summary"] == result.summary
+                    and row["submitted_commit"] == result.commit):
+                producer = row["result_producer_attempt"], row["result_producer_agent"]
+            elif dispatcher_failed or allow_review_replay:
+                producer = None, None
+            else:
+                producer = self._result_producer_on(conn, row, nonce)
             # ⛔`status_changed_at` moves only when the status actually moves.
             #   Stamping it on every submission made a duplicate same-status
             #   POST look like a revision, and the whole point of the field is
@@ -7034,7 +7091,8 @@ class TaskQueue:
                 """
                 UPDATE tasks
                 SET status = ?, summary = ?, verdict = ?, findings = ?, pr_number = ?,
-                    error_info = ?,
+                    error_info = ?, result_producer_attempt = ?, result_producer_agent = ?,
+                    submitted_commit = ?,
                     status_changed_at = CASE WHEN status = ? THEN status_changed_at
                                              ELSE ? END
                 WHERE task_id = ?
@@ -7046,6 +7104,8 @@ class TaskQueue:
                     json.dumps(result.findings),
                     result.pr_number,
                     error_info_json,
+                    *producer,
+                    result.commit,
                     result.status,
                     time.time(),
                     task_id,
@@ -8769,6 +8829,10 @@ class TaskQueue:
                     attempt = conn.execute(
                         "SELECT dispatch_attempt FROM tasks WHERE task_id = ?", (task_id,)
                     ).fetchone()[0]
+                    if nonce:
+                        conn.execute(
+                            "UPDATE dispatch_nonces SET dispatch_attempt=?, dispatch_agent=? "
+                            "WHERE nonce=? AND receipt_id=?", (attempt, agent, nonce, receipt_id))
                     self._append_exec_event_on(
                         conn, task_id, "dispatched", at, channel=channel, agent=agent,
                         target=target, attempt=attempt, lease_owner=lease_owner,
@@ -10620,10 +10684,11 @@ class TaskQueue:
         finally:
             conn.close()
 
-    def get_result(self, task_id: str, *, compact: bool = False) -> Optional[TaskResult]:
+    def get_result(self, task_id: str, *, compact: bool = False) -> Optional[StoredTaskResult]:
         """Return a terminal result, preserving historical error evidence by default."""
         conn = self._connect()
         try:
+            conn.execute("BEGIN")
             if compact:
                 row = self._task_rows(conn, "WHERE task_id = ?", (task_id,)).fetchone()
             else:
@@ -10641,7 +10706,14 @@ class TaskQueue:
                 "completed", "failed", "needs_human", "blocked"):
                 return None
             context = json.loads(row["context"] or "{}")
-            return TaskResult(
+            # Read the evidence in the same snapshot without adding columns to
+            # bulk task listings or requiring a read-only CLI to migrate v12.
+            attempt = agent = commit = None
+            if not self._legacy_results:
+                attempt, agent, commit = conn.execute(
+                    "SELECT result_producer_attempt, result_producer_agent, submitted_commit "
+                    "FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            return StoredTaskResult(
                 task_id=row["task_id"],
                 status=row["status"],
                 summary=row["summary"] or "",
@@ -10650,7 +10722,9 @@ class TaskQueue:
                 pr_number=row["pr_number"],
                 error_info=json.loads(row["error_info"]) if row["error_info"] else None,
                 branch=context.get(RESULT_BRANCH_CONTEXT_KEY) or "",
-                commit=context.get(RESULT_COMMIT_CONTEXT_KEY) or "",
+                commit=commit if commit is not None else context.get(RESULT_COMMIT_CONTEXT_KEY) or "",
+                producer_attempt=attempt,
+                producer_agent=agent,
             )
         finally:
             conn.close()

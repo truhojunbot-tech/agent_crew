@@ -2,11 +2,15 @@
 scope — the fix round under review and a coordinator's scope — not only the
 lineage root's acceptance and the PR body's (possibly stale) suite counts."""
 
+import sqlite3
+
 import pytest
+from fastapi.testclient import TestClient
 
 from agent_crew import chatgpt_review as chatgpt
 from agent_crew.protocol import RESULT_COMMIT_CONTEXT_KEY, TaskRequest, TaskResult
-from agent_crew.queue import TaskQueue
+from agent_crew.queue import LateResultRejected, TaskQueue
+from agent_crew.server import create_app
 from tests.unit.test_issue_1000_chatgpt_reviewer import FakeGh
 
 HEAD = "a" * 40
@@ -33,10 +37,12 @@ def _add(queue, task_id, task_type, description, **context):
                               context={"repo": REPO, **context}))
 
 
-def _finish(queue, task_id, summary, agent="claude", commit=HEAD, dispatches=1):
-    queue.dequeue(agent=agent, role="implementer")
+def _finish(queue, task_id, summary, agent="claude", commit=HEAD, dispatches=1, lease_owner=None):
+    claim = queue.dequeue(agent=agent, role="implementer", skip_task_ids={"impl-1008"})
+    assert claim.task_id == task_id
     for _ in range(dispatches):
-        queue.record_dispatch(task_id, channel="tmux", agent=agent, target="%1")
+        queue.record_dispatch(task_id, channel="tmux", agent=agent, target="%1",
+                              lease_owner=lease_owner)
     queue.submit_result(task_id, TaskResult(task_id=task_id, status="completed",
                                             summary=summary, commit=commit, branch="agent/x",
                                             pr_number=PR))
@@ -66,7 +72,8 @@ def _chain(queue, fixes):
         _add(queue, fix, "implement", f"Fix per {review}", prev_task_id=review,
              fix_round=n, implementer_agent="claude")
         # each fix reports the commit its successor review is pinned to
-        _finish(queue, fix, f"fix {n}: tests/unit/test_fix.py 12 passed", commit=shas[n - 1])
+        _finish(queue, fix, f"fix {n}: tests/unit/test_fix.py 12 passed", commit=shas[n - 1],
+                lease_owner="pane:%1")
         review = f"review-{fix}-r{n}"
         _auto_review(queue, review, fix, shas[n - 1], fix, fix_round=n)
     return review
@@ -90,7 +97,7 @@ def test_fix_round_successor_carries_its_correction(queue):
     correction = body.split("## This correction\n", 1)[1].split("\n## Root acceptance", 1)[0]
     assert f"- task: {fix}\n" in correction
     assert "- recorded dispatch: attempt 1, agent claude" in correction
-    assert "- result-producing attempt/agent: UNKNOWN" in correction
+    assert "- result-producing attempt/agent: attempt 1, agent claude" in correction
     assert f"- result: status completed, commit {HEAD}" in correction
     assert "- evidence binding: bound: the completed result reports the current head" in correction
     assert "(verbatim; bound to the current head)" in correction
@@ -175,6 +182,8 @@ def test_repost_body_equals_dispatch_body(queue, monkeypatch):
     (_, _, dispatched), (_, _, reposted) = gh.posted
     assert reposted == dispatched == queue.review_request_state(review, HEAD)[1]["body"]
     assert "## This correction" in dispatched
+    assert f"Reviewer lease id: chatgpt:{review} (attempt 1)" in dispatched
+    assert "result-producing attempt/agent: attempt 1, agent claude" in dispatched
     assert ROOT_SPEC in reposted and f"previous reviewed sha: {OLD}" in reposted
     gh.reply(REPO, PR, chatgpt.reply_header(review, HEAD) + "\nVERDICT: approve", created_at=2100)
     result, = chatgpt.reconcile_chatgpt_reviews(queue, gh=gh, now=2400,
@@ -260,3 +269,102 @@ def test_repost_of_an_unbound_correction_keeps_the_label(queue, monkeypatch):
     (_, _, dispatched), (_, _, reposted) = gh.posted
     assert reposted == dispatched == queue.review_request_state("review-fix-r1", HEAD)[1]["body"]
     assert f"UNBOUND: the result reports {OLD}" in reposted
+
+
+# #1348: pin the producer to the accepted claim, independently of the requested
+# implementer, current dispatch snapshot and reviewer lease.
+FIX = "fix-review-impl-1008-r0-r1"
+
+
+def _claim_fix(queue, *, leased=True):
+    _one_fix(queue)
+    assert queue.dequeue(agent="claude", role="implementer", claim_source="dispatcher").task_id == FIX
+    nonce = queue.record_dispatch(FIX, channel="codex_exec", agent="codex", target="pid:17",
+                                  lease_owner="codex:pid:17" if leased else None)
+    assert nonce and queue.start_execution(FIX, nonce)["go"]
+    return nonce
+
+
+def _completed_fix():
+    return TaskResult(task_id=FIX, status="completed", summary="correction", commit=HEAD,
+                      branch="agent/x", pr_number=PR)
+
+
+def test_result_binds_presented_claim_even_after_redispatch(queue):
+    nonce = _claim_fix(queue)
+    queue.requeue(FIX)
+    assert queue.dequeue(agent="claude", role="implementer").task_id == FIX
+    queue.record_dispatch(FIX, channel="claude_p", agent="claude", target="pid:18",
+                          lease_owner="claude:pid:18")
+    # CEA off accepts the earlier worker's POST. Never credit the newer lease.
+    queue.submit_result(FIX, _completed_fix(), nonce=nonce, presenter="claude", worker_entry=True)
+    correction = _correction(_body(queue, "review-fix-r1"))
+    assert "recorded dispatch: attempt 2, agent claude" in correction
+    assert "result-producing attempt/agent: attempt 1, agent codex" in correction
+    assert "evidence binding: bound:" in correction
+    assert nonce not in correction and nonce not in queue.outbox_get(FIX)["result_json"]
+
+
+@pytest.mark.parametrize("path", ["lease", "recover", "pid"])
+def test_http_result_under_claim(queue, tmp_db, path):
+    app = create_app(tmp_db, watchdog_disabled=True, anomaly_disabled=True, identity_required=False)
+    with TestClient(app) as client:
+        nonce = _claim_fix(queue, leased=path != "pid")
+        queue.patch_context(FIX, {"coordinator_managed": True})
+        if path == "recover":
+            response = client.post(f"/tasks/{FIX}/recover?force=true")
+            assert response.json()["recovered"], response.text
+        payload = vars(_completed_fix())
+        if path == "lease":
+            payload["executor_binding"] = {"nonce": nonce, "presenter": "claude"}
+        response = client.post(f"/tasks/{FIX}/result", json=payload)
+        assert response.status_code == 200, response.text
+    correction = _correction(_body(queue, "review-fix-r1"))
+    attempt = "1" if path == "lease" else "recovered"
+    assert f"result-producing attempt/agent: attempt {attempt}, agent codex" in correction
+    assert "evidence binding: bound:" in correction
+
+
+def test_result_replay_preserves_producer(queue):
+    _claim_fix(queue)
+    queue.submit_result(FIX, _completed_fix())
+    queue.submit_result(FIX, _completed_fix(), allow_review_replay=True)
+    assert "result-producing attempt/agent: attempt 1, agent codex" in _body(queue, "review-fix-r1")
+
+
+def test_old_row_stays_unknown_before_and_after_migration(queue, tmp_db):
+    _claim_fix(queue)
+    queue.submit_result(FIX, _completed_fix())
+    queue.patch_context(FIX, {RESULT_COMMIT_CONTEXT_KEY: HEAD,
+                              "result_producer_attempt": "1", "result_producer_agent": "claude"})
+    # Recreate v12 with dispatch history, a consumed nonce and spoofed context.
+    with sqlite3.connect(tmp_db) as conn:
+        for column in ("result_producer_attempt", "result_producer_agent", "submitted_commit",
+                       "dispatch_attempt_at_claim"):
+            conn.execute(f"ALTER TABLE tasks DROP COLUMN {column}")
+        conn.execute("ALTER TABLE dispatch_nonces DROP COLUMN dispatch_attempt")
+        conn.execute("ALTER TABLE dispatch_nonces DROP COLUMN dispatch_agent")
+    for read_only in (True, False, False):
+        correction = _correction(_body(TaskQueue(tmp_db, read_only=read_only), "review-fix-r1"))
+        assert "recorded dispatch: attempt 1, agent codex" in correction
+        assert "evidence binding: bound:" in correction
+        assert "result-producing attempt/agent: UNKNOWN (not recorded with the result)" in correction
+
+
+def test_rejected_result_has_no_producer(queue):
+    nonce = _claim_fix(queue)
+    assert queue.cancel(FIX)
+    with pytest.raises(LateResultRejected):
+        queue.submit_result(FIX, _completed_fix(), nonce=nonce, worker_entry=True)
+    state = queue.get_exec_state(FIX)
+    assert state["result_producer_attempt"] is state["result_producer_agent"] is None
+
+
+@pytest.mark.parametrize("new_claim", [True, False])
+def test_unproven_claim_does_not_inherit_dispatch(queue, new_claim):
+    _claim_fix(queue)
+    if new_claim:
+        queue.requeue(FIX)
+        assert queue.dequeue(agent="claude", role="implementer").task_id == FIX
+    queue.submit_result(FIX, _completed_fix(), nonce=None if new_claim else "invalid")
+    assert "result-producing attempt/agent: UNKNOWN" in _body(queue, "review-fix-r1")

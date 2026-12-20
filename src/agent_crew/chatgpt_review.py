@@ -237,6 +237,7 @@ def reply_header(task_id: str, sha: str, rid=None) -> str:
 def build_request_comment(*, rid=None, project: str, task_id: str, pr_number: int, pr_url: str,
                           head_sha: str, base_sha: str, issue_link: str, acceptance: str,
                           files: list[str], suite_counts: list[str], root_task_id: str = "",
+                          reviewer_lease_id: str = "",
                           correction: Optional[list[str]] = None,
                           coordinator_scope: Optional[tuple[str, str]] = None) -> str:
     """``correction`` is the body of "This correction" (#1008 / alfred#405
@@ -250,6 +251,7 @@ def build_request_comment(*, rid=None, project: str, task_id: str, pr_number: in
         "",
         f"PR: {pr_url}",
         f"Issue: {issue_link or '(none recorded)'}",
+        f"Reviewer lease id: {reviewer_lease_id or 'UNKNOWN'}",
         "",
     ]
     if coordinator_scope is not None:
@@ -465,9 +467,8 @@ def _correction_lines(queue: TaskQueue, lineage: _Lineage, head_sha: str) -> lis
     ⛔The result is evidence for ``head_sha`` only when it reports that exact
       commit as completed. Anything else is shown as historical/UNBOUND, never
       as current (review of PR #1208: RCA4's stale evidence, one section down).
-      The dispatch record says who was *sent* the task; nothing stored proves
-      which attempt produced the result, so that stays UNKNOWN rather than
-      being inferred from requested identities in the context (#1179)."""
+      Only a binding saved with the result identifies its producer. The
+      current dispatch and requested identities cannot fill gaps (#1179)."""
     fix = lineage.nearest
     if fix is None or lineage.root is None or fix.task_id == lineage.root.task_id:
         return []
@@ -476,6 +477,9 @@ def _correction_lines(queue: TaskQueue, lineage: _Lineage, head_sha: str) -> lis
     summary = (result.summary or "").strip() if result is not None else ""
     commit = (result.commit or "") if result is not None else ""
     status = (result.status or "") if result is not None else ""
+    producer = "UNKNOWN (not recorded with the result)"
+    if result and result.producer_attempt and result.producer_agent:
+        producer = f"attempt {result.producer_attempt}, agent {result.producer_agent}"
     if result is None:
         binding = "UNKNOWN: no result recorded for this task"
     elif not commit:
@@ -492,7 +496,7 @@ def _correction_lines(queue: TaskQueue, lineage: _Lineage, head_sha: str) -> lis
         f"- task: {fix.task_id}",
         f"- recorded dispatch: attempt {attempt if attempt is not None else 'UNKNOWN'}, "
         f"agent {dispatch_agent or 'UNKNOWN'}",
-        "- result-producing attempt/agent: UNKNOWN (not recorded with the result)",
+        f"- result-producing attempt/agent: {producer}",
         f"- result: status {status or 'UNKNOWN'}, commit {commit or '(none reported)'}",
         f"- evidence binding: {binding}",
         f"- previous reviewed sha: {lineage.prev_reviewed_sha or '(not recorded)'}",
@@ -632,8 +636,10 @@ def _lineage_evidence(conn, task, parsed=None):
 def _request_body(queue, task, task_repo, pr_number, sha, pull, files, thread, producer, now):
     with closing(queue._connect()) as conn:
         conn.execute("BEGIN")
-        live = TaskQueue._task_from_row(conn.execute(
-            "SELECT * FROM tasks WHERE task_id=?", (task.task_id,)).fetchone())
+        row = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task.task_id,)).fetchone()
+        live = TaskQueue._task_from_row(row)
+        lease_id = (f"{row['lease_owner']} (attempt {row['dispatch_attempt']})"
+                    if row["lease_owner"] and row["dispatch_attempt"] else "")
         lineage = _lineage(conn, live)
         evidence = _lineage_evidence(conn, live)
 
@@ -646,6 +652,7 @@ def _request_body(queue, task, task_repo, pr_number, sha, pull, files, thread, p
         rid=_SLOT, project=task.project or "", task_id=task.task_id, pr_number=pr_number,
         pr_url=pull.get("html_url") or f"https://github.com/{task_repo}/pull/{pr_number}",
         head_sha=sha, base_sha=base, issue_link=issue, acceptance=acceptance,
+        reviewer_lease_id=lease_id,
         root_task_id=lineage.root.task_id if lineage.root else "", correction=correction,
         coordinator_scope=coordinator, files=files, suite_counts=suite_count_lines(pull.get("body") or ""))
     artifact = _artifact_snapshot(task, sha)

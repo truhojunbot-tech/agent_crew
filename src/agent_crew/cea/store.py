@@ -239,6 +239,18 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     for stmt in _DDL_AUTHORIZATION_RECEIPTS_TRIGGERS:
         conn.execute(stmt)
     conn.execute(_DDL_DISPATCH_NONCES)
+    # #1348: the receipt attempt counts re-admissions, while the task attempt
+    # counts dispatches. Bind both at handoff. Old nonces stay unbound.
+    try:
+        conn.execute("ALTER TABLE dispatch_nonces ADD COLUMN dispatch_attempt INTEGER")
+    except sqlite3.OperationalError as exc:
+        if "duplicate column name" not in str(exc).lower():
+            raise
+    try:
+        conn.execute("ALTER TABLE dispatch_nonces ADD COLUMN dispatch_agent TEXT")
+    except sqlite3.OperationalError as exc:
+        if "duplicate column name" not in str(exc).lower():
+            raise
     conn.execute(_DDL_INTENT_LINEAGES)
     try:
         conn.execute(_DDL_MIGRATE_LINEAGE_WORK_HASH)
