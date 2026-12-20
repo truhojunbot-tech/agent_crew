@@ -530,6 +530,10 @@ def test_no_command_is_skipped_not_passed(project, tmp_path):
 
 def test_merge_conflict_fails_on_the_rebased_head(project, tmp_path):
     repo, head = project(GREEN, {"tests/test_a.py": "def test_one():\n    assert 1\n"})
+    # A divergent squash checks the committer identity even with --no-commit.
+    # Exercise a real index conflict on hosts without a global Git identity.
+    _git(repo, "config", "user.name", "Tester")
+    _git(repo, "config", "user.email", "tester@example.invalid")
     # Move main after the PR branched so the squash cannot apply cleanly.
     author = tmp_path / "author"
     _commit(author, {"tests/test_a.py": "def test_one():\n    assert 2\n"}, "main moves")
@@ -537,6 +541,7 @@ def test_merge_conflict_fails_on_the_rebased_head(project, tmp_path):
     result = _execute(repo, head, tmp_path)
     assert result.status == "failed"
     assert result.error_info["script_test"]["reason"] == "merge_conflict"
+    assert result.error_info["script_test"]["unmerged_entries"] == 3
 
 
 def test_config_default_and_timeout(tmp_path):

@@ -2528,7 +2528,7 @@ def reviewed_base_sha(context: dict) -> str | None:
     return pins.pop() if len(pins) == 1 else None
 
 
-def _conflict_rebase_admission(conn, rows, context, task_id, project, pr, current_pr_head,
+def _conflict_rebase_admission(conn, rows, parsed, context, task_id, project, pr, current_pr_head,
                                advanced_from):
     """#1328: bind the server's ancestry check to the durable conflict and approval.
 
@@ -2574,19 +2574,28 @@ def _conflict_rebase_admission(conn, rows, context, task_id, project, pr, curren
     failed_at = _terminal_result_at(test, require_posted=True)
     if not approved_at or not failed_at or approved_at >= failed_at:
         return None
-    for row, ctx in rows:
-        if (row["task_type"] == "test" and row["task_id"] != test_id
-                and ctx.get("prev_task_id") == review_id and row["status"] == "failed"):
-            return None
-        if row["task_type"] == "review" and row["task_id"] != review_id:
-            posted = _terminal_result_at(row)
-            if posted and posted >= approved_at:
+    # Evidence is PR-wide even when an independent review/test has no edge
+    # to this root. Keep the connected component for cap accounting below.
+    for row, ctx, *_ in parsed:
+        if row["task_id"] in (test_id, review_id) or row["task_type"] not in ("review", "test"):
+            continue
+        if (not isinstance(ctx.get("repo"), str) or ctx["repo"].lower() != repo.lower()
+                or pr not in (row["pr_number"], ctx.get("pr_number"))):
+            continue
+        posted = _terminal_result_at(row)
+        if row["task_type"] == "review":
+            if not posted or posted >= approved_at:
+                return None
+        elif row["status"] == "failed":
+            pinned, ambiguous = _checked_test_sha(ctx)
+            if (ambiguous or pinned == source or ctx.get("prev_task_id") == review_id
+                    or (not pinned and (not posted or posted >= approved_at))):
                 return None
 
     # Only the conflicting test needs its error payload. Keep large suite
     # reports out of the project-wide admission read.
     result = conn.execute(
-        "SELECT error_info FROM tasks WHERE task_id=? AND findings='[]' "
+        "SELECT error_info, branch FROM tasks WHERE task_id=? AND findings='[]' AND dispatch_agent='script' "
         "AND EXISTS (SELECT 1 FROM tasks WHERE task_id=? AND findings='[]')",
         (test_id, review_id),
     ).fetchone()
@@ -2595,6 +2604,7 @@ def _conflict_rebase_admission(conn, rows, context, task_id, project, pr, curren
     if (info.get("reason") != "script_test_merge_conflict" or info.get("final") is not True
             or info.get("kind") not in (None, "agent_failed") or not isinstance(script, dict)
             or script.get("outcome") != "FAILED" or script.get("reason") != "merge_conflict"
+            or type(script.get("unmerged_entries")) is not int or script["unmerged_entries"] <= 0
             or script.get("new_failures", []) != [] or "head" in script
             or script.get("task_id", test_id) != test_id
             or _norm_sha(script.get("head_sha")) != source
@@ -2609,6 +2619,7 @@ def _conflict_rebase_admission(conn, rows, context, task_id, project, pr, curren
         "grant_kind": "conflict_rebase", "project": project, "repo": repo, "pr_number": pr,
         "root_task_id": root, "review_task_id": review_id, "test_task_id": test_id,
         "admitted_task_id": task_id, "head_sha": source, "base_sha": floor,
+        "branch": result["branch"], "base_branch": target,
         "review_base_sha": advanced_from, "acceptance": "approved behaviour unchanged",
     }
 
@@ -2795,7 +2806,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
             return deny("owner_gate:canary_HELD")
     if conflict_rebase_base is not None and "technical_extra_round" not in context:
         admission = _conflict_rebase_admission(
-            conn, rows, context, task_id, project, pr, current_pr_head, conflict_rebase_base)
+            conn, rows, parsed, context, task_id, project, pr, current_pr_head, conflict_rebase_base)
         if admission:
             if metadata_error:
                 return deny(metadata_error)
@@ -3236,10 +3247,10 @@ def record_lineage_extra_round(conn, admission, *, verified_snapshot=None):
                       design_policy_generation=verified_snapshot.generation)
     event = ("lineage_conflict_rebase_admitted" if fields.get("grant_kind") == "conflict_rebase"
              else "lineage_extra_round_admitted")
-    conn.execute(
+    return conn.execute(
         "INSERT INTO task_exec_events (task_id, event, at, fields) VALUES (?, ?, ?, ?)",
         (root, event, time.time(), json.dumps(fields)),
-    )
+    ).lastrowid
 
 
 def _technical_refusal(context: dict) -> str | None:

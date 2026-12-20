@@ -414,7 +414,7 @@ def artifact_gate_applies(task: Optional[TaskRequest], result: TaskResult) -> bo
 
 def verify_task_artifact(
     task: TaskRequest, result: TaskResult, *, repo_cwd: str,
-    commit_verifier=None,
+    commit_verifier=None, queue: Optional[TaskQueue] = None,
 ) -> tuple[bool, str]:
     """Check a completion against its declared contract (#374). Fail-closed.
 
@@ -427,7 +427,7 @@ def verify_task_artifact(
     if kind == "commit":
         return (commit_verifier or verify_implement_artifact)(task, result, repo_cwd=repo_cwd)
     if kind == "rebase":
-        return verify_rebase_artifact(task, result, repo_cwd=repo_cwd)
+        return verify_rebase_artifact(task, result, repo_cwd=repo_cwd, queue=queue)
     if kind == "report":
         return verify_report_artifact(task, result, repo_cwd=repo_cwd)
     if kind == "review":
@@ -479,8 +479,29 @@ def _diff_patch_id(repo_cwd: str, old: str, new: str) -> Optional[str]:
     return pid.stdout.split()[0] if pid.returncode == 0 and pid.stdout.strip() else None
 
 
+def _resolution_candidate(repo_cwd, source, onto, commit):
+    """Reproduce the squash independently and compare every clean index entry.
+
+    Git cannot prove semantic equivalence inside an unmerged file. Only a
+    candidate for independent review may differ there, never on clean paths.
+    """
+    from agent_crew.script_tester import Checkout, squash_conflicts
+
+    with Checkout(repo_cwd, onto) as checkout:
+        conflicts = set(squash_conflicts(checkout, source))
+        if not conflicts:
+            return False, "could not reproduce the admitted squash conflict"
+        diff = _git(checkout, "diff", "--cached", "--name-only", "--no-renames", "-z", commit)
+        if diff.returncode or set(diff.stdout.split("\0")) - {""} - conflicts:
+            return False, "resolution differs from the clean squash outside conflicted paths"
+    if _git(repo_cwd, "diff", "--quiet", onto, commit).returncode != 1:
+        return False, "resolution has no verifiable change from the new base"
+    return True, (f"conflict resolution candidate {commit} on {onto} for {source}, "
+                  f"{len(conflicts)} conflicted paths require independent review")
+
+
 def verify_rebase_artifact(
-    task: TaskRequest, result: TaskResult, *, repo_cwd: str,
+    task: TaskRequest, result: TaskResult, *, repo_cwd: str, queue: Optional[TaskQueue] = None,
 ) -> tuple[bool, str]:
     """A rebase is proven by carrying the SAME change onto the declared target.
 
@@ -500,9 +521,9 @@ def verify_rebase_artifact(
       change must be. An added empty commit or a dropped one breaks the
       one-for-one match; a changed or unrelated diff breaks both.
 
-    A rebase that needed conflict resolution changes the patch and fails
-    here. That is deliberate: this gate cannot tell a resolution from a
-    rewrite, and a human can.
+    #1328 admits changed conflict hunks for independent review only with
+    the queue's original admission and a reproduced conflict. Ordinary
+    rebases still require patch equivalence.
     """
     context = task.context if isinstance(task.context, dict) else {}
     target = str(context.get("rebase_onto") or "").strip()
@@ -521,6 +542,22 @@ def verify_rebase_artifact(
     if branch == target:
         return False, "rebased branch is the rebase target"
     try:
+        admission = None
+        if "conflict_rebase_admission_id" in context:
+            admission = queue and queue.conflict_rebase_admission(
+                task.task_id, context["conflict_rebase_admission_id"])
+            if (not admission or task.task_type != "implement" or result.task_id != task.task_id
+                    or not commit or result.branch != task.branch or task.branch != admission["branch"]
+                    or task.project != admission["project"] or context.get("repo") != admission["repo"]
+                    or result.pr_number != admission["pr_number"]
+                    or context.get("pr_number") != admission["pr_number"]
+                    or context.get("prev_task_id") != admission["test_task_id"]
+                    or context.get("auto_rebase_of") != admission["test_task_id"]
+                    or context.get("rebase_source_sha") != admission["head_sha"]
+                    or context.get("admission_head_sha") != source
+                    or context.get("rebase_onto_sha") != admission["base_sha"]
+                    or target != admission["base_branch"]):
+                return False, "resolution does not match its conflict rebase admission"
         if _git(repo_cwd, "fetch", "origin", git_fetch_refspec(target), "--quiet").returncode != 0:
             return False, f"rebase target origin/{target} unavailable"
         # Fetching the branch first is what #374's second case lacked: after a
@@ -532,6 +569,13 @@ def verify_rebase_artifact(
         if head.returncode != 0 or tip.returncode != 0:
             return False, "rebase refs are not resolvable after fetch"
         head_sha, tip_sha = head.stdout.strip(), tip.stdout.strip()
+        if admission:
+            from agent_crew.github import pr_head_sha
+            from agent_crew.script_tester import pr_base_branch
+            repo = admission["repo"]
+            if (commit != head_sha or pr_head_sha(result.pr_number, repo=repo) != commit
+                    or pr_base_branch(result.pr_number, repo=repo) != target):
+                return False, "resolution must be the exact pushed PR head on the admitted target"
         if not commit:
             commit = head_sha
             result.commit = commit
@@ -552,6 +596,8 @@ def verify_rebase_artifact(
                                pinned, tip_sha).returncode == 0:
                 floor = pinned
                 break
+        if admission and floor != admission["base_sha"]:
+            return False, "admitted conflict floor is absent from the target history"
         # The change sits on whichever target commit the worker rebased onto:
         # where it leaves origin/<target>, which must be at or after the floor.
         onto = _git(repo_cwd, "merge-base", commit, tip_sha)
@@ -589,6 +635,8 @@ def verify_rebase_artifact(
         if whole_before and whole_before == whole_after and len(after) < len(before):
             return True, (f"squashed {len(before)}→{len(after)} commit(s) onto origin/{target}; "
                           f"same total change as dispatched {source[:12]}")
+        if admission:
+            return _resolution_candidate(repo_cwd, source, onto_sha, commit)
         return False, "rebased commits are not patch-equivalent to the dispatched change"
     except Exception as exc:  # git availability is evidence, not a bypass.
         return False, f"artifact verification unavailable: {type(exc).__name__}"
@@ -3111,10 +3159,14 @@ def auto_enqueue_review(
         if impl_ctx.get("artifact_kind") == "rebase" and impl_ctx.get("auto_rebase_of"):
             # The ChatGPT carrier includes explicit scope from the description.
             compact_desc += (
-                f" Verify that conflict resolution preserves the approved behaviour of "
-                f"{impl_ctx.get('rebase_source_sha')} on the new base. "
+                f" Independently compare the approved change at {impl_ctx.get('rebase_source_sha')} "
+                f"with the resolution at {_pushed_commit} on base {impl_ctx.get('rebase_onto_sha')}. "
+                "Check every resolved hunk against both sides before approving equivalence. "
                 "Return request_changes for any behaviour change."
             )
+            if "conflict_rebase_admission_id" in impl_ctx:
+                review_context["conflict_rebase_admission_id"] = impl_ctx["conflict_rebase_admission_id"]
+                review_context["no_tester"] = False
 
         # #314 §4 P0-1: 결정론 successor id(stable transition key) — UUID 금지. crash 후 replay가
         # 같은 (impl parent, review, fix_round)에 대해 동일 id를 만들어 PK dedup으로 at-most-once.
@@ -3280,6 +3332,22 @@ def auto_enqueue_test(
         _test_repo = repo or lineage_field("repo") or (
             get_repo(cwd=repo_cwd) if repo_cwd else "") or ""
         _test_base_branch = lineage_field("base_branch")
+        if "conflict_rebase_admission_id" in review_ctx:
+            # A resolution is only a candidate until an independent reviewer
+            # approves the very commit submitted for this admission.
+            from agent_crew.github import independent_review_for_head
+            parent_id = review_ctx["prev_task_id"]
+            admission = queue.conflict_rebase_admission(
+                parent_id, review_ctx["conflict_rebase_admission_id"])
+            submitted = json.loads((queue.outbox_get(parent_id) or {}).get("result_json") or "{}")
+            head, _, _, reason = independent_review_for_head(
+                queue, review_ctx["pr_number"], _test_repo, review_task_id)
+            if (not head or not admission or admission["repo"] != _test_repo
+                    or admission["pr_number"] != review_ctx["pr_number"]
+                    or submitted.get("status") != "completed" or submitted.get("commit") != head):
+                _record_successor_refused(queue, review_task_id, "conflict_resolution_unverified",
+                                          reason, coordinator_notify_fn)
+                return None
         implementer_agent = review_ctx.get("implementer_agent")
         reviewer_agent = (
             review_ctx.get("agent_override")
@@ -3310,6 +3378,8 @@ def auto_enqueue_test(
             test_context["expected_head_sha"] = review_ctx["expected_head_sha"]
         if review_ctx.get("fix_round") is not None:
             test_context["fix_round"] = review_ctx["fix_round"]
+        if "conflict_rebase_admission_id" in review_ctx:
+            test_context["conflict_rebase_admission_id"] = review_ctx["conflict_rebase_admission_id"]
         if enforce_risk_tier:
             test_context.update({
                 "risk_tier": inherited_tier,

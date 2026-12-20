@@ -9335,6 +9335,9 @@ def create_app(
             # cannot declare or spoof its own.
             raise HTTPException(status_code=422,
                                 detail="reserved_context_key:admission_head_sha")
+        if "conflict_rebase_admission_id" in ctx:
+            raise HTTPException(status_code=422,
+                                detail="reserved_context_key:conflict_rebase_admission_id")
         if "model_escalation" in ctx:
             # #1216: a per-task model is valid only as an RCA's corrective
             # strategy. Refused here for every task type; the lineage gate
@@ -9945,7 +9948,7 @@ def create_app(
         if (not _runtime_paused and not _REPLAYING.get()
                 and artifact_gate_applies(_task, result)):
             _ok, _detail = verify_task_artifact(
-                _task, result, repo_cwd=_any_worktree_path(),
+                _task, result, repo_cwd=_any_worktree_path(), queue=q(),
                 commit_verifier=verify_implement_artifact)
             if (not _ok and _detail.startswith(MISSING_IMPLEMENT_REF_DETAIL)
                     and _task is not None and _task.task_type == "implement"
@@ -10652,6 +10655,25 @@ def create_app(
             try:
                 rd = json.loads(claim.get("result_json") or "{}")
                 stored_result = TaskResult(**rd)
+                if (task.task_type == "implement" and stored_result.status == "completed"
+                        and declared_artifact_kind(task) == "rebase"):
+                    # A result received during STOP skipped the artifact gate.
+                    # Recheck the actual push before replaying only the review
+                    # transition, without consuming a second execution receipt.
+                    ok, detail = verify_task_artifact(
+                        task, stored_result, repo_cwd=_any_worktree_path(), queue=mq)
+                    if (not ok or task.status != "completed" or stored_result.task_id != parent
+                            or hold_mismatched_pr_result(parent, stored_result, ctx)[1]):
+                        mq.record_exec_event(parent, "rebase_replay_refused", detail=detail)
+                        mq.outbox_finish_claim(parent, owner, state="expired")
+                        continue
+                    mq.merge_task_context(parent, {"result_artifact": {
+                        "kind": "rebase", "detail": detail}})
+                    _auto_enqueue_review(parent, pr_number=stored_result.pr_number,
+                                         result=stored_result)
+                    if mq.outbox_mark_applied(parent, owner):
+                        done.append(parent)
+                    continue
                 if _is_conflict_rebase_result(task.task_type, stored_result):
                     # The accepted result has consumed its CEA receipt. Resume
                     # only the cascade, using the original head and live gate.

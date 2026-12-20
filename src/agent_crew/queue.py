@@ -3623,6 +3623,8 @@ class TaskQueue:
             _conflict_rebase_base = None
         # #1253: admission_head_sha is strictly server-stamped from the live head.
         context.pop("admission_head_sha", None)
+        if task.task_type == "implement":
+            context.pop("conflict_rebase_admission_id", None)
         from agent_crew.union_tests import validate as validate_constituents
         validate_constituents(self, task, context)
         missing_root_risk = (_is_root_task(
@@ -3780,8 +3782,10 @@ class TaskQueue:
                     binding = check_design_route(conn, parent_id, context, context.get("agent_override"))
                 if grant is not None:
                     policy = self._design_snapshot(task, context, scope) if design else None
-                    record_lineage_extra_round(conn, grant, verified_snapshot=policy)
+                    event_id = record_lineage_extra_round(conn, grant, verified_snapshot=policy)
                     fields = grant[1]
+                    if fields.get("grant_kind") == "conflict_rebase":
+                        context["conflict_rebase_admission_id"] = event_id
                     if "corrective_design_task_id" in fields:
                         binding = {
                             "grant_kind": fields["grant_kind"], "grant_task_id": task.task_id,
@@ -9135,6 +9139,19 @@ class TaskQueue:
             retry_on_sqlite_lock(_write_once)
         except Exception:
             logger.exception("exec-state: heartbeat record failed task_id=%s", task_id)
+
+    def conflict_rebase_admission(self, task_id: str, event_id: int) -> Optional[dict]:
+        """Only the exact task admitted in the enqueue transaction owns this resolution."""
+        if type(event_id) is not int:
+            return None
+        with contextlib.closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT fields FROM task_exec_events WHERE event_id=? "
+                "AND event='lineage_conflict_rebase_admitted' "
+                "AND task_id=json_extract(fields,'$.root_task_id') "
+                "AND json_extract(fields,'$.admitted_task_id')=?", (event_id, task_id),
+            ).fetchone()
+            return json.loads(row["fields"]) if row else None
 
     def get_exec_state(self, task_id: str) -> Optional[dict]:
         """Snapshot columns plus the ordered event history, for GET /tasks/{id}."""

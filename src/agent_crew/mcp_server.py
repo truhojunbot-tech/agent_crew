@@ -393,7 +393,7 @@ def build_mcp_server(
             _ok, _detail = verify_task_artifact(
                 _task, result,
                 repo_cwd=str((_task_ctx or {}).get("artifact_repo_path") or os.getcwd()),
-                commit_verifier=verify_implement_artifact)
+                commit_verifier=verify_implement_artifact, queue=queue)
             if not _ok:
                 _artifact_held = _detail
                 result = no_artifact_result(result, _detail)
