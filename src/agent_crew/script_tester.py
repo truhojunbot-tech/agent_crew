@@ -36,7 +36,7 @@ from typing import NamedTuple, Optional
 from agent_crew.process_cleanup import kill_session
 from agent_crew.protocol import TaskResult
 from agent_crew.auto_batch import BatchHandoff
-from agent_crew.host_suite import host_suite_slot, HostSuiteDeferred
+from agent_crew.host_suite import HostSuiteAbandoned, HostSuiteDeferred, host_suite_slot
 from agent_crew.script_test_selection import selection_plan
 
 logger = logging.getLogger(__name__)
@@ -140,10 +140,32 @@ class HostLoadGate:
     port: Optional[int] = None
     on_deferred: Optional[Callable[[dict], None]] = None
     on_acquired: Optional[Callable[[], None]] = None
+    check_active: Optional[Callable[[], bool]] = None
 
     @classmethod
-    def from_env(cls, **kwargs) -> "HostLoadGate":
+    def from_env(cls, *, cancel_event=None, **kwargs) -> "HostLoadGate":
+        if cancel_event is not None:
+            kwargs.setdefault("sleep", cancel_event.wait)
         return cls(max_load=max_load(), **kwargs)
+
+    def confirm_launch(self) -> bool:
+        """Verify the lease under flock and across the one-time acquisition hook."""
+        if self.on_acquired is not None:
+            if self.check_active and not self.check_active():
+                return False
+            callback, self.on_acquired = self.on_acquired, None
+            callback()
+        return self.check_active is None or self.check_active()
+
+    def wait_for_rerun(self, deadline: float) -> None:
+        """An isolated launch needs the same lease, within the existing rerun budget."""
+        while self.check_active and not self.check_active():
+            if self.on_check:
+                self.on_check({"rerun_wait": True})
+            remaining = deadline - self.clock()
+            if remaining <= 0:
+                return
+            self.sleep(min(self.recheck_s, remaining))
 
     def admit(self) -> dict:
         """Block until the suite may start; return the admission evidence."""
@@ -151,6 +173,8 @@ class HostLoadGate:
         started = self.clock()
         readings: list = []
         while True:
+            if self.check_active:
+                self.check_active()
             load = read()
             waited = self.clock() - started
             readings.append({"load_5m": load, "waited_s": round(waited, 3)})
@@ -720,12 +744,14 @@ def _admit_full_suite(load_gate: Optional[HostLoadGate], record: Optional[dict])
 def _full_suite_slot(load_gate: Optional[HostLoadGate], record: Optional[dict]):
     ticket = {key: record.get(key) for key in ("project", "task_id", "priority")} if record else {}
     timing = ({"clock": load_gate.clock, "sleep": load_gate.sleep,
-               "on_check": load_gate.on_check, "port": load_gate.port}
+               "on_check": load_gate.on_check, "port": load_gate.port,
+               "check_active": load_gate.check_active, "confirm_launch": load_gate.confirm_launch}
               if load_gate is not None else {})
     with ExitStack() as stack:
         # Resume once in the same task/executor binding; never enter unlocked.
         for attempt in range(2):
             try:
+                # Each entry (including resume) checks before its first ticket.
                 receipt = stack.enter_context(host_suite_slot(kind="script_test", **ticket, **timing))
                 break
             except HostSuiteDeferred as exc:
@@ -745,9 +771,6 @@ def _full_suite_slot(load_gate: Optional[HostLoadGate], record: Optional[dict]):
             record["queue_wait_s"] = round(
                 record.get("queue_wait_s", 0.0) + receipt["queue_wait_s"], 3)
             record["host_suite_contended"] = False
-        if load_gate is not None and load_gate.on_acquired is not None:
-            callback, load_gate.on_acquired = load_gate.on_acquired, None
-            callback()
         yield receipt
 
 
@@ -1140,11 +1163,14 @@ def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional
                         record["reruns_skipped"] = skip_reason
                     else:
                         record["rerun_budget_s"] = min(config.rerun_budget_s, timeout_s)
-                        rerun_deadline = time.monotonic() + record["rerun_budget_s"]
+                        clock = load_gate.clock if load_gate else time.monotonic
+                        rerun_deadline = clock() + record["rerun_budget_s"]
                         for node_id in waivable:
                             attempts = record["reruns"][node_id] = []
                             for _ in range(2):
-                                remaining = rerun_deadline - time.monotonic()
+                                if load_gate:
+                                    load_gate.wait_for_rerun(rerun_deadline)
+                                remaining = rerun_deadline - clock()
                                 if remaining <= 0:
                                     record.update(outcome=INCOMPLETE,
                                                   reason="script_test_timeout")
@@ -1311,7 +1337,7 @@ def integration_test_task(task, repo: str, project: str) -> bool:
 def execute_test_task(task, *, repo: str, state: Optional[Mapping], cache_dir: str,
                       runner: Callable = run_command,
                       load_gate: Optional[HostLoadGate] = None, project: str = "") -> TaskResult:
-    """Run one ``test`` task by script. Never raises; never calls a provider."""
+    """Run one script test. Hand-offs and abandoned waits propagate to the server."""
     ctx = task.context if isinstance(task.context, dict) else {}
     pr_number = ctx.get("pr_number")
     pr_number = pr_number if isinstance(pr_number, int) and not isinstance(pr_number, bool) else None
@@ -1358,7 +1384,7 @@ def execute_test_task(task, *, repo: str, state: Optional[Mapping], cache_dir: s
                 record.update(outcome=FAILED, reason="ci_red")
             else:
                 record.update(outcome=INCOMPLETE, reason=f"ci_{ci_state}")
-    except BatchHandoff:
+    except (BatchHandoff, HostSuiteAbandoned):
         raise
     except Exception as exc:  # noqa: BLE001 — the stage reports, never crashes
         logger.exception("script test setup failed for %s", task.task_id)

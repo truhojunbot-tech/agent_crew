@@ -50,6 +50,7 @@ from typing import Callable, List, Optional
 
 from agent_crew import github as _github
 from agent_crew.failure_kind import FailureKind
+from agent_crew.lineage_human_gate import LineageHumanGateError
 from agent_crew.protocol import DefaultPriority, TaskRequest, TaskResult
 from agent_crew.role_mapping import provider_family
 from agent_crew.queue import (AdmissionRefused, TaskAlreadyExistsError, TaskQueue,
@@ -1177,12 +1178,17 @@ def _route_capped_implement(queue: TaskQueue, *, state_path: Optional[str],
     queue.annotate_error_info(task.task_id, reason)
     local = _local_implementer(task, state_path)
     if local:
-        queue.patch_context(task.task_id, {
-            "agent_override": local, "fallback_from_task_id": task.task_id,
-            "cloud_cap_skip": reason})
-        queue.requeue(task.task_id, reason="cloud_daily_cap_local_fallback")
-        logger.info("claude_cloud: cap rerouted %s to %s", task.task_id, local)
-        return
+        try:
+            routed = queue.patch_context(task.task_id, {
+                "agent_override": local, "fallback_from_task_id": task.task_id,
+                "cloud_cap_skip": reason})
+        except LineageHumanGateError as exc:
+            logger.warning("claude_cloud: local fallback held: %s", exc)
+        else:
+            if routed:
+                queue.requeue(task.task_id, reason="cloud_daily_cap_local_fallback")
+                logger.info("claude_cloud: cap rerouted %s to %s", task.task_id, local)
+                return
     first_notice = not (task.context or {}).get("cloud_cap_no_local_notified")
     queue.patch_context(task.task_id, {"cloud_cap_skip": reason,
                                        "cloud_cap_no_local_notified": True,
