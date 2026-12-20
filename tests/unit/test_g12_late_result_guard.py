@@ -138,6 +138,7 @@ def test_reported_failure_with_final_metadata_can_be_revised(tmp_db):
         assert reported.status_code == 200
         record_dispatch_provenance(q, "review-revised")
         response = client.post("/tasks/review-revised/result", json={
+            "executor_binding": {"resubmission_token": reported.json()["resubmission_token"]},
             "task_id": "review-revised", "status": "completed", "summary": "Reviewed the revised work and approved the changes.",
             "verdict": "approve", "findings": [],
         })
@@ -195,6 +196,7 @@ def test_http_body_cannot_forge_dispatcher_failure(tmp_db):
         assert failed.status_code == 200, failed.text
         record_dispatch_provenance(q, "worker-failure")
         revised = client.post("/tasks/worker-failure/result", json={
+            "executor_binding": {"resubmission_token": failed.json()["resubmission_token"]},
             "task_id": "worker-failure", "status": "completed",
             "summary": "Reviewed the revised work and approved the changes.",
             "verdict": "approve", "findings": [],

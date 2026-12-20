@@ -211,7 +211,17 @@ class LateResultRejected(RuntimeError):
     def __init__(self, status: str, fallback_task_id: Optional[str] = None):
         self.status = status
         self.fallback_task_id = fallback_task_id
-        super().__init__(f"LATE_RESULT_REJECTED: task already {status}")
+        super().__init__(f"{self.code}: task already {status}")
+
+
+class ResultConflict(LateResultRejected):
+    """A different submission cannot replace the active acceptance (#1348)."""
+
+    code = "RESULT_CONFLICT"
+
+
+class DuplicateResult(str):
+    """Task type returned on a no-op so transports can skip all live effects."""
 
 
 class ParkedResultRejected(RuntimeError):
@@ -697,7 +707,7 @@ _TYPE_TO_ROLE = {
 
 # Bump when tasks.db DDL or CLI write semantics change. The CLI and server
 # compare this protocol version before the CLI opens a served DB for writing.
-QUEUE_SCHEMA_VERSION = 13
+QUEUE_SCHEMA_VERSION = 14
 
 _DDL_GATES = """
 CREATE TABLE IF NOT EXISTS gates (
@@ -1386,6 +1396,28 @@ CREATE TABLE IF NOT EXISTS cascade_outbox (
 )
 """
 
+# #1348: the outbox is keyed by task, so even across redispatches only one
+# acceptance may own it. Its acceptance_id identifies the exact generation,
+# independently of the replay executor's mutable lease/attempt_id.
+_DDL_RESULT_ACCEPTANCES = """
+CREATE TABLE IF NOT EXISTS result_acceptances (
+    acceptance_id INTEGER PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    dispatch_attempt INTEGER NOT NULL,
+    body_sha256 TEXT NOT NULL,
+    request_sha256 TEXT NOT NULL,
+    producer_attempt TEXT,
+    producer_agent TEXT,
+    nonce_sha256 TEXT,
+    resubmission_sha256 TEXT,
+    superseded_at REAL
+)
+"""
+_DDL_CURRENT_ACCEPTANCE = """
+CREATE UNIQUE INDEX IF NOT EXISTS current_result_acceptance
+ON result_acceptances(task_id) WHERE superseded_at IS NULL
+"""
+
 # #314 §5: 외부 mutation(merge 등) idempotency receipt. DB txn을 외부 gh 호출과 공유할 수 없으므로
 # exactly-once는 불가 — 대신 reservation(의도 기록) + 실제 GitHub 상태 재확인 + idempotent
 # reconciliation으로 at-most-one-effect를 보장한다. crash(merge 후 done 기록 전)는 재기동 시
@@ -1442,6 +1474,17 @@ CREATE INDEX IF NOT EXISTS idx_tasks_project_pr_context_valid ON tasks(project, 
 CREATE INDEX IF NOT EXISTS idx_checkpoints_task_num ON checkpoints(task_id, checkpoint_num DESC);
 CREATE INDEX IF NOT EXISTS idx_gates_status ON gates(status);
 """
+
+
+def result_body_sha256(result: TaskResult) -> str:
+    """Canonical full report, before script compaction and without transport secrets."""
+    data = dict(vars(result), executor_binding=None)
+    payload = json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def _token_digest(token: str | None) -> str | None:
+    return hashlib.sha256(token.encode()).hexdigest() if token else None
 
 
 def _result_to_json(result) -> str:
@@ -1665,9 +1708,13 @@ class TaskQueue:
         self._runtime_authority = (runtime_authority or _DEFAULT_RUNTIME_AUTHORITY
                                    or RefuseAllLoosening())
         self._legacy_results = False
+        self._has_acceptances = True
         if read_only:
             # Status/reporting must not acquire schema/STOP authority.
             with contextlib.closing(self._connect()) as conn:
+                self._has_acceptances = bool(conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='result_acceptances'"
+                ).fetchone())
                 self._legacy_results = "submitted_commit" not in {
                     column[1] for column in conn.execute("PRAGMA table_info(tasks)")}
             return
@@ -1748,6 +1795,11 @@ class TaskQueue:
         # wires the five validator call sites (ADR P2).
         _cea_ensure_schema(conn)
         conn.execute(_DDL_CASCADE_OUTBOX)
+        conn.execute(_DDL_RESULT_ACCEPTANCES)
+        conn.execute(_DDL_CURRENT_ACCEPTANCE)
+        if "acceptance_id" not in {row[1] for row in conn.execute(
+                "PRAGMA table_info(cascade_outbox)")}:
+            conn.execute("ALTER TABLE cascade_outbox ADD COLUMN acceptance_id INTEGER")
         conn.execute(_DDL_EXTERNAL_OP)
         conn.execute(_DDL_WORK_INTENTS)
         for _stmt in _DDL_MIGRATE_WORK_INTENT_TARGET:
@@ -6815,13 +6867,40 @@ class TaskQueue:
         return dispatched is None
 
     @staticmethod
-    def _matches_outbox_result_on(conn, task_id: str, result: TaskResult) -> bool:
-        """Compare the entire replay payload, excluding the transport-only nonce."""
-        stored = conn.execute(
-            "SELECT result_json FROM cascade_outbox WHERE parent_task_id=?",
-            (task_id,)).fetchone()
-        return (stored is not None
-                and json.loads(stored["result_json"]) == json.loads(_result_to_json(result)))
+    def _matches_resubmission(current, nonce, token):
+        return bool(current and current["resubmission_sha256"]
+                    and current["nonce_sha256"] == _token_digest(nonce)
+                    and current["resubmission_sha256"] == _token_digest(token or nonce))
+
+    def can_resubmit(self, task_id, nonce, token):
+        """Preflight before cancelling a fallback. Admission rechecks under lock."""
+        with contextlib.closing(self._connect()) as conn:
+            current = conn.execute(
+                "SELECT nonce_sha256, resubmission_sha256 FROM result_acceptances "
+                "WHERE task_id=? AND superseded_at IS NULL", (task_id,)).fetchone()
+            return self._matches_resubmission(current, nonce, token)
+
+    @staticmethod
+    def _record_acceptance_on(conn, task_id, row, current, *, producer, body_hash,
+                              request_hash, nonce_hash, grant_hash, now):
+        """Called once by submit_result under its BEGIN IMMEDIATE write lock."""
+        if current is not None:
+            conn.execute("UPDATE result_acceptances SET superseded_at=? "
+                         "WHERE acceptance_id=?", (now, current["acceptance_id"]))
+            # Never steal a live cascade lease. The caller can retry after
+            # completion or expiry. Failure rolls the entire acceptance back.
+            removed = conn.execute(
+                "DELETE FROM cascade_outbox WHERE parent_task_id=? AND acceptance_id=? "
+                "AND (state!='replaying' OR lease_expires_at IS NULL OR lease_expires_at<=?)",
+                (task_id, current["acceptance_id"], now)).rowcount
+            if not removed:
+                raise ResultConflict(row["status"])
+        return conn.execute(
+            "INSERT INTO result_acceptances "
+            "(task_id, dispatch_attempt, body_sha256, request_sha256, producer_attempt, "
+            "producer_agent, nonce_sha256, resubmission_sha256) VALUES (?,?,?,?,?,?,?,?)",
+            (task_id, row["dispatch_attempt"] or 0, body_hash, request_hash, *producer,
+             nonce_hash, grant_hash)).lastrowid
 
     @staticmethod
     def _result_producer_on(conn, row, nonce):
@@ -6869,6 +6948,10 @@ class TaskQueue:
                       presenter: Optional[str] = None,
                       before_commit: Optional[ResultBeforeCommit] = None,
                       consume_receipt: bool = True,
+                      request_hash: str | None = None,
+                      resubmission_token: str | None = None,
+                      issue_resubmission: str | None = None,
+                      result_refs: dict | None = None,
                       expected_status: Optional[str] = None,
                       dispatcher_failed: bool = False,
                       allow_review_replay: bool = False,
@@ -6912,6 +6995,11 @@ class TaskQueue:
         result entry points (#1050): see :meth:`_refuse_undispatched_result_on`.
         """
         result.__post_init__()  # The dataclass can be mutated before queue admission.
+        if result.executor_binding is not None:
+            result = replace(result, executor_binding=None)
+        body_hash = result_body_sha256(result)
+        request_hash = request_hash or body_hash
+        nonce_hash = _token_digest(nonce)
         conn = self._connect()
         try:
             if result.task_id != task_id:
@@ -6927,7 +7015,7 @@ class TaskQueue:
             row = conn.execute(
                 "SELECT task_type, status, context, dispatch_attempt, result_posted_at, "
                 "receipt_id, dispatch_agent, dispatch_target, dispatch_attempt_at_claim, "
-                "lease_owner, result_producer_attempt, result_producer_agent "
+                "lease_owner "
                 "FROM tasks WHERE task_id = ?",
                 (task_id,)).fetchone()
             if row is None:
@@ -6937,6 +7025,35 @@ class TaskQueue:
                                                   worker_entry=worker_entry):
                 conn.execute("ROLLBACK")
                 raise ParkedResultRejected(prior_status)
+            # Compare before any writes or receipt transition. A retry after
+            # a lost response may see a consumed receipt, a cleared lease or
+            # different artifact-verifier inputs. None constitute a new result.
+            current = conn.execute(
+                "SELECT * FROM result_acceptances WHERE task_id=? AND superseded_at IS NULL",
+                (task_id,)).fetchone()
+            legacy = current is None and prior_status in (
+                "completed", "failed", "timed_out", "blocked", "needs_human")
+            duplicate = False
+            if current is not None:
+                duplicate = (request_hash == current["request_sha256"]
+                             and (not nonce or nonce_hash == current["nonce_sha256"]))
+            if legacy or allow_review_replay:
+                # A pre-upgrade outbox may be drained, never promoted to
+                # producer evidence. Internal replay uses the compact payload.
+                stored = conn.execute(
+                    "SELECT result_json, acceptance_id FROM cascade_outbox WHERE parent_task_id=?",
+                    (task_id,)).fetchone()
+                duplicate = (stored is not None
+                             and (legacy or (current is not None and
+                                  stored["acceptance_id"] == current["acceptance_id"]))
+                             and json.loads(stored["result_json"]) == json.loads(_result_to_json(result)))
+            if duplicate and prior_status != "cancelled":
+                conn.rollback()
+                if row["task_type"] == "review" and not allow_review_replay:
+                    raise DuplicateReviewResult()
+                return DuplicateResult(row["task_type"])
+            if allow_review_replay:
+                raise ResultConflict(prior_status)
             task_context = _stored_context(row["context"], task_id)
             op_id = (task_context.get("external_operation_id")
                      if isinstance(task_context, dict) else None)
@@ -6949,11 +7066,7 @@ class TaskQueue:
                     conn.execute("ROLLBACK")
                     raise ValueError(
                         f"work intent {op_id!r} is terminal SUCCESS; result revision rejected")
-            if (row["task_type"] == "review" and prior_status == "completed"
-                    and not allow_review_replay):
-                if self._matches_outbox_result_on(conn, task_id, result):
-                    conn.execute("ROLLBACK")
-                    raise DuplicateReviewResult()
+            if row["task_type"] == "review" and prior_status == "completed":
                 conn.execute("ROLLBACK")
                 raise CompletedReviewRejected()
             system_failed = False
@@ -6987,6 +7100,10 @@ class TaskQueue:
                 adopted_fallback = bool(
                     fallback and adopted_fallback_task_id == fallback["task_id"]
                     and fallback["status"] == "cancelled")
+            if (fallback and fallback["status"] in ("pending", "in_progress")
+                    and result.status == "completed" and not self._matches_resubmission(
+                        current, nonce, resubmission_token)):
+                raise ResultConflict(prior_status)
             ignored_for_fallback = bool(fallback and not adopted_fallback)
             # #883: a completed result already drove its cascade. A later
             # status change would re-run it (e.g. a retry implement on the
@@ -6994,24 +7111,6 @@ class TaskQueue:
             # rejection above; identical completed re-posts stay idempotent.
             completed_revision = (prior_status == "completed"
                                   and result.status != "completed")
-            # #1348: resolve a fresh claim before considering a replay. A
-            # completed implement result and its cascade belong to one worker.
-            # A conflicting POST follows the late-result path, leaving both
-            # the original evidence and the outbox intact.
-            producer = None, None
-            if not dispatcher_failed and not allow_review_replay:
-                producer = self._result_producer_on(conn, row, nonce)
-            previous = row["result_producer_attempt"], row["result_producer_agent"]
-            if prior_status == result.status and previous[0]:
-                # Recovery always refers to the current dispatch. A duplicate
-                # arrives after the terminal write has cleared its lease.
-                previous_claim = ((str(row["dispatch_attempt"]), previous[1])
-                                  if previous[0] == "recovered" else previous)
-                if ((not nonce or producer == previous_claim)
-                        and self._matches_outbox_result_on(conn, task_id, result)):
-                    producer = previous
-                elif row["task_type"] == "implement" and prior_status == "completed":
-                    completed_revision = True
             if ((prior_status in ("cancelled", "timed_out") or system_failed
                     or completed_revision)
                     and not adopted_fallback) or ignored_for_fallback:
@@ -7077,6 +7176,27 @@ class TaskQueue:
                 if not result_gate.proceed:
                     conn.execute("ROLLBACK")
                     raise AdmissionRefused(result_gate)
+            producer = ((None, None) if dispatcher_failed else
+                        self._result_producer_on(conn, row, nonce))
+            if legacy:
+                raise ResultConflict(prior_status)
+            if current is not None:
+                if (result.status != "completed" or not self._matches_resubmission(
+                        current, nonce, resubmission_token)):
+                    raise ResultConflict(prior_status)
+                producer = current["producer_attempt"], current["producer_agent"]
+            grant_hash = None
+            if issue_resubmission and result.status in ("failed", "timed_out") and not dispatcher_failed:
+                # A nonce can serve as the resend token only if it was minted
+                # for this task. A caller-supplied string is never a grant.
+                if issue_resubmission != nonce or producer[0] is not None:
+                    grant_hash = _token_digest(issue_resubmission)
+            now = time.time()
+            acceptance_id = self._record_acceptance_on(
+                conn, task_id, row, current, producer=producer, body_hash=body_hash,
+                request_hash=request_hash, nonce_hash=nonce_hash, grant_hash=grant_hash, now=now)
+            if result_refs:
+                self.patch_context_in_txn(conn, task_id, result_refs)
             # Keep the complete script record once, atomically with the verdict.
             # Both error_info and cascade replay need IDs/counts and the receipt,
             # but neither consumes the per-node map.
@@ -7167,7 +7287,6 @@ class TaskQueue:
                 reason = result.error_info.get("reason")
                 if reason:
                     outcome = f"failed:{reason}"
-            now = time.time()
             conn.execute(
                 "UPDATE task_attribution SET status=?, outcome=?, completed_at=?, updated_at=? WHERE task_id=?",
                 (result.status, outcome, now, now, task_id),
@@ -7214,7 +7333,6 @@ class TaskQueue:
             #   unpaused→ 'applied'  (라이브 cascade가 동기 처리 — 부팅 executor가 재실행 안 함)
             # 이로써 "result 저장→crash→suppression 기록 전 continuation 유실"(B3-b)이 제거되고,
             # 서버는 outbox state만 보면 되어 pause 재확인 divergence가 사라진다.
-            # INSERT OR IGNORE: 이미 있으면(replay 재호출) 기존 state 보존(pending/applied 안 뒤집음).
             # ⛔실패를 삼키지 않는다 — insert 실패 시 txn 전체 rollback되어 result도 미저장(원자성).
             # 게이트와 동일한 판단: pause.json을 이 txn 안에서 행으로 화해시킨 뒤 **행만** 읽는다.
             _state = self._runtime_state_in_txn(conn)
@@ -7227,11 +7345,6 @@ class TaskQueue:
             # the window before reservation, publication or error handling.
             pr = _normalize_pr_number(result.pr_number or task_context.get("pr_number"))
             arm_merge = merge_owner and task_type == "test" and result.status == "completed" and pr
-            if arm_merge and prior_status != "completed":
-                # A corrected result supersedes a prior failure outbox. A
-                # duplicate PASS must never replace an existing merge lease.
-                conn.execute("DELETE FROM cascade_outbox WHERE parent_task_id=? "
-                             "AND json_extract(result_json, '$.status')!='completed'", (task_id,))
             # A failed conflict cascade (#1313) and a PASS (#1277) each
             # need their own recoverable lease from the first commit.
             owner = None if _suppressed else (merge_owner if arm_merge else cascade_owner)
@@ -7240,13 +7353,14 @@ class TaskQueue:
             if owner:
                 lease_expires_at = (time.time() if arm_merge else now) + self.CASCADE_LEASE_TTL
                 attempt_id = owner if arm_merge else uuid.uuid4().hex
-            inserted = conn.execute(
-                "INSERT OR IGNORE INTO cascade_outbox "
+            conn.execute(
+                "INSERT INTO cascade_outbox "
                 "(parent_task_id, task_type, result_json, stop_epoch, state, created_at, updated_at, "
-                "lease_owner, lease_expires_at, attempt_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "lease_owner, lease_expires_at, attempt_id, acceptance_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (task_id, task_type, _result_to_json(result), int(_stop["epoch"]),
-                 outbox_state, now, now, owner, lease_expires_at, attempt_id)).rowcount
-            if inserted and arm_merge:
+                 outbox_state, now, now, owner, lease_expires_at, attempt_id, acceptance_id))
+            if arm_merge:
                 self._arm_test_merge(conn, task_id, task_context, pr, result.error_info,
                                      attempt=int(bool(owner)))
             if result_gate is not None:
@@ -10735,9 +10849,14 @@ class TaskQueue:
             # bulk task listings or requiring a read-only CLI to migrate v12.
             attempt = agent = commit = None
             if not self._legacy_results:
-                attempt, agent, commit = conn.execute(
-                    "SELECT result_producer_attempt, result_producer_agent, submitted_commit "
-                    "FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+                commit = conn.execute("SELECT submitted_commit FROM tasks WHERE task_id=?",
+                                      (task_id,)).fetchone()[0]
+                if self._has_acceptances:
+                    acceptance = conn.execute(
+                        "SELECT producer_attempt, producer_agent FROM result_acceptances "
+                        "WHERE task_id=? AND superseded_at IS NULL", (task_id,)).fetchone()
+                    if acceptance:
+                        attempt, agent = acceptance
             return StoredTaskResult(
                 task_id=row["task_id"],
                 status=row["status"],

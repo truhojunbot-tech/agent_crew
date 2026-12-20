@@ -45,15 +45,17 @@ from agent_crew.pipeline import (
     auto_fallback_failed_task,    hold_mismatched_pr_result,
     artifact_gate_applies, declared_artifact_kind, dispatch_base_absent_hold, no_artifact_result,
     verify_implement_artifact, verify_task_artifact, review_publication_decision,
+    result_submission_options,
     requeue_review_at_head, _successor_project,
 )
 from agent_crew.protocol import (
-    TaskRequest, TaskResult, RESULT_BRANCH_CONTEXT_KEY, RESULT_COMMIT_CONTEXT_KEY,
+    TaskRequest, TaskResult,
 )
 from agent_crew.memory_capture import capture_result_best_effort
 from agent_crew.queue import (
     AdmissionRefused, CompletedReviewRejected, DuplicateReviewResult, InvalidReviewResult,
     LateResultRejected, ParkedResultRejected, PausedError as _PausedError, TaskQueue,
+    DuplicateResult, result_body_sha256,
     claim_lease_seconds, is_sqlite_locked_error, retry_on_sqlite_lock,
 )
 from agent_crew.role_mapping import (
@@ -362,6 +364,7 @@ def build_mcp_server(
         # was dispatched for, before the row is written — same gate as the HTTP
         # transport, because a guard on one transport is a guard an agent walks
         # around by changing how it reports (#123 exists for this reason).
+        request_hash = result_body_sha256(result)
         _task_ctx = queue.get_task_context(task_id)
         result, mismatch = hold_mismatched_pr_result(task_id, result, _task_ctx)
         _artifact_held = None
@@ -402,14 +405,17 @@ def build_mcp_server(
                                       "detail": _detail}
         # Popped before the row is written — a spent credential does not belong
         # in `result_json` (see `TaskResult.executor_binding`).
-        _nonce, _presenter = result.take_executor_binding()
+        options = result_submission_options(result, _artifact_held, _artifact_verified,
+                                            worker_entry=True)
         try:
             task_type = retry_on_sqlite_lock(
-                queue.submit_result, task_id, result, nonce=_nonce,
-                presenter=_presenter,
+                queue.submit_result, task_id, result, request_hash=request_hash, **options,
                 validate_review=True,
                 # #1050: the worker-facing entry point.
                 worker_entry=True)
+            if isinstance(task_type, DuplicateResult):
+                return {"acknowledged": True, "task_id": task_id, "task_type": task_type,
+                        "duplicate": True}
             capture_result_best_effort(queue.db_path, task_id, result)
         except AdmissionRefused as exc:
             # Both transports or neither: HTTP answers 409 for a refused P2
@@ -436,21 +442,6 @@ def build_mcp_server(
             return {"acknowledged": False, "error": str(exc)}
         except ValueError as e:
             return {"acknowledged": False, "error": str(e)}
-        # #348: mirror HTTP's post-commit, fail-soft persistence. This is
-        # intentionally outside the STOP-atomic result submit and must not
-        # change the cascade suppression response when STOP wins the race.
-        _result_ref = {
-            key: value for key, value in (
-                (RESULT_BRANCH_CONTEXT_KEY, result.branch),
-                (RESULT_COMMIT_CONTEXT_KEY, result.commit),
-                ("result_artifact", _artifact_verified),
-            ) if value
-        }
-        if _result_ref:
-            try:
-                retry_on_sqlite_lock(queue.merge_task_context, task_id, _result_ref)
-            except Exception:
-                logger.exception("MCP submit_result: could not persist result ref metadata for %s", task_id)
         if _discuss_missing:
             from agent_crew.server import coordinator_notice_once
             coordinator_notice_once(queue, task_id, DISCUSS_ARTIFACT_MISSING,
@@ -462,8 +453,11 @@ def build_mcp_server(
                     "held": "pr_number_mismatch",
                     "requested_pr": requested, "reported_pr": reported}
         if _artifact_held is not None:
-            return {"acknowledged": True, "task_id": task_id, "task_type": task_type,
+            held = {"acknowledged": True, "task_id": task_id, "task_type": task_type,
                     "held": "no_artifact", "reason": "no_artifact", "detail": _artifact_held}
+            if options["issue_resubmission"] and not options["nonce"]:
+                held["resubmission_token"] = options["issue_resubmission"]
+            return held
 
         # Stage cascade — same hooks as the HTTP path so the pipeline does
         # not stall after the first stage when an agent uses MCP-only
@@ -503,7 +497,10 @@ def build_mcp_server(
 
         from agent_crew.server import notify_lineage_end
         notify_lineage_end(queue, task_id, continuation=continuation)
-        return {"acknowledged": True, "task_id": task_id, "task_type": task_type}
+        response = {"acknowledged": True, "task_id": task_id, "task_type": task_type}
+        if options["issue_resubmission"]:
+            response["resubmission_token"] = options["issue_resubmission"]
+        return response
 
     def _cascade_stage(queue, task_id, task_type, result, _task_ctx) -> bool:
         """The stage cascade itself, so the STOP handling above wraps all of it."""

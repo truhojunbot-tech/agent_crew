@@ -27,6 +27,7 @@ import sqlite3
 import json
 import subprocess
 import time
+import uuid
 from datetime import datetime, timezone
 from dataclasses import dataclass, replace
 from typing import Optional
@@ -43,7 +44,7 @@ from agent_crew.protocol import (
     GateRequest,
     TaskRequest,
     TaskResult,
-    normalize_pr_number,
+    normalize_pr_number, RESULT_BRANCH_CONTEXT_KEY, RESULT_COMMIT_CONTEXT_KEY,
 )
 from agent_crew.queue import (TaskQueue, PausedError, TaskAlreadyExistsError,
                               DuplicateReviewError, MalformedStoredRow, AdmissionRefused,
@@ -699,6 +700,36 @@ def dispatch_base_absent_hold(task: Optional[TaskRequest], result: TaskResult) -
     logger.info("artifact gate would FAIL under enforce for %s — %s (shadow: result stands)",
                 task.task_id, DISPATCH_BASE_ABSENT_DETAIL)
     return None
+
+
+def result_submission_options(result, held, verified, *, worker_entry):
+    """Trusted HTTP/MCP inputs for one queue acceptance, never from error_info.
+
+    A missing-ref invitation authorizes the existing dispatch nonce once.
+    Nonce-free transports instead receive a fresh one-use token in the hold.
+    Both credentials travel only inside executor_binding and are stripped.
+    """
+    binding = result.executor_binding if isinstance(result.executor_binding, dict) else {}
+    token = binding.get("resubmission_token")
+    nonce, presenter = result.take_executor_binding()
+    missing = held is not None and held.startswith(MISSING_IMPLEMENT_REF_DETAIL)
+    grant = None
+    if missing:
+        grant = nonce or uuid.uuid4().hex
+    elif worker_entry and held is None and result.status == "failed":
+        # #265 permitted workers to correct reported failures. Require the
+        # server's explicit one-use token, even with CEA off.
+        grant = uuid.uuid4().hex
+    return dict(
+        nonce=nonce, presenter=presenter, consume_receipt=not missing,
+        resubmission_token=token if isinstance(token, str) else None,
+        issue_resubmission=grant,
+        result_refs={key: value for key, value in (
+            (RESULT_BRANCH_CONTEXT_KEY, result.branch),
+            (RESULT_COMMIT_CONTEXT_KEY, result.commit),
+            ("result_artifact", verified),
+        ) if value},
+    )
 
 
 def no_artifact_result(result: TaskResult, detail: str) -> TaskResult:

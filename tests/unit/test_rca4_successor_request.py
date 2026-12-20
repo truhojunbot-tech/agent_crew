@@ -2,7 +2,10 @@
 scope — the fix round under review and a coordinator's scope — not only the
 lineage root's acceptance and the PR body's (possibly stale) suite counts."""
 
+from concurrent.futures import ThreadPoolExecutor
+import json
 import sqlite3
+import threading
 
 import pytest
 from fastapi.testclient import TestClient
@@ -351,8 +354,7 @@ def test_first_reservation_requires_handoff(queue, window):
     assert (stored.producer_attempt, stored.producer_agent) == expected.get(window, (None, None))
 
 
-@pytest.mark.parametrize("changed_findings", [True, False])
-def test_two_nonces_do_not_mix_results_and_producers(tmp_db, changed_findings):
+def _two_started_workers(tmp_db):
     # Allow two dispatches on one receipt, then handle both late starts
     # and results with CEA off. Off-only admission has a one-attempt budget.
     queue = TaskQueue(tmp_db, cea_config=EngineConfig(**ADVISORY, default_max_attempts=2),
@@ -365,6 +367,12 @@ def test_two_nonces_do_not_mix_results_and_producers(tmp_db, changed_findings):
     queue = TaskQueue(tmp_db, cea_config=EngineConfig(mode="off"))
     assert first and queue.start_execution(FIX, first)["nonce_spent"]
     assert second and queue.start_execution(FIX, second)["nonce_spent"]
+    return queue, first, second
+
+
+@pytest.mark.parametrize("changed_findings", [True, False])
+def test_two_nonces_do_not_mix_results_and_producers(tmp_db, changed_findings):
+    queue, first, second = _two_started_workers(tmp_db)
     queue.submit_result(FIX, _completed_fix(), nonce=first, worker_entry=True)
     assert queue.get_result(FIX).producer_attempt == "1"
     original = queue.outbox_get(FIX)
@@ -432,6 +440,8 @@ def test_old_row_stays_unknown_before_and_after_migration(queue, tmp_db):
                               "result_producer_attempt": "1", "result_producer_agent": "claude"})
     # Recreate v12 with dispatch history, a consumed nonce and spoofed context.
     with sqlite3.connect(tmp_db) as conn:
+        conn.execute("DROP TABLE result_acceptances")
+        conn.execute("ALTER TABLE cascade_outbox DROP COLUMN acceptance_id")
         for column in ("result_producer_attempt", "result_producer_agent", "submitted_commit",
                        "dispatch_attempt_at_claim"):
             conn.execute(f"ALTER TABLE tasks DROP COLUMN {column}")
@@ -461,3 +471,100 @@ def test_unproven_claim_does_not_inherit_dispatch(queue, new_claim):
         assert queue.dequeue(agent="claude", role="implementer").task_id == FIX
     queue.submit_result(FIX, _completed_fix(), nonce=None if new_claim else "invalid")
     assert "result-producing attempt/agent: UNKNOWN" in _body(queue, "review-fix-r1")
+
+
+def _snapshot(queue):
+    return (queue.get_result(FIX), queue.outbox_get(FIX), queue.get_exec_state(FIX))
+
+
+def test_unbound_a_nonced_b_a_never_changes_the_winner(tmp_db):
+    queue, _, second = _two_started_workers(tmp_db)
+    queue.submit_result(FIX, _completed_fix(), worker_entry=True)
+    before = _snapshot(queue)
+    assert before[0].producer_agent is None
+    other = _completed_fix()
+    other.summary = "another worker"
+    other.findings = ["new finding"]
+    with pytest.raises(LateResultRejected):
+        queue.submit_result(FIX, other, nonce=second, worker_entry=True)
+    assert _snapshot(queue) == before
+    queue.submit_result(FIX, _completed_fix(), worker_entry=True)
+    assert _snapshot(queue) == before
+
+
+def test_attributed_replay_is_read_only(queue):
+    nonce = _claim_fix(queue)
+    queue.submit_result(FIX, _completed_fix(), nonce=nonce, worker_entry=True)
+    before = _snapshot(queue)
+    queue.submit_result(FIX, _completed_fix(), nonce=nonce, worker_entry=True,
+                        before_commit=lambda *_: pytest.fail("replay wrote a result"))
+    assert _snapshot(queue) == before
+
+
+def test_concurrent_acceptance_has_one_winner(queue, tmp_db):
+    nonce = _claim_fix(queue)
+    barrier = threading.Barrier(2)
+
+    def accept(summary):
+        result = _completed_fix()
+        result.summary = summary
+        barrier.wait(timeout=5)
+        try:
+            queue.submit_result(FIX, result, nonce=nonce, worker_entry=True)
+        except LateResultRejected:
+            return None
+        return summary
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        winner, = filter(None, pool.map(accept, ["one", "two"]))
+    stored, outbox, _ = _snapshot(queue)
+    assert stored.summary == winner == json.loads(outbox["result_json"])["summary"]
+    with sqlite3.connect(tmp_db) as conn:
+        assert conn.execute(
+            "SELECT acceptance_id, dispatch_attempt, producer_agent FROM result_acceptances "
+            "WHERE task_id=?", (FIX,)).fetchall() == [(outbox["acceptance_id"], 1, "codex")]
+
+
+def test_pre_record_result_cannot_acquire_a_producer(queue, tmp_db):
+    nonce = _claim_fix(queue)
+    queue.submit_result(FIX, _completed_fix(), nonce=nonce)
+    with sqlite3.connect(tmp_db) as conn:
+        conn.execute("DROP TABLE result_acceptances")
+        conn.execute("ALTER TABLE cascade_outbox DROP COLUMN acceptance_id")
+    assert TaskQueue(tmp_db, read_only=True).get_result(FIX).producer_agent is None
+    queue = TaskQueue(tmp_db)
+    queue.submit_result(FIX, _completed_fix(), nonce=nonce)
+    assert queue.get_result(FIX).producer_agent is None
+    with sqlite3.connect(tmp_db) as conn:
+        assert conn.execute("SELECT count(*) FROM result_acceptances").fetchone() == (0,)
+
+
+def test_resubmission_rolls_back_and_preserves_stop_and_lease(queue, tmp_db):
+    nonce = _claim_fix(queue)
+    failure = TaskResult(FIX, "failed", "held")
+    queue.submit_result(FIX, failure, nonce=nonce, issue_resubmission="grant",
+                        cascade_owner="original")
+    before = _snapshot(queue)
+    with pytest.raises(LateResultRejected):
+        queue.submit_result(FIX, _completed_fix(), nonce=nonce, resubmission_token="grant")
+    assert _snapshot(queue) == before
+    assert queue.outbox_mark_applied(FIX, "original")
+    queue.set_stop_epoch(True)
+    before = _snapshot(queue)
+
+    def abort(*_):
+        raise RuntimeError("abort correction")
+
+    with pytest.raises(RuntimeError, match="abort correction"):
+        queue.submit_result(FIX, _completed_fix(), nonce=nonce, resubmission_token="grant",
+                            before_commit=abort)
+    assert _snapshot(queue) == before
+    queue.submit_result(FIX, _completed_fix(), nonce=nonce, resubmission_token="grant")
+    after = _snapshot(queue)
+    assert after[1]["state"] == "pending"
+    assert json.loads(after[1]["result_json"])["commit"] == HEAD
+    queue.submit_result(FIX, _completed_fix(), nonce=nonce)
+    assert _snapshot(queue) == after
+    with sqlite3.connect(tmp_db) as conn:
+        assert conn.execute("SELECT count(*) FROM result_acceptances WHERE task_id=?",
+                            (FIX,)).fetchone() == (2,)

@@ -17,7 +17,8 @@ def _prepare(db, fallback_status=None, original_status="failed"):
     assert queue.dequeue(role="implementer")
     record_dispatch_provenance(queue, "impl-root")
     queue.submit_result("impl-root", TaskResult(
-        task_id="impl-root", status=original_status, summary="wrapper failed"))
+        task_id="impl-root", status=original_status, summary="wrapper failed"),
+        issue_resubmission="server-token")
     if fallback_status is not None:
         queue.enqueue(TaskRequest(
             task_id="fallback-impl-root-d1", task_type="implement",
@@ -36,12 +37,12 @@ def _prepare(db, fallback_status=None, original_status="failed"):
     return queue
 
 
-def _late_post(db):
+def _late_post(db, token=None):
     app = create_app(db, watchdog_disabled=True, anomaly_disabled=True)
     with TestClient(app) as client:
         return client.post("/tasks/impl-root/result", json={
             "task_id": "impl-root", "status": "completed", "summary": "original finished",
-            "commit": "a" * 40,
+            "commit": "a" * 40, "executor_binding": {"resubmission_token": token},
         })
 
 
@@ -50,7 +51,7 @@ def _late_post(db):
 def test_unfinished_fallback_is_cancelled_before_original_review(
         tmp_db, fallback_status, original_status):
     queue = _prepare(tmp_db, fallback_status, original_status)
-    response = _late_post(tmp_db)
+    response = _late_post(tmp_db, "server-token")
     assert response.status_code == 200, response.text
     assert response.json().get("status") != "ignored_late_result"
     assert queue.get_task_status("impl-root") == "completed"
@@ -61,7 +62,7 @@ def test_unfinished_fallback_is_cancelled_before_original_review(
 @pytest.mark.parametrize("fallback_status", ["completed", "failed", "timed_out", "cancelled"])
 def test_finished_fallback_keeps_original_failed_and_audits_late_result(tmp_db, fallback_status):
     queue = _prepare(tmp_db, fallback_status)
-    response = _late_post(tmp_db)
+    response = _late_post(tmp_db, "server-token")
     assert response.status_code == 200, response.text
     assert response.json() == {"status": "ignored_late_result",
                                "fallback_task_id": "fallback-impl-root-d1"}
@@ -74,10 +75,17 @@ def test_finished_fallback_keeps_original_failed_and_audits_late_result(tmp_db, 
     assert late[0]["summary"] == "original finished"
 
 
-def test_late_original_without_fallback_keeps_existing_revision(tmp_db):
+def test_late_original_without_fallback_requires_a_resubmission_token(tmp_db):
     queue = _prepare(tmp_db)
     response = _late_post(tmp_db)
-    assert response.status_code == 200, response.text
-    assert response.json().get("status") != "ignored_late_result"
-    assert queue.get_task_status("impl-root") == "completed"
-    assert len([t for t in queue.list_tasks() if t.task_type == "review"]) == 1
+    assert response.status_code == 409, response.text
+    assert "RESULT_CONFLICT" in response.json()["reason"]
+    assert queue.get_task_status("impl-root") == "failed"
+    assert not [t for t in queue.list_tasks() if t.task_type == "review"]
+
+def test_invalid_resubmission_cannot_cancel_fallback(tmp_db):
+    queue = _prepare(tmp_db, "pending")
+    response = _late_post(tmp_db, "wrong")
+    assert response.status_code == 409, response.text
+    assert queue.get_task_status("fallback-impl-root-d1") == "pending"
+    assert queue.get_task_status("impl-root") == "failed"

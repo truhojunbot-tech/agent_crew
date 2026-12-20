@@ -70,7 +70,7 @@ from agent_crew.pipeline import (
     successor_context as _successor_context,
     MAX_TASK_RETRIES,
     hold_mismatched_pr_result,
-    MISSING_IMPLEMENT_REF_DETAIL,
+    MISSING_IMPLEMENT_REF_DETAIL, result_submission_options,
     artifact_gate_applies,
     declared_artifact_kind,
     no_artifact_result, dispatch_base_absent_hold,
@@ -94,7 +94,7 @@ from agent_crew.protocol import (
 from agent_crew.queue import (AdmissionRefused, CompletedReviewRejected, DuplicateReviewError,
                               DuplicateReviewResult, InvalidReviewResult, InvalidRiskTierError,
                               PausedError, ResultBeforeCommit,
-                              LateResultRejected,
+                              LateResultRejected, DuplicateResult, result_body_sha256,
                               ParkedResultRejected,
                               TaskAlreadyExistsError,
                               is_sqlite_locked_error, merge_receipt_stop,
@@ -9824,6 +9824,7 @@ def create_app(
         # discuss-task follow-up pushes.
         _task = q().get_task(task_id, compact=True)
         ctx = _task.context if _task else {}
+        request_hash = result_body_sha256(result)
         _artifact_held = None
         _provider_error = result.error_info if isinstance(result.error_info, dict) else {}
         if (_task is not None and _task.task_type == "test" and result.status == "failed"
@@ -9948,6 +9949,13 @@ def create_app(
             except Exception:
                 logger.exception("POST /tasks/%s/result: discuss artifact capture failed",
                                  task_id)
+        # §2.2 / P2 RESULT. Popped, not read: the nonce is a spent credential
+        # and must not reach `result_json`. `presenter` defaults to the task's
+        # dispatch agent only when the worker did not name itself — an asserted
+        # identity either way under P2a, and the receipt records that it is.
+        options = result_submission_options(result, _artifact_held, _artifact_verified,
+                                            worker_entry=_worker_entry)
+        _nonce = options["nonce"]
         # #265: worker-reported failures can still be revised by that worker.
         # Queue admission now refuses a timeout, cancel or dispatcher failure
         # under the write lock, so those statuses never reach revision logging.
@@ -9961,7 +9969,8 @@ def create_app(
             # checks the same lineage under its result write lock; if this
             # snapshot is stale, the fallback still wins and the late result
             # is retained as evidence only.
-            if len(_fallbacks) == 1 and _fallbacks[0].status in ("pending", "in_progress"):
+            if (len(_fallbacks) == 1 and _fallbacks[0].status in ("pending", "in_progress")
+                    and q().can_resubmit(task_id, _nonce, options["resubmission_token"])):
                 _fallback_id = _fallbacks[0].task_id
                 try:
                     _cancelled = cancel_task(_fallback_id)
@@ -9972,71 +9981,38 @@ def create_app(
                 except Exception:
                     logger.exception("POST /tasks/%s/result: fallback cancellation failed",
                                      task_id)
-        # §2.2 / P2 RESULT. Popped, not read: the nonce is a spent credential
-        # and must not reach `result_json`. `presenter` defaults to the task's
-        # dispatch agent only when the worker did not name itself — an asserted
-        # identity either way under P2a, and the receipt records that it is.
-        _nonce, _presenter = result.take_executor_binding()
         merge_owner = "" if _REPLAYING.get() else f"merge-{uuid.uuid4().hex}"
         conflict_owner = (f"conflict-{uuid.uuid4().hex}" if _task is not None
                           and _is_conflict_rebase_result(_task.task_type, result) else None)
         try:
             task_type = retry_on_sqlite_lock(
-                q().submit_result, task_id, result, nonce=_nonce,
-                presenter=_presenter,
+                q().submit_result, task_id, result, request_hash=request_hash, **options,
                 worker_entry=_worker_entry, merge_owner=merge_owner,
                 before_commit=(before_commit if result.status == "completed"
                                and not _pr_mismatch and _artifact_held is None else None),
-                # This one held result is an invitation
-                # to correct the same execution's refs.
-                # Keep its RUNNING receipt so P2 can
-                # validate the same spent start nonce
-                # on the corrected POST. Other terminal
-                # results still consume their receipt.
-                consume_receipt=not (
-                    _artifact_held is not None and
-                    _artifact_held.startswith(MISSING_IMPLEMENT_REF_DETAIL)
-                ),
                 cascade_owner=conflict_owner,
                 allow_review_replay=_REPLAYING.get(),
                 validate_review=not _REPLAYING.get(),
                 adopted_fallback_task_id=_adopted_fallback_id)
-            try:
-                _claude_cloud.record_terminal_cloud_cost(q(), task_id)
-            except Exception:
-                logger.exception("cloud cost recording failed for task=%s", task_id)
-            try:
-                from agent_crew.memory_delivery import credit_result
-                credit_result(q(), task_id, _nonce)
-            except Exception:
-                logger.exception("dispatcher: delivery credit failed for %s", task_id)
-            capture_result_best_effort(db_path, task_id, result)
-            # #750: quota-core's configured atomic publisher runs off-thread.
-            # A failed or slow emitter cannot change result admission or latency.
-            try:
-                _contract_emit.schedule_emit(_server_identity()["project"])
-            except Exception:
-                logger.exception("quota contract emit scheduling failed for task=%s", task_id)
-            # #348: coordinator-managed loops consume the persisted result,
-            # not this handler's in-memory object. Keep this deliberately
-            # outside submit_result's STOP-atomic transaction: a telemetry-like
-            # ref update must never alter result admission, cascade/outbox, or
-            # pause suppression semantics.
-            _result_ref = {
-                key: value for key, value in (
-                    (RESULT_BRANCH_CONTEXT_KEY, result.branch),
-                    (RESULT_COMMIT_CONTEXT_KEY, result.commit),
-                    ("result_artifact", _artifact_verified),
-                ) if value
-            }
-            if _result_ref:
+            if isinstance(task_type, DuplicateResult) and not _REPLAYING.get():
+                return {"status": "ok", "duplicate": True}
+            if not _REPLAYING.get():
                 try:
-                    retry_on_sqlite_lock(q().merge_task_context, task_id, _result_ref)
+                    _claude_cloud.record_terminal_cloud_cost(q(), task_id)
                 except Exception:
-                    logger.exception(
-                        "POST /tasks/%s/result: could not persist result ref metadata",
-                        task_id,
-                    )
+                    logger.exception("cloud cost recording failed for task=%s", task_id)
+                try:
+                    from agent_crew.memory_delivery import credit_result
+                    credit_result(q(), task_id, _nonce)
+                except Exception:
+                    logger.exception("dispatcher: delivery credit failed for %s", task_id)
+                capture_result_best_effort(db_path, task_id, result)
+                # #750: quota-core's configured atomic publisher runs off-thread.
+                # A failed or slow emitter cannot change result admission or latency.
+                try:
+                    _contract_emit.schedule_emit(_server_identity()["project"])
+                except Exception:
+                    logger.exception("quota contract emit scheduling failed for task=%s", task_id)
             logger.info(f"POST /tasks/{task_id}/result: marked done, task_type={task_type}")
             if _prior in _LATE_RESULT_STATUSES and result.status != _prior:
                 logger.warning(
@@ -10066,8 +10042,7 @@ def create_app(
             logger.warning(f"POST /tasks/{task_id}/result: refused — {exc}")
             raise HTTPException(status_code=409, detail=str(exc))
         except LateResultRejected as exc:
-            # The queue decided this under its write lock and committed only a
-            # late_result evidence event. No attribution or cascade may follow.
+            # Late evidence and immutable-result conflicts never cascade.
             from fastapi.responses import JSONResponse
             logger.warning("POST /tasks/%s/result: %s", task_id, exc)
             if exc.fallback_task_id:
@@ -10188,13 +10163,15 @@ def create_app(
             return {"status": "ok", "task_id": task_id, "suppressed_by_pause": True,
                     "pause_generation": _pepoch, "cascade_suppressed": True}
         if conflict_owner and (_ob["state"] != "replaying" or _ob["lease_owner"] != conflict_owner):
-            # INSERT OR IGNORE retained a previous result or its active lease.
+            # The live cascade no longer holds this lease.
             return {"status": "ok", "duplicate": True}
         if _artifact_held is not None:
             logger.warning("POST /tasks/%s/result: no artifact — %s", task_id, _artifact_held)
             held = {"status": "ok", "task_id": task_id, "held": "no_artifact",
                     "reason": "no_artifact", "detail": _artifact_held}
             if _artifact_held.startswith(MISSING_IMPLEMENT_REF_DETAIL):
+                if not _nonce:
+                    held["resubmission_token"] = options["issue_resubmission"]
                 held.update(missing=["branch", "commit", "pr_number"],
                             resend="POST the result again with branch, full commit SHA and pr_number")
             return held
@@ -10475,6 +10452,8 @@ def create_app(
             logger.info(f"POST /tasks/{task_id}/result: task_type={task_type} -> role={role}, calling _try_push_next")
             if role:
                 _try_push_next(role)
+        if options["issue_resubmission"]:
+            return {"status": "ok", "resubmission_token": options["issue_resubmission"]}
         return {"status": "ok"}
 
     @app.post("/admin/replay-suppressed", status_code=200)
