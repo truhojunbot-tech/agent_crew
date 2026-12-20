@@ -875,8 +875,8 @@ def run_recording_nodes(runner: Callable, command: str, cwd: str, timeout_s: flo
 
 
 def _cacheable_base(run: RunOutcome) -> bool:
-    """A signal can interrupt a run even after it wrote a partial report."""
-    return (not run.timed_out and isinstance(run.exit_code, int) and run.exit_code >= 0
+    """Only pytest exits 0 and 1 give a verdict. Other exits can leave partial reports."""
+    return (not run.timed_out and type(run.exit_code) is int and run.exit_code in (0, 1)
             and bool(run.node_outcomes) and not run.node_outcomes_error)
 
 
@@ -888,8 +888,8 @@ def base_outcome(repo: str, base_sha: str, command: str, timeout_s: float,
                  worker_cap: Optional[int] = None) -> tuple[RunOutcome, bool]:
     """The base outcome, cached per base sha, command and test environment.
 
-    Only reuse or store runs with a nonnegative exit code, no timeout and
-    recorded node outcomes. This also skips incomplete entries already on disk.
+    Only reuse or store runs with integer exit code 0 or 1, no timeout and
+    validated, nonempty node outcomes. Skip incomplete entries already on disk.
     Under ``worker_cap`` a baseline is keyed by the workers it was observed to
     run with (or ``unknown``), never by the requested cap: a base seen with
     more workers than the cap is not reused under it. A base admitted
