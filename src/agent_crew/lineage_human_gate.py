@@ -631,7 +631,32 @@ def _proved_argv_refusal(conn, row):
     return refused
 
 
-def superseded_cap_history(conn, parsed, by_id, roots, *, pr_numbers=()):
+def _row_pr_key(row, ctx):
+    """A result's PR comes from the stored row, never its dispatch context."""
+    repo = ctx.get("repo")
+    if isinstance(repo, str) and type(row["pr_number"]) is int:
+        return repo, row["pr_number"]
+    return None
+
+
+def _round_pr_key(by_id, event_root, fields):
+    """Attribute an admission once, including designs recorded before #268."""
+    if event_root not in by_id:
+        return None
+    if "split_pr" in fields:
+        # The signed target stays spent even if the admitted task later
+        # reports another PR. Only the server stamps this pair.
+        key = fields["split_pr"]
+        if (not fields.get("design_policy_hash") or not fields.get("design_reconciliation")
+                or not isinstance(key, list) or tuple(key) != _row_pr_key(*by_id[event_root])):
+            raise LineageHumanGateError(event_root, "UNKNOWN_LINEAGE:cap_history")
+        return tuple(key)
+    child = fields.get("admitted_task_id")
+    row = by_id.get(child) if isinstance(child, str) else None
+    return _row_pr_key(*(row or by_id[event_root]))
+
+
+def superseded_cap_history(conn, parsed, by_id, roots, *, pr_numbers=(), repo=None):
     """Cap history of the lineages under ``roots`` (#1216): ``(history, members)``.
 
     ``roots`` are lineage roots :func:`resolve_lineage_roots` found in the
@@ -649,9 +674,21 @@ def superseded_cap_history(conn, parsed, by_id, roots, *, pr_numbers=()):
         root = _parsed_root(by_id, row["task_id"])
         if root in roots:
             members.setdefault(root, []).append((row, ctx))
-    unlaunched_refused = _unlaunched_argv_refused_tasks(
-        conn, [r["task_id"] for rows in members.values() for r, _ in rows],
-    )
+    member_rows = [pair for rows in members.values() for pair in rows]
+    all_ids = [row["task_id"] for row, _ in member_rows]
+    unlaunched_refused = _unlaunched_argv_refused_tasks(conn, all_ids)
+    # The graph still resolves to the dispatch root. Read signed split
+    # events on its implementations too, before filtering to the named PR.
+    admissions = _effective_admissions(conn, all_ids, members=member_rows)
+    split_keys = {_round_pr_key(by_id, node, fields) for node, fields in admissions
+                  if "split_pr" in fields}
+    targets = set()
+    if any(pr in pr_numbers for _, pr in split_keys):
+        if not isinstance(repo, str) or not any((repo, pr) in split_keys for pr in pr_numbers):
+            raise LineageHumanGateError(min(roots), "conflicting_lineage_repo")
+        targets = {(repo, pr) for pr in pr_numbers}
+        members = {root: [(r, c) for r, c in rows if _row_pr_key(r, c) in targets]
+                   for root, rows in members.items()}
     fix_rounds = 0
     extra_rounds = 0
     corrective_rounds = 0
@@ -671,7 +708,8 @@ def superseded_cap_history(conn, parsed, by_id, roots, *, pr_numbers=()):
             terminal = ctx.get("lineage_terminal_reason")
             if isinstance(terminal, str) and terminal.startswith(_TERMINAL_PREFIXES):
                 exhausted = True
-        inherited = by_id[root][1].get("cap_inherited_from") if root in by_id else None
+        inherited = (by_id[root][1].get("cap_inherited_from")
+                     if not targets or _row_pr_key(*by_id[root]) in targets else None)
         if inherited is not None and (
                 not isinstance(inherited, dict) or any(
                     type(inherited.get(k)) is not int or inherited[k] < 0
@@ -688,7 +726,12 @@ def superseded_cap_history(conn, parsed, by_id, roots, *, pr_numbers=()):
                 exhausted = True
         fix_rounds += local
     member_rows = [pair for rows in members.values() for pair in rows]
-    for fields in _lineage_admissions(conn, roots, members=member_rows):
+    for node, fields in admissions:
+        if targets:
+            if _round_pr_key(by_id, node, fields) not in targets:
+                continue
+        elif node not in roots and (pr_numbers or "split_pr" not in fields):
+            continue
         extra_rounds += 1
         if fields.get("grant_kind") == "corrective_round":
             corrective_rounds += 1
@@ -709,6 +752,10 @@ def superseded_cap_history(conn, parsed, by_id, roots, *, pr_numbers=()):
 
 def _lineage_admissions(conn, roots, *, members=None):
     """Stored ``lineage_extra_round_admitted`` fields of the given roots."""
+    return [fields for _, fields in _effective_admissions(conn, roots, members=members)]
+
+
+def _effective_admissions(conn, roots, *, members=None):
     if not roots:
         return []
     released = released_admissions(conn)
@@ -732,7 +779,7 @@ def _lineage_admissions(conn, roots, *, members=None):
         conn, [fields.get("admitted_task_id") for _, _, fields in parsed_rows],
     )
     return [
-        fields for event_id, _, fields in parsed_rows
+        (node, fields) for event_id, node, fields in parsed_rows
         if event_id not in released and event_id not in void_replaced_ids
         and fields.get("admitted_task_id") not in unlaunched_refused
     ]
@@ -1189,7 +1236,8 @@ def admit_superseding_root(conn, *, project, description, task_context, task_id,
     if prev_root is not None and not unresolved:
         inherited = by_id[prev_root][1].get("cap_inherited_from")
         if (isinstance(inherited, dict)
-                and declared <= set(inherited.get("root_task_ids", []))):
+                and declared <= set(inherited.get("root_task_ids", []))
+                and prs <= set(inherited.get("pr_numbers", []))):
             return None
     rca = context.get("failure_rca")
     if rca is None:
@@ -1224,8 +1272,9 @@ def admit_superseding_root(conn, *, project, description, task_context, task_id,
     if pr_ok:
         prs.add(link_pr)
     history, members = superseded_cap_history(conn, parsed, by_id, declared | linked,
-                                              pr_numbers=prs)
-    if not _evidence_ref_resolves(conn, members, declared | linked, rca["evidence_ref"]):
+                                              pr_numbers=prs, repo=context.get("repo"))
+    evidence_roots = {r["task_id"] for r, _ in members}
+    if not _evidence_ref_resolves(conn, members, evidence_roots, rca["evidence_ref"]):
         return deny("invalid_failure_rca:evidence_ref_unresolved")
     reason = model_escalation_refusal(context, rca)
     if reason:
@@ -1306,7 +1355,9 @@ def _reconcile_design_history(conn, members, events):
                     or fields.get("authorizer") != "alfred"
                     or (marked and fields.get("design_reconciliation") != grant["design_reconciliation"])
                     or ("design_reconciliation" in fields
-                        and fields.get("grant_kind") != "technical_extra_round")
+                        and fields.get("grant_kind") != "technical_extra_round"
+                        and not (fields.get("grant_kind") == "corrective_round"
+                                 and fields.get("split_pr") and fields.get("design_policy_hash")))
                     or ("design_reconciliation" not in fields
                         and fields.get("replacement_kind") != "named_post_spawn")):
                 hold(node)
@@ -2590,27 +2641,6 @@ def _split_grant_refusal(grant, task_id, repo, pr):
     return None
 
 
-def _split_members(rows, root):
-    """Only the granted implementation and its persisted successors.
-
-    Root markers may still point at the original dispatch. Follow the
-    predecessor edges instead, without changing the shared authority rows.
-    """
-    children = {}
-    for row, ctx in rows:
-        parent = ctx.get("prev_task_id")
-        if parent:
-            children.setdefault(parent, []).append(row["task_id"])
-    members = {root}
-    pending = [root]
-    while pending:
-        for child in children.get(pending.pop(), ()):
-            if child not in members:
-                members.add(child)
-                pending.append(child)
-    return members
-
-
 def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                              task_context, task_id, verified_owner=False,
                              parsed=None, record=True, comment_records=None,
@@ -2832,8 +2862,6 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
 
     reconciliation = grant.get("design_reconciliation")
     if "design_reconciliation" in grant:
-        if corrective:
-            return deny("invalid_technical_extra_round:grant_kind")
         if grant["authorizer"] != "alfred":
             return deny("invalid_technical_extra_round:authorizer")
         if type(reconciliation) is not int or reconciliation <= 0:
@@ -2865,11 +2893,11 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
             return deny("REFUSAL_RECEIPT_MISSING")
         return deny("durable_refusal_required")
 
-    # Plain successors have already returned, with the full original graph.
-    # Only this grant's own predecessor walk can stop at a split (#1354).
+    # The predecessor walk determines the ledger root only. Keep the full
+    # component in rows for receipt reconciliation and every protection check.
     root = review_id
     ancestors = set()
-    split_parent = None
+    split_key = None
     child = None
     while root in by_id:
         if root in ancestors:
@@ -2898,14 +2926,17 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                     return deny("corrective_round:design_producer_unknown")
             elif row["status"] != "completed":
                 return deny("conflicting_lineage_pr")
-            split_parent = _parsed_root(by_id, parent)
-            if not split_parent:
+            if reconciliation is None:
+                return deny("extra_rounds_exhausted")
+            if not _parsed_root(by_id, parent):
                 return deny("unresolved_lineage_reference")
-            own_ids = _split_members(rows, root)
-            rows = [(r, c) for r, c in rows if r["task_id"] in own_ids]
-            selected_ids = own_ids | {r["task_id"] for r, _ in shared_rows if r["pr_number"] == pr}
+            split_key = (repo, pr)
             break
         child, root = root, parent
+    # A corrective on a split must satisfy both the DR signature and the
+    # corrective contract. Elsewhere the two grants remain mutually exclusive.
+    if corrective and reconciliation is not None and not split_key:
+        return deny("invalid_technical_extra_round:grant_kind")
     has_grant_replaces = "replaces_task_id" in grant
     has_ctx_replaces = "replaces_task_id" in context
     grant_replaces = grant.get("replaces_task_id") if has_grant_replaces else None
@@ -2940,7 +2971,9 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         grant_replaces if (has_grant_replaces and grant_replaces in selected_ids
                            and grant_replaces in review_children) else None
     )
-    if not _evidence_ref_resolves(conn, rows, {root}, grant["failure_rca"]["evidence_ref"],
+    evidence_rows = ([(row, ctx) for row, ctx in rows if _row_pr_key(row, ctx) == split_key]
+                     if split_key else rows)
+    if not _evidence_ref_resolves(conn, evidence_rows, {root}, grant["failure_rca"]["evidence_ref"],
                                   allowed_failed_child=allowed_evidence_child):
         return deny("invalid_failure_rca:evidence_ref_unresolved")
 
@@ -2954,6 +2987,9 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
             parts = ("replace", repo, str(issue), root, review_id, finding, grant_replaces, task_id)
             if reconciliation is not None:
                 parts += (str(reconciliation),)
+        if split_key:
+            # Bind the produced PR and the slot to the existing DR signature.
+            parts = ("split", str(pr), grant["grant_kind"], *parts)
         if any(not part or "|" in part for part in parts):
             return deny("design_authority:ambiguous_binding")
         digest = hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]
@@ -2970,17 +3006,10 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
             "WHERE event='lineage_extra_round_admitted' ORDER BY event_id"
         )
     ]
-    # A signed design is admitted *before* the implementation opens its PR.
-    # Its original event stays on the parent ledger. Carry only events for
-    # this split's own implementations, preserving their signed root binding.
-    def local_event(event_root, fields):
-        child = fields.get("admitted_task_id")
-        return (event_root == root
-                or (split_parent is not None and event_root == split_parent
-                    and isinstance(child, str) and child in own_ids))
-
-    _reconcile_design_history(conn, rows, (e for e in all_admitted_events
-                                           if local_event(e[1], e[2])))
+    # Check receipts against their original events before PR attribution.
+    # A design recorded on the parent can itself have produced the split PR.
+    _reconcile_design_history(conn, rows, (e for e in all_admitted_events if e[1] in own_ids))
+    ledger_rows = {r["task_id"]: (r, c) for r, c, *_ in parsed} if split_key else by_id
     used_replacements = {
         fields["replaces_task_id"]
         for _, _, fields in all_admitted_events
@@ -3035,8 +3064,9 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     admissions = []
     replacement = None
     for ev_id, ev_task_id, fields in all_admitted_events:
-        local = local_event(ev_task_id, fields)
-        if ev_task_id in selected_ids or local:
+        local = (_round_pr_key(ledger_rows, ev_task_id, fields) == split_key
+                 if split_key else ev_task_id == root)
+        if local or (not split_key and ev_task_id in selected_ids):
             survivor = fields.get("admitted_task_id")
             if ev_id in released or survivor in unlaunched_refused:
                 if fields.get("review_task_id") == review_id:
@@ -3120,7 +3150,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         a.get("grant_kind") == "corrective_round" for a in admissions)
     if corrective and has_corrective:
         return deny("corrective_rounds_exhausted")
-    if reconciliation is not None:
+    if reconciliation is not None and not corrective:
         if (inherited_extra or total != 2 or has_design or has_corrective
                 or any(a.get("grant_kind") != "technical_extra_round" for a in admissions)):
             return deny("extra_rounds_exhausted")
@@ -3130,7 +3160,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
             # this slot. Use the effective ledger after releases, and the PR
             # the design actually produced (which may differ from root's).
             design = admissions[-1]
-            split_design = split_parent is not None and design.get("admitted_task_id") == root
+            split_design = split_key is not None and design.get("admitted_task_id") == root
             if (total != (1 if split_design else 3) or "design_reconciliation" not in design
                     or grant["authorizer"] != "alfred"):
                 return deny("extra_rounds_exhausted")
@@ -3163,7 +3193,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
             comment_records=comment_records, conn=conn)
         if corrective_refusal:
             return deny(corrective_refusal)
-    elif total >= 2 or (split_parent is not None and has_design):
+    elif total >= 2:
         return deny("extra_rounds_exhausted")
     # The next refusal must descend from the last admitted round; an unrelated
     # old refusal sharing the issue cannot authorize concurrent work.
@@ -3194,10 +3224,11 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     # Only the derived identifier may enter the one-use ledger.
     grant = dict(grant)
     for key in ("design_decision_id", "replacement_kind", "replaces_admission_event_id",
-                "design_policy_hash", "design_policy_generation"):
+                "design_policy_hash", "design_policy_generation", "split_pr",
+                "corrective_design_task_id", "design_producer_family"):
         grant.pop(key, None)
-    grant.pop("corrective_design_task_id", None)
-    grant.pop("design_producer_family", None)
+    if split_key:
+        grant["split_pr"] = list(split_key)
     if corrective and has_design:
         grant["corrective_design_task_id"] = design_id
         grant["design_producer_family"] = producer

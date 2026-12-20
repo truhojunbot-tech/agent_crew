@@ -1,18 +1,24 @@
-"""#1354: only a task-bound grant can isolate the PR an implementation opened."""
+"""#1354: only a signed reconciliation can isolate the PR an implementation opened."""
 import json
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 
 import pytest
 
 from agent_crew.lineage_human_gate import (
     LineageHumanGateError,
     admit_lineage_extra_round,
+    admit_superseding_root,
+    record_lineage_extra_round,
 )
 from agent_crew.pipeline import hold_mismatched_pr_result, verify_implement_artifact
 from agent_crew.protocol import TaskResult
 from tests.unit.test_issue_1081cr_lineage_admission import (
+    REPO as CREW_REPO,
+)
+from tests.unit.test_issue_1081cr_lineage_admission import (
+    decision_id,
     denied,
     design,
     extra,
@@ -24,6 +30,7 @@ from tests.unit.test_issue_1081cr_lineage_admission import (
 from tests.unit.test_issue_1081cr_lineage_admission import q as q  # noqa: PLC0414
 from tests.unit.test_issue_1194_lineage_read_once import PROJECT, canary, insert
 from tests.unit.test_issue_1194_lineage_read_once import db as db  # noqa: PLC0414
+from tests.unit.test_issue_1216_supersede_rca_gate import ROOT_RCA, review_of, root
 from tests.unit.test_issue_1339_design_corrective import (
     correction,
     dispatch_design,
@@ -109,6 +116,8 @@ def admit(db, s, *, pr=None, grant=None, repo=REPO, prev=None, overrides=None):
                 signed.pop(key, None)
             else:
                 signed[key] = value
+    if overrides and 'design_reconciliation' in overrides:
+        ctx['capability_id'] = 'lineage_design_round'
     return admit_lineage_extra_round(db, project=PROJECT, pr_number=ctx['pr_number'],
                                      issue_number=s.issue, task_context=ctx, task_id=s.task_id,
                                      record=False)
@@ -121,11 +130,10 @@ def exhaust(db, s):
 
 
 @pytest.mark.parametrize('kind', ['technical_extra_round', 'corrective_round'])
-def test_parent_rounds_and_findings_do_not_transfer(db, split, kind):
+def test_plain_grant_cannot_split_even_with_explicit_target(db, split, kind):
     exhaust(db, split)
-    root, grant = admit(db, split, grant=kind)
-    assert root == grant['root_task_id'] == split.root
-    assert grant['review_task_id'] == split.review
+    with pytest.raises(LineageHumanGateError):
+        admit(db, split, grant=kind, overrides={'pr_number': split.pr, 'grant_comment': None})
 
 
 @pytest.mark.parametrize('repo,reason', [
@@ -167,9 +175,14 @@ def test_plain_parent_refusal_survives_pr_filters(db, filtered_parent):
         admit(db, filtered_parent, pr=filtered_parent.parent_pr)
 
 
+def prepare_split(db, s):
+    return admit(db, s, grant='corrective_round',
+                 overrides={'design_reconciliation': 123456, 'pr_number': s.pr})
+
+
 def test_parent_filters_do_not_change_granted_split(db, filtered_parent):
     exhaust(db, filtered_parent)
-    assert admit(db, filtered_parent, grant='corrective_round')[0] == filtered_parent.root
+    assert prepare_split(db, filtered_parent)[0] == filtered_parent.root
 
 
 @pytest.mark.parametrize('overrides', [
@@ -195,11 +208,24 @@ def test_grant_and_request_cannot_override_split_row(db, split):
         admit(db, split, pr=other, grant='technical_extra_round', overrides={'pr_number': other})
 
 
+@pytest.mark.parametrize('field,value,reason', [
+    ('owner_gate', 'HOLD', 'owner_gate'), ('owner_status', 'STOP', 'owner_gate'),
+    ('risk_tier', 3, 'owner_gate'), ('external_impact', True, 'excluded_capability'),
+])
+def test_parent_still_protects_signed_split(db, split, field, value, reason):
+    exhaust(db, split)
+    db.execute("DELETE FROM task_exec_events WHERE task_id=?", (split.parent,))
+    db.execute("UPDATE tasks SET context=json_set(context,?,json(?)) WHERE task_id=?",
+               ('$.' + field, json.dumps(value), split.parent))
+    with pytest.raises(LineageHumanGateError, match=reason):
+        prepare_split(db, split)
+
+
 def test_parent_canary_still_guards_split_grants(db, split):
     exhaust(db, split)
     canary(db, split.parent)
     with pytest.raises(LineageHumanGateError, match='owner_gate:canary_HELD'):
-        admit(db, split, grant='corrective_round')
+        prepare_split(db, split)
 
 
 @pytest.mark.parametrize('case', ['failed', 'failed-with-artifact', 'no-artifact',
@@ -257,16 +283,26 @@ def test_local_exhaustion_still_counts(db, split):
     event(db, split.root, 'lineage_extra_round_admitted', grant_kind='corrective_round',
           admitted_task_id='local-fix', review_task_id='local-review', finding='111')
     with pytest.raises(LineageHumanGateError, match='corrective_rounds_exhausted'):
-        admit(db, split, grant='corrective_round')
+        prepare_split(db, split)
+
+
+def test_same_pr_on_another_root_still_counts(db, split):
+    exhaust(db, split)
+    insert(db, 'other-root', time.time(), pr=split.pr,
+           context={'repo': REPO, 'issue': split.issue, 'risk_tier': 2})
+    event(db, 'other-root', 'lineage_extra_round_admitted', grant_kind='corrective_round',
+          admitted_task_id='other-fix', review_task_id='other-review', finding='111')
+    with pytest.raises(LineageHumanGateError, match='corrective_rounds_exhausted'):
+        prepare_split(db, split)
 
 
 def test_local_technical_rounds_still_count(db, split):
     exhaust(db, split)
-    for n in range(2):
+    for n in range(3):
         event(db, split.root, 'lineage_extra_round_admitted', grant_kind='technical_extra_round',
               admitted_task_id=f'local-{n}', review_task_id=f'local-review-{n}', finding=str(n + 1))
     with pytest.raises(LineageHumanGateError, match='extra_rounds_exhausted'):
-        admit(db, split, grant='technical_extra_round')
+        admit(db, split, grant='technical_extra_round', overrides={'design_reconciliation': 23456})
 
 
 def test_exhausted_destination_without_a_predecessor_link(db, split):
@@ -287,14 +323,95 @@ def test_matching_row_and_context_do_not_reset_history(db, split):
         admit(db, split, grant='corrective_round')
 
 
+def split_request(s):
+    request = correction(s.task_id, s.review, s.finding, s.pr)
+    request.context.update(repo=REPO, issue=s.issue, lineage_root_task_id=s.parent,
+                           capability_id='lineage_design_round')
+    request.context['technical_extra_round'].update(
+        issue=f'{REPO}#{s.issue}', pr_number=s.pr, design_reconciliation=123456)
+    return request
+
+
+def split_binding(s):
+    return ('split', str(s.pr), 'corrective_round', REPO, str(s.issue), s.root, s.review,
+            s.finding[1:], s.task_id, '123456')
+
+
+@pytest.mark.parametrize('fault', ['unsigned', 'missing', 'repo', 'pr', 'task'])
+def test_split_requires_verified_matching_snapshot(q, db, split, tmp_path, fault):
+    from agent_crew.queue import AdmissionRefused
+    exhaust(db, split)
+    db.commit()
+    binding = list(split_binding(split))
+    if fault in ('repo', 'pr', 'task'):
+        binding[{'repo': 3, 'pr': 1, 'task': 8}[fault]] += '9'
+    queue = signed_queue(q, tmp_path, binding=binding, fault=fault)
+    if fault == 'unsigned':
+        with pytest.raises(AdmissionRefused):
+            queue.enqueue(split_request(split))
+    else:
+        denied(queue, split_request(split), 'design_authority:missing_or_ambiguous')
+    with pytest.raises(LineageHumanGateError, match='design_authority:unverified'):
+        record_lineage_extra_round(db, prepare_split(db, split))
+    assert not db.execute('SELECT 1 FROM task_exec_events WHERE task_id=?', (split.root,)).fetchone()
+
+
+@pytest.mark.parametrize('parent_spent', [False, True])
+def test_split_counts_once_on_reuse_and_supersession(q, db, split, tmp_path, monkeypatch, parent_spent):
+    monkeypatch.setattr('agent_crew.github.pr_has_comment_containing', lambda *a, **kw: False)
+    exhaust(db, split)
+    if not parent_spent:
+        db.execute("DELETE FROM task_exec_events WHERE task_id=?", (split.parent,))
+    db.commit()
+    queue = signed_queue(q, tmp_path, binding=split_binding(split))
+    assert queue.enqueue(split_request(split)) == split.task_id
+    events = [e for e in q.get_exec_state(split.root)['events']
+              if e['event'] == 'lineage_extra_round_admitted']
+    assert len(events) == 1
+    assert events[0]['design_policy_generation'] == 7
+    q.submit_result(split.task_id, TaskResult(split.task_id, 'completed', 'result', pr_number=split.pr))
+    retry = split_request(split)
+    retry.task_id = 'retry'
+    retry.context['technical_extra_round'].update(task_id='retry', design_reconciliation=123457)
+    denied(q, retry, 'review_already_used')
+
+    def history_for(repo, pr, review):
+        return admit_superseding_root(
+            db, project=PROJECT, task_id='probe', description='',
+            task_context={'repo': repo, 'supersedes': pr,
+                          'failure_rca': {**ROOT_RCA, 'superseded_pr': pr, 'evidence_ref': review}}
+        )['cap_inherited_from']
+
+    assert history_for(REPO, split.parent_pr, split.prev)['corrective_rounds'] == int(parent_spent)
+    for repo in (None, REPO.upper()):
+        with pytest.raises(LineageHumanGateError, match='conflicting_lineage_repo'):
+            history_for(repo, split.pr, split.review)
+    q.enqueue(root('super', repo=REPO, issue=split.issue, supersedes=split.pr, fix_round_grant=0,
+                   failure_rca={**ROOT_RCA, 'superseded_pr': split.pr, 'evidence_ref': split.review}))
+    history = q.get_task('super').context['cap_inherited_from']
+    assert history['extra_rounds'] == history['corrective_rounds'] == 1
+    assert history['exhausted']
+    q.submit_result('super', TaskResult('super', 'completed', 'result', pr_number=1500))
+    q.enqueue(task('review-super', 'review', repo=REPO, issue=split.issue, prev_task_id='super',
+                   pr_number=1500))
+    q.submit_result('review-super', TaskResult('review-super', 'completed', 'result', pr_number=1500,
+                                              verdict='request_changes', findings=['another finding']))
+    refuse(q, 'review-super')
+    again = correction('again', 'review-super', 'c555', 1500)
+    again.context.update(repo=REPO, issue=split.issue)
+    again.context['technical_extra_round']['issue'] = f'{REPO}#{split.issue}'
+    denied(q, again, 'corrective_rounds_exhausted')
+
+
 def split_correction(*args, pr=1434):
     request = correction(*args, pr=pr)
-    request.context['technical_extra_round']['pr_number'] = pr
+    request.context['capability_id'] = 'lineage_design_round'
+    request.context['technical_extra_round'].update(pr_number=pr, design_reconciliation=123456)
     return request
 
 
 @pytest.mark.parametrize('reported', ['completed', 'failed', 'wrong-head', 'no-artifact'])
-def test_signed_split_design_keeps_producer_and_review_binding(q, tmp_path, reported, monkeypatch):
+def test_signed_split_design_keeps_producer_and_review_binding(q, tmp_path, reported, monkeypatch, capsys):
     head = ('b' if reported == 'wrong-head' else 'a') * 40
     monkeypatch.setattr('agent_crew.github.pr_head_sha', lambda *a, **kw: head)
     monkeypatch.setattr('agent_crew.github.pr_has_comment_containing', lambda *a, **kw: False)
@@ -329,7 +446,15 @@ def test_signed_split_design_keeps_producer_and_review_binding(q, tmp_path, repo
     design_event = remove_admission(q, 'third')
     denied(q, split_correction(), 'UNKNOWN_LINEAGE:cap_history')
     restore_admission(q, design_event)
-    assert q.enqueue(split_correction()) == 'corr'
+    denied(q, split_correction(), 'design_authority:unverified')
+    binding = ('split', '1434', 'corrective_round', CREW_REPO, '1081', 'third',
+               'review4', '444', 'corr', '123456')
+    from agent_crew.design_decision_id import main
+    path = tmp_path / 'split.json'
+    path.write_text(json.dumps(asdict(split_correction())))
+    main([str(q.db_path), str(path)])
+    assert capsys.readouterr().out.strip() == decision_id(*binding)
+    assert signed_queue(q, tmp_path, binding=binding).enqueue(split_correction()) == 'corr'
     events = q.get_exec_state('third')['events']
     assert any(e['event'] == 'lineage_extra_round_admitted' for e in events)
     q.submit_result('corr', TaskResult('corr', 'completed', 'result', pr_number=1434))
@@ -338,4 +463,13 @@ def test_signed_split_design_keeps_producer_and_review_binding(q, tmp_path, repo
     q.submit_result('review5', TaskResult('review5', 'completed', 'result', pr_number=1434,
                                          verdict='request_changes', findings=['another finding']))
     refuse(q, 'review5')
-    denied(q, split_correction('again', 'review5', 'c555'), 'corrective_rounds_exhausted')
+    again = split_correction('again', 'review5', 'c555')
+    again.context['technical_extra_round']['design_reconciliation'] += 1
+    denied(q, again, 'corrective_rounds_exhausted')
+    q.enqueue(root('super', supersedes=1434, fix_round_grant=0,
+                   failure_rca={**ROOT_RCA, 'superseded_pr': 1434, 'evidence_ref': 'review5'}))
+    history = q.get_task('super').context['cap_inherited_from']
+    assert (history['extra_rounds'], history['corrective_rounds']) == (2, 1)
+    review_of(q, 'super', 'review-super', 1500)
+    refuse(q, 'review-super')
+    denied(q, correction('again', 'review-super', 'c555', 1500), 'corrective_rounds_exhausted')
