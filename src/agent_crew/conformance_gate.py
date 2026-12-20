@@ -94,6 +94,16 @@ def _registry_capability_for_paths(project: str, paths: set[str], registry_path:
     return scored[0][1] if len(scored) == 1 or scored[0][0] > scored[1][0] else ""
 
 
+def pass_refusal(evidence: dict, stage: str, kind: str, review_task_id: str) -> dict:
+    """Use the same durable refusal and notice text across merge callers."""
+    reason = evidence["reason"]
+    if reason == "base_changed":
+        reason = (f"tested_base_sha={evidence.get('tested_base_sha')} "
+                  f"current_base_sha={evidence.get('current_base_sha')} base_changed")
+    return {**evidence, "kind": kind, "stage": stage, "error": reason,
+            "review_task_id": review_task_id}
+
+
 def test_pass_for_head(queue, review_task_id: str, pr_number: int,
                        head_sha: str, *, expected=None, refusal=None,
                        head_only: bool = False, test_task_id: str = "") -> bool:

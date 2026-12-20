@@ -133,10 +133,11 @@ def test_expire_dry_run_remains_read_only_on_schema_mismatch(tmp_path, monkeypat
     assert _triggers(db) == []
 
 
-def test_v12_cli_refuses_pass_binding_schema(tmp_path, monkeypatch):
+@pytest.mark.parametrize("version", [12, 13])
+def test_old_cli_refuses_pass_binding_schema(tmp_path, monkeypatch, version):
     db, _ = _project(tmp_path)
     _health(monkeypatch, SERVER_SHA, QUEUE_SCHEMA_VERSION)
-    monkeypatch.setattr("agent_crew.queue.QUEUE_SCHEMA_VERSION", 12)
-    with pytest.raises(click.ClickException, match="CLI schema 12") as refused:
+    monkeypatch.setattr("agent_crew.queue.QUEUE_SCHEMA_VERSION", version)
+    with pytest.raises(click.ClickException, match=f"CLI schema {version}") as refused:
         cli._writable_queue(str(db))
     assert "HTTP API" in str(refused.value) and _triggers(db) == []

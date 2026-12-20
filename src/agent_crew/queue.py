@@ -35,9 +35,13 @@ from agent_crew.cea.intent import (
     Target as _CeaTarget, WorkClass as _CeaWorkClass,
     canonical_anchors as _cea_canonical_anchors,
     canonical_scope_anchor as _cea_canonical_scope_anchor)
+from agent_crew.cea.schema import canonical_json as _cea_canonical_json
 from agent_crew.cea.store import ensure_schema as _cea_ensure_schema
 from agent_crew.cea.validator import ValidationOutcome as _CeaOutcome
 from agent_crew import pool_signal
+from agent_crew.lineage_human_gate import (
+    DESIGN_CORRECTIVE_V1, LineageHumanGateError, check_design_route, design_route_binding,
+)
 from agent_crew.context_identity import CONTEXT_SCHEMA_VERSION
 from agent_crew.protocol import (
     DefaultPriority, GateRequest, TaskRequest, TaskResult, RESULT_BRANCH_CONTEXT_KEY,
@@ -268,6 +272,22 @@ _TASK_TYPE_WORK_CLASS = {
     "discuss": _CeaWorkClass.OPS,
     "ops": _CeaWorkClass.OPS,
 }
+
+
+def _index_design_binding(conn, task_id, admitted, binding):
+    """Require the exact enqueue receipt before its enclosing transaction commits."""
+    missing = LineageHumanGateError(task_id, "corrective_round:binding_missing")
+    if not conn.in_transaction or not admitted or admitted.get("task_id") != task_id:
+        raise missing
+    try:
+        conn.execute(
+            "INSERT INTO design_corrective_admissions(task_id, receipt_id, receipt_sha256) "
+            "VALUES (?, ?, ?)", (task_id, admitted["receipt_id"],
+                                 hashlib.sha256(_cea_canonical_json(admitted).encode()).hexdigest()))
+    except sqlite3.Error as exc:
+        raise missing from exc
+    if design_route_binding(conn, task_id) != binding:
+        raise missing
 
 
 def _cea_str_tuple(value) -> tuple:
@@ -705,7 +725,7 @@ _TYPE_TO_ROLE = {
 
 # Bump when tasks.db DDL or CLI write semantics change. The CLI and server
 # compare this protocol version before the CLI opens a served DB for writing.
-QUEUE_SCHEMA_VERSION = 13
+QUEUE_SCHEMA_VERSION = 14
 
 _DDL_GATES = """
 CREATE TABLE IF NOT EXISTS gates (
@@ -1783,6 +1803,19 @@ class TaskQueue:
         # + the nullable tasks.receipt_id column. Nothing reads them yet — step 2
         # wires the five validator call sites (ADR P2).
         _cea_ensure_schema(conn)
+        # #1339 v1 admission index survives loss of the receipt store itself.
+        # No foreign key cascade, no retrofit of legacy #1216 rows.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS design_corrective_admissions ("
+            "task_id TEXT PRIMARY KEY, receipt_id TEXT NOT NULL UNIQUE, receipt_sha256 TEXT NOT NULL)")
+        conn.execute(
+            "CREATE TRIGGER IF NOT EXISTS design_corrective_no_update "
+            "BEFORE UPDATE ON design_corrective_admissions BEGIN "
+            "SELECT RAISE(ABORT, 'design corrective admissions are append-only'); END")
+        conn.execute(
+            "CREATE TRIGGER IF NOT EXISTS design_corrective_no_delete "
+            "BEFORE DELETE ON design_corrective_admissions BEGIN "
+            "SELECT RAISE(ABORT, 'design corrective admissions are append-only'); END")
         conn.execute(_DDL_CASCADE_OUTBOX)
         conn.execute(_DDL_EXTERNAL_OP)
         # No inference from legacy task rows or PR-scoped CI receipts.
@@ -1790,6 +1823,9 @@ class TaskQueue:
         for statement in _DDL_TEST_PASS_GUARDS:
             conn.execute(statement)
         conn.execute(_DDL_TEST_PASS_CI)
+        if not any(r[1] == "owner_pass_id" for r in conn.execute("PRAGMA table_info(external_op)")):
+            conn.execute("ALTER TABLE external_op ADD COLUMN owner_pass_id INTEGER "
+                         "REFERENCES test_pass_binding(pass_id)")
         conn.execute(_DDL_WORK_INTENTS)
         for _stmt in _DDL_MIGRATE_WORK_INTENT_TARGET:
             try:
@@ -3373,6 +3409,12 @@ class TaskQueue:
         intent = intent_for_task(task, context=context, queue_identity=scope)
         conn = self._connect()
         try:
+            if retry and task.task_type == "implement":
+                # Refuse a lost parent binding before retry authorization can
+                # change the parent's receipt or attempt count.
+                route = context if context is not None else task.context
+                if parent_id := _cea_lineage_parent_from_ctx(route):
+                    check_design_route(conn, parent_id, route, route.get("agent_override"))
             auth = engine.authorize(conn, intent, caller, retry=retry)
             conn.commit()
         finally:
@@ -3435,6 +3477,11 @@ class TaskQueue:
             admit_superseding_root, declared_supersession_roots,
             read_landed_pr_states, refresh_project_rows, _intent_lineage,
         )
+        # A system retry may have re-derived agent_override from implementer_agent.
+        # Check the parent's durable grant before making any admission writes.
+        retry_parent = _cea_lineage_parent_from_ctx(context)
+        if retry_parent:
+            check_design_route(conn, retry_parent, context, context.get("agent_override"))
         pr_number = (_normalize_pr_number(task.pr_number)
                      or _normalize_pr_number(context.get("pr_number")))
         # One read serves both gates when they scan the same project; the
@@ -3464,7 +3511,7 @@ class TaskQueue:
             issue_number=context.get("issue", context.get("issue_number")),
             task_context=context, task_id=task.task_id,
             verified_owner=verified_owner, parsed=parsed, record=False,
-            comment_records=comment_records,
+            comment_records=comment_records, verify_execute_start=_cea_store.consumed_by_execute_start,
             current_pr_head=current_pr_head)
         # Declared supersession needs the same RCA record and inherits that
         # lineage's cap history. Inherited history, never root independence.
@@ -3759,6 +3806,7 @@ class TaskQueue:
             if self._stop_active_in_txn(conn, point=_cea_validator.ValidationPoint.ENQUEUE):
                 conn.execute("ROLLBACK")
                 raise PausedError(f"enqueue blocked by runtime STOP (task_id={task.task_id})")
+            binding = None
             if task.task_type == "test" and context.get("auto_batch_sources"):
                 parent = conn.execute("SELECT context FROM tasks WHERE task_id=?",
                                       (context.get("prev_task_id"),)).fetchone()
@@ -3789,9 +3837,22 @@ class TaskQueue:
                         existing_task_id=survivor, code=LineageSiblingActiveError.code)
                     conn.commit()
                     raise LineageSiblingActiveError(survivor)
+                if parent_id := _cea_lineage_parent_from_ctx(context):
+                    binding = check_design_route(conn, parent_id, context, context.get("agent_override"))
                 if grant is not None:
                     policy = self._design_snapshot(task, context, scope) if design else None
                     record_lineage_extra_round(conn, grant, verified_snapshot=policy)
+                    fields = grant[1]
+                    if "corrective_design_task_id" in fields:
+                        binding = {
+                            "grant_kind": fields["grant_kind"], "grant_task_id": task.task_id,
+                            "finding": fields["finding"], "failure_rca": fields["failure_rca"],
+                            "triager_family": provider_family(fields["failure_rca"]["triager_family"]),
+                            "design_task_id": fields["corrective_design_task_id"],
+                            "design_producer_family": fields["design_producer_family"],
+                        }
+                if binding:
+                    binding = dict(binding, requested_implementer=context["agent_override"])
                 if inherit:
                     # Server-stamped: the inherited count is read from the
                     # superseded lineage, never from the request.
@@ -3897,9 +3958,19 @@ class TaskQueue:
             # §3: the row exists, so the receipt is QUEUED. Inside the same
             # transaction, through the engine's guarded transition — which is
             # where the lifecycle graph and the lineage claim are kept in step.
-            self._cea_transition_in_txn(conn, engine, receipt_id,
-                                        "HELD" if owner_conflict else "QUEUED",
-                                        note=f"enqueue: {gate.outcome.value}")
+            mutate = None
+            if binding:
+                current = _cea_store.current_receipt(conn, receipt_id)
+                if not current or current.get("task_id") != task.task_id:
+                    raise LineageHumanGateError(task.task_id, "corrective_round:binding_missing")
+                mutate = {"provenance": {**(current.get("provenance") or {}),
+                                         DESIGN_CORRECTIVE_V1: binding}}
+            admitted = self._cea_transition_in_txn(
+                conn, engine, receipt_id, "HELD" if owner_conflict else "QUEUED",
+                note=DESIGN_CORRECTIVE_V1 if binding else f"enqueue: {gate.outcome.value}",
+                mutate=mutate)
+            if binding:
+                _index_design_binding(conn, task.task_id, admitted, binding)
             parked = not owner_conflict and self._park_gemini_if_held(
                 conn, task.task_id, task.task_type, context.get("agent_override"),
                 context=context)
@@ -5400,10 +5471,11 @@ class TaskQueue:
     @staticmethod
     def _cea_transition_in_txn(conn, engine, receipt_id: Optional[str], state: str,
                                *, note: Optional[str] = None,
-                               mutate: Optional[dict] = None) -> None:
-        """Move a receipt's lifecycle inside the caller's transaction.
+                               mutate: Optional[dict] = None) -> Optional[dict]:
+        """Return the appended lifecycle revision, or None on recording failure.
 
-        Best-effort **by design**, and only in this direction: a lifecycle row
+        Corrective admission requires the returned revision for its index.
+        For ordinary work this stays best-effort by design: a lifecycle row
         that cannot be written must not roll back work the validator already
         approved, and an engine reached over a socket keeps its receipts in its
         own store, where this process cannot append at all. The refusal path is
@@ -5412,7 +5484,7 @@ class TaskQueue:
         if not receipt_id or not hasattr(engine, "transition"):
             return
         try:
-            engine.transition(conn, receipt_id, state, note=note, mutate=mutate)
+            return engine.transition(conn, receipt_id, state, note=note, mutate=mutate)
         except Exception:
             logger.warning("cea: receipt %s could not be moved to %s", receipt_id, state,
                            exc_info=True)
@@ -5428,7 +5500,15 @@ class TaskQueue:
         receipt_id = (row["receipt_id"] if row is not None else None) or None
         if not receipt_id:
             return None, None
-        return receipt_id, _cea_store.current_receipt(conn, receipt_id)
+        try:
+            return receipt_id, _cea_store.current_receipt(conn, receipt_id)
+        except sqlite3.OperationalError as exc:
+            if str(exc) != "no such table: authorization_receipts":
+                raise
+            # Apply the same legacy/no-receipt policy as an empty store.
+            # Indexed corrective admissions cannot take this path.
+            design_route_binding(conn, task_id)
+            return receipt_id, None
 
     def _cea_result_gate_on(self, conn, receipt: dict, *, nonce: Optional[str],
                             presenter: Optional[str], config):
@@ -5495,6 +5575,8 @@ class TaskQueue:
         except (TypeError, ValueError):
             ctx = {}
         ctx.update(extra)
+        if TaskQueue._ROUTE_FIELDS.intersection(extra):
+            TaskQueue._check_route_patch(conn, task_id, ctx)
         conn.execute("UPDATE tasks SET context = ? WHERE task_id = ?",
                      (json.dumps(ctx), task_id))
 
@@ -5639,6 +5721,15 @@ class TaskQueue:
         # before any state change or subprocess spawn.
         row = conn.execute("SELECT task_type, branch, description, context, receipt_id, project "
                            "FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+        if row and row["task_type"] == "implement":
+            try:
+                check_design_route(conn, task_id, json.loads(row["context"]), agent)
+            except LineageHumanGateError as exc:
+                logger.warning("claim refused: %s", exc)
+                point = _cea_validator.ValidationPoint.CLAIM
+                result = _cea_validator.ValidationResult(
+                    point, _CeaOutcome.HELD, exc.reason, row["receipt_id"])
+                return False, _cea_callsites.GateOutcome(point, result, proceed=False, enforced=True)
         try:
             receipt_id, signed = self._cea_receipt_for_task_on(conn, task_id)
         except (ValueError, TypeError, KeyError):
@@ -5974,6 +6065,14 @@ class TaskQueue:
                         return []
             ids = []
             for task_id, kind, implementer, held_reason in candidates:
+                # Clearing this binding would allow pickup by an unknown role holder.
+                if kind == "implement":
+                    try:
+                        if design_route_binding(conn, task_id):
+                            continue
+                    except LineageHumanGateError as exc:
+                        logger.warning("stale reroute held: %s", exc)
+                        continue
                 if needs_hold(kind, implementer):
                     if held_reason is not None:
                         continue
@@ -6028,7 +6127,11 @@ class TaskQueue:
             if task.context.get("provider_pin"):
                 return []
             # A signed dispatch binds these exact context fields.
-            _, receipt = self._cea_receipt_for_task_on(conn, task_id)
+            try:
+                _, receipt = self._cea_receipt_for_task_on(conn, task_id)
+            except LineageHumanGateError as exc:
+                logger.warning("pool reroute held: %s", exc)
+                return []
             if _signed_receipt.DISPATCH_BINDING in ((receipt or {}).get("provenance") or {}):
                 return []
             route = self.pool_route(task, pool)
@@ -6041,9 +6144,16 @@ class TaskQueue:
             conn.execute("BEGIN IMMEDIATE")
             # Includes the park event id, context and receipt. A cancel,
             # re-park, claim or competing tick invalidates this decision.
-            if (candidate() != row or self._stop_active_in_txn(conn)
-                    or not _task_state.transition(conn, task_id, "provider_rerouted",
-                                                  "waiting_pool", fields)):
+            if candidate() != row or self._stop_active_in_txn(conn):
+                conn.rollback()
+                return []
+            try:
+                check_design_route(conn, task_id, context, route.implementer)
+            except LineageHumanGateError as exc:
+                logger.warning("pool reroute held: %s", exc)
+                conn.rollback()
+                return []
+            if not _task_state.transition(conn, task_id, "provider_rerouted", "waiting_pool", fields):
                 conn.rollback()
                 return []
             self._append_exec_event_on(
@@ -6250,13 +6360,29 @@ class TaskQueue:
         json.dumps(merged, allow_nan=False)
         return merged
 
+    _ROUTE_FIELDS = frozenset({"agent_override", "implementer_agent", "reviewer_agent",
+                               "model_escalation"})
+
+    @staticmethod
+    def _check_route_patch(conn, task_id, merged):
+        if check_design_route(conn, task_id, merged, merged.get("agent_override")):
+            row = conn.execute("SELECT receipt_id FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            receipt = _cea_store.current_receipt(conn, row["receipt_id"])
+            if _signed_receipt.DISPATCH_BINDING in ((receipt or {}).get("provenance") or {}):
+                raise LineageHumanGateError(task_id, "corrective_round:signed_binding")
+
     def patch_context(self, task_id: str, extra: dict) -> bool:
         """Merge ``extra`` into task context and report whether a row was updated."""
         conn = self._connect()
         try:
+            rerouting = self._ROUTE_FIELDS.intersection(extra)
+            if rerouting:
+                conn.execute("BEGIN IMMEDIATE")
             merged = self._merged_context_on(conn, task_id, extra)
             if merged is None:
                 return False
+            if rerouting:
+                self._check_route_patch(conn, task_id, merged)
             changed = conn.execute(
                 "UPDATE tasks SET context=? WHERE task_id=?",
                 (json.dumps(merged), task_id),
@@ -7174,6 +7300,14 @@ class TaskQueue:
             # Bind the dispatcher refusal to this reservation in the same
             # transaction. Worker error_info cannot mint this evidence (#1282).
             end_fields = {}
+            if (task_type == "implement" and result.status == "completed" and nonce
+                    and task_context.get("capability_id") == "lineage_design_round"):
+                # Receipt attempts and dispatch counters can diverge on requeue.
+                # Bind the result only to its own spent EXECUTE_START nonce.
+                spent = _cea_store.nonce_row(conn, nonce)
+                end_fields["receipt_attempt"] = (
+                    spent["attempt"] if _cea_store.consumed_by_execute_start(spent)
+                    and spent["receipt_id"] == _receipt_id else 0)
             if (dispatcher_failed and prior_status == "in_progress" and result.status == "failed"
                     and outcome == "not_run" and row["result_posted_at"] is None
                     and not result.commit and not result.verdict and not result.findings
@@ -7262,8 +7396,14 @@ class TaskQueue:
                 # CONSUMED for a result that did not commit.
                 self.patch_context_in_txn(conn, task_id, {"cea_result": result_gate.as_record()})
                 if consume_receipt:
+                    mutate = None
+                    if "receipt_attempt" in end_fields:
+                        provenance = dict(_receipt.get("provenance") or {})
+                        provenance["design_result"] = {
+                            "at": now, "receipt_attempt": end_fields["receipt_attempt"]}
+                        mutate = {"provenance": provenance}
                     self._cea_transition_in_txn(conn, self.cea_engine(), result_gate.receipt_id,
-                                                "CONSUMED",
+                                                "CONSUMED", mutate=mutate,
                                                 note=f"result: {result_gate.outcome.value}")
             if before_commit is not None:
                 before_commit(conn, result_gate, now)
@@ -8096,10 +8236,26 @@ class TaskQueue:
         finally:
             conn.close()
 
+    @staticmethod
+    def _pass_gate_on(conn, test_id, implement_id, pass_id):
+        row = conn.execute(
+            "SELECT json_extract(context, '$.merge_test_gate') FROM tasks "
+            "WHERE task_id IN (?,?) AND json_extract(context,'$.merge_test_gate.pass_id')=?",
+            (test_id, implement_id, pass_id)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def test_pass_gate(self, binding, implement_id):
+        conn = self._connect()
+        try:
+            return self._pass_gate_on(conn, binding["test_task_id"], implement_id, binding["pass_id"])
+        finally:
+            conn.close()
+
     def finish_test_merge(self, task_id: str, owner: str, *, outcome: str, cap: int,
                           failure: Optional[dict] = None, retry: bool = False,
                           implement_id: str = "", receipt: Optional[dict] = None,
                           refusal: str = "", ci_op: Optional[dict] = None,
+                          cli_pass_id: Optional[int] = None,
                           ) -> tuple[bool, Optional[tuple[str, str, str]]]:
         """Commit a PASS disposition, gate and durable notice together (#1277).
 
@@ -8109,32 +8265,48 @@ class TaskQueue:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
-            if ci_op is not None:
-                merge = conn.execute(
-                    "SELECT * FROM test_pass_binding WHERE pass_id=? AND test_task_id=?",
-                    (ci_op["pass_id"], task_id)).fetchone()
-                if owner or retry or not failure:
-                    raise ValueError("invalid CI refusal")
-                if not merge or not self._consume_ci_wait(conn, ci_op):
-                    conn.rollback()
-                    return False, None
-                merge = dict(merge)
-                pr, head = merge["pr_number"], merge["head_sha"]
-                conn.execute(
-                    "UPDATE external_op SET state='failed', attempt=attempt+1, last_error=? "
-                    "WHERE op_key=? AND state='reserved' AND attempt=? AND last_error=?",
-                    (f"head={head} {failure['error']}", f"merge:pr:{pr}", ci_op["attempt"],
-                     ci_op["last_error"]))
-            else:
+            leased = ci_op is None and cli_pass_id is None
+            if leased:
                 row = conn.execute("SELECT json_extract(context, '$.suppressed_merge') "
                                    "FROM tasks WHERE task_id=?", (task_id,)).fetchone()
                 merge = json.loads(row[0])
-                pr, head = merge["pr_number"], merge.get("head_sha") or ""
-                if retry:
-                    current = conn.execute("SELECT * FROM external_op WHERE op_key=?",
-                                           (f"merge:pr:{pr}",)).fetchone()
-                    if merge_receipt_stop(current, head, cap):
-                        retry = False
+            else:
+                if owner or retry or not failure:
+                    raise ValueError("invalid PASS refusal")
+                merge = self._test_pass_on(conn, task_id)
+                expected = ci_op["pass_id"] if ci_op is not None else cli_pass_id
+                if not merge or merge["pass_id"] != expected:
+                    return False, None
+                if ci_op is not None and not self._ci_wait_current_on(conn, ci_op):
+                    return False, None
+                if cli_pass_id is not None and self._pass_gate_on(conn, task_id, implement_id, expected):
+                    return False, None
+            pr, head = merge["pr_number"], merge.get("head_sha") or ""
+            pass_id = merge.get("pass_id")
+            key = f"merge:pr:{pr}"
+            current = conn.execute("SELECT * FROM external_op WHERE op_key=?", (key,)).fetchone()
+            incumbent = current["owner_pass_id"] if current else None
+            stale = pass_id and incumbent and pass_id < incumbent
+            # An outbox replay may be recovering an already-published wait.
+            # Close it with the refusal even when admission failed before a
+            # new receipt was returned (cancelled parent, changed head, etc.).
+            if pass_id and incumbent == pass_id and (failure or refusal):
+                waiting = conn.execute(
+                    "UPDATE test_pass_ci SET state='settled' WHERE pass_id=? AND state='pending'",
+                    (pass_id,)).rowcount
+                if waiting:
+                    retry = False
+                    receipt = current
+                if receipt:
+                    error = failure["error"] if failure else refusal
+                    conn.execute(
+                        "UPDATE external_op SET state='failed', attempt=attempt+1, last_error=? "
+                        "WHERE op_key=? AND owner_pass_id=? AND state=? AND attempt=? AND last_error IS ?",
+                        (f"head={head or 'unknown'} {error}", key, pass_id,
+                         receipt["state"], receipt["attempt"], receipt["last_error"]))
+            if leased:
+                if stale or (retry and merge_receipt_stop(current, head, cap)):
+                    retry = False
                 changed = conn.execute(
                     "UPDATE cascade_outbox SET state=?, lease_owner=NULL, attempt_id=NULL, "
                     "lease_expires_at=NULL, updated_at=? WHERE parent_task_id=? "
@@ -8142,6 +8314,16 @@ class TaskQueue:
                     ("pending" if retry else "applied", time.time(), task_id, owner)).rowcount
                 if not changed:
                     raise RuntimeError("test merge lease lost")
+            if stale:
+                successor = conn.execute("SELECT * FROM test_pass_binding WHERE pass_id=?",
+                                         (incumbent,)).fetchone()
+                notice = self._supersede_pass(conn, pass_id, successor)
+                if leased:
+                    conn.execute("UPDATE tasks SET context=json_remove(context, '$.suppressed_merge') "
+                                 "WHERE task_id=?", (task_id,))
+                conn.commit()
+                return False, notice
+
             target = merge.get("gate_task_id") or implement_id or task_id
             notice = None
             if failure or merge.get("gate_task_id"):
@@ -8155,23 +8337,15 @@ class TaskQueue:
                 # A second PASS must keep its own evidence while the first
                 # implementation hold is unresolved, including across replay.
                 if (failure and target != task_id and gate and not gate.get("resolved")
-                        and gate.get("test_task_id") != task_id):
+                        and (gate.get("test_task_id") != task_id or gate.get("pass_id") != pass_id)):
                     target = task_id
                     status, summary, gate = read_gate(target)
-                ours = (gate.get("test_task_id") == task_id and gate.get("pr_number") == pr
+                ours = (gate.get("pass_id") == pass_id and gate.get("test_task_id") == task_id
+                        and gate.get("pr_number") == pr
                         and gate.get("head_sha") == head and gate.get("replay_owed"))
                 event = None
                 gate_update = None
                 if failure:
-                    # Never overwrite a later receipt, or anything from an
-                    # unsuccessful reservation. The caller excludes CI vetoes
-                    # and exhausted heads before arming this compare-and-set.
-                    if receipt and ci_op is None:
-                        conn.execute(
-                            "UPDATE external_op SET state='failed', attempt=attempt+1, last_error=? "
-                            "WHERE op_key=? AND state=? AND attempt=? AND last_error IS ?",
-                            (f"head={head or 'unknown'} {failure['error']}", f"merge:pr:{pr}",
-                             receipt["state"], receipt["attempt"], receipt["last_error"]))
                     kind = failure.get("kind", "merge_bookkeeping_failed")
                     if ours or not gate or gate.get("resolved"):
                         if not merge.get("gate_task_id"):
@@ -8205,7 +8379,7 @@ class TaskQueue:
                     raise RuntimeError(f"merge gate transition refused: {event} for {target}")
             if retry:
                 self.patch_context_in_txn(conn, task_id, {"suppressed_merge": merge})
-            elif ci_op is None:
+            elif leased:
                 conn.execute("UPDATE tasks SET context=json_remove(context, '$.suppressed_merge') "
                              "WHERE task_id=?", (task_id,))
             if refusal and not notice:
@@ -8274,74 +8448,106 @@ class TaskQueue:
         finally:
             conn.close()
 
-    @staticmethod
-    def _consume_ci_wait(conn, op):
-        return conn.execute(
-            "UPDATE test_pass_ci SET state='settled' WHERE pass_id=? AND state='pending' "
-            "AND last_error=?", (op["pass_id"], op["last_error"])).rowcount == 1
+    def _supersede_pass(self, conn, pass_id, successor):
+        """One durable disposition even if the losing checks have not returned yet."""
+        row = conn.execute("SELECT * FROM test_pass_binding WHERE pass_id=?", (pass_id,)).fetchone()
+        task_id = row["test_task_id"]
+        reason = f"PASS_SUPERSEDED by test_task_id={successor['test_task_id']}"
+        changed = conn.execute(
+            "INSERT INTO test_pass_ci(pass_id,state,last_error) VALUES (?, 'superseded', ?) "
+            "ON CONFLICT(pass_id) DO UPDATE SET state='superseded' WHERE state='pending'",
+            (pass_id, reason)).rowcount
+        if not changed:
+            return None
+        gate = {k: row[k] for k in ("pass_id", "test_task_id", "review_task_id",
+                                    "pr_number", "head_sha", "tested_base_sha")}
+        gate.update(stage="ci_wait", kind="merge_pass_superseded", reason="PASS_SUPERSEDED",
+                    error=reason, superseded_by=successor["pass_id"], replay_owed=False)
+        self.patch_context_in_txn(conn, task_id, {"merge_test_gate": gate})
+        detail = (f"pr_number={row['pr_number']} test_task_id={task_id} "
+                  f"review_task_id={row['review_task_id']} reason={reason}")
+        kind = gate["kind"]
+        self._append_exec_event_on(conn, task_id, kind, time.time(), **gate)
+        self._append_exec_event_on(conn, task_id, "coordinator_notice_pending",
+                                   time.time(), kind=kind, detail=detail)
+        return task_id, kind, detail
 
-    def _supersede_ci_waits(self, conn, binding):
-        """Settle older waits and enqueue each notice in the replacement transaction."""
-        notices = []
-        rows = conn.execute(
-            "SELECT b.* FROM test_pass_ci c JOIN test_pass_binding b USING(pass_id) "
-            "WHERE c.state='pending' AND b.pr_number=? AND b.pass_id<?",
-            (binding["pr_number"], binding["pass_id"])).fetchall()
-        for row in rows:
-            task_id = row["test_task_id"]
-            conn.execute("UPDATE test_pass_ci SET state='superseded' WHERE pass_id=?",
-                         (row["pass_id"],))
-            reason = f"PASS_SUPERSEDED by test_task_id={binding['test_task_id']}"
-            gate = {k: row[k] for k in ("pass_id", "test_task_id", "review_task_id",
-                                        "pr_number", "head_sha", "tested_base_sha")}
-            gate.update(stage="ci_wait", kind="merge_pass_superseded", reason="PASS_SUPERSEDED",
-                        error=reason, superseded_by=binding["pass_id"], replay_owed=False)
-            self.patch_context_in_txn(conn, task_id, {"merge_test_gate": gate})
-            detail = (f"pr_number={row['pr_number']} test_task_id={task_id} "
-                      f"review_task_id={row['review_task_id']} reason={reason}")
-            kind = gate["kind"]
-            self._append_exec_event_on(conn, task_id, kind, time.time(), **gate)
-            self._append_exec_event_on(conn, task_id, "coordinator_notice_pending",
-                                       time.time(), kind=kind, detail=detail)
-            notices.append((task_id, kind, detail))
-        return notices
+    def claim_merge_pass(self, op_key: str, pass_id: int, owner: str) -> tuple[dict, Optional[tuple]]:
+        """Transfer the PR reservation and retire its old wait under one write lock.
 
-    def external_op_mark(self, op_key: str, state: str, *, last_error: Optional[str] = None,
-                         inc_attempt: bool = False, pass_id: Optional[int] = None,
-                         ci_op: Optional[dict] = None) -> list[tuple[str, str, str]]:
-        """The PR receipt tracks mutation attempts. Only a PASS owns a CI wait."""
+        PASS ids are ordered by the result commit, independently of the order
+        of GitHub responses. Only the live outbox lease can advance ownership.
+        """
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
-            notices = []
+            binding = conn.execute(
+                "SELECT b.* FROM test_pass_binding b JOIN cascade_outbox c "
+                "ON c.parent_task_id=b.test_task_id WHERE b.pass_id=? "
+                "AND c.state='replaying' AND c.lease_owner=?", (pass_id, owner)).fetchone()
+            if not binding or op_key != f"merge:pr:{binding['pr_number']}":
+                raise ValueError("invalid PASS or expired merge lease")
+            op = dict(conn.execute("SELECT * FROM external_op WHERE op_key=?", (op_key,)).fetchone())
+            previous = op["owner_pass_id"]
+            notice = None
+            if previous is None or previous < pass_id:
+                if previous and conn.execute(
+                        "SELECT 1 FROM test_pass_ci WHERE pass_id=? AND state='pending'",
+                        (previous,)).fetchone():
+                    notice = self._supersede_pass(conn, previous, binding)
+                conn.execute("UPDATE external_op SET owner_pass_id=? WHERE op_key=?", (pass_id, op_key))
+                op["owner_pass_id"] = pass_id
+            wait = conn.execute("SELECT state,last_error FROM test_pass_ci WHERE pass_id=?",
+                                (pass_id,)).fetchone()
+            if wait:
+                op["ci_state"], op["ci_detail"] = wait
+            conn.commit()
+            return op, notice
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _ci_wait_current_on(conn, op):
+        return conn.execute(
+            "SELECT 1 FROM test_pass_ci c JOIN test_pass_binding b USING(pass_id) "
+            "JOIN external_op o ON o.op_key='merge:pr:'||b.pr_number AND o.owner_pass_id=c.pass_id "
+            "WHERE c.pass_id=? AND c.state='pending' AND c.last_error=? AND b.test_task_id=? "
+            "AND o.state='reserved' AND o.last_error=c.last_error AND o.attempt=?",
+            (op["pass_id"], op["last_error"], op["test_task_id"], op["attempt"])).fetchone() is not None
+
+    def external_op_mark(self, op_key: str, state: str, *, last_error: Optional[str] = None,
+                         inc_attempt: bool = False, pass_id: Optional[int] = None,
+                         ci_op: Optional[dict] = None) -> bool:
+        """CAS the PR outcome and its wait together. A stale worker owns neither."""
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
             if ci_op is not None:
                 pass_id = ci_op["pass_id"]
-                if not self._consume_ci_wait(conn, ci_op):
-                    conn.rollback()
-                    return []
+                if not self._ci_wait_current_on(conn, ci_op):
+                    return False
+            elif pass_id is not None and conn.execute(
+                    "SELECT 1 FROM test_pass_ci WHERE pass_id=?", (pass_id,)).fetchone():
+                # Once registered, only a recheck of the exact wait may write.
+                return False
+            changed = conn.execute(
+                "UPDATE external_op SET state=?, last_error=?, attempt=attempt+?, done_at=? "
+                "WHERE op_key=? AND owner_pass_id IS ?",
+                (state, last_error, int(inc_attempt), time.time() if state == "done" else None,
+                 op_key, pass_id)).rowcount
+            if not changed:
+                return False
             if pass_id is not None:
-                binding = conn.execute("SELECT * FROM test_pass_binding WHERE pass_id=?",
-                                       (pass_id,)).fetchone()
-                if not binding or op_key != f"merge:pr:{binding['pr_number']}":
-                    raise ValueError("invalid PASS reference")
-                if conn.execute(
-                        "SELECT 1 FROM test_pass_ci c JOIN test_pass_binding b USING(pass_id) "
-                        "WHERE b.pr_number=? AND b.pass_id>?", (binding["pr_number"], pass_id)
-                ).fetchone():
-                    conn.rollback()
-                    return []
-                notices = self._supersede_ci_waits(conn, binding)
                 if state == "reserved":
                     conn.execute(
                         "INSERT INTO test_pass_ci(pass_id,state,last_error) VALUES (?, 'pending', ?) "
-                        "ON CONFLICT(pass_id) DO UPDATE SET state='pending',last_error=excluded.last_error",
-                        (pass_id, last_error))
-            conn.execute("UPDATE external_op SET state=?, last_error=?, attempt=attempt+?, "
-                         "done_at=? WHERE op_key=?",
-                         (state, last_error, int(inc_attempt),
-                          time.time() if state == "done" else None, op_key))
+                        "ON CONFLICT(pass_id) DO UPDATE SET last_error=excluded.last_error "
+                        "WHERE state='pending'", (pass_id, last_error))
+                else:
+                    conn.execute("UPDATE test_pass_ci SET state='settled' "
+                                 "WHERE pass_id=? AND state='pending'", (pass_id,))
             conn.commit()
-            return notices
+            return True
         finally:
             conn.close()
 
@@ -8356,10 +8562,7 @@ class TaskQueue:
     def ci_wait_current(self, op: dict) -> bool:
         conn = self._connect()
         try:
-            return conn.execute(
-                "SELECT 1 FROM test_pass_ci c JOIN test_pass_binding b USING(pass_id) "
-                "WHERE c.pass_id=? AND c.state='pending' AND c.last_error=? AND b.test_task_id=?",
-                (op["pass_id"], op["last_error"], op["test_task_id"])).fetchone() is not None
+            return self._ci_wait_current_on(conn, op)
         finally:
             conn.close()
 
@@ -8372,19 +8575,22 @@ class TaskQueue:
                 "b.tested_base_sha,c.last_error,o.op_key,o.state,o.attempt "
                 "FROM test_pass_ci c JOIN test_pass_binding b USING(pass_id) "
                 "JOIN external_op o ON o.op_key='merge:pr:'||b.pr_number "
-                "WHERE c.state='pending'").fetchall()
+                "JOIN cascade_outbox x ON x.parent_task_id=b.test_task_id "
+                "WHERE c.state='pending' AND o.owner_pass_id=c.pass_id AND x.state='applied' "
+                "AND o.state='reserved' AND o.last_error=c.last_error").fetchall()
             return [dict(row) for row in rows]
         finally:
             conn.close()
 
-    def external_op_reset_failed_head(self, op_key: str, head_sha: str) -> Optional[dict]:
+    def external_op_reset_failed_head(self, op_key: str, head_sha: str, *,
+                                      pass_id: Optional[int] = None) -> Optional[dict]:
         """Give a new PR head its own retry budget in the existing merge receipt."""
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM external_op WHERE op_key=?", (op_key,)).fetchone()
-            if row and row["state"] == "failed" and head_sha and not (
-                    row["last_error"] or "").startswith(f"head={head_sha} "):
+            if (row and row["owner_pass_id"] == pass_id and row["state"] == "failed"
+                    and head_sha and not (row["last_error"] or "").startswith(f"head={head_sha} ")):
                 conn.execute("UPDATE external_op SET state='reserved', attempt=0, "
                              "last_error=NULL WHERE op_key=?", (op_key,))
                 row = conn.execute("SELECT * FROM external_op WHERE op_key=?", (op_key,)).fetchone()
@@ -8900,10 +9106,25 @@ class TaskQueue:
                 # context and dispatched event that authorize provider handoff.
                 conn.execute("BEGIN IMMEDIATE")
                 dispatch_row = conn.execute(
-                    "SELECT status FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+                    "SELECT status, task_type, context, receipt_id, dispatch_attempt "
+                    "FROM tasks WHERE task_id=?",
+                    (task_id,)).fetchone()
                 if dispatch_row is None or dispatch_row["status"] in TERMINAL_TASK_STATUSES:
                     conn.rollback()
                     return None
+                design_dispatch = False
+                if dispatch_row["task_type"] == "implement":
+                    effective = json.loads(dispatch_row["context"])
+                    design_dispatch = effective.get("capability_id") == "lineage_design_round"
+                    effective.update(context_patch or {})
+                    try:
+                        check_design_route(conn, task_id, effective, agent)
+                    except LineageHumanGateError as exc:
+                        point = _cea_validator.ValidationPoint.DISPATCH
+                        result = _cea_validator.ValidationResult(
+                            point, _CeaOutcome.HELD, exc.reason, dispatch_row["receipt_id"])
+                        raise AdmissionRefused(_cea_callsites.GateOutcome(
+                            point, result, proceed=False, enforced=True)) from exc
                 receipt_id, receipt = self._cea_receipt_for_task_on(conn, task_id)
                 if receipt is None:
                     # A pre-2c row: there is no receipt, so DISPATCH cannot be asked
@@ -8935,6 +9156,15 @@ class TaskQueue:
                         conn.execute("SAVEPOINT cea_mint_nonce")
                         minted = False
                         try:
+                            if design_dispatch:
+                                # Bind actual producer and attempt to the nonce revision.
+                                provenance = dict(receipt.get("provenance") or {})
+                                provenance["design_dispatch"] = {
+                                    "agent": agent, "at": at,
+                                    "attempt": (dispatch_row["dispatch_attempt"] or 0) + 1,
+                                    "receipt_attempt": receipt["attempt"],
+                                }
+                                receipt = dict(receipt, provenance=provenance)
                             _updated, _minted_nonce = engine.mint_dispatch_nonce(conn, receipt)
                             minted = True
                             conn.execute("RELEASE SAVEPOINT cea_mint_nonce")
@@ -8990,6 +9220,7 @@ class TaskQueue:
                     self._append_exec_event_on(
                         conn, task_id, "dispatched", at, channel=channel, agent=agent,
                         target=target, attempt=attempt, lease_owner=lease_owner,
+                        receipt_attempt=receipt["attempt"] if design_dispatch and nonce else None,
                         lease_expires_at=expires)
                 conn.commit()
                 return nonce
