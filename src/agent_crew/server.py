@@ -94,7 +94,7 @@ from agent_crew.protocol import (
 from agent_crew.queue import (AdmissionRefused, CompletedReviewRejected, DuplicateReviewError,
                               DuplicateReviewResult, InvalidReviewResult, InvalidRiskTierError,
                               PausedError, ResultBeforeCommit,
-                              LateResultRejected, DuplicateResult, result_body_sha256,
+                              LateResultRejected, DuplicateResult, SupersededAcceptance, result_body_sha256,
                               ParkedResultRejected,
                               TaskAlreadyExistsError,
                               is_sqlite_locked_error, merge_receipt_stop,
@@ -8139,7 +8139,8 @@ def create_app(
                 and _script_tester.is_script_test_result(result)
                 and result.error_info.get("reason") == "script_test_merge_conflict")
 
-    def _auto_enqueue_conflict_rebase(test_task_id: str, result: TaskResult) -> Optional[str]:
+    def _auto_enqueue_conflict_rebase(test_task_id: str, result: TaskResult, *,
+                                      acceptance_id: int | None) -> Optional[str]:
         """Rebase the exact PR head a script test could not squash (#854)."""
         if os.getenv("AGENT_CREW_AUTO_REBASE_ON_CONFLICT", "1") == "0":
             return None
@@ -8254,7 +8255,10 @@ def create_app(
                 task_id=rebase_id, task_type="implement", description=description,
                 branch=branch, context=context, project=parent.project),
                 ingress="cascade.fix",
+                _source_acceptance_id=acceptance_id,
                 _successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE)
+        except SupersededAcceptance:
+            raise  # The expired lease no longer owns the outbox.
         except TaskAlreadyExistsError:
             existing = q().get_task(rebase_id)
             old = existing.context if existing and isinstance(existing.context, dict) else {}
@@ -8342,7 +8346,8 @@ def create_app(
                    expected_status="in_progress")
         return successor.task_id
 
-    def _auto_retry_failed_task(task_id: str, result: TaskResult, task_type: str) -> bool:
+    def _auto_retry_failed_task(task_id: str, result: TaskResult, task_type: str, *,
+                                acceptance_id: int | None) -> bool:
         """Auto-retry a failed task if it hasn't exceeded max retries.
         Return whether a retry or provider-limit escalation was recorded."""
         MAX_RETRIES = MAX_TASK_RETRIES
@@ -8508,6 +8513,7 @@ def create_app(
             from agent_crew.queue import TaskAlreadyExistsError as _TAE
             try:
                 q().enqueue(retry_req, ingress="retry.failed_task",
+                            _source_acceptance_id=acceptance_id,
                             _successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE)
             except _TAE:
                 logger.info(f"_auto_retry_failed_task: {retry_req.task_id} 이미 존재 — 멱등 skip")
@@ -10214,9 +10220,11 @@ def create_app(
                         logger.info("test failure %s has no fix successor", task_id)
             elif conflict_owner:
                 try:
-                    _auto_enqueue_conflict_rebase(task_id, result)
+                    _auto_enqueue_conflict_rebase(task_id, result, acceptance_id=task_type.acceptance_id)
                     if not retry_on_sqlite_lock(q().outbox_mark_applied, task_id, conflict_owner):
                         raise RuntimeError("conflict cascade lease lost")
+                except SupersededAcceptance:
+                    return {"status": "ok", "superseded": True}
                 except _PausedError:
                     raise  # STOP already reopened the outbox.
                 except Exception as exc:
@@ -10234,7 +10242,8 @@ def create_app(
                 logger.info(f"POST /tasks/{task_id}/result: task failed with status=failed, evaluating fallback/retry")
                 if _auto_fallback_failed_task(task_id, result, task_type):
                     _lineage_continues_without_task = True  # May be an escalation gate.
-                elif _auto_retry_failed_task(task_id, result, task_type):
+                elif _auto_retry_failed_task(task_id, result, task_type,
+                                             acceptance_id=task_type.acceptance_id):
                     _lineage_continues_without_task = True
             # Auto-transition: impl task completed → auto-enqueue review task.
             # Pass through the PR number from the impl result so the reviewer
@@ -10553,7 +10562,8 @@ def create_app(
                             or hold_mismatched_pr_result(parent, stored_result, ctx)[1]):
                         q().outbox_finish_claim(parent, owner, state="expired")
                         continue
-                    _auto_enqueue_conflict_rebase(parent, stored_result)
+                    _auto_enqueue_conflict_rebase(parent, stored_result,
+                                                  acceptance_id=claim["acceptance_id"])
                     _lineage_end_notice(parent)
                     if q().outbox_mark_applied(parent, owner):
                         done.append(parent)

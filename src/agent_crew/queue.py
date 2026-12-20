@@ -226,7 +226,20 @@ class SuccessorOwnsTask(ResultConflict):
     code = "SUCCESSOR_OWNS_TASK"
 
 
-class DuplicateResult(str):
+class SupersededAcceptance(ValueError):
+    """A delayed cascade lost the race to a result correction."""
+
+
+class AcceptedResult(str):
+    """Return the task type with the exact generation that can drive a cascade."""
+
+    def __new__(cls, task_type, acceptance_id=None):
+        reply = super().__new__(cls, task_type)
+        reply.acceptance_id = acceptance_id
+        return reply
+
+
+class DuplicateResult(AcceptedResult):
     """Task type returned on a no-op so transports can skip all live effects."""
 
     hold_detail: str | None = None
@@ -1405,6 +1418,21 @@ CREATE TABLE IF NOT EXISTS cascade_outbox (
 )
 """
 
+# One ownership predicate for both stored children and proposed inserts.
+# A finished child still owns the handoff. original_task_id alone can also
+# mean ancestry, so only fallback rows use the fallback aliases.
+_SUCCESSOR_OWNS = """
+    child.task_id != parent.task_id AND json_valid(child.context) AND (
+        parent.task_id IN (json_extract(child.context, '$.retry_of'),
+                           json_extract(child.context, '$.prev_task_id'),
+                           json_extract(child.context, '$.auto_rebase_of'))
+        OR (child.task_id LIKE 'fallback-%' AND parent.task_id IN (
+            json_extract(child.context, '$.original_task_id'),
+            json_extract(child.context, '$.fallback_of'),
+            json_extract(child.context, '$.fallback_from_task_id')))
+    )
+"""
+
 # #1348: the outbox is keyed by task, so even across redispatches only one
 # acceptance may own it. Its acceptance_id identifies the exact generation,
 # independently of the replay executor's mutable lease/attempt_id.
@@ -1510,6 +1538,7 @@ class StoredTaskResult(TaskResult):
 
     producer_attempt: Optional[str] = None
     producer_agent: Optional[str] = None
+    acceptance_id: Optional[int] = None
 
 
 class MalformedStoredRow(ValueError):
@@ -3615,6 +3644,7 @@ class TaskQueue:
     def enqueue_with_receipt(self, task: TaskRequest, receipt: dict, *,
                              context: Optional[dict] = None,
                              _capacity_predecessor: str = "",
+                             _source_acceptance_id: int | None = None,
                              _successor_provenance: object | None = None,
                              _work_intent: Optional[dict] = None) -> str:
         """Write the task row for an admitted intent. **The only writer there is.**
@@ -3765,20 +3795,7 @@ class TaskQueue:
             if self._stop_active_in_txn(conn, point=_cea_validator.ValidationPoint.ENQUEUE):
                 conn.execute("ROLLBACK")
                 raise PausedError(f"enqueue blocked by runtime STOP (task_id={task.task_id})")
-            # The other ordering of the #1348 race: a stale failure cascade
-            # must not enqueue after a supplement has already won. Opening a
-            # missing PR is a retry explicitly requested by the new completion.
-            parents = set()
-            if context.get("retry_reason") != "no_pr_for_review":
-                parents.add(context.get("retry_of"))
-            if task.task_id.startswith("fallback-"):
-                parents.update(context.get(key) for key in (
-                    "fallback_from_task_id", "fallback_of", "original_task_id"))
-            for parent_id in filter(None, parents):
-                if conn.execute(
-                        "SELECT 1 FROM result_acceptances WHERE task_id=? "
-                        "AND superseded_at IS NOT NULL LIMIT 1", (parent_id,)).fetchone():
-                    raise ValueError(f"failure of {parent_id!r} was superseded")
+            self._check_successor_source_on(conn, task.task_id, context, _source_acceptance_id)
             if task.task_type == "test" and context.get("auto_batch_sources"):
                 parent = conn.execute("SELECT context FROM tasks WHERE task_id=?",
                                       (context.get("prev_task_id"),)).fetchone()
@@ -5214,6 +5231,7 @@ class TaskQueue:
 
     def enqueue(self, task: TaskRequest, *, ingress: Optional[str] = None,
                 provenance: Optional["_CeaProvenance"] = None,
+                _source_acceptance_id: int | None = None,
                 _successor_provenance: object | None = None,
                 _work_intent: Optional[dict] = None) -> str:
         """Admit a task and write its row — the one path every §7 adapter takes.
@@ -5353,6 +5371,7 @@ class TaskQueue:
             admitted_id = self.enqueue_with_receipt(
                 task, auth.receipt, context=context,
                 _capacity_predecessor=capacity_predecessor,
+                _source_acceptance_id=_source_acceptance_id,
                 _successor_provenance=_successor_provenance,
                 _work_intent=_work_intent)
             # The promotion denominator is natural, admitted project ingress.
@@ -6896,18 +6915,43 @@ class TaskQueue:
                     and current["resubmission_sha256"] == _token_digest(token or nonce))
 
     @staticmethod
-    def _result_successor_on(conn, task_id):
-        """A handoff is final even when the successor has itself finished."""
+    def _successor_owns_on(conn, current):
+        # A pre-arranged lineage row can predate the result it points at.
+        # Only children created since this acceptance can be its handoffs.
         return conn.execute(
-            "SELECT task_id FROM tasks WHERE task_id != ? AND json_valid(context) AND ("
-            "json_extract(context, '$.retry_of') = ? OR (task_id LIKE 'fallback-%' AND "
-            "? IN (json_extract(context, '$.original_task_id'), "
-            "json_extract(context, '$.fallback_of'), "
-            "json_extract(context, '$.fallback_from_task_id')))) LIMIT 1",
-            (task_id, task_id, task_id)).fetchone()
+            "WITH parent AS (SELECT parent_task_id AS task_id, created_at FROM cascade_outbox "
+            "WHERE parent_task_id=? AND acceptance_id=?) "
+            f"SELECT 1 FROM parent JOIN tasks child ON {_SUCCESSOR_OWNS} "
+            "WHERE child.created_at >= parent.created_at LIMIT 1",
+            (current["task_id"], current["acceptance_id"])).fetchone() is not None
+
+    @staticmethod
+    def _check_successor_source_on(conn, task_id, context, acceptance_id):
+        """Check the proposed handoff under the same writer lock as INSERT.
+
+        The ID comes from the result snapshot, never from client context.
+        A completion can legitimately create a review (or a missing-PR
+        retry) after a correction. Check its own generation, not whether
+        the parent has ever had a superseded result.
+        """
+        query = ("WITH child(task_id, context) AS (VALUES (?, ?)) "
+                 "SELECT parent.task_id FROM result_acceptances parent "
+                 f"JOIN child ON {_SUCCESSOR_OWNS} ")
+        args = (task_id, json.dumps(context))
+        if acceptance_id is not None:
+            if not conn.execute(query + "WHERE parent.acceptance_id=? AND parent.superseded_at IS NULL",
+                                (*args, acceptance_id)).fetchone():
+                raise SupersededAcceptance(f"source acceptance {acceptance_id} was superseded")
+        else:
+            # Legacy/unbound handoffs cannot prove they came from the new
+            # generation. Keep their original behavior for unrevised parents.
+            stale = conn.execute(query + "WHERE parent.superseded_at IS NOT NULL LIMIT 1",
+                                 args).fetchone()
+            if stale:
+                raise SupersededAcceptance(f"failure of {stale['task_id']!r} was superseded")
 
     def _duplicate_result_on(self, conn, task_id, row, current, nonce, recovery_token):
-        duplicate = DuplicateResult(row["task_type"])
+        duplicate = DuplicateResult(row["task_type"], current["acceptance_id"] if current else None)
         # Only the original proof can reproduce the stored grant. A body
         # digest, presenter name or newly generated token proves nothing.
         if not (self._matches_resubmission(current, nonce, None)
@@ -6915,7 +6959,7 @@ class TaskQueue:
             return duplicate
         if nonce and current["producer_attempt"] is None:
             return duplicate
-        if self._result_successor_on(conn, task_id):
+        if self._successor_owns_on(conn, current):
             return duplicate
         stored = conn.execute(
             "SELECT result_json FROM cascade_outbox WHERE parent_task_id=? AND acceptance_id=?",
@@ -7011,7 +7055,7 @@ class TaskQueue:
                       cascade_owner: str | None = None,
                       validate_review: bool = False,
                       merge_owner: str = "",
-                      worker_entry: bool = False) -> str:
+                      worker_entry: bool = False) -> AcceptedResult:
         """Submit a task result. Returns the task_type of the completed task
         (so push-model callers can decide what to push next).
 
@@ -7136,11 +7180,11 @@ class TaskQueue:
                 # authority. Worker-supplied error_info is never sufficient.
                 system_failed = (last_end is not None and last_end["event"]
                                  in ("force_failed", "dispatcher_failed"))
-            # Serialize both kinds of handoff with acceptance, before any
+            # Serialize successor handoff with acceptance, before any
             # receipt mutation or lease checks. Never cancel a successor.
             if (result.status == "completed"
                     and self._matches_resubmission(current, nonce, resubmission_token)
-                    and self._result_successor_on(conn, task_id)):
+                    and self._successor_owns_on(conn, current)):
                 raise SuccessorOwnsTask(prior_status)
             fallback = None
             if (row["task_type"] == "implement"
@@ -7450,7 +7494,7 @@ class TaskQueue:
                 except Exception:
                     logger.exception("reviewed task shadow refresh failed for %s",
                                      reviewed_for_refresh)
-            return task_type
+            return AcceptedResult(task_type, acceptance_id)
         except Exception:
             try:
                 conn.execute("ROLLBACK")
@@ -10907,16 +10951,16 @@ class TaskQueue:
             context = json.loads(row["context"] or "{}")
             # Read the evidence in the same snapshot without adding columns to
             # bulk task listings or requiring a read-only CLI to migrate v12.
-            attempt = agent = commit = None
+            attempt = agent = commit = acceptance_id = None
             if not self._legacy_results:
                 commit = conn.execute("SELECT submitted_commit FROM tasks WHERE task_id=?",
                                       (task_id,)).fetchone()[0]
                 if self._has_acceptances:
                     acceptance = conn.execute(
-                        "SELECT producer_attempt, producer_agent FROM result_acceptances "
+                        "SELECT producer_attempt, producer_agent, acceptance_id FROM result_acceptances "
                         "WHERE task_id=? AND superseded_at IS NULL", (task_id,)).fetchone()
                     if acceptance:
-                        attempt, agent = acceptance
+                        attempt, agent, acceptance_id = acceptance
             return StoredTaskResult(
                 task_id=row["task_id"],
                 status=row["status"],
@@ -10929,6 +10973,7 @@ class TaskQueue:
                 commit=commit if commit is not None else context.get(RESULT_COMMIT_CONTEXT_KEY) or "",
                 producer_attempt=attempt,
                 producer_agent=agent,
+                acceptance_id=acceptance_id,
             )
         finally:
             conn.close()

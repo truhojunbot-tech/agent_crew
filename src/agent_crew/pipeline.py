@@ -47,7 +47,7 @@ from agent_crew.protocol import (
     TaskResult,
     normalize_pr_number,
 )
-from agent_crew.queue import (TaskQueue, PausedError, TaskAlreadyExistsError,
+from agent_crew.queue import (TaskQueue, PausedError, TaskAlreadyExistsError, SupersededAcceptance,
                               DuplicateReviewError, MalformedStoredRow, AdmissionRefused,
                               _CEA_SYSTEM_SUCCESSOR_PROVENANCE,
                               retry_on_sqlite_lock, risk_declaration)
@@ -1502,7 +1502,8 @@ def _inherit_root_risk(tasks_by_id: dict, parent_task, context: dict) -> None:
 
 def _enqueue_with_inherited_risk(queue: TaskQueue, task: TaskRequest,
                                  tasks_by_id: dict, parent_task, *,
-                                 ingress: str, successor_provenance=None,
+                                 ingress: str, source_acceptance_id: int | None = None,
+                                 successor_provenance=None,
                                  coordinator_notify_fn=None) -> None:
     """Keep inherited risk out of the broker payload, then record it (#578)."""
     inherited: dict = {}
@@ -1520,6 +1521,7 @@ def _enqueue_with_inherited_risk(queue: TaskQueue, task: TaskRequest,
     for attempt in range(3):
         try:
             queue.enqueue(task, ingress=ingress,
+                          _source_acceptance_id=source_acceptance_id,
                           _successor_provenance=successor_provenance)
             break
         except sqlite3.OperationalError as exc:
@@ -2572,8 +2574,11 @@ def auto_enqueue_fix(
                 context=fix_context,
                 project=_successor_project(queue, review_task, server_project),
             ), tasks_by_id, review_task, ingress="cascade.fix",
+                source_acceptance_id=review_result.acceptance_id,
                 successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE,
                 coordinator_notify_fn=coordinator_notify_fn)
+        except SupersededAcceptance:
+            return None  # The corrected result now owns the cascade.
         except LineageSiblingActiveError as exc:
             _record_successor_refused(
                 queue, review_task_id, exc.reason, str(exc), coordinator_notify_fn)
@@ -2835,6 +2840,10 @@ def auto_enqueue_review(
         if impl_task is None:
             raise LookupError(f"missing predecessor {impl_task_id}")
         impl_ctx = impl_task.context if isinstance(impl_task.context, dict) else {}
+        # Completed implementations are immutable, including when resumed
+        # after a gate. Bind both review and missing-PR retry to that result.
+        accepted = queue.get_result(impl_task_id, compact=True)
+        acceptance_id = accepted.acceptance_id if accepted else None
         # The whole review/test contract, as admission decided it (§11.2 #14).
         # Everything below reads this; nothing below classifies anything.
         contract = _cascade.stored(impl_task)
@@ -2977,6 +2986,7 @@ def auto_enqueue_review(
                             queue, retry_task,
                             _ancestor_tasks_by_id(queue, impl_task),
                             impl_task, ingress="retry.failed_task",
+                            source_acceptance_id=acceptance_id,
                             successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE,
                             coordinator_notify_fn=coordinator_notify_fn,
                         )
@@ -3180,6 +3190,7 @@ def auto_enqueue_review(
             _enqueue_with_inherited_risk(
                 queue, review_req, _ancestor_tasks_by_id(queue, impl_task),
                 impl_task, ingress="cascade.review",
+                source_acceptance_id=acceptance_id,
                 successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE,
                 coordinator_notify_fn=coordinator_notify_fn)
         except TaskAlreadyExistsError:
@@ -3394,6 +3405,7 @@ def auto_enqueue_test(
             _enqueue_with_inherited_risk(
                 queue, test_req, tasks_by_id, review_task,
                 ingress="cascade.test",
+                source_acceptance_id=review_result.acceptance_id,
                 successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE,
                 coordinator_notify_fn=coordinator_notify_fn)
         except TaskAlreadyExistsError:

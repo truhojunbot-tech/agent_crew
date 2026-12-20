@@ -6,7 +6,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from agent_crew.protocol import TaskRequest, TaskResult
-from agent_crew.queue import TaskQueue, _CEA_SYSTEM_SUCCESSOR_PROVENANCE
+from agent_crew.queue import (SuccessorOwnsTask, SupersededAcceptance, TaskQueue,
+                              _CEA_SYSTEM_SUCCESSOR_PROVENANCE)
 from agent_crew.server import create_app
 from tests.dispatch_provenance import record_dispatch_provenance
 
@@ -164,3 +165,125 @@ def test_invalid_resubmission_cannot_cancel_fallback(tmp_db):
     assert response.status_code == 409, response.text
     assert queue.get_task_status("fallback-impl-root-d1") == "pending"
     assert queue.get_task_status("impl-root") == "failed"
+
+
+@pytest.fixture(params=["http-fix", "mcp-fix", "http-rebase"])
+def failed_test(request, tmp_db, monkeypatch):
+    """Exercise both fix transports and the leased HTTP conflict cascade."""
+    from agent_crew.mcp_server import build_mcp_server
+
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "0")
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    monkeypatch.setenv("AGENT_CREW_AUTO_REBASE_ON_CONFLICT", "1")
+    monkeypatch.setattr("agent_crew.github.pr_state", lambda *a, **k: "open")
+    monkeypatch.setattr("agent_crew.github.pr_head_sha", lambda *a, **k: "a" * 40)
+    monkeypatch.setattr("agent_crew.script_tester.pr_base_branch", lambda *a, **k: "main")
+    monkeypatch.setattr("agent_crew.pipeline._repo_default_branch", lambda repo: "main")
+    queue = TaskQueue(tmp_db)
+    queue.enqueue(TaskRequest(
+        "test-parent", "test", "test PR", branch="agent/feature",
+        context={"pr_number": 42, "reviewed_sha": "a" * 40, "repo": "owner/repo",
+                 "base_branch": "main", "issue": 42, "risk_tier": 2}))
+    assert queue.dequeue(role="tester")
+    record_dispatch_provenance(queue, "test-parent")
+    failure = dict(task_id="test-parent", status="failed", summary="test failed",
+                   pr_number=42, executor_binding={"recovery_key": "c" * 32})
+    if request.param == "http-rebase":
+        failure["error_info"] = {
+            "reason": "script_test_merge_conflict", "final": True,
+            "script_test": {"outcome": "FAILED", "reason": "merge_conflict",
+                            "head_sha": "a" * 40, "base_sha": "b" * 40}}
+    else:
+        failure.update(findings=["test_x failed"], error_info={"kind": "test_failure"})
+    if request.param == "mcp-fix":
+        submit = build_mcp_server(tmp_db)._tool_manager._tools["submit_result"].fn
+        yield queue, failure, submit
+    else:
+        with TestClient(create_app(tmp_db, watchdog_disabled=True, anomaly_disabled=True,
+                                   pane_map={}, coordinator_notify_fn=lambda _: True)) as client:
+            def submit(**body):
+                response = client.post("/tasks/test-parent/result", json=body)
+                assert response.status_code in (200, 409), response.text
+                return response.json()
+
+            yield queue, failure, submit
+
+
+def test_successor_owns_failure_even_after_lease_ends(failed_test):
+    queue, failure, submit = failed_test
+    token = submit(**failure)["resubmission_token"]
+    child, = [task for task in queue.list_tasks() if task.task_type == "implement"]
+    assert child.context["prev_task_id"] == "test-parent"
+    assert child.context.get("fix_round") == 1 or child.context.get("auto_rebase_of") == "test-parent"
+    assert queue.outbox_reopen("test-parent")
+    assert queue.outbox_claim("test-parent", "replay")
+    for leased in (True, False):
+        before = queue.outbox_get("test-parent")
+        replay = submit(**failure)
+        assert replay["duplicate"] and "resubmission_token" not in replay
+        correction = submit(task_id="test-parent", status="completed", summary="pass",
+                            executor_binding={"resubmission_token": token})
+        assert correction["code"] == "SUCCESSOR_OWNS_TASK"
+        assert queue.get_task_status("test-parent") == "failed"
+        assert queue.outbox_get("test-parent") == before
+        assert "suppressed_merge" not in queue.get_task_context("test-parent")
+        assert queue.get_task_status(child.task_id) == "pending"
+        if leased:
+            assert queue.outbox_mark_applied("test-parent", "replay")
+
+
+def test_replacement_fences_delayed_test_successor(failed_test, monkeypatch):
+    queue, failure, submit = failed_test
+    # Hold the actual cascade request at the queue boundary until after the
+    # correction. No live merge or GitHub write is needed for this ordering.
+    delayed = []
+
+    def defer(self, task, **kwargs):
+        delayed.append((task, kwargs))
+        return task.task_id
+
+    with monkeypatch.context() as patch:
+        patch.setattr(TaskQueue, "enqueue", defer)
+        token = submit(**failure)["resubmission_token"]
+    (child, options), = delayed
+    original = queue.outbox_get("test-parent")
+    queue.submit_result("test-parent", TaskResult("test-parent", "completed", "pass"),
+                        resubmission_token=token)
+    current = queue.outbox_get("test-parent")
+    assert options["_source_acceptance_id"] == original["acceptance_id"]
+    assert current["acceptance_id"] != original["acceptance_id"]
+    with pytest.raises(SupersededAcceptance):
+        queue.enqueue(child, **options)
+    assert queue.get_task(child.task_id) is None
+    assert queue.outbox_get("test-parent") == current
+
+
+def test_auto_rebase_link_alone_keeps_finished_successor(tmp_db):
+    queue = TaskQueue(tmp_db)
+    queue.enqueue(TaskRequest("test", "test", "test PR", context={"pr_number": 42}))
+    queue.submit_result("test", TaskResult("test", "failed", "conflict"),
+                        issue_resubmission="token")
+    queue.enqueue(TaskRequest("rebase", "implement", "rebase",
+                              context={"auto_rebase_of": "test"}))
+    queue.submit_result("rebase", TaskResult("rebase", "completed", "rebased"))
+    with pytest.raises(SuccessorOwnsTask):
+        queue.submit_result("test", TaskResult("test", "completed", "pass"),
+                            resubmission_token="token")
+    assert queue.get_task_status("rebase") == "completed"
+    assert queue.get_task_status("test") == "failed"
+
+
+def test_only_current_acceptance_can_create_review_after_correction(tmp_db):
+    queue = _prepare(tmp_db)
+    old = queue.outbox_get("impl-root")["acceptance_id"]
+    queue.submit_result("impl-root", TaskResult("impl-root", "completed", "done"),
+                        resubmission_token="server-token")
+    current = queue.outbox_get("impl-root")["acceptance_id"]
+    review = TaskRequest("review", "review", "review PR", branch="feature",
+                         context={"prev_task_id": "impl-root", "pr_number": 42,
+                                  "reviewed_sha": "a" * 40})
+    with pytest.raises(SupersededAcceptance):
+        queue.enqueue(review, _source_acceptance_id=old)
+    assert queue.get_task("review") is None
+    assert queue.enqueue(review, _source_acceptance_id=current) == "review"
+    assert queue.get_task_status("review") == "pending"
