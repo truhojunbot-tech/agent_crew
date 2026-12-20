@@ -5305,8 +5305,10 @@ def create_app(
         # #1082: a loaded host holds the full suite. The row stays in_progress;
         # each load reading is a heartbeat so the watchdog does not expire the
         # wait, and one typed event marks the start of each wait.
+        from agent_crew import auto_batch
         load_gate = _script_tester.HostLoadGate.from_env(
             port=port,
+            on_acquired=lambda: auto_batch.at_acquire(q(), task, repo_path),
             on_wait_start=lambda fields: q().record_exec_event(
                 task.task_id, _script_tester.HOST_BUSY_WAIT_EVENT, **fields),
             on_check=lambda _reading: q().record_heartbeat(
@@ -5314,10 +5316,14 @@ def create_app(
             on_deferred=lambda fields: (
                 q().patch_context(task.task_id, {"script_test_deferred": fields}),
                 q().record_exec_event(task.task_id, "host_suite_deferred", **fields)))
-        result = _script_tester.execute_test_task(
-            task, repo=repo_path, state=state,
-            cache_dir=os.path.join(os.path.dirname(db_path), "script_test_cache"),
-            load_gate=load_gate, project=_server_identity()["project"])
+        try:
+            result = _script_tester.execute_test_task(
+                task, repo=repo_path, state=state,
+                cache_dir=os.path.join(os.path.dirname(db_path), "script_test_cache"),
+                load_gate=load_gate, project=_server_identity()["project"])
+        except auto_batch.BatchHandoff:
+            _try_push_next("reviewer")
+            return
         script_record = result.error_info["script_test"]
         if script_record.get("effective_test_scope"):
             retry_on_sqlite_lock(
@@ -5356,6 +5362,8 @@ def create_app(
             return
         try:
             while True:
+                from agent_crew.auto_batch import recover_waits
+                recover_waits(q())
                 task = q().dequeue(agent=_script_tester.SCRIPT_TESTER, role="tester", claimed_via="script_tester",
                                    claim_source="script_tester")
                 if task is None:
@@ -8669,8 +8677,23 @@ def create_app(
             if resv.get("state") == "stop_blocked":
                 return defer(stopped=True)
             raise _MergeBookkeepingError("merge reservation unavailable")
-        if resv.get("state") == "done":
+        _batch_task = mq.get_task(test_task_id) if test_task_id else None
+        _is_batch = _batch_task is not None and "auto_batch_attempt" in _batch_task.context
+
+        def batch_covered():
+            if not _is_batch:
+                return True
+            from agent_crew.auto_batch import close_superseded
+            return close_superseded(mq, _batch_task, _any_worktree_path())
+
+        def reconcile_done():
+            if not batch_covered():
+                mq.external_op_mark(op_key, "failed", last_error="batch_coverage_unproven")
+                return
             progress["outcome"] = "merged"
+
+        if resv.get("state") == "done":
+            reconcile_done()
             return
         _merge_repo = repo or (get_repo(cwd=repo_cwd) if repo_cwd else "") or ""
         progress["stage"] = "pr_head_sha"
@@ -8687,7 +8710,7 @@ def create_app(
         def protected(op):
             stop = merge_receipt_stop(op, head_sha, _MAX_MERGE_ATTEMPTS)
             if stop == "merged":
-                progress["outcome"] = "merged"
+                reconcile_done()
             elif stop and progress["replay"]:
                 progress["refusal"] = stop
             return bool(stop)
@@ -8721,6 +8744,9 @@ def create_app(
         # reconciliation: 맹목 재실행이 아니라 실제 상태를 먼저 확인.
         st = pr_state(int(pr_number), repo=_merge_repo)
         if st == "merged":
+            if not batch_covered():
+                fail("batch_merged_artifact_unproven")
+                return
             retry_on_sqlite_lock(q().external_op_mark, op_key, "done")
             progress["outcome"] = "merged"
             capture_merge_best_effort(db_path, review_task_id)
@@ -8907,12 +8933,25 @@ def create_app(
             logger.warning("_auto_merge_pr: PR #%s %s — merge left to coordinator",
                            pr_number, hold)
             return
+        # Integration batches never use the unpinned legacy rollback path.
+        if _is_batch and expected is None:
+            fail("batch_requires_pinned_receipt")
+            return
+        if _is_batch:
+            _accepted = mq.get_result(test_task_id)
+            _record = ((_accepted.error_info or {}).get("script_test") or {}) if _accepted else {}
+            mq.patch_context(test_task_id, {"auto_batch_merge_evidence": {
+                "expected": expected, "receipt_digest": _record.get("receipt", {}).get("digest")}})
+            _batch_task = mq.get_task(test_task_id)
         # st == 'open' → merge 시도
         progress["stage"] = "merge_pr"
-        ok = merge_pr(int(pr_number), merge_method="squash", repo=_merge_repo,
+        ok = merge_pr(int(pr_number), merge_method="merge" if _is_batch else "squash", repo=_merge_repo,
                       **({"expected": expected, "refusal": refusal}
                          if expected is not None else {}))
         if ok:
+            if not batch_covered():
+                fail("batch_merged_artifact_unproven")
+                return
             retry_on_sqlite_lock(q().external_op_mark, op_key, "done")
             progress["outcome"] = "merged"
             capture_merge_best_effort(db_path, review_task_id)
@@ -10195,7 +10234,17 @@ def create_app(
             # Failure handling uses typed evidence for same-role retry or hold.
             # #772: re-running a deterministic script repeats the same verdict.
             _test_verdict = handle_test_result(result) if task_type == "test" else None
-            if task_type == "test" and _test_verdict == "failed":
+            from agent_crew import auto_batch
+            _batch_failure = False
+            if ("auto_batch_attempt" in ctx and (
+                    (task_type == "test" and result.status != "completed")
+                    or (task_type == "review" and (result.status != "completed"
+                        or _resolve_verdict(result) == "request_changes")))):
+                _batch_failure = auto_batch.failed(q(), q().get_task(task_id), _any_worktree_path(), result)
+                _try_push_next("reviewer")
+            if _batch_failure:
+                pass  # bounded subset retry replaces the generic fix cascade
+            elif task_type == "test" and _test_verdict == "failed":
                 logger.info(f"POST /tasks/{task_id}/result: actionable test failure; enqueueing fix")
                 _fix_id = _auto_enqueue_fix(task_id, repo=str((ctx or {}).get("repo") or ""))
                 _round = int((ctx or {}).get("fix_round") or 0) + 1
@@ -10407,7 +10456,7 @@ def create_app(
             # pasted in. Bounded by AGENT_CREW_REVIEW_FIX_MAX_ROUNDS inside the
             # cascade, so a reviewer that keeps rejecting cannot spin the loop.
             elif (task_type == "review" and _resolve_verdict(result) == "request_changes"
-                    and _review_result_is_actionable(result)):
+                    and not _batch_failure and _review_result_is_actionable(result)):
                 logger.info(f"POST /tasks/{task_id}/result: review requested changes, auto-enqueueing fix")
                 _auto_enqueue_fix(task_id, repo=_review_repo)
             # #171: test passed → merge the PR. pr_number carried via test context.
