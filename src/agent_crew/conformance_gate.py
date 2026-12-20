@@ -96,7 +96,7 @@ def _registry_capability_for_paths(project: str, paths: set[str], registry_path:
 
 def test_pass_for_head(queue, review_task_id: str, pr_number: int,
                        head_sha: str, *, expected=None, refusal=None,
-                       head_only: bool = False) -> bool:
+                       head_only: bool = False, test_task_id: str = "") -> bool:
     """Require a persisted, structured test PASS for the approved PR revision.
 
     ``head_only`` is the pre-receipt rule for destinations outside the receipt
@@ -121,7 +121,7 @@ def test_pass_for_head(queue, review_task_id: str, pr_number: int,
             or (review_ctx.get("reviewed_sha") or review_ctx.get("expected_head_sha")) != head_sha):
         return False
     for task in queue.list_test_tasks_for_pr(pr_number, review_task_id, head_sha):
-        if task.task_type != "test":
+        if task.task_type != "test" or (test_task_id and task.task_id != test_task_id):
             continue
         ctx = task.context if isinstance(task.context, dict) else {}
         if (ctx.get("prev_task_id") != review_task_id
@@ -137,6 +137,9 @@ def test_pass_for_head(queue, review_task_id: str, pr_number: int,
             reason = "" if rollback else validate_receipt(record, expected)
             if refusal is not None:
                 refusal["reason"] = reason
+                if reason == "base_changed":
+                    refusal.update(tested_base_sha=record["receipt"].get("base_sha"),
+                                   current_base_sha=expected.get("base_sha"))
             if not reason:
                 return True
     return False

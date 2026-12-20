@@ -1394,6 +1394,7 @@ CREATE TABLE IF NOT EXISTS external_op (
     attempt       INTEGER NOT NULL DEFAULT 0,
     last_error    TEXT,
     admitted_epoch INTEGER,
+    ci_binding    TEXT,
     reserved_at   REAL NOT NULL DEFAULT 0,
     done_at       REAL
 )
@@ -1509,11 +1510,12 @@ class StaleTestReviewError(Exception):
 
     code = "TEST_PREV_NOT_LATEST_REVIEW"
 
-    def __init__(self, prev_task_id: str, latest_review_task_id: str):
+    def __init__(self, prev_task_id: str, latest_review_task_id: Optional[str]):
         self.prev_task_id = prev_task_id
         self.latest_review_task_id = latest_review_task_id
-        super().__init__(f"{self.code}: prev_task_id={prev_task_id}, "
-                         f"latest completed review is {latest_review_task_id}")
+        self.reason = (f"latest completed review is {latest_review_task_id}"
+                       if latest_review_task_id else "no completed review for PR")
+        super().__init__(f"{self.code}: prev_task_id={prev_task_id}, {self.reason}")
 
 
 class DuplicateReviewError(Exception):
@@ -1747,6 +1749,8 @@ class TaskQueue:
         _cea_ensure_schema(conn)
         conn.execute(_DDL_CASCADE_OUTBOX)
         conn.execute(_DDL_EXTERNAL_OP)
+        if "ci_binding" not in {r[1] for r in conn.execute("PRAGMA table_info(external_op)")}:
+            conn.execute("ALTER TABLE external_op ADD COLUMN ci_binding TEXT")
         conn.execute(_DDL_WORK_INTENTS)
         for _stmt in _DDL_MIGRATE_WORK_INTENT_TARGET:
             try:
@@ -3446,8 +3450,8 @@ class TaskQueue:
                 "SELECT 1 FROM tasks WHERE task_id=? AND task_type='review'", (prev,)).fetchone():
             return
         latest = self._latest_completed_review_row(conn, pr)
-        if latest and latest["task_id"] != prev:
-            raise StaleTestReviewError(prev, latest["task_id"])
+        if not latest or latest["task_id"] != prev:
+            raise StaleTestReviewError(prev, latest["task_id"] if latest else None)
 
     def _admission_precheck(self, conn, task: TaskRequest, context: dict, *,
                             scope: str, verified_owner: bool,
@@ -7854,10 +7858,12 @@ class TaskQueue:
     def _arm_test_merge(self, conn, task_id, ctx, pr, info, *, attempt):
         script = info.get("script_test") if isinstance(info, dict) else None
         head = script.get("head_sha") if isinstance(script, dict) else ""
+        receipt = script.get("receipt") if isinstance(script, dict) else None
         self.patch_context_in_txn(conn, task_id, {"suppressed_merge": {
             "pr_number": pr, "repo": ctx.get("repo") or "",
             "review_task_id": ctx.get("prev_task_id") or "",
             "head_sha": head or ctx.get("reviewed_sha") or ctx.get("expected_head_sha") or "",
+            **({"tested_base_sha": receipt.get("base_sha")} if isinstance(receipt, dict) else {}),
             "attempt": attempt,
         }})
 
@@ -8006,59 +8012,85 @@ class TaskQueue:
     def finish_test_merge(self, task_id: str, owner: str, *, outcome: str, cap: int,
                           failure: Optional[dict] = None, retry: bool = False,
                           implement_id: str = "", receipt: Optional[dict] = None,
-                          refusal: str = "") -> tuple[bool, Optional[tuple[str, str, str]]]:
-        """Commit the lease disposition, gate and durable notice together (#1277).
+                          refusal: str = "", ci_op: Optional[dict] = None,
+                          ) -> tuple[bool, Optional[tuple[str, str, str]]]:
+        """Commit a PASS disposition, gate and durable notice together (#1277).
 
-        A failed transaction leaves the original lease reclaimable. Only its
-        current owner can settle it or change the associated implementation.
+        A CI refusal consumes the exact pending receipt instead of the already
+        settled outbox lease. A failed transaction leaves either claim retryable.
         """
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT json_extract(context, '$.suppressed_merge') "
-                               "FROM tasks WHERE task_id=?", (task_id,)).fetchone()
-            merge = json.loads(row[0])
-            pr, head = merge["pr_number"], merge.get("head_sha") or ""
-            if retry:
-                current = conn.execute("SELECT * FROM external_op WHERE op_key=?",
-                                       (f"merge:pr:{pr}",)).fetchone()
-                if merge_receipt_stop(current, head, cap):
-                    retry = False
-            changed = conn.execute(
-                "UPDATE cascade_outbox SET state=?, lease_owner=NULL, attempt_id=NULL, "
-                "lease_expires_at=NULL, updated_at=? WHERE parent_task_id=? "
-                "AND state='replaying' AND lease_owner=?",
-                ("pending" if retry else "applied", time.time(), task_id, owner)).rowcount
-            if not changed:
-                raise RuntimeError("test merge lease lost")
+            if ci_op is not None:
+                merge = json.loads(ci_op["ci_binding"])
+                pr, head = ci_op["pr_number"], merge["head_sha"]
+                if owner or retry or not failure or merge["test_task_id"] != task_id:
+                    raise ValueError("invalid CI refusal")
+                changed = conn.execute(
+                    "UPDATE external_op SET state='failed', attempt=attempt+1, last_error=? "
+                    "WHERE op_key=? AND state='reserved' AND attempt=? AND last_error=? "
+                    "AND ci_binding=?",
+                    (f"head={head} {failure['error']}", f"merge:pr:{pr}", ci_op["attempt"],
+                     ci_op["last_error"], ci_op["ci_binding"])).rowcount
+                if not changed:
+                    conn.rollback()
+                    return False, None  # another recheck or PASS already replaced it
+            else:
+                row = conn.execute("SELECT json_extract(context, '$.suppressed_merge') "
+                                   "FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+                merge = json.loads(row[0])
+                pr, head = merge["pr_number"], merge.get("head_sha") or ""
+                if retry:
+                    current = conn.execute("SELECT * FROM external_op WHERE op_key=?",
+                                           (f"merge:pr:{pr}",)).fetchone()
+                    if merge_receipt_stop(current, head, cap):
+                        retry = False
+                changed = conn.execute(
+                    "UPDATE cascade_outbox SET state=?, lease_owner=NULL, attempt_id=NULL, "
+                    "lease_expires_at=NULL, updated_at=? WHERE parent_task_id=? "
+                    "AND state='replaying' AND lease_owner=?",
+                    ("pending" if retry else "applied", time.time(), task_id, owner)).rowcount
+                if not changed:
+                    raise RuntimeError("test merge lease lost")
             target = merge.get("gate_task_id") or implement_id or task_id
             notice = None
             if failure or merge.get("gate_task_id"):
-                previous = conn.execute("SELECT status, summary, context FROM tasks WHERE task_id=?",
-                                        (target,)).fetchone()
-                gate = json.loads(previous["context"]).get("merge_test_gate") or {}
+                def read_gate(key):
+                    row = conn.execute(
+                        "SELECT status, summary, json_extract(context, '$.merge_test_gate') AS gate "
+                        "FROM tasks WHERE task_id=?", (key,)).fetchone()
+                    return row["status"], row["summary"], json.loads(row["gate"] or "{}")
+
+                status, summary, gate = read_gate(target)
+                # A second PASS must keep its own evidence while the first
+                # implementation hold is unresolved, including across replay.
+                if (failure and target != task_id and gate and not gate.get("resolved")
+                        and gate.get("test_task_id") != task_id):
+                    target = task_id
+                    status, summary, gate = read_gate(target)
                 ours = (gate.get("test_task_id") == task_id and gate.get("pr_number") == pr
                         and gate.get("head_sha") == head and gate.get("replay_owed"))
-                status, summary = previous["status"], previous["summary"]
                 event = None
                 gate_update = None
                 if failure:
                     # Never overwrite a later receipt, or anything from an
                     # unsuccessful reservation. The caller excludes CI vetoes
                     # and exhausted heads before arming this compare-and-set.
-                    if receipt:
+                    if receipt and ci_op is None:
                         conn.execute(
                             "UPDATE external_op SET state='failed', attempt=attempt+1, last_error=? "
                             "WHERE op_key=? AND state=? AND attempt=? AND last_error IS ?",
                             (f"head={head or 'unknown'} {failure['error']}", f"merge:pr:{pr}",
                              receipt["state"], receipt["attempt"], receipt["last_error"]))
                     kind = failure.get("kind", "merge_bookkeeping_failed")
-                    if not merge.get("gate_task_id"):
-                        detail = (f"pr_number={pr} head={head or 'unknown'} stage={failure['stage']} "
-                                  f"recorded=True replay_owed={retry} reason={failure['error']}")
-                        notice = (target, kind, detail)
-                    merge["gate_task_id"] = target
                     if ours or not gate or gate.get("resolved"):
+                        if not merge.get("gate_task_id"):
+                            detail = (f"pr_number={pr} head={head or 'unknown'} stage={failure['stage']} "
+                                      f"recorded=True replay_owed={retry} reason={failure['error']} "
+                                      f"test_task_id={task_id} review_task_id={merge.get('review_task_id')}")
+                            notice = (target, kind, detail)
+                        merge["gate_task_id"] = target
                         original = gate.get("previous_summary") if ours else summary
                         parked = target != task_id and (status == "completed" or
                             (ours and gate.get("parked") and status == "needs_human"
@@ -8066,6 +8098,8 @@ class TaskQueue:
                         if parked:
                             event, summary = "premerge_gate_park", failure["error"]
                         gate_update = {
+                            "review_task_id": merge.get("review_task_id"),
+                            "tested_base_sha": merge.get("tested_base_sha"),
                             **failure, "pr_number": pr, "head_sha": head, "test_task_id": task_id,
                             "replay_owed": retry, "parked": bool(parked), "previous_summary": original}
                     self._append_exec_event_on(conn, target, kind, time.time(),
@@ -8082,7 +8116,7 @@ class TaskQueue:
                     raise RuntimeError(f"merge gate transition refused: {event} for {target}")
             if retry:
                 self.patch_context_in_txn(conn, task_id, {"suppressed_merge": merge})
-            else:
+            elif ci_op is None:
                 conn.execute("UPDATE tasks SET context=json_remove(context, '$.suppressed_merge') "
                              "WHERE task_id=?", (task_id,))
             if refusal and not notice:
@@ -8152,19 +8186,20 @@ class TaskQueue:
             conn.close()
 
     def external_op_mark(self, op_key: str, state: str, *, last_error: Optional[str] = None,
-                         inc_attempt: bool = False) -> None:
-        """external_op 상태 전이. state='done'이면 done_at 기록. inc_attempt면 attempt+1(재시도 backoff/cap용)."""
+                         inc_attempt: bool = False, ci_binding: Optional[dict] = None,
+                         ci_op: Optional[dict] = None) -> None:
+        """Only a still-current CI recheck may update its pending receipt."""
         conn = self._connect()
         try:
             done_at = time.time() if state == "done" else None
-            if inc_attempt:
-                conn.execute(
-                    "UPDATE external_op SET state=?, last_error=?, attempt=attempt+1, done_at=? WHERE op_key=?",
-                    (state, last_error, done_at, op_key))
-            else:
-                conn.execute(
-                    "UPDATE external_op SET state=?, last_error=?, done_at=? WHERE op_key=?",
-                    (state, last_error, done_at, op_key))
+            sql = ("UPDATE external_op SET state=?, last_error=?, attempt=attempt+?, done_at=?, "
+                   "ci_binding=COALESCE(?, ci_binding) WHERE op_key=?")
+            params = (state, last_error, int(inc_attempt), done_at,
+                      json.dumps(ci_binding) if ci_binding else None, op_key)
+            if ci_op is not None:
+                sql += " AND state='reserved' AND attempt=? AND last_error=? AND ci_binding IS ?"
+                params += (ci_op["attempt"], ci_op["last_error"], ci_op["ci_binding"])
+            conn.execute(sql, params)
             conn.commit()
         finally:
             conn.close()

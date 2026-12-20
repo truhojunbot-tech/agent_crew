@@ -134,6 +134,8 @@ def test_queued_test_stays_required_during_cooldown(tmp_db, cooldown, monkeypatc
     review = "review-preexisting"
     queue.enqueue(TaskRequest(task_id=review, task_type="review",
                               description="review", branch="topic"))
+    queue.submit_result(review, TaskResult(review, "completed", "approved",
+                                           verdict="approve", pr_number=42))
     # A test queued before cooldown began is also deferred before its worker runs.
     queued = "test-preexisting"
     queue.enqueue(TaskRequest(task_id=queued, task_type="test",

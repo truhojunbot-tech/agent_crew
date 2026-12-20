@@ -57,8 +57,12 @@ def test_B_successor_suppresses_parent_and_merged_leaf_carries_pr(harness, monke
     app, queue, notices = harness
     _task(queue, "impl-943", "implement")
     _task(queue, "review-943", "review", prev_task_id="impl-943", pr_number=943)
-    _task(queue, "test-943", "test", prev_task_id="review-943", pr_number=943,
-          repo="owner/repo")
+
+    def enqueue_test(queue, review_id, **kwargs):
+        _task(queue, "test-943", "test", prev_task_id=review_id, pr_number=943,
+              repo="owner/repo")
+
+    monkeypatch.setattr("agent_crew.server._pipeline_auto_enqueue_test", enqueue_test)
     monkeypatch.setattr("agent_crew.github.pr_head_sha", lambda *a, **k: "a" * 40)
     monkeypatch.setattr("agent_crew.github.pr_state", lambda *a, **k: "merged")
     with TestClient(app) as client:

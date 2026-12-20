@@ -36,9 +36,9 @@ def merge_case(tmp_path, monkeypatch):
         queue.enqueue(TaskRequest(task_id=task_id, task_type=task_type,
                                   description=task_type, branch="fix/959",
                                   project="project", context=ctx))
-    queue.submit_result("review-959", TaskResult(task_id="review-959", status="completed",
-                                                 summary="approved", verdict="approve",
-                                                 pr_number=pr))
+        if task_type == "review":
+            queue.submit_result(task_id, TaskResult(task_id, "completed", "approved",
+                                                    verdict="approve", pr_number=pr))
     monkeypatch.setattr(github, "pr_state", lambda *a, **k: head["state"])
     monkeypatch.setattr(github, "pr_head_sha", lambda *a, **k: head["sha"])
     monkeypatch.setattr(github, "independent_review_for_head",

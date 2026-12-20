@@ -341,11 +341,8 @@ def _server_review_fixture(tmp_path, monkeypatch, *, reviewer, head, publish=Tru
                           branch="fix/606", context={"pr_number": 606,
                                                      "repo": "owner/repo",
                                                      "prev_task_id": "impl-server",
+                                                     "no_tester": True,
                                                      "reviewed_sha": "a" * 40}))
-    q.enqueue(TaskRequest(task_id="test-review-server", task_type="test",
-                          description="test", branch="fix/606",
-                          context={"prev_task_id": "review-server", "pr_number": 606,
-                                   "repo": "owner/repo", "reviewed_sha": "a" * 40}))
     q.record_attribution("impl-server", agent="codex", task_type="implement")
     q.record_attribution("review-server", agent=reviewer, task_type="review")
     calls = []
@@ -370,6 +367,10 @@ def _server_review_fixture(tmp_path, monkeypatch, *, reviewer, head, publish=Tru
             "summary": "Reviewed the PR head and found no blocking changes.",
             "verdict": "approve", "findings": [], "pr_number": 606})
         assert response.status_code == 200, response.text
+        q.enqueue(TaskRequest(task_id="test-review-server", task_type="test",
+                              description="test", branch="fix/606",
+                              context={"prev_task_id": "review-server", "pr_number": 606,
+                                       "repo": "owner/repo", "reviewed_sha": "a" * 40}))
         record_dispatch_provenance(q, "test-review-server")
         response = client.post("/tasks/test-review-server/result", json={
             "task_id": "test-review-server", "status": "completed",

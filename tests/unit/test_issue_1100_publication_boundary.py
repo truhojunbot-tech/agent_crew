@@ -88,7 +88,10 @@ def test_base_moves_after_validation(merge_case, run_case, monkeypatch, leave_to
     assert published == []
     assert merges == []
     assert queue.get_result("review-959").verdict == "approve"
-    assert queue.get_task_context("impl-959")["merge_test_gate"]["error"] == "base_changed"
+    gate = queue.get_task_context("impl-959")["merge_test_gate"]
+    assert gate["reason"] == "base_changed"
+    assert gate["tested_base_sha"] == inputs["base_sha"] and gate["current_base_sha"] == "new-base"
+    assert inputs["base_sha"] in gate["error"] and "new-base" in gate["error"]
     assert any("state=pending" in call for call in calls)
 
 

@@ -12,6 +12,8 @@ def lineage(tmp_path):
     queue = TaskQueue(str(tmp_path / "tasks.db"))
     queue.enqueue(TaskRequest("review-926", "review", "review", branch="topic",
                               context={"pr_number": 926, "reviewed_sha": "a" * 40}))
+    queue.submit_result("review-926", TaskResult("review-926", "completed", "approved",
+                                                verdict="approve", pr_number=926))
     queue.enqueue(TaskRequest("test-926", "test", "test", branch="topic",
                               context={"prev_task_id": "review-926", "pr_number": 926,
                                        "reviewed_sha": "a" * 40}))
@@ -32,14 +34,9 @@ def test_unrun_or_prose_only_test_cannot_authorize_merge(lineage):
     ("FAILED", "a" * 40, False),
 ])
 def test_only_structured_pass_for_reviewed_head_authorizes_merge(
-        tmp_path, outcome, head, expected, monkeypatch):
+        lineage, outcome, head, expected, monkeypatch):
     monkeypatch.setenv("AGENT_CREW_SUITE_RECEIPT_ROLLBACK", "1")
-    queue = TaskQueue(str(tmp_path / "tasks.db"))
-    queue.enqueue(TaskRequest("review-926", "review", "review", branch="topic",
-                              context={"pr_number": 926, "reviewed_sha": "a" * 40}))
-    queue.enqueue(TaskRequest("test-926", "test", "test", branch="topic",
-                              context={"prev_task_id": "review-926", "pr_number": 926,
-                                       "reviewed_sha": "a" * 40}))
+    queue = lineage
     queue.submit_result("test-926", TaskResult(
         "test-926", "completed", "done", pr_number=926,
         error_info={"script_test": {"outcome": outcome, "head_sha": head}}))

@@ -13,6 +13,7 @@ from agent_crew.protocol import TaskRequest, TaskResult
 from agent_crew.queue import TaskQueue
 from tests.dispatch_provenance import record_dispatch_provenance
 from tests.unit.test_issue_959_replay_merge import merge_case
+from tests.unit.test_issue_1100_publication_boundary import _http_case, STRICT
 from tests.unit.test_issue_1100_suite_receipt import expected, green, run_case
 
 
@@ -88,6 +89,8 @@ def test_single_copy_and_legacy_projection(tmp_path, run_case, monkeypatch, filt
     queue = TaskQueue(str(tmp_path / "tasks.db"))
     ctx = {"pr_number": 7, "expected_head_sha": "head"}
     queue.enqueue(TaskRequest("review", "review", "review", branch="topic", context=ctx))
+    queue.submit_result("review", TaskResult("review", "completed", "approved",
+                                             verdict="approve", pr_number=7))
     queue.enqueue(TaskRequest("test", "test", "test", branch="topic",
                               context={**ctx, "prev_task_id": "review"}))
     for task_id, override in (("other-pr", {"pr_number": 8}),
@@ -126,7 +129,8 @@ def test_single_copy_and_legacy_projection(tmp_path, run_case, monkeypatch, filt
         db.execute("UPDATE tasks SET error_info=? WHERE task_id='test'",
                    (json.dumps({"script_test": record}),))
     assert queue.get_task("test").context["script_test"]["head"]["node_outcomes"] == nodes
-    for task in [queue.get_task("test", compact=True), *queue.list_tasks(status="completed")]:
+    listed = next(t for t in queue.list_tasks(status="completed") if t.task_id == "test")
+    for task in [queue.get_task("test", compact=True), listed]:
         assert task.findings == findings
         for data in (task.context, task.error_info, queue.get_result("test", compact=True).error_info,
                      queue.get_task_context("test", compact=True)):
@@ -221,8 +225,6 @@ def test_quarantined_merge(merge_case, monkeypatch, filtered, quarantined, repla
 
 
 def test_independent_approval_with_matching_receipt(merge_case, run_case, filtered, monkeypatch):
-    from tests.unit.test_issue_1100_publication_boundary import _http_case, STRICT
-
     monkeypatch.setattr(github, "independent_review_for_head", independent)
     monkeypatch.setattr(TaskQueue, "get_attribution", lambda self, key: {
         "agent": "claude" if key == "review-959" else "codex"})
