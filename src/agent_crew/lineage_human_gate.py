@@ -9,7 +9,9 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import json
+import logging
 import math
+import os
 import re
 import sqlite3
 import time
@@ -34,6 +36,26 @@ _PREDISPATCH_TERMINAL_EVENTS = frozenset({
 _NAMED_REPLACEABLE_FAILURE_KINDS = frozenset({
     "provider_limit", "quota_exceeded", "config_error",
 })
+COORDINATOR = {"athena": "athena-ops", "agent_crew": "agent-crew"}
+
+
+def lineage_authorizers(project: str) -> set[str]:
+    """Allow the project's coordinator and preserve Alfred's existing grants."""
+    coordinator = COORDINATOR.get(project)
+    raw = os.getenv("AGENT_CREW_PROJECT_COORDINATORS")
+    if raw is not None:
+        try:
+            overrides = json.loads(raw)
+            if not isinstance(overrides, dict) or not all(
+                isinstance(name, str) and name and name == name.strip()
+                for pair in overrides.items() for name in pair
+            ):
+                raise ValueError("expected a mapping of projects to coordinator names")
+            coordinator = overrides.get(project, coordinator)
+        except (ValueError, RecursionError) as exc:
+            logging.getLogger(__name__).warning(
+                "Invalid AGENT_CREW_PROJECT_COORDINATORS (%s), using defaults", exc)
+    return {"alfred", coordinator} if coordinator else {"alfred"}
 
 
 class LineageHumanGateError(Exception):
@@ -204,7 +226,7 @@ def refresh_project_rows(conn, project, previous):
     known = {entry[0]["task_id"]: entry for entry in previous or ()}
     parsed = []
     cursor = conn.execute(
-        "SELECT task_id, task_type, status, verdict, created_at, pr_number, "
+        "SELECT task_id, task_type, status, verdict, created_at, pr_number, project, "
         "result_posted_at, status_changed_at, "
         f"receipt_id, {_ADMISSION_CONTEXT} FROM tasks WHERE project=?", (project,))
     for row, text in _admission_rows(cursor):
@@ -1291,7 +1313,7 @@ def _reconcile_design_history(conn, members, events):
                 if binding["grant_task_id"] not in tasks:
                     hold(row["task_id"])
 
-    for node, (_, ctx) in tasks.items():
+    for node, (row, ctx) in tasks.items():
         records = grants.get(node, [])
         grant = ctx.get("technical_extra_round")
         # A stored marker can flag missing proof, never supply authority.
@@ -1303,7 +1325,8 @@ def _reconcile_design_history(conn, members, events):
             root, fields = records[0]
             if (fields.get("root_task_id") != root or not fields.get("design_decision_id")
                     or fields.get("review_task_id") != ctx.get("prev_task_id")
-                    or fields.get("authorizer") != "alfred"
+                    or not isinstance(fields.get("authorizer"), str)
+                    or fields["authorizer"] not in lineage_authorizers(row["project"])
                     or (marked and fields.get("design_reconciliation") != grant["design_reconciliation"])
                     or ("design_reconciliation" in fields
                         and fields.get("grant_kind") != "technical_extra_round")
@@ -2724,7 +2747,14 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     if (not isinstance(repo, str) or not re.fullmatch(r"[^/\s]+/[^/#\s]+", repo)
             or issue is None):
         return deny("invalid_technical_extra_round:issue")
-    if grant.get("authorizer") not in ("coordinator", "alfred"):
+    by_id = {row["task_id"]: (row, ctx) for row, ctx in rows}
+    review_id = context.get("prev_task_id")
+    predecessor = by_id.get(review_id)
+    # A grant cannot select its project. Missing predecessors are refused below.
+    lineage_project = predecessor[0]["project"] if predecessor else project
+    authorizer = grant.get("authorizer")
+    authorized = isinstance(authorizer, str) and authorizer in lineage_authorizers(lineage_project)
+    if not authorized and authorizer != "coordinator":
         return deny("invalid_technical_extra_round:authorizer")
     finding = _finding_id(grant.get("finding"))
     if finding is None:
@@ -2743,14 +2773,11 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     if "design_reconciliation" in grant:
         if corrective:
             return deny("invalid_technical_extra_round:grant_kind")
-        if grant["authorizer"] != "alfred":
+        if not authorized:
             return deny("invalid_technical_extra_round:authorizer")
         if type(reconciliation) is not int or reconciliation <= 0:
             return deny("invalid_technical_extra_round:design_reconciliation")
 
-    by_id = {row["task_id"]: (row, ctx) for row, ctx in rows}
-    review_id = context.get("prev_task_id")
-    predecessor = by_id.get(review_id)
     if predecessor is None or predecessor[0]["task_type"] not in ("review", "test"):
         return deny("durable_refusal_required")
     terminal = predecessor[1].get("lineage_terminal_reason")
@@ -2795,7 +2822,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         if (not isinstance(grant_replaces, str) or not grant_replaces.strip()
                 or grant_replaces != grant_replaces.strip()):
             return deny("invalid_replaces_task_id")
-        if grant["authorizer"] != "alfred":
+        if not authorized:
             return deny("invalid_technical_extra_round:authorizer")
         if ctx_replaces != grant_replaces:
             return deny("replaces_task_id_mismatch")
@@ -3000,8 +3027,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
             # this slot. Use the effective ledger after releases, and the PR
             # the design actually produced (which may differ from root's).
             design = admissions[-1]
-            if (total != 3 or "design_reconciliation" not in design
-                    or grant["authorizer"] != "alfred"):
+            if total != 3 or "design_reconciliation" not in design or not authorized:
                 return deny("extra_rounds_exhausted")
             if grant.get("task_id") != task_id:
                 return deny("invalid_technical_extra_round:task_id")
@@ -3083,7 +3109,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     admission = (root, {
         **grant, "finding": finding, "root_task_id": root,
         "review_task_id": review_id, "admitted_task_id": task_id,
-        "project": project,
+        "project": lineage_project,
         **extra_replacement_fields,
     })
     if not record:
@@ -3112,7 +3138,8 @@ def record_lineage_extra_round(conn, admission, *, verified_snapshot=None):
         decision = matches[0]
         if decision.expires_at is not None and decision.expires_at <= time.time():
             refuse("expired")
-        if fields.get("replacement_kind") == "named_post_spawn" and "alfred" not in decision.principals:
+        if (fields.get("replacement_kind") == "named_post_spawn"
+                and lineage_authorizers(fields["project"]).isdisjoint(decision.principals)):
             refuse("invalid_principal")
         if (decision.authority_kind != "technical_self_approval"
                 or "lineage_design_round" not in decision.capabilities
