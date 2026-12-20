@@ -45,7 +45,7 @@ from agent_crew.pipeline import (
     auto_fallback_failed_task,    hold_mismatched_pr_result,
     artifact_gate_applies, declared_artifact_kind, dispatch_base_absent_hold, no_artifact_result,
     verify_implement_artifact, verify_task_artifact, review_publication_decision,
-    result_submission_options,
+    result_hint, result_submission_options,
     requeue_review_at_head, _successor_project,
 )
 from agent_crew.protocol import (
@@ -338,7 +338,11 @@ def build_mcp_server(
 
         ``status`` must be one of ``completed | failed | needs_human |
         timed_out | blocked``. Other fields are optional and used by the
-        review/test paths.
+        review/test paths. Reuse executor_binding.nonce on retries. If no
+        nonce was issued, include a private random 32-hex-character
+        executor_binding.recovery_key from the first submission. Repeat the
+        same report and proof to recover a lost hold response. Put any
+        returned resubmission_token in executor_binding on the correction.
         """
         try:
             result = TaskResult(
@@ -406,6 +410,7 @@ def build_mcp_server(
         # Popped before the row is written — a spent credential does not belong
         # in `result_json` (see `TaskResult.executor_binding`).
         options = result_submission_options(result, _artifact_held, _artifact_verified,
+                                            request_hash=request_hash,
                                             worker_entry=True)
         try:
             task_type = retry_on_sqlite_lock(
@@ -415,7 +420,8 @@ def build_mcp_server(
                 worker_entry=True)
             if isinstance(task_type, DuplicateResult):
                 return {"acknowledged": True, "task_id": task_id, "task_type": task_type,
-                        "duplicate": True}
+                        "duplicate": True,
+                        **result_hint(task_type.hold_detail, task_type.resubmission_token)}
             capture_result_best_effort(queue.db_path, task_id, result)
         except AdmissionRefused as exc:
             # Both transports or neither: HTTP answers 409 for a refused P2
@@ -427,7 +433,7 @@ def build_mcp_server(
         except LateResultRejected as exc:
             # Same single guard as HTTP (queue.submit_result under the write
             # lock); only the evidence event was committed, so no cascade.
-            return {"acknowledged": False, "late_result": True, "accepted": False,
+            return {"acknowledged": False, "late_result": True, "accepted": False, "code": exc.code,
                     "task_id": task_id, "prior_status": exc.status, "error": str(exc)}
         except CompletedReviewRejected as exc:
             return {"acknowledged": False, "accepted": False, "error": str(exc)}
@@ -452,11 +458,12 @@ def build_mcp_server(
             return {"acknowledged": True, "task_id": task_id, "task_type": task_type,
                     "held": "pr_number_mismatch",
                     "requested_pr": requested, "reported_pr": reported}
+        hint = result_hint(_artifact_held, options["issue_resubmission"]
+                           if options["issue_resubmission"] != options["nonce"] else None)
         if _artifact_held is not None:
-            held = {"acknowledged": True, "task_id": task_id, "task_type": task_type,
-                    "held": "no_artifact", "reason": "no_artifact", "detail": _artifact_held}
-            if options["issue_resubmission"] and not options["nonce"]:
-                held["resubmission_token"] = options["issue_resubmission"]
+            held = {"acknowledged": True, "task_id": task_id, "task_type": task_type, **hint}
+            if (queue.outbox_get(task_id) or {}).get("state") == "pending":
+                held.update(suppressed_by_pause=True, cascade_suppressed=True)
             return held
 
         # Stage cascade — same hooks as the HTTP path so the pipeline does
@@ -497,10 +504,7 @@ def build_mcp_server(
 
         from agent_crew.server import notify_lineage_end
         notify_lineage_end(queue, task_id, continuation=continuation)
-        response = {"acknowledged": True, "task_id": task_id, "task_type": task_type}
-        if options["issue_resubmission"]:
-            response["resubmission_token"] = options["issue_resubmission"]
-        return response
+        return {"acknowledged": True, "task_id": task_id, "task_type": task_type, **hint}
 
     def _cascade_stage(queue, task_id, task_type, result, _task_ctx) -> bool:
         """The stage cascade itself, so the STOP handling above wraps all of it."""

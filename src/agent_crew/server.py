@@ -70,7 +70,7 @@ from agent_crew.pipeline import (
     successor_context as _successor_context,
     MAX_TASK_RETRIES,
     hold_mismatched_pr_result,
-    MISSING_IMPLEMENT_REF_DETAIL, result_submission_options,
+    MISSING_IMPLEMENT_REF_DETAIL, result_hint, result_submission_options,
     artifact_gate_applies,
     declared_artifact_kind,
     no_artifact_result, dispatch_base_absent_hold,
@@ -8485,6 +8485,9 @@ def create_app(
                 }
             retry_context.pop(RESULT_BRANCH_CONTEXT_KEY, None)
             retry_context.pop(RESULT_COMMIT_CONTEXT_KEY, None)
+            # This handoff belongs to a failure, even if its parent was
+            # itself a no_pr_for_review retry of a completed implementation.
+            retry_context.pop("retry_reason", None)
             retry_context["retry_attempt"] = db_retry_attempt + 1
             retry_context["original_task_id"] = task_id
             retry_context["retry_of"] = task_id
@@ -9810,8 +9813,8 @@ def create_app(
                       before_commit: Optional[ResultBeforeCommit] = None):
         """Accept active results; keep rejected late payloads as exec events.
 
-        System-ended rows return HTTP 409. A late original whose fallback
-        owns the lineage returns an acknowledged, ignored result instead.
+        System-ended rows and replacements after a successor handoff
+        return HTTP 409. Late evidence for a finished fallback is ignored.
 
         ``before_commit`` is handed to :meth:`TaskQueue.submit_result`: a
         reconciler's companion evidence then commits or rolls back with the
@@ -9954,6 +9957,7 @@ def create_app(
         # dispatch agent only when the worker did not name itself — an asserted
         # identity either way under P2a, and the receipt records that it is.
         options = result_submission_options(result, _artifact_held, _artifact_verified,
+                                            request_hash=request_hash,
                                             worker_entry=_worker_entry)
         _nonce = options["nonce"]
         # #265: worker-reported failures can still be revised by that worker.
@@ -9961,26 +9965,6 @@ def create_app(
         # under the write lock, so those statuses never reach revision logging.
         _prior = q().get_task(task_id, compact=True)
         _prior = _prior.status if _prior is not None else ""
-        _adopted_fallback_id = None
-        if (_task is not None and _task.task_type == "implement"
-                and _prior in ("failed", "timed_out") and result.status == "completed"):
-            _fallbacks = q().list_fallback_tasks_for_original(task_id)
-            # Only an unfinished, unique fallback may be withdrawn. The queue
-            # checks the same lineage under its result write lock; if this
-            # snapshot is stale, the fallback still wins and the late result
-            # is retained as evidence only.
-            if (len(_fallbacks) == 1 and _fallbacks[0].status in ("pending", "in_progress")
-                    and q().can_resubmit(task_id, _nonce, options["resubmission_token"])):
-                _fallback_id = _fallbacks[0].task_id
-                try:
-                    _cancelled = cancel_task(_fallback_id)
-                    if isinstance(_cancelled, dict) and _cancelled.get("status") == "cancelled":
-                        _adopted_fallback_id = _fallback_id
-                        logger.info("POST /tasks/%s/result: adopted late original; "
-                                    "cancelled fallback %s", task_id, _fallback_id)
-                except Exception:
-                    logger.exception("POST /tasks/%s/result: fallback cancellation failed",
-                                     task_id)
         merge_owner = "" if _REPLAYING.get() else f"merge-{uuid.uuid4().hex}"
         conflict_owner = (f"conflict-{uuid.uuid4().hex}" if _task is not None
                           and _is_conflict_rebase_result(_task.task_type, result) else None)
@@ -9992,10 +9976,10 @@ def create_app(
                                and not _pr_mismatch and _artifact_held is None else None),
                 cascade_owner=conflict_owner,
                 allow_review_replay=_REPLAYING.get(),
-                validate_review=not _REPLAYING.get(),
-                adopted_fallback_task_id=_adopted_fallback_id)
+                validate_review=not _REPLAYING.get())
             if isinstance(task_type, DuplicateResult) and not _REPLAYING.get():
-                return {"status": "ok", "duplicate": True}
+                return {"status": "ok", "duplicate": True,
+                        **result_hint(task_type.hold_detail, task_type.resubmission_token)}
             if not _REPLAYING.get():
                 try:
                     _claude_cloud.record_terminal_cloud_cost(q(), task_id)
@@ -10049,7 +10033,7 @@ def create_app(
                 return {"status": "ignored_late_result",
                         "fallback_task_id": exc.fallback_task_id}
             return JSONResponse(status_code=409, content={
-                "late_result": True, "accepted": False,
+                "late_result": True, "accepted": False, "code": exc.code,
                 "task_id": task_id, "prior_status": exc.status,
                 "reason": str(exc),
             })
@@ -10155,26 +10139,21 @@ def create_app(
         except Exception:
             _ob = None
         _suppressed = (_ob is None) or (_ob.get("state") == "pending")
+        hint = result_hint(_artifact_held, options["issue_resubmission"]
+                           if options["issue_resubmission"] != _nonce else None)
         if _suppressed:
             _pepoch = (_ob or {}).get("stop_epoch")
             logger.warning(f"POST /tasks/{task_id}/result: [PAUSE-SUPPRESSED] cascade 억제됨 "
                            f"(task_type={task_type}, status={result.status}, outbox=pending, "
                            f"stop_epoch={_pepoch}). result는 저장됨, 후속 stage 미생성.")
             return {"status": "ok", "task_id": task_id, "suppressed_by_pause": True,
-                    "pause_generation": _pepoch, "cascade_suppressed": True}
+                    "pause_generation": _pepoch, "cascade_suppressed": True, **hint}
         if conflict_owner and (_ob["state"] != "replaying" or _ob["lease_owner"] != conflict_owner):
             # The live cascade no longer holds this lease.
             return {"status": "ok", "duplicate": True}
         if _artifact_held is not None:
             logger.warning("POST /tasks/%s/result: no artifact — %s", task_id, _artifact_held)
-            held = {"status": "ok", "task_id": task_id, "held": "no_artifact",
-                    "reason": "no_artifact", "detail": _artifact_held}
-            if _artifact_held.startswith(MISSING_IMPLEMENT_REF_DETAIL):
-                if not _nonce:
-                    held["resubmission_token"] = options["issue_resubmission"]
-                held.update(missing=["branch", "commit", "pr_number"],
-                            resend="POST the result again with branch, full commit SHA and pr_number")
-            return held
+            return {"status": "ok", "task_id": task_id, **hint}
         if task_type == "test" and isinstance(ctx, dict) and ctx.get("post_recovery_verification"):
             _record = ((result.error_info or {}).get("script_test")
                        if isinstance(result.error_info, dict) else None)
@@ -10452,9 +10431,7 @@ def create_app(
             logger.info(f"POST /tasks/{task_id}/result: task_type={task_type} -> role={role}, calling _try_push_next")
             if role:
                 _try_push_next(role)
-        if options["issue_resubmission"]:
-            return {"status": "ok", "resubmission_token": options["issue_resubmission"]}
-        return {"status": "ok"}
+        return {"status": "ok", **hint}
 
     @app.post("/admin/replay-suppressed", status_code=200)
     def replay_suppressed():

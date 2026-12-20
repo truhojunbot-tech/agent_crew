@@ -220,8 +220,17 @@ class ResultConflict(LateResultRejected):
     code = "RESULT_CONFLICT"
 
 
+class SuccessorOwnsTask(ResultConflict):
+    """The accepted result already handed this work to another task."""
+
+    code = "SUCCESSOR_OWNS_TASK"
+
+
 class DuplicateResult(str):
     """Task type returned on a no-op so transports can skip all live effects."""
+
+    hold_detail: str | None = None
+    resubmission_token: str | None = None
 
 
 class ParkedResultRejected(RuntimeError):
@@ -3756,6 +3765,20 @@ class TaskQueue:
             if self._stop_active_in_txn(conn, point=_cea_validator.ValidationPoint.ENQUEUE):
                 conn.execute("ROLLBACK")
                 raise PausedError(f"enqueue blocked by runtime STOP (task_id={task.task_id})")
+            # The other ordering of the #1348 race: a stale failure cascade
+            # must not enqueue after a supplement has already won. Opening a
+            # missing PR is a retry explicitly requested by the new completion.
+            parents = set()
+            if context.get("retry_reason") != "no_pr_for_review":
+                parents.add(context.get("retry_of"))
+            if task.task_id.startswith("fallback-"):
+                parents.update(context.get(key) for key in (
+                    "fallback_from_task_id", "fallback_of", "original_task_id"))
+            for parent_id in filter(None, parents):
+                if conn.execute(
+                        "SELECT 1 FROM result_acceptances WHERE task_id=? "
+                        "AND superseded_at IS NOT NULL LIMIT 1", (parent_id,)).fetchone():
+                    raise ValueError(f"failure of {parent_id!r} was superseded")
             if task.task_type == "test" and context.get("auto_batch_sources"):
                 parent = conn.execute("SELECT context FROM tasks WHERE task_id=?",
                                       (context.get("prev_task_id"),)).fetchone()
@@ -6872,13 +6895,42 @@ class TaskQueue:
                     and current["nonce_sha256"] == _token_digest(nonce)
                     and current["resubmission_sha256"] == _token_digest(token or nonce))
 
-    def can_resubmit(self, task_id, nonce, token):
-        """Preflight before cancelling a fallback. Admission rechecks under lock."""
-        with contextlib.closing(self._connect()) as conn:
-            current = conn.execute(
-                "SELECT nonce_sha256, resubmission_sha256 FROM result_acceptances "
-                "WHERE task_id=? AND superseded_at IS NULL", (task_id,)).fetchone()
-            return self._matches_resubmission(current, nonce, token)
+    @staticmethod
+    def _result_successor_on(conn, task_id):
+        """A handoff is final even when the successor has itself finished."""
+        return conn.execute(
+            "SELECT task_id FROM tasks WHERE task_id != ? AND json_valid(context) AND ("
+            "json_extract(context, '$.retry_of') = ? OR (task_id LIKE 'fallback-%' AND "
+            "? IN (json_extract(context, '$.original_task_id'), "
+            "json_extract(context, '$.fallback_of'), "
+            "json_extract(context, '$.fallback_from_task_id')))) LIMIT 1",
+            (task_id, task_id, task_id)).fetchone()
+
+    def _duplicate_result_on(self, conn, task_id, row, current, nonce, recovery_token):
+        duplicate = DuplicateResult(row["task_type"])
+        # Only the original proof can reproduce the stored grant. A body
+        # digest, presenter name or newly generated token proves nothing.
+        if not (self._matches_resubmission(current, nonce, None)
+                or self._matches_resubmission(current, nonce, recovery_token)):
+            return duplicate
+        if nonce and current["producer_attempt"] is None:
+            return duplicate
+        if self._result_successor_on(conn, task_id):
+            return duplicate
+        stored = conn.execute(
+            "SELECT result_json FROM cascade_outbox WHERE parent_task_id=? AND acceptance_id=?",
+            (task_id, current["acceptance_id"])).fetchone()
+        if stored:
+            # Only a server-transformed report can carry a hold. Never
+            # promote a worker's failure metadata to a resend instruction.
+            if current["body_sha256"] != current["request_sha256"]:
+                info = json.loads(stored["result_json"]).get("error_info")
+                if (isinstance(info, dict) and info.get("reason") == "no_artifact"
+                        and isinstance(info.get("detail"), str)):
+                    duplicate.hold_detail = info["detail"]
+            if current["resubmission_sha256"] != current["nonce_sha256"]:
+                duplicate.resubmission_token = recovery_token
+        return duplicate
 
     @staticmethod
     def _record_acceptance_on(conn, task_id, row, current, *, producer, body_hash,
@@ -6951,13 +7003,13 @@ class TaskQueue:
                       request_hash: str | None = None,
                       resubmission_token: str | None = None,
                       issue_resubmission: str | None = None,
+                      recovery_token: str | None = None,
                       result_refs: dict | None = None,
                       expected_status: Optional[str] = None,
                       dispatcher_failed: bool = False,
                       allow_review_replay: bool = False,
                       cascade_owner: str | None = None,
                       validate_review: bool = False,
-                      adopted_fallback_task_id: Optional[str] = None,
                       merge_owner: str = "",
                       worker_entry: bool = False) -> str:
         """Submit a task result. Returns the task_type of the completed task
@@ -6966,15 +7018,11 @@ class TaskQueue:
         P2's fifth call site: ``/result`` is a state transition, accepted only
         with the single-use dispatch nonce presented under ``executor_binding``.
 
-        ⛔``nonce`` is optional **and today it is always absent**, because the
-          pane protocol does not carry one yet — the task block that would hand
-          it to the worker is step 2b (§7 adapters). So under ``enforce`` this
-          gate refuses every result for ``NONCE_MISSING``, which is the honest
-          reading of the contract and the reason ``enforce`` must not be turned
-          on before 2b lands. Under ``shadow`` the answer is recorded on the
-          row (``context.cea_result``) and the result is accepted, which is the
-        measurement we are here to take. What it must never be is a gate that
-        reports PROCEED because nobody presented anything.
+        Enforcing projects require the dispatch nonce. Where anonymous
+        reports are allowed, a worker may supply a recovery key at first
+        submission. Only the resulting grant digest is stored. A duplicate
+        can recover its invitation with the original proof under the same
+        lock used to admit replacements.
 
         ``cascade_owner`` leases the live cascade until the caller marks it
         applied. Under STOP the row remains pending without a lease.
@@ -7048,10 +7096,13 @@ class TaskQueue:
                                   stored["acceptance_id"] == current["acceptance_id"]))
                              and json.loads(stored["result_json"]) == json.loads(_result_to_json(result)))
             if duplicate and prior_status != "cancelled":
+                reply = self._duplicate_result_on(
+                    conn, task_id, row, current, nonce, recovery_token)
                 conn.rollback()
-                if row["task_type"] == "review" and not allow_review_replay:
+                if (row["task_type"] == "review" and not allow_review_replay
+                        and not reply.resubmission_token):
                     raise DuplicateReviewResult()
-                return DuplicateResult(row["task_type"])
+                return reply
             if allow_review_replay:
                 raise ResultConflict(prior_status)
             task_context = _stored_context(row["context"], task_id)
@@ -7085,35 +7136,32 @@ class TaskQueue:
                 # authority. Worker-supplied error_info is never sufficient.
                 system_failed = (last_end is not None and last_end["event"]
                                  in ("force_failed", "dispatcher_failed"))
+            # Serialize both kinds of handoff with acceptance, before any
+            # receipt mutation or lease checks. Never cancel a successor.
+            if (result.status == "completed"
+                    and self._matches_resubmission(current, nonce, resubmission_token)
+                    and self._result_successor_on(conn, task_id)):
+                raise SuccessorOwnsTask(prior_status)
             fallback = None
-            adopted_fallback = False
             if (row["task_type"] == "implement"
                     and prior_status in ("failed", "timed_out")):
-                # A provider fallback owns this lineage unless the HTTP path
-                # cancelled it first. Check under the result write lock so a
-                # fallback enqueued after the handler's read still wins.
+                # Preserve the late-evidence contract for non-replacements.
                 fallback = conn.execute(
                     "SELECT task_id, status FROM tasks WHERE task_id LIKE 'fallback-%' "
                     "AND json_extract(context, '$.original_task_id') = ? "
                     "ORDER BY created_at DESC LIMIT 1", (task_id,),
                 ).fetchone()
-                adopted_fallback = bool(
-                    fallback and adopted_fallback_task_id == fallback["task_id"]
-                    and fallback["status"] == "cancelled")
-            if (fallback and fallback["status"] in ("pending", "in_progress")
-                    and result.status == "completed" and not self._matches_resubmission(
-                        current, nonce, resubmission_token)):
-                raise ResultConflict(prior_status)
-            ignored_for_fallback = bool(fallback and not adopted_fallback)
+                if (fallback and fallback["status"] in ("pending", "in_progress")
+                        and result.status == "completed"):
+                    raise ResultConflict(prior_status)
             # #883: a completed result already drove its cascade. A later
             # status change would re-run it (e.g. a retry implement on the
             # same branch while the review continues). Reviews have their own
             # rejection above; identical completed re-posts stay idempotent.
             completed_revision = (prior_status == "completed"
                                   and result.status != "completed")
-            if ((prior_status in ("cancelled", "timed_out") or system_failed
-                    or completed_revision)
-                    and not adopted_fallback) or ignored_for_fallback:
+            if (prior_status in ("cancelled", "timed_out") or system_failed
+                    or completed_revision or fallback):
                 # Same write lock as cancel/timeout: evidence is durable, but
                 # the terminal row, receipt, attribution and outbox stay put.
                 evidence = {
@@ -7140,12 +7188,12 @@ class TaskQueue:
                     prior_status=prior_status, status=result.status,
                     summary=result.summary[:4000] if result.summary else result.summary,
                     verdict=result.verdict, commit=result.commit,
-                    fallback_task_id=fallback["task_id"] if ignored_for_fallback else None,
+                    fallback_task_id=fallback["task_id"] if fallback else None,
                     include_none=True, **evidence,
                 )
                 conn.execute("COMMIT")
                 raise LateResultRejected(
-                    prior_status, fallback["task_id"] if ignored_for_fallback else None)
+                    prior_status, fallback["task_id"] if fallback else None)
             if row["task_type"] == "review" and validate_review:
                 review_error = validate_review_result(
                     result, require_verdict=prior_status in ("pending", "in_progress"))
@@ -7195,8 +7243,19 @@ class TaskQueue:
             acceptance_id = self._record_acceptance_on(
                 conn, task_id, row, current, producer=producer, body_hash=body_hash,
                 request_hash=request_hash, nonce_hash=nonce_hash, grant_hash=grant_hash, now=now)
-            if result_refs:
-                self.patch_context_in_txn(conn, task_id, result_refs)
+            # Result-owned context is a snapshot. A missing ref must not
+            # inherit the previous acceptance's branch, pin or verification.
+            for key, value in (
+                (RESULT_BRANCH_CONTEXT_KEY, result.branch),
+                (RESULT_COMMIT_CONTEXT_KEY, result.commit),
+                ("result_artifact", (result_refs or {}).get("result_artifact")),
+            ):
+                if value:
+                    task_context[key] = value
+                else:
+                    task_context.pop(key, None)
+            if task_type == "test":
+                task_context.pop("script_test", None)
             # Keep the complete script record once, atomically with the verdict.
             # Both error_info and cascade replay need IDs/counts and the receipt,
             # but neither consumes the per-node map.
@@ -7205,7 +7264,7 @@ class TaskQueue:
                 if isinstance(script, dict):
                     head = script.get("head")
                     if isinstance(head, dict) and isinstance(head.get("node_outcomes"), dict):
-                        self.patch_context_in_txn(conn, task_id, {"script_test": script})
+                        task_context["script_test"] = script
                         compact = head.copy()
                         nodes = compact.pop("node_outcomes")
                         payload = json.dumps(nodes, sort_keys=True, separators=(",", ":"))
@@ -7237,7 +7296,7 @@ class TaskQueue:
                 UPDATE tasks
                 SET status = ?, summary = ?, verdict = ?, findings = ?, pr_number = ?,
                     error_info = ?, result_producer_attempt = ?, result_producer_agent = ?,
-                    submitted_commit = ?,
+                    submitted_commit = ?, context = ?,
                     status_changed_at = CASE WHEN status = ? THEN status_changed_at
                                              ELSE ? END
                 WHERE task_id = ?
@@ -7251,6 +7310,7 @@ class TaskQueue:
                     error_info_json,
                     *producer,
                     result.commit,
+                    json.dumps(task_context),
                     result.status,
                     time.time(),
                     task_id,

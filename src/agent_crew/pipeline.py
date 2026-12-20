@@ -19,6 +19,7 @@ functions, run them first, and *then* call ``_try_push_next``.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import logging
 import math
 import os
@@ -44,7 +45,7 @@ from agent_crew.protocol import (
     GateRequest,
     TaskRequest,
     TaskResult,
-    normalize_pr_number, RESULT_BRANCH_CONTEXT_KEY, RESULT_COMMIT_CONTEXT_KEY,
+    normalize_pr_number,
 )
 from agent_crew.queue import (TaskQueue, PausedError, TaskAlreadyExistsError,
                               DuplicateReviewError, MalformedStoredRow, AdmissionRefused,
@@ -702,34 +703,47 @@ def dispatch_base_absent_hold(task: Optional[TaskRequest], result: TaskResult) -
     return None
 
 
-def result_submission_options(result, held, verified, *, worker_entry):
-    """Trusted HTTP/MCP inputs for one queue acceptance, never from error_info.
+def result_submission_options(result, held, verified, *, worker_entry, request_hash):
+    """Strip the binding and derive a recoverable grant from the original proof.
 
-    A missing-ref invitation authorizes the existing dispatch nonce once.
-    Nonce-free transports instead receive a fresh one-use token in the hold.
-    Both credentials travel only inside executor_binding and are stripped.
+    Use the pre-verification digest so STOP or changed verifier inputs on
+    retransmission cannot change the proof. Only a digest of the grant is
+    stored. Legacy anonymous callers still get a random first-response token.
     """
     binding = result.executor_binding if isinstance(result.executor_binding, dict) else {}
     token = binding.get("resubmission_token")
+    key = binding.get("recovery_key")
     nonce, presenter = result.take_executor_binding()
+    proof = nonce or (key if isinstance(key, str) and re.fullmatch(r"[a-fA-F0-9]{32,64}", key) else None)
+    recovery_token = None
+    if worker_entry and proof:
+        recovery_token = hmac.new(proof.encode(), f"resubmit:{request_hash}".encode(),
+                                  hashlib.sha256).hexdigest()
     missing = held is not None and held.startswith(MISSING_IMPLEMENT_REF_DETAIL)
     grant = None
     if missing:
-        grant = nonce or uuid.uuid4().hex
+        grant = nonce or recovery_token or uuid.uuid4().hex
     elif worker_entry and held is None and result.status == "failed":
-        # #265 permitted workers to correct reported failures. Require the
-        # server's explicit one-use token, even with CEA off.
-        grant = uuid.uuid4().hex
+        grant = recovery_token or uuid.uuid4().hex
     return dict(
         nonce=nonce, presenter=presenter, consume_receipt=not missing,
         resubmission_token=token if isinstance(token, str) else None,
-        issue_resubmission=grant,
-        result_refs={key: value for key, value in (
-            (RESULT_BRANCH_CONTEXT_KEY, result.branch),
-            (RESULT_COMMIT_CONTEXT_KEY, result.commit),
-            ("result_artifact", verified),
-        ) if value},
+        issue_resubmission=grant, recovery_token=recovery_token,
+        result_refs={"result_artifact": verified},
     )
+
+
+def result_hint(detail, token):
+    """Shared HTTP/MCP response fields for a hold or its verified replay."""
+    hint = {}
+    if token:
+        hint["resubmission_token"] = token
+    if detail is not None:
+        hint.update(held="no_artifact", reason="no_artifact", detail=detail)
+        if detail.startswith(MISSING_IMPLEMENT_REF_DETAIL):
+            hint.update(missing=["branch", "commit", "pr_number"],
+                        resend="POST the result again with branch, full commit SHA and pr_number")
+    return hint
 
 
 def no_artifact_result(result: TaskResult, detail: str) -> TaskResult:

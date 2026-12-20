@@ -537,6 +537,12 @@ does not identify the artifact. If POST /result replies `held: no_artifact`,
 resend the result for the same task with those fields and the same executor
 binding/nonce.
 
+If no dispatch nonce was issued, generate a private random 32-hex-character
+`executor_binding.recovery_key` before the first submission. Keep it for
+retries. If the response is lost, resend the original report with the same
+binding. Include any returned `resubmission_token` inside `executor_binding`
+when correcting the report. Stop on `SUCCESSOR_OWNS_TASK`.
+
 Before you POST the result, verify:
 - [ ] Tests pass locally
 - [ ] `git commit` done — you have a real commit hash

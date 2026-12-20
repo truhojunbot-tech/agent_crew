@@ -285,6 +285,8 @@ def test_generated_implement_protocol_requires_structured_refs():
     assert "`branch`, full pushed `commit`" in protocol
     assert "`pr_number`" in protocol
     assert "resend the result for the same task" in protocol
+    assert "executor_binding.recovery_key" in protocol
+    assert "SUCCESSOR_OWNS_TASK" in protocol
 
 
 def test_nonce_free_hold_requires_one_use_token_across_transports(tmp_db, monkeypatch):
@@ -304,6 +306,9 @@ def test_nonce_free_hold_requires_one_use_token_across_transports(tmp_db, monkey
     with TestClient(create_app(tmp_db, watchdog_disabled=True, anomaly_disabled=True)) as client:
         held = client.post(f"/tasks/{task_id}/result", json=body).json()
     token = held["resubmission_token"]
+    with TestClient(create_app(tmp_db, watchdog_disabled=True, anomaly_disabled=True)) as client:
+        replay = client.post(f"/tasks/{task_id}/result", json=body).json()
+        assert replay == {"status": "ok", "duplicate": True}
     submit = build_mcp_server(tmp_db)._tool_manager._tools["submit_result"].fn
     corrected = dict(body, branch="feature", commit=NEW, pr_number=5806)
     assert not submit(**corrected)["acknowledged"]
@@ -313,3 +318,73 @@ def test_nonce_free_hold_requires_one_use_token_across_transports(tmp_db, monkey
     assert submit(**corrected, executor_binding=binding)["duplicate"]
     assert not submit(**dict(corrected, summary="changed"), executor_binding=binding)["acknowledged"]
     assert token not in queue.outbox_get(task_id)["result_json"]
+
+
+@pytest.mark.parametrize("transport", ["http", "mcp"])
+@pytest.mark.parametrize("stop", [False, True])
+@pytest.mark.parametrize("proof", ["nonce", "recovery_key"])
+def test_lost_hold_response_is_recoverable_only_with_original_proof(
+        tmp_db, monkeypatch, transport, stop, proof):
+    from agent_crew.mcp_server import build_mcp_server
+    from agent_crew.server import create_app
+    from tests.unit.test_sev0_runtime_authority import authority
+
+    queue = TaskQueue(tmp_db, runtime_authority=authority())
+    queue.enqueue(TaskRequest("lost", "implement", "work", branch="main",
+                              context={"worktree_base_sha": BASE}))
+    nonce, = record_dispatch_provenance(queue, "lost")
+    binding = {proof: nonce if proof == "nonce" else "1f" * 16}
+    captures, reviews = [], []
+
+    def verify(task, result, **kwargs):
+        if result.commit:
+            return True, "ok"
+        if stop:
+            queue.set_stop_epoch(True)
+        return False, DETAIL
+
+    module = "agent_crew.server" if transport == "http" else "agent_crew.mcp_server"
+    monkeypatch.setattr(module + ".verify_implement_artifact", verify)
+    monkeypatch.setattr(module + ".capture_result_best_effort", lambda *a: captures.append(a))
+    monkeypatch.setattr(module + ("._pipeline_auto_enqueue_review" if transport == "http"
+                                  else ".auto_enqueue_review"), lambda *a, **kw: reviews.append(a))
+    with TestClient(create_app(tmp_db, watchdog_disabled=True, anomaly_disabled=True)) as client:
+        if transport == "http":
+            def submit(**body):
+                return client.post("/tasks/lost/result", json=body).json()
+        else:
+            submit = build_mcp_server(tmp_db)._tool_manager._tools["submit_result"].fn
+
+        body = dict(task_id="lost", status="completed", summary="done")
+        lost_binding = binding
+        lost = submit(**body, executor_binding=binding)
+        before = queue.outbox_get("lost")
+        assert before["state"] == ("pending" if stop else "applied")
+        for stranger in ({}, {"presenter": "test-worker"}, {proof: "2e" * 16}):
+            other = submit(**body, executor_binding=stranger)
+            assert "resubmission_token" not in other and "resend" not in other
+        recovered = submit(**body, executor_binding=binding)
+        assert recovered["duplicate"] and recovered["detail"] == lost["detail"] == DETAIL
+        assert recovered["held"] == lost["held"] == "no_artifact"
+        assert recovered["missing"] == ["branch", "commit", "pr_number"]
+        assert queue.outbox_get("lost") == before
+        assert len(captures) == 1 and not reviews
+        assert binding[proof] not in before["result_json"]
+        if stop:
+            assert lost["cascade_suppressed"]
+            queue.set_stop_epoch(False, who="owner:hojun", decision_id="T0-1234")
+        if proof == "recovery_key":
+            token = recovered["resubmission_token"]
+            assert token == lost["resubmission_token"] and token != binding[proof]
+            assert token not in before["result_json"]
+            binding = {"resubmission_token": token}
+        corrected = dict(body, branch="feature", commit=NEW, pr_number=5806, executor_binding=binding)
+        submit(**corrected)
+        after = queue.outbox_get("lost")
+        assert queue.get_result("lost").status == "completed"
+        assert after["acceptance_id"] != before["acceptance_id"]
+        assert submit(**corrected)["duplicate"]
+        stale = submit(**body, executor_binding=lost_binding)
+        assert "resubmission_token" not in stale and "resend" not in stale
+        assert queue.outbox_get("lost") == after
+        assert len(captures) == 2 and len(reviews) == 1
