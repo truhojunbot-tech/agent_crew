@@ -19,6 +19,7 @@ _LEASE_S = 3 * _POLL_S  # Renew after one poll, leaving two polls of slack.
 
 class HostSuiteAbandoned(RuntimeError):
     """The waiting dispatch no longer owns the task. Do not submit a result."""
+    unresolved_ticket_id: str | None = None
 
 
 class HostSuiteDeferred(RuntimeError):
@@ -75,7 +76,7 @@ def _live_ticket(ticket, now):
 
 @contextmanager
 def _locked_queue(path, clock):
-    """Yield None on contention so even cleanup never waits on a queue writer."""
+    """Yield None on contention so each caller can bound its own retries."""
     with path.open("a+", encoding="utf-8") as queue:
         if not _try_lock(queue):
             yield None
@@ -103,6 +104,12 @@ def _try_lock(handle):
     return True
 
 
+def _release_slot(handle):
+    # Non-head waiters can read the owner without probing the flock.
+    handle.truncate(0)
+    fcntl.flock(handle, fcntl.LOCK_UN)
+
+
 def _register(tickets, ticket, now, deadline):
     """Renew the lease by ID without changing the original FIFO position."""
     ticket.setdefault("enqueued_at", time.monotonic_ns())
@@ -118,25 +125,29 @@ def _register(tickets, ticket, now, deadline):
 
 
 def _withdraw_ticket(path, clock, ticket_id, *, abandoned):
+    deadline = clock() + _POLL_S if abandoned else None
     try:
-        for attempt in range(2 if abandoned else 1):
-            if attempt:
-                # Retry a writer collision once. The cancelled waiter's own
-                # sleep would wake immediately because its event is set.
-                time.sleep(_QUEUE_RETRY_S)
+        while True:
             with _locked_queue(path, clock) as tickets:
                 if tickets is not None:
                     tickets[:] = [t for t in tickets if t["id"] != ticket_id]
                     return
+            if deadline is None or (remaining := deadline - clock()) <= 0:
+                break
+            # The waiter's normal sleep returns immediately once DELETE has
+            # set its event. Retry outside both locks on an independent timer.
+            time.sleep(min(_QUEUE_RETRY_S, remaining))
         logger.warning("Queue busy removing suite ticket %s", ticket_id)
     except OSError:
         logger.warning("Could not remove suite ticket %s", ticket_id, exc_info=True)
+    if abandoned:
+        abandoned.unresolved_ticket_id = ticket_id
 
 
 @contextmanager
 def host_suite_slot(*, kind, port=None, project=None, task_id=None, priority=None,
                     clock=time.monotonic, sleep=time.sleep, on_check=None,
-                    check_active=None):
+                    check_active=None, confirm_launch=None):
     """Hold the slot until the suite exits, or defer after one hour.
 
     Never unlink the file: all contenders must flock the same inode. Only the
@@ -145,8 +156,8 @@ def host_suite_slot(*, kind, port=None, project=None, task_id=None, priority=Non
     ``ticket_position`` is the last observed one-based rank, or None before
     registration. Lower priority numbers go first after applying the weights in
     AGENT_CREW_HOST_SUITE_PROJECT_WEIGHT (e.g. athena=-1,other=1).
-    ``check_active`` may raise to withdraw before any registration or flock
-    attempt. It runs outside the queue lock, including on metadata retries.
+    Both claim checks run outside the queue lock. False means ownership is
+    unknown, so renew the ticket and wait. HostSuiteAbandoned withdraws it.
     """
     path = Path(os.environ.get("AGENT_CREW_HOST_SUITE_LOCK",
                                "~/.agent_crew/host_full_suite.lock")).expanduser()
@@ -163,28 +174,40 @@ def host_suite_slot(*, kind, port=None, project=None, task_id=None, priority=Non
     holder = None
     position = None
     acquired = False
-    admitted = False
-    abandoned = False
+    queued = False
+    abandoned = None
     next_check = started
     retrying_queue = False
     with path.open("a+") as handle:
         try:
             while True:
-                if check_active:
-                    check_active()
+                verified = check_active is None or check_active()
                 with _locked_queue(queue_path, clock) as tickets:
                     checked_at = clock()
                     if tickets is not None and checked_at < deadline:
+                        queued = True
                         position = _register(tickets, ticket, checked_at, deadline)
-                        acquired = position == 1 and clock() < deadline and _try_lock(handle)
+                        acquired = (verified and position == 1 and clock() < deadline
+                                    and _try_lock(handle))
                         if acquired:
                             tickets.pop(0)
                 if acquired:
                     # Commit the dequeue before publishing fallible holder metadata.
+                    queued = False
                     handle.seek(0)
                     handle.truncate()
                     json.dump({"pid": os.getpid(), "port": port, "kind": kind}, handle)
                     handle.flush()
+                    if confirm_launch and clock() < deadline and not confirm_launch():
+                        # Restore the same UUID and FIFO timestamp before making
+                        # the slot available. Never wait here on a queue writer.
+                        with _locked_queue(queue_path, clock) as tickets:
+                            checked_at = clock()
+                            if tickets is not None and checked_at < deadline:
+                                queued = True
+                                position = _register(tickets, ticket, checked_at, deadline)
+                        _release_slot(handle)
+                        acquired = False
                 elif tickets is not None or checked_at >= next_check:
                     handle.seek(0)
                     try:
@@ -212,15 +235,12 @@ def host_suite_slot(*, kind, port=None, project=None, task_id=None, priority=Non
                 delay = max(0.0, next_check - clock())
                 sleep(min(_QUEUE_RETRY_S, delay) if retrying_queue else delay)
             yield receipt
-        except HostSuiteAbandoned:
-            abandoned = True
+        except HostSuiteAbandoned as exc:
+            abandoned = exc
             raise
         finally:
-            if not admitted and position is not None:
-                # A failed queue commit can leave a registered winner on disk
-                # even if it already holds the suite flock.
-                _withdraw_ticket(queue_path, clock, ticket["id"], abandoned=abandoned)
             if acquired:
-                # Non-head waiters can read the owner without probing the flock.
-                handle.truncate(0)
-                fcntl.flock(handle, fcntl.LOCK_UN)
+                _release_slot(handle)
+            if queued:
+                # A failed queue commit can leave a registered winner on disk.
+                _withdraw_ticket(queue_path, clock, ticket["id"], abandoned=abandoned)

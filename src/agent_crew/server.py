@@ -5319,22 +5319,27 @@ def create_app(
         # wait, and one typed event marks the start of each wait.
         from agent_crew import auto_batch
 
-        def check_active() -> None:
+        def check_active() -> bool:
+            """Return False on a failed read, raise on confirmed loss of ownership."""
             if cancelled.is_set():
                 raise _script_tester.HostSuiteAbandoned("cancelled")
             try:
-                status, owner = q().get_task_status_and_lease(task.task_id)
+                snapshot = q().get_task_status_and_lease(task.task_id)
             except (sqlite3.Error, TimeoutError):
                 logger.warning("script test: liveness read failed for %s", task.task_id,
                                exc_info=True)
-            else:
-                if status != "in_progress":
-                    raise _script_tester.HostSuiteAbandoned(status or "missing")
-                if owner != lease_owner:
-                    raise _script_tester.HostSuiteAbandoned("lease_changed")
+                snapshot = None
             # A DELETE that committed during a slow or failed read still wins.
             if cancelled.is_set():
                 raise _script_tester.HostSuiteAbandoned("cancelled")
+            if snapshot is None:
+                return False
+            status, owner = snapshot
+            if status != "in_progress":
+                raise _script_tester.HostSuiteAbandoned(status or "missing")
+            if owner != lease_owner:
+                raise _script_tester.HostSuiteAbandoned("lease_changed")
+            return True
 
         load_gate = _script_tester.HostLoadGate.from_env(
             port=port, cancel_event=cancelled, check_active=check_active,
@@ -5353,7 +5358,8 @@ def create_app(
                 load_gate=load_gate, project=_server_identity()["project"])
         except _script_tester.HostSuiteAbandoned as exc:
             q().record_exec_event(task.task_id, "host_suite_abandoned",
-                                  reason=str(exc), lease_owner=lease_owner)
+                                  reason=str(exc), lease_owner=lease_owner,
+                                  unresolved_ticket_id=exc.unresolved_ticket_id)
             return
         except auto_batch.BatchHandoff:
             _try_push_next("reviewer")
