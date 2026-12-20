@@ -73,7 +73,7 @@ def _commit(repo, files, message):
 
 
 @pytest.fixture
-def project(tmp_path):
+def project(tmp_path, unprotected_pr_destination):
     """An origin with ``main`` and a PR head at ``refs/pull/7/head``, plus a clone."""
     origin = tmp_path / "origin.git"
     subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)

@@ -1027,7 +1027,8 @@ def rerun_passed(run: RunOutcome, node_id: str) -> bool:
 def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional[Mapping],
                     cache_dir: str, runner: Callable = run_command,
                     load_gate: Optional[HostLoadGate] = None, project: str = "",
-                    force_full: bool = False, task_id: str = "", priority: int = 3) -> dict:
+                    force_full: bool = False, task_id: str = "", priority: int = 3,
+                    launch_check: Optional[Callable[[], Optional[dict]]] = None) -> dict:
     """Run the stage and return its durable record (``outcome`` is the verdict).
 
     Full suites (head and uncached base) wait on ``load_gate`` and run with
@@ -1057,6 +1058,8 @@ def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional
                 record["collection_command"] = collect_command
                 _admit_full_suite(load_gate, record)
                 with _full_suite_slot(load_gate, record):
+                    if launch_check and (refusal := launch_check()):
+                        return {**record, **refusal}
                     collection = runner(collect_command, checkout, timeout_s, env=collect_env)
                 record["collection"] = collection.to_dict()
                 collection_duration = collection.duration_s
@@ -1084,6 +1087,8 @@ def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional
             record["env_fingerprint"] = environment_fingerprint(suite_env, checkout)
             _admit_full_suite(load_gate, record)
             with _full_suite_slot(load_gate, record):
+                if launch_check and (refusal := launch_check()):
+                    return {**record, **refusal}
                 head = run_recording_nodes(
                     runner, suite_command, checkout, timeout_s - collection_duration, suite_env)
             record["worker_cap"] = worker_cap_receipt(injection, suite_command, head)
@@ -1257,6 +1262,11 @@ def _record_to_result(task_id: str, record: Mapping, pr_number=None) -> TaskResu
                           "PR left for the coordinator gate",
                           pr_number=pr_number,
                           error_info={**info, "kind": "config_error"})
+    if record.get("reason") == "PR_BEHIND_STRICT_BASE":
+        return TaskResult(
+            task_id, "needs_human", f"PR_BEHIND_STRICT_BASE head_sha={record['head_sha']} "
+            f"base_sha={record['base_sha']}", pr_number=pr_number,
+            error_info={**info, "kind": "deferred", "reason": record["reason"]})
     if outcome in (INCOMPLETE, "DEFERRED"):
         return TaskResult(task_id, "needs_human",
                           f"script test {outcome}: {record.get('reason')}; "
@@ -1336,17 +1346,52 @@ def execute_test_task(task, *, repo: str, state: Optional[Mapping], cache_dir: s
         if not repo:
             raise RuntimeError("no project checkout to run tests from")
         base_branch = ctx.get("base_branch") or ""
-        if not base_branch and pr_number:
-            from agent_crew.github import get_repo
+        strict = False
+        if pr_number:
+            from agent_crew.github import get_repo, receipt_destination, receipt_destination_head_only
             gh_repo = ctx.get("repo") or get_repo(cwd=repo)
-            if not gh_repo:
+            if not gh_repo and not base_branch:
                 raise RuntimeError("missing context.repo for PR base branch lookup")
-            base_branch = pr_base_branch(pr_number, gh_repo)
+            if gh_repo:
+                destination = receipt_destination(gh_repo, pr_number)
+                if destination["reason"] and not receipt_destination_head_only(destination):
+                    raise RuntimeError(destination["reason"])
+                # Strict checks require ancestry even when independent review
+                # itself is not one of the required status contexts.
+                strict = destination.get("destination_strict") is True or not destination["reason"]
+                if strict:
+                    base_branch = destination.get("destination_branch") or ""
+                base_branch = base_branch or pr_base_branch(pr_number, gh_repo)
+                if strict and not base_branch:
+                    raise RuntimeError("strict PR base unavailable")
         base_branch = base_branch or "main"
         base_sha, head_sha = resolve_refs(
             repo, base_branch=base_branch, pr_number=pr_number,
             head_sha=ctx.get("reviewed_sha") or ctx.get("expected_head_sha") or "",
             branch=task.branch or "")
+        launch_check = None
+        if strict:
+            from agent_crew.github import receipt_boundary
+
+            def launch_check():
+                # A host-slot wait can outlive the base we just fetched. Do
+                # this read under the slot, before running collection or tests.
+                live = receipt_boundary(gh_repo, pr_number, {"head_sha": head_sha, "base_sha": base_sha})
+                if live["reason"] == "base_changed":
+                    return {"outcome": "DEFERRED", "reason": "PR_BEHIND_STRICT_BASE",
+                            "base_sha": live["current_base_sha"], "head_sha": head_sha}
+                if live["reason"] and not receipt_destination_head_only(live):
+                    return {"outcome": "DEFERRED", "reason": live["reason"]}
+                return None
+
+            ancestry = _git(repo, "merge-base", "--is-ancestor", base_sha, head_sha, check=False)
+            if ancestry.returncode == 1:
+                reason = "PR_BEHIND_STRICT_BASE"
+                record = {"executor": SCRIPT_TESTER, "provider_calls": 0, "outcome": "DEFERRED",
+                          "reason": reason, "base_sha": base_sha, "head_sha": head_sha}
+                return record_to_result(task.task_id, record, pr_number=pr_number)
+            if ancestry.returncode:
+                raise RuntimeError("strict PR base ancestry unavailable")
         if ctx.get("test_scope") not in (None, ""):
             logger.warning("script test: ingress test_scope ignored (§7.2) task_id=%s requested=%r",
                            task.task_id, ctx.get("test_scope"))
@@ -1354,7 +1399,7 @@ def execute_test_task(task, *, repo: str, state: Optional[Mapping], cache_dir: s
         record = run_script_test(repo, base_sha=base_sha, head_sha=head_sha, state=state,
                                  cache_dir=cache_dir, runner=runner, load_gate=load_gate,
                                  task_id=task.task_id, priority=getattr(task, "priority", 3),
-                                 project=project, force_full=force_full)
+                                 project=project, force_full=force_full, launch_check=launch_check)
         record["base_branch"] = base_branch
         if record.get("outcome") == PASSED and head_has_workflows(repo, head_sha):
             from agent_crew.github import get_repo, head_checks_state

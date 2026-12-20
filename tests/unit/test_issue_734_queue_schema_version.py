@@ -28,6 +28,7 @@ SCHEMA_SIGNATURES = {
     10: "d6f9f7976fd8dae601d9db7470d7e017dc1c4f0e5f99835e7c011c0ff68b819a",
     11: "ce08127508b03a036c110a30e3cbe6dbaa8f185513b2c2dbaa17b8fbf6315f6a",
     12: "cfb2bb014c64d1f3886dc40cd680caf1f52d35cc38eb0cd9ed2be9d2993487e5",
+    13: "44f26898338664970aa0b07cec1389e6717a160e07eacd4f8ccf7812e5f81f65",
 }
 _SOURCE_ROOT = Path(__file__).resolve().parents[2] / "src" / "agent_crew"
 _DDL_SOURCES = {
@@ -147,3 +148,20 @@ def test_version_11_attribution_migrates_to_12_idempotently(tmp_path):
     assert reopened["selected_test_files"] == '["tests/test_example.py"]'
     assert reopened["selection_hash"] == "digest"
     assert reopened["scope_fallback"] == "unmapped_change:src/example.py"
+
+
+def test_v12_merge_receipts_remain_unbound_on_upgrade(tmp_path):
+    db = str(tmp_path / "tasks.db")
+    queue = TaskQueue(db)
+    queue.external_op_reserve("merge:pr:7", 7)
+    queue.external_op_mark("merge:pr:7", "reserved", last_error="head=a CI pending since=1")
+    with sqlite3.connect(db) as conn:
+        conn.execute("DROP TABLE test_pass_ci")
+        conn.execute("DROP TABLE test_pass_binding")
+        legacy = conn.execute("SELECT * FROM external_op").fetchall()
+    for _ in range(2):
+        queue = TaskQueue(db)
+        with sqlite3.connect(db) as conn:
+            assert conn.execute("SELECT * FROM external_op").fetchall() == legacy
+            assert conn.execute("SELECT * FROM test_pass_binding").fetchall() == []
+        assert queue.pending_ci_merge_ops() == []

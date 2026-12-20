@@ -236,6 +236,14 @@ class CompletedReviewRejected(RuntimeError):
         super().__init__("review already completed; submit a new review task instead")
 
 
+class TestPassConflict(ValueError):
+    """A completed test attempt cannot acquire a different PASS receipt."""
+
+
+class DuplicateTestPass(RuntimeError):
+    """A transport replay must skip all post-commit side effects."""
+
+
 class DuplicateReviewResult(RuntimeError):
     """An identical completed review was already stored and cascaded."""
 
@@ -697,7 +705,7 @@ _TYPE_TO_ROLE = {
 
 # Bump when tasks.db DDL or CLI write semantics change. The CLI and server
 # compare this protocol version before the CLI opens a served DB for writing.
-QUEUE_SCHEMA_VERSION = 12
+QUEUE_SCHEMA_VERSION = 13
 
 _DDL_GATES = """
 CREATE TABLE IF NOT EXISTS gates (
@@ -1394,9 +1402,37 @@ CREATE TABLE IF NOT EXISTS external_op (
     attempt       INTEGER NOT NULL DEFAULT 0,
     last_error    TEXT,
     admitted_epoch INTEGER,
-    ci_binding    TEXT,
     reserved_at   REAL NOT NULL DEFAULT 0,
     done_at       REAL
+)
+"""
+# #1350: result evidence is append-only. Merge retries and CI ticks never
+# change the dispatch attempt that produced the receipt.
+_DDL_TEST_PASS_BINDING = """
+CREATE TABLE IF NOT EXISTS test_pass_binding (
+    pass_id          INTEGER PRIMARY KEY,
+    test_task_id     TEXT NOT NULL,
+    dispatch_attempt INTEGER NOT NULL,
+    review_task_id   TEXT NOT NULL,
+    pr_number        INTEGER NOT NULL,
+    repo             TEXT NOT NULL,
+    head_sha         TEXT NOT NULL,
+    tested_base_sha  TEXT,
+    receipt_json     TEXT,
+    UNIQUE(test_task_id, dispatch_attempt)
+)
+"""
+_DDL_TEST_PASS_GUARDS = (
+    """CREATE TRIGGER IF NOT EXISTS test_pass_no_update BEFORE UPDATE ON test_pass_binding
+       BEGIN SELECT RAISE(ABORT, 'immutable PASS binding'); END""",
+    """CREATE TRIGGER IF NOT EXISTS test_pass_no_delete BEFORE DELETE ON test_pass_binding
+       BEGIN SELECT RAISE(ABORT, 'immutable PASS binding'); END""",
+)
+_DDL_TEST_PASS_CI = """
+CREATE TABLE IF NOT EXISTS test_pass_ci (
+    pass_id INTEGER PRIMARY KEY REFERENCES test_pass_binding(pass_id),
+    state TEXT NOT NULL,
+    last_error TEXT NOT NULL
 )
 """
 _DDL_WORK_INTENTS = """
@@ -1749,8 +1785,11 @@ class TaskQueue:
         _cea_ensure_schema(conn)
         conn.execute(_DDL_CASCADE_OUTBOX)
         conn.execute(_DDL_EXTERNAL_OP)
-        if "ci_binding" not in {r[1] for r in conn.execute("PRAGMA table_info(external_op)")}:
-            conn.execute("ALTER TABLE external_op ADD COLUMN ci_binding TEXT")
+        # No inference from legacy task rows or PR-scoped CI receipts.
+        conn.execute(_DDL_TEST_PASS_BINDING)
+        for statement in _DDL_TEST_PASS_GUARDS:
+            conn.execute(statement)
+        conn.execute(_DDL_TEST_PASS_CI)
         conn.execute(_DDL_WORK_INTENTS)
         for _stmt in _DDL_MIGRATE_WORK_INTENT_TARGET:
             try:
@@ -6892,7 +6931,7 @@ class TaskQueue:
             # 상태와 원자적으로 확정돼, 서버가 별도로 pause를 재확인하며 생기는 divergence가 사라진다.
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT task_type, status, context, dispatch_attempt, result_posted_at "
+                "SELECT task_type, status, context, dispatch_attempt, result_posted_at, pr_number "
                 "FROM tasks WHERE task_id = ?",
                 (task_id,)).fetchone()
             if row is None:
@@ -6903,6 +6942,19 @@ class TaskQueue:
                 conn.execute("ROLLBACK")
                 raise ParkedResultRejected(prior_status)
             task_context = _stored_context(row["context"], task_id)
+            pr = _normalize_pr_number(result.pr_number or task_context.get("pr_number"))
+            completed_test = row["task_type"] == "test" and result.status == "completed"
+            is_test_pass = completed_test and pr is not None
+            if completed_test and prior_status == "completed" and (pr or row["pr_number"]):
+                stored = self._test_pass_on(conn, task_id)
+                proposed = self._pass_fields(task_id, row["dispatch_attempt"], task_context,
+                                             pr, result.error_info)
+                conn.rollback()
+                if not stored or any(stored[k] != v for k, v in proposed.items()):
+                    raise TestPassConflict("PASS_BINDING_CONFLICT: submit a new test task")
+                if worker_entry or merge_owner:
+                    raise DuplicateTestPass()
+                return "test"
             op_id = (task_context.get("external_operation_id")
                      if isinstance(task_context, dict) else None)
             if isinstance(op_id, str) and op_id:
@@ -7172,8 +7224,16 @@ class TaskQueue:
             # #1277: a live test cascade owns a recoverable lease from
             # the instant its PASS commits. Never expose an applied row in
             # the window before reservation, publication or error handling.
-            pr = _normalize_pr_number(result.pr_number or task_context.get("pr_number"))
-            arm_merge = merge_owner and task_type == "test" and result.status == "completed" and pr
+            binding = None
+            if is_test_pass:
+                binding = self._pass_fields(task_id, row["dispatch_attempt"], task_context,
+                                            pr, result.error_info)
+                binding["pass_id"] = conn.execute(
+                    "INSERT INTO test_pass_binding (test_task_id, dispatch_attempt, review_task_id, "
+                    "pr_number, repo, head_sha, tested_base_sha, receipt_json) VALUES "
+                    "(:test_task_id, :dispatch_attempt, :review_task_id, :pr_number, :repo, "
+                    ":head_sha, :tested_base_sha, :receipt_json)", binding).lastrowid
+            arm_merge = merge_owner and is_test_pass
             if arm_merge and prior_status != "completed":
                 # A corrected result supersedes a prior failure outbox. A
                 # duplicate PASS must never replace an existing merge lease.
@@ -7194,8 +7254,7 @@ class TaskQueue:
                 (task_id, task_type, _result_to_json(result), int(_stop["epoch"]),
                  outbox_state, now, now, owner, lease_expires_at, attempt_id)).rowcount
             if inserted and arm_merge:
-                self._arm_test_merge(conn, task_id, task_context, pr, result.error_info,
-                                     attempt=int(bool(owner)))
+                self._arm_test_merge(conn, binding, attempt=int(bool(owner)))
             if result_gate is not None:
                 # §3: the result is recorded, so the receipt is CONSUMED — the
                 # terminal state that makes P4's replay refusal a fact. In the
@@ -7855,17 +7914,40 @@ class TaskQueue:
         finally:
             conn.close()
 
-    def _arm_test_merge(self, conn, task_id, ctx, pr, info, *, attempt):
+    @staticmethod
+    def _pass_fields(task_id, attempt, ctx, pr, info):
         script = info.get("script_test") if isinstance(info, dict) else None
         head = script.get("head_sha") if isinstance(script, dict) else ""
         receipt = script.get("receipt") if isinstance(script, dict) else None
-        self.patch_context_in_txn(conn, task_id, {"suppressed_merge": {
+        return {
+            "test_task_id": task_id, "dispatch_attempt": attempt or 0,
             "pr_number": pr, "repo": ctx.get("repo") or "",
             "review_task_id": ctx.get("prev_task_id") or "",
             "head_sha": head or ctx.get("reviewed_sha") or ctx.get("expected_head_sha") or "",
-            **({"tested_base_sha": receipt.get("base_sha")} if isinstance(receipt, dict) else {}),
-            "attempt": attempt,
-        }})
+            "tested_base_sha": receipt.get("base_sha") if isinstance(receipt, dict) else None,
+            "receipt_json": json.dumps(receipt, sort_keys=True) if receipt is not None else None,
+        }
+
+    @staticmethod
+    def _test_pass_on(conn, task_id):
+        row = conn.execute(
+            "SELECT b.* FROM test_pass_binding b JOIN tasks t ON t.task_id=b.test_task_id "
+            "WHERE b.test_task_id=? AND b.dispatch_attempt=COALESCE(t.dispatch_attempt,0)",
+            (task_id,)).fetchone()
+        return dict(row) if row else None
+
+    def get_test_pass(self, task_id: str) -> Optional[dict]:
+        conn = self._connect()
+        try:
+            return self._test_pass_on(conn, task_id)
+        finally:
+            conn.close()
+
+    def _arm_test_merge(self, conn, binding, *, attempt):
+        target = {k: v for k, v in binding.items() if k not in (
+            "receipt_json", "dispatch_attempt", "test_task_id") and v is not None}
+        self.patch_context_in_txn(conn, binding["test_task_id"], {
+            "suppressed_merge": {**target, "attempt": attempt}})
 
     def outbox_claim(self, parent_task_id: str, owner: str,
                      ttl: Optional[float] = None) -> Optional[dict]:
@@ -7901,12 +7983,17 @@ class TaskQueue:
                         merge["attempt"] = merge.get("attempt", 0) + 1
                         self.patch_context_in_txn(conn, parent_task_id, {"suppressed_merge": merge})
                     else:
-                        # Pre-upgrade PASS committed under STOP, without a target.
-                        result = json.loads(row["result_json"])
-                        pr = _normalize_pr_number(result.get("pr_number") or ctx.get("pr_number"))
-                        if pr and result.get("status") == "completed":
-                            self._arm_test_merge(conn, parent_task_id, ctx, pr,
-                                                 result.get("error_info"), attempt=1)
+                        binding = self._test_pass_on(conn, parent_task_id)
+                        if binding:
+                            self._arm_test_merge(conn, binding, attempt=1)
+                        else:
+                            # Pre-upgrade STOP rows have unknown authority. Route
+                            # to refusal, never manufacture a binding on replay.
+                            result = json.loads(row["result_json"])
+                            pr = _normalize_pr_number(result.get("pr_number") or ctx.get("pr_number"))
+                            if pr and result.get("status") == "completed":
+                                self.patch_context_in_txn(conn, parent_task_id, {
+                                    "suppressed_merge": {"pr_number": pr, "attempt": 1}})
             conn.execute("COMMIT")
             return dict(row) if row else None
         except Exception:
@@ -8023,19 +8110,21 @@ class TaskQueue:
         try:
             conn.execute("BEGIN IMMEDIATE")
             if ci_op is not None:
-                merge = json.loads(ci_op["ci_binding"])
-                pr, head = ci_op["pr_number"], merge["head_sha"]
-                if owner or retry or not failure or merge["test_task_id"] != task_id:
+                merge = conn.execute(
+                    "SELECT * FROM test_pass_binding WHERE pass_id=? AND test_task_id=?",
+                    (ci_op["pass_id"], task_id)).fetchone()
+                if owner or retry or not failure:
                     raise ValueError("invalid CI refusal")
-                changed = conn.execute(
-                    "UPDATE external_op SET state='failed', attempt=attempt+1, last_error=? "
-                    "WHERE op_key=? AND state='reserved' AND attempt=? AND last_error=? "
-                    "AND ci_binding=?",
-                    (f"head={head} {failure['error']}", f"merge:pr:{pr}", ci_op["attempt"],
-                     ci_op["last_error"], ci_op["ci_binding"])).rowcount
-                if not changed:
+                if not merge or not self._consume_ci_wait(conn, ci_op):
                     conn.rollback()
-                    return False, None  # another recheck or PASS already replaced it
+                    return False, None
+                merge = dict(merge)
+                pr, head = merge["pr_number"], merge["head_sha"]
+                conn.execute(
+                    "UPDATE external_op SET state='failed', attempt=attempt+1, last_error=? "
+                    "WHERE op_key=? AND state='reserved' AND attempt=? AND last_error=?",
+                    (f"head={head} {failure['error']}", f"merge:pr:{pr}", ci_op["attempt"],
+                     ci_op["last_error"]))
             else:
                 row = conn.execute("SELECT json_extract(context, '$.suppressed_merge') "
                                    "FROM tasks WHERE task_id=?", (task_id,)).fetchone()
@@ -8098,7 +8187,7 @@ class TaskQueue:
                         if parked:
                             event, summary = "premerge_gate_park", failure["error"]
                         gate_update = {
-                            "review_task_id": merge.get("review_task_id"),
+                            "pass_id": merge.get("pass_id"), "review_task_id": merge.get("review_task_id"),
                             "tested_base_sha": merge.get("tested_base_sha"),
                             **failure, "pr_number": pr, "head_sha": head, "test_task_id": task_id,
                             "replay_owed": retry, "parked": bool(parked), "previous_summary": original}
@@ -8185,22 +8274,74 @@ class TaskQueue:
         finally:
             conn.close()
 
+    @staticmethod
+    def _consume_ci_wait(conn, op):
+        return conn.execute(
+            "UPDATE test_pass_ci SET state='settled' WHERE pass_id=? AND state='pending' "
+            "AND last_error=?", (op["pass_id"], op["last_error"])).rowcount == 1
+
+    def _supersede_ci_waits(self, conn, binding):
+        """Settle older waits and enqueue each notice in the replacement transaction."""
+        notices = []
+        rows = conn.execute(
+            "SELECT b.* FROM test_pass_ci c JOIN test_pass_binding b USING(pass_id) "
+            "WHERE c.state='pending' AND b.pr_number=? AND b.pass_id<?",
+            (binding["pr_number"], binding["pass_id"])).fetchall()
+        for row in rows:
+            task_id = row["test_task_id"]
+            conn.execute("UPDATE test_pass_ci SET state='superseded' WHERE pass_id=?",
+                         (row["pass_id"],))
+            reason = f"PASS_SUPERSEDED by test_task_id={binding['test_task_id']}"
+            gate = {k: row[k] for k in ("pass_id", "test_task_id", "review_task_id",
+                                        "pr_number", "head_sha", "tested_base_sha")}
+            gate.update(stage="ci_wait", kind="merge_pass_superseded", reason="PASS_SUPERSEDED",
+                        error=reason, superseded_by=binding["pass_id"], replay_owed=False)
+            self.patch_context_in_txn(conn, task_id, {"merge_test_gate": gate})
+            detail = (f"pr_number={row['pr_number']} test_task_id={task_id} "
+                      f"review_task_id={row['review_task_id']} reason={reason}")
+            kind = gate["kind"]
+            self._append_exec_event_on(conn, task_id, kind, time.time(), **gate)
+            self._append_exec_event_on(conn, task_id, "coordinator_notice_pending",
+                                       time.time(), kind=kind, detail=detail)
+            notices.append((task_id, kind, detail))
+        return notices
+
     def external_op_mark(self, op_key: str, state: str, *, last_error: Optional[str] = None,
-                         inc_attempt: bool = False, ci_binding: Optional[dict] = None,
-                         ci_op: Optional[dict] = None) -> None:
-        """Only a still-current CI recheck may update its pending receipt."""
+                         inc_attempt: bool = False, pass_id: Optional[int] = None,
+                         ci_op: Optional[dict] = None) -> list[tuple[str, str, str]]:
+        """The PR receipt tracks mutation attempts. Only a PASS owns a CI wait."""
         conn = self._connect()
         try:
-            done_at = time.time() if state == "done" else None
-            sql = ("UPDATE external_op SET state=?, last_error=?, attempt=attempt+?, done_at=?, "
-                   "ci_binding=COALESCE(?, ci_binding) WHERE op_key=?")
-            params = (state, last_error, int(inc_attempt), done_at,
-                      json.dumps(ci_binding) if ci_binding else None, op_key)
+            conn.execute("BEGIN IMMEDIATE")
+            notices = []
             if ci_op is not None:
-                sql += " AND state='reserved' AND attempt=? AND last_error=? AND ci_binding IS ?"
-                params += (ci_op["attempt"], ci_op["last_error"], ci_op["ci_binding"])
-            conn.execute(sql, params)
+                pass_id = ci_op["pass_id"]
+                if not self._consume_ci_wait(conn, ci_op):
+                    conn.rollback()
+                    return []
+            if pass_id is not None:
+                binding = conn.execute("SELECT * FROM test_pass_binding WHERE pass_id=?",
+                                       (pass_id,)).fetchone()
+                if not binding or op_key != f"merge:pr:{binding['pr_number']}":
+                    raise ValueError("invalid PASS reference")
+                if conn.execute(
+                        "SELECT 1 FROM test_pass_ci c JOIN test_pass_binding b USING(pass_id) "
+                        "WHERE b.pr_number=? AND b.pass_id>?", (binding["pr_number"], pass_id)
+                ).fetchone():
+                    conn.rollback()
+                    return []
+                notices = self._supersede_ci_waits(conn, binding)
+                if state == "reserved":
+                    conn.execute(
+                        "INSERT INTO test_pass_ci(pass_id,state,last_error) VALUES (?, 'pending', ?) "
+                        "ON CONFLICT(pass_id) DO UPDATE SET state='pending',last_error=excluded.last_error",
+                        (pass_id, last_error))
+            conn.execute("UPDATE external_op SET state=?, last_error=?, attempt=attempt+?, "
+                         "done_at=? WHERE op_key=?",
+                         (state, last_error, int(inc_attempt),
+                          time.time() if state == "done" else None, op_key))
             conn.commit()
+            return notices
         finally:
             conn.close()
 
@@ -8212,13 +8353,26 @@ class TaskQueue:
         finally:
             conn.close()
 
+    def ci_wait_current(self, op: dict) -> bool:
+        conn = self._connect()
+        try:
+            return conn.execute(
+                "SELECT 1 FROM test_pass_ci c JOIN test_pass_binding b USING(pass_id) "
+                "WHERE c.pass_id=? AND c.state='pending' AND c.last_error=? AND b.test_task_id=?",
+                (op["pass_id"], op["last_error"], op["test_task_id"])).fetchone() is not None
+        finally:
+            conn.close()
+
     def pending_ci_merge_ops(self) -> list[dict]:
         """Merge receipts awaiting a bounded CI recheck on dispatcher ticks."""
         conn = self._connect()
         try:
             rows = conn.execute(
-                "SELECT * FROM external_op WHERE state='reserved' AND "
-                "op_key LIKE 'merge:pr:%' AND last_error LIKE '% CI pending since=%'").fetchall()
+                "SELECT b.pass_id,b.test_task_id,b.review_task_id,b.pr_number,b.repo,b.head_sha,"
+                "b.tested_base_sha,c.last_error,o.op_key,o.state,o.attempt "
+                "FROM test_pass_ci c JOIN test_pass_binding b USING(pass_id) "
+                "JOIN external_op o ON o.op_key='merge:pr:'||b.pr_number "
+                "WHERE c.state='pending'").fetchall()
             return [dict(row) for row in rows]
         finally:
             conn.close()

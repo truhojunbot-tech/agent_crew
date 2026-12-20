@@ -2886,7 +2886,7 @@ def _run_loop(task: str, db: str, project: str, allow_cross_project: bool, base:
             f"Inspect with `crew status {project}` and re-dispatch if needed."
         )
 
-    def _auto_merge_pr(pr_number: int | None, repo_url: str) -> None:
+    def _auto_merge_pr(pr_number: int | None, repo_url: str, test_task_id: str = "") -> None:
         if not pr_number:
             click.echo("  Note: no PR number in results — skipping auto-merge")
             return
@@ -2948,7 +2948,7 @@ def _run_loop(task: str, db: str, project: str, allow_cross_project: bool, base:
                 return
         if not test_pass_for_head(queue, review_id, pr_number, head,
                                   expected=expected, refusal=refusal,
-                                  head_only=head_only):
+                                  head_only=head_only, test_task_id=test_task_id):
             reason = ("structured test PASS for reviewed head missing" if head_only
                       else refusal.get("reason") or "receipt_missing")
             if expected is not None:
@@ -3253,7 +3253,7 @@ def _run_loop(task: str, db: str, project: str, allow_cross_project: bool, base:
                     if create_pr:
                         _create_and_report_pr(branch, repo, task)
                     if auto_merge:
-                        _auto_merge_pr(_loop_pr_number, repo)
+                        _auto_merge_pr(_loop_pr_number, repo, test_id)
                     if _run_worktrees:
                         _sync_worktrees_to_main(
                             _run_worktrees, base_branch=branch,

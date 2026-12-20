@@ -93,6 +93,7 @@ def test_paused_merge_replays_once(merge_case, monkeypatch):
         assert merges == []
         assert queue.outbox_get("test-959")["state"] == "pending"
         assert queue.get_task_context("test-959")["suppressed_merge"] == {
+            "pass_id": queue.get_test_pass("test-959")["pass_id"],
             "pr_number": 959, "head_sha": "a" * 40,
             "review_task_id": "review-959", "repo": "owner/repo"}
         # An owed merge survives the ordinary cascade replay age cap.

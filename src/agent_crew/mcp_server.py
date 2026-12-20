@@ -52,7 +52,7 @@ from agent_crew.protocol import (
 )
 from agent_crew.memory_capture import capture_result_best_effort
 from agent_crew.queue import (
-    AdmissionRefused, CompletedReviewRejected, DuplicateReviewResult, InvalidReviewResult,
+    AdmissionRefused, CompletedReviewRejected, DuplicateReviewResult, DuplicateTestPass, InvalidReviewResult,
     LateResultRejected, ParkedResultRejected, PausedError as _PausedError, TaskQueue,
     claim_lease_seconds, is_sqlite_locked_error, retry_on_sqlite_lock,
 )
@@ -429,8 +429,9 @@ def build_mcp_server(
             # #1050: same refusal as HTTP's 409 — nothing was written.
             return {"acknowledged": False, "parked": True, "accepted": False,
                     "task_id": task_id, "prior_status": exc.status, "error": str(exc)}
-        except DuplicateReviewResult:
-            return {"acknowledged": True, "task_id": task_id, "task_type": "review",
+        except (DuplicateReviewResult, DuplicateTestPass) as exc:
+            return {"acknowledged": True, "task_id": task_id,
+                    "task_type": "test" if isinstance(exc, DuplicateTestPass) else "review",
                     "duplicate": True}
         except InvalidReviewResult as exc:
             return {"acknowledged": False, "error": str(exc)}

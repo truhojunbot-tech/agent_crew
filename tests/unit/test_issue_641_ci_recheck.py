@@ -98,7 +98,8 @@ def test_tick_rechecks_pending_then_merges_with_worktree_repo(
         assert len(ci_calls) == 1  # ten-second throttle prevents duplicate checks
         op = queue.external_op_get("merge:pr:641")
         since = op["last_error"].split("since=")[1].split()[0]
-        queue.external_op_mark("merge:pr:641", "reserved", last_error=(
+        queue.external_op_mark("merge:pr:641", "reserved",
+                               ci_op=queue.pending_ci_merge_ops()[0], last_error=(
             f"head={'a' * 40} CI pending since={since} checked=0: unit"))
         assert merged.wait(_TICK_WAIT), "dispatcher tick did not merge after CI turned green"
     assert len(ci_calls) == 2
@@ -114,7 +115,8 @@ def test_pending_timeout_preserves_since_and_stays_skipped(
         _post_result(client, "test-641")
         op = queue.external_op_get("merge:pr:641")
         since = op["last_error"].split("since=")[1].split()[0]
-        queue.external_op_mark("merge:pr:641", "reserved", last_error=(
+        queue.external_op_mark("merge:pr:641", "reserved",
+                               ci_op=queue.pending_ci_merge_ops()[0], last_error=(
             f"head={'a' * 40} CI pending since={since} checked=0: unit"))
         # Wait for the recheck to write its own `checked=<now>` back, not just
         # for the CI call: overwriting the op while that write is still in
@@ -124,7 +126,8 @@ def test_pending_timeout_preserves_since_and_stays_skipped(
                     and "checked=0:" not in queue.external_op_get("merge:pr:641")["last_error"])
         assert len(ci_calls) == 2
         assert f"since={since}" in queue.external_op_get("merge:pr:641")["last_error"]
-        queue.external_op_mark("merge:pr:641", "reserved", last_error=(
+        queue.external_op_mark("merge:pr:641", "reserved",
+                               ci_op=queue.pending_ci_merge_ops()[0], last_error=(
             f"head={'a' * 40} CI pending since={time.time() - 121} checked=0: unit"))
         _wait_until(lambda: queue.external_op_get("merge:pr:641")["state"] == "skipped")
         op = queue.external_op_get("merge:pr:641")

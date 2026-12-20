@@ -56,7 +56,7 @@ def test_missing_repo_is_explicit_setup_error_without_gh(monkeypatch):
     assert "missing context.repo" in result.summary
 
 
-def test_manual_test_task_derives_repo_from_its_project_checkout(tmp_path, monkeypatch):
+def test_manual_test_task_derives_repo_from_its_project_checkout(tmp_path, monkeypatch, unprotected_pr_destination):
     monkeypatch.setattr(script_tester, "head_has_workflows", lambda *args: False)
     checkout = tmp_path / "project"
     checkout.mkdir()

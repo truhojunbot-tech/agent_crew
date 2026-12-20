@@ -134,11 +134,24 @@ def test_pass_for_head(queue, review_task_id: str, pr_number: int,
                 and isinstance(record, dict)
                 and record.get("outcome") == "PASSED"
                 and record.get("head_sha") == head_sha):
-            reason = "" if rollback else validate_receipt(record, expected)
+            binding = queue.get_test_pass(task.task_id)
+            if (not binding or binding["pr_number"] != pr_number
+                    or binding["review_task_id"] != review_task_id or binding["head_sha"] != head_sha):
+                continue
+            # A mutable task projection cannot replace the original receipt,
+            # even with a valid digest for today's base.
+            tested_base = binding["tested_base_sha"]
+            if not rollback and tested_base and expected.get("base_sha") != tested_base:
+                reason = "base_changed"
+            elif binding["receipt_json"] != (json.dumps(record["receipt"], sort_keys=True)
+                                              if record.get("receipt") is not None else None):
+                reason = "receipt_changed"
+            else:
+                reason = "" if rollback else validate_receipt(record, expected)
             if refusal is not None:
                 refusal["reason"] = reason
                 if reason == "base_changed":
-                    refusal.update(tested_base_sha=record["receipt"].get("base_sha"),
+                    refusal.update(tested_base_sha=tested_base,
                                    current_base_sha=expected.get("base_sha"))
             if not reason:
                 return True

@@ -1,6 +1,8 @@
 """#1350: a PR suite certifies only its own review, even on a shared head."""
 
+import json
 import re
+import sqlite3
 import threading
 
 import pytest
@@ -253,12 +255,32 @@ def test_ci_recheck_keeps_original_pass(queue, merge_calls, receipt, monkeypatch
         assert queue.outbox_get("suite")["state"] == "applied"
         assert notices == []
         if change == "base_changed":
+            # A second, valid receipt for today's base cannot authorize the
+            # first PASS. No other launch or publication occurs on replay.
+            original = queue.outbox_get("suite")
+            pending = queue.pending_ci_merge_ops()
+            data = {"task_id": "suite", "status": "completed", "summary": "PASS",
+                    "pr_number": 1350, "error_info": {"script_test": record}}
+            replay = client.post("/tasks/suite/result", headers=HEADERS, json=data)
+            assert replay.status_code == 200 and replay.json()["duplicate"]
             inputs["base_sha"] = MOVED
+            payload = {**record["receipt"], "base_sha": MOVED}
+            del payload["digest"]
+            record["receipt"] = {**payload, "digest": script_tester._receipt_digest(payload)}
+            assert not script_tester.validate_receipt(record, inputs)
+            conflict = client.post("/tasks/suite/result", headers=HEADERS, json=data)
+            assert conflict.status_code == 409 and "PASS_BINDING_CONFLICT" in conflict.text
+            assert queue.get_result("suite").error_info["script_test"]["receipt"]["base_sha"] == BASE
+            assert queue.outbox_get("suite") == original
+            assert queue.pending_ci_merge_ops() == pending
+            assert queue.get_test_pass("suite")["tested_base_sha"] == BASE
         else:
             _review(queue, "newer", change)
-        op["last_error"] = re.sub(r"checked=[0-9.]+", "checked=0", op["last_error"])
-        queue.external_op_mark(op["op_key"], "reserved", last_error=op["last_error"])
+        due = re.sub(r"checked=[0-9.]+", "checked=0", op["last_error"])
+        queue.external_op_mark(op["op_key"], "reserved", last_error=due, ci_op=op)
+        op["last_error"] = due
         assert checked.wait(10)
+        assert queue.pending_ci_merge_ops() == []
         assert client.post("/admin/replay-suppressed").status_code == 200
     assert merge_calls == ["latest"]
     # A duplicate recheck cannot consume the same pending receipt twice.
@@ -278,3 +300,117 @@ def test_ci_recheck_keeps_original_pass(queue, merge_calls, receipt, monkeypatch
             gate["tested_base_sha"]) == ("suite", "latest", HEAD, BASE)
     assert queue.outbox_get("suite")["state"] == "applied"
     assert queue.external_op_get("merge:pr:1350")["attempt"] == 1
+
+
+def test_overlapping_ci_wait_supersedes_only_first_pass(queue, merge_calls, receipt, monkeypatch):
+    record, _ = receipt
+    notices = []
+    monkeypatch.setattr(github, "head_checks_state", lambda *a: ("pending", "unit"))
+    with _client(queue, notices) as client:
+        queue.enqueue(_suite("latest"))
+        _pass(client, queue, record=record)
+        first, = queue.pending_ci_merge_ops()
+        _review(queue, "newer")
+        queue.enqueue(_suite("newer", "second", allow_duplicate_review=True))
+        _pass(client, queue, "second", record=record)
+        second, = queue.pending_ci_merge_ops()
+        assert len(notices) == 1 and "test_task_id=suite" in notices[0]
+        assert "PASS_SUPERSEDED" in notices[0] and "second" in notices[0]
+        gate = queue.get_task_context("suite")["merge_test_gate"]
+        assert gate["reason"] == "PASS_SUPERSEDED"
+        assert (gate["test_task_id"], gate["review_task_id"]) == ("suite", "latest")
+        assert first["pass_id"] != second["pass_id"] == queue.get_test_pass("second")["pass_id"]
+        assert queue.finish_test_merge(
+            "suite", "", outcome="refused", cap=3, ci_op=first, implement_id="impl",
+            failure={"stage": "recheck", "error": "late"}) == (False, None)
+        queue.external_op_mark(first["op_key"], "done", ci_op=first)
+        assert queue.pending_ci_merge_ops() == [second]
+        assert queue.external_op_get(first["op_key"])["state"] == "reserved"
+        assert client.post("/admin/replay-suppressed").status_code == 200
+    assert len(notices) == 1 and merge_calls == ["latest", "newer"]
+
+
+@pytest.mark.parametrize("strict,behind", [(True, True), (True, False), (False, True)])
+def test_strict_base_checked_before_suite(monkeypatch, tmp_path, strict, behind):
+    import subprocess
+    calls = []
+    monkeypatch.setattr(script_tester, "resolve_refs", lambda *a, **kw: (BASE, HEAD))
+    monkeypatch.setattr(script_tester, "_git", lambda *a, **kw:
+                        subprocess.CompletedProcess(a, int(behind)))
+    monkeypatch.setattr(github, "receipt_destination", lambda *a: {
+        "destination_strict": strict, "destination_branch": "main",
+        "reason": "" if strict else "destination_not_strict"})
+    monkeypatch.setattr(script_tester, "head_has_workflows", lambda *a: False)
+    monkeypatch.setattr(script_tester, "run_script_test", lambda *a, **kw:
+                        calls.append(kw) or {"outcome": "PASSED"})
+    result = script_tester.execute_test_task(_suite("latest", base_branch="main"),
+                                             repo=str(tmp_path), state={}, cache_dir=str(tmp_path))
+    if strict and behind:
+        assert not calls and result.status == "needs_human"
+        assert result.error_info["reason"] == "PR_BEHIND_STRICT_BASE"
+        assert BASE in result.summary and HEAD in result.summary
+    else:
+        assert len(calls) == 1 and result.status == "completed"
+
+
+def test_pass_binding_commits_with_result_and_outbox(queue, receipt):
+    record, inputs = receipt
+    queue.enqueue(_suite("latest"))
+    record_dispatch_provenance(queue, "suite")
+    result = TaskResult("suite", "completed", "PASS", pr_number=1350,
+                        error_info={"script_test": record})
+
+    def abort(conn, *args):
+        assert conn.execute("SELECT count(*) FROM test_pass_binding").fetchone()[0] == 1
+        raise RuntimeError("abort")
+
+    with pytest.raises(RuntimeError, match="abort"):
+        queue.submit_result("suite", result, merge_owner="owner", before_commit=abort)
+    assert queue.get_test_pass("suite") is queue.get_result("suite") is queue.outbox_get("suite") is None
+    queue.submit_result("suite", result, merge_owner="owner")
+    binding = queue.get_test_pass("suite")
+    assert binding["dispatch_attempt"] == queue.get_dispatch_attempt("suite")[0]
+    assert binding["tested_base_sha"] == inputs["base_sha"]
+    assert queue.get_task_context("suite")["suppressed_merge"]["pass_id"] == binding["pass_id"]
+    with sqlite3.connect(queue.db_path) as conn:
+        with pytest.raises(sqlite3.IntegrityError, match="immutable PASS"):
+            conn.execute("UPDATE test_pass_binding SET tested_base_sha=?", (MOVED,))
+
+
+def test_mutated_task_projection_does_not_authorize_another_base(queue, receipt):
+    from agent_crew.conformance_gate import test_pass_for_head
+
+    record, inputs = receipt
+    queue.enqueue(_suite("latest"))
+    queue.submit_result("suite", TaskResult("suite", "completed", "PASS", pr_number=1350,
+                                            error_info={"script_test": record}))
+    inputs["base_sha"] = MOVED
+    payload = {**record["receipt"], "base_sha": MOVED}
+    del payload["digest"]
+    record["receipt"] = {**payload, "digest": script_tester._receipt_digest(payload)}
+    assert not script_tester.validate_receipt(record, inputs)
+    with sqlite3.connect(queue.db_path) as conn:
+        conn.execute("UPDATE tasks SET error_info=? WHERE task_id='suite'",
+                     (json.dumps({"script_test": record}),))
+    refusal = {}
+    assert not test_pass_for_head(queue, "latest", 1350, HEAD, expected=inputs, refusal=refusal)
+    assert refusal == {"reason": "base_changed", "tested_base_sha": BASE, "current_base_sha": MOVED}
+
+
+def test_strict_base_moves_during_host_wait(monkeypatch, tmp_path):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(github, "receipt_destination", lambda *a: {
+        "reason": "", "destination_strict": True, "destination_branch": "main"})
+    monkeypatch.setattr(script_tester, "resolve_refs", lambda *a, **kw: (BASE, HEAD))
+    monkeypatch.setattr(script_tester, "_git", lambda *a, **kw:
+                        SimpleNamespace(returncode=0, stdout="tree"))
+    monkeypatch.setattr(script_tester, "Checkout", lambda *a: nullcontext(str(tmp_path)))
+    monkeypatch.setattr(github, "receipt_boundary", lambda *a: {
+        "reason": "base_changed", "current_base_sha": MOVED})
+    result = script_tester.execute_test_task(
+        _suite("latest"), repo=str(tmp_path), state={"test_command": "make test"},
+        cache_dir=str(tmp_path), runner=lambda *a, **kw: pytest.fail("stale suite launched"))
+    assert result.error_info["reason"] == "PR_BEHIND_STRICT_BASE"
+    assert HEAD in result.summary and MOVED in result.summary

@@ -386,7 +386,7 @@ def test_retry_publication_failure_notifies_exact_source_tasks(setup, monkeypatc
     assert any("publication unavailable" in n and "test-1, test-2" in n for n in notices)
 
 
-def test_execute_propagates_handoff_without_fabricating_result(setup, monkeypatch):
+def test_execute_propagates_handoff_without_fabricating_result(setup, monkeypatch, unprotected_pr_destination):
     from agent_crew import script_tester as tester
     q, repo, git, heads, add, notices, calls = setup
     task = add(1)

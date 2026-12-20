@@ -1,4 +1,5 @@
 """One canonical suite receipt; consumers never launch a second suite."""
+import json
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -41,7 +42,11 @@ def queue_for(record):
     test = SimpleNamespace(task_id="test", task_type="test", status="completed",
                            pr_number=7, error_info={"script_test": record},
                            context={**review.context, "prev_task_id": "review"})
-    return SimpleNamespace(get_eligible_task=lambda _: review, list_test_tasks_for_pr=lambda *a: [test])
+    binding = {"pr_number": 7, "review_task_id": "review", "head_sha": "head",
+               "tested_base_sha": record.get("receipt", {}).get("base_sha"),
+               "receipt_json": json.dumps(record["receipt"], sort_keys=True) if "receipt" in record else None}
+    return SimpleNamespace(get_eligible_task=lambda _: review, list_test_tasks_for_pr=lambda *a: [test],
+                           get_test_pass=lambda _: binding)
 
 
 def test_one_run_publishes_and_premerge_reuses(run_case, monkeypatch, tmp_path):
