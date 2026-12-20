@@ -5,7 +5,7 @@ from dataclasses import asdict
 import pytest
 from fastapi.testclient import TestClient
 
-from agent_crew import github, script_tester, server
+from agent_crew import github, pipeline, script_tester, server
 from agent_crew.lineage_human_gate import (
     LineageHumanGateError,
     _project_rows,
@@ -108,9 +108,11 @@ def rebased_review(crew, *, round_no=3, grant=0):
     assert rebase.context["artifact_kind"] == "rebase"
     assert "approved behaviour unchanged" in rebase.description
     head[0] = REBASED
-    result = TaskResult(rebase.task_id, "completed", "rebased", pr_number=PR, commit=REBASED)
+    result = TaskResult(rebase.task_id, "completed", "rebased", pr_number=PR,
+                        branch=rebase.branch, commit=REBASED)
     queue.record_attribution(rebase.task_id, agent="codex")
-    queue.submit_result(rebase.task_id, result)
+    queue.submit_result(rebase.task_id, result, verified_rebase=pipeline.verified_artifact(
+        rebase, result, "fixture candidate"))
     rid = auto_enqueue_review(queue, rebase.task_id, result=result, pr_state_fn=lambda _: "open")
     queue.record_attribution(rid, agent="chatgpt")
     review_task = queue.get_task(rid)
@@ -307,7 +309,8 @@ def git(repo, *args):
 
 
 @pytest.fixture
-def upstream(crew, tmp_path, monkeypatch):
+def upstream(crew, tmp_path, monkeypatch, request):
+    whitespace = getattr(request, "param", None)
     queue, _, head = crew
     monkeypatch.setattr(server, "_is_ancestor", IS_ANCESTOR)
     monkeypatch.setattr(script_tester, "integration_test_task", lambda *a: True)
@@ -329,10 +332,15 @@ def upstream(crew, tmp_path, monkeypatch):
     base = commit("A")
     branch = task("root").branch
     git(tmp_path, "checkout", "-qb", branch)
+    if whitespace:
+        (tmp_path / "label.py").write_text("label='New York'\n")
+        git(tmp_path, "add", "label.py")
+        if whitespace == "squash":
+            git(tmp_path, "commit", "-qm", "Add label")
     head[0] = commit("A,B")
     git(tmp_path, "push", "-q", "origin", branch, f"HEAD:refs/pull/{PR}/head")
     git(tmp_path, "checkout", "-q", "main")
-    floor = commit("A,C")
+    floor = commit("A " if whitespace else "A,C")
     git(tmp_path, "push", "-q", "origin", "main")
     approved(queue, sha=head[0], tested=head[0], base=base)
     return floor, branch, commit
@@ -376,6 +384,9 @@ def resolution(crew, upstream, tmp_path, *, flags="A,C,B", unrelated=False):
     if unrelated:
         (tmp_path / "other").write_text("extra change")
         git(tmp_path, "add", "other")
+    if flags == "A,B":
+        (tmp_path / "label.py").write_text("label='NewYork'\n")
+        git(tmp_path, "add", "label.py")
     head[0] = commit(flags)
     git(tmp_path, "push", "-q", "--force", "origin", f"HEAD:refs/heads/{branch}")
     record_dispatch_provenance(queue, rid, agent="codex")
@@ -453,4 +464,239 @@ def test_resolution_requires_exact_admission_and_clean_paths(crew, upstream, tmp
         report.pr_number = PR + 1
     response = client.post(f"/tasks/{rid}/result", json=asdict(report))
     assert response.status_code == 200 and response.json().get("held"), response.text
+    assert queue.get_task(f"review-{rid}-r3") is None
+
+
+def post_result(client, report):
+    response = client.post(f"/tasks/{report.task_id}/result", json=asdict(report))
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+@pytest.mark.parametrize("upstream", ["single", "squash"], indirect=True)
+def test_patch_equivalent_edit_on_clean_path_held(crew, upstream, tmp_path):
+    queue, client, _ = crew
+    report = resolution(crew, upstream, tmp_path, flags="A,B")
+    event, = admissions(queue)
+    old, source, floor = event["review_base_sha"], event["head_sha"], event["base_sha"]
+    before = pipeline._patch_ids(str(tmp_path), f"{old}..{source}")
+    after = pipeline._patch_ids(str(tmp_path), f"{floor}..{report.commit}")
+    assert before == after or (len(before) > len(after) and
+        pipeline._diff_patch_id(str(tmp_path), old, source) ==
+        pipeline._diff_patch_id(str(tmp_path), floor, report.commit))
+    response = post_result(client, report)
+    assert response.get("held") == "no_artifact"
+    assert "clean squash" in response["detail"]
+    assert queue.get_task(f"review-{report.task_id}-r3") is None
+
+
+@pytest.mark.parametrize("kind", ["review", "test"])
+@pytest.mark.parametrize("linked", [True, False])
+def test_missing_repo_cannot_hide_conflicting_evidence(crew, upstream, tmp_path, kind, linked):
+    queue, _, head = crew
+    other = task("other", kind, reviewed_sha=head[0], allow_duplicate_review=True)
+    other.context.pop("repo")
+    if linked:
+        other.context["prev_task_id"] = "last"
+    queue.enqueue(other)
+    if kind == "review":
+        finish(queue, "other", "request_changes")
+    else:
+        queue.submit_result("other", TaskResult("other", "failed", "failed suite", pr_number=PR))
+    run_squash(crew, tmp_path)
+    assert not admissions(queue)
+    assert "fix_budget_exhausted" in queue.get_task_context("conflict")["cascade_outcome"]
+
+
+def approve_resolution(queue, client, review_id):
+    queue.record_attribution(review_id, agent="chatgpt")
+    record_dispatch_provenance(queue, review_id, agent="chatgpt")
+    post_result(client, TaskResult(review_id, "completed", "Compared every resolved hunk with both original sides.",
+                                   verdict="approve", pr_number=PR))
+
+
+@pytest.mark.parametrize("kind", ["review", "test"])
+@pytest.mark.parametrize("status", ["pending", "in_progress", "completed", "same_id"])
+def test_unbound_duplicate_is_held(crew, upstream, tmp_path, kind, status):
+    queue, client, head = crew
+    report = resolution(crew, upstream, tmp_path)
+    review_id = f"review-{report.task_id}-r3"
+    if kind == "test":
+        post_result(client, report)
+    expected = review_id if kind == "review" else f"test-{review_id}"
+    other = expected if status == "same_id" else "standing"
+    queue.enqueue(task(other, kind, reviewed_sha=head[0], test_scope="targeted"))
+    if status == "in_progress":
+        with queue._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            assert queue.claim_through_gate(conn, other)[0]
+    elif status == "completed":
+        finish(queue, other, "approve" if kind == "review" else None)
+    if kind == "review":
+        post_result(client, report)
+    else:
+        approve_resolution(queue, client, review_id)
+    parent = report.task_id if kind == "review" else review_id
+    assert "conflict_resolution" in queue.get_task_context(parent).get("cascade_outcome", "")
+    assert "prev_task_id" not in queue.get_task_context(other)
+    if expected != other:
+        assert queue.get_task(expected) is None
+    if kind == "review" and status == "pending":
+        approve_resolution(queue, client, other)
+        assert queue.get_task(f"test-{other}") is None
+
+
+def test_resolution_review_moved_head_cannot_requeue_unbound(crew, upstream, tmp_path):
+    queue, client, head = crew
+    report = resolution(crew, upstream, tmp_path)
+    post_result(client, report)
+    head[0] = REBASED
+    review_id = f"review-{report.task_id}-r3"
+    approve_resolution(queue, client, review_id)
+    assert queue.get_task(pipeline.stale_review_task_id(PR, REBASED)) is None
+    assert "conflict_resolution" in queue.get_task_context(review_id)["cascade_outcome"]
+
+
+@pytest.mark.parametrize("transport", ["http", "mcp"])
+def test_resume_before_result_transaction_preserves_verification_debt(
+        crew, upstream, tmp_path, monkeypatch, transport):
+    queue, client, _ = crew
+    report = resolution(crew, upstream, tmp_path, unrelated=True)
+    rid = report.task_id
+    epoch = queue.set_stop_epoch(True)
+    submit = TaskQueue.submit_result
+
+    def resume_then_submit(self, *args, **kwargs):
+        assert queue.resume_stop(generation=epoch + 1, who="owner:test", decision_id="D-51-9")["resumed"]
+        return submit(self, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(TaskQueue, "submit_result", resume_then_submit)
+        if transport == "http":
+            response = post_result(client, report)
+        else:
+            from agent_crew.mcp_server import build_mcp_server
+            tool = build_mcp_server(queue.db_path)._tool_manager._tools["submit_result"].fn
+            response = tool(task_id=rid, summary=report.summary, branch=report.branch,
+                            commit=report.commit, pr_number=PR)
+    assert queue.outbox_get(rid)["state"] == "pending"
+    assert response["cascade_suppressed"]
+    assert queue.get_task(f"review-{rid}-r3") is None
+    assert client.post("/admin/replay-suppressed").json()["replayed"] == []
+    assert queue.outbox_get(rid)["state"] == "expired"
+    assert queue.get_task(f"review-{rid}-r3") is None
+
+
+@pytest.mark.parametrize("failure", ["head", "base", "fetch", "verifier"])
+def test_resolution_unknown_retries_once(crew, upstream, tmp_path, monkeypatch, failure):
+    queue, client, _ = crew
+    report = resolution(crew, upstream, tmp_path)
+    rid = report.task_id
+    epoch = queue.set_stop_epoch(True)
+    assert post_result(client, report)["suppressed_by_pause"]
+    assert queue.resume_stop(generation=epoch + 1, who="owner:test", decision_id="D-51-9")["resumed"]
+    with monkeypatch.context() as patch:
+        if failure == "head":
+            patch.setattr(github, "pr_head_sha", lambda *a, **k: "")
+        elif failure == "base":
+            patch.setattr(script_tester, "pr_base_branch", lambda *a, **k: "")
+        elif failure == "fetch":
+            patch.setattr(pipeline, "_git", lambda *a, **k: subprocess.CompletedProcess(a, 128))
+        else:
+            def unavailable(*args):
+                raise TimeoutError()
+            patch.setattr(pipeline, "_resolution_candidate", unavailable)
+        assert client.post("/admin/replay-suppressed").json()["replayed"] == []
+    row = queue.outbox_get(rid)
+    assert row["state"] == "pending" and not row["lease_owner"]
+    assert queue.get_task(f"review-{rid}-r3") is None
+    assert client.post("/admin/replay-suppressed").json()["replayed"] == [rid]
+    assert client.post("/admin/replay-suppressed").json()["replayed"] == []
+    assert queue.get_task_context(f"review-{rid}-r3")["reviewed_sha"] == report.commit
+    assert len(admissions(queue)) == 1
+
+
+@pytest.mark.parametrize("kind", ["review", "test"])
+@pytest.mark.parametrize("moved", [True, False])
+def test_resolution_preparation_never_retargets_or_adopts(crew, upstream, tmp_path, kind, moved):
+    queue, client, head = crew
+    report = resolution(crew, upstream, tmp_path)
+    post_result(client, report)
+    review_id = f"review-{report.task_id}-r3"
+    target = review_id
+    if kind == "test":
+        approve_resolution(queue, client, review_id)
+        target = f"test-{review_id}"
+    if not moved:
+        queue.enqueue(task("standing", kind, reviewed_sha=head[0], allow_duplicate_review=True))
+        finish(queue, "standing", "approve" if kind == "review" else None)
+    with queue._connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        assert queue.claim_through_gate(conn, target)[0]
+    assert not queue.record_prepared_review_base(target, {"reviewed_sha": REBASED if moved else head[0]})
+    blocked = queue.get_task(target)
+    assert blocked.status == "blocked" and blocked.context["reviewed_sha"] == report.commit
+    assert "conflict_resolution" in blocked.context["cascade_outcome"]
+    assert "duplicate_review_survivor" not in blocked.context
+    if not moved:
+        assert "prev_task_id" not in queue.get_task_context("standing")
+
+
+@pytest.mark.parametrize("scope", ["targeted", "full_suite"])
+def test_only_verified_resolution_and_full_pass_can_be_reused(crew, upstream, tmp_path, scope):
+    from agent_crew.conformance_gate import test_pass_for_head
+
+    queue, client, head = crew
+    report = resolution(crew, upstream, tmp_path)
+    post_result(client, report)
+    review_id = f"review-{report.task_id}-r3"
+    assert auto_enqueue_review(queue, report.task_id, result=report) == review_id
+    approve_resolution(queue, client, review_id)
+    test_id = f"test-{review_id}"
+    assert auto_enqueue_test(queue, review_id) == test_id
+    record_dispatch_provenance(queue, test_id, agent="script")
+    queue.submit_result(test_id, script_tester.record_to_result(test_id, {
+        "head_sha": head[0], "outcome": "PASSED", "effective_test_scope": scope}, PR))
+    assert test_pass_for_head(queue, review_id, PR, head[0], head_only=True) == (scope == "full_suite")
+    assert auto_enqueue_test(queue, review_id) == (test_id if scope == "full_suite" else None)
+
+
+def test_verified_candidate_survives_postcommit_ref_write_failure(crew, upstream, tmp_path, monkeypatch):
+    queue, client, _ = crew
+    report = resolution(crew, upstream, tmp_path)
+    merge = TaskQueue.merge_task_context
+
+    def fail_ref_write(self, task_id, fields):
+        if task_id == report.task_id:
+            raise OSError("ref metadata unavailable")
+        return merge(self, task_id, fields)
+
+    monkeypatch.setattr(TaskQueue, "merge_task_context", fail_ref_write)
+    post_result(client, report)
+    proof = queue.get_task_context(report.task_id)["result_artifact"]
+    assert proof["commit"] == report.commit
+    assert proof["conflict_rebase_admission_id"] == admissions(queue)[0]["event_id"]
+    assert queue.get_task(f"review-{report.task_id}-r3")
+
+
+def test_reclaimed_lease_cannot_publish_old_verification(crew, upstream, tmp_path, monkeypatch):
+    queue, client, _ = crew
+    report = resolution(crew, upstream, tmp_path)
+    rid = report.task_id
+    epoch = queue.set_stop_epoch(True)
+    assert post_result(client, report)["suppressed_by_pause"]
+    assert queue.resume_stop(generation=epoch + 1, who="owner:test", decision_id="D-51-9")["resumed"]
+    verify = server.check_rebase_artifact
+
+    def reclaim(*args, **kwargs):
+        checked = verify(*args, **kwargs)
+        assert checked[0]
+        assert queue.outbox_reopen(rid)
+        assert queue.outbox_claim(rid, "next-owner")
+        return checked
+
+    monkeypatch.setattr(server, "check_rebase_artifact", reclaim)
+    assert client.post("/admin/replay-suppressed").json()["replayed"] == []
+    assert queue.outbox_get(rid)["lease_owner"] == "next-owner"
+    assert "result_artifact" not in queue.get_task_context(rid)
     assert queue.get_task(f"review-{rid}-r3") is None

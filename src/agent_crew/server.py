@@ -74,7 +74,7 @@ from agent_crew.pipeline import (
     artifact_gate_applies,
     declared_artifact_kind,
     no_artifact_result, dispatch_base_absent_hold,
-    verify_task_artifact,
+    verify_task_artifact, check_rebase_artifact, verified_artifact,
     resume_tier3_gate as _resume_tier3_gate,
     review_publication_decision,
     _ancestor_tasks_by_id,
@@ -9991,8 +9991,7 @@ def create_app(
                 _artifact_held = _detail
                 result = no_artifact_result(result, _detail)
             else:
-                _artifact_verified = {"kind": declared_artifact_kind(_task) if declared_artifact_kind(_task) is not None else "commit",
-                                      "detail": _detail}
+                _artifact_verified = verified_artifact(_task, result, _detail)
                 if _inferred_artifact is not None:
                     _artifact_verified.update(_inferred_artifact)
         # #268: does this result even claim to be about the PR we dispatched
@@ -10050,6 +10049,7 @@ def create_app(
             task_type = retry_on_sqlite_lock(
                 q().submit_result, task_id, result, nonce=_nonce,
                 presenter=_presenter,
+                verified_rebase=_artifact_verified,
                 worker_entry=_worker_entry, merge_owner=merge_owner,
                 before_commit=(before_commit if result.status == "completed"
                                and not _pr_mismatch and _artifact_held is None else None),
@@ -10092,7 +10092,8 @@ def create_app(
                 key: value for key, value in (
                     (RESULT_BRANCH_CONTEXT_KEY, result.branch),
                     (RESULT_COMMIT_CONTEXT_KEY, result.commit),
-                    ("result_artifact", _artifact_verified),
+                    ("result_artifact", None if "conflict_rebase_admission_id" in _artifact_context
+                     else _artifact_verified),
                 ) if value
             }
             if _result_ref:
@@ -10246,6 +10247,9 @@ def create_app(
         except Exception:
             _ob = None
         _suppressed = (_ob is None) or (_ob.get("state") == "pending")
+        if (task_type == "implement" and result.status == "completed"
+                and "conflict_rebase_admission_id" in _artifact_context):
+            _suppressed = _suppressed or _ob.get("state") != "applied"
         if _suppressed:
             _pepoch = (_ob or {}).get("stop_epoch")
             logger.warning(f"POST /tasks/{task_id}/result: [PAUSE-SUPPRESSED] cascade 억제됨 "
@@ -10660,15 +10664,21 @@ def create_app(
                     # A result received during STOP skipped the artifact gate.
                     # Recheck the actual push before replaying only the review
                     # transition, without consuming a second execution receipt.
-                    ok, detail = verify_task_artifact(
+                    ok, detail = check_rebase_artifact(
                         task, stored_result, repo_cwd=_any_worktree_path(), queue=mq)
+                    if ok is None:
+                        mq.outbox_finish_claim(parent, owner, state="pending")
+                        logger.warning("rebase replay pending parent=%s reason=%s", parent, detail)
+                        continue
                     if (not ok or task.status != "completed" or stored_result.task_id != parent
                             or hold_mismatched_pr_result(parent, stored_result, ctx)[1]):
                         mq.record_exec_event(parent, "rebase_replay_refused", detail=detail)
                         mq.outbox_finish_claim(parent, owner, state="expired")
                         continue
-                    mq.merge_task_context(parent, {"result_artifact": {
-                        "kind": "rebase", "detail": detail}})
+                    if not mq.outbox_record_rebase_verification(
+                            parent, owner, verified_artifact(task, stored_result, detail)):
+                        mq.outbox_finish_claim(parent, owner, state="pending")
+                        continue
                     _auto_enqueue_review(parent, pr_number=stored_result.pr_number,
                                          result=stored_result)
                     if mq.outbox_mark_applied(parent, owner):

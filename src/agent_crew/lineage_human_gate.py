@@ -2529,7 +2529,7 @@ def reviewed_base_sha(context: dict) -> str | None:
 
 
 def _conflict_rebase_admission(conn, rows, parsed, context, task_id, project, pr, current_pr_head,
-                               advanced_from):
+                               advanced_from, checkout_repo):
     """#1328: bind the server's ancestry check to the durable conflict and approval.
 
     None leaves the ordinary cap in force. The floor is shared across roots
@@ -2579,9 +2579,17 @@ def _conflict_rebase_admission(conn, rows, parsed, context, task_id, project, pr
     for row, ctx, *_ in parsed:
         if row["task_id"] in (test_id, review_id) or row["task_type"] not in ("review", "test"):
             continue
-        if (not isinstance(ctx.get("repo"), str) or ctx["repo"].lower() != repo.lower()
-                or pr not in (row["pr_number"], ctx.get("pr_number"))):
-            continue
+        # Connected evidence predates explicit repo pins. Across roots,
+        # exclude only a provably different PR. A missing checkout identity
+        # or conflicting PR pins must not hide a competing verdict.
+        if row["task_id"] not in by_id:
+            numbers = {normalize_pr_number(v) for v in (row["pr_number"], ctx.get("pr_number"))}
+            if pr not in numbers:
+                continue
+            evidence = ctx if ctx.get("repo") else dict(ctx, repo=checkout_repo)
+            identity = successor_pr_identity(row["pr_number"], evidence)
+            if identity and identity[0].casefold() != repo.casefold():
+                continue
         posted = _terminal_result_at(row)
         if row["task_type"] == "review":
             if not posted or posted >= approved_at:
@@ -2628,7 +2636,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                              task_context, task_id, verified_owner=False,
                              parsed=None, record=True, comment_records=None,
                              current_pr_head=None, verify_execute_start=None,
-                             conflict_rebase_base=None):
+                             conflict_rebase_base=None, checkout_repo=None):
     """Check and record admission under the task writer's BEGIN IMMEDIATE.
 
     #1194: ``parsed`` is :func:`_project_rows` already read for ``project``.
@@ -2806,7 +2814,8 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
             return deny("owner_gate:canary_HELD")
     if conflict_rebase_base is not None and "technical_extra_round" not in context:
         admission = _conflict_rebase_admission(
-            conn, rows, parsed, context, task_id, project, pr, current_pr_head, conflict_rebase_base)
+            conn, rows, parsed, context, task_id, project, pr, current_pr_head,
+            conflict_rebase_base, checkout_repo)
         if admission:
             if metadata_error:
                 return deny(metadata_error)

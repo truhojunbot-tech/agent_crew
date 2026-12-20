@@ -492,18 +492,59 @@ def _resolution_candidate(repo_cwd, source, onto, commit):
         if not conflicts:
             return False, "could not reproduce the admitted squash conflict"
         diff = _git(checkout, "diff", "--cached", "--name-only", "--no-renames", "-z", commit)
-        if diff.returncode or set(diff.stdout.split("\0")) - {""} - conflicts:
+        if diff.returncode:
+            return None, "clean squash comparison unavailable"
+        if set(diff.stdout.split("\0")) - {""} - conflicts:
             return False, "resolution differs from the clean squash outside conflicted paths"
-    if _git(repo_cwd, "diff", "--quiet", onto, commit).returncode != 1:
+    changed = _git(repo_cwd, "diff", "--quiet", onto, commit).returncode
+    if changed not in (0, 1):
+        return None, "resolution diff unavailable"
+    if not changed:
         return False, "resolution has no verifiable change from the new base"
     return True, (f"conflict resolution candidate {commit} on {onto} for {source}, "
                   f"{len(conflicts)} conflicted paths require independent review")
 
 
+def _resolution_admission(queue, task):
+    """Recheck the original scope at verification and every cascade boundary."""
+    ctx = task.context
+    admission = queue and queue.conflict_rebase_admission(
+        task.task_id, ctx.get("conflict_rebase_admission_id"))
+    if (admission and task.task_type == "implement" and task.branch == admission["branch"]
+            and task.project == admission["project"] and ctx.get("repo") == admission["repo"]
+            and ctx.get("pr_number") == admission["pr_number"]
+            and ctx.get("auto_rebase_of") == ctx.get("prev_task_id") == admission["test_task_id"]
+            and ctx.get("rebase_source_sha") == ctx.get("admission_head_sha") == admission["head_sha"]
+            and ctx.get("rebase_onto_sha") == admission["base_sha"]
+            and ctx.get("rebase_onto") == admission["base_branch"]
+            and ctx.get("artifact_kind") == "rebase"):
+        return admission
+    return None
+
+
+def verified_artifact(task: TaskRequest, result: TaskResult, detail: str) -> dict:
+    """Bind the clean-index proof to the admission and the verified push."""
+    artifact = {"kind": declared_artifact_kind(task) or "commit", "detail": detail}
+    if artifact["kind"] == "rebase" and "conflict_rebase_admission_id" in task.context:
+        artifact.update(commit=result.commit,
+                        conflict_rebase_admission_id=task.context["conflict_rebase_admission_id"])
+    return artifact
+
+
 def verify_rebase_artifact(
     task: TaskRequest, result: TaskResult, *, repo_cwd: str, queue: Optional[TaskQueue] = None,
 ) -> tuple[bool, str]:
-    """A rebase is proven by carrying the SAME change onto the declared target.
+    """Live submissions fail closed even when a check is unavailable."""
+    ok, detail = check_rebase_artifact(task, result, repo_cwd=repo_cwd, queue=queue)
+    return bool(ok), detail
+
+
+def check_rebase_artifact(
+    task: TaskRequest, result: TaskResult, *, repo_cwd: str, queue: TaskQueue | None = None,
+) -> tuple[bool | None, str]:
+    """Return None for unavailable evidence so a leased replay can retry.
+
+    A rebase is proven by carrying the SAME change onto the declared target.
 
     Location alone is not proof (review of 37cb8af, P1): any new commit on
     top of main passes "descends from origin/main and is pushed", including
@@ -532,7 +573,7 @@ def verify_rebase_artifact(
     source = str(context.get("rebase_source_sha") or context.get("worktree_base_sha")
                  or "").strip()
     if not repo_cwd:
-        return False, "artifact repository unavailable"
+        return None, "artifact repository unavailable"
     if not target:
         return False, "rebase contract requires context.rebase_onto"
     if not branch:
@@ -544,45 +585,50 @@ def verify_rebase_artifact(
     try:
         admission = None
         if "conflict_rebase_admission_id" in context:
-            admission = queue and queue.conflict_rebase_admission(
-                task.task_id, context["conflict_rebase_admission_id"])
-            if (not admission or task.task_type != "implement" or result.task_id != task.task_id
-                    or not commit or result.branch != task.branch or task.branch != admission["branch"]
-                    or task.project != admission["project"] or context.get("repo") != admission["repo"]
-                    or result.pr_number != admission["pr_number"]
-                    or context.get("pr_number") != admission["pr_number"]
-                    or context.get("prev_task_id") != admission["test_task_id"]
-                    or context.get("auto_rebase_of") != admission["test_task_id"]
-                    or context.get("rebase_source_sha") != admission["head_sha"]
-                    or context.get("admission_head_sha") != source
-                    or context.get("rebase_onto_sha") != admission["base_sha"]
-                    or target != admission["base_branch"]):
+            admission = _resolution_admission(queue, task)
+            if (not admission or not commit or result.task_id != task.task_id
+                    or result.branch != task.branch or result.pr_number != admission["pr_number"]):
                 return False, "resolution does not match its conflict rebase admission"
         if _git(repo_cwd, "fetch", "origin", git_fetch_refspec(target), "--quiet").returncode != 0:
-            return False, f"rebase target origin/{target} unavailable"
+            return None, f"rebase target origin/{target} unavailable"
         # Fetching the branch first is what #374's second case lacked: after a
         # force-push the new head is not local until it is fetched.
         if _git(repo_cwd, "fetch", "origin", git_fetch_refspec(branch), "--quiet").returncode != 0:
-            return False, f"rebased branch origin/{branch} is not pushed"
+            return None, f"rebased branch origin/{branch} is not pushed"
         head = _git(repo_cwd, "rev-parse", "--verify", f"origin/{branch}^{{commit}}")
         tip = _git(repo_cwd, "rev-parse", "--verify", f"origin/{target}^{{commit}}")
         if head.returncode != 0 or tip.returncode != 0:
-            return False, "rebase refs are not resolvable after fetch"
+            return None, "rebase refs are not resolvable after fetch"
         head_sha, tip_sha = head.stdout.strip(), tip.stdout.strip()
         if admission:
             from agent_crew.github import pr_head_sha
             from agent_crew.script_tester import pr_base_branch
             repo = admission["repo"]
-            if (commit != head_sha or pr_head_sha(result.pr_number, repo=repo) != commit
-                    or pr_base_branch(result.pr_number, repo=repo) != target):
-                return False, "resolution must be the exact pushed PR head on the admitted target"
+            if commit != head_sha:
+                return False, "resolution must be the exact pushed branch head"
+            live = pr_head_sha(result.pr_number, repo=repo)
+            if not live:
+                return None, "PR head unavailable"
+            if live != commit:
+                return False, "resolution must be the exact pushed PR head"
+            base = pr_base_branch(result.pr_number, repo=repo)
+            if not base:
+                return None, "PR base unavailable"
+            if base != target:
+                return False, "resolution must use the admitted PR target"
         if not commit:
             commit = head_sha
             result.commit = commit
         if _git(repo_cwd, "rev-parse", "--verify", f"{commit}^{{commit}}").returncode != 0:
-            return False, "reported commit is not resolvable after fetching the pushed branch"
-        if commit != head_sha and _git(
-                repo_cwd, "merge-base", "--is-ancestor", commit, head_sha).returncode != 0:
+            return None, "reported commit is not resolvable after fetching the pushed branch"
+
+        def ancestor(older, newer):
+            rc = _git(repo_cwd, "merge-base", "--is-ancestor", older, newer).returncode
+            if rc not in (0, 1) and admission:
+                raise RuntimeError("ancestry unavailable")
+            return rc == 0
+
+        if commit != head_sha and not ancestor(commit, head_sha):
             return False, f"reported commit is not on the pushed branch origin/{branch}"
         if source and commit == source:
             return False, "reported commit is the dispatch base (nothing was rewritten)"
@@ -592,8 +638,7 @@ def verify_rebase_artifact(
         floor = tip_sha
         for pinned in (context.get("rebase_onto_sha"), context.get("worktree_base_sha")):
             pinned = str(pinned or "").strip()
-            if pinned and _git(repo_cwd, "merge-base", "--is-ancestor",
-                               pinned, tip_sha).returncode == 0:
+            if pinned and ancestor(pinned, tip_sha):
                 floor = pinned
                 break
         if admission and floor != admission["base_sha"]:
@@ -601,32 +646,39 @@ def verify_rebase_artifact(
         # The change sits on whichever target commit the worker rebased onto:
         # where it leaves origin/<target>, which must be at or after the floor.
         onto = _git(repo_cwd, "merge-base", commit, tip_sha)
+        if onto.returncode not in (0, 1):
+            return None, "target merge base unavailable"
         onto_sha = onto.stdout.strip() if onto.returncode == 0 else ""
         if commit == tip_sha:
             return False, f"reported commit is the origin/{target} tip (no artifact)"
         if commit in (floor, onto_sha):
             return False, f"reported commit is on origin/{target} (no artifact)"
-        if not onto_sha or _git(repo_cwd, "merge-base", "--is-ancestor",
-                                floor, onto_sha).returncode != 0:
+        if not onto_sha or not ancestor(floor, onto_sha):
             return False, f"reported commit does not descend from origin/{target}"
 
         # ── same content ────────────────────────────────────────────────
         if not source:
             return False, "rebase contract requires the dispatched head (worktree_base_sha)"
         if _git(repo_cwd, "rev-parse", "--verify", f"{source}^{{commit}}").returncode != 0:
-            return False, "dispatched head is not resolvable; cannot prove the same content"
+            return None, "dispatched head is not resolvable; cannot prove the same content"
         fork = _git(repo_cwd, "merge-base", source, onto_sha)
+        if fork.returncode not in (0, 1):
+            return None, "source merge base unavailable"
         if fork.returncode != 0 or not fork.stdout.strip():
             return False, f"dispatched head shares no history with origin/{target}"
         fork_sha = fork.stdout.strip()
         before = _patch_ids(repo_cwd, f"{fork_sha}..{source}")
         after = _patch_ids(repo_cwd, f"{onto_sha}..{commit}")
         if before is None or after is None:
-            return False, "patch-ids unavailable; cannot prove the same content"
+            return None, "patch-ids unavailable; cannot prove the same content"
         if not before or all(p is None for p in before):
             return False, f"dispatched head has no changes beyond origin/{target} to rebase"
         if not after or None in after:
             return False, "rebased range is empty or contains an empty commit"
+        # Stable patch IDs discard whitespace, including inside string
+        # literals. Neither equivalence shortcut proves clean paths unchanged.
+        if admission:
+            return _resolution_candidate(repo_cwd, source, onto_sha, commit)
         if after == [p for p in before if p is not None]:
             return True, (f"rebased {len(after)} commit(s) onto origin/{target} ({onto_sha[:12]}), "
                           f"patch-equivalent to dispatched {source[:12]}; pushed to origin/{branch}")
@@ -635,11 +687,9 @@ def verify_rebase_artifact(
         if whole_before and whole_before == whole_after and len(after) < len(before):
             return True, (f"squashed {len(before)}→{len(after)} commit(s) onto origin/{target}; "
                           f"same total change as dispatched {source[:12]}")
-        if admission:
-            return _resolution_candidate(repo_cwd, source, onto_sha, commit)
         return False, "rebased commits are not patch-equivalent to the dispatched change"
     except Exception as exc:  # git availability is evidence, not a bypass.
-        return False, f"artifact verification unavailable: {type(exc).__name__}"
+        return None, f"artifact verification unavailable: {type(exc).__name__}"
 
 
 def verify_report_artifact(
@@ -1225,6 +1275,10 @@ def requeue_review_at_head(queue: TaskQueue, review_task_id: str, pr_number, hea
     """
     new_id = stale_review_task_id(pr_number, head)
     base = ctx if isinstance(ctx, dict) else {}
+    if "conflict_rebase_admission_id" in base:
+        _record_successor_refused(queue, review_task_id, "conflict_resolution_head_changed",
+                                  f"unverified replacement head {head}", coordinator_notify_fn)
+        return None
     context = {k: v for k, v in base.items()
                if k in ("pr_number", "repo", "project", "no_tester",
                         "coordinator_managed", "checklist_layers",
@@ -2811,6 +2865,81 @@ def _successor_project(queue, parent_task, server_project: Optional[str] = None)
     return ""
 
 
+def _resolution_scope(impl_ctx, pushed_commit):
+    return (
+        f" Independently compare the approved change at {impl_ctx.get('rebase_source_sha')} "
+        f"with the resolution at {pushed_commit} on base {impl_ctx.get('rebase_onto_sha')}. "
+        "Check every resolved hunk against both sides before approving equivalence. "
+        "Return request_changes for any behaviour change."
+    )
+
+
+def _verified_resolution(queue, parent, head):
+    """The admission, transactional artifact and original submission must agree."""
+    if not parent or parent.task_type != "implement" or parent.status != "completed" or not head:
+        return False
+    ctx = parent.context
+    event_id = ctx.get("conflict_rebase_admission_id")
+    admission = _resolution_admission(queue, parent)
+    proof = ctx.get("result_artifact")
+    outbox = queue.outbox_get(parent.task_id) or {}
+    if outbox.get("state") not in ("applied", "replaying"):
+        return False
+    submitted = json.loads(outbox.get("result_json") or "{}")
+    return bool(admission and isinstance(proof, dict)
+                and proof.get("kind") == "rebase" and proof.get("commit") == head
+                and proof.get("conflict_rebase_admission_id") == event_id
+                and submitted.get("status") == "completed" and submitted.get("commit") == head
+                and submitted.get("task_id") == parent.task_id
+                and submitted.get("branch") == parent.branch
+                and submitted.get("pr_number") == admission["pr_number"])
+
+
+def resolution_review_matches(queue, review, head):
+    """A marker alone cannot confer review scope on a standing verdict."""
+    from agent_crew.lineage_human_gate import _checked_review_sha
+
+    ctx = review.context
+    parent = queue.get_task(ctx.get("prev_task_id", ""), compact=True)
+    return (_verified_resolution(queue, parent, head)
+            and review.project == parent.project and review.branch == parent.branch
+            and not ctx.get("no_tester") and _checked_review_sha(ctx, expected_pr=review.pr_number) == head
+            and all(ctx.get(k) == parent.context.get(k)
+                    for k in ("conflict_rebase_admission_id", "repo", "pr_number"))
+            and _resolution_scope(parent.context, head) in review.description)
+
+
+def _existing_successor(queue, requested, existing_id, notify):
+    """Replay only the same bound task. Never adopt a different reservation."""
+    ctx = requested.context
+    if "conflict_rebase_admission_id" not in ctx:
+        return existing_id
+    existing = queue.get_task(existing_id)
+    if (existing and existing_id == requested.task_id and existing.task_type == requested.task_type
+            and existing.project == requested.project and existing.branch == requested.branch
+            and existing.description == requested.description
+            and all(existing.context.get(k) == ctx.get(k) for k in (
+                "prev_task_id", "conflict_rebase_admission_id", "reviewed_sha", "repo",
+                "pr_number", "no_tester", "test_scope", "base_branch"))):
+        if existing.status in ("pending", "in_progress"):
+            return existing_id
+        if existing.status == "completed":
+            if existing.task_type == "review":
+                from agent_crew.github import independent_review_for_head
+                head, *_ = independent_review_for_head(queue, ctx["pr_number"], ctx["repo"], existing_id)
+                if head == ctx["reviewed_sha"] and resolution_review_matches(queue, existing, head):
+                    return existing_id
+            else:
+                record = (existing.error_info or {}).get("script_test") or {}
+                if (record.get("effective_test_scope") == "full_suite"
+                        and record.get("head_sha") == ctx["reviewed_sha"]
+                        and record.get("outcome") == "PASSED"):
+                    return existing_id
+    _record_successor_refused(queue, ctx["prev_task_id"], "conflict_resolution_duplicate",
+                              f"cannot reuse {existing_id} for {requested.task_id}", notify)
+    return None
+
+
 def auto_enqueue_review(
     queue: TaskQueue,
     impl_task_id: str,
@@ -2879,6 +3008,13 @@ def auto_enqueue_review(
         #   that says nothing must leave routing byte-for-byte as it was.
         _pushed_branch = (getattr(result, "branch", "") or "").strip()
         _pushed_commit = (getattr(result, "commit", "") or "").strip()
+        if "conflict_rebase_admission_id" in impl_ctx and (
+                not _verified_resolution(queue, impl_task, _pushed_commit)
+                or _pushed_branch != impl_task.branch
+                or pr_number not in (None, impl_ctx.get("pr_number"))):
+            _record_successor_refused(queue, impl_task_id, "conflict_resolution_unverified",
+                                      "no matching verified push", coordinator_notify_fn)
+            return None
         if _pushed_branch and _pushed_branch != impl_task.branch:
             logger.info(
                 f"auto_enqueue_review: {impl_task_id} pushed to {_pushed_branch!r} "
@@ -3158,12 +3294,7 @@ def auto_enqueue_review(
             )
         if impl_ctx.get("artifact_kind") == "rebase" and impl_ctx.get("auto_rebase_of"):
             # The ChatGPT carrier includes explicit scope from the description.
-            compact_desc += (
-                f" Independently compare the approved change at {impl_ctx.get('rebase_source_sha')} "
-                f"with the resolution at {_pushed_commit} on base {impl_ctx.get('rebase_onto_sha')}. "
-                "Check every resolved hunk against both sides before approving equivalence. "
-                "Return request_changes for any behaviour change."
-            )
+            compact_desc += _resolution_scope(impl_ctx, _pushed_commit)
             if "conflict_rebase_admission_id" in impl_ctx:
                 review_context["conflict_rebase_admission_id"] = impl_ctx["conflict_rebase_admission_id"]
                 review_context["no_tester"] = False
@@ -3198,9 +3329,9 @@ def auto_enqueue_review(
                 coordinator_notify_fn=coordinator_notify_fn)
         except TaskAlreadyExistsError:
             # 이미 생성됨(replay 재실행/중복 cascade) → 멱등 no-op.
-            logger.info(f"auto_enqueue_review: {review_id} 이미 존재 — 멱등 skip")
+            return _existing_successor(queue, review_req, review_id, coordinator_notify_fn)
         except DuplicateReviewError as exc:
-            return exc.existing_task_id
+            return _existing_successor(queue, review_req, exc.existing_task_id, coordinator_notify_fn)
         return review_id
     except PausedError:
         # #314 §4 P0-2: STOP race — successor enqueue가 원자 거부됨. 부모(impl) outbox를 reopen해
@@ -3332,21 +3463,18 @@ def auto_enqueue_test(
         _test_repo = repo or lineage_field("repo") or (
             get_repo(cwd=repo_cwd) if repo_cwd else "") or ""
         _test_base_branch = lineage_field("base_branch")
-        if "conflict_rebase_admission_id" in review_ctx:
-            # A resolution is only a candidate until an independent reviewer
-            # approves the very commit submitted for this admission.
+        pinned = (review_ctx.get("reviewed_sha") or review_ctx.get("expected_head_sha")
+                  or review_ctx.get("head_sha"))
+        if ("conflict_rebase_admission_id" in review_ctx
+                or queue.conflict_rebase_for_head(review_task.project, review_ctx.get("pr_number"), pinned)):
             from agent_crew.github import independent_review_for_head
-            parent_id = review_ctx["prev_task_id"]
-            admission = queue.conflict_rebase_admission(
-                parent_id, review_ctx["conflict_rebase_admission_id"])
-            submitted = json.loads((queue.outbox_get(parent_id) or {}).get("result_json") or "{}")
             head, _, _, reason = independent_review_for_head(
                 queue, review_ctx["pr_number"], _test_repo, review_task_id)
-            if (not head or not admission or admission["repo"] != _test_repo
-                    or admission["pr_number"] != review_ctx["pr_number"]
-                    or submitted.get("status") != "completed" or submitted.get("commit") != head):
+            if (not head or review_ctx.get("repo") != _test_repo
+                    or not resolution_review_matches(queue, review_task, head)):
                 _record_successor_refused(queue, review_task_id, "conflict_resolution_unverified",
-                                          reason, coordinator_notify_fn)
+                                          reason if not head else "review scope or admission mismatch",
+                                          coordinator_notify_fn)
                 return None
         implementer_agent = review_ctx.get("implementer_agent")
         reviewer_agent = (
@@ -3363,7 +3491,7 @@ def auto_enqueue_test(
             return None
         test_id = f"test-{review_task_id}"
         existing_test = queue.get_task(test_id)
-        if existing_test:
+        if existing_test and "conflict_rebase_admission_id" not in review_ctx:
             return test_id
         tester_agent = tester_agent or baseline_agent_for_role("tester")
         test_context: dict = {"prev_task_id": review_task_id}
@@ -3422,6 +3550,8 @@ def auto_enqueue_test(
             context=test_context,
             project=_successor_project(queue, review_task, server_project),
         )
+        if existing_test:
+            return _existing_successor(queue, test_req, test_id, coordinator_notify_fn)
         try:
             _enqueue_with_inherited_risk(
                 queue, test_req, tasks_by_id, review_task,
@@ -3429,9 +3559,9 @@ def auto_enqueue_test(
                 successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE,
                 coordinator_notify_fn=coordinator_notify_fn)
         except TaskAlreadyExistsError:
-            logger.info(f"auto_enqueue_test: {test_id} 이미 존재 — 멱등 skip")
+            return _existing_successor(queue, test_req, test_id, coordinator_notify_fn)
         except DuplicateReviewError as exc:
-            return exc.existing_task_id
+            return _existing_successor(queue, test_req, exc.existing_task_id, coordinator_notify_fn)
         return test_id
     except PausedError:
         # #314 §4 P0-2: STOP race — 부모(review) outbox reopen + 전파.

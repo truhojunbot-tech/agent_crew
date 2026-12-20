@@ -3455,6 +3455,7 @@ class TaskQueue:
             task_context=context, task_id=task.task_id,
             verified_owner=verified_owner, parsed=parsed, record=False,
             conflict_rebase_base=conflict_rebase_base,
+            checkout_repo=self._project_repos[0] if len(self._project_repos) == 1 else None,
             comment_records=comment_records, verify_execute_start=_cea_store.consumed_by_execute_start,
             current_pr_head=current_pr_head)
         # Declared supersession needs the same RCA record and inherits that
@@ -4458,22 +4459,31 @@ class TaskQueue:
                 description=row["description"], branch=row["branch"],
                 project=row["project"], context=context, pr_number=row["pr_number"],
             )
+            resolution = "conflict_rebase_admission_id" in old_context
+            moved = resolution and (not old_context.get("reviewed_sha")
+                                    or old_context["reviewed_sha"] != context.get("reviewed_sha"))
             existing = self._duplicate_review_in_txn(conn, request, context, dispatch=True)
-            if existing and context.get("allow_duplicate_review") is not True:
-                if row["task_type"] == "review":
+            if moved or (existing and (resolution or context.get("allow_duplicate_review") is not True)):
+                if row["task_type"] == "review" and not resolution:
                     self._adopt_blocked_review_lineage_in_txn(
                         conn, existing, request, context)
                 summary = f"DUPLICATE_REVIEW: existing task {existing} reviews this head"
-                context["duplicate_review_survivor"] = existing
+                if resolution:
+                    reason = "conflict_resolution_head_changed" if moved else "conflict_resolution_duplicate"
+                    summary = f"{reason}: independent review and full test required"
+                    context = dict(old_context, cascade_outcome=f"successor_refused: {reason}")
+                else:
+                    context["duplicate_review_survivor"] = existing
                 conn.execute(
                     "UPDATE tasks SET status='blocked', summary=?, context=? "
                     "WHERE task_id=?",
                     (summary, json.dumps(context), task_id),
                 )
+                event = reason if resolution else "duplicate_review_refused"
                 self._append_exec_event_on(
-                    conn, task_id, "duplicate_review_refused", time.time(),
-                    existing_task_id=existing, code=DuplicateReviewError.code)
-                self._record_end_on(conn, task_id, time.time(), "duplicate_review_refused",
+                    conn, task_id, event, time.time(), existing_task_id=existing,
+                    code=reason if resolution else DuplicateReviewError.code)
+                self._record_end_on(conn, task_id, time.time(), event,
                                     posted=False, existing_task_id=existing)
                 conn.commit()
                 self.settle_unused_task_receipt(task_id, note=summary)
@@ -4501,6 +4511,10 @@ class TaskQueue:
         the admission receipt on the survivor; only the branch and lineage
         metadata used by the existing result cascade are amended here.
         """
+        # A standing review never acquired the resolution instructions.
+        # Do not retrofit an admission onto its pending or posted verdict.
+        if "conflict_rebase_admission_id" in blocked_ctx:
+            return
         parent = blocked_ctx.get("prev_task_id")
         if not isinstance(parent, str) or not parent:
             return
@@ -4515,6 +4529,8 @@ class TaskQueue:
         except (TypeError, ValueError):
             return
         if not isinstance(context, dict):
+            return
+        if "conflict_rebase_admission_id" in context:
             return
         adopted_from = context.get("duplicate_review_lineage_from")
         if adopted_from and adopted_from != blocked.task_id:
@@ -6948,6 +6964,7 @@ class TaskQueue:
                       dispatcher_failed: bool = False,
                       allow_review_replay: bool = False,
                       cascade_owner: str | None = None,
+                      verified_rebase: dict | None = None,
                       validate_review: bool = False,
                       adopted_fallback_task_id: Optional[str] = None,
                       merge_owner: str = "",
@@ -6970,6 +6987,9 @@ class TaskQueue:
 
         ``cascade_owner`` leases the live cascade until the caller marks it
         applied. Under STOP the row remains pending without a lease.
+
+        ``verified_rebase`` is the transport's verification of an admitted
+        conflict resolution. Absence leaves the cascade pending for replay.
 
         ``expected_status`` is an in-transaction compare-and-set guard; a
         caller can refuse to overwrite a concurrently terminal result.
@@ -7283,6 +7303,20 @@ class TaskQueue:
             _state = self._runtime_state_in_txn(conn)
             _stop = self._read_stop_row(conn)
             _suppressed = _state != "ACTIVE"
+            if (task_type == "implement" and result.status == "completed"
+                    and "conflict_rebase_admission_id" in task_context):
+                # STOP can end between the transport's artifact check and
+                # this transaction. Only a verified candidate can go live.
+                if prior_status != "completed":
+                    conn.execute("DELETE FROM cascade_outbox WHERE parent_task_id=? "
+                                 "AND json_extract(result_json, '$.status')!='completed'", (task_id,))
+                if not (verified_rebase and verified_rebase.get("kind") == "rebase"
+                        and verified_rebase.get("commit") == result.commit
+                        and verified_rebase.get("conflict_rebase_admission_id")
+                        == task_context["conflict_rebase_admission_id"]):
+                    _suppressed = True
+                elif prior_status != "completed":
+                    self.patch_context_in_txn(conn, task_id, {"result_artifact": verified_rebase})
             self._last_cascade_suppressed = _suppressed
             self._last_stop_epoch = int(_stop["epoch"])
             # #1277: a live test cascade owns a recoverable lease from
@@ -8037,6 +8071,18 @@ class TaskQueue:
             raise
         finally:
             conn.close()
+
+    def outbox_record_rebase_verification(self, parent: str, owner: str, proof: dict) -> bool:
+        """Do not launch review if another executor reclaimed this slow Git check."""
+        with contextlib.closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not conn.execute(
+                "SELECT 1 FROM cascade_outbox WHERE parent_task_id=? AND lease_owner=? "
+                "AND state='replaying' AND lease_expires_at>?", (parent, owner, time.time()),
+            ).fetchone():
+                return False
+            self.patch_context_in_txn(conn, parent, {"result_artifact": proof})
+            return True
 
     def outbox_mark_applied(self, parent_task_id: str, owner: str) -> bool:
         """cascade 성공 후 replaying→applied CAS. 자기 lease일 때만 적용(회수된 lease는 무효).
@@ -9139,6 +9185,21 @@ class TaskQueue:
             retry_on_sqlite_lock(_write_once)
         except Exception:
             logger.exception("exec-state: heartbeat record failed task_id=%s", task_id)
+
+    def conflict_rebase_for_head(self, project: str, pr: int, head: str) -> bool:
+        """A standing review of this push owes the same checks, even across roots."""
+        if not pr or not head:
+            return False
+        with contextlib.closing(self._connect()) as conn:
+            return conn.execute(
+                "SELECT 1 FROM tasks t JOIN cascade_outbox o ON o.parent_task_id=t.task_id "
+                "WHERE t.project=? AND t.pr_number=? AND t.task_type='implement' "
+                "AND json_valid(t.context) "
+                "AND json_extract(t.context,'$.conflict_rebase_admission_id') IS NOT NULL "
+                "AND json_extract(o.result_json,'$.status')='completed' "
+                "AND json_extract(o.result_json,'$.commit')=? COLLATE NOCASE LIMIT 1",
+                (project, pr, head),
+            ).fetchone() is not None
 
     def conflict_rebase_admission(self, task_id: str, event_id: int) -> Optional[dict]:
         """Only the exact task admitted in the enqueue transaction owns this resolution."""
