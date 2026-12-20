@@ -43,8 +43,8 @@ from agent_crew.pipeline import (
     auto_enqueue_test,
     fix_task_id,
     auto_fallback_failed_task,    hold_mismatched_pr_result,
-    artifact_gate_applies, declared_artifact_kind, dispatch_base_absent_hold, no_artifact_result,
-    verify_implement_artifact, verify_task_artifact, review_publication_decision,
+    artifact_gate_applies, dispatch_base_absent_hold, no_artifact_result,
+    verify_implement_artifact, check_task_artifact, verified_artifact, review_publication_decision,
     requeue_review_at_head, _successor_project,
 )
 from agent_crew.protocol import (
@@ -390,16 +390,19 @@ def build_mcp_server(
             # checkout. Unlike HTTP it has no in-process worktree map; its cwd
             # is therefore the equivalent authoritative checkout. An explicit
             # context path remains available to embedding callers (#353).
-            _ok, _detail = verify_task_artifact(
+            _ok, _detail = check_task_artifact(
                 _task, result,
                 repo_cwd=str((_task_ctx or {}).get("artifact_repo_path") or os.getcwd()),
-                commit_verifier=verify_implement_artifact)
-            if not _ok:
+                commit_verifier=verify_implement_artifact, queue=queue)
+            if _ok is None:
+                # #1328: unverified, not refuted — pending until replay verifies.
+                logger.warning("MCP submit_result: resolution verification pending for %s: %s",
+                               task_id, _detail)
+            elif not _ok:
                 _artifact_held = _detail
                 result = no_artifact_result(result, _detail)
             else:
-                _artifact_verified = {"kind": declared_artifact_kind(_task) if declared_artifact_kind(_task) is not None else "commit",
-                                      "detail": _detail}
+                _artifact_verified = verified_artifact(_task, result, _detail)
         # Popped before the row is written — a spent credential does not belong
         # in `result_json` (see `TaskResult.executor_binding`).
         _nonce, _presenter = result.take_executor_binding()
@@ -407,6 +410,7 @@ def build_mcp_server(
             task_type = retry_on_sqlite_lock(
                 queue.submit_result, task_id, result, nonce=_nonce,
                 presenter=_presenter,
+                verified_rebase=_artifact_verified,
                 validate_review=True,
                 # #1050: the worker-facing entry point.
                 worker_entry=True)
@@ -443,7 +447,8 @@ def build_mcp_server(
             key: value for key, value in (
                 (RESULT_BRANCH_CONTEXT_KEY, result.branch),
                 (RESULT_COMMIT_CONTEXT_KEY, result.commit),
-                ("result_artifact", _artifact_verified),
+                ("result_artifact", None if "conflict_rebase_admission_id" in (_task_ctx or {})
+                 else _artifact_verified),
             ) if value
         }
         if _result_ref:
@@ -464,6 +469,13 @@ def build_mcp_server(
         if _artifact_held is not None:
             return {"acknowledged": True, "task_id": task_id, "task_type": task_type,
                     "held": "no_artifact", "reason": "no_artifact", "detail": _artifact_held}
+
+        if (task_type == "implement" and result.status == "completed"
+                and "conflict_rebase_admission_id" in (_task_ctx or {})):
+            outbox = retry_on_sqlite_lock(queue.outbox_get, task_id)
+            if not outbox or outbox["state"] != "applied":
+                return {"acknowledged": True, "task_id": task_id, "task_type": task_type,
+                        "suppressed_by_pause": True, "cascade_suppressed": True}
 
         # Stage cascade — same hooks as the HTTP path so the pipeline does
         # not stall after the first stage when an agent uses MCP-only

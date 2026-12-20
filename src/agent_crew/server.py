@@ -74,7 +74,8 @@ from agent_crew.pipeline import (
     artifact_gate_applies,
     declared_artifact_kind,
     no_artifact_result, dispatch_base_absent_hold,
-    verify_task_artifact,
+    verify_task_artifact, check_task_artifact, check_rebase_artifact, verified_artifact,
+    SuccessorDeferred,
     resume_tier3_gate as _resume_tier3_gate,
     review_publication_decision,
     _ancestor_tasks_by_id,
@@ -3928,7 +3929,7 @@ def create_app(
     from fastapi.responses import JSONResponse as _JSONResponse
     from agent_crew.queue import PausedError as _PausedError
 
-    from agent_crew.lineage_human_gate import LineageHumanGateError
+    from agent_crew.lineage_human_gate import LineageHumanGateError, reviewed_base_sha
 
     @app.exception_handler(LineageHumanGateError)
     async def lineage_human_gate_handler(request, exc):
@@ -8023,13 +8024,14 @@ def create_app(
         impl_task_id: str,
         pr_number: Optional[int] = None,
         result=None,
-    ) -> None:
+    ):
         """HTTP-side wrapper: run the transport-agnostic cascade then push.
 
         The body of the cascade lives in ``agent_crew.pipeline`` so the MCP
         ``submit_result`` path can fire the same hook (#123). This wrapper
         only adds the tmux push side-effect, which the MCP path skips —
-        agents on the MCP loop pull tasks themselves.
+        agents on the MCP loop pull tasks themselves. Returns the pipeline's
+        outcome unchanged, so replay can tell a deferral from a refusal.
         """
         review_id = _pipeline_auto_enqueue_review(
             q(),
@@ -8055,6 +8057,7 @@ def create_app(
               and isinstance(parent.context, dict)
               and parent.context.get("review_retry_task_id")):
             _try_push_next("implementer")
+        return review_id
 
     def _auto_enqueue_test(review_task_id: str, repo: str = "") -> None:
         """HTTP-side wrapper: run the transport-agnostic cascade then push.
@@ -8198,9 +8201,6 @@ def create_app(
         while current is not None and current.task_id not in seen and len(seen) < 64:
             seen.add(current.task_id)
             context = current.context if isinstance(current.context, dict) else {}
-            if context.get("auto_rebase_of"):
-                logger.info("auto rebase: lineage of %s already has a rebase round", test_task_id)
-                return None
             lineage.append((current, context))
             previous = context.get("prev_task_id")
             current = q().get_task(previous, compact=True) if isinstance(previous, str) and previous else None
@@ -8263,11 +8263,33 @@ def create_app(
         if not re.fullmatch(r"[0-9a-f]{40}", floor):
             floor = ""
 
+        # #1328: prove strict forward movement outside the admission lock.
+        # The script tester fetched the conflicting base into this checkout.
+        # The gate rechecks the stored review and test against both SHAs.
+        review = lineage[1][0] if len(lineage) > 1 else None
+        approved = (review is not None and review.task_type == "review"
+                    and review.status == "completed" and review.verdict == "approve")
+        if not approved and inherited("auto_rebase_of"):
+            return None  # Keep #854's stop for unreviewed repeats.
+        previous_base = reviewed_base_sha(lineage[1][1]) if approved else None
+        advanced_from = ""
+        if previous_base and floor and previous_base != floor:
+            try:
+                checkout = _any_worktree_path()
+                if checkout and _is_ancestor(checkout, previous_base, floor):
+                    advanced_from = previous_base
+            except (OSError, subprocess.SubprocessError):
+                logger.warning("auto rebase: cannot prove base advance for %s", test_task_id)
+
         rebase_id = f"rebase-pr{pr_number}-{source}"
         existing = q().get_task(rebase_id)
         if existing is not None:
             old = existing.context if isinstance(existing.context, dict) else {}
-            return rebase_id if old.get("auto_rebase_of") == test_task_id else None
+            if old.get("auto_rebase_of") == test_task_id:
+                return rebase_id
+            # Another test of the same head still owes the typed floor check.
+            if advanced_from and old.get("rebase_onto_sha") != floor:
+                rebase_id += f"-{floor}"
 
         context = {"prev_task_id": test_task_id, "auto_rebase_of": test_task_id,
                    "artifact_kind": "rebase",
@@ -8286,7 +8308,7 @@ def create_app(
         description = (
             f"Rebase PR #{pr_number} on branch {branch!r} onto origin/{base} "
             f"after script test {test_task_id} could not squash head {source}. "
-            "Resolve conflicts preserving both sides' intent, re-run targeted tests, "
+            "Resolve only the conflicts. Keep approved behaviour unchanged, re-run targeted tests, "
             "and force-push the same branch. Do not open a new PR."
         )
         try:
@@ -8294,6 +8316,7 @@ def create_app(
                 task_id=rebase_id, task_type="implement", description=description,
                 branch=branch, context=context, project=parent.project),
                 ingress="cascade.fix",
+                _conflict_rebase_base=advanced_from,
                 _successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE)
         except TaskAlreadyExistsError:
             existing = q().get_task(rebase_id)
@@ -8307,6 +8330,9 @@ def create_app(
             raise
         except LineageHumanGateError as exc:
             reason = exc.reason
+            if (reason == "conflict_rebase_floor_exhausted" and exc.admitted_task_id == rebase_id
+                    and q().get_task_context(rebase_id).get("auto_rebase_of") == test_task_id):
+                return rebase_id  # Concurrent replay of this same test.
             terminal = f"successor_refused: {reason}"
             logger.warning("auto rebase: enqueue refused for %s: %s", test_task_id, exc)
             # The outcome and the scoped notice must survive together. Let a
@@ -9312,6 +9338,9 @@ def create_app(
             # cannot declare or spoof its own.
             raise HTTPException(status_code=422,
                                 detail="reserved_context_key:admission_head_sha")
+        if "conflict_rebase_admission_id" in ctx:
+            raise HTTPException(status_code=422,
+                                detail="reserved_context_key:conflict_rebase_admission_id")
         if "model_escalation" in ctx:
             # #1216: a per-task model is valid only as an RCA's corrective
             # strategy. Refused here for every task type; the lineage gate
@@ -9921,8 +9950,8 @@ def create_app(
         # tasks keep #353's commit rule exactly (artifact_gate_applies).
         if (not _runtime_paused and not _REPLAYING.get()
                 and artifact_gate_applies(_task, result)):
-            _ok, _detail = verify_task_artifact(
-                _task, result, repo_cwd=_any_worktree_path(),
+            _ok, _detail = check_task_artifact(
+                _task, result, repo_cwd=_any_worktree_path(), queue=q(),
                 commit_verifier=verify_implement_artifact)
             if (not _ok and _detail.startswith(MISSING_IMPLEMENT_REF_DETAIL)
                     and _task is not None and _task.task_type == "implement"
@@ -9961,12 +9990,17 @@ def create_app(
                 except Exception:
                     logger.exception("POST /tasks/%s/result: worktree artifact probe failed",
                                      task_id)
-            if not _ok:
+            if _ok is None:
+                # #1328: an admitted resolution whose evidence is unavailable
+                # stays completed and unverified; submit_result leaves its
+                # cascade pending until replay verifies the push.
+                logger.warning("POST /tasks/%s/result: resolution verification pending: %s",
+                               task_id, _detail)
+            elif not _ok:
                 _artifact_held = _detail
                 result = no_artifact_result(result, _detail)
             else:
-                _artifact_verified = {"kind": declared_artifact_kind(_task) if declared_artifact_kind(_task) is not None else "commit",
-                                      "detail": _detail}
+                _artifact_verified = verified_artifact(_task, result, _detail)
                 if _inferred_artifact is not None:
                     _artifact_verified.update(_inferred_artifact)
         # #268: does this result even claim to be about the PR we dispatched
@@ -10024,6 +10058,7 @@ def create_app(
             task_type = retry_on_sqlite_lock(
                 q().submit_result, task_id, result, nonce=_nonce,
                 presenter=_presenter,
+                verified_rebase=_artifact_verified,
                 worker_entry=_worker_entry, merge_owner=merge_owner,
                 before_commit=(before_commit if result.status == "completed"
                                and not _pr_mismatch and _artifact_held is None else None),
@@ -10066,7 +10101,8 @@ def create_app(
                 key: value for key, value in (
                     (RESULT_BRANCH_CONTEXT_KEY, result.branch),
                     (RESULT_COMMIT_CONTEXT_KEY, result.commit),
-                    ("result_artifact", _artifact_verified),
+                    ("result_artifact", None if "conflict_rebase_admission_id" in _artifact_context
+                     else _artifact_verified),
                 ) if value
             }
             if _result_ref:
@@ -10220,6 +10256,9 @@ def create_app(
         except Exception:
             _ob = None
         _suppressed = (_ob is None) or (_ob.get("state") == "pending")
+        if (task_type == "implement" and result.status == "completed"
+                and "conflict_rebase_admission_id" in _artifact_context):
+            _suppressed = _suppressed or _ob.get("state") != "applied"
         if _suppressed:
             _pepoch = (_ob or {}).get("stop_epoch")
             logger.warning(f"POST /tasks/{task_id}/result: [PAUSE-SUPPRESSED] cascade 억제됨 "
@@ -10629,6 +10668,48 @@ def create_app(
             try:
                 rd = json.loads(claim.get("result_json") or "{}")
                 stored_result = TaskResult(**rd)
+                if (task.task_type == "implement" and stored_result.status == "completed"
+                        and declared_artifact_kind(task) == "rebase"):
+                    # A result received during STOP skipped the artifact gate.
+                    # Recheck the actual push before replaying only the review
+                    # transition, without consuming a second execution receipt.
+                    ok, detail = check_rebase_artifact(
+                        task, stored_result, repo_cwd=_any_worktree_path(), queue=mq)
+                    if ok is None:
+                        mq.outbox_finish_claim(parent, owner, state="pending")
+                        logger.warning("rebase replay pending parent=%s reason=%s", parent, detail)
+                        continue
+                    if (not ok or task.status != "completed" or stored_result.task_id != parent
+                            or hold_mismatched_pr_result(parent, stored_result, ctx)[1]):
+                        mq.record_exec_event(parent, "rebase_replay_refused", detail=detail)
+                        mq.outbox_finish_claim(parent, owner, state="expired")
+                        continue
+                    if not mq.outbox_record_rebase_verification(
+                            parent, owner, verified_artifact(task, stored_result, detail)):
+                        mq.outbox_finish_claim(parent, owner, state="pending")
+                        continue
+                    review_id = _auto_enqueue_review(parent, pr_number=stored_result.pr_number,
+                                                     result=stored_result)
+                    if isinstance(review_id, SuccessorDeferred):
+                        # #1328: a transient lookup after verification. The
+                        # pipeline reopened the row; the age bound still applies.
+                        mq.outbox_finish_claim(parent, owner, state="pending")
+                        logger.warning("rebase replay pending parent=%s reason=%s",
+                                       parent, review_id.reason)
+                        continue
+                    if "conflict_rebase_admission_id" in ctx and not (
+                            isinstance(review_id, str) and review_id
+                            and (successor := mq.get_task(review_id, compact=True)) is not None
+                            and successor.context.get("prev_task_id") == parent
+                            and successor.context.get("reviewed_sha") == stored_result.commit):
+                        # Refused or held: recorded on the parent, never applied.
+                        mq.record_exec_event(parent, "rebase_replay_refused",
+                                             detail=f"no durable matching review ({review_id})")
+                        mq.outbox_finish_claim(parent, owner, state="expired")
+                        continue
+                    if mq.outbox_mark_applied(parent, owner):
+                        done.append(parent)
+                    continue
                 if _is_conflict_rebase_result(task.task_type, stored_result):
                     # The accepted result has consumed its CEA receipt. Resume
                     # only the cascade, using the original head and live gate.
@@ -10647,8 +10728,9 @@ def create_app(
                 if isinstance(response, dict) and response.get("suppressed_by_pause"):
                     mq.outbox_finish_claim(parent, owner, state="pending")
                     continue
-                mq.outbox_mark_applied(parent, owner)
-                done.append(parent)
+                # A deferred successor (#1328) reopened the row: not applied.
+                if mq.outbox_mark_applied(parent, owner):
+                    done.append(parent)
             except Exception:
                 logger.exception(f"replay-suppressed: {parent} 실패(lease 만료 후 reclaim)")
                 mq.outbox_finish_claim(parent, owner, state="pending")

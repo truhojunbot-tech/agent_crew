@@ -1015,6 +1015,10 @@ def head_checks_state(repo: str, sha: str) -> tuple[str, str]:
         return "error", type(exc).__name__
 
 
+# A lookup miss, not a refusal: callers may retry it (#1328).
+PR_HEAD_UNAVAILABLE = "PR head unavailable"
+
+
 def independent_review_for_head(queue, pr_number: int, repo: str,
                                 review_task_id: str = "") -> tuple[str, str, str, str]:
     """Return (head SHA, reviewer agent, review task id, reason) for the latest independent approval.
@@ -1024,7 +1028,7 @@ def independent_review_for_head(queue, pr_number: int, repo: str,
     """
     head = pr_head_sha(pr_number, repo=repo)
     if not head:
-        return "", "", "", "PR head unavailable"
+        return "", "", "", PR_HEAD_UNAVAILABLE
     latest = queue.latest_completed_review_for_pr(pr_number)
     if not latest:
         return "", "", "", "no completed review for PR"

@@ -554,7 +554,10 @@ stored as `failed` with `reason: no_artifact`.
 - `commit` (also the rule when nothing is declared): a new commit on top of the dispatch base, pushed.
 - `rebase`: push the rebased branch; its commit must descend from `origin/<context.rebase_onto>`
   and carry the same change you were dispatched with (patch-equivalent commits, or one squash
-  of them). If the rebase needed conflict resolution, report `needs_human` instead.
+  of them). If the rebase needed conflict resolution, report `needs_human` unless the server
+  assigned `context.conflict_rebase_admission_id`. For that task only, submit the pushed
+  resolution for independent review. Keep approved behaviour unchanged and describe each
+  resolved hunk. Report `needs_human` if preserving the approved behaviour is uncertain.
 - `report`: do not commit. Send `"artifact": {"body": "<report>", "sha256": "<sha256 of body>"}`.
   If the report is committed, send `"path"` plus `commit` instead of `"body"`.
 - `review`: `verdict` plus the reviewed `pr_number`; `approve` requires `findings: []`, while `request_changes` needs only changes required to approve.

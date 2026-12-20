@@ -120,6 +120,12 @@ def test_pass_for_head(queue, review_task_id: str, pr_number: int,
     if (review_ctx.get("pr_number") != pr_number
             or (review_ctx.get("reviewed_sha") or review_ctx.get("expected_head_sha")) != head_sha):
         return False
+    resolution = ("conflict_rebase_admission_id" in review_ctx
+                  or queue.conflict_rebase_for_head(review.project, pr_number, head_sha))
+    if resolution:
+        from agent_crew.pipeline import resolution_review_matches
+        if not resolution_review_matches(queue, review, head_sha):
+            return False
     for task in queue.list_test_tasks_for_pr(pr_number, review_task_id, head_sha):
         if task.task_type != "test":
             continue
@@ -134,6 +140,10 @@ def test_pass_for_head(queue, review_task_id: str, pr_number: int,
                 and isinstance(record, dict)
                 and record.get("outcome") == "PASSED"
                 and record.get("head_sha") == head_sha):
+            if resolution and (ctx.get("conflict_rebase_admission_id")
+                               != review_ctx["conflict_rebase_admission_id"]
+                               or record.get("effective_test_scope") != "full_suite"):
+                continue
             reason = "" if rollback else validate_receipt(record, expected)
             if refusal is not None:
                 refusal["reason"] = reason

@@ -2543,10 +2543,123 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
     return context
 
 
+def reviewed_base_sha(context: dict) -> str | None:
+    """The base pinned at review time, with no disagreement between pins."""
+    pins = {_norm_sha(context[key]) for key in (
+        "chatgpt_base_sha", "chatgpt_request_pending_base", "base_sha",
+    ) if key in context}
+    return pins.pop() if len(pins) == 1 else None
+
+
+def _conflict_rebase_admission(conn, rows, parsed, context, task_id, project, pr, current_pr_head,
+                               advanced_from, checkout_repo):
+    """#1328: bind the server's ancestry check to the durable conflict and approval.
+
+    None leaves the ordinary cap in force. The floor is shared across roots
+    and heads, including when there is no exhausted fix budget yet.
+    """
+    repo = context.get("repo")
+    test_id = context.get("auto_rebase_of")
+    source = _norm_sha(context.get("rebase_source_sha"))
+    floor = _norm_sha(context.get("rebase_onto_sha"))
+    target = context.get("rebase_onto")
+    if (context.get("artifact_kind") != "rebase" or not test_id
+            or test_id != context.get("prev_task_id") or not source or not floor or not target
+            or not pr or successor_pr_identity(pr, context) != (repo, pr)):
+        return None
+    spent = conn.execute(
+        "SELECT json_extract(fields, '$.admitted_task_id') FROM task_exec_events "
+        "WHERE event='lineage_conflict_rebase_admitted' "
+        "AND json_extract(fields, '$.repo') = ? COLLATE NOCASE "
+        "AND json_extract(fields, '$.pr_number')=? AND json_extract(fields, '$.base_sha')=? "
+        "LIMIT 1", (repo, pr, floor),
+    ).fetchone()
+    if spent:
+        raise LineageHumanGateError(test_id, "conflict_rebase_floor_exhausted", spent[0])
+
+    by_id = {row["task_id"]: (row, ctx) for row, ctx in rows}
+    test, test_ctx = by_id.get(test_id, ({}, {}))
+    review_id = test_ctx.get("prev_task_id")
+    if not isinstance(review_id, str):
+        return None
+    review, review_ctx = by_id.get(review_id, ({}, {}))
+    if (not advanced_from or advanced_from == floor or source == floor
+            or reviewed_base_sha(review_ctx) != advanced_from or current_pr_head != source
+            or test.get("task_type") != "test" or test["status"] != "failed"
+            or review.get("task_type") != "review" or review["status"] != "completed"
+            or review["verdict"] != "approve"
+            or successor_pr_identity(test["pr_number"], test_ctx) != (repo, pr)
+            or successor_pr_identity(review["pr_number"], review_ctx) != (repo, pr)
+            or _checked_review_sha(review_ctx, expected_pr=pr) != source
+            or _checked_test_sha(test_ctx) != (source, False)):
+        return None
+    approved_at = _terminal_result_at(review, require_posted=True)
+    failed_at = _terminal_result_at(test, require_posted=True)
+    if not approved_at or not failed_at or approved_at >= failed_at:
+        return None
+    # Evidence is PR-wide even when an independent review/test has no edge
+    # to this root. Keep the connected component for cap accounting below.
+    for row, ctx, *_ in parsed:
+        if row["task_id"] in (test_id, review_id) or row["task_type"] not in ("review", "test"):
+            continue
+        # Connected evidence predates explicit repo pins. Across roots,
+        # exclude only a provably different PR. A missing checkout identity
+        # or conflicting PR pins must not hide a competing verdict.
+        if row["task_id"] not in by_id:
+            numbers = {normalize_pr_number(v) for v in (row["pr_number"], ctx.get("pr_number"))}
+            if pr not in numbers:
+                continue
+            evidence = ctx if ctx.get("repo") else dict(ctx, repo=checkout_repo)
+            identity = successor_pr_identity(row["pr_number"], evidence)
+            if identity and identity[0].casefold() != repo.casefold():
+                continue
+        posted = _terminal_result_at(row)
+        if row["task_type"] == "review":
+            if not posted or posted >= approved_at:
+                return None
+        elif row["status"] == "failed":
+            pinned, ambiguous = _checked_test_sha(ctx)
+            if (ambiguous or pinned == source or ctx.get("prev_task_id") == review_id
+                    or (not pinned and (not posted or posted >= approved_at))):
+                return None
+
+    # Only the conflicting test needs its error payload. Keep large suite
+    # reports out of the project-wide admission read.
+    result = conn.execute(
+        "SELECT error_info, branch FROM tasks WHERE task_id=? AND findings='[]' AND dispatch_agent='script' "
+        "AND EXISTS (SELECT 1 FROM tasks WHERE task_id=? AND findings='[]')",
+        (test_id, review_id),
+    ).fetchone()
+    info = _parse_context(result[0]) if result else {}
+    script = info.get("script_test")
+    if (info.get("reason") != "script_test_merge_conflict" or info.get("final") is not True
+            or info.get("kind") not in (None, "agent_failed") or not isinstance(script, dict)
+            or script.get("outcome") != "FAILED" or script.get("reason") != "merge_conflict"
+            or type(script.get("unmerged_entries")) is not int or script["unmerged_entries"] <= 0
+            or script.get("new_failures", []) != [] or "head" in script
+            or script.get("task_id", test_id) != test_id
+            or _norm_sha(script.get("head_sha")) != source
+            or _norm_sha(script.get("base_sha")) != floor
+            or script.get("base_branch", target) != target
+            or test_ctx.get("base_branch", target) != target):
+        return None
+    root = _parsed_root(by_id, test_id)
+    if not root:
+        return None
+    return root, {
+        "grant_kind": "conflict_rebase", "project": project, "repo": repo, "pr_number": pr,
+        "root_task_id": root, "review_task_id": review_id, "test_task_id": test_id,
+        "admitted_task_id": task_id, "head_sha": source, "base_sha": floor,
+        "branch": result["branch"], "base_branch": target,
+        "review_base_sha": advanced_from, "acceptance": "approved behaviour unchanged",
+    }
+
+
 def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                              task_context, task_id, verified_owner=False,
                              parsed=None, record=True, comment_records=None,
-                             current_pr_head=None, verify_execute_start=None):
+                             current_pr_head=None, verify_execute_start=None,
+                             conflict_rebase_base=None, checkout_repo=None):
     """Check and record admission under the task writer's BEGIN IMMEDIATE.
 
     #1194: ``parsed`` is :func:`_project_rows` already read for ``project``.
@@ -2555,7 +2668,8 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     so the decision can be taken before the write lock and only its one row
     written under it.
     """
-    if verified_owner and "replaces_task_id" not in (task_context or {}):
+    if (verified_owner and conflict_rebase_base is None
+            and "replaces_task_id" not in (task_context or {})):
         return
     issue = issue_number if type(issue_number) is int and issue_number > 0 else None
     pr = pr_number if type(pr_number) is int and pr_number > 0 else None
@@ -2683,7 +2797,8 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                     for row, ctx in shared_rows)
             and not any(stored_pr(row, ctx) == pr for row, ctx in rows)):
         return deny("conflicting_lineage_pr")
-    if (not fresh_root and not independent_pr and blocker is None and not shared_exhausted
+    if (conflict_rebase_base is None and not fresh_root and not independent_pr
+            and blocker is None and not shared_exhausted
             and "technical_extra_round" not in context):
         return None
     # Shared owner authority remains issue-wide, including fresh roots;
@@ -2720,6 +2835,22 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
             return deny(verdict)
         if row["task_id"] in canary_held:
             return deny("owner_gate:canary_HELD")
+    if conflict_rebase_base is not None and "technical_extra_round" not in context:
+        admission = _conflict_rebase_admission(
+            conn, rows, parsed, context, task_id, project, pr, current_pr_head,
+            conflict_rebase_base, checkout_repo)
+        if admission:
+            if metadata_error:
+                return deny(metadata_error)
+            for ctx in [context] + [ctx for _, ctx in rows]:
+                reason = _technical_refusal(ctx)
+                if reason:
+                    return deny(reason)
+            if not record:
+                return admission
+            return record_lineage_extra_round(conn, admission)
+        if blocker is None and any(ctx.get("auto_rebase_of") for _, ctx in rows):
+            return deny("conflict_rebase_unverified")
     if blocker is None and "technical_extra_round" not in context:
         return None
 
@@ -3153,10 +3284,12 @@ def record_lineage_extra_round(conn, admission, *, verified_snapshot=None):
             refuse("invalid_decision")
         fields = dict(fields, design_policy_hash=verified_snapshot.hash,
                       design_policy_generation=verified_snapshot.generation)
-    conn.execute(
+    event = ("lineage_conflict_rebase_admitted" if fields.get("grant_kind") == "conflict_rebase"
+             else "lineage_extra_round_admitted")
+    return conn.execute(
         "INSERT INTO task_exec_events (task_id, event, at, fields) VALUES (?, ?, ?, ?)",
-        (root, "lineage_extra_round_admitted", time.time(), json.dumps(fields)),
-    )
+        (root, event, time.time(), json.dumps(fields)),
+    ).lastrowid
 
 
 def _technical_refusal(context: dict) -> str | None:

@@ -3403,6 +3403,7 @@ class TaskQueue:
 
     def _implement_admission_reads(self, conn, task: TaskRequest, context: dict, *,
                                    scope: str, verified_owner: bool, previous=None,
+                                   conflict_rebase_base: Optional[str] = None,
                                    work_intent=None, admitted_receipt=None, comment_records=None,
                                    pr_states=None, allow_pr_state_lookup: bool = False,
                                    current_pr_head: str = ""):
@@ -3453,6 +3454,8 @@ class TaskQueue:
             issue_number=context.get("issue", context.get("issue_number")),
             task_context=context, task_id=task.task_id,
             verified_owner=verified_owner, parsed=parsed, record=False,
+            conflict_rebase_base=conflict_rebase_base,
+            checkout_repo=self._project_repos[0] if len(self._project_repos) == 1 else None,
             comment_records=comment_records, verify_execute_start=_cea_store.consumed_by_execute_start,
             current_pr_head=current_pr_head)
         # Declared supersession needs the same RCA record and inherits that
@@ -3470,6 +3473,7 @@ class TaskQueue:
 
     def _admission_precheck(self, conn, task: TaskRequest, context: dict, *,
                             scope: str, verified_owner: bool,
+                            conflict_rebase_base: Optional[str] = None,
                             resolved_review_sha: str,
                             capacity_predecessor: str,
                             work_intent=None, admitted_receipt=None, comment_records=None,
@@ -3513,6 +3517,7 @@ class TaskQueue:
                 snapshot.grant, snapshot.survivor, snapshot.parsed, snapshot.inherit = (
                     self._implement_admission_reads(
                         conn, task, context, scope=scope, verified_owner=verified_owner,
+                        conflict_rebase_base=conflict_rebase_base,
                         previous=previous.parsed if previous is not None else None,
                         work_intent=work_intent, admitted_receipt=admitted_receipt,
                         comment_records=comment_records, pr_states=pr_states,
@@ -3583,6 +3588,7 @@ class TaskQueue:
 
     def enqueue_with_receipt(self, task: TaskRequest, receipt: dict, *,
                              context: Optional[dict] = None,
+                             _conflict_rebase_base: Optional[str] = None,
                              _capacity_predecessor: str = "",
                              _successor_provenance: object | None = None,
                              _work_intent: Optional[dict] = None) -> str:
@@ -3612,8 +3618,14 @@ class TaskQueue:
         :class:`AdmissionRefused` without writing a task row.
         """
         context = dict(self._enqueue_context(task) if context is None else context)
+        # #1328: only the server's conflict cascade can attest a base advance.
+        # Never infer it from a caller's rebase context or a copied retry.
+        if _successor_provenance is not _CEA_SYSTEM_SUCCESSOR_PROVENANCE:
+            _conflict_rebase_base = None
         # #1253: admission_head_sha is strictly server-stamped from the live head.
         context.pop("admission_head_sha", None)
+        if task.task_type == "implement":
+            context.pop("conflict_rebase_admission_id", None)
         from agent_crew.union_tests import validate as validate_constituents
         validate_constituents(self, task, context)
         missing_root_risk = (_is_root_task(
@@ -3716,6 +3728,7 @@ class TaskQueue:
             for attempt in range(_ADMISSION_SNAPSHOT_ATTEMPTS):
                 snapshot = self._admission_precheck(
                     conn, task, context, scope=scope or "", verified_owner=verified_owner,
+                    conflict_rebase_base=_conflict_rebase_base,
                     resolved_review_sha=resolved_review_sha,
                     capacity_predecessor=_capacity_predecessor, previous=snapshot,
                     work_intent=_work_intent, admitted_receipt=receipt,
@@ -3752,6 +3765,7 @@ class TaskQueue:
                 else:
                     grant, survivor, _, inherit = self._implement_admission_reads(
                         conn, task, context, scope=scope or "",
+                        conflict_rebase_base=_conflict_rebase_base,
                         verified_owner=verified_owner,
                         previous=snapshot.parsed if snapshot is not None else None,
                         work_intent=_work_intent, admitted_receipt=receipt,
@@ -3769,8 +3783,10 @@ class TaskQueue:
                     binding = check_design_route(conn, parent_id, context, context.get("agent_override"))
                 if grant is not None:
                     policy = self._design_snapshot(task, context, scope) if design else None
-                    record_lineage_extra_round(conn, grant, verified_snapshot=policy)
+                    event_id = record_lineage_extra_round(conn, grant, verified_snapshot=policy)
                     fields = grant[1]
+                    if fields.get("grant_kind") == "conflict_rebase":
+                        context["conflict_rebase_admission_id"] = event_id
                     if "corrective_design_task_id" in fields:
                         binding = {
                             "grant_kind": fields["grant_kind"], "grant_task_id": task.task_id,
@@ -4443,22 +4459,31 @@ class TaskQueue:
                 description=row["description"], branch=row["branch"],
                 project=row["project"], context=context, pr_number=row["pr_number"],
             )
+            resolution = "conflict_rebase_admission_id" in old_context
+            moved = resolution and (not old_context.get("reviewed_sha")
+                                    or old_context["reviewed_sha"] != context.get("reviewed_sha"))
             existing = self._duplicate_review_in_txn(conn, request, context, dispatch=True)
-            if existing and context.get("allow_duplicate_review") is not True:
-                if row["task_type"] == "review":
+            if moved or (existing and (resolution or context.get("allow_duplicate_review") is not True)):
+                if row["task_type"] == "review" and not resolution:
                     self._adopt_blocked_review_lineage_in_txn(
                         conn, existing, request, context)
                 summary = f"DUPLICATE_REVIEW: existing task {existing} reviews this head"
-                context["duplicate_review_survivor"] = existing
+                if resolution:
+                    reason = "conflict_resolution_head_changed" if moved else "conflict_resolution_duplicate"
+                    summary = f"{reason}: independent review and full test required"
+                    context = dict(old_context, cascade_outcome=f"successor_refused: {reason}")
+                else:
+                    context["duplicate_review_survivor"] = existing
                 conn.execute(
                     "UPDATE tasks SET status='blocked', summary=?, context=? "
                     "WHERE task_id=?",
                     (summary, json.dumps(context), task_id),
                 )
+                event = reason if resolution else "duplicate_review_refused"
                 self._append_exec_event_on(
-                    conn, task_id, "duplicate_review_refused", time.time(),
-                    existing_task_id=existing, code=DuplicateReviewError.code)
-                self._record_end_on(conn, task_id, time.time(), "duplicate_review_refused",
+                    conn, task_id, event, time.time(), existing_task_id=existing,
+                    code=reason if resolution else DuplicateReviewError.code)
+                self._record_end_on(conn, task_id, time.time(), event,
                                     posted=False, existing_task_id=existing)
                 conn.commit()
                 self.settle_unused_task_receipt(task_id, note=summary)
@@ -4486,6 +4511,10 @@ class TaskQueue:
         the admission receipt on the survivor; only the branch and lineage
         metadata used by the existing result cascade are amended here.
         """
+        # A standing review never acquired the resolution instructions.
+        # Do not retrofit an admission onto its pending or posted verdict.
+        if "conflict_rebase_admission_id" in blocked_ctx:
+            return
         parent = blocked_ctx.get("prev_task_id")
         if not isinstance(parent, str) or not parent:
             return
@@ -4500,6 +4529,8 @@ class TaskQueue:
         except (TypeError, ValueError):
             return
         if not isinstance(context, dict):
+            return
+        if "conflict_rebase_admission_id" in context:
             return
         adopted_from = context.get("duplicate_review_lineage_from")
         if adopted_from and adopted_from != blocked.task_id:
@@ -5193,6 +5224,7 @@ class TaskQueue:
 
     def enqueue(self, task: TaskRequest, *, ingress: Optional[str] = None,
                 provenance: Optional["_CeaProvenance"] = None,
+                _conflict_rebase_base: Optional[str] = None,
                 _successor_provenance: object | None = None,
                 _work_intent: Optional[dict] = None) -> str:
         """Admit a task and write its row — the one path every §7 adapter takes.
@@ -5331,6 +5363,7 @@ class TaskQueue:
                 capacity_predecessor = str(context.get("original_task_id") or "")
             admitted_id = self.enqueue_with_receipt(
                 task, auth.receipt, context=context,
+                _conflict_rebase_base=_conflict_rebase_base if ingress == "cascade.fix" else None,
                 _capacity_predecessor=capacity_predecessor,
                 _successor_provenance=_successor_provenance,
                 _work_intent=_work_intent)
@@ -6931,6 +6964,7 @@ class TaskQueue:
                       dispatcher_failed: bool = False,
                       allow_review_replay: bool = False,
                       cascade_owner: str | None = None,
+                      verified_rebase: dict | None = None,
                       validate_review: bool = False,
                       adopted_fallback_task_id: Optional[str] = None,
                       merge_owner: str = "",
@@ -6953,6 +6987,9 @@ class TaskQueue:
 
         ``cascade_owner`` leases the live cascade until the caller marks it
         applied. Under STOP the row remains pending without a lease.
+
+        ``verified_rebase`` is the transport's verification of an admitted
+        conflict resolution. Absence leaves the cascade pending for replay.
 
         ``expected_status`` is an in-transaction compare-and-set guard; a
         caller can refuse to overwrite a concurrently terminal result.
@@ -7266,6 +7303,20 @@ class TaskQueue:
             _state = self._runtime_state_in_txn(conn)
             _stop = self._read_stop_row(conn)
             _suppressed = _state != "ACTIVE"
+            if (task_type == "implement" and result.status == "completed"
+                    and "conflict_rebase_admission_id" in task_context):
+                # STOP can end between the transport's artifact check and
+                # this transaction. Only a verified candidate can go live.
+                if prior_status != "completed":
+                    conn.execute("DELETE FROM cascade_outbox WHERE parent_task_id=? "
+                                 "AND json_extract(result_json, '$.status')!='completed'", (task_id,))
+                if not (verified_rebase and verified_rebase.get("kind") == "rebase"
+                        and verified_rebase.get("commit") == result.commit
+                        and verified_rebase.get("conflict_rebase_admission_id")
+                        == task_context["conflict_rebase_admission_id"]):
+                    _suppressed = True
+                elif prior_status != "completed":
+                    self.patch_context_in_txn(conn, task_id, {"result_artifact": verified_rebase})
             self._last_cascade_suppressed = _suppressed
             self._last_stop_epoch = int(_stop["epoch"])
             # #1277: a live test cascade owns a recoverable lease from
@@ -8020,6 +8071,18 @@ class TaskQueue:
             raise
         finally:
             conn.close()
+
+    def outbox_record_rebase_verification(self, parent: str, owner: str, proof: dict) -> bool:
+        """Do not launch review if another executor reclaimed this slow Git check."""
+        with contextlib.closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not conn.execute(
+                "SELECT 1 FROM cascade_outbox WHERE parent_task_id=? AND lease_owner=? "
+                "AND state='replaying' AND lease_expires_at>?", (parent, owner, time.time()),
+            ).fetchone():
+                return False
+            self.patch_context_in_txn(conn, parent, {"result_artifact": proof})
+            return True
 
     def outbox_mark_applied(self, parent_task_id: str, owner: str) -> bool:
         """cascade 성공 후 replaying→applied CAS. 자기 lease일 때만 적용(회수된 lease는 무효).
@@ -9122,6 +9185,34 @@ class TaskQueue:
             retry_on_sqlite_lock(_write_once)
         except Exception:
             logger.exception("exec-state: heartbeat record failed task_id=%s", task_id)
+
+    def conflict_rebase_for_head(self, project: str, pr: int, head: str) -> bool:
+        """A standing review of this push owes the same checks, even across roots."""
+        if not pr or not head:
+            return False
+        with contextlib.closing(self._connect()) as conn:
+            return conn.execute(
+                "SELECT 1 FROM tasks t JOIN cascade_outbox o ON o.parent_task_id=t.task_id "
+                "WHERE t.project=? AND t.pr_number=? AND t.task_type='implement' "
+                "AND json_valid(t.context) "
+                "AND json_extract(t.context,'$.conflict_rebase_admission_id') IS NOT NULL "
+                "AND json_extract(o.result_json,'$.status')='completed' "
+                "AND json_extract(o.result_json,'$.commit')=? COLLATE NOCASE LIMIT 1",
+                (project, pr, head),
+            ).fetchone() is not None
+
+    def conflict_rebase_admission(self, task_id: str, event_id: int) -> Optional[dict]:
+        """Only the exact task admitted in the enqueue transaction owns this resolution."""
+        if type(event_id) is not int:
+            return None
+        with contextlib.closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT fields FROM task_exec_events WHERE event_id=? "
+                "AND event='lineage_conflict_rebase_admitted' "
+                "AND task_id=json_extract(fields,'$.root_task_id') "
+                "AND json_extract(fields,'$.admitted_task_id')=?", (event_id, task_id),
+            ).fetchone()
+            return json.loads(row["fields"]) if row else None
 
     def get_exec_state(self, task_id: str) -> Optional[dict]:
         """Snapshot columns plus the ordered event history, for GET /tasks/{id}."""

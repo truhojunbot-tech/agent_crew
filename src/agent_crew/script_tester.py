@@ -691,6 +691,19 @@ def pr_base_branch(pr_number: int, repo: str = "") -> str:
     return proc.stdout.strip() if proc.returncode == 0 else ""
 
 
+def squash_conflicts(checkout: str, head_sha: str) -> list[str]:
+    """Squash into a clean checkout. Only exit 1 with unmerged stages is a conflict."""
+    merged = _git(checkout, "merge", "--squash", "--no-commit", head_sha, check=False)
+    if merged.returncode == 0:
+        return []
+    if merged.returncode == 1:
+        index = _git(checkout, "ls-files", "--unmerged", "-z").stdout
+        if index:
+            return [entry.split("\t", 1)[1] for entry in index.split("\0") if entry]
+    detail = merged.stderr.strip() or merged.stdout.strip()
+    raise RuntimeError(f"git merge --squash exited {merged.returncode}: {detail[-300:]}")
+
+
 class Checkout:
     """A detached temporary worktree at ``base``, optionally with ``head`` squashed on."""
 
@@ -700,12 +713,16 @@ class Checkout:
 
     def __enter__(self) -> str:
         self.path = tempfile.mkdtemp(prefix="agent_crew_script_test_")
-        _git(self.repo, "worktree", "add", "--detach", "--force", self.path, self.base_sha)
-        if self.head_sha:
-            merged = _git(self.path, "merge", "--squash", "--no-commit", self.head_sha,
-                          check=False)
-            if merged.returncode != 0:
-                raise MergeConflict(merged.stdout.strip()[-300:] or merged.stderr.strip()[-300:])
+        try:
+            _git(self.repo, "worktree", "add", "--detach", "--force", self.path, self.base_sha)
+            if self.head_sha:
+                entries = squash_conflicts(self.path, self.head_sha)
+                if entries:
+                    raise MergeConflict(entries)
+        except Exception:
+            # __exit__ is not called when __enter__ raises.
+            self.__exit__()
+            raise
         return self.path
 
     def __exit__(self, *exc) -> None:
@@ -716,7 +733,9 @@ class Checkout:
 
 
 class MergeConflict(RuntimeError):
-    pass
+    def __init__(self, entries: list[str]):
+        self.unmerged_entries = len(entries)
+        super().__init__(f"Unmerged paths: {', '.join(sorted(set(entries)))[:300]}")
 
 
 def _cache_path(cache_dir: str, base_sha: str, command: str,
@@ -1197,7 +1216,8 @@ def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional
         return record
 
     except MergeConflict as exc:
-        record.update(outcome=FAILED, reason="merge_conflict", detail=str(exc))
+        record.update(outcome=FAILED, reason="merge_conflict", detail=str(exc),
+                      unmerged_entries=exc.unmerged_entries)
         return record
     if head.exit_code not in (0, 1):
         # Collection, configuration and interrupted runs can print ERROR ids,
@@ -1350,7 +1370,8 @@ def execute_test_task(task, *, repo: str, state: Optional[Mapping], cache_dir: s
         if ctx.get("test_scope") not in (None, ""):
             logger.warning("script test: ingress test_scope ignored (§7.2) task_id=%s requested=%r",
                            task.task_id, ctx.get("test_scope"))
-        force_full = integration_test_task(task, repo, project)
+        force_full = ("conflict_rebase_admission_id" in ctx
+                      or integration_test_task(task, repo, project))
         record = run_script_test(repo, base_sha=base_sha, head_sha=head_sha, state=state,
                                  cache_dir=cache_dir, runner=runner, load_gate=load_gate,
                                  task_id=task.task_id, priority=getattr(task, "priority", 3),
