@@ -46,7 +46,8 @@ from agent_crew.protocol import (
     normalize_pr_number,
 )
 from agent_crew.queue import (TaskQueue, PausedError, TaskAlreadyExistsError,
-                              DuplicateReviewError, MalformedStoredRow, AdmissionRefused,
+                              DuplicateReviewError, StaleTestReviewError,
+                              MalformedStoredRow, AdmissionRefused,
                               _CEA_SYSTEM_SUCCESSOR_PROVENANCE,
                               retry_on_sqlite_lock, risk_declaration)
 from agent_crew.tokenomics_shadow import shadow_recommendation_for_task_id
@@ -3365,6 +3366,9 @@ def auto_enqueue_test(
         _record_successor_refused(queue, review_task_id, "owner_gate:runtime_STOP",
                                   "outbox reopened for resume", coordinator_notify_fn)
         raise
+    except StaleTestReviewError as exc:
+        _record_successor_refused(queue, review_task_id, exc.code, str(exc), coordinator_notify_fn)
+        return None
     except AdmissionRefused as exc:
         _record_successor_refused(queue, review_task_id, f"admission:{exc.gate.reason}",
                                   str(exc), coordinator_notify_fn)

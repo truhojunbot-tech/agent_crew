@@ -1504,6 +1504,18 @@ class TaskAlreadyExistsError(Exception):
         super().__init__(f"task_id {task_id!r} already exists with status={status!r}")
 
 
+class StaleTestReviewError(Exception):
+    """A PR test names a different review from the one required at merge."""
+
+    code = "TEST_PREV_NOT_LATEST_REVIEW"
+
+    def __init__(self, prev_task_id: str, latest_review_task_id: str):
+        self.prev_task_id = prev_task_id
+        self.latest_review_task_id = latest_review_task_id
+        super().__init__(f"{self.code}: prev_task_id={prev_task_id}, "
+                         f"latest completed review is {latest_review_task_id}")
+
+
 class DuplicateReviewError(Exception):
     """A review or test already reserves this target or has judged its head."""
 
@@ -3424,6 +3436,19 @@ class TaskQueue:
             inherit = {**(inherit or {}), "lineage_root_task_id": context["lineage_root_task_id"]}
         return grant, survivor, parsed, inherit
 
+    def _check_test_review(self, conn, task: TaskRequest, context: dict) -> None:
+        """#1350: reject stale bindings before duplicate reservations or overrides."""
+        prev = context.get("prev_task_id")
+        if task.task_type != "test" or not isinstance(prev, str) or not prev:
+            return
+        pr = _normalize_pr_number(context.get("pr_number")) or _normalize_pr_number(task.pr_number)
+        if not pr or not conn.execute(
+                "SELECT 1 FROM tasks WHERE task_id=? AND task_type='review'", (prev,)).fetchone():
+            return
+        latest = self._latest_completed_review_row(conn, pr)
+        if latest and latest["task_id"] != prev:
+            raise StaleTestReviewError(prev, latest["task_id"])
+
     def _admission_precheck(self, conn, task: TaskRequest, context: dict, *,
                             scope: str, verified_owner: bool,
                             resolved_review_sha: str,
@@ -3436,8 +3461,8 @@ class TaskQueue:
         """#1194: decide admission from one consistent state, before the lock.
 
         The checks run in the locked order — STOP, lineage gate, active
-        sibling, duplicate review, then the task_id. A refusal that writes
-        nothing (STOP, a lineage refusal, an existing task_id) is raised from
+        sibling, test review binding, duplicate review, then the task_id.
+        A refusal that writes nothing is raised from
         here and never takes the write lock. A refusal that records evidence
         (sibling, duplicate review) and every admission go on to the locked
         path, which reuses what was read here only if ``PRAGMA data_version``
@@ -3477,6 +3502,7 @@ class TaskQueue:
                 if snapshot.survivor:
                     return snapshot.taken(conn, started)
             if task.task_type in ("review", "test"):
+                self._check_test_review(conn, task, context)
                 snapshot.review_rows = self._duplicate_review_rows(conn, task)
                 duplicate_id = self._duplicate_review_in_txn(
                     conn, task, context, now=time.time(),
@@ -3491,7 +3517,7 @@ class TaskQueue:
             if row is not None:
                 raise TaskAlreadyExistsError(task.task_id, row["status"])
             return snapshot.taken(conn, started)
-        except (PausedError, LineageHumanGateError, TaskAlreadyExistsError):
+        except (PausedError, LineageHumanGateError, StaleTestReviewError, TaskAlreadyExistsError):
             # Only a refusal read from one state is an answer; one decided
             # across a concurrent commit is decided again.
             if snapshot.consistent(conn, started):
@@ -3730,6 +3756,8 @@ class TaskQueue:
                 if resolved_implement_head:
                     # #1253: server-stamped live PR head at admission.
                     context["admission_head_sha"] = resolved_implement_head
+            if not fresh:
+                self._check_test_review(conn, task, context)
             admit_at = time.time()
             reservation_ttl = self.review_reservation_ttl()
             expired_reservations: list = []
@@ -8024,10 +8052,11 @@ class TaskQueue:
                             "WHERE op_key=? AND state=? AND attempt=? AND last_error IS ?",
                             (f"head={head or 'unknown'} {failure['error']}", f"merge:pr:{pr}",
                              receipt["state"], receipt["attempt"], receipt["last_error"]))
+                    kind = failure.get("kind", "merge_bookkeeping_failed")
                     if not merge.get("gate_task_id"):
                         detail = (f"pr_number={pr} head={head or 'unknown'} stage={failure['stage']} "
                                   f"recorded=True replay_owed={retry} reason={failure['error']}")
-                        notice = (target, "merge_bookkeeping_failed", detail)
+                        notice = (target, kind, detail)
                     merge["gate_task_id"] = target
                     if ours or not gate or gate.get("resolved"):
                         original = gate.get("previous_summary") if ours else summary
@@ -8039,7 +8068,7 @@ class TaskQueue:
                         gate_update = {
                             **failure, "pr_number": pr, "head_sha": head, "test_task_id": task_id,
                             "replay_owed": retry, "parked": bool(parked), "previous_summary": original}
-                    self._append_exec_event_on(conn, target, "merge_bookkeeping_failed", time.time(),
+                    self._append_exec_event_on(conn, target, kind, time.time(),
                                                test_task_id=task_id, pr_number=pr, head_sha=head,
                                                replay_owed=retry, **failure)
                 elif ours:
@@ -10420,22 +10449,25 @@ class TaskQueue:
         finally:
             conn.close()
 
-    def latest_completed_review_for_pr(self, pr_number: int) -> Optional[TaskRequest]:
-        """Read only the latest completed review for a PR, tolerating legacy rows.
+    def _latest_completed_review_row(self, conn, pr_number: int):
+        """Use the same completed review ordering at test admission and merge.
 
         The context fallback covers reviews whose PR number was carried only
         in context. Malformed historical context must not break merge checks.
         """
+        return self._task_rows(
+            conn, "WHERE task_type='review' AND status='completed' "
+            "AND (pr_number=? OR CAST(CASE WHEN json_valid(context) "
+            "THEN json_extract(context, '$.pr_number') END AS TEXT)=?) "
+            "ORDER BY COALESCE(NULLIF(status_changed_at, 0), last_activity_at, created_at) "
+            "DESC, rowid DESC LIMIT 1",
+            (pr_number, str(pr_number)),
+        ).fetchone()
+
+    def latest_completed_review_for_pr(self, pr_number: int) -> Optional[TaskRequest]:
         conn = self._connect()
         try:
-            row = self._task_rows(
-                conn, "WHERE task_type='review' AND status='completed' "
-                "AND (pr_number=? OR CAST(CASE WHEN json_valid(context) "
-                "THEN json_extract(context, '$.pr_number') END AS TEXT)=?) "
-                "ORDER BY COALESCE(NULLIF(status_changed_at, 0), last_activity_at, created_at) "
-                "DESC, rowid DESC LIMIT 1",
-                (pr_number, str(pr_number)),
-            ).fetchone()
+            row = self._latest_completed_review_row(conn, pr_number)
             return self._task_from_row(row) if row is not None else None
         finally:
             conn.close()

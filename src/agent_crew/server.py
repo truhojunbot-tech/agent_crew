@@ -96,7 +96,7 @@ from agent_crew.queue import (AdmissionRefused, CompletedReviewRejected, Duplica
                               PausedError, ResultBeforeCommit,
                               LateResultRejected,
                               ParkedResultRejected,
-                              TaskAlreadyExistsError,
+                              StaleTestReviewError, TaskAlreadyExistsError,
                               is_sqlite_locked_error, merge_receipt_stop,
                               retry_on_sqlite_lock,
                               PoolRoute, TaskQueue, WorkIntentTargetConflict, QUEUE_SCHEMA_VERSION,
@@ -3929,6 +3929,13 @@ def create_app(
     from agent_crew.queue import PausedError as _PausedError
 
     from agent_crew.lineage_human_gate import LineageHumanGateError
+
+    @app.exception_handler(StaleTestReviewError)
+    async def stale_test_review_handler(request, exc):
+        return _JSONResponse(status_code=409, content={"detail": {
+            "error": exc.code, "prev_task_id": exc.prev_task_id,
+            "latest_review_task_id": exc.latest_review_task_id,
+        }})
 
     @app.exception_handler(LineageHumanGateError)
     async def lineage_human_gate_handler(request, exc):
@@ -8625,6 +8632,9 @@ def create_app(
                 if _auto_merge_pr_once(pr_number, repo, repo_cwd, review_task_id,
                                        test_task_id, progress):
                     return True  # defer committed the pending transition
+                failure = progress.get("failure")
+                if failure:
+                    implement_id = progress["implement_task_id"]
         except Exception as exc:
             logger.exception("_auto_merge_pr: PR #%s crashed at %s", pr_number, progress["stage"])
             stage = progress["stage"]
@@ -8845,10 +8855,18 @@ def create_app(
         # coordinators also submit test results and own their own merge policy.
         # Require the independent review status on the current PR head for
         # every server-side merge, regardless of caller-controlled context.
+        progress["stage"] = "independent_review_for_head"
         head, reviewer_agent, approved_review_id, reason = independent_review_for_head(
             mq, int(pr_number), _merge_repo, review_task_id)
         if not head:
-            fail(reason)
+            if progress["owner"]:
+                # Settle a PASS refusal with its receipt, gate and one durable
+                # notice in finish_test_merge. Never rebind to a later review.
+                progress["failure"] = {"kind": "merge_review_refused",
+                                       "stage": progress["stage"], "error": reason,
+                                       "review_task_id": review_task_id}
+            if not progress["owner"] or not progress.get("receipt"):
+                fail(reason)  # CI recheck or no head to arm the receipt
             logger.warning("_auto_merge_pr: PR #%s review status refused: %s", pr_number, reason)
             return
         expected, refusal, head_only = None, {}, True
