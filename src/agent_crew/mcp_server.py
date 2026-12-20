@@ -44,7 +44,7 @@ from agent_crew.pipeline import (
     fix_task_id,
     auto_fallback_failed_task,    hold_mismatched_pr_result,
     artifact_gate_applies, dispatch_base_absent_hold, no_artifact_result,
-    verify_implement_artifact, verify_task_artifact, verified_artifact, review_publication_decision,
+    verify_implement_artifact, check_task_artifact, verified_artifact, review_publication_decision,
     requeue_review_at_head, _successor_project,
 )
 from agent_crew.protocol import (
@@ -390,11 +390,15 @@ def build_mcp_server(
             # checkout. Unlike HTTP it has no in-process worktree map; its cwd
             # is therefore the equivalent authoritative checkout. An explicit
             # context path remains available to embedding callers (#353).
-            _ok, _detail = verify_task_artifact(
+            _ok, _detail = check_task_artifact(
                 _task, result,
                 repo_cwd=str((_task_ctx or {}).get("artifact_repo_path") or os.getcwd()),
                 commit_verifier=verify_implement_artifact, queue=queue)
-            if not _ok:
+            if _ok is None:
+                # #1328: unverified, not refuted — pending until replay verifies.
+                logger.warning("MCP submit_result: resolution verification pending for %s: %s",
+                               task_id, _detail)
+            elif not _ok:
                 _artifact_held = _detail
                 result = no_artifact_result(result, _detail)
             else:

@@ -412,6 +412,58 @@ def artifact_gate_applies(task: Optional[TaskRequest], result: TaskResult) -> bo
         or "rebase_onto" in context)
 
 
+class SuccessorDeferred:
+    """A gating lookup was unavailable; the parent's outbox is pending again.
+
+    Falsy and not a task id, so callers that test for a created successor
+    still see none. Only an admitted conflict resolution produces it (#1328):
+    there a transient GitHub miss must neither strand nor apply the cascade.
+    """
+    __slots__ = ("reason",)
+
+    def __init__(self, reason: str):
+        self.reason = reason
+
+    def __bool__(self) -> bool:
+        return False
+
+    def __repr__(self) -> str:
+        return f"SuccessorDeferred({self.reason!r})"
+
+
+def _is_admitted_resolution(task: Optional[TaskRequest]) -> bool:
+    context = task.context if task is not None and isinstance(task.context, dict) else {}
+    return "conflict_rebase_admission_id" in context
+
+
+def _defer_successor(queue, parent_task_id: str, stage: str, reason: str) -> SuccessorDeferred:
+    """Reopen the parent's outbox so the replay age bound governs the retry."""
+    try:
+        retry_on_sqlite_lock(queue.outbox_reopen, parent_task_id)
+        retry_on_sqlite_lock(queue.record_exec_event, parent_task_id,
+                             "conflict_resolution_deferred", stage=stage, detail=reason)
+    except Exception:
+        logger.exception("%s: could not reopen %s after %s", stage, parent_task_id, reason)
+    logger.warning("%s: %s deferred for replay: %s", stage, parent_task_id, reason)
+    return SuccessorDeferred(reason)
+
+
+def check_task_artifact(
+    task: TaskRequest, result: TaskResult, *, repo_cwd: str,
+    commit_verifier=None, queue: Optional[TaskQueue] = None,
+) -> tuple[bool | None, str]:
+    """``verify_task_artifact`` that keeps "unknown" for admitted resolutions.
+
+    None means the evidence was unavailable, not refuted. The transport then
+    stores the completed report unverified and the cascade stays pending until
+    replay verifies it. Every other contract stays fail-closed.
+    """
+    if declared_artifact_kind(task) == "rebase" and _is_admitted_resolution(task):
+        return check_rebase_artifact(task, result, repo_cwd=repo_cwd, queue=queue)
+    return verify_task_artifact(task, result, repo_cwd=repo_cwd,
+                                commit_verifier=commit_verifier, queue=queue)
+
+
 def verify_task_artifact(
     task: TaskRequest, result: TaskResult, *, repo_cwd: str,
     commit_verifier=None, queue: Optional[TaskQueue] = None,
@@ -601,14 +653,14 @@ def check_rebase_artifact(
             return None, "rebase refs are not resolvable after fetch"
         head_sha, tip_sha = head.stdout.strip(), tip.stdout.strip()
         if admission:
-            from agent_crew.github import pr_head_sha
+            from agent_crew.github import PR_HEAD_UNAVAILABLE, pr_head_sha
             from agent_crew.script_tester import pr_base_branch
             repo = admission["repo"]
             if commit != head_sha:
                 return False, "resolution must be the exact pushed branch head"
             live = pr_head_sha(result.pr_number, repo=repo)
             if not live:
-                return None, "PR head unavailable"
+                return None, PR_HEAD_UNAVAILABLE
             if live != commit:
                 return False, "resolution must be the exact pushed PR head"
             base = pr_base_branch(result.pr_number, repo=repo)
@@ -3151,6 +3203,10 @@ def auto_enqueue_review(
         # #250: reviewing a merged/closed PR cannot change the artifact.
         if (pr_stop := _skip_terminal_pr(queue, "auto_enqueue_review", impl_task_id, pr_number,
                              pr_state_fn=pr_state_fn, repo=_impl_repo, repo_cwd=repo_cwd)):
+            if pr_stop == "unknown" and _is_admitted_resolution(impl_task):
+                # #1328: the one admitted resolution is not refused by a miss.
+                return _defer_successor(queue, impl_task_id, "auto_enqueue_review",
+                                        "PR state unknown")
             _record_successor_refused(queue, impl_task_id, f"pr_{pr_stop}",
                                       "review successor stopped", coordinator_notify_fn)
             return None
@@ -3467,9 +3523,12 @@ def auto_enqueue_test(
                   or review_ctx.get("head_sha"))
         if ("conflict_rebase_admission_id" in review_ctx
                 or queue.conflict_rebase_for_head(review_task.project, review_ctx.get("pr_number"), pinned)):
-            from agent_crew.github import independent_review_for_head
+            from agent_crew.github import PR_HEAD_UNAVAILABLE, independent_review_for_head
             head, _, _, reason = independent_review_for_head(
                 queue, review_ctx["pr_number"], _test_repo, review_task_id)
+            if not head and reason == PR_HEAD_UNAVAILABLE:
+                # Unknown is neither an approval nor a refusal of this head.
+                return _defer_successor(queue, review_task_id, "auto_enqueue_test", reason)
             if (not head or review_ctx.get("repo") != _test_repo
                     or not resolution_review_matches(queue, review_task, head)):
                 _record_successor_refused(queue, review_task_id, "conflict_resolution_unverified",

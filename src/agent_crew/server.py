@@ -74,7 +74,8 @@ from agent_crew.pipeline import (
     artifact_gate_applies,
     declared_artifact_kind,
     no_artifact_result, dispatch_base_absent_hold,
-    verify_task_artifact, check_rebase_artifact, verified_artifact,
+    verify_task_artifact, check_task_artifact, check_rebase_artifact, verified_artifact,
+    SuccessorDeferred,
     resume_tier3_gate as _resume_tier3_gate,
     review_publication_decision,
     _ancestor_tasks_by_id,
@@ -8023,13 +8024,14 @@ def create_app(
         impl_task_id: str,
         pr_number: Optional[int] = None,
         result=None,
-    ) -> None:
+    ):
         """HTTP-side wrapper: run the transport-agnostic cascade then push.
 
         The body of the cascade lives in ``agent_crew.pipeline`` so the MCP
         ``submit_result`` path can fire the same hook (#123). This wrapper
         only adds the tmux push side-effect, which the MCP path skips —
-        agents on the MCP loop pull tasks themselves.
+        agents on the MCP loop pull tasks themselves. Returns the pipeline's
+        outcome unchanged, so replay can tell a deferral from a refusal.
         """
         review_id = _pipeline_auto_enqueue_review(
             q(),
@@ -8055,6 +8057,7 @@ def create_app(
               and isinstance(parent.context, dict)
               and parent.context.get("review_retry_task_id")):
             _try_push_next("implementer")
+        return review_id
 
     def _auto_enqueue_test(review_task_id: str, repo: str = "") -> None:
         """HTTP-side wrapper: run the transport-agnostic cascade then push.
@@ -9947,7 +9950,7 @@ def create_app(
         # tasks keep #353's commit rule exactly (artifact_gate_applies).
         if (not _runtime_paused and not _REPLAYING.get()
                 and artifact_gate_applies(_task, result)):
-            _ok, _detail = verify_task_artifact(
+            _ok, _detail = check_task_artifact(
                 _task, result, repo_cwd=_any_worktree_path(), queue=q(),
                 commit_verifier=verify_implement_artifact)
             if (not _ok and _detail.startswith(MISSING_IMPLEMENT_REF_DETAIL)
@@ -9987,7 +9990,13 @@ def create_app(
                 except Exception:
                     logger.exception("POST /tasks/%s/result: worktree artifact probe failed",
                                      task_id)
-            if not _ok:
+            if _ok is None:
+                # #1328: an admitted resolution whose evidence is unavailable
+                # stays completed and unverified; submit_result leaves its
+                # cascade pending until replay verifies the push.
+                logger.warning("POST /tasks/%s/result: resolution verification pending: %s",
+                               task_id, _detail)
+            elif not _ok:
                 _artifact_held = _detail
                 result = no_artifact_result(result, _detail)
             else:
@@ -10679,8 +10688,25 @@ def create_app(
                             parent, owner, verified_artifact(task, stored_result, detail)):
                         mq.outbox_finish_claim(parent, owner, state="pending")
                         continue
-                    _auto_enqueue_review(parent, pr_number=stored_result.pr_number,
-                                         result=stored_result)
+                    review_id = _auto_enqueue_review(parent, pr_number=stored_result.pr_number,
+                                                     result=stored_result)
+                    if isinstance(review_id, SuccessorDeferred):
+                        # #1328: a transient lookup after verification. The
+                        # pipeline reopened the row; the age bound still applies.
+                        mq.outbox_finish_claim(parent, owner, state="pending")
+                        logger.warning("rebase replay pending parent=%s reason=%s",
+                                       parent, review_id.reason)
+                        continue
+                    if "conflict_rebase_admission_id" in ctx and not (
+                            isinstance(review_id, str) and review_id
+                            and (successor := mq.get_task(review_id, compact=True)) is not None
+                            and successor.context.get("prev_task_id") == parent
+                            and successor.context.get("reviewed_sha") == stored_result.commit):
+                        # Refused or held: recorded on the parent, never applied.
+                        mq.record_exec_event(parent, "rebase_replay_refused",
+                                             detail=f"no durable matching review ({review_id})")
+                        mq.outbox_finish_claim(parent, owner, state="expired")
+                        continue
                     if mq.outbox_mark_applied(parent, owner):
                         done.append(parent)
                     continue
@@ -10702,8 +10728,9 @@ def create_app(
                 if isinstance(response, dict) and response.get("suppressed_by_pause"):
                     mq.outbox_finish_claim(parent, owner, state="pending")
                     continue
-                mq.outbox_mark_applied(parent, owner)
-                done.append(parent)
+                # A deferred successor (#1328) reopened the row: not applied.
+                if mq.outbox_mark_applied(parent, owner):
+                    done.append(parent)
             except Exception:
                 logger.exception(f"replay-suppressed: {parent} 실패(lease 만료 후 reclaim)")
                 mq.outbox_finish_claim(parent, owner, state="pending")

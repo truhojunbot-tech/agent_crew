@@ -1,5 +1,6 @@
 """#1328: an upstream conflict has a separate, single-use admission."""
 import subprocess
+import sys
 from dataclasses import asdict
 
 import pytest
@@ -700,3 +701,121 @@ def test_reclaimed_lease_cannot_publish_old_verification(crew, upstream, tmp_pat
     assert queue.outbox_get(rid)["lease_owner"] == "next-owner"
     assert "result_artifact" not in queue.get_task_context(rid)
     assert queue.get_task(f"review-{rid}-r3") is None
+
+
+def implement_ids(queue):
+    with queue._connect() as conn:
+        return {row[0] for row in conn.execute("SELECT task_id FROM tasks WHERE task_type='implement'")}
+
+
+def recover_to_one_full_test(crew, report, implements):
+    """After recovery: one admission, one bound review, one test, no new implement."""
+    queue, client, _ = crew
+    review_id = f"review-{report.task_id}-r3"
+    assert queue.get_task_context(review_id)["reviewed_sha"] == report.commit
+    approve_resolution(queue, client, review_id)
+    test = queue.get_task(f"test-{review_id}")
+    assert test is not None and test.context["reviewed_sha"] == report.commit
+    assert test.context.get("test_scope") != "targeted"
+    with queue._connect() as conn:
+        reviews, tests = (conn.execute(
+            "SELECT count(*) FROM tasks WHERE task_type=? AND json_extract(context,'$.reviewed_sha')=?",
+            (kind, report.commit)).fetchone()[0] for kind in ("review", "test"))
+    assert (reviews, tests) == (1, 1)
+    assert len(admissions(queue)) == 1
+    assert implement_ids(queue) == implements
+
+
+@pytest.mark.parametrize("transport", ["http", "mcp"])
+def test_active_lookup_loss_keeps_resolution_pending(crew, upstream, tmp_path, monkeypatch, transport):
+    queue, client, _ = crew
+    report = resolution(crew, upstream, tmp_path)
+    rid = report.task_id
+    implements = implement_ids(queue)
+    with monkeypatch.context() as patch:
+        patch.setattr(github, "pr_head_sha", lambda *a, **k: "")
+        if transport == "http":
+            response = post_result(client, report)
+        else:
+            from agent_crew.mcp_server import build_mcp_server
+            patch.chdir(tmp_path)
+            tool = build_mcp_server(queue.db_path)._tool_manager._tools["submit_result"].fn
+            response = tool(task_id=rid, summary=report.summary, branch=report.branch,
+                            commit=report.commit, pr_number=PR)
+        assert not response.get("held") and response["cascade_suppressed"], response
+        assert client.post("/admin/replay-suppressed").json()["replayed"] == []
+    stored = queue.get_task(rid)
+    assert stored.status == "completed" and "result_artifact" not in stored.context
+    row = queue.outbox_get(rid)
+    assert row["state"] == "pending" and not row["lease_owner"]
+    assert queue.get_task(f"review-{rid}-r3") is None
+    assert client.post("/admin/replay-suppressed").json()["replayed"] == [rid]
+    assert client.post("/admin/replay-suppressed").json()["replayed"] == []
+    recover_to_one_full_test(crew, report, implements)
+
+
+def test_second_replay_lookup_failure_defers_under_age_bound(crew, upstream, tmp_path, monkeypatch):
+    queue, client, _ = crew
+    report = resolution(crew, upstream, tmp_path)
+    rid = report.task_id
+    implements = implement_ids(queue)
+    epoch = queue.set_stop_epoch(True)
+    assert post_result(client, report)["suppressed_by_pause"]
+    assert queue.resume_stop(generation=epoch + 1, who="owner:test", decision_id="D-51-9")["resumed"]
+    with monkeypatch.context() as patch:
+        # Preflight answers open; the cascade's own lookup after verification fails.
+        patch.setattr(github, "pr_state", lambda *a, **k: "open" if "timeout" in k else None)
+        for _ in range(2):
+            replay = client.post("/admin/replay-suppressed").json()
+            assert replay["replayed"] == [] and replay["pending_remaining"] == 1
+    row = queue.outbox_get(rid)
+    assert row["state"] == "pending" and not row["lease_owner"]
+    assert queue.get_task(f"review-{rid}-r3") is None
+    ctx = queue.get_task_context(rid)
+    assert "pr_unknown" not in ctx.get("cascade_outcome", "")
+    events = [e["event"] for e in queue.get_exec_state(rid)["events"]]
+    assert "conflict_resolution_deferred" in events and "rebase_replay_refused" not in events
+    assert client.post("/admin/replay-suppressed").json()["replayed"] == [rid]
+    assert client.post("/admin/replay-suppressed").json()["replayed"] == []
+    recover_to_one_full_test(crew, report, implements)
+
+
+def test_deferred_resolution_still_expires_at_age_bound(crew, upstream, tmp_path, monkeypatch):
+    queue, client, _ = crew
+    report = resolution(crew, upstream, tmp_path)
+    rid = report.task_id
+    with monkeypatch.context() as patch:
+        patch.setattr(github, "pr_state", lambda *a, **k: "open" if "timeout" in k else None)
+        post_result(client, report)
+    assert queue.outbox_get(rid)["state"] == "pending"
+    monkeypatch.setenv("AGENT_CREW_OUTBOX_REPLAY_MAX_AGE_S", "0.000001")
+    assert client.post("/admin/replay-suppressed").json()["replayed"] == []
+    assert queue.outbox_get(rid)["state"] == "expired"
+    assert queue.get_task(f"review-{rid}-r3") is None
+
+
+def test_pretest_head_lookup_loss_defers_the_full_test(crew, upstream, tmp_path, monkeypatch):
+    queue, client, _ = crew
+    report = resolution(crew, upstream, tmp_path)
+    implements = implement_ids(queue)
+    post_result(client, report)
+    review_id = f"review-{report.task_id}-r3"
+    live = github.pr_head_sha
+
+    def lost_in_pretest_lookup(*args, **kwargs):
+        # Only the fresh lookup before the test; the #304 gate still answers.
+        caller = sys._getframe(1).f_code.co_name
+        return "" if caller == "independent_review_for_head" else live(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(github, "pr_head_sha", lost_in_pretest_lookup)
+        approve_resolution(queue, client, review_id)
+        assert queue.get_task(f"test-{review_id}") is None
+        assert client.post("/admin/replay-suppressed").json()["replayed"] == []
+    assert queue.outbox_get(review_id)["state"] == "pending"
+    assert "conflict_resolution" not in queue.get_task_context(review_id).get("cascade_outcome", "")
+    assert client.post("/admin/replay-suppressed").json()["replayed"] == [review_id]
+    assert client.post("/admin/replay-suppressed").json()["replayed"] == []
+    test = queue.get_task(f"test-{review_id}")
+    assert test is not None and test.context["reviewed_sha"] == report.commit
+    assert len(admissions(queue)) == 1 and implement_ids(queue) == implements
