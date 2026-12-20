@@ -10517,6 +10517,22 @@ def create_app(
                 _try_push_next(role)
         return {"status": "ok"}
 
+    @app.post("/lineages/{task_id}/rerecord-refusal")
+    def rerecord_refusal(task_id: str, x_agent_crew_project: Optional[str] = Header(None)):
+        """Recheck a lost refusal without dispatching a successor (#1363)."""
+        _require_project_identity(x_agent_crew_project)
+        parent = q().get_task(task_id)
+        if parent is None or (project and parent.project and parent.project != project):
+            raise HTTPException(status_code=404, detail=f"unknown task {task_id}")
+        try:
+            reason = retry_on_sqlite_lock(q().record_successor_refusal, task_id, rerecord=True)
+        except sqlite3.OperationalError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        if reason and not q().has_successor(task_id):
+            _coordinator_notice(task_id, f"successor_refused:{reason}",
+                                f"successor_refused: {reason} rechecked — successor not enqueued")
+        return {"task_id": task_id, "recorded": bool(reason), "refusal_reason": reason}
+
     @app.post("/admin/replay-suppressed", status_code=200)
     def replay_suppressed():
         """#314 §4: 유효한 재개(unpaused) 후, STOP으로 억제됐던 result-cascade를 cascade_outbox에서

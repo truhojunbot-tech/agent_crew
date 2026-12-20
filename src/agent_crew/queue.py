@@ -6509,16 +6509,50 @@ class TaskQueue:
         finally:
             conn.close()
 
+    def _lock_failed_refusal(self, conn, task_id: str) -> Optional[str]:
+        """Take the write lock only for a still-current denial (#1194, #1363)."""
+        from agent_crew.pipeline import recheck_fix_refusal
+
+        for _ in range(_ADMISSION_SNAPSHOT_ATTEMPTS):
+            version = conn.execute("PRAGMA data_version").fetchone()[0]
+            snapshot = _AdmissionSnapshot(data_version=version)
+            parent = self.get_task(task_id)
+            if parent is None:
+                return None
+            outcome = parent.context.get("cascade_outcome")
+            info = parent.error_info or {}
+            if (not isinstance(info, dict) or info.get("reason") != "cascade_enqueue_failed"
+                    or info.get("cascade_step") != "refusal" or not info.get("cascade_error_type")
+                    or outcome != f"cascade_enqueue_failed:refusal:{info.get('cascade_error_type')}"
+                    or self.has_successor(task_id)):
+                return None
+            reason = recheck_fix_refusal(self, parent, conn)
+            if not reason:
+                return None
+            conn.execute("BEGIN IMMEDIATE")
+            if snapshot.unchanged(conn):
+                return reason
+            conn.rollback()  # A successor or another repair may have won.
+        raise sqlite3.OperationalError("lineage changed during refusal recheck")
+
     def record_successor_refusal(self, task_id: str, reason: str = "", *,
-                                 backfill: bool = False,
+                                 backfill: bool = False, rerecord: bool = False,
                                  notice: tuple[str, str] | None = None) -> Optional[str]:
-        """Commit the marker, event and any owed delivery together (#1081, #1313)."""
+        """Commit the marker, event and any owed delivery together (#1081, #1313).
+
+        A re-record returns the newly decided reason, or None for a no-op.
+        """
         from agent_crew.lineage_human_gate import durable_cap_refusal
 
-        terminal = f"successor_refused: {reason}"
         conn = self._connect()
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            if rerecord:
+                reason = self._lock_failed_refusal(conn, task_id)
+                if not reason:
+                    return None
+            else:
+                conn.execute("BEGIN IMMEDIATE")
+            terminal = f"successor_refused: {reason}"
             if backfill:
                 row = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
                 if row is None:
@@ -6587,6 +6621,8 @@ class TaskQueue:
             if notice:
                 self._queue_coordinator_notice_on(conn, task_id, *notice)
             conn.commit()
+            if rerecord:
+                return reason
             return ("PROVEN_REFUSAL" if reason != "REFUSAL_RECEIPT_MISSING"
                     else "REFUSAL_RECEIPT_MISSING")
         finally:

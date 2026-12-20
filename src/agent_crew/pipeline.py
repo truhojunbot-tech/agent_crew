@@ -1532,7 +1532,7 @@ def _record_successor_refused(queue: TaskQueue, task_id: str, reason: str,
     except Exception as exc:
         logger.exception("successor refusal marker failed for %s", task_id)
         record_cascade_enqueue_failure(queue, task_id, "refusal", exc,
-                                       coordinator_notify_fn)
+                                       coordinator_notify_fn, refusal_reason=reason)
         return
     try:
         from agent_crew.server import coordinator_notice_once
@@ -1544,7 +1544,8 @@ def _record_successor_refused(queue: TaskQueue, task_id: str, reason: str,
 
 
 def record_cascade_enqueue_failure(queue: TaskQueue, task_id: str, step: str,
-                                   exc: Exception, coordinator_notify_fn=None) -> None:
+                                   exc: Exception, coordinator_notify_fn=None, *,
+                                   refusal_reason: str | None = None) -> None:
     """Keep a failed successor visible on its predecessor and in the notice sink."""
     try:
         if queue.has_successor(task_id):
@@ -1564,6 +1565,7 @@ def record_cascade_enqueue_failure(queue: TaskQueue, task_id: str, step: str,
                 "reason": "cascade_enqueue_failed",
                 "cascade_step": step,
                 "cascade_error_type": type(exc).__name__,
+                **({"refusal_reason": refusal_reason} if refusal_reason else {}),
             }, cascade_outcome=f"cascade_enqueue_failed:{step}:{type(exc).__name__}")
         if not locked:  # The lock path already sent its one coordinator notice.
             from agent_crew.server import notify_lineage_end
@@ -2004,6 +2006,67 @@ def extract_acceptance_sections(description: str) -> str:
     return "\n\n".join(blocks)
 
 
+def _fix_budget(contract, tasks_by_id, review_task) -> tuple[int, int | None, int]:
+    """The port, lineage grant and inherited rounds bound every ordinary fix."""
+    cap = contract.fix_round_cap(review_fix_max_rounds())
+    grant = lineage_fix_round_grant(tasks_by_id, review_task)
+    if grant is not None:
+        cap = min(cap, grant)
+    inherited = lineage_inherited_fix_rounds(tasks_by_id, review_task)
+    return max(0, cap - inherited), grant, inherited
+
+
+def _canary_fix_held(held) -> bool:
+    return bool(held and held.get("canary_applied") == 1
+                and held.get("canary_reason") == "round_cap_reached"
+                and held.get("canary_cea_receipt_id"))
+
+
+def recheck_fix_refusal(queue: TaskQueue, parent: TaskRequest, conn) -> str | None:
+    """Re-evaluate the ordinary fix budget and admission without enqueueing (#1363)."""
+    ctx = parent.context
+    if parent.task_type == "review":
+        if parent.status != "completed" or _resolve_verdict(parent) != "request_changes":
+            return None
+    elif parent.task_type == "test":
+        # The refusal failure annotation replaces the original test error kind.
+        if parent.status not in ("completed", "failed"):
+            return None
+        script = (parent.error_info or {}).get("script_test")
+        if parent.status == "failed" and not (
+                parent.findings or (isinstance(script, dict) and script.get("new_failures"))):
+            return "no_actionable_findings"
+    else:
+        return None
+    if ctx.get(FINDINGS_ONLY_KEY) or ctx.get("auto_batch_abandoned"):
+        return None
+    ancestors = _ancestor_tasks_by_id(queue, parent)
+    held = queue.get_tokenomics_shadow_receipt(_lineage_root_task_id(ancestors, parent))
+    if _canary_fix_held(held):
+        return "owner_gate:canary_HELD"
+    cap, grant, _ = _fix_budget(_review_cascade_contract(queue, parent), ancestors, parent)
+    next_round = ctx.get("fix_round", 0) + 1
+    if next_round > cap:
+        return ("fix_grant_exhausted" if grant is not None and next_round > grant
+                else "fix_rounds_exhausted")
+
+    # Build only the ordinary successor's lineage inputs. Never carry a grant
+    # for an extra round, or take a reason or successor from the caller.
+    context = {"prev_task_id": parent.task_id, "fix_round": next_round,
+               "pr_number": parent.pr_number or ctx.get("pr_number")}
+    _carry_lineage_intent(context, parent, "implementer")
+    candidate = TaskRequest(task_id=fix_task_id(parent.task_id, next_round),
+                            task_type="implement", description="", context=context,
+                            branch=parent.branch, project=_successor_project(queue, parent))
+    try:
+        _, survivor, _, _ = queue._implement_admission_reads(
+            conn, candidate, context, scope=queue._admission_project(candidate),
+            verified_owner=False, allow_pr_state_lookup=True)
+    except LineageHumanGateError as exc:
+        return exc.reason
+    return f"sibling_active:{survivor}" if survivor else None
+
+
 def auto_enqueue_fix(
     queue: TaskQueue,
     review_task_id: str,
@@ -2162,26 +2225,15 @@ def auto_enqueue_fix(
         contract = _review_cascade_contract(queue, review_task)
         if not contract.enforced:
             _record_risk_tier_shadow(queue, review_task, "fix_legacy_cap")
-        baseline_cap = contract.fix_round_cap(review_fix_max_rounds())
         tasks_by_id = _ancestor_tasks_by_id(queue, review_task)
         lineage_root_id = _lineage_root_task_id(tasks_by_id, review_task)
-        # #1039: a per-lineage grant narrows the port ceiling, never widens it.
-        # The canary below narrows again, so the cap in force is the minimum
-        # of all three.
-        fix_round_grant = lineage_fix_round_grant(tasks_by_id, review_task)
-        if fix_round_grant is not None:
-            baseline_cap = min(baseline_cap, fix_round_grant)
-        # #1216: a superseding root counts against the lineage it replaced.
-        inherited_rounds = lineage_inherited_fix_rounds(tasks_by_id, review_task)
-        if inherited_rounds:
-            baseline_cap = max(0, baseline_cap - inherited_rounds)
+        baseline_cap, fix_round_grant, inherited_rounds = _fix_budget(
+            contract, tasks_by_id, review_task)
         # A prior evaluation may already have held this lineage at the canary
         # cap. That decision is durable: replay must not recompute against a
         # newer clock or a changed/missing contract and enqueue the held fix.
         held = queue.get_tokenomics_shadow_receipt(lineage_root_id)
-        if (held and held.get("canary_applied") == 1
-                and held.get("canary_reason") == "round_cap_reached"
-                and held.get("canary_cea_receipt_id")):
+        if _canary_fix_held(held):
             logger.info(
                 "auto_enqueue_fix: lineage %s already has held canary fix %s; "
                 "not re-evaluating review %s",
