@@ -28,6 +28,7 @@ SCHEMA_SIGNATURES = {
     10: "d6f9f7976fd8dae601d9db7470d7e017dc1c4f0e5f99835e7c011c0ff68b819a",
     11: "ce08127508b03a036c110a30e3cbe6dbaa8f185513b2c2dbaa17b8fbf6315f6a",
     12: "cfb2bb014c64d1f3886dc40cd680caf1f52d35cc38eb0cd9ed2be9d2993487e5",
+    13: "e5ddceaee17c066afb88b33a6b5f440edfd59f126b93caf95fb1fe0a3589a972",
 }
 _SOURCE_ROOT = Path(__file__).resolve().parents[2] / "src" / "agent_crew"
 _DDL_SOURCES = {
@@ -147,3 +148,24 @@ def test_version_11_attribution_migrates_to_12_idempotently(tmp_path):
     assert reopened["selected_test_files"] == '["tests/test_example.py"]'
     assert reopened["selection_hash"] == "digest"
     assert reopened["scope_fallback"] == "unmapped_change:src/example.py"
+
+
+def test_version_12_reopen_installs_design_index_idempotently(tmp_path):
+    db = str(tmp_path / "tasks.db")
+    queue = TaskQueue(db)
+    queue.record_attribution("legacy", project="demo", agent="script")
+    with sqlite3.connect(db) as conn:
+        # The only v13 additions are the index table and its two triggers.
+        expected = conn.execute(
+            "SELECT name,sql FROM sqlite_schema WHERE tbl_name='design_corrective_admissions' "
+            "AND sql IS NOT NULL ORDER BY name").fetchall()
+        assert len(expected) == 3
+        conn.execute("DROP TABLE design_corrective_admissions")
+    for _ in range(2):
+        queue = TaskQueue(db)
+        assert queue.get_attribution("legacy")["agent"] == "script"
+        with sqlite3.connect(db) as conn:
+            assert conn.execute(
+                "SELECT name,sql FROM sqlite_schema WHERE tbl_name='design_corrective_admissions' "
+                "AND sql IS NOT NULL ORDER BY name").fetchall() == expected
+            assert conn.execute("SELECT COUNT(*) FROM design_corrective_admissions").fetchone()[0] == 0
