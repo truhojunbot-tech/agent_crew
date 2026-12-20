@@ -80,9 +80,11 @@ def split(db, request):
     return s
 
 
-def admit(db, s, *, pr=None, grant=None):
-    ctx = {'repo': REPO, 'issue': s.issue, 'risk_tier': 2, 'pr_number': pr or s.pr,
-           'prev_task_id': s.review, 'lineage_root_task_id': s.parent}
+def admit(db, s, *, pr=None, grant=None, repo=REPO, prev=None):
+    ctx = {'issue': s.issue, 'risk_tier': 2, 'pr_number': pr or s.pr,
+           'prev_task_id': prev or s.review, 'lineage_root_task_id': s.parent}
+    if repo is not None:
+        ctx['repo'] = repo
     if grant:
         request = (correction(parent=s.review, finding=s.finding, pr=s.pr)
                    if grant == 'corrective_round' else extra('corr', s.review, s.finding))
@@ -119,6 +121,63 @@ def test_plain_successor_cannot_jump_to_parent(db, split):
     canary(db, split.parent)
     with pytest.raises(LineageHumanGateError, match='owner_gate:canary_HELD'):
         admit(db, split)
+
+
+@pytest.mark.parametrize('repo', [None, REPO.upper(), 'other/athena'])
+def test_plain_parent_return_requires_matching_repo(db, split, repo):
+    with pytest.raises(LineageHumanGateError, match='conflicting_lineage_repo'):
+        admit(db, split, pr=split.parent_pr, repo=repo)
+
+
+def test_plain_split_requires_repo_even_without_a_refusal(db, split):
+    db.execute("DELETE FROM task_exec_events WHERE task_id=?", (split.prev,))
+    db.execute("UPDATE tasks SET context=json_remove(context,'$.lineage_terminal_reason') "
+               "WHERE task_id=?", (split.prev,))
+    assert admit(db, split) is None
+    with pytest.raises(LineageHumanGateError, match='conflicting_lineage_repo'):
+        admit(db, split, repo=None)
+
+
+def test_missing_stored_destination_repo_cannot_hide_exhaustion(db, split):
+    insert(db, 'prior-review', time.time(), task_type='review', pr=split.pr,
+           context={'issue': split.issue, 'pr_number': split.pr})
+    event(db, 'prior-review', 'successor_refused', terminal_reason=TERMINAL)
+    with pytest.raises(LineageHumanGateError, match='conflicting_lineage_repo'):
+        admit(db, split)
+
+
+@pytest.mark.parametrize('case', ['failed', 'failed-with-artifact', 'no-artifact',
+                                  'no-outbox', 'stale-outbox', 'wrong-commit', 'wrong-pr',
+                                  'other-hold', 'completed'])
+def test_direct_successor_requires_proven_mismatch_completion(db, split, case):
+    db.execute('DELETE FROM tasks WHERE task_id=?', (split.review,))
+    result, mismatch = hold_mismatched_pr_result(split.root, TaskResult(
+        task_id=split.root, status='failed' if case.startswith('failed') else 'completed',
+        summary='result', pr_number=split.pr, commit='' if case == 'failed' else 'a' * 40),
+        {'pr_number': split.parent_pr})
+    assert mismatch == (split.parent_pr, split.pr)
+    assert result.status == 'needs_human'
+    posted = time.time()
+    db.execute('UPDATE tasks SET status=?, result_posted_at=? WHERE task_id=?',
+               (result.status, posted, split.root))
+    if case != 'no-outbox':
+        payload = dict(vars(result))
+        if case == 'wrong-pr':
+            payload['pr_number'] = split.parent_pr
+        if case == 'other-hold':
+            payload['summary'] = 'different reason for hold'
+        db.execute('INSERT INTO cascade_outbox (parent_task_id,result_json,created_at) '
+                   'VALUES (?,?,?)', (split.root, json.dumps(payload),
+                                      posted - 1 if case == 'stale-outbox' else posted))
+    if case not in ('failed', 'no-artifact'):
+        db.execute("UPDATE tasks SET context=json_set(context,'$.result_commit',?,"
+                   "'$.result_artifact',json_object('kind','commit')) WHERE task_id=?",
+                   ('b' * 40 if case == 'wrong-commit' else result.commit, split.root))
+    if case == 'completed':
+        assert admit(db, split, prev=split.root) is None
+    else:
+        with pytest.raises(LineageHumanGateError, match='fix_budget_exhausted'):
+            admit(db, split, prev=split.root)
 
 
 def test_local_exhaustion_still_counts(db, split):
