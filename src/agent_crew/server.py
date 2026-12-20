@@ -5232,6 +5232,7 @@ def create_app(
     # One run at a time per server: suites share the repo's object store and
     # the base-result cache.
     _script_test_lock = threading.Lock()
+    _script_waiters: dict[str, threading.Event] = {}
 
     def _script_tester_active() -> bool:
         _refresh_role_map()
@@ -5239,6 +5240,16 @@ def create_app(
 
     def _run_script_test_task(task: TaskRequest) -> None:
         """Run one claimed test task by script and submit it like any result."""
+        # Both entry points hold _script_test_lock. Give each attempt its own
+        # wakeup before dispatch so a later claim never inherits a cancellation.
+        cancelled = threading.Event()
+        _script_waiters[task.task_id] = cancelled
+        try:
+            _dispatch_script_test(task, cancelled)
+        finally:
+            _script_waiters.pop(task.task_id, None)
+
+    def _dispatch_script_test(task: TaskRequest, cancelled: threading.Event) -> None:
         state = {}
         if state_path and os.path.exists(state_path):
             try:
@@ -5249,11 +5260,12 @@ def create_app(
         # Same P2 DISPATCH → EXECUTE_START → RESULT receipts as a pane or a
         # subprocess; the executor is this server, not a provider.
         test_config = _script_tester.resolve_test_config(state, "")
+        lease_owner = f"script:{uuid.uuid4().hex}"
         try:
             nonce = retry_on_sqlite_lock(
                 q().record_dispatch, task.task_id, channel="api",
                 agent=_script_tester.SCRIPT_TESTER,
-                target="script_tester",
+                target="script_tester", lease_owner=lease_owner,
                 raise_on_locked=True,
                 raise_on_error=True,
                 context_patch={
@@ -5306,8 +5318,31 @@ def create_app(
         # each load reading is a heartbeat so the watchdog does not expire the
         # wait, and one typed event marks the start of each wait.
         from agent_crew import auto_batch
+
+        def check_active() -> bool:
+            """Return False on a failed read, raise on confirmed loss of ownership."""
+            if cancelled.is_set():
+                raise _script_tester.HostSuiteAbandoned("cancelled")
+            try:
+                snapshot = q().get_task_status_and_lease(task.task_id)
+            except (sqlite3.Error, TimeoutError):
+                logger.warning("script test: liveness read failed for %s", task.task_id,
+                               exc_info=True)
+                snapshot = None
+            # A DELETE that committed during a slow or failed read still wins.
+            if cancelled.is_set():
+                raise _script_tester.HostSuiteAbandoned("cancelled")
+            if snapshot is None:
+                return False
+            status, owner = snapshot
+            if status != "in_progress":
+                raise _script_tester.HostSuiteAbandoned(status or "missing")
+            if owner != lease_owner:
+                raise _script_tester.HostSuiteAbandoned("lease_changed")
+            return True
+
         load_gate = _script_tester.HostLoadGate.from_env(
-            port=port,
+            port=port, cancel_event=cancelled, check_active=check_active,
             on_acquired=lambda: auto_batch.at_acquire(q(), task, repo_path),
             on_wait_start=lambda fields: q().record_exec_event(
                 task.task_id, _script_tester.HOST_BUSY_WAIT_EVENT, **fields),
@@ -5321,6 +5356,11 @@ def create_app(
                 task, repo=repo_path, state=state,
                 cache_dir=os.path.join(os.path.dirname(db_path), "script_test_cache"),
                 load_gate=load_gate, project=_server_identity()["project"])
+        except _script_tester.HostSuiteAbandoned as exc:
+            q().record_exec_event(task.task_id, "host_suite_abandoned",
+                                  reason=str(exc), lease_owner=lease_owner,
+                                  unresolved_ticket_id=exc.unresolved_ticket_id)
+            return
         except auto_batch.BatchHandoff:
             _try_push_next("reviewer")
             return
@@ -10643,6 +10683,9 @@ def create_app(
         and the dispatcher subprocess, if any, is stopped (I-B).
         """
         from fastapi.responses import JSONResponse as _JSONResponse
+        # Snapshot the actual waiter before committing. A later dispatch of the
+        # same task ID must never receive this attempt's wakeup.
+        script_waiter = _script_waiters.get(task_id)
         try:
             outcome = cancel_task_with_signal(
                 q(), task_id, state_path=state_path, pane_map=pane_map,
@@ -10669,6 +10712,8 @@ def create_app(
                 content={"status": current, "reason": "NOT_ACTIVE",
                          "task_id": task_id},
             )
+        if script_waiter is not None:
+            script_waiter.set()
         outcome.pop("cancelled", None)
         outcome["worker_termination"] = _stop_worker_for_ended_task(
             task_id, reason=_CANCEL_REASON_ATTEMPT)

@@ -10881,6 +10881,17 @@ class TaskQueue:
         finally:
             conn.close()
 
+    def get_task_status_and_lease(self, task_id: str) -> tuple[Optional[str], Optional[str]]:
+        """Read status and dispatch ownership from the same snapshot."""
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT status, lease_owner FROM tasks WHERE task_id = ?", (task_id,)
+            ).fetchone()
+            return (row["status"], row["lease_owner"]) if row else (None, None)
+        finally:
+            conn.close()
+
     def get_dispatch_target(self, task_id: str) -> str:
         """Return the recorded dispatch target (``%N`` / ``pid:N``), or ''."""
         conn = self._connect()
