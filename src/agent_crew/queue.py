@@ -6815,32 +6815,52 @@ class TaskQueue:
         return dispatched is None
 
     @staticmethod
+    def _matches_outbox_result_on(conn, task_id: str, result: TaskResult) -> bool:
+        """Compare the entire replay payload, excluding the transport-only nonce."""
+        stored = conn.execute(
+            "SELECT result_json FROM cascade_outbox WHERE parent_task_id=?",
+            (task_id,)).fetchone()
+        return (stored is not None
+                and json.loads(stored["result_json"]) == json.loads(_result_to_json(result)))
+
+    @staticmethod
     def _result_producer_on(conn, row, nonce):
         """Resolve only the accepted dispatch, under the result write lock (#1348)."""
         attempt, agent = row["dispatch_attempt"], row["dispatch_agent"]
+        target, owner = row["dispatch_target"] or "", row["lease_owner"] or ""
+        # The dispatcher reserves both fields before spawn. Requeue clears
+        # only the owner, so the target must independently prove handoff.
+        handed_off = (target not in ("", "pending") and not target.endswith(":pending")
+                      and not owner.endswith(":pending"))
         if nonce:
             # Even in CEA off mode an unknown or foreign nonce must never
             # inherit the current lease. An earlier worker may still post.
             claim = conn.execute(
-                "SELECT dispatch_attempt, dispatch_agent FROM dispatch_nonces "
+                "SELECT dispatch_attempt, dispatch_agent, used_at, used_by FROM dispatch_nonces "
                 "WHERE nonce=? AND receipt_id=?", (nonce, row["receipt_id"])).fetchone()
             if not claim or not claim["dispatch_attempt"] or not claim["dispatch_agent"]:
                 return None, None
-            if claim["dispatch_attempt"] != attempt:
+            # A reservation also mints a nonce. Once its target is gone,
+            # only that nonce's own execute_start proves it reached a worker.
+            current = claim["dispatch_attempt"] == attempt
+            if not (current and handed_off) and not _cea_store.consumed_by_execute_start(dict(claim)):
+                return None, None
+            if not current:
                 return str(claim["dispatch_attempt"]), claim["dispatch_agent"]
             agent = claim["dispatch_agent"]
         elif (row["status"] not in ("in_progress", "pending")
-              or row["dispatch_attempt_at_claim"] is None
-              or not attempt or attempt <= row["dispatch_attempt_at_claim"]):
-            # A fresh dequeue retains the previous dispatch snapshot until
-            # handoff. It cannot vouch for a result from the new claim.
+              or row["dispatch_attempt_at_claim"] != 0 or attempt != 1 or not handed_off):
+            # After redispatch a nonce-free POST could be from either worker.
+            # A new dequeue also retains the old target until dispatch.
             return None, None
         if not agent:
             return None, None
-        if not row["lease_owner"] and (
-                row["status"] == "pending" or (row["dispatch_target"] or "").startswith("pid:")):
+        same_claim = (row["dispatch_attempt_at_claim"] is not None
+                      and attempt > row["dispatch_attempt_at_claim"])
+        if same_claim and not owner and (row["status"] == "pending" or (
+                row["status"] == "in_progress" and target.startswith("pid:"))):
             return "recovered", agent
-        if nonce or row["lease_owner"]:
+        if nonce or owner:
             return str(attempt), agent
         return None, None
 
@@ -6907,7 +6927,7 @@ class TaskQueue:
             row = conn.execute(
                 "SELECT task_type, status, context, dispatch_attempt, result_posted_at, "
                 "receipt_id, dispatch_agent, dispatch_target, dispatch_attempt_at_claim, "
-                "lease_owner, result_producer_attempt, result_producer_agent, submitted_commit, summary "
+                "lease_owner, result_producer_attempt, result_producer_agent "
                 "FROM tasks WHERE task_id = ?",
                 (task_id,)).fetchone()
             if row is None:
@@ -6931,10 +6951,7 @@ class TaskQueue:
                         f"work intent {op_id!r} is terminal SUCCESS; result revision rejected")
             if (row["task_type"] == "review" and prior_status == "completed"
                     and not allow_review_replay):
-                stored = conn.execute(
-                    "SELECT result_json FROM cascade_outbox WHERE parent_task_id=?",
-                    (task_id,)).fetchone()
-                if stored is not None and json.loads(stored["result_json"]) == json.loads(_result_to_json(result)):
+                if self._matches_outbox_result_on(conn, task_id, result):
                     conn.execute("ROLLBACK")
                     raise DuplicateReviewResult()
                 conn.execute("ROLLBACK")
@@ -6977,6 +6994,24 @@ class TaskQueue:
             # rejection above; identical completed re-posts stay idempotent.
             completed_revision = (prior_status == "completed"
                                   and result.status != "completed")
+            # #1348: resolve a fresh claim before considering a replay. A
+            # completed implement result and its cascade belong to one worker.
+            # A conflicting POST follows the late-result path, leaving both
+            # the original evidence and the outbox intact.
+            producer = None, None
+            if not dispatcher_failed and not allow_review_replay:
+                producer = self._result_producer_on(conn, row, nonce)
+            previous = row["result_producer_attempt"], row["result_producer_agent"]
+            if prior_status == result.status and previous[0]:
+                # Recovery always refers to the current dispatch. A duplicate
+                # arrives after the terminal write has cleared its lease.
+                previous_claim = ((str(row["dispatch_attempt"]), previous[1])
+                                  if previous[0] == "recovered" else previous)
+                if ((not nonce or producer == previous_claim)
+                        and self._matches_outbox_result_on(conn, task_id, result)):
+                    producer = previous
+                elif row["task_type"] == "implement" and prior_status == "completed":
+                    completed_revision = True
             if ((prior_status in ("cancelled", "timed_out") or system_failed
                     or completed_revision)
                     and not adopted_fallback) or ignored_for_fallback:
@@ -7068,16 +7103,6 @@ class TaskQueue:
                     or (task_type in ("test", "discuss") and result.status == "completed")) and result.error_info:
                 # #1025: a completed discuss keeps its capture warnings.
                 error_info_json = json.dumps(result.error_info)
-            # Freeze the producer and its reported commit together, before
-            # _record_end_on releases the lease. The transports' context ref
-            # patches happen later and may fail. Replay has no new worker.
-            if (prior_status == result.status and row["summary"] == result.summary
-                    and row["submitted_commit"] == result.commit):
-                producer = row["result_producer_attempt"], row["result_producer_agent"]
-            elif dispatcher_failed or allow_review_replay:
-                producer = None, None
-            else:
-                producer = self._result_producer_on(conn, row, nonce)
             # ⛔`status_changed_at` moves only when the status actually moves.
             #   Stamping it on every submission made a duplicate same-status
             #   POST look like a revision, and the whole point of the field is

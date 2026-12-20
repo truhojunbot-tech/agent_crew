@@ -8,10 +8,12 @@ import pytest
 from fastapi.testclient import TestClient
 
 from agent_crew import chatgpt_review as chatgpt
+from agent_crew.cea.engine import EngineConfig
 from agent_crew.protocol import RESULT_COMMIT_CONTEXT_KEY, TaskRequest, TaskResult
 from agent_crew.queue import LateResultRejected, TaskQueue
 from agent_crew.server import create_app
 from tests.unit.test_issue_1000_chatgpt_reviewer import FakeGh
+from tests.unit.test_sev0_cea_s2c_writer_callsites import ADVISORY, WIRED, admitted
 
 HEAD = "a" * 40
 OLD = "e" * 40
@@ -303,6 +305,97 @@ def test_result_binds_presented_claim_even_after_redispatch(queue):
     assert "result-producing attempt/agent: attempt 1, agent codex" in correction
     assert "evidence binding: bound:" in correction
     assert nonce not in correction and nonce not in queue.outbox_get(FIX)["result_json"]
+
+
+def _reserve_codex(queue):
+    assert queue.dequeue(agent="claude", role="implementer", claim_source="dispatcher").task_id == FIX
+    return queue.record_dispatch(FIX, channel="codex_exec", agent="codex",
+                                 target="codex:pending", lease_owner="codex:pending")
+
+
+def _dispatch_claude(queue):
+    assert queue.dequeue(agent="claude", role="implementer", claim_source="dispatcher").task_id == FIX
+    return queue.record_dispatch(FIX, channel="claude_p", agent="claude", target="pid:18",
+                                 lease_owner="claude:pid:18")
+
+
+@pytest.mark.parametrize("window", ["reserved", "unspawned_requeue", "spawned"])
+def test_nonce_free_result_cannot_identify_redispatched_worker(queue, window):
+    _one_fix(queue)
+    first = _dispatch_claude(queue)
+    assert first and queue.start_execution(FIX, first)["nonce_spent"]
+    queue.requeue(FIX)
+    _reserve_codex(queue)
+    if window == "unspawned_requeue":
+        assert queue.requeue_dispatcher_claim(FIX, reason="patch_context_locked")
+    elif window == "spawned":
+        queue.bind_dispatch_target(FIX, target="pid:19", lease_owner="codex:pid:19")
+    queue.submit_result(FIX, _completed_fix(), worker_entry=True)
+    correction = _correction(_body(queue, "review-fix-r1"))
+    assert "recorded dispatch: attempt 2, agent codex" in correction
+    assert "result-producing attempt/agent: UNKNOWN" in correction
+
+
+@pytest.mark.parametrize("window", ["reserved", "unspawned_requeue", "spawned", "recover"])
+def test_first_reservation_requires_handoff(queue, window):
+    _one_fix(queue)
+    nonce = _reserve_codex(queue)
+    if window in ("spawned", "recover"):
+        queue.bind_dispatch_target(FIX, target="pid:19", lease_owner="codex:pid:19")
+    if window in ("unspawned_requeue", "recover"):
+        assert queue.requeue_dispatcher_claim(FIX)
+    queue.submit_result(FIX, _completed_fix(), worker_entry=True,
+                        nonce=nonce if window == "reserved" else None)
+    stored = queue.get_result(FIX)
+    expected = {"spawned": ("1", "codex"), "recover": ("recovered", "codex")}
+    assert (stored.producer_attempt, stored.producer_agent) == expected.get(window, (None, None))
+
+
+@pytest.mark.parametrize("changed_findings", [True, False])
+def test_two_nonces_do_not_mix_results_and_producers(tmp_db, changed_findings):
+    # Allow two dispatches on one receipt, then handle both late starts
+    # and results with CEA off. Off-only admission has a one-attempt budget.
+    queue = TaskQueue(tmp_db, cea_config=EngineConfig(**ADVISORY, default_max_attempts=2),
+                      cea_providers=dict(WIRED))
+    _add(queue, FIX, "implement", "fix", **admitted({"agent_override": "claude"}))
+    first = _dispatch_claude(queue)
+    queue.requeue(FIX)
+    second = _reserve_codex(queue)
+    queue.bind_dispatch_target(FIX, target="pid:19", lease_owner="codex:pid:19")
+    queue = TaskQueue(tmp_db, cea_config=EngineConfig(mode="off"))
+    assert first and queue.start_execution(FIX, first)["nonce_spent"]
+    assert second and queue.start_execution(FIX, second)["nonce_spent"]
+    queue.submit_result(FIX, _completed_fix(), nonce=first, worker_entry=True)
+    assert queue.get_result(FIX).producer_attempt == "1"
+    original = queue.outbox_get(FIX)
+    replacement = _completed_fix()
+    if changed_findings:
+        replacement.findings = ["second worker"]
+    with pytest.raises(LateResultRejected):
+        queue.submit_result(FIX, replacement, nonce=second, worker_entry=True)
+    stored = queue.get_result(FIX)
+    assert stored.findings == []
+    assert (stored.producer_attempt, stored.producer_agent) == ("1", "claude")
+    assert queue.outbox_get(FIX) == original
+
+
+def test_duplicate_recovered_result_keeps_original_binding(queue):
+    nonce = _claim_fix(queue, leased=False)
+    for _ in range(2):
+        queue.submit_result(FIX, _completed_fix(), nonce=nonce, worker_entry=True)
+    assert queue.get_result(FIX).producer_attempt == "recovered"
+
+
+def test_nonce_free_revision_is_not_a_duplicate(queue):
+    _claim_fix(queue)
+    queue.submit_result(FIX, _completed_fix(), worker_entry=True)
+    revision = _completed_fix()
+    revision.findings = ["changed after completion"]
+    with pytest.raises(LateResultRejected):
+        queue.submit_result(FIX, revision, worker_entry=True)
+    stored = queue.get_result(FIX)
+    assert stored.findings == []
+    assert (stored.producer_attempt, stored.producer_agent) == ("1", "codex")
 
 
 @pytest.mark.parametrize("path", ["lease", "recover", "pid"])
