@@ -639,8 +639,17 @@ def _row_pr_key(row, ctx):
     return None
 
 
-def _round_pr_key(by_id, event_root, fields):
-    """Attribute an admission once, including designs recorded before #268."""
+def _round_pr_key(by_id, event_root, fields, *, targets=()):
+    """The one (repo, PR) ledger an admission counts against (ruling c7888829125).
+
+    Every entry path, plain or split, reads this key, so the order in which
+    admissions were recorded cannot change a count. Only server-recorded
+    values attribute: the signed ``split_pr`` stamp, else the admitted task's
+    stored row. A dispatched round whose result left the row PR NULL keeps
+    its use under the admitted review and root rows when they name one
+    (repo, PR). When they disagree on a ledger in ``targets``, the admission
+    is held instead of being dropped or counted as zero.
+    """
     if event_root not in by_id:
         return None
     if "split_pr" in fields:
@@ -653,10 +662,23 @@ def _round_pr_key(by_id, event_root, fields):
         return tuple(key)
     child = fields.get("admitted_task_id")
     row = by_id.get(child) if isinstance(child, str) else None
-    return _row_pr_key(*(row or by_id[event_root]))
+    if row is None:
+        return _row_pr_key(*by_id[event_root])
+    key = _row_pr_key(*row)
+    if key is not None:
+        return key
+    review = fields.get("review_task_id")
+    recorded = {_row_pr_key(*by_id[node]) for node in (review, event_root)
+                if isinstance(node, str) and node in by_id} - {None}
+    if len(recorded) == 1:
+        return recorded.pop()
+    if recorded & set(targets):
+        raise LineageHumanGateError(child, "UNKNOWN_LINEAGE:admission_pr")
+    return None
 
 
-def superseded_cap_history(conn, parsed, by_id, roots, *, pr_numbers=(), repo=None):
+def superseded_cap_history(conn, parsed, by_id, roots, *, pr_numbers=(), repo=None,
+                           named_roots=()):
     """Cap history of the lineages under ``roots`` (#1216): ``(history, members)``.
 
     ``roots`` are lineage roots :func:`resolve_lineage_roots` found in the
@@ -667,6 +689,11 @@ def superseded_cap_history(conn, parsed, by_id, roots, *, pr_numbers=(), repo=No
     so a corrective round spent anywhere up the inheritance chain stays spent.
     ``exhausted`` is a durable cap refusal somewhere in the lineage.
     ``members`` are the lineages' stored rows, for evidence binding.
+
+    When a target is a signed split PR, history is read per (repo, PR)
+    target and unioned by event. ``named_roots`` (roots declared by id) then
+    each name the one (repo, PR) their rows carry; a named root that spans
+    several is refused rather than silently narrowed to the PR targets.
     """
     members = {}
     released_tasks = {f["admitted_task_id"] for f in released_admissions(conn).values()}
@@ -683,11 +710,20 @@ def superseded_cap_history(conn, parsed, by_id, roots, *, pr_numbers=(), repo=No
     split_keys = {_round_pr_key(by_id, node, fields) for node, fields in admissions
                   if "split_pr" in fields}
     targets = set()
+    named = set()
+    node_root = {}
     if any(pr in pr_numbers for _, pr in split_keys):
         if not isinstance(repo, str) or not any((repo, pr) in split_keys for pr in pr_numbers):
             raise LineageHumanGateError(min(roots), "conflicting_lineage_repo")
         targets = {(repo, pr) for pr in pr_numbers}
-        members = {root: [(r, c) for r, c in rows if _row_pr_key(r, c) in targets]
+        for root in sorted(set(named_roots) & set(members)):
+            keys = {_row_pr_key(r, c) for r, c in members[root]} - {None}
+            if len(keys) != 1:
+                raise LineageHumanGateError(root, "conflicting_lineage_pr")
+            targets |= keys
+            named.add(root)
+        node_root = {r["task_id"]: root for root, rows in members.items() for r, _ in rows}
+        members = {root: [(r, c) for r, c in rows if root in named or _row_pr_key(r, c) in targets]
                    for root, rows in members.items()}
     fix_rounds = 0
     extra_rounds = 0
@@ -709,7 +745,8 @@ def superseded_cap_history(conn, parsed, by_id, roots, *, pr_numbers=(), repo=No
             if isinstance(terminal, str) and terminal.startswith(_TERMINAL_PREFIXES):
                 exhausted = True
         inherited = (by_id[root][1].get("cap_inherited_from")
-                     if not targets or _row_pr_key(*by_id[root]) in targets else None)
+                     if not targets or root in named or _row_pr_key(*by_id[root]) in targets
+                     else None)
         if inherited is not None and (
                 not isinstance(inherited, dict) or any(
                     type(inherited.get(k)) is not int or inherited[k] < 0
@@ -728,7 +765,8 @@ def superseded_cap_history(conn, parsed, by_id, roots, *, pr_numbers=(), repo=No
     member_rows = [pair for rows in members.values() for pair in rows]
     for node, fields in admissions:
         if targets:
-            if _round_pr_key(by_id, node, fields) not in targets:
+            if (node_root.get(node) not in named
+                    and _round_pr_key(by_id, node, fields, targets=targets) not in targets):
                 continue
         elif node not in roots and (pr_numbers or "split_pr" not in fields):
             continue
@@ -1271,8 +1309,10 @@ def admit_superseding_root(conn, *, project, description, task_context, task_id,
         return deny("invalid_failure_rca:lineage_mismatch")
     if pr_ok:
         prs.add(link_pr)
+    named, _ = resolve_lineage_roots(parsed, by_id, set(), roots)
     history, members = superseded_cap_history(conn, parsed, by_id, declared | linked,
-                                              pr_numbers=prs, repo=context.get("repo"))
+                                              pr_numbers=prs, repo=context.get("repo"),
+                                              named_roots=named)
     evidence_roots = {r["task_id"] for r, _ in members}
     if not _evidence_ref_resolves(conn, members, evidence_roots, rca["evidence_ref"]):
         return deny("invalid_failure_rca:evidence_ref_unresolved")
@@ -3009,7 +3049,32 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     # Check receipts against their original events before PR attribution.
     # A design recorded on the parent can itself have produced the split PR.
     _reconcile_design_history(conn, rows, (e for e in all_admitted_events if e[1] in own_ids))
-    ledger_rows = {r["task_id"]: (r, c) for r, c, *_ in parsed} if split_key else by_id
+    # One admission ledger per (repo, PR) for every entry path (ruling
+    # c7888829125). A split selects its key from the split root's row; a
+    # plain entry also keeps its root's own history, as before.
+    ledger_rows = {r["task_id"]: (r, c) for r, c, *_ in parsed}
+    ledger_key = split_key or ((repo, pr) if pr is not None else None)
+    # History a superseding root inherited is already in its counts.
+    inherited_roots = set()
+    pending = [root]
+    while pending:
+        node = pending.pop()
+        carried = ledger_rows[node][1].get("cap_inherited_from") if node in ledger_rows else None
+        for prior in (carried.get("root_task_ids", []) if isinstance(carried, dict) else []):
+            if isinstance(prior, str) and prior not in inherited_roots:
+                inherited_roots.add(prior)
+                pending.append(prior)
+
+    def counts_here(ev_task_id, fields, hold):
+        if split_key is None and ev_task_id == root:
+            return True
+        if ledger_key is None:
+            return False
+        key = _round_pr_key(ledger_rows, ev_task_id, fields,
+                            targets=(ledger_key,) if hold else ())
+        if key != ledger_key:
+            return False
+        return split_key is not None or _parsed_root(ledger_rows, ev_task_id) not in inherited_roots
     used_replacements = {
         fields["replaces_task_id"]
         for _, _, fields in all_admitted_events
@@ -3062,13 +3127,17 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
             predispatch_replacement_target = requested_target
 
     admissions = []
+    # The previous-round check stays on this lineage's own rounds; another
+    # root's use of the same PR counts against the cap but is not an ancestor.
+    lineage_admissions = []
     replacement = None
     for ev_id, ev_task_id, fields in all_admitted_events:
-        local = (_round_pr_key(ledger_rows, ev_task_id, fields) == split_key
-                 if split_key else ev_task_id == root)
+        survivor = fields.get("admitted_task_id")
+        freed = ev_id in released or survivor in unlaunched_refused
+        local = counts_here(ev_task_id, fields, hold=not freed)
+        own = local and (split_key is not None or ev_task_id == root)
         if local or (not split_key and ev_task_id in selected_ids):
-            survivor = fields.get("admitted_task_id")
-            if ev_id in released or survivor in unlaunched_refused:
+            if freed:
                 if fields.get("review_task_id") == review_id:
                     if _finding_id(fields.get("finding")) != finding:
                         return deny("released_admission_finding_mismatch")
@@ -3094,9 +3163,13 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                     return deny("replacement_finding_mismatch")
                 if local:
                     admissions.append(fields)
+                if own:
+                    lineage_admissions.append(fields)
             else:
                 if local:
                     admissions.append(fields)
+                if own:
+                    lineage_admissions.append(fields)
                 if fields.get("review_task_id") == review_id:
                     raise LineageHumanGateError(review_id, "review_already_used", survivor)
                 if _finding_id(fields.get("finding")) == finding:
@@ -3197,10 +3270,10 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         return deny("extra_rounds_exhausted")
     # The next refusal must descend from the last admitted round; an unrelated
     # old refusal sharing the issue cannot authorize concurrent work.
-    if admissions and admissions[-1].get("admitted_task_id") not in ancestors:
+    if lineage_admissions and lineage_admissions[-1].get("admitted_task_id") not in ancestors:
         if not (named_replacement_target is not None
-                and admissions[-1].get("admitted_task_id") == named_replacement_target
-                and admissions[-1].get("review_task_id") == review_id):
+                and lineage_admissions[-1].get("admitted_task_id") == named_replacement_target
+                and lineage_admissions[-1].get("review_task_id") == review_id):
             return deny("review_not_from_previous_round")
 
     for row, ctx in shared_rows:

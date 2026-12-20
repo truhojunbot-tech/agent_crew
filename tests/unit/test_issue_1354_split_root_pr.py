@@ -473,3 +473,130 @@ def test_signed_split_design_keeps_producer_and_review_binding(q, tmp_path, repo
     review_of(q, 'super', 'review-super', 1500)
     refuse(q, 'review-super')
     denied(q, correction('again', 'review-super', 'c555', 1500), 'corrective_rounds_exhausted')
+
+
+# Design round (ruling c7888829125): one (repo, PR) admission ledger for
+# every entry path. Repros of ChatGPT c7888578613 at 950e43ed.
+
+def split_spent(db, s):
+    """A recorded signed split corrective on the produced PR."""
+    event(db, s.root, 'lineage_extra_round_admitted', grant_kind='corrective_round',
+          admitted_task_id=s.task_id, review_task_id=s.review, finding=s.finding[1:],
+          root_task_id=s.root, authorizer='alfred', split_pr=[REPO, s.pr],
+          design_policy_hash='h', design_reconciliation=123456)
+
+
+def plain_lineage(db, s, *, review_pr=None):
+    """A separate plain root on the same repo, issue and PR, with a spent review."""
+    ctx = {'repo': REPO, 'issue': s.issue, 'risk_tier': 2, 'pr_number': s.pr}
+    insert(db, 'other-root', time.time(), pr=s.pr, context=ctx)
+    insert(db, 'other-review', time.time(), task_type='review', pr=review_pr or s.pr,
+           context=dict(ctx, prev_task_id='other-root', pr_number=review_pr or s.pr,
+                        lineage_terminal_reason=TERMINAL))
+    event(db, 'other-review', 'successor_refused', terminal_reason=TERMINAL)
+
+
+def plain_corrective(db, s, *, record=False):
+    request = correction('plain-corr', 'other-review', 'c999', s.pr)
+    ctx = {**request.context, 'repo': REPO, 'issue': s.issue, 'risk_tier': 2,
+           'pr_number': s.pr, 'prev_task_id': 'other-review'}
+    signed = ctx['technical_extra_round']
+    signed.update(issue=f'{REPO}#{s.issue}', task_id='plain-corr', authorizer='alfred',
+                  grant_comment=f'https://github.com/{REPO}/pull/{s.pr}#issuecomment-1')
+    signed['failure_rca']['evidence_ref'] = 'other-review'
+    return admit_lineage_extra_round(db, project=PROJECT, pr_number=s.pr, issue_number=s.issue,
+                                     task_context=ctx, task_id='plain-corr', record=record)
+
+
+@pytest.mark.parametrize('order', ['split-then-plain', 'plain-then-split'])
+def test_same_pr_ledger_is_order_independent(db, split, order):
+    exhaust(db, split)
+    plain_lineage(db, split)
+    # Each entry alone is admissible: the refusal below is the shared ledger.
+    assert plain_corrective(db, split)[0] == 'other-root'
+    assert prepare_split(db, split)[0] == split.root
+    if order == 'split-then-plain':
+        split_spent(db, split)
+        with pytest.raises(LineageHumanGateError, match='corrective_rounds_exhausted'):
+            plain_corrective(db, split)
+    else:
+        plain_corrective(db, split, record=True)
+        with pytest.raises(LineageHumanGateError, match='corrective_rounds_exhausted'):
+            prepare_split(db, split)
+
+
+def failed_round(db, s, *, pr):
+    insert(db, 'other-fix', time.time(), pr=pr,
+           context={'repo': REPO, 'issue': s.issue, 'risk_tier': 2, 'pr_number': s.pr,
+                    'prev_task_id': 'other-review'})
+    db.execute("UPDATE tasks SET status='failed', dispatch_attempt=1, dispatched_at=? "
+               "WHERE task_id='other-fix'", (time.time(),))
+    event(db, 'other-root', 'lineage_extra_round_admitted', grant_kind='corrective_round',
+          admitted_task_id='other-fix', review_task_id='other-review', finding='111',
+          root_task_id='other-root')
+
+
+@pytest.mark.parametrize('result_pr', ['same', 'null'])
+def test_failed_round_keeps_its_use_when_result_pr_is_null(db, split, result_pr):
+    exhaust(db, split)
+    plain_lineage(db, split)
+    failed_round(db, split, pr=split.pr if result_pr == 'same' else None)
+    with pytest.raises(LineageHumanGateError, match='corrective_rounds_exhausted'):
+        prepare_split(db, split)
+
+
+def test_failed_null_pr_round_is_held_when_its_rows_disagree(db, split):
+    exhaust(db, split)
+    plain_lineage(db, split, review_pr=1700)
+    failed_round(db, split, pr=None)
+    with pytest.raises(LineageHumanGateError, match='UNKNOWN_LINEAGE:admission_pr'):
+        prepare_split(db, split)
+
+
+def test_released_null_pr_round_still_frees_its_slot(db, split):
+    exhaust(db, split)
+    plain_lineage(db, split)
+    failed_round(db, split, pr=None)
+    db.execute("UPDATE tasks SET status='cancelled' WHERE task_id='other-fix'")
+    admitted = db.execute("SELECT event_id, fields FROM task_exec_events "
+                          "WHERE event='lineage_extra_round_admitted' AND task_id='other-root'"
+                          ).fetchone()
+    event(db, 'other-root', 'lineage_extra_round_released', admission_event_id=admitted[0],
+          admission=json.loads(admitted[1]), evidence_version=1)
+    assert prepare_split(db, split)[0] == split.root
+
+
+def other_pr_lineage(db, s):
+    """A separate root on PR #1700 with one fix round and one corrective."""
+    ctx = {'repo': REPO, 'issue': s.issue, 'risk_tier': 2, 'pr_number': 1700}
+    insert(db, 'other', time.time(), pr=1700, context=ctx)
+    insert(db, 'other-fix1', time.time(), pr=1700,
+           context=dict(ctx, prev_task_id='other', fix_round=1))
+    event(db, 'other', 'lineage_extra_round_admitted', grant_kind='corrective_round',
+          admitted_task_id='other-corr', review_task_id='other-rv', finding='222',
+          root_task_id='other')
+
+
+def supersede(db, s, targets):
+    history = admit_superseding_root(
+        db, project=PROJECT, task_id='probe', description='',
+        task_context={'repo': REPO, 'supersedes': targets,
+                      'failure_rca': {**ROOT_RCA, 'superseded_pr': s.pr,
+                                      'evidence_ref': s.review}})['cap_inherited_from']
+    return history['fix_rounds'], history['extra_rounds'], history['corrective_rounds']
+
+
+def test_mixed_supersede_unions_per_target(db, split):
+    exhaust(db, split)
+    split_spent(db, split)
+    other_pr_lineage(db, split)
+    assert supersede(db, split, [split.pr, 1700]) == (1, 2, 2)
+    assert supersede(db, split, [split.pr, 'other']) == (1, 2, 2)
+    assert supersede(db, split, [split.pr]) == (0, 1, 1)
+
+
+def test_mixed_supersede_refuses_a_root_spanning_prs(db, split):
+    exhaust(db, split)
+    split_spent(db, split)
+    with pytest.raises(LineageHumanGateError, match='conflicting_lineage_pr'):
+        supersede(db, split, [split.pr, split.parent])
