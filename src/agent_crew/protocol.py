@@ -18,6 +18,22 @@ RESULT_BRANCH_CONTEXT_KEY = "result_branch"
 RESULT_COMMIT_CONTEXT_KEY = "result_commit"
 
 
+#: Prefix on the stored summary of a result whose PR number disagreed with the
+#: one its task was dispatched for (#268). Grep-able on purpose: it is the only
+#: trace a human has that the reviewer answered a different question.
+PR_MISMATCH_MARKER = "[agent_crew] PR MISMATCH"
+
+
+def pr_mismatch_note(requested: int, reported: int, status: str) -> str:
+    """Server prefix persisted with an otherwise unmodified held result (#268)."""
+    return (
+        f"{PR_MISMATCH_MARKER}: this task was dispatched for PR #{requested}, "
+        f"but the result reports PR #{reported}. The reported status was "
+        f"{status!r}; held for a human because the two disagree and the "
+        f"server cannot tell which PR the findings below are about (#268)."
+    )
+
+
 def normalize_pr_number(value) -> Optional[int]:
     """``value`` as a PR number, or ``None`` when it does not name one.
 

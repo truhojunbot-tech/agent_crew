@@ -44,6 +44,8 @@ from agent_crew.protocol import (
     TaskRequest,
     TaskResult,
     normalize_pr_number,
+    PR_MISMATCH_MARKER,
+    pr_mismatch_note,
 )
 from agent_crew.queue import (TaskQueue, PausedError, TaskAlreadyExistsError,
                               DuplicateReviewError, MalformedStoredRow, AdmissionRefused,
@@ -206,10 +208,6 @@ FIX_EXHAUSTED_MARKER = "[agent_crew] Automated fix rounds exhausted"
 #: Announcement kind for the durable one-shot claim (see TaskQueue).
 FIX_EXHAUSTED_KIND = "fix_exhausted"
 
-#: Prefix on the stored summary of a result whose PR number disagreed with the
-#: one its task was dispatched for (#268). Grep-able on purpose: it is the only
-#: trace a human has that the reviewer answered a different question.
-PR_MISMATCH_MARKER = "[agent_crew] PR MISMATCH"
 MISSING_IMPLEMENT_REF_DETAIL = "result named no commit, branch or pr_number"
 
 
@@ -779,12 +777,7 @@ def hold_mismatched_pr_result(task_id: str, result: TaskResult,
         f"requested_pr=#{requested} reported_pr=#{reported} "
         f"reported_status={result.status!r}"
     )
-    note = (
-        f"{PR_MISMATCH_MARKER}: this task was dispatched for PR #{requested}, "
-        f"but the result reports PR #{reported}. The reported status was "
-        f"{result.status!r}; held for a human because the two disagree and the "
-        f"server cannot tell which PR the findings below are about (#268)."
-    )
+    note = pr_mismatch_note(requested, reported, result.status)
     return (
         replace(result, status="needs_human",
                 summary=f"{note}\n\n{result.summary or ''}".rstrip()),

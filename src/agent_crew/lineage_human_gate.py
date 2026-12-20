@@ -14,7 +14,7 @@ import re
 import sqlite3
 import time
 
-from agent_crew.protocol import RESULT_COMMIT_CONTEXT_KEY, normalize_pr_number
+from agent_crew.protocol import RESULT_COMMIT_CONTEXT_KEY, normalize_pr_number, pr_mismatch_note
 from agent_crew.risk_tier import risk_declaration
 from agent_crew.role_mapping import PANE_PROVIDERS, provider_family
 
@@ -1329,14 +1329,30 @@ def _reconcile_design_history(conn, members, events):
                 hold(node)
 
 
-def _design_producer(conn, design_id, verify_execute_start):
+def _reviewed_split_result(posted, design_ctx, review, review_ctx):
+    """Recognize only #268 holds of completed, verified, independently reviewed commits."""
+    pr = review["pr_number"]
+    requested = normalize_pr_number(design_ctx.get("pr_number"))
+    artifact = design_ctx.get("result_artifact")
+    commit = _norm_sha(posted.get("commit"))
+    summary = posted.get("summary")
+    return (requested and requested != pr and posted.get("pr_number") == pr
+            and isinstance(summary, str)
+            and summary.startswith(pr_mismatch_note(requested, pr, "completed"))
+            and isinstance(artifact, dict) and artifact.get("kind") == "commit"
+            and commit and _norm_sha(design_ctx.get(RESULT_COMMIT_CONTEXT_KEY)) == commit
+            and review["status"] == "completed" and review["verdict"] == "request_changes"
+            and _checked_review_sha(review_ctx, expected_pr=pr) == commit)
+
+
+def _design_producer(conn, design_id, verify_execute_start, *, split_review=None):
     """Prove the completed dispatch independently of the optional G12 history."""
     rows = conn.execute(
-        "SELECT t.dispatch_attempt, t.dispatch_agent, t.dispatched_at, t.claimed_by_agent, "
+        "SELECT t.status, t.dispatch_attempt, t.dispatch_agent, t.dispatched_at, t.claimed_by_agent, "
         "t.claimed_at, t.result_posted_at, r.receipt_json, r.attempt, r.receipt_id "
         "FROM tasks t JOIN authorization_receipts r ON r.receipt_id=t.receipt_id "
         "AND r.task_id=t.task_id WHERE t.task_id=? AND t.task_type='implement' "
-        "AND t.status='completed' AND r.state='CONSUMED' LIMIT 2",
+        "AND r.state='CONSUMED' LIMIT 2",
         (design_id,)).fetchall()
     if len(rows) != 1:
         return None
@@ -1358,7 +1374,14 @@ def _design_producer(conn, design_id, verify_execute_start):
         return None
     dispatch = provenance.get("design_dispatch")
     result = provenance.get("design_result")
-    if dispatch is None and result is None:
+    expected_dispatch = {"agent": row["dispatch_agent"], "at": row["dispatched_at"],
+                         "attempt": row["dispatch_attempt"], "receipt_attempt": row["attempt"]}
+    held = row["status"] == "needs_human" and split_review is not None
+    if row["status"] != "completed" and not held:
+        return None
+    if dispatch is not None and dispatch != expected_dispatch:
+        return None
+    if held or (dispatch is None and result is None):
         # Before v1 no receipt identified the producing attempt after a
         # reassignment. Only a single claim/dispatch with a matching result
         # and spent execute-start nonce is unambiguous.
@@ -1367,11 +1390,13 @@ def _design_producer(conn, design_id, verify_execute_start):
         posted = conn.execute(
             "SELECT result_json FROM cascade_outbox WHERE parent_task_id=? AND created_at=?",
             (design_id, row["result_posted_at"])).fetchone()
-        legacy = _parse_context(posted["result_json"]) if posted else {}
-        if legacy.get("task_id") != design_id or legacy.get("status") != "completed":
+        submitted = _parse_context(posted["result_json"]) if posted else {}
+        if submitted.get("task_id") != design_id or submitted.get("status") != row["status"]:
             return None
-    elif (dispatch != {"agent": row["dispatch_agent"], "at": row["dispatched_at"],
-                       "attempt": row["dispatch_attempt"], "receipt_attempt": row["attempt"]}
+        # #268 holds the completed split before design_result is stamped.
+        if held and (result is not None or not _reviewed_split_result(submitted, *split_review)):
+            return None
+    elif (dispatch is None
           or result != {"at": row["result_posted_at"], "receipt_attempt": row["attempt"]}):
         return None
     spent = conn.execute(
@@ -2520,6 +2545,71 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
     return context
 
 
+def _split_cap_edges(parsed, context, seeds):
+    """Cut the parent edges of implementations that opened their own PR (#1354).
+
+    The queue can carry the original root on every subsequent review and fix.
+    Remove that shortcut only along a persisted prev_task_id path through a
+    split. Keep the original rows for intent, owner and receipt checks.
+    """
+    by_id = {row["task_id"]: (row, ctx) for row, ctx, *_ in parsed}
+    parents = {}
+    for node, (row, ctx) in by_id.items():
+        pr = row["pr_number"]
+        prev = ctx.get("prev_task_id")
+        if (row["task_type"] != "implement" or type(pr) is not int or pr <= 0
+                or row["status"] not in ("completed", "needs_human")
+                or not isinstance(prev, str) or prev not in by_id):
+            continue
+        previous, prior_ctx = by_id[prev]
+        prior_pr = previous["pr_number"]
+        if (type(prior_pr) is not int or prior_pr <= 0 or prior_pr == pr
+                or not ctx.get("repo") or ctx["repo"] != prior_ctx.get("repo")
+                or successor_pr_identity(prior_pr, ctx) != (ctx["repo"], prior_pr)):
+            continue
+        parent = _parsed_root(by_id, prev)
+        if parent:
+            parents[node] = parent
+    if not parents:
+        return parsed, seeds, parents
+
+    # Follow only predecessor edges, before building the undirected component.
+    children = {}
+    for node, (_, ctx) in by_id.items():
+        prev = ctx.get("prev_task_id")
+        if isinstance(prev, str):
+            children.setdefault(prev, []).append(node)
+    inherited = parents.copy()
+    pending = list(parents)
+    while pending:
+        node = pending.pop()
+        for child in children.get(node, ()):
+            if child not in inherited:
+                inherited[child] = inherited[node]
+                pending.append(child)
+
+    def without_parent(ctx, links, parent, split=False):
+        if not parent:
+            return links
+        # Preserve unrelated explicit links, even if they name the same task.
+        return _lineage_links({
+            k: ctx[k] for k in _LINK_KEYS if k in ctx
+            and not (split and k == "prev_task_id")
+            and not (k in ("lineage_root_id", "lineage_root_task_id", "root_task_id")
+                     and ctx[k] == parent)
+        })[0] & links
+
+    scoped = []
+    for row, ctx, links, error in parsed:
+        node = row["task_id"]
+        links = without_parent(ctx, links, inherited.get(node), node in parents)
+        scoped.append((row, ctx, links, error))
+    prev = context.get("prev_task_id")
+    if isinstance(prev, str):
+        seeds = without_parent(context, seeds, inherited.get(prev))
+    return scoped, seeds, parents
+
+
 def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                              task_context, task_id, verified_owner=False,
                              parsed=None, record=True, comment_records=None,
@@ -2591,7 +2681,8 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         key: value for key, value in context.items()
         if key not in root_keys or value != task_id
     })
-    rows, chain_error = _resolved_chain(parsed, seeds)
+    cap_graph, seeds, split_parents = _split_cap_edges(parsed, context, seeds)
+    rows, chain_error = _resolved_chain(cap_graph, seeds)
     if chain_error == "cyclic_lineage":
         return deny(chain_error)
     # An absent direct reference is not evidence of an independent chain.
@@ -2608,7 +2699,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
             if not independent_pr or row["pr_number"] == pr
         }
         rows, fallback_error = _resolved_chain(
-            parsed, fallback_ids, validate_cycles=False)
+            cap_graph, fallback_ids, validate_cycles=False)
         chain_error = chain_error or fallback_error
     # Only persisted ancestry and the destination PR participate in conflicts
     # and finding uniqueness. Never expand through another PR's issue anchor.
@@ -2650,16 +2741,23 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                     if row["task_id"] in refused_ids), None)
     shared_exhausted = any(row["task_id"] in refused_ids for row, _ in authority_rows)
 
-    def stored_pr(row, ctx):
-        return row["pr_number"] or ctx.get("pr_number")
+    split_component = not own_ids.isdisjoint(split_parents)
+
+    def on_destination(row, ctx):
+        # A copied dispatch PR cannot establish membership across a split.
+        if split_component:
+            return (ctx.get("repo"), row["pr_number"]) == (context.get("repo"), pr)
+        return (row["pr_number"] or ctx.get("pr_number")) == pr
 
     # A real B component cannot be used to target an exhausted A PR. Changing
     # PRs remains possible unless the destination itself has exhausted history.
-    if (pr is not None
-            and any(row["task_id"] in refused_ids and stored_pr(row, ctx) == pr
-                    for row, ctx in shared_rows)
-            and not any(stored_pr(row, ctx) == pr for row, ctx in rows)):
-        return deny("conflicting_lineage_pr")
+    if pr is not None:
+        exhausted = next((row["task_id"] for row, ctx in shared_rows
+                          if row["task_id"] in refused_ids and on_destination(row, ctx)), None)
+        if exhausted and not any(on_destination(row, ctx) for row, ctx in rows):
+            return deny("conflicting_lineage_pr")
+        if split_component and exhausted:
+            blocker = blocker or exhausted
     if (not fresh_root and not independent_pr and blocker is None and not shared_exhausted
             and "technical_extra_round" not in context):
         return None
@@ -2781,6 +2879,8 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         if root in ancestors:
             return deny("cyclic_lineage")
         ancestors.add(root)
+        if root in split_parents:
+            break
         parent = by_id[root][1].get("prev_task_id")
         if not parent:
             break
@@ -2851,7 +2951,17 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
             "WHERE event='lineage_extra_round_admitted' ORDER BY event_id"
         )
     ]
-    _reconcile_design_history(conn, rows, (e for e in all_admitted_events if e[1] == root))
+    # A signed design is admitted *before* the implementation opens its PR.
+    # Its original event stays on the parent ledger. Carry only events for
+    # this split's own implementations, preserving their signed root binding.
+    def local_event(event_root, fields):
+        child = fields.get("admitted_task_id")
+        return (event_root == root
+                or (root in split_parents and event_root == split_parents[root]
+                    and isinstance(child, str) and child in own_ids))
+
+    _reconcile_design_history(conn, rows, (e for e in all_admitted_events
+                                           if local_event(e[1], e[2])))
     used_replacements = {
         fields["replaces_task_id"]
         for _, _, fields in all_admitted_events
@@ -2906,7 +3016,8 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     admissions = []
     replacement = None
     for ev_id, ev_task_id, fields in all_admitted_events:
-        if ev_task_id in selected_ids:
+        local = local_event(ev_task_id, fields)
+        if ev_task_id in selected_ids or local:
             survivor = fields.get("admitted_task_id")
             if ev_id in released or survivor in unlaunched_refused:
                 if fields.get("review_task_id") == review_id:
@@ -2932,10 +3043,10 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                     return deny("invalid_replaces_task_id")
                 if _finding_id(fields.get("finding")) != finding:
                     return deny("replacement_finding_mismatch")
-                if ev_task_id == root:
+                if local:
                     admissions.append(fields)
             else:
-                if ev_task_id == root:
+                if local:
                     admissions.append(fields)
                 if fields.get("review_task_id") == review_id:
                     raise LineageHumanGateError(review_id, "review_already_used", survivor)
@@ -3000,7 +3111,8 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
             # this slot. Use the effective ledger after releases, and the PR
             # the design actually produced (which may differ from root's).
             design = admissions[-1]
-            if (total != 3 or "design_reconciliation" not in design
+            split_design = root in split_parents and design.get("admitted_task_id") == root
+            if (total != (1 if split_design else 3) or "design_reconciliation" not in design
                     or grant["authorizer"] != "alfred"):
                 return deny("extra_rounds_exhausted")
             if grant.get("task_id") != task_id:
@@ -3011,11 +3123,19 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                     or predecessor[1].get("prev_task_id") != design_id
                     or rca["evidence_ref"] != review_id):
                 return deny("invalid_failure_rca:evidence_ref")
-            if (not same_child_pr(design_id)
+            split_review = None
+            if split_design:
+                design_row, design_ctx = by_id[design_id]
+                design_matches = (design_ctx.get("repo"), design_row["pr_number"]) == (repo, pr)
+                split_review = (design_ctx, *predecessor)
+            else:
+                design_matches = same_child_pr(design_id)
+            if (not design_matches
                     or successor_pr_identity(predecessor[0]["pr_number"], predecessor[1]) != (repo, pr)
                     or successor_pr_identity(pr, context) != (repo, pr)):
                 return deny("conflicting_lineage_pr")
-            producer = (_design_producer(conn, design_id, verify_execute_start)
+            producer = (_design_producer(conn, design_id, verify_execute_start,
+                                         split_review=split_review)
                         if verify_execute_start is not None else None)
             if not producer:
                 return deny("corrective_round:design_producer_unknown")
@@ -3031,7 +3151,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
             comment_records=comment_records, conn=conn)
         if corrective_refusal:
             return deny(corrective_refusal)
-    elif total >= 2:
+    elif total >= 2 or has_design:
         return deny("extra_rounds_exhausted")
     # The next refusal must descend from the last admitted round; an unrelated
     # old refusal sharing the issue cannot authorize concurrent work.
