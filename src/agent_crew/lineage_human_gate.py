@@ -2753,8 +2753,11 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     # A grant cannot select its project. Missing predecessors are refused below.
     lineage_project = predecessor[0]["project"] if predecessor else project
     authorizer = grant.get("authorizer")
-    authorized = isinstance(authorizer, str) and authorizer in lineage_authorizers(lineage_project)
-    if not authorized and authorizer != "coordinator":
+    authorizers = lineage_authorizers(lineage_project)
+    authorized = isinstance(authorizer, str) and authorizer in authorizers
+    # The legacy role label needs a mapped coordinator and never grants named authority.
+    legacy_coordinator = authorizer == "coordinator" and authorizers != {"alfred"}
+    if not authorized and not legacy_coordinator:
         return deny("invalid_technical_extra_round:authorizer")
     finding = _finding_id(grant.get("finding"))
     if finding is None:

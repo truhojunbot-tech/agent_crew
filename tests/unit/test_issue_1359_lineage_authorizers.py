@@ -13,6 +13,7 @@ from tests.unit.test_issue_1081cr_lineage_admission import (
     two_plain,
 )
 from tests.unit.test_issue_1081cr_lineage_admission import q as q  # noqa: PLC0414 - shared fixture
+from tests.unit.test_issue_1216_supersede_rca_gate import corrective
 from tests.unit.test_issue_1296_successor_identity import BINDING, failed_child, named
 from tests.unit.test_issue_1339_design_corrective import (
     complete_design,
@@ -43,6 +44,36 @@ def test_bad_override_warns_and_uses_defaults(monkeypatch, caplog, raw):
     monkeypatch.setenv(ENV, raw)
     assert gate.lineage_authorizers('athena') == {'alfred', 'athena-ops'}
     assert ENV in caplog.text
+
+
+@pytest.mark.parametrize('bad_override', [False, True])
+@pytest.mark.parametrize('kind', ['plain', 'corrective'])
+def test_unmapped_project_requires_alfred_before_design(q, monkeypatch, bad_override, kind):
+    exhausted(q)
+    repo = 'truhojunbot-tech/unmapped'
+    with q._connect() as conn:
+        conn.execute("UPDATE tasks SET project='unmapped', context=json_set(context, '$.repo', ?)",
+                     (repo,))
+    if bad_override:
+        monkeypatch.setenv(ENV, '{"unmapped":')
+    if kind == 'plain':
+        request = extra('x1')
+    else:
+        request = corrective(parent='review', model_escalation={'claude': 'claude-fable-5-1'})
+    request.project = 'unmapped'
+    request.context['repo'] = repo
+    grant = request.context['technical_extra_round']
+    grant.update(issue=f'{repo}#1081', project='agent_crew', authorizer='coordinator')
+
+    def admitted_authorizers():
+        return [e['authorizer'] for e in q.get_exec_state('root')['events']
+                if e['event'] == 'lineage_extra_round_admitted']
+
+    denied(q, request, INVALID)
+    assert admitted_authorizers() == []
+    grant['authorizer'] = 'alfred'
+    assert q.enqueue(request) == request.task_id
+    assert admitted_authorizers() == ['alfred']
 
 
 @pytest.mark.parametrize('project,allowed,foreign', [
