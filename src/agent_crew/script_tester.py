@@ -36,7 +36,7 @@ from typing import NamedTuple, Optional
 from agent_crew.process_cleanup import kill_session
 from agent_crew.protocol import TaskResult
 from agent_crew.auto_batch import BatchHandoff
-from agent_crew.host_suite import host_suite_slot, HostSuiteDeferred
+from agent_crew.host_suite import HostSuiteAbandoned, HostSuiteDeferred, host_suite_slot
 from agent_crew.script_test_selection import selection_plan
 
 logger = logging.getLogger(__name__)
@@ -140,9 +140,12 @@ class HostLoadGate:
     port: Optional[int] = None
     on_deferred: Optional[Callable[[dict], None]] = None
     on_acquired: Optional[Callable[[], None]] = None
+    check_active: Optional[Callable[[], None]] = None
 
     @classmethod
-    def from_env(cls, **kwargs) -> "HostLoadGate":
+    def from_env(cls, *, cancel_event=None, **kwargs) -> "HostLoadGate":
+        if cancel_event is not None:
+            kwargs.setdefault("sleep", cancel_event.wait)
         return cls(max_load=max_load(), **kwargs)
 
     def admit(self) -> dict:
@@ -151,6 +154,8 @@ class HostLoadGate:
         started = self.clock()
         readings: list = []
         while True:
+            if self.check_active:
+                self.check_active()
             load = read()
             waited = self.clock() - started
             readings.append({"load_5m": load, "waited_s": round(waited, 3)})
@@ -719,6 +724,7 @@ def _admit_full_suite(load_gate: Optional[HostLoadGate], record: Optional[dict])
 @contextmanager
 def _full_suite_slot(load_gate: Optional[HostLoadGate], record: Optional[dict]):
     ticket = {key: record.get(key) for key in ("project", "task_id", "priority")} if record else {}
+    check_active = load_gate.check_active if load_gate is not None else None
     timing = ({"clock": load_gate.clock, "sleep": load_gate.sleep,
                "on_check": load_gate.on_check, "port": load_gate.port}
               if load_gate is not None else {})
@@ -726,7 +732,9 @@ def _full_suite_slot(load_gate: Optional[HostLoadGate], record: Optional[dict]):
         # Resume once in the same task/executor binding; never enter unlocked.
         for attempt in range(2):
             try:
-                receipt = stack.enter_context(host_suite_slot(kind="script_test", **ticket, **timing))
+                # Each entry (including resume) checks before its first ticket.
+                receipt = stack.enter_context(host_suite_slot(
+                    kind="script_test", check_active=check_active, **ticket, **timing))
                 break
             except HostSuiteDeferred as exc:
                 if record is not None:
@@ -746,8 +754,14 @@ def _full_suite_slot(load_gate: Optional[HostLoadGate], record: Optional[dict]):
                 record.get("queue_wait_s", 0.0) + receipt["queue_wait_s"], 3)
             record["host_suite_contended"] = False
         if load_gate is not None and load_gate.on_acquired is not None:
+            if check_active:
+                check_active()
             callback, load_gate.on_acquired = load_gate.on_acquired, None
             callback()
+        # The acquisition hook may itself take time. Check every suite launch,
+        # including collection and uncached base runs, while ExitStack owns the lock.
+        if check_active:
+            check_active()
         yield receipt
 
 
@@ -1302,7 +1316,7 @@ def integration_test_task(task, repo: str, project: str) -> bool:
 def execute_test_task(task, *, repo: str, state: Optional[Mapping], cache_dir: str,
                       runner: Callable = run_command,
                       load_gate: Optional[HostLoadGate] = None, project: str = "") -> TaskResult:
-    """Run one ``test`` task by script. Never raises; never calls a provider."""
+    """Run one script test. Hand-offs and abandoned waits propagate to the server."""
     ctx = task.context if isinstance(task.context, dict) else {}
     pr_number = ctx.get("pr_number")
     pr_number = pr_number if isinstance(pr_number, int) and not isinstance(pr_number, bool) else None
@@ -1349,7 +1363,7 @@ def execute_test_task(task, *, repo: str, state: Optional[Mapping], cache_dir: s
                 record.update(outcome=FAILED, reason="ci_red")
             else:
                 record.update(outcome=INCOMPLETE, reason=f"ci_{ci_state}")
-    except BatchHandoff:
+    except (BatchHandoff, HostSuiteAbandoned):
         raise
     except Exception as exc:  # noqa: BLE001 — the stage reports, never crashes
         logger.exception("script test setup failed for %s", task.task_id)

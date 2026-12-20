@@ -17,6 +17,10 @@ _WAIT_S = 3600.0
 _LEASE_S = 3 * _POLL_S  # Renew after one poll, leaving two polls of slack.
 
 
+class HostSuiteAbandoned(RuntimeError):
+    """The waiting dispatch no longer owns the task. Do not submit a result."""
+
+
 class HostSuiteDeferred(RuntimeError):
     """Slot deadline expired; no suite was launched."""
     reason = "host_suite_contended"
@@ -113,9 +117,26 @@ def _register(tickets, ticket, now, deadline):
     return tickets.index(ticket) + 1
 
 
+def _withdraw_ticket(path, clock, ticket_id, *, abandoned):
+    try:
+        for attempt in range(2 if abandoned else 1):
+            if attempt:
+                # Retry a writer collision once. The cancelled waiter's own
+                # sleep would wake immediately because its event is set.
+                time.sleep(_QUEUE_RETRY_S)
+            with _locked_queue(path, clock) as tickets:
+                if tickets is not None:
+                    tickets[:] = [t for t in tickets if t["id"] != ticket_id]
+                    return
+        logger.warning("Queue busy removing suite ticket %s", ticket_id)
+    except OSError:
+        logger.warning("Could not remove suite ticket %s", ticket_id, exc_info=True)
+
+
 @contextmanager
 def host_suite_slot(*, kind, port=None, project=None, task_id=None, priority=None,
-                    clock=time.monotonic, sleep=time.sleep, on_check=None):
+                    clock=time.monotonic, sleep=time.sleep, on_check=None,
+                    check_active=None):
     """Hold the slot until the suite exits, or defer after one hour.
 
     Never unlink the file: all contenders must flock the same inode. Only the
@@ -124,6 +145,8 @@ def host_suite_slot(*, kind, port=None, project=None, task_id=None, priority=Non
     ``ticket_position`` is the last observed one-based rank, or None before
     registration. Lower priority numbers go first after applying the weights in
     AGENT_CREW_HOST_SUITE_PROJECT_WEIGHT (e.g. athena=-1,other=1).
+    ``check_active`` may raise to withdraw before any registration or flock
+    attempt. It runs outside the queue lock, including on metadata retries.
     """
     path = Path(os.environ.get("AGENT_CREW_HOST_SUITE_LOCK",
                                "~/.agent_crew/host_full_suite.lock")).expanduser()
@@ -141,11 +164,14 @@ def host_suite_slot(*, kind, port=None, project=None, task_id=None, priority=Non
     position = None
     acquired = False
     admitted = False
+    abandoned = False
     next_check = started
     retrying_queue = False
     with path.open("a+") as handle:
         try:
             while True:
+                if check_active:
+                    check_active()
                 with _locked_queue(queue_path, clock) as tickets:
                     checked_at = clock()
                     if tickets is not None and checked_at < deadline:
@@ -186,16 +212,14 @@ def host_suite_slot(*, kind, port=None, project=None, task_id=None, priority=Non
                 delay = max(0.0, next_check - clock())
                 sleep(min(_QUEUE_RETRY_S, delay) if retrying_queue else delay)
             yield receipt
+        except HostSuiteAbandoned:
+            abandoned = True
+            raise
         finally:
             if not admitted and position is not None:
                 # A failed queue commit can leave a registered winner on disk
                 # even if it already holds the suite flock.
-                try:
-                    with _locked_queue(queue_path, clock) as tickets:
-                        if tickets is not None:
-                            tickets[:] = [t for t in tickets if t["id"] != ticket["id"]]
-                except OSError:
-                    logger.warning("Could not remove suite ticket %s", ticket["id"], exc_info=True)
+                _withdraw_ticket(queue_path, clock, ticket["id"], abandoned=abandoned)
             if acquired:
                 # Non-head waiters can read the owner without probing the flock.
                 handle.truncate(0)
