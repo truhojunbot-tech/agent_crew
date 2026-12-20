@@ -639,16 +639,25 @@ def _row_pr_key(row, ctx):
     return None
 
 
+def _pr_claims(row, ctx):
+    """Every (repo, PR) a row or its context names. Relevance only, never attribution."""
+    repo = ctx.get("repo")
+    if not isinstance(repo, str):
+        return set()
+    return {(repo, pr) for pr in (row["pr_number"], normalize_pr_number(ctx.get("pr_number")))
+            if type(pr) is int and pr > 0}
+
+
 def _round_pr_key(by_id, event_root, fields, *, targets=()):
     """The one (repo, PR) ledger an admission counts against (ruling c7888829125).
 
-    Every entry path, plain or split, reads this key, so the order in which
-    admissions were recorded cannot change a count. Only server-recorded
-    values attribute: the signed ``split_pr`` stamp, else the admitted task's
-    stored row. A dispatched round whose result left the row PR NULL keeps
-    its use under the admitted review and root rows when they name one
-    (repo, PR). When they disagree on a ledger in ``targets``, the admission
-    is held instead of being dropped or counted as zero.
+    Every entry path, plain, split or supersede, reads this key, so the order
+    in which admissions were recorded cannot change a count. Only
+    server-recorded values attribute: the signed ``split_pr`` stamp, the
+    admitted task's stored row PR, else the ``admission_pr`` the gate stamped
+    when it admitted the round. A dispatched round whose row PR is NULL and
+    that carries no stamp is held when any row it touches names a ledger in
+    ``targets``; context never attributes it (c7891216944).
     """
     if event_root not in by_id:
         return None
@@ -667,14 +676,33 @@ def _round_pr_key(by_id, event_root, fields, *, targets=()):
     key = _row_pr_key(*row)
     if key is not None:
         return key
-    review = fields.get("review_task_id")
-    recorded = {_row_pr_key(*by_id[node]) for node in (review, event_root)
-                if isinstance(node, str) and node in by_id} - {None}
-    if len(recorded) == 1:
-        return recorded.pop()
-    if recorded & set(targets):
+    if "admission_pr" in fields:
+        stamp = fields["admission_pr"]
+        if (not isinstance(stamp, list) or len(stamp) != 2 or not isinstance(stamp[0], str)
+                or type(stamp[1]) is not int or stamp[1] <= 0):
+            raise LineageHumanGateError(child, "UNKNOWN_LINEAGE:admission_pr")
+        return tuple(stamp)
+    claims = set()
+    for node in (child, fields.get("review_task_id"), event_root):
+        if isinstance(node, str) and node in by_id:
+            claims |= _pr_claims(*by_id[node])
+    if claims & set(targets):
         raise LineageHumanGateError(child, "UNKNOWN_LINEAGE:admission_pr")
     return None
+
+
+def _inherited_event_ids(node, inherited):
+    """Admission event ids a stored history counted, or ``None`` for a legacy aggregate.
+
+    A history with nothing to deduplicate (no extra rounds) is never legacy.
+    """
+    if "event_ids" not in inherited:
+        return None if inherited["extra_rounds"] else set()
+    ids = inherited["event_ids"]
+    if (not isinstance(ids, list) or any(type(i) is not int for i in ids)
+            or len(set(ids)) != len(ids) or len(ids) != inherited["extra_rounds"]):
+        raise LineageHumanGateError(node, "UNKNOWN_LINEAGE:cap_history")
+    return set(ids)
 
 
 def superseded_cap_history(conn, parsed, by_id, roots, *, pr_numbers=(), repo=None,
@@ -684,52 +712,73 @@ def superseded_cap_history(conn, parsed, by_id, roots, *, pr_numbers=(), repo=No
     ``roots`` are lineage roots :func:`resolve_lineage_roots` found in the
     stored rows; nothing here is read from the request. ``fix_rounds`` sums,
     per lineage, the highest ``fix_round`` reached plus what that lineage had
-    itself inherited; ``extra_rounds`` counts its ``lineage_extra_round_admitted``
-    events the same way, and ``corrective_rounds`` the ones of that grant kind,
-    so a corrective round spent anywhere up the inheritance chain stays spent.
+    itself inherited. ``extra_rounds`` and ``corrective_rounds`` count the
+    union, by event id, of the lineages' ``lineage_extra_round_admitted``
+    events and the events their inherited histories counted, so a round
+    reached both directly and through inheritance counts once. A legacy
+    aggregate without event ids that could overlap another source is held.
     ``exhausted`` is a durable cap refusal somewhere in the lineage.
     ``members`` are the lineages' stored rows, for evidence binding.
 
     When a target is a signed split PR, history is read per (repo, PR)
-    target and unioned by event. ``named_roots`` (roots declared by id) then
-    each name the one (repo, PR) their rows carry; a named root that spans
-    several is refused rather than silently narrowed to the PR targets.
+    target. Each root declared by id (``named_roots``) first resolves to the
+    one (repo, PR) its rows carry, and every root on that ledger is read; a
+    named root that spans several is refused before anything is inherited.
     """
-    members = {}
     released_tasks = {f["admitted_task_id"] for f in released_admissions(conn).values()}
-    for row, ctx, *_ in parsed:
-        root = _parsed_root(by_id, row["task_id"])
-        if root in roots:
-            members.setdefault(root, []).append((row, ctx))
-    member_rows = [pair for rows in members.values() for pair in rows]
-    all_ids = [row["task_id"] for row, _ in member_rows]
-    unlaunched_refused = _unlaunched_argv_refused_tasks(conn, all_ids)
-    # The graph still resolves to the dispatch root. Read signed split
-    # events on its implementations too, before filtering to the named PR.
-    admissions = _effective_admissions(conn, all_ids, members=member_rows)
-    split_keys = {_round_pr_key(by_id, node, fields) for node, fields in admissions
+
+    def lineages(wanted):
+        grouped = {}
+        for row, ctx, *_ in parsed:
+            root = _parsed_root(by_id, row["task_id"])
+            if root in wanted:
+                grouped.setdefault(root, []).append((row, ctx))
+        return grouped
+
+    def read(grouped):
+        pairs = [pair for rows in grouped.values() for pair in rows]
+        return pairs, _effective_admissions(conn, [r["task_id"] for r, _ in pairs], members=pairs)
+
+    roots = set(roots)
+    members = lineages(roots)
+    member_rows, admissions = read(members)
+    split_keys = {_round_pr_key(by_id, node, fields) for _, node, fields in admissions
                   if "split_pr" in fields}
     targets = set()
     named = set()
-    node_root = {}
     if any(pr in pr_numbers for _, pr in split_keys):
         if not isinstance(repo, str) or not any((repo, pr) in split_keys for pr in pr_numbers):
             raise LineageHumanGateError(min(roots), "conflicting_lineage_repo")
         targets = {(repo, pr) for pr in pr_numbers}
-        for root in sorted(set(named_roots) & set(members)):
-            keys = {_row_pr_key(r, c) for r, c in members[root]} - {None}
+        for root in sorted(set(named_roots)):
+            keys = {_row_pr_key(r, c) for r, c in members.get(root, [])} - {None}
             if len(keys) != 1:
                 raise LineageHumanGateError(root, "conflicting_lineage_pr")
             targets |= keys
             named.add(root)
-        node_root = {r["task_id"]: root for root, rows in members.items() for r, _ in rows}
+        # A root id selects a ledger, never narrows it: read every root
+        # with a row on each target (repo, PR).
+        on_targets = {}
+        for row, ctx, *_ in parsed:
+            if _row_pr_key(row, ctx) in targets:
+                on_targets[row["task_id"]] = _parsed_root(by_id, row["task_id"])
+        if None in on_targets.values():
+            node = min(n for n, r in on_targets.items() if r is None)
+            raise LineageHumanGateError(node, "UNKNOWN_LINEAGE:cap_history")
+        if set(on_targets.values()) - roots:
+            roots |= set(on_targets.values())
+            members = lineages(roots)
+            member_rows, admissions = read(members)
+    node_root = {r["task_id"]: root for root, rows in members.items() for r, _ in rows}
+    unlaunched_refused = _unlaunched_argv_refused_tasks(conn, list(node_root))
+    if targets:
         members = {root: [(r, c) for r, c in rows if root in named or _row_pr_key(r, c) in targets]
                    for root, rows in members.items()}
     fix_rounds = 0
-    extra_rounds = 0
-    corrective_rounds = 0
     exhausted = False
     member_ids = []
+    inherited_ids = set()
+    legacy = []
     for root, rows in members.items():
         local = 0
         for row, ctx in rows:
@@ -753,26 +802,52 @@ def superseded_cap_history(conn, parsed, by_id, roots, *, pr_numbers=(), repo=No
                     for k in ("fix_rounds", "extra_rounds", "corrective_rounds"))):
             raise LineageHumanGateError(root, "UNKNOWN_LINEAGE:cap_history")
         if isinstance(inherited, dict):
-            if type(inherited.get("fix_rounds")) is int:
-                local += inherited["fix_rounds"]
-            if type(inherited.get("extra_rounds")) is int:
-                extra_rounds += inherited["extra_rounds"]
-            if type(inherited.get("corrective_rounds")) is int:
-                corrective_rounds += inherited["corrective_rounds"]
+            local += inherited["fix_rounds"]
+            ids = _inherited_event_ids(root, inherited)
+            if ids is None:
+                legacy.append((root, inherited))
+            else:
+                inherited_ids |= ids
             if inherited.get("exhausted") is True:
                 exhausted = True
         fix_rounds += local
     member_rows = [pair for rows in members.values() for pair in rows]
-    for node, fields in admissions:
+    counted = {}
+    for event_id, node, fields in admissions:
         if targets:
-            if (node_root.get(node) not in named
-                    and _round_pr_key(by_id, node, fields, targets=targets) not in targets):
+            if _round_pr_key(by_id, node, fields, targets=targets) not in targets:
                 continue
         elif node not in roots and (pr_numbers or "split_pr" not in fields):
             continue
-        extra_rounds += 1
-        if fields.get("grant_kind") == "corrective_round":
-            corrective_rounds += 1
+        counted[event_id] = (node, fields)
+    missing = sorted(inherited_ids - set(counted))
+    for event in conn.execute(
+            "SELECT event_id, task_id, fields FROM task_exec_events "
+            "WHERE event='lineage_extra_round_admitted' "
+            "AND event_id IN (SELECT value FROM json_each(?))", (json.dumps(missing),)):
+        counted[event["event_id"]] = (event["task_id"], json.loads(event["fields"]))
+    if inherited_ids - set(counted):
+        raise LineageHumanGateError(min(roots), "UNKNOWN_LINEAGE:cap_history")
+    extra_rounds = len(counted)
+    corrective_rounds = sum(fields.get("grant_kind") == "corrective_round"
+                            for _, fields in counted.values())
+    # A legacy aggregate names its sources only by root and PR. If anything
+    # else counted here could be one of them, the union cannot be proved.
+    reached_roots = {_parsed_root(by_id, node) for node, _ in counted.values()}
+    reached_prs = set()
+    for node, fields in counted.values():
+        key = _round_pr_key(by_id, node, fields)
+        if key is not None:
+            reached_prs.add(key[1])
+    for root, inherited in legacy:
+        own_roots = set(inherited.get("root_task_ids") or [])
+        own_prs = set(inherited.get("pr_numbers") or [])
+        if own_roots & reached_roots or own_prs & reached_prs:
+            raise LineageHumanGateError(root, "UNKNOWN_LINEAGE:cap_history")
+        reached_roots |= own_roots
+        reached_prs |= own_prs
+        extra_rounds += inherited["extra_rounds"]
+        corrective_rounds += inherited["corrective_rounds"]
     if member_ids and not exhausted:
         exhausted = conn.execute(
             "SELECT 1 FROM task_exec_events WHERE event='successor_refused' "
@@ -785,15 +860,18 @@ def superseded_cap_history(conn, parsed, by_id, roots, *, pr_numbers=(), repo=No
         "fix_rounds": fix_rounds, "extra_rounds": extra_rounds,
         "corrective_rounds": corrective_rounds, "exhausted": exhausted,
     }
+    if counted and not legacy:
+        history["event_ids"] = sorted(counted)
     return history, member_rows
 
 
 def _lineage_admissions(conn, roots, *, members=None):
     """Stored ``lineage_extra_round_admitted`` fields of the given roots."""
-    return [fields for _, fields in _effective_admissions(conn, roots, members=members)]
+    return [fields for _, _, fields in _effective_admissions(conn, roots, members=members)]
 
 
 def _effective_admissions(conn, roots, *, members=None):
+    """``(event_id, node, fields)`` of the effective admissions on ``roots``."""
     if not roots:
         return []
     released = released_admissions(conn)
@@ -817,7 +895,7 @@ def _effective_admissions(conn, roots, *, members=None):
         conn, [fields.get("admitted_task_id") for _, _, fields in parsed_rows],
     )
     return [
-        (node, fields) for event_id, node, fields in parsed_rows
+        (event_id, node, fields) for event_id, node, fields in parsed_rows
         if event_id not in released and event_id not in void_replaced_ids
         and fields.get("admitted_task_id") not in unlaunched_refused
     ]
@@ -3054,18 +3132,30 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     # plain entry also keeps its root's own history, as before.
     ledger_rows = {r["task_id"]: (r, c) for r, c, *_ in parsed}
     ledger_key = split_key or ((repo, pr) if pr is not None else None)
-    # History a superseding root inherited is already in its counts.
+    # History a superseding root inherited is already in its counts. A
+    # history with event ids dedupes by id; a legacy aggregate excludes the
+    # roots it names, transitively.
+    carried = by_id[root][1].get("cap_inherited_from")
+    if "cap_inherited_from" in by_id[root][1] and (
+            not isinstance(carried, dict) or any(
+                type(carried.get(k)) is not int or carried[k] < 0
+                for k in ("fix_rounds", "extra_rounds", "corrective_rounds"))):
+        return deny("UNKNOWN_LINEAGE:cap_history")
+    inherited_ids = _inherited_event_ids(root, carried) if carried is not None else set()
     inherited_roots = set()
-    pending = [root]
+    pending = [root] if inherited_ids is None else []
     while pending:
         node = pending.pop()
-        carried = ledger_rows[node][1].get("cap_inherited_from") if node in ledger_rows else None
-        for prior in (carried.get("root_task_ids", []) if isinstance(carried, dict) else []):
+        prior_history = ledger_rows[node][1].get("cap_inherited_from") if node in ledger_rows else None
+        for prior in (prior_history.get("root_task_ids", [])
+                      if isinstance(prior_history, dict) else []):
             if isinstance(prior, str) and prior not in inherited_roots:
                 inherited_roots.add(prior)
                 pending.append(prior)
 
-    def counts_here(ev_task_id, fields, hold):
+    def counts_here(ev_id, ev_task_id, fields, hold):
+        if inherited_ids and ev_id in inherited_ids:
+            return False
         if split_key is None and ev_task_id == root:
             return True
         if ledger_key is None:
@@ -3075,6 +3165,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         if key != ledger_key:
             return False
         return split_key is not None or _parsed_root(ledger_rows, ev_task_id) not in inherited_roots
+
     used_replacements = {
         fields["replaces_task_id"]
         for _, _, fields in all_admitted_events
@@ -3134,8 +3225,8 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     for ev_id, ev_task_id, fields in all_admitted_events:
         survivor = fields.get("admitted_task_id")
         freed = ev_id in released or survivor in unlaunched_refused
-        local = counts_here(ev_task_id, fields, hold=not freed)
-        own = local and (split_key is not None or ev_task_id == root)
+        local = counts_here(ev_id, ev_task_id, fields, hold=not freed)
+        own = local and (ev_task_id in own_ids if split_key is not None else ev_task_id == root)
         if local or (not split_key and ev_task_id in selected_ids):
             if freed:
                 if fields.get("review_task_id") == review_id:
@@ -3297,11 +3388,14 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     # Only the derived identifier may enter the one-use ledger.
     grant = dict(grant)
     for key in ("design_decision_id", "replacement_kind", "replaces_admission_event_id",
-                "design_policy_hash", "design_policy_generation", "split_pr",
+                "design_policy_hash", "design_policy_generation", "split_pr", "admission_pr",
                 "corrective_design_task_id", "design_producer_family"):
         grant.pop(key, None)
     if split_key:
         grant["split_pr"] = list(split_key)
+    if pr is not None:
+        # The ledger key a NULL result PR cannot erase (ruling c7888829125 §3).
+        grant["admission_pr"] = [repo, pr]
     if corrective and has_design:
         grant["corrective_design_task_id"] = design_id
         grant["design_producer_family"] = producer
