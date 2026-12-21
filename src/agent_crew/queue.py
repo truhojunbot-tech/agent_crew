@@ -3872,8 +3872,6 @@ class TaskQueue:
                     or _normalize_pr_number(context.get("pr_number")),
                 ),
             )
-            if isinstance(context.get("prev_task_id"), str):
-                self._finish_refusal_on(conn, context["prev_task_id"])
             if _work_intent is not None:
                 self._insert_work_intent_on(conn, _work_intent, task.task_id, admit_at,
                                             blocked=bool(owner_conflict))
@@ -6511,98 +6509,15 @@ class TaskQueue:
         finally:
             conn.close()
 
-    @staticmethod
-    def _finish_refusal_on(conn, task_id):
-        # Only the refusal-specific state belongs to this writer. STOP, merge
-        # and conflict replay leases have different owners.
-        conn.execute(
-            "UPDATE cascade_outbox SET state='applied', updated_at=? "
-            "WHERE parent_task_id=? AND state IN ('checking_fix','checking_test','checking_mcp_fix')",
-            (time.time(), task_id))
-
-    def arm_refusal(self, task_id, transition):
-        """Cover direct pipeline calls and later continuations of an applied result."""
-        conn = self._connect()
-        try:
-            conn.execute(
-                "UPDATE cascade_outbox SET state=?, updated_at=? "
-                "WHERE parent_task_id=? AND state='applied'",
-                ("checking_" + transition, time.time(), task_id))
-            conn.commit()
-        finally:
-            conn.close()
-
-    def _lock_failed_refusal(self, conn, task_id: str, options) -> Optional[str]:
-        """Take the write lock only for a still-current denial (#1194, #1363)."""
-        from agent_crew.pipeline import recheck_successor_refusal, refusal_transition
-
-        for _ in range(_ADMISSION_SNAPSHOT_ATTEMPTS):
-            version = conn.execute("PRAGMA data_version").fetchone()[0]
-            snapshot = _AdmissionSnapshot(data_version=version)
-            parent = self.get_task(task_id)
-            if parent is None or parent.task_type not in ("review", "test"):
-                return None
-            outbox = self.outbox_get(task_id)
-            if not outbox or outbox["task_type"] != parent.task_type:
-                return None
-            # result_json is the immutable, pre-annotation test kind and verdict.
-            # Never turn a failed transport, a PASS or a revised result into a fix.
-            try:
-                result = TaskResult(**json.loads(outbox["result_json"]))
-            except (TypeError, ValueError):
-                return None
-            transition = refusal_transition(parent.task_type, result)
-            if (not transition or result.task_id != task_id or result.status != parent.status
-                    or result.verdict != parent.verdict or result.findings != parent.findings
-                    or result.pr_number != parent.pr_number):
-                return None
-            outcome = parent.context.get("cascade_outcome")
-            info = parent.error_info or {}
-            if not isinstance(info, dict):
-                return None
-            pending = outbox["state"] in ("checking_fix", "checking_test", "checking_mcp_fix")
-            if pending:
-                recorded = outbox["state"].removeprefix("checking_")
-            elif (info.get("reason") == "cascade_enqueue_failed"
-                    and info.get("cascade_step") == "refusal" and info.get("cascade_error_type")
-                    and outcome == f"cascade_enqueue_failed:refusal:{info['cascade_error_type']}"):
-                # Before #1363 only the original result identifies the transition.
-                recorded = info.get("refusal_transition", transition)
-            else:
-                return None
-            if recorded != transition and not (recorded == "mcp_fix" and transition == "fix"):
-                return None
-            if self.has_successor(task_id):
-                return None
-            reason = recheck_successor_refusal(
-                self, parent, conn, result, require_repo_default=recorded == "mcp_fix", **options)
-            if not reason:
-                return None
-            conn.execute("BEGIN IMMEDIATE")
-            if snapshot.unchanged(conn):
-                return reason
-            conn.rollback()  # A successor or another repair may have won.
-        raise sqlite3.OperationalError("lineage changed during refusal recheck")
-
     def record_successor_refusal(self, task_id: str, reason: str = "", *,
-                                 backfill: bool = False, rerecord: bool = False,
-                                 recheck_options: dict | None = None,
+                                 backfill: bool = False,
                                  notice: tuple[str, str] | None = None) -> Optional[str]:
-        """Commit the marker, event and any owed delivery together (#1081, #1313).
-
-        A re-record returns the newly decided reason, or None for a no-op.
-        """
+        """Commit the marker, event and any owed delivery together (#1081, #1313)."""
         from agent_crew.lineage_human_gate import durable_cap_refusal
 
         conn = self._connect()
         try:
-            if rerecord:
-                reason = self._lock_failed_refusal(conn, task_id, recheck_options or {})
-                if not reason:
-                    return None
-            else:
-                conn.execute("BEGIN IMMEDIATE")
-            terminal = f"successor_refused: {reason}"
+            conn.execute("BEGIN IMMEDIATE")
             if backfill:
                 row = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
                 if row is None:
@@ -6638,45 +6553,134 @@ class TaskQueue:
                         reason = terminal_proof.split(": ", 1)[1]
                         evidence_ids.append(event["event_id"])
                         break
-                terminal = f"successor_refused: {reason}"
-            # Replay diagnostics are recorded below, but cannot replace a
-            # cascade's historical cap refusal (or restore ordinary admission).
-            cap_terminal = durable_cap_refusal(conn, task_id)
-            # Freeze the original untyped delivery's identity BEFORE changing
-            # the mutable outcome or adding a new typed event. A different
-            # outcome must neither relabel nor consume that historical lease.
-            original = self._snapshot_legacy_refusal_on(conn, task_id)
-            if original == terminal and not conn.execute(
-                "SELECT 1 FROM task_exec_events WHERE task_id=? "
-                "AND event='legacy_refusal_recovered'", (task_id,),
-            ).fetchone():
-                self._append_exec_event_on(
-                    conn, task_id, "legacy_refusal_recovered", time.time(),
-                    terminal_reason=terminal, kind="successor_refused:" + reason)
-            conn.execute(
-                "UPDATE tasks SET context=json_patch(context, ?) WHERE task_id=?",
-                (json.dumps({"lineage_terminal_reason": cap_terminal or terminal,
-                             "cascade_outcome": terminal}), task_id))
-            if not conn.execute(
-                "SELECT 1 FROM task_exec_events WHERE task_id=? "
-                "AND event='successor_refused' "
-                "AND json_extract(fields, '$.terminal_reason')=?",
-                (task_id, terminal),
-            ).fetchone():
-                self._append_exec_event_on(
-                    conn, task_id, "successor_refused", time.time(),
-                    terminal_reason=terminal,
-                    **({"backfill": True, "evidence_event_ids": evidence_ids}
-                       if backfill else {}))
-            if notice:
-                self._queue_coordinator_notice_on(conn, task_id, *notice)
-            self._finish_refusal_on(conn, task_id)
+            self._write_successor_refusal_on(
+                conn, task_id, reason, notice=notice,
+                fields=({"backfill": True, "evidence_event_ids": evidence_ids}
+                        if backfill else {}))
             conn.commit()
-            if rerecord:
-                return reason
             return ("PROVEN_REFUSAL" if reason != "REFUSAL_RECEIPT_MISSING"
                     else "REFUSAL_RECEIPT_MISSING")
         finally:
+            conn.close()
+
+    def _write_successor_refusal_on(self, conn, task_id: str, reason: str, *,
+                                    notice: tuple[str, str] | None = None,
+                                    fields: dict | None = None) -> None:
+        """The marker, event and owed delivery, inside the caller's write lock."""
+        from agent_crew.lineage_human_gate import durable_cap_refusal
+
+        terminal = f"successor_refused: {reason}"
+        # Replay diagnostics are recorded below, but cannot replace a
+        # cascade's historical cap refusal (or restore ordinary admission).
+        cap_terminal = durable_cap_refusal(conn, task_id)
+        # Freeze the original untyped delivery's identity BEFORE changing
+        # the mutable outcome or adding a new typed event. A different
+        # outcome must neither relabel nor consume that historical lease.
+        original = self._snapshot_legacy_refusal_on(conn, task_id)
+        if original == terminal and not conn.execute(
+            "SELECT 1 FROM task_exec_events WHERE task_id=? "
+            "AND event='legacy_refusal_recovered'", (task_id,),
+        ).fetchone():
+            self._append_exec_event_on(
+                conn, task_id, "legacy_refusal_recovered", time.time(),
+                terminal_reason=terminal, kind="successor_refused:" + reason)
+        conn.execute(
+            "UPDATE tasks SET context=json_patch(context, ?) WHERE task_id=?",
+            (json.dumps({"lineage_terminal_reason": cap_terminal or terminal,
+                         "cascade_outcome": terminal}), task_id))
+        if not conn.execute(
+            "SELECT 1 FROM task_exec_events WHERE task_id=? "
+            "AND event='successor_refused' "
+            "AND json_extract(fields, '$.terminal_reason')=?",
+            (task_id, terminal),
+        ).fetchone():
+            self._append_exec_event_on(
+                conn, task_id, "successor_refused", time.time(),
+                terminal_reason=terminal, **(fields or {}))
+        if notice:
+            self._queue_coordinator_notice_on(conn, task_id, *notice)
+
+    #: #1363: the only denials a re-record may turn into cap proof.
+    CAP_REFUSALS = ("fix_budget_exhausted", "fix_rounds_exhausted", "fix_grant_exhausted")
+
+    @staticmethod
+    def _lost_refusal_on(conn, task_id: str) -> bool:
+        """A refusal write failed on this review and nothing continued the lineage."""
+        row = conn.execute(
+            "SELECT task_type, status, context, error_info FROM tasks WHERE task_id=?",
+            (task_id,)).fetchone()
+        if row is None or row["task_type"] != "review" or row["status"] != "completed":
+            return False
+        try:
+            ctx = json.loads(row["context"] or "{}")
+            info = json.loads(row["error_info"] or "{}")
+        except (TypeError, ValueError):
+            return False
+        if not isinstance(ctx, dict) or not isinstance(info, dict):
+            return False
+        error_type = info.get("cascade_error_type")
+        if (info.get("reason") != "cascade_enqueue_failed"
+                or info.get("cascade_step") != "refusal" or not error_type
+                or ctx.get("cascade_outcome") != f"cascade_enqueue_failed:refusal:{error_type}"):
+            return False
+        return conn.execute(
+            "SELECT 1 FROM tasks WHERE json_valid(context) AND "
+            "(json_extract(context, '$.prev_task_id') = ? OR "
+            "json_extract(context, '$.original_task_id') = ?) LIMIT 1",
+            (task_id, task_id)).fetchone() is None
+
+    def rerecord_lost_refusal(self, task_id: str, candidate: TaskRequest) -> Optional[str]:
+        """#1363: write a lost cap refusal only if admission denies it on the cap now.
+
+        ``candidate`` is the ordinary fix successor. It goes through enqueue's
+        own read-only precheck (:meth:`_admission_precheck`: STOP, lineage
+        gate, sibling, task_id), never through a second decision. Only a cap
+        denial read from one consistent state is written, under the write
+        lock and only if no other connection committed since. Every other
+        outcome writes nothing and returns ``None``; the row stays eligible.
+        """
+        from agent_crew.lineage_human_gate import LineageHumanGateError
+
+        scope = self._admission_project(candidate)
+        if self.cea_config(scope).recording:
+            # A computed ENQUEUE verdict needs a receipt, which is a write.
+            # Without it the cap is not proven reachable; defer.
+            return None
+        context = self._trusted_enqueue_context(
+            candidate, successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE)
+        current_pr_head = self._resolve_implement_head(candidate, context)
+        conn = self._connect()
+        try:
+            for _ in range(_ADMISSION_SNAPSHOT_ATTEMPTS):
+                started = conn.execute("PRAGMA data_version").fetchone()[0]
+                if not self._lost_refusal_on(conn, task_id):
+                    return None
+                try:
+                    snapshot = self._admission_precheck(
+                        conn, candidate, dict(context), scope=scope or "",
+                        verified_owner=False, resolved_review_sha="",
+                        capacity_predecessor="", current_pr_head=current_pr_head)
+                except LineageHumanGateError as exc:
+                    reason = exc.reason
+                except (PausedError, TaskAlreadyExistsError):
+                    return None
+                else:
+                    if snapshot is not None and snapshot.data_version is None:
+                        continue  # decided across a commit; decide again
+                    return None  # would admit, sibling evidence, or unknown
+                if reason not in self.CAP_REFUSALS:
+                    return None
+                conn.execute("BEGIN IMMEDIATE")
+                if (conn.execute("PRAGMA data_version").fetchone()[0] == started
+                        and self._lost_refusal_on(conn, task_id)):
+                    self._write_successor_refusal_on(conn, task_id, reason)
+                    conn.commit()
+                    return reason
+                conn.rollback()
+            return None
+        finally:
+            if conn.in_transaction:
+                conn.rollback()
             conn.close()
 
     def merge_task_context(self, task_id: str, updates: dict, *,
@@ -7019,7 +7023,6 @@ class TaskQueue:
                       allow_review_replay: bool = False,
                       cascade_owner: str | None = None,
                       validate_review: bool = False,
-                      track_refusal: str = "",
                       adopted_fallback_task_id: Optional[str] = None,
                       merge_owner: str = "",
                       worker_entry: bool = False) -> str:
@@ -7370,17 +7373,6 @@ class TaskQueue:
             # need their own recoverable lease from the first commit.
             owner = None if _suppressed else (merge_owner if arm_merge else cascade_owner)
             outbox_state = "pending" if _suppressed else ("replaying" if owner else "applied")
-            # #1363: an active result must retain a recovery owner even if
-            # the same external writer blocks both refusal and annotation.
-            # Only the coordinator recheck consumes this state, never STOP replay.
-            if (track_refusal and outbox_state == "applied"
-                    and "auto_batch_attempt" not in task_context):
-                from agent_crew.pipeline import refusal_transition
-                transition = refusal_transition(task_type, result)
-                if transition == "fix":
-                    outbox_state = "checking_mcp_fix" if track_refusal == "mcp" else "checking_fix"
-                elif transition == "test" and not task_context.get("no_tester"):
-                    outbox_state = "checking_test"
             lease_expires_at = attempt_id = None
             if owner:
                 lease_expires_at = (time.time() if arm_merge else now) + self.CASCADE_LEASE_TTL
@@ -8180,8 +8172,7 @@ class TaskQueue:
             cur = conn.execute(
                 "UPDATE cascade_outbox SET state='pending', lease_owner=NULL, attempt_id=NULL, "
                 "lease_expires_at=NULL, updated_at=? "
-                "WHERE parent_task_id=? AND state IN ('applied','replaying',"
-                "'checking_fix','checking_test','checking_mcp_fix')",
+                "WHERE parent_task_id=? AND state IN ('applied','replaying')",
                 (time.time(), parent_task_id))
             conn.commit()
             return cur.rowcount > 0
@@ -12203,7 +12194,6 @@ class TaskQueue:
             conn.execute("UPDATE tasks SET error_info = ? WHERE task_id = ?",
                          (json.dumps(info), task_id))
             if cascade_outcome is not None:
-                self._finish_refusal_on(conn, task_id)
                 conn.execute(
                     "UPDATE tasks SET context=json_patch(context, ?) WHERE task_id=?",
                     (json.dumps({"cascade_outcome": cascade_outcome}), task_id))

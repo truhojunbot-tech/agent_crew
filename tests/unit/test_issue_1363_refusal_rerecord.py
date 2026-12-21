@@ -1,5 +1,4 @@
-"""A lost refusal must be decided again before it can authorize a grant."""
-import json
+"""#1363: a lost cap refusal is re-recorded only from enqueue's own admission precheck."""
 import sqlite3
 from unittest.mock import Mock
 
@@ -7,10 +6,12 @@ import pytest
 from fastapi.testclient import TestClient
 
 from agent_crew import pipeline
-from agent_crew.lineage_human_gate import LineageHumanGateError, durable_cap_refusal
+from agent_crew.lineage_human_gate import LineageHumanGateError
 from agent_crew.protocol import TaskResult
+from agent_crew.queue import TaskQueue
 from agent_crew.server import create_app
 from tests.unit.test_issue_1081cr_lineage_admission import (
+    REPO,
     denied,
     design,
     extra,
@@ -22,6 +23,9 @@ from tests.unit.test_issue_1081cr_lineage_admission import (
     q as q,  # noqa: PLC0414 - pytest fixture
 )
 from tests.unit.test_issue_1095_cascade_gate_refusal import cascade, exhausted
+
+LOST = 'cascade_enqueue_failed:refusal:OperationalError'
+BUDGET = 'successor_refused: fix_budget_exhausted'
 
 
 @pytest.fixture
@@ -54,70 +58,192 @@ def lose_refusal(q, monkeypatch, name):
         assert cascade(q, name, []) is None
     assert write.call_count == 3
     assert not refusals(q, name)
-    assert q.get_task(name).context['cascade_outcome'] == (
-        'cascade_enqueue_failed:refusal:OperationalError')
+    assert q.get_task(name).context['cascade_outcome'] == LOST
+
+
+def still_eligible(q, name='review2'):
+    assert not refusals(q, name)
+    assert q.get_task(name).context['cascade_outcome'] == LOST
+    assert 'lineage_terminal_reason' not in q.get_task(name).context
+    assert not q.has_successor(name)
+
+
+def gate_exhausted(q, monkeypatch, name='review2'):
+    """The live #1328 shape: the lineage gate denies an ordinary fix on the
+    durable budget, and the refusal write is lost to a lock."""
+    exhausted(q)
+    q.enqueue(extra('extra1', fix_round_grant=1))
+    review(q, 'extra1', name, fix_round_grant=1)
+    lose_refusal(q, monkeypatch, name)
+    assert q.get_result(name).error_info['refusal_reason'] == 'fix_budget_exhausted'
 
 
 @pytest.mark.parametrize('legacy', [False, True])
-def test_recheck_after_lock_exhaustion_unlocks_real_grant(q, client, monkeypatch, legacy):
-    exhausted(q)
-    q.enqueue(extra('extra1', fix_round_grant=1))
-    review(q, 'extra1', 'review2', fix_round_grant=1)
-    lose_refusal(q, monkeypatch, 'review2')
+def test_lost_gate_refusal_recovers_once_and_unlocks_grant(q, client, monkeypatch, legacy):
+    gate_exhausted(q, monkeypatch)
     if legacy:  # The live #1328 row predates refusal_reason.
         with q._connect() as conn:
-            conn.execute("UPDATE tasks SET error_info=json_remove(error_info, '$.refusal_reason', '$.refusal_transition') "
+            conn.execute("UPDATE tasks SET error_info=json_remove(error_info, '$.refusal_reason') "
                          "WHERE task_id='review2'")
-    else:
-        assert q.get_result('review2').error_info['refusal_reason'] == 'fix_budget_exhausted'
     grant = extra('extra2', 'review2', 'c222', fix_round_grant=1)
     denied(q, grant, 'durable_refusal_required')
     assert post(client)
     assert not post(client)
-    terminal = 'successor_refused: fix_budget_exhausted'
-    assert q.get_task('review2').context['lineage_terminal_reason'] == terminal
-    assert refusals(q, 'review2') == [terminal]
+    assert q.get_task('review2').context['lineage_terminal_reason'] == BUDGET
+    assert refusals(q, 'review2') == [BUDGET]
     assert not q.has_successor('review2')
     assert q.enqueue(grant) == 'extra2'
 
 
-@pytest.mark.parametrize('successor', [False, True])
-def test_recheck_does_not_continue_or_overwrite_lineage(q, client, monkeypatch, successor):
+def test_stop_active_writes_no_cap_proof(q, client, monkeypatch):
+    gate_exhausted(q, monkeypatch)
+    q.transition_runtime_state('STOPPED', who='operator:alfred', reason='1363')
+    assert not post(client)
+    still_eligible(q)
+    # The same lineage without STOP recovers: test_lost_gate_refusal_recovers_once_...
+
+
+@pytest.mark.parametrize('lookup', ['pr_state', 'pr_head_sha'])
+def test_transient_lookup_then_two_healthy_retries(q, client, monkeypatch, lookup):
+    gate_exhausted(q, monkeypatch)
+    head = 'a' * 40
+    q.merge_task_context('review2', {'reviewed_sha': head})
+    healthy = {'pr_state': 'open', 'pr_head_sha': head}
+    calls = []
+
+    def flaky(*args, **kwargs):
+        calls.append(args)
+        if len(calls) == 1:
+            raise RuntimeError('gh: connection reset')
+        return healthy[lookup]
+
+    monkeypatch.setattr('agent_crew.github.pr_head_sha', lambda *a, **kw: head)
+    monkeypatch.setattr(f'agent_crew.github.{lookup}', flaky)
+    assert not post(client)
+    still_eligible(q)
+    assert post(client)
+    assert not post(client)
+    assert refusals(q, 'review2') == [BUDGET]
+
+
+@pytest.mark.parametrize('state', ['merged', 'closed', 'unreadable_head', 'stale', 'default_branch',
+                                   'findings_only', 'non_cap_denial', 'cea_recording'])
+def test_non_cap_states_write_nothing(q, client, monkeypatch, state):
+    gate_exhausted(q, monkeypatch)
+    if state in ('merged', 'closed'):
+        monkeypatch.setattr('agent_crew.github.pr_state', lambda *a, **kw: state)
+    elif state in ('unreadable_head', 'stale'):
+        q.merge_task_context('review2', {'reviewed_sha': 'a' * 40})
+        monkeypatch.setattr('agent_crew.github.pr_head_sha',
+                            lambda *a, **kw: '' if state == 'unreadable_head' else 'b' * 40)
+    elif state == 'default_branch':
+        q.merge_task_context('review2', {'duplicate_review_lineage_from': 'redirect',
+                                         'cascade_branch': 'main'})
+    elif state == 'findings_only':
+        q.merge_task_context('review2', {'findings_only': True})
+    elif state == 'non_cap_denial':
+        def canary_held(self, conn, task, *a, **kw):
+            raise LineageHumanGateError(task.task_id, 'owner_gate:canary_HELD')
+        monkeypatch.setattr(TaskQueue, '_admission_precheck', canary_held)
+    else:
+        monkeypatch.setattr(TaskQueue, 'cea_config',
+                            lambda self, scope=None: Mock(recording=True))
+    assert not post(client)
+    still_eligible(q)
+
+
+@pytest.mark.parametrize('shape', ['local_cap_only', 'admits', 'successor'])
+def test_admission_that_would_pass_writes_nothing(q, client, monkeypatch, shape):
     q.enqueue(task('root', fix_round_grant=2))
     review(q, 'root', fix_round=1, fix_round_grant=2)
     lose_refusal(q, monkeypatch, 'review')
-    if successor:
-        q.enqueue(task('other', prev_task_id='review'))
-    else:
+    if shape == 'admits':
         monkeypatch.setenv('AGENT_CREW_REVIEW_FIX_MAX_ROUNDS', '2')
+    elif shape == 'successor':
+        q.enqueue(task('other', prev_task_id='review'))
     before = q.get_task('review').context
+    # local_cap_only: the port cap refused, but admission has no durable cap
+    # to deny on. Without a cap denial from admission nothing is written.
     assert not post(client, 'review')
     assert q.get_task('review').context == before
     assert not refusals(q, 'review')
-    assert q.has_successor('review') is successor
+    assert q.has_successor('review') is (shape == 'successor')
+    assert q.get_task(pipeline.fix_task_id('review', 2)) is None
 
 
-def test_failed_test_rechecks_grant_cap(q, client, monkeypatch):
+def test_only_review_request_changes_is_repaired(q, client):
     q.enqueue(task('root'))
     review(q, 'root', verdict='approve')
+    pipeline.record_cascade_enqueue_failure(q, 'review', 'refusal',
+                                            sqlite3.OperationalError('locked'), lambda _: True,
+                                            refusal_reason='fix_budget_exhausted')
+    assert not post(client, 'review')
     q.enqueue(task('test', 'test', prev_task_id='review'))
     q.submit_result('test', TaskResult(task_id='test', status='failed', summary='failed',
                     pr_number=1090, findings=['assertion failed'], error_info={'kind': 'test_failure'}))
-    lose_refusal(q, monkeypatch, 'test')
-    assert post(client, 'test')
-    assert refusals(q, 'test') == ['successor_refused: fix_grant_exhausted']
+    pipeline.record_cascade_enqueue_failure(q, 'test', 'refusal',
+                                            sqlite3.OperationalError('locked'), lambda _: True,
+                                            refusal_reason='fix_budget_exhausted')
+    assert not post(client, 'test')
+    assert not refusals(q, 'review') and not refusals(q, 'test')
 
 
-def test_non_lock_failure_stays_typed_and_is_not_retried(q, monkeypatch):
+def test_unrelated_failure_cannot_be_used_as_proof(q, client):
     q.enqueue(task('root'))
     review(q, 'root')
-    write = Mock(side_effect=RuntimeError('broken'))
-    monkeypatch.setattr(q, 'record_successor_refusal', write)
-    assert cascade(q, 'review', []) is None
-    assert write.call_count == 1
-    assert q.get_result('review').error_info['refusal_reason'] == 'fix_grant_exhausted'
-    assert q.get_task('review').context['cascade_outcome'] == 'cascade_enqueue_failed:refusal:RuntimeError'
+    pipeline.record_cascade_enqueue_failure(q, 'review', 'fix', RuntimeError(), lambda _: True)
+    assert not post(client, 'review')
     assert not refusals(q, 'review')
+    assert client.post('/lineages/review/rerecord-refusal',
+                       headers={'X-Agent-Crew-Project': 'other'}).status_code == 409
+    assert client.post('/lineages/unknown/rerecord-refusal').status_code == 404
+
+
+def test_commit_during_recheck_is_decided_again(q, monkeypatch):
+    gate_exhausted(q, monkeypatch)
+    precheck = TaskQueue._admission_precheck
+    calls = []
+
+    def race(self, *args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:  # Another writer continues the lineage meanwhile.
+            q.merge_task_context('review2', {'cascade_outcome': 'continued'})
+        return precheck(self, *args, **kwargs)
+
+    monkeypatch.setattr(TaskQueue, '_admission_precheck', race)
+    assert pipeline.rerecord_lost_fix_refusal(q, 'review2', repo=REPO,
+                                              pr_state_fn=lambda _: 'open') is None
+    assert len(calls) == 1
+    assert not refusals(q, 'review2')
+    assert 'lineage_terminal_reason' not in q.get_task('review2').context
+
+
+def test_locked_rerecord_write_stays_eligible(q, client, monkeypatch):
+    gate_exhausted(q, monkeypatch)
+    write = TaskQueue._write_successor_refusal_on
+    with monkeypatch.context() as patch:
+        patch.setattr(TaskQueue, '_write_successor_refusal_on',
+                      Mock(side_effect=sqlite3.OperationalError('database is locked')))
+        assert client.post('/lineages/review2/rerecord-refusal').status_code == 503
+    still_eligible(q)
+    assert TaskQueue._write_successor_refusal_on is write
+    assert post(client)
+    assert refusals(q, 'review2') == [BUDGET]
+
+
+def test_lock_across_both_writes_fails_closed(q, client, monkeypatch):
+    exhausted(q)
+    q.enqueue(extra('extra1', fix_round_grant=1))
+    review(q, 'extra1', 'review2', fix_round_grant=1)
+    locked = sqlite3.OperationalError('database is locked')
+    with monkeypatch.context() as patch:
+        patch.setattr(q, 'record_successor_refusal', Mock(side_effect=locked))
+        patch.setattr(q, 'annotate_error_info', Mock(side_effect=locked))
+        assert cascade(q, 'review2', []) is None
+    # No annotation, no proof: the lineage ends typed, never with a false cap.
+    assert not q.get_task('review2').context.get('cascade_outcome')
+    assert not post(client)
+    assert not refusals(q, 'review2')
 
 
 def test_design_after_two_spent_rounds(q, client, monkeypatch, tmp_path):
@@ -135,27 +261,8 @@ def test_design_after_two_spent_rounds(q, client, monkeypatch, tmp_path):
     with pytest.raises(LineageHumanGateError, match='durable_refusal_required'):
         authority.enqueue(request, ingress='http.tasks')
     assert post(client, 'review3')
-    assert refusals(q, 'review3') == ['successor_refused: fix_budget_exhausted']
+    assert refusals(q, 'review3') == [BUDGET]
     assert authority.enqueue(request, ingress='http.tasks') == 'third'
-
-
-def test_successor_wins_during_recheck(q, client, monkeypatch):
-    q.enqueue(task('root'))
-    review(q, 'root')
-    lose_refusal(q, monkeypatch, 'review')
-    check = pipeline.recheck_successor_refusal
-
-    def race(*args, **kwargs):
-        reason = check(*args, **kwargs)
-        assert reason == 'fix_grant_exhausted'
-        q.enqueue(task('other', prev_task_id='review'))
-        return reason
-
-    monkeypatch.setattr(pipeline, 'recheck_successor_refusal', race)
-    assert not post(client, 'review')
-    assert q.has_successor('review')
-    assert not refusals(q, 'review')
-    assert 'lineage_terminal_reason' not in q.get_task('review').context
 
 
 def test_short_lock_does_not_need_recovery(q, client, monkeypatch):
@@ -178,179 +285,13 @@ def test_short_lock_does_not_need_recovery(q, client, monkeypatch):
     assert not q.get_result('review').error_info
 
 
-def test_unrelated_failure_cannot_be_used_as_proof(q, client):
+def test_non_lock_failure_stays_typed_and_is_not_retried(q, monkeypatch):
     q.enqueue(task('root'))
     review(q, 'root')
-    pipeline.record_cascade_enqueue_failure(q, 'review', 'fix', RuntimeError(), lambda _: True)
-    assert not post(client, 'review')
+    write = Mock(side_effect=RuntimeError('broken'))
+    monkeypatch.setattr(q, 'record_successor_refusal', write)
+    assert cascade(q, 'review', []) is None
+    assert write.call_count == 1
+    assert q.get_result('review').error_info['refusal_reason'] == 'fix_grant_exhausted'
+    assert q.get_task('review').context['cascade_outcome'] == 'cascade_enqueue_failed:refusal:RuntimeError'
     assert not refusals(q, 'review')
-    assert client.post('/lineages/review/rerecord-refusal',
-                       headers={'X-Agent-Crew-Project': 'other'}).status_code == 409
-    assert client.post('/lineages/unknown/rerecord-refusal').status_code == 404
-
-
-def test_current_reason_wins_over_old_annotation(q, client, monkeypatch):
-    q.enqueue(task('root', fix_round_grant=2))
-    review(q, 'root', fix_round=1, fix_round_grant=2)
-    lose_refusal(q, monkeypatch, 'review')
-    assert q.get_result('review').error_info['refusal_reason'] == 'fix_rounds_exhausted'
-    q.merge_task_context('review', {'fix_round_grant': 1})
-    assert post(client, 'review')
-    assert refusals(q, 'review') == ['successor_refused: fix_grant_exhausted']
-
-
-@pytest.mark.parametrize('stop', ['default_branch', 'pr_merged', 'pr_unknown', 'stale_finding',
-                                  'canary_pending_reresolve', 'findings_only', 'integration_wait_expired'])
-def test_recheck_respects_guards_before_budget(q, client, monkeypatch, stop):
-    q.enqueue(task('root', fix_round_grant=2))
-    review(q, 'root', fix_round_grant=2, fix_round=1,
-           findings_only=stop == 'findings_only', auto_batch_abandoned=stop == 'integration_wait_expired')
-    lose_refusal(q, monkeypatch, 'review')
-    if stop == 'default_branch':
-        q.merge_task_context('review', {'duplicate_review_lineage_from': 'redirect', 'cascade_branch': 'main'})
-    elif stop.startswith('pr_'):
-        monkeypatch.setattr('agent_crew.github.pr_state', lambda *a, **kw: stop[3:])
-    elif stop == 'stale_finding':
-        q.merge_task_context('review', {'reviewed_sha': 'a' * 40})
-        monkeypatch.setattr('agent_crew.github.pr_head_sha', lambda *a, **kw: 'b' * 40)
-    elif stop == 'canary_pending_reresolve':
-        q.record_tokenomics_canary_receipt('root', decision_source='baseline', recommendation={},
-            applied=False, reason='switch_on:pending_reresolve', counterfactual=json.dumps({
-                'review_task_id': 'review', 'switch_on': True, 'pending_reresolve': True}))
-    assert post(client, 'review')
-    with q._connect() as conn:
-        assert not durable_cap_refusal(conn, 'review')
-    assert refusals(q, 'review') == ['successor_refused: ' + stop]
-
-
-def test_passed_test_never_becomes_fix_proof(q, client):
-    q.enqueue(task('root'))
-    review(q, 'root', verdict='approve')
-    q.enqueue(task('test', 'test', prev_task_id='review'))
-    q.submit_result('test', TaskResult(task_id='test', status='completed', summary='passed'))
-    pipeline.record_cascade_enqueue_failure(q, 'test', 'refusal', RuntimeError(), lambda _: True,
-                                             refusal_reason='fix_grant_exhausted')
-    assert not post(client, 'test')
-    assert not refusals(q, 'test')
-
-
-def test_approved_review_rechecks_tier3_test_hold(q, client, monkeypatch):
-    q.enqueue(task('root'))
-    review(q, 'root', verdict='approve')
-    q.merge_task_context('review', {'cea_cascade': {'enforced': True, 'tier': 3, 'human_gate_required': True}})
-    with monkeypatch.context() as patch:
-        patch.setattr(q, 'record_successor_refusal', Mock(side_effect=sqlite3.OperationalError('database is locked')))
-        pipeline.auto_enqueue_test(q, 'review', coordinator_notify_fn=lambda _: True)
-    assert q.get_result('review').error_info['refusal_reason'] == 'HUMAN_GATE:tier3'
-    assert post(client, 'review')
-    assert refusals(q, 'review') == ['successor_refused: HUMAN_GATE:tier3']
-    assert not q.has_successor('review')
-
-
-def test_real_lock_across_both_writes(q, client, monkeypatch):
-    q.enqueue(task('root', fix_round_grant=2))
-    review(q, 'root', fix_round_grant=2, fix_round=1)
-    connect = q._connect
-    writer = connect()
-    writer.execute('PRAGMA journal_mode=WAL')
-    def short_timeout():
-        conn = connect()
-        conn.execute('PRAGMA busy_timeout=1')
-        return conn
-
-    original = q.record_successor_refusal
-
-    def contend(*args, **kwargs):
-        if not writer.in_transaction:
-            writer.execute('BEGIN IMMEDIATE')
-        return original(*args, **kwargs)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(q, '_connect', short_timeout)
-        patch.setattr(q, 'record_successor_refusal', Mock(side_effect=contend))
-        patch.setattr(q, 'annotate_error_info', Mock(wraps=q.annotate_error_info))
-        try:
-            cascade(q, 'review', [])
-            assert q.record_successor_refusal.call_count == q.annotate_error_info.call_count == 3
-        finally:
-            writer.close()
-    assert q.outbox_get('review')['state'] == 'checking_fix'
-    assert not q.get_result('review').error_info
-    assert not q.get_task('review').context.get('cascade_outcome')
-    assert not refusals(q, 'review')
-    assert post(client, 'review')
-    assert not post(client, 'review')
-    assert refusals(q, 'review') == ['successor_refused: fix_rounds_exhausted']
-    assert not q.has_successor('review')
-
-
-def test_unmarked_result_and_conflicting_transition_cannot_be_repaired(q, client, monkeypatch):
-    q.enqueue(task('root'))
-    review(q, 'root')
-    assert not post(client, 'review')
-    lose_refusal(q, monkeypatch, 'review')
-    q.annotate_error_info('review', {'refusal_transition': 'test'})
-    assert not post(client, 'review')
-    assert not refusals(q, 'review')
-
-
-def test_effective_canary_cap_is_a_hold_without_cap_proof(q, client, monkeypatch):
-    q.enqueue(task('root', fix_round_grant=2))
-    review(q, 'root', fix_round=1, fix_round_grant=2)
-    lose_refusal(q, monkeypatch, 'review')
-    monkeypatch.setenv('AGENT_CREW_REVIEW_FIX_MAX_ROUNDS', '2')
-    monkeypatch.setattr(pipeline._tokenomics_canary, 'rounds_cap_enabled', lambda: True)
-    monkeypatch.setattr(pipeline, '_round_cap_pinned', lambda *a: True)
-    monkeypatch.setattr(pipeline, '_canary_round_cap', lambda *a: (1, {}, 'cap_not_reached'))
-    assert post(client, 'review')
-    assert refusals(q, 'review') == ['successor_refused: owner_gate:canary_HELD']
-    with q._connect() as conn:
-        assert not durable_cap_refusal(conn, 'review')
-
-
-def test_served_lock_before_refusal_uses_committed_outbox(q, client, monkeypatch):
-    from agent_crew.queue import TaskQueue
-    from tests.dispatch_provenance import record_dispatch_provenance
-
-    q.enqueue(task('review', 'review', fix_round=1, fix_round_grant=2, pr_number=None))
-    q.dequeue(role='reviewer')
-    record_dispatch_provenance(q, 'review')
-    writer = q._connect()
-    writer.execute('PRAGMA journal_mode=WAL')
-    connect = TaskQueue._connect
-    record = pipeline._record_successor_refused
-    seen = []
-
-    def short_timeout(queue):
-        conn = connect(queue)
-        conn.execute('PRAGMA busy_timeout=1')
-        return conn
-
-    def contend(queue, name, *args, **kwargs):
-        writer.execute('BEGIN IMMEDIATE')
-        try:
-            seen.append(queue.outbox_get(name)['state'])
-            return record(queue, name, *args, **kwargs)
-        finally:
-            writer.rollback()
-
-    try:
-        with monkeypatch.context() as patch:
-            patch.setattr(TaskQueue, '_connect', short_timeout)
-            patch.setattr(pipeline, '_record_successor_refused', contend)
-            response = client.post('/tasks/review/result', json={
-                'task_id': 'review', 'status': 'completed', 'verdict': 'request_changes',
-                'summary': 'A fix is needed to prevent a duplicate successor.',
-                'findings': ['HIGH src/agent_crew/queue.py:1 - Fix the duplicate successor.']})
-    finally:
-        writer.close()
-    assert response.status_code == 200, response.text
-    assert seen == ['checking_fix']
-    assert not q.get_result('review').error_info
-    assert q.outbox_get('review')['state'] == 'checking_fix'
-    assert not q.outbox_pending()
-    assert post(client, 'review')
-    assert q.outbox_get('review')['state'] == 'applied'
-    assert not post(client, 'review')
-    assert refusals(q, 'review') == ['successor_refused: fix_rounds_exhausted']
-    assert not q.has_successor('review')

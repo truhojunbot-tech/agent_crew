@@ -63,6 +63,7 @@ from agent_crew.loop import _resolve_verdict, handle_test_result
 from agent_crew.pipeline import (
     requeue_review_at_head as _pipeline_requeue_review_at_head,
     auto_enqueue_fix as _pipeline_auto_enqueue_fix,
+    rerecord_lost_fix_refusal as _pipeline_rerecord_lost_fix_refusal,
     auto_enqueue_review as _pipeline_auto_enqueue_review,
     auto_enqueue_test as _pipeline_auto_enqueue_test,
     reresolve_pending_rounds_caps as _pipeline_reresolve_pending_rounds_caps,
@@ -10037,7 +10038,7 @@ def create_app(
                     _artifact_held is not None and
                     _artifact_held.startswith(MISSING_IMPLEMENT_REF_DETAIL)
                 ),
-                cascade_owner=conflict_owner, track_refusal="http",
+                cascade_owner=conflict_owner,
                 allow_review_replay=_REPLAYING.get(),
                 validate_review=not _REPLAYING.get(),
                 adopted_fallback_task_id=_adopted_fallback_id)
@@ -10519,25 +10520,31 @@ def create_app(
 
     @app.post("/lineages/{task_id}/rerecord-refusal")
     def rerecord_refusal(task_id: str, x_agent_crew_project: Optional[str] = Header(None)):
-        """Recheck a lost refusal without dispatching a successor (#1363)."""
+        """Re-record a review's lost cap refusal; never dispatches a successor (#1363).
+
+        Idempotent: once written the review is no longer a lost refusal, and
+        anything short of a current cap denial writes nothing, so a later call
+        decides again on the state at that time.
+        """
         _require_project_identity(x_agent_crew_project)
         parent = q().get_task(task_id)
         if parent is None or (project and parent.project and parent.project != project):
             raise HTTPException(status_code=404, detail=f"unknown task {task_id}")
+        ctx = parent.context if isinstance(parent.context, dict) else {}
+        repo = str(ctx.get("repo") or "")
+        if not repo:
+            reviewer = (_load_worktree_map(state_path) or {}).get("reviewer", "")
+            repo = (get_repo(cwd=reviewer) if reviewer else "") or ""
         try:
-            repo = parent.context.get("repo") or ""
-            if not repo and parent.task_type == "review":
-                reviewer = (_load_worktree_map(state_path) or {}).get("reviewer", "")
-                repo = (get_repo(cwd=reviewer) if reviewer else "") or ""
-            reason = retry_on_sqlite_lock(
-                q().record_successor_refusal, task_id, rerecord=True,
-                recheck_options=dict(server_project=project, repo=repo,
-                                     repo_cwd=_any_worktree_path(), pane_map=pane_map))
+            reason = _pipeline_rerecord_lost_fix_refusal(
+                q(), task_id, server_project=project, pane_map=pane_map,
+                repo=repo, repo_cwd=_any_worktree_path())
         except sqlite3.OperationalError as exc:
+            # The typed lineage_end annotation stays in place; retry later.
             raise HTTPException(status_code=503, detail=str(exc)) from exc
-        if reason and not q().has_successor(task_id):
+        if reason:
             _coordinator_notice(task_id, f"successor_refused:{reason}",
-                                f"successor_refused: {reason} rechecked — successor not enqueued")
+                                f"successor_refused: {reason} re-recorded — successor not enqueued")
         return {"task_id": task_id, "recorded": bool(reason), "refusal_reason": reason}
 
     @app.post("/admin/replay-suppressed", status_code=200)
