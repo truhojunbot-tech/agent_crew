@@ -407,7 +407,7 @@ def build_mcp_server(
             task_type = retry_on_sqlite_lock(
                 queue.submit_result, task_id, result, nonce=_nonce,
                 presenter=_presenter,
-                validate_review=True,
+                validate_review=True, track_refusal="mcp",
                 # #1050: the worker-facing entry point.
                 worker_entry=True)
             capture_result_best_effort(queue.db_path, task_id, result)

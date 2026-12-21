@@ -10037,7 +10037,7 @@ def create_app(
                     _artifact_held is not None and
                     _artifact_held.startswith(MISSING_IMPLEMENT_REF_DETAIL)
                 ),
-                cascade_owner=conflict_owner,
+                cascade_owner=conflict_owner, track_refusal="http",
                 allow_review_replay=_REPLAYING.get(),
                 validate_review=not _REPLAYING.get(),
                 adopted_fallback_task_id=_adopted_fallback_id)
@@ -10525,7 +10525,14 @@ def create_app(
         if parent is None or (project and parent.project and parent.project != project):
             raise HTTPException(status_code=404, detail=f"unknown task {task_id}")
         try:
-            reason = retry_on_sqlite_lock(q().record_successor_refusal, task_id, rerecord=True)
+            repo = parent.context.get("repo") or ""
+            if not repo and parent.task_type == "review":
+                reviewer = (_load_worktree_map(state_path) or {}).get("reviewer", "")
+                repo = (get_repo(cwd=reviewer) if reviewer else "") or ""
+            reason = retry_on_sqlite_lock(
+                q().record_successor_refusal, task_id, rerecord=True,
+                recheck_options=dict(server_project=project, repo=repo,
+                                     repo_cwd=_any_worktree_path(), pane_map=pane_map))
         except sqlite3.OperationalError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         if reason and not q().has_successor(task_id):

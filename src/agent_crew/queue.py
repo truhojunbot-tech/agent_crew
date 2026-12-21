@@ -3872,6 +3872,8 @@ class TaskQueue:
                     or _normalize_pr_number(context.get("pr_number")),
                 ),
             )
+            if isinstance(context.get("prev_task_id"), str):
+                self._finish_refusal_on(conn, context["prev_task_id"])
             if _work_intent is not None:
                 self._insert_work_intent_on(conn, _work_intent, task.task_id, admit_at,
                                             blocked=bool(owner_conflict))
@@ -6509,24 +6511,71 @@ class TaskQueue:
         finally:
             conn.close()
 
-    def _lock_failed_refusal(self, conn, task_id: str) -> Optional[str]:
+    @staticmethod
+    def _finish_refusal_on(conn, task_id):
+        # Only the refusal-specific state belongs to this writer. STOP, merge
+        # and conflict replay leases have different owners.
+        conn.execute(
+            "UPDATE cascade_outbox SET state='applied', updated_at=? "
+            "WHERE parent_task_id=? AND state IN ('checking_fix','checking_test','checking_mcp_fix')",
+            (time.time(), task_id))
+
+    def arm_refusal(self, task_id, transition):
+        """Cover direct pipeline calls and later continuations of an applied result."""
+        conn = self._connect()
+        try:
+            conn.execute(
+                "UPDATE cascade_outbox SET state=?, updated_at=? "
+                "WHERE parent_task_id=? AND state='applied'",
+                ("checking_" + transition, time.time(), task_id))
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _lock_failed_refusal(self, conn, task_id: str, options) -> Optional[str]:
         """Take the write lock only for a still-current denial (#1194, #1363)."""
-        from agent_crew.pipeline import recheck_fix_refusal
+        from agent_crew.pipeline import recheck_successor_refusal, refusal_transition
 
         for _ in range(_ADMISSION_SNAPSHOT_ATTEMPTS):
             version = conn.execute("PRAGMA data_version").fetchone()[0]
             snapshot = _AdmissionSnapshot(data_version=version)
             parent = self.get_task(task_id)
-            if parent is None:
+            if parent is None or parent.task_type not in ("review", "test"):
+                return None
+            outbox = self.outbox_get(task_id)
+            if not outbox or outbox["task_type"] != parent.task_type:
+                return None
+            # result_json is the immutable, pre-annotation test kind and verdict.
+            # Never turn a failed transport, a PASS or a revised result into a fix.
+            try:
+                result = TaskResult(**json.loads(outbox["result_json"]))
+            except (TypeError, ValueError):
+                return None
+            transition = refusal_transition(parent.task_type, result)
+            if (not transition or result.task_id != task_id or result.status != parent.status
+                    or result.verdict != parent.verdict or result.findings != parent.findings
+                    or result.pr_number != parent.pr_number):
                 return None
             outcome = parent.context.get("cascade_outcome")
             info = parent.error_info or {}
-            if (not isinstance(info, dict) or info.get("reason") != "cascade_enqueue_failed"
-                    or info.get("cascade_step") != "refusal" or not info.get("cascade_error_type")
-                    or outcome != f"cascade_enqueue_failed:refusal:{info.get('cascade_error_type')}"
-                    or self.has_successor(task_id)):
+            if not isinstance(info, dict):
                 return None
-            reason = recheck_fix_refusal(self, parent, conn)
+            pending = outbox["state"] in ("checking_fix", "checking_test", "checking_mcp_fix")
+            if pending:
+                recorded = outbox["state"].removeprefix("checking_")
+            elif (info.get("reason") == "cascade_enqueue_failed"
+                    and info.get("cascade_step") == "refusal" and info.get("cascade_error_type")
+                    and outcome == f"cascade_enqueue_failed:refusal:{info['cascade_error_type']}"):
+                # Before #1363 only the original result identifies the transition.
+                recorded = info.get("refusal_transition", transition)
+            else:
+                return None
+            if recorded != transition and not (recorded == "mcp_fix" and transition == "fix"):
+                return None
+            if self.has_successor(task_id):
+                return None
+            reason = recheck_successor_refusal(
+                self, parent, conn, result, require_repo_default=recorded == "mcp_fix", **options)
             if not reason:
                 return None
             conn.execute("BEGIN IMMEDIATE")
@@ -6537,6 +6586,7 @@ class TaskQueue:
 
     def record_successor_refusal(self, task_id: str, reason: str = "", *,
                                  backfill: bool = False, rerecord: bool = False,
+                                 recheck_options: dict | None = None,
                                  notice: tuple[str, str] | None = None) -> Optional[str]:
         """Commit the marker, event and any owed delivery together (#1081, #1313).
 
@@ -6547,7 +6597,7 @@ class TaskQueue:
         conn = self._connect()
         try:
             if rerecord:
-                reason = self._lock_failed_refusal(conn, task_id)
+                reason = self._lock_failed_refusal(conn, task_id, recheck_options or {})
                 if not reason:
                     return None
             else:
@@ -6620,6 +6670,7 @@ class TaskQueue:
                        if backfill else {}))
             if notice:
                 self._queue_coordinator_notice_on(conn, task_id, *notice)
+            self._finish_refusal_on(conn, task_id)
             conn.commit()
             if rerecord:
                 return reason
@@ -6968,6 +7019,7 @@ class TaskQueue:
                       allow_review_replay: bool = False,
                       cascade_owner: str | None = None,
                       validate_review: bool = False,
+                      track_refusal: str = "",
                       adopted_fallback_task_id: Optional[str] = None,
                       merge_owner: str = "",
                       worker_entry: bool = False) -> str:
@@ -7318,6 +7370,17 @@ class TaskQueue:
             # need their own recoverable lease from the first commit.
             owner = None if _suppressed else (merge_owner if arm_merge else cascade_owner)
             outbox_state = "pending" if _suppressed else ("replaying" if owner else "applied")
+            # #1363: an active result must retain a recovery owner even if
+            # the same external writer blocks both refusal and annotation.
+            # Only the coordinator recheck consumes this state, never STOP replay.
+            if (track_refusal and outbox_state == "applied"
+                    and "auto_batch_attempt" not in task_context):
+                from agent_crew.pipeline import refusal_transition
+                transition = refusal_transition(task_type, result)
+                if transition == "fix":
+                    outbox_state = "checking_mcp_fix" if track_refusal == "mcp" else "checking_fix"
+                elif transition == "test" and not task_context.get("no_tester"):
+                    outbox_state = "checking_test"
             lease_expires_at = attempt_id = None
             if owner:
                 lease_expires_at = (time.time() if arm_merge else now) + self.CASCADE_LEASE_TTL
@@ -8117,7 +8180,8 @@ class TaskQueue:
             cur = conn.execute(
                 "UPDATE cascade_outbox SET state='pending', lease_owner=NULL, attempt_id=NULL, "
                 "lease_expires_at=NULL, updated_at=? "
-                "WHERE parent_task_id=? AND state IN ('applied','replaying')",
+                "WHERE parent_task_id=? AND state IN ('applied','replaying',"
+                "'checking_fix','checking_test','checking_mcp_fix')",
                 (time.time(), parent_task_id))
             conn.commit()
             return cur.rowcount > 0
@@ -12139,6 +12203,7 @@ class TaskQueue:
             conn.execute("UPDATE tasks SET error_info = ? WHERE task_id = ?",
                          (json.dumps(info), task_id))
             if cascade_outcome is not None:
+                self._finish_refusal_on(conn, task_id)
                 conn.execute(
                     "UPDATE tasks SET context=json_patch(context, ?) WHERE task_id=?",
                     (json.dumps({"cascade_outcome": cascade_outcome}), task_id))
