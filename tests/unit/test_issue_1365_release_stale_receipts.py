@@ -152,3 +152,53 @@ def test_replacement_admission_never_releases_with_stale_receipts(q):
     assert q.cancel_with_binding('replacement')[0]
     assert not q.cancel_with_binding('replacement', release_backfill=True)[0]
     assert len(releases(q)) == 1
+
+
+# Review r0 of PR #1366: event 16565 is a signed named_post_spawn replacement of a
+# dispatched-and-failed attempt. Its release must let one freshly authorized
+# replacement of the same target in, and only one.
+def named_replacement(name):
+    from tests.unit.test_issue_1296_successor_identity import GRANT
+    grant = dict(GRANT, authorizer='alfred', replaces_task_id='xr1')
+    return task(name, prev_task_id='review', technical_extra_round=grant,
+                capability_id='lineage_design_round', replaces_task_id='xr1')
+
+
+def signed_for(q, tmp_path, name):
+    from tests.unit.test_issue_1081cr_lineage_admission import REPO, signed_queue
+    binding = ('replace', REPO, '1081', 'root', 'review', '7207904048', 'xr1', name)
+    (tmp_path / name).mkdir(exist_ok=True)
+    return signed_queue(q, tmp_path / name, binding=binding, principals=['alfred'])
+
+
+def test_released_named_replacement_admits_one_fresh_signed_retry(q, monkeypatch, tmp_path):
+    from agent_crew.lineage_human_gate import LineageHumanGateError
+    from agent_crew.queue import AdmissionRefused
+    from tests.unit.test_issue_1296_successor_identity import failed_child
+    monkeypatch.setattr('agent_crew.github.pr_has_comment_containing', lambda *a, **kw: False)
+    failed_child(q, monkeypatch)
+    gm = 'fix-1250-xr2-gm'
+    # Refused attempts first: each leaves an orphan ISSUED receipt (the live shape).
+    for _ in range(3):
+        with pytest.raises(LineageHumanGateError):
+            q.enqueue(named_replacement(gm))
+    assert signed_for(q, tmp_path, gm).enqueue(named_replacement(gm)) == gm
+    assert len({r['receipt_id'] for r in receipts(q, gm)}) == 4
+    assert q.park_pool_hold(gm, reason='held')
+    assert q.cancel_with_binding(gm)[0]
+    assert len(releases(q)) == 1
+
+    cl = 'fix-1250-xr2-cl'
+    assert signed_for(q, tmp_path, cl).enqueue(named_replacement(cl)) == cl
+    # The released decision stays spent ...
+    with pytest.raises((LineageHumanGateError, AdmissionRefused)):
+        signed_for(q, tmp_path, gm).enqueue(named_replacement(gm))
+    # ... and the live replacement closes the target to any further retry.
+    third = 'fix-1250-xr2-third'
+    with pytest.raises(AdmissionRefused):
+        signed_for(q, tmp_path, third).enqueue(named_replacement(third))
+    # The lineage gate's own reason, ahead of signature verification:
+    with pytest.raises(LineageHumanGateError, match='replaces_task_id_already_used'):
+        q.enqueue(named_replacement(third))
+    with pytest.raises(LineageHumanGateError, match='review_already_used'):
+        q.enqueue(extra('plain-retry'))

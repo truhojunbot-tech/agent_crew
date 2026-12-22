@@ -2882,10 +2882,13 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         )
     ]
     _reconcile_design_history(conn, rows, (e for e in all_admitted_events if e[1] == root))
+    # A released (cancelled, never-dispatched) replacement did not use its
+    # target (#1365). Its signed decision stays spent through decision_id.
     used_replacements = {
         fields["replaces_task_id"]
-        for _, _, fields in all_admitted_events
+        for ev_id, _, fields in all_admitted_events
         if isinstance(fields.get("replaces_task_id"), str) and fields["replaces_task_id"]
+        and ev_id not in released
     }
     durably_void_replaced_event_ids = {
         fields["replaces_admission_event_id"]
