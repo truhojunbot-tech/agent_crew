@@ -39,6 +39,7 @@ from agent_crew.lineage_human_gate import LineageHumanGateError
 from agent_crew.loop import _resolve_verdict, handle_test_result
 from agent_crew.role_mapping import default_agent_for_role as baseline_agent_for_role
 from agent_crew.protocol import (
+    DefaultPriority,
     GateRequest,
     TaskRequest,
     TaskResult,
@@ -126,6 +127,8 @@ def successor_context(parent_context: object) -> dict:
 _LINEAGE_INTENT_FIELDS = (
     "repo", "issue", "issue_number", "issue_title", "issue_body", "issue_url",
     "base_branch", "coordinator_managed", "coordinator_generation", "constituent_prs",
+    "auto_batch_attempt", "auto_batch_source_tasks", "auto_batch_sources",
+    "auto_batch_abandoned",
     "implementer_agent", "reviewer_agent", "no_tester", "risk_tier",
     "lineage_root_task_id", "external_operation_id", "fix_round_grant",
 )
@@ -141,6 +144,10 @@ def _carry_lineage_intent(context: dict, parent_task: TaskRequest, role: str) ->
     for key in _LINEAGE_INTENT_FIELDS:
         if key in parent:
             context.setdefault(key, parent[key])
+    if parent.get("auto_batch_sources"):
+        for key in ("authority_decision_ids", "scope_anchors", "capability_id", "risk_declaration"):
+            if key in parent:
+                context[key] = parent[key]
     context.setdefault("lineage_root_task_id",
                        parent.get("lineage_root_task_id") or parent_task.task_id)
     choice = parent.get("reviewer_agent" if role == "reviewer" else
@@ -1199,7 +1206,6 @@ def requeue_review_at_head(queue: TaskQueue, review_task_id: str, pr_number, hea
             description=f"Review PR #{pr_number} at {head[:12]} "
                         f"(re-dispatched: {review_task_id} reviewed an older head)",
             branch=base.get("branch") or "main",
-            priority=3,
             context=context,
             # s4j: a re-dispatched review is the same project as the review
             # it supersedes.
@@ -1348,6 +1354,30 @@ def _lineage_root_task_id(tasks_by_id: dict, task) -> str:
 FIX_ROUND_GRANT_KEY = "fix_round_grant"
 
 
+def lineage_inherited_fix_rounds(tasks_by_id: dict, task) -> int:
+    """Fix rounds the lineage root inherited from the PR it supersedes (#1216).
+
+    Admission stamps ``cap_inherited_from`` on a superseding root; the rounds
+    its predecessor lineage already spent are subtracted from this lineage's
+    cap so a fresh root is not a cap reset. ``0`` for an ordinary lineage.
+    """
+    current = task
+    seen: set = set()
+    while current is not None and current.task_id not in seen:
+        seen.add(current.task_id)
+        ctx = current.context if isinstance(current.context, dict) else {}
+        inherited = ctx.get("cap_inherited_from")
+        if isinstance(inherited, dict):
+            rounds = inherited.get("fix_rounds")
+            if type(rounds) is not int or rounds < 0:
+                raise MalformedStoredRow(
+                    f"malformed cap_inherited_from for task {current.task_id}")
+            return rounds
+        prev = ctx.get("prev_task_id")
+        current = tasks_by_id.get(prev) if isinstance(prev, str) else None
+    return 0
+
+
 def lineage_fix_round_grant(tasks_by_id: dict, task) -> Optional[int]:
     """Smallest ``fix_round_grant`` anywhere on the lineage, or ``None`` (#1039).
 
@@ -1433,7 +1463,10 @@ def _enqueue_with_inherited_risk(queue: TaskQueue, task: TaskRequest,
     inherited: dict = {}
     _inherit_root_risk(tasks_by_id, parent_task, inherited)
     if "risk_tier" in inherited:
-        task.context = {**task.context, "risk_tier": inherited["risk_tier"]}
+        tier = inherited["risk_tier"]
+        if task.context.get("auto_batch_sources"):
+            tier = max(tier, task.context.get("risk_tier", tier))
+        task.context = {**task.context, "risk_tier": tier}
     elif isinstance(task.context, dict) and "risk_tier" not in task.context:
         parent_context = parent_task.context if isinstance(parent_task.context, dict) else {}
         tier = parent_context.get("risk_tier")
@@ -1474,7 +1507,7 @@ def _enqueue_with_inherited_risk(queue: TaskQueue, task: TaskRequest,
                 fallback_on_claim_lock=True,
             )
             raise
-    if "risk_declaration" in inherited:
+    if "risk_declaration" in inherited and not task.context.get("auto_batch_sources"):
         try:
             context = task.context if isinstance(task.context, dict) else {}
             retry_on_sqlite_lock(
@@ -2048,6 +2081,10 @@ def auto_enqueue_fix(
             return None
 
         review_ctx = review_task.context if isinstance(review_task.context, dict) else {}
+        if review_ctx.get("auto_batch_abandoned"):
+            _record_successor_refused(queue, review_task_id, "integration_wait_expired",
+                                      "source tests resumed; no duplicate union suite", coordinator_notify_fn)
+            return None
         cascade_branch = (review_ctx.get("cascade_branch")
                           if review_ctx.get("duplicate_review_lineage_from") else None)
         cascade_branch = cascade_branch or review_task.branch
@@ -2134,6 +2171,10 @@ def auto_enqueue_fix(
         fix_round_grant = lineage_fix_round_grant(tasks_by_id, review_task)
         if fix_round_grant is not None:
             baseline_cap = min(baseline_cap, fix_round_grant)
+        # #1216: a superseding root counts against the lineage it replaced.
+        inherited_rounds = lineage_inherited_fix_rounds(tasks_by_id, review_task)
+        if inherited_rounds:
+            baseline_cap = max(0, baseline_cap - inherited_rounds)
         # A prior evaluation may already have held this lineage at the canary
         # cap. That decision is durable: replay must not recompute against a
         # newer clock or a changed/missing contract and enqueue the held fix.
@@ -2326,7 +2367,8 @@ def auto_enqueue_fix(
                     queue, review_task_id,
                     "fix_grant_exhausted" if grant_exhausted else "fix_rounds_exhausted",
                     f"round={fix_round} max={max_rounds}"
-                    + (f" grant={fix_round_grant}" if fix_round_grant is not None else ""),
+                    + (f" grant={fix_round_grant}" if fix_round_grant is not None else "")
+                    + (f" inherited_rounds={inherited_rounds}" if inherited_rounds else ""),
                     coordinator_notify_fn)
             if canary_fired:
                 _record_successor_refused(queue, review_task_id, "owner_gate:canary_HELD",
@@ -2881,7 +2923,7 @@ def auto_enqueue_review(
                             f"Original task: {impl_task.description}"
                         ),
                         branch=impl_task.branch,
-                        priority=impl_task.priority + 1,
+                        priority=DefaultPriority.for_retry(impl_task.priority),
                         context=retry_context,
                         project=_successor_project(queue, impl_task, server_project),
                     )
@@ -3047,7 +3089,7 @@ def auto_enqueue_review(
             review_context["reviewed_sha"] = _pushed_commit
 
         approved_sha = _approved_test_fix_sha(queue, impl_task)
-        if (approved_sha and _pushed_commit
+        if (not impl_ctx.get("auto_batch_sources") and approved_sha and _pushed_commit
                 and _pushed_commit.lower() != approved_sha.lower()):
             review_context["delta_review"] = True
             review_context["approved_sha"] = approved_sha
@@ -3074,6 +3116,7 @@ def auto_enqueue_review(
         review_req = TaskRequest(
             task_id=review_id,
             task_type="review",  # type: ignore[arg-type]
+            priority=impl_task.priority,
             description=compact_desc,
             branch=impl_task.branch,
             context=review_context,
@@ -3168,6 +3211,10 @@ def auto_enqueue_test(
         # Propagate upstream agent identities so review/test fallback can
         # avoid self-review and self-test (#117).
         review_ctx = review_task.context if isinstance(review_task.context, dict) else {}
+        if review_ctx.get("auto_batch_abandoned"):
+            _record_successor_refused(queue, review_task_id, "integration_wait_expired",
+                                      "source tests resumed; no duplicate union suite", coordinator_notify_fn)
+            return None
         cascade_branch = (review_ctx.get("cascade_branch")
                           if review_ctx.get("duplicate_review_lineage_from") else None)
         cascade_branch = cascade_branch or review_task.branch
@@ -3292,6 +3339,7 @@ def auto_enqueue_test(
         test_req = TaskRequest(
             task_id=test_id,
             task_type="test",  # type: ignore[arg-type]
+            priority=review_task.priority,
             description=compact_desc,
             branch=cascade_branch,
             context=test_context,

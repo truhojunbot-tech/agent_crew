@@ -459,6 +459,9 @@ def test_other_lineage_uses_baseline(q, tmp_path, monkeypatch):
     monkeypatch.setenv(CANARY_ENV, ROOT)
     monkeypatch.setenv(ROUNDS_CAP_ENV, "1")
     _contract(tmp_path, monkeypatch)
+    q.enqueue(TaskRequest("unrelated", "implement", "other root", branch="canary-branch",
+                          context={"crew_run_branch": True}))
+    q.submit_result("unrelated", TaskResult("unrelated", "completed", "done"))
     review = _review(q, root="unrelated")
     assert _run(q, review) is not None
     assert q.get_tokenomics_shadow_receipt(ROOT)["canary_applied"] is None

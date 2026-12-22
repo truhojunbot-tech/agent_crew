@@ -55,17 +55,31 @@ class FakeGh:
     def post_comment(self, repo, number, body):
         self.next_id += 1
         self.posted.append((repo, number, body))
-        row = {"id": self.next_id, "body": body, "created_at": _iso(time.time()), "user": self.login,
+        row = {"id": self.next_id, "body": body, "created_at": _iso(getattr(self, "now", None) or time.time()), "user": self.login,
                "html_url": f"https://github.com/{repo}/issues/{number}#c{self.next_id}"}
+        row["updated_at"] = row["created_at"]
         self.threads.setdefault((repo, number), []).append(row)
         return row
 
+    def addressed(self, body):
+        header, _, rest = body.partition("\n")
+        for _, _, request in reversed(self.posted):
+            fields = request.splitlines()[0].split()
+            if (" req=" not in header and fields[-1].startswith("req=")
+                    and fields[2] in header.split() and fields[4] in header.split()
+                    and header.startswith("[CHATGPT]")):
+                return header + " " + fields[-1] + "\n" + rest
+        return body
+
     def reply(self, repo, number, body, created_at=None, user="truhojunbot-tech"):
+        body = self.addressed(body)
         # ChatGPT posts under the crew's own login (estate#1).
         self.next_id += 1
         self.threads.setdefault((repo, number), []).append({
             "id": self.next_id, "body": body, "user": user,
             "created_at": _iso(time.time() if created_at is None else created_at)})
+        row = self.threads[repo, number][-1]
+        row["updated_at"] = row["created_at"]
 
 
 @pytest.fixture
@@ -94,12 +108,13 @@ def _enqueue(queue, *, implementer="claude", task_id="review-impl-1000-r0", **ex
         branch="agent/chatgpt", project="agent_crew", context={"repo": REPO}))
     context = {"pr_number": PR, "reviewed_sha": SHA, "repo": REPO, "prev_task_id": "impl-1000",
                "issue_number": 1000, "implementer_agent": implementer, **extra}
-    queue.enqueue(TaskRequest(task_id=task_id, task_type="review", description="Review PR",
+    queue.enqueue(TaskRequest(task_id=task_id, task_type="review", description="Review PR #1000 for task impl-1000.",
                               branch="agent/chatgpt", project="agent_crew", context=context))
     return task_id
 
 
 def _dispatch(queue, gh, **kw):
+    gh.now = kw.get("now")
     return chatgpt.dispatch_chatgpt_review(queue, role_to_agent=dict(ROLES), gh=gh, **kw)
 
 
@@ -130,10 +145,11 @@ def test_request_comment_format_on_each_carrier(queue, gh, notices, carrier):
     repo, number, body = gh.posted[0]
     assert (repo, number) == _thread(carrier)
     first = body.splitlines()[0]
+    rid = queue.review_request_state(task_id, SHA)[1]["rid"]
     assert first == (f"[REVIEW REQUEST][crew:agent_crew] task={task_id} pr=#{PR} "
-                     f"sha={SHA} base={BASE}")
+                     f"sha={SHA} base={BASE} req={rid}")
     assert re.fullmatch(r"\[REVIEW REQUEST\]\[crew:\S+\] task=\S+ pr=#\d+ "
-                        r"sha=[0-9a-f]{40} base=[0-9a-f]{40}", first)
+                        r"sha=[0-9a-f]{40} base=[0-9a-f]{40} req=[0-9a-f]{16}", first)
     assert f"https://github.com/{REPO}/pull/{PR}" in body  # the intake request links the PR
     assert f"https://github.com/{REPO}/issues/1000" in body
     assert "Acceptance: (1) request comment format" in body
@@ -211,7 +227,7 @@ def test_only_comments_after_the_request_on_its_thread_count(queue, gh, notices,
     gh.reply(REPO, PR, _reply(verdict="VERDICT: approve", text=""))  # other thread
     gh.reply("owner/intake", 7, _reply(task_id="review-other", verdict="VERDICT: approve"))
     outcomes = chatgpt.reconcile_chatgpt_reviews(
-        queue, gh=gh, submit_review_result_fn=lambda *_: pytest.fail("not a reply to us"))
+        queue, gh=gh, submit_review_result_fn=lambda *_, **__: pytest.fail("not a reply to us"))
     assert [o.action for o in outcomes] == ["still_waiting"]
     assert notices == []
 
@@ -244,7 +260,7 @@ def test_bad_reply_is_ignored_and_ends_needs_human(queue, gh, notices, carrier, 
     _dispatch(queue, gh)
     gh.reply(*_thread(carrier), body)
     outcomes = chatgpt.reconcile_chatgpt_reviews(
-        queue, gh=gh, submit_review_result_fn=lambda *_: pytest.fail("bad reply submitted"))
+        queue, gh=gh, submit_review_result_fn=lambda *_, **__: pytest.fail("bad reply submitted"))
     assert [o.action for o in outcomes] == ["needs_human"]
     assert queue.get_task(task_id).status == "needs_human"
     assert queue.get_result(task_id).verdict is None
@@ -263,7 +279,7 @@ def test_no_reply_within_timeout_ends_timed_out_never_approve(queue, gh, notices
         == ["still_waiting"]
     gh.reply(REPO, PR, "looks fine to me, approve")  # prose has no authority
     outcomes = chatgpt.reconcile_chatgpt_reviews(
-        queue, gh=gh, now=1601.0, submit_review_result_fn=lambda *_: pytest.fail("approved"))
+        queue, gh=gh, now=1601.0, submit_review_result_fn=lambda *_, **__: pytest.fail("approved"))
     assert [o.action for o in outcomes] == ["timed_out"]
     task = queue.get_task(task_id)
     assert task.status == "timed_out"
@@ -301,7 +317,7 @@ def test_reply_posted_after_deadline_is_ignored_and_times_out(
     if created_at is None:  # no readable post time: never accepted either
         gh.threads[(REPO, PR)][-1].pop("created_at")
     outcomes = chatgpt.reconcile_chatgpt_reviews(
-        queue, gh=gh, now=5000.0, submit_review_result_fn=lambda *_: pytest.fail("late approve"))
+        queue, gh=gh, now=5000.0, submit_review_result_fn=lambda *_, **__: pytest.fail("late approve"))
     assert [o.action for o in outcomes] == ["timed_out"]
     assert queue.get_task(task_id).status == "timed_out"
     result = queue.get_result(task_id)
