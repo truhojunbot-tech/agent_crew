@@ -9840,9 +9840,25 @@ class TaskQueue:
                 "('claimed','dispatched','pushed','started','heartbeat','requeued','completed','failed','timed_out')",
                 (task_id,)).fetchone():
             return None
-        receipts = conn.execute(
+        if not row["receipt_id"]:
+            return None
+        history = conn.execute(
             "SELECT * FROM authorization_receipts WHERE task_id=? ORDER BY row_id", (task_id,)).fetchall()
-        if not receipts or not row["receipt_id"]:
+        receipts = [r for r in history if r["receipt_id"] == row["receipt_id"]]
+        # #1365: the lineage gate issues a receipt before it refuses, so each
+        # refused enqueue under this task_id leaves one ISSUED receipt that never
+        # moved. Only that exact shape is ignored; any other foreign receipt
+        # (queued, nonced, dispatched) means a used attempt and vetoes release.
+        stale = [r for r in history if r["receipt_id"] != row["receipt_id"]]
+        stale_ids = {r["receipt_id"] for r in stale}
+        if len(stale_ids) != len(stale) or any(
+                r["state"] != "ISSUED" or r["seq"] != 0 or r["attempt"] != 1
+                or json.loads(r["dispatch_nonces"]) != [] for r in stale):
+            return None
+        if any(conn.execute("SELECT 1 FROM dispatch_nonces WHERE receipt_id=?",
+                            (rid,)).fetchone() for rid in stale_ids):
+            return None
+        if not receipts:
             return None
         allowed = {"ISSUED", "QUEUED"} | ({"REVOKED"} if backfill else set())
         if (receipts[0]["state"] != "ISSUED" or receipts[0]["seq"] != 0
@@ -9859,7 +9875,8 @@ class TaskQueue:
             return None
         if backfill and not conn.execute(
                 "SELECT 1 FROM task_exec_events WHERE task_id=? AND event='cancelled' "
-                "AND json_extract(fields, '$.prior_status') IN ('pending','queued')", (task_id,)).fetchone():
+                "AND json_extract(fields, '$.prior_status') IN ('pending','queued',?)",
+                (task_id, pool_signal.WAITING_POOL_STATUS)).fetchone():
             return None
         return event["task_id"], {
             "admission_event_id": event["event_id"], "admission": admission,
@@ -9935,11 +9952,10 @@ class TaskQueue:
                     or (row["last_heartbeat_at"] or 0) >= stale_before):
                 conn.execute("ROLLBACK")
                 return False, status, pane
-            # The named one-time repair uses this same writer and lock. It
-            # preserves the cancelled task, revocation, nonce spend and end.
+            # The release repair uses this same writer and lock. It preserves
+            # the cancelled task, revocation, nonce spend and end, and admits
+            # only rows whose full pre-dispatch evidence passes (#1365).
             if release_backfill:
-                if task_id != "fix-design-1126-xr1-final-cl":
-                    raise ValueError("release backfill is restricted to the approved task")
                 evidence = self._extra_round_release_evidence_on(conn, task_id, backfill=True)
                 if evidence is None:
                     conn.rollback()
