@@ -1180,8 +1180,13 @@ def requeue_review_at_head(queue: TaskQueue, review_task_id: str, pr_number, hea
     context = {k: v for k, v in base.items()
                if k in ("pr_number", "repo", "project", "no_tester",
                         "coordinator_managed", "checklist_layers",
-                        "findings_only", "agent_override", "reviewer_agent",
+                        "findings_only", "agent_override", "reviewer_agent", "implementer_agent",
                         "lineage_root_task_id")}
+    # Keep the origin of a temporary Codex preference so the dispatcher can
+    # revisit it at the new head instead of treating it as an explicit pin.
+    binding = base.get("independent_review_binding")
+    if isinstance(binding, dict) and binding.get("replaced") == "chatgpt":
+        context["independent_review_binding"] = binding
     context.update({"pr_number": int(pr_number), "superseded_review": review_task_id,
                     "expected_head_sha": head, "prev_task_id": review_task_id})
     inherited_tier = base.get("risk_tier")
@@ -3006,13 +3011,12 @@ def auto_enqueue_review(
                 f"from a stale local copy."
             )
 
-        # Identify which agent actually implemented this task. Prefer the
-        # explicit override (set by upstream fallback), else fall back to
-        # the role's default mapping. Recorded so the rate-limit fallback
-        # handler can skip it during reviewer selection (#117 — self-review
-        # prevention).
+        # A role-default implementation may have neither an override nor a
+        # pane (headless dispatcher). Use the worker that actually ran it.
         implementer_agent = (
-            impl_ctx.get("agent_override")
+            (queue.get_attribution(impl_task_id) or {}).get("agent")
+            or impl_ctx.get("agent_override")
+            or impl_ctx.get("implementer_agent")
             or (default_agent_for_role("implementer", pane_map) if pane_map else None)
         )
 
