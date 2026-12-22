@@ -248,11 +248,16 @@ def test_athena_only_guard_refuses_agy_and_gemini_but_allows_agy_claude(tmp_path
     assert is_gemini_family("agy") is True
     assert is_gemini_family("gemini") is True
 
-    # Direct refusal checks outside Athena.
+    # Direct refusal checks outside Athena. Test work stays Athena-only for the
+    # gemini family; review was widened fleet-wide by #1281, so "alpha" (not in
+    # that list) pins the review refusal.
     for project in ("alpha", "agent_crew"):
         assert gemini_athena_only_refusal(project, "agy-claude") is None
-        assert gemini_athena_only_refusal(project, "agy", task_type="review") is not None
-        assert gemini_athena_only_refusal(project, "gemini", task_type="review") is not None
+        assert gemini_athena_only_refusal(project, "agy-claude", task_type="test") is None
+        assert gemini_athena_only_refusal(project, "agy", task_type="test") is not None
+        assert gemini_athena_only_refusal(project, "gemini", task_type="test") is not None
+    assert gemini_athena_only_refusal("alpha", "agy", task_type="review") is not None
+    assert gemini_athena_only_refusal("alpha", "gemini", task_type="review") is not None
 
     # Queue enqueue on a non-Athena project ("alpha").
     proj_dir = tmp_path / "alpha"
@@ -436,7 +441,7 @@ def test_dispatch_command_uses_agy_runner_and_claude_model_pin(
     assert len(spawn_log) == 1
     cmd, cwd = spawn_log[0]
     assert cmd[0] == "agy"
-    assert cmd[1] == "-p"
+    assert "-p" not in cmd  # #1282: the prompt reaches agy on stdin
     assert "--dangerously-skip-permissions" in cmd
     assert cmd[cmd.index("--model") + 1] == "Claude Opus 5.5 (High)"
     assert cmd[cmd.index("--output-format") + 1] == "stream-json"
