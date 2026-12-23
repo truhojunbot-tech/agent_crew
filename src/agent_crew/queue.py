@@ -648,6 +648,20 @@ PREP_TRANSIENT = "prep_transient"
 _CLAIMANT_DEFERRALS = ("codex_capacity", PREP_TRANSIENT, "integration_review")
 
 
+def _chatgpt_review_preference(dispatchable: Sequence[str]) -> tuple[bool, str]:
+    """Return (prefer Codex, hold reason) outside the claim write lock (#1371)."""
+    if os.getenv("AGENT_CREW_REVIEWER_AVOID_CHATGPT") == "0":
+        return False, ""
+    try:
+        signal = pool_signal.read_pool_signal(pool=pool_signal.CODEX_POOL)
+        # The legacy file's ungated OPEN has no Codex admission reading.
+        if signal["rule"] == pool_signal.OPEN and signal.get("effective"):
+            return "codex" in dispatchable, ""
+        return False, signal.get("reason") or "missing Codex admission"
+    except Exception as exc:
+        return False, f"unreadable Codex admission: {exc}"
+
+
 def _unknown_risk_declaration() -> dict:
     return {
         **{field: None for field in RISK_DECLARATION_FIELDS},
@@ -1651,6 +1665,7 @@ class TaskQueue:
         self._db_path = db_path
         # Only the serving dispatcher knows the live provider checkouts.
         self.pool_route: Optional[Callable[[TaskRequest, str], Optional[PoolRoute]]] = None
+        self.review_providers: Optional[Callable[[], Sequence[str]]] = None
         self._telemetry_adapter = telemetry_adapter or default_telemetry_adapter()
         # ADR P1/P7: the T1 engine and its input providers. ``None`` means "read
         # the environment" and "no providers wired", and no-providers is not a
@@ -6100,6 +6115,64 @@ class TaskQueue:
         finally:
             conn.close()
 
+    def _bind_reviewer_on(self, conn, task_id, context, target, effective, now):
+        """Record the binding in the transaction that found the pending review."""
+        implementer = context["implementer_agent"]
+        replaced = effective if effective != target else None
+        context["agent_override"] = target
+        context["independent_review_binding"] = {
+            "provider": target, "implementer_agent": implementer, "replaced": replaced, "at": now,
+        }
+        conn.execute("UPDATE tasks SET context=? WHERE task_id=?", (json.dumps(context), task_id))
+        self._append_exec_event_on(
+            conn, task_id, "independent_review_bound", now,
+            provider=target, implementer_agent=implementer, replaced=replaced)
+
+    def _resolve_chatgpt_review_on(self, conn, task_id, context, preference, now):
+        """Resolve a pending ChatGPT review, including a previous #1371 pick.
+
+        Return the selected provider, or None to use the normal #986 path.
+        Keep reviewer_agent as lineage intent. Only agent_override routes work.
+        """
+        implementer = context.get("implementer_agent")
+        if provider_family(implementer) not in ("claude", "gemini"):
+            return None
+        override = context.get("agent_override")
+        binding = context.get("independent_review_binding") or {}
+        preferred = (override == "codex" and binding.get("provider") == "codex"
+                     and binding.get("replaced") == "chatgpt")
+        if override and override != "chatgpt" and not preferred:
+            return None
+
+        use_codex, hold = preference
+        if use_codex:
+            if preferred:
+                return "codex"
+            context.pop("reviewer_fallback", None)
+            context.pop("reviewer_fallback_reason", None)
+            self._bind_reviewer_on(conn, task_id, context, "codex", "chatgpt", now)
+            return "codex"
+
+        # Release only our own preference, never an explicit Codex pick.
+        if preferred:
+            context.pop("independent_review_binding")
+            if context.get("reviewer_agent") == "chatgpt":
+                context["agent_override"] = "chatgpt"
+            else:
+                context.pop("agent_override")
+        if hold and (context.get("reviewer_fallback") != "codex_hold"
+                     or context.get("reviewer_fallback_reason") != hold):
+            context["reviewer_fallback"] = "codex_hold"
+            context["reviewer_fallback_reason"] = hold
+            logger.warning("review %s: reviewer_fallback=codex_hold (%s)", task_id, hold)
+        elif not hold and context.get("reviewer_fallback") == "codex_hold":
+            context.pop("reviewer_fallback")
+            context.pop("reviewer_fallback_reason", None)
+        elif not preferred:
+            return "chatgpt"
+        conn.execute("UPDATE tasks SET context=? WHERE task_id=?", (json.dumps(context), task_id))
+        return "chatgpt"
+
     def bind_independent_reviews(
         self, reviewer_holder: Optional[str], dispatchable: Sequence[str], *,
         owner: str = INDEPENDENT_REVIEW_OWNER,
@@ -6111,6 +6184,8 @@ class TaskQueue:
         role-map ``reviewer_holder``). ``dispatchable`` lists the providers the
         caller can actually dispatch a review to right now, in preference order.
 
+        - On ChatGPT crews prefer an admitted, available Codex for Claude or
+          Gemini work (#1371). Revisit that preference until the row is claimed.
         - An existing override that is already independent AND dispatchable is
           kept and marked ``independent_review_binding`` (the PR #987 path).
         - Otherwise the first independent dispatchable provider is bound.
@@ -6121,6 +6196,8 @@ class TaskQueue:
         Returns ``{"bound": [...], "blocked": [...]}`` for this sweep only.
         """
         out: dict[str, list[str]] = {"bound": [], "blocked": []}
+        preference = (_chatgpt_review_preference(dispatchable)
+                      if reviewer_holder == "chatgpt" else None)
         now = time.time()
         conn = self._connect()
         try:
@@ -6136,6 +6213,13 @@ class TaskQueue:
                 implementer = context.get("implementer_agent")
                 if not isinstance(implementer, str) or not implementer.strip():
                     continue
+                if preference is not None:
+                    before = context.get("agent_override")
+                    selected = self._resolve_chatgpt_review_on(conn, task_id, context, preference, now)
+                    if selected:
+                        if selected == "codex" and before != selected:
+                            out["bound"].append(task_id)
+                        continue
                 family = provider_family(implementer)
                 override = context.get("agent_override")
                 effective = override or reviewer_holder
@@ -6158,19 +6242,7 @@ class TaskQueue:
                     binding = context.get("independent_review_binding") or {}
                     if override == target and binding.get("provider") == target:
                         continue
-                    context["agent_override"] = target
-                    context["independent_review_binding"] = {
-                        "provider": target, "implementer_agent": implementer,
-                        "replaced": effective if effective != target else None,
-                        "at": now,
-                    }
-                    # Same BEGIN IMMEDIATE that selected it as pending.
-                    conn.execute("UPDATE tasks SET context=? WHERE task_id=?",
-                                 (json.dumps(context), task_id))
-                    self._append_exec_event_on(
-                        conn, task_id, "independent_review_bound", now,
-                        provider=target, implementer_agent=implementer,
-                        replaced=effective if effective != target else None)
+                    self._bind_reviewer_on(conn, task_id, context, target, effective, now)
                     out["bound"].append(task_id)
                     continue
                 block = {
@@ -6714,6 +6786,10 @@ class TaskQueue:
         # 사전확인은 빠른 fail용(권위 아님) — 최종 판단은 아래 in-txn 재확인.
         if self._stop_active_precheck():
             return None
+        # A review can arrive or Codex can reopen after the dispatcher's
+        # binding sweep. Recheck the actual ChatGPT candidate before claiming.
+        preference = (_chatgpt_review_preference(self.review_providers())
+                      if agent == "chatgpt" and self.review_providers else None)
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -6855,6 +6931,11 @@ class TaskQueue:
                 return None
 
             context = json.loads(row["context"])
+            if (preference is not None and row["task_type"] == "review"
+                    and self._resolve_chatgpt_review_on(
+                        conn, row["task_id"], context, preference, _now) == "codex"):
+                conn.commit()
+                return None
             agent_override = context.get("agent_override") if isinstance(context, dict) else None
             if self._park_gemini_if_held(conn, row["task_id"], row["task_type"],
                                          agent_override, agent, context=context):

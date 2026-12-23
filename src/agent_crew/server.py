@@ -3832,6 +3832,7 @@ def create_app(
         state["cea_wiring"] = _cea_wiring
         state["queue"] = TaskQueue(db_path, cea_providers=_cea_wiring.providers)
         state["queue"].pool_route = _pool_route
+        state["queue"].review_providers = _independent_review_providers
         if coordinator_notice_sink() == "none":
             logger.error("coordinator notice sink is none; stalled lineages cannot notify a coordinator")
         for task_id, field in state["queue"].quarantined_task_fields():

@@ -230,6 +230,8 @@ TASK_CONTEXT_KEYS = frozenset({
     'reviewed_sha',
     'reviewer',
     'reviewer_agent',
+    'reviewer_fallback',
+    'reviewer_fallback_reason',
     'reviewer_rejects_happy_path_only',
     'risk_declaration',
     'risk_tier',
