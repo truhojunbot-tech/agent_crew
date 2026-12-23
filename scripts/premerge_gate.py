@@ -101,45 +101,88 @@ def reviewed_head(body):
     return match.group(1).lower() if match else ""
 
 
-def needs_gate(pr, comments):
-    """Require the latest review verdict to approve this exact head."""
-    if not same_repo_pr(pr):
-        return False
-    comments = trusted_comments(comments)
-    head = pr.get("head", {}).get("sha", "").lower()
-    if not SHA.fullmatch(head):
-        return False
-    latest = None
-    for comment in sorted(comments, key=lambda c: (c.get("created_at", ""), c.get("id", 0))):
+APPROVE_LINE = re.compile(r"\[agent_crew review\] verdict:\s*(?:✅\s*)?approve\s*")
+RESULT_LINE = "[agent_crew review] result"
+RESULT_VERDICT = re.compile(r"\*\*Verdict\*\* `(approve|request_changes)`\s*")
+
+
+def _verdict(body):
+    """Read only the structured verdict line of either review result format."""
+    lines = body.splitlines()
+    if body.startswith(REVIEW):
+        return "approve" if APPROVE_LINE.fullmatch(lines[0]) else "request_changes"
+    if len(lines) >= 2 and lines[0].strip() == RESULT_LINE:
+        match = RESULT_VERDICT.fullmatch(lines[1].strip())
+        return match.group(1) if match else None
+    return None
+
+
+def review_verdicts(comments, reviews=()):
+    """Trusted crew verdicts from issue comments and PR reviews, oldest first (#1368).
+
+    A PR review whose body has no head line is bound to the review's commit_id.
+    """
+    verdicts = []
+    for comment in trusted_comments(comments):
         body = comment.get("body") or ""
         if body.startswith(REVIEW):
-            latest = body
+            verdicts.append({"at": comment.get("created_at", ""), "id": comment.get("id", 0),
+                             "verdict": _verdict(body), "head": reviewed_head(body),
+                             "source": f"comment {comment.get('id')}"})
+    for review in trusted_comments(reviews):
+        body = review.get("body") or ""
+        verdict = _verdict(body)
+        if not verdict:
+            continue
+        head = (reviewed_head(body) if "> reviewed head:" in body
+                else str(review.get("commit_id") or "").lower())
+        verdicts.append({"at": review.get("submitted_at") or "", "id": review.get("id", 0),
+                         "verdict": verdict, "head": head if SHA.fullmatch(head) else "",
+                         "source": f"PR review {review.get('id')}"})
+    return sorted(verdicts, key=lambda v: (v["at"], v["id"]))
+
+
+def gate_decision(pr, comments, reviews=()):
+    """Return (needs_gate, skip reason). The reason is None when no verdict exists."""
+    if not same_repo_pr(pr):
+        return False, "fork head"
+    head = pr.get("head", {}).get("sha", "").lower()
+    if not SHA.fullmatch(head):
+        return False, "head SHA unavailable"
+    for comment in trusted_comments(comments):
+        body = comment.get("body") or ""
         if (MARKER in body or "Coordinator merge gate:" in body) and head in body.lower():
-            return False
-    if not latest:
-        return False
-    first_line = latest.splitlines()[0]
-    if not re.fullmatch(r"\[agent_crew review\] verdict:\s*(?:✅\s*)?approve\s*", first_line):
-        return False
-    return reviewed_head(latest) == head
+            return False, "gate already posted for head"
+    verdicts = review_verdicts(comments, reviews)
+    if not verdicts:
+        untrusted = [c for c in [*comments, *reviews] if _verdict(c.get("body") or "")]
+        return False, ("only untrusted review verdicts" if untrusted else None)
+    latest = verdicts[-1]
+    if latest["verdict"] != "approve":
+        return False, f"latest verdict {latest['verdict']} ({latest['source']})"
+    if latest["head"] != head:
+        bound = latest["head"] or "no head"
+        return False, f"latest approve ({latest['source']}) bound to {bound}, head {head}"
+    return True, None
 
 
-def unbound_approval(pr, comments):
+def needs_gate(pr, comments, reviews=()):
+    """Require the latest review verdict to approve this exact head."""
+    return gate_decision(pr, comments, reviews)[0]
+
+
+def unbound_approval(pr, comments, reviews=()):
     """An approval exists, but this script cannot safely tie it to the head."""
     if not same_repo_pr(pr):
         return False
-    comments = trusted_comments(comments)
     head = pr.get("head", {}).get("sha", "").lower()
     if gate_for_head(comments, head) or legacy_gate_for_head(comments, head):
         return False
-    reviews = [c for c in comments if (c.get("body") or "").startswith(REVIEW)]
-    if not reviews:
+    verdicts = review_verdicts(comments, reviews)
+    if not verdicts:
         return False
-    latest = max(reviews, key=lambda c: (c.get("created_at", ""), c.get("id", 0)))
-    first_line = (latest.get("body") or "").splitlines()[0]
-    approved = re.fullmatch(r"\[agent_crew review\] verdict:\s*(?:✅\s*)?approve\s*",
-                            first_line)
-    return bool(approved and reviewed_head(latest.get("body") or "") != head)
+    latest = verdicts[-1]
+    return latest["verdict"] == "approve" and latest["head"] != head
 
 
 def gate_for_head(comments, head):
@@ -351,11 +394,15 @@ def main(argv=None):
                     if os.getenv(script_tester.RECEIPT_ROLLBACK_ENV) != "1":
                         selection_comments = [c for c in comments if MARKER not in (c.get("body") or "")
                                               and "Coordinator merge gate:" not in (c.get("body") or "")]
-                    if not needs_gate(pr, selection_comments):
-                        if unbound_approval(pr, comments):
+                    reviews = _api_list(f"repos/{REPO}/pulls/{number}/reviews?per_page=100")
+                    selected, reason = gate_decision(pr, selection_comments, reviews)
+                    if not selected:
+                        if unbound_approval(pr, comments, reviews):
                             if not blocker_posted(comments, head):
                                 deliver_unbound_blocker(args.blackboard_command, number, head)
                             raise ValueError("latest approval cannot be bound to current head SHA")
+                        if reason:
+                            print(f"PR #{number}: skipped: {reason}", flush=True)
                         continue
                     if main is None or os.getenv(script_tester.RECEIPT_ROLLBACK_ENV) != "1":
                         checked(["git", "fetch", "origin", "main"], cwd=ROOT)
