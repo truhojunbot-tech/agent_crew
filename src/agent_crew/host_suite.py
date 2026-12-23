@@ -6,6 +6,7 @@ import logging
 import os
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
@@ -22,12 +23,20 @@ class HostSuiteAbandoned(RuntimeError):
     unresolved_ticket_id: str | None = None
 
 
+@dataclass(frozen=True)
+class HostSuiteResume:
+    """The FIFO identity of a previously registered suite waiter."""
+    ticket_id: str
+    enqueued_at: int
+
+
 class HostSuiteDeferred(RuntimeError):
     """Slot deadline expired; no suite was launched."""
     reason = "host_suite_contended"
 
-    def __init__(self, receipt):
+    def __init__(self, receipt, *, resume: HostSuiteResume | None = None):
         super().__init__(self.reason)
+        self.resume = resume
         self.receipt = {**receipt, "outcome": "DEFERRED", "reason": self.reason}
 
 
@@ -147,7 +156,7 @@ def _withdraw_ticket(path, clock, ticket_id, *, abandoned):
 @contextmanager
 def host_suite_slot(*, kind, port=None, project=None, task_id=None, priority=None,
                     clock=time.monotonic, sleep=time.sleep, on_check=None,
-                    check_active=None, confirm_launch=None):
+                    check_active=None, confirm_launch=None, resume: HostSuiteResume | None = None):
     """Hold the slot until the suite exits, or defer after one hour.
 
     Never unlink the file: all contenders must flock the same inode. Only the
@@ -156,6 +165,9 @@ def host_suite_slot(*, kind, port=None, project=None, task_id=None, priority=Non
     ``ticket_position`` is the last observed one-based rank, or None before
     registration. Lower priority numbers go first after applying the weights in
     AGENT_CREW_HOST_SUITE_PROJECT_WEIGHT (e.g. athena=-1,other=1).
+    After catching HostSuiteDeferred as exc, pass ``resume=exc.resume`` when
+    retrying the same job to retain its FIFO position with a fresh lease.
+    A job that has never registered has no position and returns None for resume.
     Both claim checks run outside the queue lock. False means ownership is
     unknown, so renew the ticket and wait. HostSuiteAbandoned withdraws it.
     """
@@ -167,10 +179,13 @@ def host_suite_slot(*, kind, port=None, project=None, task_id=None, priority=Non
     queue_path = path.with_name(path.name + ".queue.json")
     project = project or os.getenv("AGENT_CREW_PROJECT", "")
     port = port if port is not None else os.getenv("AGENT_CREW_PORT")
-    ticket = {"id": uuid4().hex, "pid": os.getpid(), "project": project,
+    ticket = {"id": resume.ticket_id if resume is not None else uuid4().hex,
+              "pid": os.getpid(), "project": project,
               "pid_start": _process_stat(os.getpid())[1],
               "port": port, "task_id": task_id,
               "priority": (priority if priority is not None else 3) + _project_weight(project)}
+    if resume is not None:
+        ticket["enqueued_at"] = resume.enqueued_at
     holder = None
     position = None
     acquired = False
@@ -225,7 +240,9 @@ def host_suite_slot(*, kind, port=None, project=None, task_id=None, priority=Non
                     if on_check:
                         on_check(receipt)
                     if now >= deadline:
-                        raise HostSuiteDeferred(receipt)
+                        if "enqueued_at" in ticket:
+                            resume = HostSuiteResume(ticket["id"], ticket["enqueued_at"])
+                        raise HostSuiteDeferred(receipt, resume=resume)
                     logger.info("host suite slot busy: %s", receipt)
                     next_check = min(deadline, checked_at + _POLL_S)
 
