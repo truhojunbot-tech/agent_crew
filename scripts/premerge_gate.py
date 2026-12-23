@@ -181,6 +181,8 @@ def gate_decision(pr, comments, reviews=()):
             return False, "gate already posted for head"
     verdicts = review_verdicts(comments, reviews)
     if not verdicts:
+        if any(_verdict(r.get("body") or "") for r in trusted_comments(reviews)):
+            return False, "only pending or dismissed review verdicts"
         untrusted = [c for c in [*comments, *reviews] if _verdict(c.get("body") or "")]
         return False, ("only untrusted review verdicts" if untrusted else None)
     latest = verdicts[-1]
@@ -212,12 +214,15 @@ def unbound_approval(pr, comments, reviews=()):
 
 
 def gate_for_head(comments, head):
-    return next((c for c in trusted_comments(comments) if MARKER in (c.get("body") or "")
+    # A review verdict that quotes the marker is not a gate record (#1368).
+    return next((c for c in trusted_comments(comments) if is_gate_record(c.get("body") or "")
+                 and MARKER in (c.get("body") or "")
                  and f"HEAD {head}" in (c.get("body") or "")), None)
 
 
 def legacy_gate_for_head(comments, head):
-    return any("Coordinator merge gate:" in (c.get("body") or "")
+    return any(is_gate_record(c.get("body") or "")
+               and "Coordinator merge gate:" in (c.get("body") or "")
                and head in (c.get("body") or "").lower() for c in trusted_comments(comments))
 
 

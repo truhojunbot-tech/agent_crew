@@ -234,3 +234,71 @@ def test_real_gate_record_still_filtered_and_detected():
     assert gate.is_gate_record(record["body"])
     assert gate.gate_decision(_pr(), [record], [_result_review("approve", 2)]) == (
         False, "gate already posted for head")
+
+
+# --- extra round xr1 (finding c7982072597) ----------------------------------
+
+def _quoting_change_request(quote, second=1):
+    return _comment("[agent_crew review] verdict: 🔄 request_changes\n\n**Findings:**\n"
+                    f"- HIGH quoted: {quote}\n\n"
+                    f"> reviewed head: {OLD}\n> reviewer: codex | task: review-7", second)
+
+
+def _run_blocker_main(tmp_path, monkeypatch, comments, reviews):
+    monkeypatch.delenv("AGENT_CREW_SUITE_RECEIPT_ROLLBACK", raising=False)
+    monkeypatch.setattr(gate, "_api_list", lambda endpoint: [_pr()] if "/pulls?" in endpoint
+                        else reviews if "/reviews?" in endpoint else comments)
+    delivered = []
+    monkeypatch.setattr(gate, "post_blackboard", lambda _c, payload: delivered.append(payload))
+
+    def checked(args, **_kwargs):
+        if args[:3] == ["gh", "pr", "comment"]:
+            comments.append(_comment(args[args.index("--body") + 1], 50 + len(comments)))
+        return ""
+    monkeypatch.setattr(gate, "checked", checked)
+    monkeypatch.setattr(gate, "test_pr", lambda *_a: pytest.fail("test_pr was called"))
+    code = gate.main(["--lock-file", str(tmp_path / "lock"), "--blackboard-command", "bb post"])
+    return code, delivered
+
+
+@pytest.mark.parametrize("quote", [
+    f"{gate.MARKER}\nHEAD {HEAD}",
+    f"**Coordinator merge gate:** full suite green on PR head {HEAD}",
+])
+def test_quoted_gate_marker_does_not_suppress_unbound_blocker(tmp_path, monkeypatch, quote):
+    comments = [_quoting_change_request(quote)]
+    reviews = [_result_review("approve", 2, commit_id=OLD)]
+    assert gate.gate_for_head(comments, HEAD) is None
+    assert not gate.legacy_gate_for_head(comments, HEAD)
+    code, delivered = _run_blocker_main(tmp_path, monkeypatch, comments, reviews)
+    assert code == 1
+    assert delivered == [{"repo": gate.REPO, "pr_number": 7,
+                          "head_sha": HEAD, "reason": "approval_unbound"}]
+
+
+@pytest.mark.parametrize("record", [
+    f"{gate.MARKER}\nHEAD {HEAD}\nMAIN {OLD}\npytest: 1 passed\nEXIT 0\n",
+    f"**Coordinator merge gate:** full suite green on PR head {HEAD}",
+])
+def test_real_gate_record_for_head_still_dedupes(tmp_path, monkeypatch, record):
+    comments = [_comment(record, 3)]
+    reviews = [_result_review("approve", 2, commit_id=OLD)]
+    assert gate.gate_for_head(comments, HEAD) or gate.legacy_gate_for_head(comments, HEAD)
+    assert not gate.unbound_approval(_pr(), comments, reviews)
+    code, delivered = _run_blocker_main(tmp_path, monkeypatch, comments, reviews)
+    assert (code, delivered) == (0, [])
+    assert len(comments) == 1
+
+
+def test_quoted_marker_for_different_head_is_not_a_gate_record():
+    quoting = _quoting_change_request(f"{gate.MARKER}\nHEAD {OLD}")
+    assert not gate.is_gate_record(quoting["body"])
+    assert gate.gate_for_head([quoting], OLD) is None
+    assert not gate.legacy_gate_for_head([_quoting_change_request(
+        f"Coordinator merge gate: {OLD}")], OLD)
+
+
+def test_pending_or_dismissed_only_has_its_own_reason():
+    pending = _state(_result_review("approve", 2), "PENDING", submitted=False)
+    assert gate.gate_decision(_pr(), [], [pending]) == (
+        False, "only pending or dismissed review verdicts")
