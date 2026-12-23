@@ -11,6 +11,7 @@ from agent_crew import pool_signal
 from agent_crew.pipeline import auto_enqueue_review, requeue_review_at_head
 from agent_crew.protocol import TaskRequest
 from agent_crew.queue import TaskQueue
+from agent_crew.role_mapping import RoleResolutionError
 from agent_crew.server import create_app
 
 ROLES = {"implementer": "claude", "reviewer": "chatgpt", "tester": "script"}
@@ -49,7 +50,7 @@ def claim(queue, agent):
     return queue.dequeue(agent=agent, role="reviewer", role_to_agent=ROLES)
 
 
-@pytest.mark.parametrize("implementer", ["claude", "claude_cloud", "gemini", "agy-claude"])
+@pytest.mark.parametrize("implementer", ["claude", "claude_cloud", "gemini"])
 def test_chatgpt_default_replaced_before_claim(queue, implementer):
     task_id = review(queue, implementer)
     queue.bind_independent_reviews("chatgpt", ["codex"])
@@ -57,6 +58,12 @@ def test_chatgpt_default_replaced_before_claim(queue, implementer):
     assert claim(queue, "codex").task_id == task_id
     events = queue.get_exec_state(task_id)["events"]
     assert [e["agent"] for e in events if e["event"] == "claimed"] == ["codex"]
+
+
+def test_agy_claude_implementer_refused_before_reviewer_pick(queue):
+    with pytest.raises(RoleResolutionError) as exc:
+        review(queue, implementer="agy-claude")
+    assert exc.value.reason == "agy_claude_review_test_only"
 
 
 def test_explicit_chatgpt_overridden_and_logged_once(queue):
