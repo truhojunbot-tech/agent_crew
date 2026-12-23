@@ -91,53 +91,79 @@ def trusted_comments(comments):
     return [c for c in comments if c.get("author_association") in TRUSTED_ASSOCIATIONS]
 
 
+HEAD_TRAILER = "> reviewed head:"
+
+
 def reviewed_head(body):
     """Read only the server's final structured head line, never review prose."""
     lines = body.splitlines()
-    if (body.count("> reviewed head:") != 1 or len(lines) < 2
+    # Count trailer lines, not inline mentions of the marker inside prose (#1368).
+    if (sum(line.startswith(HEAD_TRAILER) for line in lines) != 1 or len(lines) < 2
             or not lines[-1].startswith("> reviewer: ")):
         return ""
     match = re.fullmatch(r"> reviewed head: ([0-9a-f]{40})", lines[-2], re.I)
     return match.group(1).lower() if match else ""
 
 
-APPROVE_LINE = re.compile(r"\[agent_crew review\] verdict:\s*(?:✅\s*)?approve\s*")
+VERDICT_LINE = re.compile(
+    r"\[agent_crew review\] verdict:\s*(?:(?:✅\s*)?(approve)|(?:🔄\s*)?(request_changes))\s*")
 RESULT_LINE = "[agent_crew review] result"
 RESULT_VERDICT = re.compile(r"\*\*Verdict\*\* `(approve|request_changes)`\s*")
+# Only these states are a reviewer's submitted, standing decision. PENDING is an
+# unsubmitted draft and DISMISSED was withdrawn; neither may authorize the gate.
+SUBMITTED_REVIEW_STATES = frozenset({"APPROVED", "CHANGES_REQUESTED", "COMMENTED"})
 
 
 def _verdict(body):
     """Read only the structured verdict line of either review result format."""
     lines = body.splitlines()
-    if body.startswith(REVIEW):
-        return "approve" if APPROVE_LINE.fullmatch(lines[0]) else "request_changes"
+    if not lines:
+        return None
+    match = VERDICT_LINE.fullmatch(lines[0])
+    if match:
+        return match.group(1) or match.group(2)
     if len(lines) >= 2 and lines[0].strip() == RESULT_LINE:
         match = RESULT_VERDICT.fullmatch(lines[1].strip())
         return match.group(1) if match else None
     return None
 
 
+def _bound_head(body, commit_id=""):
+    """The structured head trailer; a body without any trailer line falls back to commit_id."""
+    if any(line.startswith(HEAD_TRAILER) for line in body.splitlines()):
+        return reviewed_head(body)
+    commit_id = str(commit_id or "").lower()
+    return commit_id if SHA.fullmatch(commit_id) else ""
+
+
+def is_gate_record(body):
+    """A gate result comment, never a review verdict that merely quotes the marker."""
+    return (not _verdict(body)
+            and (MARKER in body or "Coordinator merge gate:" in body))
+
+
 def review_verdicts(comments, reviews=()):
     """Trusted crew verdicts from issue comments and PR reviews, oldest first (#1368).
 
-    A PR review whose body has no head line is bound to the review's commit_id.
+    Both sources use the same parser. Issue-comment approvals bind only to the
+    structured trailer; a PR review whose body has no trailer binds to its commit_id.
     """
     verdicts = []
     for comment in trusted_comments(comments):
         body = comment.get("body") or ""
-        if body.startswith(REVIEW):
+        verdict = _verdict(body)
+        if verdict:
             verdicts.append({"at": comment.get("created_at", ""), "id": comment.get("id", 0),
-                             "verdict": _verdict(body), "head": reviewed_head(body),
+                             "verdict": verdict, "head": reviewed_head(body),
                              "source": f"comment {comment.get('id')}"})
     for review in trusted_comments(reviews):
         body = review.get("body") or ""
         verdict = _verdict(body)
-        if not verdict:
+        if (not verdict or not review.get("submitted_at")
+                or review.get("state") not in SUBMITTED_REVIEW_STATES):
             continue
-        head = (reviewed_head(body) if "> reviewed head:" in body
-                else str(review.get("commit_id") or "").lower())
-        verdicts.append({"at": review.get("submitted_at") or "", "id": review.get("id", 0),
-                         "verdict": verdict, "head": head if SHA.fullmatch(head) else "",
+        verdicts.append({"at": review["submitted_at"], "id": review.get("id", 0),
+                         "verdict": verdict, "head": _bound_head(body, review.get("commit_id")),
                          "source": f"PR review {review.get('id')}"})
     return sorted(verdicts, key=lambda v: (v["at"], v["id"]))
 
@@ -151,7 +177,7 @@ def gate_decision(pr, comments, reviews=()):
         return False, "head SHA unavailable"
     for comment in trusted_comments(comments):
         body = comment.get("body") or ""
-        if (MARKER in body or "Coordinator merge gate:" in body) and head in body.lower():
+        if is_gate_record(body) and head in body.lower():
             return False, "gate already posted for head"
     verdicts = review_verdicts(comments, reviews)
     if not verdicts:
@@ -392,8 +418,8 @@ def main(argv=None):
                         continue
                     selection_comments = comments
                     if os.getenv(script_tester.RECEIPT_ROLLBACK_ENV) != "1":
-                        selection_comments = [c for c in comments if MARKER not in (c.get("body") or "")
-                                              and "Coordinator merge gate:" not in (c.get("body") or "")]
+                        selection_comments = [c for c in comments
+                                              if not is_gate_record(c.get("body") or "")]
                     reviews = _api_list(f"repos/{REPO}/pulls/{number}/reviews?per_page=100")
                     selected, reason = gate_decision(pr, selection_comments, reviews)
                     if not selected:

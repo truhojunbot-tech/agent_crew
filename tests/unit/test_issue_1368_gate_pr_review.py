@@ -141,3 +141,96 @@ def test_main_selects_pr_review_approve_live_1366_shape(tmp_path, monkeypatch):
                         tested.append((number, head)) or ("WAITING: receipt_missing", 75))
     assert gate.main(["--lock-file", str(tmp_path / "lock")]) == 0
     assert tested == [(7, HEAD)]
+
+
+# --- fix round 1 (review-impl-1368-gate-prreview-cl-r0) ---------------------
+
+def _state(review, state, submitted=True):
+    review = dict(review, state=state)
+    if not submitted:
+        review.pop("submitted_at")
+    return review
+
+
+@pytest.mark.parametrize("state,submitted,selected", [
+    ("COMMENTED", True, True),
+    ("APPROVED", True, True),
+    ("PENDING", False, False),
+    ("PENDING", True, False),
+    ("DISMISSED", True, False),
+])
+def test_only_submitted_standing_reviews_count(state, submitted, selected):
+    review = _state(_result_review("approve", 2), state, submitted)
+    assert gate.needs_gate(_pr(), [], [review]) is selected
+    if not selected:
+        assert not gate.unbound_approval(_pr(), [], [review])
+
+
+def test_dismissed_request_changes_does_not_hide_later_state():
+    comments = [_comment_verdict("approve", HEAD, 1)]
+    dismissed = _state(_result_review("request_changes", 2), "DISMISSED")
+    assert gate.needs_gate(_pr(), comments, [dismissed])
+
+
+def _result_comment(verdict, second, trailer=None):
+    body = f"[agent_crew review] result\n**Verdict** `{verdict}`\n\n**Summary** PR #7."
+    if trailer:
+        body += f"\n\n> reviewed head: {trailer}\n> reviewer: codex | task: review-7"
+    return _comment(body, second)
+
+
+def test_result_format_issue_comment_request_changes_after_pr_review_approve():
+    reviews = [_result_review("approve", 1)]
+    assert gate.needs_gate(_pr(), [], reviews)
+    assert not gate.needs_gate(_pr(), [_result_comment("request_changes", 2)], reviews)
+
+
+def test_result_format_issue_comment_approve_binds_only_to_trailer():
+    rc = [_comment_verdict("request_changes", HEAD, 1)]
+    assert gate.needs_gate(_pr(), rc + [_result_comment("approve", 2, trailer=HEAD)])
+    unbound = rc + [_result_comment("approve", 2)]
+    assert not gate.needs_gate(_pr(), unbound)
+    assert gate.unbound_approval(_pr(), unbound)
+
+
+def test_verdict_prefix_prose_is_not_a_verdict():
+    approve = [_result_review("approve", 1)]
+    prose = _comment("[agent_crew review] verdict: I would approve after the tests pass.", 2)
+    assert gate.review_verdicts([prose]) == []
+    assert gate.needs_gate(_pr(), [prose], approve)
+
+
+def test_inline_head_marker_in_prose_keeps_commit_id_binding():
+    body = ("[agent_crew review] result\n**Verdict** `approve`\n\n"
+            "**Summary** the relay adds a `> reviewed head:` trailer; this one has none.")
+    assert gate.needs_gate(_pr(), [], [_review(body, 2)])
+
+
+@pytest.mark.parametrize("trailer", [
+    f"> reviewed head: {HEAD}\n> reviewed head: {OLD}\n> reviewer: codex | task: r",
+    "> reviewed head: not-a-sha\n> reviewer: codex | task: r",
+    f"> reviewed head: {HEAD}\ntrailing prose",
+])
+def test_malformed_or_conflicting_trailer_is_unbound(trailer):
+    body = f"[agent_crew review] result\n**Verdict** `approve`\n\n{trailer}"
+    review = _review(body, 2, commit_id=HEAD)
+    assert not gate.needs_gate(_pr(), [], [review])
+    assert gate.unbound_approval(_pr(), [], [review])
+
+
+def test_main_keeps_newer_change_request_that_quotes_gate_marker(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("AGENT_CREW_SUITE_RECEIPT_ROLLBACK", raising=False)
+    quoting = _comment(
+        "[agent_crew review] verdict: 🔄 request_changes\n\n**Findings:**\n"
+        f"- HIGH the gate posts `{gate.MARKER}` with HEAD {HEAD} too early\n\n"
+        f"> reviewed head: {HEAD}\n> reviewer: codex | task: review-7", 3)
+    monkeypatch.setattr(gate, "test_pr", lambda *_a: pytest.fail("test_pr was called"))
+    assert _run_main(tmp_path, monkeypatch, [quoting], [_result_review("approve", 2)]) == 0
+    assert "PR #7: skipped: latest verdict request_changes (comment 3)" in capsys.readouterr().out
+
+
+def test_real_gate_record_still_filtered_and_detected():
+    record = _comment(f"{gate.MARKER}\nHEAD {HEAD}\nMAIN {OLD}\nEXIT 0", 3)
+    assert gate.is_gate_record(record["body"])
+    assert gate.gate_decision(_pr(), [record], [_result_review("approve", 2)]) == (
+        False, "gate already posted for head")
