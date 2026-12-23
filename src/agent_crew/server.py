@@ -116,10 +116,11 @@ from agent_crew import contract_emit as _contract_emit
 from agent_crew.cea import wiring as cea_wiring
 from agent_crew.fallback import load_fallback_chains
 from agent_crew.role_mapping import (
-    EXPLICIT_SOURCE, LEGACY_AGENT_TO_ROLE, ROLE_BOUND_PROVIDERS,
+    AGY_CLAUDE_AGENT, AGY_CLAUDE_ROLE_REFUSAL, EXPLICIT_SOURCE, LEGACY_AGENT_TO_ROLE, ROLE_BOUND_PROVIDERS,
     GEMINI_ATHENA_ONLY, TASK_TYPE_TO_ROLE, RoleResolutionError, anonymous_pull_refusal,
     gemini_athena_only_refusal, gemini_context_refusal, gemini_implementer_binding_refusal,
-    PANE_PROVIDERS, default_role_mapping, effective_role_mapping, is_gemini_family,
+    PANE_PROVIDERS, default_role_mapping, effective_role_mapping, is_agy_claude,
+    is_agy_runner, is_gemini_family, pane_provider,
     provider_family, resolve_agent_role,
     provider_task_types, role_policy, role_policy_refusal,
 )
@@ -423,6 +424,15 @@ _ENQUEUE_LOCK_ATTEMPTS = 3
 _ENQUEUE_LOCK_RETRY_AFTER = "2"
 
 _DEFAULT_GEMINI_MODEL = _pool_signal.DEFAULT_GEMINI_MODEL
+_DEFAULT_AGY_CLAUDE_MODEL = "Claude Opus 5.5 (High)"
+_KNOWN_AGY_CLAUDE_MODELS = frozenset({
+    "Claude Opus 5.5 (High)",
+    "Claude Opus 5.5 (Medium)",
+    "Claude Opus 5.5 (Low)",
+    "Claude Sonnet 5.5 (High)",
+    "Claude Sonnet 5.5 (Medium)",
+    "Claude Sonnet 5.5 (Low)",
+})
 
 
 def _resolve_gemini_model(ctx: object = None,
@@ -450,6 +460,17 @@ def _task_model_escalation(ctx, agent) -> str:
         return ""
     model = escalation.get(provider_family(agent))
     return model.strip() if isinstance(model, str) else ""
+
+
+def _resolve_agy_claude_model() -> str:
+    """Use the explicit agy-claude pin or default; refuse unknown models."""
+    model = os.getenv("AGENT_CREW_AGY_CLAUDE_MODEL", "").strip() or _DEFAULT_AGY_CLAUDE_MODEL
+    if model not in _KNOWN_AGY_CLAUDE_MODELS:
+        raise ValueError(
+            f"unknown AGENT_CREW_AGY_CLAUDE_MODEL {model!r}; "
+            f"known models: {sorted(_KNOWN_AGY_CLAUDE_MODELS)}"
+        )
+    return model
 
 
 def _resolve_claude_model(worktree: str) -> str:
@@ -2839,7 +2860,7 @@ def _load_worktree_map(state_path: Optional[str]) -> dict[str, str]:
                     by_agent.update({agent: path for agent, path in worktrees.items() if agent and path})
                 result = {}
                 for role, agent in mapping.items():
-                    path = by_agent.get(agent)
+                    path = by_agent.get(agent) or by_agent.get(pane_provider(agent))
                     if path:
                         result[role] = path
                     elif agent not in (_claude_cloud.CLOUD_PROVIDER_NAME,
@@ -2863,7 +2884,7 @@ def _load_worktree_map(state_path: Optional[str]) -> dict[str, str]:
         mapping, source = effective_role_mapping(state, project=state.get("project", "unknown"))
         if source == EXPLICIT_SOURCE:
             for role, agent in mapping.items():
-                path = worktrees.get(agent)
+                path = worktrees.get(agent) or worktrees.get(pane_provider(agent))
                 if path:
                     result[role] = path
                 elif agent not in (_claude_cloud.CLOUD_PROVIDER_NAME,
@@ -3019,6 +3040,9 @@ def _agent_worktree(worktree_map, agent: str, role: str = "",
     direct = worktree_map.get(agent)
     if direct:
         return direct
+    pane_key = pane_provider(agent)
+    if pane_key and worktree_map.get(pane_key):
+        return worktree_map[pane_key]
     roles = _roles_for_agent(agent, role_to_agent)
     if role and role in roles and worktree_map.get(role):
         return worktree_map[role]
@@ -4810,9 +4834,10 @@ def create_app(
         task_type = row["task_type"]
         if task_type == "discuss":
             agent = ctx.get("agent") if isinstance(ctx, dict) else None
-            return pane_map.get(agent) if agent else None
+            return (pane_map.get(agent) or pane_map.get(pane_provider(agent))) if agent else None
         if isinstance(ctx, dict) and ctx.get("agent_override"):
-            return pane_map.get(ctx["agent_override"])
+            override = ctx["agent_override"]
+            return pane_map.get(override) or pane_map.get(pane_provider(override))
         role = _TYPE_TO_ROLE.get(task_type)
         return pane_map.get(role) if role else None
 
@@ -5147,6 +5172,10 @@ def create_app(
         logger.info("dispatcher: state changed; effective role map: %s", mapping)
         _notice_role_map_refusal()
 
+    def _provider_worktree(agent: str) -> Optional[str]:
+        return (_DISPATCH_DISCUSS_WORKTREES.get(agent)
+                or _DISPATCH_DISCUSS_WORKTREES.get(pane_provider(agent)))
+
     def _reroute_stale_bindings() -> list[str]:
         """#891: re-resolve role-bound providers from the CURRENT role map
         before any claim. A pending task bound to a backend that has since lost
@@ -5181,7 +5210,7 @@ def create_app(
                     or gemini_athena_only_refusal(project, agent, task_type="review")):
                 continue
             # A local provider needs a checkout the dispatcher can resolve.
-            if (_DISPATCH_DISCUSS_WORKTREES.get(agent)
+            if (_provider_worktree(agent)
                     or worktree_map.get(agent)
                     or any(worktree_map.get(r)
                            for r, a in _DISPATCH_ROLE_TO_AGENT.items() if a == agent)):
@@ -5580,7 +5609,7 @@ def create_app(
         if task.task_type == "discuss":
             ctx = task.context if isinstance(task.context, dict) else {}
             agent = (ctx.get("agent") or "").strip().lower()
-            wt = (_DISPATCH_DISCUSS_WORKTREES.get(agent) or
+            wt = (_provider_worktree(agent) or
                   _agent_worktree(worktree_map, agent, role,
                                   role_to_agent=_DISPATCH_ROLE_TO_AGENT))
             return agent, wt or None
@@ -5589,7 +5618,7 @@ def create_app(
         _ctx = task.context if isinstance(task.context, dict) else {}
         _override = (_ctx.get("agent_override") or "").strip().lower() if isinstance(_ctx, dict) else ""
         if _override and _override != agent:
-            wt_override = (_DISPATCH_DISCUSS_WORKTREES.get(_override)
+            wt_override = (_provider_worktree(_override)
                            or worktree_map.get(_override))
             for _r, _a in _DISPATCH_ROLE_TO_AGENT.items():
                 if _a == _override:
@@ -5787,6 +5816,21 @@ def create_app(
                 _gemini_model if _gemini_model is not None
                 else _resolve_gemini_model()
             )
+        elif is_agy_claude(agent):
+            # #1249: an unknown agy-claude pin is a config error, never a
+            # silent fallback to another model.
+            try:
+                _known_model = _resolve_agy_claude_model()
+            except ValueError as exc:
+                logger.error("dispatcher: refusing task=%s — config_error: %s", task.task_id, exc)
+                _lock_stack.close()
+                _fail_if_active(
+                    task.task_id, "config_error",
+                    status="needs_human" if task.task_type == "test" else "failed",
+                    details={"provider": agent, "error": str(exc)},
+                    kind=FailureKind.CONFIG_ERROR.value,
+                )
+                return
         else:
             _known_model = _task_model_escalation(_ctx, agent) or (
                 _resolve_claude_model(wt) if agent == "claude" else
@@ -5804,7 +5848,7 @@ def create_app(
         # starts fresh (#982).
         # #982: agy starts a new conversation on every dispatch, including
         # retries in the same worktree. Keep logical context identity aligned.
-        _force_context_reset = (is_gemini_family(agent) or
+        _force_context_reset = (is_agy_runner(agent) or
                                 (isinstance(_ctx, dict) and bool(_ctx.get("context_reset"))))
         # ⛔Initialised before the provider branches so the event gate below can
         #   read it for ANY agent, and named for the CONTEXT rather than for agy:
@@ -6856,7 +6900,7 @@ def create_app(
                     "--verbose", "--output-format", "stream-json"]
             if _known_model:
                 cmd += ["--model", _known_model]
-        elif is_gemini_family(agent):
+        elif is_agy_runner(agent):
             # Compare agy's cwd mapping before and after this invocation so a
             # zero-turn failure cannot attribute its predecessor's session.
             try:
@@ -7216,7 +7260,8 @@ def create_app(
             _failure_kind = failure_kind(_provider_failure)
             if _provider_failure:
                 await _retry_locked_dispatch_write(
-                    q().annotate_error_info, task.task_id, _provider_failure)
+                    q().annotate_error_info, task.task_id,
+                    {"provider": agent, **_provider_failure})
             # #202: best-effort provider_session_id capture + compaction
             # detection, scoped to just this task's own output (same
             # since_offset technique as #200, so a previous task's leftover
@@ -7232,7 +7277,7 @@ def create_app(
                     if _discovered_session_id and _discovered_session_id != _ctx_info.get("provider_session_id"):
                         await _retry_locked_dispatch_write(
                             q().update_context_provider_session_id, _context_key, _discovered_session_id)
-                elif is_gemini_family(agent):
+                elif is_agy_runner(agent):
                     # agy's cwd mapping now points to the conversation this
                     # dispatch created. Bind it to the existing identity rows.
                     _, _discovered_session_id = agy_conversation_size(wt)
@@ -7394,7 +7439,8 @@ def create_app(
                     "failing without retry (quota reset / migration required)"
                 )
                 _fail_if_active(task.task_id, _failure_kind,
-                                details=_provider_failure, kind=_failure_kind)
+                                details={"provider": agent, **_provider_failure},
+                                kind=_failure_kind)
             elif _failure_kind == FailureKind.CONFIG_ERROR.value:
                 _fail_if_active(task.task_id, "config_error",
                                 status="needs_human" if task.task_type == "test" else "failed",
@@ -7613,12 +7659,18 @@ def create_app(
                             if k not in TASK_TYPE_TO_ROLE.values())):
                 if agent and agent not in workers:
                     workers.append(agent)
+            # #1249: agy-claude shares the gemini checkout so explicit
+            # agent_override="agy-claude" tasks are claimed without changing
+            # the default role mapping.
+            if ("gemini" in _DISPATCH_DISCUSS_WORKTREES
+                    and AGY_CLAUDE_AGENT not in workers):
+                workers.append(AGY_CLAUDE_AGENT)
             # Discuss can use an agent with no assigned task role.
             discuss_workers = list(dict.fromkeys(
                 [worker for worker in workers
                  if worker not in (_script_tester.SCRIPT_TESTER, _chatgpt_review.PROVIDER_NAME)]
                 + [agent for agent in _DISPATCH_DISCUSS_WORKTREES
-                   if agent in PANE_PROVIDERS or is_gemini_family(agent)]))
+                   if agent in PANE_PROVIDERS or is_agy_runner(agent)]))
             return by_agent, workers, discuss_workers
 
         # ⭐dispatcher 가 **실제로 들고 있는 lease**. orphan 판정의 권위다 —
@@ -7804,13 +7856,19 @@ def create_app(
                             # cloud-cap implement fallback. Gemini takes an
                             # implement override only where the role policy
                             # allows it (#1171); never test work.
-                            _override_types = (["implement", "review"]
-                                               if provider_family(worker) in ("codex", "claude")
-                                               or role_policy_refusal(
-                                                   "implementer", worker,
-                                                   _server_identity()["project"]) is None
-                                               else ["review"])
+                            # agy-claude may also take explicit test overrides (#1249).
+                            if is_agy_claude(worker):
+                                _override_types = ["review", "test"]
+                            elif (provider_family(worker) in ("codex", "claude")
+                                  or role_policy_refusal(
+                                      "implementer", worker,
+                                      _server_identity()["project"]) is None):
+                                _override_types = ["implement", "review"]
+                            else:
+                                _override_types = ["review"]
                             for _override_type in _override_types:
+                                if _primary_busy and _override_type == "test":
+                                    continue
                                 task = q().dequeue(agent=worker, claimed_via="dispatcher",
                                                    claim_source="dispatcher",
                                                    override_task_type=_override_type)
@@ -9281,12 +9339,16 @@ def create_app(
         """Apply the public /tasks guard to an atomically admitted first task."""
         _refresh_role_map()
         def _agent_can_receive(agent: object) -> bool:
-            return (isinstance(agent, str) and
-                    (agent in _DISPATCH_ROLE_TO_AGENT.values() or
-                     agent in _DISPATCH_DISCUSS_WORKTREES or
-                     (agent not in TASK_TYPE_TO_ROLE.values()
-                      and bool(worktree_map.get(agent))) or
-                     (not _dispatcher_enabled and bool(pane_map and pane_map.get(agent)))))
+            if not isinstance(agent, str):
+                return False
+            pane_key = pane_provider(agent)
+            return (agent in _DISPATCH_ROLE_TO_AGENT.values() or
+                    agent in _DISPATCH_DISCUSS_WORKTREES or
+                    (bool(pane_key) and pane_key in _DISPATCH_DISCUSS_WORKTREES) or
+                    (agent not in TASK_TYPE_TO_ROLE.values()
+                     and bool(worktree_map.get(agent))) or
+                    (not _dispatcher_enabled and bool(
+                        pane_map and (pane_map.get(agent) or (pane_key and pane_map.get(pane_key))))))
 
         ctx = task.context if isinstance(task.context, dict) else {}
         unknown = sorted(set(ctx) - TASK_CONTEXT_KEYS)
@@ -9382,6 +9444,9 @@ def create_app(
         # lineage's implementer/tester choice, and the role assignment itself.
         # The branch name is a label and never selects the agent.
         role = TASK_TYPE_TO_ROLE.get(task.task_type)
+        if (_ROLE_MAP_REFUSAL and _ROLE_MAP_REFUSAL.reason == AGY_CLAUDE_ROLE_REFUSAL
+                and role == "implementer" and not ctx.get("agent_override")):
+            raise HTTPException(status_code=422, detail=str(_ROLE_MAP_REFUSAL))
         checks = [(role, ctx.get("agent_override") or _DISPATCH_ROLE_TO_AGENT.get(role or "")),
                   ("implementer", ctx.get("implementer_agent")),
                   ("tester", ctx.get("tester_agent"))]
@@ -9399,7 +9464,7 @@ def create_app(
                     f"{field} {choice!r} has no claimable role on this server; "
                     f"role map: {_DISPATCH_ROLE_TO_AGENT}"))
         if (ctx.get("implementer_agent") and ctx.get("reviewer_agent")
-                and ctx["implementer_agent"] == ctx["reviewer_agent"]):
+                and provider_family(ctx["implementer_agent"]) == provider_family(ctx["reviewer_agent"])):
             raise HTTPException(status_code=422, detail=(
                 "independent reviewer must differ from implementer; "
                 f"role map: {_DISPATCH_ROLE_TO_AGENT}"))

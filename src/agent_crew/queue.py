@@ -49,7 +49,8 @@ from agent_crew.protocol import (
     validate_review_result,
 )
 from agent_crew.role_mapping import (
-    GEMINI_ATHENA_ONLY, ROLE_BOUND_PROVIDERS, RoleResolutionError, effective_role_mapping,
+    GEMINI_ATHENA_ONLY, ROLE_BOUND_PROVIDERS, TASK_TYPE_TO_ROLE, RoleResolutionError,
+    effective_role_mapping, enforce_agy_claude_role, is_agy_claude,
     gemini_athena_only_refusal, gemini_context_refusal, is_gemini_family, provider_family, provider_task_types,
     refuse_gemini_implementer_unbound, refuse_gemini_outside_athena, role_policy_refusal,
 )
@@ -3627,6 +3628,13 @@ class TaskQueue:
         :class:`AdmissionRefused` without writing a task row.
         """
         context = dict(self._enqueue_context(task) if context is None else context)
+        # #1249: also covers internal fix successors and direct receipt writes.
+        role = TASK_TYPE_TO_ROLE.get(task.task_type)
+        enforce_agy_claude_role(role, context.get("agent_override"))
+        if task.task_type == "implement":
+            enforce_agy_claude_role(role, context.get("implementer_agent"))
+        elif task.task_type == "discuss":
+            enforce_agy_claude_role(role, context.get("agent"))
         # #1253: admission_head_sha is strictly server-stamped from the live head.
         context.pop("admission_head_sha", None)
         from agent_crew.union_tests import validate as validate_constituents
@@ -6768,6 +6776,10 @@ class TaskQueue:
                           " IN ('codex_capacity', 'integration_review', '" + PREP_TRANSIENT + "')"
                           " AND COALESCE(json_extract(context,"
                           " '$.push_not_before'), 0) > " + repr(_now) + ")")
+        # #1249: restrict both override and default claims by the stored
+        # type, even for role-less pulls and rows predating the restriction.
+        if is_agy_claude(agent):
+            _defer_sql += " AND task_type IN ('review', 'test')"
         # #311/#314 STOP 전파: 런타임 STOP 활성이면 어떤 task도 claim/start하지 않는다.
         # 이 한 지점이 tmux push(_try_push_next)와 MCP GET /tasks/next를 모두 덮어
         # 큐 드레인·successor/retry stage 시작을 막는다. in-flight는 자기 원자단위까지만.
@@ -10484,6 +10496,8 @@ class TaskQueue:
         """Atomic pending→in_progress for the oldest pending discuss task whose
         context.agent matches `agent`. Context is stored as JSON, so filtering
         happens in Python under BEGIN IMMEDIATE to keep the read+update atomic."""
+        if is_agy_claude(agent):
+            return None
         # #311/#314 STOP 전파: STOP 활성이면 discuss task도 시작하지 않는다.
         if self._stop_active_precheck():
             return None
