@@ -302,3 +302,89 @@ def test_pending_or_dismissed_only_has_its_own_reason():
     pending = _state(_result_review("approve", 2), "PENDING", submitted=False)
     assert gate.gate_decision(_pr(), [], [pending]) == (
         False, "only pending or dismissed review verdicts")
+
+
+# --- extra round xr2 (finding c7982425534): one predicate for every record ----
+
+LEGACY = "Coordinator merge gate:"
+ALL_MARKERS = [gate.MARKER, LEGACY, gate.BLACKBOARD_MARKER, gate.BLOCKER_MARKER]
+
+
+def _record(marker, sha, second=5, association="OWNER"):
+    body = (f"**{LEGACY}** full suite green on PR head {sha}" if marker == LEGACY
+            else f"{marker}\nHEAD {sha}\nposted\n")
+    return dict(_comment(body, second), author_association=association)
+
+
+def _quote(marker, sha):
+    record = _record(marker, sha)["body"]
+    return _quoting_change_request(record.replace("\n", "\n  "), second=1)
+
+
+def _detector(marker):
+    return {gate.MARKER: lambda c, h: gate.gate_for_head(c, h) is not None,
+            LEGACY: gate.legacy_gate_for_head,
+            gate.BLACKBOARD_MARKER: gate.blackboard_posted,
+            gate.BLOCKER_MARKER: gate.blocker_posted}[marker]
+
+
+def _scenario(tmp_path, monkeypatch, marker, extra):
+    """Run main twice. Return (exit codes, blackboard payloads)."""
+    reviews = [_result_review("approve", 2, commit_id=OLD)]
+    comments = list(extra)
+    if marker == gate.BLACKBOARD_MARKER:
+        # Rollback runner: a prior gate exists, so main only owes the blackboard ack.
+        monkeypatch.setenv("AGENT_CREW_SUITE_RECEIPT_ROLLBACK", "1")
+        comments.insert(0, _comment(f"{gate.MARKER}\nHEAD {HEAD}\nMAIN {OLD}\n"
+                                    "pytest: 1 passed\nEXIT 0\n", 3))
+    else:
+        monkeypatch.delenv("AGENT_CREW_SUITE_RECEIPT_ROLLBACK", raising=False)
+    monkeypatch.setattr(gate, "_api_list", lambda endpoint: [_pr()] if "/pulls?" in endpoint
+                        else reviews if "/reviews?" in endpoint else comments)
+    delivered = []
+    monkeypatch.setattr(gate, "post_blackboard", lambda _c, payload: delivered.append(payload))
+
+    def checked(args, **_kwargs):
+        if args[:3] == ["gh", "pr", "comment"]:
+            comments.append(_comment(args[args.index("--body") + 1], 50 + len(comments)))
+        return ""
+    monkeypatch.setattr(gate, "checked", checked)
+    monkeypatch.setattr(gate, "test_pr", lambda *_a: pytest.fail("test_pr was called"))
+    opts = ["--lock-file", str(tmp_path / "lock"), "--blackboard-command", "bb post"]
+    return [gate.main(opts), gate.main(opts)], delivered
+
+
+@pytest.mark.parametrize("marker", ALL_MARKERS)
+def test_quoted_record_never_counts_and_post_happens_once(tmp_path, monkeypatch, marker):
+    quoting = _quote(marker, HEAD)
+    assert not _detector(marker)([quoting], HEAD)
+    codes, delivered = _scenario(tmp_path, monkeypatch, marker, [quoting])
+    if marker == gate.BLACKBOARD_MARKER:
+        assert codes == [0, 0]
+        assert [p["head_sha"] for p in delivered] == [HEAD]
+        assert "reason" not in delivered[0]
+    else:
+        # The quoted gate/legacy/blocker record cannot suppress the blocker; the
+        # genuine blocker posted by run 1 dedupes run 2.
+        assert codes == [1, 1]
+        assert delivered == [{"repo": gate.REPO, "pr_number": 7,
+                              "head_sha": HEAD, "reason": "approval_unbound"}]
+
+
+@pytest.mark.parametrize("marker", ALL_MARKERS)
+def test_genuine_record_for_head_dedupes(tmp_path, monkeypatch, marker):
+    record = _record(marker, HEAD)
+    assert _detector(marker)([record], HEAD)
+    codes, delivered = _scenario(tmp_path, monkeypatch, marker, [record])
+    assert delivered == []
+    # A gate (current or legacy) means no blocker is owed; a posted blocker or
+    # blackboard ack is not re-sent.
+    assert codes == ([1, 1] if marker == gate.BLOCKER_MARKER else [0, 0])
+
+
+@pytest.mark.parametrize("marker", ALL_MARKERS)
+def test_record_for_other_head_or_untrusted_author_does_not_count(marker):
+    assert not _detector(marker)([_record(marker, OLD)], HEAD)
+    assert not _detector(marker)([_record(marker, HEAD, association="NONE")], HEAD)
+    assert not _detector(marker)([_record(marker, HEAD, association="CONTRIBUTOR")], HEAD)
+    assert _detector(marker)([_record(marker, HEAD)], HEAD.upper())

@@ -136,10 +136,51 @@ def _bound_head(body, commit_id=""):
     return commit_id if SHA.fullmatch(commit_id) else ""
 
 
+LEGACY_GATE = "Coordinator merge gate:"
+
+
+def _record_marker(body):
+    """The marker a standalone coordinator record starts with, else None.
+
+    Only the first line counts: a review or any other comment that quotes a
+    marker further down is never a record (#1368).
+    """
+    lines = body.splitlines()
+    if not lines:
+        return None
+    first = lines[0].strip()
+    if first in (MARKER, BLACKBOARD_MARKER, BLOCKER_MARKER):
+        return first
+    # Legacy coordinator comments read "**Coordinator merge gate:** ... <head>".
+    return LEGACY_GATE if first.lstrip("*").startswith(LEGACY_GATE) else None
+
+
 def is_gate_record(body):
-    """A gate result comment, never a review verdict that merely quotes the marker."""
-    return (not _verdict(body)
-            and (MARKER in body or "Coordinator merge gate:" in body))
+    """A gate result comment (current or legacy), for any head."""
+    return _record_marker(body) in (MARKER, LEGACY_GATE)
+
+
+def posted_record(comments, marker, head):
+    """The trusted standalone record with this marker for exactly this head, else None.
+
+    Current markers name the head on their structured second line ("HEAD <sha>");
+    a legacy gate names it on its first line.
+    """
+    head = str(head or "").lower()
+    if not SHA.fullmatch(head):
+        return None
+    for comment in trusted_comments(comments):
+        body = comment.get("body") or ""
+        if _record_marker(body) != marker:
+            continue
+        lines = body.splitlines()
+        if marker == LEGACY_GATE:
+            bound = re.search(rf"\b{head}\b", lines[0].lower())
+        else:
+            bound = len(lines) > 1 and lines[1].strip().lower() == f"head {head}"
+        if bound:
+            return comment
+    return None
 
 
 def review_verdicts(comments, reviews=()):
@@ -175,10 +216,8 @@ def gate_decision(pr, comments, reviews=()):
     head = pr.get("head", {}).get("sha", "").lower()
     if not SHA.fullmatch(head):
         return False, "head SHA unavailable"
-    for comment in trusted_comments(comments):
-        body = comment.get("body") or ""
-        if is_gate_record(body) and head in body.lower():
-            return False, "gate already posted for head"
+    if gate_for_head(comments, head) or legacy_gate_for_head(comments, head):
+        return False, "gate already posted for head"
     verdicts = review_verdicts(comments, reviews)
     if not verdicts:
         if any(_verdict(r.get("body") or "") for r in trusted_comments(reviews)):
@@ -214,26 +253,19 @@ def unbound_approval(pr, comments, reviews=()):
 
 
 def gate_for_head(comments, head):
-    # A review verdict that quotes the marker is not a gate record (#1368).
-    return next((c for c in trusted_comments(comments) if is_gate_record(c.get("body") or "")
-                 and MARKER in (c.get("body") or "")
-                 and f"HEAD {head}" in (c.get("body") or "")), None)
+    return posted_record(comments, MARKER, head)
 
 
 def legacy_gate_for_head(comments, head):
-    return any(is_gate_record(c.get("body") or "")
-               and "Coordinator merge gate:" in (c.get("body") or "")
-               and head in (c.get("body") or "").lower() for c in trusted_comments(comments))
+    return posted_record(comments, LEGACY_GATE, head) is not None
 
 
 def blackboard_posted(comments, head):
-    return any(BLACKBOARD_MARKER in (c.get("body") or "")
-               and f"HEAD {head}" in (c.get("body") or "") for c in trusted_comments(comments))
+    return posted_record(comments, BLACKBOARD_MARKER, head) is not None
 
 
 def blocker_posted(comments, head):
-    return any(BLOCKER_MARKER in (c.get("body") or "")
-               and f"HEAD {head}" in (c.get("body") or "") for c in trusted_comments(comments))
+    return posted_record(comments, BLOCKER_MARKER, head) is not None
 
 
 def deliver_unbound_blocker(command, number, head):
@@ -448,7 +480,7 @@ def main(argv=None):
                         print(f"PR #{number}: {summary}", flush=True)
                         continue
                     body = gate_comment(head, main, summary, exit_code, record)
-                    if any(c.get("body") == body for c in comments):
+                    if any(c.get("body") == body for c in trusted_comments(comments)):
                         if args.blackboard_command and not blackboard_posted(comments, head):
                             deliver_blackboard(args.blackboard_command, number, body)
                         continue
