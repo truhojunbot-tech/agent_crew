@@ -8359,7 +8359,52 @@ class TaskQueue:
 
     # ── #314 §5: external mutation receipt (merge idempotency) ────────────
 
-    def external_op_reserve(self, op_key: str, pr_number: Optional[int] = None) -> dict:
+    def pending_review_comments(self, *, before: Optional[int], limit: int) -> list[dict]:
+        """Page through actual reviews, including lost reservations (#1394).
+
+        Never take over pending/expired cascades or publish a reused canary verdict.
+        A cursor lets an unverifiable PR defer without starving older reviews.
+        """
+        conn = self._connect()
+        try:
+            rows = conn.execute("""
+                SELECT t.rowid AS cursor, t.task_id, t.dispatch_agent, b.result_json,
+                       COALESCE(op.attempt, 0) AS attempt
+                FROM tasks t
+                LEFT JOIN cascade_outbox b ON b.parent_task_id=t.task_id
+                LEFT JOIN external_op op ON op.op_key='comment:review:' || t.task_id
+                WHERE t.task_type='review' AND t.status='completed'
+                  AND t.verdict IN ('approve','request_changes')
+                  AND COALESCE(t.summary, '') != ?
+                  AND (t.pr_number IS NOT NULL OR CASE WHEN json_valid(t.context)
+                       THEN json_extract(t.context, '$.pr_number') END IS NOT NULL)
+                  AND (b.state IS NULL OR b.state='applied')
+                  AND (op.op_key IS NULL OR op.state='failed'
+                       OR (op.state='reserved' AND op.reserved_at < ?))
+                  AND (? IS NULL OR t.rowid < ?)
+                ORDER BY t.rowid DESC LIMIT ?
+            """, (_CANARY_SUPPRESSED_REASON, time.time() - self.CASCADE_LEASE_TTL,
+                  before, before, limit))
+            return [dict(row) for row in rows]
+        finally:
+            conn.close()
+
+    def record_review_reserve_error(self, op_key: str, pr_number: int, error: str) -> None:
+        """Record a missed live attempt without overwriting another publisher's receipt."""
+        conn = self._connect()
+        try:
+            conn.execute("""
+                INSERT INTO external_op (op_key, state, pr_number, attempt, last_error, reserved_at)
+                VALUES (?, 'failed', ?, 1, ?, ?)
+                ON CONFLICT(op_key) DO UPDATE SET last_error=excluded.last_error
+                WHERE external_op.state='failed'
+            """, (op_key, pr_number, error, time.time()))
+            conn.commit()
+        finally:
+            conn.close()
+
+    def external_op_reserve(self, op_key: str, pr_number: Optional[int] = None, *,
+                            review_retry: bool = False) -> dict:
         """외부 GitHub mutation 시작 전 **원자적 STOP admission + reservation**(§5/재리뷰).
 
         같은 BEGIN IMMEDIATE 트랜잭션에서 runtime_stop을 확인해, unpaused일 때만 reservation과
@@ -8371,7 +8416,12 @@ class TaskQueue:
         반환:
           - paused/판정불가 → {"admitted": False, "state": "stop_blocked"|"error"} (mutation 금지)
           - unpaused → 기존/신규 행 dict + {"admitted": True, "reserved": 신규여부}. 호출측은
-            state('reserved'/'done'/'failed')로 reconciliation."""
+            state('reserved'/'done'/'failed')로 reconciliation.
+
+        For review comments, only the caller with claimed=True may post. A
+        recovery starts at attempt 1 even when the live receipt was lost, so
+        one failed recovery exhausts the two attempts (live plus recovery).
+        """
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -8386,20 +8436,38 @@ class TaskQueue:
             cur = conn.execute(
                 "INSERT OR IGNORE INTO external_op "
                 "(op_key, state, pr_number, attempt, admitted_epoch, reserved_at) "
-                "VALUES (?, 'reserved', ?, 0, ?, ?)",
-                (op_key, pr_number, int(stop["epoch"]), time.time()))
+                "VALUES (?, 'reserved', ?, ?, ?, ?)",
+                (op_key, pr_number, int(review_retry), int(stop["epoch"]), time.time()))
             newly = cur.rowcount == 1
+            # A marker read alone cannot serialize two publishers. Only one can
+            # claim a failed or abandoned comment under the same STOP write lock.
+            claimed = newly
+            if not newly and op_key.startswith("comment:review:"):
+                # A reservation predating completion cannot be publishing
+                # this result. Live re-entry still verifies the marker first.
+                now = time.time()
+                claimed = conn.execute("""
+                    UPDATE external_op SET state='reserved', reserved_at=?, admitted_epoch=?,
+                        attempt=MAX(attempt, ?)
+                    WHERE op_key=? AND pr_number=? AND (
+                        (state='failed' AND attempt < 2) OR
+                        (state='reserved' AND (reserved_at < ? OR reserved_at <
+                            (SELECT status_changed_at FROM tasks WHERE task_id=?))))
+                """, (now, int(stop["epoch"]), int(review_retry), op_key, pr_number,
+                      now - self.CASCADE_LEASE_TTL, op_key.removeprefix("comment:review:"))).rowcount == 1
             row = conn.execute("SELECT * FROM external_op WHERE op_key=?", (op_key,)).fetchone()
             conn.execute("COMMIT")
             d = dict(row)
             d["reserved"] = newly
+            if op_key.startswith("comment:review:"):
+                d["claimed"] = claimed
             d["admitted"] = True
             return d
         except Exception as exc:
             conn.rollback()
             logger.exception("external_op_reserve(%s) failed closed", op_key)
             return {"admitted": False, "state": "error", "reserved": False,
-                    "locked": is_sqlite_locked_error(exc)}
+                    "locked": is_sqlite_locked_error(exc), "reason": str(exc)}
         finally:
             conn.close()
 
