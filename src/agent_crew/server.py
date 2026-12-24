@@ -76,6 +76,7 @@ from agent_crew.pipeline import (
     declared_artifact_kind,
     no_artifact_result, dispatch_base_absent_hold,
     verify_task_artifact,
+    rebase_restore_before_commit, RebaseRestoreError,
     resume_tier3_gate as _resume_tier3_gate,
     review_publication_decision,
     _ancestor_tasks_by_id,
@@ -3244,7 +3245,8 @@ _LINEAGE_REASON_CODES = frozenset({
 
 
 def _lineage_end_detail(*, task_id, lineage_head, task_type, status,
-                        pr_number, issue, reason, provider_not_run: bool, repo=None) -> str:
+                        pr_number, issue, reason, provider_not_run: bool, repo=None,
+                        rebase_source=None, replacement=None) -> str:
     """Render the sole allowlist of values permitted in a lineage-end notice."""
     def valid_id(value) -> str:
         # An unsupported identity must not alias a real task named "invalid".
@@ -3258,7 +3260,14 @@ def _lineage_end_detail(*, task_id, lineage_head, task_type, status,
     reason_code = ("none" if reason in (None, "") else
                    reason if isinstance(reason, str) and reason in _LINEAGE_REASON_CODES
                    else "other")
-    return (f"task_id={valid_id(task_id)} repo={repo} lineage_head={valid_id(lineage_head)} "
+    change = ""
+    if rebase_source != replacement and all(
+            isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha)
+            for sha in (rebase_source, replacement)):
+        change = f"head_replaced={rebase_source}->{replacement} reviewed=false "
+        if status in ("failed", "needs_human"):
+            change += "restored=true "
+    return (f"task_id={valid_id(task_id)} repo={repo} {change}lineage_head={valid_id(lineage_head)} "
             f"task_type={task_type if task_type in {'implement', 'review', 'test', 'discuss'} else 'invalid'} "
             f"status={status if status in {'completed', 'needs_human', 'failed', 'cancelled'} else 'invalid'} "
             f"pr_number={pr or ''} issue={issue_number or ''} "
@@ -3297,8 +3306,14 @@ def _lineage_end_task_detail(queue: TaskQueue, task, *, retry_kind=None) -> str:
                             error_info=info)) == "not_run")
     issue = (ctx.get("issue") or ctx.get("issue_number")
              or root_ctx.get("issue") or root_ctx.get("issue_number") or "")
+    source = replacement = None
+    if declared_artifact_kind(task) == "rebase":
+        source = ctx.get("rebase_source_sha") or ctx.get("worktree_base_sha")
+        replacement = (ctx.get(RESULT_COMMIT_CONTEXT_KEY) if task.status == "completed"
+                       else ctx.get("rebase_restored_from"))
     return _lineage_end_detail(
         task_id=task_id, lineage_head=root, task_type=task.task_type,
+        rebase_source=source, replacement=replacement,
         status=task.status, pr_number=task.pr_number or ctx.get("pr_number"),
         repo=ctx.get("repo") or root_ctx.get("repo"),
         issue=issue, reason=("cascade_enqueue_failed" if retry_kind is not None
@@ -5582,7 +5597,8 @@ def create_app(
         consumer deciding whether to re-issue work needs to tell them apart.
         """
         tasks = q().list_tasks(status="in_progress")
-        if any(t.task_id == task_id for t in tasks):
+        active_task = next((t for t in tasks if t.task_id == task_id), None)
+        if active_task is not None:
             try:
                 summary = reason
                 if details and details.get("launch_state") == "launched_unattributed":
@@ -5605,6 +5621,8 @@ def create_app(
                 retry_on_sqlite_lock(
                     q().submit_result, task_id, terminal_result,
                     expected_status="in_progress",
+                    before_commit=rebase_restore_before_commit(
+                        q(), active_task, terminal_result, repo_cwd=_any_worktree_path()),
                     dispatcher_failed=status == "failed")
                 try:
                     _claude_cloud.record_terminal_cloud_cost(q(), task_id)
@@ -8418,8 +8436,10 @@ def create_app(
         description = (
             f"Rebase PR #{pr_number} on branch {branch!r} onto origin/{base} "
             f"after script test {test_task_id} could not squash head {source}. "
-            "Resolve conflicts preserving both sides' intent, re-run targeted tests, "
-            "and force-push the same branch. Do not open a new PR."
+            "Resolve conflicts preserving both sides' intent and re-run targeted tests. "
+            f"On success force-push with --force-with-lease=refs/heads/{branch}:{source} "
+            "and report completed with the new head for independent review and script testing. "
+            "Do not push on needs_human or failed. Do not open a new PR."
         )
         try:
             q().enqueue(TaskRequest(
@@ -9579,6 +9599,8 @@ def create_app(
             raise HTTPException(status_code=422, detail=f"unknown_context_key:{unknown[0]}")
         if "suppressed_merge" in ctx:
             raise HTTPException(status_code=422, detail="reserved_context_key:suppressed_merge")
+        if "rebase_restored_from" in ctx:
+            raise HTTPException(status_code=422, detail="reserved_context_key:rebase_restored_from")
         if "memory_delivery" in ctx:
             # #716: the delivery proof is server-owned; credit_result trusts it.
             raise HTTPException(status_code=422, detail="reserved_context_key:memory_delivery")
@@ -10315,7 +10337,8 @@ def create_app(
                 presenter=_presenter,
                 worker_entry=_worker_entry, merge_owner=merge_owner,
                 before_commit=(before_commit if result.status == "completed"
-                               and not _pr_mismatch and _artifact_held is None else None),
+                               else rebase_restore_before_commit(
+                                   q(), _task, result, repo_cwd=_any_worktree_path())),
                 # This one held result is an invitation
                 # to correct the same execution's refs.
                 # Keep its RUNNING receipt so P2 can
@@ -10387,6 +10410,9 @@ def create_app(
                 except Exception:
                     logger.exception(
                         f"POST /tasks/{task_id}/result: late-result event failed")
+        except RebaseRestoreError as exc:
+            logger.error("POST /tasks/%s/result: %s", task_id, exc)
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except AdmissionRefused as exc:
             # P2 RESULT refused under enforce — nothing was written. 409, with
             # the validator's own reason: a worker that presented an unspent
@@ -10521,6 +10547,8 @@ def create_app(
             return {"status": "ok", "duplicate": True}
         if _artifact_held is not None:
             logger.warning("POST /tasks/%s/result: no artifact — %s", task_id, _artifact_held)
+            if declared_artifact_kind(_task) == "rebase":
+                _lineage_end_notice(task_id)
             held = {"status": "ok", "task_id": task_id, "held": "no_artifact",
                     "reason": "no_artifact", "detail": _artifact_held}
             if _artifact_held.startswith(MISSING_IMPLEMENT_REF_DETAIL):
