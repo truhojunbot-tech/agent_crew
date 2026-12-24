@@ -147,3 +147,82 @@ def test_shutdown_cancels_tick_in_flight(tmp_db, tmp_path, monkeypatch):
     finally:
         release.set()
     assert shutdown_s < 2.0, f"shutdown waited {shutdown_s:.2f}s on the tick thread"
+
+
+def test_health_answers_while_dispatcher_tick_waits_on_write_lock(tmp_db, tmp_path, monkeypatch):
+    """Review r0: the dispatcher tick's claim (BEGIN IMMEDIATE) ran on the loop."""
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "1")
+    monkeypatch.setenv("AGENT_CREW_DISPATCH_INTERVAL", "0.05")
+    TaskQueue(tmp_db)
+    worktree = tmp_path / "worker"
+    worktree.mkdir()
+    app = create_app(tmp_db, pane_map={}, worktree_map={"implementer": str(worktree)},
+                     watchdog_disabled=True, anomaly_disabled=True)
+    hold_s = 3.0
+    locked = threading.Event()
+
+    def _hold_write_lock():
+        conn = sqlite3.connect(tmp_db, timeout=30, isolation_level=None)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            locked.set()
+            time.sleep(hold_s)
+            conn.execute("COMMIT")
+        finally:
+            conn.close()
+
+    with TestClient(app) as client:
+        holder = threading.Thread(target=_hold_write_lock)
+        holder.start()
+        assert locked.wait(5)
+        time.sleep(0.5)  # let a dispatcher tick reach the blocked claim
+        started = time.monotonic()
+        response = client.get("/health")
+        elapsed = time.monotonic() - started
+        holder.join()
+    assert response.status_code == 200
+    assert elapsed < 1.0, f"/health took {elapsed:.2f}s behind a blocked dispatcher tick"
+
+
+def test_dispatcher_claims_never_run_on_the_event_loop(tmp_db, tmp_path, monkeypatch):
+    """Review r0: the timing test above can pass while a claim still runs on
+    the loop (an earlier sweep may soak up the whole lock window). Pin it
+    structurally: no claim or deferral write executes with a running loop."""
+    import asyncio
+
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "1")
+    monkeypatch.setenv("AGENT_CREW_DISPATCH_INTERVAL", "0.02")
+    on_loop: list[str] = []
+    calls: list[str] = []
+
+    def _watch(name):
+        original = getattr(TaskQueue, name)
+
+        def wrapped(self, *args, **kwargs):
+            calls.append(name)
+            try:
+                asyncio.get_running_loop()
+                on_loop.append(name)
+            except RuntimeError:
+                pass
+            return original(self, *args, **kwargs)
+
+        monkeypatch.setattr(TaskQueue, name, wrapped)
+
+    for name in ("dequeue", "dequeue_discuss_for_agent", "list_tasks"):
+        _watch(name)
+    TaskQueue(tmp_db)
+    worktree = tmp_path / "worker"
+    worktree.mkdir()
+    app = create_app(tmp_db, pane_map={}, worktree_map={"implementer": str(worktree)},
+                     watchdog_disabled=True, anomaly_disabled=True)
+    with TestClient(app):
+        deadline = time.monotonic() + 3
+        while ("dequeue" not in calls or "dequeue_discuss_for_agent" not in calls) \
+                and time.monotonic() < deadline:
+            time.sleep(0.02)
+        time.sleep(0.1)
+    assert "dequeue" in calls and "dequeue_discuss_for_agent" in calls
+    assert on_loop == [], f"ran on the event loop: {sorted(set(on_loop))}"

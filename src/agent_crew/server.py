@@ -3890,7 +3890,7 @@ def create_app(
             # A daily full-file backup must not delay binding the listener.
             background_tasks.append(asyncio.create_task(memory_backup()))
         if _dispatcher_enabled:
-            _requeue_orphans()
+            await asyncio.to_thread(_requeue_orphans)
             background_tasks.append(asyncio.create_task(_dispatcher_loop()))
             # #705: #690's dispatcher reap was never scheduled in this mode;
             # the old else branch ran it only for pane delivery.
@@ -5301,8 +5301,10 @@ def create_app(
             role_to_agent=dict(_DISPATCH_ROLE_TO_AGENT), independent_only=True)
         skip = outcome.skipped_reason or ""
         if skip.startswith("cli_unsupported:"):
-            _notice_independent_review_blocks(q().block_independent_reviews(
-                _claude_cloud.CLOUD_PROVIDER_NAME, skip))
+            # #1390: block + notice write SQLite; keep them off the loop.
+            await asyncio.to_thread(
+                lambda: _notice_independent_review_blocks(q().block_independent_reviews(
+                    _claude_cloud.CLOUD_PROVIDER_NAME, skip)))
 
 
     # #772: the test stage is a deterministic script, not a provider call.
@@ -7727,14 +7729,16 @@ def create_app(
         app.state.dispatcher_active_worktrees = active_worktrees
 
         interval = float(os.getenv("AGENT_CREW_DISPATCH_INTERVAL", "2"))
+        _tick_spawns: list[tuple[str, Callable[[], Any]]] = []
         try:
             while True:
                 await asyncio.sleep(interval)
                 try:
-                    _refresh_role_map()
-                    # #1390: the DB sweeps below run in a thread, one after
+                    # #1390: the role-map refresh (its refusal notice writes
+                    # SQLite) and the DB sweeps below run in a thread, one after
                     # another as before; on the loop a write parked in SQLite's
                     # busy handler stalled every HTTP request.
+                    await asyncio.to_thread(_refresh_role_map)
                     if await asyncio.to_thread(_notice_role_map_refusal):
                         continue
                     await asyncio.to_thread(_reroute_stale_bindings)
@@ -7895,10 +7899,12 @@ def create_app(
                             if (_candidate_role == "reviewer" and
                                     _claude_cloud.cloud_shadow_enabled() and
                                     _claude_cloud.cloud_max_per_day() != 0):
-                                _shadow_skip_ids = _claude_cloud.cloud_review_skip_ids(q())
-                            task = q().dequeue(agent=worker, role=_candidate_role, claimed_via="dispatcher",
-                                               claim_source="dispatcher",
-                                               skip_task_ids=_shadow_skip_ids)
+                                _shadow_skip_ids = await asyncio.to_thread(
+                                    _claude_cloud.cloud_review_skip_ids, q())
+                            task = await asyncio.to_thread(
+                                q().dequeue, agent=worker, role=_candidate_role,
+                                claimed_via="dispatcher", claim_source="dispatcher",
+                                skip_task_ids=_shadow_skip_ids)
                             if task is not None:
                                 break
                         if task is None and not _worker_roles:
@@ -7920,9 +7926,10 @@ def create_app(
                             for _override_type in _override_types:
                                 if _primary_busy and _override_type == "test":
                                     continue
-                                task = q().dequeue(agent=worker, claimed_via="dispatcher",
-                                                   claim_source="dispatcher",
-                                                   override_task_type=_override_type)
+                                task = await asyncio.to_thread(
+                                    q().dequeue, agent=worker, claimed_via="dispatcher",
+                                    claim_source="dispatcher",
+                                    override_task_type=_override_type)
                                 if task is not None:
                                     break
                         if task is None:
@@ -7960,7 +7967,7 @@ def create_app(
                                 f"dispatcher: deferring task={task.task_id} — execution slot "
                                 f"{_slot} is held (task_type={task.task_type})"
                             )
-                            await _retry_locked_dispatch_write(q().requeue, task.task_id)
+                            await asyncio.to_thread(retry_on_sqlite_lock, q().requeue, task.task_id)
                             continue
                         if _target_wt and _target_wt in active_worktrees:
                             # 같은 worktree 에 두 writer 를 붙이지 않는다.
@@ -7968,12 +7975,13 @@ def create_app(
                                 f"dispatcher: deferring task={task.task_id} role={role} "
                                 f"agent={_target_agent} — worktree lease {_target_wt} is held"
                             )
-                            await _retry_locked_dispatch_write(q().requeue, task.task_id)
+                            await asyncio.to_thread(retry_on_sqlite_lock, q().requeue, task.task_id)
                             continue
                         # #1033: parked waiting_pool (hold or unknown signal). After
                         # the slot/lease deferrals so a #1047 grant use is spent only
                         # on a row that is about to spawn.
-                        if _dispatch_agent is None and _pool_gate_dispatch(task):
+                        if (_dispatch_agent is None
+                                and await asyncio.to_thread(_pool_gate_dispatch, task)):
                             continue
                         active_workers.add(_slot)
                         if _target_wt:
@@ -8020,7 +8028,7 @@ def create_app(
                                 active_tasks.pop(t.task_id, None)
                                 task_slots.pop(t.task_id, None)
 
-                        active_tasks[task.task_id] = asyncio.create_task(_run())
+                        _tick_spawns.append((task.task_id, _run))
 
                     # discuss 도 **같은 execution slot 네임스페이스**를 쓴다.
                     # ⛔예전에는 `discuss_<agent>` 라는 별도 키였다 — 같은 provider 에
@@ -8028,8 +8036,9 @@ def create_app(
                     for agent in _discuss_workers:
                         if agent in active_workers:
                             continue
-                        task = q().dequeue_discuss_for_agent(agent, claimed_via="dispatcher",
-                                                              claim_source="dispatcher")
+                        task = await asyncio.to_thread(
+                            q().dequeue_discuss_for_agent, agent, claimed_via="dispatcher",
+                            claim_source="dispatcher")
                         if task is None:
                             continue
                         assigned_roles = _AGENT_TO_ROLES.get(agent) or []
@@ -8047,14 +8056,14 @@ def create_app(
                                 f"dispatcher: deferring discuss task={task.task_id} "
                                 f"— execution slot {_slot} is held"
                             )
-                            await _retry_locked_dispatch_write(q().requeue, task.task_id)
+                            await asyncio.to_thread(retry_on_sqlite_lock, q().requeue, task.task_id)
                             continue
                         if _target_wt and _target_wt in active_worktrees:
                             logger.info(
                                 f"dispatcher: deferring discuss task={task.task_id} agent={agent} "
                                 f"— worktree lease {_target_wt} is held"
                             )
-                            await _retry_locked_dispatch_write(q().requeue, task.task_id)
+                            await asyncio.to_thread(retry_on_sqlite_lock, q().requeue, task.task_id)
                             continue
                         active_workers.add(_slot)
                         if _target_wt:
@@ -8078,10 +8087,19 @@ def create_app(
                                 active_tasks.pop(t.task_id, None)
                                 task_slots.pop(t.task_id, None)
 
-                        active_tasks[task.task_id] = asyncio.create_task(_run_discuss())
+                        _tick_spawns.append((task.task_id, _run_discuss))
                 except Exception:
                     logger.exception("dispatcher loop raised — continuing")
                 finally:
+                    # #1390: spawn only after every claim of this tick. The
+                    # claims await threads; a _run started earlier would run its
+                    # synchronous prep on the loop in those gaps and delay the
+                    # next worker's claim (cross-worker overlap lost). Spawning
+                    # in finally also hands every claimed slot to a _run, whose
+                    # own finally releases it, even when the pass raised.
+                    for _spawn_id, _spawn_fn in _tick_spawns:
+                        active_tasks[_spawn_id] = asyncio.create_task(_spawn_fn())
+                    _tick_spawns.clear()
                     app.state.dispatcher_last_tick_monotonic = time.monotonic()
         except asyncio.CancelledError:
             for t in active_tasks.values():
