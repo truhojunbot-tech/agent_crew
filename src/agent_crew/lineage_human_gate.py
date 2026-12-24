@@ -2341,33 +2341,31 @@ def _lineage_can_land(parsed, node):
         for row, ctx, *_ in parsed)
 
 
-def _landed_prefetch_needed(conn, parsed, *, context, task_id, pr, inherited_roots, intents):
+def _landed_prefetch_needed(conn, parsed, *, task_id, pr, seeds, bound, target, target_ids):
     """Cheap superset of the rows the landed pre-fetch could act on (#1092, #1236).
 
     Building the landed index re-parses every lineage context, so it runs only
     when a failed, request_changes or cap-refused row outside the admitted
-    request's own chain shares its target, PR or a work intent, and that row's
-    lineage holds a completed PR-bound implement or an approval.
+    request's own chain and PR shares its target directly or through a recorded
+    intent, and that row's lineage holds a completed PR-bound implement or an approval.
     """
-    linked, _ = _lineage_links(context)
-    resolved, error = _resolved_chain(parsed, ({n for n in linked if n != task_id}
-                                               | set(inherited_roots)))
+    if not all(target):
+        return False
+    resolved, error = _resolved_chain(parsed, seeds | bound)
     if error:
         return False
     own = {row["task_id"] for row, _ in resolved}
-    targets = {(context.get("repo"), context.get("issue", context.get("issue_number")))}
-    targets.update((i.get("target_repo") or i.get("repo"), i.get("target_issue") or i.get("issue"))
-                   for i in intents)
-    targets = {t for t in targets if all(t)}
-    intent_ids = {node for i in intents for node in i["task_ids"]}
-    bound, _ = _resolved_chain(parsed, intent_ids, validate_cycles=False)
-    bound = {row["task_id"] for row, _ in bound}
+    target_members = set()
+    if target_ids:
+        members, _ = _resolved_chain(parsed, target_ids, validate_cycles=False)
+        target_members = {row["task_id"] for row, _ in members}
     for row, ctx, *_ in parsed:
         if row["task_id"] in own or row["task_id"] == task_id:
             continue
-        if not (row["task_id"] in bound
-                or (pr is not None and row["pr_number"] == pr)
-                or (ctx.get("repo"), ctx.get("issue", ctx.get("issue_number"))) in targets):
+        if row["task_id"] not in target_members and target != (
+                ctx.get("repo"), ctx.get("issue", ctx.get("issue_number"))):
+            continue
+        if pr is not None and (row["pr_number"] == pr or _checked_row_pr(row, ctx)[0] == pr):
             continue
         if not ((row["task_type"] in ("review", "test")
                  and (row["verdict"] == "request_changes" or row["status"] == "failed"))
@@ -2408,14 +2406,6 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
             return pr_states
         intent['task_ids'] = ids
         intents.append(intent)
-    if not _landed_prefetch_needed(conn, parsed, context=context, task_id=task_id, pr=pr,
-                                   inherited_roots=inherited_roots, intents=intents):
-        return pr_states
-    by_id = {row['task_id']: (row, ctx) for row, ctx, *_ in parsed}
-    roots_by_id, candidates, superseded_by, tainted_roots, root_prs = _build_landed_index(
-        by_id, parsed, intents=intents)
-    if not candidates:
-        return pr_states
     op = context.get('external_operation_id')
     admitted = next((item for item in intents if item['external_operation_id'] == op), None)
     if work_intent is not None:
@@ -2426,22 +2416,29 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
         if len(matches) == 1:
             admitted = matches[0]
     bound = set(admitted['task_ids']) if admitted else set()
-    bound_roots = {roots_by_id.get(node) for node in bound}
-    if bound and (None in bound_roots or len(bound_roots) != 1):
-        return pr_states
     target = ((admitted.get('target_repo') or admitted.get('repo'),
                admitted.get('target_issue') or admitted.get('issue')) if admitted else
               (context.get('repo'), context.get('issue', context.get('issue_number'))))
-    target_roots = set()
-    if all(target):
-        for intent in intents:
-            recorded_target = (intent.get('target_repo') or intent.get('repo'),
-                               intent.get('target_issue') or intent.get('issue'))
-            if recorded_target == target:
-                target_roots.update(roots_by_id.get(node) for node in intent['task_ids'])
-        target_roots.discard(None)
-    seeds = {node for node in linked if node != task_id} | bound_roots
-    resolved, error = _resolved_chain(parsed, seeds | set(inherited_roots))
+    target_ids = set()
+    for intent in intents:
+        recorded_target = (intent.get('target_repo') or intent.get('repo'),
+                           intent.get('target_issue') or intent.get('issue'))
+        if recorded_target == target:
+            target_ids.update(intent['task_ids'])
+    seeds = (linked - {task_id}) | set(inherited_roots)
+    if not _landed_prefetch_needed(conn, parsed, task_id=task_id, pr=pr, seeds=seeds,
+                                   bound=bound, target=target, target_ids=target_ids):
+        return pr_states
+    by_id = {row['task_id']: (row, ctx) for row, ctx, *_ in parsed}
+    roots_by_id, candidates, superseded_by, tainted_roots, root_prs = _build_landed_index(
+        by_id, parsed, intents=intents)
+    if not candidates:
+        return pr_states
+    bound_roots = {roots_by_id.get(node) for node in bound}
+    if bound and (None in bound_roots or len(bound_roots) != 1):
+        return pr_states
+    target_roots = {roots_by_id.get(node) for node in target_ids} - {None}
+    resolved, error = _resolved_chain(parsed, seeds | bound_roots)
     if error:
         return pr_states
     resolved_ids = {row['task_id'] for row, _ in resolved}

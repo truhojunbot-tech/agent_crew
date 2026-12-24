@@ -37,7 +37,7 @@ from agent_crew.protocol import TaskRequest, TaskResult
 from agent_crew.queue import TaskQueue
 
 from tests.unit.test_issue_1081cr_lineage_admission import (  # noqa: F401
-    RCA, REPO, denied, extra, finish, q, refuse, review, task,
+    RCA, REPO, bind_intent, denied, exhausted, extra, finish, q, refuse, review, task,
 )
 from tests.unit.test_issue_1194_lock_hold_r2 import begins, trace  # noqa: F401
 from tests.unit.test_issue_1216_rev3 import intent
@@ -292,6 +292,58 @@ def test_admission_without_same_target_failure_skips_landed_prefetch(q, monkeypa
     assert q.enqueue(_new_root()) == 'impl-new-root'
     assert calls == []
     assert builds == []
+
+
+def test_unrelated_intent_skips_landed_prefetch_during_gate_recheck(q, monkeypatch):
+    """#1236: unrelated history must not reparse the root or probe its own cap receipts."""
+    exhausted(q, script_test={'head': {'sha': 'abc'}})
+    q.enqueue(task('other-root', issue=99999, pr_number=222))
+    _complete(q, 'other-root', pr_number=222)
+    q.enqueue(task('other-review', 'review', issue=99999, pr_number=222,
+                   prev_task_id='other-root'))
+    _complete(q, 'other-review', pr_number=222, verdict='request_changes')
+    bind_intent(q, 'other-op', ['other-root', 'other-review'], issue=99999)
+
+    seen, builds, probes = [], [], []
+    links = gate._lineage_links
+    build = gate._build_landed_index
+    refusal = gate.durable_cap_refusal
+
+    def race(ctx):
+        if 'script_test' in ctx:
+            seen.append(ctx.get('owner_gate'))
+            if len(seen) == 1:
+                with sqlite3.connect(q.db_path, timeout=0) as writer:
+                    writer.execute("UPDATE tasks SET context=json_set(context, '$.owner_gate', "
+                                   "'HOLD') WHERE task_id='root'")
+        return links(ctx)
+
+    def record_probe(conn, task_id):
+        if task_id.startswith('other-'):
+            probes.append(task_id)
+        return refusal(conn, task_id)
+
+    monkeypatch.setattr(gate, '_lineage_links', race)
+    monkeypatch.setattr(gate, '_build_landed_index',
+                        lambda *a, **k: builds.append(1) or build(*a, **k))
+    monkeypatch.setattr(gate, 'durable_cap_refusal', record_probe)
+    denied(q, extra('incoming'), 'owner_gate')
+    assert builds == []
+    assert probes == []
+    assert seen == [None, 'HOLD']
+
+
+def test_uninserted_work_intent_supplies_landed_prefetch_target(q, monkeypatch):
+    _cancelled_rereview(q)
+    calls = _mock_pr_metadata(monkeypatch, {(ATHENA_REPO, PR_LANDED): _merged()})
+    record = dict(external_operation_id='new-op', project='agent_crew', repo=REPO, issue=1081,
+                  target_repo=ATHENA_REPO, target_issue=UMBRELLA_ISSUE,
+                  coordinator_identity='coordinator', coordinator_session='session',
+                  priority=1, risk_tier=1, execution_slo_s=300)
+    request = _new_root(external_operation_id='new-op', changed_paths=['src/new.py'])
+    del request.context['repo'], request.context['issue']
+    assert q.enqueue(request, _work_intent=record) == 'impl-new-root'
+    assert calls == [(ATHENA_REPO, PR_LANDED)]
 
 
 @pytest.mark.parametrize('meta', [_closed(), _open(), _unknown(), TimeoutError('gh timeout')])
