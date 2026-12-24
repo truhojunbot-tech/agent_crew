@@ -201,6 +201,7 @@ TASK_CONTEXT_KEYS = frozenset({
     'rebase_onto',
     'rebase_onto_floor_sha',
     'rebase_onto_sha',
+    'rebase_restored_from',
     'rebase_source_sha',
     'repo',
     'report_format',
