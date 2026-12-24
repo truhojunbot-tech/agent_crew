@@ -3001,6 +3001,11 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     if isinstance(identity, dict):
         says_design.append(identity.get("capability_id") == "lineage_design_round")
     design_grant = reconciliation is not None or has_grant_replaces
+    # #1391: a terminal round's RCA category already chose the route. A
+    # DESIGN/REQUIREMENT round on the design capability that lacks its
+    # reconciliation is missing the reconciliation, not mismatched.
+    if terminal_round and (category in ("DESIGN", "REQUIREMENT")) != (reconciliation is not None):
+        return deny("invalid_technical_extra_round:design_reconciliation")
     if ((any(says_design) and not design_grant)
             or (design_grant and not all(says_design)
                 and (reconciliation is not None or design_capability))):
