@@ -24,16 +24,21 @@ ALWAYS_SLOW = 1.0
 
 
 class _ClockEvent(threading.Event):
-    """Event that wakes the virtual clock coordinator immediately when set."""
+    """Event that wakes the virtual clock coordinator immediately when set.
+
+    The coordinator condition lives under its own name: threading.Event keeps
+    its private condition in ``_cond``, and sharing it would let any other
+    event's set() wake this event's wait() while it is still unset.
+    """
 
     def __init__(self, cond: threading.Condition):
         super().__init__()
-        self._cond = cond
+        self._clock_cond = cond
 
     def set(self) -> None:
         super().set()
-        with self._cond:
-            self._cond.notify_all()
+        with self._clock_cond:
+            self._clock_cond.notify_all()
 
 
 class FakeBudgetClock:
@@ -73,9 +78,11 @@ class FakeBudgetClock:
     def _pump(self) -> None:
         if self._closed or self._runnable > 0:
             return
-        # Quiescence requires the caller to be waiting (a deadline waiter or a
-        # non-worker sleeper); never advance time while the test thread runs.
-        caller_waiting = bool(self._waiters) or any(
+        # Quiescence requires the caller (a non-worker thread) to be parked on
+        # a deadline or a sleep. A worker waiter alone is not enough: the
+        # caller may be between computing its remaining budget and
+        # registering it, and advancing then would stretch its deadline.
+        caller_waiting = any(not w["is_worker"] for w in self._waiters) or any(
             not s["is_worker"] for s in self._sleepers
         )
         if not caller_waiting:
@@ -215,6 +222,7 @@ class FakeBudgetClock:
                 "deadline": self._now + timeout,
                 "done": event.is_set,
                 "on_wake": None,
+                "is_worker": is_worker,
             }
             self._waiters.append(waiter)
             if is_worker:
@@ -253,6 +261,7 @@ class FakeBudgetClock:
                 "deadline": self._now + timeout,
                 "done": future.done,
                 "on_wake": _signal,
+                "is_worker": threading.get_ident() in self._worker_threads,
             }
             self._waiters.append(waiter)
             self._pump()
@@ -385,9 +394,47 @@ def test_timeout_retains_only_revalidated_authority_head(tmp_path, fake_clock, s
         s.close()
 
 
+def test_clock_event_wait_is_not_satisfied_by_another_event(fake_clock):
+    finished, other = fake_clock.event(), fake_clock.event()
+    timer = threading.Timer(.05, other.set)
+    timer.start()
+    try:
+        assert finished.wait(.5) is False and not finished.is_set()
+        assert other.is_set()
+    finally:
+        timer.cancel()
+
+
+def _park_caller_until_worker_parked(fake_clock):
+    """Delay the caller between computing its budget and registering it.
+
+    Waits until the worker is parked on its own deadline (or virtual time has
+    moved), then registers the caller's already-computed timeout.
+    """
+    import time
+    real_wait_future = fake_clock.wait_future
+
+    async def late_wait_future(future, timeout):
+        started = fake_clock.clock()
+        limit = time.monotonic() + 10
+        while time.monotonic() < limit:
+            with fake_clock._cond:
+                if fake_clock._now > started or (
+                    fake_clock._runnable == 0
+                    and any(w["is_worker"] for w in fake_clock._waiters)
+                ):
+                    break
+            time.sleep(.001)
+        return await real_wait_future(future, timeout)
+
+    fake_clock.seam.wait_future = late_wait_future
+
+
 @pytest.mark.parametrize('superseded', [False, True])
 @pytest.mark.parametrize('outer_timeout', [False, True])
-def test_http_timeout_preserves_verified_head(tmp_path, monkeypatch, fake_clock, superseded, outer_timeout):
+@pytest.mark.parametrize('late_caller', [False, True])
+def test_http_timeout_preserves_verified_head(tmp_path, monkeypatch, fake_clock, superseded, outer_timeout,
+                                              late_caller):
     from fastapi.testclient import TestClient
     from agent_crew.server import create_app
     path = str(tmp_path / 'm.db')
@@ -425,22 +472,36 @@ def test_http_timeout_preserves_verified_head(tmp_path, monkeypatch, fake_clock,
         return result
 
     monkeypatch.setattr(HybridMemoryStorage, 'retrieve_ranked', delayed_return)
+    if late_caller:
+        _park_caller_until_worker_parked(fake_clock)
     app = create_app(path + '.tasks', project='p', watchdog_disabled=True, anomaly_disabled=True)
     try:
         with TestClient(app) as client:
-            result = client.post(
-                '/memory/retrieve_ranked',
-                headers={'X-Agent-Crew-Project': 'p'},
-                json={'scope': {'project': 'p'}, 'query': 'signal', 'k': 1, 'byte_budget': 1500},
-            ).json()
-            assert entered.is_set() and result['mode'] == 'fallback'
-            assert [r['key'] for r in result['head']] == ([] if superseded else ['owner_principle:one'])
-            assert result['head_verification'] == 'verified'
-            assert result['latency_ms'] <= 300
-            assert isinstance(snapshots[0], bytes)
-            assert json.loads(snapshots[0])[0] == result['head']
-            release.set()
-            assert finished.wait(10) and wrapper_done.wait(10)
+            # Release parked workers before the client shuts down, or a failed
+            # assertion turns into a hang in lifespan shutdown.
+            try:
+                started = fake_clock.clock()
+                result = client.post(
+                    '/memory/retrieve_ranked',
+                    headers={'X-Agent-Crew-Project': 'p'},
+                    json={'scope': {'project': 'p'}, 'query': 'signal', 'k': 1, 'byte_budget': 1500},
+                ).json()
+                # Actual virtual time spent, not only the self-reported latency.
+                elapsed = fake_clock.clock() - started
+                assert entered.is_set() and result['mode'] == 'fallback'
+                assert [r['key'] for r in result['head']] == ([] if superseded else ['owner_principle:one'])
+                assert result['head_verification'] == 'verified'
+                assert result['latency_ms'] <= 300
+                if outer_timeout:
+                    assert elapsed == pytest.approx(LATENCY_BUDGET_SECONDS)
+                else:
+                    assert elapsed <= LATENCY_BUDGET_SECONDS
+                assert isinstance(snapshots[0], bytes)
+                assert json.loads(snapshots[0])[0] == result['head']
+                release.set()
+                assert finished.wait(10) and wrapper_done.wait(10)
+            finally:
+                release.set()
     finally:
         release.set()
         fake_clock.drain()
@@ -531,22 +592,27 @@ def test_http_failed_final_head_rejoin_is_never_verified(tmp_path, monkeypatch, 
     app = create_app(path + '.tasks', project='p', watchdog_disabled=True, anomaly_disabled=True)
     try:
         with TestClient(app) as client:
-            result = client.post(
-                '/memory/retrieve_ranked',
-                headers={'X-Agent-Crew-Project': 'p'},
-                json={'scope': {'project': 'p'}, 'query': 'signal', 'k': 1, 'byte_budget': 1500},
-            ).json()
-            # The worker completed fast; its failed rejoin is what got published.
-            assert any(kind == 'head' and not bounded for kind, bounded, _ in calls)
-            assert json.loads(snapshots[0])[:2] == [[], 'unverified']
-            assert result['head'] == [] and result['head_verification'] == 'unverified'
-            assert result['mode'] == 'fallback'
-            if outer_timeout:
-                assert result['latency_ms'] == 300.0
-            release.set()
-            assert wrapper_done.wait(10)
-            # No SQLite rejoin was started after the worker had completed.
-            assert all(at <= completed_at[0] for *_, at in calls)
+            # Release parked workers before the client shuts down, or a failed
+            # assertion turns into a hang in lifespan shutdown.
+            try:
+                result = client.post(
+                    '/memory/retrieve_ranked',
+                    headers={'X-Agent-Crew-Project': 'p'},
+                    json={'scope': {'project': 'p'}, 'query': 'signal', 'k': 1, 'byte_budget': 1500},
+                ).json()
+                # The worker completed fast; its failed rejoin is what got published.
+                assert any(kind == 'head' and not bounded for kind, bounded, _ in calls)
+                assert json.loads(snapshots[0])[:2] == [[], 'unverified']
+                assert result['head'] == [] and result['head_verification'] == 'unverified'
+                assert result['mode'] == 'fallback'
+                if outer_timeout:
+                    assert result['latency_ms'] == 300.0
+                release.set()
+                assert wrapper_done.wait(10)
+                # No SQLite rejoin was started after the worker had completed.
+                assert all(at <= completed_at[0] for *_, at in calls)
+            finally:
+                release.set()
     finally:
         release.set()
         fake_clock.drain()
