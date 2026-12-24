@@ -1,11 +1,11 @@
-"""One advisory full-suite slot shared by every dispatcher on this host (#1082)."""
+"""Advisory full-suite slots shared by every dispatcher on this host (#1082, #1386)."""
 
 import fcntl
 import json
 import logging
 import os
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
@@ -16,6 +16,29 @@ _POLL_S = 120.0
 _QUEUE_RETRY_S = 1.0
 _WAIT_S = 3600.0
 _LEASE_S = 3 * _POLL_S  # Renew after one poll, leaving two polls of slack.
+_MEMINFO_PATH = Path("/proc/meminfo")
+
+
+def _slot_count():
+    try:
+        return max(1, min(4, int(os.getenv("AGENT_CREW_HOST_SUITE_SLOTS", "1"))))
+    except ValueError:
+        return 1
+
+
+def _has_extra_memory():
+    """Linux reports MemAvailable in KiB. Missing or invalid data permits only slot 0."""
+    try:
+        minimum = float(os.getenv("AGENT_CREW_HOST_SUITE_MIN_MEM_GB", "8"))
+        for line in _MEMINFO_PATH.read_bytes().splitlines():
+            key, _, value = line.partition(b":")
+            if key == b"MemAvailable":
+                available, unit = value.split()
+                return (unit == b"kB" and available.isdigit()
+                        and 0 <= minimum * 1024**2 <= int(available))
+    except (OSError, ValueError):
+        pass
+    return False
 
 
 class HostSuiteAbandoned(RuntimeError):
@@ -113,6 +136,21 @@ def _try_lock(handle):
     return True
 
 
+def _try_slot(handles, position, clock, deadline):
+    """Only the first N tickets may compete, shrinking to the head under memory pressure."""
+    if position > len(handles):
+        return None
+    if position == 1 and clock() < deadline and _try_lock(handles[0]):
+        return 0
+    if len(handles) == 1 or not _has_extra_memory():
+        return None
+    # The head already tried slot 0. Other eligible tickets start there.
+    for slot in range(1 if position == 1 else 0, len(handles)):
+        if clock() < deadline and _try_lock(handles[slot]):
+            return slot
+    return None
+
+
 def _release_slot(handle):
     # Non-head waiters can read the owner without probing the flock.
     handle.truncate(0)
@@ -159,7 +197,10 @@ def host_suite_slot(*, kind, port=None, project=None, task_id=None, priority=Non
                     check_active=None, confirm_launch=None, resume: HostSuiteResume | None = None):
     """Hold the slot until the suite exits, or defer after one hour.
 
-    Never unlink the file: all contenders must flock the same inode. Only the
+    AGENT_CREW_HOST_SUITE_SLOTS defaults to 1 and is capped at 4. Multi-slot
+    receipts include the zero-based slot on admission. Extra slots require
+    AGENT_CREW_HOST_SUITE_MIN_MEM_GB (default 8 GiB) of available memory.
+    Never unlink a file: all contenders must flock the same inode. Only the
     owner writes metadata; a deferred attempt must not overwrite its holder.
     ``holder`` is the last owner observed while waiting, not stale idle metadata.
     ``ticket_position`` is the last observed one-based rank, or None before
@@ -188,12 +229,16 @@ def host_suite_slot(*, kind, port=None, project=None, task_id=None, priority=Non
         ticket["enqueued_at"] = resume.enqueued_at
     holder = None
     position = None
-    acquired = False
+    slot = None
     queued = False
     abandoned = None
     next_check = started
     retrying_queue = False
-    with path.open("a+") as handle:
+    with ExitStack() as stack:
+        handles = [stack.enter_context(path.open("a+"))]
+        for index in range(1, _slot_count()):
+            extra = path.with_name(f"{path.name}.{index}")
+            handles.append(stack.enter_context(extra.open("a+")))
         try:
             while True:
                 verified = check_active is None or check_active()
@@ -202,13 +247,14 @@ def host_suite_slot(*, kind, port=None, project=None, task_id=None, priority=Non
                     if tickets is not None and checked_at < deadline:
                         queued = True
                         position = _register(tickets, ticket, checked_at, deadline)
-                        acquired = (verified and position == 1 and clock() < deadline
-                                    and _try_lock(handle))
-                        if acquired:
-                            tickets.pop(0)
-                if acquired:
+                        if verified:
+                            slot = _try_slot(handles, position, clock, deadline)
+                        if slot is not None:
+                            tickets.pop(position - 1)
+                if slot is not None:
                     # Commit the dequeue before publishing fallible holder metadata.
                     queued = False
+                    handle = handles[slot]
                     handle.seek(0)
                     handle.truncate()
                     json.dump({"pid": os.getpid(), "port": port, "kind": kind}, handle)
@@ -222,8 +268,9 @@ def host_suite_slot(*, kind, port=None, project=None, task_id=None, priority=Non
                                 queued = True
                                 position = _register(tickets, ticket, checked_at, deadline)
                         _release_slot(handle)
-                        acquired = False
+                        slot = None
                 elif tickets is not None or checked_at >= next_check:
+                    handle = handles[0]
                     handle.seek(0)
                     try:
                         holder = json.load(handle)
@@ -231,10 +278,12 @@ def host_suite_slot(*, kind, port=None, project=None, task_id=None, priority=Non
                         pass  # Between owners, retain the last observed holder.
                 now = clock()
                 waited = max(0.0, now - started)
-                admitted = acquired and now < deadline
+                admitted = slot is not None and now < deadline
                 receipt = {"queue_wait_s": round(waited, 3), "holder": holder,
                            "host_suite_contended": not admitted, "ticket_position": position}
                 if admitted:
+                    if len(handles) > 1:
+                        receipt["slot"] = slot
                     break
                 if not retrying_queue or now >= next_check:
                     if on_check:
@@ -256,8 +305,8 @@ def host_suite_slot(*, kind, port=None, project=None, task_id=None, priority=Non
             abandoned = exc
             raise
         finally:
-            if acquired:
-                _release_slot(handle)
+            if slot is not None:
+                _release_slot(handles[slot])
             if queued:
                 # A failed queue commit can leave a registered winner on disk.
                 _withdraw_ticket(queue_path, clock, ticket["id"], abandoned=abandoned)
