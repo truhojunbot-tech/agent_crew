@@ -3888,6 +3888,10 @@ def create_app(
             background_tasks.append(asyncio.create_task(memory_ingest()))
             # A daily full-file backup must not delay binding the listener.
             background_tasks.append(asyncio.create_task(memory_backup()))
+        if _dispatcher_enabled or not watchdog_disabled:
+            # A slow GitHub read must not hold up dispatch, startup, or the
+            # heartbeat watchdog. One sweep at a time in either delivery mode.
+            background_tasks.append(asyncio.create_task(_review_comment_loop()))
         if _dispatcher_enabled:
             _requeue_orphans()
             background_tasks.append(asyncio.create_task(_dispatcher_loop()))
@@ -8641,6 +8645,156 @@ def create_app(
             logger.warning(f"Failed to auto-retry task {task_id}: {e}")
             return False
 
+    def _review_repository(ctx: dict) -> tuple[str, str]:
+        worktree = (_load_worktree_map(state_path) or {}).get("reviewer", "")
+        repo = ctx.get("repo") or (get_repo(cwd=worktree) if worktree else "") or ""
+        return repo, worktree
+
+    def _reserve_review_comment(key: str, pr: int, *, retry: bool) -> Optional[dict]:
+        queue = _LockRetryingQueue(q())
+        try:
+            reservation = queue.external_op_reserve(key, pr_number=pr, review_retry=retry)
+        except sqlite3.Error as exc:
+            reservation = {"state": "error", "reason": str(exc)}
+        if reservation.get("admitted"):
+            return reservation
+        if reservation.get("state") == "stop_blocked":
+            logger.warning("%s: review comment STOP admission refused (PR #%s)", key, pr)
+            return None
+        error = reservation.get("reason") or (
+            "database is locked" if reservation.get("locked") else "external_op_reserve failed")
+        logger.error("%s: review comment reserve error (PR #%s): %s", key, pr, error)
+        try:
+            queue.record_review_reserve_error(key, pr, error)
+        except sqlite3.Error:
+            # Even a completely unavailable writer leaves the stored review
+            # discoverable by the missing-receipt scan.
+            logger.exception("%s: could not record failed review comment reservation", key)
+        return None
+
+    def _publish_review_comment(task_id: str, result: TaskResult, pr: int, repo: str,
+                                publication, *, reviewer: str = "",
+                                marker_found: Optional[bool] = None) -> None:
+        """Share STOP admission, crash recovery and receipt handling across both paths."""
+        from agent_crew.github import post_review_comment, pr_has_comment_containing
+
+        key = f"comment:review:{task_id}"
+        reservation = _reserve_review_comment(key, pr, retry=marker_found is not None)
+        if not reservation or reservation["state"] == "done":
+            return
+        if reservation["state"] == "reserved" and not reservation["claimed"]:
+            return  # Another publisher is still inside the lease.
+        queue = _LockRetryingQueue(q())
+        if not repo:
+            if reservation["claimed"]:
+                queue.external_op_mark(key, "failed", last_error="repo identity unresolved",
+                                       inc_attempt=True)
+            logger.warning("%s: review comment skipped, repo identity unresolved", key)
+            return
+        if marker_found is None and not reservation["reserved"]:
+            # Live re-entry after a possible remote success and local crash.
+            marker_found = pr_has_comment_containing(pr, f"task: {task_id}", repo=repo)
+            if marker_found is None:
+                logger.warning("%s: review comment presence unknown, deferring", key)
+                return
+        if marker_found:
+            queue.external_op_mark(key, "done")
+            logger.info("%s: review comment reconciled on PR #%s", key, pr)
+            return
+        if not reservation["claimed"]:
+            return
+        verdict = _resolve_verdict(result)
+        if verdict not in ("approve", "request_changes"):
+            logger.warning("%s: invalid review result, no comment posted", key)
+            return
+        ok = post_review_comment(
+            pr_number=pr, verdict=verdict, summary=result.summary or "",
+            findings=result.findings or [], files_reviewed=result.files_reviewed,
+            reviewed_head_sha=getattr(publication, "reviewed_head_sha", ""), task_id=task_id,
+            reviewer=reviewer or next((k for k in (pane_map or {}) if k in PANE_PROVIDERS), "agent"),
+            repo=repo,
+        )
+        if ok:
+            queue.external_op_mark(key, "done")
+            logger.info("%s: posted review comment on PR #%s", key, pr)
+        else:
+            queue.external_op_mark(key, "failed", last_error="post_review_comment returned False",
+                                   inc_attempt=True)
+            logger.warning("%s: post_review_comment failed on PR #%s", key, pr)
+
+    review_comment_cursor = None
+
+    def _reconcile_review_comments(limit: int = 5) -> None:
+        """Recover only the comment, never replay a test, fix or merge (#1394)."""
+        from agent_crew.github import pr_has_comment_containing, pr_state
+
+        nonlocal review_comment_cursor
+        queue = _LockRetryingQueue(q())
+        if limit <= 0:
+            return
+        rows = queue.pending_review_comments(before=review_comment_cursor, limit=limit)
+        if rows and queue.get_runtime_state().get("effective_state") != "ACTIVE":
+            return
+        review_comment_cursor = rows[-1]["cursor"] if len(rows) == limit else None
+        for row in rows:
+            task_id = row["task_id"]
+            try:
+                ctx = queue.get_task_context(task_id, compact=True)
+                result = queue.get_result(task_id, compact=True)
+                if (not result or result.status != "completed"
+                        or _resolve_verdict(result) not in ("approve", "request_changes")
+                        or hold_mismatched_pr_result(task_id, result, ctx)[1]):
+                    continue
+                pr = normalize_pr_number(result.pr_number or ctx.get("pr_number"))
+                repo, worktree = _review_repository(ctx)
+                if not pr or not repo:
+                    continue
+                found = pr_has_comment_containing(pr, f"task: {task_id}", repo=repo)
+                if found is None:
+                    continue
+                publication = None
+                if not found:
+                    # A timed-out last attempt can still have reached GitHub.
+                    # Retire only after the marker is definitively absent.
+                    if row["attempt"] >= 2:
+                        queue.skip_review_comment(row, pr, "review comment attempts exhausted")
+                        continue
+                    if queue.has_superseding_review(task_id):
+                        queue.skip_review_comment(row, pr, "review superseded")
+                        continue
+                    state = pr_state(pr, repo=repo)
+                    if state != "open":
+                        if state in ("closed", "merged"):
+                            queue.skip_review_comment(row, pr, f"PR {state}")
+                        continue
+                    publication = review_publication_decision(ctx, pr, repo=repo, repo_cwd=worktree)
+                    if not publication.publish:
+                        if publication.status == "stale":
+                            queue.skip_review_comment(row, pr, f"stale review: {publication.reason}")
+                        continue
+                    # The task row holds the accepted verdict. Only the outbox
+                    # retains the optional file list from the original result.
+                    if row["result_json"]:
+                        stored = json.loads(row["result_json"])
+                        if stored.get("status") == "completed" and stored.get("task_id") == task_id:
+                            result.files_reviewed = stored.get("files_reviewed")
+                _publish_review_comment(task_id, result, pr, repo, publication,
+                                        reviewer=row["dispatch_agent"] or ctx.get("reviewer_agent"),
+                                        marker_found=found)
+            except Exception:
+                logger.exception("review comment recovery failed for %s", task_id)
+
+    app.state.reconcile_review_comments = _reconcile_review_comments
+
+    async def _review_comment_loop() -> None:
+        await asyncio.sleep(min(watchdog_interval, 60.0))
+        while True:
+            try:
+                await asyncio.to_thread(_reconcile_review_comments)
+            except Exception:
+                logger.exception("review comment scan failed")
+            await asyncio.sleep(60.0)
+
     def _reserve_merge_op(op_key: str, pr_number: int) -> dict:
         resv = q().external_op_reserve(op_key, pr_number=pr_number)
         if resv.get("state") == "error":
@@ -10407,9 +10561,7 @@ def create_app(
             _pub = None
             if task_type == "review":
                 _review_pr = result.pr_number or (ctx.get("pr_number") if isinstance(ctx, dict) else None)
-                _review_ctx_repo = (ctx.get("repo") if isinstance(ctx, dict) else "") or ""
-                _reviewer_wt = (_load_worktree_map(state_path) or {}).get("reviewer", "")
-                _review_repo = _review_ctx_repo or (get_repo(cwd=_reviewer_wt) if _reviewer_wt else "") or ""
+                _review_repo, _reviewer_wt = _review_repository(ctx)
                 # #304: a verdict describes the commit that was READ. If the PR
                 # head has moved since this review was prepared, posting it
                 # attributes a judgement to code the reviewer never saw — a
@@ -10440,94 +10592,10 @@ def create_app(
                     if _pub.requeue_head:
                         _requeue_review_at_head(task_id, _review_pr, _pub.requeue_head, ctx)
                     _review_pr = None
-                if _review_pr and _REPLAYING.get():
-                    # #314 §4 P0: replay 중 PR review comment 재게시 금지(gh comment는 receipt 없음
-                    # → 게시 후 ACK 전 crash 시 중복). 라이브 경로에서만 게시. verdict 소비(test/merge)는
-                    # 아래에서 계속되며 stable id/receipt로 멱등.
-                    logger.debug(f"POST /tasks/{task_id}/result: replay 중 — review comment skip (PR #{_review_pr})")
-                elif _review_pr:
-                    # #314 재리뷰: review comment도 GitHub 외부 mutation이므로 merge와 동일한 **원자
-                    # STOP admission**을 지난다. external_op_reserve가 같은 BEGIN IMMEDIATE에서
-                    # runtime_stop을 확인해, STOP이 먼저 linearize됐으면 admitted=False로 차단(outbox
-                    # applied 직후 STOP 걸린 comment race 제거). receipt(done)로 comment 성공→기록 전
-                    # crash 재시도 시 중복도 방지. root cause가 GitHub comment feedback loop였으므로 필수.
-                    _cop = f"comment:review:{task_id}"
-                    _cresv = q().external_op_reserve(_cop, pr_number=int(_review_pr))
-                    if not _cresv.get("admitted"):
-                        logger.warning(f"POST /tasks/{task_id}/result: review comment 억제 — "
-                                       f"STOP admission 거부(PR #{_review_pr}, {_cresv.get('state')})")
-                    elif _cresv.get("state") == "done":
-                        logger.info(f"POST /tasks/{task_id}/result: review comment 이미 done(receipt) — skip")
-                    elif not _review_repo:
-                        q().external_op_mark(
-                            _cop, "failed",
-                            last_error="repo identity unresolved (no ctx.repo, no reviewer worktree remote) "
-                                       "— fail-closed, no external mutation attempted",
-                            inc_attempt=True,
-                        )
-                        logger.warning(
-                            f"POST /tasks/{task_id}/result: review comment 억제 — repo identity 미확정, "
-                            f"fail-closed(PR #{_review_pr}, mutation 0)"
-                        )
-                    else:
-                        # #314 재리뷰: review comment crash reconciliation. 게시 성공→done 기록 전
-                        # crash면 DB엔 reserved만 남고 재진입 시 중복 게시될 수 있다. merge의 pr_state
-                        # reconciliation과 동일하게, 기존 reserved(crash 의심)면 GitHub에 stable
-                        # marker('task: {id}')가 이미 있는지 먼저 확인한다:
-                        #   있음→재게시 없이 done / unknown→feedback fail-closed 미게시 / 없음→게시.
-                        # 그리고 post_review_comment는 실패를 False로 반환하므로 True일 때만 done.
-                        from agent_crew.github import post_review_comment, pr_has_comment_containing
-                        _marker = f"task: {task_id}"
-                        _do_post = True
-                        if not _cresv.get("reserved"):   # 기존 reserved = crash 의심 → 먼저 재확인
-                            _existing = pr_has_comment_containing(int(_review_pr), _marker, repo=_review_repo)
-                            if _existing is True:
-                                q().external_op_mark(_cop, "done")
-                                logger.info(f"POST /tasks/{task_id}/result: review comment already on "
-                                            f"PR #{_review_pr} (reconciled) → done, 재게시 안 함")
-                                _do_post = False
-                            elif _existing is None:
-                                logger.warning(f"POST /tasks/{task_id}/result: review comment 존재 확인 "
-                                               f"불가(unknown) → fail-closed 미게시(재확인 대기)")
-                                _do_post = False
-                        # ⛔A malformed review result says nothing about the work, so it
-                        #   must not be published as a verdict. `_resolve_verdict` returns
-                        #   INVALID_REVIEW_RESULT for a missing/unknown verdict, an
-                        #   `approve` carrying findings, or a `request_changes` carrying
-                        #   none (owner decision 2026-09-23).
-                        if _do_post and _resolve_verdict(result) not in ("approve", "request_changes"):
-                            logger.warning(
-                                f"POST /tasks/{task_id}/result: review result violates the "
-                                f"contract (verdict={result.verdict!r}, findings="
-                                f"{len(result.findings or [])}) — no comment posted, no "
-                                f"transition taken"
-                            )
-                            _do_post = False
-                        if _do_post:
-                            _reviewer_agent = next(
-                                (k for k in (pane_map or {}) if k in PANE_PROVIDERS),
-                                "agent",
-                            )
-                            _ok = post_review_comment(
-                                pr_number=int(_review_pr),
-                                verdict=_resolve_verdict(result),   # #208 defensive resolver
-                                summary=result.summary or "",
-                                findings=result.findings or [],
-                                files_reviewed=result.files_reviewed,
-                                reviewed_head_sha=getattr(_pub, "reviewed_head_sha", ""),
-                                task_id=task_id,
-                                reviewer=_reviewer_agent,
-                                repo=_review_repo,
-                            )
-                            if _ok:
-                                q().external_op_mark(_cop, "done")
-                                logger.info(f"POST /tasks/{task_id}/result: posted review comment on PR #{_review_pr}")
-                            else:
-                                q().external_op_mark(_cop, "failed",
-                                                     last_error="post_review_comment returned False",
-                                                     inc_attempt=True)
-                                logger.warning(f"POST /tasks/{task_id}/result: post_review_comment "
-                                               f"False → done 미기록(재시도 가능, PR #{_review_pr})")
+                # #314: replay handles durable transitions only. A separate
+                # marker-checked sweep repairs missing review comments (#1394).
+                if _review_pr and not _REPLAYING.get():
+                    _publish_review_comment(task_id, result, int(_review_pr), _review_repo, _pub)
 
             # #304 review (P1): suppressing the COMMENT was not enough. The
             # verdict's CONSEQUENCES ran regardless — an approve with
