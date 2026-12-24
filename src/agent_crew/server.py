@@ -1,4 +1,5 @@
 import asyncio
+import concurrent.futures
 import contextlib
 import contextvars
 import dataclasses
@@ -21,7 +22,7 @@ import hashlib
 import time
 import uuid
 from contextlib import asynccontextmanager
-from typing import Callable, Literal, Optional, Sequence
+from typing import Any, Callable, Literal, Optional, Sequence
 from urllib.parse import quote
 
 from fastapi import Body, FastAPI, Header, HTTPException, Query, Request, Response
@@ -5069,17 +5070,68 @@ def create_app(
     # Stash the tick for tests; harmless in production (never read by handlers).
     app.state.watchdog_tick = _watchdog_tick
 
-    async def _watchdog_loop() -> None:
-        """Periodic background sweep. Cancels cleanly on shutdown."""
+    async def _periodic_tick_loop(name: str, interval: float, tick: Callable[[], Any],
+                                  on_result: Optional[Callable[[Any], None]] = None) -> None:
+        """#1390: run a synchronous tick in a worker thread, one at a time.
+
+        A tick that writes through ``q()`` can sit in SQLite's busy handler for
+        the whole busy_timeout while a ``/result`` transaction holds the write
+        lock. On the event loop that stalled every request (8114: ``/health``
+        88 s with ``lock_wait_ms=0``). In a thread only the tick waits.
+
+        Single-flight like the dispatcher's ``_start_refresh``: a tick still
+        running at the next interval is not doubled up; the interval is skipped
+        and one warning is logged until it finishes. Cancelling the loop waits
+        up to 1 s for an in-flight tick, then drops it; the thread finishes its
+        current statement and its result is discarded. The tick has its own one-thread executor rather than
+        the loop's default one: ``asyncio.run`` joins the default executor on
+        exit, so a tick parked in busy_timeout would otherwise hold shutdown.
+        """
+        in_flight: Optional[asyncio.Future] = None
+        skip_logged = False
+        executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix=f"crew-{name}-tick")
+
+        def _report(done: asyncio.Future) -> None:
+            if done.cancelled():
+                return
+            try:
+                result = done.result()
+            except Exception:
+                logger.exception("%s tick raised — continuing", name)
+                return
+            if on_result is not None:
+                try:
+                    on_result(result)
+                except Exception:
+                    logger.exception("%s tick result handling raised — continuing", name)
+
         try:
             while True:
-                await asyncio.sleep(watchdog_interval)
-                try:
-                    _watchdog_tick(time.time())
-                except Exception:
-                    logger.exception("watchdog tick raised — continuing")
+                await asyncio.sleep(interval)
+                if in_flight is not None and not in_flight.done():
+                    if not skip_logged:
+                        logger.warning("%s tick still running; skipping this interval", name)
+                        skip_logged = True
+                    continue
+                skip_logged = False
+                in_flight = asyncio.get_running_loop().run_in_executor(executor, tick)
+                in_flight.add_done_callback(_report)
         except asyncio.CancelledError:
+            # A tick about to finish gets a short grace so its bookkeeping
+            # lands; one parked in busy_timeout is dropped, not waited for.
+            if in_flight is not None and not in_flight.done():
+                with contextlib.suppress(Exception):
+                    await asyncio.wait({in_flight}, timeout=1.0)
+                in_flight.cancel()
             return
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
+
+    async def _watchdog_loop() -> None:
+        """Periodic background sweep, off the event loop. Cancels cleanly on shutdown."""
+        await _periodic_tick_loop("watchdog", watchdog_interval,
+                                  lambda: _watchdog_tick(time.time()))
 
     def _anomaly_tick() -> dict:
         """Sync entry point for the wrong-repo anomaly sweep (Issue #80)."""
@@ -5088,22 +5140,17 @@ def create_app(
     # Stash for tests (drive without the asyncio loop).
     app.state.anomaly_tick = _anomaly_tick
 
+    def _log_anomaly_result(result: dict) -> None:
+        if result.get("anomalies"):
+            logger.warning(
+                f"anomaly sweep: {result['anomalies']} wrong-repo events "
+                f"(notified={result.get('notified')})"
+            )
+
     async def _anomaly_loop() -> None:
-        """Periodic wrong-repo sweep. Cancels cleanly on shutdown."""
-        try:
-            while True:
-                await asyncio.sleep(anomaly_interval)
-                try:
-                    result = _anomaly_tick()
-                    if result.get("anomalies"):
-                        logger.warning(
-                            f"anomaly sweep: {result['anomalies']} wrong-repo events "
-                            f"(notified={result.get('notified')})"
-                        )
-                except Exception:
-                    logger.exception("anomaly tick raised — continuing")
-        except asyncio.CancelledError:
-            return
+        """Periodic wrong-repo sweep, off the event loop. Cancels cleanly on shutdown."""
+        await _periodic_tick_loop("anomaly", anomaly_interval, _anomaly_tick,
+                                  on_result=_log_anomaly_result)
 
     # ── Headless dispatcher (subprocess-per-task model) ──────────────────────
     # Built from state.json's role assignment. A broken state blocks dispatch.
