@@ -148,3 +148,91 @@ def test_review_without_pr_is_not_this_gate(client, q):
         "branch": "agent/1397", "context": {"risk_tier": 1}, "project": ""})
     assert r.status_code == 422
     assert r.json()["detail"] == "review/test requires pr_number"
+
+
+# ── review round 1 (review-impl-1397-review-lineage-cx-r0) ──────────────
+
+
+@pytest.mark.parametrize("prev", ["", "   ", 123])
+def test_blank_or_non_string_prev_is_refused(client, q, prev):
+    _assert_refused(_post_review(client, prev=prev), q)
+
+
+def test_quarantined_parent_is_refused_not_a_500(client, q, tmp_db):
+    import sqlite3
+    _impl(q)
+    with sqlite3.connect(tmp_db) as conn:
+        conn.execute("UPDATE tasks SET quarantine_field='context' WHERE task_id='impl-1397'")
+    _assert_refused(_post_review(client, prev="impl-1397"), q)
+
+
+@pytest.mark.parametrize("review_repo,prev_repo", [
+    ("truhojunbot-tech/athena/", REPO),     # unparseable on the review side
+    ("athena", REPO),
+    (REPO, "athena"),                       # unparseable on the parent side
+    (REPO, ""),                             # declared repo, parent names none
+])
+def test_unverifiable_repo_is_refused(client, q, review_repo, prev_repo):
+    _impl(q, repo=prev_repo)
+    _assert_refused(_post_review(client, prev="impl-1397", repo=review_repo), q)
+
+
+def test_review_without_repo_is_checked_on_pr_only(client, q):
+    """crew enqueue review names no repo; the PR match is still required."""
+    _impl(q)
+    r = _post_review(client, prev="impl-1397", repo="")
+    assert r.status_code == 201, r.text
+
+
+def test_pr_only_in_contexts_on_both_sides_is_admitted(client, q):
+    q.enqueue(TaskRequest(task_id="impl-ctx-pr", task_type="implement",
+                          description="d", branch="agent/1397",
+                          context={"risk_tier": 1, "repo": REPO, "pr_number": PR}))
+    r = client.post("/tasks", json={
+        "task_id": "review-manual", "task_type": "review", "description": "review",
+        "branch": "agent/1397", "priority": 3, "project": "",
+        "context": {"reviewed_sha": HEAD, "repo": REPO, "pr_number": PR,
+                    "prev_task_id": "impl-ctx-pr"}})
+    assert r.status_code == 201, r.text
+
+
+def _intent_app(db):
+    return TestClient(create_app(str(db), project="agent_crew", pane_map={},
+                                 watchdog_disabled=True, anomaly_disabled=True,
+                                 identity_required=False,
+                                 coordinator_notify_fn=lambda message: True))
+
+
+def _intent(task, op="op-1397"):
+    return {"external_operation_id": op, "project": "agent_crew", "repo": REPO,
+            "issue": 1397, "coordinator_identity": "coordinator",
+            "coordinator_session": "session-1", "priority": 3, "risk_tier": 2,
+            "execution_slo_s": 10, "task": task}
+
+
+def _intent_review(prev=None):
+    ctx = {"reviewed_sha": HEAD, "issue": 1397, "risk_tier": 2}
+    if prev is not None:
+        ctx["prev_task_id"] = prev
+    return {"task_id": "review-intent", "task_type": "review", "description": "review",
+            "branch": "agent/1397", "project": "agent_crew", "pr_number": PR,
+            "context": ctx}
+
+
+def test_work_intent_review_without_lineage_is_refused(tmp_path):
+    db = tmp_path / "tasks.db"
+    with _intent_app(db) as c:
+        r = c.post("/work-intents/admit", json=_intent(_intent_review()))
+    assert r.status_code == 422, r.text
+    assert r.json()["detail"]["error"] == "REVIEW_WITHOUT_LINEAGE"
+    assert TaskQueue(str(db)).get_task("review-intent") is None
+
+
+def test_work_intent_review_is_checked_against_the_intent_repo(tmp_path):
+    """The intent's repo is the review's repo: a parent on another repo fails."""
+    db = tmp_path / "tasks.db"
+    with _intent_app(db) as c:
+        _impl(TaskQueue(str(db)), repo="truhojunbot-tech/athena")
+        r = c.post("/work-intents/admit", json=_intent(_intent_review(prev="impl-1397")))
+    assert r.status_code == 422, r.text
+    assert r.json()["detail"]["error"] == "REVIEW_WITHOUT_LINEAGE"

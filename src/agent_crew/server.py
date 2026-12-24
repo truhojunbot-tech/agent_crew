@@ -93,7 +93,7 @@ from agent_crew.protocol import (
 )
 from agent_crew.queue import (AdmissionRefused, CompletedReviewRejected, DuplicateReviewError,
                               DuplicateReviewResult, InvalidReviewResult, InvalidRiskTierError,
-                              PausedError, ResultBeforeCommit,
+                              MalformedStoredRow, PausedError, ResultBeforeCommit,
                               LateResultRejected,
                               ParkedResultRejected,
                               TaskAlreadyExistsError,
@@ -9440,6 +9440,9 @@ def create_app(
             task.pr_number = canonical_pr
             ctx["pr_number"] = canonical_pr
             task.context = ctx
+            # #1397: every public review route, POST /tasks and
+            # /work-intents/admit alike, must name its implement/fix parent.
+            _refuse_review_without_lineage(task)
         # #889: one role policy on every route — explicit override, the
         # lineage's implementer/tester choice, and the role assignment itself.
         # The branch name is a label and never selects the agent.
@@ -9506,6 +9509,10 @@ def create_app(
                 raise ValueError("work intent identity fields must be nonempty text")
             if body.get("task") is not None:
                 task = TaskRequest(**body["task"])
+                if isinstance(task.context, dict):
+                    # #1397: the intent's repo is the task's repo; the review
+                    # lineage gate must verify the parent against it.
+                    task.context = {"repo": body["repo"], **task.context}
                 _validate_task_admission_request(task)
             return q().admit_work_intent(body)
         except TaskAlreadyExistsError as exc:
@@ -9603,24 +9610,36 @@ def create_app(
         prev_id = ctx.get("prev_task_id")
         if not isinstance(prev_id, str) or not prev_id.strip():
             _refuse("review requires context.prev_task_id naming its implement/fix task")
-        prev = q().get_task(prev_id)
+        try:
+            prev = q().get_task(prev_id)
+        except MalformedStoredRow as exc:
+            _refuse(f"prev_task_id {prev_id!r} is unreadable ({exc})")
         if prev is None:
             _refuse(f"prev_task_id {prev_id!r} does not exist")
         if prev.task_type != "implement":
             _refuse(f"prev_task_id {prev_id!r} is a {prev.task_type} row, not implement/fix")
         prev_ctx = prev.context if isinstance(prev.context, dict) else {}
-        prev_result = q().get_result(prev_id)
+        # tasks.pr_number already carries the PR a completed result reported.
         prev_prs = {pr for pr in (
             normalize_pr_number(prev.pr_number),
             normalize_pr_number(prev_ctx.get("pr_number")),
-            normalize_pr_number(getattr(prev_result, "pr_number", None)),
         ) if pr is not None}
         if task.pr_number not in prev_prs:
             _refuse(f"prev_task_id {prev_id!r} is not on PR #{task.pr_number} "
                     f"(its PR: {sorted(prev_prs) or 'unknown'})")
-        repo = _repo_slug(str(ctx.get("repo") or "")).lower()
-        prev_repo = _repo_slug(str(prev_ctx.get("repo") or "")).lower()
-        if repo and prev_repo and repo != prev_repo:
+        # A repo that is declared must be verifiable: an unparseable value or a
+        # parent with no repo cannot prove the review is on the same repo. A
+        # review that names no repo (crew enqueue review) is checked on PR only.
+        raw_repo, raw_prev_repo = ctx.get("repo"), prev_ctx.get("repo")
+        repo = _repo_slug(str(raw_repo or "")).lower()
+        prev_repo = _repo_slug(str(raw_prev_repo or "")).lower()
+        if raw_repo and not repo:
+            _refuse(f"context.repo {raw_repo!r} is not an owner/name repo")
+        if raw_prev_repo and not prev_repo:
+            _refuse(f"prev_task_id {prev_id!r} has unparseable repo {raw_prev_repo!r}")
+        if repo and not prev_repo:
+            _refuse(f"prev_task_id {prev_id!r} names no repo to verify against {repo}")
+        if repo and repo != prev_repo:
             _refuse(f"prev_task_id {prev_id!r} is on repo {prev_repo}, not {repo}")
 
     @app.post("/tasks", status_code=201)
@@ -9660,7 +9679,6 @@ def create_app(
         """
         _require_project_identity(x_agent_crew_project)
         _validate_task_admission_request(task)
-        _refuse_review_without_lineage(task)
         logger.info(f"POST /tasks: task_type={task.task_type}, task_id (will assign)...")
         try:
             # #892: a lock that outlasts busy_timeout rolled the INSERT back, so
