@@ -49,7 +49,8 @@ from agent_crew.protocol import (
     validate_review_result,
 )
 from agent_crew.role_mapping import (
-    GEMINI_ATHENA_ONLY, ROLE_BOUND_PROVIDERS, RoleResolutionError, effective_role_mapping,
+    GEMINI_ATHENA_ONLY, ROLE_BOUND_PROVIDERS, TASK_TYPE_TO_ROLE, RoleResolutionError,
+    effective_role_mapping, enforce_agy_claude_role, is_agy_claude,
     gemini_athena_only_refusal, gemini_context_refusal, is_gemini_family, provider_family, provider_task_types,
     refuse_gemini_implementer_unbound, refuse_gemini_outside_athena, role_policy_refusal,
 )
@@ -645,6 +646,20 @@ PROVIDER_CAPACITY = "provider_capacity"
 #: Like provider capacity, its ``push_not_before`` binds every claimant.
 PREP_TRANSIENT = "prep_transient"
 _CLAIMANT_DEFERRALS = ("codex_capacity", PREP_TRANSIENT, "integration_review")
+
+
+def _chatgpt_review_preference(dispatchable: Sequence[str]) -> tuple[bool, str]:
+    """Return (prefer Codex, hold reason) outside the claim write lock (#1371)."""
+    if os.getenv("AGENT_CREW_REVIEWER_AVOID_CHATGPT") == "0":
+        return False, ""
+    try:
+        signal = pool_signal.read_pool_signal(pool=pool_signal.CODEX_POOL)
+        # The legacy file's ungated OPEN has no Codex admission reading.
+        if signal["rule"] == pool_signal.OPEN and signal.get("effective"):
+            return "codex" in dispatchable, ""
+        return False, signal.get("reason") or "missing Codex admission"
+    except Exception as exc:
+        return False, f"unreadable Codex admission: {exc}"
 
 
 def _unknown_risk_declaration() -> dict:
@@ -1650,6 +1665,7 @@ class TaskQueue:
         self._db_path = db_path
         # Only the serving dispatcher knows the live provider checkouts.
         self.pool_route: Optional[Callable[[TaskRequest, str], Optional[PoolRoute]]] = None
+        self.review_providers: Optional[Callable[[], Sequence[str]]] = None
         self._telemetry_adapter = telemetry_adapter or default_telemetry_adapter()
         # ADR P1/P7: the T1 engine and its input providers. ``None`` means "read
         # the environment" and "no providers wired", and no-providers is not a
@@ -3612,6 +3628,13 @@ class TaskQueue:
         :class:`AdmissionRefused` without writing a task row.
         """
         context = dict(self._enqueue_context(task) if context is None else context)
+        # #1249: also covers internal fix successors and direct receipt writes.
+        role = TASK_TYPE_TO_ROLE.get(task.task_type)
+        enforce_agy_claude_role(role, context.get("agent_override"))
+        if task.task_type == "implement":
+            enforce_agy_claude_role(role, context.get("implementer_agent"))
+        elif task.task_type == "discuss":
+            enforce_agy_claude_role(role, context.get("agent"))
         # #1253: admission_head_sha is strictly server-stamped from the live head.
         context.pop("admission_head_sha", None)
         from agent_crew.union_tests import validate as validate_constituents
@@ -4603,10 +4626,11 @@ class TaskQueue:
             current = context.get("prev_task_id") if isinstance(context, dict) else None
         return chain
 
-    # ``needs_human`` is deliberately absent: it is not a dead round but an open
-    # question for a person, and no sibling result answers it (review of PR
-    # #822 at 4afcda7, finding 2).
+    # A same-round retry cannot answer a needs_human request (#822).
     _SUPERSEDABLE_STATUSES = frozenset({"failed", "timed_out", "cancelled"})
+    _UNSUCCESSFUL_BOUND_STATUSES = _SUPERSEDABLE_STATUSES | {
+        "canceled", "needs_human", "blocked", "expired",
+    }
     # The revision a task declares it works on (pipeline review -> test). It is
     # a compatibility check, never scope: two different test runs of one commit
     # share its SHA without being the same run (review of PR #822 at 1624758).
@@ -4682,17 +4706,9 @@ class TaskQueue:
         persisted test treatment (:meth:`_test_selection_identities_on`) it
         must match too.
 
-        There is deliberately no second path. Every "same step" heuristic --
-        shared PR/branch, shared ``prev_task_id``, equal ``context.test_scope``,
-        equal ``review_findings``, equal policy fingerprint -- was shown to let
-        a different run (a smoke test off the same review) stand in for a
-        failed one: those claims are either caller-supplied on ``http.tasks``
-        or describe policy rather than the work. Without a persisted
-        executed-test identity, which the system does not record, provenance
-        is the only proof. A coordinator that re-dispatches a dead round by
-        hand therefore does not close the intent; the cascade's retry
-        constructor does. The dead task stays bound and in the audit trail;
-        only its veto on SUCCESS is lifted.
+        Within a round a sibling run, shared parent or policy fingerprint
+        cannot establish a retry. A later tested round is handled separately
+        by _superseded_by_later_round (#823).
         """
         superseded = set()
         dead = {task_id: row for task_id, row in by_id.items()
@@ -4725,12 +4741,81 @@ class TaskQueue:
         return superseded
 
     @staticmethod
-    def _terminalize_work_intent_on(conn, task_id: str, task_type: str,
-                                    result_status: str, now: float) -> None:
-        """Reconcile a bound operation's terminal state with its tasks' results.
+    def _superseded_by_later_round(by_id: dict) -> set:
+        """Find stale failures covered by a later tested round of their lineage."""
+        failed = [row for row in by_id.values()
+                  if row["status"] in TaskQueue._UNSUCCESSFUL_BOUND_STATUSES]
+        if not failed:
+            return set()
+        contexts = {key: TaskQueue._row_context(row) for key, row in by_id.items()}
+
+        def lineage_root(key):
+            # A hand review can become the recorded root of a fresh cascade.
+            # Follow it through its bound predecessor to the original root.
+            seen = set()
+            while key in contexts:
+                if key in seen:
+                    return None
+                seen.add(key)
+                ctx = contexts[key]
+                root = ctx.get("lineage_root_task_id")
+                if isinstance(root, str) and root.strip() and root != key:
+                    key = root
+                    continue
+                parent = ctx.get("prev_task_id")
+                if not isinstance(parent, str) or parent not in contexts:
+                    break
+                key = parent
+            return key
+
+        latest = {}
+        for key, row in by_id.items():
+            if row["task_type"] != "test":
+                continue
+            root = lineage_root(key)
+            if root and (root not in latest or row["created_at"] > latest[root]["created_at"]):
+                latest[root] = row
+
+        superseded = set()
+        for row in failed:
+            key = row["task_id"]
+            test = latest.get(lineage_root(key))
+            if (not test or test["status"] != "completed"
+                    or test["created_at"] <= row["created_at"]):
+                continue
+            test_id = test["task_id"]
+            # A sibling test off the same review or a retry of this test
+            # still needs #821 provenance, even if it claims a higher round.
+            previous = contexts[key].get("prev_task_id")
+            if row["task_type"] == "test" and (
+                    (previous and previous == contexts[test_id].get("prev_task_id"))
+                    or _cea_lineage_parent_from_ctx(contexts[test_id]) == key):
+                continue
+            old = contexts[key].get("fix_round", 0)
+            new = contexts[test_id].get("fix_round", 0)
+            if type(old) is int and type(new) is int and 0 <= old < new:
+                superseded.add(key)
+                continue
+            # A rebase can restart fix_round. Require a new completed stage
+            # after the old terminal test or on the path continuing the
+            # unsuccessful stage itself. Parallel siblings do not qualify.
+            ancestors = TaskQueue._bound_ancestors(by_id, test_id)[1:]
+            if row["task_type"] != "test" and key not in ancestors:
+                continue
+            if any(by_id[parent]["task_type"] in ("implement", "review")
+                   and by_id[parent]["status"] == "completed"
+                   and row["created_at"] < by_id[parent]["created_at"] < test["created_at"]
+                   for parent in ancestors):
+                superseded.add(key)
+        return superseded
+
+    @staticmethod
+    def _terminalize_work_intent_on(conn, op_id: str, now: float, *,
+                                    task_id: Optional[str] = None) -> bool:
+        """Reconcile a bound operation and report whether it transitioned to SUCCESS.
 
         The invariant is: an operation is SUCCESS exactly when every bound task
-        is completed and at least one of them is a completed test. Test is the
+        is completed or superseded and at least one is a completed test. Test is the
         pipeline's terminal role, so implement/review completion alone never
         closes the operation -- their normal successors may not be enqueued
         yet. But the test is not necessarily the *last* bound task to finish
@@ -4751,57 +4836,42 @@ class TaskQueue:
         itself is terminal; submit_result rejects later revisions to tasks
         belonging to a successful intent.
 
-        Retries are normal (#821): a fix round that hit dispatcher_timeout is
-        re-dispatched as a new task, and the dead round stays bound. A bound
-        task in failed/timed_out/cancelled is *superseded* -- it no longer
-        blocks SUCCESS -- once a completed bound task of the same task_type
-        is its system-constructed retry (:meth:`_superseded_bound_tasks`):
-        trusted retry provenance is the only proof. A shared PR/branch, a
-        shared parent, anything the request context claims and the persisted
-        policy fingerprint are not (reviews of PR #822 at e7f639a, 1624758,
-        97edc73, 00c959a), and ``needs_human`` is never
-        superseded: a human-waiting task is resolved by a human, not by a
-        sibling that happened to pass (review of PR #822 at 4afcda7). A dead
-        task with no completed successor still blocks, so an intent whose
-        only fix failed never closes on its own.
-
-        The update shares submit_result's transaction, so task completion and
-        operation state cannot diverge on crash.
+        A trusted retry can supersede a dead task within one round (#821).
+        A later successful round can also resolve an earlier unsuccessful
+        task, including a needs_human rebase (#823). Recheck only blockers
+        for unsuccessful bound work, leaving other decisions and existing
+        notice deadlines untouched. All reads and writes share the caller's
+        transaction (result, bind or watchdog sweep).
         """
-        task = conn.execute("SELECT context FROM tasks WHERE task_id=?", (task_id,)).fetchone()
-        if task is None:
-            return
-        try:
-            context = json.loads(task["context"] or "{}")
-        except (TypeError, ValueError):
-            return
-        op_id = context.get("external_operation_id") if isinstance(context, dict) else None
         if not isinstance(op_id, str) or not op_id:
-            return
+            return False
         intent = conn.execute(
             "SELECT task_ids, state, coordinator_identity, execution_slo_s "
-            "FROM work_intents WHERE external_operation_id=?",
+            "FROM work_intents WHERE external_operation_id=? AND (state='BOUND' OR "
+            "(state='BLOCKED' AND CASE WHEN json_valid(blocker) THEN "
+            "json_extract(blocker, '$.blocker_type') END='bound_tasks_unsuccessful'))",
             (op_id,),
         ).fetchone()
-        if intent is None or intent["state"] not in ("BOUND", "SUCCESS"):
-            return
+        if intent is None:
+            return False
         try:
             task_ids = json.loads(intent["task_ids"] or "[]")
         except (TypeError, ValueError):
-            return
-        if not isinstance(task_ids, list) or not task_ids or task_id not in task_ids:
-            return
+            return False
+        if (not isinstance(task_ids, list) or not task_ids
+                or (task_id is not None and task_id not in task_ids)):
+            return False
         placeholders = ",".join("?" for _ in task_ids)
         rows = conn.execute(
-            f"SELECT task_id, task_type, status, verdict, context FROM tasks "
+            f"SELECT task_id, task_type, status, verdict, context, created_at FROM tasks "
             f"WHERE task_id IN ({placeholders})",
             tuple(task_ids),
         ).fetchall()
-        # The row for ``task_id`` was already updated in this transaction, so
-        # ``rows`` reflects the result being accepted, not the prior status.
+        # During submit_result these rows already reflect the accepted result.
         by_id = {row["task_id"]: row for row in rows}
         superseded = TaskQueue._superseded_bound_tasks(
             by_id, TaskQueue._test_selection_identities_on(conn, task_ids))
+        superseded.update(TaskQueue._superseded_by_later_round(by_id))
         all_completed = (len(by_id) == len(task_ids)
                          and all(by_id[bound]["status"] == "completed" or bound in superseded
                                  for bound in task_ids))
@@ -4826,31 +4896,29 @@ class TaskQueue:
             row["verdict"] == "request_changes" and row["task_id"] not in resolved
             for row in completed_reviews)
         succeeded = all_completed and terminal_test_completed and not review_requires_fix
-        if intent["state"] == "BOUND" and succeeded:
+        if succeeded:
             reason = "all bound tasks completed; terminal test completed"
             if superseded:
-                reason = ("all bound tasks completed or superseded by a completed retry "
+                reason = ("all bound tasks completed or superseded by a retry or later round "
                           f"({', '.join(sorted(superseded))}); terminal test completed")
             conn.execute(
                 "UPDATE work_intents SET state='SUCCESS', blocker=NULL, "
                 "decision_reason=?, decision_authority=?, last_progress_at=?, "
-                "next_check_at=NULL WHERE external_operation_id=? AND state='BOUND'",
-                (reason, "agent_crew:task_result", now, op_id),
+                "next_check_at=NULL WHERE external_operation_id=? AND state=?",
+                (reason, "agent_crew:task_result", now, op_id, intent["state"]),
             )
-        elif intent["state"] == "BOUND":
+            return True
+        if intent["state"] == "BOUND":
             # #823: a bound operation must not disappear into a permanent
             # BOUND state after every active task has ended unsuccessfully.
-            # Superseded dead rounds (#821) are ignored here: a trusted retry
-            # owns their outcome. Completed-but-nonterminal pipeline stages
+            # Superseded dead rounds are ignored. Completed-but-nonterminal stages
             # (for example request_changes awaiting its fix) also stay BOUND.
             active = {row["task_id"] for row in by_id.values()
                       if row["status"] in ("pending", "in_progress")}
             unsuccessful = {
                 row["task_id"]: row["status"] for row in by_id.values()
                 if row["task_id"] not in superseded
-                and row["status"] in (
-                    "failed", "timed_out", "cancelled", "canceled",
-                    "needs_human", "blocked", "expired")
+                and row["status"] in TaskQueue._UNSUCCESSFUL_BOUND_STATUSES
             }
             if unsuccessful and not active:
                 statuses = ", ".join(
@@ -4871,6 +4939,8 @@ class TaskQueue:
                     (json.dumps(blocker), blocker["reason"],
                      "agent_crew:task_result", now, next_check_at, op_id),
                 )
+
+        return False
 
     def admit_work_intent(self, intent: dict) -> dict:
         """Deduplicate an external operation; optional first task shares enqueue's txn."""
@@ -5003,7 +5073,7 @@ class TaskQueue:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
-            task = conn.execute("SELECT context, project, status, task_type, created_at "
+            task = conn.execute("SELECT context, project, status, created_at "
                                 "FROM tasks WHERE task_id=?",
                                 (task_id,)).fetchone()
             intent = conn.execute("SELECT project, repo, issue, risk_tier, target_repo, "
@@ -5099,8 +5169,7 @@ class TaskQueue:
                     self._bind_work_intent_on(conn, op_id, child_id, now,
                                               project=task["project"])
                     ancestors.append(child_id)
-            self._terminalize_work_intent_on(
-                conn, task_id, task["task_type"], task["status"], now)
+            self._terminalize_work_intent_on(conn, op_id, now, task_id=task_id)
             conn.commit()
         except Exception:
             conn.rollback()
@@ -5151,7 +5220,7 @@ class TaskQueue:
         return self.get_work_intent(op_id)
 
     def advance_work_intents(self, now: float) -> list[tuple[str, str]]:
-        """Watch admitted operations with no task, using the existing watchdog tick."""
+        """Reconcile unsuccessful work and surface due notices on the watchdog tick."""
         notices = []
         conn = self._connect()
         try:
@@ -5161,6 +5230,11 @@ class TaskQueue:
                                 "WHERE state IN ('ADMITTED', 'EXECUTION_STALLED', 'BLOCKED')").fetchall()
             for row in rows:
                 op_id = row["external_operation_id"]
+                # A pre-existing blocker may already have sent its one notice
+                # (next_check_at=NULL). Reconcile before checking the deadline.
+                if (row["state"] == "BLOCKED"
+                        and self._terminalize_work_intent_on(conn, op_id, now)):
+                    continue
                 # Re-enter the durable notice claim after a crash between the
                 # ADMITTED -> STALLED commit and notification delivery.
                 if row["state"] == "EXECUTION_STALLED":
@@ -6092,6 +6166,64 @@ class TaskQueue:
         finally:
             conn.close()
 
+    def _bind_reviewer_on(self, conn, task_id, context, target, effective, now):
+        """Record the binding in the transaction that found the pending review."""
+        implementer = context["implementer_agent"]
+        replaced = effective if effective != target else None
+        context["agent_override"] = target
+        context["independent_review_binding"] = {
+            "provider": target, "implementer_agent": implementer, "replaced": replaced, "at": now,
+        }
+        conn.execute("UPDATE tasks SET context=? WHERE task_id=?", (json.dumps(context), task_id))
+        self._append_exec_event_on(
+            conn, task_id, "independent_review_bound", now,
+            provider=target, implementer_agent=implementer, replaced=replaced)
+
+    def _resolve_chatgpt_review_on(self, conn, task_id, context, preference, now):
+        """Resolve a pending ChatGPT review, including a previous #1371 pick.
+
+        Return the selected provider, or None to use the normal #986 path.
+        Keep reviewer_agent as lineage intent. Only agent_override routes work.
+        """
+        implementer = context.get("implementer_agent")
+        if provider_family(implementer) not in ("claude", "gemini"):
+            return None
+        override = context.get("agent_override")
+        binding = context.get("independent_review_binding") or {}
+        preferred = (override == "codex" and binding.get("provider") == "codex"
+                     and binding.get("replaced") == "chatgpt")
+        if override and override != "chatgpt" and not preferred:
+            return None
+
+        use_codex, hold = preference
+        if use_codex:
+            if preferred:
+                return "codex"
+            context.pop("reviewer_fallback", None)
+            context.pop("reviewer_fallback_reason", None)
+            self._bind_reviewer_on(conn, task_id, context, "codex", "chatgpt", now)
+            return "codex"
+
+        # Release only our own preference, never an explicit Codex pick.
+        if preferred:
+            context.pop("independent_review_binding")
+            if context.get("reviewer_agent") == "chatgpt":
+                context["agent_override"] = "chatgpt"
+            else:
+                context.pop("agent_override")
+        if hold and (context.get("reviewer_fallback") != "codex_hold"
+                     or context.get("reviewer_fallback_reason") != hold):
+            context["reviewer_fallback"] = "codex_hold"
+            context["reviewer_fallback_reason"] = hold
+            logger.warning("review %s: reviewer_fallback=codex_hold (%s)", task_id, hold)
+        elif not hold and context.get("reviewer_fallback") == "codex_hold":
+            context.pop("reviewer_fallback")
+            context.pop("reviewer_fallback_reason", None)
+        elif not preferred:
+            return "chatgpt"
+        conn.execute("UPDATE tasks SET context=? WHERE task_id=?", (json.dumps(context), task_id))
+        return "chatgpt"
+
     def bind_independent_reviews(
         self, reviewer_holder: Optional[str], dispatchable: Sequence[str], *,
         owner: str = INDEPENDENT_REVIEW_OWNER,
@@ -6103,6 +6235,8 @@ class TaskQueue:
         role-map ``reviewer_holder``). ``dispatchable`` lists the providers the
         caller can actually dispatch a review to right now, in preference order.
 
+        - On ChatGPT crews prefer an admitted, available Codex for Claude or
+          Gemini work (#1371). Revisit that preference until the row is claimed.
         - An existing override that is already independent AND dispatchable is
           kept and marked ``independent_review_binding`` (the PR #987 path).
         - Otherwise the first independent dispatchable provider is bound.
@@ -6113,6 +6247,8 @@ class TaskQueue:
         Returns ``{"bound": [...], "blocked": [...]}`` for this sweep only.
         """
         out: dict[str, list[str]] = {"bound": [], "blocked": []}
+        preference = (_chatgpt_review_preference(dispatchable)
+                      if reviewer_holder == "chatgpt" else None)
         now = time.time()
         conn = self._connect()
         try:
@@ -6128,6 +6264,13 @@ class TaskQueue:
                 implementer = context.get("implementer_agent")
                 if not isinstance(implementer, str) or not implementer.strip():
                     continue
+                if preference is not None:
+                    before = context.get("agent_override")
+                    selected = self._resolve_chatgpt_review_on(conn, task_id, context, preference, now)
+                    if selected:
+                        if selected == "codex" and before != selected:
+                            out["bound"].append(task_id)
+                        continue
                 family = provider_family(implementer)
                 override = context.get("agent_override")
                 effective = override or reviewer_holder
@@ -6150,19 +6293,7 @@ class TaskQueue:
                     binding = context.get("independent_review_binding") or {}
                     if override == target and binding.get("provider") == target:
                         continue
-                    context["agent_override"] = target
-                    context["independent_review_binding"] = {
-                        "provider": target, "implementer_agent": implementer,
-                        "replaced": effective if effective != target else None,
-                        "at": now,
-                    }
-                    # Same BEGIN IMMEDIATE that selected it as pending.
-                    conn.execute("UPDATE tasks SET context=? WHERE task_id=?",
-                                 (json.dumps(context), task_id))
-                    self._append_exec_event_on(
-                        conn, task_id, "independent_review_bound", now,
-                        provider=target, implementer_agent=implementer,
-                        replaced=effective if effective != target else None)
+                    self._bind_reviewer_on(conn, task_id, context, target, effective, now)
                     out["bound"].append(task_id)
                     continue
                 block = {
@@ -6787,12 +6918,20 @@ class TaskQueue:
                           " IN ('codex_capacity', 'integration_review', '" + PREP_TRANSIENT + "')"
                           " AND COALESCE(json_extract(context,"
                           " '$.push_not_before'), 0) > " + repr(_now) + ")")
+        # #1249: restrict both override and default claims by the stored
+        # type, even for role-less pulls and rows predating the restriction.
+        if is_agy_claude(agent):
+            _defer_sql += " AND task_type IN ('review', 'test')"
         # #311/#314 STOP 전파: 런타임 STOP 활성이면 어떤 task도 claim/start하지 않는다.
         # 이 한 지점이 tmux push(_try_push_next)와 MCP GET /tasks/next를 모두 덮어
         # 큐 드레인·successor/retry stage 시작을 막는다. in-flight는 자기 원자단위까지만.
         # 사전확인은 빠른 fail용(권위 아님) — 최종 판단은 아래 in-txn 재확인.
         if self._stop_active_precheck():
             return None
+        # A review can arrive or Codex can reopen after the dispatcher's
+        # binding sweep. Recheck the actual ChatGPT candidate before claiming.
+        preference = (_chatgpt_review_preference(self.review_providers())
+                      if agent == "chatgpt" and self.review_providers else None)
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -6934,6 +7073,11 @@ class TaskQueue:
                 return None
 
             context = json.loads(row["context"])
+            if (preference is not None and row["task_type"] == "review"
+                    and self._resolve_chatgpt_review_on(
+                        conn, row["task_id"], context, preference, _now) == "codex"):
+                conn.commit()
+                return None
             agent_override = context.get("agent_override") if isinstance(context, dict) else None
             if self._park_gemini_if_held(conn, row["task_id"], row["task_type"],
                                          agent_override, agent, context=context):
@@ -7327,7 +7471,7 @@ class TaskQueue:
             if task_type == "review" and result.status == "completed":
                 reviewed_for_refresh = self._record_review_quality_on(
                     conn, task_id, task_context, result.verdict, now)
-            self._terminalize_work_intent_on(conn, task_id, task_type, result.status, now)
+            self._terminalize_work_intent_on(conn, op_id, now, task_id=task_id)
             self._store_task_telemetry(conn, task_id, telemetry, now)
             # #204: completed_at >= started_at is expected to always hold —
             # started_at is set once at first dispatch and never rewritten
@@ -9931,9 +10075,25 @@ class TaskQueue:
                 "('claimed','dispatched','pushed','started','heartbeat','requeued','completed','failed','timed_out')",
                 (task_id,)).fetchone():
             return None
-        receipts = conn.execute(
+        if not row["receipt_id"]:
+            return None
+        history = conn.execute(
             "SELECT * FROM authorization_receipts WHERE task_id=? ORDER BY row_id", (task_id,)).fetchall()
-        if not receipts or not row["receipt_id"]:
+        receipts = [r for r in history if r["receipt_id"] == row["receipt_id"]]
+        # #1365: the lineage gate issues a receipt before it refuses, so each
+        # refused enqueue under this task_id leaves one ISSUED receipt that never
+        # moved. Only that exact shape is ignored; any other foreign receipt
+        # (queued, nonced, dispatched) means a used attempt and vetoes release.
+        stale = [r for r in history if r["receipt_id"] != row["receipt_id"]]
+        stale_ids = {r["receipt_id"] for r in stale}
+        if len(stale_ids) != len(stale) or any(
+                r["state"] != "ISSUED" or r["seq"] != 0 or r["attempt"] != 1
+                or json.loads(r["dispatch_nonces"]) != [] for r in stale):
+            return None
+        if any(conn.execute("SELECT 1 FROM dispatch_nonces WHERE receipt_id=?",
+                            (rid,)).fetchone() for rid in stale_ids):
+            return None
+        if not receipts:
             return None
         allowed = {"ISSUED", "QUEUED"} | ({"REVOKED"} if backfill else set())
         if (receipts[0]["state"] != "ISSUED" or receipts[0]["seq"] != 0
@@ -9950,7 +10110,8 @@ class TaskQueue:
             return None
         if backfill and not conn.execute(
                 "SELECT 1 FROM task_exec_events WHERE task_id=? AND event='cancelled' "
-                "AND json_extract(fields, '$.prior_status') IN ('pending','queued')", (task_id,)).fetchone():
+                "AND json_extract(fields, '$.prior_status') IN ('pending','queued',?)",
+                (task_id, pool_signal.WAITING_POOL_STATUS)).fetchone():
             return None
         return event["task_id"], {
             "admission_event_id": event["event_id"], "admission": admission,
@@ -10026,11 +10187,10 @@ class TaskQueue:
                     or (row["last_heartbeat_at"] or 0) >= stale_before):
                 conn.execute("ROLLBACK")
                 return False, status, pane
-            # The named one-time repair uses this same writer and lock. It
-            # preserves the cancelled task, revocation, nonce spend and end.
+            # The release repair uses this same writer and lock. It preserves
+            # the cancelled task, revocation, nonce spend and end, and admits
+            # only rows whose full pre-dispatch evidence passes (#1365).
             if release_backfill:
-                if task_id != "fix-design-1126-xr1-final-cl":
-                    raise ValueError("release backfill is restricted to the approved task")
                 evidence = self._extra_round_release_evidence_on(conn, task_id, backfill=True)
                 if evidence is None:
                     conn.rollback()
@@ -10478,6 +10638,8 @@ class TaskQueue:
         """Atomic pending→in_progress for the oldest pending discuss task whose
         context.agent matches `agent`. Context is stored as JSON, so filtering
         happens in Python under BEGIN IMMEDIATE to keep the read+update atomic."""
+        if is_agy_claude(agent):
+            return None
         # #311/#314 STOP 전파: STOP 활성이면 discuss task도 시작하지 않는다.
         if self._stop_active_precheck():
             return None

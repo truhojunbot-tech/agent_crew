@@ -764,6 +764,7 @@ def _full_suite_slot(load_gate: Optional[HostLoadGate], record: Optional[dict]):
                                            "will_resume": not resumed and not attempt})
                 if attempt or resumed:
                     raise
+                ticket["resume"] = exc.resume
                 if record is not None:
                     record["host_suite_resume_count"] = 1
         if record is not None:
