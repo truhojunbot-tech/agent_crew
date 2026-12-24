@@ -1255,6 +1255,16 @@ def admit_superseding_root(conn, *, project, description, task_context, task_id,
     return {"cap_inherited_from": history}
 
 
+def _plain_admission(root, fields):
+    """Whether a stored admission event is a plain 405-v1.1 grant (#1383)."""
+    return (fields.get("root_task_id") == root
+            and fields.get("grant_kind") == "technical_extra_round"
+            and not any(key in fields for key in (
+                "design_reconciliation", "design_decision_id", "design_policy_hash",
+                "replacement_kind", "replaces_task_id", "replaces_admission_event_id",
+                "corrective_design_task_id")))
+
+
 def _reconcile_design_history(conn, members, events):
     """Check raw grants before release filtering or inheriting a cap (#1339).
 
@@ -1318,6 +1328,11 @@ def _reconcile_design_history(conn, members, events):
         grant = ctx.get("technical_extra_round")
         # A stored marker can flag missing proof, never supply authority.
         marked = isinstance(grant, dict) and "design_reconciliation" in grant
+        # #1383: the admission event records what was admitted. A sole plain
+        # grant counts as plain even under a design capability or receipt.
+        if not marked and len(records) == 1 and _plain_admission(*records[0]):
+            designs.discard(node)
+            continue
         if (node in designs or marked or ctx.get("capability_id") == "lineage_design_round"
                 or any("design_reconciliation" in f for _, f in records)):
             if len(records) != 1 or node not in designs:
@@ -2855,9 +2870,15 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                                   allowed_failed_child=allowed_evidence_child):
         return deny("invalid_failure_rca:evidence_ref_unresolved")
 
+    # #1383: the capability and the grant must name the same kind of round,
+    # or the receipt says design while the ledger records a plain grant.
+    design_capability = context.get("capability_id") == "lineage_design_round"
+    if ((design_capability and reconciliation is None and not has_grant_replaces)
+            or (reconciliation is not None and not design_capability)):
+        return deny("invalid_technical_extra_round:design_capability_mismatch")
     decision_id = None
     if reconciliation is not None or has_grant_replaces:
-        if context.get("capability_id") != "lineage_design_round":
+        if not design_capability:
             return deny("design_authority:invalid_capability")
         parts = (repo, str(issue), root, review_id, finding, task_id, str(reconciliation))
         # A distinct, longer tuple cannot collide with a design-only binding.
