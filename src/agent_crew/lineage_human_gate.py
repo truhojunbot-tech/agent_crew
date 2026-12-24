@@ -1691,11 +1691,10 @@ def _checked_review_sha(ctx, *, expected_pr=None):
     return low
 
 
-def _checked_test_sha(ctx):
-    """Return ``(sha_or_none, has_conflict)`` for a test row's pinned head."""
+def _checked_shas(values):
+    """Return (sha_or_none, has_conflict) for optional, consistent SHA bindings."""
     found = set()
-    for key in ("reviewed_sha", "expected_head_sha", "head_sha"):
-        val = ctx.get(key)
+    for val in values:
         if val in (None, ""):
             continue
         if not isinstance(val, str) or val != val.strip():
@@ -1707,6 +1706,10 @@ def _checked_test_sha(ctx):
     if len(found) > 1:
         return None, True
     return (next(iter(found)) if found else None), False
+
+
+def _checked_test_sha(ctx):
+    return _checked_shas(ctx.get(k) for k in ("reviewed_sha", "expected_head_sha", "head_sha"))
 
 
 def _terminal_result_at(row, *, require_posted=False):
@@ -1797,8 +1800,62 @@ def _has_directed_cycle(nodes, adj):
     return False
 
 
+def _unreviewed_fix(members, pr_by_id, latest_pr, ancestors, external):
+    """Latest uncontested implementation on the terminal PR and its optional SHA.
+
+    Order all attempts, including failures and cancellations, before checking
+    completion. A missing timestamp or tie cannot prove which attempt was last.
+    """
+    attempts = []
+    for row, ctx in members:
+        if row["task_type"] != "implement" or pr_by_id[row["task_id"]] != latest_pr:
+            continue
+        at = _terminal_result_at(row, require_posted=row["status"] == "completed")
+        if at is None or row["status"] in _ACTIVE_TASK_STATUSES:
+            return None
+        attempts.append((at, row, ctx))
+    if not attempts:
+        return None
+    at, row, ctx = max(attempts, key=lambda item: item[0])
+    if row["status"] != "completed":
+        return None
+    fix_id = row["task_id"]
+    if any(_contradicts_fix(other, at) for other in external):
+        return None
+    for other, _ in members:
+        tid = other["task_id"]
+        if tid == fix_id:
+            continue
+        # A descendant review cannot be resolved by its own parent, even
+        # when a late result post reverses the timestamps.
+        if _contradicts_fix(other, at, descendant=fix_id in ancestors[tid]):
+            return None
+        if (other["task_type"] == "implement" and other["status"] != "cancelled"
+                and pr_by_id[tid] in (None, latest_pr) and tid not in ancestors[fix_id]):
+            return None
+    commits = [ctx.get(key) for key in _COMMIT_KEYS]
+    artifact = ctx.get("result_artifact")
+    if isinstance(artifact, dict):
+        commits.append(artifact.get("commit"))
+    sha, conflict = _checked_shas(commits)
+    if conflict:
+        return None
+    return sha, at
+
+
+def _contradicts_fix(row, fix_at, *, descendant=False):
+    """Other attempts, non-cancelled reviews and failures must strictly precede the fix."""
+    kind = row["task_type"]
+    adverse = row["verdict"] in _FAILED_VERDICTS or row["status"] == "failed"
+    if not (kind == "implement" or (kind == "review" and row["status"] != "cancelled")
+            or (kind in ("review", "test") and adverse)):
+        return False
+    at = _terminal_result_at(row)
+    return descendant or row["status"] in _ACTIVE_TASK_STATUSES or at is None or at >= fix_at
+
+
 def _build_landed_index(by_id, parsed, intents=()):
-    """Index resolved lineage roots, pinned approve candidates, and superseding edges (#1092).
+    """Index resolved lineage roots, landing candidates, and superseding edges (#1092).
 
     A single lineage root qualifies as a landed candidate only when:
     - its full connected component is complete and acyclic (no unresolved,
@@ -1809,13 +1866,9 @@ def _build_landed_index(by_id, parsed, intents=()):
     - the PR precedence DAG derived from resolved lineage ancestry is acyclic
       and has a single authoritative terminal PR (not whichever PR happened to
       receive the most recently enqueued task);
-    - that authoritative PR has a completed ``approve`` review carrying an
-      explicit matching PR number, canonical 40-hex ``reviewed_sha``, and real
-      ``result_posted_at`` timestamp;
-    - ordered by actual recorded result chronology (never ``created_at`` or
-      lexical ``task_id``), no adverse/unresolved review, unapproved implement
-      branch, or mismatched post-approval test failure contradicts that
-      approval (including external rows on the same ``(repo, PR)``).
+    - that PR has a pinned approval or a completed implementation followed
+      only by cancelled reviews or no review. Actual result chronology and
+      external rows on the same (repo, PR) must support that evidence.
     """
     roots_by_id = {}
     members_by_root = {}
@@ -2031,6 +2084,28 @@ def _build_landed_index(by_id, parsed, intents=()):
             continue
         latest_pr = next(iter(sink_prs))
 
+        # Also check external rows outside this root sharing (lineage_repo, latest_pr).
+        external = []
+        disqualified = False
+        for ext_id in rows_by_pr.get(latest_pr, ()):
+            if ext_id in member_ids:
+                continue
+            ext_row, _, ext_repo, ext_repo_err, _, ext_pr_err = row_meta[ext_id]
+            if ext_repo is not None and ext_repo != lineage_repo:
+                continue
+            if roots_by_id.get(ext_id) is None or ext_repo_err or ext_pr_err:
+                disqualified = True
+                break
+            external.append(ext_row)
+        if disqualified:
+            continue
+
+        fix = _unreviewed_fix(members, pr_by_id, latest_pr, ancestors, external)
+        if fix is not None:
+            expected_sha, fix_at = fix
+            candidates[root] = (lineage_repo, latest_pr, expected_sha, fix_at, False)
+            continue
+
         # Collect pinned approve reviews explicitly bound to latest_pr.
         approves = []
         for r, c in members:
@@ -2111,16 +2186,7 @@ def _build_landed_index(by_id, parsed, intents=()):
         if disqualified:
             continue
 
-        # Also check external rows outside this root sharing (lineage_repo, latest_pr).
-        for ext_id in rows_by_pr.get(latest_pr, ()):
-            if ext_id in member_ids:
-                continue
-            ext_row, ext_ctx, ext_repo, ext_repo_err, _, ext_pr_err = row_meta[ext_id]
-            if ext_repo is not None and ext_repo != lineage_repo:
-                continue
-            if roots_by_id.get(ext_id) is None or ext_repo_err or ext_pr_err:
-                disqualified = True
-                break
+        for ext_row in external:
             ext_type = ext_row["task_type"]
             ext_status = ext_row["status"]
             if ext_type in ("implement", "review") and ext_status in _ACTIVE_TASK_STATUSES:
@@ -2140,7 +2206,7 @@ def _build_landed_index(by_id, parsed, intents=()):
         if disqualified:
             continue
 
-        candidates[root] = (lineage_repo, latest_pr, approved_sha, approve_at, distinct_prs)
+        candidates[root] = (lineage_repo, latest_pr, approved_sha, approve_at, True)
 
     return roots_by_id, candidates, superseded_by, tainted_roots, root_prs
 
@@ -2171,10 +2237,10 @@ def _lineage_prs(root, *, superseded_by, root_prs):
 def _landing_checks(root, row, *, candidates, superseded_by, tainted_roots, target_repo):
     """Leaf checks required for ``row``'s lineage to count as landed, else ``None``.
 
-    Each returned item is ``(repo, pr_number, approved_sha, approve_at, row_at, task_type)``.
+    Each returned item is ``(repo, pr_number, expected_sha, evidence_at, row_at, task_type)``.
     Returns ``None`` whenever the lineage cannot qualify (unresolved or tainted
     root/successor, cyclic supersession, missing result timestamp, no strictly
-    later pinned approve on the authoritative PR, or cross-repo mismatch).
+    later approval or completed fix on the authoritative PR, or cross-repo mismatch).
     """
     if root is None or root in tainted_roots:
         return None
@@ -2210,32 +2276,32 @@ def _landing_checks(root, row, *, candidates, superseded_by, tainted_roots, targ
         cand = candidates.get(leaf)
         if cand is None:
             return None
-        leaf_repo, leaf_pr, approved_sha, approve_at, _ = cand
+        leaf_repo, leaf_pr, expected_sha, evidence_at, approved = cand
         if target_repo and leaf_repo != target_repo:
             return None
-        if row["task_type"] != "test":
-            if approve_at <= row_at:
+        if not approved or row["task_type"] != "test":
+            if evidence_at <= row_at:
                 return None
-        elif row_at >= approve_at and root != leaf:
+        elif row_at >= evidence_at and root != leaf:
             return None
-        required.append((leaf_repo, leaf_pr, approved_sha, approve_at, row_at, row["task_type"]))
+        required.append((leaf_repo, leaf_pr, expected_sha, evidence_at, row_at, row["task_type"]))
     return required
 
 
 def _is_landed_with_metadata(checks, pr_states):
-    """True iff every required leaf PR is merged at the pinned head strictly after approval."""
+    """Require a later merge for every leaf, matching its head whenever recorded."""
     if not checks or not pr_states:
         return False
-    for leaf_repo, leaf_pr, approved_sha, approve_at, row_at, row_type in checks:
+    for leaf_repo, leaf_pr, expected_sha, evidence_at, row_at, row_type in checks:
         meta = _normalize_pr_metadata(pr_states.get((leaf_repo, leaf_pr)))
         if meta["state"] != "merged":
             return False
-        if meta["head_sha"] != approved_sha:
+        if expected_sha is not None and meta["head_sha"] != expected_sha:
             return False
         merged_at = meta["merged_at"]
-        if merged_at is None or merged_at <= approve_at:
+        if merged_at is None or merged_at <= evidence_at:
             return False
-        if row_type == "test" and row_at >= approve_at:
+        if row_type == "test" and row_at >= evidence_at:
             if merged_at < row_at:
                 return False
         elif merged_at <= row_at:
@@ -2255,7 +2321,9 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
     if pr_states is None:
         pr_states = {}
     if not parsed or not any(
-        row["task_type"] == "review" and row["status"] == "completed" and row["verdict"] == "approve"
+        row["status"] == "completed" and (
+            row["task_type"] == "implement"
+            or (row["task_type"] == "review" and row["verdict"] == "approve"))
         for row, *_ in parsed
     ):
         return pr_states
@@ -2372,11 +2440,9 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
     unknown is never erased by another member's known keys. A subset or any
     overlap is the same lineage.
 
-    #1092: a same-target row whose lineage later landed (a strictly later
-    pinned ``approve`` review on its authoritative PR AND that PR is
-    ``"merged"`` at the exact approved ``head_sha`` after the failure in
-    ``pr_states``) does not count as a failed correction for an unbound new
-    root. ``pr_states`` is pre-fetched outside the write lock via
+    #1092: a same-target failure resolved by a later pinned approval or
+    uncontested fix and verified merge does not block an unbound new root.
+    ``pr_states`` is pre-fetched outside the write lock via
     :func:`read_landed_pr_states`; unknown, unmerged, mismatched, or
     ambiguous state fails closed (stays counted as failed).
     """
@@ -2427,10 +2493,6 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
     seeds = {node for node in _lineage_links(context)[0] if node != task_id}
     resolved, error = _resolved_chain(parsed, seeds | set(inherited_roots))
     resolved_ids = {row['task_id'] for row, _ in resolved}
-    has_approve = any(
-        r['task_type'] == 'review' and r['status'] == 'completed' and r['verdict'] == 'approve'
-        for r, *_ in parsed
-    )
     landed_index = None
     resolved_roots = None
     failed = []
@@ -2447,7 +2509,7 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
                 or _legacy_lineage_end_refusal(conn, row, ctx)
                 or (row['task_type'] in ('review', 'test')
                     and (row['verdict'] == 'request_changes' or row['status'] == 'failed'))):
-            if has_approve and pr_states and not error and not same_pr and not in_bound:
+            if pr_states and not error and not same_pr and not in_bound:
                 if landed_index is None:
                     landed_index = _build_landed_index(by_id, parsed, intents=intents)
                     resolved_roots = {landed_index[0].get(node) for node in resolved_ids} - {None}

@@ -4,7 +4,8 @@ Covers:
 - 3a. live shape (3 request_changes -> pinned approve -> PR merged at exact head -> new root admitted)
 - 3b. approved but PR open / closed -> still refused UNKNOWN_LINEAGE:work_intent_unresolved
 - 3c. merged state unknown / lookup exception / incomplete metadata -> fail closed, still refused
-- 3d. request_changes with no approve (even if PR merged) -> still refused
+- 3d. unresolved request_changes (even if PR merged) -> still refused
+- A merged fix with a cancelled or absent re-review can resolve earlier failures
 - 3e. requests bound to landed L1 (prev_task_id, lineage_root_task_id, same PR, work_intent)
       still keep L1's durable AND legacy cap receipts; owner_gate / canary HOLD still refuse
 - Finding 1 (pinned artifact & result/merge chronology):
@@ -223,21 +224,150 @@ def test_3c_unknown_or_failing_pr_metadata_lookup_fails_closed(q, monkeypatch, o
 
 
 def test_3d_request_changes_without_approve_still_refused(q, monkeypatch):
-    """Lineage with request_changes and no approve is never landed even if PR merged."""
-    _live_lineage(q, approve=False, rounds=2)
+    """A request for changes after the last completed fix still blocks a merged PR."""
+    _, last = _live_lineage(q, approve=False, rounds=2)
+    q.enqueue(_athena_task('last-review', 'review', prev_task_id=last, reviewed_sha=HEAD_A))
+    _complete(q, 'last-review', verdict='request_changes')
     calls = _mock_pr_metadata(monkeypatch, {(ATHENA_REPO, PR_LANDED): _merged(HEAD_A)})
     denied(q, _new_root(), 'UNKNOWN_LINEAGE:work_intent_unresolved')
-    assert calls == []  # No approve candidate -> no GitHub call needed.
+    assert calls == []
 
 
-def test_3e_bound_requests_to_landed_lineage_keep_durable_cap_history(q, monkeypatch):
+def _cancelled_rereview(q):
+    _, fix = _live_lineage(q, approve=False, rounds=1)
+    q.enqueue(_athena_task('rereview', 'review', prev_task_id=fix))
+    assert q.cancel('rereview')
+    return fix
+
+
+@pytest.mark.parametrize('commit', [None, HEAD_A.upper()])
+def test_cancelled_rereview_merged_after_fix_admits_fresh_root(q, monkeypatch, commit):
+    fix = _cancelled_rereview(q)
+    if commit is not None:
+        q.merge_task_context(fix, {'result_commit': commit})
+    calls = _mock_pr_metadata(monkeypatch, {(ATHENA_REPO, PR_LANDED): _merged()})
+    assert q.enqueue(_new_root()) == 'impl-new-root'
+    assert calls == [(ATHENA_REPO, PR_LANDED)]
+
+
+def test_cancelled_rereview_resolves_unbound_correction_for_new_intent(q, monkeypatch):
+    """Legacy reviews on alpha #4810 have a PR in context only and no admitted intent."""
+    repo = 'truhojun/alpha_engine'
+    target = dict(repo=repo, issue=4810, pr_number=6121)
+    _, fix = _live_lineage(q, approve=False, rounds=1, **target)
+    q.enqueue(_athena_task('rereview', 'review', prev_task_id=fix, **target))
+    assert q.cancel('rereview')
+    q.merge_task_context(fix, {'result_commit': HEAD_A})
+    with q._connect() as conn:
+        conn.execute("UPDATE tasks SET pr_number=NULL WHERE task_type='review'")
+        record = dict(external_operation_id='fresh', project='agent_crew', repo=repo, issue=4810,
+                      coordinator_identity='coordinator', coordinator_session='session',
+                      priority=1, risk_tier=1, execution_slo_s=300)
+        q._insert_work_intent_on(conn, record, None, 1)
+    request = _new_root(repo=repo, issue=4810, external_operation_id='fresh',
+                        changed_paths=['src/new.py'])
+    _mock_pr_metadata(monkeypatch, {(repo, 6121): _merged(HEAD_B)})
+    denied(q, request, 'UNKNOWN_LINEAGE:correction_intent_unresolved')
+    _mock_pr_metadata(monkeypatch, {(repo, 6121): _merged(HEAD_A)})
+    assert q.enqueue(request) == 'impl-new-root'
+
+
+def test_merged_fix_without_rereview_admits_fresh_root(q, monkeypatch):
+    _live_lineage(q, approve=False, rounds=2)
+    calls = _mock_pr_metadata(monkeypatch, {(ATHENA_REPO, PR_LANDED): _merged()})
+    assert q.enqueue(_new_root()) == 'impl-new-root'
+    assert calls == [(ATHENA_REPO, PR_LANDED)]
+
+
+@pytest.mark.parametrize('meta', [_closed(), _open(), _unknown(), TimeoutError('gh timeout')])
+def test_cancelled_rereview_requires_known_merge(q, monkeypatch, meta):
+    _cancelled_rereview(q)
+    calls = _mock_pr_metadata(monkeypatch, {(ATHENA_REPO, PR_LANDED): meta})
+    denied(q, _new_root(), 'UNKNOWN_LINEAGE:work_intent_unresolved')
+    assert calls == [(ATHENA_REPO, PR_LANDED)]
+
+
+@pytest.mark.parametrize('metadata', [
+    {'result_commit': HEAD_B}, {'result_commit': HEAD_A[:8]}, {'result_commit': 123},
+    {'result_commit': HEAD_A, 'commit_sha': HEAD_B}, {'result_artifact': {'commit': HEAD_B}},
+])
+def test_cancelled_rereview_requires_matching_recorded_fix_sha(q, monkeypatch, metadata):
+    fix = _cancelled_rereview(q)
+    q.merge_task_context(fix, metadata)
+    _mock_pr_metadata(monkeypatch, {(ATHENA_REPO, PR_LANDED): _merged()})
+    denied(q, _new_root(), 'UNKNOWN_LINEAGE:work_intent_unresolved')
+
+
+def test_cancelled_rereview_requires_strictly_later_merge(q, monkeypatch):
+    fix = _cancelled_rereview(q)
+    with q._connect() as conn:
+        at = conn.execute('SELECT result_posted_at FROM tasks WHERE task_id=?', (fix,)).fetchone()[0]
+    _mock_pr_metadata(monkeypatch, {(ATHENA_REPO, PR_LANDED): _merged(merged_at=at)})
+    denied(q, _new_root(), 'UNKNOWN_LINEAGE:work_intent_unresolved')
+
+
+@pytest.mark.parametrize('timestamp', ['missing', 'tied'])
+def test_cancelled_rereview_requires_unambiguous_fix_time(q, monkeypatch, timestamp):
+    fix = _cancelled_rereview(q)
+    with q._connect() as conn:
+        at = conn.execute("SELECT result_posted_at FROM tasks WHERE task_id='l1-root'").fetchone()[0]
+        conn.execute("UPDATE tasks SET result_posted_at=? WHERE task_id=?",
+                     (None if timestamp == 'missing' else at, fix))
+    calls = _mock_pr_metadata(monkeypatch, {(ATHENA_REPO, PR_LANDED): _merged()})
+    denied(q, _new_root(), 'UNKNOWN_LINEAGE:work_intent_unresolved')
+    assert calls == []
+
+
+def test_cancellation_does_not_erase_recorded_adverse_verdict(q, monkeypatch):
+    _cancelled_rereview(q)
+    with q._connect() as conn:
+        conn.execute("UPDATE tasks SET verdict='request_changes' WHERE task_id='rereview'")
+    calls = _mock_pr_metadata(monkeypatch, {(ATHENA_REPO, PR_LANDED): _merged()})
+    denied(q, _new_root(), 'UNKNOWN_LINEAGE:work_intent_unresolved')
+    assert calls == []
+
+
+@pytest.mark.parametrize('kind', ['review', 'test'])
+def test_external_adverse_result_on_same_pr_blocks_unreviewed_fix(q, monkeypatch, kind):
+    _cancelled_rereview(q)
+    q.enqueue(_athena_task('external', kind, issue=999, reviewed_sha=HEAD_A))
+    if kind == 'review':
+        _complete(q, 'external', verdict='request_changes')
+    else:
+        _complete(q, 'external', status='failed')
+    calls = _mock_pr_metadata(monkeypatch, {(ATHENA_REPO, PR_LANDED): _merged()})
+    denied(q, _new_root(), 'UNKNOWN_LINEAGE:work_intent_unresolved')
+    assert calls == []
+
+
+@pytest.mark.parametrize('kind,status', [('test', 'failed'), ('implement', 'failed'),
+                                         ('implement', 'cancelled'), ('review', 'pending')])
+def test_cancelled_rereview_cannot_hide_later_work(q, monkeypatch, kind, status):
+    fix = _cancelled_rereview(q)
+    q.enqueue(_athena_task('later', kind, prev_task_id=fix, reviewed_sha=HEAD_A))
+    if status == 'cancelled':
+        assert q.cancel('later')
+    elif status != 'pending':
+        _complete(q, 'later', status=status)
+    calls = _mock_pr_metadata(monkeypatch, {(ATHENA_REPO, PR_LANDED): _merged()})
+    denied(q, _new_root(), 'UNKNOWN_LINEAGE:work_intent_unresolved')
+    assert calls == []
+
+
+@pytest.mark.parametrize('cancelled', [False, True])
+def test_3e_bound_requests_to_landed_lineage_keep_durable_cap_history(q, monkeypatch, cancelled):
     """Requests bound via prev/root/same-PR/work_intent still hit L1's durable cap receipts."""
     q.enqueue(task('root'))
     review(q, 'root', 'review', verdict='request_changes')
     refuse(q, 'review')
-    # Extra round admitted on L1, then pinned approve and merged.
+    # Extra round admitted on L1, then merged.
     assert q.enqueue(extra('extra1', parent='review', finding='c7207904048')) == 'extra1'
-    review(q, 'extra1', 'rev2', verdict='approve', reviewed_sha=HEAD_A)
+    if cancelled:
+        finish(q, 'extra1')
+        q.enqueue(task('rev2', 'review', prev_task_id='extra1'))
+        assert q.cancel('rev2')
+    else:
+        review(q, 'extra1', 'rev2', verdict='approve', reviewed_sha=HEAD_A)
     intent(q, 'l1-intent', ['root'])
     calls = _mock_pr_metadata(monkeypatch, {(REPO, 1090): _merged(HEAD_A)})
 
@@ -480,7 +610,7 @@ def test_failed_test_row_after_approve_requires_matching_approved_merged_artifac
 
 
 def test_failed_test_row_without_approve_is_not_landed_even_when_merged(q, monkeypatch):
-    """Merged PR without an approve review never counts as landed."""
+    """A test failure after the implementation requires a fix or pinned approval."""
     q.enqueue(_athena_task('t-root'))
     _complete(q, 't-root')
     q.enqueue(_athena_task('t-fail', 'test', prev_task_id='t-root', reviewed_sha=HEAD_A))
@@ -836,10 +966,17 @@ def test_cross_repo_same_issue_number_stays_isolated(q, monkeypatch):
 # ── Lock safety: no network / gh call inside BEGIN IMMEDIATE ──────────────────
 
 
-@pytest.mark.parametrize('broken', [None, {}, {'repo': ATHENA_REPO, 'issue': 888, 'prev_task_id': 'missing'}])
-def test_pr_metadata_lookup_runs_outside_write_lock_even_on_locked_reread(q, trace, monkeypatch, broken):
+@pytest.mark.parametrize('broken,cancelled', [
+    (None, True), (None, False), ({}, False),
+    ({'repo': ATHENA_REPO, 'issue': 888, 'prev_task_id': 'missing'}, False),
+])
+def test_pr_metadata_lookup_runs_outside_write_lock_even_on_locked_reread(
+        q, trace, monkeypatch, broken, cancelled):
     """github.pr_landing_metadata is never called while a SQLite write lock is held."""
-    _live_lineage(q, approve=True, rounds=2, approved_sha=HEAD_A)
+    if cancelled:
+        _cancelled_rereview(q)
+    else:
+        _live_lineage(q, approve=True, rounds=2, approved_sha=HEAD_A)
     if broken is not None:
         with q._connect() as conn:
             conn.execute(
