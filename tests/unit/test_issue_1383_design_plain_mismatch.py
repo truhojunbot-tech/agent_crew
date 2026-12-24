@@ -4,6 +4,12 @@ import json
 import pytest
 
 from agent_crew.lineage_human_gate import LineageHumanGateError, _reconcile_design_history
+from tests.unit.test_issue_1339_design_corrective import (
+    correction,
+    design_queue as design_queue,  # noqa: PLC0414 - expose the shared pytest fixture
+    offline_comments as offline_comments,  # noqa: PLC0414
+)
+from tests.unit.test_issue_1216_supersede_rca_gate import ROOT_RCA, SUPERSEDING, root
 from tests.unit.test_issue_1081cr_lineage_admission import (
     denied,
     design,
@@ -15,6 +21,7 @@ from tests.unit.test_issue_1081cr_lineage_admission import (
     review,
     signed_queue,
     task,
+    two_plain,
 )
 
 MISMATCH = 'invalid_technical_extra_round:design_capability_mismatch'
@@ -112,3 +119,92 @@ def test_reconcile_counts_sole_plain_event_as_plain(q, tmp_path):
         duplicate = events + [(0, 'root', events[-1][2])]
         with pytest.raises(LineageHumanGateError, match='cap_history'):
             _reconcile_design_history(conn, members, duplicate)
+
+
+# Review r0 of PR #1385.
+
+def receipt_for(queue, request, **context):
+    """A receipt authorized for ``request`` with ``context`` changed."""
+    other = type(request)(**{**request.__dict__,
+                             'context': {**request.context, **context}})
+    for key, value in context.items():
+        if value is None:
+            other.context.pop(key)
+    return queue.authorize_task(other).receipt
+
+
+def test_plain_grant_with_design_receipt_refused(q, tmp_path):
+    exhausted(q)
+    queue = signed_queue(q, tmp_path)
+    request = extra('plain-design-receipt')
+    receipt = receipt_for(queue, request, capability_id='lineage_design_round')
+    assert receipt['provenance']['intent_identity']['capability_id'] == 'lineage_design_round'
+    denied_receipt(queue, request, receipt, MISMATCH, admitted=0)
+    assert queue.enqueue(extra('plain')) == 'plain'
+
+
+def test_design_grant_with_plain_receipt_refused(q, tmp_path):
+    two_plain(q)
+    queue = signed_queue(q, tmp_path)
+    request = design('third', 'review3')
+    receipt = receipt_for(queue, request, capability_id=None)
+    assert receipt['provenance']['intent_identity']['capability_id'] is None
+    denied_receipt(queue, request, receipt, MISMATCH, admitted=2)
+    assert queue.enqueue(design('third', 'review3')) == 'third'
+
+
+def denied_receipt(queue, request, receipt, reason, *, admitted):
+    from agent_crew.queue import AdmissionRefused
+    with pytest.raises((LineageHumanGateError, AdmissionRefused)) as error:
+        queue.enqueue_with_receipt(request, receipt)
+    assert reason in str(error.value)
+    assert queue.get_task(request.task_id) is None
+    assert len(admissions(queue)) == admitted
+
+
+def synthetic(q, ctx, fields):
+    """Reconcile one implement row against one stored admission event."""
+    row = {'task_id': 'node', 'task_type': 'implement', 'receipt_id': None,
+           'project': 'agent_crew'}
+    with q._connect() as conn:
+        _reconcile_design_history(conn, [(row, ctx)], [(1, 'root', {
+            'grant_kind': 'technical_extra_round', 'root_task_id': 'root',
+            'review_task_id': 'review', 'admitted_task_id': 'node', **fields})])
+
+
+PLAIN_CTX = {'prev_task_id': 'review', 'capability_id': 'lineage_design_round',
+             'technical_extra_round': {'grant_kind': 'technical_extra_round'}}
+
+
+def test_synthetic_plain_event_counts_as_plain(q):
+    synthetic(q, PLAIN_CTX, {})
+
+
+@pytest.mark.parametrize('ctx,fields', [
+    # A named replacement's stored grant names its target.
+    ({**PLAIN_CTX, 'technical_extra_round': {'grant_kind': 'technical_extra_round',
+                                             'replaces_task_id': 'xr1'}}, {}),
+    (PLAIN_CTX, {'design_policy_generation': 7}),
+    (PLAIN_CTX, {'design_producer_family': 'claude'}),
+    (PLAIN_CTX, {'review_task_id': 'other-review'}),
+])
+def test_design_marker_left_on_stripped_event_still_held(q, ctx, fields):
+    with pytest.raises(LineageHumanGateError, match='cap_history'):
+        synthetic(q, ctx, fields)
+
+
+def test_corrective_event_rewritten_as_plain_still_held(design_queue):
+    q = design_queue
+    assert q.enqueue(correction()) == 'corr'
+    review(q, 'corr', 'review5')
+    refuse(q, 'review5')
+    with q._connect() as conn:
+        conn.execute("UPDATE task_exec_events SET fields=json_set(json_remove(fields,"
+                     "'$.corrective_design_task_id','$.design_producer_family'),"
+                     "'$.grant_kind','technical_extra_round') "
+                     "WHERE event='lineage_extra_round_admitted' "
+                     "AND json_extract(fields,'$.admitted_task_id')='corr'")
+    denied(q, root('super', SUPERSEDING, fix_round_grant=0,
+                   failure_rca={**ROOT_RCA, 'evidence_ref': 'review5'}),
+           'UNKNOWN_LINEAGE:cap_history')
+    assert q.get_task('super') is None
