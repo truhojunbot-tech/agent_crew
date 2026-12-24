@@ -72,6 +72,8 @@ def test_script_new_failures_create_one_fix_with_lineage(tmp_path, monkeypatch):
     fix_id = fix_task_id("test-795", 1)
     fixes = [task for task in queue.list_tasks() if task.task_id == fix_id]
     assert len(fixes) == 1
+    assert not any(e["event"] == "successor_refused"
+                   for e in queue.get_exec_state("test-795")["events"])
     fix = fixes[0]
     assert fix.task_type == "implement" and fix.branch == "agent/795-test-fail-successor"
     assert "tests/test_x.py::test_x" in fix.description

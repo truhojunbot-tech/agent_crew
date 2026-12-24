@@ -174,6 +174,29 @@ _TERMINAL_PREFIXES = (
     "successor_refused: fix_grant_exhausted",
 )
 
+# #1358: these are explicit producer refusals, not evidence of spending a
+# fix round. Keep cap history and both legacy proof paths separate.
+TEST_NOT_RUN_CODES = frozenset({
+    "host_suite_contended", "rebase_disabled", "rebase_round_used",
+    "rebase_head_unverified", "rebase_unsafe_lineage", "pr_base_unknown",
+    "pr_not_open", "head_moved", "rebase_id_conflict", "rebase_enqueue_failed",
+    "rebase_not_enqueued",
+})
+
+
+def has_not_run_refusal(conn, row, ctx):
+    terminal = ctx.get("lineage_terminal_reason")
+    prefix = "successor_refused: test_not_run:"
+    if row["task_type"] != "test" or not isinstance(terminal, str) or not terminal.startswith(prefix):
+        return False
+    code = terminal[len(prefix):]
+    return code in TEST_NOT_RUN_CODES and conn.execute(
+        "SELECT 1 FROM task_exec_events WHERE task_id=? AND event='successor_refused' "
+        "AND json_extract(fields, '$.terminal_reason')=? AND json_extract(fields, '$.reason_code')=?",
+        (row["task_id"], terminal, code),
+    ).fetchone() is not None
+
+
 # 2026-11-28T07:24:19Z: first ebdb54e serve, when the successor_refused
 # event writer went live. Only older notices can supply legacy refusal proof.
 LEGACY_REFUSAL_CUTOFF = 1795850659
@@ -942,8 +965,10 @@ def _evidence_ref_resolves(conn, members, roots, value, *, allowed_failed_child=
         if (allowed_failed_child is not None and ref == allowed_failed_child
                 and row["status"] == "failed"):
             return True
-        return _is_failed_gate(row, ctx) or durable_cap_refusal(conn, ref) is not None
-    failed = [(row, ctx) for row, ctx in members if _is_failed_gate(row, ctx)]
+        return (_is_failed_gate(row, ctx) or durable_cap_refusal(conn, ref) is not None
+                or has_not_run_refusal(conn, row, ctx))
+    failed = [(row, ctx) for row, ctx in members
+              if _is_failed_gate(row, ctx) or has_not_run_refusal(conn, row, ctx)]
     low = ref.lower()
     if _SHA_RE.fullmatch(low):
         return any(isinstance(ctx.get(key), str) and ctx[key].lower() == low
@@ -3031,6 +3056,8 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         "AND at<?))",
         (review_id, terminal, LEGACY_REFUSAL_CUTOFF),
     ).fetchone()
+    if not explicit_proof:
+        explicit_proof = has_not_run_refusal(conn, *predecessor)
     if not explicit_proof and not _legacy_lineage_end_refusal(conn, *predecessor):
         if predecessor[0]["created_at"] < LEGACY_LINEAGE_END_CUTOFF and conn.execute(
             "SELECT 1 FROM task_exec_events WHERE task_id=? "

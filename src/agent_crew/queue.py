@@ -40,7 +40,7 @@ from agent_crew.cea.store import ensure_schema as _cea_ensure_schema
 from agent_crew.cea.validator import ValidationOutcome as _CeaOutcome
 from agent_crew import pool_signal
 from agent_crew.lineage_human_gate import (
-    DESIGN_CORRECTIVE_V1, LineageHumanGateError, check_design_route, design_route_binding,
+    DESIGN_CORRECTIVE_V1, TEST_NOT_RUN_CODES, LineageHumanGateError, check_design_route, design_route_binding,
 )
 from agent_crew.context_identity import CONTEXT_SCHEMA_VERSION
 from agent_crew.protocol import (
@@ -6640,6 +6640,84 @@ class TaskQueue:
         finally:
             conn.close()
 
+    def has_not_run_refusal(self, task_id: str) -> bool:
+        from agent_crew.lineage_human_gate import has_not_run_refusal
+
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT task_id, task_type, context FROM tasks WHERE task_id=?",
+                               (task_id,)).fetchone()
+            return bool(row and has_not_run_refusal(conn, row, json.loads(row["context"])))
+        finally:
+            conn.close()
+
+    def backfill_not_run_refusals(self) -> None:
+        """Repair pre-#1358 applied cascades. Never re-run a historical rebase decision."""
+        from agent_crew.script_tester import not_run_trigger
+
+        conn = self._connect()
+        try:
+            candidates = conn.execute(
+                "SELECT t.task_id, t.status, t.error_info FROM tasks t "
+                "JOIN cascade_outbox o ON o.parent_task_id=t.task_id "
+                "WHERE t.task_type='test' AND t.status IN ('failed','needs_human') "
+                "AND o.state='applied' AND t.quarantine_field='' "
+                "AND json_valid(t.error_info) AND json_valid(t.context) "
+                "AND json_extract(t.context, '$.cascade_outcome') IS NULL "
+                "AND json_extract(t.context, '$.lineage_terminal_reason') IS NULL "
+                "AND json_extract(t.error_info, '$.reason') IN "
+                "('host_suite_contended','script_test_merge_conflict')"
+            ).fetchall()
+        finally:
+            conn.close()
+        for row in candidates:
+            trigger = not_run_trigger(row["status"], json.loads(row["error_info"]))
+            if trigger:
+                # The old producer didn't persist why it skipped a rebase.
+                code = "rebase_not_enqueued" if trigger == "script_test_merge_conflict" else trigger
+                retry_on_sqlite_lock(self.record_successor_refusal, row["task_id"],
+                                     f"test_not_run:{code}", backfill=True)
+
+    @staticmethod
+    def _not_run_evidence(conn, task_id, code, backfill):
+        """Recheck the accepted result and absence of a child under the writer lock."""
+        from agent_crew.pipeline import pr_number_mismatch
+        from agent_crew.script_tester import not_run_trigger
+
+        row = conn.execute(
+            "SELECT t.status, t.context, t.error_info, t.pr_number, o.result_json "
+            "FROM tasks t JOIN cascade_outbox o ON o.parent_task_id=t.task_id "
+            "WHERE t.task_id=? AND t.task_type='test' AND t.quarantine_field='' "
+            "AND o.state=? AND o.task_type='test'",
+            (task_id, "applied" if backfill else "replaying"),
+        ).fetchone()
+        if not row or code not in TEST_NOT_RUN_CODES:
+            return None
+        ctx = json.loads(row["context"])
+        result = json.loads(row["result_json"])
+        info = json.loads(row["error_info"] or "null")
+        trigger = not_run_trigger(row["status"], info)
+        if (not trigger or result.get("task_id") != task_id or result.get("status") != row["status"]
+                or result.get("error_info") != info or result.get("pr_number") != row["pr_number"]
+                or pr_number_mismatch(row["pr_number"], ctx.get("pr_number"))
+                or "auto_batch_attempt" in ctx or ctx.get("cascade_outcome")
+                or ctx.get("lineage_terminal_reason")
+                or (trigger == "host_suite_contended") != (code == "host_suite_contended")
+                or (trigger == "script_test_merge_conflict" and backfill != (code == "rebase_not_enqueued"))):
+            return None
+        if conn.execute(
+            "SELECT 1 FROM tasks WHERE json_valid(context) AND "
+            "(json_extract(context, '$.prev_task_id')=? OR json_extract(context, '$.original_task_id')=?)",
+            (task_id, task_id),
+        ).fetchone():
+            return None
+        event = conn.execute(
+            "SELECT event_id FROM task_exec_events WHERE task_id=? AND event='result' "
+            "AND json_extract(fields, '$.outcome')='not_run' ORDER BY event_id DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        return event["event_id"] if event else None
+
     def record_successor_refusal(self, task_id: str, reason: str = "", *,
                                  backfill: bool = False,
                                  notice: tuple[str, str] | None = None) -> Optional[str]:
@@ -6650,7 +6728,14 @@ class TaskQueue:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
-            if backfill:
+            reason_code = None
+            if reason.startswith("test_not_run:"):
+                reason_code = reason.removeprefix("test_not_run:")
+                evidence = self._not_run_evidence(conn, task_id, reason_code, backfill)
+                if evidence is None:
+                    return "NO_NOT_RUN_EVIDENCE"
+                evidence_ids = [evidence]
+            elif backfill:
                 row = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
                 if row is None:
                     return "UNKNOWN_LINEAGE"
@@ -6712,7 +6797,7 @@ class TaskQueue:
             ).fetchone():
                 self._append_exec_event_on(
                     conn, task_id, "successor_refused", time.time(),
-                    terminal_reason=terminal,
+                    terminal_reason=terminal, reason_code=reason_code,
                     **({"backfill": True, "evidence_event_ids": evidence_ids}
                        if backfill else {}))
             if notice:
@@ -7374,7 +7459,7 @@ class TaskQueue:
             # internal failures (_fail_if_active) both end the lease here.
             self._record_end_on(conn, task_id, now,
                                 "dispatcher_failed" if dispatcher_failed else "result",
-                                posted=True, strict=dispatcher_failed,
+                                posted=True, strict=dispatcher_failed or bool(cascade_owner),
                                 status=result.status, outcome=outcome, **end_fields)
             reviewed_for_refresh = None
             if task_type == "review" and result.status == "completed":
@@ -7422,7 +7507,7 @@ class TaskQueue:
                 # duplicate PASS must never replace an existing merge lease.
                 conn.execute("DELETE FROM cascade_outbox WHERE parent_task_id=? "
                              "AND json_extract(result_json, '$.status')!='completed'", (task_id,))
-            # A failed conflict cascade (#1313) and a PASS (#1277) each
+            # A not_run cascade (#1313, #1358) and a PASS (#1277) each
             # need their own recoverable lease from the first commit.
             owner = None if _suppressed else (merge_owner if arm_merge else cascade_owner)
             outbox_state = "pending" if _suppressed else ("replaying" if owner else "applied")
