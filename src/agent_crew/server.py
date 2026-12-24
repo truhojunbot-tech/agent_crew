@@ -561,6 +561,7 @@ def cancel_task_with_signal(
     reason: str = _CANCEL_REASON_ATTEMPT,
     expected_status: Optional[str] = None,
     out_of_process: bool = False,
+    script_group_out: list[tuple[int, int]] | None = None,
 ) -> dict:
     """Cancel in the DB and signal only its server-recorded, project-owned pane.
 
@@ -576,7 +577,8 @@ def cancel_task_with_signal(
     status. An unknown id raises ValueError.
     """
     cancelled, prior_status, bound_pane = queue.cancel_with_binding(
-        task_id, reason=reason, expected_status=expected_status)
+        task_id, reason=reason, expected_status=expected_status,
+        script_group_out=script_group_out)
     if prior_status is None:
         raise ValueError(f"Task not found: {task_id!r}")
     if not cancelled:
@@ -5371,6 +5373,15 @@ def create_app(
                 raise _script_tester.HostSuiteAbandoned("lease_changed")
             return True
 
+        def set_group(pgid: int | None, start_ticks: int | None) -> bool:
+            from agent_crew.host_suite import held_suite_slot
+
+            if cancelled.is_set():
+                raise _script_tester.HostSuiteAbandoned("cancelled")
+            return retry_on_sqlite_lock(
+                q().set_script_group, task.task_id, lease_owner, pgid, start_ticks,
+                held_suite_slot.get() if pgid else None)
+
         load_gate = _script_tester.HostLoadGate.from_env(
             port=port, cancel_event=cancelled, check_active=check_active,
             on_acquired=lambda: auto_batch.at_acquire(q(), task, repo_path),
@@ -5385,7 +5396,9 @@ def create_app(
             result = _script_tester.execute_test_task(
                 task, repo=repo_path, state=state,
                 cache_dir=os.path.join(os.path.dirname(db_path), "script_test_cache"),
-                load_gate=load_gate, project=_server_identity()["project"])
+                load_gate=load_gate, project=_server_identity()["project"], set_group=set_group)
+            # Cancellation can also land during setup or after the last command.
+            check_active()
         except _script_tester.HostSuiteAbandoned as exc:
             q().record_exec_event(task.task_id, "host_suite_abandoned",
                                   reason=str(exc), lease_owner=lease_owner,
@@ -5424,6 +5437,8 @@ def create_app(
                     result.summary)
         if nonce:
             result.executor_binding = {"nonce": nonce, "presenter": _script_tester.SCRIPT_TESTER}
+        if cancelled.is_set():
+            return
         submit_result(task.task_id, result,
                       x_agent_crew_project=_server_identity()["project"])
 
@@ -10752,10 +10767,12 @@ def create_app(
         # Snapshot the actual waiter before committing. A later dispatch of the
         # same task ID must never receive this attempt's wakeup.
         script_waiter = _script_waiters.get(task_id)
+        script_group: list[tuple[int, int]] = []
         try:
             outcome = cancel_task_with_signal(
                 q(), task_id, state_path=state_path, pane_map=pane_map,
                 events_path=_context_events_path, reason=reason,
+                script_group_out=script_group,
             )
         except ValueError:
             return {"status": "unknown", "reason": "NO_SUCH_TASK",
@@ -10781,8 +10798,12 @@ def create_app(
         if script_waiter is not None:
             script_waiter.set()
         outcome.pop("cancelled", None)
-        outcome["worker_termination"] = _stop_worker_for_ended_task(
-            task_id, reason=_CANCEL_REASON_ATTEMPT)
+        if script_group:
+            outcome["worker_termination"] = _script_tester.terminate_script_group(
+                *script_group[0], grace_s=_cancel_kill_grace)
+        else:
+            outcome["worker_termination"] = _stop_worker_for_ended_task(
+                task_id, reason=_CANCEL_REASON_ATTEMPT)
         _lineage_end_notice(task_id)
         return outcome
 

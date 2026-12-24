@@ -6,11 +6,18 @@ import logging
 import os
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
+from agent_crew.process_cleanup import process_stat as _process_stat
+
 logger = logging.getLogger(__name__)
+
+# The current command can publish its actual lock path without inferring
+# ownership from metadata left by another process or an earlier suite.
+held_suite_slot: ContextVar[str | None] = ContextVar("held_suite_slot", default=None)
 
 _POLL_S = 120.0
 _QUEUE_RETRY_S = 1.0
@@ -49,15 +56,6 @@ def _project_weight(project):
             except ValueError:
                 logger.warning("Ignoring invalid suite weight %r", entry)
     return 0
-
-
-def _process_stat(pid):
-    """Linux stat fields 3 and 22, after the (possibly parenthesized) comm."""
-    try:
-        fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b") ", 1)[1].split()
-        return fields[0], int(fields[19])
-    except (OSError, IndexError, ValueError):
-        return None, None
 
 
 def _live_ticket(ticket, now):
@@ -251,7 +249,11 @@ def host_suite_slot(*, kind, port=None, project=None, task_id=None, priority=Non
                 retrying_queue = tickets is None
                 delay = max(0.0, next_check - clock())
                 sleep(min(_QUEUE_RETRY_S, delay) if retrying_queue else delay)
-            yield receipt
+            token = held_suite_slot.set(str(path))
+            try:
+                yield receipt
+            finally:
+                held_suite_slot.reset(token)
         except HostSuiteAbandoned as exc:
             abandoned = exc
             raise
