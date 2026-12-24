@@ -144,8 +144,8 @@ def _try_slot(handles, position, clock, deadline):
         return 0
     if len(handles) == 1 or not _has_extra_memory():
         return None
-    # The head already tried slot 0. Other eligible tickets start there.
-    for slot in range(1 if position == 1 else 0, len(handles)):
+    # Reserve slot 0 for the FIFO head, which may be a single-slot build.
+    for slot in range(1, len(handles)):
         if clock() < deadline and _try_lock(handles[slot]):
             return slot
     return None

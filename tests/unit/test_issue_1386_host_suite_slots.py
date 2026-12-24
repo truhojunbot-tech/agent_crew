@@ -127,6 +127,25 @@ def test_max_four_and_first_free_slot(lock, monkeypatch):
             assert receipt["slot"] == 1
 
 
+def test_second_ticket_leaves_slot_zero_for_waiting_single_slot_head(lock, monkeypatch):
+    # A single-slot waiter can only use the original lock, like an older build.
+    monkeypatch.setenv("AGENT_CREW_HOST_SUITE_SLOTS", "1")
+    with ExitStack() as holder, ExitStack() as newcomer:
+        holder.enter_context(slot("holder"))
+
+        def poll_second_first(_):
+            holder.close()
+            monkeypatch.setenv("AGENT_CREW_HOST_SUITE_SLOTS", "2")
+            second = newcomer.enter_context(slot("new"))
+            assert (second["ticket_position"], second["slot"]) == (2, 1)
+
+        with slot("old", sleep=poll_second_first) as head:
+            assert head["ticket_position"] == 1
+            assert json.loads(lock.read_text())["kind"] == "old"
+            assert_locked(lock)
+            assert_locked(lock.with_name("suite.lock.1"))
+
+
 def test_old_holder_and_first_two_tickets_share_one_fifo(lock):
     queue = lock.with_name("suite.lock.queue.json")
 
