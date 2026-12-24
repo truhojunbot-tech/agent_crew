@@ -8369,7 +8369,7 @@ class TaskQueue:
         try:
             rows = conn.execute("""
                 SELECT t.rowid AS cursor, t.task_id, t.dispatch_agent, b.result_json,
-                       COALESCE(op.attempt, 0) AS attempt
+                       COALESCE(op.attempt, 0) AS attempt, op.state AS op_state, op.reserved_at
                 FROM tasks t
                 LEFT JOIN cascade_outbox b ON b.parent_task_id=t.task_id
                 LEFT JOIN external_op op ON op.op_key='comment:review:' || t.task_id
@@ -8386,6 +8386,26 @@ class TaskQueue:
             """, (_CANARY_SUPPRESSED_REASON, time.time() - self.CASCADE_LEASE_TTL,
                   before, before, limit))
             return [dict(row) for row in rows]
+        finally:
+            conn.close()
+
+    def skip_review_comment(self, candidate: dict, pr_number: int, reason: str) -> None:
+        """Retire a terminal candidate without overwriting a concurrent publication.
+
+        The GitHub reads happened outside the transaction. Only replace the
+        receipt seen by the scan. A missing receipt has a NULL op_state, so
+        it can only be inserted, never replace a newly created reservation.
+        """
+        conn = self._connect()
+        try:
+            conn.execute("""
+                INSERT INTO external_op (op_key, state, pr_number, last_error, reserved_at)
+                VALUES (?, 'skipped', ?, ?, ?)
+                ON CONFLICT(op_key) DO UPDATE SET state='skipped', last_error=excluded.last_error
+                WHERE external_op.state=? AND external_op.attempt=? AND external_op.reserved_at=?
+            """, (f"comment:review:{candidate['task_id']}", pr_number, reason, time.time(),
+                  candidate["op_state"], candidate["attempt"], candidate["reserved_at"]))
+            conn.commit()
         finally:
             conn.close()
 

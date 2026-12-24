@@ -8754,11 +8754,23 @@ def create_app(
                     continue
                 publication = None
                 if not found:
-                    if (row["attempt"] >= 2 or queue.has_superseding_review(task_id)
-                            or pr_state(pr, repo=repo) != "open"):
+                    # A timed-out last attempt can still have reached GitHub.
+                    # Retire only after the marker is definitively absent.
+                    if row["attempt"] >= 2:
+                        queue.skip_review_comment(row, pr, "review comment attempts exhausted")
+                        continue
+                    if queue.has_superseding_review(task_id):
+                        queue.skip_review_comment(row, pr, "review superseded")
+                        continue
+                    state = pr_state(pr, repo=repo)
+                    if state != "open":
+                        if state in ("closed", "merged"):
+                            queue.skip_review_comment(row, pr, f"PR {state}")
                         continue
                     publication = review_publication_decision(ctx, pr, repo=repo, repo_cwd=worktree)
                     if not publication.publish:
+                        if publication.status == "stale":
+                            queue.skip_review_comment(row, pr, f"stale review: {publication.reason}")
                         continue
                     # The task row holds the accepted verdict. Only the outbox
                     # retains the optional file list from the original result.

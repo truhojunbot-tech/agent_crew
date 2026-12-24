@@ -146,11 +146,10 @@ def test_recovery_cannot_steal_a_live_publication_after_marker_read(harness):
     github.post_review_comment.assert_not_called()
 
 
-def test_failed_recovery_does_not_post_on_every_tick(harness):
+def test_failed_recovery_checks_for_remote_success_before_retiring(harness):
     queue, app, _ = harness
     queue.submit_result(TASK, review(queue))
     github.post_review_comment.return_value = False
-    app.state.reconcile_review_comments()
     app.state.reconcile_review_comments()
     github.post_review_comment.assert_called_once()
     assert queue.external_op_get(KEY)["state"] == "failed"
@@ -181,3 +180,71 @@ def test_server_sweeps_stored_reviews_after_restart(harness, tmp_db):
     with TestClient(app):
         assert posted.wait(5), "server did not run review comment recovery"
     github.post_review_comment.assert_called_once()
+
+
+@pytest.mark.parametrize("reason", ["closed", "merged", "superseded", "stale", "exhausted"])
+def test_terminal_review_stops_github_reads(harness, monkeypatch, reason):
+    queue, app, _ = harness
+    queue.submit_result(TASK, review(queue))
+    if reason == "exhausted":
+        github.post_review_comment.return_value = False
+        app.state.reconcile_review_comments()
+        github.post_review_comment.assert_called_once()
+        assert queue.external_op_get(KEY)["attempt"] == 2
+        github.post_review_comment.reset_mock()
+        github.pr_has_comment_containing.reset_mock()
+    elif reason == "superseded":
+        monkeypatch.setattr(TaskQueue, "has_superseding_review", lambda self, task_id: True)
+    elif reason == "stale":
+        github.pr_head_sha.return_value = "b" * 40
+    else:
+        github.pr_state.return_value = reason
+
+    app.state.reconcile_review_comments()
+    github.pr_has_comment_containing.assert_called_once()
+    reads = (github.pr_has_comment_containing, github.pr_state, github.pr_head_sha)
+    for read in reads:
+        read.reset_mock()
+    app.state.reconcile_review_comments()
+    app.state.reconcile_review_comments()
+    assert [read.call_count for read in reads] == [0, 0, 0]
+    github.post_review_comment.assert_not_called()
+    receipt = queue.external_op_get(KEY)
+    assert receipt["state"] == "skipped"
+    assert reason in receipt["last_error"]
+    assert queue.pending_review_comments(before=None, limit=5) == []
+
+
+@pytest.mark.parametrize("unknown", ["marker", "PR", "head"])
+def test_inconclusive_reads_leave_review_recoverable(harness, unknown):
+    queue, app, _ = harness
+    queue.submit_result(TASK, review(queue))
+    if unknown == "marker":
+        github.pr_has_comment_containing.side_effect = [None, False]
+    elif unknown == "PR":
+        github.pr_state.side_effect = ["unknown", "open"]
+    else:
+        github.pr_head_sha.side_effect = ["", HEAD]
+    app.state.reconcile_review_comments()
+    github.post_review_comment.assert_not_called()
+    app.state.reconcile_review_comments()
+    github.post_review_comment.assert_called_once()
+    assert queue.external_op_get(KEY)["state"] == "done"
+
+
+@pytest.mark.parametrize("previous_failure", [False, True])
+def test_retiring_stale_candidate_preserves_new_claim(harness, previous_failure):
+    queue, app, _ = harness
+    queue.submit_result(TASK, review(queue))
+    if previous_failure:
+        queue.record_review_reserve_error(KEY, 1394, "reserve failed")
+
+    def claim_during_read(*args, **kwargs):
+        assert queue.external_op_reserve(KEY, 1394, review_retry=True)["claimed"]
+        return "closed"
+
+    github.pr_state.side_effect = claim_during_read
+    app.state.reconcile_review_comments()
+    github.pr_state.assert_called_once()
+    assert queue.external_op_get(KEY)["state"] == "reserved"
+    github.post_review_comment.assert_not_called()
