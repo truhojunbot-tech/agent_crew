@@ -282,8 +282,9 @@ class ServingLease:
         return valid
 
     @contextmanager
-    def pin(self, deadline=None):
-        timeout = max(0, deadline - time.perf_counter()) if deadline else .05
+    def pin(self, deadline=None, *, clock=None):
+        now = clock or time.monotonic
+        timeout = max(0, deadline - now()) if deadline is not None else .05
         acquired = self.condition.acquire(timeout=timeout)
         issued = False
         if acquired:
@@ -412,7 +413,8 @@ class VectorAuthority:
         if self.role != StorageRole.SERVING or self._lease is None:
             yield None
         else:
-            with self._lease.pin(deadline) as pin:
+            clock = self._budget_clock().clock if hasattr(self, '_budget_clock') else None
+            with self._lease.pin(deadline, clock=clock) as pin:
                 yield pin
 
     def _denial(self, pin, snapshot=None):
@@ -456,7 +458,8 @@ class VectorAuthority:
 
     def _vector_db(self, deadline=None):
         import sqlite3
-        remaining = .05 if deadline is None else max(0, deadline-time.perf_counter())
+        now = self._budget_clock().clock if hasattr(self, '_budget_clock') else time.monotonic
+        remaining = .05 if deadline is None else max(0, deadline - now())
         db = sqlite3.connect(self.path, timeout=min(.05, remaining))
         db.row_factory = sqlite3.Row
         return db
