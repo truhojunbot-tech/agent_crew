@@ -1,4 +1,5 @@
 import asyncio
+import concurrent.futures
 import contextlib
 import contextvars
 import dataclasses
@@ -21,7 +22,7 @@ import hashlib
 import time
 import uuid
 from contextlib import asynccontextmanager
-from typing import Callable, Literal, Optional, Sequence
+from typing import Any, Callable, Literal, Optional, Sequence
 from urllib.parse import quote
 
 from fastapi import Body, FastAPI, Header, HTTPException, Query, Request, Response
@@ -3889,7 +3890,7 @@ def create_app(
             # A daily full-file backup must not delay binding the listener.
             background_tasks.append(asyncio.create_task(memory_backup()))
         if _dispatcher_enabled:
-            _requeue_orphans()
+            await asyncio.to_thread(_requeue_orphans)
             background_tasks.append(asyncio.create_task(_dispatcher_loop()))
             # #705: #690's dispatcher reap was never scheduled in this mode;
             # the old else branch ran it only for pane delivery.
@@ -5069,17 +5070,68 @@ def create_app(
     # Stash the tick for tests; harmless in production (never read by handlers).
     app.state.watchdog_tick = _watchdog_tick
 
-    async def _watchdog_loop() -> None:
-        """Periodic background sweep. Cancels cleanly on shutdown."""
+    async def _periodic_tick_loop(name: str, interval: float, tick: Callable[[], Any],
+                                  on_result: Optional[Callable[[Any], None]] = None) -> None:
+        """#1390: run a synchronous tick in a worker thread, one at a time.
+
+        A tick that writes through ``q()`` can sit in SQLite's busy handler for
+        the whole busy_timeout while a ``/result`` transaction holds the write
+        lock. On the event loop that stalled every request (8114: ``/health``
+        88 s with ``lock_wait_ms=0``). In a thread only the tick waits.
+
+        Single-flight like the dispatcher's ``_start_refresh``: a tick still
+        running at the next interval is not doubled up; the interval is skipped
+        and one warning is logged until it finishes. Cancelling the loop waits
+        up to 1 s for an in-flight tick, then drops it; the thread finishes its
+        current statement and its result is discarded. The tick has its own one-thread executor rather than
+        the loop's default one: ``asyncio.run`` joins the default executor on
+        exit, so a tick parked in busy_timeout would otherwise hold shutdown.
+        """
+        in_flight: Optional[asyncio.Future] = None
+        skip_logged = False
+        executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix=f"crew-{name}-tick")
+
+        def _report(done: asyncio.Future) -> None:
+            if done.cancelled():
+                return
+            try:
+                result = done.result()
+            except Exception:
+                logger.exception("%s tick raised — continuing", name)
+                return
+            if on_result is not None:
+                try:
+                    on_result(result)
+                except Exception:
+                    logger.exception("%s tick result handling raised — continuing", name)
+
         try:
             while True:
-                await asyncio.sleep(watchdog_interval)
-                try:
-                    _watchdog_tick(time.time())
-                except Exception:
-                    logger.exception("watchdog tick raised — continuing")
+                await asyncio.sleep(interval)
+                if in_flight is not None and not in_flight.done():
+                    if not skip_logged:
+                        logger.warning("%s tick still running; skipping this interval", name)
+                        skip_logged = True
+                    continue
+                skip_logged = False
+                in_flight = asyncio.get_running_loop().run_in_executor(executor, tick)
+                in_flight.add_done_callback(_report)
         except asyncio.CancelledError:
+            # A tick about to finish gets a short grace so its bookkeeping
+            # lands; one parked in busy_timeout is dropped, not waited for.
+            if in_flight is not None and not in_flight.done():
+                with contextlib.suppress(Exception):
+                    await asyncio.wait({in_flight}, timeout=1.0)
+                in_flight.cancel()
             return
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
+
+    async def _watchdog_loop() -> None:
+        """Periodic background sweep, off the event loop. Cancels cleanly on shutdown."""
+        await _periodic_tick_loop("watchdog", watchdog_interval,
+                                  lambda: _watchdog_tick(time.time()))
 
     def _anomaly_tick() -> dict:
         """Sync entry point for the wrong-repo anomaly sweep (Issue #80)."""
@@ -5088,22 +5140,17 @@ def create_app(
     # Stash for tests (drive without the asyncio loop).
     app.state.anomaly_tick = _anomaly_tick
 
+    def _log_anomaly_result(result: dict) -> None:
+        if result.get("anomalies"):
+            logger.warning(
+                f"anomaly sweep: {result['anomalies']} wrong-repo events "
+                f"(notified={result.get('notified')})"
+            )
+
     async def _anomaly_loop() -> None:
-        """Periodic wrong-repo sweep. Cancels cleanly on shutdown."""
-        try:
-            while True:
-                await asyncio.sleep(anomaly_interval)
-                try:
-                    result = _anomaly_tick()
-                    if result.get("anomalies"):
-                        logger.warning(
-                            f"anomaly sweep: {result['anomalies']} wrong-repo events "
-                            f"(notified={result.get('notified')})"
-                        )
-                except Exception:
-                    logger.exception("anomaly tick raised — continuing")
-        except asyncio.CancelledError:
-            return
+        """Periodic wrong-repo sweep, off the event loop. Cancels cleanly on shutdown."""
+        await _periodic_tick_loop("anomaly", anomaly_interval, _anomaly_tick,
+                                  on_result=_log_anomaly_result)
 
     # ── Headless dispatcher (subprocess-per-task model) ──────────────────────
     # Built from state.json's role assignment. A broken state blocks dispatch.
@@ -5254,8 +5301,10 @@ def create_app(
             role_to_agent=dict(_DISPATCH_ROLE_TO_AGENT), independent_only=True)
         skip = outcome.skipped_reason or ""
         if skip.startswith("cli_unsupported:"):
-            _notice_independent_review_blocks(q().block_independent_reviews(
-                _claude_cloud.CLOUD_PROVIDER_NAME, skip))
+            # #1390: block + notice write SQLite; keep them off the loop.
+            await asyncio.to_thread(
+                lambda: _notice_independent_review_blocks(q().block_independent_reviews(
+                    _claude_cloud.CLOUD_PROVIDER_NAME, skip)))
 
 
     # #772: the test stage is a deterministic script, not a provider call.
@@ -5643,7 +5692,7 @@ def create_app(
     async def _recover_unspawned_dispatch(task_id: str, reason: str) -> None:
         for attempt in range(3):
             try:
-                if q().requeue_dispatcher_claim(task_id, reason=reason):
+                if await asyncio.to_thread(q().requeue_dispatcher_claim, task_id, reason=reason):
                     logger.error("dispatcher: recovered unspawned task=%s reason=%s",
                                  task_id, reason)
                 else:
@@ -7680,38 +7729,44 @@ def create_app(
         app.state.dispatcher_active_worktrees = active_worktrees
 
         interval = float(os.getenv("AGENT_CREW_DISPATCH_INTERVAL", "2"))
+        _tick_spawns: list[tuple[str, Callable[[], Any]]] = []
         try:
             while True:
                 await asyncio.sleep(interval)
                 try:
-                    _refresh_role_map()
-                    if _notice_role_map_refusal():
+                    # #1390: the role-map refresh (its refusal notice writes
+                    # SQLite) and the DB sweeps below run in a thread, one after
+                    # another as before; on the loop a write parked in SQLite's
+                    # busy handler stalled every HTTP request.
+                    await asyncio.to_thread(_refresh_role_map)
+                    if await asyncio.to_thread(_notice_role_map_refusal):
                         continue
-                    _reroute_stale_bindings()
-                    _bind_independent_reviews()
+                    await asyncio.to_thread(_reroute_stale_bindings)
+                    await asyncio.to_thread(_bind_independent_reviews)
                     _AGENT_TO_ROLES, _workers, _discuss_workers = _worker_role_map()
                     await _dispatch_independent_cloud_reviews()
                     try:
-                        _resume_codex_quota_holds()
+                        await asyncio.to_thread(_resume_codex_quota_holds)
                     except Exception:
                         logger.exception("codex quota hold scan failed — continuing dispatch")
                     try:
-                        _apply_pool_signal()
+                        await asyncio.to_thread(_apply_pool_signal)
                     except Exception:
                         logger.exception("pool signal scan failed — continuing dispatch")
                     try:
-                        _apply_review_open_cap()
+                        await asyncio.to_thread(_apply_review_open_cap)
                     except Exception:
                         logger.exception("review open cap scan failed — continuing dispatch")
                     try:
-                        for op in q().pending_ci_merge_ops():
+                        for op in await asyncio.to_thread(q().pending_ci_merge_ops):
                             number = op.get("pr_number")
                             detail = op.get("last_error") or ""
                             checked = re.search(r" checked=([0-9.]+)", detail)
                             if (not number or number in ci_rechecks or
                                     (checked and time.time() - float(checked.group(1)) < 10)):
                                 continue
-                            review = q().latest_completed_review_for_pr(int(number))
+                            review = await asyncio.to_thread(
+                                q().latest_completed_review_for_pr, int(number))
                             if not review:
                                 continue
                             repo = (review.context or {}).get("repo") or ""
@@ -7741,7 +7796,7 @@ def create_app(
                         f"active_worktrees={len(active_worktrees)}"
                     )
                     try:
-                        _stop_externally_terminated_workers()
+                        await asyncio.to_thread(_stop_externally_terminated_workers)
                     except Exception:
                         logger.exception("external terminal scan failed — continuing dispatch")
                     # Reap completed dispatches, freeing their slots.
@@ -7844,10 +7899,12 @@ def create_app(
                             if (_candidate_role == "reviewer" and
                                     _claude_cloud.cloud_shadow_enabled() and
                                     _claude_cloud.cloud_max_per_day() != 0):
-                                _shadow_skip_ids = _claude_cloud.cloud_review_skip_ids(q())
-                            task = q().dequeue(agent=worker, role=_candidate_role, claimed_via="dispatcher",
-                                               claim_source="dispatcher",
-                                               skip_task_ids=_shadow_skip_ids)
+                                _shadow_skip_ids = await asyncio.to_thread(
+                                    _claude_cloud.cloud_review_skip_ids, q())
+                            task = await asyncio.to_thread(
+                                q().dequeue, agent=worker, role=_candidate_role,
+                                claimed_via="dispatcher", claim_source="dispatcher",
+                                skip_task_ids=_shadow_skip_ids)
                             if task is not None:
                                 break
                         if task is None and not _worker_roles:
@@ -7869,9 +7926,10 @@ def create_app(
                             for _override_type in _override_types:
                                 if _primary_busy and _override_type == "test":
                                     continue
-                                task = q().dequeue(agent=worker, claimed_via="dispatcher",
-                                                   claim_source="dispatcher",
-                                                   override_task_type=_override_type)
+                                task = await asyncio.to_thread(
+                                    q().dequeue, agent=worker, claimed_via="dispatcher",
+                                    claim_source="dispatcher",
+                                    override_task_type=_override_type)
                                 if task is not None:
                                     break
                         if task is None:
@@ -7909,7 +7967,7 @@ def create_app(
                                 f"dispatcher: deferring task={task.task_id} — execution slot "
                                 f"{_slot} is held (task_type={task.task_type})"
                             )
-                            await _retry_locked_dispatch_write(q().requeue, task.task_id)
+                            await asyncio.to_thread(retry_on_sqlite_lock, q().requeue, task.task_id)
                             continue
                         if _target_wt and _target_wt in active_worktrees:
                             # 같은 worktree 에 두 writer 를 붙이지 않는다.
@@ -7917,12 +7975,13 @@ def create_app(
                                 f"dispatcher: deferring task={task.task_id} role={role} "
                                 f"agent={_target_agent} — worktree lease {_target_wt} is held"
                             )
-                            await _retry_locked_dispatch_write(q().requeue, task.task_id)
+                            await asyncio.to_thread(retry_on_sqlite_lock, q().requeue, task.task_id)
                             continue
                         # #1033: parked waiting_pool (hold or unknown signal). After
                         # the slot/lease deferrals so a #1047 grant use is spent only
                         # on a row that is about to spawn.
-                        if _dispatch_agent is None and _pool_gate_dispatch(task):
+                        if (_dispatch_agent is None
+                                and await asyncio.to_thread(_pool_gate_dispatch, task)):
                             continue
                         active_workers.add(_slot)
                         if _target_wt:
@@ -7969,7 +8028,7 @@ def create_app(
                                 active_tasks.pop(t.task_id, None)
                                 task_slots.pop(t.task_id, None)
 
-                        active_tasks[task.task_id] = asyncio.create_task(_run())
+                        _tick_spawns.append((task.task_id, _run))
 
                     # discuss 도 **같은 execution slot 네임스페이스**를 쓴다.
                     # ⛔예전에는 `discuss_<agent>` 라는 별도 키였다 — 같은 provider 에
@@ -7977,8 +8036,9 @@ def create_app(
                     for agent in _discuss_workers:
                         if agent in active_workers:
                             continue
-                        task = q().dequeue_discuss_for_agent(agent, claimed_via="dispatcher",
-                                                              claim_source="dispatcher")
+                        task = await asyncio.to_thread(
+                            q().dequeue_discuss_for_agent, agent, claimed_via="dispatcher",
+                            claim_source="dispatcher")
                         if task is None:
                             continue
                         assigned_roles = _AGENT_TO_ROLES.get(agent) or []
@@ -7996,14 +8056,14 @@ def create_app(
                                 f"dispatcher: deferring discuss task={task.task_id} "
                                 f"— execution slot {_slot} is held"
                             )
-                            await _retry_locked_dispatch_write(q().requeue, task.task_id)
+                            await asyncio.to_thread(retry_on_sqlite_lock, q().requeue, task.task_id)
                             continue
                         if _target_wt and _target_wt in active_worktrees:
                             logger.info(
                                 f"dispatcher: deferring discuss task={task.task_id} agent={agent} "
                                 f"— worktree lease {_target_wt} is held"
                             )
-                            await _retry_locked_dispatch_write(q().requeue, task.task_id)
+                            await asyncio.to_thread(retry_on_sqlite_lock, q().requeue, task.task_id)
                             continue
                         active_workers.add(_slot)
                         if _target_wt:
@@ -8027,10 +8087,19 @@ def create_app(
                                 active_tasks.pop(t.task_id, None)
                                 task_slots.pop(t.task_id, None)
 
-                        active_tasks[task.task_id] = asyncio.create_task(_run_discuss())
+                        _tick_spawns.append((task.task_id, _run_discuss))
                 except Exception:
                     logger.exception("dispatcher loop raised — continuing")
                 finally:
+                    # #1390: spawn only after every claim of this tick. The
+                    # claims await threads; a _run started earlier would run its
+                    # synchronous prep on the loop in those gaps and delay the
+                    # next worker's claim (cross-worker overlap lost). Spawning
+                    # in finally also hands every claimed slot to a _run, whose
+                    # own finally releases it, even when the pass raised.
+                    for _spawn_id, _spawn_fn in _tick_spawns:
+                        active_tasks[_spawn_id] = asyncio.create_task(_spawn_fn())
+                    _tick_spawns.clear()
                     app.state.dispatcher_last_tick_monotonic = time.monotonic()
         except asyncio.CancelledError:
             for t in active_tasks.values():
