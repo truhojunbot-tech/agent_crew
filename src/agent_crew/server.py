@@ -3233,6 +3233,7 @@ _LINEAGE_REASON_CODES = frozenset({
     "provider_error", "provider_test_not_run", "no_result_submitted",
     "cloud_submit_timeout", "cloud_launch_interactive_prompt",
     "codex_quota_exhausted", "script_test_timeout",
+    "script_test_merge_conflict", "host_suite_contended",
     "script_test_rerun_unjudged", "script_test_new_failures", "script_test_ci_red",
     "ci_infra_unavailable", "script_test_ci_infra_unavailable",
     "cascade_enqueue_failed",
@@ -3859,6 +3860,10 @@ def create_app(
             )
         except Exception:
             logger.exception("build provenance record failed — continuing")
+        try:
+            await asyncio.to_thread(state["queue"].backfill_not_run_refusals)
+        except Exception:
+            logger.exception("HOLD: test_not_run refusal recovery failed")
         # A result may have committed under STOP just before a swap. Drain its
         # existing outbox on the first unpaused boot, before dispatch begins.
         try:
@@ -8232,25 +8237,35 @@ def create_app(
                                            coordinator_notify_fn)
         return None
 
-    def _is_conflict_rebase_result(task_type: str, result: TaskResult) -> bool:
-        return (task_type == "test" and result.status == "failed"
-                and handle_test_result(result) != "failed"
-                and _script_tester.is_script_test_result(result)
-                and result.error_info.get("reason") == "script_test_merge_conflict")
+    def _refuse_not_run(task_id: str, code: str) -> None:
+        # Keep the existing lineage_end routing, but commit its delivery intent
+        # together with the evidence, before completing the cascade lease.
+        task = q().get_task(task_id, compact=True)
+        notice = ("lineage_end", _lineage_end_task_detail(q(), task))
+        proof = retry_on_sqlite_lock(q().record_successor_refusal, task_id,
+                                     f"test_not_run:{code}", notice=notice)
+        if proof != "PROVEN_REFUSAL":
+            if q().has_successor(task_id):
+                return
+            raise RuntimeError(f"unproven test_not_run refusal for {task_id}")
+        _coordinator_notice(task_id, *notice)
 
     def _auto_enqueue_conflict_rebase(test_task_id: str, result: TaskResult) -> Optional[str]:
         """Rebase the exact PR head a script test could not squash (#854)."""
+        def refuse(code: str) -> None:
+            _refuse_not_run(test_task_id, code)
+
         if os.getenv("AGENT_CREW_AUTO_REBASE_ON_CONFLICT", "1") == "0":
-            return None
+            return refuse("rebase_disabled")
         parent = q().get_task(test_task_id, compact=True)
         if parent is None or parent.task_type != "test":
-            return None
+            raise RuntimeError(f"missing conflict test {test_task_id}")
         info = result.error_info if isinstance(result.error_info, dict) else {}
         script = info.get("script_test") if isinstance(info.get("script_test"), dict) else {}
         source = str(script.get("head_sha") or "").strip().lower()
         if not re.fullmatch(r"[0-9a-f]{40}", source):
             logger.warning("auto rebase: test %s has no verified conflicting head", test_task_id)
-            return None
+            return refuse("rebase_head_unverified")
 
         lineage = []
         current, seen = parent, set()
@@ -8259,7 +8274,7 @@ def create_app(
             context = current.context if isinstance(current.context, dict) else {}
             if context.get("auto_rebase_of"):
                 logger.info("auto rebase: lineage of %s already has a rebase round", test_task_id)
-                return None
+                return refuse("rebase_round_used")
             lineage.append((current, context))
             previous = context.get("prev_task_id")
             current = q().get_task(previous, compact=True) if isinstance(previous, str) and previous else None
@@ -8279,7 +8294,7 @@ def create_app(
                 or not isinstance(tier, int) or isinstance(tier, bool) or not 0 <= tier <= 3
                 or not branch):
             logger.warning("auto rebase: test %s lacks a safe PR lineage", test_task_id)
-            return None
+            return refuse("rebase_unsafe_lineage")
         from agent_crew.script_tester import pr_base_branch
         try:
             base = pr_base_branch(pr_number, repo=repo)
@@ -8288,33 +8303,33 @@ def create_app(
                 raise
             logger.warning("auto rebase: test %s cannot determine PR base for PR #%s",
                            test_task_id, pr_number, exc_info=True)
-            return None
+            return refuse("pr_base_unknown")
         if not isinstance(base, str) or not base.strip():
             if _REPLAYING.get():
                 raise RuntimeError("conflict replay: PR base unavailable")
             logger.warning("auto rebase: test %s cannot determine PR base for PR #%s",
                            test_task_id, pr_number)
-            return None
+            return refuse("pr_base_unknown")
         base = base.strip()
         if lineage_base and lineage_base != base:
             logger.warning("auto rebase: PR #%s lineage base %r differs from PR base %r; "
                            "using PR base", pr_number, lineage_base, base)
         if branch == base:
             logger.warning("auto rebase: test %s lacks a safe PR lineage", test_task_id)
-            return None
+            return refuse("rebase_unsafe_lineage")
         from agent_crew.github import pr_head_sha, pr_state
         state = pr_state(pr_number, repo=repo)
         if state != "open":
             if _REPLAYING.get() and state not in ("closed", "merged"):
                 raise RuntimeError("conflict replay: PR state unavailable")
             logger.warning("auto rebase: PR #%s is not confirmed open", pr_number)
-            return None
+            return refuse("pr_not_open")
         current_head = pr_head_sha(pr_number, repo=repo)
         if _REPLAYING.get() and not current_head:
             raise RuntimeError("conflict replay: PR head unavailable")
         if current_head != source:
             logger.warning("auto rebase: PR #%s no longer points at %s", pr_number, source)
-            return None
+            return refuse("head_moved")
 
         # #908: the target tip the test could not squash onto is the floor the
         # rebase result is held to, so later merges on base do not void it.
@@ -8326,7 +8341,7 @@ def create_app(
         existing = q().get_task(rebase_id)
         if existing is not None:
             old = existing.context if isinstance(existing.context, dict) else {}
-            return rebase_id if old.get("auto_rebase_of") == test_task_id else None
+            return rebase_id if old.get("auto_rebase_of") == test_task_id else refuse("rebase_id_conflict")
 
         context = {"prev_task_id": test_task_id, "auto_rebase_of": test_task_id,
                    "artifact_kind": "rebase",
@@ -8357,7 +8372,7 @@ def create_app(
         except TaskAlreadyExistsError:
             existing = q().get_task(rebase_id)
             old = existing.context if existing and isinstance(existing.context, dict) else {}
-            return rebase_id if old.get("auto_rebase_of") == test_task_id else None
+            return rebase_id if old.get("auto_rebase_of") == test_task_id else refuse("rebase_id_conflict")
         except _PausedError:
             try:
                 retry_on_sqlite_lock(q().outbox_reopen, test_task_id)
@@ -8385,7 +8400,7 @@ def create_app(
             if _REPLAYING.get():
                 raise
             logger.exception("auto rebase: enqueue failed for %s", test_task_id)
-            return None
+            return refuse("rebase_enqueue_failed")
         try:
             _try_push_next("implementer")
         except _PausedError:
@@ -10084,8 +10099,10 @@ def create_app(
         # identity either way under P2a, and the receipt records that it is.
         _nonce, _presenter = result.take_executor_binding()
         merge_owner = "" if _REPLAYING.get() else f"merge-{uuid.uuid4().hex}"
-        conflict_owner = (f"conflict-{uuid.uuid4().hex}" if _task is not None
-                          and _is_conflict_rebase_result(_task.task_type, result) else None)
+        not_run = (_script_tester.not_run_trigger(result.status, result.error_info)
+                   if _task is not None and _task.task_type == "test"
+                   and not _pr_mismatch and "auto_batch_attempt" not in ctx else None)
+        not_run_owner = f"not-run-{uuid.uuid4().hex}" if not_run else None
         try:
             task_type = retry_on_sqlite_lock(
                 q().submit_result, task_id, result, nonce=_nonce,
@@ -10103,7 +10120,7 @@ def create_app(
                     _artifact_held is not None and
                     _artifact_held.startswith(MISSING_IMPLEMENT_REF_DETAIL)
                 ),
-                cascade_owner=conflict_owner,
+                cascade_owner=not_run_owner,
                 allow_review_replay=_REPLAYING.get(),
                 validate_review=not _REPLAYING.get(),
                 adopted_fallback_task_id=_adopted_fallback_id)
@@ -10293,7 +10310,7 @@ def create_app(
                            f"stop_epoch={_pepoch}). result는 저장됨, 후속 stage 미생성.")
             return {"status": "ok", "task_id": task_id, "suppressed_by_pause": True,
                     "pause_generation": _pepoch, "cascade_suppressed": True}
-        if conflict_owner and (_ob["state"] != "replaying" or _ob["lease_owner"] != conflict_owner):
+        if not_run_owner and (_ob["state"] != "replaying" or _ob["lease_owner"] != not_run_owner):
             # INSERT OR IGNORE retained a previous result or its active lease.
             return {"status": "ok", "duplicate": True}
         if _artifact_held is not None:
@@ -10362,22 +10379,27 @@ def create_app(
                         _existing_fix = None
                     if _existing_fix is None:
                         logger.info("test failure %s has no fix successor", task_id)
-            elif conflict_owner:
+            elif not_run_owner:
                 try:
-                    _auto_enqueue_conflict_rebase(task_id, result)
-                    if not retry_on_sqlite_lock(q().outbox_mark_applied, task_id, conflict_owner):
-                        raise RuntimeError("conflict cascade lease lost")
+                    if not_run == "script_test_merge_conflict":
+                        _auto_enqueue_conflict_rebase(task_id, result)
+                    else:
+                        _refuse_not_run(task_id, not_run)
+                    if not retry_on_sqlite_lock(q().outbox_mark_applied, task_id, not_run_owner):
+                        raise RuntimeError("test_not_run cascade lease lost")
                 except _PausedError:
                     raise  # STOP already reopened the outbox.
                 except Exception as exc:
-                    logger.exception("conflict cascade unfinished for %s", task_id)
+                    logger.exception("test_not_run cascade unfinished for %s", task_id)
                     try:
-                        retry_on_sqlite_lock(q().outbox_finish_claim, task_id, conflict_owner,
+                        retry_on_sqlite_lock(q().outbox_finish_claim, task_id, not_run_owner,
                                              state="pending")
                     except Exception:
-                        logger.exception("conflict lease will expire for %s", task_id)
-                    raise HTTPException(status_code=503, detail=(
-                        "Result stored. Conflict cascade pending replay.")) from exc
+                        logger.exception("test_not_run lease will expire for %s", task_id)
+                    raise HTTPException(status_code=503, detail={
+                        "status": "HOLD", "reason": "test_not_run_cascade_pending",
+                        "task_id": task_id,
+                    }) from exc
             elif result.status == "failed" and _script_tester.is_script_test_result(result):
                 logger.info(f"POST /tasks/{task_id}/result: script test failed; no retry")
             elif result.status == "failed":
@@ -10647,6 +10669,30 @@ def create_app(
                     if q().outbox_mark_applied(parent, owner):
                         done.append(parent)
                     continue
+                rd = json.loads(claim["result_json"])
+                trigger = (_script_tester.not_run_trigger(rd.get("status"), rd.get("error_info"))
+                           if task is not None and task.task_type == "test"
+                           and "auto_batch_attempt" not in ctx else None)
+                if trigger:
+                    stored = TaskResult(**rd)
+                    if (task.status != stored.status or task.error_info != stored.error_info
+                            or stored.task_id != parent or task.pr_number != stored.pr_number
+                            or hold_mismatched_pr_result(parent, stored, ctx)[1]):
+                        mq.outbox_finish_claim(parent, owner, state="expired")
+                        continue
+                    child = mq.has_successor(parent)
+                    refused = mq.has_not_run_refusal(parent)
+                    if child or refused or trigger == "host_suite_contended":
+                        # Only local evidence or delivery can still be owed.
+                        # Never retry a committed decision or consume a second nonce.
+                        if not child:
+                            if refused:
+                                _coordinator_notice(parent, "lineage_end", "delivery retry")
+                            else:
+                                _refuse_not_run(parent, trigger)
+                        if mq.outbox_mark_applied(parent, owner):
+                            done.append(parent)
+                        continue
                 if not math.isfinite(created) or created > time.time():
                     disposition, reason = "pending", "invalid_created_at"
                 elif time.time() - created > max_age:
@@ -10660,7 +10706,6 @@ def create_app(
                             disposition = "expired"
                             reason = "parent_cancelled_or_superseded"
                         else:
-                            rd = json.loads(claim["result_json"])
                             pr = (rd.get("pr_number") or task.pr_number or
                                   ctx.get("pr_number"))
                             if pr:
@@ -10673,6 +10718,11 @@ def create_app(
                                     from agent_crew.github import pr_state
                                     state = pr_state(int(pr), repo=repo, timeout=5.0)
                                     if state in ("closed", "merged"):
+                                        if trigger == "script_test_merge_conflict":
+                                            _refuse_not_run(parent, "pr_not_open")
+                                            if mq.outbox_mark_applied(parent, owner):
+                                                done.append(parent)
+                                            continue
                                         disposition, reason = "expired", f"pr_{state}"
                                     elif state != "open":
                                         disposition, reason = "pending", "pr_state_unknown"
@@ -10693,16 +10743,10 @@ def create_app(
             # escalation gate+telegram/queue push)는 skip. replay side-effect boundary 확립.
             _rtok = _REPLAYING.set(True)
             try:
-                rd = json.loads(claim.get("result_json") or "{}")
                 stored_result = TaskResult(**rd)
-                if _is_conflict_rebase_result(task.task_type, stored_result):
+                if trigger == "script_test_merge_conflict":
                     # The accepted result has consumed its CEA receipt. Resume
                     # only the cascade, using the original head and live gate.
-                    if (task.status != "failed" or task.error_info != stored_result.error_info
-                            or stored_result.task_id != parent or task.pr_number != stored_result.pr_number
-                            or hold_mismatched_pr_result(parent, stored_result, ctx)[1]):
-                        q().outbox_finish_claim(parent, owner, state="expired")
-                        continue
                     _auto_enqueue_conflict_rebase(parent, stored_result)
                     _lineage_end_notice(parent)
                     if q().outbox_mark_applied(parent, owner):
