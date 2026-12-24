@@ -5690,7 +5690,7 @@ def create_app(
     async def _recover_unspawned_dispatch(task_id: str, reason: str) -> None:
         for attempt in range(3):
             try:
-                if q().requeue_dispatcher_claim(task_id, reason=reason):
+                if await asyncio.to_thread(q().requeue_dispatcher_claim, task_id, reason=reason):
                     logger.error("dispatcher: recovered unspawned task=%s reason=%s",
                                  task_id, reason)
                 else:
@@ -7732,33 +7732,37 @@ def create_app(
                 await asyncio.sleep(interval)
                 try:
                     _refresh_role_map()
-                    if _notice_role_map_refusal():
+                    # #1390: the DB sweeps below run in a thread, one after
+                    # another as before; on the loop a write parked in SQLite's
+                    # busy handler stalled every HTTP request.
+                    if await asyncio.to_thread(_notice_role_map_refusal):
                         continue
-                    _reroute_stale_bindings()
-                    _bind_independent_reviews()
+                    await asyncio.to_thread(_reroute_stale_bindings)
+                    await asyncio.to_thread(_bind_independent_reviews)
                     _AGENT_TO_ROLES, _workers, _discuss_workers = _worker_role_map()
                     await _dispatch_independent_cloud_reviews()
                     try:
-                        _resume_codex_quota_holds()
+                        await asyncio.to_thread(_resume_codex_quota_holds)
                     except Exception:
                         logger.exception("codex quota hold scan failed — continuing dispatch")
                     try:
-                        _apply_pool_signal()
+                        await asyncio.to_thread(_apply_pool_signal)
                     except Exception:
                         logger.exception("pool signal scan failed — continuing dispatch")
                     try:
-                        _apply_review_open_cap()
+                        await asyncio.to_thread(_apply_review_open_cap)
                     except Exception:
                         logger.exception("review open cap scan failed — continuing dispatch")
                     try:
-                        for op in q().pending_ci_merge_ops():
+                        for op in await asyncio.to_thread(q().pending_ci_merge_ops):
                             number = op.get("pr_number")
                             detail = op.get("last_error") or ""
                             checked = re.search(r" checked=([0-9.]+)", detail)
                             if (not number or number in ci_rechecks or
                                     (checked and time.time() - float(checked.group(1)) < 10)):
                                 continue
-                            review = q().latest_completed_review_for_pr(int(number))
+                            review = await asyncio.to_thread(
+                                q().latest_completed_review_for_pr, int(number))
                             if not review:
                                 continue
                             repo = (review.context or {}).get("repo") or ""
@@ -7788,7 +7792,7 @@ def create_app(
                         f"active_worktrees={len(active_worktrees)}"
                     )
                     try:
-                        _stop_externally_terminated_workers()
+                        await asyncio.to_thread(_stop_externally_terminated_workers)
                     except Exception:
                         logger.exception("external terminal scan failed — continuing dispatch")
                     # Reap completed dispatches, freeing their slots.
