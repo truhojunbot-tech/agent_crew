@@ -183,13 +183,17 @@ def run_e2e():
                     raise RuntimeError(f"CLI {args[0]} failed: {result.stdout} {result.stderr}")
                 return json.loads(result.stdout)
 
-            def post(task_id, task_type):
+            def post(task_id, task_type, pr_number=None, prev_task_id=None):
                 payload = {"task_id": task_id, "task_type": task_type,
                            "description": "sandbox CEA broker HTTP admission check",
                            "project": "alfred", "context": {"risk_tier": 1}}
                 if task_type in {"review", "test"}:
-                    payload["pr_number"] = 935
-                    payload["context"]["pr_number"] = 935
+                    pr_number = 935
+                    payload["pr_number"] = pr_number
+                if pr_number is not None:
+                    payload["context"]["pr_number"] = pr_number
+                if prev_task_id is not None:
+                    payload["context"]["prev_task_id"] = prev_task_id
                 req = urllib.request.Request(f"http://127.0.0.1:{port}/tasks",
                     data=json.dumps(payload).encode(), method="POST",
                     headers={"Content-Type": "application/json", "X-Crew-Project": "alfred"})
@@ -220,7 +224,13 @@ def run_e2e():
                           "--generation", str(paused["generation"] + 1),
                           "--source", "sandbox", "--decision-id", "T0-SANDBOX-RESUME")
             evidence["resume"] = resumed
-            evidence["allow"] = post("broker-e2e-allow", "review")
+            # #1397: POST /tasks refuses a review that names no implement row
+            # on the same PR, so the admitted review carries its lineage.
+            evidence["lineage"] = post("broker-e2e-impl", "implement", pr_number=935)
+            if evidence["lineage"]["http_status"] != 201:
+                raise RuntimeError("resumed implement lineage row was not admitted")
+            evidence["allow"] = post("broker-e2e-allow", "review",
+                                     prev_task_id="broker-e2e-impl")
             for case in ("block", "allow"):
                 receipt = evidence[case]["receipt"]
                 if not receipt or receipt["issuer"] != "agent_crew.cea.broker.sandbox":
