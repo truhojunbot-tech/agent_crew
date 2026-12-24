@@ -7901,10 +7901,10 @@ def create_app(
                                     _claude_cloud.cloud_max_per_day() != 0):
                                 _shadow_skip_ids = await asyncio.to_thread(
                                     _claude_cloud.cloud_review_skip_ids, q())
-                            task = await asyncio.to_thread(
-                                q().dequeue, agent=worker, role=_candidate_role,
-                                claimed_via="dispatcher", claim_source="dispatcher",
-                                skip_task_ids=_shadow_skip_ids)
+                            # g12: keep claimed_via on the same line as the claim call.
+                            task = await asyncio.to_thread(lambda: q().dequeue(claimed_via="dispatcher",
+                                agent=worker, role=_candidate_role,
+                                claim_source="dispatcher", skip_task_ids=_shadow_skip_ids))
                             if task is not None:
                                 break
                         if task is None and not _worker_roles:
@@ -7926,10 +7926,9 @@ def create_app(
                             for _override_type in _override_types:
                                 if _primary_busy and _override_type == "test":
                                     continue
-                                task = await asyncio.to_thread(
-                                    q().dequeue, agent=worker, claimed_via="dispatcher",
-                                    claim_source="dispatcher",
-                                    override_task_type=_override_type)
+                                task = await asyncio.to_thread(lambda: q().dequeue(claimed_via="dispatcher",
+                                    agent=worker, claim_source="dispatcher",
+                                    override_task_type=_override_type))
                                 if task is not None:
                                     break
                         if task is None:
@@ -8036,9 +8035,8 @@ def create_app(
                     for agent in _discuss_workers:
                         if agent in active_workers:
                             continue
-                        task = await asyncio.to_thread(
-                            q().dequeue_discuss_for_agent, agent, claimed_via="dispatcher",
-                            claim_source="dispatcher")
+                        task = await asyncio.to_thread(lambda: q().dequeue_discuss_for_agent(agent, claimed_via="dispatcher",
+                            claim_source="dispatcher"))
                         if task is None:
                             continue
                         assigned_roles = _AGENT_TO_ROLES.get(agent) or []
