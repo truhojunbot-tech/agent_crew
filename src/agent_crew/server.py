@@ -3455,7 +3455,7 @@ def create_app(
     def _ranked_timeout_response(scope, marker, response_state):
         """Return only effective head rows when the ranked worker times out."""
         _ranked_memory._record_fallback(marker)
-        with _ranked_memory._vector_pin(time.perf_counter() + .001) as pin:
+        with _ranked_memory._vector_pin(_ranked_memory._budget_clock().clock() + .001) as pin:
             vector_denial = _ranked_memory._denial(pin)
         # The storage wrapper reserves time for a bounded effectiveness rejoin.
         # Once the HTTP deadline expires, never start another SQLite operation.
@@ -9127,7 +9127,8 @@ def create_app(
             payload: dict = Body(...),
             x_agent_crew_project: Optional[str] = Header(None)):
         """Serve the A2 middle to coordinator hooks under a 300 ms bound."""
-        _ranked_deadline = time.monotonic() + .300
+        from agent_crew.memory_hybrid import LATENCY_BUDGET_SECONDS, budget_clock, retrieve_ranked_bounded
+        _ranked_deadline = budget_clock(_ranked_memory).clock() + LATENCY_BUDGET_SECONDS
         _require_project_identity(x_agent_crew_project)
         if _ranked_memory is None:
             raise HTTPException(status_code=503, detail="hybrid memory is not configured")
@@ -9145,7 +9146,6 @@ def create_app(
             byte_budget = int(payload.get("byte_budget", 16000))
         except (TypeError, ValueError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        from agent_crew.memory_hybrid import retrieve_ranked_bounded
         return await retrieve_ranked_bounded(
             _ranked_memory, scope, query, role, min(96, max(0, k)),
             min(65536, max(0, byte_budget)), deadline=_ranked_deadline)
