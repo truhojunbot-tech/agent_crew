@@ -279,6 +279,21 @@ def test_merged_fix_without_rereview_admits_fresh_root(q, monkeypatch):
     assert calls == [(ATHENA_REPO, PR_LANDED)]
 
 
+def test_admission_without_same_target_failure_skips_landed_prefetch(q, monkeypatch):
+    """#1236: a completed implement alone must not trigger the landed pre-fetch."""
+    _live_lineage(q, approve=False, rounds=0)
+    q.enqueue(_athena_task('other-rev', 'review', issue=UMBRELLA_ISSUE + 1, pr_number=PR_LANDED + 1))
+    _complete(q, 'other-rev', pr_number=PR_LANDED + 1, verdict='request_changes')
+    calls = _mock_pr_metadata(monkeypatch, {(ATHENA_REPO, PR_LANDED): _merged()})
+    builds = []
+    original = gate._build_landed_index
+    monkeypatch.setattr(gate, '_build_landed_index',
+                        lambda *a, **k: builds.append(1) or original(*a, **k))
+    assert q.enqueue(_new_root()) == 'impl-new-root'
+    assert calls == []
+    assert builds == []
+
+
 @pytest.mark.parametrize('meta', [_closed(), _open(), _unknown(), TimeoutError('gh timeout')])
 def test_cancelled_rereview_requires_known_merge(q, monkeypatch, meta):
     _cancelled_rereview(q)

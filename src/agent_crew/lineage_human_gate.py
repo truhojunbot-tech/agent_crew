@@ -2309,6 +2309,76 @@ def _is_landed_with_metadata(checks, pr_states):
     return True
 
 
+def _lineage_can_land(parsed, node):
+    """Whether ``node``'s lineage, including roots superseding it, has landing evidence."""
+    members, error = _resolved_chain(parsed, {node}, validate_cycles=False)
+    if error:
+        return True
+    lineage = {row["task_id"] for row, _ in members}
+    prs = {row["pr_number"] for row, _ in members} - {None}
+    grown = True
+    while grown:
+        grown = False
+        for row, ctx, *_ in parsed:
+            inherited = ctx.get("cap_inherited_from")
+            if row["task_id"] in lineage or not isinstance(inherited, dict):
+                continue
+            priors, prior_prs = inherited.get("root_task_ids"), inherited.get("pr_numbers")
+            if ((isinstance(priors, list) and lineage & {p for p in priors if isinstance(p, str)})
+                    or (isinstance(prior_prs, list)
+                        and prs & {p for p in prior_prs if type(p) is int})):
+                more, error = _resolved_chain(parsed, {row["task_id"]}, validate_cycles=False)
+                if error:
+                    return True
+                lineage.update(r["task_id"] for r, _ in more)
+                prs.update(r["pr_number"] for r, _ in more if r["pr_number"] is not None)
+                grown = True
+    return any(
+        row["task_id"] in lineage and row["status"] == "completed" and (
+            (row["task_type"] == "implement"
+             and (row["pr_number"] is not None or ctx.get("pr_number") is not None))
+            or (row["task_type"] == "review" and row["verdict"] == "approve"))
+        for row, ctx, *_ in parsed)
+
+
+def _landed_prefetch_needed(conn, parsed, *, context, task_id, pr, inherited_roots, intents):
+    """Cheap superset of the rows the landed pre-fetch could act on (#1092, #1236).
+
+    Building the landed index re-parses every lineage context, so it runs only
+    when a failed, request_changes or cap-refused row outside the admitted
+    request's own chain shares its target, PR or a work intent, and that row's
+    lineage holds a completed PR-bound implement or an approval.
+    """
+    linked, _ = _lineage_links(context)
+    resolved, error = _resolved_chain(parsed, ({n for n in linked if n != task_id}
+                                               | set(inherited_roots)))
+    if error:
+        return False
+    own = {row["task_id"] for row, _ in resolved}
+    targets = {(context.get("repo"), context.get("issue", context.get("issue_number")))}
+    targets.update((i.get("target_repo") or i.get("repo"), i.get("target_issue") or i.get("issue"))
+                   for i in intents)
+    targets = {t for t in targets if all(t)}
+    intent_ids = {node for i in intents for node in i["task_ids"]}
+    bound, _ = _resolved_chain(parsed, intent_ids, validate_cycles=False)
+    bound = {row["task_id"] for row, _ in bound}
+    for row, ctx, *_ in parsed:
+        if row["task_id"] in own or row["task_id"] == task_id:
+            continue
+        if not (row["task_id"] in bound
+                or (pr is not None and row["pr_number"] == pr)
+                or (ctx.get("repo"), ctx.get("issue", ctx.get("issue_number"))) in targets):
+            continue
+        if not ((row["task_type"] in ("review", "test")
+                 and (row["verdict"] == "request_changes" or row["status"] == "failed"))
+                or durable_cap_refusal(conn, row["task_id"])
+                or _legacy_lineage_end_refusal(conn, row, ctx)):
+            continue
+        if _lineage_can_land(parsed, row["task_id"]):
+            return True
+    return False
+
+
 def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
                           work_intent=None, inherited_roots=(), pr_states=None):
     """Fetch PR merge metadata for candidate landed lineages before entering the write lock.
@@ -2338,6 +2408,9 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
             return pr_states
         intent['task_ids'] = ids
         intents.append(intent)
+    if not _landed_prefetch_needed(conn, parsed, context=context, task_id=task_id, pr=pr,
+                                   inherited_roots=inherited_roots, intents=intents):
+        return pr_states
     by_id = {row['task_id']: (row, ctx) for row, ctx, *_ in parsed}
     roots_by_id, candidates, superseded_by, tainted_roots, root_prs = _build_landed_index(
         by_id, parsed, intents=intents)
