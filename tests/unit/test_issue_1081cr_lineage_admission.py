@@ -918,7 +918,7 @@ def test_one_alfred_design_round_after_two_plain_admissions(q, tmp_path):
         denied(q, design(f'invalid{i}', 'review3', invalid), 'invalid_technical_extra_round:design_reconciliation')
     wrong = design('third', 'review3')
     wrong.context.pop('capability_id')
-    denied(q, wrong, 'design_authority:invalid_capability')
+    denied(q, wrong, 'invalid_technical_extra_round:design_capability_mismatch')
     assert signed_queue(q, tmp_path).enqueue(design('third', 'review3'), ingress='http.tasks') == 'third'
     events = [e for e in q.get_exec_state('root')['events'] if e['event'] == 'lineage_extra_round_admitted']
     assert len(events) == 3
