@@ -90,6 +90,21 @@ def legacy_gemini_tester_policy(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _review_lineage_off_unless_lineage_test(monkeypatch, request):
+    """#1397: legacy HTTP tests post bare review rows as scaffolding.
+
+    Production refuses an HTTP review whose ``prev_task_id`` is not an
+    implement/fix row on the same PR. Tests that post a review only to drive a
+    result cascade are not about that gate, so it is off for them. Tests marked
+    ``review_lineage`` run with the production default.
+    """
+    if request.node.get_closest_marker("review_lineage"):
+        monkeypatch.delenv("AGENT_CREW_REVIEW_LINEAGE_REQUIRED", raising=False)
+        return
+    monkeypatch.setenv("AGENT_CREW_REVIEW_LINEAGE_REQUIRED", "0")
+
+
+@pytest.fixture(autouse=True)
 def _gemini_allowed_everywhere_unless_policy_test(monkeypatch, request):
     """#924c: let generic dispatch tests run gemini on tmp non-athena projects.
 

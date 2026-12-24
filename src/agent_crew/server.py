@@ -9573,6 +9573,56 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    def _refuse_review_without_lineage(task: TaskRequest) -> None:
+        """#1397: a review over HTTP must name the implement/fix row it reviews.
+
+        athena#1552/#1553/#1557 were manual review rows with no
+        ``prev_task_id``. Nothing upstream owned them, so the review result
+        drove a cascade no implementer lineage bounded. Server-created reviews
+        (cascade, auto-batch, re-review at a new head) are enqueued in-process
+        and never reach this route; they already carry their lineage.
+
+        ⛔Refuse when the parent cannot be verified — a refused review can be
+        re-posted with its lineage; a cascade started from an orphan cannot be
+        recalled. ``AGENT_CREW_REVIEW_LINEAGE_REQUIRED=0`` is the rollback.
+        """
+        if task.task_type != "review" or task.pr_number is None:
+            return
+        if os.getenv("AGENT_CREW_REVIEW_LINEAGE_REQUIRED", "1").strip() == "0":
+            return
+        ctx = task.context if isinstance(task.context, dict) else {}
+
+        def _refuse(why: str) -> None:
+            logger.warning("POST /tasks: REVIEW_WITHOUT_LINEAGE task_id=%s pr=%s: %s",
+                           task.task_id, task.pr_number, why)
+            raise HTTPException(status_code=422, detail={
+                "error": "REVIEW_WITHOUT_LINEAGE", "message": why,
+                "task_id": task.task_id, "pr_number": task.pr_number,
+                "prev_task_id": ctx.get("prev_task_id")})
+
+        prev_id = ctx.get("prev_task_id")
+        if not isinstance(prev_id, str) or not prev_id.strip():
+            _refuse("review requires context.prev_task_id naming its implement/fix task")
+        prev = q().get_task(prev_id)
+        if prev is None:
+            _refuse(f"prev_task_id {prev_id!r} does not exist")
+        if prev.task_type != "implement":
+            _refuse(f"prev_task_id {prev_id!r} is a {prev.task_type} row, not implement/fix")
+        prev_ctx = prev.context if isinstance(prev.context, dict) else {}
+        prev_result = q().get_result(prev_id)
+        prev_prs = {pr for pr in (
+            normalize_pr_number(prev.pr_number),
+            normalize_pr_number(prev_ctx.get("pr_number")),
+            normalize_pr_number(getattr(prev_result, "pr_number", None)),
+        ) if pr is not None}
+        if task.pr_number not in prev_prs:
+            _refuse(f"prev_task_id {prev_id!r} is not on PR #{task.pr_number} "
+                    f"(its PR: {sorted(prev_prs) or 'unknown'})")
+        repo = _repo_slug(str(ctx.get("repo") or "")).lower()
+        prev_repo = _repo_slug(str(prev_ctx.get("repo") or "")).lower()
+        if repo and prev_repo and repo != prev_repo:
+            _refuse(f"prev_task_id {prev_id!r} is on repo {prev_repo}, not {repo}")
+
     @app.post("/tasks", status_code=201)
     def post_task(task: TaskRequest,
                   x_agent_crew_project: Optional[str] = Header(default=None)):
@@ -9610,6 +9660,7 @@ def create_app(
         """
         _require_project_identity(x_agent_crew_project)
         _validate_task_admission_request(task)
+        _refuse_review_without_lineage(task)
         logger.info(f"POST /tasks: task_type={task.task_type}, task_id (will assign)...")
         try:
             # #892: a lock that outlasts busy_timeout rolled the INSERT back, so
