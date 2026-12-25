@@ -9753,8 +9753,8 @@ def create_app(
         _require_project_identity(x_agent_crew_project)
         try:
             return q().unbind_work_intent(op_id, body.get("task_ids"),
-                                          reason=body.get("reason") or "",
-                                          authority=body.get("authority") or "",
+                                          reason=body.get("reason"),
+                                          authority=body.get("authority"),
                                           rebind_to=body.get("rebind_to"))
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
