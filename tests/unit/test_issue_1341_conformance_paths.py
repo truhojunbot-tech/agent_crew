@@ -158,7 +158,8 @@ def test_implementation_match_is_exact_not_basename_suffix(tmp_path):
 
 
 def run_gate(tmp_path, monkeypatch, paths, verdict, records=BASE, *, reason="",
-             project="agent_crew", title="Fix", gate=None, receipt_extra=None):
+             project="agent_crew", title="Fix", gate=None, receipt_extra=None,
+             ctx=None, issue_body=""):
     monkeypatch.setenv("AGENT_CREW_CEA_REGISTRY_PATH", registry(tmp_path, records))
     monkeypatch.setenv("AGENT_CREW_CONFORMANCE_GATE_CMD", "fake-gate")
     monkeypatch.setattr("agent_crew.github.pr_head_sha", lambda *a, **k: "a" * 40)
@@ -166,11 +167,11 @@ def run_gate(tmp_path, monkeypatch, paths, verdict, records=BASE, *, reason="",
     monkeypatch.setattr("agent_crew.github.post_pr_comment",
                         lambda pr, body, **k: comments.append(body) or True)
     queue = Mock()
-    queue.get_task_context.return_value = {}
+    queue.get_task_context.return_value = dict(ctx or {})
 
     def run(cmd, **kwargs):
         if cmd[:3] == ["gh", "issue", "view"]:
-            return subprocess.CompletedProcess(cmd, 0, "", "")
+            return subprocess.CompletedProcess(cmd, 0, issue_body, "")
         if cmd[:3] == ["gh", "pr", "diff"]:
             diff = "".join(f"diff --git a/{p} b/{p}\n+++ b/{p}\n" for p in sorted(paths))
             return subprocess.CompletedProcess(cmd, 0, diff, "")
@@ -354,4 +355,85 @@ def test_real_gate_support_only_without_suite(tmp_path, monkeypatch, real_gate, 
     receipt = json.loads(Path(record["receipt_path"]).read_text())
     assert receipt["reason"] == "UNREGISTERED_MODIFY"
     assert record["verdict"] == "ALLOW" and record["gate_reason"] == "UNREGISTERED_MODIFY"
+    assert comments == []
+
+
+MEMORY = ["agent-crew.durable-memory-context-pack", "alfred.adr001-memory-layers"]
+
+
+def receipt_of(record):
+    receipt = json.loads(Path(record["receipt_path"]).read_text())
+    return receipt["verdict"], receipt["reason"]
+
+
+def test_real_gate_foreign_owner_blocks_with_a_neutral_title(tmp_path, monkeypatch, real_gate):
+    # Review of #1409: the gate finds owners by text; a title naming nothing
+    # left the foreign record unmatched, so REVIEW and merge_allowed.
+    records, gate = real_gate(MEMORY)
+    change, record, _ = run_gate(tmp_path, monkeypatch, ["src/agent_crew/memory_runtime.py"],
+                                 "BLOCK", records, title="Reduce SQLite contention", gate=gate)
+    assert change["foreign_paths"] == {"src/agent_crew/memory_runtime.py":
+                                       ["alfred.adr001-memory-layers"]}
+    assert receipt_of(record) == ("BLOCK", "OWNER_CONFLICT")
+    assert record["merge_allowed"] is False and record["verdict"] == "BLOCK"
+
+
+def declare(source, cap):
+    """Explicit declaration from the task context or from the issue body."""
+    if source == "context":
+        return {"ctx": {"capability_id": cap}}
+    return {"issue_body": f"Some text\ncapability_id: {cap}\n"}
+
+
+@pytest.mark.parametrize("source", ["context", "issue"])
+def test_real_gate_explicit_declaration_keeps_foreign_owner_block(tmp_path, monkeypatch,
+                                                                 real_gate, source):
+    records, gate = real_gate(MEMORY)
+    change, record, _ = run_gate(
+        tmp_path, monkeypatch, ["src/agent_crew/memory_runtime.py"], "BLOCK", records,
+        title="Fix memory layer", gate=gate,
+        **declare(source, "agent-crew.durable-memory-context-pack"))
+    assert change["rejected_declaration"]["source"] == source
+    assert receipt_of(record) == ("BLOCK", "OWNER_CONFLICT")
+    assert record["merge_allowed"] is False
+
+
+PIPELINE = ["agent-crew.task-pipeline-lifecycle", "agent-crew.lineage-human-gate",
+            "agent-crew.test-suite"]
+
+
+@pytest.mark.parametrize("source", ["context", "issue"])
+@pytest.mark.parametrize("paths", [
+    ["src/agent_crew/telemetry.py"],
+    ["src/agent_crew/cli.py", "src/agent_crew/lineage_human_gate.py"],
+])
+def test_real_gate_explicit_declaration_does_not_allow_uncovered_or_split(
+        tmp_path, monkeypatch, real_gate, source, paths):
+    records, gate = real_gate(PIPELINE)
+    change, record, comments = run_gate(
+        tmp_path, monkeypatch, paths, "REVIEW", records, gate=gate,
+        **declare(source, "agent-crew.task-pipeline-lifecycle"))
+    assert change["evidence_source"]["capability_id"] == "derived"
+    assert change["rejected_declaration"] == {
+        "capability_id": "agent-crew.task-pipeline-lifecycle", "source": source,
+        "foreign_paths": [],
+        "uncovered_paths": [p for p in paths if "lineage" in p or "telemetry" in p]}
+    assert receipt_of(record) == ("REVIEW", "UNREGISTERED_MODIFY")
+    assert record["verdict"] == "REVIEW"
+    assert "`agent-crew.task-pipeline-lifecycle`" in comments[0]
+
+
+@pytest.mark.parametrize("source", ["context", "issue"])
+def test_real_gate_valid_explicit_declaration_keeps_precedence(tmp_path, monkeypatch,
+                                                              real_gate, source):
+    # server.py is also covered by a narrower record; the declaration still wins.
+    records, gate = real_gate(PIPELINE + ["agent-crew.durable-attribution-lifecycle-stream"])
+    change, record, comments = run_gate(
+        tmp_path, monkeypatch, ["src/agent_crew/server.py", "tests/unit/test_x.py"],
+        "ALLOW", records, gate=gate,
+        **declare(source, "agent-crew.task-pipeline-lifecycle"))
+    assert change["capability_id"] == "agent-crew.task-pipeline-lifecycle"
+    assert change["evidence_source"]["capability_id"] == source
+    assert "rejected_declaration" not in change
+    assert receipt_of(record)[0] == "ALLOW" and record["merge_allowed"] is True
     assert comments == []

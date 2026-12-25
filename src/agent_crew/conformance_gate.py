@@ -170,6 +170,7 @@ def _registry_capabilities_by_path(project: str, paths: set[str], registry_path:
       non-support path. The gate evaluates one declaration, so a split is not
       declared and must be reviewed.
     * ``support_only`` — every path is a test/doc and none maps to a record.
+    * ``own_capabilities`` — the project's active records.
 
     Retired, withdrawn or superseded records are never selected.
     """
@@ -231,7 +232,8 @@ def _registry_capabilities_by_path(project: str, paths: set[str], registry_path:
                             and not foreign_paths,
             "unregistered_paths": unregistered,
             "foreign_paths": foreign_paths,
-            "excluded_paths": excluded}
+            "excluded_paths": excluded,
+            "own_capabilities": sorted(breadth)}
 
 
 def test_pass_for_head(queue, review_task_id: str, pr_number: int,
@@ -341,6 +343,8 @@ def _conformance_gate_allows_merge(queue, task_id: str, *, project: str,
     evidence_error = ""
     unregistered_paths: list[str] = []
     split_capabilities: list[str] = []
+    foreign_paths: dict = {}
+    rejected_declaration: dict = {}
     support_only = False
     try:
         ctx = retry_on_sqlite_lock(queue.get_task_context, task_id, compact=True) or {}
@@ -384,12 +388,13 @@ def _conformance_gate_allows_merge(queue, task_id: str, *, project: str,
                            "ref": f"issue#{issue}" if issue else f"pr#{pr_number}"},
         "evidence_source": {},
     }
+    derived_capability = (project.replace("_", "-") +
+                          (f".issue-{issue}" if issue else f".pr-{pr_number}"))
     if isinstance(ctx.get("capability_id"), str) and ctx["capability_id"].strip():
         change["capability_id"] = ctx["capability_id"].strip()
         change["evidence_source"]["capability_id"] = "context"
     else:
-        change["capability_id"] = (project.replace("_", "-") +
-                                   (f".issue-{issue}" if issue else f".pr-{pr_number}"))
+        change["capability_id"] = derived_capability
         change["evidence_source"]["capability_id"] = "derived"
         if issue:
             try:
@@ -446,23 +451,44 @@ def _conformance_gate_allows_merge(queue, task_id: str, *, project: str,
                 # the implementation files out of the gate's matched text.
                 change["text"] += "\n" + "\n".join(
                     sorted(paths, key=lambda p: (_is_support_path(p), p))[:20])
-            if change["evidence_source"]["capability_id"] == "derived":
-                mapping = _registry_capabilities_by_path(
-                    project, paths, capability_registry_path(os.environ), repo=repo)
-                if mapping is not None:
-                    change["path_capabilities"] = mapping["path_capabilities"]
-                    for key in ("unregistered_paths", "foreign_paths", "excluded_paths",
-                                "split_capabilities"):
-                        if mapping[key]:
-                            change[key] = mapping[key]
-                    unregistered_paths = mapping["unregistered_paths"]
-                    split_capabilities = mapping["split_capabilities"]
-                    support_only = mapping["support_only"]
-                    if support_only:
-                        change["support_only"] = True
-                    if mapping["capability_id"]:
-                        change["capability_id"] = mapping["capability_id"]
-                        change["evidence_source"]["capability_id"] = "registry_path"
+            mapping = _registry_capabilities_by_path(
+                project, paths, capability_registry_path(os.environ), repo=repo)
+            if mapping is not None:
+                change["path_capabilities"] = mapping["path_capabilities"]
+                for key in ("unregistered_paths", "foreign_paths", "excluded_paths",
+                            "split_capabilities"):
+                    if mapping[key]:
+                        change[key] = mapping[key]
+                unregistered_paths = mapping["unregistered_paths"]
+                split_capabilities = mapping["split_capabilities"]
+                foreign_paths = mapping["foreign_paths"]
+                support_only = mapping["support_only"]
+                if support_only:
+                    change["support_only"] = True
+                if foreign_paths:
+                    # The gate finds owners by text, so a neutral title hid the
+                    # foreign record its path overlap check needs (#1341).
+                    change["text"] += "\n" + "\n".join(
+                        sorted({c for caps in foreign_paths.values() for c in caps}))
+                source = change["evidence_source"]["capability_id"]
+                declared = change["capability_id"]
+                if source != "derived" and declared in mapping["own_capabilities"]:
+                    # An explicit declaration wins only when the paths agree:
+                    # found and own, the gate narrows foreign matches to it and
+                    # never sees an uncovered or split path. An unknown ID is
+                    # UNREGISTERED_MODIFY at the gate already.
+                    rejected = [p for p in sorted(paths) if not _is_support_path(p)
+                                and declared not in mapping["path_capabilities"].get(p, ())]
+                    if foreign_paths or rejected:
+                        change["rejected_declaration"] = {
+                            "capability_id": declared, "source": source,
+                            "foreign_paths": sorted(foreign_paths), "uncovered_paths": rejected}
+                        rejected_declaration = change["rejected_declaration"]
+                        change["capability_id"] = derived_capability
+                        change["evidence_source"]["capability_id"] = "derived"
+                elif source == "derived" and mapping["capability_id"]:
+                    change["capability_id"] = mapping["capability_id"]
+                    change["evidence_source"]["capability_id"] = "registry_path"
             if "portable_core" not in change:
                 change["portable_core"] = any(p.startswith("src/agent_crew/") for p in paths)
                 change["evidence_source"]["portable_core"] = "derived"
@@ -548,6 +574,10 @@ def _conformance_gate_allows_merge(queue, task_id: str, *, project: str,
         record["unregistered_paths"] = unregistered_paths
     if split_capabilities:
         record["split_capabilities"] = split_capabilities
+    if foreign_paths:
+        record["foreign_paths"] = foreign_paths
+    if rejected_declaration:
+        record["rejected_declaration"] = rejected_declaration
     if support_only:
         record["support_only"] = True
     if gate_verdict:
@@ -568,6 +598,10 @@ def _conformance_gate_allows_merge(queue, task_id: str, *, project: str,
                    f"changed path and the gate reads one declaration, so none was declared. Records: "
                    + ", ".join(f"`{c}`" for c in split_capabilities)
                    if split_capabilities else "")
+                + (f"\n\ndeclared capability `{rejected_declaration['capability_id']}` "
+                   f"({rejected_declaration['source']}) was not sent: the changed paths "
+                   f"do not all belong to it"
+                   if rejected_declaration else "")
                 + f"\n\n```json\n{receipt_bytes.decode('utf-8', 'replace')[:6000]}\n```")
         if not github.post_pr_comment(pr_number, body, repo=repo):
             click.echo("Warning: could not post conformance gate receipt to the PR")
