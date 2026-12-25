@@ -104,7 +104,7 @@ def active_implement_sibling(conn, *, project, pr_number, task_context, task_id,
                              parsed=None):
     """Identify siblings using explicit edges, never shared issue metadata.
 
-    Called under the queue writer lock. A PR match is independently sufficient;
+    A PR match is independently sufficient;
     without it, both the root and the review/test finding must match.
 
     #1194: ``parsed`` is :func:`_project_rows` for the same project, already
@@ -241,9 +241,8 @@ def _project_rows(conn, project):
 def refresh_project_rows(conn, project, previous):
     """:func:`_project_rows`, reusing ``previous`` for every unchanged context.
 
-    #1194: admission reads the rows once before the write lock. When another
-    connection committed in between, the locked re-read still has to see every
-    row. Compare digests of the projected text to reuse unchanged contexts
+    #1404: admission also refreshes outside the write lock after a racing
+    change to the projection. Compare digests to reuse unchanged contexts
     without retaining a second copy alongside the decoded dictionaries.
     """
     known = {entry[0]["task_id"]: entry for entry in previous or ()}
@@ -857,6 +856,7 @@ def _replacement_refusal(conn, child, *, named, review_ctx, current_pr_head):
 
     events = set()
     posted = row["result_posted_at"]
+    dispatcher_failed = False
     for event in conn.execute(
             "SELECT event, at, fields FROM task_exec_events WHERE task_id=?", (row["task_id"],)):
         events.add(event["event"])
@@ -869,14 +869,21 @@ def _replacement_refusal(conn, child, *, named, review_ctx, current_pr_head):
         # _record_end_on writes both timestamps from the exact same value.
         if (event["event"] == "dispatcher_failed" and fields.get("status") == "failed"
                 and event["at"] == posted):
-            posted = None
-    if posted is not None or events & _RESULT_OR_COMMIT_EVENTS:
+            dispatcher_failed = True
+    if (posted is not None and not dispatcher_failed) or events & _RESULT_OR_COMMIT_EVENTS:
         return "worker_result_or_commit"
 
     if named:
         tags = {v.strip().lower() for v in (error.get("kind"), error.get("reason"))
                 if isinstance(v, str)}
-        if not tags & _NAMED_REPLACEABLE_FAILURE_KINDS:
+        # Before #1403 the dispatcher left exhausted 429s typed as transient.
+        legacy_exhausted_429 = (
+            dispatcher_failed
+            and error.get("kind") == "transient"
+            and error.get("reason") == "transient_max_retries"
+            and error.get("provider_code") == "http_429"
+        )
+        if not legacy_exhausted_429 and not tags & _NAMED_REPLACEABLE_FAILURE_KINDS:
             return "non_replaceable_failure_kind"
         if "dispatched" not in events and evidence["dispatched_at"] is None:
             return "missing_dispatch"
@@ -1015,6 +1022,7 @@ def read_comment_design_records(context):
 #: reply and the verdict. Append-only (``task_exec_events``); a context patch
 #: cannot produce it, so a design review grants only through it (c7666587583 #1).
 REVIEW_REPLY_ACCEPTED_EVENT = "chatgpt_reply_accepted"
+DESIGN_ARTIFACT_KIND = "design"
 
 _REVIEW_HEADER_PREFIX = "[CHATGPT][INDEPENDENT-REVIEW]"
 #: ``request/artifact=c<id>`` + optional sub-artifact selector (``#L1``, ``/L1``,
@@ -1195,7 +1203,7 @@ def _review_state(parsed, ref, *, issue, repo, binding=None, comment_records=Non
         for fields in _accepted_review_replies(conn, row["task_id"]):
             artifact = fields.get("artifact")
             if (fields.get("verdict") != "approve" or not isinstance(artifact, dict)
-                    or artifact != dispatched or artifact.get("kind") != "design"
+                    or artifact != dispatched or artifact.get("kind") != DESIGN_ARTIFACT_KIND
                     or artifact.get("sha") != head
                     or artifact.get("pr_number") != binding["pr_number"]
                     or (comment is not None and str(fields.get("reply_comment_id")) != comment)):

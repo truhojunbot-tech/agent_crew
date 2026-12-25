@@ -9,7 +9,7 @@ statements, never wall time:
 * the read-only decision runs in a read transaction before BEGIN IMMEDIATE;
 * a refusal that writes nothing never opens BEGIN IMMEDIATE;
 * under the lock nothing is re-read unless another connection committed in
-  between (``PRAGMA data_version``), and then the locked re-read decides;
+  between (``PRAGMA data_version``), and then a fresh snapshot decides;
 * outcomes, rows, events and receipts match the old all-under-the-lock path.
 """
 import json
@@ -128,7 +128,7 @@ def test_admitted_extra_round_reads_project_rows_outside_the_lock(q, trace):
     assert [e.get('admitted_task_id') for e in events] == ['extra1']
 
 
-def test_commit_between_check_and_lock_is_re_decided_under_the_lock(q, trace, monkeypatch):
+def test_commit_between_check_and_lock_is_re_decided_outside_the_lock(q, trace, monkeypatch):
     """A sibling admitted after the read-only check is still seen."""
     q.enqueue(task('root'))
     finish(q, 'root')
@@ -145,7 +145,7 @@ def test_commit_between_check_and_lock_is_re_decided_under_the_lock(q, trace, mo
     with pytest.raises(LineageSiblingActiveError) as e:
         q.enqueue(task('late'))
     assert e.value.blocking_task_id == 'root'
-    assert any(PROJECT_READ in s for s in locked_statements(trace))
+    assert not any(PROJECT_READ in s for s in locked_statements(trace))
     assert q.get_task('late') is None
 
 
@@ -224,7 +224,10 @@ def test_concurrent_same_task_id_yields_one_admission(q, monkeypatch):
 
     def both_pass(self, *args, **kwargs):
         snapshot = precheck(self, *args, **kwargs)
-        barrier.wait()  # both read "no such task_id" before either writes
+        # Only the first reads rendezvous. A receipt commit can invalidate
+        # just one snapshot, leaving no peer for a second barrier.
+        if kwargs.get('previous') is None:
+            barrier.wait()
         return snapshot
 
     monkeypatch.setattr(TaskQueue, '_admission_precheck', both_pass)
@@ -301,13 +304,13 @@ def _state(q):
     return tasks, events, receipts
 
 
-def test_outcomes_rows_and_receipts_match_the_all_locked_path(tmp_path, monkeypatch):
+def test_outcomes_rows_and_receipts_match_the_cold_fallback(tmp_path, monkeypatch):
     monkeypatch.setenv('AGENT_CREW_REVIEW_FIX_MAX_ROUNDS', '1')
     monkeypatch.setenv('AGENT_CREW_CEA_MODE', 'off')
     monkeypatch.setattr(TaskQueue, '_resolve_review_head', lambda *a: '')
     new = TaskQueue(str(tmp_path / 'new.db'))
     new_out = _scenario(new)
-    # The old path: no precheck, every read and decision under the lock.
+    # No precheck: the cold fallback must reach the same decision.
     monkeypatch.setattr(TaskQueue, '_admission_precheck', lambda *a, **kw: None)
     old = TaskQueue(str(tmp_path / 'old.db'))
     old_out = _scenario(old)
@@ -372,7 +375,7 @@ def test_malformed_review_context_raises_as_before(q, trace):
                               project='agent_crew', branch='feature', pr_number=23,
                               context={'risk_tier': 1, 'pr_number': 23,
                                        'reviewed_sha': SHA}))
-    # The precheck deferred to the locked path, which raised it as before.
+    # The precheck deferred to the fallback, which checked STOP before retrying.
     assert begins(trace)
 
 
