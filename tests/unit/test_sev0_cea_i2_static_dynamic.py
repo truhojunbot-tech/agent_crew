@@ -343,8 +343,9 @@ PENDING_WRITERS = {
                  "reset_stale_to_pending", "defer_push_delivery",
                  "defer_provider_capacity", "defer_prep_retry"},
 }
-#: callers of those writers that are themselves "paths back" (server/cli).
-REQUEUE_CALLERS = {"server.py": {"_requeue_orphans", "requeue"}, "cli.py": {"recover"}}
+#: callers of those writers that are themselves "paths back".
+REQUEUE_CALLERS = {"server.py": {"_requeue_orphans", "requeue"}, "cli.py": {"recover"},
+                   "auto_batch.py": {"publish_review", "at_acquire"}}
 
 
 def _pending_writes():
@@ -449,8 +450,10 @@ def test_static_requeue_callers_are_inventoried():
     #     server.py:8842 (HTTP GET /tasks/next record_dispatch_locked)
     # #1010 adds two pre-post requeues, both before any request is posted:
     #   - chatgpt_review.py request_thread_unreadable, request_intent_locked
-    assert calls == {"chatgpt_review.py": 5, "claude_cloud.py": 6, "cli.py": 1,
-                     "mcp_server.py": 1, "server.py": 13}, calls
+    # #1229: publish_review returns a mismatched builder claim. at_acquire
+    # requeues the owner to reconcile, join or begin an integration review wait.
+    assert calls == {"auto_batch.py": 4, "chatgpt_review.py": 5, "claude_cloud.py": 6,
+                     "cli.py": 1, "mcp_server.py": 1, "server.py": 13}, calls
 
 
 def _claimed(tmp_path, name, mode, *, config=None):

@@ -35,17 +35,22 @@ from agent_crew.cea.intent import (
     Target as _CeaTarget, WorkClass as _CeaWorkClass,
     canonical_anchors as _cea_canonical_anchors,
     canonical_scope_anchor as _cea_canonical_scope_anchor)
+from agent_crew.cea.schema import canonical_json as _cea_canonical_json
 from agent_crew.cea.store import ensure_schema as _cea_ensure_schema
 from agent_crew.cea.validator import ValidationOutcome as _CeaOutcome
 from agent_crew import pool_signal
+from agent_crew.lineage_human_gate import (
+    DESIGN_CORRECTIVE_V1, TEST_NOT_RUN_CODES, LineageHumanGateError, check_design_route, design_route_binding,
+)
 from agent_crew.context_identity import CONTEXT_SCHEMA_VERSION
 from agent_crew.protocol import (
-    GateRequest, TaskRequest, TaskResult, RESULT_BRANCH_CONTEXT_KEY,
+    DefaultPriority, GateRequest, TaskRequest, TaskResult, RESULT_BRANCH_CONTEXT_KEY,
     RESULT_COMMIT_CONTEXT_KEY, normalize_pr_number as _normalize_pr_number,
     validate_review_result,
 )
 from agent_crew.role_mapping import (
-    GEMINI_ATHENA_ONLY, ROLE_BOUND_PROVIDERS, RoleResolutionError, effective_role_mapping,
+    GEMINI_ATHENA_ONLY, ROLE_BOUND_PROVIDERS, TASK_TYPE_TO_ROLE, RoleResolutionError,
+    effective_role_mapping, enforce_agy_claude_role, is_agy_claude,
     gemini_athena_only_refusal, gemini_context_refusal, is_gemini_family, provider_family, provider_task_types,
     refuse_gemini_implementer_unbound, refuse_gemini_outside_athena, role_policy_refusal,
 )
@@ -124,10 +129,29 @@ class _TimedConnection(sqlite3.Connection):
         return super().close()
 
 
+def merge_receipt_stop(op, head_sha: str, cap: int) -> str:
+    """Existing receipt protections apply both before reset and before rearming."""
+    if not op:
+        return ""
+    if op["state"] == "done":
+        return "merged"
+    error = op["last_error"] or ""
+    if op["state"] == "skipped" and error.startswith(f"head={head_sha} CI pending timed out"):
+        return "ci_timeout"
+    if op["state"] != "failed" or (head_sha and not error.startswith(f"head={head_sha} ")):
+        return ""
+    if error.startswith(f"head={head_sha} CI red:"):
+        return "ci_red"
+    return "merge_attempt_cap" if op["attempt"] >= cap else ""
+
+
 def is_sqlite_locked_error(exc: BaseException) -> bool:
     """True when ``exc`` is SQLite lock contention (database/table locked)."""
     if not isinstance(exc, sqlite3.OperationalError):
         return False
+    code = getattr(exc, "sqlite_errorcode", 0)
+    if code and (code & 0xff) in (5, 6):  # SQLITE_BUSY / SQLITE_LOCKED, including extended codes
+        return True
     msg = str(exc).lower()
     return "database is locked" in msg or "database table is locked" in msg
 
@@ -241,6 +265,22 @@ _TASK_TYPE_WORK_CLASS = {
     "discuss": _CeaWorkClass.OPS,
     "ops": _CeaWorkClass.OPS,
 }
+
+
+def _index_design_binding(conn, task_id, admitted, binding):
+    """Require the exact enqueue receipt before its enclosing transaction commits."""
+    missing = LineageHumanGateError(task_id, "corrective_round:binding_missing")
+    if not conn.in_transaction or not admitted or admitted.get("task_id") != task_id:
+        raise missing
+    try:
+        conn.execute(
+            "INSERT INTO design_corrective_admissions(task_id, receipt_id, receipt_sha256) "
+            "VALUES (?, ?, ?)", (task_id, admitted["receipt_id"],
+                                 hashlib.sha256(_cea_canonical_json(admitted).encode()).hexdigest()))
+    except sqlite3.Error as exc:
+        raise missing from exc
+    if design_route_binding(conn, task_id) != binding:
+        raise missing
 
 
 def _cea_str_tuple(value) -> tuple:
@@ -605,7 +645,21 @@ PROVIDER_CAPACITY = "provider_capacity"
 #: #896 deferral reason for a worktree prep that hit a transient git failure.
 #: Like provider capacity, its ``push_not_before`` binds every claimant.
 PREP_TRANSIENT = "prep_transient"
-_CLAIMANT_DEFERRALS = ("codex_capacity", PREP_TRANSIENT)
+_CLAIMANT_DEFERRALS = ("codex_capacity", PREP_TRANSIENT, "integration_review")
+
+
+def _chatgpt_review_preference(dispatchable: Sequence[str]) -> tuple[bool, str]:
+    """Return (prefer Codex, hold reason) outside the claim write lock (#1371)."""
+    if os.getenv("AGENT_CREW_REVIEWER_AVOID_CHATGPT") == "0":
+        return False, ""
+    try:
+        signal = pool_signal.read_pool_signal(pool=pool_signal.CODEX_POOL)
+        # The legacy file's ungated OPEN has no Codex admission reading.
+        if signal["rule"] == pool_signal.OPEN and signal.get("effective"):
+            return "codex" in dispatchable, ""
+        return False, signal.get("reason") or "missing Codex admission"
+    except Exception as exc:
+        return False, f"unreadable Codex admission: {exc}"
 
 
 def _unknown_risk_declaration() -> dict:
@@ -678,7 +732,7 @@ _TYPE_TO_ROLE = {
 
 # Bump when tasks.db DDL or CLI write semantics change. The CLI and server
 # compare this protocol version before the CLI opens a served DB for writing.
-QUEUE_SCHEMA_VERSION = 12
+QUEUE_SCHEMA_VERSION = 13
 
 _DDL_GATES = """
 CREATE TABLE IF NOT EXISTS gates (
@@ -829,6 +883,9 @@ CREATE TABLE IF NOT EXISTS task_exec_events (
 """
 
 _COORDINATOR_NOTICE_MAX_ATTEMPTS = 3
+_COORDINATOR_NOTICE_LEASE_S = 30
+CONFLICT_REBASE_NOTICE_PREFIX = "successor_refused:conflict_rebase:"
+
 
 #: Lease for a claim no dispatcher subprocess owns — MCP, HTTP poll, tmux pane
 #: (#887). Without one the orphan sweep never looks at the row, and a pane the
@@ -1589,6 +1646,13 @@ class _AdmissionSnapshot:
 _TaskView = TypeVar('_TaskView')
 
 
+@dataclass(frozen=True)
+class PoolRoute:
+    implementer: str
+    reviewer: str
+    pool_reading: dict
+
+
 class TaskQueue:
     @property
     def db_path(self) -> str:
@@ -1599,6 +1663,9 @@ class TaskQueue:
                  read_only: bool = False, runtime_authority=None,
                  cea_config=None, cea_providers=None):
         self._db_path = db_path
+        # Only the serving dispatcher knows the live provider checkouts.
+        self.pool_route: Optional[Callable[[TaskRequest, str], Optional[PoolRoute]]] = None
+        self.review_providers: Optional[Callable[[], Sequence[str]]] = None
         self._telemetry_adapter = telemetry_adapter or default_telemetry_adapter()
         # ADR P1/P7: the T1 engine and its input providers. ``None`` means "read
         # the environment" and "no providers wired", and no-providers is not a
@@ -1702,6 +1769,19 @@ class TaskQueue:
         # + the nullable tasks.receipt_id column. Nothing reads them yet — step 2
         # wires the five validator call sites (ADR P2).
         _cea_ensure_schema(conn)
+        # #1339 v1 admission index survives loss of the receipt store itself.
+        # No foreign key cascade, no retrofit of legacy #1216 rows.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS design_corrective_admissions ("
+            "task_id TEXT PRIMARY KEY, receipt_id TEXT NOT NULL UNIQUE, receipt_sha256 TEXT NOT NULL)")
+        conn.execute(
+            "CREATE TRIGGER IF NOT EXISTS design_corrective_no_update "
+            "BEFORE UPDATE ON design_corrective_admissions BEGIN "
+            "SELECT RAISE(ABORT, 'design corrective admissions are append-only'); END")
+        conn.execute(
+            "CREATE TRIGGER IF NOT EXISTS design_corrective_no_delete "
+            "BEFORE DELETE ON design_corrective_admissions BEGIN "
+            "SELECT RAISE(ABORT, 'design corrective admissions are append-only'); END")
         conn.execute(_DDL_CASCADE_OUTBOX)
         conn.execute(_DDL_EXTERNAL_OP)
         conn.execute(_DDL_WORK_INTENTS)
@@ -3250,7 +3330,7 @@ class TaskQueue:
     def _design_request(self, task, context, scope):
         extra = (context or {}).get("technical_extra_round")
         if (task.task_type != "implement" or not isinstance(extra, dict)
-                or "design_reconciliation" not in extra):
+                or not ("design_reconciliation" in extra or "replaces_task_id" in extra)):
             return False
         config = self.cea_config(scope)
         if config.endpoint or config.broker_socket:
@@ -3287,6 +3367,12 @@ class TaskQueue:
         intent = intent_for_task(task, context=context, queue_identity=scope)
         conn = self._connect()
         try:
+            if retry and task.task_type == "implement":
+                # Refuse a lost parent binding before retry authorization can
+                # change the parent's receipt or attempt count.
+                route = context if context is not None else task.context
+                if parent_id := _cea_lineage_parent_from_ctx(route):
+                    check_design_route(conn, parent_id, route, route.get("agent_override"))
             auth = engine.authorize(conn, intent, caller, retry=retry)
             conn.commit()
         finally:
@@ -3334,7 +3420,8 @@ class TaskQueue:
     def _implement_admission_reads(self, conn, task: TaskRequest, context: dict, *,
                                    scope: str, verified_owner: bool, previous=None,
                                    work_intent=None, admitted_receipt=None, comment_records=None,
-                                   pr_states=None, allow_pr_state_lookup: bool = False):
+                                   pr_states=None, allow_pr_state_lookup: bool = False,
+                                   current_pr_head: str = ""):
         """The implement gates' decision, writing nothing:
         (grant, survivor, rows, inherit).
 
@@ -3348,6 +3435,11 @@ class TaskQueue:
             admit_superseding_root, declared_supersession_roots,
             read_landed_pr_states, refresh_project_rows, _intent_lineage,
         )
+        # A system retry may have re-derived agent_override from implementer_agent.
+        # Check the parent's durable grant before making any admission writes.
+        retry_parent = _cea_lineage_parent_from_ctx(context)
+        if retry_parent:
+            check_design_route(conn, retry_parent, context, context.get("agent_override"))
         pr_number = (_normalize_pr_number(task.pr_number)
                      or _normalize_pr_number(context.get("pr_number")))
         # One read serves both gates when they scan the same project; the
@@ -3377,7 +3469,8 @@ class TaskQueue:
             issue_number=context.get("issue", context.get("issue_number")),
             task_context=context, task_id=task.task_id,
             verified_owner=verified_owner, parsed=parsed, record=False,
-            comment_records=comment_records)
+            comment_records=comment_records, verify_execute_start=_cea_store.consumed_by_execute_start,
+            current_pr_head=current_pr_head)
         # Declared supersession needs the same RCA record and inherits that
         # lineage's cap history. Inherited history, never root independence.
         inherit = admit_superseding_root(
@@ -3429,6 +3522,7 @@ class TaskQueue:
                             capacity_predecessor: str,
                             work_intent=None, admitted_receipt=None, comment_records=None,
                             pr_states=None,
+                            current_pr_head: str = "",
                             previous: Optional["_AdmissionSnapshot"] = None,
                             ) -> Optional["_AdmissionSnapshot"]:
         """#1194: decide admission from one consistent state, before the lock.
@@ -3470,7 +3564,8 @@ class TaskQueue:
                         previous=previous.parsed if previous is not None else None,
                         work_intent=work_intent, admitted_receipt=admitted_receipt,
                         comment_records=comment_records, pr_states=pr_states,
-                        allow_pr_state_lookup=True))
+                        allow_pr_state_lookup=True,
+                        current_pr_head=current_pr_head))
                 if snapshot.survivor:
                     return snapshot.taken(conn, started)
             if task.task_type in ("review", "test"):
@@ -3504,6 +3599,36 @@ class TaskQueue:
             if conn.in_transaction:
                 conn.rollback()
 
+    @staticmethod
+    def _enqueue_priority(conn, task: TaskRequest, context: dict) -> int:
+        """Use only the stored same-project parent and root for an unpinned row."""
+        if not isinstance(task.priority, DefaultPriority):
+            return task.priority
+
+        # A retry can retain prev_task_id from the previous pipeline stage.
+        # Its direct parent is the retried task.
+        def parent_id(ctx):
+            return _cea_lineage_parent_from_ctx(ctx) or ctx.get("prev_task_id")
+
+        previous = parent_id(context)
+        parent_priority = None
+        seen = {task.task_id}
+        while isinstance(previous, str) and previous and previous not in seen:
+            seen.add(previous)
+            row = conn.execute(
+                "SELECT priority, context FROM tasks WHERE task_id=? AND project=?",
+                (previous, task.project),
+            ).fetchone()
+            if row is None or type(row["priority"]) is not int or not 1 <= row["priority"] <= 5:
+                break
+            if parent_priority is None:
+                parent_priority = row["priority"]
+            previous = parent_id(TaskQueue._row_context(row))
+            if not previous:
+                return min(parent_priority, row["priority"])
+        # No reachable root: use only a verified local parent, if any.
+        return parent_priority if parent_priority is not None else task.priority
+
     def enqueue_with_receipt(self, task: TaskRequest, receipt: dict, *,
                              context: Optional[dict] = None,
                              _capacity_predecessor: str = "",
@@ -3535,6 +3660,15 @@ class TaskQueue:
         :class:`AdmissionRefused` without writing a task row.
         """
         context = dict(self._enqueue_context(task) if context is None else context)
+        # #1249: also covers internal fix successors and direct receipt writes.
+        role = TASK_TYPE_TO_ROLE.get(task.task_type)
+        enforce_agy_claude_role(role, context.get("agent_override"))
+        if task.task_type == "implement":
+            enforce_agy_claude_role(role, context.get("implementer_agent"))
+        elif task.task_type == "discuss":
+            enforce_agy_claude_role(role, context.get("agent"))
+        # #1253: admission_head_sha is strictly server-stamped from the live head.
+        context.pop("admission_head_sha", None)
         from agent_crew.union_tests import validate as validate_constituents
         validate_constituents(self, task, context)
         missing_root_risk = (_is_root_task(
@@ -3615,6 +3749,11 @@ class TaskQueue:
         ):
             resolved_review_sha = self._resolve_review_head(task, context)
             unknown_review_head = not resolved_review_sha
+        resolved_implement_head = ""
+        if task.task_type == "implement" and any(
+            k in context for k in ("prev_task_id", "technical_extra_round", "replaces_task_id")
+        ):
+            resolved_implement_head = self._resolve_implement_head(task, context)
         from agent_crew.lineage_human_gate import read_comment_design_records
         comment_records = read_comment_design_records(context)
         pr_states: dict[tuple[str, int], dict] = {}
@@ -3635,7 +3774,8 @@ class TaskQueue:
                     resolved_review_sha=resolved_review_sha,
                     capacity_predecessor=_capacity_predecessor, previous=snapshot,
                     work_intent=_work_intent, admitted_receipt=receipt,
-                    comment_records=comment_records, pr_states=pr_states)
+                    comment_records=comment_records, pr_states=pr_states,
+                    current_pr_head=resolved_implement_head)
                 # #313/#314 P0-1: 실행생성 mutation(INSERT) 자체를 pause와 원자적으로 admission.
                 # BEGIN IMMEDIATE로 write-lock을 쥔 뒤 pause를 확인한다 → submit_result의 사전 체크와
                 # commit 사이에 STOP이 authoritative가 됐어도 여기서 잡혀 successor가 생성되지 않는다.
@@ -3649,6 +3789,13 @@ class TaskQueue:
             if self._stop_active_in_txn(conn, point=_cea_validator.ValidationPoint.ENQUEUE):
                 conn.execute("ROLLBACK")
                 raise PausedError(f"enqueue blocked by runtime STOP (task_id={task.task_id})")
+            binding = None
+            if task.task_type == "test" and context.get("auto_batch_sources"):
+                parent = conn.execute("SELECT context FROM tasks WHERE task_id=?",
+                                      (context.get("prev_task_id"),)).fetchone()
+                if parent and json.loads(parent["context"] or "{}").get("auto_batch_abandoned"):
+                    from agent_crew.union_tests import InvalidConstituentsError
+                    raise InvalidConstituentsError("union handoff abandoned; original tests resumed")
             fresh = snapshot is not None and snapshot.unchanged(conn)
             if task.task_type == "implement":
                 from agent_crew.lineage_human_gate import (
@@ -3663,7 +3810,8 @@ class TaskQueue:
                         verified_owner=verified_owner,
                         previous=snapshot.parsed if snapshot is not None else None,
                         work_intent=_work_intent, admitted_receipt=receipt,
-                        comment_records=comment_records, pr_states=pr_states)
+                        comment_records=comment_records, pr_states=pr_states,
+                        current_pr_head=resolved_implement_head)
                 if survivor:
                     # The grant is not written yet, so the refusal evidence
                     # commits alone, as it did after discarding the grant.
@@ -3672,13 +3820,29 @@ class TaskQueue:
                         existing_task_id=survivor, code=LineageSiblingActiveError.code)
                     conn.commit()
                     raise LineageSiblingActiveError(survivor)
+                if parent_id := _cea_lineage_parent_from_ctx(context):
+                    binding = check_design_route(conn, parent_id, context, context.get("agent_override"))
                 if grant is not None:
                     policy = self._design_snapshot(task, context, scope) if design else None
                     record_lineage_extra_round(conn, grant, verified_snapshot=policy)
+                    fields = grant[1]
+                    if "corrective_design_task_id" in fields:
+                        binding = {
+                            "grant_kind": fields["grant_kind"], "grant_task_id": task.task_id,
+                            "finding": fields["finding"], "failure_rca": fields["failure_rca"],
+                            "triager_family": provider_family(fields["failure_rca"]["triager_family"]),
+                            "design_task_id": fields["corrective_design_task_id"],
+                            "design_producer_family": fields["design_producer_family"],
+                        }
+                if binding:
+                    binding = dict(binding, requested_implementer=context["agent_override"])
                 if inherit:
                     # Server-stamped: the inherited count is read from the
                     # superseded lineage, never from the request.
                     context.update(inherit)
+                if resolved_implement_head:
+                    # #1253: server-stamped live PR head at admission.
+                    context["admission_head_sha"] = resolved_implement_head
             admit_at = time.time()
             reservation_ttl = self.review_reservation_ttl()
             expired_reservations: list = []
@@ -3753,7 +3917,7 @@ class TaskQueue:
                     task.task_type,
                     task.description,
                     task.branch,
-                    task.priority,
+                    self._enqueue_priority(conn, task, context),
                     json.dumps(context),
                     "needs_human" if owner_conflict else "pending",
                     time.time(),
@@ -3775,13 +3939,22 @@ class TaskQueue:
             # §3: the row exists, so the receipt is QUEUED. Inside the same
             # transaction, through the engine's guarded transition — which is
             # where the lifecycle graph and the lineage claim are kept in step.
-            self._cea_transition_in_txn(conn, engine, receipt_id,
-                                        "HELD" if owner_conflict else "QUEUED",
-                                        note=f"enqueue: {gate.outcome.value}")
-            if not owner_conflict:
-                self._park_gemini_if_held(conn, task.task_id, task.task_type,
-                                          context.get("agent_override"),
-                                          context=context)
+            mutate = None
+            if binding:
+                current = _cea_store.current_receipt(conn, receipt_id)
+                if not current or current.get("task_id") != task.task_id:
+                    raise LineageHumanGateError(task.task_id, "corrective_round:binding_missing")
+                mutate = {"provenance": {**(current.get("provenance") or {}),
+                                         DESIGN_CORRECTIVE_V1: binding}}
+            admitted = self._cea_transition_in_txn(
+                conn, engine, receipt_id, "HELD" if owner_conflict else "QUEUED",
+                note=DESIGN_CORRECTIVE_V1 if binding else f"enqueue: {gate.outcome.value}",
+                mutate=mutate)
+            if binding:
+                _index_design_binding(conn, task.task_id, admitted, binding)
+            parked = not owner_conflict and self._park_gemini_if_held(
+                conn, task.task_id, task.task_type, context.get("agent_override"),
+                context=context)
             conn.commit()
         except sqlite3.IntegrityError as e:
             # #273: task_id is the primary key, so a duplicate insert raises
@@ -3873,6 +4046,9 @@ class TaskQueue:
                     self._refresh_shadow_after_commit(task.task_id)
             except Exception:
                 logger.exception("tokenomics successor shadow refresh failed for %s", task.task_id)
+        if parked:
+            self.reroute_stale_provider_bindings(
+                pool_signal.GEMINI_POOL, (), parked_task_id=task.task_id)
         if owner_conflict:
             try:
                 self._request_owner_approval(task, receipt, context=context)
@@ -4063,7 +4239,7 @@ class TaskQueue:
                 successor = TaskRequest(
                     task_id=successor_id, task_type=task.task_type,
                     description=task.description, branch=task.branch,
-                    priority=task.priority, context=successor_context,
+                    priority=DefaultPriority(task.priority), context=successor_context,
                     project=task.project, pr_number=task.pr_number)
                 approved: bool | None = None
                 enqueued = False
@@ -4153,6 +4329,26 @@ class TaskQueue:
             return cls.REVIEW_RESERVATION_TTL
         return (value if math.isfinite(value) and value > 0
                 else cls.REVIEW_RESERVATION_TTL)
+
+    def _resolve_implement_head(self, task: TaskRequest, context: dict) -> str:
+        """Resolve the live PR head SHA at implement admission (#1253).
+
+        Returns ``""`` when no PR is attached or lookup is unavailable so
+        ordinary admission stays non-blocking (and never prompts git over
+        HTTPS) while replacement head continuity remains fail-closed.
+        """
+        from agent_crew.lineage_human_gate import successor_pr_identity
+
+        identity = successor_pr_identity(task.pr_number, context)
+        if identity is None:
+            return ""
+        # _resolve_review_head prefers a configured repository over context.
+        if self._project_repos and identity[0] not in self._project_repos:
+            return ""
+        try:
+            return self._resolve_review_head(task, context)
+        except Exception:
+            return ""
 
     def _resolve_review_head(self, task: TaskRequest, context: dict) -> str:
         """Resolve an unpinned review against this queue's repository identity."""
@@ -4462,10 +4658,11 @@ class TaskQueue:
             current = context.get("prev_task_id") if isinstance(context, dict) else None
         return chain
 
-    # ``needs_human`` is deliberately absent: it is not a dead round but an open
-    # question for a person, and no sibling result answers it (review of PR
-    # #822 at 4afcda7, finding 2).
+    # A same-round retry cannot answer a needs_human request (#822).
     _SUPERSEDABLE_STATUSES = frozenset({"failed", "timed_out", "cancelled"})
+    _UNSUCCESSFUL_BOUND_STATUSES = _SUPERSEDABLE_STATUSES | {
+        "canceled", "needs_human", "blocked", "expired",
+    }
     # The revision a task declares it works on (pipeline review -> test). It is
     # a compatibility check, never scope: two different test runs of one commit
     # share its SHA without being the same run (review of PR #822 at 1624758).
@@ -4541,17 +4738,9 @@ class TaskQueue:
         persisted test treatment (:meth:`_test_selection_identities_on`) it
         must match too.
 
-        There is deliberately no second path. Every "same step" heuristic --
-        shared PR/branch, shared ``prev_task_id``, equal ``context.test_scope``,
-        equal ``review_findings``, equal policy fingerprint -- was shown to let
-        a different run (a smoke test off the same review) stand in for a
-        failed one: those claims are either caller-supplied on ``http.tasks``
-        or describe policy rather than the work. Without a persisted
-        executed-test identity, which the system does not record, provenance
-        is the only proof. A coordinator that re-dispatches a dead round by
-        hand therefore does not close the intent; the cascade's retry
-        constructor does. The dead task stays bound and in the audit trail;
-        only its veto on SUCCESS is lifted.
+        Within a round a sibling run, shared parent or policy fingerprint
+        cannot establish a retry. A later tested round is handled separately
+        by _superseded_by_later_round (#823).
         """
         superseded = set()
         dead = {task_id: row for task_id, row in by_id.items()
@@ -4584,12 +4773,81 @@ class TaskQueue:
         return superseded
 
     @staticmethod
-    def _terminalize_work_intent_on(conn, task_id: str, task_type: str,
-                                    result_status: str, now: float) -> None:
-        """Reconcile a bound operation's terminal state with its tasks' results.
+    def _superseded_by_later_round(by_id: dict) -> set:
+        """Find stale failures covered by a later tested round of their lineage."""
+        failed = [row for row in by_id.values()
+                  if row["status"] in TaskQueue._UNSUCCESSFUL_BOUND_STATUSES]
+        if not failed:
+            return set()
+        contexts = {key: TaskQueue._row_context(row) for key, row in by_id.items()}
+
+        def lineage_root(key):
+            # A hand review can become the recorded root of a fresh cascade.
+            # Follow it through its bound predecessor to the original root.
+            seen = set()
+            while key in contexts:
+                if key in seen:
+                    return None
+                seen.add(key)
+                ctx = contexts[key]
+                root = ctx.get("lineage_root_task_id")
+                if isinstance(root, str) and root.strip() and root != key:
+                    key = root
+                    continue
+                parent = ctx.get("prev_task_id")
+                if not isinstance(parent, str) or parent not in contexts:
+                    break
+                key = parent
+            return key
+
+        latest = {}
+        for key, row in by_id.items():
+            if row["task_type"] != "test":
+                continue
+            root = lineage_root(key)
+            if root and (root not in latest or row["created_at"] > latest[root]["created_at"]):
+                latest[root] = row
+
+        superseded = set()
+        for row in failed:
+            key = row["task_id"]
+            test = latest.get(lineage_root(key))
+            if (not test or test["status"] != "completed"
+                    or test["created_at"] <= row["created_at"]):
+                continue
+            test_id = test["task_id"]
+            # A sibling test off the same review or a retry of this test
+            # still needs #821 provenance, even if it claims a higher round.
+            previous = contexts[key].get("prev_task_id")
+            if row["task_type"] == "test" and (
+                    (previous and previous == contexts[test_id].get("prev_task_id"))
+                    or _cea_lineage_parent_from_ctx(contexts[test_id]) == key):
+                continue
+            old = contexts[key].get("fix_round", 0)
+            new = contexts[test_id].get("fix_round", 0)
+            if type(old) is int and type(new) is int and 0 <= old < new:
+                superseded.add(key)
+                continue
+            # A rebase can restart fix_round. Require a new completed stage
+            # after the old terminal test or on the path continuing the
+            # unsuccessful stage itself. Parallel siblings do not qualify.
+            ancestors = TaskQueue._bound_ancestors(by_id, test_id)[1:]
+            if row["task_type"] != "test" and key not in ancestors:
+                continue
+            if any(by_id[parent]["task_type"] in ("implement", "review")
+                   and by_id[parent]["status"] == "completed"
+                   and row["created_at"] < by_id[parent]["created_at"] < test["created_at"]
+                   for parent in ancestors):
+                superseded.add(key)
+        return superseded
+
+    @staticmethod
+    def _terminalize_work_intent_on(conn, op_id: str, now: float, *,
+                                    task_id: Optional[str] = None) -> bool:
+        """Reconcile a bound operation and report whether it transitioned to SUCCESS.
 
         The invariant is: an operation is SUCCESS exactly when every bound task
-        is completed and at least one of them is a completed test. Test is the
+        is completed or superseded and at least one is a completed test. Test is the
         pipeline's terminal role, so implement/review completion alone never
         closes the operation -- their normal successors may not be enqueued
         yet. But the test is not necessarily the *last* bound task to finish
@@ -4610,57 +4868,42 @@ class TaskQueue:
         itself is terminal; submit_result rejects later revisions to tasks
         belonging to a successful intent.
 
-        Retries are normal (#821): a fix round that hit dispatcher_timeout is
-        re-dispatched as a new task, and the dead round stays bound. A bound
-        task in failed/timed_out/cancelled is *superseded* -- it no longer
-        blocks SUCCESS -- once a completed bound task of the same task_type
-        is its system-constructed retry (:meth:`_superseded_bound_tasks`):
-        trusted retry provenance is the only proof. A shared PR/branch, a
-        shared parent, anything the request context claims and the persisted
-        policy fingerprint are not (reviews of PR #822 at e7f639a, 1624758,
-        97edc73, 00c959a), and ``needs_human`` is never
-        superseded: a human-waiting task is resolved by a human, not by a
-        sibling that happened to pass (review of PR #822 at 4afcda7). A dead
-        task with no completed successor still blocks, so an intent whose
-        only fix failed never closes on its own.
-
-        The update shares submit_result's transaction, so task completion and
-        operation state cannot diverge on crash.
+        A trusted retry can supersede a dead task within one round (#821).
+        A later successful round can also resolve an earlier unsuccessful
+        task, including a needs_human rebase (#823). Recheck only blockers
+        for unsuccessful bound work, leaving other decisions and existing
+        notice deadlines untouched. All reads and writes share the caller's
+        transaction (result, bind or watchdog sweep).
         """
-        task = conn.execute("SELECT context FROM tasks WHERE task_id=?", (task_id,)).fetchone()
-        if task is None:
-            return
-        try:
-            context = json.loads(task["context"] or "{}")
-        except (TypeError, ValueError):
-            return
-        op_id = context.get("external_operation_id") if isinstance(context, dict) else None
         if not isinstance(op_id, str) or not op_id:
-            return
+            return False
         intent = conn.execute(
             "SELECT task_ids, state, coordinator_identity, execution_slo_s "
-            "FROM work_intents WHERE external_operation_id=?",
+            "FROM work_intents WHERE external_operation_id=? AND (state='BOUND' OR "
+            "(state='BLOCKED' AND CASE WHEN json_valid(blocker) THEN "
+            "json_extract(blocker, '$.blocker_type') END='bound_tasks_unsuccessful'))",
             (op_id,),
         ).fetchone()
-        if intent is None or intent["state"] not in ("BOUND", "SUCCESS"):
-            return
+        if intent is None:
+            return False
         try:
             task_ids = json.loads(intent["task_ids"] or "[]")
         except (TypeError, ValueError):
-            return
-        if not isinstance(task_ids, list) or not task_ids or task_id not in task_ids:
-            return
+            return False
+        if (not isinstance(task_ids, list) or not task_ids
+                or (task_id is not None and task_id not in task_ids)):
+            return False
         placeholders = ",".join("?" for _ in task_ids)
         rows = conn.execute(
-            f"SELECT task_id, task_type, status, verdict, context FROM tasks "
+            f"SELECT task_id, task_type, status, verdict, context, created_at FROM tasks "
             f"WHERE task_id IN ({placeholders})",
             tuple(task_ids),
         ).fetchall()
-        # The row for ``task_id`` was already updated in this transaction, so
-        # ``rows`` reflects the result being accepted, not the prior status.
+        # During submit_result these rows already reflect the accepted result.
         by_id = {row["task_id"]: row for row in rows}
         superseded = TaskQueue._superseded_bound_tasks(
             by_id, TaskQueue._test_selection_identities_on(conn, task_ids))
+        superseded.update(TaskQueue._superseded_by_later_round(by_id))
         all_completed = (len(by_id) == len(task_ids)
                          and all(by_id[bound]["status"] == "completed" or bound in superseded
                                  for bound in task_ids))
@@ -4685,31 +4928,29 @@ class TaskQueue:
             row["verdict"] == "request_changes" and row["task_id"] not in resolved
             for row in completed_reviews)
         succeeded = all_completed and terminal_test_completed and not review_requires_fix
-        if intent["state"] == "BOUND" and succeeded:
+        if succeeded:
             reason = "all bound tasks completed; terminal test completed"
             if superseded:
-                reason = ("all bound tasks completed or superseded by a completed retry "
+                reason = ("all bound tasks completed or superseded by a retry or later round "
                           f"({', '.join(sorted(superseded))}); terminal test completed")
             conn.execute(
                 "UPDATE work_intents SET state='SUCCESS', blocker=NULL, "
                 "decision_reason=?, decision_authority=?, last_progress_at=?, "
-                "next_check_at=NULL WHERE external_operation_id=? AND state='BOUND'",
-                (reason, "agent_crew:task_result", now, op_id),
+                "next_check_at=NULL WHERE external_operation_id=? AND state=?",
+                (reason, "agent_crew:task_result", now, op_id, intent["state"]),
             )
-        elif intent["state"] == "BOUND":
+            return True
+        if intent["state"] == "BOUND":
             # #823: a bound operation must not disappear into a permanent
             # BOUND state after every active task has ended unsuccessfully.
-            # Superseded dead rounds (#821) are ignored here: a trusted retry
-            # owns their outcome. Completed-but-nonterminal pipeline stages
+            # Superseded dead rounds are ignored. Completed-but-nonterminal stages
             # (for example request_changes awaiting its fix) also stay BOUND.
             active = {row["task_id"] for row in by_id.values()
                       if row["status"] in ("pending", "in_progress")}
             unsuccessful = {
                 row["task_id"]: row["status"] for row in by_id.values()
                 if row["task_id"] not in superseded
-                and row["status"] in (
-                    "failed", "timed_out", "cancelled", "canceled",
-                    "needs_human", "blocked", "expired")
+                and row["status"] in TaskQueue._UNSUCCESSFUL_BOUND_STATUSES
             }
             if unsuccessful and not active:
                 statuses = ", ".join(
@@ -4730,6 +4971,8 @@ class TaskQueue:
                     (json.dumps(blocker), blocker["reason"],
                      "agent_crew:task_result", now, next_check_at, op_id),
                 )
+
+        return False
 
     def admit_work_intent(self, intent: dict) -> dict:
         """Deduplicate an external operation; optional first task shares enqueue's txn."""
@@ -4862,7 +5105,7 @@ class TaskQueue:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
-            task = conn.execute("SELECT context, project, status, task_type, created_at "
+            task = conn.execute("SELECT context, project, status, created_at "
                                 "FROM tasks WHERE task_id=?",
                                 (task_id,)).fetchone()
             intent = conn.execute("SELECT project, repo, issue, risk_tier, target_repo, "
@@ -4958,8 +5201,7 @@ class TaskQueue:
                     self._bind_work_intent_on(conn, op_id, child_id, now,
                                               project=task["project"])
                     ancestors.append(child_id)
-            self._terminalize_work_intent_on(
-                conn, task_id, task["task_type"], task["status"], now)
+            self._terminalize_work_intent_on(conn, op_id, now, task_id=task_id)
             conn.commit()
         except Exception:
             conn.rollback()
@@ -5010,7 +5252,7 @@ class TaskQueue:
         return self.get_work_intent(op_id)
 
     def advance_work_intents(self, now: float) -> list[tuple[str, str]]:
-        """Watch admitted operations with no task, using the existing watchdog tick."""
+        """Reconcile unsuccessful work and surface due notices on the watchdog tick."""
         notices = []
         conn = self._connect()
         try:
@@ -5020,6 +5262,11 @@ class TaskQueue:
                                 "WHERE state IN ('ADMITTED', 'EXECUTION_STALLED', 'BLOCKED')").fetchall()
             for row in rows:
                 op_id = row["external_operation_id"]
+                # A pre-existing blocker may already have sent its one notice
+                # (next_check_at=NULL). Reconcile before checking the deadline.
+                if (row["state"] == "BLOCKED"
+                        and self._terminalize_work_intent_on(conn, op_id, now)):
+                    continue
                 # Re-enter the durable notice claim after a crash between the
                 # ADMITTED -> STALLED commit and notification delivery.
                 if row["state"] == "EXECUTION_STALLED":
@@ -5256,10 +5503,11 @@ class TaskQueue:
     @staticmethod
     def _cea_transition_in_txn(conn, engine, receipt_id: Optional[str], state: str,
                                *, note: Optional[str] = None,
-                               mutate: Optional[dict] = None) -> None:
-        """Move a receipt's lifecycle inside the caller's transaction.
+                               mutate: Optional[dict] = None) -> Optional[dict]:
+        """Return the appended lifecycle revision, or None on recording failure.
 
-        Best-effort **by design**, and only in this direction: a lifecycle row
+        Corrective admission requires the returned revision for its index.
+        For ordinary work this stays best-effort by design: a lifecycle row
         that cannot be written must not roll back work the validator already
         approved, and an engine reached over a socket keeps its receipts in its
         own store, where this process cannot append at all. The refusal path is
@@ -5268,7 +5516,7 @@ class TaskQueue:
         if not receipt_id or not hasattr(engine, "transition"):
             return
         try:
-            engine.transition(conn, receipt_id, state, note=note, mutate=mutate)
+            return engine.transition(conn, receipt_id, state, note=note, mutate=mutate)
         except Exception:
             logger.warning("cea: receipt %s could not be moved to %s", receipt_id, state,
                            exc_info=True)
@@ -5284,7 +5532,15 @@ class TaskQueue:
         receipt_id = (row["receipt_id"] if row is not None else None) or None
         if not receipt_id:
             return None, None
-        return receipt_id, _cea_store.current_receipt(conn, receipt_id)
+        try:
+            return receipt_id, _cea_store.current_receipt(conn, receipt_id)
+        except sqlite3.OperationalError as exc:
+            if str(exc) != "no such table: authorization_receipts":
+                raise
+            # Apply the same legacy/no-receipt policy as an empty store.
+            # Indexed corrective admissions cannot take this path.
+            design_route_binding(conn, task_id)
+            return receipt_id, None
 
     def _cea_result_gate_on(self, conn, receipt: dict, *, nonce: Optional[str],
                             presenter: Optional[str], config):
@@ -5351,6 +5607,8 @@ class TaskQueue:
         except (TypeError, ValueError):
             ctx = {}
         ctx.update(extra)
+        if TaskQueue._ROUTE_FIELDS.intersection(extra):
+            TaskQueue._check_route_patch(conn, task_id, ctx)
         conn.execute("UPDATE tasks SET context = ? WHERE task_id = ?",
                      (json.dumps(ctx), task_id))
 
@@ -5495,6 +5753,15 @@ class TaskQueue:
         # before any state change or subprocess spawn.
         row = conn.execute("SELECT task_type, branch, description, context, receipt_id, project "
                            "FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+        if row and row["task_type"] == "implement":
+            try:
+                check_design_route(conn, task_id, json.loads(row["context"]), agent)
+            except LineageHumanGateError as exc:
+                logger.warning("claim refused: %s", exc)
+                point = _cea_validator.ValidationPoint.CLAIM
+                result = _cea_validator.ValidationResult(
+                    point, _CeaOutcome.HELD, exc.reason, row["receipt_id"])
+                return False, _cea_callsites.GateOutcome(point, result, proceed=False, enforced=True)
         try:
             receipt_id, signed = self._cea_receipt_for_task_on(conn, task_id)
         except (ValueError, TypeError, KeyError):
@@ -5771,7 +6038,8 @@ class TaskQueue:
 
     def reroute_stale_provider_bindings(self, provider: str,
                                         held_task_types: tuple[str, ...],
-                                        reviewer_holder: Optional[str] = None) -> list[str]:
+                                        reviewer_holder: Optional[str] = None, *,
+                                        parked_task_id: Optional[str] = None) -> list[str]:
         """Clear ``agent_override=provider`` from pending tasks whose type the
         provider no longer holds, so the current role holder claims them (#891).
 
@@ -5780,44 +6048,213 @@ class TaskQueue:
         independent review into a guaranteed ``reviewer_matches_implementer``
         refusal. Such a review keeps its override and is stamped once with
         ``reroute_held_reason`` naming the missing independent reviewer.
+
+        #1301: for a specific pool park, replace the binding in place. Do
+        not extend the pending sweep's write lock over Quota or lineage reads.
         """
+        if parked_task_id is not None:
+            # The park has committed. Contention must not abort dispatch
+            # or report a failed enqueue. The next tick retries this row.
+            try:
+                return self._reroute_parked_binding(parked_task_id, provider)
+            except Exception:
+                logger.exception("pool reroute deferred for %s", parked_task_id)
+                return []
         held = tuple(held_task_types)
         held_sql = f" AND task_type NOT IN ({','.join('?' for _ in held)})" if held else ""
         conn = self._connect()
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            # #1277: this runs for every role-bound provider on every 2 s
+            # dispatcher tick and almost always finds nothing. Under the
+            # rollback journal even an empty BEGIN IMMEDIATE ... COMMIT takes
+            # RESERVED, then waits (holding PENDING, which shuts out new
+            # readers) for every reader to finish: 566 of 665 lock errors on
+            # 8105. Select first without a write lock; only open the write
+            # transaction for a nonempty candidate set. Re-read the full
+            # decision under RESERVED: either the type or the implementer
+            # family may have changed since the unlocked probe.
+            query = (
+                "SELECT task_id, task_type, json_extract(context, '$.implementer_agent'),"
+                " json_extract(context, '$.reroute_held_reason')"
+                " FROM tasks WHERE status = 'pending'"
+                " AND json_extract(context, '$.agent_override') = ?" + held_sql)
+            params = (provider, *held)
+
+            def needs_hold(task_type, implementer):
+                return (task_type == "review" and reviewer_holder and implementer
+                        and provider_family(implementer) == provider_family(reviewer_holder))
+
+            for locked in (False, True):
+                if locked:
+                    conn.execute("BEGIN IMMEDIATE")
+                # Release the probe cursor before taking the write lock,
+                # even when any() stops at the first actionable row.
+                with contextlib.closing(conn.execute(query, params)) as rows:
+                    if locked:
+                        candidates = rows.fetchall()
+                    elif not any(reason is None or not needs_hold(kind, impl)
+                                 for _, kind, impl, reason in rows):
+                        return []
             ids = []
-            for task_id, task_type, implementer, held_reason in conn.execute(
-                    "SELECT task_id, task_type, json_extract(context, '$.implementer_agent'),"
-                    " json_extract(context, '$.reroute_held_reason')"
-                    " FROM tasks WHERE status = 'pending'"
-                    " AND json_extract(context, '$.agent_override') = ?" + held_sql,
-                    (provider, *held)).fetchall():
-                if (task_type == "review" and reviewer_holder and implementer
-                        and provider_family(implementer) == provider_family(reviewer_holder)):
-                    if held_reason is None:
-                        reason = (f"no_independent_reviewer: reviewer role holder "
-                                  f"{reviewer_holder} matches implementer {implementer}; "
-                                  f"kept agent_override={provider}")
-                        logger.warning("reroute: keeping review %s bound — %s", task_id, reason)
-                        conn.execute(
-                            "UPDATE tasks SET context = json_set(context,"
-                            " '$.reroute_held_reason', ?) WHERE task_id = ?",
-                            (reason, task_id))
+            for task_id, kind, implementer, held_reason in candidates:
+                # Clearing this binding would allow pickup by an unknown role holder.
+                if kind == "implement":
+                    try:
+                        if design_route_binding(conn, task_id):
+                            continue
+                    except LineageHumanGateError as exc:
+                        logger.warning("stale reroute held: %s", exc)
+                        continue
+                if needs_hold(kind, implementer):
+                    if held_reason is not None:
+                        continue
+                    reason = (f"no_independent_reviewer: reviewer role holder "
+                              f"{reviewer_holder} matches implementer {implementer}; "
+                              f"kept agent_override={provider}")
+                    conn.execute(
+                        "UPDATE tasks SET context=json_set(context, '$.reroute_held_reason', ?) "
+                        "WHERE task_id=?", (reason, task_id))
+                    logger.warning("reroute: keeping review %s bound — %s", task_id, reason)
                     continue
-                ids.append(task_id)
-            for task_id in ids:
                 conn.execute(
-                    "UPDATE tasks SET context = json_set(json_remove(context, '$.agent_override'),"
-                    " '$.rerouted_from_provider', ?) WHERE task_id = ? AND status = 'pending'",
-                    (provider, task_id))
+                    "UPDATE tasks SET context=json_set(json_remove(context, '$.agent_override'),"
+                    " '$.rerouted_from_provider', ?) WHERE task_id=?", (provider, task_id))
+                ids.append(task_id)
             conn.execute("COMMIT")
             return ids
         except Exception:
-            conn.execute("ROLLBACK")
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
             raise
         finally:
             conn.close()
+
+    def _reroute_parked_binding(self, task_id: str, pool: str) -> list[str]:
+        if self.pool_route is None:
+            return []
+        conn = self._connect()
+        try:
+            def candidate():
+                row = conn.execute(
+                    "SELECT t.*, e.event_id, e.fields FROM tasks t JOIN task_exec_events e "
+                    "ON e.event_id=(SELECT MAX(event_id) FROM task_exec_events "
+                    "WHERE task_id=t.task_id AND event='pool_hold_parked') "
+                    "WHERE t.task_id=? AND t.status='waiting_pool' AND t.quarantine_field='' "
+                    "AND t.task_type IN ('implement','fix') "
+                    "AND json_extract(e.fields,'$.pool')=? "
+                    "AND json_extract(e.fields,'$.code') IN ('POOL_HOLD', ?) "
+                    "AND NOT EXISTS (SELECT 1 FROM task_exec_events WHERE task_id=t.task_id "
+                    "AND event IN ('claimed','dispatched','pushed','started','heartbeat','requeued'))",
+                    (task_id, pool, pool_signal.GEMINI_HOLD)).fetchone()
+                if (row is None or row["claim_source"] or row["last_activity_at"]
+                        or row["dispatch_pane_id"] or row["push_at"]
+                        or any(row[k] is not None for k, _ in _EXEC_STATE_COLUMN_TYPES)):
+                    return None
+                return row
+
+            row = candidate()
+            if row is None:
+                return []
+            task = self._task_from_row(row)
+            if task.context.get("provider_pin"):
+                return []
+            # A signed dispatch binds these exact context fields.
+            try:
+                _, receipt = self._cea_receipt_for_task_on(conn, task_id)
+            except LineageHumanGateError as exc:
+                logger.warning("pool reroute held: %s", exc)
+                return []
+            if _signed_receipt.DISPATCH_BINDING in ((receipt or {}).get("provenance") or {}):
+                return []
+            route = self.pool_route(task, pool)
+            if route is None:
+                return []
+            context = dict(task.context, agent_override=route.implementer,
+                           implementer_agent=route.implementer, reviewer_agent=route.reviewer)
+            fields = {"claim_source": "", "context": json.dumps(context)}
+            conn.execute("PRAGMA busy_timeout=0")
+            conn.execute("BEGIN IMMEDIATE")
+            # Includes the park event id, context and receipt. A cancel,
+            # re-park, claim or competing tick invalidates this decision.
+            if candidate() != row or self._stop_active_in_txn(conn):
+                conn.rollback()
+                return []
+            try:
+                check_design_route(conn, task_id, context, route.implementer)
+            except LineageHumanGateError as exc:
+                logger.warning("pool reroute held: %s", exc)
+                conn.rollback()
+                return []
+            if not _task_state.transition(conn, task_id, "provider_rerouted", "waiting_pool", fields):
+                conn.rollback()
+                return []
+            self._append_exec_event_on(
+                conn, task_id, "provider_rerouted", time.time(),
+                **{"from": task.context.get("agent_override") or pool, "to": route.implementer},
+                reason=json.loads(row["fields"])["reason"], pool_reading=route.pool_reading,
+                reviewer_agent=route.reviewer)
+            conn.commit()
+            return [task_id]
+        finally:
+            conn.close()
+
+    def _bind_reviewer_on(self, conn, task_id, context, target, effective, now):
+        """Record the binding in the transaction that found the pending review."""
+        implementer = context["implementer_agent"]
+        replaced = effective if effective != target else None
+        context["agent_override"] = target
+        context["independent_review_binding"] = {
+            "provider": target, "implementer_agent": implementer, "replaced": replaced, "at": now,
+        }
+        conn.execute("UPDATE tasks SET context=? WHERE task_id=?", (json.dumps(context), task_id))
+        self._append_exec_event_on(
+            conn, task_id, "independent_review_bound", now,
+            provider=target, implementer_agent=implementer, replaced=replaced)
+
+    def _resolve_chatgpt_review_on(self, conn, task_id, context, preference, now):
+        """Resolve a pending ChatGPT review, including a previous #1371 pick.
+
+        Return the selected provider, or None to use the normal #986 path.
+        Keep reviewer_agent as lineage intent. Only agent_override routes work.
+        """
+        implementer = context.get("implementer_agent")
+        if provider_family(implementer) not in ("claude", "gemini"):
+            return None
+        override = context.get("agent_override")
+        binding = context.get("independent_review_binding") or {}
+        preferred = (override == "codex" and binding.get("provider") == "codex"
+                     and binding.get("replaced") == "chatgpt")
+        if override and override != "chatgpt" and not preferred:
+            return None
+
+        use_codex, hold = preference
+        if use_codex:
+            if preferred:
+                return "codex"
+            context.pop("reviewer_fallback", None)
+            context.pop("reviewer_fallback_reason", None)
+            self._bind_reviewer_on(conn, task_id, context, "codex", "chatgpt", now)
+            return "codex"
+
+        # Release only our own preference, never an explicit Codex pick.
+        if preferred:
+            context.pop("independent_review_binding")
+            if context.get("reviewer_agent") == "chatgpt":
+                context["agent_override"] = "chatgpt"
+            else:
+                context.pop("agent_override")
+        if hold and (context.get("reviewer_fallback") != "codex_hold"
+                     or context.get("reviewer_fallback_reason") != hold):
+            context["reviewer_fallback"] = "codex_hold"
+            context["reviewer_fallback_reason"] = hold
+            logger.warning("review %s: reviewer_fallback=codex_hold (%s)", task_id, hold)
+        elif not hold and context.get("reviewer_fallback") == "codex_hold":
+            context.pop("reviewer_fallback")
+            context.pop("reviewer_fallback_reason", None)
+        elif not preferred:
+            return "chatgpt"
+        conn.execute("UPDATE tasks SET context=? WHERE task_id=?", (json.dumps(context), task_id))
+        return "chatgpt"
 
     def bind_independent_reviews(
         self, reviewer_holder: Optional[str], dispatchable: Sequence[str], *,
@@ -5830,6 +6267,8 @@ class TaskQueue:
         role-map ``reviewer_holder``). ``dispatchable`` lists the providers the
         caller can actually dispatch a review to right now, in preference order.
 
+        - On ChatGPT crews prefer an admitted, available Codex for Claude or
+          Gemini work (#1371). Revisit that preference until the row is claimed.
         - An existing override that is already independent AND dispatchable is
           kept and marked ``independent_review_binding`` (the PR #987 path).
         - Otherwise the first independent dispatchable provider is bound.
@@ -5840,6 +6279,8 @@ class TaskQueue:
         Returns ``{"bound": [...], "blocked": [...]}`` for this sweep only.
         """
         out: dict[str, list[str]] = {"bound": [], "blocked": []}
+        preference = (_chatgpt_review_preference(dispatchable)
+                      if reviewer_holder == "chatgpt" else None)
         now = time.time()
         conn = self._connect()
         try:
@@ -5855,6 +6296,13 @@ class TaskQueue:
                 implementer = context.get("implementer_agent")
                 if not isinstance(implementer, str) or not implementer.strip():
                     continue
+                if preference is not None:
+                    before = context.get("agent_override")
+                    selected = self._resolve_chatgpt_review_on(conn, task_id, context, preference, now)
+                    if selected:
+                        if selected == "codex" and before != selected:
+                            out["bound"].append(task_id)
+                        continue
                 family = provider_family(implementer)
                 override = context.get("agent_override")
                 effective = override or reviewer_holder
@@ -5877,19 +6325,7 @@ class TaskQueue:
                     binding = context.get("independent_review_binding") or {}
                     if override == target and binding.get("provider") == target:
                         continue
-                    context["agent_override"] = target
-                    context["independent_review_binding"] = {
-                        "provider": target, "implementer_agent": implementer,
-                        "replaced": effective if effective != target else None,
-                        "at": now,
-                    }
-                    # Same BEGIN IMMEDIATE that selected it as pending.
-                    conn.execute("UPDATE tasks SET context=? WHERE task_id=?",
-                                 (json.dumps(context), task_id))
-                    self._append_exec_event_on(
-                        conn, task_id, "independent_review_bound", now,
-                        provider=target, implementer_agent=implementer,
-                        replaced=effective if effective != target else None)
+                    self._bind_reviewer_on(conn, task_id, context, target, effective, now)
                     out["bound"].append(task_id)
                     continue
                 block = {
@@ -6013,18 +6449,35 @@ class TaskQueue:
         json.dumps(merged, allow_nan=False)
         return merged
 
-    def patch_context(self, task_id: str, extra: dict) -> None:
-        """Merge ``extra`` into the existing context of a pending task."""
+    _ROUTE_FIELDS = frozenset({"agent_override", "implementer_agent", "reviewer_agent",
+                               "model_escalation"})
+
+    @staticmethod
+    def _check_route_patch(conn, task_id, merged):
+        if check_design_route(conn, task_id, merged, merged.get("agent_override")):
+            row = conn.execute("SELECT receipt_id FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            receipt = _cea_store.current_receipt(conn, row["receipt_id"])
+            if _signed_receipt.DISPATCH_BINDING in ((receipt or {}).get("provenance") or {}):
+                raise LineageHumanGateError(task_id, "corrective_round:signed_binding")
+
+    def patch_context(self, task_id: str, extra: dict) -> bool:
+        """Merge ``extra`` into task context and report whether a row was updated."""
         conn = self._connect()
         try:
+            rerouting = self._ROUTE_FIELDS.intersection(extra)
+            if rerouting:
+                conn.execute("BEGIN IMMEDIATE")
             merged = self._merged_context_on(conn, task_id, extra)
             if merged is None:
-                return
-            conn.execute(
+                return False
+            if rerouting:
+                self._check_route_patch(conn, task_id, merged)
+            changed = conn.execute(
                 "UPDATE tasks SET context=? WHERE task_id=?",
                 (json.dumps(merged), task_id),
-            )
+            ).rowcount
             conn.commit()
+            return changed == 1
         finally:
             conn.close()
 
@@ -6219,16 +6672,102 @@ class TaskQueue:
         finally:
             conn.close()
 
+    def has_not_run_refusal(self, task_id: str) -> bool:
+        from agent_crew.lineage_human_gate import has_not_run_refusal
+
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT task_id, task_type, context FROM tasks WHERE task_id=?",
+                               (task_id,)).fetchone()
+            return bool(row and has_not_run_refusal(conn, row, json.loads(row["context"])))
+        finally:
+            conn.close()
+
+    def backfill_not_run_refusals(self) -> None:
+        """Repair pre-#1358 applied cascades. Never re-run a historical rebase decision."""
+        from agent_crew.script_tester import not_run_trigger
+
+        conn = self._connect()
+        try:
+            candidates = conn.execute(
+                "SELECT t.task_id, t.status, t.error_info FROM tasks t "
+                "JOIN cascade_outbox o ON o.parent_task_id=t.task_id "
+                "WHERE t.task_type='test' AND t.status IN ('failed','needs_human') "
+                "AND o.state='applied' AND t.quarantine_field='' "
+                "AND json_valid(t.error_info) AND json_valid(t.context) "
+                "AND json_extract(t.context, '$.cascade_outcome') IS NULL "
+                "AND json_extract(t.context, '$.lineage_terminal_reason') IS NULL "
+                "AND json_extract(t.error_info, '$.reason') IN "
+                "('host_suite_contended','script_test_merge_conflict')"
+            ).fetchall()
+        finally:
+            conn.close()
+        for row in candidates:
+            trigger = not_run_trigger(row["status"], json.loads(row["error_info"]))
+            if trigger:
+                # The old producer didn't persist why it skipped a rebase.
+                code = "rebase_not_enqueued" if trigger == "script_test_merge_conflict" else trigger
+                retry_on_sqlite_lock(self.record_successor_refusal, row["task_id"],
+                                     f"test_not_run:{code}", backfill=True)
+
+    @staticmethod
+    def _not_run_evidence(conn, task_id, code, backfill):
+        """Recheck the accepted result and absence of a child under the writer lock."""
+        from agent_crew.pipeline import pr_number_mismatch
+        from agent_crew.script_tester import not_run_trigger
+
+        row = conn.execute(
+            "SELECT t.status, t.context, t.error_info, t.pr_number, o.result_json "
+            "FROM tasks t JOIN cascade_outbox o ON o.parent_task_id=t.task_id "
+            "WHERE t.task_id=? AND t.task_type='test' AND t.quarantine_field='' "
+            "AND o.state=? AND o.task_type='test'",
+            (task_id, "applied" if backfill else "replaying"),
+        ).fetchone()
+        if not row or code not in TEST_NOT_RUN_CODES:
+            return None
+        ctx = json.loads(row["context"])
+        result = json.loads(row["result_json"])
+        info = json.loads(row["error_info"] or "null")
+        trigger = not_run_trigger(row["status"], info)
+        if (not trigger or result.get("task_id") != task_id or result.get("status") != row["status"]
+                or result.get("error_info") != info or result.get("pr_number") != row["pr_number"]
+                or pr_number_mismatch(row["pr_number"], ctx.get("pr_number"))
+                or "auto_batch_attempt" in ctx or ctx.get("cascade_outcome")
+                or ctx.get("lineage_terminal_reason")
+                or (trigger == "host_suite_contended") != (code == "host_suite_contended")
+                or (trigger == "script_test_merge_conflict" and backfill != (code == "rebase_not_enqueued"))):
+            return None
+        if conn.execute(
+            "SELECT 1 FROM tasks WHERE json_valid(context) AND "
+            "(json_extract(context, '$.prev_task_id')=? OR json_extract(context, '$.original_task_id')=?)",
+            (task_id, task_id),
+        ).fetchone():
+            return None
+        event = conn.execute(
+            "SELECT event_id FROM task_exec_events WHERE task_id=? AND event='result' "
+            "AND json_extract(fields, '$.outcome')='not_run' ORDER BY event_id DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        return event["event_id"] if event else None
+
     def record_successor_refusal(self, task_id: str, reason: str = "", *,
-                                 backfill: bool = False) -> Optional[str]:
-        """Cascade-owned evidence: marker and event commit together (#1081 c-r)."""
+                                 backfill: bool = False,
+                                 notice: tuple[str, str] | None = None) -> Optional[str]:
+        """Commit the marker, event and any owed delivery together (#1081, #1313)."""
         from agent_crew.lineage_human_gate import durable_cap_refusal
 
         terminal = f"successor_refused: {reason}"
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
-            if backfill:
+            reason_code = None
+            if reason.startswith("test_not_run:"):
+                reason_code = reason.removeprefix("test_not_run:")
+                evidence = self._not_run_evidence(conn, task_id, reason_code, backfill)
+                if evidence is None:
+                    return "NO_NOT_RUN_EVIDENCE"
+                evidence_ids = [evidence]
+            elif backfill:
                 row = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
                 if row is None:
                     return "UNKNOWN_LINEAGE"
@@ -6290,16 +6829,19 @@ class TaskQueue:
             ).fetchone():
                 self._append_exec_event_on(
                     conn, task_id, "successor_refused", time.time(),
-                    terminal_reason=terminal,
+                    terminal_reason=terminal, reason_code=reason_code,
                     **({"backfill": True, "evidence_event_ids": evidence_ids}
                        if backfill else {}))
+            if notice:
+                self._queue_coordinator_notice_on(conn, task_id, *notice)
             conn.commit()
             return ("PROVEN_REFUSAL" if reason != "REFUSAL_RECEIPT_MISSING"
                     else "REFUSAL_RECEIPT_MISSING")
         finally:
             conn.close()
 
-    def merge_task_context(self, task_id: str, updates: dict) -> None:
+    def merge_task_context(self, task_id: str, updates: dict, *,
+                           notice: tuple[str, str] | None = None) -> None:
         """Best-effort-safe JSON merge for result metadata written after submit.
 
         This intentionally has no STOP admission or cascade behaviour: callers
@@ -6313,6 +6855,8 @@ class TaskQueue:
                 "UPDATE tasks SET context = json_patch(context, ?) WHERE task_id = ?",
                 (json.dumps(updates), task_id),
             )
+            if notice:
+                self._queue_coordinator_notice_on(conn, task_id, *notice)
             conn.commit()
         finally:
             conn.close()
@@ -6397,15 +6941,23 @@ class TaskQueue:
                           + repr(_now))
         else:
             _defer_sql = (" AND NOT (COALESCE(json_extract(context, '$.push_refusal_reason'), '')"
-                          " IN ('codex_capacity', '" + PREP_TRANSIENT + "')"
+                          " IN ('codex_capacity', 'integration_review', '" + PREP_TRANSIENT + "')"
                           " AND COALESCE(json_extract(context,"
                           " '$.push_not_before'), 0) > " + repr(_now) + ")")
+        # #1249: restrict both override and default claims by the stored
+        # type, even for role-less pulls and rows predating the restriction.
+        if is_agy_claude(agent):
+            _defer_sql += " AND task_type IN ('review', 'test')"
         # #311/#314 STOP 전파: 런타임 STOP 활성이면 어떤 task도 claim/start하지 않는다.
         # 이 한 지점이 tmux push(_try_push_next)와 MCP GET /tasks/next를 모두 덮어
         # 큐 드레인·successor/retry stage 시작을 막는다. in-flight는 자기 원자단위까지만.
         # 사전확인은 빠른 fail용(권위 아님) — 최종 판단은 아래 in-txn 재확인.
         if self._stop_active_precheck():
             return None
+        # A review can arrive or Codex can reopen after the dispatcher's
+        # binding sweep. Recheck the actual ChatGPT candidate before claiming.
+        preference = (_chatgpt_review_preference(self.review_providers())
+                      if agent == "chatgpt" and self.review_providers else None)
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -6547,10 +7099,17 @@ class TaskQueue:
                 return None
 
             context = json.loads(row["context"])
+            if (preference is not None and row["task_type"] == "review"
+                    and self._resolve_chatgpt_review_on(
+                        conn, row["task_id"], context, preference, _now) == "codex"):
+                conn.commit()
+                return None
             agent_override = context.get("agent_override") if isinstance(context, dict) else None
             if self._park_gemini_if_held(conn, row["task_id"], row["task_type"],
                                          agent_override, agent, context=context):
                 conn.commit()
+                self.reroute_stale_provider_bindings(
+                    pool_signal.GEMINI_POOL, (), parked_task_id=row["task_id"])
                 return None
 
             # ── P2 CLAIM call site, inside the critical section ──────────
@@ -6632,8 +7191,10 @@ class TaskQueue:
                       expected_status: Optional[str] = None,
                       dispatcher_failed: bool = False,
                       allow_review_replay: bool = False,
+                      cascade_owner: str | None = None,
                       validate_review: bool = False,
                       adopted_fallback_task_id: Optional[str] = None,
+                      merge_owner: str = "",
                       worker_entry: bool = False) -> str:
         """Submit a task result. Returns the task_type of the completed task
         (so push-model callers can decide what to push next).
@@ -6650,6 +7211,9 @@ class TaskQueue:
           row (``context.cea_result``) and the result is accepted, which is the
         measurement we are here to take. What it must never be is a gate that
         reports PROCEED because nobody presented anything.
+
+        ``cascade_owner`` leases the live cascade until the caller marks it
+        applied. Under STOP the row remains pending without a lease.
 
         ``expected_status`` is an in-transaction compare-and-set guard; a
         caller can refuse to overwrite a concurrently terminal result.
@@ -6680,7 +7244,8 @@ class TaskQueue:
             # 상태와 원자적으로 확정돼, 서버가 별도로 pause를 재확인하며 생기는 divergence가 사라진다.
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT task_type, status, context FROM tasks WHERE task_id = ?",
+                "SELECT task_type, status, context, dispatch_attempt, result_posted_at "
+                "FROM tasks WHERE task_id = ?",
                 (task_id,)).fetchone()
             if row is None:
                 raise ValueError(f"Task not found: {task_id!r}")
@@ -6893,6 +7458,10 @@ class TaskQueue:
                     outcome = "failed"
                 else:
                     outcome = "not_run"
+            elif (isinstance(result.error_info, dict)
+                  and result.error_info.get("provider_launched") is False
+                  and result.error_info.get("not_run") is True):
+                outcome = "not_run"
             elif result.status == "failed" and isinstance(result.error_info, dict):
                 reason = result.error_info.get("reason")
                 if reason:
@@ -6902,17 +7471,33 @@ class TaskQueue:
                 "UPDATE task_attribution SET status=?, outcome=?, completed_at=?, updated_at=? WHERE task_id=?",
                 (result.status, outcome, now, now, task_id),
             )
+            # Bind the dispatcher refusal to this reservation in the same
+            # transaction. Worker error_info cannot mint this evidence (#1282).
+            end_fields = {}
+            if (task_type == "implement" and result.status == "completed" and nonce
+                    and task_context.get("capability_id") == "lineage_design_round"):
+                # Receipt attempts and dispatch counters can diverge on requeue.
+                # Bind the result only to its own spent EXECUTE_START nonce.
+                spent = _cea_store.nonce_row(conn, nonce)
+                end_fields["receipt_attempt"] = (
+                    spent["attempt"] if _cea_store.consumed_by_execute_start(spent)
+                    and spent["receipt_id"] == _receipt_id else 0)
+            if (dispatcher_failed and prior_status == "in_progress" and result.status == "failed"
+                    and outcome == "not_run" and row["result_posted_at"] is None
+                    and not result.commit and not result.verdict and not result.findings
+                    and result.error_info.get("reason") == "prompt_too_large_for_argv"):
+                end_fields["argv_refusal_attempt"] = row["dispatch_attempt"]
             # G12 / D6: same funnel, same transaction — agent POSTs and
             # internal failures (_fail_if_active) both end the lease here.
             self._record_end_on(conn, task_id, now,
                                 "dispatcher_failed" if dispatcher_failed else "result",
-                                posted=True, strict=dispatcher_failed,
-                                status=result.status, outcome=outcome)
+                                posted=True, strict=dispatcher_failed or bool(cascade_owner),
+                                status=result.status, outcome=outcome, **end_fields)
             reviewed_for_refresh = None
             if task_type == "review" and result.status == "completed":
                 reviewed_for_refresh = self._record_review_quality_on(
                     conn, task_id, task_context, result.verdict, now)
-            self._terminalize_work_intent_on(conn, task_id, task_type, result.status, now)
+            self._terminalize_work_intent_on(conn, op_id, now, task_id=task_id)
             self._store_task_telemetry(conn, task_id, telemetry, now)
             # #204: completed_at >= started_at is expected to always hold —
             # started_at is set once at first dispatch and never rewritten
@@ -6944,12 +7529,33 @@ class TaskQueue:
             _suppressed = _state != "ACTIVE"
             self._last_cascade_suppressed = _suppressed
             self._last_stop_epoch = int(_stop["epoch"])
-            conn.execute(
+            # #1277: a live test cascade owns a recoverable lease from
+            # the instant its PASS commits. Never expose an applied row in
+            # the window before reservation, publication or error handling.
+            pr = _normalize_pr_number(result.pr_number or task_context.get("pr_number"))
+            arm_merge = merge_owner and task_type == "test" and result.status == "completed" and pr
+            if arm_merge and prior_status != "completed":
+                # A corrected result supersedes a prior failure outbox. A
+                # duplicate PASS must never replace an existing merge lease.
+                conn.execute("DELETE FROM cascade_outbox WHERE parent_task_id=? "
+                             "AND json_extract(result_json, '$.status')!='completed'", (task_id,))
+            # A not_run cascade (#1313, #1358) and a PASS (#1277) each
+            # need their own recoverable lease from the first commit.
+            owner = None if _suppressed else (merge_owner if arm_merge else cascade_owner)
+            outbox_state = "pending" if _suppressed else ("replaying" if owner else "applied")
+            lease_expires_at = attempt_id = None
+            if owner:
+                lease_expires_at = (time.time() if arm_merge else now) + self.CASCADE_LEASE_TTL
+                attempt_id = owner if arm_merge else uuid.uuid4().hex
+            inserted = conn.execute(
                 "INSERT OR IGNORE INTO cascade_outbox "
-                "(parent_task_id, task_type, result_json, stop_epoch, state, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "(parent_task_id, task_type, result_json, stop_epoch, state, created_at, updated_at, "
+                "lease_owner, lease_expires_at, attempt_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (task_id, task_type, _result_to_json(result), int(_stop["epoch"]),
-                 "pending" if _suppressed else "applied", now, now))
+                 outbox_state, now, now, owner, lease_expires_at, attempt_id)).rowcount
+            if inserted and arm_merge:
+                self._arm_test_merge(conn, task_id, task_context, pr, result.error_info,
+                                     attempt=int(bool(owner)))
             if result_gate is not None:
                 # §3: the result is recorded, so the receipt is CONSUMED — the
                 # terminal state that makes P4's replay refusal a fact. In the
@@ -6957,8 +7563,14 @@ class TaskQueue:
                 # CONSUMED for a result that did not commit.
                 self.patch_context_in_txn(conn, task_id, {"cea_result": result_gate.as_record()})
                 if consume_receipt:
+                    mutate = None
+                    if "receipt_attempt" in end_fields:
+                        provenance = dict(_receipt.get("provenance") or {})
+                        provenance["design_result"] = {
+                            "at": now, "receipt_attempt": end_fields["receipt_attempt"]}
+                        mutate = {"provenance": provenance}
                     self._cea_transition_in_txn(conn, self.cea_engine(), result_gate.receipt_id,
-                                                "CONSUMED",
+                                                "CONSUMED", mutate=mutate,
                                                 note=f"result: {result_gate.outcome.value}")
             if before_commit is not None:
                 before_commit(conn, result_gate, now)
@@ -7263,6 +7875,24 @@ class TaskQueue:
         completion, and it records a later recommendation in separate fields
         rather than laundering the immutable admission-time receipt.
         """
+        inputs = self._shadow_refresh_inputs(task_id)
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            self._refresh_shadow_in_txn(conn, task_id, *inputs, time.time(), outcome,
+                                        only_baseline)
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def _shadow_refresh_inputs(self, task_id: str) -> tuple[dict, Optional[str], object]:
+        """Everything the shadow refresh decides from, read before any write lock."""
         shadow = shadow_recommendation_for_task_id(task_id)
         cited_task_id = None
         if shadow.get("decision_source") != "quota_core_contract":
@@ -7276,82 +7906,73 @@ class TaskQueue:
                       "recommendation": None, "reason": "decision_not_after_result",
                       "contract_sha": shadow.get("contract_sha")}
             cited_task_id = None
-        now = time.time()
-        conn = self._connect()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            self._refresh_shadow_economics(conn, task_id, now, outcome)
-            receipt = conn.execute(
-                "SELECT created_at, shadow_decision_source, shadow_reason, "
-                "evidence_updated_at, shadow_resolved_at "
-                "FROM tokenomics_shadow_receipts WHERE task_id=?", (task_id,)).fetchone()
-            evidence_pending = bool(
-                receipt is not None and receipt["evidence_updated_at"] is not None
-                and receipt["evidence_updated_at"] > (receipt["shadow_resolved_at"] or 0))
-            if receipt is None or receipt["shadow_reason"] == "UNKNOWN_NOT_IN_CONTRACT" or (
-                    only_baseline and receipt["shadow_decision_source"] not in (None, "baseline")
-                    and not evidence_pending):
-                conn.commit()
+        return shadow, cited_task_id, produced_at
+
+    def _refresh_shadow_in_txn(self, conn: sqlite3.Connection, task_id: str, shadow: dict,
+                               cited_task_id: Optional[str], produced_at: object, now: float,
+                               outcome: Optional[str], only_baseline: bool) -> None:
+        """The write half of :meth:`_refresh_shadow_after_commit`; caller owns the txn."""
+        self._refresh_shadow_economics(conn, task_id, now, outcome)
+        receipt = conn.execute(
+            "SELECT created_at, shadow_decision_source, shadow_reason, "
+            "evidence_updated_at, shadow_resolved_at "
+            "FROM tokenomics_shadow_receipts WHERE task_id=?", (task_id,)).fetchone()
+        evidence_pending = bool(
+            receipt is not None and receipt["evidence_updated_at"] is not None
+            and receipt["evidence_updated_at"] > (receipt["shadow_resolved_at"] or 0))
+        if receipt is None or receipt["shadow_reason"] == "UNKNOWN_NOT_IN_CONTRACT" or (
+                only_baseline and receipt["shadow_decision_source"] not in (None, "baseline")
+                and not evidence_pending):
+            return
+        if evidence_pending:
+            try:
+                produced = datetime.fromisoformat(str(produced_at).replace("Z", "+00:00"))
+                produced_s = produced.timestamp() if produced.tzinfo is not None else None
+            except (TypeError, ValueError, OverflowError, OSError):
+                produced_s = None
+            if (shadow["decision_source"] != "quota_core_contract"
+                    or produced_s is None
+                    or produced_s < receipt["evidence_updated_at"]):
+                # Keep the prior decision until quota-core has evaluated
+                # the new verdict evidence. A missing/old contract cannot
+                # resolve the pending evidence update.
                 return
-            if evidence_pending:
-                try:
-                    produced = datetime.fromisoformat(str(produced_at).replace("Z", "+00:00"))
-                    produced_s = produced.timestamp() if produced.tzinfo is not None else None
-                except (TypeError, ValueError, OverflowError, OSError):
-                    produced_s = None
-                if (shadow["decision_source"] != "quota_core_contract"
-                        or produced_s is None
-                        or produced_s < receipt["evidence_updated_at"]):
-                    # Keep the prior decision until quota-core has evaluated
-                    # the new verdict evidence. A missing/old contract cannot
-                    # resolve the pending evidence update.
-                    conn.commit()
-                    return
-            if (now - receipt["created_at"] >= TOKENOMICS_SHADOW_SETTLE_SECONDS
-                    and receipt["shadow_decision_source"] in (None, "baseline")
-                    and shadow.get("reason") in ("task_decision_unavailable",
-                                                "decision_not_after_result")):
-                conn.execute(
-                    """UPDATE tokenomics_shadow_receipts
-                       SET shadow_decision_source='baseline', shadow_reason='UNKNOWN_NOT_IN_CONTRACT',
-                           shadow_resolved_at=?, updated_at=? WHERE task_id=?""",
-                    (now, now, task_id))
-                conn.commit()
-                return
+        if (now - receipt["created_at"] >= TOKENOMICS_SHADOW_SETTLE_SECONDS
+                and receipt["shadow_decision_source"] in (None, "baseline")
+                and shadow.get("reason") in ("task_decision_unavailable",
+                                            "decision_not_after_result")):
             conn.execute(
                 """UPDATE tokenomics_shadow_receipts
-                   SET shadow_decision_source=?, shadow_policy_version=?,
-                       shadow_recommendation_json=?, shadow_contract_sha=?,
-                       shadow_resolved_at=?, shadow_reason=?, updated_at=?,
-                       quality_evidence_state=CASE WHEN ?='quota_core_contract'
-                           THEN ? ELSE quality_evidence_state END,
-                       quality_veto_reason=CASE WHEN ?='quota_core_contract'
-                           THEN ? ELSE quality_veto_reason END,
-                       quality_recommendation_json=CASE WHEN ?='quota_core_contract'
-                           THEN ? ELSE quality_recommendation_json END
-                   WHERE task_id=?""",
-                (shadow["decision_source"], shadow["policy_version"],
-                 (json.dumps({"produced_at": produced_at,
-                              "recommendation": shadow["recommendation"],
-                              **({"cited_task_id": cited_task_id} if cited_task_id else {})})
-                  if shadow["recommendation"] is not None else None), shadow.get("contract_sha"),
-                 now, shadow["reason"], now,
-                 shadow["decision_source"],
-                 shadow.get("quality_evidence_state", "legacy_absent"),
-                 shadow["decision_source"], shadow.get("quality_veto_reason"),
-                 shadow["decision_source"],
-                 json.dumps(shadow.get("raw_recommendation", shadow["recommendation"])),
-                 task_id),
-            )
-            conn.commit()
-        except Exception:
-            try:
-                conn.rollback()
-            except Exception:
-                pass
-            raise
-        finally:
-            conn.close()
+                   SET shadow_decision_source='baseline', shadow_reason='UNKNOWN_NOT_IN_CONTRACT',
+                       shadow_resolved_at=?, updated_at=? WHERE task_id=?""",
+                (now, now, task_id))
+            return
+        conn.execute(
+            """UPDATE tokenomics_shadow_receipts
+               SET shadow_decision_source=?, shadow_policy_version=?,
+                   shadow_recommendation_json=?, shadow_contract_sha=?,
+                   shadow_resolved_at=?, shadow_reason=?, updated_at=?,
+                   quality_evidence_state=CASE WHEN ?='quota_core_contract'
+                       THEN ? ELSE quality_evidence_state END,
+                   quality_veto_reason=CASE WHEN ?='quota_core_contract'
+                       THEN ? ELSE quality_veto_reason END,
+                   quality_recommendation_json=CASE WHEN ?='quota_core_contract'
+                       THEN ? ELSE quality_recommendation_json END
+               WHERE task_id=?""",
+            (shadow["decision_source"], shadow["policy_version"],
+             (json.dumps({"produced_at": produced_at,
+                          "recommendation": shadow["recommendation"],
+                          **({"cited_task_id": cited_task_id} if cited_task_id else {})})
+              if shadow["recommendation"] is not None else None), shadow.get("contract_sha"),
+             now, shadow["reason"], now,
+             shadow["decision_source"],
+             shadow.get("quality_evidence_state", "legacy_absent"),
+             shadow["decision_source"], shadow.get("quality_veto_reason"),
+             shadow["decision_source"],
+             json.dumps(shadow.get("raw_recommendation", shadow["recommendation"])),
+             task_id),
+        )
+
 
     def reresolve_tokenomics_shadow_receipts(self, *,
                                             limit: int = TOKENOMICS_SHADOW_SWEEP_LIMIT) -> int:
@@ -7381,13 +8002,40 @@ class TaskQueue:
             ).fetchall()
         finally:
             conn.close()
-        resolved = 0
+        # #1277: one write transaction for the whole batch instead of one per
+        # row. Each rollback-journal COMMIT waits for every reader to leave;
+        # up to 64 of them per watchdog tick were the second-largest source
+        # of lock errors on 8105. Inputs are read first, outside the lock, and
+        # a SAVEPOINT keeps one bad row from undoing the others.
+        prepared = []
         for row in rows:
             try:
-                self._refresh_shadow_after_commit(row["task_id"], only_baseline=True)
-                resolved += 1
+                prepared.append((row["task_id"], self._shadow_refresh_inputs(row["task_id"])))
             except Exception:
                 logger.exception("tokenomics shadow re-resolution failed for %s", row["task_id"])
+        if not prepared:
+            return 0
+        resolved = 0
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            for task_id, inputs in prepared:
+                conn.execute("SAVEPOINT shadow_row")
+                try:
+                    self._refresh_shadow_in_txn(conn, task_id, *inputs, now, None, True)
+                except Exception:
+                    conn.execute("ROLLBACK TO shadow_row")
+                    logger.exception("tokenomics shadow re-resolution failed for %s", task_id)
+                else:
+                    resolved += 1
+                conn.execute("RELEASE shadow_row")
+            conn.commit()
+        except Exception:
+            with contextlib.suppress(Exception):
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
         return resolved
 
     @staticmethod
@@ -7573,6 +8221,16 @@ class TaskQueue:
         finally:
             conn.close()
 
+    def _arm_test_merge(self, conn, task_id, ctx, pr, info, *, attempt):
+        script = info.get("script_test") if isinstance(info, dict) else None
+        head = script.get("head_sha") if isinstance(script, dict) else ""
+        self.patch_context_in_txn(conn, task_id, {"suppressed_merge": {
+            "pr_number": pr, "repo": ctx.get("repo") or "",
+            "review_task_id": ctx.get("prev_task_id") or "",
+            "head_sha": head or ctx.get("reviewed_sha") or ctx.get("expected_head_sha") or "",
+            "attempt": attempt,
+        }})
+
     def outbox_claim(self, parent_task_id: str, owner: str,
                      ttl: Optional[float] = None) -> Optional[dict]:
         """lease CAS로 outbox 행을 claim. pending이거나 **만료된 replaying**(crash 회수)일 때만
@@ -7595,6 +8253,24 @@ class TaskQueue:
             row = conn.execute(
                 "SELECT * FROM cascade_outbox WHERE parent_task_id=?", (parent_task_id,)
             ).fetchone()
+            if row["task_type"] == "test":
+                # Charge the claim before any fallible bookkeeping, including
+                # reserve itself. A crashed owner cannot reset this budget.
+                test = conn.execute("SELECT context, status FROM tasks WHERE task_id=?",
+                                    (parent_task_id,)).fetchone()
+                if test and test["status"] == "completed":
+                    ctx = json.loads(test["context"])
+                    merge = ctx.get("suppressed_merge")
+                    if isinstance(merge, dict):
+                        merge["attempt"] = merge.get("attempt", 0) + 1
+                        self.patch_context_in_txn(conn, parent_task_id, {"suppressed_merge": merge})
+                    else:
+                        # Pre-upgrade PASS committed under STOP, without a target.
+                        result = json.loads(row["result_json"])
+                        pr = _normalize_pr_number(result.get("pr_number") or ctx.get("pr_number"))
+                        if pr and result.get("status") == "completed":
+                            self._arm_test_merge(conn, parent_task_id, ctx, pr,
+                                                 result.get("error_info"), attempt=1)
             conn.execute("COMMIT")
             return dict(row) if row else None
         except Exception:
@@ -7673,39 +8349,199 @@ class TaskQueue:
         finally:
             conn.close()
 
-    def defer_test_merge(self, task_id: str, merge: dict) -> bool:
+    def defer_test_merge(self, task_id: str, merge: dict, *, owner: str = "") -> bool:
         """Atomically retain an owed merge and reopen its result for replay."""
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT context FROM tasks WHERE task_id=? AND task_type='test'",
-                               (task_id,)).fetchone()
-            if row is None:
-                conn.execute("ROLLBACK")
-                return False
-            context = json.loads(row["context"] or "{}")
-            context["suppressed_merge"] = merge
-            conn.execute("UPDATE tasks SET context=? WHERE task_id=?",
-                         (json.dumps(context), task_id))
             updated = conn.execute(
                 "UPDATE cascade_outbox SET state='pending', lease_owner=NULL, "
                 "attempt_id=NULL, lease_expires_at=NULL, updated_at=? "
-                "WHERE parent_task_id=? AND state IN ('applied','replaying')",
-                (time.time(), task_id)).rowcount
+                "WHERE parent_task_id=? AND task_type='test' AND "
+                "((state='replaying' AND lease_owner=?) OR (state='applied' AND ?=''))",
+                (time.time(), task_id, owner, owner)).rowcount
             if not updated:
-                conn.execute("ROLLBACK")
+                conn.rollback()
                 return False
-            conn.execute("COMMIT")
+            self.patch_context_in_txn(conn, task_id, {"suppressed_merge": merge})
+            conn.commit()
             return True
         except Exception:
-            conn.execute("ROLLBACK")
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def finish_test_merge(self, task_id: str, owner: str, *, outcome: str, cap: int,
+                          failure: Optional[dict] = None, retry: bool = False,
+                          implement_id: str = "", receipt: Optional[dict] = None,
+                          refusal: str = "") -> tuple[bool, Optional[tuple[str, str, str]]]:
+        """Commit the lease disposition, gate and durable notice together (#1277).
+
+        A failed transaction leaves the original lease reclaimable. Only its
+        current owner can settle it or change the associated implementation.
+        """
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT json_extract(context, '$.suppressed_merge') "
+                               "FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            merge = json.loads(row[0])
+            pr, head = merge["pr_number"], merge.get("head_sha") or ""
+            if retry:
+                current = conn.execute("SELECT * FROM external_op WHERE op_key=?",
+                                       (f"merge:pr:{pr}",)).fetchone()
+                if merge_receipt_stop(current, head, cap):
+                    retry = False
+            changed = conn.execute(
+                "UPDATE cascade_outbox SET state=?, lease_owner=NULL, attempt_id=NULL, "
+                "lease_expires_at=NULL, updated_at=? WHERE parent_task_id=? "
+                "AND state='replaying' AND lease_owner=?",
+                ("pending" if retry else "applied", time.time(), task_id, owner)).rowcount
+            if not changed:
+                raise RuntimeError("test merge lease lost")
+            target = merge.get("gate_task_id") or implement_id or task_id
+            notice = None
+            if failure or merge.get("gate_task_id"):
+                previous = conn.execute("SELECT status, summary, context FROM tasks WHERE task_id=?",
+                                        (target,)).fetchone()
+                gate = json.loads(previous["context"]).get("merge_test_gate") or {}
+                ours = (gate.get("test_task_id") == task_id and gate.get("pr_number") == pr
+                        and gate.get("head_sha") == head and gate.get("replay_owed"))
+                status, summary = previous["status"], previous["summary"]
+                event = None
+                gate_update = None
+                if failure:
+                    # Never overwrite a later receipt, or anything from an
+                    # unsuccessful reservation. The caller excludes CI vetoes
+                    # and exhausted heads before arming this compare-and-set.
+                    if receipt:
+                        conn.execute(
+                            "UPDATE external_op SET state='failed', attempt=attempt+1, last_error=? "
+                            "WHERE op_key=? AND state=? AND attempt=? AND last_error IS ?",
+                            (f"head={head or 'unknown'} {failure['error']}", f"merge:pr:{pr}",
+                             receipt["state"], receipt["attempt"], receipt["last_error"]))
+                    if not merge.get("gate_task_id"):
+                        detail = (f"pr_number={pr} head={head or 'unknown'} stage={failure['stage']} "
+                                  f"recorded=True replay_owed={retry} reason={failure['error']}")
+                        notice = (target, "merge_bookkeeping_failed", detail)
+                    merge["gate_task_id"] = target
+                    if ours or not gate or gate.get("resolved"):
+                        original = gate.get("previous_summary") if ours else summary
+                        parked = target != task_id and (status == "completed" or
+                            (ours and gate.get("parked") and status == "needs_human"
+                             and summary == gate["error"]))
+                        if parked:
+                            event, summary = "premerge_gate_park", failure["error"]
+                        gate_update = {
+                            **failure, "pr_number": pr, "head_sha": head, "test_task_id": task_id,
+                            "replay_owed": retry, "parked": bool(parked), "previous_summary": original}
+                    self._append_exec_event_on(conn, target, "merge_bookkeeping_failed", time.time(),
+                                               test_task_id=task_id, pr_number=pr, head_sha=head,
+                                               replay_owed=retry, **failure)
+                elif ours:
+                    gate_update = {**gate, "replay_owed": False, "resolved": outcome}
+                    if gate.get("parked") and status == "needs_human" and summary == gate["error"]:
+                        event, summary = "premerge_gate_restore", gate["previous_summary"]
+                if gate_update is not None:
+                    self.patch_context_in_txn(conn, target, {"merge_test_gate": gate_update})
+                if event and not _task_state.transition(conn, target, event, (status,),
+                                                        {"summary": summary}):
+                    raise RuntimeError(f"merge gate transition refused: {event} for {target}")
+            if retry:
+                self.patch_context_in_txn(conn, task_id, {"suppressed_merge": merge})
+            else:
+                conn.execute("UPDATE tasks SET context=json_remove(context, '$.suppressed_merge') "
+                             "WHERE task_id=?", (task_id,))
+            if refusal and not notice:
+                notice = (task_id, "merge_replay_refused", f"pr_number={pr} reason_code={refusal}")
+            if notice:
+                # Notice leases are per task/kind. A later PASS on this
+                # implementation must not inherit an earlier delivery.
+                if target != task_id and notice[0] == target and conn.execute(
+                        "SELECT 1 FROM task_exec_events WHERE task_id=? AND event IN "
+                        "('coordinator_notice_pending','coordinator_notice') "
+                        "AND json_extract(fields, '$.kind')=? LIMIT 1", (target, notice[1])).fetchone():
+                    notice = (task_id, notice[1], notice[2])
+                self._append_exec_event_on(conn, notice[0], "coordinator_notice_pending",
+                                           time.time(), kind=notice[1], detail=notice[2])
+            conn.commit()
+            return retry, notice
+        except Exception:
+            conn.rollback()
             raise
         finally:
             conn.close()
 
     # ── #314 §5: external mutation receipt (merge idempotency) ────────────
 
-    def external_op_reserve(self, op_key: str, pr_number: Optional[int] = None) -> dict:
+    def pending_review_comments(self, *, before: Optional[int], limit: int) -> list[dict]:
+        """Page through actual reviews, including lost reservations (#1394).
+
+        Never take over pending/expired cascades or publish a reused canary verdict.
+        A cursor lets an unverifiable PR defer without starving older reviews.
+        """
+        conn = self._connect()
+        try:
+            rows = conn.execute("""
+                SELECT t.rowid AS cursor, t.task_id, t.dispatch_agent, b.result_json,
+                       COALESCE(op.attempt, 0) AS attempt, op.state AS op_state, op.reserved_at
+                FROM tasks t
+                LEFT JOIN cascade_outbox b ON b.parent_task_id=t.task_id
+                LEFT JOIN external_op op ON op.op_key='comment:review:' || t.task_id
+                WHERE t.task_type='review' AND t.status='completed'
+                  AND t.verdict IN ('approve','request_changes')
+                  AND COALESCE(t.summary, '') != ?
+                  AND (t.pr_number IS NOT NULL OR CASE WHEN json_valid(t.context)
+                       THEN json_extract(t.context, '$.pr_number') END IS NOT NULL)
+                  AND (b.state IS NULL OR b.state='applied')
+                  AND (op.op_key IS NULL OR op.state='failed'
+                       OR (op.state='reserved' AND op.reserved_at < ?))
+                  AND (? IS NULL OR t.rowid < ?)
+                ORDER BY t.rowid DESC LIMIT ?
+            """, (_CANARY_SUPPRESSED_REASON, time.time() - self.CASCADE_LEASE_TTL,
+                  before, before, limit))
+            return [dict(row) for row in rows]
+        finally:
+            conn.close()
+
+    def skip_review_comment(self, candidate: dict, pr_number: int, reason: str) -> None:
+        """Retire a terminal candidate without overwriting a concurrent publication.
+
+        The GitHub reads happened outside the transaction. Only replace the
+        receipt seen by the scan. A missing receipt has a NULL op_state, so
+        it can only be inserted, never replace a newly created reservation.
+        """
+        conn = self._connect()
+        try:
+            conn.execute("""
+                INSERT INTO external_op (op_key, state, pr_number, last_error, reserved_at)
+                VALUES (?, 'skipped', ?, ?, ?)
+                ON CONFLICT(op_key) DO UPDATE SET state='skipped', last_error=excluded.last_error
+                WHERE external_op.state=? AND external_op.attempt=? AND external_op.reserved_at=?
+            """, (f"comment:review:{candidate['task_id']}", pr_number, reason, time.time(),
+                  candidate["op_state"], candidate["attempt"], candidate["reserved_at"]))
+            conn.commit()
+        finally:
+            conn.close()
+
+    def record_review_reserve_error(self, op_key: str, pr_number: int, error: str) -> None:
+        """Record a missed live attempt without overwriting another publisher's receipt."""
+        conn = self._connect()
+        try:
+            conn.execute("""
+                INSERT INTO external_op (op_key, state, pr_number, attempt, last_error, reserved_at)
+                VALUES (?, 'failed', ?, 1, ?, ?)
+                ON CONFLICT(op_key) DO UPDATE SET last_error=excluded.last_error
+                WHERE external_op.state='failed'
+            """, (op_key, pr_number, error, time.time()))
+            conn.commit()
+        finally:
+            conn.close()
+
+    def external_op_reserve(self, op_key: str, pr_number: Optional[int] = None, *,
+                            review_retry: bool = False) -> dict:
         """외부 GitHub mutation 시작 전 **원자적 STOP admission + reservation**(§5/재리뷰).
 
         같은 BEGIN IMMEDIATE 트랜잭션에서 runtime_stop을 확인해, unpaused일 때만 reservation과
@@ -7717,7 +8553,12 @@ class TaskQueue:
         반환:
           - paused/판정불가 → {"admitted": False, "state": "stop_blocked"|"error"} (mutation 금지)
           - unpaused → 기존/신규 행 dict + {"admitted": True, "reserved": 신규여부}. 호출측은
-            state('reserved'/'done'/'failed')로 reconciliation."""
+            state('reserved'/'done'/'failed')로 reconciliation.
+
+        For review comments, only the caller with claimed=True may post. A
+        recovery starts at attempt 1 even when the live receipt was lost, so
+        one failed recovery exhausts the two attempts (live plus recovery).
+        """
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -7732,23 +8573,38 @@ class TaskQueue:
             cur = conn.execute(
                 "INSERT OR IGNORE INTO external_op "
                 "(op_key, state, pr_number, attempt, admitted_epoch, reserved_at) "
-                "VALUES (?, 'reserved', ?, 0, ?, ?)",
-                (op_key, pr_number, int(stop["epoch"]), time.time()))
+                "VALUES (?, 'reserved', ?, ?, ?, ?)",
+                (op_key, pr_number, int(review_retry), int(stop["epoch"]), time.time()))
             newly = cur.rowcount == 1
+            # A marker read alone cannot serialize two publishers. Only one can
+            # claim a failed or abandoned comment under the same STOP write lock.
+            claimed = newly
+            if not newly and op_key.startswith("comment:review:"):
+                # A reservation predating completion cannot be publishing
+                # this result. Live re-entry still verifies the marker first.
+                now = time.time()
+                claimed = conn.execute("""
+                    UPDATE external_op SET state='reserved', reserved_at=?, admitted_epoch=?,
+                        attempt=MAX(attempt, ?)
+                    WHERE op_key=? AND pr_number=? AND (
+                        (state='failed' AND attempt < 2) OR
+                        (state='reserved' AND (reserved_at < ? OR reserved_at <
+                            (SELECT status_changed_at FROM tasks WHERE task_id=?))))
+                """, (now, int(stop["epoch"]), int(review_retry), op_key, pr_number,
+                      now - self.CASCADE_LEASE_TTL, op_key.removeprefix("comment:review:"))).rowcount == 1
             row = conn.execute("SELECT * FROM external_op WHERE op_key=?", (op_key,)).fetchone()
             conn.execute("COMMIT")
             d = dict(row)
             d["reserved"] = newly
+            if op_key.startswith("comment:review:"):
+                d["claimed"] = claimed
             d["admitted"] = True
             return d
-        except Exception:
-            try:
-                conn.execute("ROLLBACK")
-            except Exception:
-                pass
-            # fail-closed: 예약 트랜잭션 실패 시 mutation을 admit하지 않는다.
-            logger.exception(f"external_op_reserve({op_key}) 실패 → admitted=False(fail-closed)")
-            return {"admitted": False, "state": "error", "reserved": False}
+        except Exception as exc:
+            conn.rollback()
+            logger.exception("external_op_reserve(%s) failed closed", op_key)
+            return {"admitted": False, "state": "error", "reserved": False,
+                    "locked": is_sqlite_locked_error(exc), "reason": str(exc)}
         finally:
             conn.close()
 
@@ -7882,6 +8738,64 @@ class TaskQueue:
                        task_id, claim[0])
         return None
 
+    def _queue_coordinator_notice_on(self, conn, task_id: str, kind: str, detail: str) -> None:
+        """Persist delivery intent without consuming a notice attempt or reopening a lease."""
+        if not conn.execute(
+            "SELECT 1 FROM task_exec_events WHERE task_id=? "
+            "AND event IN ('coordinator_notice_pending', 'coordinator_notice') "
+            "AND json_extract(fields, '$.kind')=?", (task_id, kind),
+        ).fetchone():
+            self._append_exec_event_on(conn, task_id, "coordinator_notice_pending",
+                                       time.time(), kind=kind, detail=detail)
+
+    def conflict_rebase_notice(self, task_id: str) -> str | None:
+        """A committed refusal leaves only delivery to replay, never another enqueue."""
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT json_extract(fields, '$.kind') FROM task_exec_events "
+                "WHERE task_id=? AND event='coordinator_notice_pending' "
+                "AND json_extract(fields, '$.kind') GLOB ? "
+                "ORDER BY event_id DESC LIMIT 1",
+                (task_id, CONFLICT_REBASE_NOTICE_PREFIX + "*")).fetchone()
+            return row[0] if row else None
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _latest_notice_on(conn, task_id: str, kind: str):
+        return conn.execute(
+            "SELECT event, at, event_id FROM task_exec_events WHERE task_id=? "
+            "AND event IN ('coordinator_notice', 'coordinator_notice_failed', "
+            "'coordinator_notice_ack_pending', 'coordinator_notice_delivered', "
+            "'coordinator_notice_unresolved', 'coordinator_notice_gave_up') "
+            "AND json_extract(fields, '$.kind')=? ORDER BY event_id DESC LIMIT 1",
+            (task_id, kind),
+        ).fetchone()
+
+    def _unresolved_notice_on(self, conn, task_id, kind, claim_id, reason):
+        # GET /tasks/{id} exposes this one reconciliation row alongside the
+        # original payload. It is neither a receipt nor permission to resend.
+        self._append_exec_event_on(
+            conn, task_id, "coordinator_notice_unresolved", time.time(),
+            kind=kind, claim_event_id=claim_id, reason=reason,
+            outcome="AMBIGUOUS", disposition="UNRESOLVED")
+        logger.warning("conflict notice UNRESOLVED task=%s kind=%s claim=%s reason=%s",
+                       task_id, kind, claim_id, reason)
+
+    def record_unresolved_conflict_notice(self, task_id: str, kind: str, *,
+                                          expired_claim_id: int | None = None) -> None:
+        """Recheck under the claim lock so a stale sweep cannot undo an ack."""
+        with contextlib.closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            latest = self._latest_notice_on(conn, task_id, kind)
+            if not latest or latest["event"] != "coordinator_notice":
+                return
+            if expired_claim_id is not None and latest["event_id"] != expired_claim_id:
+                return
+            reason = "lease_expired" if expired_claim_id is not None else "transport_uncertain"
+            self._unresolved_notice_on(conn, task_id, kind, latest["event_id"], reason)
+
     def claim_coordinator_notice(self, task_id: str, kind: str, *, detail: str | None = None) -> bool:
         """Lease a terminal-stall notice using the existing exec event log.
 
@@ -7898,19 +8812,33 @@ class TaskQueue:
             ).fetchone():
                 conn.rollback()
                 return False
-            latest = conn.execute(
-                "SELECT event, at FROM task_exec_events WHERE task_id=? "
-                "AND event IN ('coordinator_notice', 'coordinator_notice_failed', "
-                "'coordinator_notice_delivered', 'coordinator_notice_gave_up') "
-                "AND json_extract(fields, '$.kind')=? ORDER BY event_id DESC LIMIT 1",
-                (task_id, kind),
-            ).fetchone()
+            latest = self._latest_notice_on(conn, task_id, kind)
             now = time.time()
-            if latest and (latest[0] in ("coordinator_notice_delivered",
-                                      "coordinator_notice_gave_up") or
-                           (latest[0] == "coordinator_notice" and now - latest[1] < 30)):
-                conn.execute("ROLLBACK")
+            if latest and latest["event"] == "coordinator_notice_ack_pending":
+                # Confirmed transport. Finish the interrupted write under the
+                # same lock as the claim check, without granting another send.
+                try:
+                    self._ack_conflict_notice_on(conn, task_id, kind)
+                    conn.commit()
+                except sqlite3.Error:
+                    conn.rollback()
+                    logger.exception("conflict notice ack still pending task=%s kind=%s",
+                                     task_id, kind)
                 return False
+            if latest and latest["event"] in ("coordinator_notice_delivered",
+                                              "coordinator_notice_unresolved",
+                                              "coordinator_notice_gave_up"):
+                conn.rollback()
+                return False
+            if latest and latest["event"] == "coordinator_notice":
+                if now - latest["at"] < _COORDINATOR_NOTICE_LEASE_S:
+                    conn.rollback()
+                    return False
+                if kind.startswith(CONFLICT_REBASE_NOTICE_PREFIX):
+                    self._unresolved_notice_on(conn, task_id, kind, latest["event_id"],
+                                               "lease_expired")
+                    conn.commit()
+                    return False
             attempts = conn.execute(
                 "SELECT COUNT(*) FROM task_exec_events WHERE task_id=? "
                 "AND event='coordinator_notice' "
@@ -7935,6 +8863,10 @@ class TaskQueue:
 
     def recovered_refusal_notice(self, task_id: str, kind: str) -> tuple[str, str | None]:
         """Resolve a typed replay to the original lease and delivery history."""
+        # Conflict intent already has an atomic, scoped identity. Never alias
+        # its lease to an unrelated legacy generic refusal on the same task.
+        if kind.startswith(CONFLICT_REBASE_NOTICE_PREFIX):
+            return kind, None
         if kind != "successor_refused" and not kind.startswith("successor_refused:"):
             return kind, None
         conn = self._connect()
@@ -7975,7 +8907,7 @@ class TaskQueue:
         try:
             row = conn.execute(
                 "SELECT json_extract(fields, '$.detail') FROM task_exec_events "
-                "WHERE task_id=? AND event='coordinator_notice' "
+                "WHERE task_id=? AND event IN ('coordinator_notice', 'coordinator_notice_pending') "
                 "AND json_extract(fields, '$.kind')=? "
                 "AND json_extract(fields, '$.detail') IS NOT NULL "
                 "ORDER BY event_id LIMIT 1", (task_id, kind)).fetchone()
@@ -7983,11 +8915,36 @@ class TaskQueue:
         finally:
             conn.close()
 
+    def defer_conflict_notice_ack(self, task_id: str, kind: str) -> None:
+        """Both ack calls may have committed before losing their responses."""
+        with contextlib.closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._ack_conflict_notice_on(conn, task_id, kind, pending=True)
+
+    def _ack_conflict_notice_on(self, conn, task_id: str, kind: str, *, pending=False) -> None:
+        if not conn.execute(
+            "SELECT 1 FROM task_exec_events WHERE task_id=? "
+            "AND event='coordinator_notice_delivered' AND json_extract(fields, '$.kind')=?",
+            (task_id, kind),
+        ).fetchone():
+            event = "coordinator_notice_ack_pending" if pending else "coordinator_notice_delivered"
+            self._append_exec_event_on(conn, task_id, event, time.time(), kind=kind)
+
     def finish_coordinator_notice(self, task_id: str, kind: str, *, delivered: bool) -> bool:
         """Record delivery and return whether a failed notice remains retryable."""
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            if kind.startswith(CONFLICT_REBASE_NOTICE_PREFIX):
+                if delivered:
+                    self._ack_conflict_notice_on(conn, task_id, kind)
+                    conn.commit()
+                    return False
+                # A late failure cannot reopen an already reconciled claim.
+                latest = self._latest_notice_on(conn, task_id, kind)
+                if not latest or latest["event"] != "coordinator_notice":
+                    conn.rollback()
+                    return False
             self._append_exec_event_on(
                 conn, task_id,
                 "coordinator_notice_delivered" if delivered else "coordinator_notice_failed",
@@ -8013,24 +8970,40 @@ class TaskQueue:
             conn.close()
 
     def retryable_coordinator_notices(self) -> list[tuple[str, str]]:
-        """Return failed or expired notice leases; successful notices stay closed."""
+        """Reconcile expired conflict claims and return only actionable retries."""
         conn = self._connect()
         try:
             rows = conn.execute(
                 "WITH latest AS (SELECT MAX(event_id) AS event_id, task_id, "
                 "json_extract(fields, '$.kind') AS kind FROM task_exec_events "
-                "WHERE event IN ('coordinator_notice', 'coordinator_notice_failed', "
-                "'coordinator_notice_delivered', 'coordinator_notice_gave_up') "
-                "GROUP BY task_id, kind) "
-                "SELECT e.task_id, latest.kind, e.event, e.at FROM latest "
+                "WHERE event IN ('coordinator_notice_pending', 'coordinator_notice', 'coordinator_notice_failed', "
+                "'coordinator_notice_ack_pending', 'coordinator_notice_delivered', "
+                "'coordinator_notice_unresolved', 'coordinator_notice_gave_up') "
+                # A pre-upgrade ack_pending may follow a committed delivery.
+                "GROUP BY task_id, kind HAVING kind NOT GLOB ? "
+                "OR MAX(event='coordinator_notice_delivered')=0) "
+                "SELECT e.task_id, latest.kind, e.event, e.at, e.event_id FROM latest "
                 "JOIN task_exec_events e ON e.event_id=latest.event_id "
                 "WHERE NOT (latest.kind='successor_refused' AND EXISTS ("
                 "SELECT 1 FROM task_exec_events u WHERE u.task_id=latest.task_id "
-                "AND u.event='legacy_refusal_unresolved'))"
+                "AND u.event='legacy_refusal_unresolved'))",
+                (CONFLICT_REBASE_NOTICE_PREFIX + "*",)
             ).fetchall()
             now = time.time()
-            return [(row[0], row[1]) for row in rows if row[2] == "coordinator_notice_failed"
-                    or (row[2] == "coordinator_notice" and now - row[3] >= 30)]
+            retryable = []
+            for task_id, kind, event, at, event_id in rows:
+                if event == "coordinator_notice":
+                    if now - at < _COORDINATOR_NOTICE_LEASE_S:
+                        continue
+                    if kind.startswith(CONFLICT_REBASE_NOTICE_PREFIX):
+                        self.record_unresolved_conflict_notice(
+                            task_id, kind, expired_claim_id=event_id)
+                        continue
+                elif event not in ("coordinator_notice_pending", "coordinator_notice_failed",
+                                   "coordinator_notice_ack_pending"):
+                    continue
+                retryable.append((task_id, kind))
+            return retryable
         finally:
             conn.close()
 
@@ -8195,10 +9168,25 @@ class TaskQueue:
                 # context and dispatched event that authorize provider handoff.
                 conn.execute("BEGIN IMMEDIATE")
                 dispatch_row = conn.execute(
-                    "SELECT status FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+                    "SELECT status, task_type, context, receipt_id, dispatch_attempt "
+                    "FROM tasks WHERE task_id=?",
+                    (task_id,)).fetchone()
                 if dispatch_row is None or dispatch_row["status"] in TERMINAL_TASK_STATUSES:
                     conn.rollback()
                     return None
+                design_dispatch = False
+                if dispatch_row["task_type"] == "implement":
+                    effective = json.loads(dispatch_row["context"])
+                    design_dispatch = effective.get("capability_id") == "lineage_design_round"
+                    effective.update(context_patch or {})
+                    try:
+                        check_design_route(conn, task_id, effective, agent)
+                    except LineageHumanGateError as exc:
+                        point = _cea_validator.ValidationPoint.DISPATCH
+                        result = _cea_validator.ValidationResult(
+                            point, _CeaOutcome.HELD, exc.reason, dispatch_row["receipt_id"])
+                        raise AdmissionRefused(_cea_callsites.GateOutcome(
+                            point, result, proceed=False, enforced=True)) from exc
                 receipt_id, receipt = self._cea_receipt_for_task_on(conn, task_id)
                 if receipt is None:
                     # A pre-2c row: there is no receipt, so DISPATCH cannot be asked
@@ -8230,6 +9218,15 @@ class TaskQueue:
                         conn.execute("SAVEPOINT cea_mint_nonce")
                         minted = False
                         try:
+                            if design_dispatch:
+                                # Bind actual producer and attempt to the nonce revision.
+                                provenance = dict(receipt.get("provenance") or {})
+                                provenance["design_dispatch"] = {
+                                    "agent": agent, "at": at,
+                                    "attempt": (dispatch_row["dispatch_attempt"] or 0) + 1,
+                                    "receipt_attempt": receipt["attempt"],
+                                }
+                                receipt = dict(receipt, provenance=provenance)
                             _updated, _minted_nonce = engine.mint_dispatch_nonce(conn, receipt)
                             minted = True
                             conn.execute("RELEASE SAVEPOINT cea_mint_nonce")
@@ -8285,6 +9282,7 @@ class TaskQueue:
                     self._append_exec_event_on(
                         conn, task_id, "dispatched", at, channel=channel, agent=agent,
                         target=target, attempt=attempt, lease_owner=lease_owner,
+                        receipt_attempt=receipt["attempt"] if design_dispatch and nonce else None,
                         lease_expires_at=expires)
                 conn.commit()
                 return nonce
@@ -8551,6 +9549,70 @@ class TaskQueue:
             raise
         finally:
             conn.close()
+
+    def defer_integration_wait(self, task_id: str, wait: dict, *, expected_status: str,
+                               expected_head_sha: str) -> bool:
+        """CAS deferral only; source tests remain recoverable until real replacement."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT status, context FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            if not row or row["status"] != expected_status:
+                return False
+            ctx = json.loads(row["context"] or "{}")
+            if (ctx.get("expected_head_sha") or ctx.get("reviewed_sha")) != expected_head_sha:
+                return False
+            ctx.update(auto_batch_wait=wait, push_refusal_reason="integration_review",
+                       push_not_before=wait["expires_at"])
+            conn.execute("UPDATE tasks SET context=? WHERE task_id=?", (json.dumps(ctx), task_id))
+            self._append_exec_event_on(conn, task_id, "integration_review_wait", time.time(), **wait)
+            conn.commit()
+            return True
+
+    def release_integration_wait(self, task_id: str, review_id: str, *,
+                                 replacement_unusable: bool = False) -> bool:
+        """Return a waiting source to its normal test path.
+
+        ``replacement_unusable`` is passed only after #1148 supersession of the
+        live replacement cancelled nothing for this source: a row by that name
+        is not coverage, so its status must not keep the source waiting. The
+        union review is then left alone, since it may still cover others.
+
+        The release disposition is source-specific and complete: the
+        ``auto_batch_producer`` marker goes with the wait, so the next claim
+        of this source cannot rejoin the review it was just released from
+        (#1229 r3). The producer, its review and any running union test are
+        untouched; they may still cover other sources.
+        """
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT context FROM tasks WHERE task_id=? AND status='pending'", (task_id,)).fetchone()
+            if not row:
+                return False
+            ctx = json.loads(row["context"] or "{}")
+            if ctx.get("auto_batch_wait", {}).get("review_id") != review_id:
+                return False
+            replacement = conn.execute("SELECT status FROM tasks WHERE task_id=?",
+                                       (f"test-{review_id}",)).fetchone()
+            if (not replacement_unusable and replacement
+                    and replacement["status"] in ("pending", "in_progress")):
+                return False
+            review = conn.execute("SELECT context FROM tasks WHERE task_id=?", (review_id,)).fetchone()
+            if review and not replacement_unusable:
+                review_context = json.loads(review["context"] or "{}")
+                review_context["auto_batch_abandoned"] = True
+                conn.execute("UPDATE tasks SET context=? WHERE task_id=?",
+                             (json.dumps(review_context), review_id))
+            ctx.pop("auto_batch_wait", None)
+            producer = ctx.pop("auto_batch_producer", None)
+            if ctx.get("push_refusal_reason") == "integration_review":
+                ctx.pop("push_refusal_reason", None)
+                ctx.pop("push_not_before", None)
+            conn.execute("UPDATE tasks SET context=? WHERE task_id=?", (json.dumps(ctx), task_id))
+            self._append_exec_event_on(conn, task_id, "integration_review_released", time.time(),
+                                       review_id=review_id, producer=producer,
+                                       replacement_unusable=replacement_unusable)
+            conn.commit()
+            return True
 
     def defer_prep_retry(self, task_id: str, *, delay_s: float, prep_error: str) -> bool:
         """Requeue a task whose worktree prep failed transiently, once (#896).
@@ -8921,6 +9983,8 @@ class TaskQueue:
                 self._record_end_on(conn, task_id, now, "requeued", posted=False, **end_fields)
             self._park_pool_hold_on(conn, task_id, now, rule, code, reason, pool)
             conn.commit()
+            if row["status"] == "pending" and rule == pool_signal.HOLD:
+                self.reroute_stale_provider_bindings(pool, (), parked_task_id=task_id)
             return True
         except Exception:
             conn.rollback()
@@ -9095,7 +10159,8 @@ class TaskQueue:
         are not proof: legacy tasks without that history are ineligible.
         """
         row = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
-        if row is None or row["status"] not in (("cancelled",) if backfill else ("pending", "queued")):
+        eligible = ("cancelled",) if backfill else ("pending", "queued", pool_signal.WAITING_POOL_STATUS)
+        if row is None or row["status"] not in eligible:
             return None
         if backfill and row["project"] != "agent_crew":
             return None
@@ -9124,9 +10189,25 @@ class TaskQueue:
                 "('claimed','dispatched','pushed','started','heartbeat','requeued','completed','failed','timed_out')",
                 (task_id,)).fetchone():
             return None
-        receipts = conn.execute(
+        if not row["receipt_id"]:
+            return None
+        history = conn.execute(
             "SELECT * FROM authorization_receipts WHERE task_id=? ORDER BY row_id", (task_id,)).fetchall()
-        if not receipts or not row["receipt_id"]:
+        receipts = [r for r in history if r["receipt_id"] == row["receipt_id"]]
+        # #1365: the lineage gate issues a receipt before it refuses, so each
+        # refused enqueue under this task_id leaves one ISSUED receipt that never
+        # moved. Only that exact shape is ignored; any other foreign receipt
+        # (queued, nonced, dispatched) means a used attempt and vetoes release.
+        stale = [r for r in history if r["receipt_id"] != row["receipt_id"]]
+        stale_ids = {r["receipt_id"] for r in stale}
+        if len(stale_ids) != len(stale) or any(
+                r["state"] != "ISSUED" or r["seq"] != 0 or r["attempt"] != 1
+                or json.loads(r["dispatch_nonces"]) != [] for r in stale):
+            return None
+        if any(conn.execute("SELECT 1 FROM dispatch_nonces WHERE receipt_id=?",
+                            (rid,)).fetchone() for rid in stale_ids):
+            return None
+        if not receipts:
             return None
         allowed = {"ISSUED", "QUEUED"} | ({"REVOKED"} if backfill else set())
         if (receipts[0]["state"] != "ISSUED" or receipts[0]["seq"] != 0
@@ -9143,7 +10224,8 @@ class TaskQueue:
             return None
         if backfill and not conn.execute(
                 "SELECT 1 FROM task_exec_events WHERE task_id=? AND event='cancelled' "
-                "AND json_extract(fields, '$.prior_status') IN ('pending','queued')", (task_id,)).fetchone():
+                "AND json_extract(fields, '$.prior_status') IN ('pending','queued',?)",
+                (task_id, pool_signal.WAITING_POOL_STATUS)).fetchone():
             return None
         return event["task_id"], {
             "admission_event_id": event["event_id"], "admission": admission,
@@ -9219,11 +10301,10 @@ class TaskQueue:
                     or (row["last_heartbeat_at"] or 0) >= stale_before):
                 conn.execute("ROLLBACK")
                 return False, status, pane
-            # The named one-time repair uses this same writer and lock. It
-            # preserves the cancelled task, revocation, nonce spend and end.
+            # The release repair uses this same writer and lock. It preserves
+            # the cancelled task, revocation, nonce spend and end, and admits
+            # only rows whose full pre-dispatch evidence passes (#1365).
             if release_backfill:
-                if task_id != "fix-design-1126-xr1-final-cl":
-                    raise ValueError("release backfill is restricted to the approved task")
                 evidence = self._extra_round_release_evidence_on(conn, task_id, backfill=True)
                 if evidence is None:
                     conn.rollback()
@@ -9671,6 +10752,8 @@ class TaskQueue:
         """Atomic pending→in_progress for the oldest pending discuss task whose
         context.agent matches `agent`. Context is stored as JSON, so filtering
         happens in Python under BEGIN IMMEDIATE to keep the read+update atomic."""
+        if is_agy_claude(agent):
+            return None
         # #311/#314 STOP 전파: STOP 활성이면 discuss task도 시작하지 않는다.
         if self._stop_active_precheck():
             return None
@@ -10162,6 +11245,17 @@ class TaskQueue:
                 "SELECT status FROM tasks WHERE task_id = ?", (task_id,)
             ).fetchone()
             return row["status"] if row else None
+        finally:
+            conn.close()
+
+    def get_task_status_and_lease(self, task_id: str) -> tuple[Optional[str], Optional[str]]:
+        """Read status and dispatch ownership from the same snapshot."""
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT status, lease_owner FROM tasks WHERE task_id = ?", (task_id,)
+            ).fetchone()
+            return (row["status"], row["lease_owner"]) if row else (None, None)
         finally:
             conn.close()
 

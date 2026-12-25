@@ -39,12 +39,13 @@ from agent_crew.lineage_human_gate import LineageHumanGateError
 from agent_crew.loop import _resolve_verdict, handle_test_result
 from agent_crew.role_mapping import default_agent_for_role as baseline_agent_for_role
 from agent_crew.protocol import (
+    DefaultPriority,
     GateRequest,
     TaskRequest,
     TaskResult,
     normalize_pr_number,
 )
-from agent_crew.queue import (TaskQueue, PausedError, TaskAlreadyExistsError,
+from agent_crew.queue import (TaskQueue, PausedError, TaskAlreadyExistsError, ResultBeforeCommit,
                               DuplicateReviewError, MalformedStoredRow, AdmissionRefused,
                               _CEA_SYSTEM_SUCCESSOR_PROVENANCE,
                               retry_on_sqlite_lock, risk_declaration)
@@ -120,12 +121,14 @@ def successor_context(parent_context: object) -> dict:
     if not isinstance(parent_context, dict):
         return {}
     return {key: value for key, value in parent_context.items()
-            if not key.startswith("cea_")}
+            if not key.startswith("cea_") and key != "rebase_restored_from"}
 
 
 _LINEAGE_INTENT_FIELDS = (
     "repo", "issue", "issue_number", "issue_title", "issue_body", "issue_url",
     "base_branch", "coordinator_managed", "coordinator_generation", "constituent_prs",
+    "auto_batch_attempt", "auto_batch_source_tasks", "auto_batch_sources",
+    "auto_batch_abandoned",
     "implementer_agent", "reviewer_agent", "no_tester", "risk_tier",
     "lineage_root_task_id", "external_operation_id", "fix_round_grant",
 )
@@ -141,6 +144,10 @@ def _carry_lineage_intent(context: dict, parent_task: TaskRequest, role: str) ->
     for key in _LINEAGE_INTENT_FIELDS:
         if key in parent:
             context.setdefault(key, parent[key])
+    if parent.get("auto_batch_sources"):
+        for key in ("authority_decision_ids", "scope_anchors", "capability_id", "risk_declaration"):
+            if key in parent:
+                context[key] = parent[key]
     context.setdefault("lineage_root_task_id",
                        parent.get("lineage_root_task_id") or parent_task.task_id)
     choice = parent.get("reviewer_agent" if role == "reviewer" else
@@ -475,9 +482,11 @@ def _diff_patch_id(repo_cwd: str, old: str, new: str) -> Optional[str]:
 def verify_rebase_artifact(
     task: TaskRequest, result: TaskResult, *, repo_cwd: str,
 ) -> tuple[bool, str]:
-    """A rebase is proven by carrying the SAME change onto the declared target.
+    """Check target ancestry and the pushed artifact for both rebase contracts.
 
-    Location alone is not proof (review of 37cb8af, P1): any new commit on
+    A conflict auto-rebase (#1342) must name the exact new PR head. Its
+    independent reviewer checks the resolution, which can change patch IDs.
+    For manual rebases location alone is not proof (#374): any new commit on
     top of main passes "descends from origin/main and is pushed", including
     a force-push that threw the dispatched feature away. So:
 
@@ -492,10 +501,6 @@ def verify_rebase_artifact(
       for one (``git patch-id --stable``), or — for a squash — the whole
       change must be. An added empty commit or a dropped one breaks the
       one-for-one match; a changed or unrelated diff breaks both.
-
-    A rebase that needed conflict resolution changes the patch and fails
-    here. That is deliberate: this gate cannot tell a resolution from a
-    rewrite, and a human can.
     """
     context = task.context if isinstance(task.context, dict) else {}
     target = str(context.get("rebase_onto") or "").strip()
@@ -513,6 +518,9 @@ def verify_rebase_artifact(
         return False, "rebase target or branch is not a plain ref name"
     if branch == target:
         return False, "rebased branch is the rebase target"
+    auto = bool(context.get("auto_rebase_of"))
+    if auto and branch != task.branch:
+        return False, "auto-rebase must update the dispatched PR branch"
     try:
         if _git(repo_cwd, "fetch", "origin", git_fetch_refspec(target), "--quiet").returncode != 0:
             return False, f"rebase target origin/{target} unavailable"
@@ -525,9 +533,11 @@ def verify_rebase_artifact(
         if head.returncode != 0 or tip.returncode != 0:
             return False, "rebase refs are not resolvable after fetch"
         head_sha, tip_sha = head.stdout.strip(), tip.stdout.strip()
-        if not commit:
-            commit = head_sha
-            result.commit = commit
+        # Only publish an inferred SHA on success. On rejection a remote
+        # observation alone must never authorize rolling back someone else's push.
+        commit = commit or head_sha
+        if auto and commit != head_sha:
+            return False, "auto-rebase commit is not the pushed PR head"
         if _git(repo_cwd, "rev-parse", "--verify", f"{commit}^{{commit}}").returncode != 0:
             return False, "reported commit is not resolvable after fetching the pushed branch"
         if commit != head_sha and _git(
@@ -557,9 +567,14 @@ def verify_rebase_artifact(
                                 floor, onto_sha).returncode != 0:
             return False, f"reported commit does not descend from origin/{target}"
 
-        # ── same content ────────────────────────────────────────────────
         if not source:
             return False, "rebase contract requires the dispatched head (worktree_base_sha)"
+        if auto:
+            result.commit = commit
+            return True, (f"rebased onto origin/{target} ({onto_sha[:12]}); "
+                          f"pushed {commit} to origin/{branch} for independent review")
+
+        # Manual rebases still need #374's same-content proof.
         if _git(repo_cwd, "rev-parse", "--verify", f"{source}^{{commit}}").returncode != 0:
             return False, "dispatched head is not resolvable; cannot prove the same content"
         fork = _git(repo_cwd, "merge-base", source, onto_sha)
@@ -575,16 +590,74 @@ def verify_rebase_artifact(
         if not after or None in after:
             return False, "rebased range is empty or contains an empty commit"
         if after == [p for p in before if p is not None]:
+            result.commit = commit
             return True, (f"rebased {len(after)} commit(s) onto origin/{target} ({onto_sha[:12]}), "
                           f"patch-equivalent to dispatched {source[:12]}; pushed to origin/{branch}")
         whole_before = _diff_patch_id(repo_cwd, fork_sha, source)
         whole_after = _diff_patch_id(repo_cwd, onto_sha, commit)
         if whole_before and whole_before == whole_after and len(after) < len(before):
+            result.commit = commit
             return True, (f"squashed {len(before)}→{len(after)} commit(s) onto origin/{target}; "
                           f"same total change as dispatched {source[:12]}")
         return False, "rebased commits are not patch-equivalent to the dispatched change"
     except Exception as exc:  # git availability is evidence, not a bypass.
         return False, f"artifact verification unavailable: {type(exc).__name__}"
+
+
+class RebaseRestoreError(RuntimeError):
+    """The original PR head could not safely be restored. Keep the result uncommitted."""
+
+
+def rebase_restore_before_commit(
+    queue: TaskQueue, task: Optional[TaskRequest], result: TaskResult, *, repo_cwd: str,
+) -> Optional[ResultBeforeCommit]:
+    """Prepare a rollback outside the write lock, push only after result admission.
+
+    A late, refused or replayed result must never roll back another worker's
+    head. Pin the lease to the worker's commit, including when the worker
+    omitted the SHA but left it checked out in its dispatched worktree.
+    """
+    if (task is None or declared_artifact_kind(task) != "rebase" or task.task_type != "implement"
+            or result.status not in ("failed", "needs_human")
+            or task.status not in ("pending", "in_progress")):
+        return None
+    ctx = task.context
+    branch = task.branch or ""
+    source = str(ctx.get("rebase_source_sha") or ctx.get("worktree_base_sha") or "").strip()
+    if (not _SAFE_REF_RE.fullmatch(branch) or branch == str(ctx.get("rebase_onto") or "").strip()
+            or not re.fullmatch(r"[0-9a-f]{40}", source)):
+        raise RebaseRestoreError("cannot safely identify the dispatched rebase branch and source")
+    worktree = (queue.get_attribution(task.task_id) or {}).get("worktree_path")
+    cwd = worktree or repo_cwd
+    if not cwd:
+        raise RebaseRestoreError("rebase repository unavailable")
+    ref = f"refs/heads/{branch}"
+    try:
+        remote = _git(cwd, "ls-remote", "--exit-code", "--refs", "origin", ref)
+        head, _, name = remote.stdout.strip().partition("\t")
+        if remote.returncode or name != ref or not re.fullmatch(r"[0-9a-f]{40}", head):
+            raise RebaseRestoreError(f"cannot verify origin/{branch} before ending rebase")
+        if head == source:
+            return None
+        expected = result.commit or _git(cwd, "rev-parse", "--verify", "HEAD").stdout.strip()
+        if expected.lower() != head or (result.branch and result.branch != branch):
+            raise RebaseRestoreError(f"origin/{branch} differs from the worker head; refusing restore")
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RebaseRestoreError("rebase head lookup failed") from exc
+
+    def restore(conn, _gate, _now):
+        if queue._runtime_state_in_txn(conn) != "ACTIVE":
+            raise RebaseRestoreError("runtime stopped; rebase restore pending")
+        queue.patch_context_in_txn(conn, task.task_id, {"rebase_restored_from": head})
+        try:
+            pushed = _git(cwd, "push", f"--force-with-lease={ref}:{head}",
+                          "origin", f"{source}:{ref}", timeout=8)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RebaseRestoreError("rebase restore push failed") from exc
+        if pushed.returncode:
+            raise RebaseRestoreError(f"lease-protected restore of origin/{branch} to {source} failed")
+
+    return restore
 
 
 def verify_report_artifact(
@@ -1173,8 +1246,13 @@ def requeue_review_at_head(queue: TaskQueue, review_task_id: str, pr_number, hea
     context = {k: v for k, v in base.items()
                if k in ("pr_number", "repo", "project", "no_tester",
                         "coordinator_managed", "checklist_layers",
-                        "findings_only", "agent_override", "reviewer_agent",
+                        "findings_only", "agent_override", "reviewer_agent", "implementer_agent",
                         "lineage_root_task_id")}
+    # Keep the origin of a temporary Codex preference so the dispatcher can
+    # revisit it at the new head instead of treating it as an explicit pin.
+    binding = base.get("independent_review_binding")
+    if isinstance(binding, dict) and binding.get("replaced") == "chatgpt":
+        context["independent_review_binding"] = binding
     context.update({"pr_number": int(pr_number), "superseded_review": review_task_id,
                     "expected_head_sha": head, "prev_task_id": review_task_id})
     inherited_tier = base.get("risk_tier")
@@ -1199,7 +1277,6 @@ def requeue_review_at_head(queue: TaskQueue, review_task_id: str, pr_number, hea
             description=f"Review PR #{pr_number} at {head[:12]} "
                         f"(re-dispatched: {review_task_id} reviewed an older head)",
             branch=base.get("branch") or "main",
-            priority=3,
             context=context,
             # s4j: a re-dispatched review is the same project as the review
             # it supersedes.
@@ -1457,7 +1534,10 @@ def _enqueue_with_inherited_risk(queue: TaskQueue, task: TaskRequest,
     inherited: dict = {}
     _inherit_root_risk(tasks_by_id, parent_task, inherited)
     if "risk_tier" in inherited:
-        task.context = {**task.context, "risk_tier": inherited["risk_tier"]}
+        tier = inherited["risk_tier"]
+        if task.context.get("auto_batch_sources"):
+            tier = max(tier, task.context.get("risk_tier", tier))
+        task.context = {**task.context, "risk_tier": tier}
     elif isinstance(task.context, dict) and "risk_tier" not in task.context:
         parent_context = parent_task.context if isinstance(parent_task.context, dict) else {}
         tier = parent_context.get("risk_tier")
@@ -1498,7 +1578,7 @@ def _enqueue_with_inherited_risk(queue: TaskQueue, task: TaskRequest,
                 fallback_on_claim_lock=True,
             )
             raise
-    if "risk_declaration" in inherited:
+    if "risk_declaration" in inherited and not task.context.get("auto_batch_sources"):
         try:
             context = task.context if isinstance(task.context, dict) else {}
             retry_on_sqlite_lock(
@@ -2072,6 +2152,10 @@ def auto_enqueue_fix(
             return None
 
         review_ctx = review_task.context if isinstance(review_task.context, dict) else {}
+        if review_ctx.get("auto_batch_abandoned"):
+            _record_successor_refused(queue, review_task_id, "integration_wait_expired",
+                                      "source tests resumed; no duplicate union suite", coordinator_notify_fn)
+            return None
         cascade_branch = (review_ctx.get("cascade_branch")
                           if review_ctx.get("duplicate_review_lineage_from") else None)
         cascade_branch = cascade_branch or review_task.branch
@@ -2910,7 +2994,7 @@ def auto_enqueue_review(
                             f"Original task: {impl_task.description}"
                         ),
                         branch=impl_task.branch,
-                        priority=impl_task.priority + 1,
+                        priority=DefaultPriority.for_retry(impl_task.priority),
                         context=retry_context,
                         project=_successor_project(queue, impl_task, server_project),
                     )
@@ -2993,13 +3077,12 @@ def auto_enqueue_review(
                 f"from a stale local copy."
             )
 
-        # Identify which agent actually implemented this task. Prefer the
-        # explicit override (set by upstream fallback), else fall back to
-        # the role's default mapping. Recorded so the rate-limit fallback
-        # handler can skip it during reviewer selection (#117 — self-review
-        # prevention).
+        # A role-default implementation may have neither an override nor a
+        # pane (headless dispatcher). Use the worker that actually ran it.
         implementer_agent = (
-            impl_ctx.get("agent_override")
+            (queue.get_attribution(impl_task_id) or {}).get("agent")
+            or impl_ctx.get("agent_override")
+            or impl_ctx.get("implementer_agent")
             or (default_agent_for_role("implementer", pane_map) if pane_map else None)
         )
 
@@ -3075,8 +3158,15 @@ def auto_enqueue_review(
         if _pushed_commit:
             review_context["reviewed_sha"] = _pushed_commit
 
+        if impl_ctx.get("auto_rebase_of"):
+            review_context["instructions"] += (
+                f"\n\nCheck the conflict resolution against the original PR head "
+                f"{impl_ctx.get('rebase_source_sha')} and origin/{impl_ctx.get('rebase_onto')}. "
+                "Request changes if the new head drops either side's intent."
+            )
+
         approved_sha = _approved_test_fix_sha(queue, impl_task)
-        if (approved_sha and _pushed_commit
+        if (not impl_ctx.get("auto_batch_sources") and approved_sha and _pushed_commit
                 and _pushed_commit.lower() != approved_sha.lower()):
             review_context["delta_review"] = True
             review_context["approved_sha"] = approved_sha
@@ -3103,6 +3193,7 @@ def auto_enqueue_review(
         review_req = TaskRequest(
             task_id=review_id,
             task_type="review",  # type: ignore[arg-type]
+            priority=impl_task.priority,
             description=compact_desc,
             branch=impl_task.branch,
             context=review_context,
@@ -3197,6 +3288,10 @@ def auto_enqueue_test(
         # Propagate upstream agent identities so review/test fallback can
         # avoid self-review and self-test (#117).
         review_ctx = review_task.context if isinstance(review_task.context, dict) else {}
+        if review_ctx.get("auto_batch_abandoned"):
+            _record_successor_refused(queue, review_task_id, "integration_wait_expired",
+                                      "source tests resumed; no duplicate union suite", coordinator_notify_fn)
+            return None
         cascade_branch = (review_ctx.get("cascade_branch")
                           if review_ctx.get("duplicate_review_lineage_from") else None)
         cascade_branch = cascade_branch or review_task.branch
@@ -3321,6 +3416,7 @@ def auto_enqueue_test(
         test_req = TaskRequest(
             task_id=test_id,
             task_type="test",  # type: ignore[arg-type]
+            priority=review_task.priority,
             description=compact_desc,
             branch=cascade_branch,
             context=test_context,

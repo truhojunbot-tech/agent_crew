@@ -9,10 +9,22 @@ validated as top-level task context here.
 TASK_CONTEXT_KEYS = frozenset({
     'suppressed_merge',
     'constituent_prs',
+    'auto_batch_attempt',
+    'auto_batch_source_tasks',
+    'auto_batch_sources',
+    'auto_batch_artifact',
+    'auto_batch_wait',
+    'auto_batch_producer',
+    'auto_batch_abandoned',
+    'auto_batch_merge_evidence',
     'cancel_reason',
     # #1216: superseding roots and corrective rounds. ``cap_inherited_from`` is
     # server-stamped at admission and refused on the HTTP boundary.
     'cap_inherited_from',
+    # #1253: ``admission_head_sha`` is server-stamped at admission (refused on
+    # the HTTP boundary); ``replaces_task_id`` names the exact void/spent child.
+    'admission_head_sha',
+    'replaces_task_id',
     'failure_rca',
     'model_escalation',
     'supersedes',
@@ -189,6 +201,7 @@ TASK_CONTEXT_KEYS = frozenset({
     'rebase_onto',
     'rebase_onto_floor_sha',
     'rebase_onto_sha',
+    'rebase_restored_from',
     'rebase_source_sha',
     'repo',
     'report_format',
@@ -218,6 +231,8 @@ TASK_CONTEXT_KEYS = frozenset({
     'reviewed_sha',
     'reviewer',
     'reviewer_agent',
+    'reviewer_fallback',
+    'reviewer_fallback_reason',
     'reviewer_rejects_happy_path_only',
     'risk_declaration',
     'risk_tier',

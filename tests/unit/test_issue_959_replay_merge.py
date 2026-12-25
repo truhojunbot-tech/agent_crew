@@ -147,23 +147,16 @@ def test_closed_pr_refuses_with_one_typed_notice(merge_case, monkeypatch):
     assert queue.outbox_get("test-959")["state"] == "applied"
 
 
-def test_head_lookup_failure_still_records_owed_merge(merge_case, monkeypatch):
+def test_stop_uses_pass_head_without_remote_lookup(merge_case, monkeypatch):
     queue, app, head, merges, notices = merge_case
     original = github.pr_head_sha
-    calls = 0
-
-    def flaky_head(*args, **kwargs):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            raise RuntimeError("head lookup unavailable")
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(github, "pr_head_sha", flaky_head)
+    calls = []
+    monkeypatch.setattr(github, "pr_head_sha", lambda *a, **kw: calls.append(1) or original(*a, **kw))
     with TestClient(app) as client:
         _submit_with_stop_race(client, queue, monkeypatch)
         assert queue.outbox_get("test-959")["state"] == "pending"
-        assert queue.get_task_context("test-959")["suppressed_merge"]["head_sha"] == ""
+        assert queue.get_task_context("test-959")["suppressed_merge"]["head_sha"] == head["sha"]
+        assert not calls
         _resume(queue)
         client.post("/admin/replay-suppressed")
     assert merges == [1]

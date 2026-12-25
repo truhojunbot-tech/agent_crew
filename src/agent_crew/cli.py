@@ -17,7 +17,7 @@ from click.core import ParameterSource
 from agent_crew import setup as setup_module
 from agent_crew.cea_launch import client_command, parse_env_file, resolve_cea_file
 from agent_crew.conformance_gate import (
-    _conformance_gate_allows_merge, _registry_capability_for_paths,
+    ConformancePersistenceFailure, _conformance_gate_allows_merge, _registry_capability_for_paths,
     test_pass_for_head,
 )
 from agent_crew.pipeline import ARTIFACT_KINDS
@@ -29,6 +29,8 @@ from agent_crew.role_mapping import (
     default_role_mapping,
     effective_role_mapping,
     is_gemini_family,
+    pane_provider,
+    provider_family,
     resolve_agent_role,
     validate_explicit_role_agents,
 )
@@ -635,6 +637,7 @@ _HEALTHY_PANE_COMMANDS_LEGACY = {
     "claude": {"claude", "node"},
     "codex":  {"codex", "node"},
     "gemini": {"gemini", "agy", "node"},
+    "agy-claude": {"agy", "node"},
 }
 _HEALTHY_PANE_COMMAND_DISPATCHER = {"python", "python3"}
 _DEAD_PANE_COMMANDS = {"bash", "sh", "zsh", "fish", "dash"}
@@ -672,7 +675,8 @@ def _detect_dead_agent_panes(
                 # canonical shell-prompt case above.
                 pass
         else:
-            healthy = _HEALTHY_PANE_COMMANDS_LEGACY.get(agent, set())
+            healthy = (_HEALTHY_PANE_COMMANDS_LEGACY.get(agent)
+                       or _HEALTHY_PANE_COMMANDS_LEGACY.get(pane_provider(agent), set()))
             if cmd and healthy and cmd not in healthy:
                 # Same conservative rule — only the explicit shell case
                 # above counts as "dead". An unknown command may be a
@@ -2897,11 +2901,16 @@ def _run_loop(task: str, db: str, project: str, allow_cross_project: bool, base:
         if not resolved_repo:
             click.echo("Warning: cannot auto-merge — repo not determined")
             return
-        if not _conformance_gate_allows_merge(
-                queue, impl_id, project=_adapter_project(queue, project),
-                pr_number=pr_number, title=task.split('\n')[0][:72], task_desc=task,
-                issue=issue, repo=resolved_repo, receipt_dir=os.path.join(
-                    os.path.dirname(os.path.abspath(db)), "conformance_receipts")):
+        decision = _conformance_gate_allows_merge(
+            queue, impl_id, project=_adapter_project(queue, project),
+            pr_number=pr_number, title=task.split('\n')[0][:72], task_desc=task,
+            issue=issue, repo=resolved_repo, receipt_dir=os.path.join(
+                os.path.dirname(os.path.abspath(db)), "conformance_receipts"))
+        if isinstance(decision, ConformancePersistenceFailure):
+            click.echo(f"Warning: could not record conformance gate receipt: {decision.error} "
+                       f"— not merging PR #{pr_number}.")
+            return
+        if not decision:
             click.echo(f"  Conformance gate BLOCK — not merging PR #{pr_number}; "
                        f"task {impl_id} needs_human.")
             return
@@ -3024,11 +3033,14 @@ def _run_loop(task: str, db: str, project: str, allow_cross_project: bool, base:
             _run_worktrees = _pstate.get("worktrees", {})
             _run_role_to_agent, _ = effective_role_mapping(_pstate, project=project)
     for option, chosen in (("--implementer", implementer), ("--reviewer", reviewer)):
-        if chosen and chosen not in _run_role_to_agent.values():
+        pane_key = pane_provider(chosen)
+        if chosen and chosen not in _run_role_to_agent.values() and not (
+            chosen in _run_worktrees or (pane_key and pane_key in _run_worktrees)
+        ):
             raise click.ClickException(
                 f"{option} {chosen!r} has no claimable role on this server; "
                 f"role map: {_run_role_to_agent}")
-    if implementer and reviewer and implementer == reviewer:
+    if implementer and reviewer and provider_family(implementer) == provider_family(reviewer):
         raise click.ClickException("--reviewer must differ from --implementer")
 
     # Fast server liveness check — avoid the 70+ second task-wait timeout when
@@ -3495,7 +3507,7 @@ def discuss(topic: str, agents: str, perspectives: str, rounds: int, risk_tier: 
     # tasks queued forever (the analyst/critic/advocate misfire).
     if project_state:
         pane_map = project_state.get("pane_map") or {}
-        unknown = [a for a in agent_list if a not in pane_map]
+        unknown = [a for a in agent_list if a not in pane_map and pane_provider(a) not in pane_map]
         if unknown:
             known = sorted(
                 k for k in pane_map.keys()
@@ -4081,13 +4093,13 @@ def poll(repo: str, db: str, project: str, base: str, branch: str,
                    "for review, or the review id for test).")
 @click.option("--risk-tier", type=click.IntRange(0, 3), default=None,
               help="Root risk tier 0-3 (or AGENT_CREW_DEFAULT_RISK_TIER)")
-@click.option("--priority", default=3, type=int, show_default=True)
+@click.option("--priority", type=int, help="Pin priority (defaults to inherited priority or 3).")
 @click.option("--task-id", default="",
               help="Override task_id (default: <type>-<random8hex>)")
 def enqueue(task_type: str, description: str, project: str, db: str, base: str,
             branch: str, pr_number: int, reviewed_sha: str,
             artifact_kind: str | None, risk_tier: int | None,
-            prev_task_id: str, priority: int,
+            prev_task_id: str, priority: int | None,
             task_id: str):
     """Enqueue a single TASK_TYPE task without entering the loop.
 
@@ -4180,10 +4192,11 @@ def enqueue(task_type: str, description: str, project: str, db: str, base: str,
         "task_type": task_type,
         "description": description,
         "branch": branch,
-        "priority": priority,
         "context": context,
         "project": project,
     }
+    if priority is not None:
+        payload["priority"] = priority
     if task_type in {"review", "test"}:
         payload["pr_number"] = pr_number
 

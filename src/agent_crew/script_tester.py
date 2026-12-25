@@ -35,7 +35,8 @@ from typing import NamedTuple, Optional
 
 from agent_crew.process_cleanup import kill_session
 from agent_crew.protocol import TaskResult
-from agent_crew.host_suite import host_suite_slot, HostSuiteDeferred
+from agent_crew.auto_batch import BatchHandoff
+from agent_crew.host_suite import HostSuiteAbandoned, HostSuiteDeferred, host_suite_slot
 from agent_crew.script_test_selection import selection_plan
 
 logger = logging.getLogger(__name__)
@@ -138,10 +139,33 @@ class HostLoadGate:
     on_check: Optional[Callable[[dict], None]] = None
     port: Optional[int] = None
     on_deferred: Optional[Callable[[dict], None]] = None
+    on_acquired: Optional[Callable[[], None]] = None
+    check_active: Optional[Callable[[], bool]] = None
 
     @classmethod
-    def from_env(cls, **kwargs) -> "HostLoadGate":
+    def from_env(cls, *, cancel_event=None, **kwargs) -> "HostLoadGate":
+        if cancel_event is not None:
+            kwargs.setdefault("sleep", cancel_event.wait)
         return cls(max_load=max_load(), **kwargs)
+
+    def confirm_launch(self) -> bool:
+        """Verify the lease under flock and across the one-time acquisition hook."""
+        if self.on_acquired is not None:
+            if self.check_active and not self.check_active():
+                return False
+            callback, self.on_acquired = self.on_acquired, None
+            callback()
+        return self.check_active is None or self.check_active()
+
+    def wait_for_rerun(self, deadline: float) -> None:
+        """An isolated launch needs the same lease, within the existing rerun budget."""
+        while self.check_active and not self.check_active():
+            if self.on_check:
+                self.on_check({"rerun_wait": True})
+            remaining = deadline - self.clock()
+            if remaining <= 0:
+                return
+            self.sleep(min(self.recheck_s, remaining))
 
     def admit(self) -> dict:
         """Block until the suite may start; return the admission evidence."""
@@ -149,6 +173,8 @@ class HostLoadGate:
         started = self.clock()
         readings: list = []
         while True:
+            if self.check_active:
+                self.check_active()
             load = read()
             waited = self.clock() - started
             readings.append({"load_5m": load, "waited_s": round(waited, 3)})
@@ -716,14 +742,17 @@ def _admit_full_suite(load_gate: Optional[HostLoadGate], record: Optional[dict])
 
 @contextmanager
 def _full_suite_slot(load_gate: Optional[HostLoadGate], record: Optional[dict]):
+    ticket = {key: record.get(key) for key in ("project", "task_id", "priority")} if record else {}
     timing = ({"clock": load_gate.clock, "sleep": load_gate.sleep,
-               "on_check": load_gate.on_check, "port": load_gate.port}
+               "on_check": load_gate.on_check, "port": load_gate.port,
+               "check_active": load_gate.check_active, "confirm_launch": load_gate.confirm_launch}
               if load_gate is not None else {})
     with ExitStack() as stack:
         # Resume once in the same task/executor binding; never enter unlocked.
         for attempt in range(2):
             try:
-                receipt = stack.enter_context(host_suite_slot(kind="script_test", **timing))
+                # Each entry (including resume) checks before its first ticket.
+                receipt = stack.enter_context(host_suite_slot(kind="script_test", **ticket, **timing))
                 break
             except HostSuiteDeferred as exc:
                 if record is not None:
@@ -735,6 +764,7 @@ def _full_suite_slot(load_gate: Optional[HostLoadGate], record: Optional[dict]):
                                            "will_resume": not resumed and not attempt})
                 if attempt or resumed:
                     raise
+                ticket["resume"] = exc.resume
                 if record is not None:
                     record["host_suite_resume_count"] = 1
         if record is not None:
@@ -998,13 +1028,14 @@ def rerun_passed(run: RunOutcome, node_id: str) -> bool:
 def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional[Mapping],
                     cache_dir: str, runner: Callable = run_command,
                     load_gate: Optional[HostLoadGate] = None, project: str = "",
-                    force_full: bool = False) -> dict:
+                    force_full: bool = False, task_id: str = "", priority: int = 3) -> dict:
     """Run the stage and return its durable record (``outcome`` is the verdict).
 
     Full suites (head and uncached base) wait on ``load_gate`` and run with
     their xdist workers capped; isolated reruns use the plain environment.
     """
     record: dict = {"executor": SCRIPT_TESTER, "provider_calls": 0,
+                    "project": project, "task_id": task_id, "priority": priority,
                     "base_sha": base_sha, "head_sha": head_sha, "rebased": True,
                     "pre_existing": [], "new_failures": [], "flaky": [], "reruns": {}}
     try:
@@ -1124,11 +1155,14 @@ def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional
                         record["reruns_skipped"] = skip_reason
                     else:
                         record["rerun_budget_s"] = min(config.rerun_budget_s, timeout_s)
-                        rerun_deadline = time.monotonic() + record["rerun_budget_s"]
+                        clock = load_gate.clock if load_gate else time.monotonic
+                        rerun_deadline = clock() + record["rerun_budget_s"]
                         for node_id in waivable:
                             attempts = record["reruns"][node_id] = []
                             for _ in range(2):
-                                remaining = rerun_deadline - time.monotonic()
+                                if load_gate:
+                                    load_gate.wait_for_rerun(rerun_deadline)
+                                remaining = rerun_deadline - clock()
                                 if remaining <= 0:
                                     record.update(outcome=INCOMPLETE,
                                                   reason="script_test_timeout")
@@ -1295,7 +1329,7 @@ def integration_test_task(task, repo: str, project: str) -> bool:
 def execute_test_task(task, *, repo: str, state: Optional[Mapping], cache_dir: str,
                       runner: Callable = run_command,
                       load_gate: Optional[HostLoadGate] = None, project: str = "") -> TaskResult:
-    """Run one ``test`` task by script. Never raises; never calls a provider."""
+    """Run one script test. Hand-offs and abandoned waits propagate to the server."""
     ctx = task.context if isinstance(task.context, dict) else {}
     pr_number = ctx.get("pr_number")
     pr_number = pr_number if isinstance(pr_number, int) and not isinstance(pr_number, bool) else None
@@ -1320,6 +1354,7 @@ def execute_test_task(task, *, repo: str, state: Optional[Mapping], cache_dir: s
         force_full = integration_test_task(task, repo, project)
         record = run_script_test(repo, base_sha=base_sha, head_sha=head_sha, state=state,
                                  cache_dir=cache_dir, runner=runner, load_gate=load_gate,
+                                 task_id=task.task_id, priority=getattr(task, "priority", 3),
                                  project=project, force_full=force_full)
         record["base_branch"] = base_branch
         if record.get("outcome") == PASSED and head_has_workflows(repo, head_sha):
@@ -1341,11 +1376,35 @@ def execute_test_task(task, *, repo: str, state: Optional[Mapping], cache_dir: s
                 record.update(outcome=FAILED, reason="ci_red")
             else:
                 record.update(outcome=INCOMPLETE, reason=f"ci_{ci_state}")
+    except (BatchHandoff, HostSuiteAbandoned):
+        raise
     except Exception as exc:  # noqa: BLE001 — the stage reports, never crashes
         logger.exception("script test setup failed for %s", task.task_id)
         record = {"executor": SCRIPT_TESTER, "provider_calls": 0,
                   "outcome": SETUP_ERROR, "detail": str(exc)}
     return record_to_result(task.task_id, record, pr_number=pr_number)
+
+
+def not_run_trigger(status: str, info: dict | None) -> str | None:
+    """#1358: final not_run outcome, including a deferred base comparison.
+
+    A head run alone cannot identify new failures when the base never ran.
+    Intermediate waits never produce a DEFERRED result.
+    """
+    if not isinstance(info, dict):
+        return None
+    script = info.get("script_test")
+    if not isinstance(script, dict) or script.get("new_failures"):
+        return None
+    if (status == "needs_human" and info.get("kind") == "deferred"
+            and script.get("outcome") == "DEFERRED"
+            and info.get("reason") == script.get("reason") == HostSuiteDeferred.reason):
+        return HostSuiteDeferred.reason
+    if (status == "failed" and info.get("kind") != "test_failure" and script.get("head") is None
+            and info.get("reason") == "script_test_merge_conflict"
+            and script.get("outcome") == FAILED and script.get("reason") == "merge_conflict"):
+        return "script_test_merge_conflict"
+    return None
 
 
 def is_script_test_result(result: TaskResult) -> bool:
