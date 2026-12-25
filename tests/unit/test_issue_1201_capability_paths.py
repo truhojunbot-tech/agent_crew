@@ -81,7 +81,8 @@ def test_score_counts_changed_files_once_and_preserves_ties(tmp_path):
 
 @pytest.mark.parametrize("context,body,tie,expected,source", [
     ({}, "", False, "athena.tools-okx", "registry_path"),
-    ({}, "", True, "athena.issue-841", "derived"),
+    # #1341: implementation_location outranks an identifiers-only cover.
+    ({}, "", True, "athena.tools-okx", "registry_path"),
     ({}, "capability: athena.declared", False, "athena.declared", "issue"),
     ({"capability_id": "athena.context"}, "capability: athena.declared", False,
      "athena.context", "context"),

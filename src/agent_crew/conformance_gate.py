@@ -17,74 +17,94 @@ _PRIVATE_HOME_LITERAL = re.compile(
     r"""(['"])[^'"\n]*?/home/[^/'"\s]+/""" + "alf" + r"""red/[^'"\n]*?\1""")
 
 
-def _registry_capability_for_paths(project: str, paths: set[str], registry_path: str,
-                                   *, repo: str = "") -> str:
-    """Find the one active, project-owned capability best supported by changed paths."""
-    if not paths or not registry_path:
-        return ""
+_RETIRED_STATES = {"withdrawn", "deprecated", "superseded", "retired", "archived"}
+
+
+def _registry_locations(value: object) -> list[str]:
+    if isinstance(value, list):
+        return [path for item in value for path in _registry_locations(item)]
+    if not isinstance(value, str):
+        return []
+    expanded = [value]
+    while any("{" in item for item in expanded):
+        next_items = []
+        for item in expanded:
+            group = re.search(r"\{([^{}]+)\}", item)
+            if group:
+                next_items.extend(item[:group.start()] + part.strip() + item[group.end():]
+                                  for part in group.group(1).split(","))
+            else:
+                next_items.append(item)
+        if next_items == expanded:
+            break
+        expanded = next_items
+    return [part.strip().replace("\\", "/").removeprefix("./")
+            for item in expanded for part in re.split(r"[,;]", item) if part.strip()]
+
+
+def _registry_location_matches(changed: str, registered: str, repo: str) -> bool:
+    changed = changed.replace("\\", "/").removeprefix("./")
+    qualified = re.match(r"^([^/:\s]+/[^/:\s]+):", registered)
+    if qualified:
+        if qualified.group(1).lower() != repo.lower():
+            return False
+        registered = registered[qualified.end():].removeprefix("./")
+    if registered.endswith("/"):
+        return changed.startswith(registered)
+    if qualified:
+        return bool(registered and changed == registered)
+    return bool(registered and (changed == registered or
+                changed.endswith("/" + registered)))
+
+
+def _registry_records(registry_path: str) -> list | None:
+    if not registry_path:
+        return None
     try:
         with open(registry_path, encoding="utf-8") as fh:
             records = json.load(fh)["records"]
     except (OSError, ValueError, KeyError, TypeError):
-        return ""
-    if not isinstance(records, list):
-        return ""
+        return None
+    return records if isinstance(records, list) else None
 
-    def locations(value: object) -> list[str]:
-        if isinstance(value, list):
-            return [path for item in value for path in locations(item)]
-        if not isinstance(value, str):
-            return []
-        expanded = [value]
-        while any("{" in item for item in expanded):
-            next_items = []
-            for item in expanded:
-                group = re.search(r"\{([^{}]+)\}", item)
-                if group:
-                    next_items.extend(item[:group.start()] + part.strip() + item[group.end():]
-                                      for part in group.group(1).split(","))
-                else:
-                    next_items.append(item)
-            if next_items == expanded:
-                break
-            expanded = next_items
-        return [part.strip().replace("\\", "/").removeprefix("./")
-                for item in expanded for part in re.split(r"[,;]", item) if part.strip()]
 
-    def matches(changed: str, registered: str) -> bool:
-        changed = changed.replace("\\", "/").removeprefix("./")
-        qualified = re.match(r"^([^/:\s]+/[^/:\s]+):", registered)
-        if qualified:
-            if qualified.group(1).lower() != repo.lower():
-                return False
-            registered = registered[qualified.end():].removeprefix("./")
-        if registered.endswith("/"):
-            return changed.startswith(registered)
-        if qualified:
-            return bool(registered and changed == registered)
-        return bool(registered and (changed == registered or
-                    changed.endswith("/" + registered)))
-
-    norm_project = project.lower().replace("-", "_")
-    scored = []
+def _active_registry_records(records: list):
+    """(capability_id, owner, implementation locations, all locations) of live records."""
     for record in records:
         if not isinstance(record, dict):
             continue
-        if str(record.get("owning_project", "")).lower().replace("-", "_") != norm_project:
-            continue
-        if str(record.get("lifecycle_state", "")).lower() in {
-                "withdrawn", "deprecated", "superseded"}:
+        if (str(record.get("lifecycle_state", "")).lower() in _RETIRED_STATES
+                or record.get("superseded_by")):
             continue
         cap_id = record.get("capability_id")
         if not isinstance(cap_id, str) or not cap_id:
             continue
-        registered_paths = set(locations(record.get("implementation_location")))
+        implementation = set(_registry_locations(record.get("implementation_location")))
+        registered = set(implementation)
         for field in ("identifiers", "public_interface"):
-            registered_paths.update(locations(record.get(field)))
+            registered.update(_registry_locations(record.get(field)))
         for evidence in record.get("evidence") or []:
             if isinstance(evidence, dict):
-                registered_paths.update(locations(evidence.get("path")))
-        score = sum(any(matches(path, registered) for registered in registered_paths)
+                registered.update(_registry_locations(evidence.get("path")))
+        owner = str(record.get("owning_project", "")).lower().replace("-", "_")
+        yield cap_id, owner, implementation, registered
+
+
+def _registry_capability_for_paths(project: str, paths: set[str], registry_path: str,
+                                   *, repo: str = "") -> str:
+    """Find the one active, project-owned capability best supported by changed paths."""
+    if not paths:
+        return ""
+    records = _registry_records(registry_path)
+    if records is None:
+        return ""
+    norm_project = project.lower().replace("-", "_")
+    scored = []
+    for cap_id, owner, _, registered_paths in _active_registry_records(records):
+        if owner != norm_project:
+            continue
+        score = sum(any(_registry_location_matches(path, registered, repo)
+                        for registered in registered_paths)
                     for path in paths)
         if score:
             scored.append((score, cap_id))
@@ -92,6 +112,89 @@ def _registry_capability_for_paths(project: str, paths: set[str], registry_path:
         return ""
     scored.sort(reverse=True)
     return scored[0][1] if len(scored) == 1 or scored[0][0] > scored[1][0] else ""
+
+
+def _is_support_path(path: str) -> bool:
+    """Tests and docs never make a change unregistered (#1341)."""
+    parts = path.replace("\\", "/").removeprefix("./").split("/")
+    return (parts[0] in {"tests", "test", "docs"}
+            or parts[-1].lower().endswith((".md", ".rst")))
+
+
+def _registry_capabilities_by_path(project: str, paths: set[str], registry_path: str,
+                                   *, repo: str = "") -> dict | None:
+    """#1341: attribute every changed path to the records that cover it.
+
+    Returns None when the registry cannot be read. Otherwise:
+
+    * ``foreign_paths`` — paths an active record of another owner covers. The
+      caller must not declare an own capability then: a found own declaration
+      narrows the gate's foreign matches and would hide OWNER_CONFLICT.
+    * ``unregistered_paths`` — non-test, non-doc paths no own record covers.
+    * ``capability_id`` — the declared capability when every non-support path
+      is covered; ``capabilities`` lists every record the paths touch.
+
+    Retired, withdrawn or superseded records are never selected.
+    """
+    records = _registry_records(registry_path)
+    if records is None:
+        return None
+    norm_project = project.lower().replace("-", "_")
+    own, foreign = [], []
+    for cap_id, owner, implementation, registered in _active_registry_records(records):
+        (own if owner == norm_project else foreign).append((cap_id, implementation, registered))
+
+    def covering(path, entries):
+        hits = []
+        for cap_id, implementation, registered in entries:
+            matched = [loc for loc in registered
+                       if _registry_location_matches(path, loc, repo)]
+            if matched:
+                hits.append((cap_id, any(loc in implementation for loc in matched),
+                             max(len(loc) for loc in matched)))
+        return hits
+
+    by_path: dict[str, list[str]] = {}
+    foreign_paths: dict[str, list[str]] = {}
+    unregistered, excluded = [], []
+    stats: dict[str, list[int]] = {}
+    breadth = {cap_id: len(registered) for cap_id, _, registered in own}
+    suite = sorted(cap for cap, _, _ in own if cap.endswith(".test-suite"))
+    core = sorted(p for p in paths if not _is_support_path(p))
+    for path in sorted(paths):
+        foreign_hits = covering(path, foreign)
+        if foreign_hits:
+            foreign_paths[path] = sorted({cap for cap, _, _ in foreign_hits})
+        hits = covering(path, own)
+        if not hits and _is_support_path(path):
+            if suite:
+                hits = [(suite[0], False, 0)]
+            else:
+                excluded.append(path)
+                continue
+        if not hits:
+            unregistered.append(path)
+            continue
+        by_path[path] = sorted({cap for cap, _, _ in hits})
+        if core and path not in core:
+            continue
+        for cap_id, via_implementation, specificity in hits:
+            entry = stats.setdefault(cap_id, [0, 0, 0])
+            entry[0] += 1
+            entry[1] += int(via_implementation)
+            entry[2] += specificity
+    primary = ""
+    if stats and not unregistered and not foreign_paths:
+        # Most core paths, then implementation_location over interface hits, then
+        # the longer matched location, then the narrower record; id last.
+        primary = sorted(stats, key=lambda cap: (
+            *(-n for n in stats[cap]), breadth.get(cap, 0), cap))[0]
+    return {"capability_id": primary,
+            "capabilities": sorted({cap for caps in by_path.values() for cap in caps}),
+            "path_capabilities": by_path,
+            "unregistered_paths": unregistered,
+            "foreign_paths": foreign_paths,
+            "excluded_paths": excluded}
 
 
 def test_pass_for_head(queue, review_task_id: str, pr_number: int,
@@ -199,6 +302,7 @@ def _conformance_gate_allows_merge(queue, task_id: str, *, project: str,
     from agent_crew import github
     ctx: dict = {}
     evidence_error = ""
+    unregistered_paths: list[str] = []
     try:
         ctx = retry_on_sqlite_lock(queue.get_task_context, task_id, compact=True) or {}
     except Exception as exc:
@@ -301,11 +405,19 @@ def _conformance_gate_allows_merge(queue, task_id: str, *, project: str,
                 change["changed_paths"] = sorted(paths)
                 change["text"] += "\n" + "\n".join(sorted(paths)[:20])
             if change["evidence_source"]["capability_id"] == "derived":
-                cap_id = _registry_capability_for_paths(
+                mapping = _registry_capabilities_by_path(
                     project, paths, capability_registry_path(os.environ), repo=repo)
-                if cap_id:
-                    change["capability_id"] = cap_id
-                    change["evidence_source"]["capability_id"] = "registry_path"
+                if mapping is not None:
+                    change["path_capabilities"] = mapping["path_capabilities"]
+                    for key in ("unregistered_paths", "foreign_paths", "excluded_paths"):
+                        if mapping[key]:
+                            change[key] = mapping[key]
+                    unregistered_paths = mapping["unregistered_paths"]
+                    if mapping["capability_id"]:
+                        change["capability_id"] = mapping["capability_id"]
+                        change["evidence_source"]["capability_id"] = "registry_path"
+                        if len(mapping["capabilities"]) > 1:
+                            change["declared_capabilities"] = mapping["capabilities"]
             if "portable_core" not in change:
                 change["portable_core"] = any(p.startswith("src/agent_crew/") for p in paths)
                 change["evidence_source"]["portable_core"] = "derived"
@@ -377,6 +489,8 @@ def _conformance_gate_allows_merge(queue, task_id: str, *, project: str,
         record["head_sha"] = head_sha
     if error:
         record["error"] = error
+    if unregistered_paths:
+        record["unregistered_paths"] = unregistered_paths
     click.echo(f"  Conformance gate: {verdict} — receipt {receipt_path}")
     decision = _record_conformance_gate(
         queue, task_id, record,
@@ -386,6 +500,9 @@ def _conformance_gate_allows_merge(queue, task_id: str, *, project: str,
                 f"reviewer must address this receipt.\n\n"
                 f"task `{task_id}` · receipt `{receipt_path}` · sha256 `{record['receipt_sha256']}`"
                 + (f"\n\nerror: {error}" if error else "")
+                + (f"\n\nunregistered paths (no registry record covers them): "
+                   + ", ".join(f"`{p}`" for p in unregistered_paths)
+                   if unregistered_paths else "")
                 + f"\n\n```json\n{receipt_bytes.decode('utf-8', 'replace')[:6000]}\n```")
         if not github.post_pr_comment(pr_number, body, repo=repo):
             click.echo("Warning: could not post conformance gate receipt to the PR")
