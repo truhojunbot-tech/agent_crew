@@ -7455,6 +7455,12 @@ def create_app(
                         f"task={task.task_id} — giving up after "
                         f"{_MAX_TRANSIENT_RETRY} retries"
                     )
+                    # Only an exhausted 429 establishes a provider limit for
+                    # named replacement. A failed requeue is still transient.
+                    if (_failure_kind == FailureKind.TRANSIENT.value
+                            and _provider_failure["provider_code"] == "http_429"):
+                        _failure_kind = FailureKind.PROVIDER_LIMIT.value
+                        _provider_failure = {**_provider_failure, "kind": _failure_kind}
                 _fail_if_active(task.task_id, "transient_max_retries",
                                 details=_provider_failure, kind=_failure_kind)
             elif _failure_kind == FailureKind.PROVIDER_LIMIT.value:
