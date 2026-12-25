@@ -9,6 +9,7 @@ import math
 import os
 import re
 import shlex
+import stat
 import sqlite3
 import subprocess
 import threading
@@ -732,7 +733,7 @@ _TYPE_TO_ROLE = {
 
 # Bump when tasks.db DDL or CLI write semantics change. The CLI and server
 # compare this protocol version before the CLI opens a served DB for writing.
-QUEUE_SCHEMA_VERSION = 13
+QUEUE_SCHEMA_VERSION = 14
 
 _DDL_GATES = """
 CREATE TABLE IF NOT EXISTS gates (
@@ -1468,6 +1469,7 @@ _DDL_MIGRATE_WORK_INTENT_TARGET = (
 _DDL_INDEXES = """
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_tasks_type_status ON tasks(task_type, status);
+CREATE INDEX IF NOT EXISTS idx_completed_review_parent ON tasks(CASE WHEN json_valid(context) THEN json_extract(context, '$.prev_task_id') END, created_at DESC, task_id DESC) WHERE task_type='review' AND status='completed';
 CREATE INDEX IF NOT EXISTS idx_tasks_priority ON tasks(priority DESC, created_at ASC);
 CREATE INDEX IF NOT EXISTS idx_tasks_project_pr_context_valid ON tasks(project, COALESCE(pr_number, CASE WHEN json_valid(context) THEN json_extract(context,'$.pr_number') END));
 CREATE INDEX IF NOT EXISTS idx_checkpoints_task_num ON checkpoints(task_id, checkpoint_num DESC);
@@ -1599,6 +1601,65 @@ def task_issue_number(task) -> Optional[int]:
     return None
 
 
+#: #1410: crew DBs run in WAL so a reader's open snapshot never blocks a
+#: writer (rollback-journal SHARED locks stalled POST /tasks for 836 s on
+#: 12-25). journal_mode is persistent in the file header; synchronous and
+#: journal_size_limit are per connection. Checkpointing stays on SQLite's
+#: default wal_autocheckpoint (1000 pages, PASSIVE, run by the committing
+#: connection); journal_size_limit truncates the -wal back after a checkpoint
+#: so one long reader cannot leave a permanently oversized file. The PRAGMA
+#: inlines this value as a literal (#1081 guard); a test keeps the two equal.
+_WAL_JOURNAL_SIZE_LIMIT = 64 * 1024 * 1024
+
+
+def _wal_sidecars_shareable(db_path: str) -> bool:
+    """Whether -wal/-shm files SQLite creates would grant what the DB grants.
+
+    SQLite gives each sidecar the DB's mode bits and the creating UID; it does
+    not copy a POSIX ACL. A DB shared with another UID through a named-user ACL
+    (owner_root_enforce_setup.sh: alfred/tasks.db and crew-authz) would get
+    sidecars that UID cannot write, and its broker fails "readonly database".
+    Such a DB is safe only once access also flows through a setgid directory
+    group with group rw on the DB, which sidecars do inherit.
+    """
+    try:
+        os.getxattr(db_path, "system.posix_acl_access")
+    except (OSError, AttributeError):
+        return True  # no extended ACL: sidecars carry the same access
+    try:
+        db_st = os.stat(db_path)
+        dir_st = os.stat(os.path.dirname(os.path.abspath(db_path)))
+    except OSError:
+        return False
+    return bool(dir_st.st_mode & stat.S_ISGID and dir_st.st_gid == db_st.st_gid
+                and db_st.st_mode & 0o060 == 0o060)
+
+
+def _apply_wal_connection_pragmas(conn: sqlite3.Connection) -> None:
+    """Per-connection WAL settings; neither PRAGMA touches the database file."""
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA journal_size_limit=67108864")
+
+
+def _enable_wal(conn: sqlite3.Connection, db_path: str) -> str:
+    """Switch ``conn``'s database to WAL once; a no-op when it already is."""
+    mode = str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+    if mode == "wal" or mode == "memory":
+        return mode
+    if not _wal_sidecars_shareable(db_path):
+        logger.warning("tasks.db %s is shared through an ACL that -wal/-shm would not carry; "
+                       "staying in journal_mode=%s until it is shared through the setgid "
+                       "crew-authz-clients group: run owner_root_enforce_setup.sh --apply "
+                       "(on an already-installed host it applies only that step) (#1410)", db_path, mode)
+        return mode
+    mode = str(conn.execute("PRAGMA journal_mode=WAL").fetchone()[0]).lower()
+    if mode != "wal":
+        # SQLite answers with the mode it kept (e.g. a filesystem without
+        # shared memory). Keep serving rather than refuse to start.
+        logger.warning("tasks.db %s stayed in journal_mode=%s; WAL unavailable", db_path, mode)
+    return mode
+
+
 def _schema_lock_error(exc: BaseException) -> bool:
     return isinstance(exc, sqlite3.OperationalError) and (
         "locked" in str(exc).lower() or "busy" in str(exc).lower())
@@ -1623,6 +1684,7 @@ class _AdmissionSnapshot:
 
     data_version: Optional[int] = None
     parsed: Optional[list] = None
+    projection_version: Optional[int] = None
     grant: Optional[tuple] = None
     survivor: Optional[str] = None
     #: #1216: the cap history a superseding root inherits, stamped on admit.
@@ -1688,6 +1750,10 @@ class TaskQueue:
         # to grant them against the signed snapshot.
         self._runtime_authority = (runtime_authority or _DEFAULT_RUNTIME_AUTHORITY
                                    or RefuseAllLoosening())
+        # #1410: decided once below, inside the startup retry loop. _connect()
+        # only reads this flag: a journal_mode PRAGMA there would take a SHARED
+        # lock outside the busy_timeout=3000 + backoff that bounds startup.
+        self._wal_enabled = False
         if read_only:
             conn = self._connect()
             # Status/reporting must not acquire schema/STOP authority.
@@ -1698,6 +1764,11 @@ class TaskQueue:
             try:
                 # A short busy timeout plus backoff bounds startup lock waits.
                 conn.execute("PRAGMA busy_timeout=3000")
+                # Outside any transaction: journal_mode cannot change inside one.
+                self._wal_enabled = _enable_wal(conn, db_path) == "wal"
+                if self._wal_enabled:
+                    # This connection was opened before the switch.
+                    _apply_wal_connection_pragmas(conn)
                 self._initialize_schema(conn)
                 conn.commit()
                 break
@@ -1879,6 +1950,22 @@ class TaskQueue:
         for idx_stmt in _DDL_INDEXES.strip().split('\n'):
             if idx_stmt.strip():
                 conn.execute(idx_stmt)
+        # #1404: a heartbeat or an unrelated event can invalidate data_version
+        # during a long project scan. Track just the inputs to refresh_project_rows
+        # so the next attempt can reuse that scan. Triggers cover other processes
+        # and direct SQL writers too. No history or existing rows to backfill.
+        conn.execute("CREATE TABLE IF NOT EXISTS admission_projection_version ("
+                     "id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL)")
+        if not conn.execute("SELECT 1 FROM admission_projection_version").fetchone():
+            conn.execute("INSERT OR IGNORE INTO admission_projection_version VALUES (1, 0)")
+        conn.execute("CREATE TRIGGER IF NOT EXISTS admission_projection_insert AFTER INSERT ON tasks "
+                     "BEGIN UPDATE admission_projection_version SET version=version+1; END")
+        conn.execute("CREATE TRIGGER IF NOT EXISTS admission_projection_delete AFTER DELETE ON tasks "
+                     "BEGIN UPDATE admission_projection_version SET version=version+1; END")
+        conn.execute("CREATE TRIGGER IF NOT EXISTS admission_projection_update AFTER UPDATE OF "
+                     "task_id, task_type, status, verdict, created_at, pr_number, project, "
+                     "result_posted_at, status_changed_at, receipt_id, context ON tasks "
+                     "BEGIN UPDATE admission_projection_version SET version=version+1; END")
         self._migrate_legacy_cloud_cost(conn)
         self._migrate_legacy_findings(conn)
         self._migrate_legacy_task_rows(conn)
@@ -2074,6 +2161,16 @@ class TaskQueue:
                                factory=(_TimedConnection if request_sqlite_timing.get() is not None
                                         else sqlite3.Connection))
         conn.row_factory = sqlite3.Row
+        # #1410: WAL needs no fsync per commit for crash safety, only for
+        # power-loss durability of the newest commits. A rollback journal does
+        # (a DB kept out of WAL in __init__), so it keeps SQLite's FULL default.
+        # Both PRAGMAs are connection settings and take no lock.
+        if getattr(self, "_wal_enabled", False):
+            try:
+                _apply_wal_connection_pragmas(conn)
+            except BaseException:
+                conn.close()
+                raise
         return conn
 
     # ── #309 K1: project coordinator handoff authority ──────────────────
@@ -3379,8 +3476,21 @@ class TaskQueue:
             conn.close()
         return auth
 
+    def _design_policy_version(self):
+        """Detect snapshot replacement or a high-water mark advance while waiting."""
+        reader = self._cea_providers.get("snapshots")
+        version = []
+        for path in (getattr(reader, "path", None), getattr(reader, "hwm_path", None)):
+            if path:
+                try:
+                    stat = os.stat(path)
+                    version.append((stat.st_dev, stat.st_ino, stat.st_ctime_ns, stat.st_size))
+                except OSError:
+                    version.append(None)
+        return version
+
     def _design_snapshot(self, task, context, scope):
-        """Read current producer authority under the admission lock, even in CEA OFF."""
+        """Read current producer authority after the precheck, even in CEA OFF."""
         from agent_crew.cea.input_providers.snapshot import CanonicalPolicySnapshotReader
         from agent_crew.cea.providers import SignatureStatus
 
@@ -3418,12 +3528,12 @@ class TaskQueue:
         return None
 
     def _implement_admission_reads(self, conn, task: TaskRequest, context: dict, *,
-                                   scope: str, verified_owner: bool, previous=None,
+                                   scope: str, verified_owner: bool, parsed,
                                    work_intent=None, admitted_receipt=None, comment_records=None,
                                    pr_states=None, allow_pr_state_lookup: bool = False,
                                    current_pr_head: str = ""):
         """The implement gates' decision, writing nothing:
-        (grant, survivor, rows, inherit).
+        (grant, survivor, inherit).
 
         Refusals raise exactly as under the lock. ``grant`` is the extra-round
         admission still to be recorded; ``survivor`` the active sibling whose
@@ -3433,7 +3543,7 @@ class TaskQueue:
         from agent_crew.lineage_human_gate import (
             active_implement_sibling, admit_lineage_extra_round,
             admit_superseding_root, declared_supersession_roots,
-            read_landed_pr_states, refresh_project_rows, _intent_lineage,
+            read_landed_pr_states, _intent_lineage,
         )
         # A system retry may have re-derived agent_override from implementer_agent.
         # Check the parent's durable grant before making any admission writes.
@@ -3442,15 +3552,9 @@ class TaskQueue:
             check_design_route(conn, retry_parent, context, context.get("agent_override"))
         pr_number = (_normalize_pr_number(task.pr_number)
                      or _normalize_pr_number(context.get("pr_number")))
-        # One read serves both gates when they scan the same project; the
-        # lineage gate otherwise reads for itself, only if it gets that far.
-        parsed = (refresh_project_rows(conn, scope, previous)
-                  if task.project == scope else None)
         original_root = context.get("lineage_root_task_id")
         inherited_roots = declared_supersession_roots(parsed or [], task.description, context)
-        # #1092: PR merged-state lookup happens ONLY outside the write lock
-        # (allow_pr_state_lookup=True in _admission_precheck); the locked
-        # fallback reuses pr_states and never invokes gh.
+        # #1092: a fallback reuses only previously fetched PR evidence.
         if allow_pr_state_lookup and parsed:
             pr_states = read_landed_pr_states(
                 conn, parsed, project=scope, context=context,
@@ -3482,7 +3586,7 @@ class TaskQueue:
             parsed=parsed if task.project == scope else None)
         if context.get("lineage_root_task_id") != original_root:
             inherit = {**(inherit or {}), "lineage_root_task_id": context["lineage_root_task_id"]}
-        return grant, survivor, parsed, inherit
+        return grant, survivor, inherit
 
     def retire_closed_lineage(self, task_id: str, *, project: Optional[str] = None,
                               authority: str = "coordinator", reason: str = "",
@@ -3516,15 +3620,24 @@ class TaskQueue:
         finally:
             conn.close()
 
-    def _admission_precheck(self, conn, task: TaskRequest, context: dict, *,
-                            scope: str, verified_owner: bool,
-                            resolved_review_sha: str,
-                            capacity_predecessor: str,
-                            work_intent=None, admitted_receipt=None, comment_records=None,
-                            pr_states=None,
-                            current_pr_head: str = "",
-                            previous: Optional["_AdmissionSnapshot"] = None,
-                            ) -> Optional["_AdmissionSnapshot"]:
+    def _admission_precheck(self, conn, task: TaskRequest, context: dict, **kwargs):
+        """Try the normal read, deferring unexpected errors to a cold refresh."""
+        try:
+            return self._read_admission_snapshot(
+                conn, task, context, allow_pr_state_lookup=True, **kwargs)
+        except (PausedError, LineageHumanGateError, TaskAlreadyExistsError):
+            raise
+        except Exception:
+            logger.debug("admission precheck for %s deferred to a fresh read",
+                         task.task_id, exc_info=True)
+            return None
+
+    def _read_admission_snapshot(
+            self, conn, task: TaskRequest, context: dict, *, scope: str,
+            verified_owner: bool, resolved_review_sha: str, capacity_predecessor: str,
+            work_intent=None, admitted_receipt=None, comment_records=None,
+            pr_states=None, current_pr_head: str = "", allow_pr_state_lookup: bool = False,
+            previous: Optional["_AdmissionSnapshot"] = None) -> Optional["_AdmissionSnapshot"]:
         """#1194: decide admission from one consistent state, before the lock.
 
         The checks run in the locked order — STOP, lineage gate, active
@@ -3544,11 +3657,9 @@ class TaskQueue:
         last, and a refusal is raised only from a consistent state.
 
         ``previous`` is an earlier snapshot whose parsed contexts are reused
-        for unchanged rows. ``None`` means the snapshot cannot stand in for the
-        locked reads (a pause.json fold is owed, or a read failed); the locked
-        path then decides everything itself, as before.
+        for unchanged rows. A failed precheck gets a short locked STOP check
+        and a fresh read outside the lock, without another external lookup.
         """
-        from agent_crew.lineage_human_gate import LineageHumanGateError
         snapshot = _AdmissionSnapshot()
         started = conn.execute("PRAGMA data_version").fetchone()[0]
         try:
@@ -3558,13 +3669,22 @@ class TaskQueue:
             if not self._runtime_gate(state, _cea_validator.ValidationPoint.ENQUEUE).proceed:
                 raise PausedError(f"enqueue blocked by runtime STOP (task_id={task.task_id})")
             if task.task_type == "implement":
-                snapshot.grant, snapshot.survivor, snapshot.parsed, snapshot.inherit = (
+                if task.project == scope:
+                    from agent_crew.lineage_human_gate import refresh_project_rows
+                    snapshot.projection_version = conn.execute(
+                        "SELECT version FROM admission_projection_version WHERE id=1").fetchone()[0]
+                    if previous and previous.projection_version == snapshot.projection_version:
+                        snapshot.parsed = previous.parsed
+                    else:
+                        snapshot.parsed = refresh_project_rows(
+                            conn, scope, previous.parsed if previous else None)
+                snapshot.grant, snapshot.survivor, snapshot.inherit = (
                     self._implement_admission_reads(
                         conn, task, context, scope=scope, verified_owner=verified_owner,
-                        previous=previous.parsed if previous is not None else None,
+                        parsed=snapshot.parsed,
                         work_intent=work_intent, admitted_receipt=admitted_receipt,
                         comment_records=comment_records, pr_states=pr_states,
-                        allow_pr_state_lookup=True,
+                        allow_pr_state_lookup=allow_pr_state_lookup,
                         current_pr_head=current_pr_head))
                 if snapshot.survivor:
                     return snapshot.taken(conn, started)
@@ -3589,10 +3709,6 @@ class TaskQueue:
             if snapshot.consistent(conn, started):
                 raise
             return snapshot
-        except Exception:
-            logger.debug("admission precheck for %s deferred to the locked path",
-                         task.task_id, exc_info=True)
-            return None
         finally:
             # The precheck writes nothing. Anything that opened a transaction
             # here (an implicit one before stray DML) ends with it.
@@ -3759,59 +3875,63 @@ class TaskQueue:
         pr_states: dict[tuple[str, int], dict] = {}
         conn = self._connect()
         try:
-            # #1194: the read-only half of admission runs first, outside the
-            # write lock. A refusal that writes nothing is answered from it;
-            # everything else is re-decided under the lock below, reusing what
-            # was read only when no other connection committed in between.
-            # A commit landing after the snapshot is met by deciding again
-            # outside the lock, a bounded number of times, rather than by
-            # re-scanning the project under it. Only the last attempt falls
-            # back to the locked re-read.
+            # #1404: never turn an invalidated snapshot into a project scan
+            # under BEGIN IMMEDIATE. The final refresh uses the same evidence
+            # as the former locked fallback, with the same data_version fence.
+            reads = dict(scope=scope or "", verified_owner=verified_owner,
+                         resolved_review_sha=resolved_review_sha,
+                         capacity_predecessor=_capacity_predecessor,
+                         work_intent=_work_intent, admitted_receipt=receipt,
+                         comment_records=comment_records, pr_states=pr_states,
+                         current_pr_head=resolved_implement_head)
             snapshot = None
-            for attempt in range(_ADMISSION_SNAPSHOT_ATTEMPTS):
-                snapshot = self._admission_precheck(
-                    conn, task, context, scope=scope or "", verified_owner=verified_owner,
-                    resolved_review_sha=resolved_review_sha,
-                    capacity_predecessor=_capacity_predecessor, previous=snapshot,
-                    work_intent=_work_intent, admitted_receipt=receipt,
-                    comment_records=comment_records, pr_states=pr_states,
-                    current_pr_head=resolved_implement_head)
-                # #313/#314 P0-1: 실행생성 mutation(INSERT) 자체를 pause와 원자적으로 admission.
-                # BEGIN IMMEDIATE로 write-lock을 쥔 뒤 pause를 확인한다 → submit_result의 사전 체크와
-                # commit 사이에 STOP이 authoritative가 됐어도 여기서 잡혀 successor가 생성되지 않는다.
+            for attempt in range(_ADMISSION_SNAPSHOT_ATTEMPTS + 1):
+                read = (self._admission_precheck if attempt < _ADMISSION_SNAPSHOT_ATTEMPTS
+                        else self._read_admission_snapshot)
+                snapshot = read(conn, task, context, previous=snapshot, **reads)
+                if snapshot is None:
+                    # A pause.json fold or a failed precheck. STOP still wins
+                    # before any further reads, including the cold fallback.
+                    conn.execute("BEGIN IMMEDIATE")
+                    stopped = self._stop_active_in_txn(
+                        conn, point=_cea_validator.ValidationPoint.ENQUEUE)
+                    conn.rollback()
+                    if stopped:
+                        raise PausedError(f"enqueue blocked by runtime STOP (task_id={task.task_id})")
+                    snapshot = self._read_admission_snapshot(conn, task, context, **reads)
+                if snapshot is None or snapshot.data_version is None:
+                    continue
+                policy = None
+                if design and snapshot.grant and not snapshot.survivor:
+                    policy_version = self._design_policy_version()
+                    policy = self._design_snapshot(task, context, scope)
                 conn.execute("BEGIN IMMEDIATE")
-                if (snapshot is None or snapshot.unchanged(conn)
-                        or attempt == _ADMISSION_SNAPSHOT_ATTEMPTS - 1):
+                if snapshot.unchanged(conn) and (
+                        policy is None or policy_version == self._design_policy_version()):
                     break
-                conn.execute("ROLLBACK")  # nothing written yet
+                conn.rollback()
+            else:
+                # The existing bounded SQLite contention retry handles churn.
+                raise sqlite3.OperationalError("database is locked: admission snapshot changed")
             # #314 §2: 권위는 runtime_stop 행. 같은 write-lock 트랜잭션에서 읽으므로
             # STOP writer의 commit이 이 INSERT 전에 끝났으면 반드시 보인다(TOCTOU 제거).
             if self._stop_active_in_txn(conn, point=_cea_validator.ValidationPoint.ENQUEUE):
                 conn.execute("ROLLBACK")
                 raise PausedError(f"enqueue blocked by runtime STOP (task_id={task.task_id})")
             binding = None
+            if task.task_type in ("review", "test"):
+                conn.execute("SAVEPOINT review_admission")
             if task.task_type == "test" and context.get("auto_batch_sources"):
                 parent = conn.execute("SELECT context FROM tasks WHERE task_id=?",
                                       (context.get("prev_task_id"),)).fetchone()
                 if parent and json.loads(parent["context"] or "{}").get("auto_batch_abandoned"):
                     from agent_crew.union_tests import InvalidConstituentsError
                     raise InvalidConstituentsError("union handoff abandoned; original tests resumed")
-            fresh = snapshot is not None and snapshot.unchanged(conn)
             if task.task_type == "implement":
                 from agent_crew.lineage_human_gate import (
                     LineageSiblingActiveError, record_lineage_extra_round,
                 )
-                if fresh:
-                    grant, survivor, inherit = (
-                        snapshot.grant, snapshot.survivor, snapshot.inherit)
-                else:
-                    grant, survivor, _, inherit = self._implement_admission_reads(
-                        conn, task, context, scope=scope or "",
-                        verified_owner=verified_owner,
-                        previous=snapshot.parsed if snapshot is not None else None,
-                        work_intent=_work_intent, admitted_receipt=receipt,
-                        comment_records=comment_records, pr_states=pr_states,
-                        current_pr_head=resolved_implement_head)
+                grant, survivor, inherit = snapshot.grant, snapshot.survivor, snapshot.inherit
                 if survivor:
                     # The grant is not written yet, so the refusal evidence
                     # commits alone, as it did after discarding the grant.
@@ -3823,7 +3943,6 @@ class TaskQueue:
                 if parent_id := _cea_lineage_parent_from_ctx(context):
                     binding = check_design_route(conn, parent_id, context, context.get("agent_override"))
                 if grant is not None:
-                    policy = self._design_snapshot(task, context, scope) if design else None
                     record_lineage_extra_round(conn, grant, verified_snapshot=policy)
                     fields = grant[1]
                     if "corrective_design_task_id" in fields:
@@ -3850,18 +3969,17 @@ class TaskQueue:
                 conn, task, context, now=admit_at, ttl=reservation_ttl,
                 expired=expired_reservations, resolved_sha=resolved_review_sha,
                 ignore_active_task_id=_capacity_predecessor,
-                rows=snapshot.review_rows if fresh else None,
-                contexts=snapshot.review_contexts if fresh else None)
+                rows=snapshot.review_rows,
+                contexts=snapshot.review_contexts)
             if duplicate_id:
                 if context.get("allow_duplicate_review") is True:
                     self._append_exec_event_on(
                         conn, task.task_id, "duplicate_review_override", time.time(),
                         existing_task_id=duplicate_id)
                 else:
-                    # The refusal audit must not commit writes made earlier in
-                    # the admission transaction. Record it on a clean one.
-                    conn.rollback()
-                    conn.execute("BEGIN IMMEDIATE")
+                    # Discard admission writes without releasing the lock
+                    # between validating the survivor and auditing the refusal.
+                    conn.execute("ROLLBACK TO review_admission")
                     if task.task_type == "review":
                         # This review has no row to mark blocked: admission
                         # refused it before the survivor's eventual verdict.
@@ -5542,16 +5660,43 @@ class TaskQueue:
             design_route_binding(conn, task_id)
             return receipt_id, None
 
+    def _begin_result_write(self, conn, task_id: str):
+        """Fetch provider inputs without a writer, then pin their exact receipt.
+
+        The provider may use a socket or another connection. A concurrent
+        start, revocation or new attempt invalidates its answer. The nonce,
+        task status and STOP are still read inside the result transaction.
+        """
+        for _ in range(_ADMISSION_SNAPSHOT_ATTEMPTS):
+            observed = self._cea_receipt_for_task_on(conn, task_id)
+            receipt = observed[1]
+            current = None
+            if receipt is not None and self.cea_config_for_receipt(receipt).recording:
+                try:
+                    current = _cea_callsites.current_inputs(self.cea_engine(), receipt)
+                except Exception as exc:
+                    # Only surface provider errors if the result reaches the
+                    # gate. Late evidence still has its own 409 contract.
+                    current = exc
+            conn.execute("BEGIN IMMEDIATE")
+            locked = self._cea_receipt_for_task_on(conn, task_id)
+            if observed == locked:
+                return locked[0], locked[1], current
+            conn.rollback()
+        raise sqlite3.OperationalError("database is locked: result receipt changed")
+
     def _cea_result_gate_on(self, conn, receipt: dict, *, nonce: Optional[str],
-                            presenter: Optional[str], config):
+                            presenter: Optional[str], config, current):
         """Read the RESULT gate without consuming a nonce or moving a receipt."""
         if not config.recording:
             return _cea_callsites.gate_off(_cea_validator.ValidationPoint.RESULT, receipt)
+        if isinstance(current, Exception):
+            raise current
         nrow = _cea_store.nonce_row(conn, nonce) if nonce else None
         return _cea_callsites.gate_result(
             receipt, nonce=nonce, presenter=presenter,
-            current=_cea_callsites.current_inputs(
-                self.cea_engine(), receipt, presenter=presenter,
+            current=replace(
+                current, presenter=presenter,
                 nonce_unused=(None if nrow is None else nrow.get("used_at") is None),
                 nonce_consumed_by=(None if nrow is None else nrow.get("used_by")),
                 nonce_attempt=(None if nrow is None else nrow.get("attempt"))),
@@ -7242,7 +7387,7 @@ class TaskQueue:
             # #314 §3: result 저장·outbox 기록·pause 판단을 하나의 write-lock 트랜잭션으로 원자화한다.
             # 이렇게 해야 outbox의 state(pending=억제 / applied=라이브처리)가 결과 저장 시점의 STOP
             # 상태와 원자적으로 확정돼, 서버가 별도로 pause를 재확인하며 생기는 divergence가 사라진다.
-            conn.execute("BEGIN IMMEDIATE")
+            _receipt_id, _receipt, current = self._begin_result_write(conn, task_id)
             row = conn.execute(
                 "SELECT task_type, status, context, dispatch_attempt, result_posted_at "
                 "FROM tasks WHERE task_id = ?",
@@ -7324,12 +7469,11 @@ class TaskQueue:
                     "nonce_presented": bool(nonce),
                     "presenter_asserted": presenter,
                 }
-                _receipt_id, _receipt = self._cea_receipt_for_task_on(conn, task_id)
                 if _receipt is not None and nonce:
                     try:
                         late_gate = self._cea_result_gate_on(
                             conn, _receipt, nonce=nonce, presenter=presenter,
-                            config=self.cea_config_for_receipt(_receipt))
+                            config=self.cea_config_for_receipt(_receipt), current=current)
                         # Use the validator's answer, not shadow mode's
                         # permissive `proceed`; this is never admission.
                         evidence["nonce_valid"] = late_gate.outcome is _CeaOutcome.PROCEED
@@ -7368,13 +7512,12 @@ class TaskQueue:
             # gate refuses only on the tamper signals (unknown/spent nonce, a
             # presenter that is not the bound executor, a terminal receipt).
             result_gate = None
-            _receipt_id, _receipt = self._cea_receipt_for_task_on(conn, task_id)
             if _receipt is not None:
                 # The nonce claim table, not the receipt's caller-controlled
                 # nonce list, proves EXECUTE_START spent this attempt's nonce.
                 result_gate = self._cea_result_gate_on(
                     conn, _receipt, nonce=nonce, presenter=presenter,
-                    config=self.cea_config_for_receipt(_receipt))
+                    config=self.cea_config_for_receipt(_receipt), current=current)
                 self._last_cea_result_gate = result_gate
                 if not result_gate.proceed:
                     conn.execute("ROLLBACK")
