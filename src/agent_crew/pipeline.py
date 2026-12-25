@@ -724,25 +724,44 @@ def verify_report_artifact(
 
 
 def verify_design_artifact(task: TaskRequest, result: TaskResult) -> tuple[bool, str]:
-    """A design review must name the bound PR. Frozen dispatch scope takes precedence."""
+    """Require a PR design binding and independent evidence of the reviewed head."""
     if task.task_type != "review":
         return False, "design:review_required"
-    context = task.context
-    scope = context.get("scope")
+    context = task.context if isinstance(task.context, dict) else {}
+    # HTTP admits design_binding directly. ChatGPT freezes it inside scope,
+    # after which mutable context must never substitute for a missing binding.
     frozen = context.get(TaskQueue.FROZEN_REQUEST_KEY)
-    if frozen is not None:
+    if TaskQueue.FROZEN_REQUEST_KEY in context:
         if not isinstance(frozen, dict) or frozen.get("kind") != DESIGN_ARTIFACT_KIND:
             return False, "design:kind_mismatch"
         scope = frozen.get("scope")
-    binding = scope.get("design_binding") if isinstance(scope, dict) else None
-    if not isinstance(binding, dict) or type(binding.get("pr_number")) is not int:
+        binding = scope.get("design_binding") if isinstance(scope, dict) else None
+    else:
+        binding = context.get("design_binding")
+    if (not isinstance(binding, dict) or binding.get("kind") != "pr"
+            or type(binding.get("pr_number")) is not int):
         return False, "design:binding_required"
+
     pr = binding["pr_number"]
+    numbers = [n for n in (task.pr_number, result.pr_number) if n is not None]
     requested = context.get("pr_number")
-    if (pr <= 0 or (result.pr_number is not None and result.pr_number != pr)
-            or (requested is not None and normalize_pr_number(requested) != pr)
-            or (frozen is not None and frozen.get("pr_number", pr) != pr)):
+    if requested is not None:
+        numbers.append(normalize_pr_number(requested) if isinstance(requested, str) else requested)
+    if frozen is not None:
+        numbers.append(frozen.get("pr_number"))
+    if pr <= 0 or any(type(n) is not int or n != pr for n in numbers):
         return False, "design:pr_mismatch"
+
+    head = binding.get("head_sha")
+    if not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head):
+        return False, "design:head_required"
+    reviewed = context.get("reviewed_sha")
+    if frozen is None and not reviewed and not result.commit:
+        return False, "design:head_required"
+    if ((frozen is not None and frozen.get("sha") != head)
+            or (reviewed is not None and reviewed != head)
+            or (result.commit and result.commit != head)):
+        return False, "design:head_mismatch"
     return verify_review_artifact(task, result)
 
 
