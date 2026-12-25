@@ -3229,7 +3229,7 @@ _LINEAGE_REASON_CODES = frozenset({
     "wip_restore_conflict", "missing_role_protocol", "no_worktree",
     "pane_target_unresolvable", "pane_not_owned", "dispatch_exception",
     "dispatcher_exception", "script_test_exception", "transient_max_retries",
-    "stdin_closed_before_write", "prompt_too_large_for_argv",
+    "transient_requeue_failed", "stdin_closed_before_write", "prompt_too_large_for_argv",
     "provider_capacity_requeue_failed", "codex_quota_park_failed",
     "provider_error", "provider_test_not_run", "no_result_submitted",
     "cloud_submit_timeout", "cloud_launch_interactive_prompt",
@@ -7449,7 +7449,9 @@ def create_app(
                         logger.exception(
                             f"dispatcher: requeue failed for task={task.task_id}"
                         )
+                        _retry_failure_reason = "transient_requeue_failed"
                 else:
+                    _retry_failure_reason = "transient_max_retries"
                     logger.error(
                         f"dispatcher: transient {_provider_failure['provider_code']} on "
                         f"task={task.task_id} — giving up after "
@@ -7461,7 +7463,7 @@ def create_app(
                             and _provider_failure["provider_code"] == "http_429"):
                         _failure_kind = FailureKind.PROVIDER_LIMIT.value
                         _provider_failure = {**_provider_failure, "kind": _failure_kind}
-                _fail_if_active(task.task_id, "transient_max_retries",
+                _fail_if_active(task.task_id, _retry_failure_reason,
                                 details=_provider_failure, kind=_failure_kind)
             elif _failure_kind == FailureKind.PROVIDER_LIMIT.value:
                 # Quota / tier failures — won't recover in minutes, no point
