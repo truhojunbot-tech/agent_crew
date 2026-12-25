@@ -764,6 +764,7 @@ def _full_suite_slot(load_gate: Optional[HostLoadGate], record: Optional[dict]):
                                            "will_resume": not resumed and not attempt})
                 if attempt or resumed:
                     raise
+                ticket["resume"] = exc.resume
                 if record is not None:
                     record["host_suite_resume_count"] = 1
         if record is not None:
@@ -1382,6 +1383,28 @@ def execute_test_task(task, *, repo: str, state: Optional[Mapping], cache_dir: s
         record = {"executor": SCRIPT_TESTER, "provider_calls": 0,
                   "outcome": SETUP_ERROR, "detail": str(exc)}
     return record_to_result(task.task_id, record, pr_number=pr_number)
+
+
+def not_run_trigger(status: str, info: dict | None) -> str | None:
+    """#1358: final not_run outcome, including a deferred base comparison.
+
+    A head run alone cannot identify new failures when the base never ran.
+    Intermediate waits never produce a DEFERRED result.
+    """
+    if not isinstance(info, dict):
+        return None
+    script = info.get("script_test")
+    if not isinstance(script, dict) or script.get("new_failures"):
+        return None
+    if (status == "needs_human" and info.get("kind") == "deferred"
+            and script.get("outcome") == "DEFERRED"
+            and info.get("reason") == script.get("reason") == HostSuiteDeferred.reason):
+        return HostSuiteDeferred.reason
+    if (status == "failed" and info.get("kind") != "test_failure" and script.get("head") is None
+            and info.get("reason") == "script_test_merge_conflict"
+            and script.get("outcome") == FAILED and script.get("reason") == "merge_conflict"):
+        return "script_test_merge_conflict"
+    return None
 
 
 def is_script_test_result(result: TaskResult) -> bool:

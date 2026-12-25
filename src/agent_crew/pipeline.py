@@ -45,7 +45,7 @@ from agent_crew.protocol import (
     TaskResult,
     normalize_pr_number,
 )
-from agent_crew.queue import (TaskQueue, PausedError, TaskAlreadyExistsError,
+from agent_crew.queue import (TaskQueue, PausedError, TaskAlreadyExistsError, ResultBeforeCommit,
                               DuplicateReviewError, MalformedStoredRow, AdmissionRefused,
                               _CEA_SYSTEM_SUCCESSOR_PROVENANCE,
                               retry_on_sqlite_lock, risk_declaration)
@@ -121,7 +121,7 @@ def successor_context(parent_context: object) -> dict:
     if not isinstance(parent_context, dict):
         return {}
     return {key: value for key, value in parent_context.items()
-            if not key.startswith("cea_")}
+            if not key.startswith("cea_") and key != "rebase_restored_from"}
 
 
 _LINEAGE_INTENT_FIELDS = (
@@ -482,9 +482,11 @@ def _diff_patch_id(repo_cwd: str, old: str, new: str) -> Optional[str]:
 def verify_rebase_artifact(
     task: TaskRequest, result: TaskResult, *, repo_cwd: str,
 ) -> tuple[bool, str]:
-    """A rebase is proven by carrying the SAME change onto the declared target.
+    """Check target ancestry and the pushed artifact for both rebase contracts.
 
-    Location alone is not proof (review of 37cb8af, P1): any new commit on
+    A conflict auto-rebase (#1342) must name the exact new PR head. Its
+    independent reviewer checks the resolution, which can change patch IDs.
+    For manual rebases location alone is not proof (#374): any new commit on
     top of main passes "descends from origin/main and is pushed", including
     a force-push that threw the dispatched feature away. So:
 
@@ -499,10 +501,6 @@ def verify_rebase_artifact(
       for one (``git patch-id --stable``), or — for a squash — the whole
       change must be. An added empty commit or a dropped one breaks the
       one-for-one match; a changed or unrelated diff breaks both.
-
-    A rebase that needed conflict resolution changes the patch and fails
-    here. That is deliberate: this gate cannot tell a resolution from a
-    rewrite, and a human can.
     """
     context = task.context if isinstance(task.context, dict) else {}
     target = str(context.get("rebase_onto") or "").strip()
@@ -520,6 +518,9 @@ def verify_rebase_artifact(
         return False, "rebase target or branch is not a plain ref name"
     if branch == target:
         return False, "rebased branch is the rebase target"
+    auto = bool(context.get("auto_rebase_of"))
+    if auto and branch != task.branch:
+        return False, "auto-rebase must update the dispatched PR branch"
     try:
         if _git(repo_cwd, "fetch", "origin", git_fetch_refspec(target), "--quiet").returncode != 0:
             return False, f"rebase target origin/{target} unavailable"
@@ -532,9 +533,11 @@ def verify_rebase_artifact(
         if head.returncode != 0 or tip.returncode != 0:
             return False, "rebase refs are not resolvable after fetch"
         head_sha, tip_sha = head.stdout.strip(), tip.stdout.strip()
-        if not commit:
-            commit = head_sha
-            result.commit = commit
+        # Only publish an inferred SHA on success. On rejection a remote
+        # observation alone must never authorize rolling back someone else's push.
+        commit = commit or head_sha
+        if auto and commit != head_sha:
+            return False, "auto-rebase commit is not the pushed PR head"
         if _git(repo_cwd, "rev-parse", "--verify", f"{commit}^{{commit}}").returncode != 0:
             return False, "reported commit is not resolvable after fetching the pushed branch"
         if commit != head_sha and _git(
@@ -564,9 +567,14 @@ def verify_rebase_artifact(
                                 floor, onto_sha).returncode != 0:
             return False, f"reported commit does not descend from origin/{target}"
 
-        # ── same content ────────────────────────────────────────────────
         if not source:
             return False, "rebase contract requires the dispatched head (worktree_base_sha)"
+        if auto:
+            result.commit = commit
+            return True, (f"rebased onto origin/{target} ({onto_sha[:12]}); "
+                          f"pushed {commit} to origin/{branch} for independent review")
+
+        # Manual rebases still need #374's same-content proof.
         if _git(repo_cwd, "rev-parse", "--verify", f"{source}^{{commit}}").returncode != 0:
             return False, "dispatched head is not resolvable; cannot prove the same content"
         fork = _git(repo_cwd, "merge-base", source, onto_sha)
@@ -582,16 +590,74 @@ def verify_rebase_artifact(
         if not after or None in after:
             return False, "rebased range is empty or contains an empty commit"
         if after == [p for p in before if p is not None]:
+            result.commit = commit
             return True, (f"rebased {len(after)} commit(s) onto origin/{target} ({onto_sha[:12]}), "
                           f"patch-equivalent to dispatched {source[:12]}; pushed to origin/{branch}")
         whole_before = _diff_patch_id(repo_cwd, fork_sha, source)
         whole_after = _diff_patch_id(repo_cwd, onto_sha, commit)
         if whole_before and whole_before == whole_after and len(after) < len(before):
+            result.commit = commit
             return True, (f"squashed {len(before)}→{len(after)} commit(s) onto origin/{target}; "
                           f"same total change as dispatched {source[:12]}")
         return False, "rebased commits are not patch-equivalent to the dispatched change"
     except Exception as exc:  # git availability is evidence, not a bypass.
         return False, f"artifact verification unavailable: {type(exc).__name__}"
+
+
+class RebaseRestoreError(RuntimeError):
+    """The original PR head could not safely be restored. Keep the result uncommitted."""
+
+
+def rebase_restore_before_commit(
+    queue: TaskQueue, task: Optional[TaskRequest], result: TaskResult, *, repo_cwd: str,
+) -> Optional[ResultBeforeCommit]:
+    """Prepare a rollback outside the write lock, push only after result admission.
+
+    A late, refused or replayed result must never roll back another worker's
+    head. Pin the lease to the worker's commit, including when the worker
+    omitted the SHA but left it checked out in its dispatched worktree.
+    """
+    if (task is None or declared_artifact_kind(task) != "rebase" or task.task_type != "implement"
+            or result.status not in ("failed", "needs_human")
+            or task.status not in ("pending", "in_progress")):
+        return None
+    ctx = task.context
+    branch = task.branch or ""
+    source = str(ctx.get("rebase_source_sha") or ctx.get("worktree_base_sha") or "").strip()
+    if (not _SAFE_REF_RE.fullmatch(branch) or branch == str(ctx.get("rebase_onto") or "").strip()
+            or not re.fullmatch(r"[0-9a-f]{40}", source)):
+        raise RebaseRestoreError("cannot safely identify the dispatched rebase branch and source")
+    worktree = (queue.get_attribution(task.task_id) or {}).get("worktree_path")
+    cwd = worktree or repo_cwd
+    if not cwd:
+        raise RebaseRestoreError("rebase repository unavailable")
+    ref = f"refs/heads/{branch}"
+    try:
+        remote = _git(cwd, "ls-remote", "--exit-code", "--refs", "origin", ref)
+        head, _, name = remote.stdout.strip().partition("\t")
+        if remote.returncode or name != ref or not re.fullmatch(r"[0-9a-f]{40}", head):
+            raise RebaseRestoreError(f"cannot verify origin/{branch} before ending rebase")
+        if head == source:
+            return None
+        expected = result.commit or _git(cwd, "rev-parse", "--verify", "HEAD").stdout.strip()
+        if expected.lower() != head or (result.branch and result.branch != branch):
+            raise RebaseRestoreError(f"origin/{branch} differs from the worker head; refusing restore")
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RebaseRestoreError("rebase head lookup failed") from exc
+
+    def restore(conn, _gate, _now):
+        if queue._runtime_state_in_txn(conn) != "ACTIVE":
+            raise RebaseRestoreError("runtime stopped; rebase restore pending")
+        queue.patch_context_in_txn(conn, task.task_id, {"rebase_restored_from": head})
+        try:
+            pushed = _git(cwd, "push", f"--force-with-lease={ref}:{head}",
+                          "origin", f"{source}:{ref}", timeout=8)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RebaseRestoreError("rebase restore push failed") from exc
+        if pushed.returncode:
+            raise RebaseRestoreError(f"lease-protected restore of origin/{branch} to {source} failed")
+
+    return restore
 
 
 def verify_report_artifact(
@@ -3091,6 +3157,13 @@ def auto_enqueue_review(
         #   a junk pin there would read as "the head moved" forever.
         if _pushed_commit:
             review_context["reviewed_sha"] = _pushed_commit
+
+        if impl_ctx.get("auto_rebase_of"):
+            review_context["instructions"] += (
+                f"\n\nCheck the conflict resolution against the original PR head "
+                f"{impl_ctx.get('rebase_source_sha')} and origin/{impl_ctx.get('rebase_onto')}. "
+                "Request changes if the new head drops either side's intent."
+            )
 
         approved_sha = _approved_test_fix_sha(queue, impl_task)
         if (not impl_ctx.get("auto_batch_sources") and approved_sha and _pushed_commit
