@@ -104,7 +104,7 @@ def active_implement_sibling(conn, *, project, pr_number, task_context, task_id,
                              parsed=None):
     """Identify siblings using explicit edges, never shared issue metadata.
 
-    Called under the queue writer lock. A PR match is independently sufficient;
+    A PR match is independently sufficient;
     without it, both the root and the review/test finding must match.
 
     #1194: ``parsed`` is :func:`_project_rows` for the same project, already
@@ -241,9 +241,8 @@ def _project_rows(conn, project):
 def refresh_project_rows(conn, project, previous):
     """:func:`_project_rows`, reusing ``previous`` for every unchanged context.
 
-    #1194: admission reads the rows once before the write lock. When another
-    connection committed in between, the locked re-read still has to see every
-    row. Compare digests of the projected text to reuse unchanged contexts
+    #1404: admission also refreshes outside the write lock after a racing
+    change to the projection. Compare digests to reuse unchanged contexts
     without retaining a second copy alongside the decoded dictionaries.
     """
     known = {entry[0]["task_id"]: entry for entry in previous or ()}
