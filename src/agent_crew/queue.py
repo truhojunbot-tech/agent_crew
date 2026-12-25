@@ -6849,7 +6849,8 @@ class TaskQueue:
            matching task_type WHERE either no override is set or the
            override claims this agent. The latter clause prevents an
            agent from stealing a task explicitly routed to another
-           agent. Stage 2 only runs after stage 1 has no candidate.
+           agent. Stages 1 and 2 only decide eligibility: the union is
+           ordered by priority, then created_at (#1411).
         3. Neither given: any pending task, ordered by priority.
 
         ``skip_deferred`` (G_DT): the tmux push path passes True so a task
@@ -7005,7 +7006,13 @@ class TaskQueue:
                     (agent, *bound_params, *skipped),
                 ).fetchone()
 
-            if row is None and role:
+            # #1411: override decides eligibility, not precedence. Stage 2's
+            # unbound rows are offered alongside the stage-1 override row and
+            # the union is ordered by priority, then FIFO -- an unbound
+            # priority-1 fix no longer waits behind priority-2 override rows.
+            override_row = row
+            row = None
+            if role and (override_row is None or role in _ROLE_TO_TYPE):
                 # Stage 2 — default role, skipping tasks claimed by others.
                 task_type_filter = _ROLE_TO_TYPE.get(role)
                 if task_type_filter is None:
@@ -7049,6 +7056,11 @@ class TaskQueue:
                         """,
                         (task_type_filter, *skipped),
                     ).fetchone()
+            if override_row is not None and (
+                    row is None
+                    or (override_row["priority"], override_row["created_at"])
+                    <= (row["priority"], row["created_at"])):
+                row = override_row
 
             if row is None and not agent and not role:
                 row = conn.execute(
