@@ -125,8 +125,10 @@ if token_source is None and not (args.undo or args.update_src):
             match = re.fullmatch(r"AGENT_CREW_CEA_CALLER_TOKENS=['\"]?([^'\"]+)['\"]?", line.strip())
             if match:
                 candidate = Path(match.group(1))
+                if fake and not candidate.is_relative_to(root):
+                    candidate = path(str(candidate))
                 if candidate != tree / "caller-tokens.json":
-                    token_source = path(str(candidate)) if fake else candidate
+                    token_source = candidate
                 break
 snapshot_source = args.snapshot_pubkey or path("/home/truhojun/alfred/governance/ssot-producer-ed25519.pub")
 owner_t0_source = args.owner_t0_pubkey
@@ -553,6 +555,9 @@ def apply_preconditions(source_update=False):
                 if not (old.get("completed") and launcher.is_file() and sudoers.is_file()):
                     failures.append(f"incomplete apply manifest: {manifest_file}; recover with: "
                                     f"sudo {shlex.quote(str(source_root / 'scripts/cea/owner_root_enforce_setup.sh'))} --undo")
+                elif tokens is None:
+                    # A DB-sharing rerun validates the installed table without copying it.
+                    tokens = tree / "caller-tokens.json"
             except PermissionError:
                 unverified.append(f"apply manifest contents: {manifest_file}")
             except (ValueError, OSError) as exc:

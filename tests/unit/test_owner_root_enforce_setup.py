@@ -286,26 +286,31 @@ def test_fresh_install_shares_db_through_setgid_group(tmp_path):
 
 def test_installed_host_gets_db_sharing_once_on_rerun(tmp_path):
     """A host installed before #1410 has a completed manifest but no group sharing."""
-    _seed(tmp_path)
+    tree, original_tokens, _ = _seed(tmp_path)
     alfred = tmp_path / "home/truhojun/.agent_crew/alfred"
     tokens = ("--caller-tokens", "/home/truhojun/.verify-private/tokens.json")
     first = _run(tmp_path, "--apply", *tokens)  # no share group: pre-#1410 install
     assert first.returncode == 0, first.stderr
     assert "fake-root: skipped crew-authz-clients DB sharing" in first.stdout
+    original_tokens.unlink()
+    # As on a real host, broker.env names the installed file at its actual path.
+    config = tree / "broker.env"
+    config.write_text(config.read_text().replace(
+        "/opt/agent_crew-authz/caller-tokens.json", str(tree / "caller-tokens.json")))
     alfred.chmod(0o755)
     (alfred / "tasks.db").chmod(0o644)
     (alfred / "tasks.db-wal").write_bytes(b"")  # a live WAL server left a sidecar
     (alfred / "tasks.db-wal").chmod(0o644)
     group = _share_group()
     env = {"AGENT_CREW_OWNER_SETUP_SHARE_GROUP": group}
-    migrate = _run(tmp_path, "--apply", *tokens, extra_env=env)
-    assert migrate.returncode == 0, migrate.stderr
+    migrate = _run(tmp_path, "--apply", extra_env=env)
+    assert migrate.returncode == 0, migrate.stdout + migrate.stderr
     assert "already applied; added crew-authz-clients DB sharing (#1410)" in migrate.stdout
     assert "shared: chmod" in migrate.stdout
     _assert_shared(tmp_path, group)
     manifest = tmp_path / "var/lib/crew-authz/owner-root-enforce/manifest.json"
     before = manifest.read_bytes()
-    again = _run(tmp_path, "--apply", *tokens, extra_env=env)
+    again = _run(tmp_path, "--apply", extra_env=env)
     assert again.returncode == 0, again.stderr
     assert "already applied: no changes made" in again.stdout
     assert "shared:" not in again.stdout

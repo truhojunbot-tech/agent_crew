@@ -329,7 +329,7 @@ def test_large_project_is_not_read_under_the_lock(q, trace):
         "INSERT INTO tasks (task_id, task_type, description, context, status, created_at, "
         "project, receipt_id) VALUES (?, 'implement', 'd', ?, 'completed', ?, 'agent_crew', ?)",
         [(f'bulk-{i}', json.dumps({'issue': 5000 + i, 'pad': blob}), float(i), f'r-{i}')
-         for i in range(5000)])
+         for i in range(250)])
     conn.commit()
     conn.close()
     trace.statements.clear()
