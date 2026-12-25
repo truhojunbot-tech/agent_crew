@@ -159,7 +159,7 @@ def test_implementation_match_is_exact_not_basename_suffix(tmp_path):
 
 def run_gate(tmp_path, monkeypatch, paths, verdict, records=BASE, *, reason="",
              project="agent_crew", title="Fix", gate=None, receipt_extra=None,
-             ctx=None, issue_body=""):
+             ctx=None, issue_body="", allowed=None):
     monkeypatch.setenv("AGENT_CREW_CEA_REGISTRY_PATH", registry(tmp_path, records))
     monkeypatch.setenv("AGENT_CREW_CONFORMANCE_GATE_CMD", "fake-gate")
     monkeypatch.setattr("agent_crew.github.pr_head_sha", lambda *a, **k: "a" * 40)
@@ -187,7 +187,7 @@ def run_gate(tmp_path, monkeypatch, paths, verdict, records=BASE, *, reason="",
     decision = _conformance_gate_allows_merge(
         queue, "impl-1341", project=project, pr_number=1400, title=title,
         task_desc=title, issue=1341, receipt_dir=str(tmp_path), repo=REPO)
-    assert decision is (verdict != "BLOCK")
+    assert decision is (verdict != "BLOCK" if allowed is None else allowed)
     change = json.loads((tmp_path / "impl-1341-pr1400.change.json").read_text())
     calls = queue.patch_context.call_args or queue.mark_needs_human.call_args
     return change, calls[0][-1]["conformance_gate"], comments
@@ -217,10 +217,14 @@ def test_change_evidence_names_unregistered_paths(tmp_path, monkeypatch):
 def test_change_evidence_keeps_foreign_cover_visible(tmp_path, monkeypatch):
     records = BASE + [rec("alfred.gate", REPO + ":src/agent_crew/lineage_human_gate.py",
                           owner="alfred")]
-    change, _, _ = run_gate(tmp_path, monkeypatch,
-                            ["src/agent_crew/lineage_human_gate.py"], "REVIEW", records)
+    change, record, comments = run_gate(
+        tmp_path, monkeypatch, ["src/agent_crew/lineage_human_gate.py"], "REVIEW", records,
+        reason="OWNER_KEYWORD_OVERLAP", allowed=False)
     assert change["capability_id"] == "agent-crew.issue-1341"
     assert change["foreign_paths"] == {"src/agent_crew/lineage_human_gate.py": ["alfred.gate"]}
+    assert (record["verdict"], record["effective_reason"]) == ("BLOCK", "OWNER_CONFLICT")
+    assert (record["gate_verdict"], record["gate_reason"]) == ("REVIEW", "OWNER_KEYWORD_OVERLAP")
+    assert record["merge_allowed"] is False and comments == []
 
 
 def test_split_change_is_review_naming_the_split(tmp_path, monkeypatch):
@@ -437,3 +441,81 @@ def test_real_gate_valid_explicit_declaration_keeps_precedence(tmp_path, monkeyp
     assert "rejected_declaration" not in change
     assert receipt_of(record)[0] == "ALLOW" and record["merge_allowed"] is True
     assert comments == []
+
+
+def test_real_gate_repo_qualified_foreign_owner_blocks(tmp_path, monkeypatch, real_gate):
+    # Review of #1409 (xr1): the gate cannot resolve owner/repo: locations for
+    # path overlap, so its raw receipt is REVIEW / OWNER_KEYWORD_OVERLAP.
+    records, gate = real_gate(PIPELINE, [
+        full_rec("alfred.gate", REPO + ":src/agent_crew/lineage_human_gate.py",
+                 owner="alfred")])
+    change, record, comments = run_gate(
+        tmp_path, monkeypatch, ["src/agent_crew/lineage_human_gate.py"], "REVIEW", records,
+        title="Reduce SQLite contention", gate=gate, allowed=False)
+    assert change["foreign_paths"] == {"src/agent_crew/lineage_human_gate.py": ["alfred.gate"]}
+    assert receipt_of(record) == ("REVIEW", "OWNER_KEYWORD_OVERLAP")
+    assert (record["verdict"], record["effective_reason"]) == ("BLOCK", "OWNER_CONFLICT")
+    assert (record["gate_verdict"], record["gate_reason"]) == ("REVIEW", "OWNER_KEYWORD_OVERLAP")
+    assert record["merge_allowed"] is False and comments == []
+
+
+def old_rec(state):
+    return full_rec("agent-crew.old", "src/agent_crew/old.py", lifecycle_state=state)
+
+
+@pytest.mark.parametrize("source", ["context", "issue"])
+@pytest.mark.parametrize("state", ["retired", "archived"])
+def test_real_gate_inactive_declaration_does_not_hide_foreign_owner(
+        tmp_path, monkeypatch, real_gate, source, state):
+    records, gate = real_gate(MEMORY, [old_rec(state)])
+    change, record, _ = run_gate(
+        tmp_path, monkeypatch, ["src/agent_crew/memory_runtime.py"], "BLOCK", records,
+        title="Reduce SQLite contention", gate=gate, **declare(source, "agent-crew.old"))
+    assert change["capability_id"] == "agent-crew.issue-1341"
+    assert change["rejected_declaration"] == {
+        "capability_id": "agent-crew.old", "source": source, "lifecycle_state": state,
+        "foreign_paths": ["src/agent_crew/memory_runtime.py"], "uncovered_paths": []}
+    assert receipt_of(record) == ("BLOCK", "OWNER_CONFLICT")
+    assert record["verdict"] == "BLOCK" and record["merge_allowed"] is False
+
+
+@pytest.mark.parametrize("source", ["context", "issue"])
+@pytest.mark.parametrize("state", ["retired", "archived"])
+def test_real_gate_inactive_declaration_never_authorizes(tmp_path, monkeypatch, real_gate,
+                                                         source, state):
+    # No foreign owner: the retired ID alone must not make the change mergeable.
+    records, gate = real_gate(PIPELINE, [old_rec(state)])
+    change, record, comments = run_gate(
+        tmp_path, monkeypatch, ["src/agent_crew/server.py"], "BLOCK", records, gate=gate,
+        **declare(source, "agent-crew.old"))
+    assert change["rejected_declaration"]["lifecycle_state"] == state
+    assert change["evidence_source"]["capability_id"] == "derived"
+    assert (record["verdict"], record["merge_allowed"]) == ("BLOCK", False)
+    assert record["effective_reason"] == "RETIRED_COMPONENT"
+    assert record["gate_verdict"] != "BLOCK"
+    assert comments == []
+
+
+@pytest.mark.parametrize("source", ["context", "issue"])
+@pytest.mark.parametrize("state", ["deprecated", "withdrawn", "superseded"])
+def test_real_gate_keeps_retired_component_block(tmp_path, monkeypatch, real_gate,
+                                                 source, state):
+    # States the gate itself treats as retired keep its own RETIRED_COMPONENT
+    # block in the raw receipt; the declaration is passed through untouched.
+    records, gate = real_gate(MEMORY, [old_rec(state)])
+    change, record, _ = run_gate(
+        tmp_path, monkeypatch, ["src/agent_crew/memory_runtime.py"], "BLOCK", records,
+        gate=gate, **declare(source, "agent-crew.old"))
+    assert change["capability_id"] == "agent-crew.old"
+    assert "rejected_declaration" not in change
+    assert receipt_of(record) == ("BLOCK", "RETIRED_COMPONENT")
+    assert "effective_reason" not in record and record["merge_allowed"] is False
+
+
+def test_unknown_declaration_is_not_treated_as_inactive(tmp_path, monkeypatch):
+    change, record, _ = run_gate(
+        tmp_path, monkeypatch, ["src/agent_crew/server.py"], "REVIEW",
+        BASE + [rec("agent-crew.old", "src/agent_crew/old.py", lifecycle_state="retired")],
+        reason="UNREGISTERED_MODIFY", ctx={"capability_id": "agent-crew.never-registered"})
+    assert change["capability_id"] == "agent-crew.never-registered"
+    assert "rejected_declaration" not in change and "effective_reason" not in record

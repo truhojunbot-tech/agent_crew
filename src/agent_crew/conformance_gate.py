@@ -18,6 +18,9 @@ _PRIVATE_HOME_LITERAL = re.compile(
 
 
 _RETIRED_STATES = {"withdrawn", "deprecated", "superseded", "retired", "archived"}
+# What the gate's provider (admission_inputs.capability) treats as retired; it
+# blocks a declared one as RETIRED_COMPONENT. "retired"/"archived" read as live.
+_GATE_RETIRED_STATES = {"withdrawn", "deprecated", "superseded"}
 
 
 def _registry_locations(value: object) -> list[str]:
@@ -171,6 +174,8 @@ def _registry_capabilities_by_path(project: str, paths: set[str], registry_path:
       declared and must be reviewed.
     * ``support_only`` — every path is a test/doc and none maps to a record.
     * ``own_capabilities`` — the project's active records.
+    * ``inactive_capabilities`` — IDs known only as retired, withdrawn or
+      superseded records, with their state. Unknown IDs are not listed.
 
     Retired, withdrawn or superseded records are never selected.
     """
@@ -181,6 +186,13 @@ def _registry_capabilities_by_path(project: str, paths: set[str], registry_path:
     own, foreign = [], []
     for cap_id, owner, implementation, _ in _active_registry_records(records):
         (own if owner == norm_project else foreign).append((cap_id, owner, implementation))
+    active = {cap_id for cap_id, _, _ in own + foreign}
+    inactive = {
+        r["capability_id"]: str(r.get("lifecycle_state") or "").lower()
+        or ("superseded" if r.get("superseded_by") else "inactive")
+        for r in records
+        if isinstance(r, dict) and isinstance(r.get("capability_id"), str)
+        and r["capability_id"] and r["capability_id"] not in active}
 
     def covering(path, entries):
         hits = {}
@@ -233,7 +245,8 @@ def _registry_capabilities_by_path(project: str, paths: set[str], registry_path:
             "unregistered_paths": unregistered,
             "foreign_paths": foreign_paths,
             "excluded_paths": excluded,
-            "own_capabilities": sorted(breadth)}
+            "own_capabilities": sorted(breadth),
+            "inactive_capabilities": inactive}
 
 
 def test_pass_for_head(queue, review_task_id: str, pr_number: int,
@@ -346,6 +359,7 @@ def _conformance_gate_allows_merge(queue, task_id: str, *, project: str,
     foreign_paths: dict = {}
     rejected_declaration: dict = {}
     support_only = False
+    inactive_declaration = ""
     try:
         ctx = retry_on_sqlite_lock(queue.get_task_context, task_id, compact=True) or {}
     except Exception as exc:
@@ -472,7 +486,21 @@ def _conformance_gate_allows_merge(queue, task_id: str, *, project: str,
                         sorted({c for caps in foreign_paths.values() for c in caps}))
                 source = change["evidence_source"]["capability_id"]
                 declared = change["capability_id"]
-                if source != "derived" and declared in mapping["own_capabilities"]:
+                inactive_state = mapping["inactive_capabilities"].get(declared, "")
+                if source != "derived" and inactive_state in _GATE_RETIRED_STATES:
+                    # The gate blocks this declaration as RETIRED_COMPONENT itself.
+                    inactive_declaration = inactive_state
+                elif source != "derived" and inactive_state:
+                    # The gate reads this state as live: found and own, the
+                    # declaration would narrow its foreign matches and authorize.
+                    change["rejected_declaration"] = {
+                        "capability_id": declared, "source": source,
+                        "lifecycle_state": mapping["inactive_capabilities"][declared],
+                        "foreign_paths": sorted(foreign_paths), "uncovered_paths": []}
+                    rejected_declaration = change["rejected_declaration"]
+                    change["capability_id"] = derived_capability
+                    change["evidence_source"]["capability_id"] = "derived"
+                elif source != "derived" and declared in mapping["own_capabilities"]:
                     # An explicit declaration wins only when the paths agree:
                     # found and own, the gate narrows foreign matches to it and
                     # never sees an uncovered or split path. An unknown ID is
@@ -504,7 +532,7 @@ def _conformance_gate_allows_merge(queue, task_id: str, *, project: str,
     stem = os.path.join(receipt_dir, f"{task_id}-pr{pr_number}")
     change_path, receipt_path = f"{stem}.change.json", f"{stem}.receipt.json"
     verdict, error, exit_code = "REVIEW", evidence_error, None
-    gate_verdict, gate_reason = "", ""
+    gate_verdict, gate_reason, effective_reason = "", "", ""
     try:
         os.makedirs(receipt_dir, exist_ok=True)
         with open(change_path, "w") as fh:
@@ -532,7 +560,18 @@ def _conformance_gate_allows_merge(queue, task_id: str, *, project: str,
             else:
                 error = f"gate verdict {reported!r} with exit 0"
             reason = str(raw.get("reason") or "")
-            if not error and split_capabilities and verdict == "ALLOW":
+            if not error and foreign_paths:
+                # Confirmed by the gate's own path rules. The gate cannot resolve
+                # owner/repo: locations and falls back to keyword overlap (#1341).
+                gate_verdict, gate_reason, verdict = verdict, reason, "BLOCK"
+                effective_reason = "OWNER_CONFLICT"
+            elif not error and (inactive_declaration
+                                or rejected_declaration.get("lifecycle_state")):
+                # The gate blocks a retired declaration only when its text names
+                # it; the registry already says it is not live.
+                gate_verdict, gate_reason, verdict = verdict, reason, "BLOCK"
+                effective_reason = "RETIRED_COMPONENT"
+            elif not error and split_capabilities and verdict == "ALLOW":
                 # The gate reads one declaration; a split never earns ALLOW.
                 gate_verdict, gate_reason, verdict = verdict, reason, "REVIEW"
             elif (not error and support_only and verdict == "REVIEW"
@@ -582,10 +621,15 @@ def _conformance_gate_allows_merge(queue, task_id: str, *, project: str,
         record["support_only"] = True
     if gate_verdict:
         record["gate_verdict"], record["gate_reason"] = gate_verdict, gate_reason
+    if effective_reason:
+        record["effective_reason"] = effective_reason
     click.echo(f"  Conformance gate: {verdict} — receipt {receipt_path}")
     decision = _record_conformance_gate(
         queue, task_id, record,
-        f"conformance gate {error or verdict} on PR #{pr_number}; receipt {receipt_path}")
+        f"conformance gate {error or verdict}"
+        + (f" ({effective_reason}; gate said {gate_verdict}/{gate_reason})"
+           if effective_reason else "")
+        + f" on PR #{pr_number}; receipt {receipt_path}")
     if verdict == "REVIEW" and decision:
         body = (f"**Conformance gate (ADR-004, PRE_MERGE): REVIEW** — merging, "
                 f"reviewer must address this receipt.\n\n"
