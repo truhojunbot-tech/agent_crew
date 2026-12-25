@@ -18,6 +18,7 @@ functions, run them first, and *then* call ``_try_push_next``.
 """
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import logging
 import math
@@ -1614,6 +1615,12 @@ def _record_successor_refused(queue: TaskQueue, task_id: str, reason: str,
         logger.exception("successor refusal notice failed for %s", task_id)
 
 
+#: #1381: set when a lock left a successor owed in this cascade. Read without
+#: the database, so a lease holder can tell while the database is still locked.
+CASCADE_LOCK_OWED: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "cascade_lock_owed", default=False)
+
+
 def record_cascade_enqueue_failure(queue: TaskQueue, task_id: str, step: str,
                                    exc: Exception, coordinator_notify_fn=None) -> None:
     """Keep a failed successor visible on its predecessor and in the notice sink."""
@@ -1629,6 +1636,7 @@ def record_cascade_enqueue_failure(queue: TaskQueue, task_id: str, step: str,
     except Exception:
         logger.exception("cascade lock marker lookup failed for %s", task_id)
     if exception_failure_kind(exc) == FailureKind.TRANSIENT:
+        CASCADE_LOCK_OWED.set(True)
         # #1381: a lock leaves the successor owed. Reopen the parent's outbox
         # so the dispatch loop's replay re-drives the cascade (same stable
         # successor id; cancelled or superseded parents expire there).

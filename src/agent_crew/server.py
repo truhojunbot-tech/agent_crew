@@ -61,6 +61,7 @@ from agent_crew.task_context import TASK_CONTEXT_KEYS
 from agent_crew.notify import DeliveryOutcome, conflict_telegram_outcome
 from agent_crew.loop import _resolve_verdict, handle_test_result
 from agent_crew.pipeline import (
+    CASCADE_LOCK_OWED as _CASCADE_LOCK_OWED,
     requeue_review_at_head as _pipeline_requeue_review_at_head,
     auto_enqueue_fix as _pipeline_auto_enqueue_fix,
     auto_enqueue_review as _pipeline_auto_enqueue_review,
@@ -1994,6 +1995,9 @@ def _review_result_is_actionable(result) -> bool:
 # 이 side effect들은 아니다. replay 동안 이 ContextVar를 True로 세우고, 각 side effect가 확인해 skip한다.
 # (억제됐다 replay되는 result의 comment/escalation은 loss 가능하나, 리뷰어 판정상 duplication보다 허용됨.)
 _REPLAYING = contextvars.ContextVar("agent_crew_replaying", default=False)
+# #1381: replay of a live cascade lease. The parent result was accepted (and
+# its CEA receipt consumed) once; resume only its cascade, never resubmit it.
+_RESUMING_ACCEPTED = contextvars.ContextVar("agent_crew_resuming_accepted", default=False)
 
 _LATE_RESULT_STATUSES = frozenset({"failed"})
 # #314 §5: merge 자동 재시도 상한. 이 횟수 이상 실패(conflict/gh 실패 등)면 자동 재시도 중단 →
@@ -10279,9 +10283,18 @@ def create_app(
                    if _task is not None and _task.task_type == "test"
                    and not _pr_mismatch and "auto_batch_attempt" not in ctx else None)
         not_run_owner = f"not-run-{uuid.uuid4().hex}" if not_run else None
+        # #1381: a live successor cascade keeps its outbox row leased from the
+        # result commit until it finishes, so a lock that outlasts every write
+        # below still leaves the successor owed (the lease expires to replay).
+        successor_owner = (f"cascade-{uuid.uuid4().hex}"
+                           if not not_run_owner and not _REPLAYING.get() and not _pr_mismatch
+                           and _artifact_held is None and _task is not None
+                           and _task.task_type in ("implement", "review", "test") else None)
+        _resuming = _RESUMING_ACCEPTED.get() and _task is not None
         try:
             task_type = retry_on_sqlite_lock(
-                q().submit_result, task_id, result, nonce=_nonce,
+                (lambda *_a, **_k: _task.task_type) if _resuming else q().submit_result,
+                task_id, result, nonce=_nonce,
                 presenter=_presenter,
                 worker_entry=_worker_entry, merge_owner=merge_owner,
                 before_commit=(before_commit if result.status == "completed"
@@ -10298,6 +10311,7 @@ def create_app(
                     _artifact_held.startswith(MISSING_IMPLEMENT_REF_DETAIL)
                 ),
                 cascade_owner=not_run_owner,
+                successor_owner=successor_owner,
                 allow_review_replay=_REPLAYING.get(),
                 validate_review=not _REPLAYING.get(),
                 adopted_fallback_task_id=_adopted_fallback_id)
@@ -10536,6 +10550,7 @@ def create_app(
             _lineage_end_notice(task_id)
         else:
             _lineage_continues_without_task = False
+            _CASCADE_LOCK_OWED.set(False)
             # Failure handling uses typed evidence for same-role retry or hold.
             # #772: re-running a deterministic script repeats the same verdict.
             _test_verdict = handle_test_result(result) if task_type == "test" else None
@@ -10694,6 +10709,17 @@ def create_app(
                         review_task_id=merge["review_task_id"], test_task_id=task_id,
                         owner=merge_owner, merge=merge)
             _lineage_end_notice(task_id, continuation=_lineage_continues_without_task)
+            if successor_owner and _ob.get("lease_owner") == successor_owner:
+                # #1381: release the lease. A lock-owed successor leaves the row
+                # pending for replay; if even that write is locked, it expires.
+                try:
+                    if _CASCADE_LOCK_OWED.get():
+                        retry_on_sqlite_lock(q().outbox_finish_claim, task_id,
+                                             successor_owner, state="pending")
+                    else:
+                        retry_on_sqlite_lock(q().outbox_mark_applied, task_id, successor_owner)
+                except Exception:
+                    logger.exception("cascade lease for %s will expire to replay", task_id)
             # Task done → that role is now idle → push the next pending task of the same role.
             role = _TYPE_TO_ROLE.get(task_type)
             logger.info(f"POST /tasks/{task_id}/result: task_type={task_type} -> role={role}, calling _try_push_next")
@@ -10846,6 +10872,12 @@ def create_app(
             # (successor enqueue, stable id 멱등)만 재실행하고 non-idempotent side effect(PR comment/
             # escalation gate+telegram/queue push)는 skip. replay side-effect boundary 확립.
             _rtok = _REPLAYING.set(True)
+            # #1381: a live cascade lease (or a lock-owed successor) belongs to
+            # a result that was accepted once. Resume that cascade; resubmitting
+            # would be refused for its consumed CEA receipt.
+            _atok = _RESUMING_ACCEPTED.set(
+                not trigger and task is not None and task.status == rd.get("status")
+                and bool(ctx.get("cascade_lease_owner") or ctx.get("cascade_enqueue_failure")))
             try:
                 stored_result = TaskResult(**rd)
                 if trigger == "script_test_merge_conflict":
@@ -10867,6 +10899,7 @@ def create_app(
                 logger.exception(f"replay-suppressed: {parent} 실패(lease 만료 후 reclaim)")
                 mq.outbox_finish_claim(parent, owner, state="pending")
             finally:
+                _RESUMING_ACCEPTED.reset(_atok)
                 _REPLAYING.reset(_rtok)
         return {"status": "ok", "replayed": done,
                 "pending_remaining": len(q().outbox_pending(include_replaying=False))}

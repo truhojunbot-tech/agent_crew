@@ -7160,6 +7160,7 @@ class TaskQueue:
                       dispatcher_failed: bool = False,
                       allow_review_replay: bool = False,
                       cascade_owner: str | None = None,
+                      successor_owner: str | None = None,
                       validate_review: bool = False,
                       adopted_fallback_task_id: Optional[str] = None,
                       merge_owner: str = "",
@@ -7182,6 +7183,10 @@ class TaskQueue:
 
         ``cascade_owner`` leases the live cascade until the caller marks it
         applied. Under STOP the row remains pending without a lease.
+        ``successor_owner`` takes the same lease for a live successor cascade
+        (#1381) without the strict end-marker rule, and records the owner on
+        the context so a replay resumes the accepted cascade instead of
+        resubmitting the result.
 
         ``expected_status`` is an in-transaction compare-and-set guard; a
         caller can refuse to overwrite a concurrently terminal result.
@@ -7509,7 +7514,8 @@ class TaskQueue:
                              "AND json_extract(result_json, '$.status')!='completed'", (task_id,))
             # A not_run cascade (#1313, #1358) and a PASS (#1277) each
             # need their own recoverable lease from the first commit.
-            owner = None if _suppressed else (merge_owner if arm_merge else cascade_owner)
+            owner = None if _suppressed else (
+                merge_owner if arm_merge else (cascade_owner or successor_owner))
             outbox_state = "pending" if _suppressed else ("replaying" if owner else "applied")
             lease_expires_at = attempt_id = None
             if owner:
@@ -7524,6 +7530,10 @@ class TaskQueue:
             if inserted and arm_merge:
                 self._arm_test_merge(conn, task_id, task_context, pr, result.error_info,
                                      attempt=int(bool(owner)))
+            if inserted and owner and owner == successor_owner:
+                # #1381: the successor stays owed by this row until the live
+                # cascade marks it applied; a lock or crash lets the lease expire.
+                self.patch_context_in_txn(conn, task_id, {"cascade_lease_owner": owner})
             if result_gate is not None:
                 # §3: the result is recorded, so the receipt is CONSUMED — the
                 # terminal state that makes P4's replay refusal a fact. In the

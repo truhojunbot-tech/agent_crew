@@ -143,3 +143,153 @@ def test_non_lock_failure_does_not_reopen(env, monkeypatch):
         patch.setattr(queue, "enqueue", broken)
         assert _cascade(queue, "review", parent, coordinator_notify_fn=lambda m: True) is None
     assert queue.outbox_get(parent)["state"] == "applied"
+
+
+def _impl_result(task_id, **extra):
+    return {"task_id": task_id, "status": "completed", "summary": "implemented the change",
+            "branch": "feature", "commit": "b" * 40, "pr_number": 1381, **extra}
+
+
+def test_real_writer_lock_through_every_write_keeps_successor_owed(
+        env, tmp_path, monkeypatch):
+    """Review finding 1: a lock held across the whole cascade loses no successor."""
+    import time
+
+    from agent_crew import server
+    from tests.dispatch_provenance import record_dispatch_provenance
+
+    queue = env
+    db = queue._db_path
+    queue.enqueue(TaskRequest(task_id="impl-1381-real-lock", task_type="implement",
+                              description="change", branch="feature", project="agent_crew",
+                              context={"repo": "owner/repo", "risk_tier": 1}))
+    record_dispatch_provenance(queue, "impl-1381-real-lock")
+    monkeypatch.setattr(server, "verify_task_artifact", lambda *a, **k: (True, "verified"))
+    monkeypatch.setattr(server, "dispatch_base_absent_hold", lambda *a, **k: None)
+    monkeypatch.setattr(TaskQueue, "CASCADE_LEASE_TTL", 2.0)
+    real_connect = TaskQueue._connect
+
+    def short_busy(self):  # a 25 ms busy wait, so the held lock defeats every retry
+        conn = real_connect(self)
+        conn.execute("PRAGMA busy_timeout=25")
+        return conn
+
+    monkeypatch.setattr(TaskQueue, "_connect", short_busy)
+    holder = []
+    real_review = server._pipeline_auto_enqueue_review
+
+    def lock_then_review(*args, **kwargs):
+        writer = sqlite3.connect(db, timeout=0, check_same_thread=False)
+        writer.execute("BEGIN IMMEDIATE")  # held until after the POST returns
+        holder.append(writer)
+        return real_review(*args, **kwargs)
+
+    monkeypatch.setattr(server, "_pipeline_auto_enqueue_review", lock_then_review)
+    app = create_app(db, project="agent_crew", pane_map={}, worktree_map={},
+                     watchdog_disabled=True, anomaly_disabled=True, identity_required=False,
+                     coordinator_notify_fn=lambda m: True)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        client.post("/tasks/impl-1381-real-lock/result", json=_impl_result("impl-1381-real-lock"))
+    assert len(holder) == 1
+    holder[0].rollback()
+    holder[0].close()
+    monkeypatch.setattr(server, "_pipeline_auto_enqueue_review", real_review)
+    parent = "impl-1381-real-lock"
+    assert _others(queue, parent) == []
+    row = queue.outbox_get(parent)
+    assert row["state"] in ("pending", "replaying")  # owed, never applied
+    assert "cascade_enqueue_failure" not in queue.get_task(parent).context  # marker was locked out
+
+    deadline = time.time() + 30
+    while queue.outbox_get(parent)["state"] == "replaying" and time.time() < deadline:
+        if (queue.outbox_get(parent)["lease_expires_at"] or 0) < time.time():
+            break
+        time.sleep(0.2)
+    first = _replay(queue)  # the first replay once the lease is eligible
+    successors = _others(queue, parent)
+    assert len(successors) == 1, (first, successors)
+    assert queue.get_task(successors[0]).task_type == "review"
+    assert queue.outbox_get(parent)["state"] == "applied"
+    _replay(queue)
+    assert _others(queue, parent) == successors
+
+
+def test_live_cascade_marks_its_lease_applied(env, monkeypatch):
+    from agent_crew import server
+    from tests.dispatch_provenance import record_dispatch_provenance
+
+    queue = env
+    queue.enqueue(TaskRequest(task_id="impl-1381-ok", task_type="implement",
+                              description="change", branch="feature", project="agent_crew",
+                              context={"repo": "owner/repo", "risk_tier": 1}))
+    record_dispatch_provenance(queue, "impl-1381-ok")
+    monkeypatch.setattr(server, "verify_task_artifact", lambda *a, **k: (True, "verified"))
+    monkeypatch.setattr(server, "dispatch_base_absent_hold", lambda *a, **k: None)
+    app = create_app(queue._db_path, project="agent_crew", pane_map={}, worktree_map={},
+                     watchdog_disabled=True, anomaly_disabled=True, identity_required=False,
+                     coordinator_notify_fn=lambda m: True)
+    with TestClient(app) as client:
+        assert client.post("/tasks/impl-1381-ok/result",
+                           json=_impl_result("impl-1381-ok")).status_code == 200
+    assert len(_others(queue, "impl-1381-ok")) == 1
+    assert queue.outbox_get("impl-1381-ok")["state"] == "applied"
+
+
+from tests.unit.test_no_artifact_missing_ref import (  # noqa: E402
+    BASE as _BASE, NEW as _NEW, _git, hermetic_cea)  # noqa: F401 — fixture
+
+
+def test_replay_resumes_accepted_cascade_under_cea_enforce(tmp_path, monkeypatch, hermetic_cea):
+    """Review finding 2: the parent's receipt is consumed; replay must not resubmit it."""
+    from tests.unit.test_sev0_cea_s2c_writer_callsites import admitted
+
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "0")
+    monkeypatch.setenv("AGENT_CREW_DELIVERY", "off")
+    monkeypatch.setattr(pause, "GLOBAL_PAUSE_FILE", str(tmp_path / "global-pause.json"))
+    monkeypatch.setattr("agent_crew.github.pr_state", lambda *a, **k: "open")
+    monkeypatch.setattr("agent_crew.pipeline.subprocess.run", _git)
+    monkeypatch.setattr("agent_crew.pipeline.pr_is_actionable", lambda *_a, **_k: (True, "open"))
+    worktree = tmp_path / "worktree"
+    (worktree / ".git").mkdir(parents=True)
+    db = str(tmp_path / "tasks.db")
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE__DEMO", "test")   # admit with a verdict (#818)
+    queue = TaskQueue(db)
+    queue.enqueue(TaskRequest("impl-1381-cea", "implement", "change", branch="main",
+                              project="demo", context=admitted({
+                                  "worktree_base_sha": _BASE, "base_branch": "main",
+                                  "crew_run_branch": False})))
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE__DEMO", "enforce")
+    app = create_app(db, worktree_map={"implementer": str(worktree)},
+                     watchdog_disabled=True, anomaly_disabled=True,
+                     push_fn=lambda *_a, **_k: None, coordinator_notify_fn=lambda m: True)
+    review_calls = []
+    real = TaskQueue.enqueue
+
+    def locked(self, task, *args, **kwargs):
+        review_calls.append(task.task_id)
+        raise sqlite3.OperationalError("database is locked")
+
+    with TestClient(app) as client:
+        claim = client.get("/tasks/next", params={"role": "implementer", "agent": "claude"})
+        nonce = claim.json()["dispatch_nonce"]
+        assert client.post("/tasks/impl-1381-cea/start",
+                           json={"nonce": nonce, "presenter": "claude"}).json()["go"] is True
+        with monkeypatch.context() as patch:
+            patch.setattr(TaskQueue, "enqueue", locked)
+            posted = client.post("/tasks/impl-1381-cea/result", json={
+                "task_id": "impl-1381-cea", "status": "completed", "summary": "done",
+                "branch": "feature", "commit": _NEW, "pr_number": 5806,
+                "executor_binding": {"nonce": nonce, "presenter": "claude"}})
+        assert posted.status_code == 200, posted.text
+        assert review_calls, "the review enqueue was never attempted"
+        owed = review_calls[-1]
+        assert queue.outbox_get("impl-1381-cea")["state"] == "pending"
+        attempts = []
+        monkeypatch.setattr(TaskQueue, "enqueue", lambda self, task, *a, **k: (
+            attempts.append(task.task_id) or real(self, task, *a, **k)))
+        replay = client.post("/admin/replay-suppressed").json()
+    assert replay["replayed"] == ["impl-1381-cea"], replay
+    assert replay["pending_remaining"] == 0
+    assert owed in attempts  # resumed through the live child admission, not resubmitted
+    assert queue.outbox_get("impl-1381-cea")["state"] == "applied"
+    assert queue.get_task("impl-1381-cea").status == "completed"
