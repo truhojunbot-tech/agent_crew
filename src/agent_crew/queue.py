@@ -12413,21 +12413,27 @@ class TaskQueue:
                 "total_tokens": total, "by_issue": by_issue}
 
     def annotate_error_info(self, task_id: str, extra: dict, *,
-                            cascade_outcome: Optional[str] = None) -> None:
+                            cascade_outcome: Optional[str] = None,
+                            require_status: Optional[str] = None) -> bool:
         """Merge ``extra`` into a task's error_info without touching its status.
 
         #482: records where a failed/orphaned task's uncommitted work was
         stashed, next to the reason it ended. Cascade failures also commit their
         current outcome here; historical refusal/cap evidence stays untouched.
+
+        #1378: with ``require_status`` the merge happens only while the row is
+        still in that status, checked in the same transaction, so a result
+        that lands concurrently is never stamped. Returns whether it merged.
         """
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT error_info FROM tasks WHERE task_id = ?",
+            row = conn.execute("SELECT error_info, status FROM tasks WHERE task_id = ?",
                                (task_id,)).fetchone()
-            if row is None:
+            if row is None or (require_status is not None
+                               and row["status"] != require_status):
                 conn.execute("ROLLBACK")
-                return
+                return False
             try:
                 info = json.loads(row["error_info"]) if row["error_info"] else {}
             except (TypeError, ValueError):
@@ -12442,6 +12448,7 @@ class TaskQueue:
                     "UPDATE tasks SET context=json_patch(context, ?) WHERE task_id=?",
                     (json.dumps({"cascade_outcome": cascade_outcome}), task_id))
             conn.execute("COMMIT")
+            return True
         except Exception:
             with contextlib.suppress(Exception):
                 conn.execute("ROLLBACK")

@@ -147,3 +147,36 @@ def test_failed_attempt_is_still_annotated(tmp_db, tmp_path, *, unused_tcp_port)
     assert info.get("reason") == "provider_error"
     assert info.get("kind") == "agent_failed"
     assert info.get("provider_code") == "unknown"
+
+
+def test_result_landing_during_log_parse_is_not_annotated(tmp_db, tmp_path, *, unused_tcp_port):
+    """Review of PR #1408: a zero exit with no result yet samples in_progress,
+    then a concurrent /result commits completed while the log is parsed. The
+    annotation must not stamp the completed row with agent_failed."""
+    import agent_crew.server as server_mod
+    task_id = "t-1378-race"
+    real_parse = server_mod.provider_failure_from_log
+
+    def parse_after_result(*args, **kwargs):
+        if TaskQueue(tmp_db).get_task_status(task_id) == "in_progress":
+            TaskQueue(tmp_db).submit_result(task_id, TaskResult(
+                task_id=task_id, status="completed", summary="done"))
+        return real_parse(*args, **kwargs)
+
+    with patch.object(server_mod, "provider_failure_from_log", side_effect=parse_after_result):
+        status, info = _dispatch(tmp_db, tmp_path, unused_tcp_port, task_id=task_id,
+                                 post_result=False, returncode=0)
+    assert status == "completed"
+    assert "provider" not in info and info.get("kind") != "agent_failed", info
+
+
+def test_annotate_error_info_require_status_skips_other_status(tmp_db):
+    q = TaskQueue(tmp_db)
+    from agent_crew.protocol import TaskRequest
+    q.enqueue(TaskRequest(task_id="t-1378-req", task_type="implement",
+                          description="d", branch="main", priority=3, context={}))
+    assert q.annotate_error_info("t-1378-req", {"kind": "x"},
+                                 require_status="in_progress") is False
+    assert "kind" not in _error_info(tmp_db, "t-1378-req")
+    assert q.annotate_error_info("t-1378-req", {"kind": "x"}) is True
+    assert _error_info(tmp_db, "t-1378-req")["kind"] == "x"
