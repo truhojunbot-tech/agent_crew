@@ -307,7 +307,7 @@ def test_unrelated_intent_skips_landed_prefetch_during_gate_recheck(q, monkeypat
     seen, builds, probes = [], [], []
     links = gate._lineage_links
     build = gate._build_landed_index
-    refusal = gate.durable_cap_refusal
+    refusals = gate.durable_cap_refusals
 
     def race(ctx):
         if 'script_test' in ctx:
@@ -318,15 +318,15 @@ def test_unrelated_intent_skips_landed_prefetch_during_gate_recheck(q, monkeypat
                                    "'HOLD') WHERE task_id='root'")
         return links(ctx)
 
-    def record_probe(conn, task_id):
-        if task_id.startswith('other-'):
-            probes.append(task_id)
-        return refusal(conn, task_id)
+    def record_probe(conn, task_ids):
+        ids = list(task_ids)
+        probes.extend(node for node in ids if node.startswith('other-'))
+        return refusals(conn, ids)
 
     monkeypatch.setattr(gate, '_lineage_links', race)
     monkeypatch.setattr(gate, '_build_landed_index',
                         lambda *a, **k: builds.append(1) or build(*a, **k))
-    monkeypatch.setattr(gate, 'durable_cap_refusal', record_probe)
+    monkeypatch.setattr(gate, 'durable_cap_refusals', record_probe)
     denied(q, extra('incoming'), 'owner_gate')
     assert builds == []
     assert probes == []

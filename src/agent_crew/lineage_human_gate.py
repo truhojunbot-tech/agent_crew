@@ -1674,47 +1674,68 @@ def durable_cap_refusal(conn, task_id):
     return row["terminal"] if row else None
 
 
-def _legacy_lineage_end_refusal(conn, row, context):
-    """Require immutable, case-specific historical cap-refusal provenance."""
-    if (row["task_type"] != "review" or row["status"] != "completed"
-            or row["verdict"] != "request_changes"
-            or row["created_at"] >= LEGACY_LINEAGE_END_CUTOFF):
-        return False
-    task_id = row["task_id"]
-    if not conn.execute(
-        "SELECT 1 FROM task_exec_events WHERE task_id=? AND event='coordinator_notice' "
+def durable_cap_refusals(conn, task_ids):
+    """First matching refusal per task, in the same order as durable_cap_refusal."""
+    ids = list(task_ids)
+    if not ids:
+        return {}
+    refusals = {}
+    for row in conn.execute(
+        "SELECT task_id, json_extract(fields, '$.terminal_reason') AS terminal "
+        "FROM task_exec_events WHERE task_id IN (SELECT value FROM json_each(?)) "
+        "AND event='successor_refused' "
+        "AND json_extract(fields, '$.terminal_reason') IN (SELECT value FROM json_each(?)) "
+        "ORDER BY task_id, event_id", (json.dumps(ids), json.dumps(_TERMINAL_PREFIXES)),
+    ):
+        refusals.setdefault(row["task_id"], row["terminal"])
+    return refusals
+
+
+def _legacy_lineage_end_refusals(conn, rows):
+    """Historical caps require contemporaneous evidence for each refused leaf."""
+    candidates = [
+        row["task_id"] for row in rows
+        if row["task_type"] == "review" and row["status"] == "completed"
+        and row["verdict"] == "request_changes" and row["created_at"] < LEGACY_LINEAGE_END_CUTOFF
+    ]
+    if not candidates:
+        return set()
+    proven = set()
+    for event in conn.execute(
+        "SELECT task_id, fields FROM task_exec_events "
+        "WHERE task_id IN (SELECT value FROM json_each(?)) AND event='coordinator_notice' "
         "AND json_extract(fields, '$.kind')='lineage_end' AND at<?",
-        (task_id, LEGACY_LINEAGE_END_CUTOFF),
-    ).fetchone():
-        return False
-    child = conn.execute(
-        "SELECT 1 FROM tasks WHERE json_extract(context, '$.prev_task_id')=?",
-        (task_id,),
-    ).fetchone()
-    # Once admitted, the admission receipt preserves the fact that this was
-    # a refused leaf. Creating its authorized child must not reset the budget.
-    if child and not conn.execute(
-        "SELECT 1 FROM task_exec_events WHERE event='lineage_extra_round_admitted' "
-        "AND json_extract(fields, '$.review_task_id')=?", (task_id,),
-    ).fetchone():
-        return False
-    # Only contemporaneous event evidence can establish a historical cap.
-    # Neither the current configuration nor a mutable task marker is proof.
-    evidence = conn.execute(
-        "SELECT fields FROM task_exec_events WHERE task_id=? "
-        "AND event='coordinator_notice' "
-        "AND json_extract(fields, '$.kind')='lineage_end' AND at<?",
-        (task_id, LEGACY_LINEAGE_END_CUTOFF),
-    ).fetchall()
-    for event in evidence:
+        (json.dumps(candidates), LEGACY_LINEAGE_END_CUTOFF),
+    ):
         fields = json.loads(event["fields"])
         cap = fields.get("fix_round_cap")
         used = fields.get("fix_round")
         if (fields.get("terminal_reason") in _TERMINAL_PREFIXES
                 and type(cap) is int and cap >= 0
                 and type(used) is int and used >= cap):
-            return True
-    return False
+            proven.add(event["task_id"])
+    if not proven:
+        return set()
+    # Once admitted, the admission receipt preserves the fact that this was
+    # a refused leaf. Creating its authorized child must not reset the budget.
+    parents = {row["parent"] for row in conn.execute(
+        "SELECT json_extract(context, '$.prev_task_id') AS parent FROM tasks "
+        "WHERE json_extract(context, '$.prev_task_id') IN (SELECT value FROM json_each(?))",
+        (json.dumps(list(proven)),),
+    )}
+    if not parents:
+        return proven
+    admitted = {row["review_id"] for row in conn.execute(
+        "SELECT json_extract(fields, '$.review_task_id') AS review_id FROM task_exec_events "
+        "WHERE event='lineage_extra_round_admitted' "
+        "AND json_extract(fields, '$.review_task_id') IN (SELECT value FROM json_each(?))",
+        (json.dumps(list(parents)),),
+    )}
+    return proven - (parents - admitted)
+
+
+def _legacy_lineage_end_refusal(conn, row, context):
+    return row["task_id"] in _legacy_lineage_end_refusals(conn, [row])
 
 
 #: Anchors that name a revision or the row itself, not what the work touches:
@@ -3117,6 +3138,20 @@ def _lineage_can_land(parsed, node):
         for row, ctx, *_ in parsed)
 
 
+def _failed_correction_ids(conn, rows):
+    """Batch only the rows in scope. Legacy caps already require request_changes."""
+    failed = set()
+    remaining = []
+    for row in rows:
+        if (row["task_type"] in ("review", "test")
+                and (row["verdict"] == "request_changes" or row["status"] == "failed")):
+            failed.add(row["task_id"])
+        else:
+            remaining.append(row["task_id"])
+    failed.update(durable_cap_refusals(conn, remaining))
+    return failed
+
+
 def _landed_prefetch_needed(conn, parsed, *, task_id, pr, seeds, bound, target, target_ids):
     """Cheap superset of the rows the landed pre-fetch could act on (#1092, #1236).
 
@@ -3135,6 +3170,7 @@ def _landed_prefetch_needed(conn, parsed, *, task_id, pr, seeds, bound, target, 
     if target_ids:
         members, _ = _resolved_chain(parsed, target_ids, validate_cycles=False)
         target_members = {row["task_id"] for row, _ in members}
+    eligible = []
     for row, ctx, *_ in parsed:
         if row["task_id"] in own or row["task_id"] == task_id:
             continue
@@ -3143,14 +3179,10 @@ def _landed_prefetch_needed(conn, parsed, *, task_id, pr, seeds, bound, target, 
             continue
         if pr is not None and (row["pr_number"] == pr or _checked_row_pr(row, ctx)[0] == pr):
             continue
-        if not ((row["task_type"] in ("review", "test")
-                 and (row["verdict"] == "request_changes" or row["status"] == "failed"))
-                or durable_cap_refusal(conn, row["task_id"])
-                or _legacy_lineage_end_refusal(conn, row, ctx)):
-            continue
-        if _lineage_can_land(parsed, row["task_id"]):
-            return True
-    return False
+        eligible.append(row)
+    failed = _failed_correction_ids(conn, eligible)
+    return any(row["task_id"] in failed and _lineage_can_land(parsed, row["task_id"])
+               for row in eligible)
 
 
 def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
@@ -3223,6 +3255,7 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
     retire_index = None
     retired_check_cache = {}
     needed = set()
+    eligible = []
     for row, ctx, *_ in parsed:
         same_target = bool(target[0] and target[1] and target == (
             ctx.get('repo'), ctx.get('issue', ctx.get('issue_number'))))
@@ -3240,11 +3273,12 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
         if (bound_by_pr or in_bound or bool(chain_roots & bound_roots)
                 or row['task_id'] in resolved_ids or bool(chain_roots & resolved_roots)):
             continue
-        if not (durable_cap_refusal(conn, row['task_id'])
-                or _legacy_lineage_end_refusal(conn, row, ctx)
-                or (row['task_type'] in ('review', 'test')
-                    and (row['verdict'] == 'request_changes' or row['status'] == 'failed'))):
+        eligible.append(row)
+    failed = _failed_correction_ids(conn, eligible)
+    for row in eligible:
+        if row['task_id'] not in failed:
             continue
+        row_root = roots_by_id.get(row['task_id'])
         if retired_records is None:
             retired_records = _retired_lineage_records(conn, project=project)
             if retired_records:
@@ -3362,6 +3396,7 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
     retire_index = None
     retired_check_cache = {}
     failed = []
+    eligible = []
     for row, ctx, *_ in parsed:
         same_target = target[0] and target[1] and target == (
             ctx.get('repo'), ctx.get('issue', ctx.get('issue_number')))
@@ -3371,10 +3406,10 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
                 or _parsed_root(by_id, row['task_id']) in target_roots
                 or in_bound):
             continue
-        if (durable_cap_refusal(conn, row['task_id'])
-                or _legacy_lineage_end_refusal(conn, row, ctx)
-                or (row['task_type'] in ('review', 'test')
-                    and (row['verdict'] == 'request_changes' or row['status'] == 'failed'))):
+        eligible.append((row, ctx, same_pr, in_bound))
+    failed_ids = _failed_correction_ids(conn, (row for row, *_ in eligible))
+    for row, ctx, same_pr, in_bound in eligible:
+        if row['task_id'] in failed_ids:
             if retired_records is None:
                 retired_records = _retired_lineage_records(conn, project=project)
             can_skip_landed = bool(pr_states)
@@ -3617,13 +3652,14 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     # isolation has made an ordinary request newly eligible. That path still
     # owes the shared owner/canary checks that guarded it before isolation.
     cap_rows = {row["task_id"]: (row, ctx) for row, ctx in authority_rows + rows}
-    refused_ids = {
-        node for node, (row, ctx) in cap_rows.items()
-        if durable_cap_refusal(conn, node)
-        or _legacy_lineage_end_refusal(conn, row, ctx)
-        or (isinstance(ctx.get("lineage_terminal_reason"), str)
-            and ctx["lineage_terminal_reason"].startswith(_TERMINAL_PREFIXES))
-    }
+    refused_ids = set(durable_cap_refusals(conn, cap_rows))
+    refused_ids.update(_legacy_lineage_end_refusals(
+        conn, (row for node, (row, _) in cap_rows.items() if node not in refused_ids)))
+    refused_ids.update(
+        node for node, (_, ctx) in cap_rows.items()
+        if isinstance(ctx.get("lineage_terminal_reason"), str)
+        and ctx["lineage_terminal_reason"].startswith(_TERMINAL_PREFIXES)
+    )
     blocker = next((str(row["task_id"]) for row, _ in rows
                     if row["task_id"] in refused_ids), None)
     shared_exhausted = any(row["task_id"] in refused_ids for row, _ in authority_rows)
