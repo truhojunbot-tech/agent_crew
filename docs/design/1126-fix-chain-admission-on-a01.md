@@ -42,6 +42,30 @@ reuse a prior supersession only after resolving every declared target and
 proving that the predecessor's stored root already inherited those exact roots.
 Otherwise the RCA and its lineage-bound evidence are required again.
 
+### Replacement roots (#1420, amendment to #1216)
+
+An implement root that replaces a PR must carry a valid `failure_rca`.
+The gate resolves `failure_rca.superseded_pr` against the stored lineage and
+checks the failure evidence. It keeps the RCA and stamps the full cumulative
+`cap_inherited_from` history. On a new PR, that root can use one technical
+extra round (x1) and one corrective round. Both still require their own
+durable refusal and valid grant. A second x1 returns `extra_rounds_exhausted`
+and a second corrective returns `corrective_rounds_exhausted`.
+
+A root ID alone gives no fresh allowance. Same-PR history, ordinary automatic
+fix usage and the #1391 terminal ladder continue to carry across replacements.
+The gate checks the reported PR even when the root first supplied it at result
+time.
+
+Each repository issue allows two replacement roots. Admission counts distinct
+roots across the stored replacement links in both directions, including forks
+and chains that change issue numbers. Separate PR chains on the same issue
+share this limit. The original root and follow-up tasks consume no replacement
+slots. A third replacement returns HTTP 409 `LINEAGE_HUMAN_GATE` with reason
+`replacement_roots_exhausted:design_round_required`.
+
+### Design approval
+
 **L2:** DESIGN corrective admission requires an approved design review, explicit
 issue/repo and an exact `design_binding` shared by the RCA and stored review.
 An implementation review, absent metadata or a different head is unresolved.
@@ -75,13 +99,13 @@ this does not introduce a new task result artifact contract.
 | R7 | Ordinary unexhausted legacy chain | Existing ordinary admission; no claim of extra-round authority | Queue enqueue |
 | R8 | Exhausted chain, no grant | Refuse `fix_budget_exhausted` | Gate, no write |
 | R9a | Independent root/PR | Existing isolation, still subject to issue-wide owner holds | Queue enqueue |
-| R9b–c | Declared supersession | L1 resolution, RCA and inherited cap history; no arbitrary predecessor shortcut | Queue admission transaction stamps `cap_inherited_from` |
+| R9b–c | Declared supersession | L1 resolution, RCA and inherited history. At most two replacement roots per issue | Queue admission transaction stamps `cap_inherited_from` |
 | R10 | Refused review predecessor | Exact durable refusal plus valid technical/corrective grant | `record_lineage_extra_round` |
 | R11 | Refused **test** predecessor | Same own-row proof and grant as R10; missing proof is R2'(b) | Same `record_lineage_extra_round`; integrated owner |
 | R12 | Cancelled, never-dispatched extra-round admission with complete evidence | One `lineage_extra_round_released`; one distinct replacement attempt permitted | `cancel_with_binding` in its existing `BEGIN IMMEDIATE` transaction |
 | R13–R14 | Producer contradiction / unresolved producer | Frozen #1126 producer-binding design remains later consumer work; this round does not invent that state machine | Later #1126 gate integration |
-| R15a | Technical extra-round cap, including inherited usage | At most two effective technical admission slots | Gate, no new counter writer |
-| R15b | Corrective grant after cap | Independent reviewer, per-task escalation, RCA, and L2 for DESIGN; once per lineage including inherited usage | Same `record_lineage_extra_round` |
+| R15a | Technical extra-round cap | Two effective slots including inherited usage, or one local x1 for a qualifying replacement | Gate, no new counter writer |
+| R15b | Corrective grant after cap | Independent reviewer, per-task escalation, RCA, and L2 for DESIGN. One per lineage, with one local slot for a qualifying replacement | Same `record_lineage_extra_round` |
 | R16 | Active implement sibling | Existing sibling refusal | Existing queue transaction |
 | R17 | STOP/HOLD/CEA/pool/owner/independent-review restrictions | Retained; release conveys no exemption | Existing authorities |
 | R18–R19 | A01 context delivery / concurrent commit | Delivery is not lineage authority; admission rechecks changed snapshots under lock | Existing delivery writers and admission snapshot |
