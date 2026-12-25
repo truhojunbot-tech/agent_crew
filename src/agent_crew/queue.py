@@ -6849,8 +6849,9 @@ class TaskQueue:
            matching task_type WHERE either no override is set or the
            override claims this agent. The latter clause prevents an
            agent from stealing a task explicitly routed to another
-           agent. Stages 1 and 2 only decide eligibility: the union is
-           ordered by priority, then created_at (#1411).
+           agent. If the best override is for a different task type,
+           it takes precedence. Within the role, rank both sets by
+           priority, then created_at (#1411).
         3. Neither given: any pending task, ordered by priority.
 
         ``skip_deferred`` (G_DT): the tmux push path passes True so a task
@@ -6948,8 +6949,8 @@ class TaskQueue:
                     if isinstance(impl, str) and impl and provider_family(impl) == family)
             skipped = sorted(skipped)
             skip_sql = f" AND task_id NOT IN ({','.join('?' for _ in skipped)})" if skipped else ""
-            if agent and independent_review_only:
-                if role != "reviewer":
+            if independent_review_only:
+                if not agent or role != "reviewer":
                     conn.execute("ROLLBACK")
                     return None
                 row = conn.execute(
@@ -7006,18 +7007,17 @@ class TaskQueue:
                     (agent, *bound_params, *skipped),
                 ).fetchone()
 
-            # #1411: override decides eligibility, not precedence. Stage 2's
-            # unbound rows are offered alongside the stage-1 override row and
-            # the union is ordered by priority, then FIFO -- an unbound
-            # priority-1 fix no longer waits behind priority-2 override rows.
+            # #106: an off-role override reassigns the agent for this claim.
+            # #1411: within the same role, let an urgent unbound fix compete
+            # with the best override on priority and FIFO.
             override_row = row
             row = None
+            task_type_filter = _ROLE_TO_TYPE.get(role)
             # An independent-review claim is the bound query above or nothing:
             # stage 2 has no independence filter, so it must not compete.
-            if (role and not (agent and independent_review_only)
-                    and (override_row is None or role in _ROLE_TO_TYPE)):
+            if (role and not independent_review_only
+                    and (override_row is None or override_row["task_type"] == task_type_filter)):
                 # Stage 2 — default role, skipping tasks claimed by others.
-                task_type_filter = _ROLE_TO_TYPE.get(role)
                 if task_type_filter is None:
                     conn.execute("ROLLBACK")
                     raise ValueError(f"Unknown role: {role!r}. Must be one of {list(_ROLE_TO_TYPE)}")

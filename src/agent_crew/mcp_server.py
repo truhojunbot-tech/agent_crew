@@ -192,15 +192,11 @@ def build_mcp_server(
 
         Resolution order matches `queue.dequeue` semantics:
 
-        - Tasks whose ``context.agent_override`` claims this agent come
-          first, regardless of task_type. Operator overrides
-          (``crew run --reviewer gemini``) and the rate-limit fallback
-          chain (#81) both rely on this path for dynamic role
-          reassignment.
-        - Otherwise the agent's *default* role is consulted — codex
-          picks implement, claude picks review, gemini picks test —
-          excluding tasks claimed by another agent's override. Pass an
-          explicit ``role=`` to override the default.
+        - If the best ``context.agent_override`` for this agent assigns
+          work outside the requested role, that assignment comes first.
+        - Within the requested role, eligible overrides and unbound
+          tasks compete by priority, then creation time. The role
+          defaults to the agent's usual role unless ``role=`` is set.
 
         Returns the task as a JSON-friendly dict, or ``None`` when the
         queue has no work ready. Tasks transition to ``in_progress``

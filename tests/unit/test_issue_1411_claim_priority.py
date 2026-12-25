@@ -1,4 +1,4 @@
-"""#1411: agent_override decides claim eligibility, not precedence.
+"""#1411: rank eligible tasks by priority within a role.
 
 A priority-1 unbound fix row used to wait behind every priority-2..5 row
 tagged for the same agent, because stage 2 (unbound rows) only ran when stage
@@ -39,12 +39,21 @@ def test_tagged_row_still_wins_on_better_priority(tmp_db):
 
 
 def test_override_row_of_other_task_type_still_ranked(tmp_db):
-    # Stage 1 is not limited to the role's task type; its row joins the union.
     queue = TaskQueue(tmp_db)
     _enqueue(queue, "unbound-impl", priority=3)
     _enqueue(queue, "tagged-test", task_type="test", priority=1, agent_override="claude")
 
     assert queue.dequeue(agent="claude", role="implementer").task_id == "tagged-test"
+
+
+def test_override_review_precedes_higher_priority_default_implement(tmp_db):
+    queue = TaskQueue(tmp_db)
+    _enqueue(queue, "default-impl", priority=1)
+    _enqueue(queue, "override-review", task_type="review", priority=2,
+             agent_override="codex", implementer_agent="claude")
+
+    assert queue.dequeue(agent="codex", role="implementer").task_id == "override-review"
+    assert queue.dequeue(agent="codex", role="implementer").task_id == "default-impl"
 
 
 def test_row_tagged_for_another_agent_is_never_claimed(tmp_db):
@@ -123,6 +132,7 @@ def test_independent_review_claim_never_falls_through_to_unbound_rows(tmp_db):
     assert queue.get_task("unbound-p1").status == "pending"
     assert queue.dequeue(agent="claude_cloud", role="reviewer",
                          independent_review_only=True) is None
+    assert queue.dequeue(role="reviewer", independent_review_only=True) is None
     assert queue.get_task("unbound-p1").status == "pending"
 
 
