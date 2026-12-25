@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import logging
 import os
+import uuid
 from dataclasses import asdict
 from typing import Any, Optional, Union
 
@@ -47,6 +48,7 @@ from agent_crew.pipeline import (
     verify_implement_artifact, verify_task_artifact, review_publication_decision,
     rebase_restore_before_commit, RebaseRestoreError,
     requeue_review_at_head, _successor_project,
+    CASCADE_LOCK_OWED, finish_cascade_lease,
 )
 from agent_crew.protocol import (
     TaskRequest, TaskResult, RESULT_BRANCH_CONTEXT_KEY, RESULT_COMMIT_CONTEXT_KEY,
@@ -404,10 +406,16 @@ def build_mcp_server(
         # Popped before the row is written — a spent credential does not belong
         # in `result_json` (see `TaskResult.executor_binding`).
         _nonce, _presenter = result.take_executor_binding()
+        # #1381: same recoverable successor lease as HTTP — the row stays
+        # owed until the cascade below finishes, so a lock cannot lose it.
+        successor_owner = (f"cascade-{uuid.uuid4().hex}"
+                           if not mismatch and _artifact_held is None and _task is not None
+                           and _task.task_type in ("implement", "review", "test") else None)
         try:
             task_type = retry_on_sqlite_lock(
                 queue.submit_result, task_id, result, nonce=_nonce,
                 presenter=_presenter,
+                successor_owner=successor_owner,
                 before_commit=rebase_restore_before_commit(
                     queue, _task, result,
                     repo_cwd=str((_task_ctx or {}).get("artifact_repo_path") or os.getcwd())),
@@ -502,6 +510,7 @@ def build_mcp_server(
         #   compensated, while deleting both left the row `applied` and the
         #   refused successor unrecoverable. Two copies of a safety rule mask
         #   each other's absence; one copy, tested, does not.
+        CASCADE_LOCK_OWED.set(False)
         try:
             continuation = _cascade_stage(queue, task_id, task_type, result, _task_ctx)
         except _PausedError as exc:
@@ -512,6 +521,8 @@ def build_mcp_server(
 
         from agent_crew.server import notify_lineage_end
         notify_lineage_end(queue, task_id, continuation=continuation)
+        if successor_owner:
+            finish_cascade_lease(queue, task_id, successor_owner)
         return {"acknowledged": True, "task_id": task_id, "task_type": task_type}
 
     def _cascade_stage(queue, task_id, task_type, result, _task_ctx) -> bool:

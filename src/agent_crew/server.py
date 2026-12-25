@@ -62,6 +62,7 @@ from agent_crew.notify import DeliveryOutcome, conflict_telegram_outcome
 from agent_crew.loop import _resolve_verdict, handle_test_result
 from agent_crew.pipeline import (
     CASCADE_LOCK_OWED as _CASCADE_LOCK_OWED,
+    finish_cascade_lease as _finish_cascade_lease,
     requeue_review_at_head as _pipeline_requeue_review_at_head,
     auto_enqueue_fix as _pipeline_auto_enqueue_fix,
     auto_enqueue_review as _pipeline_auto_enqueue_review,
@@ -10710,16 +10711,8 @@ def create_app(
                         owner=merge_owner, merge=merge)
             _lineage_end_notice(task_id, continuation=_lineage_continues_without_task)
             if successor_owner and _ob.get("lease_owner") == successor_owner:
-                # #1381: release the lease. A lock-owed successor leaves the row
-                # pending for replay; if even that write is locked, it expires.
-                try:
-                    if _CASCADE_LOCK_OWED.get():
-                        retry_on_sqlite_lock(q().outbox_finish_claim, task_id,
-                                             successor_owner, state="pending")
-                    else:
-                        retry_on_sqlite_lock(q().outbox_mark_applied, task_id, successor_owner)
-                except Exception:
-                    logger.exception("cascade lease for %s will expire to replay", task_id)
+                # #1381: release the lease; a lock-owed successor stays owed.
+                _finish_cascade_lease(q(), task_id, successor_owner)
             # Task done → that role is now idle → push the next pending task of the same role.
             role = _TYPE_TO_ROLE.get(task_type)
             logger.info(f"POST /tasks/{task_id}/result: task_type={task_type} -> role={role}, calling _try_push_next")
@@ -10888,13 +10881,16 @@ def create_app(
                     if q().outbox_mark_applied(parent, owner):
                         done.append(parent)
                     continue
+                # #1381: this replay owns the lease, so it reads its own
+                # cascade's lock flag; the live owner's check never runs here.
+                _CASCADE_LOCK_OWED.set(False)
                 response = submit_result(parent, stored_result,
                                          x_agent_crew_project=_server_identity()["project"])
                 if isinstance(response, dict) and response.get("suppressed_by_pause"):
                     mq.outbox_finish_claim(parent, owner, state="pending")
                     continue
-                mq.outbox_mark_applied(parent, owner)
-                done.append(parent)
+                if _finish_cascade_lease(q(), parent, owner):
+                    done.append(parent)
             except Exception:
                 logger.exception(f"replay-suppressed: {parent} 실패(lease 만료 후 reclaim)")
                 mq.outbox_finish_claim(parent, owner, state="pending")

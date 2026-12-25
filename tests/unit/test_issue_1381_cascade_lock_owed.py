@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 import pytest
 
 from agent_crew import pause
-from agent_crew.pipeline import _record_successor_refused
+from agent_crew.pipeline import MISSING_IMPLEMENT_REF_DETAIL, _record_successor_refused
 from agent_crew.protocol import TaskRequest
 from agent_crew.queue import TaskQueue
 from agent_crew.server import create_app
@@ -293,3 +293,163 @@ def test_replay_resumes_accepted_cascade_under_cea_enforce(tmp_path, monkeypatch
     assert owed in attempts  # resumed through the live child admission, not resubmitted
     assert queue.outbox_get("impl-1381-cea")["state"] == "applied"
     assert queue.get_task("impl-1381-cea").status == "completed"
+
+
+# ── round 2: every cascade path keeps a lock-owed successor (fix-1381-xr1) ──
+
+
+def _short_busy(monkeypatch):
+    """A 25 ms busy wait and a 2 s lease, so a held writer defeats every retry."""
+    monkeypatch.setattr(TaskQueue, "CASCADE_LEASE_TTL", 2.0)
+    real_connect = TaskQueue._connect
+
+    def short_busy(self):
+        conn = real_connect(self)
+        conn.execute("PRAGMA busy_timeout=25")
+        return conn
+
+    monkeypatch.setattr(TaskQueue, "_connect", short_busy)
+
+
+def _hold_writer_during(monkeypatch, target, name, db):
+    """Take a real writer lock on entry to ``target.name``; held until release()."""
+    holder, real = [], getattr(target, name)
+
+    def lock_then_call(*args, **kwargs):
+        if not holder:
+            writer = sqlite3.connect(db, timeout=0, check_same_thread=False)
+            writer.execute("BEGIN IMMEDIATE")
+            holder.append(writer)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(target, name, lock_then_call)
+
+    def release():
+        monkeypatch.setattr(target, name, real)
+        for writer in holder:
+            writer.rollback()
+            writer.close()
+        return len(holder)
+
+    return release
+
+
+def _wait_for_lease(queue, parent):
+    import time
+
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        row = queue.outbox_get(parent)
+        if row["state"] != "replaying" or (row["lease_expires_at"] or 0) < time.time():
+            return
+        time.sleep(0.2)
+
+
+def _app(queue):
+    return create_app(queue._db_path, project="agent_crew", pane_map={}, worktree_map={},
+                      watchdog_disabled=True, anomaly_disabled=True, identity_required=False,
+                      coordinator_notify_fn=lambda m: True)
+
+
+def _assert_recovers_one(queue, parent, task_type):
+    _wait_for_lease(queue, parent)
+    first = _replay(queue)
+    successors = _others(queue, parent)
+    assert len(successors) == 1, (first, successors)
+    assert queue.get_task(successors[0]).task_type == task_type
+    assert queue.outbox_get(parent)["state"] == "applied"
+    _replay(queue)
+    assert _others(queue, parent) == successors
+
+
+def test_replay_under_real_writer_lock_keeps_successor_owed(env, monkeypatch):
+    """Finding 1: the replay owner must read its own cascade's lock flag."""
+    from agent_crew import server
+
+    queue = env
+    parent, _ = _locked_cascade(queue, monkeypatch, "review")
+    assert queue.outbox_get(parent)["state"] == "pending"
+    _short_busy(monkeypatch)
+    # A short pin keeps the startup drain off the row, so only the replay
+    # below runs, and it runs under the writer lock.
+    assert queue.outbox_claim(parent, "pin", ttl=1.0)
+    with TestClient(_app(queue), raise_server_exceptions=False) as client:
+        _wait_for_lease(queue, parent)
+        release = _hold_writer_during(monkeypatch, server, "_pipeline_auto_enqueue_review",
+                                      queue._db_path)
+        replay = client.post("/admin/replay-suppressed")
+        assert release() == 1
+    assert replay.json()["replayed"] == [], replay.text
+    assert _others(queue, parent) == []
+    assert queue.outbox_get(parent)["state"] in ("pending", "replaying")  # owed
+
+    _assert_recovers_one(queue, parent, "review")
+
+
+def test_resend_correction_under_real_writer_lock_keeps_review_owed(env, monkeypatch):
+    """Finding 2: a corrected completion replaces the failure outbox payload."""
+    from agent_crew import server
+    from tests.dispatch_provenance import record_dispatch_provenance
+
+    queue = env
+    parent = "impl-1381-resend"
+    queue.enqueue(TaskRequest(task_id=parent, task_type="implement", description="change",
+                              branch="feature", project="agent_crew",
+                              context={"repo": "owner/repo", "risk_tier": 1,
+                                       "worktree_base_sha": "a" * 40}))
+    record_dispatch_provenance(queue, parent)
+    monkeypatch.setattr(server, "dispatch_base_absent_hold", lambda *a, **k: None)
+    monkeypatch.setattr(server, "verify_task_artifact", lambda *a, **k: (
+        False, MISSING_IMPLEMENT_REF_DETAIL))
+    with TestClient(_app(queue)) as client:
+        held = client.post(f"/tasks/{parent}/result", json={
+            "task_id": parent, "status": "completed", "summary": "implemented the change"})
+        assert held.json().get("held") == "no_artifact", held.text
+    assert queue.outbox_get(parent)["state"] == "applied"  # the failure, applied
+
+    monkeypatch.setattr(server, "verify_task_artifact", lambda *a, **k: (True, "verified"))
+    _short_busy(monkeypatch)
+    release = _hold_writer_during(monkeypatch, server, "_pipeline_auto_enqueue_review",
+                                  queue._db_path)
+    with TestClient(_app(queue), raise_server_exceptions=False) as client:
+        client.post(f"/tasks/{parent}/result", json=_impl_result(parent))
+        assert release() == 1
+    assert queue.get_task(parent).status == "completed"
+    assert _others(queue, parent) == []
+    row = queue.outbox_get(parent)
+    assert row["state"] in ("pending", "replaying")
+    assert '"completed"' in row["result_json"]  # the correction, not the failure
+
+    _assert_recovers_one(queue, parent, "review")
+
+
+def test_mcp_review_under_real_writer_lock_keeps_fix_owed(env, monkeypatch):
+    """Finding 3: MCP takes the same recoverable lease as HTTP."""
+    import asyncio
+
+    from agent_crew import mcp_server
+    from tests.dispatch_provenance import record_dispatch_provenance
+
+    queue = env
+    parent = "review-1381-mcp"
+    queue.enqueue(TaskRequest(task_id=parent, task_type="review", description="review",
+                              branch="agent/816-cascade-lock", project="agent_crew",
+                              context={"pr_number": 999816, "repo": "owner/repo",
+                                       "risk_tier": 1}))
+    queue.dequeue(role="reviewer")
+    record_dispatch_provenance(queue, parent)
+    _short_busy(monkeypatch)
+    mcp = mcp_server.build_mcp_server(queue._db_path)
+    fn = mcp._tool_manager._tools["submit_result"].fn
+    release = _hold_writer_during(monkeypatch, mcp_server, "auto_enqueue_fix", queue._db_path)
+    kwargs = dict(task_id=parent, status="completed", verdict="request_changes",
+                  summary="request_changes: the successor lease is lost under a lock",
+                  findings=["high src/agent_crew/mcp_server.py:409 - lease the fix"],
+                  pr_number=999816)
+    out = asyncio.run(fn(**kwargs)) if asyncio.iscoroutinefunction(fn) else fn(**kwargs)
+    assert release() == 1
+    assert out.get("acknowledged") is True, out
+    assert _others(queue, parent) == []
+    assert queue.outbox_get(parent)["state"] in ("pending", "replaying")  # never applied
+
+    _assert_recovers_one(queue, parent, "implement")

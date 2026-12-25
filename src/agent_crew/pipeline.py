@@ -1621,6 +1621,23 @@ CASCADE_LOCK_OWED: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "cascade_lock_owed", default=False)
 
 
+def finish_cascade_lease(queue: TaskQueue, task_id: str, owner: str) -> bool:
+    """#1381: end a cascade lease held by ``owner``; True only if it applied.
+
+    A lock-owed successor leaves the row pending for replay. When even that
+    write is locked the lease expires to replay, so nothing is lost. Live
+    HTTP, replay and MCP cascades all finish here.
+    """
+    try:
+        if CASCADE_LOCK_OWED.get():
+            retry_on_sqlite_lock(queue.outbox_finish_claim, task_id, owner, state="pending")
+            return False
+        return bool(retry_on_sqlite_lock(queue.outbox_mark_applied, task_id, owner))
+    except Exception:
+        logger.exception("cascade lease for %s will expire to replay", task_id)
+        return False
+
+
 def record_cascade_enqueue_failure(queue: TaskQueue, task_id: str, step: str,
                                    exc: Exception, coordinator_notify_fn=None) -> None:
     """Keep a failed successor visible on its predecessor and in the notice sink."""

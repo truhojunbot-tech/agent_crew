@@ -7512,6 +7512,16 @@ class TaskQueue:
                 # duplicate PASS must never replace an existing merge lease.
                 conn.execute("DELETE FROM cascade_outbox WHERE parent_task_id=? "
                              "AND json_extract(result_json, '$.status')!='completed'", (task_id,))
+            elif (successor_owner and result.status == "completed"
+                  and prior_status != "completed"):
+                # #1381: a corrected completion (e.g. a no_artifact resend)
+                # supersedes the failure payload so its successor lease is
+                # taken below. A duplicate completion keeps the first row, and
+                # a live lease on the failure is left to its owner.
+                conn.execute("DELETE FROM cascade_outbox WHERE parent_task_id=? "
+                             "AND json_extract(result_json, '$.status')!='completed' "
+                             "AND NOT (state='replaying' AND lease_expires_at >= ?)",
+                             (task_id, now))
             # A not_run cascade (#1313, #1358) and a PASS (#1277) each
             # need their own recoverable lease from the first commit.
             owner = None if _suppressed else (
