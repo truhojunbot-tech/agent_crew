@@ -7281,9 +7281,14 @@ def create_app(
             # The provider adapter reads only JSON event fields from this
             # attempt. Diagnostic prose and echoed task text carry no policy.
             _provider_failed_at = time.time()
+            # #1378: only a failed attempt (timeout, non-zero exit, or no
+            # result posted) carries provider failure. A completed run's log
+            # can still hold error-shaped lines from tool output.
+            _attempt_failed = (bool(_timeout_reason) or proc.returncode != 0
+                               or q().get_task_status(task.task_id) == "in_progress")
             _provider_failure = provider_failure_from_log(
                 log_path, since_offset=_task_log_start_offset, agent=agent,
-                failed_at=_provider_failed_at)
+                failed_at=_provider_failed_at) if _attempt_failed else None
             _failure_kind = failure_kind(_provider_failure)
             if _provider_failure:
                 await _retry_locked_dispatch_write(
