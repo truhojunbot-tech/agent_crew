@@ -1599,6 +1599,29 @@ def task_issue_number(task) -> Optional[int]:
     return None
 
 
+#: #1410: crew DBs run in WAL so a reader's open snapshot never blocks a
+#: writer (rollback-journal SHARED locks stalled POST /tasks for 836 s on
+#: 12-25). journal_mode is persistent in the file header; synchronous and
+#: journal_size_limit are per connection. Checkpointing stays on SQLite's
+#: default wal_autocheckpoint (1000 pages, PASSIVE, run by the committing
+#: connection); journal_size_limit truncates the -wal back after a checkpoint
+#: so one long reader cannot leave a permanently oversized file.
+_WAL_JOURNAL_SIZE_LIMIT = 64 * 1024 * 1024
+
+
+def _enable_wal(conn: sqlite3.Connection, db_path: str) -> str:
+    """Switch ``conn``'s database to WAL once; a no-op when it already is."""
+    mode = str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+    if mode == "wal" or mode == "memory":
+        return mode
+    mode = str(conn.execute("PRAGMA journal_mode=WAL").fetchone()[0]).lower()
+    if mode != "wal":
+        # SQLite answers with the mode it kept (e.g. a filesystem without
+        # shared memory). Keep serving rather than refuse to start.
+        logger.warning("tasks.db %s stayed in journal_mode=%s; WAL unavailable", db_path, mode)
+    return mode
+
+
 def _schema_lock_error(exc: BaseException) -> bool:
     return isinstance(exc, sqlite3.OperationalError) and (
         "locked" in str(exc).lower() or "busy" in str(exc).lower())
@@ -1698,6 +1721,8 @@ class TaskQueue:
             try:
                 # A short busy timeout plus backoff bounds startup lock waits.
                 conn.execute("PRAGMA busy_timeout=3000")
+                # Outside any transaction: journal_mode cannot change inside one.
+                _enable_wal(conn, db_path)
                 self._initialize_schema(conn)
                 conn.commit()
                 break
@@ -2074,6 +2099,10 @@ class TaskQueue:
                                factory=(_TimedConnection if request_sqlite_timing.get() is not None
                                         else sqlite3.Connection))
         conn.row_factory = sqlite3.Row
+        # #1410: WAL needs no fsync per commit for crash safety, only for
+        # power-loss durability of the newest commits.
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute(f"PRAGMA journal_size_limit={_WAL_JOURNAL_SIZE_LIMIT}")
         return conn
 
     # ── #309 K1: project coordinator handoff authority ──────────────────

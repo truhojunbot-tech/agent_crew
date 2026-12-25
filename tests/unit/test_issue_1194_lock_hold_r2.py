@@ -464,7 +464,9 @@ def test_other_writer_commits_while_the_precheck_computes(q, trace, monkeypatch)
     from agent_crew import lineage_human_gate as gate
     exhausted(q)
     conn = sqlite3.connect(q.db_path)
-    assert conn.execute('PRAGMA journal_mode').fetchone()[0] == 'delete'
+    # #1410: the queue opens WAL, where readers never block writers. Force the
+    # rollback journal back so this still pins the worst case it was written for.
+    assert conn.execute('PRAGMA journal_mode=DELETE').fetchone()[0] == 'delete'
     conn.close()
     real = gate.admit_lineage_extra_round
     outcome = []
