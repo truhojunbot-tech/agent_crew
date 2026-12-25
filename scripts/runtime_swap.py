@@ -29,7 +29,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -886,6 +886,23 @@ def read_live_environ(pid: int) -> bytes:
     return complete_environ((Path("/proc") / str(pid) / "environ").read_bytes())
 
 
+def snapshot_db(db_path: Path, target_path: Path) -> None:
+    """Write a consistent, self-contained copy of a live (possibly WAL) DB.
+
+    #1410: the backup API reads committed ``-wal`` frames through the source
+    connection, so nothing is checkpointed or file-copied first. The copy
+    inherits the WAL header; it is switched to DELETE and both handles are
+    closed before returning, so ``target_path`` is a single file with no
+    ``-wal``/``-shm`` sidecar and its hash is final.
+    """
+    with closing(sqlite3.connect(db_path)) as source, \
+            closing(sqlite3.connect(target_path)) as target:
+        source.backup(target)
+        mode = str(target.execute("PRAGMA journal_mode=DELETE").fetchone()[0]).lower()
+        if mode != "delete":
+            raise RuntimeError(f"snapshot {target_path} stayed in journal_mode={mode}")
+
+
 def counts(db_path: Path) -> list[tuple[str, int]]:
     with sqlite3.connect(db_path) as db:
         return db.execute("SELECT status, count(*) FROM tasks GROUP BY status ORDER BY status").fetchall()
@@ -1182,8 +1199,7 @@ def _run_step(args, home: Path, directory: Path) -> int:
                         str(fleet_file), str(cea_file), str(checkout / "src")], check=True)
         # Back up before the irreversible process boundary. SQLite backup is consistent
         # even with WAL enabled; retain the original state and pause files verbatim.
-        with sqlite3.connect(db_path) as source, sqlite3.connect(evidence / "tasks.db.pre") as target:
-            source.backup(target)
+        snapshot_db(db_path, evidence / "tasks.db.pre")
         (evidence / "tasks.db.pre.sha256").write_text(
             hashlib.sha256((evidence / "tasks.db.pre").read_bytes()).hexdigest() + "\n")
         shutil.copy2(state_path, evidence / "state.json.pre")
