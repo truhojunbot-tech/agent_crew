@@ -9746,6 +9746,23 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
+    @app.post("/work-intents/{op_id}/unbind")
+    def unbind_work_intent(op_id: str, body: dict,
+                           x_agent_crew_project: Optional[str] = Header(default=None)):
+        """#1415: remove stale roots from an intent, optionally rebinding them."""
+        _require_project_identity(x_agent_crew_project)
+        try:
+            return q().unbind_work_intent(op_id, body.get("task_ids"),
+                                          reason=body.get("reason"),
+                                          authority=body.get("authority"),
+                                          rebind_to=body.get("rebind_to"))
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except TypeError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
     @app.post("/work-intents/{op_id}/block")
     def block_work_intent(op_id: str, body: dict,
                           x_agent_crew_project: Optional[str] = Header(default=None)):
