@@ -107,6 +107,25 @@ def test_role_bound_provider_claims_only_its_role_type(tmp_db):
     assert queue.dequeue(agent="claude_cloud", role_to_agent=roles) is None
 
 
+def test_independent_review_claim_never_falls_through_to_unbound_rows(tmp_db):
+    # Review of PR #1413: the independent claim used to join stage 2, which
+    # has no independence filter, and took a better-priority unbound review.
+    queue = TaskQueue(tmp_db)
+    _enqueue(queue, "unbound-p1", task_type="review", priority=1)
+    _enqueue(queue, "bound-p2", task_type="review", priority=2,
+             agent_override="claude_cloud",
+             independent_review_binding={"provider": "claude_cloud"})
+
+    claimed = queue.dequeue(agent="claude_cloud", role="reviewer",
+                            independent_review_only=True)
+
+    assert claimed.task_id == "bound-p2"
+    assert queue.get_task("unbound-p1").status == "pending"
+    assert queue.dequeue(agent="claude_cloud", role="reviewer",
+                         independent_review_only=True) is None
+    assert queue.get_task("unbound-p1").status == "pending"
+
+
 # ── (b) fix successor inherits the implementer binding ──────────────────────
 
 def _review_round(queue, impl_context):
@@ -171,7 +190,7 @@ def test_lineage_implementer_agent_still_wins(tmp_db, monkeypatch):
     assert fix.context.get("agent_override") == "codex"
 
 
-def _direct_review_round(queue, impl_context, attributed=None):
+def _direct_review_round(queue, impl_context, attributed=None, pane_map=None):
     # A review row created outside auto_enqueue_review (e.g. a PR-only review)
     # carries no implementer_agent -- the observed pr740 fix row's lineage.
     queue.enqueue(TaskRequest("impl-1411", "implement", "do work",
@@ -189,7 +208,7 @@ def _direct_review_round(queue, impl_context, attributed=None):
                                                   verdict="request_changes",
                                                   findings=["fix this"], pr_number=1411))
     fix = auto_enqueue_fix(queue, "review-1411", pr_state_fn=lambda _: "open",
-                           repo="owner/repo")
+                           repo="owner/repo", pane_map=pane_map)
     assert fix
     return queue.get_task(fix)
 
@@ -216,5 +235,30 @@ def test_fix_of_unattributed_review_never_takes_reviewer_binding(tmp_db, monkeyp
     monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
     queue = TaskQueue(tmp_db)
     fix = _direct_review_round(queue, {"repo": "owner/repo", "base_branch": "main"})
+
+    assert fix.context.get("agent_override") is None
+
+
+# Review of PR #1413: the pane_map role holder is not a lineage fact. With the
+# reviewer occupying the implementer's pane it used to pin the fix row to the
+# reviewer, ahead of the nearest implement row.
+_PANE_MAP = {"implementer": "%1", "codex": "%1", "reviewer": "%2", "claude": "%2"}
+
+
+def test_pane_map_default_never_preempts_implement_row_override(tmp_db, monkeypatch):
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    queue = TaskQueue(tmp_db)
+    fix = _direct_review_round(queue, {"repo": "owner/repo", "base_branch": "main",
+                                       "agent_override": "claude"}, pane_map=_PANE_MAP)
+
+    assert fix.context.get("agent_override") == "claude"
+    assert fix.context.get("implementer_agent") == "claude"
+
+
+def test_pane_map_default_never_pins_fix_without_implementer(tmp_db, monkeypatch):
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    queue = TaskQueue(tmp_db)
+    fix = _direct_review_round(queue, {"repo": "owner/repo", "base_branch": "main"},
+                               pane_map=_PANE_MAP)
 
     assert fix.context.get("agent_override") is None

@@ -2588,18 +2588,21 @@ def auto_enqueue_fix(
                     "issue_url", "repo"):
             if review_ctx.get(key) is not None:
                 fix_context[key] = review_ctx[key]
+        # #1411 review: the lineage's own implementer (explicit, else the
+        # nearest implement row) is resolved before the pane_map default, and
+        # only it may pin the fix row -- a pane_map role holder is not a
+        # lineage fact and can name the reviewer.
+        inherited = _fix_implementer_binding(queue, review_task, tasks_by_id,
+                                             review_ctx.get("implementer_agent"))
         implementer_agent = (
-            review_ctx.get("implementer_agent")
+            inherited
             or (default_agent_for_role("implementer", pane_map) if pane_map else None)
         )
         if implementer_agent:
             fix_context["implementer_agent"] = implementer_agent
         _carry_lineage_intent(fix_context, review_task, "implementer")
-        if not fix_context.get("agent_override"):
-            inherited = _fix_implementer_binding(queue, review_task, tasks_by_id,
-                                                 fix_context.get("implementer_agent"))
-            if inherited:
-                fix_context["agent_override"] = inherited
+        if not fix_context.get("agent_override") and inherited:
+            fix_context["agent_override"] = inherited
 
         # EGD Step 2 (#51): carry the contract's recommended round budget next
         # to the cap actually in force, so the gap between them is measurable

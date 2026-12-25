@@ -7012,7 +7012,10 @@ class TaskQueue:
             # priority-1 fix no longer waits behind priority-2 override rows.
             override_row = row
             row = None
-            if role and (override_row is None or role in _ROLE_TO_TYPE):
+            # An independent-review claim is the bound query above or nothing:
+            # stage 2 has no independence filter, so it must not compete.
+            if (role and not (agent and independent_review_only)
+                    and (override_row is None or role in _ROLE_TO_TYPE)):
                 # Stage 2 — default role, skipping tasks claimed by others.
                 task_type_filter = _ROLE_TO_TYPE.get(role)
                 if task_type_filter is None:
