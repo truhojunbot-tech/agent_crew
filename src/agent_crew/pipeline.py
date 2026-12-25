@@ -1628,6 +1628,14 @@ def record_cascade_enqueue_failure(queue: TaskQueue, task_id: str, step: str,
         locked = isinstance(context, dict) and bool(context.get("cascade_enqueue_failure"))
     except Exception:
         logger.exception("cascade lock marker lookup failed for %s", task_id)
+    if exception_failure_kind(exc) == FailureKind.TRANSIENT:
+        # #1381: a lock leaves the successor owed. Reopen the parent's outbox
+        # so the dispatch loop's replay re-drives the cascade (same stable
+        # successor id; cancelled or superseded parents expire there).
+        try:
+            retry_on_sqlite_lock(queue.outbox_reopen, task_id)
+        except Exception:
+            logger.exception("cascade outbox reopen failed for %s", task_id)
     try:
         retry_on_sqlite_lock(
             queue.annotate_error_info, task_id, {

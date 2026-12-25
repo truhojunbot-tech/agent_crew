@@ -10755,6 +10755,14 @@ def create_app(
                         if op and op["state"] == "done":
                             _lineage_end_notice(parent)
                     continue
+                locked = ctx.get("cascade_enqueue_failure")
+                owed_id = locked.get("successor_task_id") if isinstance(locked, dict) else None
+                if isinstance(owed_id, str) and owed_id and mq.get_task(owed_id, compact=True):
+                    # #1381: the lock-owed successor now exists (e.g. enqueued
+                    # by hand). Nothing is owed; never re-drive the cascade.
+                    if mq.outbox_mark_applied(parent, owner):
+                        done.append(parent)
+                    continue
                 created = float(claim["created_at"])
                 # Once refused, the only outstanding action is a notification.
                 # Never re-evaluate admission or depend on a still-open PR for it.
