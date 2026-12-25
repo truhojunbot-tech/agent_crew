@@ -11,6 +11,7 @@ export CREW_AUTHZ_SOURCE_ROOT="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel)
 python3 - "$@" <<'PY'
 import argparse
 from datetime import datetime, timezone
+import grp
 import hashlib
 import json
 import os
@@ -1066,7 +1067,8 @@ plan = [
     "create dedicated crew-authz-clients group; add truhojun and crew-authz if absent",
     f"install acl if missing; save ACLs, grant crew-authz x on {crew_dir}, rwx on {alfred_dir}, rw on {db}",
     f"share {alfred_dir} and {db} through crew-authz-clients (setgid dir, group rw) so SQLite's "
-    "-wal/-shm sidecars, which copy only the DB's mode bits and never its ACL, stay writable by both UIDs (#1410)",
+    "-wal/-shm sidecars, which copy only the DB's mode bits and never its ACL, stay writable by both UIDs (#1410); "
+    "on an already-installed host, --apply applies only this step and is a no-op once it is in place",
     f"backup existing broker tree, launcher directory and sudoers in {manifest_dir}",
     f"copy caller tokens to {tree / 'caller-tokens.json'} crew-authz:crew-authz 0400",
     f"copy Ed25519 public key {snapshot_source} to {tree / 'snapshot.pub'} root:crew-authz 0644; remove staged HMAC key",
@@ -1109,10 +1111,54 @@ report_preconditions()
 if not args.apply:
     say("dry-run: no changes made")
     sys.exit(0)
+def share_db():
+    """#1410: share the queue dir and tasks.db(-wal/-shm) through crew-authz-clients.
+
+    In WAL mode SQLite creates tasks.db-wal/-shm with the DB's mode bits, owned
+    by whichever UID opens first; the crew-authz ACL is not carried over. A
+    setgid crew-authz-clients directory plus group rw on the DB gives both UIDs
+    write access to every sidecar. Idempotent: returns what it changed, so a
+    second run changes nothing. The getfacl backup taken by the first apply
+    records owner, group and flags, so --undo restores these.
+    """
+    group = "crew-authz-clients"
+    if fake:
+        group = os.environ.get("AGENT_CREW_OWNER_SETUP_SHARE_GROUP", "")
+        if not group:
+            say("fake-root: skipped crew-authz-clients DB sharing")
+            return []
+    gid = grp.getgrnam(group).gr_gid
+    sidecars = [db.with_name(db.name + suffix) for suffix in ("-wal", "-shm")]
+    targets = [(alfred_dir, stat.S_ISGID | 0o060), (db, 0o060)]
+    targets += [(sidecar, 0o060) for sidecar in sidecars
+                if sidecar.is_symlink() or sidecar.exists()]
+    # Refuse before changing anything: chown/chmod would follow a link.
+    for item, _ in targets:
+        if item.is_symlink() or not (item.is_dir() if item == alfred_dir else item.is_file()):
+            raise SystemExit(f"refusing symlink or non-regular path: {item}")
+    changed = []
+    for item, bits in targets:
+        if item.stat().st_gid != gid:
+            os.chown(item, -1, gid)
+            changed.append(f"chgrp {group} {item}")
+        # After the chgrp: chown may clear the setgid bit.
+        mode = stat.S_IMODE(item.stat().st_mode)
+        if mode & bits != bits:
+            os.chmod(item, mode | bits)
+            changed.append(f"chmod {oct(mode | bits)} {item}")
+    for line in changed:
+        say(f"shared: {line}")
+    return changed
+
 if manifest_file.exists():
     old = json.loads(manifest_file.read_text())
     if old.get("completed") and launcher.is_file() and sudoers.is_file():
-        say("already applied: no changes made")
+        # Hosts installed before #1410 lack the DB sharing; this is their
+        # rollout path, and a no-op once it is in place.
+        if share_db():
+            say("already applied; added crew-authz-clients DB sharing (#1410)")
+        else:
+            say("already applied: no changes made")
         sys.exit(0)
     raise SystemExit(f"incomplete apply; undo first: {manifest_file}")
 if not token_source or not token_source.is_file():
@@ -1198,16 +1244,7 @@ try:
         run("setfacl", "-m", "u:crew-authz:--x", str(crew_dir))
         run("setfacl", "-m", "u:crew-authz:rwx", str(alfred_dir))
         run("setfacl", "-m", "u:crew-authz:rw-", str(db))
-        # #1410: in WAL mode SQLite creates tasks.db-wal/-shm with the DB's
-        # mode bits, owned by whichever UID opens first; the ACL above is not
-        # carried over. A setgid crew-authz-clients directory plus group rw on
-        # the DB gives both UIDs write access to every sidecar. The getfacl
-        # backup records owner, group and flags, so the undo restores these.
-        sidecars = [p for p in (db.with_name(db.name + "-wal"), db.with_name(db.name + "-shm"))
-                    if p.is_file() and not p.is_symlink()]
-        run("chgrp", "crew-authz-clients", str(alfred_dir), str(db), *map(str, sidecars))
-        run("chmod", "g+rws", str(alfred_dir))
-        run("chmod", "g+rw", str(db), *map(str, sidecars))
+    share_db()
     tree.mkdir(parents=True, exist_ok=True)
     launcher.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(launcher.parent, stat.S_IMODE(launcher.parent.stat().st_mode) & ~0o022)

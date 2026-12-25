@@ -230,6 +230,92 @@ def test_startup_retries_when_initial_wal_switch_hits_a_lock(tmp_db, monkeypatch
         assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
 
 
+def _track_connections(monkeypatch):
+    opened, real = [], sqlite3.connect
+
+    def connect(*args, **kwargs):
+        conn = real(*args, **kwargs)
+        opened.append(conn)
+        return conn
+
+    monkeypatch.setattr(queue_mod.sqlite3, "connect", connect)
+    return opened
+
+
+def _closed(conn):
+    try:
+        conn.execute("SELECT 1")
+    except sqlite3.ProgrammingError:
+        return True
+    return False
+
+
+def test_startup_retries_while_another_connection_holds_begin_exclusive(tmp_db, monkeypatch):
+    """Review of b2805e39: a journal_mode PRAGMA in _connect() ran before the
+    busy_timeout=3000 + backoff loop, so a held EXCLUSIVE lock failed startup
+    once after 10 s and leaked the connection."""
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    with closing(sqlite3.connect(tmp_db)) as seed:
+        seed.execute("CREATE TABLE seed (a)")
+        seed.commit()
+    holder = sqlite3.connect(tmp_db, isolation_level=None)
+    holder.execute("BEGIN EXCLUSIVE")  # rollback journal: blocks even readers
+    sleeps = []
+
+    def sleep(delay):
+        sleeps.append(delay)
+        if holder.in_transaction:
+            holder.execute("ROLLBACK")  # the other process lets go during backoff
+
+    monkeypatch.setattr(queue_mod.time, "sleep", sleep)
+    opened = _track_connections(monkeypatch)
+    try:
+        started = time.monotonic()
+        queue = TaskQueue(tmp_db)
+        elapsed = time.monotonic() - started
+    finally:
+        holder.close()
+    assert sleeps[:1] == [0.5]  # the first attempt entered the retry loop
+    assert elapsed < 9  # bounded by busy_timeout=3000, not the 10 s connect timeout
+    assert queue._wal_enabled
+    assert opened and all(_closed(conn) for conn in opened)
+    with closing(sqlite3.connect(tmp_db)) as db:
+        assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    queue.enqueue(_task("after-lock"))
+    assert queue.get_task_status("after-lock") == "pending"
+
+
+def test_connect_takes_no_lock_for_the_wal_decision(tmp_db, monkeypatch):
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    queue = TaskQueue(tmp_db)
+    statements = []
+    real = queue_mod.sqlite3.connect
+
+    def connect(*args, **kwargs):
+        conn = real(*args, **kwargs)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(queue_mod.sqlite3, "connect", connect)
+    with closing(queue._connect()) as conn:
+        assert conn.execute("PRAGMA synchronous").fetchone()[0] == 1
+    assert not any("journal_mode" in sql.lower() for sql in statements), statements
+
+
+def test_post_open_pragma_failure_closes_the_connection(tmp_db, monkeypatch):
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    queue = TaskQueue(tmp_db)
+
+    def broken(conn):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(queue_mod, "_apply_wal_connection_pragmas", broken)
+    opened = _track_connections(monkeypatch)
+    with pytest.raises(sqlite3.OperationalError, match="disk I/O"):
+        queue._connect()
+    assert len(opened) == 1 and _closed(opened[0])
+
+
 @pytest.mark.skipif(shutil.which("setfacl") is None, reason="needs setfacl")
 def test_acl_shared_db_stays_out_of_wal_until_shared_through_setgid_group(tmp_path, monkeypatch):
     """alfred/tasks.db is shared with crew-authz via ACL; -wal/-shm would not carry it."""
