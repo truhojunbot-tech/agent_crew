@@ -52,16 +52,24 @@ extra round (x1) and one corrective round. Both still require their own
 durable refusal and valid grant. A second x1 returns `extra_rounds_exhausted`
 and a second corrective returns `corrective_rounds_exhausted`.
 
-A root ID alone gives no fresh allowance. Same-PR history, ordinary automatic
-fix usage and the #1391 terminal ladder continue to carry across replacements.
-The gate checks the reported PR even when the root first supplied it at result
-time.
+A root ID alone gives no fresh allowance. A replacement linked to another
+task through any ancestry field keeps inherited usage. The gate checks PRs
+on every row in the replacement lineage, including the refused review or
+test, against both stored PR fields on other lineages. A reused PR or
+conflicting local PR fields prevent a fresh allowance. Changing the requested
+PR cannot restore a spent x1.
+
+Ordinary automatic fix usage and the #1391 terminal ladder continue to carry
+across replacements. Once a root spends its own terminal round, the gate
+refuses further grants on that root with `terminal_rounds_exhausted`.
 
 Each repository issue allows two replacement roots. Admission counts distinct
 roots across the stored replacement links in both directions, including forks
 and chains that change issue numbers. Separate PR chains on the same issue
-share this limit. The original root and follow-up tasks consume no replacement
-slots. A third replacement returns HTTP 409 `LINEAGE_HUMAN_GATE` with reason
+share this limit. Each new PR supersession stamp consumes a slot even when
+the request names another parent. The original root and successors reusing a
+prior stamp consume no slots. A third replacement returns HTTP 409
+`LINEAGE_HUMAN_GATE` with reason
 `replacement_roots_exhausted:design_round_required`.
 
 ### Design approval

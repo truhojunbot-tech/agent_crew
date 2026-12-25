@@ -1236,7 +1236,8 @@ def _replacement_root_count(by_id, declared, context):
 
     Walk the same stamped root_task_ids as the landing check in both directions.
     This includes forks off an older PR and links across issue renumbering.
-    Only roots count, even if a successor copied a supersession marker.
+    Count each new PR supersession stamp. A successor reusing an existing
+    declaration receives no new stamp.
     """
     edges = {}
     replacements = set()
@@ -1252,11 +1253,15 @@ def _replacement_root_count(by_id, declared, context):
 
     for node, (row, ctx) in by_id.items():
         history = ctx.get("cap_inherited_from")
-        if (not isinstance(history, dict) or row["task_type"] != "implement"
-                or _parsed_root(by_id, node) != node):
+        if not isinstance(history, dict) or row["task_type"] != "implement":
             continue
         if history.get("pr_numbers"):
             replacements.add(node)
+        # A later declaration resolves the PR to its stored lineage root.
+        # Keep a stamped node reachable even when it has another parent.
+        resolved = _parsed_root(by_id, node)
+        if resolved is not None and resolved != node:
+            connect(node, resolved)
         priors = history.get("root_task_ids")
         if isinstance(priors, list):
             for prior in priors:
@@ -1299,13 +1304,12 @@ def admit_superseding_root(conn, *, project, description, task_context, task_id,
     # _intent_lineage already follows an RCA's own link. A root naming a
     # stored PR there cannot evade the stamp by omitting the text marker.
     # An escalation with no stored target retains its #1216 model check.
-    is_root = not (_lineage_links(context)[0] - {task_id})
-    if is_root and not prs and not roots and isinstance(rca, dict):
+    if not prs and not roots and isinstance(rca, dict):
         target = rca.get("superseded_pr")
         if type(target) is int and target > 0:
             if parsed is None:
                 parsed = _project_rows(conn, project)
-            if any((row["pr_number"] or ctx.get("pr_number")) == target for row, ctx, *_ in parsed):
+            if any(target in (row["pr_number"], ctx.get("pr_number")) for row, ctx, *_ in parsed):
                 prs.add(target)
     if not prs and not roots:
         reason = model_escalation_refusal(context, task_failure_rca(context))
@@ -1356,7 +1360,7 @@ def admit_superseding_root(conn, *, project, description, task_context, task_id,
     reason = model_escalation_refusal(context, rca)
     if reason:
         return deny(reason)
-    if is_root and prs and _replacement_root_count(by_id, declared, context) >= 2:
+    if prs and _replacement_root_count(by_id, declared, context) >= 2:
         return deny("replacement_roots_exhausted:design_round_required")
     return {"cap_inherited_from": history}
 
@@ -2864,23 +2868,38 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
     return context
 
 
-def _fresh_replacement_cap(row, ctx, inherited, pr, parsed, own_ids):
-    """#1420 applies only to a stamped, RCA-backed replacement on a new PR."""
+def _has_replacement_rca(row, ctx, inherited):
+    """Bind the replacement to its admission stamp, independent of the grant's PR."""
     rca = ctx.get("failure_rca")
     if row["task_type"] != "implement" or not inherited or failure_rca_refusal(rca):
         return False
     replaced = rca.get("superseded_pr")
     prior_prs = inherited.get("pr_numbers")
-    root_pr, conflict = _checked_row_pr(row, ctx)
-    if (type(replaced) is not int or replaced <= 0 or conflict
-            or not isinstance(prior_prs, list) or replaced not in prior_prs):
+    return (type(replaced) is int and replaced > 0
+            and isinstance(prior_prs, list) and replaced in prior_prs)
+
+
+def _fresh_replacement_cap(root, by_id, inherited, pr, parsed):
+    """Only an independent root on new PRs may disregard inherited usage."""
+    # Grant attribution follows prev_task_id. Validate all other links too.
+    if _parsed_root(by_id, root) != root:
         return False
-    # A root may first report its PR at result time. Returning to any
-    # earlier PR (even beyond the direct predecessor) keeps #1081cr history.
-    targets = tuple(p for p in (root_pr, pr) if p is not None)
-    return bool(targets) and not any(p in prior_prs for p in targets) and not any(
-        other["task_id"] not in own_ids and other_ctx.get("repo") == ctx.get("repo")
-        and (other["pr_number"] or other_ctx.get("pr_number")) in targets
+    # The refused review or test may be the first row to record the PR.
+    targets = {pr} - {None}
+    for row, ctx in by_id.values():
+        stored, conflict = _checked_row_pr(row, ctx)
+        if conflict:
+            return False
+        if stored is not None:
+            targets.add(stored)
+    if not targets or any(p in inherited["pr_numbers"] for p in targets):
+        return False
+    repo = by_id[root][1].get("repo")
+    # Either PR claim on an external row can establish prior use (#1081cr).
+    return not any(
+        other["task_id"] not in by_id and other_ctx.get("repo") == repo
+        and any(type(p) is int and p in targets
+                for p in (other["pr_number"], other_ctx.get("pr_number")))
         for other, other_ctx, *_ in parsed)
 
 
@@ -3308,10 +3327,9 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                 if _finding_id(fields.get("finding")) != finding:
                     return deny("released_admission_finding_mismatch")
                 replacement = ev_id
-            elif (terminal_round and ev_task_id == root
-                  and fields.get("grant_kind") == "terminal_cause_round"):
-                # Count effective admissions before the duplicate review/finding
-                # checks so even a replay gets the terminal refusal.
+            elif ev_task_id == root and fields.get("grant_kind") == "terminal_cause_round":
+                # An effective local terminal admission closes every grant
+                # kind, including a replacement's unused corrective slot.
                 return deny("terminal_rounds_exhausted")
             elif (named_replacement_target is not None
                   and survivor == named_replacement_target):
@@ -3363,7 +3381,8 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     if "cap_inherited_from" in root_ctx and not _valid_cap_history(inherited):
         return deny("UNKNOWN_LINEAGE:cap_history")
     inherited = inherited or {}
-    fresh = _fresh_replacement_cap(root_row, root_ctx, inherited, pr, parsed, own_ids)
+    replacement_root = _has_replacement_rca(root_row, root_ctx, inherited)
+    fresh = replacement_root and _fresh_replacement_cap(root, by_id, inherited, pr, parsed)
     usage = {} if fresh and not terminal_round else inherited
     inherited_extra = usage.get("extra_rounds", 0)
     # #1240: inherited extra_rounds already includes corrective and design
@@ -3435,7 +3454,9 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
             comment_records=comment_records, conn=conn)
         if corrective_refusal:
             return deny(corrective_refusal)
-    elif total >= (1 if fresh else 2):
+    # A changed or conflicting PR can disqualify a fresh allowance, but
+    # cannot turn a replacement's spent x1 into a second technical slot.
+    elif total >= 2 or (replacement_root and admissions):
         return deny("extra_rounds_exhausted")
     # The next refusal must descend from the last admitted round; an unrelated
     # old refusal sharing the issue cannot authorize concurrent work.

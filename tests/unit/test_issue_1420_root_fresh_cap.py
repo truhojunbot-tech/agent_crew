@@ -113,13 +113,19 @@ def test_invalid_or_root_only_rca_does_not_refresh_spent_history(q):
     denied(q, plain('x1', 'rc', 'c555'), 'extra_rounds_exhausted')
 
 
-@pytest.mark.parametrize('issues', [(1081, 1081, 1081), (2001, 2002, 2003)])
-def test_third_replacement_returns_typed_conflict_even_across_issues(q, tmp_db, issues):
+@pytest.mark.parametrize('issues, first_parent', [
+    ((1081, 1081, 1081), {}),
+    ((2001, 2002, 2003), {}),
+    ((2001, 2002, 2003), {'parent_task_id': 'unspent'}),
+])
+def test_third_replacement_returns_typed_conflict_even_across_issues(q, tmp_db, issues, first_parent):
+    if first_parent:
+        q.enqueue(root('unspent', issue=2000))
     exhausted(q)
-    for name, previous, evidence, issue in (
-        ('r1', OLD_PR, 'review', issues[0]), ('r2', NEW_PR, 'rc1', issues[1]),
+    for name, previous, evidence, issue, links in (
+        ('r1', OLD_PR, 'review', issues[0], first_parent), ('r2', NEW_PR, 'rc1', issues[1], {}),
     ):
-        q.enqueue(replacement(name, previous, evidence, issue=issue))
+        q.enqueue(replacement(name, previous, evidence, issue=issue, **links))
         finish(q, name, previous + 1)
         rc = 'rc' + name[-1]
         q.enqueue(task(rc, 'review', prev_task_id=name, pr_number=previous + 1, issue=issue))
@@ -168,3 +174,99 @@ def test_return_to_original_pr_after_two_replacements_keeps_spend(q):
     review_of(q, 'r2', 'rc2', OLD_PR)
     refuse(q, 'rc2')
     denied(q, plain('x1', 'rc2', 'c555', OLD_PR), 'extra_rounds_exhausted')
+
+
+@pytest.mark.parametrize('rca_only', [False, True])
+def test_foreign_parent_cannot_bypass_replacement_limit(q, rca_only):
+    q.enqueue(root('unspent'))
+    exhausted(q)
+    q.enqueue(replacement('r1', OLD_PR, 'review'))
+    q.enqueue(replacement('r2', OLD_PR, 'review'))
+    third = replacement('r3', OLD_PR, 'review', parent_task_id='unspent')
+    if rca_only:
+        del third.context['supersedes']
+    denied(q, third, EXHAUSTED)
+
+
+def test_stamped_replacement_with_foreign_parent_counts_but_gets_no_fresh_x1(q):
+    q.enqueue(root('unspent'))
+    two_rounds_spent(q)
+    q.enqueue(replacement('linked', OLD_PR, 'review3', parent_task_id='unspent'))
+    review_of(q, 'linked', 'rc', NEW_PR)
+    refuse(q, 'rc')
+    denied(q, plain('x1', 'rc', 'c555'), 'extra_rounds_exhausted')
+    q.enqueue(replacement('r2', OLD_PR, 'review3'))
+    denied(q, replacement('r3', OLD_PR, 'review3'), EXHAUSTED)
+
+
+def test_refused_review_on_replaced_pr_cannot_move_its_grant_to_a_new_pr(q):
+    two_rounds_spent(q)
+    q.enqueue(replacement('late', OLD_PR, 'review3'))
+    finish(q, 'late', None)
+    q.enqueue(task('rc', 'review', prev_task_id='late', pr_number=OLD_PR))
+    finish(q, 'rc', OLD_PR, 'request_changes')
+    refuse(q, 'rc')
+    denied(q, plain('x1', 'rc', 'c555', NEW_PR), 'extra_rounds_exhausted')
+
+
+def test_local_terminal_round_closes_replacement_to_further_grants(q, monkeypatch):
+    from tests.unit.test_issue_1391_terminal_cause_round import RANKING, terminal
+
+    monkeypatch.setenv(RANKING, '{"codex": ["strong"]}')
+    exhausted(q)
+    q.enqueue(corrective('corr', 'review', 'c111', rca={'evidence_ref': 'review'},
+                         model_escalation=ESCALATION))
+    review(q, 'corr', 'review2')
+    refuse(q, 'review2')
+    q.enqueue(replacement('r1', OLD_PR, 'review2'))
+    review_of(q, 'r1', 'rc1', NEW_PR)
+    refuse(q, 'rc1')
+    for node in ('root', 'corr', 'r1'):
+        q.record_attribution(node, agent='claude', task_type='implement', model='old')
+    assert q.enqueue(terminal('term1', 'rc1', pr=NEW_PR)) == 'term1'
+    review_of(q, 'term1', 'rc2', NEW_PR)
+    refuse(q, 'rc2')
+    denied(q, corrective('after-term', 'rc2', 'c666', pr_number=NEW_PR,
+                         rca={'evidence_ref': 'rc2'}, model_escalation=ESCALATION),
+           'terminal_rounds_exhausted')
+    denied(q, plain('x1', 'rc2', 'c666'), 'terminal_rounds_exhausted')
+
+
+@pytest.mark.parametrize('conflict', ['own', 'external'])
+def test_conflicting_pr_sources_cannot_refresh_spent_history(q, conflict):
+    q.enqueue(root('outside'))
+    finish(q, 'outside', NEW_PR + 1)
+    two_rounds_spent(q)
+    q.enqueue(replacement('r1', OLD_PR, 'review3'))
+    review_of(q, 'r1', 'rc', NEW_PR)
+    refuse(q, 'rc')
+    if conflict == 'own':
+        q.patch_context('rc', {'pr_number': NEW_PR + 2})
+    else:
+        q.patch_context('outside', {'pr_number': NEW_PR})
+    denied(q, plain('x1', 'rc', 'c555'), 'extra_rounds_exhausted')
+
+
+def test_new_pr_conflict_cannot_expand_a_spent_replacement_allowance(q):
+    q.enqueue(root('outside'))
+    finish(q, 'outside', NEW_PR + 1)
+    exhausted(q)
+    q.enqueue(replacement('r1', OLD_PR, 'review'))
+    review_of(q, 'r1', 'rc1', NEW_PR)
+    refuse(q, 'rc1')
+    q.enqueue(plain('x1', 'rc1', 'c111'))
+    review_of(q, 'x1', 'rc2', NEW_PR)
+    refuse(q, 'rc2')
+    denied(q, plain('x2', 'rc2', 'c222', NEW_PR + 1), 'extra_rounds_exhausted')
+
+
+def test_successor_reusing_stamped_declaration_does_not_need_a_third_slot(q):
+    exhausted(q)
+    q.enqueue(replacement('r1', OLD_PR, 'review'))
+    q.enqueue(replacement('r2', OLD_PR, 'review'))
+    review_of(q, 'r2', 'rc', NEW_PR)
+    refuse(q, 'rc')
+    request = plain('x1', 'rc', 'c111')
+    request.context['failure_rca'] = q.get_task('r2').context['failure_rca']
+    assert q.enqueue(request) == 'x1'
+    assert 'cap_inherited_from' not in q.get_task('x1').context
