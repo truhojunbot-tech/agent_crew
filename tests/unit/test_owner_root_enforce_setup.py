@@ -96,6 +96,9 @@ def test_dry_run_changes_nothing_and_does_not_show_secrets(tmp_path):
     assert "setfacl -m u:crew-authz:--x" in result.stdout
     assert "setfacl -m u:crew-authz:rwx" in result.stdout
     assert "setfacl -m u:crew-authz:rw-" in result.stdout
+    # #1410: WAL sidecars copy mode bits, not the ACL; share via setgid group.
+    assert "PLAN $ chgrp crew-authz-clients" in result.stdout
+    assert "chmod g+rws " + str(tmp_path / "home/truhojun/.agent_crew/alfred") in result.stdout
     assert "setfacl -m u:crew-authz:rwx " + str(tmp_path / "home/truhojun/.verify-private") not in result.stdout
     assert "setfacl" not in result.stderr
     assert "private" not in result.stdout
@@ -239,6 +242,92 @@ def test_apply_and_undo_restore_existing_files(tmp_path):
     assert not (tmp_path / "usr/local/libexec/crew-authz").exists()
     assert not (tmp_path / "usr/local/libexec").exists()
     assert not (tmp_path / "var/lib/crew-authz/owner-root-enforce").exists()
+
+
+def _share_group():
+    """A group the test user may chgrp to; a supplementary one proves the chgrp."""
+    import grp
+    others = [gid for gid in os.getgroups() if gid != os.getgid()]
+    return grp.getgrgid(others[0] if others else os.getgid()).gr_name
+
+
+def _assert_shared(root, group):
+    import grp
+    import stat
+    gid = grp.getgrnam(group).gr_gid
+    alfred = root / "home/truhojun/.agent_crew/alfred"
+    for item, bits in ((alfred, stat.S_ISGID | 0o060), (alfred / "tasks.db", 0o060),
+                       (alfred / "tasks.db-wal", 0o060)):
+        st = item.stat()
+        assert st.st_gid == gid, item
+        assert st.st_mode & bits == bits, (item, oct(st.st_mode))
+
+
+def test_fresh_install_shares_db_through_setgid_group(tmp_path):
+    """#1410: WAL sidecars copy mode bits, never the ACL, so apply shares via a group."""
+    _seed(tmp_path)
+    alfred = tmp_path / "home/truhojun/.agent_crew/alfred"
+    (alfred / "tasks.db-wal").write_bytes(b"")
+    alfred.chmod(0o755)
+    (alfred / "tasks.db").chmod(0o644)
+    (alfred / "tasks.db-wal").chmod(0o644)
+    group = _share_group()
+    env = {"AGENT_CREW_OWNER_SETUP_SHARE_GROUP": group}
+    tokens = ("--caller-tokens", "/home/truhojun/.verify-private/tokens.json")
+    result = _run(tmp_path, "--apply", *tokens, extra_env=env)
+    assert result.returncode == 0, result.stderr
+    assert "apply complete" in result.stdout
+    _assert_shared(tmp_path, group)
+    repeat = _run(tmp_path, "--apply", *tokens, extra_env=env)
+    assert repeat.returncode == 0, repeat.stderr
+    assert "already applied: no changes made" in repeat.stdout
+    assert "shared:" not in repeat.stdout
+
+
+def test_installed_host_gets_db_sharing_once_on_rerun(tmp_path):
+    """A host installed before #1410 has a completed manifest but no group sharing."""
+    _seed(tmp_path)
+    alfred = tmp_path / "home/truhojun/.agent_crew/alfred"
+    tokens = ("--caller-tokens", "/home/truhojun/.verify-private/tokens.json")
+    first = _run(tmp_path, "--apply", *tokens)  # no share group: pre-#1410 install
+    assert first.returncode == 0, first.stderr
+    assert "fake-root: skipped crew-authz-clients DB sharing" in first.stdout
+    alfred.chmod(0o755)
+    (alfred / "tasks.db").chmod(0o644)
+    (alfred / "tasks.db-wal").write_bytes(b"")  # a live WAL server left a sidecar
+    (alfred / "tasks.db-wal").chmod(0o644)
+    group = _share_group()
+    env = {"AGENT_CREW_OWNER_SETUP_SHARE_GROUP": group}
+    migrate = _run(tmp_path, "--apply", *tokens, extra_env=env)
+    assert migrate.returncode == 0, migrate.stderr
+    assert "already applied; added crew-authz-clients DB sharing (#1410)" in migrate.stdout
+    assert "shared: chmod" in migrate.stdout
+    _assert_shared(tmp_path, group)
+    manifest = tmp_path / "var/lib/crew-authz/owner-root-enforce/manifest.json"
+    before = manifest.read_bytes()
+    again = _run(tmp_path, "--apply", *tokens, extra_env=env)
+    assert again.returncode == 0, again.stderr
+    assert "already applied: no changes made" in again.stdout
+    assert "shared:" not in again.stdout
+    assert manifest.read_bytes() == before
+    _assert_shared(tmp_path, group)
+
+
+def test_installed_host_sharing_refuses_a_symlinked_sidecar(tmp_path):
+    _seed(tmp_path)
+    alfred = tmp_path / "home/truhojun/.agent_crew/alfred"
+    tokens = ("--caller-tokens", "/home/truhojun/.verify-private/tokens.json")
+    assert _run(tmp_path, "--apply", *tokens).returncode == 0
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.write_bytes(b"")
+    elsewhere.chmod(0o600)
+    (alfred / "tasks.db-wal").symlink_to(elsewhere)
+    result = _run(tmp_path, "--apply", *tokens,
+                  extra_env={"AGENT_CREW_OWNER_SETUP_SHARE_GROUP": _share_group()})
+    assert result.returncode != 0
+    assert "refusing symlink" in result.stderr
+    assert elsewhere.stat().st_mode & 0o777 == 0o600
+    assert not alfred.stat().st_mode & 0o2000  # nothing changed before the refusal
 
 
 def test_public_key_source_can_be_overridden(tmp_path):
