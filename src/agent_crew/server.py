@@ -62,7 +62,10 @@ from agent_crew.notify import DeliveryOutcome, conflict_telegram_outcome
 from agent_crew.loop import _resolve_verdict, handle_test_result
 from agent_crew.pipeline import (
     CASCADE_LOCK_OWED as _CASCADE_LOCK_OWED,
+    abandon_cascade_lease as _abandon_cascade_lease,
+    cascade_lease_abandoned as _cascade_lease_abandoned,
     finish_cascade_lease as _finish_cascade_lease,
+    forget_cascade_lease as _forget_cascade_lease,
     requeue_review_at_head as _pipeline_requeue_review_at_head,
     auto_enqueue_fix as _pipeline_auto_enqueue_fix,
     auto_enqueue_review as _pipeline_auto_enqueue_review,
@@ -10499,6 +10502,9 @@ def create_app(
             _ob = None
         _suppressed = (_ob is None) or (_ob.get("state") == "pending")
         if _suppressed:
+            if _ob is None and successor_owner:
+                # #1381: unreadable row; our lease, if taken, goes to the next tick.
+                _abandon_cascade_lease(successor_owner)
             _pepoch = (_ob or {}).get("stop_epoch")
             logger.warning(f"POST /tasks/{task_id}/result: [PAUSE-SUPPRESSED] cascade 억제됨 "
                            f"(task_type={task_type}, status={result.status}, outbox=pending, "
@@ -10750,9 +10756,16 @@ def create_app(
             if not parent:
                 continue
             owner = f"replay-{_uuid.uuid4().hex[:8]}"
-            claim = mq.outbox_claim(parent, owner)      # lease CAS: pending/만료replaying만
+            # #1381: a lease whose attempt finished without releasing it (a
+            # lock outlasted every write) is reclaimed now, not at TTL expiry.
+            stale = rec.get("lease_owner")
+            reclaim = (stale if rec.get("state") == "replaying"
+                       and _cascade_lease_abandoned(stale) else None)
+            claim = mq.outbox_claim(parent, owner, reclaim_owner=reclaim)
             if not claim:
                 continue                                 # 다른 executor 처리중 or 이미 applied
+            if reclaim:
+                _forget_cascade_lease(reclaim)
             try:
                 task = mq.get_task(parent, compact=True)
                 ctx = (task.context if task is not None
@@ -10893,7 +10906,11 @@ def create_app(
                     done.append(parent)
             except Exception:
                 logger.exception(f"replay-suppressed: {parent} 실패(lease 만료 후 reclaim)")
-                mq.outbox_finish_claim(parent, owner, state="pending")
+                try:
+                    mq.outbox_finish_claim(parent, owner, state="pending")
+                except Exception:
+                    logger.exception("replay-suppressed: %s left to the next tick", parent)
+                    _abandon_cascade_lease(owner)
             finally:
                 _RESUMING_ACCEPTED.reset(_atok)
                 _REPLAYING.reset(_rtok)

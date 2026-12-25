@@ -27,6 +27,7 @@ import re
 import sqlite3
 import json
 import subprocess
+import threading
 import time
 from datetime import datetime, timezone
 from dataclasses import dataclass, replace
@@ -1620,13 +1621,59 @@ def _record_successor_refused(queue: TaskQueue, task_id: str, reason: str,
 CASCADE_LOCK_OWED: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "cascade_lock_owed", default=False)
 
+#: #1381: lease owners in this process whose attempt has finished without
+#: releasing the lease (a lock outlasted every write). Replay may reclaim these
+#: on its next tick instead of waiting out the TTL. Only finished owners are
+#: added, and only by the process that ran them, so a live owner (here or in
+#: another process) is never reclaimed early.
+_ABANDONED_CASCADE_LEASES: set[str] = set()
 
-def finish_cascade_lease(queue: TaskQueue, task_id: str, owner: str) -> bool:
+
+def abandon_cascade_lease(owner: str) -> None:
+    """#1381: mark a finished, unreleased lease reclaimable by the next replay."""
+    _ABANDONED_CASCADE_LEASES.add(owner)
+
+
+def cascade_lease_abandoned(owner: Optional[str]) -> bool:
+    return bool(owner) and owner in _ABANDONED_CASCADE_LEASES
+
+
+def forget_cascade_lease(owner: str) -> None:
+    _ABANDONED_CASCADE_LEASES.discard(owner)
+
+
+#: Seconds between attempts of a background lease release (#1381).
+LEASE_RELEASE_RETRY_S = 1.0
+
+
+def _release_lease_when_unlocked(queue: TaskQueue, task_id: str, owner: str) -> None:
+    """Return a finished, unreleased lease to pending once the lock clears.
+
+    The owner's CAS makes this a no-op if anything else took the row first.
+    Bounded by the lease TTL, after which plain expiry covers it anyway.
+    """
+    deadline = time.monotonic() + queue.CASCADE_LEASE_TTL
+    while time.monotonic() < deadline:
+        try:
+            queue.outbox_finish_claim(task_id, owner, state="pending")
+            return
+        except Exception as exc:
+            if exception_failure_kind(exc) != FailureKind.TRANSIENT:
+                logger.exception("background lease release for %s stopped", task_id)
+                return
+        time.sleep(LEASE_RELEASE_RETRY_S)
+
+
+def finish_cascade_lease(queue: TaskQueue, task_id: str, owner: str, *,
+                         release_in_background: bool = False) -> bool:
     """#1381: end a cascade lease held by ``owner``; True only if it applied.
 
     A lock-owed successor leaves the row pending for replay. When even that
-    write is locked the lease expires to replay, so nothing is lost. Live
-    HTTP, replay and MCP cascades all finish here.
+    write is locked the attempt is over, so the lease is marked abandoned and
+    the next replay tick in this process reclaims it. A process that does not
+    run replay (the MCP stdio server) passes ``release_in_background`` so the
+    lease returns to pending as soon as the lock clears. Live HTTP, replay and
+    MCP cascades all finish here.
     """
     try:
         if CASCADE_LOCK_OWED.get():
@@ -1634,7 +1681,11 @@ def finish_cascade_lease(queue: TaskQueue, task_id: str, owner: str) -> bool:
             return False
         return bool(retry_on_sqlite_lock(queue.outbox_mark_applied, task_id, owner))
     except Exception:
-        logger.exception("cascade lease for %s will expire to replay", task_id)
+        logger.exception("cascade lease for %s left to the next replay tick", task_id)
+        abandon_cascade_lease(owner)
+        if release_in_background:
+            threading.Thread(target=_release_lease_when_unlocked, args=(queue, task_id, owner),
+                             name=f"lease-release-{task_id}", daemon=True).start()
         return False
 
 

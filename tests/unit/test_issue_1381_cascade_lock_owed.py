@@ -166,7 +166,6 @@ def test_real_writer_lock_through_every_write_keeps_successor_owed(
     record_dispatch_provenance(queue, "impl-1381-real-lock")
     monkeypatch.setattr(server, "verify_task_artifact", lambda *a, **k: (True, "verified"))
     monkeypatch.setattr(server, "dispatch_base_absent_hold", lambda *a, **k: None)
-    monkeypatch.setattr(TaskQueue, "CASCADE_LEASE_TTL", 2.0)
     real_connect = TaskQueue._connect
 
     def short_busy(self):  # a 25 ms busy wait, so the held lock defeats every retry
@@ -200,12 +199,9 @@ def test_real_writer_lock_through_every_write_keeps_successor_owed(
     assert row["state"] in ("pending", "replaying")  # owed, never applied
     assert "cascade_enqueue_failure" not in queue.get_task(parent).context  # marker was locked out
 
-    deadline = time.time() + 30
-    while queue.outbox_get(parent)["state"] == "replaying" and time.time() < deadline:
-        if (queue.outbox_get(parent)["lease_expires_at"] or 0) < time.time():
-            break
-        time.sleep(0.2)
-    first = _replay(queue)  # the first replay once the lease is eligible
+    if row["state"] == "replaying":  # the default TTL, nowhere near expiry
+        assert row["lease_expires_at"] - time.time() > TaskQueue.CASCADE_LEASE_TTL - 60
+    first = _replay(queue)  # the first watchdog tick, at the default TTL
     successors = _others(queue, parent)
     assert len(successors) == 1, (first, successors)
     assert queue.get_task(successors[0]).task_type == "review"
@@ -299,8 +295,7 @@ def test_replay_resumes_accepted_cascade_under_cea_enforce(tmp_path, monkeypatch
 
 
 def _short_busy(monkeypatch):
-    """A 25 ms busy wait and a 2 s lease, so a held writer defeats every retry."""
-    monkeypatch.setattr(TaskQueue, "CASCADE_LEASE_TTL", 2.0)
+    """A 25 ms busy wait, so a held writer defeats every retry (default TTL)."""
     real_connect = TaskQueue._connect
 
     def short_busy(self):
@@ -335,6 +330,7 @@ def _hold_writer_during(monkeypatch, target, name, db):
 
 
 def _wait_for_lease(queue, parent):
+    """Wait out a test's own short pin; never the default cascade TTL."""
     import time
 
     deadline = time.time() + 30
@@ -352,8 +348,7 @@ def _app(queue):
 
 
 def _assert_recovers_one(queue, parent, task_type):
-    _wait_for_lease(queue, parent)
-    first = _replay(queue)
+    first = _replay(queue)  # the first tick: no clock advance, default TTL
     successors = _others(queue, parent)
     assert len(successors) == 1, (first, successors)
     assert queue.get_task(successors[0]).task_type == task_type
@@ -426,8 +421,9 @@ def test_resend_correction_under_real_writer_lock_keeps_review_owed(env, monkeyp
 def test_mcp_review_under_real_writer_lock_keeps_fix_owed(env, monkeypatch):
     """Finding 3: MCP takes the same recoverable lease as HTTP."""
     import asyncio
+    import time
 
-    from agent_crew import mcp_server
+    from agent_crew import mcp_server, pipeline
     from tests.dispatch_provenance import record_dispatch_provenance
 
     queue = env
@@ -446,10 +442,130 @@ def test_mcp_review_under_real_writer_lock_keeps_fix_owed(env, monkeypatch):
                   summary="request_changes: the successor lease is lost under a lock",
                   findings=["high src/agent_crew/mcp_server.py:409 - lease the fix"],
                   pr_number=999816)
+    monkeypatch.setattr(pipeline, "LEASE_RELEASE_RETRY_S", 0.05)
     out = asyncio.run(fn(**kwargs)) if asyncio.iscoroutinefunction(fn) else fn(**kwargs)
+    # MCP is its own stdio process: the server's replay never sees its
+    # in-process abandoned set, so only the background release can help.
+    pipeline._ABANDONED_CASCADE_LEASES.clear()
     assert release() == 1
     assert out.get("acknowledged") is True, out
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        try:
+            if queue.outbox_get(parent)["state"] == "pending":
+                break
+        except sqlite3.OperationalError:  # the releaser's commit vs a 25 ms busy wait
+            pass
+        time.sleep(0.05)
+    assert queue.outbox_get(parent)["state"] == "pending"  # released, never applied
     assert _others(queue, parent) == []
-    assert queue.outbox_get(parent)["state"] in ("pending", "replaying")  # never applied
 
     _assert_recovers_one(queue, parent, "implement")
+
+
+# ── round 3: overlapping owners and the one-tick deadline (fix-1381-xr2) ──
+
+
+def _pause_finish(monkeypatch, parent):
+    """Block the first live finish_cascade_lease for ``parent`` until go is set."""
+    import threading
+
+    from agent_crew import server
+
+    entered, go, real = threading.Event(), threading.Event(), server._finish_cascade_lease
+    calls = []
+
+    def paused(queue, task_id, owner, *args, **kwargs):
+        calls.append(owner)
+        if task_id == parent and len(calls) == 1:
+            entered.set()
+            assert go.wait(30)
+        return real(queue, task_id, owner, *args, **kwargs)
+
+    monkeypatch.setattr(server, "_finish_cascade_lease", paused)
+    return entered, go, calls
+
+
+def _impl_parent(queue, monkeypatch, parent):
+    from agent_crew import server
+    from tests.dispatch_provenance import record_dispatch_provenance
+
+    queue.enqueue(TaskRequest(task_id=parent, task_type="implement", description="change",
+                              branch="feature", project="agent_crew",
+                              context={"repo": "owner/repo", "risk_tier": 1}))
+    record_dispatch_provenance(queue, parent)
+    monkeypatch.setattr(server, "verify_task_artifact", lambda *a, **k: (True, "verified"))
+    monkeypatch.setattr(server, "dispatch_base_absent_hold", lambda *a, **k: None)
+
+
+def _reviews(queue, parent):
+    return [t.task_id for t in queue.list_tasks()
+            if t.task_id != parent and t.task_type == "review"]
+
+
+def test_overlapping_correction_takes_the_lease_from_a_live_failure_owner(env, monkeypatch):
+    """xr2 finding 1: a failure owner still running cannot discard the correction."""
+    import threading
+
+    from agent_crew import server
+
+    queue = env
+    parent = "impl-1381-overlap"
+    _impl_parent(queue, monkeypatch, parent)
+    entered, go, calls = _pause_finish(monkeypatch, parent)
+    _short_busy(monkeypatch)
+    responses = {}
+    with TestClient(_app(queue), raise_server_exceptions=False) as client:
+        failing = threading.Thread(target=lambda: responses.__setitem__(
+            "failed", client.post(f"/tasks/{parent}/result", json={
+                "task_id": parent, "status": "failed", "summary": "the build broke"})))
+        failing.start()
+        assert entered.wait(30), "the failure cascade never reached its lease finish"
+        failure_owner = calls[0]
+        assert queue.outbox_get(parent)["lease_owner"] == failure_owner  # live owner
+        release = _hold_writer_during(monkeypatch, server, "_pipeline_auto_enqueue_review",
+                                      queue._db_path)
+        responses["completed"] = client.post(f"/tasks/{parent}/result",
+                                             json=_impl_result(parent))
+        assert release() == 1
+        go.set()
+        failing.join(30)
+    assert responses["failed"].status_code == 200, responses["failed"].text
+    assert responses["completed"].status_code == 200, responses["completed"].text
+    assert queue.get_task(parent).status == "completed"
+    row = queue.outbox_get(parent)
+    assert '"completed"' in row["result_json"]  # the correction's payload
+    assert row["lease_owner"] != failure_owner and row["state"] != "applied"
+    assert _reviews(queue, parent) == []
+
+    first = _replay(queue)  # the first tick, default TTL
+    assert len(_reviews(queue, parent)) == 1, (first, queue.outbox_get(parent))
+    assert queue.outbox_get(parent)["state"] == "applied"
+    _replay(queue)
+    assert len(_reviews(queue, parent)) == 1
+
+
+def test_replay_never_steals_a_live_owners_lease(env, monkeypatch):
+    """A lease whose owner is still running is not reclaimed before its TTL."""
+    import threading
+
+    queue = env
+    parent = "impl-1381-live"
+    _impl_parent(queue, monkeypatch, parent)
+    entered, go, calls = _pause_finish(monkeypatch, parent)
+    responses = {}
+    with TestClient(_app(queue)) as client:
+        posting = threading.Thread(target=lambda: responses.__setitem__(
+            "post", client.post(f"/tasks/{parent}/result", json=_impl_result(parent))))
+        posting.start()
+        assert entered.wait(30)
+        owner = calls[0]
+        replay = client.post("/admin/replay-suppressed").json()
+        assert replay["replayed"] == [], replay
+        assert queue.outbox_get(parent)["lease_owner"] == owner
+        assert queue.outbox_get(parent)["state"] == "replaying"
+        go.set()
+        posting.join(30)
+    assert responses["post"].status_code == 200
+    assert len(_reviews(queue, parent)) == 1
+    assert queue.outbox_get(parent)["state"] == "applied"

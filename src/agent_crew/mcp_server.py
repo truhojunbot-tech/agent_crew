@@ -522,7 +522,7 @@ def build_mcp_server(
         from agent_crew.server import notify_lineage_end
         notify_lineage_end(queue, task_id, continuation=continuation)
         if successor_owner:
-            finish_cascade_lease(queue, task_id, successor_owner)
+            finish_cascade_lease(queue, task_id, successor_owner, release_in_background=True)
         return {"acknowledged": True, "task_id": task_id, "task_type": task_type}
 
     def _cascade_stage(queue, task_id, task_type, result, _task_ctx) -> bool:

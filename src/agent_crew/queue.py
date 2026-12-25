@@ -7515,13 +7515,13 @@ class TaskQueue:
             elif (successor_owner and result.status == "completed"
                   and prior_status != "completed"):
                 # #1381: a corrected completion (e.g. a no_artifact resend)
-                # supersedes the failure payload so its successor lease is
-                # taken below. A duplicate completion keeps the first row, and
-                # a live lease on the failure is left to its owner.
+                # supersedes the failure payload, and its lease, in this txn:
+                # the row below carries the completion under a new owner, so a
+                # still-running failure owner's CAS can no longer finalize it.
+                # A duplicate completion keeps the first row.
                 conn.execute("DELETE FROM cascade_outbox WHERE parent_task_id=? "
-                             "AND json_extract(result_json, '$.status')!='completed' "
-                             "AND NOT (state='replaying' AND lease_expires_at >= ?)",
-                             (task_id, now))
+                             "AND json_extract(result_json, '$.status')!='completed'",
+                             (task_id,))
             # A not_run cascade (#1313, #1358) and a PASS (#1277) each
             # need their own recoverable lease from the first commit.
             owner = None if _suppressed else (
@@ -8220,9 +8220,13 @@ class TaskQueue:
         }})
 
     def outbox_claim(self, parent_task_id: str, owner: str,
-                     ttl: Optional[float] = None) -> Optional[dict]:
+                     ttl: Optional[float] = None, *,
+                     reclaim_owner: Optional[str] = None) -> Optional[dict]:
         """lease CAS로 outbox 행을 claim. pending이거나 **만료된 replaying**(crash 회수)일 때만
-        성공. rowcount=1인 claimer만 진행(동시 replay dedup). 반환: claim한 행 dict 또는 None."""
+        성공. rowcount=1인 claimer만 진행(동시 replay dedup). 반환: claim한 행 dict 또는 None.
+
+        ``reclaim_owner`` (#1381) also takes an unexpired lease still held by
+        that owner — one the caller knows has finished without releasing it."""
         ttl = self.CASCADE_LEASE_TTL if ttl is None else ttl
         conn = self._connect()
         try:
@@ -8233,8 +8237,9 @@ class TaskQueue:
                 "UPDATE cascade_outbox SET state='replaying', lease_owner=?, attempt_id=?, "
                 "lease_expires_at=?, updated_at=? "
                 "WHERE parent_task_id=? AND (state='pending' "
-                "   OR (state='replaying' AND (lease_expires_at IS NULL OR lease_expires_at < ?)))",
-                (owner, attempt, now + ttl, now, parent_task_id, now))
+                "   OR (state='replaying' AND (lease_expires_at IS NULL OR lease_expires_at < ?"
+                "                              OR lease_owner=?)))",
+                (owner, attempt, now + ttl, now, parent_task_id, now, reclaim_owner))
             if cur.rowcount != 1:
                 conn.execute("ROLLBACK")
                 return None
