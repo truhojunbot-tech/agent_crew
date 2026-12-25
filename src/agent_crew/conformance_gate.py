@@ -121,77 +121,114 @@ def _is_support_path(path: str) -> bool:
             or parts[-1].lower().endswith((".md", ".rst")))
 
 
+def _norm_project(project: object) -> str:
+    return str(project or "").lower().split("/")[-1].replace("-", "_")
+
+
+def _implementation_covers(changed: str, location: str, owner: str, project: str,
+                           repo: str) -> bool:
+    """The gate's path rule (contract_registry._changed_path_in_location).
+
+    A ``proj:`` entry belongs to that project's repository and an unscoped one to
+    the record owner's, so only entries resolving to ``project`` can name a
+    changed file. ``owner/repo:`` entries must name ``repo``. Matches are exact
+    files or directory prefixes; never a basename suffix.
+    """
+    changed = os.path.normpath(changed.strip().replace("\\", "/").removeprefix("./"))
+    qualified = re.match(r"^([^/:\s]+/[^/:\s]+):(.*)$", location)
+    scoped = None if qualified else re.match(r"^([A-Za-z0-9_-]+):(.*)$", location)
+    if qualified:
+        if not repo or qualified.group(1).lower() != repo.lower():
+            return False
+        location = qualified.group(2)
+    elif _norm_project(scoped.group(1) if scoped else owner) != _norm_project(project):
+        return False
+    elif scoped:
+        location = scoped.group(2)
+    location = re.sub(r"/\s+\([^)]*\)$", "/", location.strip()).removeprefix("./")
+    if not location or location.startswith(("/", "~")):
+        return False
+    directory = location.endswith("/")
+    location = os.path.normpath(location)
+    return changed == location or (directory and changed.startswith(location + "/"))
+
+
 def _registry_capabilities_by_path(project: str, paths: set[str], registry_path: str,
                                    *, repo: str = "") -> dict | None:
-    """#1341: attribute every changed path to the records that cover it.
+    """#1341: attribute every changed path to the records whose
+    ``implementation_location`` covers it, by the gate's repository rules.
 
     Returns None when the registry cannot be read. Otherwise:
 
-    * ``foreign_paths`` — paths an active record of another owner covers. The
-      caller must not declare an own capability then: a found own declaration
-      narrows the gate's foreign matches and would hide OWNER_CONFLICT.
-    * ``unregistered_paths`` — non-test, non-doc paths no own record covers.
-    * ``capability_id`` — the declared capability when every non-support path
-      is covered; ``capabilities`` lists every record the paths touch.
+    * ``foreign_paths`` — paths an active record of another owner implements.
+      The caller must not declare an own capability then: a found own
+      declaration narrows the gate's foreign matches and would hide OWNER_CONFLICT.
+    * ``unregistered_paths`` — non-test, non-doc paths no own record implements.
+      Identifiers, interfaces and evidence paths are not implementation coverage.
+    * ``capability_id`` — the one own record implementing every non-support path.
+    * ``split_capabilities`` — set instead when no single record implements every
+      non-support path. The gate evaluates one declaration, so a split is not
+      declared and must be reviewed.
+    * ``support_only`` — every path is a test/doc and none maps to a record.
 
     Retired, withdrawn or superseded records are never selected.
     """
     records = _registry_records(registry_path)
     if records is None:
         return None
-    norm_project = project.lower().replace("-", "_")
+    norm_project = _norm_project(project)
     own, foreign = [], []
-    for cap_id, owner, implementation, registered in _active_registry_records(records):
-        (own if owner == norm_project else foreign).append((cap_id, implementation, registered))
+    for cap_id, owner, implementation, _ in _active_registry_records(records):
+        (own if owner == norm_project else foreign).append((cap_id, owner, implementation))
 
     def covering(path, entries):
-        hits = []
-        for cap_id, implementation, registered in entries:
-            matched = [loc for loc in registered
-                       if _registry_location_matches(path, loc, repo)]
+        hits = {}
+        for cap_id, owner, implementation in entries:
+            matched = [loc for loc in implementation
+                       if _implementation_covers(path, loc, owner, project, repo)]
             if matched:
-                hits.append((cap_id, any(loc in implementation for loc in matched),
-                             max(len(loc) for loc in matched)))
+                hits[cap_id] = max(len(loc) for loc in matched)
         return hits
 
-    by_path: dict[str, list[str]] = {}
+    by_path: dict[str, dict[str, int]] = {}
     foreign_paths: dict[str, list[str]] = {}
     unregistered, excluded = [], []
-    stats: dict[str, list[int]] = {}
-    breadth = {cap_id: len(registered) for cap_id, _, registered in own}
+    breadth = {cap_id: len(implementation) for cap_id, _, implementation in own}
     suite = sorted(cap for cap, _, _ in own if cap.endswith(".test-suite"))
     core = sorted(p for p in paths if not _is_support_path(p))
     for path in sorted(paths):
         foreign_hits = covering(path, foreign)
         if foreign_hits:
-            foreign_paths[path] = sorted({cap for cap, _, _ in foreign_hits})
+            foreign_paths[path] = sorted(foreign_hits)
         hits = covering(path, own)
         if not hits and _is_support_path(path):
             if suite:
-                hits = [(suite[0], False, 0)]
+                hits = {suite[0]: 0}
             else:
                 excluded.append(path)
                 continue
         if not hits:
             unregistered.append(path)
             continue
-        by_path[path] = sorted({cap for cap, _, _ in hits})
-        if core and path not in core:
-            continue
-        for cap_id, via_implementation, specificity in hits:
-            entry = stats.setdefault(cap_id, [0, 0, 0])
-            entry[0] += 1
-            entry[1] += int(via_implementation)
-            entry[2] += specificity
-    primary = ""
-    if stats and not unregistered and not foreign_paths:
-        # Most core paths, then implementation_location over interface hits, then
-        # the longer matched location, then the narrower record; id last.
-        primary = sorted(stats, key=lambda cap: (
-            *(-n for n in stats[cap]), breadth.get(cap, 0), cap))[0]
+        by_path[path] = hits
+    primary, split = "", []
+    attributed = [by_path[p] for p in (core or sorted(by_path)) if p in by_path]
+    if attributed and not unregistered and not foreign_paths:
+        common = set.intersection(*(set(hits) for hits in attributed))
+        if common:
+            # The longer matched locations, then the narrower record; id last.
+            primary = min(common, key=lambda cap: (
+                -sum(hits[cap] for hits in attributed), breadth.get(cap, 0), cap))
+        elif core:
+            split = sorted({cap for hits in attributed for cap in hits})
+        elif suite:
+            primary = suite[0]
     return {"capability_id": primary,
-            "capabilities": sorted({cap for caps in by_path.values() for cap in caps}),
-            "path_capabilities": by_path,
+            "capabilities": sorted({cap for hits in by_path.values() for cap in hits}),
+            "path_capabilities": {p: sorted(hits) for p, hits in by_path.items()},
+            "split_capabilities": split,
+            "support_only": bool(paths) and not by_path and not unregistered
+                            and not foreign_paths,
             "unregistered_paths": unregistered,
             "foreign_paths": foreign_paths,
             "excluded_paths": excluded}
@@ -303,6 +340,8 @@ def _conformance_gate_allows_merge(queue, task_id: str, *, project: str,
     ctx: dict = {}
     evidence_error = ""
     unregistered_paths: list[str] = []
+    split_capabilities: list[str] = []
+    support_only = False
     try:
         ctx = retry_on_sqlite_lock(queue.get_task_context, task_id, compact=True) or {}
     except Exception as exc:
@@ -330,7 +369,7 @@ def _conformance_gate_allows_merge(queue, task_id: str, *, project: str,
                 hashlib.sha256(receipt_bytes).hexdigest() == prior.get("receipt_sha256")
                 and isinstance(receipt, dict) and not receipt.get("error")
                 and str(receipt.get("verdict") or receipt.get("decision") or "").upper()
-                == prior.get("verdict")
+                == (prior.get("gate_verdict") or prior.get("verdict"))
                 and prior.get("verdict") in ("ALLOW", "REVIEW"))
         except (OSError, TypeError, ValueError, json.JSONDecodeError):
             receipt_matches = False
@@ -403,21 +442,27 @@ def _conformance_gate_allows_merge(queue, task_id: str, *, project: str,
                         private_files.add(path)
             if paths:
                 change["changed_paths"] = sorted(paths)
-                change["text"] += "\n" + "\n".join(sorted(paths)[:20])
+                # Core paths first: docs sorting ahead of src/ must not push
+                # the implementation files out of the gate's matched text.
+                change["text"] += "\n" + "\n".join(
+                    sorted(paths, key=lambda p: (_is_support_path(p), p))[:20])
             if change["evidence_source"]["capability_id"] == "derived":
                 mapping = _registry_capabilities_by_path(
                     project, paths, capability_registry_path(os.environ), repo=repo)
                 if mapping is not None:
                     change["path_capabilities"] = mapping["path_capabilities"]
-                    for key in ("unregistered_paths", "foreign_paths", "excluded_paths"):
+                    for key in ("unregistered_paths", "foreign_paths", "excluded_paths",
+                                "split_capabilities"):
                         if mapping[key]:
                             change[key] = mapping[key]
                     unregistered_paths = mapping["unregistered_paths"]
+                    split_capabilities = mapping["split_capabilities"]
+                    support_only = mapping["support_only"]
+                    if support_only:
+                        change["support_only"] = True
                     if mapping["capability_id"]:
                         change["capability_id"] = mapping["capability_id"]
                         change["evidence_source"]["capability_id"] = "registry_path"
-                        if len(mapping["capabilities"]) > 1:
-                            change["declared_capabilities"] = mapping["capabilities"]
             if "portable_core" not in change:
                 change["portable_core"] = any(p.startswith("src/agent_crew/") for p in paths)
                 change["evidence_source"]["portable_core"] = "derived"
@@ -433,6 +478,7 @@ def _conformance_gate_allows_merge(queue, task_id: str, *, project: str,
     stem = os.path.join(receipt_dir, f"{task_id}-pr{pr_number}")
     change_path, receipt_path = f"{stem}.change.json", f"{stem}.receipt.json"
     verdict, error, exit_code = "REVIEW", evidence_error, None
+    gate_verdict, gate_reason = "", ""
     try:
         os.makedirs(receipt_dir, exist_ok=True)
         with open(change_path, "w") as fh:
@@ -459,6 +505,15 @@ def _conformance_gate_allows_merge(queue, task_id: str, *, project: str,
                 verdict = reported
             else:
                 error = f"gate verdict {reported!r} with exit 0"
+            reason = str(raw.get("reason") or "")
+            if not error and split_capabilities and verdict == "ALLOW":
+                # The gate reads one declaration; a split never earns ALLOW.
+                gate_verdict, gate_reason, verdict = verdict, reason, "REVIEW"
+            elif (not error and support_only and verdict == "REVIEW"
+                  and reason == "UNREGISTERED_MODIFY" and not raw.get("retired_matches")):
+                # Tests/docs alone with no suite record: every BLOCK check ran
+                # before UNREGISTERED_MODIFY, and there is no capability to register.
+                gate_verdict, gate_reason, verdict = verdict, reason, "ALLOW"
     except subprocess.TimeoutExpired:
         error = "gate timeout after 30s"
     except Exception as exc:
@@ -491,6 +546,12 @@ def _conformance_gate_allows_merge(queue, task_id: str, *, project: str,
         record["error"] = error
     if unregistered_paths:
         record["unregistered_paths"] = unregistered_paths
+    if split_capabilities:
+        record["split_capabilities"] = split_capabilities
+    if support_only:
+        record["support_only"] = True
+    if gate_verdict:
+        record["gate_verdict"], record["gate_reason"] = gate_verdict, gate_reason
     click.echo(f"  Conformance gate: {verdict} — receipt {receipt_path}")
     decision = _record_conformance_gate(
         queue, task_id, record,
@@ -503,6 +564,10 @@ def _conformance_gate_allows_merge(queue, task_id: str, *, project: str,
                 + (f"\n\nunregistered paths (no registry record covers them): "
                    + ", ".join(f"`{p}`" for p in unregistered_paths)
                    if unregistered_paths else "")
+                + (f"\n\nsplit change: no single registry record implements every "
+                   f"changed path and the gate reads one declaration, so none was declared. Records: "
+                   + ", ".join(f"`{c}`" for c in split_capabilities)
+                   if split_capabilities else "")
                 + f"\n\n```json\n{receipt_bytes.decode('utf-8', 'replace')[:6000]}\n```")
         if not github.post_pr_comment(pr_number, body, repo=repo):
             click.echo("Warning: could not post conformance gate receipt to the PR")
