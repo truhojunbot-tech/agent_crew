@@ -1015,6 +1015,7 @@ def read_comment_design_records(context):
 #: reply and the verdict. Append-only (``task_exec_events``); a context patch
 #: cannot produce it, so a design review grants only through it (c7666587583 #1).
 REVIEW_REPLY_ACCEPTED_EVENT = "chatgpt_reply_accepted"
+DESIGN_ARTIFACT_KIND = "design"
 
 _REVIEW_HEADER_PREFIX = "[CHATGPT][INDEPENDENT-REVIEW]"
 #: ``request/artifact=c<id>`` + optional sub-artifact selector (``#L1``, ``/L1``,
@@ -1195,7 +1196,7 @@ def _review_state(parsed, ref, *, issue, repo, binding=None, comment_records=Non
         for fields in _accepted_review_replies(conn, row["task_id"]):
             artifact = fields.get("artifact")
             if (fields.get("verdict") != "approve" or not isinstance(artifact, dict)
-                    or artifact != dispatched or artifact.get("kind") != "design"
+                    or artifact != dispatched or artifact.get("kind") != DESIGN_ARTIFACT_KIND
                     or artifact.get("sha") != head
                     or artifact.get("pr_number") != binding["pr_number"]
                     or (comment is not None and str(fields.get("reply_comment_id")) != comment)):
