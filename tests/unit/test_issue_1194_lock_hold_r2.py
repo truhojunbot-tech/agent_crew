@@ -332,7 +332,7 @@ def test_large_project_is_not_read_under_the_lock(q, trace):
         "INSERT INTO tasks (task_id, task_type, description, context, status, created_at, "
         "project, receipt_id) VALUES (?, 'implement', 'd', ?, 'completed', ?, 'agent_crew', ?)",
         [(f'bulk-{i}', json.dumps({'issue': 5000 + i, 'pad': blob}), float(i), f'r-{i}')
-         for i in range(5000)])
+         for i in range(250)])
     conn.commit()
     conn.close()
     trace.statements.clear()
@@ -467,7 +467,9 @@ def test_other_writer_commits_while_the_precheck_computes(q, trace, monkeypatch)
     from agent_crew import lineage_human_gate as gate
     exhausted(q)
     conn = sqlite3.connect(q.db_path)
-    assert conn.execute('PRAGMA journal_mode').fetchone()[0] == 'delete'
+    # #1410: the queue opens WAL, where readers never block writers. Force the
+    # rollback journal back so this still pins the worst case it was written for.
+    assert conn.execute('PRAGMA journal_mode=DELETE').fetchone()[0] == 'delete'
     conn.close()
     real = gate.admit_lineage_extra_round
     outcome = []

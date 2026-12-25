@@ -9,6 +9,7 @@ import math
 import os
 import re
 import shlex
+import stat
 import sqlite3
 import subprocess
 import threading
@@ -1600,6 +1601,65 @@ def task_issue_number(task) -> Optional[int]:
     return None
 
 
+#: #1410: crew DBs run in WAL so a reader's open snapshot never blocks a
+#: writer (rollback-journal SHARED locks stalled POST /tasks for 836 s on
+#: 12-25). journal_mode is persistent in the file header; synchronous and
+#: journal_size_limit are per connection. Checkpointing stays on SQLite's
+#: default wal_autocheckpoint (1000 pages, PASSIVE, run by the committing
+#: connection); journal_size_limit truncates the -wal back after a checkpoint
+#: so one long reader cannot leave a permanently oversized file. The PRAGMA
+#: inlines this value as a literal (#1081 guard); a test keeps the two equal.
+_WAL_JOURNAL_SIZE_LIMIT = 64 * 1024 * 1024
+
+
+def _wal_sidecars_shareable(db_path: str) -> bool:
+    """Whether -wal/-shm files SQLite creates would grant what the DB grants.
+
+    SQLite gives each sidecar the DB's mode bits and the creating UID; it does
+    not copy a POSIX ACL. A DB shared with another UID through a named-user ACL
+    (owner_root_enforce_setup.sh: alfred/tasks.db and crew-authz) would get
+    sidecars that UID cannot write, and its broker fails "readonly database".
+    Such a DB is safe only once access also flows through a setgid directory
+    group with group rw on the DB, which sidecars do inherit.
+    """
+    try:
+        os.getxattr(db_path, "system.posix_acl_access")
+    except (OSError, AttributeError):
+        return True  # no extended ACL: sidecars carry the same access
+    try:
+        db_st = os.stat(db_path)
+        dir_st = os.stat(os.path.dirname(os.path.abspath(db_path)))
+    except OSError:
+        return False
+    return bool(dir_st.st_mode & stat.S_ISGID and dir_st.st_gid == db_st.st_gid
+                and db_st.st_mode & 0o060 == 0o060)
+
+
+def _apply_wal_connection_pragmas(conn: sqlite3.Connection) -> None:
+    """Per-connection WAL settings; neither PRAGMA touches the database file."""
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA journal_size_limit=67108864")
+
+
+def _enable_wal(conn: sqlite3.Connection, db_path: str) -> str:
+    """Switch ``conn``'s database to WAL once; a no-op when it already is."""
+    mode = str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+    if mode == "wal" or mode == "memory":
+        return mode
+    if not _wal_sidecars_shareable(db_path):
+        logger.warning("tasks.db %s is shared through an ACL that -wal/-shm would not carry; "
+                       "staying in journal_mode=%s until it is shared through the setgid "
+                       "crew-authz-clients group: run owner_root_enforce_setup.sh --apply "
+                       "(on an already-installed host it applies only that step) (#1410)", db_path, mode)
+        return mode
+    mode = str(conn.execute("PRAGMA journal_mode=WAL").fetchone()[0]).lower()
+    if mode != "wal":
+        # SQLite answers with the mode it kept (e.g. a filesystem without
+        # shared memory). Keep serving rather than refuse to start.
+        logger.warning("tasks.db %s stayed in journal_mode=%s; WAL unavailable", db_path, mode)
+    return mode
+
+
 def _schema_lock_error(exc: BaseException) -> bool:
     return isinstance(exc, sqlite3.OperationalError) and (
         "locked" in str(exc).lower() or "busy" in str(exc).lower())
@@ -1690,6 +1750,10 @@ class TaskQueue:
         # to grant them against the signed snapshot.
         self._runtime_authority = (runtime_authority or _DEFAULT_RUNTIME_AUTHORITY
                                    or RefuseAllLoosening())
+        # #1410: decided once below, inside the startup retry loop. _connect()
+        # only reads this flag: a journal_mode PRAGMA there would take a SHARED
+        # lock outside the busy_timeout=3000 + backoff that bounds startup.
+        self._wal_enabled = False
         if read_only:
             conn = self._connect()
             # Status/reporting must not acquire schema/STOP authority.
@@ -1700,6 +1764,11 @@ class TaskQueue:
             try:
                 # A short busy timeout plus backoff bounds startup lock waits.
                 conn.execute("PRAGMA busy_timeout=3000")
+                # Outside any transaction: journal_mode cannot change inside one.
+                self._wal_enabled = _enable_wal(conn, db_path) == "wal"
+                if self._wal_enabled:
+                    # This connection was opened before the switch.
+                    _apply_wal_connection_pragmas(conn)
                 self._initialize_schema(conn)
                 conn.commit()
                 break
@@ -2092,6 +2161,16 @@ class TaskQueue:
                                factory=(_TimedConnection if request_sqlite_timing.get() is not None
                                         else sqlite3.Connection))
         conn.row_factory = sqlite3.Row
+        # #1410: WAL needs no fsync per commit for crash safety, only for
+        # power-loss durability of the newest commits. A rollback journal does
+        # (a DB kept out of WAL in __init__), so it keeps SQLite's FULL default.
+        # Both PRAGMAs are connection settings and take no lock.
+        if getattr(self, "_wal_enabled", False):
+            try:
+                _apply_wal_connection_pragmas(conn)
+            except BaseException:
+                conn.close()
+                raise
         return conn
 
     # ── #309 K1: project coordinator handoff authority ──────────────────
