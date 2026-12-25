@@ -898,7 +898,9 @@ def snapshot_db(db_path: Path, target_path: Path) -> None:
     with closing(sqlite3.connect(db_path)) as source, \
             closing(sqlite3.connect(target_path)) as target:
         source.backup(target)
-        target.execute("PRAGMA journal_mode=DELETE")
+        mode = str(target.execute("PRAGMA journal_mode=DELETE").fetchone()[0]).lower()
+        if mode != "delete":
+            raise RuntimeError(f"snapshot {target_path} stayed in journal_mode={mode}")
 
 
 def counts(db_path: Path) -> list[tuple[str, int]]:

@@ -9,6 +9,7 @@ import math
 import os
 import re
 import shlex
+import stat
 import sqlite3
 import subprocess
 import threading
@@ -1609,10 +1610,38 @@ def task_issue_number(task) -> Optional[int]:
 _WAL_JOURNAL_SIZE_LIMIT = 64 * 1024 * 1024
 
 
+def _wal_sidecars_shareable(db_path: str) -> bool:
+    """Whether -wal/-shm files SQLite creates would grant what the DB grants.
+
+    SQLite gives each sidecar the DB's mode bits and the creating UID; it does
+    not copy a POSIX ACL. A DB shared with another UID through a named-user ACL
+    (owner_root_enforce_setup.sh: alfred/tasks.db and crew-authz) would get
+    sidecars that UID cannot write, and its broker fails "readonly database".
+    Such a DB is safe only once access also flows through a setgid directory
+    group with group rw on the DB, which sidecars do inherit.
+    """
+    try:
+        os.getxattr(db_path, "system.posix_acl_access")
+    except (OSError, AttributeError):
+        return True  # no extended ACL: sidecars carry the same access
+    try:
+        db_st = os.stat(db_path)
+        dir_st = os.stat(os.path.dirname(os.path.abspath(db_path)))
+    except OSError:
+        return False
+    return bool(dir_st.st_mode & stat.S_ISGID and dir_st.st_gid == db_st.st_gid
+                and db_st.st_mode & 0o060 == 0o060)
+
+
 def _enable_wal(conn: sqlite3.Connection, db_path: str) -> str:
     """Switch ``conn``'s database to WAL once; a no-op when it already is."""
     mode = str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
     if mode == "wal" or mode == "memory":
+        return mode
+    if not _wal_sidecars_shareable(db_path):
+        logger.warning("tasks.db %s is shared through an ACL that -wal/-shm would not carry; "
+                       "staying in journal_mode=%s until owner_root_enforce_setup.sh shares "
+                       "it through a setgid group (#1410)", db_path, mode)
         return mode
     mode = str(conn.execute("PRAGMA journal_mode=WAL").fetchone()[0]).lower()
     if mode != "wal":
@@ -1722,7 +1751,10 @@ class TaskQueue:
                 # A short busy timeout plus backoff bounds startup lock waits.
                 conn.execute("PRAGMA busy_timeout=3000")
                 # Outside any transaction: journal_mode cannot change inside one.
-                _enable_wal(conn, db_path)
+                if _enable_wal(conn, db_path) == "wal":
+                    # This connection was opened before the switch.
+                    conn.execute("PRAGMA synchronous=NORMAL")
+                    conn.execute(f"PRAGMA journal_size_limit={_WAL_JOURNAL_SIZE_LIMIT}")
                 self._initialize_schema(conn)
                 conn.commit()
                 break
@@ -2100,9 +2132,11 @@ class TaskQueue:
                                         else sqlite3.Connection))
         conn.row_factory = sqlite3.Row
         # #1410: WAL needs no fsync per commit for crash safety, only for
-        # power-loss durability of the newest commits.
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute(f"PRAGMA journal_size_limit={_WAL_JOURNAL_SIZE_LIMIT}")
+        # power-loss durability of the newest commits. A rollback journal does
+        # (a DB kept out of WAL above), so it keeps SQLite's FULL default.
+        if str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower() == "wal":
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute(f"PRAGMA journal_size_limit={_WAL_JOURNAL_SIZE_LIMIT}")
         return conn
 
     # ── #309 K1: project coordinator handoff authority ──────────────────

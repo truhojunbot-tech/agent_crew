@@ -96,6 +96,9 @@ def test_dry_run_changes_nothing_and_does_not_show_secrets(tmp_path):
     assert "setfacl -m u:crew-authz:--x" in result.stdout
     assert "setfacl -m u:crew-authz:rwx" in result.stdout
     assert "setfacl -m u:crew-authz:rw-" in result.stdout
+    # #1410: WAL sidecars copy mode bits, not the ACL; share via setgid group.
+    assert "PLAN $ chgrp crew-authz-clients" in result.stdout
+    assert "chmod g+rws " + str(tmp_path / "home/truhojun/.agent_crew/alfred") in result.stdout
     assert "setfacl -m u:crew-authz:rwx " + str(tmp_path / "home/truhojun/.verify-private") not in result.stdout
     assert "setfacl" not in result.stderr
     assert "private" not in result.stdout

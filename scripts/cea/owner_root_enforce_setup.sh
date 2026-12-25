@@ -1065,6 +1065,8 @@ else:
 plan = [
     "create dedicated crew-authz-clients group; add truhojun and crew-authz if absent",
     f"install acl if missing; save ACLs, grant crew-authz x on {crew_dir}, rwx on {alfred_dir}, rw on {db}",
+    f"share {alfred_dir} and {db} through crew-authz-clients (setgid dir, group rw) so SQLite's "
+    "-wal/-shm sidecars, which copy only the DB's mode bits and never its ACL, stay writable by both UIDs (#1410)",
     f"backup existing broker tree, launcher directory and sudoers in {manifest_dir}",
     f"copy caller tokens to {tree / 'caller-tokens.json'} crew-authz:crew-authz 0400",
     f"copy Ed25519 public key {snapshot_source} to {tree / 'snapshot.pub'} root:crew-authz 0644; remove staged HMAC key",
@@ -1087,6 +1089,8 @@ commands = [
     f"setfacl -m u:crew-authz:--x {crew_dir}",
     f"setfacl -m u:crew-authz:rwx {alfred_dir}",
     f"setfacl -m u:crew-authz:rw- {db}",
+    f"chgrp crew-authz-clients {alfred_dir} {db} <existing {db.name}-wal/-shm>",
+    f"chmod g+rws {alfred_dir}; chmod g+rw {db} <existing {db.name}-wal/-shm>",
     f"install -m 0755 {source_launcher} {launcher}",
     f"install -m 0755 {source_updater} {updater}",
     f"install -m 0400 <caller tokens> {tree / 'caller-tokens.json'}",
@@ -1194,6 +1198,16 @@ try:
         run("setfacl", "-m", "u:crew-authz:--x", str(crew_dir))
         run("setfacl", "-m", "u:crew-authz:rwx", str(alfred_dir))
         run("setfacl", "-m", "u:crew-authz:rw-", str(db))
+        # #1410: in WAL mode SQLite creates tasks.db-wal/-shm with the DB's
+        # mode bits, owned by whichever UID opens first; the ACL above is not
+        # carried over. A setgid crew-authz-clients directory plus group rw on
+        # the DB gives both UIDs write access to every sidecar. The getfacl
+        # backup records owner, group and flags, so the undo restores these.
+        sidecars = [p for p in (db.with_name(db.name + "-wal"), db.with_name(db.name + "-shm"))
+                    if p.is_file() and not p.is_symlink()]
+        run("chgrp", "crew-authz-clients", str(alfred_dir), str(db), *map(str, sidecars))
+        run("chmod", "g+rws", str(alfred_dir))
+        run("chmod", "g+rw", str(db), *map(str, sidecars))
     tree.mkdir(parents=True, exist_ok=True)
     launcher.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(launcher.parent, stat.S_IMODE(launcher.parent.stat().st_mode) & ~0o022)

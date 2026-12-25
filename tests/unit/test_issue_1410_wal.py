@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -11,6 +12,9 @@ import time
 from contextlib import closing
 from pathlib import Path
 
+import pytest
+
+from agent_crew import queue as queue_mod
 from agent_crew.protocol import TaskRequest
 from agent_crew.queue import TaskQueue
 from scripts.runtime_swap import snapshot_db
@@ -34,6 +38,7 @@ def test_queue_opens_db_in_persistent_wal_with_normal_sync(tmp_db, monkeypatch):
         assert conn.execute("PRAGMA synchronous").fetchone()[0] == 1  # NORMAL
         assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 10000
         assert conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == 1000
+        assert conn.execute("PRAGMA journal_size_limit").fetchone()[0] == 64 * 1024 * 1024
 
 
 def test_existing_rollback_journal_db_is_converted_and_keeps_rows(tmp_db, monkeypatch):
@@ -110,6 +115,7 @@ def test_snapshot_carries_uncheckpointed_wal_commits(tmp_path):
     finally:
         writer.close()
     assert not (tmp_path / "tasks.db.pre-wal").exists()
+    assert not (tmp_path / "tasks.db.pre-shm").exists()
     digest = hashlib.sha256(target.read_bytes()).hexdigest()
     with closing(sqlite3.connect(f"{target.as_uri()}?mode=ro", uri=True)) as copy:
         assert copy.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
@@ -165,3 +171,116 @@ def test_long_reader_in_thread_does_not_delay_concurrent_writer(tmp_db, monkeypa
         release.set()
         thread.join(30)
     assert queue.get_task_status("during-long-read") == "pending"
+
+
+class _ScriptedConn:
+    """Answers journal_mode PRAGMAs like a filesystem without shared memory."""
+
+    def __init__(self, answers):
+        self.answers = list(answers)
+        self.sql = []
+
+    def execute(self, sql):
+        self.sql.append(sql)
+        answer = self.answers.pop(0)
+
+        class _Cursor:
+            def fetchone(self):
+                return (answer,)
+        return _Cursor()
+
+
+def test_enable_wal_keeps_serving_and_warns_when_sqlite_refuses_wal(tmp_db, caplog):
+    conn = _ScriptedConn(["delete", "delete"])
+    with caplog.at_level("WARNING", logger="agent_crew.queue"):
+        assert queue_mod._enable_wal(conn, tmp_db) == "delete"
+    assert conn.sql == ["PRAGMA journal_mode", "PRAGMA journal_mode=WAL"]
+    assert "WAL unavailable" in caplog.text
+
+
+def test_non_wal_fallback_keeps_full_sync_and_default_journal_limit(tmp_db, monkeypatch):
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    monkeypatch.setattr(queue_mod, "_wal_sidecars_shareable", lambda path: False)
+    queue = TaskQueue(tmp_db)
+    with closing(queue._connect()) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+        # A rollback journal is not power-loss safe under NORMAL.
+        assert conn.execute("PRAGMA synchronous").fetchone()[0] == 2  # FULL
+        assert conn.execute("PRAGMA journal_size_limit").fetchone()[0] == -1
+    queue.enqueue(_task("fallback-ok"))
+    assert queue.get_task_status("fallback-ok") == "pending"
+
+
+def test_startup_retries_when_initial_wal_switch_hits_a_lock(tmp_db, monkeypatch):
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    real = queue_mod._enable_wal
+    calls, sleeps = [], []
+
+    def locked_once(conn, path):
+        calls.append(path)
+        if len(calls) == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return real(conn, path)
+
+    monkeypatch.setattr(queue_mod, "_enable_wal", locked_once)
+    monkeypatch.setattr(queue_mod.time, "sleep", sleeps.append)
+    TaskQueue(tmp_db)
+    assert len(calls) == 2 and sleeps == [0.5]
+    with closing(sqlite3.connect(tmp_db)) as db:
+        assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+
+
+@pytest.mark.skipif(shutil.which("setfacl") is None, reason="needs setfacl")
+def test_acl_shared_db_stays_out_of_wal_until_shared_through_setgid_group(tmp_path, monkeypatch):
+    """alfred/tasks.db is shared with crew-authz via ACL; -wal/-shm would not carry it."""
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    home = tmp_path / "proj"
+    home.mkdir()
+    db = home / "tasks.db"
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("CREATE TABLE seed (a)")
+        conn.commit()
+    me = str(os.getuid())
+    subprocess.run(["setfacl", "-m", f"u:{me}:rw-", str(db)], check=True)
+    os.chmod(home, 0o755)
+    os.chmod(db, 0o644)
+    TaskQueue(str(db))
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+    # What owner_root_enforce_setup.sh applies: setgid group dir + group rw.
+    os.chmod(home, 0o2775)
+    os.chmod(db, 0o664)
+    assert queue_mod._wal_sidecars_shareable(str(db))
+    TaskQueue(str(db))
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        conn.execute("INSERT INTO seed VALUES (1)")
+        conn.commit()
+        assert os.stat(str(db) + "-wal").st_gid == os.stat(home).st_gid
+        assert os.stat(str(db) + "-wal").st_mode & 0o060 == 0o060
+
+
+def test_snapshot_refuses_a_copy_that_stays_in_wal(tmp_path, monkeypatch):
+    live = tmp_path / "tasks.db"
+    with closing(sqlite3.connect(live)) as db:
+        db.execute("CREATE TABLE tasks (task_id TEXT)")
+        db.commit()
+    import scripts.runtime_swap as runtime_swap
+    real_connect = sqlite3.connect
+
+    class _StuckTarget(sqlite3.Connection):
+        def execute(self, sql, *args):
+            if sql == "PRAGMA journal_mode=DELETE":
+                return super().execute("PRAGMA journal_mode")
+            return super().execute(sql, *args)
+
+    def connect(path, *a, **kw):
+        if Path(path).name != "tasks.db.pre":
+            return real_connect(path, *a, **kw)
+        conn = real_connect(path, *a, factory=_StuckTarget, **kw)
+        conn.execute("PRAGMA journal_mode=WAL")
+        return conn
+
+    monkeypatch.setattr(runtime_swap.sqlite3, "connect", connect)
+    with pytest.raises(RuntimeError, match="journal_mode=wal"):
+        runtime_swap.snapshot_db(live, tmp_path / "tasks.db.pre")
