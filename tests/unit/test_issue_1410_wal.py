@@ -41,6 +41,14 @@ def test_queue_opens_db_in_persistent_wal_with_normal_sync(tmp_db, monkeypatch):
         assert conn.execute("PRAGMA journal_size_limit").fetchone()[0] == 64 * 1024 * 1024
 
 
+def test_inlined_journal_size_limit_literal_matches_constant(tmp_db, monkeypatch):
+    # The PRAGMA SQL is literal for the #1081 guard; it must track the constant.
+    assert queue_mod._WAL_JOURNAL_SIZE_LIMIT == 67108864
+    with closing(sqlite3.connect(tmp_db)) as conn:
+        queue_mod._apply_wal_connection_pragmas(conn)
+        assert conn.execute("PRAGMA journal_size_limit").fetchone()[0] == queue_mod._WAL_JOURNAL_SIZE_LIMIT
+
+
 def test_existing_rollback_journal_db_is_converted_and_keeps_rows(tmp_db, monkeypatch):
     monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
     TaskQueue(tmp_db).enqueue(_task("before"))

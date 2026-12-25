@@ -1606,7 +1606,8 @@ def task_issue_number(task) -> Optional[int]:
 #: journal_size_limit are per connection. Checkpointing stays on SQLite's
 #: default wal_autocheckpoint (1000 pages, PASSIVE, run by the committing
 #: connection); journal_size_limit truncates the -wal back after a checkpoint
-#: so one long reader cannot leave a permanently oversized file.
+#: so one long reader cannot leave a permanently oversized file. The PRAGMA
+#: inlines this value as a literal (#1081 guard); a test keeps the two equal.
 _WAL_JOURNAL_SIZE_LIMIT = 64 * 1024 * 1024
 
 
@@ -1636,7 +1637,7 @@ def _wal_sidecars_shareable(db_path: str) -> bool:
 def _apply_wal_connection_pragmas(conn: sqlite3.Connection) -> None:
     """Per-connection WAL settings; neither PRAGMA touches the database file."""
     conn.execute("PRAGMA synchronous=NORMAL")
-    conn.execute(f"PRAGMA journal_size_limit={_WAL_JOURNAL_SIZE_LIMIT}")
+    conn.execute("PRAGMA journal_size_limit=67108864")
 
 
 def _enable_wal(conn: sqlite3.Connection, db_path: str) -> str:
