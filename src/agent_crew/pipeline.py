@@ -35,7 +35,7 @@ from agent_crew.fallback import (
     default_agent_for_role,
 )
 from agent_crew.failure_kind import FailureKind, exception_failure_kind
-from agent_crew.lineage_human_gate import LineageHumanGateError
+from agent_crew.lineage_human_gate import DESIGN_ARTIFACT_KIND, LineageHumanGateError
 from agent_crew.loop import _resolve_verdict, handle_test_result
 from agent_crew.role_mapping import default_agent_for_role as baseline_agent_for_role
 from agent_crew.protocol import (
@@ -375,7 +375,7 @@ def verify_implement_artifact(
 #: every task rejected both structurally. `none` is deliberately absent — a
 #: task with no artifact has nothing a gate can prove.
 ARTIFACT_KIND_CONTEXT_KEY = "artifact_kind"
-ARTIFACT_KINDS = ("commit", "rebase", "report", "review")
+ARTIFACT_KINDS = ("commit", "rebase", "report", "review", DESIGN_ARTIFACT_KIND)
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 #: A ref name git will not read as an option, a range or a path escape.
 _SAFE_REF_RE = re.compile(r"^(?!-)(?!.*\.\.)[A-Za-z0-9._/-]+$")
@@ -432,6 +432,8 @@ def verify_task_artifact(
         return verify_report_artifact(task, result, repo_cwd=repo_cwd)
     if kind == "review":
         return verify_review_artifact(task, result)
+    if kind == DESIGN_ARTIFACT_KIND:
+        return verify_design_artifact(task, result)
     return False, (f"unsupported artifact_kind {kind!r}; declare one of "
                    f"{', '.join(ARTIFACT_KINDS)}")
 
@@ -719,6 +721,29 @@ def verify_report_artifact(
     if hashlib.sha256(content.encode("utf-8")).hexdigest() != sha:
         return False, "report sha256 does not match its content"
     return True, f"report {len(content)} chars sha256={sha} ({source})"
+
+
+def verify_design_artifact(task: TaskRequest, result: TaskResult) -> tuple[bool, str]:
+    """A design review must name the bound PR. Frozen dispatch scope takes precedence."""
+    if task.task_type != "review":
+        return False, "design:review_required"
+    context = task.context
+    scope = context.get("scope")
+    frozen = context.get(TaskQueue.FROZEN_REQUEST_KEY)
+    if frozen is not None:
+        if not isinstance(frozen, dict) or frozen.get("kind") != DESIGN_ARTIFACT_KIND:
+            return False, "design:kind_mismatch"
+        scope = frozen.get("scope")
+    binding = scope.get("design_binding") if isinstance(scope, dict) else None
+    if not isinstance(binding, dict) or type(binding.get("pr_number")) is not int:
+        return False, "design:binding_required"
+    pr = binding["pr_number"]
+    requested = context.get("pr_number")
+    if (pr <= 0 or (result.pr_number is not None and result.pr_number != pr)
+            or (requested is not None and normalize_pr_number(requested) != pr)
+            or (frozen is not None and frozen.get("pr_number", pr) != pr)):
+        return False, "design:pr_mismatch"
+    return verify_review_artifact(task, result)
 
 
 def verify_review_artifact(task: TaskRequest, result: TaskResult) -> tuple[bool, str]:
