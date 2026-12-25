@@ -5219,6 +5219,109 @@ class TaskQueue:
             conn.close()
         return self.get_work_intent(op_id)
 
+    def unbind_work_intent(self, op_id: str, task_ids: list, *, reason: str,
+                           authority: str, rebind_to: Optional[str] = None) -> dict:
+        """Remove stale task ids from an intent, optionally moving them (#1415).
+
+        Bind is append-only, and the lineage gate reads intents in every
+        state, so a root left behind by a closed PR blocks every later
+        admission for the intent. Only the binding data changes: the intent's
+        ``task_ids`` and each moved task's ``external_operation_id``. Every
+        refusal leaves both intents untouched (one transaction).
+        """
+        if (not isinstance(task_ids, list) or not task_ids
+                or any(not isinstance(t, str) or not t for t in task_ids)):
+            raise TypeError("task_ids must be a nonempty list of task ids")
+        if not reason or not authority:
+            raise TypeError("reason and authority required")
+        if rebind_to is not None and (not isinstance(rebind_to, str) or not rebind_to):
+            raise TypeError("rebind_to must be a work intent id")
+        if rebind_to == op_id:
+            raise ValueError("rebind_to must differ from the source work intent")
+        removed = list(dict.fromkeys(task_ids))
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            intent = conn.execute("SELECT task_ids, project, state FROM work_intents "
+                                  "WHERE external_operation_id=?", (op_id,)).fetchone()
+            if intent is None:
+                raise KeyError("work intent not found")
+            if rebind_to is not None and conn.execute(
+                    "SELECT 1 FROM work_intents WHERE external_operation_id=?",
+                    (rebind_to,)).fetchone() is None:
+                raise KeyError("rebind_to work intent not found")
+            before = json.loads(intent["task_ids"])
+            unbound = [t for t in removed if t not in before]
+            if unbound:
+                raise ValueError(f"task not bound to this work intent: {', '.join(unbound)}")
+            after = [t for t in before if t not in removed]
+            if not after:
+                raise ValueError("unbind would leave the work intent with no task ids")
+            # A live descendant still bound here would keep running under an
+            # intent whose root no longer explains it.
+            children = {}
+            for row in conn.execute("SELECT task_id, status, context FROM tasks "
+                                    "WHERE project=?", (intent["project"],)).fetchall():
+                parent = self._row_context(row).get("prev_task_id")
+                if isinstance(parent, str) and parent:
+                    children.setdefault(parent, []).append(row)
+            remaining = set(after)
+            frontier, seen = list(removed), set(removed)
+            for parent in frontier:
+                for child in children.get(parent, ()):
+                    if child["task_id"] in seen:
+                        continue
+                    seen.add(child["task_id"])
+                    if (child["task_id"] in remaining
+                            and child["status"] not in TERMINAL_TASK_STATUSES):
+                        raise ValueError(
+                            f"{parent} has a live descendant still bound: "
+                            f"{child['task_id']} ({child['status']})")
+                    frontier.append(child["task_id"])
+            now = time.time()
+            conn.execute("UPDATE work_intents SET task_ids=?, last_progress_at=? "
+                         "WHERE external_operation_id=?", (json.dumps(after), now, op_id))
+            for task_id in removed:
+                row = conn.execute("SELECT context FROM tasks WHERE task_id=?",
+                                   (task_id,)).fetchone()
+                if row is None:
+                    continue
+                context = self._row_context(row)
+                if context.get("external_operation_id") not in (None, op_id):
+                    continue
+                if rebind_to is None:
+                    context.pop("external_operation_id", None)
+                else:
+                    context["external_operation_id"] = rebind_to
+                conn.execute("UPDATE tasks SET context=? WHERE task_id=?",
+                             (json.dumps(context), task_id))
+            target_before = target_after = None
+            if rebind_to is not None:
+                target_before = json.loads(conn.execute(
+                    "SELECT task_ids FROM work_intents WHERE external_operation_id=?",
+                    (rebind_to,)).fetchone()["task_ids"])
+                for task_id in removed:
+                    self._bind_work_intent_on(conn, rebind_to, task_id, now,
+                                              project=intent["project"])
+                target_after = json.loads(conn.execute(
+                    "SELECT task_ids FROM work_intents WHERE external_operation_id=?",
+                    (rebind_to,)).fetchone()["task_ids"])
+            self._append_exec_event_on(
+                conn, "work-intent:" + op_id, "work_intent_unbound", now,
+                external_operation_id=op_id, authority=authority, reason=reason,
+                task_ids=removed, before=before, after=after, rebind_to=rebind_to,
+                rebind_before=target_before, rebind_after=target_after)
+            self._terminalize_work_intent_on(conn, op_id, now)
+            if rebind_to is not None:
+                self._terminalize_work_intent_on(conn, rebind_to, now)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        return self.get_work_intent(op_id)
+
     def advance_work_intents(self, now: float) -> list[tuple[str, str]]:
         """Reconcile unsuccessful work and surface due notices on the watchdog tick."""
         notices = []

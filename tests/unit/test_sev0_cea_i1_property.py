@@ -261,6 +261,8 @@ DOCUMENTED_MUTATING_ROUTES = {
     ("POST", "/work-intents/{op_id}/block"),
     ("POST", "/work-intents/{op_id}/reject"),
     ("POST", "/work-intents/{op_id}/supersede"),
+    # #1415: removes/moves bound ids; never creates or requeues a task.
+    ("POST", "/work-intents/{op_id}/unbind"),
 }
 INGRESS_ROUTES = {("POST", "/tasks"), ("POST", "/work-intents/admit")}
 REQUEUE_ROUTES = {("POST", "/tasks/{task_id}/recover")}
