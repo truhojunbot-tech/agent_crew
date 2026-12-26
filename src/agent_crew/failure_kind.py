@@ -81,16 +81,60 @@ NO_WORK_CONFIG_ERROR_CODES = frozenset({
     "config_error",
 })
 
+# Generic terminal/wrapper codes that must not shadow a specific structured
+# provider code (e.g. cyber_policy) on the same record or in the same attempt.
+_GENERIC_WRAPPER_CODES = frozenset({
+    "",
+    "unknown",
+    "unknown_error",
+    "unexpected_error",
+    "error",
+    "failed",
+    "failure",
+    "turn_failed",
+    "turn.failed",
+    "internal_error",
+    "internal",
+    "server_error",
+    "api_error",
+    "provider_error",
+    "agent_failed",
+    "http_500",
+    "http_502",
+    "http_503",
+    "http_504",
+})
+
+
+def _is_specific_provider_code(code: Optional[str]) -> bool:
+    return isinstance(code, str) and code.strip().lower() not in _GENERIC_WRAPPER_CODES
+
+
+def _normalize_structured_code(value) -> Optional[str]:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return f"http_{value}"
+    if isinstance(value, str) and value.strip():
+        return value.strip().lower()
+    return None
+
 
 def _extract_codex_error_info_code(value) -> Optional[str]:
     """Extract a machine code from Codex's structured ``codex_error_info`` field."""
     if isinstance(value, str) and value.strip():
         return value.strip()
     if isinstance(value, dict):
+        found: list[str] = []
         for key in ("code", "type", "reason"):
             inner = value.get(key)
             if isinstance(inner, str) and inner.strip():
-                return inner.strip()
+                found.append(inner.strip())
+        if found:
+            for item in found:
+                if _is_specific_provider_code(item):
+                    return item
+            return found[0]
         if len(value) == 1:
             only_key = next(iter(value))
             if isinstance(only_key, str) and only_key.strip():
@@ -101,6 +145,8 @@ def _extract_codex_error_info_code(value) -> Optional[str]:
 def content_policy_refusal_code(error_info: Optional[dict]) -> Optional[str]:
     """Return the normalized content-policy refusal code if ``error_info`` proves one."""
     if not isinstance(error_info, dict):
+        return None
+    if error_info.get("provider_code_conflict"):
         return None
     kind = error_info.get("kind")
     reason = error_info.get("reason")
@@ -125,9 +171,11 @@ def provider_no_work_failure_code(error_info: Optional[dict]) -> Optional[tuple[
 
     Returns ``(category, code)`` for content-policy refusal, provider config/auth
     error, or provider limit (excluding exhausted transient retries), else ``None``.
-    Timeouts and unknown provider codes always fail closed.
+    Timeouts, conflicting causes, and unknown provider codes always fail closed.
     """
     if not isinstance(error_info, dict):
+        return None
+    if error_info.get("provider_code_conflict"):
         return None
     policy_code = content_policy_refusal_code(error_info)
     if policy_code is not None:
@@ -259,22 +307,38 @@ def classify_provider_record(agent: str, record: dict, *,
 
     error = record.get("error")
     error = error if isinstance(error, dict) else {}
-    codex_error_info = (
-        _extract_codex_error_info_code(record.get("codex_error_info"))
-        or _extract_codex_error_info_code(error.get("codex_error_info"))
-    ) if agent == "codex" else None
-    code = (record.get("code") or error.get("code") or error.get("type")
-            or codex_error_info
-            or record.get("status_code") or record.get("reason"))
-    if isinstance(code, int):
-        code = f"http_{code}"
-    code = str(code or "").upper()
+    raw_candidates: list = []
+    if agent == "codex":
+        raw_candidates.extend([
+            _extract_codex_error_info_code(record.get("codex_error_info")),
+            _extract_codex_error_info_code(error.get("codex_error_info")),
+        ])
+    raw_candidates.extend([
+        record.get("code"),
+        error.get("code"),
+        error.get("type"),
+        record.get("status_code"),
+        record.get("reason"),
+        error.get("reason"),
+    ])
     http_status = record.get("api_error_status") or record.get("http_status")
     if http_status == 429:
-        code = "HTTP_429"
+        raw_candidates.append("http_429")
     retry_after = record.get("retry_after")
     if not isinstance(retry_after, (int, float)) or isinstance(retry_after, bool) or retry_after < 0:
         retry_after = None
+
+    specific_codes: list[str] = []
+    generic_codes: list[str] = []
+    for raw in raw_candidates:
+        norm = _normalize_structured_code(raw)
+        if not norm:
+            continue
+        if _is_specific_provider_code(norm):
+            if norm not in specific_codes:
+                specific_codes.append(norm)
+        elif norm != "unknown" and norm not in generic_codes:
+            generic_codes.append(norm)
 
     # Codex emits quota/capacity as provider-owned error events with a message,
     # without a machine code. The anchored phrases are read only from those
@@ -283,22 +347,28 @@ def classify_provider_record(agent: str, record: dict, *,
     if agent == "codex":
         message = error.get("message") if record.get("type") == "turn.failed" else record.get("message")
         if isinstance(message, str) and _CODEX_QUOTA.match(message):
-            code = "CODEX_QUOTA_EXHAUSTED"
+            if "codex_quota_exhausted" not in specific_codes:
+                specific_codes.append("codex_quota_exhausted")
+            if "http_429" in specific_codes:
+                specific_codes.remove("http_429")
             if retry_after is None:
                 retry_after = _codex_reset_after(
                     message, failed_at if failed_at is not None else time.time())
         elif isinstance(message, str) and _CODEX_CAPACITY.match(message):
-            code = "CODEX_CAPACITY"
-    elif is_agy_runner(agent) and not code:
+            if "codex_capacity" not in specific_codes:
+                specific_codes.append("codex_capacity")
+            if "http_429" in specific_codes:
+                specific_codes.remove("http_429")
+    elif is_agy_runner(agent) and not specific_codes and not generic_codes:
         # AGY reports this configuration failure in its terminal JSON error
         # field without a code. Keep the match anchored to that provider event.
         message = record.get("error")
         if (record.get("status") == "ERROR" and record.get("num_turns") == 0
                 and isinstance(message, str) and _GEMINI_INVALID_MODEL.match(message)):
-            code = "INVALID_MODEL"
+            specific_codes.append("invalid_model")
         elif (record.get("status") == "ERROR" and isinstance(message, str)
                 and _AGY_QUOTA.match(message)):
-            code = "QUOTA_EXHAUSTED"
+            specific_codes.append("quota_exhausted")
             if retry_after is None:
                 retry_after = _agy_reset_after(message)
 
@@ -310,6 +380,21 @@ def classify_provider_record(agent: str, record: dict, *,
         if retry_after is not None:
             result["retry_at"] = failed_at + retry_after
         return result
+
+    if len(specific_codes) > 1:
+        return {
+            "kind": FailureKind.AGENT_FAILED.value,
+            "provider_code": "conflict",
+            "provider_code_conflict": True,
+            "conflicting_codes": sorted(specific_codes),
+            "retry_after": retry_after,
+        }
+    if len(specific_codes) == 1:
+        code = specific_codes[0].upper()
+    elif generic_codes:
+        code = generic_codes[0].upper()
+    else:
+        code = ""
 
     if code in {"MODEL_CAPACITY_EXHAUSTED", "CODEX_CAPACITY"}:
         kind = FailureKind.CAPACITY
@@ -343,7 +428,6 @@ def provider_failure_from_log(log_path: str, *, agent: str,
             data = stream.read().decode("utf-8", errors="replace")
     except OSError:
         return None
-    failure = None
     priority = {FailureKind.AGENT_FAILED.value: 0,
                 FailureKind.TRANSIENT.value: 1,
                 FailureKind.TIMEOUT.value: 1,
@@ -351,9 +435,8 @@ def provider_failure_from_log(log_path: str, *, agent: str,
                 FailureKind.CONFIG_ERROR.value: 2,
                 FailureKind.PROVIDER_LIMIT.value: 3}
 
-    def _rank(item: dict) -> tuple[int, int]:
-        code = item.get("provider_code")
-        return (priority[item["kind"]], 0 if code in (None, "", "unknown") else 1)
+    specific_events: list[dict] = []
+    generic_events: list[dict] = []
 
     for line in data.splitlines():
         agy_envelope = is_agy_runner(agent) and line.startswith("AGY_ERROR: ")
@@ -372,21 +455,68 @@ def provider_failure_from_log(log_path: str, *, agent: str,
                 and not (isinstance(record, dict) and record.get("event") == "result")):
             continue
         classified = classify_provider_record(agent, record, failed_at=failed_at)
-        if classified and (failure is None or _rank(classified) >= _rank(failure)):
-            failure = classified
-    return failure
+        if not classified:
+            continue
+        if classified.get("provider_code_conflict") or _is_specific_provider_code(classified.get("provider_code")):
+            specific_events.append(classified)
+        else:
+            generic_events.append(classified)
+
+    if specific_events:
+        distinct_codes: set[str] = set()
+        has_conflict = False
+        for item in specific_events:
+            if item.get("provider_code_conflict"):
+                has_conflict = True
+                distinct_codes.update(item.get("conflicting_codes") or ())
+            else:
+                distinct_codes.add(str(item["provider_code"]).lower())
+        if has_conflict or len(distinct_codes) > 1:
+            return {
+                "kind": FailureKind.AGENT_FAILED.value,
+                "provider_code": "conflict",
+                "provider_code_conflict": True,
+                "conflicting_codes": sorted(distinct_codes),
+                "retry_after": None,
+            }
+        # All specific events agree on the same structured code; keep the
+        # highest-priority / richest representation regardless of trailing generic wrappers.
+        best = specific_events[0]
+        for item in specific_events[1:]:
+            best_rank = (priority[best["kind"]], 1 if best.get("retry_after") is not None else 0)
+            item_rank = (priority[item["kind"]], 1 if item.get("retry_after") is not None else 0)
+            if item_rank >= best_rank:
+                best = item
+        return best
+
+    if generic_events:
+        best = generic_events[0]
+        for item in generic_events[1:]:
+            best_rank = (priority[best["kind"]], 0 if best.get("provider_code") in (None, "", "unknown") else 1)
+            item_rank = (priority[item["kind"]], 0 if item.get("provider_code") in (None, "", "unknown") else 1)
+            if item_rank >= best_rank:
+                best = item
+        return best
+
+    return None
 
 
 def provider_num_turns_from_log(log_path: str, *, agent: str,
                                 since_offset: int = 0) -> Optional[int]:
-    """Read ``num_turns`` from this attempt's terminal provider JSON record, if present."""
+    """Read unanimous ``num_turns`` from this attempt's terminal provider JSON records.
+
+    Fails closed (returns ``None``) when no terminal record is present, when any
+    terminal record omits or has a malformed/bool ``num_turns``, or when multiple
+    terminal records disagree (e.g. 2 then 0).
+    """
     try:
         with open(log_path, "rb") as stream:
             stream.seek(max(0, since_offset))
             data = stream.read().decode("utf-8", errors="replace")
     except OSError:
         return None
-    turns: Optional[int] = None
+    observed: list[int] = []
+    codex_completed_activity = False
     for line in data.splitlines():
         try:
             record = json.loads(line)
@@ -398,13 +528,34 @@ def provider_num_turns_from_log(log_path: str, *, agent: str,
             if record.get("event") != "result":
                 continue
             inner = record.get("result")
-            value = inner.get("num_turns") if isinstance(inner, dict) else None
+            if not isinstance(inner, dict):
+                return None
+            value = inner.get("num_turns")
+            if type(value) is not int or value < 0:
+                return None
+            observed.append(value)
         elif agent == "claude":
             if record.get("type") != "result":
                 continue
             value = record.get("num_turns")
+            if type(value) is not int or value < 0:
+                return None
+            observed.append(value)
+        elif agent == "codex":
+            rec_type = record.get("type")
+            if rec_type in {"turn.completed", "item.completed"}:
+                codex_completed_activity = True
+            elif rec_type in {"turn.failed", "error", "result"} and "num_turns" in record:
+                value = record.get("num_turns")
+                if type(value) is not int or value < 0:
+                    return None
+                observed.append(value)
         else:
             continue
-        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
-            turns = value
-    return turns
+    if not observed:
+        return None
+    if len(set(observed)) != 1:
+        return None
+    if codex_completed_activity and observed[0] == 0:
+        return None
+    return observed[0]

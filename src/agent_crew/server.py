@@ -3885,6 +3885,10 @@ def create_app(
             await asyncio.to_thread(state["queue"].backfill_not_run_refusals)
         except Exception:
             logger.exception("HOLD: test_not_run refusal recovery failed")
+        try:
+            await asyncio.to_thread(state["queue"].reconcile_provider_no_work_releases)
+        except Exception:
+            logger.exception("provider no-work release recovery at startup failed — rows remain recoverable")
         # A result may have committed under STOP just before a swap. Drain its
         # existing outbox on the first unpaused boot, before dispatch begins.
         try:
@@ -7616,8 +7620,6 @@ def create_app(
             # Stash it first, named after the task; completed tasks are reset
             # exactly as before.
             _reset_safe = False
-            _worktree_clean = False
-            _worktree_head_sha = None
             _post_status = q().get_task_status(task.task_id)
             try:
                 if wt and _post_status != "completed":
@@ -7627,16 +7629,26 @@ def create_app(
                                      "manual recovery required; refusing reset", role,
                                      task.task_id, wt)
                         await _retry_locked_dispatch_write(
-                            q().annotate_error_info, task.task_id, {
-                                "wip_stash_error": "manual_recovery_required", "wip_worktree": wt})
+                            q().record_failed_worktree_evidence,
+                            task.task_id,
+                            worktree_clean=False,
+                            wip_stash_error="manual_recovery_required",
+                            wip_worktree=wt,
+                            release=False,
+                        )
                     else:
                         _reset_safe = True
                     if _wip:
                         await _retry_locked_dispatch_write(
-                            q().annotate_error_info, task.task_id, {
-                                "wip_stash": _wip, "wip_worktree": wt})
+                            q().record_failed_worktree_evidence,
+                            task.task_id,
+                            worktree_clean=False,
+                            wip_stash=_wip,
+                            wip_worktree=wt,
+                            release=False,
+                        )
                     elif _wip == "" and _post_status == "failed":
-                        _worktree_clean = True
+                        _worktree_head_sha = None
                         _head_proc = await asyncio.to_thread(
                             subprocess.run,
                             ["git", "-C", wt, "rev-parse", "HEAD"],
@@ -7646,33 +7658,22 @@ def create_app(
                             _cand = _head_proc.stdout.strip().lower()
                             if len(_cand) == 40 and all(c in "0123456789abcdef" for c in _cand):
                                 _worktree_head_sha = _cand
-                        _clean_info: dict = {"worktree_clean": True}
-                        if _worktree_head_sha:
-                            _clean_info["worktree_head_sha"] = _worktree_head_sha
-                        await _retry_locked_dispatch_write(
-                            q().annotate_error_info, task.task_id, _clean_info)
+                        _rec = await _retry_locked_dispatch_write(
+                            q().record_failed_worktree_evidence,
+                            task.task_id,
+                            worktree_clean=bool(_worktree_head_sha),
+                            head_sha=_worktree_head_sha,
+                            release=True,
+                        )
+                        if _rec.get("released"):
+                            logger.info(
+                                "dispatcher: released extra-round slot for no-work provider failure task=%s",
+                                task.task_id,
+                            )
                 else:
                     _reset_safe = True
             except Exception:
                 logger.exception(f"dispatcher: wip stash failed for {role} task={task.task_id}")
-            if _worktree_clean and _worktree_head_sha and _post_status == "failed":
-                try:
-                    _released = await _retry_locked_dispatch_write(
-                        q().release_provider_no_work_failure,
-                        task.task_id,
-                        current_head_sha=_worktree_head_sha,
-                        worktree_clean=True,
-                    )
-                    if _released:
-                        logger.info(
-                            "dispatcher: released extra-round slot for no-work provider failure task=%s",
-                            task.task_id,
-                        )
-                except Exception:
-                    logger.exception(
-                        "dispatcher: failed to release no-work provider failure slot task=%s",
-                        task.task_id,
-                    )
             if _reset_safe:
                 try:
                     await asyncio.to_thread(subprocess.run,
@@ -7843,6 +7844,10 @@ def create_app(
                         await asyncio.to_thread(_resume_codex_quota_holds)
                     except Exception:
                         logger.exception("codex quota hold scan failed — continuing dispatch")
+                    try:
+                        await asyncio.to_thread(q().reconcile_provider_no_work_releases)
+                    except Exception:
+                        logger.exception("provider no-work release reconciliation failed — continuing dispatch")
                     try:
                         await asyncio.to_thread(_apply_pool_signal)
                     except Exception:

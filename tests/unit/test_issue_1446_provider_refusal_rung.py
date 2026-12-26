@@ -18,6 +18,8 @@ from agent_crew.failure_kind import (
     FailureKind,
     classify_provider_record,
     provider_failure_from_log,
+    provider_no_work_failure_code,
+    provider_num_turns_from_log,
 )
 from agent_crew.protocol import TaskResult
 from agent_crew.queue import TaskQueue
@@ -74,6 +76,9 @@ def _fail_dispatched(
     summary: str | None = None,
     extra_error: dict | None = None,
     context_patch: dict | None = None,
+    record_worktree_evidence: bool = True,
+    worktree_clean: bool = True,
+    worktree_head_sha: str | None = None,
 ) -> None:
     claimed = queue.dequeue(agent=agent, role="implementer", claimed_via="dispatcher")
     assert claimed is not None and claimed.task_id == task_id
@@ -102,6 +107,13 @@ def _fail_dispatched(
         expected_status="in_progress",
         dispatcher_failed=dispatcher_failed,
     )
+    if record_worktree_evidence and status == "failed":
+        queue.record_failed_worktree_evidence(
+            task_id,
+            worktree_clean=worktree_clean,
+            head_sha=(worktree_head_sha if worktree_head_sha is not None else head_sha),
+            release=False,
+        )
 
 
 def _named_terminal(
@@ -486,12 +498,16 @@ def test_release_refuses_missing_or_contradicted_no_work_evidence(q, monkeypatch
     clean_arg = True
 
     if veto == "dirty_worktree":
+        fail_kw["worktree_clean"] = False
         clean_arg = False
     elif veto == "unknown_worktree":
+        fail_kw["record_worktree_evidence"] = False
         clean_arg = None
     elif veto == "wip_stash":
         fail_kw["extra_error"] = {"wip_stash": HEAD_C}
+        fail_kw["record_worktree_evidence"] = False
     elif veto == "moved_head":
+        fail_kw["worktree_head_sha"] = HEAD_B
         head_arg = HEAD_B
     elif veto == "commit_recorded":
         fail_kw["context_patch"] = {"result_commit": HEAD_B}
@@ -507,7 +523,8 @@ def test_release_refuses_missing_or_contradicted_no_work_evidence(q, monkeypatch
                        provider_code="quota_exhausted", extra_error={"provider_num_turns": 1})
     elif veto == "provider_limit_spent_nonce":
         fail_kw.update(kind="provider_limit", reason="provider_limit",
-                       provider_code="quota_exhausted", spend_nonce=True)
+                       provider_code="quota_exhausted", spend_nonce=True,
+                       extra_error={"provider_num_turns": 0})
 
     _fail_dispatched(q, "x1", **fail_kw)
     assert q.release_provider_no_work_failure(
@@ -613,3 +630,535 @@ def test_dispatcher_codex_cyber_policy_end_to_end(
         assert failed.error_info.get("worktree_head_sha") == head
         assert len(_releases(q)) == 1
         assert q.enqueue(terminal("term1b", model="strong")) == "term1b"
+
+
+# ---------------------------------------------------------------------------
+# 5. Review r0 regressions (Findings 1–5)
+# ---------------------------------------------------------------------------
+
+# --- Finding 1: Both named and receipt routes require positive worktree/head proof ---
+
+@pytest.mark.parametrize("case,expected_named", [
+    ("missing_evidence", "no_work_evidence_missing"),
+    ("clean_false", "worktree_not_clean"),
+    ("moved_local_head", "worktree_head_moved"),
+    ("dirty_flag", "worktree_edits_recorded"),
+])
+def test_f1_named_and_receipt_fail_closed_without_positive_worktree_proof(
+    spent, tmp_path, monkeypatch, case, expected_named
+):
+    q = spent
+    monkeypatch.setattr(TaskQueue, "_resolve_review_head", lambda *a: HEAD_A)
+    assert q.enqueue(terminal("term1", model="strong")) == "term1"
+
+    if case == "missing_evidence":
+        _fail_dispatched(
+            q, "term1", provider_code="cyber_policy", model="strong",
+            record_worktree_evidence=False,
+        )
+    elif case == "clean_false":
+        _fail_dispatched(
+            q, "term1", provider_code="cyber_policy", model="strong",
+            worktree_clean=False, worktree_head_sha=HEAD_A,
+        )
+    elif case == "moved_local_head":
+        # PR head is still HEAD_A, but local worktree HEAD moved to HEAD_B.
+        _fail_dispatched(
+            q, "term1", provider_code="cyber_policy", model="strong",
+            worktree_clean=True, worktree_head_sha=HEAD_B,
+        )
+    elif case == "dirty_flag":
+        _fail_dispatched(
+            q, "term1", provider_code="cyber_policy", model="strong",
+            extra_error={"worktree_dirty": True}, record_worktree_evidence=False,
+        )
+
+    # Receipt route refuses (even if kwargs try to assert clean/HEAD_A).
+    assert q.release_provider_no_work_failure(
+        "term1", current_head_sha=HEAD_A, worktree_clean=True
+    ) is False
+    assert _releases(q) == []
+
+    # Named replacement route ALSO fails closed using the same shared predicate.
+    signed_rep = _signed_for_replace(
+        q, tmp_path, review_id="review5", finding="555", replaces="term1", task_id="term1b"
+    )
+    denied(signed_rep, _named_terminal("term1b", "term1", model="strong"), expected_named)
+    assert q.get_task("term1b") is None
+    assert _releases(q) == []
+
+
+def test_f1_f4_restart_observation_before_and_after_worktree_evidence(
+    spent, tmp_path, monkeypatch, unused_tcp_port
+):
+    q = spent
+    monkeypatch.setattr(TaskQueue, "_resolve_review_head", lambda *a: HEAD_A)
+    assert q.enqueue(terminal("term1", model="strong")) == "term1"
+    # Crash after failed state is published, BEFORE worktree evidence is recorded.
+    _fail_dispatched(
+        q, "term1", provider_code="cyber_policy", model="strong",
+        record_worktree_evidence=False,
+    )
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "0")
+    wt_inspect = AsyncMock(side_effect=AssertionError("must not re-inspect worktree on restart"))
+    monkeypatch.setattr(server, "_stash_dirty_worktree", wt_inspect)
+
+    app1 = server.create_app(
+        db_path=q.db_path, project="agent_crew", port=unused_tcp_port,
+        watchdog_disabled=True, anomaly_disabled=True, coordinator_notify_fn=lambda msg: True,
+    )
+    with TestClient(app1):
+        pass
+    assert _releases(q) == []
+    assert wt_inspect.call_count == 0
+    denied(q, terminal("term1b", model="strong"), "terminal_rounds_exhausted")
+
+    # Now persist immutable positive worktree evidence WITHOUT releasing (simulating crash
+    # between evidence write and release receipt insertion).
+    rec = q.record_failed_worktree_evidence(
+        "term1", worktree_clean=True, head_sha=HEAD_A, release=False
+    )
+    assert rec == {"recorded": True, "released": False}
+    assert _releases(q) == []
+
+    # Restart recovers the missing release receipt idempotently from stored DB evidence.
+    app2 = server.create_app(
+        db_path=q.db_path, project="agent_crew", port=unused_tcp_port,
+        watchdog_disabled=True, anomaly_disabled=True, coordinator_notify_fn=lambda msg: True,
+    )
+    with TestClient(app2):
+        pass
+    assert len(_releases(q)) == 1
+    assert wt_inspect.call_count == 0
+    # Replaying reconciliation is a no-op (no duplicate receipts).
+    assert q.reconcile_provider_no_work_releases() == []
+    assert len(_releases(q)) == 1
+    assert q.enqueue(terminal("term1b", model="strong")) == "term1b"
+
+
+# --- Finding 2: Exact rung, model, and provider pinning on both routes ---
+
+@pytest.mark.parametrize("route", ["named", "receipt_explicit", "receipt_implicit"])
+def test_f2_freed_terminal_slot_rejects_alternate_model_provider_or_rung(
+    spent, tmp_path, monkeypatch, route
+):
+    q = spent
+    monkeypatch.setattr(TaskQueue, "_resolve_review_head", lambda *a: HEAD_A)
+    assert q.enqueue(terminal("term1", model="strong", family="codex")) == "term1"
+    _fail_dispatched(q, "term1", provider_code="cyber_policy", model="strong", spend_nonce=True)
+
+    if route != "named":
+        assert q.release_provider_no_work_failure("term1") is True
+
+    mutations = [
+        ("alt_unused_model", "model_mismatch"),
+        ("alt_provider", "model_mismatch"),
+        ("already_used_model", "model_reused"),
+        ("wrong_rung_design", "rung_mismatch"),
+        ("wrong_grant_kind_corrective", "rung_mismatch"),
+    ]
+    for idx, (mutation, expected_reason) in enumerate(mutations):
+        tid = f"term1b-bad-{idx}"
+        if mutation == "alt_unused_model":
+            req = (
+                _named_terminal(tid, "term1", model="strongest", family="codex")
+                if route == "named"
+                else terminal(tid, model="strongest", family="codex")
+            )
+        elif mutation == "alt_provider":
+            req = (
+                _named_terminal(tid, "term1", model="new", family="claude")
+                if route == "named"
+                else terminal(tid, model="new", family="claude")
+            )
+        elif mutation == "already_used_model":
+            req = (
+                _named_terminal(tid, "term1", model="prior", family="codex")
+                if route == "named"
+                else terminal(tid, model="prior", family="codex")
+            )
+        elif mutation == "wrong_rung_design":
+            req = terminal(tid, category="DESIGN")
+            req.branch = f"agent/1446-{tid}"
+            req.context["technical_extra_round"]["authorizer"] = "alfred"
+            if route == "named":
+                req.context["technical_extra_round"]["replaces_task_id"] = "term1"
+                req.context["replaces_task_id"] = "term1"
+        elif mutation == "wrong_grant_kind_corrective":
+            req = terminal(tid, model="strong", family="codex")
+            req.branch = f"agent/1446-{tid}"
+            req.context["technical_extra_round"]["grant_kind"] = "corrective_round"
+            if route == "named":
+                req.context["technical_extra_round"]["authorizer"] = "alfred"
+                req.context["technical_extra_round"]["replaces_task_id"] = "term1"
+                req.context["replaces_task_id"] = "term1"
+                req.context["capability_id"] = "lineage_design_round"
+
+        if route == "receipt_explicit":
+            req.context["replaces_task_id"] = "term1"
+
+        target_queue = (
+            _signed_for_replace(
+                q, tmp_path, review_id="review5", finding="555", replaces="term1", task_id=tid
+            )
+            if route == "named"
+            else q
+        )
+        denied(target_queue, req, expected_reason)
+        assert q.get_task(tid) is None
+
+    # After all invalid mutations are denied (no slot/descriptor corruption),
+    # the exact same rung, model, and provider retry still succeeds once.
+    valid_req = (
+        _named_terminal("term1b-ok", "term1", model="strong", family="codex")
+        if route == "named"
+        else terminal("term1b-ok", model="strong", family="codex")
+    )
+    if route == "receipt_explicit":
+        valid_req.context["replaces_task_id"] = "term1"
+    valid_queue = (
+        _signed_for_replace(
+            q, tmp_path, review_id="review5", finding="555", replaces="term1", task_id="term1b-ok"
+        )
+        if route == "named"
+        else q
+    )
+    assert valid_queue.enqueue(valid_req) == "term1b-ok"
+
+
+def test_f2_receipt_x2_rejects_provider_or_model_drift_and_no_target_without_release(
+    q, monkeypatch
+):
+    monkeypatch.setattr("agent_crew.github.pr_has_comment_containing", lambda *a, **kw: False)
+    monkeypatch.setattr(TaskQueue, "_resolve_review_head", lambda *a: HEAD_A)
+    exhausted(q)
+    assert q.enqueue(extra("x1")) == "x1"
+    review(q, "x1", "review2")
+    refuse(q, "review2")
+    assert q.enqueue(extra("x2", parent="review2", finding="c222")) == "x2"
+    _fail_dispatched(
+        q, "x2",
+        kind="config_error", reason="config_error", provider_code="invalid_model",
+        agent="codex", extra_error={"provider_num_turns": 0},
+    )
+    # Without a release receipt, no-explicit-target retry is refused.
+    denied(q, extra("x2-norel", parent="review2", finding="c222"), "review_already_used")
+
+    assert q.release_provider_no_work_failure("x2") is True
+    # Attempting to swap provider to claude on the freed x2 slot is refused.
+    alt_provider = extra("x2-claude", parent="review2", finding="c222", agent_override="claude")
+    denied(q, alt_provider, "provider_mismatch")
+    # Attempting to attach a different model pin is refused.
+    alt_model = extra("x2-model", parent="review2", finding="c222", model="other-model")
+    denied(q, alt_model, "model_mismatch")
+    # Exact same provider/rung succeeds, consumes once, and blocks duplicate/chained transfers.
+    assert q.enqueue(extra("x2b", parent="review2", finding="c222")) == "x2b"
+    denied(q, extra("x2-dup", parent="review2", finding="c222", replaces_task_id="x2"),
+           "replaces_task_id_already_used")
+
+
+# --- Finding 3: Strict provider turn parsing & attempt-bound activity proof ---
+
+@pytest.mark.parametrize("agent,lines,expected", [
+    ("gemini", [{"event": "result", "result": {"status": "ERROR", "num_turns": 0}}], 0),
+    ("gemini", [
+        {"event": "result", "result": {"status": "ERROR", "num_turns": 0}},
+        {"event": "result", "result": {"status": "ERROR", "num_turns": 0}},
+    ], 0),
+    ("gemini", [{"event": "result", "result": {"status": "ERROR", "num_turns": 1}}], 1),
+    ("gemini", [
+        {"event": "result", "result": {"status": "ERROR", "num_turns": 2}},
+        {"event": "result", "result": {"status": "ERROR", "num_turns": 0}},
+    ], None),
+    ("gemini", [
+        {"event": "result", "result": {"status": "ERROR", "num_turns": 0}},
+        {"event": "result", "result": {"status": "ERROR", "num_turns": 2}},
+    ], None),
+    ("gemini", [
+        {"event": "result", "result": {"status": "ERROR", "num_turns": 0}},
+        {"event": "result", "result": {"status": "ERROR"}},
+    ], None),
+    ("gemini", [{"event": "result", "result": {"status": "ERROR", "num_turns": False}}], None),
+    ("gemini", [{"event": "result", "result": {"status": "ERROR", "num_turns": "0"}}], None),
+    ("gemini", [{"event": "result", "result": {"status": "ERROR"}}], None),
+    ("claude", [{"type": "result", "is_error": True, "num_turns": 0}], 0),
+    ("claude", [
+        {"type": "result", "is_error": True, "num_turns": 1},
+        {"type": "result", "is_error": True, "num_turns": 0},
+    ], None),
+    ("codex", [
+        {"type": "turn.completed"},
+        {"type": "turn.failed", "num_turns": 0, "error": {"message": "fail"}},
+    ], None),
+])
+def test_f3_provider_num_turns_from_log_rejects_missing_malformed_and_conflicting(
+    tmp_path, agent, lines, expected
+):
+    log = tmp_path / f"{agent}.log"
+    log.write_text("\n".join(json.dumps(line) for line in lines) + "\n")
+    assert provider_num_turns_from_log(str(log), agent=agent) == expected
+
+
+def test_f3_provider_num_turns_isolated_across_attempts_via_offset(tmp_path):
+    log = tmp_path / "gem.log"
+    attempt1 = json.dumps({"event": "result", "result": {"status": "ERROR", "num_turns": 2}}) + "\n"
+    attempt2 = json.dumps({"event": "result", "result": {"status": "ERROR", "num_turns": 0}}) + "\n"
+    log.write_text(attempt1 + attempt2)
+    assert provider_num_turns_from_log(str(log), agent="gemini", since_offset=0) is None
+    assert provider_num_turns_from_log(str(log), agent="gemini", since_offset=len(attempt1.encode())) == 0
+
+
+@pytest.mark.parametrize("bad_case", [
+    "missing_turns",
+    "bool_false_turns",
+    "string_zero_turns",
+    "negative_turns",
+    "one_turn",
+    "nonce_consumed",
+    "transient_retry",
+    "stale_provider_attempt",
+    "future_provider_attempt",
+    "bool_provider_attempt",
+    "wrong_provider_receipt",
+    "stale_worktree_attempt",
+    "wrong_worktree_receipt",
+])
+def test_f3_config_limit_activity_and_attempt_binding_reject_invalid_on_both_routes(
+    q, tmp_path, monkeypatch, bad_case
+):
+    monkeypatch.setattr("agent_crew.github.pr_has_comment_containing", lambda *a, **kw: False)
+    monkeypatch.setattr(TaskQueue, "_resolve_review_head", lambda *a: HEAD_A)
+    exhausted(q)
+    assert q.enqueue(extra("x1")) == "x1"
+    review(q, "x1", "review2")
+    refuse(q, "review2")
+    assert q.enqueue(extra("x2", parent="review2", finding="c222")) == "x2"
+
+    extra_err: dict = {"provider_num_turns": 0}
+    ctx_patch: dict = {}
+    spend_nonce = False
+    if bad_case == "missing_turns":
+        extra_err = {}
+    elif bad_case == "bool_false_turns":
+        extra_err = {"provider_num_turns": False}
+    elif bad_case == "string_zero_turns":
+        extra_err = {"provider_num_turns": "0"}
+    elif bad_case == "negative_turns":
+        extra_err = {"provider_num_turns": -1}
+    elif bad_case == "one_turn":
+        extra_err = {"provider_num_turns": 1}
+    elif bad_case == "nonce_consumed":
+        spend_nonce = True
+    elif bad_case == "transient_retry":
+        ctx_patch = {"transient_retry_attempt": 1}
+    elif bad_case == "stale_provider_attempt":
+        extra_err["provider_evidence_attempt"] = 0
+    elif bad_case == "future_provider_attempt":
+        extra_err["provider_evidence_attempt"] = 2
+    elif bad_case == "bool_provider_attempt":
+        extra_err["provider_evidence_attempt"] = True
+    elif bad_case == "wrong_provider_receipt":
+        extra_err["provider_evidence_receipt_id"] = "other-receipt"
+
+    _fail_dispatched(
+        q, "x2",
+        kind="config_error", reason="config_error", provider_code="invalid_model",
+        agent="codex", spend_nonce=spend_nonce, extra_error=extra_err, context_patch=ctx_patch,
+    )
+    if bad_case == "stale_worktree_attempt":
+        with q._connect() as conn:
+            conn.execute(
+                "UPDATE tasks SET error_info=json_set(error_info, '$.worktree_evidence_attempt', 2) "
+                "WHERE task_id='x2'"
+            )
+            conn.commit()
+    elif bad_case == "wrong_worktree_receipt":
+        with q._connect() as conn:
+            conn.execute(
+                "UPDATE tasks SET error_info=json_set(error_info, '$.worktree_evidence_receipt_id', 'other') "
+                "WHERE task_id='x2'"
+            )
+            conn.commit()
+
+    assert q.release_provider_no_work_failure("x2") is False
+    assert _releases(q) == []
+
+    req = extra("x2b", parent="review2", finding="c222",
+                capability_id="lineage_design_round", replaces_task_id="x2")
+    req.context["technical_extra_round"]["authorizer"] = "alfred"
+    req.context["technical_extra_round"]["replaces_task_id"] = "x2"
+    signed_rep = _signed_for_replace(
+        q, tmp_path, review_id="review2", finding="222", replaces="x2", task_id="x2b"
+    )
+    denied(signed_rep, req, "extra_rounds_exhausted")
+
+
+def test_f3_verified_prelaunch_config_failure_eligible_without_num_turns(q, monkeypatch):
+    monkeypatch.setattr("agent_crew.github.pr_has_comment_containing", lambda *a, **kw: False)
+    monkeypatch.setattr(TaskQueue, "_resolve_review_head", lambda *a: HEAD_A)
+    exhausted(q)
+    assert q.enqueue(extra("x1")) == "x1"
+    review(q, "x1", "review2")
+    refuse(q, "review2")
+    assert q.enqueue(extra("x2", parent="review2", finding="c222")) == "x2"
+    _fail_dispatched(
+        q, "x2",
+        kind="config_error", reason="config_error", provider_code="invalid_model",
+        agent="codex", extra_error={
+            "provider_launched": False, "launch_state": "not_launched", "not_run": True,
+        },
+    )
+    assert q.release_provider_no_work_failure("x2") is True
+    assert q.enqueue(extra("x2b", parent="review2", finding="c222")) == "x2b"
+
+
+# --- Finding 4: Durable recovery, immutability, and no spurious release after named replacement ---
+
+def test_f4_reconcile_recovers_config_error_without_named_target_and_skips_named_replaced(
+    q, tmp_path, monkeypatch
+):
+    monkeypatch.setattr("agent_crew.github.pr_has_comment_containing", lambda *a, **kw: False)
+    monkeypatch.setattr(TaskQueue, "_resolve_review_head", lambda *a: HEAD_A)
+    exhausted(q)
+    assert q.enqueue(extra("x1")) == "x1"
+    _fail_dispatched(
+        q, "x1",
+        kind="config_error", reason="config_error", provider_code="invalid_model",
+        agent="codex", extra_error={"provider_num_turns": 0},
+    )
+    # Worktree evidence is persisted (release=False) simulating split crash before release.
+    assert _releases(q) == []
+    assert q.reconcile_provider_no_work_releases() == ["x1"]
+    assert len(_releases(q)) == 1
+    # Replay is idempotent.
+    assert q.reconcile_provider_no_work_releases() == []
+    assert len(_releases(q)) == 1
+
+    # Also verify dirty worktree evidence is immutable (cannot be overwritten as clean).
+    assert q.enqueue(extra("x1b")) == "x1b"
+    review(q, "x1b", "review2")
+    refuse(q, "review2")
+    assert q.enqueue(extra("x2", parent="review2", finding="c222")) == "x2"
+    _fail_dispatched(
+        q, "x2",
+        kind="agent_failed", reason="provider_error", provider_code="cyber_policy",
+        record_worktree_evidence=False,
+    )
+    q.record_failed_worktree_evidence(
+        "x2", worktree_clean=False, wip_stash=HEAD_C, wip_worktree="/tmp/wt", release=False
+    )
+    # Second call attempting to flip dirty -> clean must NOT overwrite immutable evidence.
+    res = q.record_failed_worktree_evidence(
+        "x2", worktree_clean=True, head_sha=HEAD_A, release=True
+    )
+    assert res["released"] is False
+    assert q.get_task("x2").error_info["worktree_clean"] is False
+    assert q.reconcile_provider_no_work_releases() == []
+
+
+def test_f4_reconcile_does_not_mint_receipt_after_named_replacement(spent, tmp_path, monkeypatch):
+    q = spent
+    monkeypatch.setattr(TaskQueue, "_resolve_review_head", lambda *a: HEAD_A)
+    assert q.enqueue(terminal("term1", model="strong")) == "term1"
+    _fail_dispatched(q, "term1", provider_code="cyber_policy", model="strong", spend_nonce=True)
+    signed_rep = _signed_for_replace(
+        q, tmp_path, review_id="review5", finding="555", replaces="term1", task_id="term1b"
+    )
+    assert signed_rep.enqueue(_named_terminal("term1b", "term1", model="strong")) == "term1b"
+    assert q.reconcile_provider_no_work_releases() == []
+    assert _releases(q) == []
+
+
+# --- Finding 5: Specific structured code precedence, conflicts, and wrapper variants ---
+
+@pytest.mark.parametrize("record,expected_code,expected_kind", [
+    (
+        {"type": "turn.failed", "error": {"type": "internal_error", "codex_error_info": "cyber_policy"}},
+        "cyber_policy", FailureKind.AGENT_FAILED.value,
+    ),
+    (
+        {"type": "error", "code": "server_error", "error": {"type": "api_error", "codex_error_info": {"cyber_policy": {}}}},
+        "cyber_policy", FailureKind.AGENT_FAILED.value,
+    ),
+    (
+        {"type": "turn.failed", "error": {"type": "internal_error", "message": "Refused due to cyber_policy"}},
+        "internal_error", FailureKind.AGENT_FAILED.value,
+    ),
+    (
+        {"type": "turn.failed", "error": {"code": "timeout", "message": "cyber_policy"}},
+        "timeout", FailureKind.TIMEOUT.value,
+    ),
+])
+def test_f5_same_record_nested_code_precedence_and_no_prose_promotion(
+    record, expected_code, expected_kind
+):
+    parsed = classify_provider_record("codex", record)
+    assert parsed["kind"] == expected_kind
+    assert parsed["provider_code"] == expected_code
+
+
+@pytest.mark.parametrize("events", [
+    [
+        {"type": "error", "message": "Refused", "codex_error_info": "cyber_policy"},
+        {"type": "turn.failed", "error": {"type": "internal_error", "message": "Turn failed"}},
+    ],
+    [
+        {"type": "error", "code": "internal_error", "message": "wrapper"},
+        {"type": "turn.failed", "error": {"codex_error_info": "cyber_policy", "message": "Refused"}},
+    ],
+    [
+        {"type": "error", "codex_error_info": "cyber_policy", "message": "Refused"},
+        {"type": "turn.failed", "error": {"codex_error_info": "cyber_policy", "message": "Refused"}},
+    ],
+])
+def test_f5_specific_policy_code_survives_generic_wrapper_in_either_order(tmp_path, events):
+    log = tmp_path / "codex.log"
+    log.write_text("\n".join(json.dumps(e) for e in events) + "\n")
+    parsed = provider_failure_from_log(str(log), agent="codex")
+    assert parsed == {
+        "kind": FailureKind.AGENT_FAILED.value,
+        "provider_code": "cyber_policy",
+        "retry_after": None,
+    }
+
+
+def test_f5_conflicting_specific_codes_fail_closed(tmp_path):
+    # Same-record conflict.
+    same_rec = classify_provider_record("codex", {
+        "type": "error", "code": "invalid_model", "codex_error_info": "cyber_policy",
+    })
+    assert same_rec["provider_code_conflict"] is True
+    assert same_rec["provider_code"] == "conflict"
+    assert provider_no_work_failure_code(same_rec) is None
+
+    # Multi-event conflict in one attempt (cyber_policy + timeout, cyber_policy + invalid_model).
+    for second in (
+        {"type": "error", "code": "timeout"},
+        {"type": "error", "code": "invalid_model"},
+        {"type": "error", "code": "quota_exhausted"},
+    ):
+        log = tmp_path / "conflict.log"
+        log.write_text("\n".join([
+            json.dumps({"type": "error", "codex_error_info": "cyber_policy"}),
+            json.dumps(second),
+        ]) + "\n")
+        parsed = provider_failure_from_log(str(log), agent="codex")
+        assert parsed["provider_code_conflict"] is True
+        assert parsed["provider_code"] == "conflict"
+        assert provider_no_work_failure_code(parsed) is None
+
+
+def test_f5_separate_attempts_and_normal_generic_error_classification(tmp_path):
+    log = tmp_path / "multi_attempt.log"
+    attempt1 = json.dumps({"type": "error", "codex_error_info": "cyber_policy"}) + "\n"
+    attempt2 = json.dumps({"type": "turn.failed", "error": {"type": "internal_error"}}) + "\n"
+    log.write_text(attempt1 + attempt2)
+
+    # Attempt 2 alone (starting at since_offset) is a normal generic internal_error.
+    parsed2 = provider_failure_from_log(str(log), agent="codex", since_offset=len(attempt1.encode()))
+    assert parsed2 == {
+        "kind": FailureKind.AGENT_FAILED.value,
+        "provider_code": "internal_error",
+        "retry_after": None,
+    }
+    assert provider_no_work_failure_code(parsed2) is None
