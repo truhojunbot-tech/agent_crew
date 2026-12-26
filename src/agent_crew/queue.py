@@ -4353,7 +4353,11 @@ class TaskQueue:
                     conn.close()
                 # The task receipt is immutable at the database boundary. Re-admit
                 # into a successor row; the parked row remains as the audit record.
-                successor_context = dict(context)
+                # Strip per-receipt CEA blocks and root-only provenance (#1414)
+                # via the shared successor_context contract; the parked root keeps
+                # its continuation_of durably.
+                from agent_crew.pipeline import successor_context as _successor_context
+                successor_context = _successor_context(context)
                 successor_context.pop("owner_conflict", None)
                 successor_context["original_task_id"] = task_id
                 successor_context["retry_of"] = task_id

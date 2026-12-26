@@ -112,16 +112,19 @@ def resolve_rebase_floor_sha(repo_cwd: str, target: str) -> str | None:
 
 
 def successor_context(parent_context: object) -> dict:
-    """Copy task metadata without the parent's per-receipt CEA decisions.
+    """Copy task metadata without per-receipt CEA decisions or root-only stamps.
 
     Admission writes fresh ``cea_enqueue`` and ``cea_cascade`` blocks for the
     successor. A later result writes ``cea_result`` against that same receipt.
-    None of those blocks can be carried over from the parent task.
+    None of those blocks can be carried over from the parent task. Root-only
+    provenance (``continuation_of``) stays durably on the root row rather than
+    being replayed as an input on retry/recovery descendants (#1414).
     """
     if not isinstance(parent_context, dict):
         return {}
     return {key: value for key, value in parent_context.items()
-            if not key.startswith("cea_") and key != "rebase_restored_from"}
+            if not key.startswith("cea_")
+            and key not in ("rebase_restored_from", "continuation_of")}
 
 
 _LINEAGE_INTENT_FIELDS = (
