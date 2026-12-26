@@ -46,6 +46,7 @@ from agent_crew.pipeline import (
     artifact_gate_applies, declared_artifact_kind, dispatch_base_absent_hold, no_artifact_result,
     verify_implement_artifact, verify_task_artifact, review_publication_decision,
     result_hint, result_submission_options,
+    rebase_restore_before_commit, RebaseRestoreError,
     requeue_review_at_head, _successor_project,
 )
 from agent_crew.protocol import (
@@ -193,15 +194,11 @@ def build_mcp_server(
 
         Resolution order matches `queue.dequeue` semantics:
 
-        - Tasks whose ``context.agent_override`` claims this agent come
-          first, regardless of task_type. Operator overrides
-          (``crew run --reviewer gemini``) and the rate-limit fallback
-          chain (#81) both rely on this path for dynamic role
-          reassignment.
-        - Otherwise the agent's *default* role is consulted — codex
-          picks implement, claude picks review, gemini picks test —
-          excluding tasks claimed by another agent's override. Pass an
-          explicit ``role=`` to override the default.
+        - If the best ``context.agent_override`` for this agent assigns
+          work outside the requested role, that assignment comes first.
+        - Within the requested role, eligible overrides and unbound
+          tasks compete by priority, then creation time. The role
+          defaults to the agent's usual role unless ``role=`` is set.
 
         Returns the task as a JSON-friendly dict, or ``None`` when the
         queue has no work ready. Tasks transition to ``in_progress``
@@ -415,6 +412,9 @@ def build_mcp_server(
         try:
             task_type = retry_on_sqlite_lock(
                 queue.submit_result, task_id, result, request_hash=request_hash, **options,
+                before_commit=rebase_restore_before_commit(
+                    queue, _task, result,
+                    repo_cwd=str((_task_ctx or {}).get("artifact_repo_path") or os.getcwd())),
                 validate_review=True,
                 # #1050: the worker-facing entry point.
                 worker_entry=True)
@@ -423,6 +423,8 @@ def build_mcp_server(
                         "duplicate": True,
                         **result_hint(task_type.hold_detail, task_type.resubmission_token)}
             capture_result_best_effort(queue.db_path, task_id, result)
+        except RebaseRestoreError as exc:
+            return {"acknowledged": False, "error": str(exc)}
         except AdmissionRefused as exc:
             # Both transports or neither: HTTP answers 409 for a refused P2
             # RESULT, so MCP refuses the same submission rather than letting
@@ -453,6 +455,9 @@ def build_mcp_server(
             coordinator_notice_once(queue, task_id, DISCUSS_ARTIFACT_MISSING,
                                     "summary names a file that is missing or empty "
                                     f"and findings is empty: {', '.join(_discuss_missing)[:200]}")
+        if (mismatch or _artifact_held is not None) and declared_artifact_kind(_task) == "rebase":
+            from agent_crew.server import notify_lineage_end
+            notify_lineage_end(queue, task_id)
         if mismatch:
             requested, reported = mismatch
             return {"acknowledged": True, "task_id": task_id, "task_type": task_type,

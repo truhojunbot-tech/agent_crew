@@ -283,7 +283,8 @@ FIX = "fix-review-impl-1008-r0-r1"
 
 def _claim_fix(queue, *, leased=True):
     _one_fix(queue)
-    assert queue.dequeue(agent="claude", role="implementer", claim_source="dispatcher").task_id == FIX
+    assert queue.dequeue(agent="claude", role="implementer", claim_source="dispatcher",
+                         skip_task_ids={"impl-1008"}).task_id == FIX
     nonce = queue.record_dispatch(FIX, channel="codex_exec", agent="codex", target="pid:17",
                                   lease_owner="codex:pid:17" if leased else None)
     assert nonce and queue.start_execution(FIX, nonce)["go"]
@@ -298,7 +299,8 @@ def _completed_fix():
 def test_result_binds_presented_claim_even_after_redispatch(queue):
     nonce = _claim_fix(queue)
     queue.requeue(FIX)
-    assert queue.dequeue(agent="claude", role="implementer").task_id == FIX
+    assert queue.dequeue(agent="claude", role="implementer",
+                         skip_task_ids={"impl-1008"}).task_id == FIX
     queue.record_dispatch(FIX, channel="claude_p", agent="claude", target="pid:18",
                           lease_owner="claude:pid:18")
     # CEA off accepts the earlier worker's POST. Never credit the newer lease.
@@ -311,13 +313,15 @@ def test_result_binds_presented_claim_even_after_redispatch(queue):
 
 
 def _reserve_codex(queue):
-    assert queue.dequeue(agent="claude", role="implementer", claim_source="dispatcher").task_id == FIX
+    assert queue.dequeue(agent="claude", role="implementer", claim_source="dispatcher",
+                         skip_task_ids={"impl-1008"}).task_id == FIX
     return queue.record_dispatch(FIX, channel="codex_exec", agent="codex",
                                  target="codex:pending", lease_owner="codex:pending")
 
 
 def _dispatch_claude(queue):
-    assert queue.dequeue(agent="claude", role="implementer", claim_source="dispatcher").task_id == FIX
+    assert queue.dequeue(agent="claude", role="implementer", claim_source="dispatcher",
+                         skip_task_ids={"impl-1008"}).task_id == FIX
     return queue.record_dispatch(FIX, channel="claude_p", agent="claude", target="pid:18",
                                  lease_owner="claude:pid:18")
 
@@ -468,7 +472,8 @@ def test_unproven_claim_does_not_inherit_dispatch(queue, new_claim):
     _claim_fix(queue)
     if new_claim:
         queue.requeue(FIX)
-        assert queue.dequeue(agent="claude", role="implementer").task_id == FIX
+        assert queue.dequeue(agent="claude", role="implementer",
+                         skip_task_ids={"impl-1008"}).task_id == FIX
     queue.submit_result(FIX, _completed_fix(), nonce=None if new_claim else "invalid")
     assert "result-producing attempt/agent: UNKNOWN" in _body(queue, "review-fix-r1")
 

@@ -21,7 +21,13 @@ DEFAULT_ROLE_TO_AGENT = {
 #: A legacy gemini worktree can still be read as a tester worktree; the
 #: effective role mapping refuses that provider for general test work (#924).
 LEGACY_AGENT_TO_ROLE = {"codex": "implementer", "claude": "reviewer", "gemini": "tester"}
-KNOWN_ROLE_AGENTS = frozenset((*LEGACY_AGENT_TO_ROLE, "claude_cloud", "script", "agy", "chatgpt"))
+#: Provider alias running Antigravity's Claude models on the existing ``agy``
+#: binary (#1249). Claude family for review independence, Gemini pane/worktree
+#: and ``agy`` runner for execution.
+AGY_CLAUDE_AGENT = "agy-claude"
+KNOWN_ROLE_AGENTS = frozenset((
+    *LEGACY_AGENT_TO_ROLE, "claude_cloud", "script", "agy", AGY_CLAUDE_AGENT, "chatgpt",
+))
 #: Backends that can only ever review (#1000). ``chatgpt`` answers a GitHub
 #: review request; it has no checkout to implement or test in.
 REVIEWER_ONLY_AGENTS = frozenset(("chatgpt",))
@@ -62,10 +68,12 @@ def provider_family(agent: object) -> str:
     """Model family of an agent name, for review-independence checks (#871).
 
     ``claude_cloud`` is the same model as ``claude``; comparing raw strings let
-    a claude-implemented PR pass a claude_cloud review.
+    a claude-implemented PR pass a claude_cloud review. ``agy-claude`` runs
+    Claude models on the ``agy`` binary, so it belongs to the ``claude``
+    family for review independence (#1249).
     """
     name = str(agent or "").strip().lower()
-    if name == "claude" or name.startswith(("claude-", "claude_")):
+    if name == "claude" or name.startswith(("claude-", "claude_")) or name == AGY_CLAUDE_AGENT:
         return "claude"
     for family in ("codex", "gemini"):
         if name.startswith(family):
@@ -75,14 +83,35 @@ def provider_family(agent: object) -> str:
     return name
 
 
-#: Providers that own a tmux pane / worktree key (#930). ``agy`` is the gemini
-#: binary, not a pane key of its own.
+#: Providers that own a tmux pane / worktree key (#930). ``agy`` and
+#: ``agy-claude`` share the ``gemini`` pane and worktree; neither is a pane
+#: key of its own.
 PANE_PROVIDERS = ("claude", "codex", "gemini")
 
 
 def is_gemini_family(agent: object) -> bool:
     """True for gemini and its ``agy`` binary aliases (#930)."""
     return provider_family(agent) == "gemini"
+
+
+def is_agy_claude(agent: object) -> bool:
+    """True for ``agy-claude`` (Claude models on the ``agy`` runner, #1249)."""
+    return str(agent or "").strip().lower() == AGY_CLAUDE_AGENT
+
+
+def is_agy_runner(agent: object) -> bool:
+    """True for providers dispatched through the ``agy`` CLI runner (#236, #1249)."""
+    return is_gemini_family(agent) or is_agy_claude(agent)
+
+
+def pane_provider(agent: object) -> str:
+    """The tmux pane / worktree key hosting ``agent``, or ``""`` (#930, #1249)."""
+    name = str(agent or "").strip().lower()
+    if name in PANE_PROVIDERS:
+        return name
+    if is_agy_runner(name):
+        return "gemini"
+    return ""
 
 
 #: Owner rule (#924, owner 10766/10769): Only Athena may use Gemini outside implementation. The
@@ -270,6 +299,12 @@ def role_policy_refusal(role: object, agent: object, project: object = None) -> 
     ``project`` is the server's / queue's own identity (#1102); a gemini-family
     implementer is allowed exactly when :func:`gemini_allowed_for_project` is.
     """
+    # #1249: Claude family determines independence, not spend authority.
+    # No separate Antigravity implement/fix pool has been admitted.
+    if is_agy_claude(agent):
+        if role in ("reviewer", "tester"):
+            return None
+        return f"role_policy: agy-claude may only review or test, refused role {role!r}"
     allowed = ROLE_PROVIDER_POLICY.get(role) if isinstance(role, str) else None
     allowed = _project_families(role, allowed, project)
     if allowed is None or not str(agent or "").strip():
@@ -279,6 +314,17 @@ def role_policy_refusal(role: object, agent: object, project: object = None) -> 
     return (f"role_policy: {str(agent).strip()!r} (family "
             f"{provider_family(agent)!r}) may not hold role {role!r}; "
             f"allowed families: {list(allowed)}")
+
+
+AGY_CLAUDE_ROLE_REFUSAL = "agy_claude_review_test_only"
+
+
+def enforce_agy_claude_role(role: object, agent: object) -> None:
+    """Reject unsupported bindings, including legacy settings that would silently fall back."""
+    if is_agy_claude(agent):
+        reason = role_policy_refusal(role, agent)
+        if reason:
+            raise RoleResolutionError(AGY_CLAUDE_ROLE_REFUSAL, reason)
 
 
 #: #1123: a gemini implementer is bound by a per-task ``agent_override`` only.
@@ -356,6 +402,7 @@ def validate_explicit_role_agents(mapping: Mapping[str, object],
             raise ValueError(f"agent for {role!r} must be a non-empty string")
         if agent.strip() not in KNOWN_ROLE_AGENTS:
             raise ValueError(f"unknown agent {agent!r} for {role!r}")
+        enforce_agy_claude_role(role, agent)
         if role == "tester" and role_policy_refusal(role, agent, project):
             raise ValueError(role_policy_refusal(role, agent, project))
         if role != "reviewer" and agent.strip() in REVIEWER_ONLY_AGENTS:
@@ -385,6 +432,8 @@ def effective_role_mapping(
             if not isinstance(explicit, Mapping):
                 raise ValueError("role_agents must be an object")
             mapping = validate_explicit_role_agents(explicit, project)
+        except RoleResolutionError:
+            raise
         except ValueError as exc:
             raise RoleResolutionError("invalid_role_agents", str(exc)) from exc
         refuse_gemini_outside_athena(project, mapping)
@@ -400,6 +449,7 @@ def effective_role_mapping(
             if not isinstance(entry, Mapping):
                 continue
             role, agent = entry.get("role"), entry.get("agent")
+            enforce_agy_claude_role(role, agent)
             if (role in ROLE_ORDER and isinstance(agent, str) and agent.strip()
                     and role_policy_refusal(role, agent, project) is None):
                 result[role] = agent.strip()

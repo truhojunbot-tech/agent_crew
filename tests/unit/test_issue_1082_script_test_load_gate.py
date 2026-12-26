@@ -381,7 +381,9 @@ def _rerun_runner(calls, node, base_workers):
             outcome = _reported(f"created: 4/4 workers\nFAILED {node}\n1 failed in 1s\n", 1)
             outcome.node_outcomes = {node: "failed"}
             return outcome
-        return _reported(f"created: {base_workers}/{base_workers} workers\n1 passed in 1s\n")
+        outcome = _reported(f"created: {base_workers}/{base_workers} workers\n1 passed in 1s\n")
+        outcome.node_outcomes = {"tests/test_a.py::test_one": "passed"}
+        return outcome
     return runner
 
 
@@ -438,7 +440,8 @@ def test_contended_base_is_not_cached_as_a_clean_baseline(project, tmp_path, loa
 
     def runner(cmd, cwd, timeout_s, *, env=None):
         runs.append(cmd)
-        return _reported("1 passed in 1s\n")
+        return script_tester.RunOutcome(exit_code=0, counts={"passed": 1},
+                                        node_outcomes={"tests/test_a.py::test_one": "passed"})
 
     record = {}
     gate = _gate(FakeHost([load]), max_load=50.0, max_wait_s=0.0)
