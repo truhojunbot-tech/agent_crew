@@ -447,6 +447,9 @@ from tests.conftest import _gh_argv_repo, _gh_write_argv  # noqa: E402
     (["gh", "api", "graphql", "-f", "query=mutation{...}"], True),
     (["gh", "api", "repos/o/r/pulls/1", "--jq", ".head.sha"], False),
     (["gh", "api", "repos/o/r/pulls/1", "--method", "POST"], True),
+    (["gh", "api", "repos/o/r/git/ref/heads/main"], False),
+    (["gh", "api", "repos/o/r/git/ref/heads/release/1"], False),
+    (["gh", "api", "repos/o/r/git/ref/heads/main", "-X", "PATCH", "-f", "sha=abc"], True),
     (["gh", "api", "repos/o/r/statuses/" + "a" * 40, "-f", "state=success"], True),
     (["gh", "some-future-verb", "thing"], True),
     # ⛔Global flags come BEFORE the command. Treating any leading flag as

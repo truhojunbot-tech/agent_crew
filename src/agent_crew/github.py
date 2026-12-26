@@ -832,19 +832,54 @@ def _receipt_path_refusal(repo: str, pr_number: Optional[int],
     return destination
 
 
+def _live_branch_tip(repo: str, branch: object) -> Optional[str]:
+    """Read the live tip SHA of ``refs/heads/<branch>`` from GitHub.
+
+    Returns ``None`` (fail closed) on invalid branch names, API errors,
+    prefix-match list responses, mismatched ref names, or non-commit objects.
+    """
+    if (not isinstance(branch, str) or not branch
+            or any(ch.isspace() for ch in branch)
+            or any(seg in ("", "..") for seg in branch.split("/"))):
+        return None
+    ref_proc = subprocess.run(
+        ["gh", "api", f"repos/{repo}/git/ref/heads/{quote(branch, safe='/')}"],
+        capture_output=True, text=True, timeout=20)
+    if ref_proc.returncode != 0:
+        return None
+    ref_data = json.loads(ref_proc.stdout)
+    if not isinstance(ref_data, dict):
+        return None
+    if ref_data.get("ref") != f"refs/heads/{branch}":
+        return None
+    obj = ref_data.get("object")
+    if not isinstance(obj, dict) or obj.get("type") != "commit":
+        return None
+    sha = obj.get("sha")
+    if not isinstance(sha, str) or not sha or sha != sha.strip():
+        return None
+    return sha
+
+
 def receipt_boundary(repo: str, pr_number: Optional[int], expected: Optional[dict]) -> dict:
     """Re-read identities and destination strictness for a validated receipt.
 
-    Strict required checks enforce freshness across the remaining read/write
-    race; --match-head-commit also pins the merge to the approved head. A
-    destination that is no longer strict refuses the receipt path.
+    Compares the tested head against ``pulls/{pr_number}.head.sha`` and the
+    tested base against the live tip of ``git/ref/heads/<base.ref>`` (because
+    GitHub's ``pulls.base.sha`` stays stale after the base branch advances,
+    #1293). Strict required checks enforce freshness across the remaining
+    read/write race; --match-head-commit also pins the merge to the approved
+    head. A destination that is no longer strict refuses the receipt path.
     """
     evidence = {"reason": "receipt_missing"}
-    if not expected or not expected.get("head_sha") or not expected.get("base_sha"):
+    expected_head = expected.get("head_sha") if isinstance(expected, dict) else None
+    expected_base = expected.get("base_sha") if isinstance(expected, dict) else None
+    if (not isinstance(expected_head, str) or not expected_head.strip()
+            or not isinstance(expected_base, str) or not expected_base.strip()):
         return evidence
     evidence.update(reason="receipt_boundary_unavailable",
-                    tested_base_sha=expected["base_sha"],
-                    tested_head_sha=expected["head_sha"])
+                    tested_base_sha=expected_base,
+                    tested_head_sha=expected_head)
     repo = _repo_slug(repo)
     if not repo or not pr_number:
         return evidence
@@ -854,13 +889,30 @@ def receipt_boundary(repo: str, pr_number: Optional[int], expected: Optional[dic
             capture_output=True, text=True, timeout=20)
         if current.returncode == 0:
             data = json.loads(current.stdout)
-            base, head = data["base"]["sha"], data["head"]["sha"]
-            evidence.update(current_base_sha=base, current_head_sha=head)
-            evidence["reason"] = ("head_changed" if head != expected["head_sha"]
-                                  else "base_changed" if base != expected["base_sha"]
-                                  else "")
+            if not isinstance(data, dict):
+                return evidence
+            base_info = data.get("base")
+            head_info = data.get("head")
+            if not isinstance(base_info, dict) or not isinstance(head_info, dict):
+                return evidence
+            head = head_info.get("sha")
+            if not isinstance(head, str) or not head.strip():
+                return evidence
+            pr_base_sha = base_info.get("sha")
+            base_ref = base_info.get("ref")
+            evidence["current_head_sha"] = head
+            if isinstance(pr_base_sha, str) and pr_base_sha.strip():
+                evidence["pr_base_sha"] = pr_base_sha
+            if head != expected_head:
+                evidence["reason"] = "head_changed"
+                return evidence
+            base = _live_branch_tip(repo, base_ref)
+            if base is None:
+                return evidence
+            evidence["current_base_sha"] = base
+            evidence["reason"] = "base_changed" if base != expected_base else ""
             if not evidence["reason"]:
-                evidence.update(_required_checks_evidence(repo, data["base"].get("ref")))
+                evidence.update(_required_checks_evidence(repo, base_ref))
     except Exception:
         logger.exception("same-base boundary lookup failed")
     return evidence

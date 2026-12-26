@@ -8680,6 +8680,155 @@ class TaskQueue:
         finally:
             conn.close()
 
+    def arm_republish_test_merge(self, task_id: str, owner: str, *, cap: int = 3,
+                                 ttl: Optional[float] = None) -> tuple[Optional[dict], str]:
+        """Atomically claim one republish attempt for a refused PASS test receipt (#1293).
+
+        Returns ``(merge_dict, "")`` when the caller owns the lease, or
+        ``(None, reason)`` without mutating state when preconditions do not hold.
+        """
+        ttl = self.CASCADE_LEASE_TTL if ttl is None else ttl
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            now = time.time()
+            row = conn.execute(
+                "SELECT task_id, task_type, status, pr_number, summary, context, error_info "
+                "FROM tasks WHERE task_id=?", (task_id,),
+            ).fetchone()
+            if row is None:
+                conn.rollback()
+                return None, "task_not_found"
+            if row["task_type"] != "test":
+                conn.rollback()
+                return None, "not_test_task"
+            if row["status"] != "completed":
+                conn.rollback()
+                return None, "test_not_completed"
+            if self._runtime_state_in_txn(conn) != "ACTIVE":
+                conn.rollback()
+                return None, "paused"
+            ctx = json.loads(row["context"] or "{}")
+            info = json.loads(row["error_info"] or "{}")
+            script = info.get("script_test") if isinstance(info, dict) else None
+            if not isinstance(script, dict) or script.get("outcome") != "PASSED":
+                conn.rollback()
+                return None, "test_not_passed"
+            pr_number = _normalize_pr_number(row["pr_number"] or ctx.get("pr_number"))
+            if not pr_number:
+                conn.rollback()
+                return None, "missing_pr_number"
+            review_task_id = str(ctx.get("prev_task_id") or "").strip()
+            if not review_task_id:
+                conn.rollback()
+                return None, "missing_review_task_id"
+            head_sha = script.get("head_sha")
+            if not isinstance(head_sha, str) or not head_sha.strip():
+                conn.rollback()
+                return None, "missing_head_sha"
+            head_sha = head_sha.strip()
+            ctx_head = ctx.get("reviewed_sha") or ctx.get("expected_head_sha") or ""
+            if ctx_head and ctx_head != head_sha:
+                conn.rollback()
+                return None, "head_changed"
+            superseded = conn.execute(
+                "SELECT 1 FROM tasks WHERE task_type='review' "
+                "AND CASE WHEN json_valid(context) "
+                "THEN json_extract(context, '$.superseded_review') END IN (?, ?) LIMIT 1",
+                (task_id, review_task_id),
+            ).fetchone()
+            if superseded is not None:
+                conn.rollback()
+                return None, "parent_cancelled_or_superseded"
+            already = conn.execute(
+                "SELECT 1 FROM task_exec_events WHERE task_id=? AND event='receipt_republished' "
+                "AND json_extract(fields, '$.outcome') IN ('published', 'merged') LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            if already is not None:
+                conn.rollback()
+                return None, "already_republished"
+            op = conn.execute("SELECT * FROM external_op WHERE op_key=?",
+                              (f"merge:pr:{pr_number}",)).fetchone()
+            prev_attempt = 0
+            if op is not None:
+                last_error = op["last_error"] or ""
+                if op["state"] == "done":
+                    conn.rollback()
+                    return None, "already_merged"
+                if op["state"] == "skipped":
+                    if last_error.startswith(f"head={head_sha} CI pending timed out"):
+                        conn.rollback()
+                        return None, "ci_timeout"
+                    if not last_error or last_error.startswith(f"head={head_sha} "):
+                        conn.rollback()
+                        return None, "already_published"
+                elif op["state"] == "reserved":
+                    conn.rollback()
+                    return None, ("already_published"
+                                  if last_error.startswith(f"head={head_sha} CI pending")
+                                  else "publish_in_progress")
+                elif op["state"] == "failed":
+                    stop = merge_receipt_stop(op, head_sha, cap)
+                    if stop:
+                        conn.rollback()
+                        return None, stop
+                    if last_error.startswith(f"head={head_sha} "):
+                        prev_attempt = int(op["attempt"] or 0)
+            ob = conn.execute(
+                "SELECT state, lease_expires_at FROM cascade_outbox WHERE parent_task_id=?",
+                (task_id,),
+            ).fetchone()
+            attempt_id = uuid.uuid4().hex
+            if ob is not None:
+                if ob["state"] == "pending":
+                    conn.rollback()
+                    return None, "publish_pending"
+                if (ob["state"] == "replaying"
+                        and ob["lease_expires_at"] is not None
+                        and ob["lease_expires_at"] >= now):
+                    conn.rollback()
+                    return None, "publish_in_progress"
+                conn.execute(
+                    "UPDATE cascade_outbox SET state='replaying', lease_owner=?, attempt_id=?, "
+                    "lease_expires_at=?, updated_at=? WHERE parent_task_id=?",
+                    (owner, attempt_id, now + ttl, now, task_id),
+                )
+            else:
+                stop_row = self._read_stop_row(conn)
+                result_json = json.dumps({
+                    "task_id": task_id,
+                    "status": "completed",
+                    "summary": row["summary"] or "",
+                    "pr_number": pr_number,
+                    "error_info": info,
+                })
+                conn.execute(
+                    "INSERT INTO cascade_outbox "
+                    "(parent_task_id, task_type, result_json, stop_epoch, state, "
+                    "attempt_id, lease_owner, lease_expires_at, created_at, updated_at) "
+                    "VALUES (?, 'test', ?, ?, 'replaying', ?, ?, ?, ?, ?)",
+                    (task_id, result_json, int(stop_row["epoch"]),
+                     attempt_id, owner, now + ttl, now, now),
+                )
+            merge = {
+                "pr_number": pr_number,
+                "repo": ctx.get("repo") or "",
+                "review_task_id": review_task_id,
+                "head_sha": head_sha,
+                "attempt": prev_attempt + 1,
+                "republish": True,
+            }
+            self.patch_context_in_txn(conn, task_id, {"suppressed_merge": merge})
+            conn.commit()
+            return merge, ""
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
+
     def finish_test_merge(self, task_id: str, owner: str, *, outcome: str, cap: int,
                           failure: Optional[dict] = None, retry: bool = False,
                           implement_id: str = "", receipt: Optional[dict] = None,
@@ -8708,14 +8857,30 @@ class TaskQueue:
                 ("pending" if retry else "applied", time.time(), task_id, owner)).rowcount
             if not changed:
                 raise RuntimeError("test merge lease lost")
+            republish_succeeded = (bool(merge.get("republish")) and not failure
+                                   and outcome in ("published", "merged"))
+            if republish_succeeded:
+                self._append_exec_event_on(
+                    conn, task_id, "receipt_republished", time.time(),
+                    pr_number=pr, head_sha=head, outcome=outcome)
             target = merge.get("gate_task_id") or implement_id or task_id
             notice = None
-            if failure or merge.get("gate_task_id"):
+            if failure or merge.get("gate_task_id") or (republish_succeeded and target != task_id):
                 previous = conn.execute("SELECT status, summary, context FROM tasks WHERE task_id=?",
                                         (target,)).fetchone()
                 gate = json.loads(previous["context"]).get("merge_test_gate") or {}
                 ours = (gate.get("test_task_id") == task_id and gate.get("pr_number") == pr
                         and gate.get("head_sha") == head and gate.get("replay_owed"))
+                gate_head = (gate.get("head_sha") or gate.get("tested_head_sha") or ""
+                             if isinstance(gate, dict) else "")
+                republish_gate = (
+                    republish_succeeded
+                    and target != task_id
+                    and isinstance(gate, dict)
+                    and gate.get("pr_number") == pr
+                    and gate_head == head
+                    and (not gate.get("test_task_id") or gate.get("test_task_id") == task_id)
+                )
                 status, summary = previous["status"], previous["summary"]
                 event = None
                 gate_update = None
@@ -8747,10 +8912,13 @@ class TaskQueue:
                     self._append_exec_event_on(conn, target, "merge_bookkeeping_failed", time.time(),
                                                test_task_id=task_id, pr_number=pr, head_sha=head,
                                                replay_owed=retry, **failure)
-                elif ours:
+                elif ours or republish_gate:
                     gate_update = {**gate, "replay_owed": False, "resolved": outcome}
-                    if gate.get("parked") and status == "needs_human" and summary == gate["error"]:
-                        event, summary = "premerge_gate_restore", gate["previous_summary"]
+                    if republish_gate:
+                        gate_update["republished_by"] = task_id
+                    if (gate.get("parked") or republish_gate) and status == "needs_human" and summary == gate.get("error"):
+                        restored_summary = gate.get("previous_summary") or f"republished PR #{pr} ({outcome})"
+                        event, summary = "premerge_gate_restore", restored_summary
                 if gate_update is not None:
                     self.patch_context_in_txn(conn, target, {"merge_test_gate": gate_update})
                 if event and not _task_state.transition(conn, target, event, (status,),

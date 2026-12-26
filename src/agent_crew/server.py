@@ -8875,7 +8875,8 @@ def create_app(
     def _auto_merge_pr(pr_number: int, repo: str = "", repo_cwd: str = "",
                        review_task_id: str = "", test_task_id: str = "", *,
                        owner: str = "", merge: Optional[dict] = None,
-                       replay: bool = False, refused: str = "") -> bool:
+                       replay: bool = False, refused: str = "",
+                       report: Optional[dict] = None) -> bool:
         """Run one leased PASS continuation or a post-publication CI check.
 
         The lease is already durable before *any* merge writes. If even error
@@ -8884,7 +8885,8 @@ def create_app(
         merge = merge or {}
         attempt = merge.get("attempt", 1)
         progress = {"stage": "reserve", "merge": merge, "owner": owner,
-                    "replay": replay, "outcome": "refused", "refusal": refused}
+                    "replay": replay, "outcome": "refused", "refusal": refused,
+                    "reason": refused}
         failure, retry, implement_id = None, False, ""
         try:
             if not refused:
@@ -8892,6 +8894,14 @@ def create_app(
                     raise _MergeBookkeepingError("merge attempt cap after expired lease")
                 if _auto_merge_pr_once(pr_number, repo, repo_cwd, review_task_id,
                                        test_task_id, progress):
+                    if report is not None:
+                        report.update(
+                            outcome="deferred",
+                            reason=progress.get("reason") or "deferred",
+                            pr_number=int(pr_number),
+                            head_sha=progress.get("head_sha") or merge.get("head_sha") or "",
+                            deferred=True,
+                        )
                     return True  # defer committed the pending transition
         except Exception as exc:
             logger.exception("_auto_merge_pr: PR #%s crashed at %s", pr_number, progress["stage"])
@@ -8908,6 +8918,16 @@ def create_app(
                 except Exception:
                     logger.exception("cannot resolve implement row for %s", review_task_id)
 
+        implement_id = implement_id or progress.get("implement_task_id") or merge.get("gate_task_id") or ""
+        if report is not None:
+            report.update(
+                outcome=progress["outcome"],
+                reason=(progress.get("reason") or progress.get("refusal")
+                        or (failure["error"] if failure else "")),
+                pr_number=int(pr_number),
+                head_sha=progress.get("head_sha") or merge.get("head_sha") or "",
+                deferred=bool(retry),
+            )
         mq = _LockRetryingQueue(q())
         if not owner:
             # Dispatcher CI rechecks have no PASS outbox lease. The existing
@@ -9008,19 +9028,23 @@ def create_app(
         head_sha = pr_head_sha(int(pr_number), repo=_merge_repo) if _merge_repo else ""
         progress["head_sha"] = head_sha
         pinned = merge.get("head_sha")
-        if progress["replay"] and pinned:
+        if (progress["replay"] or merge.get("republish")) and pinned:
             if not head_sha:
                 raise _MergeBookkeepingError("pr_head_unknown")
             if pinned != head_sha:
-                progress["refusal"] = "head_changed"
+                progress["reason"] = "head_changed"
+                if progress["replay"]:
+                    progress["refusal"] = "head_changed"
                 return
 
         def protected(op):
             stop = merge_receipt_stop(op, head_sha, _MAX_MERGE_ATTEMPTS)
             if stop == "merged":
                 reconcile_done()
-            elif stop and progress["replay"]:
-                progress["refusal"] = stop
+            elif stop:
+                progress["reason"] = stop
+                if progress["replay"]:
+                    progress["refusal"] = stop
             return bool(stop)
 
         if protected(resv):
@@ -9039,6 +9063,7 @@ def create_app(
             progress["receipt"] = resv
 
         def fail(reason: str) -> None:
+            progress["reason"] = reason
             retry_on_sqlite_lock(q().external_op_mark, op_key, "failed",
                                  last_error=f"head={head_sha or 'unknown'} {reason}",
                                  inc_attempt=True)
@@ -9060,8 +9085,10 @@ def create_app(
             capture_merge_best_effort(db_path, review_task_id)
             return
         if st == "closed":
-            progress["refusal"] = "pr_closed"
-            if not progress["replay"]:
+            progress["reason"] = "pr_closed"
+            if progress["replay"]:
+                progress["refusal"] = "pr_closed"
+            elif not merge.get("republish"):
                 fail("PR closed(비가역) — 자동 merge 불가")
             return
         if st == "unknown":
@@ -9156,6 +9183,14 @@ def create_app(
                 fail("receipt_inputs_unavailable")
                 return
         progress["stage"] = "test_pass_for_head"
+        prior_gate = implement_ctx.get("merge_test_gate")
+        prior_gate = prior_gate if isinstance(prior_gate, dict) else {}
+        prev_impl_summary = (
+            prior_gate.get("previous_summary")
+            if implement_task.status == "needs_human" and prior_gate.get("previous_summary")
+            else implement_task.summary
+        )
+        was_parked = (implement_task.status == "completed" or bool(prior_gate.get("parked")))
         if not test_pass_for_head(mq, review_task_id, int(pr_number), head,
                                   expected=expected, refusal=refusal,
                                   head_only=head_only):
@@ -9170,7 +9205,10 @@ def create_app(
             retry_on_sqlite_lock(q().mark_needs_human, implement_task.task_id, reason,
                                  {"merge_test_gate": {"error": reason,
                                                        "pr_number": int(pr_number),
-                                                       "head_sha": head}})
+                                                       "head_sha": head,
+                                                       "test_task_id": test_task_id,
+                                                       "parked": was_parked,
+                                                       "previous_summary": prev_impl_summary}})
             coordinator_notice_once(mq, implement_task.task_id,
                                     "merge_test_pass_missing", reason,
                                     coordinator_notify_fn)
@@ -9187,7 +9225,12 @@ def create_app(
                 retry_on_sqlite_lock(q().mark_needs_human, implement_task.task_id,
                                      boundary["reason"],
                                      {"merge_test_gate": {"error": boundary["reason"],
-                                                          "pr_number": int(pr_number), **boundary}})
+                                                          "pr_number": int(pr_number),
+                                                          "head_sha": head,
+                                                          "test_task_id": test_task_id,
+                                                          "parked": was_parked,
+                                                          "previous_summary": prev_impl_summary,
+                                                          **boundary}})
                 coordinator_notice_once(mq, implement_task.task_id,
                                         "same_base_publication_blocked", boundary["reason"],
                                         coordinator_notify_fn)
@@ -10979,6 +11022,62 @@ def create_app(
             task_id, reason=_CANCEL_REASON_ATTEMPT)
         _lineage_end_notice(task_id)
         return outcome
+
+    @app.post("/tasks/{task_id}/republish", status_code=200)
+    def republish_test_receipt(
+        task_id: str,
+        x_agent_crew_project: Optional[str] = Header(default=None),
+    ):
+        """Re-run publication/merge once for a previously refused PASS receipt (#1293).
+
+        Reuses the persisted test receipt without running a new suite, while
+        re-verifying STOP, lineage, conformance, independent review, live base
+        tip, head identity, and branch protection.
+        """
+        _require_project_identity(x_agent_crew_project)
+        from agent_crew import pause as _pm
+        import uuid as _uuid
+        _sd = os.path.dirname(q()._db_path)
+        try:
+            if bool(q().get_stop_epoch()["paused"]) or _pm.is_paused(_sd):
+                return {"task_id": task_id, "republished": False,
+                        "outcome": "refused", "reason": "paused"}
+        except Exception:
+            return {"task_id": task_id, "republished": False,
+                    "outcome": "refused", "reason": "pause_state_unavailable"}
+        owner = f"republish-{_uuid.uuid4().hex[:8]}"
+        mq = _LockRetryingQueue(q())
+        merge, refusal_reason = mq.arm_republish_test_merge(
+            task_id, owner, cap=_MAX_MERGE_ATTEMPTS)
+        if merge is None:
+            if refusal_reason == "task_not_found":
+                raise HTTPException(status_code=404, detail=f"unknown task {task_id}")
+            return {"task_id": task_id, "republished": False,
+                    "outcome": "refused", "reason": refusal_reason}
+        report: dict = {}
+        _auto_merge_pr(
+            int(merge["pr_number"]),
+            repo=merge.get("repo") or "",
+            repo_cwd=_any_worktree_path(),
+            review_task_id=merge.get("review_task_id") or "",
+            test_task_id=task_id,
+            owner=owner,
+            merge=merge,
+            replay=False,
+            report=report,
+        )
+        outcome = report.get("outcome") or "refused"
+        if outcome == "merged":
+            _lineage_end_notice(task_id)
+        return {
+            "task_id": task_id,
+            "republished": outcome in ("published", "merged"),
+            "outcome": outcome,
+            "pr_number": int(merge["pr_number"]),
+            "head_sha": report.get("head_sha") or merge.get("head_sha") or "",
+            "reason": ("" if outcome in ("published", "merged")
+                       else (report.get("reason") or "refused")),
+        }
 
     @app.post("/tasks/{task_id}/recover", status_code=200)
     def recover_orphan_task(task_id: str, force: bool = False):
