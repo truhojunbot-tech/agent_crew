@@ -9818,6 +9818,28 @@ def create_app(
             authority=authority, reason=reason or "",
         )
 
+    @app.post("/lineages/{task_id}/rebind-pr", status_code=200)
+    def rebind_lineage_pr(task_id: str, body: dict = Body(default_factory=dict),
+                          x_agent_crew_project: Optional[str] = Header(default=None)):
+        _require_project_identity(x_agent_crew_project)
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=422, detail="request body must be a JSON object")
+        authority = body.get("authority", "alfred")
+        authority_grant = body.get("authority_grant")
+        reason = body.get("reason", "")
+        if not isinstance(authority, str) or not authority.strip() or authority != authority.strip():
+            raise HTTPException(status_code=422, detail="authority must be nonempty text")
+        if (not isinstance(authority_grant, str) or not authority_grant.strip()
+                or authority_grant != authority_grant.strip()):
+            raise HTTPException(status_code=422, detail="authority_grant must be nonempty text")
+        if reason is not None and not isinstance(reason, str):
+            raise HTTPException(status_code=422, detail="reason must be text")
+        return q().rebind_lineage_pr(
+            task_id, project=_server_identity()["project"],
+            authority=authority, authority_grant=authority_grant,
+            reason=reason or "",
+        )
+
     @app.post("/tasks", status_code=201)
     def post_task(task: TaskRequest,
                   x_agent_crew_project: Optional[str] = Header(default=None)):

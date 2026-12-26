@@ -3621,6 +3621,41 @@ class TaskQueue:
         finally:
             conn.close()
 
+    def rebind_lineage_pr(self, task_id: str, *, project: Optional[str] = None,
+                          authority: str = "alfred", authority_grant: str = "",
+                          reason: str = "", pr_closure_lookup=None,
+                          pr_metadata_lookup=None) -> dict:
+        """Re-identify a ``needs_human`` PR-mismatch implement row (#1430).
+
+        Verifies via GitHub OUTSIDE any SQLite write lock that the old
+        context PR is closed unmerged and the new row PR's head matches the
+        row's pushed commit, then re-checks preconditions and appends one
+        ``lineage_pr_rebound`` row into ``task_exec_events`` under
+        ``BEGIN IMMEDIATE``. Does not mutate ``tasks``. Idempotent.
+        """
+        from agent_crew.lineage_human_gate import (
+            LineageHumanGateError, rebind_lineage_pr as _rebind_lineage_pr,
+        )
+        conn = self._connect()
+        try:
+            target_project = project
+            if target_project is None:
+                row = conn.execute(
+                    "SELECT project FROM tasks WHERE task_id=?", (task_id,),
+                ).fetchone()
+                if row is None or not row["project"]:
+                    raise LineageHumanGateError(
+                        task_id, "UNKNOWN_LINEAGE:rebind_task_unresolved")
+                target_project = row["project"]
+            return _rebind_lineage_pr(
+                conn, project=target_project, task_id=task_id,
+                authority_grant=authority_grant, authority=authority,
+                reason=reason, pr_closure_lookup=pr_closure_lookup,
+                pr_metadata_lookup=pr_metadata_lookup,
+            )
+        finally:
+            conn.close()
+
     def _admission_precheck(self, conn, task: TaskRequest, context: dict, **kwargs):
         """Try the normal read, deferring unexpected errors to a cold refresh."""
         try:

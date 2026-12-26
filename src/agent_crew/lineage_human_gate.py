@@ -791,8 +791,13 @@ def _lineage_admissions(conn, roots, *, members=None):
     ]
 
 
-def successor_pr_identity(pr_number, context):
-    """Resolve both PR sources without allowing one to mask a bad value."""
+def successor_pr_identity(pr_number, context, *, rebind=None):
+    """Resolve both PR sources without allowing one to mask a bad value.
+
+    When ``rebind`` is a validated ``lineage_pr_rebound`` record matching
+    ``(repo, context.pr_number -> pr_number)``, resolve the PR-mismatch row
+    to ``(repo, after_pr_number)`` (#1430).
+    """
     repo = context.get("repo")
     if not isinstance(repo, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
         return None
@@ -800,9 +805,21 @@ def successor_pr_identity(pr_number, context):
     if not values or any(type(v) not in (int, str) for v in values):
         return None
     numbers = {normalize_pr_number(v) for v in values}
-    if None in numbers or len(numbers) != 1:
+    if None in numbers:
         return None
-    return repo, numbers.pop()
+    if len(numbers) == 1:
+        return repo, numbers.pop()
+    if (isinstance(rebind, dict)
+            and rebind.get("repo") == repo
+            and type(rebind.get("before_pr_number")) is int
+            and type(rebind.get("after_pr_number")) is int
+            and rebind["before_pr_number"] > 0
+            and rebind["after_pr_number"] > 0
+            and rebind["before_pr_number"] != rebind["after_pr_number"]
+            and normalize_pr_number(context.get("pr_number")) == rebind["before_pr_number"]
+            and normalize_pr_number(pr_number) == rebind["after_pr_number"]):
+        return repo, rebind["after_pr_number"]
+    return None
 
 
 def _norm_sha(value) -> str | None:
@@ -1467,18 +1484,23 @@ def _reconcile_design_history(conn, members, events):
                 hold(node)
 
 
-def _design_producer(conn, design_id, verify_execute_start):
+def _design_producer(conn, design_id, verify_execute_start, *, rebind=None):
     """Prove the completed dispatch independently of the optional G12 history."""
+    allowed_statuses = ("completed", "needs_human") if rebind is not None else ("completed",)
     rows = conn.execute(
-        "SELECT t.dispatch_attempt, t.dispatch_agent, t.dispatched_at, t.claimed_by_agent, "
-        "t.claimed_at, t.result_posted_at, r.receipt_json, r.attempt, r.receipt_id "
+        "SELECT t.status, t.pr_number, t.context, t.dispatch_attempt, t.dispatch_agent, "
+        "t.dispatched_at, t.claimed_by_agent, t.claimed_at, t.result_posted_at, "
+        "r.receipt_json, r.attempt, r.receipt_id "
         "FROM tasks t JOIN authorization_receipts r ON r.receipt_id=t.receipt_id "
         "AND r.task_id=t.task_id WHERE t.task_id=? AND t.task_type='implement' "
-        "AND t.status='completed' AND r.state='CONSUMED' LIMIT 2",
-        (design_id,)).fetchall()
+        "AND t.status IN (SELECT value FROM json_each(?)) AND r.state='CONSUMED' LIMIT 2",
+        (design_id, json.dumps(list(allowed_statuses)))).fetchall()
     if len(rows) != 1:
         return None
     row = rows[0]
+    if row["status"] == "needs_human":
+        if not _rebind_matches_row(dict(row), _parse_context(row["context"]), rebind):
+            return None
     receipt = _parse_context(row["receipt_json"])
     if (receipt.get("task_id") != design_id or receipt.get("state") != "CONSUMED"
             or receipt.get("receipt_id") != row["receipt_id"] or receipt.get("attempt") != row["attempt"]):
@@ -1506,7 +1528,16 @@ def _design_producer(conn, design_id, verify_execute_start):
             "SELECT result_json FROM cascade_outbox WHERE parent_task_id=? AND created_at=?",
             (design_id, row["result_posted_at"])).fetchone()
         legacy = _parse_context(posted["result_json"]) if posted else {}
-        if legacy.get("task_id") != design_id or legacy.get("status") != "completed":
+        if legacy.get("task_id") != design_id or legacy.get("status") != row["status"]:
+            return None
+    elif row["status"] == "needs_human":
+        # A PR-mismatch hold rewrites status to needs_human before submit_result,
+        # so design_result may be omitted on the receipt while design_dispatch and
+        # the spent execute-start nonce still bind the producing attempt (#1430).
+        if (dispatch != {"agent": row["dispatch_agent"], "at": row["dispatched_at"],
+                         "attempt": row["dispatch_attempt"], "receipt_attempt": row["attempt"]}
+                or (result is not None and result != {
+                    "at": row["result_posted_at"], "receipt_attempt": row["attempt"]})):
             return None
     elif (dispatch != {"agent": row["dispatch_agent"], "at": row["dispatched_at"],
                        "attempt": row["dispatch_attempt"], "receipt_attempt": row["attempt"]}
@@ -1869,11 +1900,12 @@ _ADVERSE_TASK_STATUSES = frozenset({
 })
 
 
-def _checked_row_pr(row, ctx):
+def _checked_row_pr(row, ctx, *, rebind=None):
     """Return ``(pr_number, has_conflict)`` from ``row`` and ``ctx`` (#1092).
 
     Both ``row['pr_number']`` and ``ctx.get('pr_number')`` are validated when
-    present; a malformed value or disagreement between them is a conflict.
+    present; a malformed value or disagreement between them is a conflict
+    unless resolved by a valid ``lineage_pr_rebound`` event (#1430).
     """
     col = row["pr_number"]
     if col is not None and not (type(col) is int and col > 0):
@@ -1882,6 +1914,8 @@ def _checked_row_pr(row, ctx):
     if cpr is not None and not (type(cpr) is int and cpr > 0):
         return None, True
     if col is not None and cpr is not None and col != cpr:
+        if _rebind_matches_row(row, ctx, rebind):
+            return rebind["after_pr_number"], False
         return None, True
     return (col if col is not None else cpr), False
 
@@ -2013,6 +2047,13 @@ def _lookup_pr_metadata(repo, pr_number):
 #: Append-only authority event in ``task_exec_events`` retiring a failed
 #: correction whose PRs are all verified closed unmerged (#1290).
 LINEAGE_RETIRED_EVENT = "lineage_retired"
+
+#: Append-only authority event in ``task_exec_events`` re-identifying a
+#: ``needs_human`` PR-mismatch implement row after verifying the old PR is
+#: closed unmerged and the new PR's head matches the row's pushed commit (#1430).
+LINEAGE_PR_REBOUND_EVENT = "lineage_pr_rebound"
+
+_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
@@ -2260,7 +2301,7 @@ def _retired_lineage_records(conn, *, project=None):
     return retired
 
 
-def _root_retirement_index(parsed, roots_by_id):
+def _root_retirement_index(parsed, roots_by_id, *, rebound_prs=None):
     """Index per-root repos, active flags, member rows, and PR-indexed rows (#1290)."""
     root_repos = {}
     root_active = set()
@@ -2270,7 +2311,7 @@ def _root_retirement_index(parsed, roots_by_id):
     for row, ctx, *_ in parsed:
         tid = row["task_id"]
         root = roots_by_id.get(tid)
-        r_pr, pr_err = _checked_row_pr(row, ctx)
+        r_pr, pr_err = _checked_row_pr(row, ctx, rebind=_row_rebind(row, ctx, rebound_prs))
         raw_repo = ctx.get("repo")
         if raw_repo is None:
             r_repo, repo_err = None, False
@@ -2478,8 +2519,10 @@ def _retirement_target(conn, *, project, task_id):
     if task_id not in by_id:
         raise LineageHumanGateError(task_id, "UNKNOWN_LINEAGE:retirement_root_unresolved")
     intents = _read_work_intents(conn, project)
+    rebound_prs = _rebound_pr_records(
+        conn, project=project, rows=((row, ctx) for row, ctx, *_ in parsed))
     roots_by_id, _, superseded_by, tainted_roots, root_prs = _build_landed_index(
-        by_id, parsed, intents=intents)
+        by_id, parsed, intents=intents, rebound_prs=rebound_prs)
     root = roots_by_id.get(task_id)
     if root is None or root not in by_id:
         raise LineageHumanGateError(task_id, "UNKNOWN_LINEAGE:retirement_root_unresolved")
@@ -2487,7 +2530,7 @@ def _retirement_target(conn, *, project, task_id):
         raise LineageHumanGateError(root, "UNKNOWN_LINEAGE:retirement_root_tainted")
     if root in superseded_by:
         raise LineageHumanGateError(root, "UNKNOWN_LINEAGE:retired_lineage_superseded")
-    retire_index = _root_retirement_index(parsed, roots_by_id)
+    retire_index = _root_retirement_index(parsed, roots_by_id, rebound_prs=rebound_prs)
     if root in retire_index["root_active"]:
         raise LineageHumanGateError(root, "retirement_lineage_active")
     repos = retire_index["root_repos"].get(root, set())
@@ -2646,6 +2689,352 @@ def retire_closed_lineage(conn, *, project, task_id, authority="coordinator",
     }
 
 
+def _rebind_matches_row(row, ctx, rebind) -> bool:
+    """True iff ``rebind`` is a validated ``lineage_pr_rebound`` record for ``(row, ctx)``."""
+    if not isinstance(rebind, dict):
+        return False
+    if row.get("status") != "needs_human":
+        return False
+    if row.get("task_type") not in (None, "implement"):
+        return False
+    repo = ctx.get("repo") if isinstance(ctx, dict) else None
+    if not isinstance(repo, str) or rebind.get("repo") != repo:
+        return False
+    before_pr = rebind.get("before_pr_number")
+    after_pr = rebind.get("after_pr_number")
+    if (type(before_pr) is not int or before_pr <= 0
+            or type(after_pr) is not int or after_pr <= 0
+            or before_pr == after_pr):
+        return False
+    row_pr = normalize_pr_number(row.get("pr_number"))
+    ctx_pr = normalize_pr_number(ctx.get("pr_number")) if isinstance(ctx, dict) else None
+    return ctx_pr == before_pr and row_pr == after_pr
+
+
+def _row_rebind(row, ctx, rebound_prs):
+    """Return the matching rebind record for ``(row, ctx)``, else ``None``."""
+    if not rebound_prs:
+        return None
+    rebind = rebound_prs.get(row["task_id"])
+    return rebind if _rebind_matches_row(row, ctx, rebind) else None
+
+
+def _parse_pr_rebind_event(event_task_id, raw_fields, *, project=None):
+    """Parse and validate one ``lineage_pr_rebound`` event row (#1430)."""
+    try:
+        fields = json.loads(raw_fields)
+    except (TypeError, ValueError):
+        return "corrupt", None
+    if not isinstance(fields, dict):
+        return "corrupt", None
+    if fields.get("task_id") != event_task_id:
+        return "corrupt", None
+    ev_project = fields.get("project")
+    if not isinstance(ev_project, str) or not ev_project.strip() or ev_project != ev_project.strip():
+        return "corrupt", None
+    if project is not None and ev_project != project:
+        return "skip", None
+    repo = fields.get("repo")
+    if not isinstance(repo, str) or not _REPO_SLUG_RE.fullmatch(repo):
+        return "corrupt", None
+    before_pr = fields.get("before_pr_number")
+    after_pr = fields.get("after_pr_number")
+    if (type(before_pr) is not int or before_pr <= 0
+            or type(after_pr) is not int or after_pr <= 0
+            or before_pr == after_pr):
+        return "corrupt", None
+    if fields.get("old_pr_merged") is not False:
+        return "corrupt", None
+    closed_iso, closed_ts = _parse_retirement_timestamp(fields.get("old_pr_closed_at"))
+    if closed_iso is None or closed_ts is None:
+        return "corrupt", None
+    new_pr_state = fields.get("new_pr_state")
+    if new_pr_state not in ("open", "closed", "merged"):
+        return "corrupt", None
+    new_head = fields.get("new_pr_head_sha")
+    pushed_commit = fields.get("pushed_commit")
+    if (not isinstance(new_head, str) or not _COMMIT_SHA_RE.fullmatch(new_head)
+            or not isinstance(pushed_commit, str) or not _COMMIT_SHA_RE.fullmatch(pushed_commit)
+            or new_head != pushed_commit):
+        return "corrupt", None
+    authority = fields.get("authority")
+    authority_grant = fields.get("authority_grant")
+    if (not isinstance(authority, str) or not authority.strip() or authority != authority.strip()
+            or not isinstance(authority_grant, str) or not authority_grant.strip()
+            or authority_grant != authority_grant.strip()):
+        return "corrupt", None
+    authorizers = lineage_authorizers(ev_project)
+    legacy_coordinator = authority == "coordinator" and authorizers != {"alfred"}
+    if authority not in authorizers and not legacy_coordinator:
+        return "corrupt", None
+    return "ok", {
+        "repo": repo,
+        "before_pr_number": before_pr,
+        "after_pr_number": after_pr,
+        "pushed_commit": pushed_commit,
+        "old_pr_closed_at": closed_iso,
+        "fields": fields,
+    }
+
+
+def _load_rebound_prs(conn, *, project=None):
+    """Load valid per-task ``lineage_pr_rebound`` records and corrupt task IDs (#1430)."""
+    rebound = {}
+    corrupt = set()
+    for event in conn.execute(
+        "SELECT event_id, task_id, at, fields FROM task_exec_events "
+        "WHERE event=? ORDER BY event_id",
+        (LINEAGE_PR_REBOUND_EVENT,),
+    ):
+        tid = event["task_id"]
+        event_id = event["event_id"]
+        event_at = _valid_epoch(event["at"])
+        status, rec = _parse_pr_rebind_event(tid, event["fields"], project=project)
+        if status == "skip":
+            continue
+        if status == "corrupt" or not isinstance(event_id, int) or event_at is None:
+            corrupt.add(tid)
+            rebound.pop(tid, None)
+            continue
+        if tid in corrupt:
+            continue
+        existing = rebound.get(tid)
+        if existing is not None:
+            if (existing["repo"] != rec["repo"]
+                    or existing["before_pr_number"] != rec["before_pr_number"]
+                    or existing["after_pr_number"] != rec["after_pr_number"]
+                    or existing["pushed_commit"] != rec["pushed_commit"]):
+                corrupt.add(tid)
+                rebound.pop(tid, None)
+                continue
+        rebound[tid] = {
+            "event_id": event_id,
+            "at": event_at,
+            **rec,
+        }
+    return rebound, corrupt
+
+
+def _rebound_pr_records(conn, *, project=None, rows=None):
+    """Valid per-task ``lineage_pr_rebound`` records from ``task_exec_events`` (#1430).
+
+    When ``rows`` is supplied, skip the table scan unless at least one row is a
+    ``needs_human`` PR-mismatch candidate.
+    """
+    if rows is not None and not any(
+        row["status"] == "needs_human"
+        and row["pr_number"] is not None
+        and ctx.get("pr_number") is not None
+        and normalize_pr_number(row["pr_number"]) != normalize_pr_number(ctx.get("pr_number"))
+        for row, ctx in rows
+    ):
+        return {}
+    rebound, _ = _load_rebound_prs(conn, project=project)
+    return rebound
+
+
+def _rebind_row_pushed_commit(conn, task_id, ctx, new_pr):
+    """Extract the verified 40-hex pushed commit for a PR-mismatch row, failing closed."""
+    candidates = [ctx.get(RESULT_COMMIT_CONTEXT_KEY)]
+    artifact = ctx.get("result_artifact")
+    if isinstance(artifact, dict):
+        candidates.append(artifact.get("commit"))
+    outbox = conn.execute(
+        "SELECT result_json FROM cascade_outbox WHERE parent_task_id=?",
+        (task_id,),
+    ).fetchone()
+    if outbox is not None:
+        try:
+            posted = json.loads(outbox["result_json"])
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(posted, dict):
+            return None
+        posted_pr = posted.get("pr_number")
+        if posted_pr is not None and normalize_pr_number(posted_pr) != new_pr:
+            return None
+        candidates.append(posted.get("commit"))
+    sha, conflict = _checked_shas(candidates)
+    return None if conflict or not sha else sha
+
+
+def _rebind_target(conn, *, project, task_id):
+    """Resolve and validate a ``needs_human`` PR-mismatch row for rebinding (#1430)."""
+    row = conn.execute(
+        "SELECT task_id, task_type, status, pr_number, project, context "
+        "FROM tasks WHERE task_id=? AND project=?",
+        (task_id, project),
+    ).fetchone()
+    if row is None:
+        raise LineageHumanGateError(task_id, "UNKNOWN_LINEAGE:rebind_task_unresolved")
+    row = dict(row)
+    if row["status"] != "needs_human":
+        raise LineageHumanGateError(task_id, "rebind_not_needs_human")
+    if row["task_type"] != "implement":
+        raise LineageHumanGateError(task_id, "rebind_not_implement")
+    try:
+        ctx = json.loads(row["context"])
+    except (TypeError, ValueError) as exc:
+        raise LineageHumanGateError(task_id, "rebind_invalid_context") from exc
+    if not isinstance(ctx, dict):
+        raise LineageHumanGateError(task_id, "rebind_invalid_context")
+    raw_old = ctx.get("pr_number")
+    raw_new = row["pr_number"]
+    old_pr = normalize_pr_number(raw_old) if type(raw_old) in (int, str) else None
+    new_pr = normalize_pr_number(raw_new) if type(raw_new) in (int, str) else None
+    if old_pr is None or new_pr is None or old_pr == new_pr:
+        raise LineageHumanGateError(task_id, "rebind_no_pr_mismatch")
+    repo = ctx.get("repo")
+    if not isinstance(repo, str) or not _REPO_SLUG_RE.fullmatch(repo):
+        raise LineageHumanGateError(task_id, "UNKNOWN_LINEAGE:rebind_repo_unresolved")
+    pushed_commit = _rebind_row_pushed_commit(conn, task_id, ctx, new_pr)
+    if not pushed_commit:
+        raise LineageHumanGateError(task_id, "rebind_pushed_commit_unresolved")
+    parsed = _project_rows(conn, project)
+    by_id = {r["task_id"]: (r, c) for r, c, *_ in parsed}
+    root = _parsed_root(by_id, task_id)
+    if root is None:
+        raise LineageHumanGateError(task_id, "UNKNOWN_LINEAGE:rebind_root_unresolved")
+    rebound, corrupt = _load_rebound_prs(conn, project=project)
+    if task_id in corrupt:
+        raise LineageHumanGateError(task_id, "UNKNOWN_LINEAGE:rebind_evidence_corrupt")
+    existing = rebound.get(task_id)
+    existing_fields = None
+    if existing is not None:
+        if (existing["repo"] != repo or existing["before_pr_number"] != old_pr
+                or existing["after_pr_number"] != new_pr
+                or existing["pushed_commit"] != pushed_commit):
+            raise LineageHumanGateError(task_id, "UNKNOWN_LINEAGE:rebind_evidence_corrupt")
+        existing_fields = existing["fields"]
+    return root, repo, old_pr, new_pr, pushed_commit, existing_fields
+
+
+def prepare_lineage_pr_rebind(conn, *, project, task_id, authority_grant,
+                              authority="alfred", reason="",
+                              pr_closure_lookup=None, pr_metadata_lookup=None):
+    """Validate and verify old/new PR GitHub evidence OUTSIDE any write lock (#1430)."""
+    if not isinstance(authority, str) or not authority.strip() or authority != authority.strip():
+        raise LineageHumanGateError(task_id, "invalid_rebind_authority")
+    authorizers = lineage_authorizers(project)
+    legacy_coordinator = authority == "coordinator" and authorizers != {"alfred"}
+    if authority not in authorizers and not legacy_coordinator:
+        raise LineageHumanGateError(task_id, "invalid_rebind_authority")
+    if (not isinstance(authority_grant, str) or not authority_grant.strip()
+            or authority_grant != authority_grant.strip()):
+        raise LineageHumanGateError(task_id, "invalid_rebind_authority_grant")
+    if reason is None:
+        reason = ""
+    if not isinstance(reason, str):
+        raise LineageHumanGateError(task_id, "invalid_rebind_reason")
+    root, repo, old_pr, new_pr, pushed_commit, existing_fields = _rebind_target(
+        conn, project=project, task_id=task_id)
+    if existing_fields is not None:
+        return root, existing_fields, True
+    closure_lookup = pr_closure_lookup or _lookup_pr_closure_metadata
+    try:
+        raw_old_meta = closure_lookup(repo, old_pr)
+    except Exception as exc:
+        raise LineageHumanGateError(task_id, f"rebind_old_pr_state_unverified:{old_pr}") from exc
+    old_meta = _normalize_pr_closure_metadata(raw_old_meta)
+    if old_meta["state"] == "open":
+        raise LineageHumanGateError(task_id, f"rebind_old_pr_open:{old_pr}")
+    if old_meta["state"] == "merged" or old_meta["merged"] is True:
+        raise LineageHumanGateError(task_id, f"rebind_old_pr_merged:{old_pr}")
+    if old_meta["state"] != "closed" or old_meta["merged"] is not False or not old_meta["closed_at"]:
+        raise LineageHumanGateError(task_id, f"rebind_old_pr_state_unverified:{old_pr}")
+    metadata_lookup = pr_metadata_lookup or _lookup_pr_metadata
+    try:
+        raw_new_meta = metadata_lookup(repo, new_pr)
+    except Exception as exc:
+        raise LineageHumanGateError(task_id, f"rebind_new_pr_head_unverified:{new_pr}") from exc
+    new_meta = _normalize_pr_metadata(raw_new_meta)
+    if new_meta["state"] == "unknown" or not new_meta["head_sha"]:
+        raise LineageHumanGateError(task_id, f"rebind_new_pr_head_unverified:{new_pr}")
+    if new_meta["head_sha"] != pushed_commit:
+        raise LineageHumanGateError(task_id, f"rebind_new_pr_head_mismatch:{new_pr}")
+    fields = {
+        "evidence_version": 1,
+        "project": project,
+        "repo": repo,
+        "task_id": task_id,
+        "root_task_id": root,
+        "before_pr_number": old_pr,
+        "after_pr_number": new_pr,
+        "old_pr_closed_at": old_meta["closed_at"],
+        "old_pr_merged": False,
+        "new_pr_state": new_meta["state"],
+        "new_pr_head_sha": new_meta["head_sha"],
+        "pushed_commit": pushed_commit,
+        "authority": authority,
+        "authority_grant": authority_grant,
+        **({"reason": reason.strip()} if reason.strip() else {}),
+    }
+    return root, fields, False
+
+
+def record_lineage_pr_rebind(conn, *, project, task_id, fields):
+    """Re-verify under ``BEGIN IMMEDIATE`` and append ``lineage_pr_rebound`` idempotently (#1430).
+
+    Must never perform network/GitHub calls.
+    """
+    current_root, repo, old_pr, new_pr, pushed_commit, existing_fields = _rebind_target(
+        conn, project=project, task_id=task_id)
+    if existing_fields is not None:
+        return current_root, existing_fields, False
+    status, parsed_rec = _parse_pr_rebind_event(task_id, json.dumps(fields), project=project)
+    if (status != "ok"
+            or parsed_rec["repo"] != repo
+            or parsed_rec["before_pr_number"] != old_pr
+            or parsed_rec["after_pr_number"] != new_pr
+            or parsed_rec["pushed_commit"] != pushed_commit
+            or fields.get("root_task_id") != current_root):
+        raise LineageHumanGateError(task_id, "rebind_row_changed")
+    conn.execute(
+        "INSERT INTO task_exec_events (task_id, event, at, fields) VALUES (?, ?, ?, ?)",
+        (task_id, LINEAGE_PR_REBOUND_EVENT, time.time(), json.dumps(fields)),
+    )
+    return current_root, fields, True
+
+
+def rebind_lineage_pr(conn, *, project, task_id, authority_grant,
+                      authority="alfred", reason="",
+                      pr_closure_lookup=None, pr_metadata_lookup=None):
+    """Verify old/new PR evidence outside the lock, then record ``lineage_pr_rebound`` (#1430)."""
+    root, fields, already_rebound = prepare_lineage_pr_rebind(
+        conn, project=project, task_id=task_id,
+        authority_grant=authority_grant, authority=authority, reason=reason,
+        pr_closure_lookup=pr_closure_lookup, pr_metadata_lookup=pr_metadata_lookup,
+    )
+    if already_rebound:
+        return {
+            "task_id": task_id,
+            "root_task_id": root,
+            "rebound": False,
+            "already_rebound": True,
+            **fields,
+        }
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        root, recorded, newly_recorded = record_lineage_pr_rebind(
+            conn, project=project, task_id=task_id, fields=fields,
+        )
+        if newly_recorded:
+            conn.commit()
+        else:
+            conn.rollback()
+    except BaseException:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    return {
+        "task_id": task_id,
+        "root_task_id": root,
+        "rebound": newly_recorded,
+        "already_rebound": not newly_recorded,
+        **recorded,
+    }
+
+
 def _has_directed_cycle(nodes, adj):
     """True iff the directed graph ``(nodes, adj)`` contains a cycle."""
     active, finished = set(), set()
@@ -2721,7 +3110,7 @@ def _contradicts_fix(row, fix_at, *, descendant=False):
     return descendant or row["status"] in _ACTIVE_TASK_STATUSES or at is None or at >= fix_at
 
 
-def _build_landed_index(by_id, parsed, intents=()):
+def _build_landed_index(by_id, parsed, intents=(), *, rebound_prs=None):
     """Index resolved lineage roots, landing candidates, and superseding edges (#1092).
 
     A single lineage root qualifies as a landed candidate only when:
@@ -2761,7 +3150,7 @@ def _build_landed_index(by_id, parsed, intents=()):
         node_error = error or ("invalid_lineage_metadata" if not ctx else None)
         if root is None or node_error or any(link not in by_id for link in node_links):
             broken_nodes.add(tid)
-        r_pr, pr_err = _checked_row_pr(row, ctx)
+        r_pr, pr_err = _checked_row_pr(row, ctx, rebind=_row_rebind(row, ctx, rebound_prs))
         raw_repo = ctx.get("repo")
         if raw_repo is None:
             r_repo, repo_err = None, False
@@ -3229,13 +3618,17 @@ def _landed_prefetch_needed(conn, parsed, *, task_id, pr, seeds, bound, target, 
         members, _ = _resolved_chain(parsed, target_ids, validate_cycles=False)
         target_members = {row["task_id"] for row, _ in members}
     eligible = []
+    rebound_prs = _rebound_pr_records(
+        conn, rows=((row, ctx) for row, ctx, *_ in parsed))
     for row, ctx, *_ in parsed:
         if row["task_id"] in own or row["task_id"] == task_id:
             continue
         if row["task_id"] not in target_members and target != (
                 ctx.get("repo"), ctx.get("issue", ctx.get("issue_number"))):
             continue
-        if pr is not None and (row["pr_number"] == pr or _checked_row_pr(row, ctx)[0] == pr):
+        if pr is not None and (
+                row["pr_number"] == pr
+                or _checked_row_pr(row, ctx, rebind=_row_rebind(row, ctx, rebound_prs))[0] == pr):
             continue
         eligible.append(row)
     failed = _failed_correction_ids(conn, eligible)
@@ -3296,8 +3689,10 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
                                    bound=bound, target=target, target_ids=target_ids):
         return pr_states
     by_id = {row['task_id']: (row, ctx) for row, ctx, *_ in parsed}
+    rebound_prs = _rebound_pr_records(
+        conn, project=project, rows=((row, ctx) for row, ctx, *_ in parsed))
     roots_by_id, candidates, superseded_by, tainted_roots, root_prs = _build_landed_index(
-        by_id, parsed, intents=intents)
+        by_id, parsed, intents=intents, rebound_prs=rebound_prs)
     if not candidates:
         return pr_states
     bound_roots = {roots_by_id.get(node) for node in bound}
@@ -3323,7 +3718,7 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
         in_bound = row['task_id'] in bound
         if not (same_target or same_pr or in_target_roots or in_bound):
             continue
-        row_pr, _ = _checked_row_pr(row, ctx)
+        row_pr, _ = _checked_row_pr(row, ctx, rebind=_row_rebind(row, ctx, rebound_prs))
         chain_roots = _lineage_chain_roots(row_root, superseded_by=superseded_by)
         bound_by_pr = pr is not None and (
             same_pr or row_pr == pr
@@ -3340,7 +3735,8 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
         if retired_records is None:
             retired_records = _retired_lineage_records(conn, project=project)
             if retired_records:
-                retire_index = _root_retirement_index(parsed, roots_by_id)
+                retire_index = _root_retirement_index(
+                    parsed, roots_by_id, rebound_prs=rebound_prs)
         if retired_records:
             if row_root not in retired_check_cache:
                 retired_check_cache[row_root] = _is_retired_root(
@@ -3450,6 +3846,7 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
     resolved_ids = {row['task_id'] for row, _ in resolved}
     retired_records = None
     landed_index = None
+    rebound_prs = None
     resolved_roots = None
     retire_index = None
     retired_check_cache = {}
@@ -3474,12 +3871,17 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
             can_skip_retired = bool(retired_records)
             if (can_skip_landed or can_skip_retired) and not error and not same_pr and not in_bound:
                 if landed_index is None:
-                    landed_index = _build_landed_index(by_id, parsed, intents=intents)
+                    rebound_prs = _rebound_pr_records(
+                        conn, project=project, rows=((r, c) for r, c, *_ in parsed))
+                    landed_index = _build_landed_index(
+                        by_id, parsed, intents=intents, rebound_prs=rebound_prs)
                     resolved_roots = {landed_index[0].get(node) for node in resolved_ids} - {None}
-                    retire_index = _root_retirement_index(parsed, landed_index[0])
+                    retire_index = _root_retirement_index(
+                        parsed, landed_index[0], rebound_prs=rebound_prs)
                 roots_by_id, candidates, superseded_by, tainted_roots, root_prs = landed_index
                 row_root = roots_by_id.get(row['task_id'])
-                row_pr, _ = _checked_row_pr(row, ctx)
+                row_pr, _ = _checked_row_pr(
+                    row, ctx, rebind=_row_rebind(row, ctx, rebound_prs))
                 chain_roots = _lineage_chain_roots(row_root, superseded_by=superseded_by)
                 bound_by_pr = pr is not None and (
                     row_pr == pr
@@ -3600,7 +4002,7 @@ def _has_replacement_rca(row, ctx, inherited):
             and isinstance(prior_prs, list) and replaced in prior_prs)
 
 
-def _fresh_replacement_cap(root, by_id, inherited, pr, parsed):
+def _fresh_replacement_cap(root, by_id, inherited, pr, parsed, *, rebound_prs=None):
     """Only an independent root on new PRs may disregard inherited usage."""
     # Grant attribution follows prev_task_id. Validate all other links too.
     if _parsed_root(by_id, root) != root:
@@ -3608,7 +4010,8 @@ def _fresh_replacement_cap(root, by_id, inherited, pr, parsed):
     # The refused review or test may be the first row to record the PR.
     targets = {pr} - {None}
     for row, ctx in by_id.values():
-        stored, conflict = _checked_row_pr(row, ctx)
+        stored, conflict = _checked_row_pr(
+            row, ctx, rebind=_row_rebind(row, ctx, rebound_prs))
         if conflict:
             return False
         if stored is not None:
@@ -3757,7 +4160,13 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                     if row["task_id"] in refused_ids), None)
     shared_exhausted = any(row["task_id"] in refused_ids for row, _ in authority_rows)
 
+    rebound_prs = _rebound_pr_records(
+        conn, project=project, rows=shared_rows + rows)
+
     def stored_pr(row, ctx):
+        rebind = _row_rebind(row, ctx, rebound_prs)
+        if rebind is not None:
+            return rebind["after_pr_number"]
         return row["pr_number"] or ctx.get("pr_number")
 
     # A real B component cannot be used to target an exhausted A PR. Changing
@@ -4008,7 +4417,10 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         child = by_id.get(child_id)
         return (child is not None and child[0]["task_type"] == "implement"
                 and pr is not None
-                and successor_pr_identity(child[0]["pr_number"], child[1]) == (repo, pr))
+                and successor_pr_identity(
+                    child[0]["pr_number"], child[1],
+                    rebind=_row_rebind(child[0], child[1], rebound_prs),
+                ) == (repo, pr))
 
     named_replacement_target = None
     predispatch_replacement_target = None
@@ -4104,7 +4516,8 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         return deny("UNKNOWN_LINEAGE:cap_history")
     inherited = inherited or {}
     replacement_root = _has_replacement_rca(root_row, root_ctx, inherited)
-    fresh = replacement_root and _fresh_replacement_cap(root, by_id, inherited, pr, parsed)
+    fresh = replacement_root and _fresh_replacement_cap(
+        root, by_id, inherited, pr, parsed, rebound_prs=rebound_prs)
     usage = {} if fresh and not terminal_round else inherited
     inherited_extra = usage.get("extra_rounds", 0)
     # #1240: inherited extra_rounds already includes corrective and design
@@ -4157,10 +4570,14 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                     or rca["evidence_ref"] != review_id):
                 return deny("invalid_failure_rca:evidence_ref")
             if (not same_child_pr(design_id)
-                    or successor_pr_identity(predecessor[0]["pr_number"], predecessor[1]) != (repo, pr)
+                    or successor_pr_identity(
+                        predecessor[0]["pr_number"], predecessor[1],
+                        rebind=_row_rebind(predecessor[0], predecessor[1], rebound_prs),
+                    ) != (repo, pr)
                     or successor_pr_identity(pr, context) != (repo, pr)):
                 return deny("conflicting_lineage_pr")
-            producer = (_design_producer(conn, design_id, verify_execute_start)
+            design_rebind = _row_rebind(*by_id[design_id], rebound_prs) if design_id in by_id else None
+            producer = (_design_producer(conn, design_id, verify_execute_start, rebind=design_rebind)
                         if verify_execute_start is not None else None)
             if not producer:
                 return deny("corrective_round:design_producer_unknown")
