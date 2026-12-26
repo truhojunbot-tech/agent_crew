@@ -56,6 +56,94 @@ _CODEX_QUOTA = re.compile(r"^\s*(?:error:\s*)?you['’]ve hit your usage limit\b
 _CODEX_CAPACITY = re.compile(r"^\s*(?:error:\s*)?selected model is at capacity\b", re.I)
 _GEMINI_INVALID_MODEL = re.compile(r"^\s*invalid model selection\b", re.I)
 _AGY_QUOTA = re.compile(r"^\s*individual quota reached\b", re.I)
+
+CONTENT_POLICY_REFUSAL_CODES = frozenset({
+    "cyber_policy",
+    "content_policy",
+    "content_policy_violation",
+    "policy_violation",
+    "content_filter",
+    "content_filtering",
+    "prohibited_content",
+    "safety",
+    "safety_policy",
+})
+
+NO_WORK_CONFIG_ERROR_CODES = frozenset({
+    "invalid_model",
+    "invalid_argument",
+    "authentication_required",
+    "authentication_error",
+    "auth_error",
+    "unauthenticated",
+    "unauthorized",
+    "invalid_api_key",
+    "config_error",
+})
+
+
+def _extract_codex_error_info_code(value) -> Optional[str]:
+    """Extract a machine code from Codex's structured ``codex_error_info`` field."""
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    if isinstance(value, dict):
+        for key in ("code", "type", "reason"):
+            inner = value.get(key)
+            if isinstance(inner, str) and inner.strip():
+                return inner.strip()
+        if len(value) == 1:
+            only_key = next(iter(value))
+            if isinstance(only_key, str) and only_key.strip():
+                return only_key.strip()
+    return None
+
+
+def content_policy_refusal_code(error_info: Optional[dict]) -> Optional[str]:
+    """Return the normalized content-policy refusal code if ``error_info`` proves one."""
+    if not isinstance(error_info, dict):
+        return None
+    kind = error_info.get("kind")
+    reason = error_info.get("reason")
+    if isinstance(kind, str) and kind.strip().lower() not in {"agent_failed", "provider_error"}:
+        return None
+    if isinstance(reason, str) and reason.strip().lower() not in {"provider_error", "agent_failed"}:
+        return None
+    candidates = [
+        error_info.get("provider_code"),
+        _extract_codex_error_info_code(error_info.get("codex_error_info")),
+    ]
+    for raw in candidates:
+        if isinstance(raw, str):
+            norm = raw.strip().lower()
+            if norm in CONTENT_POLICY_REFUSAL_CODES:
+                return norm
+    return None
+
+
+def provider_no_work_failure_code(error_info: Optional[dict]) -> Optional[tuple[str, str]]:
+    """Classify a typed provider failure eligible for no-work slot release (#1446/#1324).
+
+    Returns ``(category, code)`` for content-policy refusal, provider config/auth
+    error, or provider limit (excluding exhausted transient retries), else ``None``.
+    Timeouts and unknown provider codes always fail closed.
+    """
+    if not isinstance(error_info, dict):
+        return None
+    policy_code = content_policy_refusal_code(error_info)
+    if policy_code is not None:
+        return ("policy_refusal", policy_code)
+    kind = str(error_info.get("kind") or "").strip().lower()
+    reason = str(error_info.get("reason") or "").strip().lower()
+    provider_code = str(error_info.get("provider_code") or "").strip().lower()
+    if kind == "timeout" or "timeout" in reason:
+        return None
+    if (kind == "config_error" or reason == "config_error") and reason != "prompt_too_large_for_argv":
+        if provider_code in NO_WORK_CONFIG_ERROR_CODES:
+            return ("config_error", provider_code)
+        return None
+    if (kind == "provider_limit" or reason in {"provider_limit", "quota_exceeded"}) and reason != "transient_max_retries":
+        return ("provider_limit", provider_code or reason or "provider_limit")
+    return None
 _AGY_RESET = re.compile(
     r"\bresets in\s+(?=\d)(?:(?P<h>\d+)h)?(?:(?P<m>\d+)m)?(?:(?P<s>\d+)s)?", re.I)
 _CODEX_RESET = re.compile(
@@ -171,7 +259,12 @@ def classify_provider_record(agent: str, record: dict, *,
 
     error = record.get("error")
     error = error if isinstance(error, dict) else {}
+    codex_error_info = (
+        _extract_codex_error_info_code(record.get("codex_error_info"))
+        or _extract_codex_error_info_code(error.get("codex_error_info"))
+    ) if agent == "codex" else None
     code = (record.get("code") or error.get("code") or error.get("type")
+            or codex_error_info
             or record.get("status_code") or record.get("reason"))
     if isinstance(code, int):
         code = f"http_{code}"
@@ -222,7 +315,8 @@ def classify_provider_record(agent: str, record: dict, *,
         kind = FailureKind.CAPACITY
         retry_after = retry_after if retry_after is not None else 120
     elif code in {"QUOTA_EXHAUSTED", "INSUFFICIENT_QUOTA", "RATE_LIMIT_EXHAUSTED",
-                  "CODEX_QUOTA_EXHAUSTED", "INELIGIBLE_TIER"}:
+                  "CODEX_QUOTA_EXHAUSTED", "INELIGIBLE_TIER",
+                  "USAGE_LIMIT_EXHAUSTED", "USAGE_LIMIT_EXCEEDED"}:
         kind = FailureKind.PROVIDER_LIMIT
     elif code in {"HTTP_429", "RESOURCE_EXHAUSTED", "RATE_LIMITED", "THROTTLED",
                   "UNAVAILABLE", "SERVICE_UNAVAILABLE"}:
@@ -230,7 +324,8 @@ def classify_provider_record(agent: str, record: dict, *,
     elif code in {"TIMEOUT", "DEADLINE_EXCEEDED"}:
         kind = FailureKind.TIMEOUT
     elif code in {"INVALID_MODEL", "INVALID_ARGUMENT", "AUTHENTICATION_REQUIRED",
-                  "CONFIG_ERROR"}:
+                  "AUTHENTICATION_ERROR", "AUTH_ERROR", "UNAUTHENTICATED",
+                  "UNAUTHORIZED", "INVALID_API_KEY", "CONFIG_ERROR"}:
         kind = FailureKind.CONFIG_ERROR
     else:
         kind = FailureKind.AGENT_FAILED
@@ -255,6 +350,11 @@ def provider_failure_from_log(log_path: str, *, agent: str,
                 FailureKind.CAPACITY.value: 2,
                 FailureKind.CONFIG_ERROR.value: 2,
                 FailureKind.PROVIDER_LIMIT.value: 3}
+
+    def _rank(item: dict) -> tuple[int, int]:
+        code = item.get("provider_code")
+        return (priority[item["kind"]], 0 if code in (None, "", "unknown") else 1)
+
     for line in data.splitlines():
         agy_envelope = is_agy_runner(agent) and line.startswith("AGY_ERROR: ")
         if agy_envelope:
@@ -272,7 +372,39 @@ def provider_failure_from_log(log_path: str, *, agent: str,
                 and not (isinstance(record, dict) and record.get("event") == "result")):
             continue
         classified = classify_provider_record(agent, record, failed_at=failed_at)
-        if classified and (failure is None or
-                           priority[classified["kind"]] >= priority[failure["kind"]]):
+        if classified and (failure is None or _rank(classified) >= _rank(failure)):
             failure = classified
     return failure
+
+
+def provider_num_turns_from_log(log_path: str, *, agent: str,
+                                since_offset: int = 0) -> Optional[int]:
+    """Read ``num_turns`` from this attempt's terminal provider JSON record, if present."""
+    try:
+        with open(log_path, "rb") as stream:
+            stream.seek(max(0, since_offset))
+            data = stream.read().decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    turns: Optional[int] = None
+    for line in data.splitlines():
+        try:
+            record = json.loads(line)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(record, dict):
+            continue
+        if is_agy_runner(agent):
+            if record.get("event") != "result":
+                continue
+            inner = record.get("result")
+            value = inner.get("num_turns") if isinstance(inner, dict) else None
+        elif agent == "claude":
+            if record.get("type") != "result":
+                continue
+            value = record.get("num_turns")
+        else:
+            continue
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            turns = value
+    return turns

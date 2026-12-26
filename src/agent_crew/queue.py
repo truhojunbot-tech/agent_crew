@@ -40,6 +40,7 @@ from agent_crew.cea.schema import canonical_json as _cea_canonical_json
 from agent_crew.cea.store import ensure_schema as _cea_ensure_schema
 from agent_crew.cea.validator import ValidationOutcome as _CeaOutcome
 from agent_crew import pool_signal
+from agent_crew.failure_kind import provider_no_work_failure_code
 from agent_crew.lineage_human_gate import (
     DESIGN_CORRECTIVE_V1, TEST_NOT_RUN_CODES, LineageHumanGateError, check_design_route, design_route_binding,
     _LINK_KEYS as _LINEAGE_LINK_KEYS,
@@ -10458,14 +10459,136 @@ class TaskQueue:
                                         stale_before=stale_before,
                                         expected_head_sha=expected_head_sha)[0]
 
-    def _extra_round_release_evidence_on(self, conn, task_id, *, backfill=False):
-        """Read complete persisted pre-dispatch evidence under the cancel lock.
+    def _extra_round_release_evidence_on(self, conn, task_id, *, backfill=False,
+                                         provider_failure: bool = False,
+                                         current_head_sha: Optional[str] = None,
+                                         worktree_clean: Optional[bool] = None):
+        """Read complete persisted release evidence under the queue write lock.
 
-        Receipt history is append-only, starts at ISSUED/attempt 1 and must
-        reach QUEUED with contiguous versions. NULL execution snapshots alone
-        are not proof: legacy tasks without that history are ineligible.
+        For pre-dispatch cancellations, receipt history is append-only, starts
+        at ISSUED/attempt 1 and must reach QUEUED with contiguous versions.
+        For ``provider_failure=True`` (#1446/#1324), release requires positive
+        no-work evidence (no commit/result, branch head unchanged from dispatch
+        base, confirmed clean worktree) and a typed provider failure (content-
+        policy refusal, invalid_model/auth config, or provider_limit before
+        first turn), once only.
         """
         row = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+        if provider_failure:
+            if row is None or row["status"] != "failed":
+                return None
+            events = conn.execute(
+                "SELECT event_id, task_id, fields FROM task_exec_events "
+                "WHERE event='lineage_extra_round_admitted' "
+                "AND json_extract(fields, '$.admitted_task_id')=?", (task_id,)).fetchall()
+            if len(events) != 1:
+                return None
+            event = events[0]
+            admission = json.loads(event["fields"])
+            if (admission.get("replaces_admission_event_id") is not None
+                    or admission.get("replaces_task_id") is not None
+                    or admission.get("replaces_rung_event_id") is not None):
+                return None
+            if conn.execute(
+                    "SELECT 1 FROM task_exec_events WHERE event='lineage_extra_round_released' "
+                    "AND json_extract(fields, '$.admission_event_id')=?", (event["event_id"],)).fetchone():
+                return None
+            if conn.execute(
+                    "SELECT 1 FROM task_exec_events WHERE event='lineage_extra_round_admitted' "
+                    "AND json_extract(fields, '$.replaces_task_id')=?", (task_id,)).fetchone():
+                return None
+            try:
+                ctx = json.loads(row["context"] or "{}")
+                error = json.loads(row["error_info"] or "{}")
+            except (TypeError, ValueError):
+                return None
+            if not isinstance(ctx, dict) or not isinstance(error, dict):
+                return None
+            commit_keys = ("commit", "commit_sha", RESULT_COMMIT_CONTEXT_KEY)
+            if (any(ctx.get(k) for k in commit_keys)
+                    or any(error.get(k) for k in commit_keys)
+                    or re.search(r"\b[0-9a-fA-F]{7,64}\b", row["summary"] or "")):
+                return None
+            clean = worktree_clean if worktree_clean is not None else error.get("worktree_clean")
+            if clean is not True:
+                return None
+            if error.get("wip_stash") or error.get("wip_stash_error") or error.get("worktree_dirty"):
+                return None
+
+            def _norm_sha(value):
+                if not isinstance(value, str):
+                    return None
+                sha = value.strip().lower()
+                return sha if re.fullmatch(r"[0-9a-f]{40}", sha) else None
+
+            head_sha = _norm_sha(
+                current_head_sha if current_head_sha is not None else error.get("worktree_head_sha")
+            )
+            base_sha = _norm_sha(ctx.get("worktree_base_sha"))
+            admit_sha = _norm_sha(ctx.get("admission_head_sha"))
+            anchors = [sha for sha in (base_sha, admit_sha) if sha is not None]
+            if not head_sha or not anchors or any(sha != head_sha for sha in anchors):
+                return None
+
+            posted = row["result_posted_at"]
+            dispatcher_failed = False
+            exec_events = set()
+            for ev in conn.execute(
+                    "SELECT event, at, fields FROM task_exec_events WHERE task_id=?", (task_id,)):
+                exec_events.add(ev["event"])
+                try:
+                    ev_fields = json.loads(ev["fields"])
+                except (TypeError, ValueError):
+                    return None
+                if not isinstance(ev_fields, dict) or any(ev_fields.get(k) for k in commit_keys):
+                    return None
+                if (ev["event"] == "dispatcher_failed" and ev_fields.get("status") == "failed"
+                        and ev["at"] == posted):
+                    dispatcher_failed = True
+            if not dispatcher_failed:
+                return None
+            if exec_events & {"result", "result_posted", "late_result", "commit", "commit_recorded"}:
+                return None
+
+            typed = provider_no_work_failure_code(error)
+            if typed is None:
+                return None
+            category, failure_code = typed
+            if category in ("config_error", "provider_limit"):
+                num_turns = error.get("provider_num_turns")
+                if num_turns is not None and num_turns != 0:
+                    return None
+                if ctx.get("transient_retry_attempt"):
+                    return None
+                if row["dispatch_attempt"] is not None and row["dispatch_attempt"] > 1:
+                    return None
+                if row["receipt_id"] and conn.execute(
+                        "SELECT 1 FROM dispatch_nonces WHERE receipt_id=? "
+                        "AND (used_at IS NOT NULL OR used_by IS NOT NULL) LIMIT 1",
+                        (row["receipt_id"],)).fetchone():
+                    return None
+            if not row["receipt_id"]:
+                return None
+            history = conn.execute(
+                "SELECT * FROM authorization_receipts WHERE task_id=? ORDER BY row_id", (task_id,)
+            ).fetchall()
+            receipts = [r for r in history if r["receipt_id"] == row["receipt_id"]]
+            if not receipts or receipts[0]["state"] != "ISSUED" or receipts[0]["seq"] != 0:
+                return None
+            return event["task_id"], {
+                "admission_event_id": event["event_id"],
+                "admission": admission,
+                "evidence_version": 1,
+                "receipt_id": row["receipt_id"],
+                "receipt_seq": receipts[-1]["seq"],
+                "backfill": backfill,
+                "release_kind": "provider_no_work_failure",
+                "failure_code": failure_code,
+                "base_sha": base_sha or admit_sha,
+                "head_sha": head_sha,
+                "worktree_clean": True,
+            }
+
         eligible = ("cancelled",) if backfill else ("pending", "queued", pool_signal.WAITING_POOL_STATUS)
         if row is None or row["status"] not in eligible:
             return None
@@ -10539,6 +10662,32 @@ class TaskQueue:
             "evidence_version": 1, "receipt_id": row["receipt_id"],
             "receipt_seq": receipts[-1]["seq"], "backfill": backfill,
         }
+
+    def release_provider_no_work_failure(self, task_id: str, *,
+                                         current_head_sha: Optional[str] = None,
+                                         worktree_clean: Optional[bool] = None,
+                                         backfill: bool = False) -> bool:
+        """Release an extra/corrective/terminal slot once for a no-work provider refusal (#1446/#1324)."""
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = self._extra_round_release_evidence_on(
+                conn, task_id, backfill=backfill, provider_failure=True,
+                current_head_sha=current_head_sha, worktree_clean=worktree_clean,
+            )
+            if evidence is None:
+                conn.rollback()
+                return False
+            self._append_exec_event_on(conn, evidence[0], "lineage_extra_round_released",
+                                       time.time(), **evidence[1])
+            conn.commit()
+            return True
+        except Exception:
+            with contextlib.suppress(Exception):
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
 
     def cancel_with_binding(self, task_id: str, *, reason: str = CANCEL_REASON_ATTEMPT,
                             expected_status: Optional[str] = None,

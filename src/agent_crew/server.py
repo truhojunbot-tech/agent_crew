@@ -55,7 +55,9 @@ from agent_crew.context_identity import (
     record_context_event,
 )
 from agent_crew.discuss_artifacts import MISSING_WARNING as DISCUSS_ARTIFACT_MISSING, capture_discuss_result
-from agent_crew.failure_kind import FailureKind, failure_kind, provider_failure_from_log
+from agent_crew.failure_kind import (
+    FailureKind, failure_kind, provider_failure_from_log, provider_num_turns_from_log,
+)
 from agent_crew import tokenomics_canary as _canary
 from agent_crew.github import get_repo, _repo_slug
 from agent_crew.task_context import TASK_CONTEXT_KEYS
@@ -7342,7 +7344,12 @@ def create_app(
             _provider_failure = provider_failure_from_log(
                 log_path, since_offset=_task_log_start_offset, agent=agent,
                 failed_at=_provider_failed_at) if _attempt_failed else None
+            _provider_num_turns = provider_num_turns_from_log(
+                log_path, since_offset=_task_log_start_offset, agent=agent,
+            ) if _attempt_failed else None
             if _provider_failure:
+                if _provider_num_turns is not None:
+                    _provider_failure = {**_provider_failure, "provider_num_turns": _provider_num_turns}
                 # A clean exit failed only for want of a result, and one may
                 # land while the log is parsed: annotate only if still
                 # in_progress, atomically, and otherwise drop the failure.
@@ -7609,8 +7616,11 @@ def create_app(
             # Stash it first, named after the task; completed tasks are reset
             # exactly as before.
             _reset_safe = False
+            _worktree_clean = False
+            _worktree_head_sha = None
+            _post_status = q().get_task_status(task.task_id)
             try:
-                if wt and q().get_task_status(task.task_id) != "completed":
+                if wt and _post_status != "completed":
                     _wip = await asyncio.to_thread(_stash_dirty_worktree, wt, task.task_id)
                     if _wip is None:
                         logger.error("dispatcher: stash failed for %s task=%s in %s; "
@@ -7625,10 +7635,44 @@ def create_app(
                         await _retry_locked_dispatch_write(
                             q().annotate_error_info, task.task_id, {
                                 "wip_stash": _wip, "wip_worktree": wt})
+                    elif _wip == "" and _post_status == "failed":
+                        _worktree_clean = True
+                        _head_proc = await asyncio.to_thread(
+                            subprocess.run,
+                            ["git", "-C", wt, "rev-parse", "HEAD"],
+                            capture_output=True, text=True, timeout=15,
+                        )
+                        if _head_proc.returncode == 0:
+                            _cand = _head_proc.stdout.strip().lower()
+                            if len(_cand) == 40 and all(c in "0123456789abcdef" for c in _cand):
+                                _worktree_head_sha = _cand
+                        _clean_info: dict = {"worktree_clean": True}
+                        if _worktree_head_sha:
+                            _clean_info["worktree_head_sha"] = _worktree_head_sha
+                        await _retry_locked_dispatch_write(
+                            q().annotate_error_info, task.task_id, _clean_info)
                 else:
                     _reset_safe = True
             except Exception:
                 logger.exception(f"dispatcher: wip stash failed for {role} task={task.task_id}")
+            if _worktree_clean and _worktree_head_sha and _post_status == "failed":
+                try:
+                    _released = await _retry_locked_dispatch_write(
+                        q().release_provider_no_work_failure,
+                        task.task_id,
+                        current_head_sha=_worktree_head_sha,
+                        worktree_clean=True,
+                    )
+                    if _released:
+                        logger.info(
+                            "dispatcher: released extra-round slot for no-work provider failure task=%s",
+                            task.task_id,
+                        )
+                except Exception:
+                    logger.exception(
+                        "dispatcher: failed to release no-work provider failure slot task=%s",
+                        task.task_id,
+                    )
             if _reset_safe:
                 try:
                     await asyncio.to_thread(subprocess.run,

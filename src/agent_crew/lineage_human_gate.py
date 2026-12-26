@@ -16,6 +16,7 @@ import re
 import sqlite3
 import time
 
+from agent_crew.failure_kind import content_policy_refusal_code, provider_no_work_failure_code
 from agent_crew.protocol import RESULT_COMMIT_CONTEXT_KEY, normalize_pr_number
 from agent_crew.risk_tier import risk_declaration
 from agent_crew.role_mapping import PANE_PROVIDERS, provider_family
@@ -780,6 +781,12 @@ def _lineage_admissions(conn, roots, *, members=None):
         for _, _, fields in parsed_rows
         if fields.get("replacement_kind") == "void_predispatch"
         and fields.get("replaces_admission_event_id") is not None
+    } | {
+        fields.get("replaces_rung_event_id")
+        for event_id, _, fields in parsed_rows
+        if event_id not in released
+        and fields.get("replacement_kind") == "named_post_spawn"
+        and fields.get("replaces_rung_event_id") is not None
     }
     unlaunched_refused = _unlaunched_argv_refused_tasks(
         conn, [fields.get("admitted_task_id") for _, _, fields in parsed_rows],
@@ -851,8 +858,12 @@ def _replacement_refusal(conn, child, *, named, review_ctx, current_pr_head):
         return "invalid_error_info"
     if not isinstance(error, dict):
         return "invalid_error_info"
-    if any(ctx.get(k) for k in _COMMIT_KEYS) or _SUMMARY_COMMIT_RE.search(evidence["summary"] or ""):
+    if (any(ctx.get(k) for k in _COMMIT_KEYS)
+            or any(error.get(k) for k in _COMMIT_KEYS)
+            or _SUMMARY_COMMIT_RE.search(evidence["summary"] or "")):
         return "commit_recorded"
+    if error.get("wip_stash") or error.get("worktree_dirty"):
+        return "worktree_edits_recorded"
 
     events = set()
     posted = row["result_posted_at"]
@@ -883,7 +894,13 @@ def _replacement_refusal(conn, child, *, named, review_ctx, current_pr_head):
             and error.get("reason") == "transient_max_retries"
             and error.get("provider_code") == "http_429"
         )
-        if not legacy_exhausted_429 and not tags & _NAMED_REPLACEABLE_FAILURE_KINDS:
+        policy_refusal = (
+            dispatcher_failed
+            and content_policy_refusal_code(error) is not None
+        )
+        if policy_refusal and error.get("wip_stash_error"):
+            return "worktree_edits_recorded"
+        if not legacy_exhausted_429 and not policy_refusal and not tags & _NAMED_REPLACEABLE_FAILURE_KINDS:
             return "non_replaceable_failure_kind"
         if "dispatched" not in events and evidence["dispatched_at"] is None:
             return "missing_dispatch"
@@ -898,8 +915,51 @@ def _replacement_refusal(conn, child, *, named, review_ctx, current_pr_head):
     return None
 
 
-def released_admissions(conn):
-    """Only exact, once-only cancellation receipts release an admission slot."""
+def _is_same_rung_no_work_replacement(conn, child) -> bool:
+    """True when a validated named replacement target did no work on its rung (#1446/#1324)."""
+    row, ctx = child
+    evidence = conn.execute(
+        "SELECT error_info, dispatch_attempt, receipt_id, result_posted_at "
+        "FROM tasks WHERE task_id=?", (row["task_id"],),
+    ).fetchone()
+    if evidence is None:
+        return False
+    error = _parse_context(evidence["error_info"])
+    if error.get("wip_stash") or error.get("wip_stash_error") or error.get("worktree_dirty"):
+        return False
+    typed = provider_no_work_failure_code(error)
+    if typed is None:
+        return False
+    category, _ = typed
+    posted = evidence["result_posted_at"]
+    dispatcher_failed = conn.execute(
+        "SELECT 1 FROM task_exec_events WHERE task_id=? "
+        "AND event='dispatcher_failed' AND at=? "
+        "AND json_valid(fields) AND json_extract(fields, '$.status')='failed' LIMIT 1",
+        (row["task_id"], posted),
+    ).fetchone() is not None
+    if not dispatcher_failed:
+        return False
+    if category == "policy_refusal":
+        return True
+    num_turns = error.get("provider_num_turns")
+    if num_turns is not None and num_turns != 0:
+        return False
+    if ctx.get("transient_retry_attempt"):
+        return False
+    if evidence["dispatch_attempt"] is not None and evidence["dispatch_attempt"] > 1:
+        return False
+    if evidence["receipt_id"] and conn.execute(
+        "SELECT 1 FROM dispatch_nonces WHERE receipt_id=? "
+        "AND (used_at IS NOT NULL OR used_by IS NOT NULL) LIMIT 1",
+        (evidence["receipt_id"],),
+    ).fetchone() is not None:
+        return False
+    return True
+
+
+def released_admission_records(conn):
+    """Only exact, once-only cancellation or no-work failure receipts release an admission slot."""
     released = {}
     for event in conn.execute(
             "SELECT task_id, fields FROM task_exec_events "
@@ -915,13 +975,31 @@ def released_admissions(conn):
         admission = json.loads(original["fields"])
         row = conn.execute("SELECT status FROM tasks WHERE task_id=?",
                            (admission.get("admitted_task_id"),)).fetchone()
+        is_provider_failure = fields.get("release_kind") == "provider_no_work_failure"
+        expected_status = "failed" if is_provider_failure else "cancelled"
         if (admission_id in released or fields.get("admission") != admission
                 or original["task_id"] != event["task_id"]
-                or row is None or row["status"] != "cancelled"
+                or row is None or row["status"] != expected_status
                 or fields.get("evidence_version") != 1):
             raise LineageHumanGateError(event["task_id"], "UNKNOWN_LINEAGE:release")
-        released[admission_id] = admission
+        if is_provider_failure:
+            base_sha = _norm_sha(fields.get("base_sha"))
+            head_sha = _norm_sha(fields.get("head_sha"))
+            if (not base_sha or base_sha != head_sha
+                    or fields.get("worktree_clean") is not True
+                    or not isinstance(fields.get("failure_code"), str)
+                    or not fields["failure_code"].strip()
+                    or admission.get("replaces_admission_event_id") is not None
+                    or admission.get("replaces_task_id") is not None
+                    or admission.get("replaces_rung_event_id") is not None):
+                raise LineageHumanGateError(event["task_id"], "UNKNOWN_LINEAGE:release")
+        released[admission_id] = fields
     return released
+
+
+def released_admissions(conn):
+    """Only exact, once-only cancellation or no-work failure receipts release an admission slot."""
+    return {ev_id: rec["admission"] for ev_id, rec in released_admission_records(conn).items()}
 
 
 def _comment_id(value):
@@ -1664,7 +1742,9 @@ def _terminal_model_refusal(family, model, used):
     return None
 
 
-def _terminal_history_refusal(conn, parsed, root, context, rca, events, *, design):
+def _terminal_history_refusal(conn, parsed, root, context, rca, events, *, design,
+                              ignored_model_tasks=frozenset(),
+                              ignored_event_ids=frozenset()):
     """Include the stored supersession edges, never unrelated same-issue rows."""
     def with_inheritance():
         for row, ctx, links, error in parsed:
@@ -1710,15 +1790,18 @@ def _terminal_history_refusal(conn, parsed, root, context, rca, events, *, desig
                 return "terminal_cause_round:triager_not_independent"
             if family not in PANE_PROVIDERS:
                 return "terminal_cause_round:triager_independence_unknown"
-        if attribution["model"]:
+        if attribution["model"] and row["task_id"] not in ignored_model_tasks:
             used.add((family, attribution["model"]))
     if design:
         return None
-    for _, event_root, fields in events:
+    for ev_id, event_root, fields in events:
         if event_root not in by_id:
             continue
+        admitted_id = fields.get("admitted_task_id")
+        if ev_id in ignored_event_ids or admitted_id in ignored_model_tasks:
+            continue
         # Older admission events did not copy the pin from task context.
-        child = by_id.get(fields.get("admitted_task_id"))
+        child = by_id.get(admitted_id)
         pin = fields.get("model_escalation")
         if pin is None and child:
             pin = child[1].get("model_escalation")
@@ -3960,7 +4043,18 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         digest = hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]
         decision_id = f"D-17983-DR-{digest}"
 
-    released = released_admissions(conn)
+    release_records = released_admission_records(conn)
+    released = {ev_id: rec["admission"] for ev_id, rec in release_records.items()}
+    released_provider_failure_event_ids = {
+        ev_id for ev_id, rec in release_records.items()
+        if rec.get("release_kind") == "provider_no_work_failure"
+    }
+    released_provider_failure_tasks = {
+        rec["admission"]["admitted_task_id"]
+        for ev_id, rec in release_records.items()
+        if ev_id in released_provider_failure_event_ids
+        and isinstance(rec["admission"].get("admitted_task_id"), str)
+    }
     unlaunched_refused = _unlaunched_argv_refused_tasks(conn, selected_ids | set(review_children))
     released_tasks = ({fields["admitted_task_id"] for fields in released.values()}
                       | unlaunched_refused)
@@ -3992,11 +4086,28 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         if fields.get("replacement_kind") == "void_predispatch"
         and isinstance(fields.get("replaces_task_id"), str)
     }
+    durably_rung_replaced_event_ids = {
+        fields["replaces_rung_event_id"]
+        for ev_id, _, fields in all_admitted_events
+        if ev_id not in released
+        and fields.get("replacement_kind") == "named_post_spawn"
+        and fields.get("replaces_rung_event_id") is not None
+    }
+    durably_rung_replaced_tasks = {
+        fields["replaces_task_id"]
+        for ev_id, _, fields in all_admitted_events
+        if ev_id not in released
+        and fields.get("replacement_kind") == "named_post_spawn"
+        and fields.get("replaces_rung_event_id") is not None
+        and isinstance(fields.get("replaces_task_id"), str)
+    }
     admitted_replacement_tasks = {
         fields["admitted_task_id"]
-        for _, _, fields in all_admitted_events
-        if (fields.get("replaces_task_id") is not None
-            or fields.get("replaces_admission_event_id") is not None)
+        for ev_id, _, fields in all_admitted_events
+        if ev_id not in released
+        and (fields.get("replaces_task_id") is not None
+             or fields.get("replaces_admission_event_id") is not None
+             or fields.get("replaces_rung_event_id") is not None)
         and isinstance(fields.get("admitted_task_id"), str)
     }
 
@@ -4011,23 +4122,46 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                 and successor_pr_identity(child[0]["pr_number"], child[1]) == (repo, pr))
 
     named_replacement_target = None
+    same_rung_named_replacement = False
     predispatch_replacement_target = None
+    released_replacement_target = None
     if requested_target is not None:
-        if (requested_target not in review_children or requested_target in released_tasks
-                or not same_child_pr(requested_target)):
-            return deny("invalid_replaces_task_id")
-        reason = _replacement_refusal(
-            conn, by_id[requested_target], named=has_grant_replaces,
-            review_ctx=predecessor[1], current_pr_head=current_pr_head)
-        if has_grant_replaces:
+        if requested_target in released_provider_failure_tasks:
+            if (requested_target not in review_children
+                    or requested_target in admitted_replacement_tasks
+                    or not same_child_pr(requested_target)):
+                return deny("invalid_replaces_task_id")
+            reason = _replacement_head_refusal(
+                by_id[requested_target][1], current_pr_head,
+                named=True, review_ctx=predecessor[1],
+            )
             if reason:
                 return deny(f"invalid_replacement_target:{reason}")
-            named_replacement_target = requested_target
-        elif not reason and requested_target not in admitted_replacement_tasks:
-            predispatch_replacement_target = requested_target
+            released_replacement_target = requested_target
+            if has_grant_replaces:
+                named_replacement_target = requested_target
+        else:
+            if (requested_target not in review_children or requested_target in released_tasks
+                    or not same_child_pr(requested_target)):
+                return deny("invalid_replaces_task_id")
+            if has_grant_replaces and requested_target in admitted_replacement_tasks:
+                return deny("invalid_replacement_target:already_replacement")
+            reason = _replacement_refusal(
+                conn, by_id[requested_target], named=has_grant_replaces,
+                review_ctx=predecessor[1], current_pr_head=current_pr_head)
+            if has_grant_replaces:
+                if reason:
+                    return deny(f"invalid_replacement_target:{reason}")
+                named_replacement_target = requested_target
+                same_rung_named_replacement = _is_same_rung_no_work_replacement(
+                    conn, by_id[requested_target]
+                )
+            elif not reason and requested_target not in admitted_replacement_tasks:
+                predispatch_replacement_target = requested_target
 
     admissions = []
     replacement = None
+    replaced_rung_event_id = None
     for ev_id, ev_task_id, fields in all_admitted_events:
         if ev_task_id in selected_ids:
             survivor = fields.get("admitted_task_id")
@@ -4039,8 +4173,16 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                         return deny("invalid_replaces_task_id")
                     if survivor in unlaunched_refused and survivor not in review_children:
                         return deny("invalid_replaces_task_id")
+                    if ev_id in released_provider_failure_event_ids:
+                        head_reason = _replacement_head_refusal(
+                            by_id[survivor][1], current_pr_head,
+                            named=True, review_ctx=predecessor[1],
+                        )
+                        if head_reason:
+                            return deny(f"invalid_replacement_target:{head_reason}")
                     replacement = ev_id
-            elif ev_id in durably_void_replaced_event_ids:
+            elif (ev_id in durably_void_replaced_event_ids
+                  or ev_id in durably_rung_replaced_event_ids):
                 pass  # Slot restored, but signed decision and reconciliation stay spent.
             elif (predispatch_replacement_target is not None
                   and survivor == predispatch_replacement_target):
@@ -4049,18 +4191,25 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                 if _finding_id(fields.get("finding")) != finding:
                     return deny("released_admission_finding_mismatch")
                 replacement = ev_id
-            elif ev_task_id == root and fields.get("grant_kind") == "terminal_cause_round":
-                # An effective local terminal admission closes every grant
-                # kind, including a replacement's unused corrective slot.
-                return deny("terminal_rounds_exhausted")
             elif (named_replacement_target is not None
                   and survivor == named_replacement_target):
                 if fields.get("review_task_id") != review_id:
                     return deny("invalid_replaces_task_id")
                 if _finding_id(fields.get("finding")) != finding:
                     return deny("replacement_finding_mismatch")
-                if ev_task_id == root:
+                if same_rung_named_replacement:
+                    if (fields.get("grant_kind") != grant.get("grant_kind")
+                            or ("design_reconciliation" in fields) != (reconciliation is not None)):
+                        return deny("invalid_replacement_target:rung_mismatch")
+                    replaced_rung_event_id = ev_id
+                elif ev_task_id == root and fields.get("grant_kind") == "terminal_cause_round":
+                    return deny("terminal_rounds_exhausted")
+                elif ev_task_id == root:
                     admissions.append(fields)
+            elif ev_task_id == root and fields.get("grant_kind") == "terminal_cause_round":
+                # An effective local terminal admission closes every grant
+                # kind, including a replacement's unused corrective slot.
+                return deny("terminal_rounds_exhausted")
             else:
                 if ev_task_id == root:
                     admissions.append(fields)
@@ -4087,12 +4236,15 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
             if reason:
                 return deny(f"invalid_replacement_target:{reason}")
             continue
-        if child_id in released_tasks or child_id in durably_void_replaced_tasks:
+        if (child_id in released_tasks or child_id in durably_void_replaced_tasks
+                or child_id in durably_rung_replaced_tasks):
             continue
-        if child_id in (predispatch_replacement_target, named_replacement_target):
+        if child_id in (predispatch_replacement_target, named_replacement_target,
+                        released_replacement_target):
             continue
         raise LineageHumanGateError(review_id, "review_already_used", child_id)
-    if has_ctx_replaces and predispatch_replacement_target is None and named_replacement_target is None:
+    if (has_ctx_replaces and predispatch_replacement_target is None
+            and named_replacement_target is None and released_replacement_target is None):
         return deny("invalid_replaces_task_id")
     if task_id in released_tasks:
         return deny("released_task_id_requires_distinct_attempt")
@@ -4133,8 +4285,28 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
             comment_records=comment_records, conn=conn, terminal_design=terminal_design)
         if reason:
             return deny(reason)
+        ignored_model_tasks = (
+            set(released_provider_failure_tasks)
+            | set(unlaunched_refused)
+            | set(durably_void_replaced_tasks)
+            | set(durably_rung_replaced_tasks)
+        )
+        ignored_event_ids = (
+            set(released_provider_failure_event_ids)
+            | set(durably_void_replaced_event_ids)
+            | set(durably_rung_replaced_event_ids)
+        )
+        if predispatch_replacement_target is not None:
+            ignored_model_tasks.add(predispatch_replacement_target)
+        if same_rung_named_replacement and named_replacement_target is not None:
+            ignored_model_tasks.add(named_replacement_target)
+        if replacement is not None and replacement in released_provider_failure_event_ids:
+            ignored_event_ids.add(replacement)
+        if replaced_rung_event_id is not None:
+            ignored_event_ids.add(replaced_rung_event_id)
         reason = _terminal_history_refusal(
-            conn, parsed, root, context, rca, all_admitted_events, design=terminal_design)
+            conn, parsed, root, context, rca, all_admitted_events, design=terminal_design,
+            ignored_model_tasks=ignored_model_tasks, ignored_event_ids=ignored_event_ids)
         if reason:
             return deny(reason)
     elif reconciliation is not None:
@@ -4209,6 +4381,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     # Only the derived identifier may enter the one-use ledger.
     grant = dict(grant)
     for key in ("design_decision_id", "replacement_kind", "replaces_admission_event_id",
+                "replaces_rung_event_id",
                 "design_policy_hash", "design_policy_generation"):
         grant.pop(key, None)
     grant.pop("corrective_design_task_id", None)
@@ -4233,6 +4406,10 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     elif named_replacement_target is not None:
         extra_replacement_fields["replaces_task_id"] = named_replacement_target
         extra_replacement_fields["replacement_kind"] = "named_post_spawn"
+        if replaced_rung_event_id is not None:
+            extra_replacement_fields["replaces_rung_event_id"] = replaced_rung_event_id
+    elif released_replacement_target is not None:
+        extra_replacement_fields["replaces_task_id"] = released_replacement_target
     admission = (root, {
         **grant, "finding": finding, "root_task_id": root,
         "review_task_id": review_id, "admitted_task_id": task_id,
