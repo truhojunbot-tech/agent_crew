@@ -316,7 +316,7 @@ def _reserve_codex(queue):
     assert queue.dequeue(agent="claude", role="implementer", claim_source="dispatcher",
                          skip_task_ids={"impl-1008"}).task_id == FIX
     return queue.record_dispatch(FIX, channel="codex_exec", agent="codex",
-                                 target="codex:pending", lease_owner="codex:pending")
+                                 reserve_target=True)
 
 
 def _dispatch_claude(queue):
@@ -332,11 +332,11 @@ def test_nonce_free_result_cannot_identify_redispatched_worker(queue, window):
     first = _dispatch_claude(queue)
     assert first and queue.start_execution(FIX, first)["nonce_spent"]
     queue.requeue(FIX)
-    _reserve_codex(queue)
+    reservation = _reserve_codex(queue)
     if window == "unspawned_requeue":
         assert queue.requeue_dispatcher_claim(FIX, reason="patch_context_locked")
     elif window == "spawned":
-        queue.bind_dispatch_target(FIX, target="pid:19", lease_owner="codex:pid:19")
+        queue.bind_dispatch_target(FIX, reservation=reservation, target="pid:19", lease_owner="codex:pid:19")
     queue.submit_result(FIX, _completed_fix(), worker_entry=True)
     correction = _correction(_body(queue, "review-fix-r1"))
     assert "recorded dispatch: attempt 2, agent codex" in correction
@@ -346,13 +346,13 @@ def test_nonce_free_result_cannot_identify_redispatched_worker(queue, window):
 @pytest.mark.parametrize("window", ["reserved", "unspawned_requeue", "spawned", "recover"])
 def test_first_reservation_requires_handoff(queue, window):
     _one_fix(queue)
-    nonce = _reserve_codex(queue)
+    reservation = _reserve_codex(queue)
     if window in ("spawned", "recover"):
-        queue.bind_dispatch_target(FIX, target="pid:19", lease_owner="codex:pid:19")
+        queue.bind_dispatch_target(FIX, reservation=reservation, target="pid:19", lease_owner="codex:pid:19")
     if window in ("unspawned_requeue", "recover"):
         assert queue.requeue_dispatcher_claim(FIX)
     queue.submit_result(FIX, _completed_fix(), worker_entry=True,
-                        nonce=nonce if window == "reserved" else None)
+                        nonce=reservation.nonce if window == "reserved" else None)
     stored = queue.get_result(FIX)
     expected = {"spawned": ("1", "codex"), "recover": ("recovered", "codex")}
     assert (stored.producer_attempt, stored.producer_agent) == expected.get(window, (None, None))
@@ -366,8 +366,9 @@ def _two_started_workers(tmp_db):
     _add(queue, FIX, "implement", "fix", **admitted({"agent_override": "claude"}))
     first = _dispatch_claude(queue)
     queue.requeue(FIX)
-    second = _reserve_codex(queue)
-    queue.bind_dispatch_target(FIX, target="pid:19", lease_owner="codex:pid:19")
+    reservation = _reserve_codex(queue)
+    second = reservation.nonce
+    queue.bind_dispatch_target(FIX, reservation=reservation, target="pid:19", lease_owner="codex:pid:19")
     queue = TaskQueue(tmp_db, cea_config=EngineConfig(mode="off"))
     assert first and queue.start_execution(FIX, first)["nonce_spent"]
     assert second and queue.start_execution(FIX, second)["nonce_spent"]

@@ -97,9 +97,9 @@ def test_fresher_cache_releases_one_probe_then_rest_without_duplicates(tmp_path,
         assert queue.get_task_status("quota-b") == "blocked"
         assert app.state.resume_codex_quota_holds() == []
         assert queue.dequeue(role="implementer", agent="codex").task_id == "quota-a"
-        queue.record_dispatch("quota-a", channel="codex_exec", agent="codex")
+        reservation = queue.record_dispatch("quota-a", channel="codex_exec", agent="codex", reserve_target=True)
         assert app.state.resume_codex_quota_holds() == []
-        queue.bind_dispatch_target("quota-a", target="pid:1234")
+        queue.bind_dispatch_target("quota-a", reservation=reservation, target="pid:1234", lease_owner="codex:pid:1234")
         assert app.state.resume_codex_quota_holds() == []
         queue.submit_result("quota-a", TaskResult(task_id="quota-a", status="completed",
                                                   summary="probe finished"))
@@ -241,8 +241,8 @@ def test_reparking_probe_replay_keeps_five_row_cohort_parked(tmp_path, monkeypat
             assert len(resumed) == 1
             probe = resumed[0]
             assert queue.dequeue(role="implementer", agent="codex").task_id == probe
-            queue.record_dispatch(probe, channel="codex_exec", agent="codex")
-            queue.bind_dispatch_target(probe, target="pid:1234")
+            reservation = queue.record_dispatch(probe, channel="codex_exec", agent="codex", reserve_target=True)
+            queue.bind_dispatch_target(probe, reservation=reservation, target="pid:1234", lease_owner="codex:pid:1234")
             assert app.state.resume_codex_quota_holds() == []
             reset_at = clock[0] + 300
             clock[0] += 1

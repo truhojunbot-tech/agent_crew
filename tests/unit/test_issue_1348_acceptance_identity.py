@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import sqlite3
 import types
+from dataclasses import replace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -35,6 +36,7 @@ from agent_crew.queue import (
     AdmissionRefused,
     LateResultRejected,
     SupersededAcceptance,
+    StaleDispatchReservation,
     TaskQueue,
     _CEA_SYSTEM_SUCCESSOR_PROVENANCE,
 )
@@ -104,6 +106,138 @@ def _render(queue: TaskQueue, review_id: str, sha: str = SHA_B) -> dict:
 # ---------------------------------------------------------------------------
 # 1. Direct causal acceptance identity written atomically in submit_result
 # ---------------------------------------------------------------------------
+
+@pytest.fixture(params=["http", "mcp"])
+def submit_impl(request, tmp_db, monkeypatch):
+    """Use the worker ingress. Each test controls when to create the review."""
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "0")
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    monkeypatch.setattr("agent_crew.server._pipeline_auto_enqueue_review", lambda *a, **k: None)
+    monkeypatch.setattr("agent_crew.mcp_server.auto_enqueue_review", lambda *a, **k: None)
+
+    def submit(task_id, nonce, **binding):
+        payload = dict(task_id=task_id, status="completed", summary="fixed",
+                       branch="agent/1348-producer-binding", commit=SHA_B, pr_number=PR,
+                       executor_binding={"nonce": nonce, **binding})
+        if request.param == "mcp":
+            tool = build_mcp_server(tmp_db)._tool_manager._tools["submit_result"].fn
+            reply = tool(**payload)
+            assert reply["acknowledged"], reply
+        else:
+            app = create_app(tmp_db, watchdog_disabled=True, anomaly_disabled=True,
+                             pane_map={}, coordinator_notify_fn=lambda _: True)
+            with TestClient(app) as client:
+                response = client.post(f"/tasks/{task_id}/result", json=payload)
+                assert response.status_code == 200, response.text
+                reply = response.json()
+        assert not reply.get("held"), reply
+    return submit
+
+
+@pytest.mark.parametrize("fault", ["event", "ignored_event", "link"])
+def test_result_event_and_link_are_required(tmp_db, queue, submit_impl, fault):
+    _add(queue, "impl-event", "implement", "spec")
+    nonce = _dispatch_impl(queue, "impl-event", agent="codex", channel="codex_exec",
+                           target="pid:42", lease_owner="codex:pid:42")
+    with sqlite3.connect(tmp_db) as conn:
+        receipts = conn.execute("SELECT * FROM authorization_receipts").fetchall()
+        trigger = ("INSERT ON task_exec_events WHEN NEW.event='result'"
+                   if fault != "link" else "UPDATE OF result_event_id ON result_acceptances")
+        action = "RAISE(ABORT, 'event refused')" if fault == "event" else "RAISE(IGNORE)"
+        conn.execute(f"CREATE TRIGGER refuse BEFORE {trigger} BEGIN SELECT {action}; END")
+    with pytest.raises(sqlite3.IntegrityError):
+        submit_impl("impl-event", nonce)
+    with sqlite3.connect(tmp_db) as conn:
+        assert conn.execute("SELECT * FROM authorization_receipts").fetchall() == receipts
+        assert conn.execute("SELECT status, lease_owner, result_posted_at, summary FROM tasks").fetchone() == (
+            "in_progress", "codex:pid:42", None, None)
+        assert not conn.execute("SELECT 1 FROM result_acceptances").fetchall()
+        assert not conn.execute("SELECT 1 FROM cascade_outbox").fetchall()
+        assert not conn.execute("SELECT 1 FROM task_exec_events WHERE event='result'").fetchall()
+        conn.execute("DROP TRIGGER refuse")
+    submit_impl("impl-event", nonce)
+    result = TaskQueue(tmp_db).get_result("impl-event")
+    assert result.producer_lease_owner == "codex:pid:42"
+    with sqlite3.connect(tmp_db) as conn:
+        assert conn.execute("SELECT event_id, at FROM task_exec_events WHERE event='result'").fetchall() == [
+            (result.result_event_id, result.accepted_at)]
+        assert conn.execute("SELECT acceptance_id FROM cascade_outbox").fetchall() == [(result.acceptance_id,)]
+        assert conn.execute("SELECT lease_owner, result_posted_at FROM tasks").fetchone() == (
+            None, result.accepted_at)
+
+
+@pytest.mark.parametrize("window", ["before", "after", "double", "ended"])
+def test_pid_bind_is_exclusive_to_its_reservation(tmp_db, submit_impl, window):
+    q = TaskQueue(tmp_db, cea_config=EngineConfig(**ADVISORY, default_max_attempts=2),
+                  cea_providers=dict(WIRED))
+    _add(q, "fix-bind", "implement", "fix", **admitted({"fix_round": 1}))
+
+    def reserve():
+        assert q.dequeue(agent="codex", role="implementer", claim_source="dispatcher")
+        return q.record_dispatch("fix-bind", channel="codex_exec", agent="codex",
+                                 reserve_target=True)
+
+    def bind(reservation, pid):
+        q.bind_dispatch_target("fix-bind", reservation=reservation,
+                               target=f"pid:{pid}", lease_owner=f"codex:pid:{pid}",
+                               raise_on_error=True)
+
+    first = reserve()
+    q.requeue("fix-bind")
+    second = reserve()
+    assert first.nonce and second.nonce and first.nonce != second.nonce
+    if window == "before":
+        for invalid in (first, replace(second, receipt_id="wrong"), replace(second, nonce=first.nonce)):
+            with pytest.raises(StaleDispatchReservation):
+                bind(invalid, 101)
+        # The last attempt matched the task row but failed the nonce update.
+        assert q.get_exec_state("fix-bind")["dispatch_target"] == "codex:pending"
+    bind(second, 202)
+    if window in ("after", "double"):
+        with pytest.raises(StaleDispatchReservation):
+            bind(first if window == "after" else second, 303)
+    q = TaskQueue(tmp_db, cea_config=EngineConfig(mode="off"))
+    assert q.start_execution("fix-bind", second.nonce)["nonce_spent"]
+    submit_impl("fix-bind", second.nonce)
+    if window == "ended":
+        with pytest.raises(StaleDispatchReservation):
+            bind(second, 404)
+    with sqlite3.connect(tmp_db) as conn:
+        assert conn.execute("SELECT dispatch_target, lease_owner FROM tasks").fetchone() == ("pid:202", None)
+        assert conn.execute("SELECT lease_owner FROM dispatch_nonces ORDER BY dispatch_attempt").fetchall() == [
+            ("codex:pending",), ("codex:pid:202",)]
+    result = q.get_result("fix-bind")
+    assert (result.producer_attempt, result.producer_lease_owner) == ("2", "codex:pid:202")
+    _add(q, "review-bind", "review", "Review PR #1351 for task fix-bind.",
+         prev_task_id="fix-bind", reviewed_sha=SHA_B, fix_round=1)
+    assert q.dequeue(role="reviewer", agent="chatgpt")
+    q.record_dispatch("review-bind", channel=cr.DISPATCH_CHANNEL, agent="chatgpt",
+                      target=f"{REPO}#{PR}", lease_owner="chatgpt:review-bind")
+    req = _render(q, "review-bind")
+    _, frozen = q.freeze_review_request(
+        "review-bind", event=cr.REVIEW_REQUEST_FROZEN_EVENT, sha=SHA_B,
+        artifact=cr._artifact_snapshot(q.get_task("review-bind"), SHA_B),
+        request=req, attempt=1, at=1000.0, extra={})
+    evidence = frozen["producer_evidence"]
+    assert evidence["producer_attempt"] == "2"
+    assert evidence["producer_lease_owner"] == "codex:pid:202"
+    assert evidence["result_event_id"] == result.result_event_id
+
+
+def test_worker_reports_before_first_pid_bind(queue, submit_impl):
+    _add(queue, "fast", "implement", "spec")
+    assert queue.dequeue(agent="codex", role="implementer", claim_source="dispatcher")
+    reservation = queue.record_dispatch("fast", channel="codex_exec", agent="codex", reserve_target=True)
+    assert queue.start_execution("fast", reservation.nonce)["nonce_spent"]
+    submit_impl("fast", reservation.nonce)
+    with pytest.raises(StaleDispatchReservation):
+        queue.bind_dispatch_target("fast", reservation=reservation,
+                                   target="pid:7", lease_owner="codex:pid:7")
+    assert queue.get_exec_state("fast")["lease_owner"] is None
+    result = queue.get_result("fast")
+    assert result.producer_attempt == "1" and result.producer_agent == "codex"
+    assert result.acceptance_kind == "direct_claim" and result.producer_lease_owner is None
+
 
 def test_acceptance_identity_records_full_causal_fields_in_same_txn(queue, tmp_db):
     _add(queue, "impl-1", "implement", "root spec", implementer_agent="claude")
@@ -323,8 +457,9 @@ def test_head_movement_after_supplemented_review_approval_creates_new_review(
 # 3. review-fix-1348-dr-cx-r0 P1-2: Capacity RE_ADMIT on child of corrected parent
 # ---------------------------------------------------------------------------
 
+@pytest.mark.parametrize("case", ["normal", "rebase", "redispatched"])
 def test_capacity_readmit_succeeds_for_review_of_corrected_impl_and_blocks_forged_retry(
-    tmp_db, monkeypatch,
+    tmp_db, monkeypatch, submit_impl, case,
 ):
     """P1-2: impl I had a missing-ref hold corrected to completed -> review R created.
 
@@ -366,12 +501,9 @@ def test_capacity_readmit_succeeds_for_review_of_corrected_impl_and_blocks_forge
         issue_resubmission=nonce, worker_entry=True,
     )
     old_impl_acc = q.outbox_get("impl-corr")["acceptance_id"]
-    q.submit_result(
-        "impl-corr",
-        TaskResult("impl-corr", "completed", "fixed", branch="agent/1348-producer-binding",
-                   commit=SHA_B, pr_number=PR),
-        nonce=nonce, presenter="claude", resubmission_token=nonce, worker_entry=True,
-    )
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE__DEMO", "off")
+    submit_impl("impl-corr", nonce, resubmission_token=nonce)
+    inherited = {"auto_rebase_of": "impl-corr"} if case == "rebase" else {}
     cur_impl_acc = q.outbox_get("impl-corr")["acceptance_id"]
     assert cur_impl_acc != old_impl_acc
 
@@ -385,7 +517,7 @@ def test_capacity_readmit_succeeds_for_review_of_corrected_impl_and_blocks_forge
             context=admitted({
                 "pr_number": PR, "repo": REPO, "base_branch": "main",
                 "issue": 1348, "risk_tier": 2,
-                "prev_task_id": "impl-corr", "reviewed_sha": SHA_B,
+                "prev_task_id": "impl-corr", "reviewed_sha": SHA_B, **inherited,
                 "reviewer_agent": "codex", "agent_override": "codex",
             }),
         ),
@@ -433,21 +565,46 @@ def test_capacity_readmit_succeeds_for_review_of_corrected_impl_and_blocks_forge
         context=admitted({
             "pr_number": PR, "repo": REPO, "base_branch": "main",
             "issue": 1348, "risk_tier": 2,
-            "prev_task_id": "impl-corr", "reviewed_sha": SHA_B,
+            "prev_task_id": "impl-corr", "reviewed_sha": SHA_B, **inherited,
             "retry_of": "review-corr", "original_task_id": "review-corr",
             "push_refusal_reason": "codex_capacity",
             "provider_capacity_root": "review-corr", "provider_capacity_count": 1,
+            "provider_capacity_since": cap["since"],
             "reviewer_agent": "chatgpt", "agent_override": "chatgpt",
         }),
     )
-    assert q_admit.enqueue(
-        succ, ingress="retry.failed_task", _source_parent_task_id="review-corr",
-        _successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE,
-    ) == "retry-review-corr-a1"
+    retry = dict(ingress="retry.failed_task", _source_parent_task_id="review-corr",
+                 _successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE)
+    if case == "redispatched":
+        other = TaskQueue(tmp_db, cea_config=EngineConfig(mode="off"))
+        other.record_dispatch("review-corr", channel="codex_exec", agent="codex",
+                              target="pid:222", lease_owner="codex:pid:222", raise_on_error=True)
+        assert other.get_exec_state("review-corr")["dispatch_attempt"] == 2
+        with pytest.raises(SupersededAcceptance):
+            q_admit.enqueue(succ, **retry)
+        return
+    if case == "normal":
+        with pytest.raises(SupersededAcceptance):
+            q_admit.enqueue(succ, **{**retry, "_source_parent_task_id": None})
+        with pytest.raises(SupersededAcceptance):
+            q_admit.enqueue(forged, **retry)
+        with pytest.raises(SupersededAcceptance):
+            q_admit.enqueue(succ, **{**retry, "ingress": "cascade.review"})
+        for change in ({"provider_capacity_count": 2}, {"provider_capacity_since": 0},
+                       {"prev_task_id": "other"},
+                       {"original_task_id": "other"}, {"push_refusal_reason": "other"},
+                       {"provider_capacity_root": "other"}, {"auto_rebase_of": "impl-corr"}):
+            with pytest.raises(SupersededAcceptance):
+                q_admit.enqueue(replace(succ, context={**succ.context, **change}), **retry)
+    assert q_admit.enqueue(succ, **retry) == "retry-review-corr-a1"
+    with pytest.raises(SupersededAcceptance):
+        q_admit.enqueue(replace(succ, task_id="retry-review-corr-a2"), **retry)
     stored = q.get_task("retry-review-corr-a1")
     assert stored is not None
     assert stored.context["prev_task_id"] == "impl-corr"
     assert stored.context["retry_of"] == "review-corr"
+    if case == "rebase":
+        assert stored.context["auto_rebase_of"] == "impl-corr"
 
     # A stale acceptance_id (old_impl_acc) is still rejected even when retry_of is set.
     with pytest.raises(SupersededAcceptance):

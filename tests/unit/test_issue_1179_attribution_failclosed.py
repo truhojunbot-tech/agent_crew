@@ -373,6 +373,36 @@ def test_dispatch_record_non_lock_error_not_swallowed_and_no_spawn(tmp_db, tmp_p
     assert res.error_info["provider_launched"] is False
 
 
+def test_reclaimed_during_spawn_reaps_only_the_old_worker(tmp_db, tmp_path, monkeypatch):
+    app = _setup_dispatcher_app(tmp_db, tmp_path, monkeypatch)
+    queue = TaskQueue(tmp_db)
+    queue.enqueue(TaskRequest(task_id="bind-race", task_type="implement", description="work",
+                              branch="agent/1348", project="athena"))
+    claim = queue.dequeue(role="implementer", agent="codex", claim_source="dispatcher")
+    old = _FakeProc(pid=55550, returncode=None)
+    replacement = _FakeProc(pid=55551, returncode=None)
+    killed = []
+
+    async def spawn(*cmd, **kwargs):
+        queue.requeue(claim.task_id)
+        assert queue.dequeue(role="implementer", agent="codex", claim_source="dispatcher")
+        queue.record_dispatch(claim.task_id, channel="codex_exec", agent="codex",
+                              target="pid:55551", lease_owner="codex:pid:55551", raise_on_error=True)
+        app.state.active_dispatch_processes[claim.task_id] = replacement
+        return old
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(server_module.os, "killpg", lambda pid, sig: killed.append(pid))
+    monkeypatch.setattr(server_module, "kill_session", lambda *args: [])
+    with TestClient(app):
+        asyncio.run(app.state.dispatch_task(claim, "implementer"))
+        assert app.state.active_dispatch_processes[claim.task_id] is replacement
+    assert killed == [old.pid] and old.killed and old.waited
+    assert queue.get_task_status(claim.task_id) == "in_progress"
+    state = queue.get_exec_state(claim.task_id)
+    assert state["dispatch_attempt"] == 2 and state["lease_owner"] == "codex:pid:55551"
+
+
 def test_bind_dispatch_target_after_spawn_retries_reaps_and_reports_launched_unattributed(
     tmp_db, tmp_path, monkeypatch
 ):

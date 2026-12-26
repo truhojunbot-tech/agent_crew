@@ -97,7 +97,7 @@ from agent_crew.queue import (AdmissionRefused, CompletedReviewRejected, Duplica
                               PausedError, ResultBeforeCommit,
                               LateResultRejected, DuplicateResult, SupersededAcceptance, result_body_sha256,
                               ParkedResultRejected,
-                              TaskAlreadyExistsError,
+                              TaskAlreadyExistsError, StaleDispatchReservation,
                               is_sqlite_locked_error, merge_receipt_stop,
                               retry_on_sqlite_lock,
                               PoolRoute, TaskQueue, WorkIntentTargetConflict, QUEUE_SCHEMA_VERSION,
@@ -6394,8 +6394,7 @@ def create_app(
         # ⛔DISPATCH decides here, before the prompt exists, because the nonce it
         #   mints must be *inside* that prompt — a subprocess cannot be handed
         #   one afterwards. The pid is bound once the process exists
-        #   (`bind_dispatch_target`); binding a target is telemetry, deciding a
-        #   dispatch is not.
+        #   (`bind_dispatch_target`), using the generation returned here.
         # ⛔The reservation goes in BEFORE the dispatch commits — see
         #   `_reserve_dispatch_slot`. From here on every exit path must release
         #   it: the refusal below does so explicitly, everything after the spawn
@@ -6405,12 +6404,12 @@ def create_app(
         timeout_secs = _dispatch_timeout_for_role(role, _ctx)
         _slot = _reserve_dispatch_slot(task.task_id)
         try:
-            _dispatch_nonce = await _retry_locked_dispatch_write(q().record_dispatch,
+            reservation = await _retry_locked_dispatch_write(q().record_dispatch,
                 task.task_id, channel=_DISPATCH_CHANNEL.get(agent, f"{agent}_cli"),
-                agent=agent, target=f"{agent}:pending",
-                lease_owner=f"{agent}:pending",
+                agent=agent, reserve_target=True,
                 lease_seconds=timeout_secs, raise_on_locked=True, raise_on_error=True)
-        except AdmissionRefused as exc:
+            _dispatch_nonce = reservation.nonce
+        except (AdmissionRefused, StaleDispatchReservation) as exc:
             logger.warning("dispatcher: dispatch refused for %s — %s", task.task_id, exc)
             _release_dispatch_slot(task.task_id, _slot)
             _lock_stack.close()
@@ -7175,11 +7174,13 @@ def create_app(
             try:
                 await _retry_locked_dispatch_write(
                     q().bind_dispatch_target,
-                    task.task_id, target=f"pid:{proc.pid}",
+                    task.task_id, reservation=reservation, target=f"pid:{proc.pid}",
                     lease_owner=f"{agent}:pid:{proc.pid}",
                     raise_on_locked=True, raise_on_error=True,
                 )
             except Exception as exc:
+                if isinstance(exc, StaleDispatchReservation) and proc.returncode is not None:
+                    return  # The worker can finish and report before the spawn returns.
                 logger.exception("dispatcher: bind_dispatch_target failed for %s pid=%s",
                                  task.task_id, proc.pid)
                 _bind_session_killed: list[int] = []
@@ -7209,6 +7210,9 @@ def create_app(
                         "dispatcher: failed to reap launched-unattributed child pid=%s for %s",
                         proc.pid, task.task_id,
                     )
+                if isinstance(exc, StaleDispatchReservation):
+                    # Reap our process, but never fail the replacement dispatch.
+                    return
                 _base_bind_reason = (
                     "dispatch_target_bind_locked"
                     if is_sqlite_locked_error(exc)
@@ -7524,11 +7528,11 @@ def create_app(
             if _prompt_path:
                 with contextlib.suppress(OSError):
                     os.unlink(_prompt_path)
+            # A reclaimed task may already have another process and kill timer.
             with _active_dispatch_lock:
-                _active_dispatch_processes.pop(task.task_id, None)
-            # The process is reaped; a cancel's pending SIGKILL now has no
-            # legitimate target and must not outlive it (review of 720ac76).
-            _cancel_pending_kill(task.task_id)
+                if _active_dispatch_processes.get(task.task_id) is _slot:
+                    _active_dispatch_processes.pop(task.task_id, None)
+                    _cancel_pending_kill(task.task_id)
             # #272: release the test-stage lock before anything else in the
             # teardown can raise — a leaked flock would block every later test
             # on this worktree until the process exits.

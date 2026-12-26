@@ -562,10 +562,9 @@ def test_dispatched_argv_guard_refusal_releases_only_unspent_admission(
     assert q.enqueue(extra("xr1", fix_round=1)) == "xr1"
     if retry:
         assert q.dequeue(role="implementer").task_id == "xr1"
-        nonce = q.record_dispatch("xr1", channel="gemini_cli", agent="gemini",
-                                  target="gemini:pending", lease_owner="gemini:pending")
-        q.bind_dispatch_target("xr1", target="pid:12345", lease_owner="gemini:pid:12345")
-        assert q.start_execution("xr1", nonce)["go"]
+        reservation = q.record_dispatch("xr1", channel="gemini_cli", agent="gemini", reserve_target=True)
+        q.bind_dispatch_target("xr1", reservation=reservation, target="pid:12345", lease_owner="gemini:pid:12345")
+        assert q.start_execution("xr1", reservation.nonce)["go"]
         q.patch_context("xr1", {"transient_retry_attempt": 1})
         q.requeue("xr1")
 
@@ -710,7 +709,9 @@ def test_argv_release_requires_dispatcher_proof_and_no_work(argv_queue, case):
     elif case == "commit":
         q.patch_context("extra1", {"commit_sha": HEAD_A})
     elif case == "pid":
-        q.bind_dispatch_target("extra1", target="pid:12345")
+        # Simulate inconsistent historical evidence. Ended leases cannot be rebound.
+        with q._connect() as conn:
+            conn.execute("UPDATE tasks SET dispatch_target='pid:12345' WHERE task_id='extra1'")
     elif case == "delivered":
         q.patch_context("extra1", {"memory_delivery": {"state": "delivered"}})
     elif case == "used_nonce":

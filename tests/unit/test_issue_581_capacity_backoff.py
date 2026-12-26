@@ -496,7 +496,10 @@ def test_u_581_capacity_successor_can_replace_its_active_review_target(
     # Caller-provided lineage does not grant a duplicate-target exemption.
     with pytest.raises(AdmissionRefused):
         q.enqueue(successor, ingress="retry.failed_task")
-    assert q.enqueue(successor, ingress="retry.failed_task",
+    cap = q.defer_provider_capacity(parent.task_id, delay_s=0, blocked_after_s=3600)
+    assert cap and cap["readmit"]
+    successor.context["provider_capacity_since"] = cap["since"]
+    assert q.enqueue(successor, ingress="retry.failed_task", _source_parent_task_id=parent.task_id,
                      _successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE) == successor.task_id
     assert q.get_task_status(parent.task_id) == "in_progress"
     assert q.get_task_status(successor.task_id) == "pending"
@@ -594,7 +597,7 @@ def test_u_581_capacity_review_readmission_claims_with_signed_receipt(
         task_id="retry-signed-parent-a1", task_type=task_type,
         description=parent.description, branch=parent.branch,
         project=parent.project, context=ctx)
-    q.enqueue(successor, ingress="retry.failed_task",
+    q.enqueue(successor, ingress="retry.failed_task", _source_parent_task_id=parent.task_id,
               _successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE)
     q.cancel(parent.task_id, reason="capacity readmitted", expected_status="in_progress")
     with sqlite3.connect(q.db_path) as conn:
