@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 from dataclasses import dataclass
+from typing import Optional
 
 import click
 
@@ -94,14 +95,61 @@ def _registry_capability_for_paths(project: str, paths: set[str], registry_path:
     return scored[0][1] if len(scored) == 1 or scored[0][0] > scored[1][0] else ""
 
 
+def validate_recorded_pass_receipt(
+    record,
+    head_sha: str,
+    *,
+    pinned_receipt: Optional[dict] = None,
+) -> tuple[Optional[dict], str]:
+    """Validate a test task's persisted PASS receipt structure and optional pin.
+
+    Unlike head-only fallback, this always requires a complete, intact receipt
+    with a non-empty tested ``base_sha`` matching ``head_sha`` (and ``pinned_receipt``
+    when provided). Returns ``(receipt_dict, "")`` or ``(None, reason)``.
+    """
+    from agent_crew.script_tester import validate_receipt
+
+    if not isinstance(record, dict) or record.get("outcome") != "PASSED":
+        return None, "test_not_passed"
+    if not isinstance(head_sha, str) or not head_sha.strip() or record.get("head_sha") != head_sha:
+        return None, "head_changed"
+    receipt = record.get("receipt")
+    if not isinstance(receipt, dict):
+        return None, "receipt_missing"
+    base_sha = receipt.get("base_sha")
+    if not isinstance(base_sha, str) or not base_sha.strip():
+        return None, "missing_tested_base"
+    rec_base = record.get("base_sha")
+    if rec_base is not None and rec_base != base_sha:
+        return None, "receipt_corrupt"
+    if receipt.get("head_sha") != head_sha:
+        return None, "head_changed"
+    reason = validate_receipt(record, receipt)
+    if reason:
+        return None, reason
+    if pinned_receipt is not None:
+        if not isinstance(pinned_receipt, dict) or receipt != pinned_receipt:
+            return None, "receipt_mismatch"
+    return dict(receipt), ""
+
+
 def test_pass_for_head(queue, review_task_id: str, pr_number: int,
                        head_sha: str, *, expected=None, refusal=None,
-                       head_only: bool = False) -> bool:
+                       head_only: bool = False,
+                       test_task_id: Optional[str] = None,
+                       pinned_receipt: Optional[dict] = None,
+                       require_receipt_base: bool = False) -> bool:
     """Require a persisted, structured test PASS for the approved PR revision.
 
     ``head_only`` is the pre-receipt rule for destinations outside the receipt
     path (proven non-strict, unprotected, or review check not required; #1116).
     Unknown protection must be refused by the caller, never passed as head_only.
+
+    When ``test_task_id`` is provided (republish path), only that exact test
+    task is validated (siblings under the same review/PR/head are never
+    substituted). When ``require_receipt_base`` or ``pinned_receipt`` is set,
+    a missing base or mismatched recorded receipt is refused even under
+    ``head_only`` fallback.
     """
     from agent_crew.script_tester import validate_receipt, RECEIPT_ROLLBACK_ENV
     rollback = head_only or os.getenv(RECEIPT_ROLLBACK_ENV) == "1"
@@ -120,7 +168,12 @@ def test_pass_for_head(queue, review_task_id: str, pr_number: int,
     if (review_ctx.get("pr_number") != pr_number
             or (review_ctx.get("reviewed_sha") or review_ctx.get("expected_head_sha")) != head_sha):
         return False
-    for task in queue.list_test_tasks_for_pr(pr_number, review_task_id, head_sha):
+    if test_task_id is not None:
+        pinned_task = queue.get_eligible_task(test_task_id)
+        candidates = [pinned_task] if pinned_task is not None else []
+    else:
+        candidates = queue.list_test_tasks_for_pr(pr_number, review_task_id, head_sha)
+    for task in candidates:
         if task.task_type != "test":
             continue
         ctx = task.context if isinstance(task.context, dict) else {}
@@ -134,6 +187,25 @@ def test_pass_for_head(queue, review_task_id: str, pr_number: int,
                 and isinstance(record, dict)
                 and record.get("outcome") == "PASSED"
                 and record.get("head_sha") == head_sha):
+            if require_receipt_base or pinned_receipt is not None:
+                valid_receipt, rec_reason = validate_recorded_pass_receipt(
+                    record, head_sha, pinned_receipt=pinned_receipt)
+                if rec_reason:
+                    if refusal is not None:
+                        refusal["reason"] = rec_reason
+                    return False
+                if rollback:
+                    if refusal is not None:
+                        refusal["reason"] = ""
+                    return True
+                reason = validate_receipt(record, expected)
+                if not reason and pinned_receipt is not None:
+                    reason = validate_receipt(
+                        {"outcome": "PASSED", "head_sha": head_sha, "receipt": pinned_receipt},
+                        expected)
+                if refusal is not None:
+                    refusal["reason"] = reason
+                return not reason
             reason = "" if rollback else validate_receipt(record, expected)
             if refusal is not None:
                 refusal["reason"] = reason
