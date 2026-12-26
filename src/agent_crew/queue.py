@@ -159,9 +159,26 @@ def is_sqlite_locked_error(exc: BaseException) -> bool:
 
 
 def retry_on_sqlite_lock(
-    fn: Callable, *args, attempts: int = 3, base_delay_s: float = 0.05, **kwargs
+    fn: Callable, *args, attempts: int = 3, base_delay_s: float = 0.05,
+    budget_s: Optional[float] = None, **kwargs
 ):
-    """Run ``fn(*args, **kwargs)`` with bounded backoff on SQLite lock contention."""
+    """Run ``fn(*args, **kwargs)`` with bounded backoff on SQLite lock contention.
+
+    ``budget_s`` replaces the attempt count with a wall-clock budget, for a
+    write that must outlast lock holds of the observed size (#1363: 10 s+).
+    """
+    if budget_s is not None:
+        deadline = time.monotonic() + max(0.0, float(budget_s))
+        attempt = 0
+        while True:
+            try:
+                return fn(*args, **kwargs)
+            except sqlite3.OperationalError as exc:
+                remaining = deadline - time.monotonic()
+                if not is_sqlite_locked_error(exc) or remaining <= 0:
+                    raise
+                time.sleep(min(base_delay_s * (2 ** attempt), 1.0, remaining))
+                attempt += 1
     max_attempts = max(1, int(attempts))
     for attempt in range(max_attempts):
         try:
@@ -7066,6 +7083,8 @@ class TaskQueue:
                 if row is None:
                     return "UNKNOWN_LINEAGE"
                 ctx = json.loads(row["context"])
+                if (row["project"], task_id) == self.LOST_REFUSAL_1363:
+                    return self._record_lost_refusal_1363_on(conn, row)
                 named = ((row["project"] == "athena" and ctx.get("issue", ctx.get("issue_number")) == 1060)
                          or (row["project"] == "alfred" and task_id ==
                              "test-review-fix-review-impl-674-alfred-adapter-r0-r1-r1"))
@@ -7132,6 +7151,113 @@ class TaskQueue:
             return ("PROVEN_REFUSAL" if reason != "REFUSAL_RECEIPT_MISSING"
                     else "REFUSAL_RECEIPT_MISSING")
         finally:
+            conn.close()
+
+    #: #1363 ruling c7988025405: the one cap refusal lost to a lock before the
+    #: source fix. Its human-gate record names this row and nothing else.
+    LOST_REFUSAL_1363 = ("agent_crew", "review-fix-1328-xr2-cl-r0")
+    LOST_REFUSAL_1363_REASON = "fix_rounds_exhausted"  # per c7895426844
+    LOST_REFUSAL_1363_AUTHORITY = (
+        "https://github.com/truhojunbot-tech/agent_crew/issues/1363#issuecomment-7988025405")
+    LOST_REFUSAL_1363_EVIDENCE = (
+        "https://github.com/truhojunbot-tech/agent_crew/pull/1362#issuecomment-7895426844",)
+
+    def _record_lost_refusal_1363_on(self, conn, row) -> str:
+        """The audited human-gate record for :attr:`LOST_REFUSAL_1363`.
+
+        Runs inside the caller's write lock and commits there. Writes once: a
+        row that already has a durable cap refusal is left untouched. A row
+        that is not the lost write the ruling names gets nothing.
+        """
+        from agent_crew.lineage_human_gate import durable_cap_refusal
+
+        task_id = row["task_id"]
+        if durable_cap_refusal(conn, task_id):
+            return "PROVEN_REFUSAL"
+        info = json.loads(row["error_info"] or "{}")
+        if (row["task_type"] != "review" or row["status"] != "completed"
+                or row["verdict"] != "request_changes"
+                or not isinstance(info, dict)
+                or info.get("reason") != "cascade_enqueue_failed"
+                or info.get("cascade_step") != "refusal"):
+            return "INFRA_RETRY"
+        evidence_ids = [event["event_id"] for event in conn.execute(
+            "SELECT event_id FROM task_exec_events WHERE task_id=? "
+            "AND event='coordinator_notice' "
+            "AND json_extract(fields, '$.kind') GLOB 'lineage_end:cascade_enqueue_failed:refusal:*' "
+            "ORDER BY event_id", (task_id,))]
+        if not evidence_ids:
+            return "INFRA_RETRY"  # no record of the lost write: nothing to attest
+        reason = self.LOST_REFUSAL_1363_REASON
+        terminal = f"successor_refused: {reason}"
+        conn.execute(
+            "UPDATE tasks SET context=json_patch(context, ?) WHERE task_id=?",
+            (json.dumps({"lineage_terminal_reason": terminal,
+                         "cascade_outcome": terminal}), task_id))
+        self._append_exec_event_on(
+            conn, task_id, "successor_refused", time.time(),
+            terminal_reason=terminal, backfill=True, human_gate=True,
+            authority=self.LOST_REFUSAL_1363_AUTHORITY,
+            evidence_refs=list(self.LOST_REFUSAL_1363_EVIDENCE),
+            evidence_event_ids=evidence_ids)
+        conn.commit()
+        return "PROVEN_REFUSAL"
+
+    #: #1363: the typed hold for a refusal whose write could not be confirmed.
+    REFUSAL_WRITE_UNCONFIRMED = "REFUSAL_WRITE_UNCONFIRMED"
+
+    def record_refusal_write_hold(self, task_id: str, reason: str, error_type: str,
+                                  *, notice: tuple[str, str]) -> str:
+        """Hold a lineage whose refusal write was not confirmed (#1363).
+
+        The marker, its event and the owed human-gate notice commit together.
+        A hold is not cap proof: it writes neither ``lineage_terminal_reason``
+        nor a ``successor_refused`` event. If the refusal did commit after
+        all, it is left as the outcome and no hold is written.
+        """
+        hold = self.REFUSAL_WRITE_UNCONFIRMED
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT error_info FROM tasks WHERE task_id=?",
+                               (task_id,)).fetchone()
+            if row is None:
+                conn.rollback()
+                return "UNKNOWN_TASK"
+            if conn.execute(
+                "SELECT 1 FROM task_exec_events WHERE task_id=? AND event='successor_refused' "
+                "AND json_extract(fields, '$.terminal_reason')=?",
+                (task_id, f"successor_refused: {reason}"),
+            ).fetchone():
+                conn.rollback()
+                return "REFUSAL_RECORDED"
+            try:
+                info = json.loads(row["error_info"]) if row["error_info"] else {}
+            except (TypeError, ValueError):
+                info = {}
+            if not isinstance(info, dict):
+                info = {"previous": info}
+            info.update({"kind": "transient", "reason": hold, "hold": hold,
+                         "retryable": True, "cascade_step": "refusal",
+                         "refusal_reason": reason, "cascade_error_type": error_type})
+            conn.execute("UPDATE tasks SET error_info=? WHERE task_id=?",
+                         (json.dumps(info), task_id))
+            conn.execute(
+                "UPDATE tasks SET context=json_patch(context, ?) WHERE task_id=?",
+                (json.dumps({"cascade_outcome": f"hold:{hold}"}), task_id))
+            if not conn.execute(
+                "SELECT 1 FROM task_exec_events WHERE task_id=? AND event='refusal_write_unconfirmed' "
+                "AND json_extract(fields, '$.refusal_reason')=?", (task_id, reason),
+            ).fetchone():
+                self._append_exec_event_on(
+                    conn, task_id, "refusal_write_unconfirmed", time.time(),
+                    hold=hold, refusal_reason=reason, cascade_error_type=error_type)
+            self._queue_coordinator_notice_on(conn, task_id, *notice)
+            conn.commit()
+            return hold
+        finally:
+            if conn.in_transaction:
+                conn.rollback()
             conn.close()
 
     def merge_task_context(self, task_id: str, updates: dict, *,

@@ -48,7 +48,8 @@ from agent_crew.protocol import (
 from agent_crew.queue import (TaskQueue, PausedError, TaskAlreadyExistsError, ResultBeforeCommit,
                               DuplicateReviewError, MalformedStoredRow, AdmissionRefused,
                               _CEA_SYSTEM_SUCCESSOR_PROVENANCE,
-                              retry_on_sqlite_lock, risk_declaration)
+                              is_sqlite_locked_error, retry_on_sqlite_lock,
+                              risk_declaration)
 from agent_crew.tokenomics_shadow import shadow_recommendation_for_task_id
 from agent_crew import tokenomics_canary as _tokenomics_canary
 # §11.2 #14: the review/test contract comes from admission, already decided.
@@ -1632,6 +1633,12 @@ def _enqueue_with_inherited_risk(queue: TaskQueue, task: TaskRequest,
             logger.exception("inherited risk telemetry failed for %s", task.task_id)
 
 
+#: #1363: wall-clock lock budget for the cascade's refusal write, and again for
+#: its typed hold. Observed holds run 10 s+; each attempt also waits out the
+#: connection's 10 s busy_timeout, so this covers several such holds.
+REFUSAL_WRITE_LOCK_BUDGET_S = 30.0
+
+
 def _record_successor_refused(queue: TaskQueue, task_id: str, reason: str,
                               detail: str, coordinator_notify_fn=None) -> None:
     """Make a refused successor visible instead of ending the lineage silently (#914).
@@ -1641,14 +1648,24 @@ def _record_successor_refused(queue: TaskQueue, task_id: str, reason: str,
     """
     terminal = f"successor_refused: {reason}"
     try:
-        retry_on_sqlite_lock(queue.record_successor_refusal, task_id, reason)
-        if queue.has_successor(task_id):
-            return  # Keep refusal evidence, but the lineage already continued.
+        # #1363: this one write is what makes a cap refusal durable, so it
+        # waits out lock holds of the observed size instead of ~0.35 s.
+        retry_on_sqlite_lock(queue.record_successor_refusal, task_id, reason,
+                             budget_s=REFUSAL_WRITE_LOCK_BUDGET_S)
     except Exception as exc:
         logger.exception("successor refusal marker failed for %s", task_id)
-        record_cascade_enqueue_failure(queue, task_id, "refusal", exc,
-                                       coordinator_notify_fn)
+        if isinstance(exc, sqlite3.OperationalError) and is_sqlite_locked_error(exc):
+            _hold_unconfirmed_refusal(queue, task_id, reason, exc, coordinator_notify_fn)
+        else:
+            record_cascade_enqueue_failure(queue, task_id, "refusal", exc,
+                                           coordinator_notify_fn)
         return
+    try:
+        if queue.has_successor(task_id):
+            return  # Keep refusal evidence, but the lineage already continued.
+    except Exception:
+        # The refusal is committed; a failed lookup must not relabel it.
+        logger.exception("successor lookup after refusal failed for %s", task_id)
     try:
         from agent_crew.server import coordinator_notice_once
         coordinator_notice_once(queue, task_id, f"successor_refused:{reason}",
@@ -1656,6 +1673,42 @@ def _record_successor_refused(queue: TaskQueue, task_id: str, reason: str,
                                 coordinator_notify_fn)
     except Exception:
         logger.exception("successor refusal notice failed for %s", task_id)
+
+
+def _hold_unconfirmed_refusal(queue: TaskQueue, task_id: str, reason: str,
+                              exc: Exception, coordinator_notify_fn=None) -> None:
+    """Hold a lineage whose refusal write outlasted its lock budget (#1363).
+
+    Never neither: either the refusal or this typed hold is durable. The hold
+    gets its own budget; if the database is still unwritable after it, the
+    human gate is told directly so the lineage does not end unseen.
+    """
+    hold = queue.REFUSAL_WRITE_UNCONFIRMED
+    kind = f"hold:{hold}"
+    detail = (f"task_id={task_id} reason_code={hold} refusal_reason={reason} "
+              f"error_type={type(exc).__name__} — successor not enqueued; "
+              "the refusal is unconfirmed and needs the human gate")
+    try:
+        state = retry_on_sqlite_lock(queue.record_refusal_write_hold, task_id, reason,
+                                     type(exc).__name__, notice=(kind, detail),
+                                     budget_s=REFUSAL_WRITE_LOCK_BUDGET_S)
+    except Exception:
+        logger.exception("refusal hold write failed for %s", task_id)
+        try:
+            from agent_crew.server import _deliver_coordinator_notice
+            (coordinator_notify_fn or _deliver_coordinator_notice)(
+                f"agent_crew coordinator notice: task={task_id} kind={kind} "
+                f"{detail} (hold not persisted)")
+        except Exception:
+            logger.exception("refusal hold notice failed for %s", task_id)
+        return
+    if state != hold:
+        return  # The refusal committed after all, or the row is gone.
+    try:
+        from agent_crew.server import coordinator_notice_once
+        coordinator_notice_once(queue, task_id, kind, detail, coordinator_notify_fn)
+    except Exception:
+        logger.exception("refusal hold notice failed for %s", task_id)
 
 
 def record_cascade_enqueue_failure(queue: TaskQueue, task_id: str, step: str,
