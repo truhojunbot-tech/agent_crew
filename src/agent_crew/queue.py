@@ -3575,7 +3575,7 @@ class TaskQueue:
             task_context=context, task_id=task.task_id,
             verified_owner=verified_owner, parsed=parsed, record=False,
             comment_records=comment_records, verify_execute_start=_cea_store.consumed_by_execute_start,
-            current_pr_head=current_pr_head)
+            current_pr_head=current_pr_head, admitted_receipt=admitted_receipt)
         # Declared supersession needs the same RCA record and inherits that
         # lineage's cap history. Inherited history, never root independence.
         inherit = admit_superseding_root(
