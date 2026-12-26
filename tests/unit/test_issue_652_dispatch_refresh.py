@@ -50,11 +50,14 @@ def test_hung_refresh_does_not_hold_dispatch_ticks(tmp_path, monkeypatch, blocke
         try:
             assert entered.wait(3), "refresh did not start"
             assert dispatched.wait(3), "pending task was not dispatched while refresh hung"
-            first = app.state.dispatcher_last_tick_monotonic
+            # #1390: the tick yields while its DB sweeps run in a thread, so
+            # the dispatch can land before the first tick is stamped.
+            first = app.state.dispatcher_last_tick_monotonic or 0.0
             deadline = time.monotonic() + 3
-            while app.state.dispatcher_last_tick_monotonic == first and time.monotonic() < deadline:
+            while ((app.state.dispatcher_last_tick_monotonic or 0.0) <= first
+                   and time.monotonic() < deadline):
                 time.sleep(0.01)
-            assert app.state.dispatcher_last_tick_monotonic > first
+            assert (app.state.dispatcher_last_tick_monotonic or 0.0) > first
             assert client.get("/health").json()["dispatcher_tick_age_s"] < 1
             assert len(calls) == 1, "hung refresh started a second worker"
         finally:
