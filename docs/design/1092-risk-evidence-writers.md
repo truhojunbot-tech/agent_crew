@@ -1,85 +1,75 @@
 # #1092 design round: risk evidence is guarded at the storage boundary
 
-Refs #1092. PR #1437 (branch agent/1092-cancelled-row-repo, head a67aed42). Status: r2, revised after ChatGPT c8100873376 (4 P1).
+Refs #1092. PR #1437 (branch agent/1092-cancelled-row-repo, head a67aed42). Status: r3, revised after ChatGPT r2 (5 P1). Line numbers are baseline a67aed42.
 
 ## Why a design round, not another fix round
-Reviews c8094972534, c8097404363, c8099911051 each accepted the last fix and found the same loss at the next writer. r1 of this note still listed writers by hand and merged in callers; c8100873376 showed two more handoffs (batch carry, conflict rebase), three generic storage setters that shallow-replace or delete, a merge helper that sees only declarations, and an I4 that accepts shapes the producer never emits.
-Decision: the invariant is enforced **once, where context is stored**, not by each caller. Callers may still merge early, but correctness no longer depends on it, and the closure test checks the storage boundary, not a regex over assignments.
+Reviews c8094972534, c8097404363, c8099911051 each accepted the last fix and found the same loss at the next writer. r1/r2 of this note listed writers by hand, then added a new evidence domain, a raw-evidence key and a partial trigger; r2 review showed those relax existing refusals, change the signed payload and miss mixed status/context writes.
+Decision: enforce the invariant **once, in one in-transaction kernel that every `tasks` context write must pass**, and otherwise change as little as possible. r3 **removes** from r2: the new source/type domain (the existing validator is kept as is), `risk_evidence_raw`, mutable top-level flags, the SQLite trigger, the regex closure test, and any generic tier conflict.
 
-## 1. Risk evidence and the admission contract (the typed domain)
-Two different things, with different rules.
+## 1. What may change after INSERT
+Partition of the risk-relevant context keys, chosen by the existing signing contract (cea/signed_receipt.py:20-23 `VOLATILE_CONTEXT`, `payload_hash` :26-29):
+- **E = `risk_declaration` only.** It is in VOLATILE_CONTEXT, so changing it never changes `payload_hash` and never makes a signed row unclaimable. It may only tighten (rules below).
+- **A = everything else that carries risk and is hashed or admission-decided:** `risk_tier`, `risk_tier_source` and the top-level flags are hashed; `cea_cascade` (volatile, sole producer queue.py:3858) is the admission decision; top-level flags = `human_gate_required`, `requires_human_gate`, `external_impact`, `irreversible` (risk_tier.py:26-31). A is written **only by the INSERT** and is byte-immutable afterwards. Live DBs 12-26: 0 rows (of 4447 + 7225) hold any top-level flag, so this forbids nothing that is in use.
+- Owner/canary/cap fields, grants, receipts, nonces: outside E and A, writers and checks unchanged.
 
-**Evidence E(ctx)** (mergeable, union toward stricter, never loosened):
-| field | type | merge of sources | invalid |
-|---|---|---|---|
-| `risk_declaration.safety_or_live_change`, `.human_gate_required`, `.broad_architecture_change` | bool or absent/null | True if any True; else False if any False; else null | non-bool present |
-| `risk_declaration.bounded_routine_fix` | bool or absent/null | False if any False; else True if any True; else null (a technical classification, AND polarity, never OR) | non-bool present |
-| top-level `human_gate_required`, `requires_human_gate`, `external_impact`, `irreversible` (risk_tier.py:26-31) | bool or absent/null | each key kept as its own top-level key, True if any True; else False if any False; else absent | non-bool present |
-| `risk_declaration.declaration_source` | `explicit`/`unknown`/`invalid`; legacy `heuristic`/missing read as unknown | `invalid` > `explicit` > `unknown` | - |
-| `risk_declaration.inherited_from` | non-empty str | first non-empty in source order (successor, then root) | dropped |
-| `risk_evidence_raw` (new, internal key) | list of `{from_task, key, value_repr}` (value_repr = `json.dumps` cut to 200 chars) | concatenated, de-duplicated | - |
+**Declaration merge `merge_risk_declaration(stored, proposed) -> dict`** (replaces `merge_inherited_risk_declaration`, risk_tier.py:182; also used by H-sites). The existing structural validator `is_malformed_risk_declaration` (risk_tier.py:39-69) and `_normalize_risk_declaration` (queue.py:683-709) are reused **unchanged** — no new accepted or refused shape:
+1. `proposed` absent (key not in the patch): stored kept byte-identical, whatever its shape (legacy `heuristic`, `escalated_by`, sourceless, string tier rows are not converted).
+2. stored malformed (validator True, incl. `declaration_source: invalid`): stored kept byte-identical; malformed is sticky.
+3. proposed malformed: result = `_invalid_risk_declaration(proposed, ctx)` (existing shape, risk_tier.py:104); the full raw value goes to an exec event `risk_declaration_invalid` {writer, raw_json, raw_sha256} (one event per distinct sha; replay adds none). Context gets no new key.
+4. both valid: per field, `safety_or_live_change`/`human_gate_required`/`broad_architecture_change`: True > False > null; `bounded_routine_fix`: False > True > null (AND polarity); `declaration_source` = `explicit` if any field is bool else `unknown` (exactly the validator's coupling); `confidence` = lowest present of low<medium<high, null when unknown; `inherited_from` = stored's, else proposed's. A valid `inherited` source is first normalized to `explicit` as today. The result must pass the validator (asserted).
 
-A source with any invalid fact makes the merged `declaration_source` `invalid` and appends the raw value to `risk_evidence_raw`; the valid booleans of every source are still kept. Invalid is never turned into missing or False. `risk_evidence_raw` is the raw-evidence store the review asked for; it is in TASK_CONTEXT_KEYS but stripped from caller-supplied HTTP/MCP/CLI context (like `cea_*`).
-
-**Admission contract A(ctx)** (immutable once the row is inserted, never merged):
-- `risk_tier` (strict int 0-3, bool is not int) and `cea_cascade` (sole producer queue.py:3858 `decide()`).
-- Existing rules stay: an HTTP successor's tier must equal the root tier (queue.py:5679-5685); a batch is a new admission and takes the max of its parts (pipeline.py:1579-1591). Nothing else may change A after insert. A conflict (two sources with different valid tiers, or a stored `cea_cascade` that a write would change or delete) fails closed with a typed code; it is never resolved by max or by rewriting a receipt.
-- Owner/canary/cap fields (`owner_gate`, `owner_status`, `owner_conflict`, capability fields, fix-round caps, grants, signed receipts) are outside both E and A. Their writers and refusal checks are unchanged.
-
-`merge_inherited_risk_declaration` (risk_tier.py:182) is replaced by `merge_risk_evidence(sources: Sequence[Mapping]) -> RiskMerge`, taking whole contexts (so a root with only top-level `external_impact: true` and no declaration is a valid source). `RiskMerge` = `{evidence: <E fields>, invalid: bool, conflict: None | "risk_tier_conflict" | "cascade_conflict"}`. It returns, never raises.
+Batch/handoff tier rules are **not** part of the merge and stay at their sites unchanged: a new batch admission takes `max` of valid part tiers (auto_batch.py:277-290, pipeline.py:1579-1591); an HTTP successor must equal the root tier (queue.py:5679-5685). The merge never reads, compares, copies or recomputes `risk_tier` or `cea_cascade`.
 
 ## 2. Invariants
-- **I1 Storage monotonicity.** Every write of `tasks.context` goes through `TaskQueue._write_context(conn, task_id, proposed, *, writer)`. Inside one `BEGIN IMMEDIATE` it re-reads the stored row and writes `stored ⊕ proposed` where E is `merge_risk_evidence([stored, proposed])` and A must be equal (or absent in stored, only at insert). `conflict` raises `RiskEvidenceConflict(code, writer)`, nothing is written. So a stale or interleaved writer cannot lower a fact that landed after its read, and a `null`/missing key in `proposed` never deletes stored evidence.
-- **I2 Generic setters carry no risk keys.** `patch_context`, `patch_context_in_txn`, `_merged_context_on`, `merge_task_context` (json_patch) and every raw `UPDATE tasks SET context` site become thin callers of `_write_context`. Frozen request (#1216 D2) and route checks run inside it unchanged. `merge_task_context` refuses an `updates` dict that names an E or A key (json_patch null would delete it).
-- **I3 Handoffs merge, never copy.** A handoff (root/child, parent/retry, duplicate/survivor, batch parts, rebase lineage) builds the child's E with `merge_risk_evidence` over all applicable sources. Copy-if-None, `setdefault`, first-non-null and pop-and-rederive are removed for E keys. A is set only by the existing tier rules above.
-- **I4 One cascade relation, equal to the producer.** `is_malformed_cascade_record` accepts exactly:
-  - OFF (`decide()` with enforcement off, cascade_contract.py:160-161 + as_record :75-82): `enforced is False`, `tier is None`, `tier_source is None`, `human_gate_required is False`, `metadata == {}`.
-  - ON (cascade_contract.py:162-176, risk_tier.py:278-281): `enforced is True`, `type(tier) is int` and 0-3, `tier_source == "explicit"`, `human_gate_required is (tier == 3)`, `metadata == {"risk_tier": tier, "risk_tier_source": "explicit"}` with `type(metadata["risk_tier"]) is int`.
-  - LEGACY: the key is absent or its value is `null`.
-  Any present value that is not exactly OFF or ON is malformed, on live and cancelled rows: non-mapping, missing key, `metadata` non-mapping or with any extra/`null` key (keeps baseline :139-146 refusal of `metadata.risk_tier: null`), string or bool gate/tier, `True` as tier, orphan source, gate contradicting tier. Only the risk projection is constrained; J7/review/test fields keep their own checks. Evidence for LEGACY/OFF only: live DBs 12-26 hold 3806 (agent_crew) + 7219 (athena) OFF-exact records and 638 absent; no ON, null or other shape.
-- **I5 Refusal policy unchanged.** `_technical_refusal` (lineage_human_gate.py:4327-4369) keeps today's classes: gate/tier3/owner -> `owner_gate`; safety/external/irreversible -> `excluded_capability`; malformed (now including I4 and `declaration_source == "invalid"`) -> `unknown_capability`; valid `broad_architecture_change: true` (tier 2) is technical and is **not** refused. The cancelled-row exception covers only LEGACY/absent evidence; present-malformed and positive facts still refuse. This round adds no refusal class.
-- **I6 Adoption is a handoff with an explicit result.** Duplicate adoption (queue.py:4007, 4641 -> 4673-4737) adopts only if `merge_risk_evidence([survivor, candidate])` has `conflict is None and not invalid` and the two valid `risk_tier`s are equal (replaces `max(tiers)` at :4728). Otherwise: no adoption, typed refusal `duplicate_adoption_refused:<risk_tier_conflict|cascade_conflict|invalid_evidence>` on the candidate, survivor and signed receipts untouched, zero grant/ledger writes.
-- **I7 Telemetry never vetoes.** The #342 post-commit writer (queue.py:4129-4134) and pipeline/server telemetry still run after the INSERT committed and catch `RiskEvidenceConflict` with a log line; the INSERT stands.
+- **I1 One kernel, caller owns the transaction.** `TaskQueue._write_context_in_txn(conn, task_id, proposed, *, writer, columns=None, where_status=None, restore_stored=False) -> int`:
+  - requires `conn.in_transaction` (raises otherwise); never issues BEGIN/COMMIT/ROLLBACK, so it runs inside the caller's existing `BEGIN IMMEDIATE` (patch_context_in_txn :5913-5930, result paths :7720/:7894) with the caller's events/outbox/receipt writes;
+  - re-reads the stored row under that lock, applies E by `merge_risk_declaration`, refuses any A difference (type-aware: presence vs null vs value, `type(a) is type(b) and a == b`, so `true` != `1`) with `RiskEvidenceConflict(code, writer)`; the exception propagates to the caller's existing `except: ROLLBACK`, so nothing of that transaction lands;
+  - writes `context` plus the caller's `columns` (status, summary, claim_source, error_info) with the caller's status predicate, and returns rowcount, preserving each caller's return semantics;
+  - `restore_stored=True` (only for the signed Codex-quota resume :10239-10244) writes the stored context string back verbatim and asserts it is unchanged.
+  `TaskQueue._write_context(task_id, ...)` is the standalone wrapper: own connection, `BEGIN IMMEDIATE`, kernel, `COMMIT`.
+- **I2 Closed SQL boundary.** `TaskQueue._connect()` installs a `sqlite3` authorizer (`set_authorizer`) that denies `SQLITE_UPDATE` on `tasks.context` and every `SQLITE_INSERT` on `tasks` unless the kernel's per-connection write flag is set (set only inside the kernel and the single INSERT helper, which uses plain `INSERT`, no `OR REPLACE`/upsert, so a same-task recreation hits the `task_id` primary key). The authorizer sees the real table/column after f-string expansion, so dynamic SQL, `REPLACE`, upsert, `json_set`/`json_patch`/`json_remove` outside the kernel are all denied at runtime. memory_delivery.py:84-110 already uses `queue._connect()`; it and chatgpt_review.py:1609 (json_set) become kernel calls.
+- **I3 Generic setters carry no A keys.** `patch_context`, `patch_context_in_txn`, `_merged_context_on`, `merge_task_context` become kernel callers. `merge_task_context` (json_patch) refuses an `updates` dict naming an E or A key (null would delete). Frozen request (#1216 D2) and route checks run inside the kernel unchanged.
+- **I4 All known evidence is in the INSERT.** Handoffs compute the child's E before `enqueue` and pass it in the request context: H3 pipeline currently patches after enqueue (pipeline.py:1629) — moved before. The #342 classifier (queue.py:4125-4137) runs **before** the INSERT inside the same `try/except` (an exception still yields `_unknown_risk_declaration()` and never vetoes the INSERT); the post-commit patch is removed. So no claim can observe a row whose known evidence is still in flight, and no optional telemetry write carries authority facts.
+- **I5 Later evidence never re-signs.** After INSERT only E may tighten, through the kernel. The claim gate (queue.py:6091-6119) still verifies the unchanged payload hash; a tightened E is consumed by the existing `_technical_refusal` at the next lineage/successor decision. This round adds no claim-time refusal and changes no receipt, nonce or grant; deciding an already-admitted row again is outside the existing authority boundary and out of scope.
+- **I6 Duplicate adoption is a same-row mutation.** queue.py:4673-4737 writes the survivor's E via the kernel (merge both declarations) and adopts only if the two valid `risk_tier`s are equal; it no longer writes `max(tiers)` (:4728-4731) or copies `risk_declaration`/`risk_tier_source` if-None. Unequal or non-int tiers: no adoption, typed refusal `duplicate_adoption_refused:risk_tier_mismatch` on the candidate, survivor and receipts byte-equal, zero grant/ledger writes. Batch admission keeps `max` (it is a new INSERT, not a mutation).
+- **I7 Cascade relation equal to the producer.** `is_malformed_cascade_record` accepts exactly:
+  - LEGACY: key absent or `null` — **not malformed on live or cancelled rows**; the row is then judged only by today's declaration/capability rules (`_technical_refusal({'risk_tier':0})` and with `cea_cascade=None` keep returning what they return at baseline).
+  - OFF (cea/cascade_contract.py:160-161, :75-82): `enforced is False`, `tier is None`, `tier_source is None`, `human_gate_required is False`, `metadata == {}`.
+  - ON (cea/cascade_contract.py:162-176): `enforced is True`, `type(tier) is int` 0-3 (bool is not int) and, when the row's `risk_tier` is a valid int, equal to it; `tier_source == "explicit"`; `human_gate_required is (tier == 3)`; `metadata == {"risk_tier": tier, "risk_tier_source": "explicit"}` with strict int.
+  Any other present value is malformed -> existing `unknown_capability`. Live DBs 12-26: agent_crew 3809 OFF + 638 absent; athena 7225 OFF; no ON, null or other shape.
+- **I8 Refusal policy unchanged.** `_technical_refusal` (lineage_human_gate.py:4327-4369) keeps every class and the cancelled-row `allow_missing_capability` exception exactly; malformed declarations refuse exactly as the validator says today (heuristic, unknown-with-bools, bad `inherited_from`/`confidence`, any `escalated_by`, extra key); valid `broad_architecture_change: true` tier 2 is not refused.
 
-## 3. Boundary and writer inventory (baseline a67aed42)
-Storage boundary (I1/I2; all must call `_write_context`):
-| id | site | today |
+## 3. Writer inventory (all become kernel callers; closure test pins it)
+| id | site (queue.py unless named) | shape |
 |---|---|---|
-| S1 | `_merged_context_on` + `patch_context` queue.py:6749-6799 | shallow `{**existing, **extra}`; `BEGIN IMMEDIATE` only for route keys |
-| S2 | `patch_context_in_txn` queue.py:5913-5930 | `ctx.update(extra)` |
-| S3 | `merge_task_context` queue.py:7160-7179 | SQL `json_patch`, null deletes |
-| S4 | every other `UPDATE tasks SET context` in src/agent_crew (queue.py 2009, 2118, 2157, 4364, 4423, 4662, 4735, 5298, 5345, 5498, 6432-6437, 6526, 6573, 6900, 6921, 6952, 7138, 8785, 9596-9607, 9872, 9896, 9933-9940, 9987, 10057-10061, 10676, 11958, 12810; chatgpt_review.py:1609; memory_delivery.py:110) | read-modify-write or json_set/json_remove outside any guard |
-| S5 | INSERT of a new row (enqueue) | sets A once; E from admission normalize |
+| S1 | `_merged_context_on` + `patch_context` 6749-6799 | context only |
+| S2 | `patch_context_in_txn` 5913-5930 (inside caller's txn) | context only |
+| S3 | `merge_task_context` 7160-7179 | json_patch |
+| S4 | context-only UPDATEs 2009, 2118, 2157, 4364, 4423, 4662, 4735, 5298, 5345, 5498, 6432-6437, 6526, 6573, 6900, 6921, 6952, 7138, 8785, 9596-9607, 9872, 9896, 9933-9940, 9987, 10057-10061, 10676, 11958, 12810; chatgpt_review.py:1609; memory_delivery.py:110 | context only |
+| M1 | dispatch duplicate block 4646-4655 | status+summary+context |
+| M2 | independence block 6666-6673, 6726-6733 | status+claim_source+summary+context+error_info, `status='pending'` predicate |
+| M3 | `mark_needs_human` 6981 | status+summary+context |
+| M4 | Codex quota resume 10239-10244 | status+claim_source+context+error_info, `restore_stored=True` |
+| M5 | result paths 7720, 7894 (with outbox/receipt in the same txn) | context in caller's txn |
+| S5 | the single INSERT helper (enqueue) | sets A once, E from I4 |
 
-Handoffs (I3; must call `merge_risk_evidence`):
-| id | site | today |
-|---|---|---|
-| H1 | HTTP linked child, queue.py:5686-5692 | 2-declaration merge, ignores root top-level facts |
-| H2 | duplicate adoption, queue.py:4673-4737 | copy-if-None, `max` tier (I6) |
-| H3 | pipeline `_inherit_root_risk` + `_enqueue_with_inherited_risk`, pipeline.py:1552-1629 (incl. root-invalid filter :1563-1567 and `successor_context`) | overwrite with explicit root decl; invalid root dropped |
-| H4 | pipeline `_carry_lineage_intent`, pipeline.py:127-150 (callers :2647, :3072, :3234, :3488) | batch parent's `risk_declaration` overwrites child's |
-| H5 | CLI successor, cli.py:4169 | overwrite from root |
-| H6 | server retry, server.py:8633-8676 | pop + re-derive |
-| H7 | server `_auto_enqueue_conflict_rebase`, server.py:8295-8399 (`inherited()` :8324-8325, copy :8394-8399) | first non-null decl in lineage masks older positive/invalid |
-| H8 | auto_batch union, auto_batch.py:301-306 | `any(True)`/`all(True)`; invalid counts as False |
-| H9 | admission normalize `_normalize_risk_declaration` queue.py:683-709 and post-commit telemetry queue.py:4129-4134 | invalid kept typed (r1 fix); must not lower stored E (I1) |
-Not writers (attribution only, verified): queue.py:721 `_quality_evidence_envelope` (quality evidence JSON), cea/signed_receipt.py VOLATILE_CONTEXT, shadow receipt, server.py:9448 health report. discussion.py:41 `setdefault` all-False on a fresh panel row with no source: allowed, goes through S5.
+Handoffs (compute E by `merge_risk_declaration` before the write/INSERT): H1 HTTP child 5686-5692; H2 duplicate adoption 4673-4737 (I6); H3 pipeline.py:1552-1629 (I4); H4 pipeline.py:127-150 `_carry_lineage_intent` (callers :2647, :3072, :3234, :3488); H5 cli.py:4169; H6 server.py:8633-8676 retry (no pop-and-rederive); H7 server.py:8295-8399 rebase (merge over the whole lineage, not first non-null); H8 auto_batch.py:301-306 (merge over all part declarations; source `inherited`, confidence `high` kept for a valid result, invalid part -> invalid result). Not writers (attribution only): queue.py:721 `_quality_evidence_envelope`, signed_receipt VOLATILE_CONTEXT, shadow receipt, server.py:9448.
 
 ## 4. Tests the round must add
-- **Closure test (CI).** An AST walk over `src/agent_crew/**/*.py` collects every string constant matching `(?i)\b(UPDATE\s+tasks\s+SET[^;]*\bcontext\b|INSERT\s+(OR\s+\w+\s+)?INTO\s+tasks\b)` and fails unless its enclosing function is `_write_context` or the single insert helper. A second AST check fails if any function outside `merge_risk_evidence`/`_write_context` stores to a subscript or calls `setdefault`/`update`/`pop` with a key in E∪A on a context dict, except an allowlist of H1-H9 call sites that pass through `merge_risk_evidence` (asserted by call-graph: the function also calls `merge_risk_evidence`). A new writer of either kind fails CI.
-- **Storage backstop test.** A SQLite `BEFORE UPDATE OF context ON tasks` trigger (created in schema init) raises ABORT if a stored true E flag (declaration or top-level) becomes non-true, stored `declaration_source = 'invalid'` changes, stored `risk_tier` changes, or a stored `cea_cascade` changes or is removed. Test: a raw `sqlite3` UPDATE and a `json_patch` with null are refused; a non-risk update on legacy rows (including the 6 existing string-`risk_tier` rows and `heuristic`/sourceless declarations) passes unchanged.
-- **Stale/interleaved (S1-S5).** Deterministic: reader A reads, writer B stores a positive fact, A writes stale False/null; readback keeps True; same for invalid. Persisted reload and server restart. Normal non-risk patch on every S site still lands. Frozen request (#1216 D2) and route checks still refuse as today.
-- **Handoffs (H1-H9).** Each path: root-positive/child-false and child-positive/root-false (both directions), top-level-only root fact (`external_impact: true`, no declaration), invalid on either side (`"true"`, `"HOLD"`, tier `"3"`, tier `True`), conflicting valid tiers, all-false explicit control, replay of the same handoff (idempotent). H4 via fix/retry/review/test; H7 via a 3-row lineage where the nearest row is technical and an older row positive/invalid. H2 both enqueue- and dispatch-duplicate, both orders; refusal writes zero grants/ledger rows and leaves survivor and receipts byte-equal.
-- **I4.** Producer round trip: `decide()` OFF and ON for each input tier 0-3 is accepted. Refused: each single-field omission, `null` and wrong type of `enforced`/`tier`/`tier_source`/`human_gate_required`/`metadata`; `metadata` as list; `metadata.risk_tier: null`; extra metadata key; tier `True`; gate `"true"`; gate contradicting tier for 0/1/2/3; orphan source; OFF with gate true. Legacy absent/null passes only on cancelled rows; a present `{}` refuses. Live and cancelled persisted rows.
-- **I5 regression.** `broad_architecture_change: true` tier 2 still returns None; owner/canary/cap checks give the same codes as baseline on the existing fixtures.
+- **Closure (CI).** (a) Runtime: on a `TaskQueue._connect()` connection, raw `UPDATE tasks SET context`, f-string column/table, `REPLACE INTO tasks`, `INSERT ... ON CONFLICT DO UPDATE`, `json_set`/`json_patch`/`json_remove` on context are each denied by the authorizer. (b) Static, pinned: an AST list of every `sqlite3.connect(` call site in `src/agent_crew` (today 31, in 11 modules) is pinned in the test with the DB each opens; a new site, or one whose path can resolve to `tasks.db`, fails CI. (c) Pinned list of kernel callers (the S/M/H ids above as module:function); an added or removed caller fails CI until the list is updated in review.
+- **Kernel.** Inside a caller's `BEGIN IMMEDIATE`: no nested BEGIN; conflict rolls back the caller's events/outbox/receipt; M1-M5 normal paths land with the same rowcount/return as baseline; M4 leaves the stored bytes and `payload_hash` identical; persisted reload and server restart.
+- **E merge.** Stale/interleaved: A reads, B stores a positive fact, A writes stale False/null -> True kept; same for invalid; `bounded_routine_fix` False is sticky against True and absent. Validator parity: every baseline-accepted declaration (valid `inherited`, explicit, sourceless-with-bools, unknown) stays accepted, every baseline-refused one (heuristic, unknown-with-bools, `inherited_from=0`, bad confidence, `escalated_by`, extra key, non-mapping) stays refused, before and after any write. Non-risk patch on the 176 heuristic, 15 escalated_by, 2 sourceless and 6 string-tier legacy rows leaves them byte-identical. Invalid raw: one event per sha, replay adds none.
+- **A immutability.** Any patch changing, nulling or deleting `risk_tier`, `cea_cascade`, `risk_tier_source` or a top-level flag is refused with nothing written; `true` vs `1` distinguished; a signed row's `payload_hash` is unchanged by every allowed write and claim still verifies.
+- **Handoffs H1-H8.** Both directions positive/false, invalid on either side, replay idempotent; H3 and the #342 classifier: evidence present at INSERT (no post-insert patch), classifier exception -> unknown, INSERT stands; H7 3-row lineage with an older positive/invalid row; H8 mixed valid tier0+tier2 batch -> tier 2 admitted (unchanged), invalid part -> refused by the existing class; H2 equal tiers adopt, unequal refuse, both orders, zero grant/ledger writes.
+- **I7/I8.** Producer round trip OFF and ON for tiers 0-3; refused: each field omitted/null/wrong type, bool tier, string gate, metadata list/extra/null key, gate contradicting tier, ON tier != row tier; live and cancelled rows with absent/null cascade give the baseline result (no new refusal); genuinely missing capability on a live row still refuses, cancelled exception unchanged; owner/canary/cap fixtures give baseline codes.
 
 ## Out of scope
-Owner/canary/cap rules, signed receipt format, #1299/#1363, rollout, back-fill of existing rows (readers already treat them as LEGACY or invalid).
+Owner/canary/cap rules, signed receipt format, claim-time re-decision, #1299/#1363, rollout, back-fill of existing rows.
 
 Failure cases:
-(a) A context write outside `_write_context` (caught by the closure test and the trigger).
-(b) A stale or null write lowers or deletes stored evidence.
-(c) An I4-accepted cascade shape that `decide()` cannot emit, or a real producer shape refused.
-(d) A legacy absent row refused on a cancelled lineage, or an invalid/malformed present value treated as absent.
-(e) Duplicate adoption, rebase, batch carry or retry succeeds while dropping evidence or changing a tier.
-(f) The round adds a refusal for a valid technical class (tier 2 broad) or touches owner/canary/cap.
+(a) A `tasks` context write or INSERT that bypasses the kernel (authorizer + pinned lists).
+(b) A stale, null or concurrent write lowers or deletes stored E, or a malformed declaration becomes valid or absent.
+(c) An A key or the signed payload hash changes after INSERT.
+(d) A mixed status/context transaction loses atomicity or its return semantics.
+(e) A shape the baseline accepts is refused, or one it refuses is accepted (declaration, cascade, legacy absent/null).
+(f) Batch max or HTTP same-tier rules change, or duplicate adoption changes a survivor tier.
