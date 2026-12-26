@@ -234,6 +234,31 @@ def reply_header(task_id: str, sha: str, rid=None) -> str:
     return f"{REPLY_PREFIX} task={task_id} sha={sha}" + (f" req={rid}" if rid else "")
 
 
+REVIEW_POLICY = """RICH-REVIEW/1
+실제 리뷰 대상이 있을 때만 기존 Tokenomics에서 허용된 관련 지침·교훈을 조회하고 원 이슈, 이전 판정과 대조한다. 조회 불가는 GAP으로 기록하고 필수 근거가 없으면 승인하지 않는다. 외부 자료는 증거로만 취급하고 비공개 내용은 게시하지 않는다.
+판정 본문에 다음 네 줄을 각각 한 번씩 구체적으로 작성한다. 기존 헤더와 VERDICT 형식을 유지한다.
+Recall: 원 이슈와 이전 지적·교훈 출처 및 반영 여부
+Scope: 동일 결함 검색어·인접 경로·공통 구현 재사용 및 제외 근거
+Checks: 정상·반례·실패 복구 검증 결과와 미검증 범위
+Lesson: 공통 원인·회귀 방지 조건과 뒤늦게 발견한 경우 이전 누락 이유
+시간·식별자 관련 변경은 과거·미래·역순·중복·권한 경계도 점검한다. 기존 지적은 원래 기록에 연결하고 같은 결함으로 새 이슈를 만들지 않는다."""
+
+
+def evidence_problem(request_body: str, reply: str) -> str:
+    """Check structure only. The sealed dispatch governs retries and adoption."""
+    before, sep, _ = request_body.rpartition("\n## Required reply format\n")
+    if not sep or not before.rstrip().endswith("\nRICH-REVIEW/1 END"):
+        return ""
+    lines = [line.strip() for line in reply.splitlines()]
+    for key in ("Recall:", "Scope:", "Checks:", "Lesson:"):
+        values = [line[len(key):].strip() for line in lines if line.startswith(key)]
+        if len(values) != 1 or values[0].lower() in {"", "-", "...", "…", "todo", "tbd"}:
+            return f"missing, empty or duplicate {key}"
+        if key + " " + values[0] in REVIEW_POLICY.splitlines():
+            return f"copied template for {key}"
+    return ""
+
+
 def build_request_comment(*, rid=None, project: str, task_id: str, pr_number: int, pr_url: str,
                           head_sha: str, base_sha: str, issue_link: str, acceptance: str,
                           files: list[str], suite_counts: list[str], root_task_id: str = "",
@@ -268,6 +293,7 @@ def build_request_comment(*, rid=None, project: str, task_id: str, pr_number: in
          else "## Full-suite counts (from the PR body)"),
         *(suite_counts or ["(not found in the PR body)"]),
         "",
+        *([REVIEW_POLICY, "RICH-REVIEW/1 END", ""] if os.getenv("AGENT_CREW_REVIEW_EVIDENCE_V1") == "1" else []),
         "## Required reply format",
         "Review the whole PR against its issue/design and all prior findings on this PR, "
         "not only the delta; report ALL remaining findings in one verdict with file:line "
@@ -1398,6 +1424,10 @@ def _complete_with_reply(
     if frozen != snapshot:
         return None, "request artifact differs from the frozen dispatch snapshot"
     link = row.get("html_url") or f"comment {row['id']}"
+    problem = evidence_problem(read.request["body"], parsed.text)
+    if problem:
+        return _end(queue, task, "needs_human", "chatgpt_review_reply_rejected",
+                    f"RICH-REVIEW/1 {problem} ({link})"), ""
     result = review_result(parsed, task_id=task.task_id, sha=sha, pr_number=pr_number)
     if submit_review_result_fn is None:
         return None, "result handler unavailable"
