@@ -1424,10 +1424,11 @@ def not_run_trigger(status: str, info: dict | None) -> str | None:
     if not isinstance(info, dict):
         return None
     script = info.get("script_test")
-    if not isinstance(script, dict) or script.get("new_failures"):
+    if not isinstance(script, dict):
         return None
     if (status == "needs_human" and info.get("kind") == "deferred"
             and script.get("outcome") == "DEFERRED"
+            and not script.get("new_failures")
             and info.get("reason") == script.get("reason") == HostSuiteDeferred.reason):
         return HostSuiteDeferred.reason
     if (status == "failed" and info.get("kind") != "test_failure" and script.get("head") is None

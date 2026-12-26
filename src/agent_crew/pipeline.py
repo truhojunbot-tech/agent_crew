@@ -413,16 +413,20 @@ def artifact_gate_applies(task: Optional[TaskRequest], result: TaskResult) -> bo
 
 
 class SuccessorDeferred:
-    """A gating lookup was unavailable; the parent's outbox is pending again.
+    """A gating lookup was unavailable; the caller must retain replay debt.
 
     Falsy and not a task id, so callers that test for a created successor
     still see none. Only an admitted conflict resolution produces it (#1328):
     there a transient GitHub miss must neither strand nor apply the cascade.
+    The pipeline itself never mutates outbox leases: live callers reopen only
+    an ``applied`` row, while replay callers release their own lease with an
+    owner check.
     """
-    __slots__ = ("reason",)
+    __slots__ = ("reason", "stage")
 
-    def __init__(self, reason: str):
+    def __init__(self, reason: str, stage: str = ""):
         self.reason = reason
+        self.stage = stage
 
     def __bool__(self) -> bool:
         return False
@@ -436,16 +440,37 @@ def _is_admitted_resolution(task: Optional[TaskRequest]) -> bool:
     return "conflict_rebase_admission_id" in context
 
 
-def _defer_successor(queue, parent_task_id: str, stage: str, reason: str) -> SuccessorDeferred:
-    """Reopen the parent's outbox so the replay age bound governs the retry."""
+def is_admitted_resolution_review(queue, review_task: Optional[TaskRequest]) -> bool:
+    """Whether ``review_task`` reviews an admitted conflict-rebase resolution."""
+    if review_task is None or review_task.task_type != "review":
+        return False
+    ctx = review_task.context if isinstance(review_task.context, dict) else {}
+    if "conflict_rebase_admission_id" in ctx:
+        return True
+    pinned = (ctx.get("reviewed_sha") or ctx.get("expected_head_sha")
+              or ctx.get("head_sha"))
+    return bool(queue.conflict_rebase_for_head(
+        review_task.project, ctx.get("pr_number"), pinned))
+
+
+def defer_live_outbox(queue, parent_task_id: str, stage: str, reason: str) -> bool:
+    """Reopen a live applied outbox row for replay without touching active replay leases."""
     try:
-        retry_on_sqlite_lock(queue.outbox_reopen, parent_task_id)
-        retry_on_sqlite_lock(queue.record_exec_event, parent_task_id,
-                             "conflict_resolution_deferred", stage=stage, detail=reason)
+        reopened = retry_on_sqlite_lock(queue.outbox_reopen_applied, parent_task_id)
+        if reopened:
+            retry_on_sqlite_lock(queue.record_exec_event, parent_task_id,
+                                 "conflict_resolution_deferred", stage=stage, detail=reason)
+        return reopened
     except Exception:
-        logger.exception("%s: could not reopen %s after %s", stage, parent_task_id, reason)
+        logger.exception("%s: could not reopen live outbox %s after %s",
+                         stage, parent_task_id, reason)
+        return False
+
+
+def _defer_successor(queue, parent_task_id: str, stage: str, reason: str) -> SuccessorDeferred:
+    """Return a typed deferral so the caller/lease holder retains replay debt safely."""
     logger.warning("%s: %s deferred for replay: %s", stage, parent_task_id, reason)
-    return SuccessorDeferred(reason)
+    return SuccessorDeferred(reason, stage=stage)
 
 
 def check_task_artifact(
@@ -778,7 +803,14 @@ def rebase_restore_before_commit(
             or task.status not in ("pending", "in_progress")):
         return None
     ctx = task.context
+    if "conflict_rebase_admission_id" in ctx and not _resolution_admission(queue, task):
+        # Never push a tampered/unverified admission source as a rollback target.
+        return None
     branch = task.branch or ""
+    if ("conflict_rebase_admission_id" in ctx and result.branch and result.branch != branch
+            and isinstance(result.error_info, dict)
+            and result.error_info.get("reason") == "no_artifact"):
+        return None
     source = str(ctx.get("rebase_source_sha") or ctx.get("worktree_base_sha") or "").strip()
     if (not _SAFE_REF_RE.fullmatch(branch) or branch == str(ctx.get("rebase_onto") or "").strip()
             or not re.fullmatch(r"[0-9a-f]{40}", source)):
@@ -3136,8 +3168,12 @@ def _existing_successor(queue, requested, existing_id, notify):
             return existing_id
         if existing.status == "completed":
             if existing.task_type == "review":
-                from agent_crew.github import independent_review_for_head
-                head, *_ = independent_review_for_head(queue, ctx["pr_number"], ctx["repo"], existing_id)
+                from agent_crew.github import PR_HEAD_UNAVAILABLE, independent_review_for_head
+                head, _, _, reason = independent_review_for_head(
+                    queue, ctx["pr_number"], ctx["repo"], existing_id)
+                if not head and reason == PR_HEAD_UNAVAILABLE:
+                    return _defer_successor(queue, ctx["prev_task_id"],
+                                            "auto_enqueue_review", reason)
                 if head == ctx["reviewed_sha"] and resolution_review_matches(queue, existing, head):
                     return existing_id
             else:
@@ -3163,7 +3199,8 @@ def auto_enqueue_review(
     repo_cwd: str = "",
     coordinator_notify_fn=None,
     reviewer_provider: str = "",
-) -> str | ReviewRoundCapReached | None:
+    reopen_on_pause: bool = True,
+) -> str | ReviewRoundCapReached | SuccessorDeferred | None:
     """Create the review task that follows a completed impl task.
 
     ``result`` is the implementer's own report (#305). When it names a branch
@@ -3557,10 +3594,13 @@ def auto_enqueue_review(
     except PausedError:
         # #314 §4 P0-2: STOP race — successor enqueue가 원자 거부됨. 부모(impl) outbox를 reopen해
         # 재개 후 result-carrying replay로 이 review를 복구하고, PausedError를 전파(handler suppressed 200).
-        try:
-            retry_on_sqlite_lock(queue.outbox_reopen, impl_task_id)
-        except Exception:
-            logger.exception(f"auto_enqueue_review: outbox_reopen({impl_task_id}) 실패")
+        if reopen_on_pause:
+            try:
+                reopen_fn = (queue.outbox_reopen_applied
+                             if _is_admitted_resolution(impl_task) else queue.outbox_reopen)
+                retry_on_sqlite_lock(reopen_fn, impl_task_id)
+            except Exception:
+                logger.exception(f"auto_enqueue_review: outbox_reopen({impl_task_id}) 실패")
         _record_successor_refused(queue, impl_task_id, "owner_gate:runtime_STOP",
                                   "outbox reopened for resume", coordinator_notify_fn)
         raise
@@ -3595,7 +3635,8 @@ def auto_enqueue_test(
     repo_cwd: str = "",
     tester_agent: Optional[str] = None,
     coordinator_notify_fn=None,
-) -> Optional[str]:
+    reopen_on_pause: bool = True,
+) -> str | SuccessorDeferred | None:
     """Create the test task that follows an approved review.
 
     ``tester_agent`` is the tester role's agent (default: the role-mapping
@@ -3684,10 +3725,8 @@ def auto_enqueue_test(
         _test_repo = repo or lineage_field("repo") or (
             get_repo(cwd=repo_cwd) if repo_cwd else "") or ""
         _test_base_branch = lineage_field("base_branch")
-        pinned = (review_ctx.get("reviewed_sha") or review_ctx.get("expected_head_sha")
-                  or review_ctx.get("head_sha"))
-        if ("conflict_rebase_admission_id" in review_ctx
-                or queue.conflict_rebase_for_head(review_task.project, review_ctx.get("pr_number"), pinned)):
+        admitted_resolution = is_admitted_resolution_review(queue, review_task)
+        if admitted_resolution:
             from agent_crew.github import PR_HEAD_UNAVAILABLE, independent_review_for_head
             head, _, _, reason = independent_review_for_head(
                 queue, review_ctx["pr_number"], _test_repo, review_task_id)
@@ -3710,6 +3749,10 @@ def auto_enqueue_test(
         # #250: same gate — a merged PR does not need testing on our account.
         if (pr_stop := _skip_terminal_pr(queue, "auto_enqueue_test", review_task_id, pr_number,
                              pr_state_fn=pr_state_fn, repo=_test_repo, repo_cwd=repo_cwd)):
+            if pr_stop == "unknown" and admitted_resolution:
+                # #1328: transient PR-state miss defers the mandatory full test.
+                return _defer_successor(queue, review_task_id, "auto_enqueue_test",
+                                        "PR state unknown")
             _record_successor_refused(queue, review_task_id, f"pr_{pr_stop}",
                                       "test successor stopped", coordinator_notify_fn)
             return None
@@ -3789,10 +3832,14 @@ def auto_enqueue_test(
         return test_id
     except PausedError:
         # #314 §4 P0-2: STOP race — 부모(review) outbox reopen + 전파.
-        try:
-            retry_on_sqlite_lock(queue.outbox_reopen, review_task_id)
-        except Exception:
-            logger.exception(f"auto_enqueue_test: outbox_reopen({review_task_id}) 실패")
+        if reopen_on_pause:
+            try:
+                reopen_fn = (queue.outbox_reopen_applied
+                             if is_admitted_resolution_review(queue, review_task)
+                             else queue.outbox_reopen)
+                retry_on_sqlite_lock(reopen_fn, review_task_id)
+            except Exception:
+                logger.exception(f"auto_enqueue_test: outbox_reopen({review_task_id}) 실패")
         _record_successor_refused(queue, review_task_id, "owner_gate:runtime_STOP",
                                   "outbox reopened for resume", coordinator_notify_fn)
         raise

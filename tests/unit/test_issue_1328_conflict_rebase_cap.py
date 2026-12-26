@@ -819,3 +819,345 @@ def test_pretest_head_lookup_loss_defers_the_full_test(crew, upstream, tmp_path,
     test = queue.get_task(f"test-{review_id}")
     assert test is not None and test.context["reviewed_sha"] == report.commit
     assert len(admissions(queue)) == 1 and implement_ids(queue) == implements
+
+
+def _assert_one_full_test(queue, review_id, commit, implements):
+    test = queue.get_task(f"test-{review_id}")
+    assert test is not None and test.context["reviewed_sha"] == commit
+    assert test.context.get("test_scope") != "targeted"
+    with queue._connect() as conn:
+        reviews, tests = (conn.execute(
+            "SELECT count(*) FROM tasks WHERE task_type=? AND json_extract(context,'$.reviewed_sha')=?",
+            (kind, commit)).fetchone()[0] for kind in ("review", "test"))
+    assert (reviews, tests) == (1, 1)
+    assert len(admissions(queue)) == 1
+    assert implement_ids(queue) == implements
+
+
+@pytest.mark.parametrize("miss", ["publication", "independent", "pr_state"])
+def test_review_test_replay_succeeds_under_cea_receipt_consumed_enforcement(
+        tmp_db, tmp_path, monkeypatch, miss):
+    """Finding 1: replay owed full test without resubmitting the review or reusing its consumed receipt."""
+    import types
+    from agent_crew.cea import signed_receipt, wiring
+    from tests.unit.test_no_artifact_missing_ref import WIRED
+
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "0")
+    monkeypatch.setenv("AGENT_CREW_REVIEW_FIX_MAX_ROUNDS", "3")
+    monkeypatch.setenv("AGENT_CREW_AUTO_REBASE_ON_CONFLICT", "1")
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "test")
+    monkeypatch.setenv("AGENT_CREW_CEA_ENFORCE_CODES", "RECEIPT_CONSUMED")
+    original_init = TaskQueue.__init__
+
+    def queue_init(self, db_path, **kwargs):
+        kwargs["cea_providers"] = dict(WIRED)
+        original_init(self, db_path, **kwargs)
+
+    monkeypatch.setattr(TaskQueue, "__init__", queue_init)
+    monkeypatch.setattr(wiring, "install_from_env", lambda *a, **k: types.SimpleNamespace(
+        providers=dict(WIRED), authority=None, mode="enforce", statuses=()))
+    monkeypatch.setattr(signed_receipt, "load_public", lambda *_: object())
+    monkeypatch.setattr(signed_receipt, "verify", lambda *_a, task_id, **_k: (True, task_id))
+
+    head = [HEAD]
+    monkeypatch.setattr(github, "pr_state", lambda *a, **k: "open")
+    monkeypatch.setattr(github, "pr_head_sha", lambda *a, **k: head[0])
+    monkeypatch.setattr(script_tester, "pr_base_branch", lambda *a, **k: "main")
+    monkeypatch.setattr(script_tester, "integration_test_task", lambda *a: True)
+    comments = []
+    monkeypatch.setattr(github, "post_review_comment", lambda **k: comments.append(k) or True)
+    monkeypatch.setattr(github, "pr_has_comment_containing", lambda *a, **k: False)
+    monkeypatch.setattr(github, "post_pr_comment", lambda *a, **k: True)
+    (tmp_path / ".git").mkdir()
+    app = server.create_app(tmp_db, project="agent_crew", pane_map={}, identity_required=False,
+                            worktree_map={"tester": str(tmp_path)},
+                            watchdog_disabled=True, anomaly_disabled=True,
+                            coordinator_notify_fn=lambda message: True)
+    queue = TaskQueue(tmp_db)
+    with TestClient(app) as client:
+        crew_tuple = (queue, client, head)
+        git(tmp_path, "init", "-q", "-b", "main")
+        git(tmp_path, "config", "user.name", "Fixture")
+        git(tmp_path, "config", "user.email", "test@example.invalid")
+        git(tmp_path, "init", "-q", "--bare", "origin.git")
+        git(tmp_path, "remote", "add", "origin", str(tmp_path / "origin.git"))
+
+        def commit_file(flags):
+            (tmp_path / "flags").write_text(flags + "\n")
+            git(tmp_path, "add", "flags")
+            git(tmp_path, "commit", "-qm", flags)
+            return git(tmp_path, "rev-parse", "HEAD")
+
+        base = commit_file("A")
+        branch = task("root").branch
+        git(tmp_path, "checkout", "-qb", branch)
+        head[0] = commit_file("A,B")
+        git(tmp_path, "push", "-q", "origin", branch, f"HEAD:refs/pull/{PR}/head")
+        git(tmp_path, "checkout", "-q", "main")
+        floor = commit_file("A,C")
+        git(tmp_path, "push", "-q", "origin", "main")
+        approved(queue, sha=head[0], tested=head[0], base=base)
+        report = resolution(crew_tuple, (floor, branch, commit_file), tmp_path)
+        implements = implement_ids(queue)
+
+        post_result(client, report)
+        review_id = f"review-{report.task_id}-r3"
+        review_task = queue.get_task(review_id)
+        assert review_task is not None
+        reviewer = (review_task.context.get("agent_override")
+                    or review_task.context.get("reviewer_agent") or "claude")
+        claim = client.get("/tasks/next", params={"role": "reviewer", "agent": reviewer})
+        assert claim.status_code == 200 and claim.json() and claim.json()["task_id"] == review_id
+        queue.record_attribution(review_id, agent=reviewer)
+        nonce = claim.json()["dispatch_nonce"]
+        start = client.post(f"/tasks/{review_id}/start",
+                            json={"nonce": nonce, "presenter": reviewer})
+        assert start.status_code == 200 and start.json()["go"] is True
+
+        live_head = github.pr_head_sha
+        live_state = github.pr_state
+
+        def fail_lookup(*args, **kwargs):
+            caller = sys._getframe(1).f_code.co_name
+            if miss == "publication":
+                return ""
+            if miss == "independent":
+                return "" if caller == "independent_review_for_head" else live_head(*args, **kwargs)
+            return live_head(*args, **kwargs)
+
+        review_body = {
+            "task_id": review_id,
+            "status": "completed",
+            "summary": "Compared every resolved hunk with both original sides.",
+            "verdict": "approve",
+            "pr_number": PR,
+            "executor_binding": {"nonce": nonce, "presenter": reviewer},
+        }
+        with monkeypatch.context() as patch:
+            if miss in ("publication", "independent"):
+                patch.setattr(github, "pr_head_sha", fail_lookup)
+            else:
+                patch.setattr(github, "pr_state", lambda *a, **k: "open" if "timeout" in k else None)
+            resp = client.post(f"/tasks/{review_id}/result", json=review_body)
+            assert resp.status_code == 200, resp.text
+            assert queue.get_task(f"test-{review_id}") is None
+            assert queue.outbox_get(review_id)["state"] == "pending"
+            # Proves CEA RECEIPT_CONSUMED enforcement is genuinely active on review replay re-submit.
+            from agent_crew.queue import AdmissionRefused
+            with pytest.raises(AdmissionRefused, match="RECEIPT_CONSUMED"):
+                queue.submit_result(
+                    review_id,
+                    TaskResult(review_id, "completed",
+                               "Compared every resolved hunk with both original sides.",
+                               verdict="approve", pr_number=PR),
+                    allow_review_replay=True, validate_review=False,
+                )
+            assert client.post("/admin/replay-suppressed").json()["replayed"] == []
+
+        comments_before_replay = len(comments)
+        result_events_before = [
+            e for e in queue.get_exec_state(review_id)["events"] if e["event"] == "result"
+        ]
+        assert len(result_events_before) == 1
+
+        # Also prove the receipt is in CONSUMED state right before replay.
+        with queue._connect() as conn:
+            _, rcpt = queue._cea_receipt_for_task_on(conn, review_id)
+        assert rcpt is not None and rcpt["state"] == "CONSUMED"
+
+        monkeypatch.setattr(github, "pr_head_sha", live_head)
+        monkeypatch.setattr(github, "pr_state", live_state)
+        replay = client.post("/admin/replay-suppressed").json()
+        assert replay["replayed"] == [review_id] and replay["pending_remaining"] == 0
+        assert client.post("/admin/replay-suppressed").json()["replayed"] == []
+        assert len(comments) == comments_before_replay
+        result_events_after = [
+            e for e in queue.get_exec_state(review_id)["events"] if e["event"] == "result"
+        ]
+        assert len(result_events_after) == 1
+        _assert_one_full_test(queue, review_id, report.commit, implements)
+
+
+@pytest.mark.parametrize("transport", ["http", "mcp"])
+def test_review_publication_unknown_defers_full_test_on_both_transports(
+        crew, upstream, tmp_path, monkeypatch, transport):
+    """Finding 2A: #304 lookup miss retains retry debt on HTTP and MCP instead of applying with no test."""
+    queue, client, _ = crew
+    report = resolution(crew, upstream, tmp_path)
+    implements = implement_ids(queue)
+    post_result(client, report)
+    review_id = f"review-{report.task_id}-r3"
+    queue.record_attribution(review_id, agent="chatgpt")
+    record_dispatch_provenance(queue, review_id, agent="chatgpt")
+    with monkeypatch.context() as patch:
+        patch.setattr(github, "pr_head_sha", lambda *a, **k: "")
+        if transport == "http":
+            post_result(client, TaskResult(
+                review_id, "completed", "Compared every resolved hunk with both original sides.",
+                verdict="approve", pr_number=PR))
+        else:
+            from agent_crew.mcp_server import build_mcp_server
+            patch.chdir(tmp_path)
+            tool = build_mcp_server(queue.db_path)._tool_manager._tools["submit_result"].fn
+            tool(task_id=review_id, summary="Compared every resolved hunk with both original sides.",
+                 verdict="approve", pr_number=PR)
+        assert queue.get_task(f"test-{review_id}") is None
+        row = queue.outbox_get(review_id)
+        assert row["state"] == "pending" and not row["lease_owner"]
+        replay = client.post("/admin/replay-suppressed").json()
+        assert replay["replayed"] == [] and replay["pending_remaining"] == 1
+    replay = client.post("/admin/replay-suppressed").json()
+    assert replay["replayed"] == [review_id] and replay["pending_remaining"] == 0
+    assert queue.outbox_get(review_id)["state"] == "applied"
+    assert client.post("/admin/replay-suppressed").json()["replayed"] == []
+    _assert_one_full_test(queue, review_id, report.commit, implements)
+
+
+@pytest.mark.parametrize("stage", ["live", "replay"])
+def test_pretest_pr_state_unknown_defers_full_test(crew, upstream, tmp_path, monkeypatch, stage):
+    """Finding 2B: unavailable PR state in auto_enqueue_test defers instead of recording pr_unknown/applied."""
+    queue, client, _ = crew
+    report = resolution(crew, upstream, tmp_path)
+    implements = implement_ids(queue)
+    post_result(client, report)
+    review_id = f"review-{report.task_id}-r3"
+    if stage == "replay":
+        epoch = queue.set_stop_epoch(True)
+        approve_resolution(queue, client, review_id)
+        assert queue.resume_stop(generation=epoch + 1, who="owner:test", decision_id="D-51-9")["resumed"]
+    with monkeypatch.context() as patch:
+        patch.setattr(github, "pr_state", lambda *a, **k: "open" if "timeout" in k else None)
+        if stage == "live":
+            approve_resolution(queue, client, review_id)
+        for _ in range(2):
+            replay = client.post("/admin/replay-suppressed").json()
+            assert replay["replayed"] == [] and replay["pending_remaining"] == 1
+    row = queue.outbox_get(review_id)
+    assert row["state"] == "pending" and not row["lease_owner"]
+    assert queue.get_task(f"test-{review_id}") is None
+    assert "pr_unknown" not in queue.get_task_context(review_id).get("cascade_outcome", "")
+    replay = client.post("/admin/replay-suppressed").json()
+    assert replay["replayed"] == [review_id] and replay["pending_remaining"] == 0
+    assert queue.outbox_get(review_id)["state"] == "applied"
+    _assert_one_full_test(queue, review_id, report.commit, implements)
+
+
+def test_pretest_closed_pr_still_refuses_without_deferral(crew, upstream, tmp_path, monkeypatch):
+    """Finding 2B negative: a confirmed closed PR stays refused, not deferred."""
+    queue, client, _ = crew
+    report = resolution(crew, upstream, tmp_path)
+    post_result(client, report)
+    review_id = f"review-{report.task_id}-r3"
+    with monkeypatch.context() as patch:
+        patch.setattr(github, "pr_state", lambda *a, **k: "closed")
+        patch.setattr(github, "get_pr_closure_actor", lambda *a, **k: "owner")
+        approve_resolution(queue, client, review_id)
+    assert queue.get_task(f"test-{review_id}") is None
+    assert queue.outbox_get(review_id)["state"] != "pending"
+    assert "pr_closed" in queue.get_task_context(review_id).get("cascade_outcome", "")
+
+
+def test_existing_matching_completed_review_defers_on_missing_head_not_duplicate(
+        crew, upstream, tmp_path, monkeypatch):
+    """Finding 2C: transient head miss on matching completed review defers instead of labeling duplicate."""
+    queue, client, _ = crew
+    report = resolution(crew, upstream, tmp_path)
+    rid = report.task_id
+    implements = implement_ids(queue)
+    post_result(client, report)
+    review_id = f"review-{rid}-r3"
+    approve_resolution(queue, client, review_id)
+    live_head = github.pr_head_sha
+
+    def miss_in_independent_check(*args, **kwargs):
+        caller = sys._getframe(1).f_code.co_name
+        return "" if caller == "independent_review_for_head" else live_head(*args, **kwargs)
+
+    # Direct check while rid outbox is applied: _existing_successor defers on PR_HEAD_UNAVAILABLE.
+    with monkeypatch.context() as patch:
+        patch.setattr(github, "pr_head_sha", lambda *a, **k: "")
+        outcome = auto_enqueue_review(queue, rid, pr_number=PR, result=report)
+        assert isinstance(outcome, pipeline.SuccessorDeferred)
+        assert "conflict_resolution_duplicate" not in queue.get_task_context(rid).get("cascade_outcome", "")
+    # Full replay path: check_rebase_artifact passes, then _existing_successor hits PR_HEAD_UNAVAILABLE.
+    assert queue.outbox_reopen(rid)
+    with monkeypatch.context() as patch:
+        patch.setattr(github, "pr_head_sha", miss_in_independent_check)
+        replay = client.post("/admin/replay-suppressed").json()
+        assert replay["replayed"] == [] and replay["pending_remaining"] == 1
+    assert queue.outbox_get(rid)["state"] == "pending"
+    assert "conflict_resolution_duplicate" not in queue.get_task_context(rid).get("cascade_outcome", "")
+    # Once GitHub recovers, replay verifies the existing review and marks applied.
+    replay = client.post("/admin/replay-suppressed").json()
+    assert replay["replayed"] == [rid] and replay["pending_remaining"] == 0
+    assert queue.outbox_get(rid)["state"] == "applied"
+    _assert_one_full_test(queue, review_id, report.commit, implements)
+    # An unrelated duplicate review is still held, not deferred, even when head is unavailable.
+    with monkeypatch.context() as patch:
+        patch.setattr(github, "pr_head_sha", lambda *a, **k: "")
+        unrelated = task("standing-unrelated", "review", reviewed_sha=report.commit,
+                         allow_duplicate_review=True)
+        queue.enqueue(unrelated)
+        requested = queue.get_task(review_id)
+        assert pipeline._existing_successor(queue, requested, "standing-unrelated", None) is None
+    assert "conflict_resolution_duplicate" in queue.get_task_context(rid).get("cascade_outcome", "")
+
+
+@pytest.mark.parametrize("stage", ["rebase_review", "review_test"])
+def test_reclaimed_lease_during_post_verification_lookup_is_not_erased(
+        crew, upstream, tmp_path, monkeypatch, stage):
+    """Finding 3: slow replay worker hitting deferral after reclaim must not erase replacement lease."""
+    queue, client, _ = crew
+    report = resolution(crew, upstream, tmp_path)
+    rid = report.task_id
+    if stage == "rebase_review":
+        epoch = queue.set_stop_epoch(True)
+        assert post_result(client, report)["suppressed_by_pause"]
+        assert queue.resume_stop(generation=epoch + 1, who="owner:test", decision_id="D-51-9")["resumed"]
+        target = rid
+        reclaimed = [False]
+
+        def slow_pr_state(*args, **kwargs):
+            if "timeout" in kwargs:
+                return "open"
+            # Reclaim occurs during the lookup AFTER outbox_record_rebase_verification.
+            assert "result_artifact" in queue.get_task_context(rid)
+            if not reclaimed[0]:
+                reclaimed[0] = True
+                assert queue.outbox_reopen(rid)
+                assert queue.outbox_claim(rid, "next-owner")
+            return None
+
+        with monkeypatch.context() as patch:
+            patch.setattr(github, "pr_state", slow_pr_state)
+            assert client.post("/admin/replay-suppressed").json()["replayed"] == []
+    else:
+        post_result(client, report)
+        review_id = f"review-{rid}-r3"
+        target = review_id
+        epoch = queue.set_stop_epoch(True)
+        approve_resolution(queue, client, review_id)
+        assert queue.resume_stop(generation=epoch + 1, who="owner:test", decision_id="D-51-9")["resumed"]
+        live_head = github.pr_head_sha
+        reclaimed = [False]
+
+        def slow_pretest_head(*args, **kwargs):
+            caller = sys._getframe(1).f_code.co_name
+            if caller != "independent_review_for_head":
+                return live_head(*args, **kwargs)
+            if not reclaimed[0]:
+                reclaimed[0] = True
+                assert queue.outbox_reopen(review_id)
+                assert queue.outbox_claim(review_id, "next-owner")
+            return ""
+
+        with monkeypatch.context() as patch:
+            patch.setattr(github, "pr_head_sha", slow_pretest_head)
+            assert client.post("/admin/replay-suppressed").json()["replayed"] == []
+
+    row = queue.outbox_get(target)
+    assert row["state"] == "replaying" and row["lease_owner"] == "next-owner"
+    # Live reopen must also refuse to disturb an active replay lease.
+    assert not queue.outbox_reopen_applied(target)
+    row = queue.outbox_get(target)
+    assert row["state"] == "replaying" and row["lease_owner"] == "next-owner"

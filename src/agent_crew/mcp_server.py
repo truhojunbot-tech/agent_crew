@@ -45,6 +45,7 @@ from agent_crew.pipeline import (
     auto_fallback_failed_task,    hold_mismatched_pr_result,
     artifact_gate_applies, declared_artifact_kind, dispatch_base_absent_hold, no_artifact_result,
     verify_implement_artifact, verify_task_artifact, check_task_artifact, verified_artifact,
+    SuccessorDeferred, defer_live_outbox, is_admitted_resolution_review,
     review_publication_decision,
     rebase_restore_before_commit, RebaseRestoreError,
     requeue_review_at_head, _successor_project,
@@ -530,8 +531,12 @@ def build_mcp_server(
             # transport routes from the implement TASK's branch — `main` for
             # every watch-ingested issue — and the review is pointed at a commit
             # that never contained the work.
-            auto_enqueue_review(queue, task_id, pr_number=result.pr_number,
-                                result=result)
+            review_outcome = auto_enqueue_review(queue, task_id, pr_number=result.pr_number,
+                                                 result=result)
+            if isinstance(review_outcome, SuccessorDeferred):
+                return defer_live_outbox(queue, task_id,
+                                         review_outcome.stage or "auto_enqueue_review",
+                                         review_outcome.reason)
         elif task_type == "review" and _resolve_verdict(result) == "approve":
             # #887: the #304 head gate HTTP applies before acting on an
             # approval. A verdict about a head that has moved neither spends a
@@ -552,6 +557,9 @@ def build_mcp_server(
                 except Exception:
                     logger.exception("MCP submit_result: could not record the suppressed "
                                      "approval for %s", task_id)
+                if (_pub.status == "unknown"
+                        and is_admitted_resolution_review(queue, queue.get_task(task_id, compact=True))):
+                    return defer_live_outbox(queue, task_id, "review_publication", _pub.reason)
                 if _pub.requeue_head:
                     # #887: HTTP requeues a review anchored on the new head;
                     # without it this transport stranded the lineage.
@@ -559,7 +567,11 @@ def build_mcp_server(
                         queue, task_id, _review_pr, _pub.requeue_head, _ctx,
                         project=_successor_project(queue, queue.get_task(task_id)))
             else:
-                auto_enqueue_test(queue, task_id)
+                test_outcome = auto_enqueue_test(queue, task_id)
+                if isinstance(test_outcome, SuccessorDeferred):
+                    return defer_live_outbox(queue, task_id,
+                                             test_outcome.stage or "auto_enqueue_test",
+                                             test_outcome.reason)
         elif task_type == "review" and _resolve_verdict(result) == "request_changes":
             # #244: the rejection path must cascade on this transport too,
             # otherwise an MCP-only crew stalls on every request_changes.

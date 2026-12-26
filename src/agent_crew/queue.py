@@ -8718,6 +8718,20 @@ class TaskQueue:
         finally:
             conn.close()
 
+    def outbox_reopen_applied(self, parent_task_id: str) -> bool:
+        """Reopen a live applied outbox row without disturbing any active replay lease."""
+        conn = self._connect()
+        try:
+            cur = conn.execute(
+                "UPDATE cascade_outbox SET state='pending', lease_owner=NULL, attempt_id=NULL, "
+                "lease_expires_at=NULL, updated_at=? "
+                "WHERE parent_task_id=? AND state='applied'",
+                (time.time(), parent_task_id))
+            conn.commit()
+            return cur.rowcount > 0
+        finally:
+            conn.close()
+
     def defer_test_merge(self, task_id: str, merge: dict, *, owner: str = "") -> bool:
         """Atomically retain an owed merge and reopen its result for replay."""
         conn = self._connect()

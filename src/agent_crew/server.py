@@ -76,7 +76,7 @@ from agent_crew.pipeline import (
     declared_artifact_kind,
     no_artifact_result, dispatch_base_absent_hold,
     verify_task_artifact, check_task_artifact, check_rebase_artifact, verified_artifact,
-    SuccessorDeferred,
+    SuccessorDeferred, defer_live_outbox, is_admitted_resolution_review,
     rebase_restore_before_commit, RebaseRestoreError,
     resume_tier3_gate as _resume_tier3_gate,
     review_publication_decision,
@@ -8200,6 +8200,8 @@ def create_app(
         impl_task_id: str,
         pr_number: Optional[int] = None,
         result=None,
+        *,
+        reopen_on_pause: bool = True,
     ):
         """HTTP-side wrapper: run the transport-agnostic cascade then push.
 
@@ -8222,6 +8224,7 @@ def create_app(
             repo_cwd=_any_worktree_path(),
             coordinator_notify_fn=coordinator_notify_fn,
             reviewer_provider=_DISPATCH_ROLE_TO_AGENT.get("reviewer", ""),
+            reopen_on_pause=reopen_on_pause,
         )
         if isinstance(review_id, str) and review_id:
             try:
@@ -8235,9 +8238,15 @@ def create_app(
             _try_push_next("implementer")
         return review_id
 
-    def _auto_enqueue_test(review_task_id: str, repo: str = "") -> None:
+    def _auto_enqueue_test(
+        review_task_id: str,
+        repo: str = "",
+        *,
+        reopen_on_pause: bool = True,
+    ):
         """HTTP-side wrapper: run the transport-agnostic cascade then push.
-        See ``_auto_enqueue_review`` for the rationale (#123)."""
+        See ``_auto_enqueue_review`` for the rationale (#123). Returns the
+        pipeline outcome unchanged so callers can distinguish deferrals."""
         test_id = _pipeline_auto_enqueue_test(
             q(),
             review_task_id,
@@ -8247,9 +8256,11 @@ def create_app(
             repo_cwd=_any_worktree_path(),
             tester_agent=_DISPATCH_ROLE_TO_AGENT.get("tester"),
             coordinator_notify_fn=coordinator_notify_fn,
+            reopen_on_pause=reopen_on_pause,
         )
-        if test_id:
+        if isinstance(test_id, str) and test_id:
             _try_push_next("tester")
+        return test_id
 
     def _any_worktree_path() -> str:
         """A worktree that is a checkout of THIS project's repository.
@@ -10765,8 +10776,13 @@ def create_app(
             _task_ctx = ctx if isinstance(ctx, dict) else {}
             if task_type == "implement" and result.status == "completed":
                 logger.info(f"POST /tasks/{task_id}/result: impl task completed, auto-enqueueing review")
-                _auto_enqueue_review(task_id, pr_number=result.pr_number,
-                                     result=result)
+                _review_outcome = _auto_enqueue_review(task_id, pr_number=result.pr_number,
+                                                       result=result)
+                if isinstance(_review_outcome, SuccessorDeferred) and not _REPLAYING.get():
+                    if defer_live_outbox(q(), task_id,
+                                         _review_outcome.stage or "auto_enqueue_review",
+                                         _review_outcome.reason):
+                        _lineage_continues_without_task = True
             # Auto-transition: review approved → auto-enqueue test task. Use
             # the defensive verdict resolver so a clean `verdict=null`+`[]`
             # review counts as approved (#100). Skip when the review task was
@@ -10828,11 +10844,21 @@ def create_app(
             _verdict_is_about_this_head = _pub is None or _pub.publish
             if (task_type == "review" and _resolve_verdict(result) == "approve"
                     and not _verdict_is_about_this_head):
-                logger.warning(
-                    f"POST /tasks/{task_id}/result: approval NOT acted on — "
-                    f"{_pub.reason} (#304). No tester enqueued and no merge: this "
-                    f"verdict is about a different commit."
-                )
+                if (_pub is not None and _pub.status == "unknown"
+                        and not _REPLAYING.get()
+                        and is_admitted_resolution_review(q(), _task)):
+                    if defer_live_outbox(q(), task_id, "review_publication", _pub.reason):
+                        _lineage_continues_without_task = True
+                    logger.warning(
+                        f"POST /tasks/{task_id}/result: approval deferred for replay — "
+                        f"{_pub.reason} (#1328). Outbox reopened; no tester enqueued yet."
+                    )
+                else:
+                    logger.warning(
+                        f"POST /tasks/{task_id}/result: approval NOT acted on — "
+                        f"{_pub.reason} (#304). No tester enqueued and no merge: this "
+                        f"verdict is about a different commit."
+                    )
             elif task_type == "review" and _resolve_verdict(result) == "approve":
                 review_ctx = ctx if isinstance(ctx, dict) else {}
                 pr_number = result.pr_number or review_ctx.get("pr_number")
@@ -10841,7 +10867,12 @@ def create_app(
                                    task_id)
                 else:
                     logger.info(f"POST /tasks/{task_id}/result: review task approved, auto-enqueueing test")
-                    _auto_enqueue_test(task_id, repo=_review_repo)
+                    _test_outcome = _auto_enqueue_test(task_id, repo=_review_repo)
+                    if isinstance(_test_outcome, SuccessorDeferred) and not _REPLAYING.get():
+                        if defer_live_outbox(q(), task_id,
+                                             _test_outcome.stage or "auto_enqueue_test",
+                                             _test_outcome.reason):
+                            _lineage_continues_without_task = True
             # #244: review requested changes → auto-enqueue the fix. The
             # rejection path used to just end here, so every extra review round
             # needed an operator to hand-enqueue the fix with the findings
@@ -11029,11 +11060,15 @@ def create_app(
                         mq.outbox_finish_claim(parent, owner, state="pending")
                         continue
                     review_id = _auto_enqueue_review(parent, pr_number=stored_result.pr_number,
-                                                     result=stored_result)
+                                                     result=stored_result, reopen_on_pause=False)
                     if isinstance(review_id, SuccessorDeferred):
-                        # #1328: a transient lookup after verification. The
-                        # pipeline reopened the row; the age bound still applies.
-                        mq.outbox_finish_claim(parent, owner, state="pending")
+                        # #1328: a transient lookup after verification. Release
+                        # only our own lease so a replacement worker's lease is
+                        # never erased; the age bound still applies.
+                        if mq.outbox_finish_claim(parent, owner, state="pending"):
+                            mq.record_exec_event(parent, "conflict_resolution_deferred",
+                                                 stage=review_id.stage or "auto_enqueue_review",
+                                                 detail=review_id.reason)
                         logger.warning("rebase replay pending parent=%s reason=%s",
                                        parent, review_id.reason)
                         continue
@@ -11043,9 +11078,88 @@ def create_app(
                             and successor.context.get("prev_task_id") == parent
                             and successor.context.get("reviewed_sha") == stored_result.commit):
                         # Refused or held: recorded on the parent, never applied.
-                        mq.record_exec_event(parent, "rebase_replay_refused",
-                                             detail=f"no durable matching review ({review_id})")
-                        mq.outbox_finish_claim(parent, owner, state="expired")
+                        if mq.outbox_finish_claim(parent, owner, state="expired"):
+                            mq.record_exec_event(parent, "rebase_replay_refused",
+                                                 detail=f"no durable matching review ({review_id})")
+                        continue
+                    if mq.outbox_mark_applied(parent, owner):
+                        done.append(parent)
+                    continue
+                if (task.task_type == "review" and stored_result.status == "completed"
+                        and _resolve_verdict(stored_result) == "approve"
+                        and is_admitted_resolution_review(mq, task)):
+                    # #1328: the approval is already persisted and its CEA
+                    # receipt is CONSUMED. Replay only the owed full-test
+                    # transition from the persisted approval, without
+                    # resubmitting the result, reposting the verdict or
+                    # weakening receipt enforcement.
+                    persisted = mq.get_result(parent)
+                    if (task.status != "completed" or stored_result.task_id != parent
+                            or persisted is None or persisted.status != "completed"
+                            or _resolve_verdict(persisted) != "approve"
+                            or hold_mismatched_pr_result(parent, persisted, ctx)[1]):
+                        if mq.outbox_finish_claim(parent, owner, state="expired"):
+                            mq.record_exec_event(parent, "conflict_resolution_replay_refused",
+                                                 detail="persisted approval invalid or mismatched")
+                        continue
+                    _review_pr = persisted.pr_number or ctx.get("pr_number")
+                    _review_repo, _reviewer_wt = _review_repository(ctx)
+                    _pub = review_publication_decision(
+                        ctx, _review_pr, repo=_review_repo, repo_cwd=_reviewer_wt,
+                    ) if _review_pr else None
+                    if _pub is not None and not _pub.publish:
+                        if _pub.status == "unknown":
+                            if mq.outbox_finish_claim(parent, owner, state="pending"):
+                                mq.record_exec_event(parent, "conflict_resolution_deferred",
+                                                     stage="review_publication",
+                                                     detail=_pub.reason)
+                            logger.warning("review replay pending parent=%s reason=%s",
+                                           parent, _pub.reason)
+                            continue
+                        try:
+                            retry_on_sqlite_lock(mq.patch_context, parent, {
+                                "review_publication": _pub.status,
+                                "review_publication_reason": _pub.reason,
+                            })
+                        except Exception:
+                            logger.exception(
+                                "review replay: could not record suppressed publication for %s",
+                                parent)
+                        if _pub.requeue_head:
+                            _requeue_review_at_head(parent, _review_pr, _pub.requeue_head, ctx)
+                        if mq.outbox_finish_claim(parent, owner, state="expired"):
+                            mq.record_exec_event(parent, "conflict_resolution_replay_refused",
+                                                 detail=f"review publication {_pub.status}: {_pub.reason}")
+                        continue
+                    if ctx.get("no_tester"):
+                        if mq.outbox_finish_claim(parent, owner, state="expired"):
+                            mq.record_exec_event(parent, "conflict_resolution_replay_refused",
+                                                 detail="no_tester prevents mandatory full test")
+                        continue
+                    test_id = _auto_enqueue_test(parent, repo=_review_repo, reopen_on_pause=False)
+                    if isinstance(test_id, SuccessorDeferred):
+                        if mq.outbox_finish_claim(parent, owner, state="pending"):
+                            mq.record_exec_event(parent, "conflict_resolution_deferred",
+                                                 stage=test_id.stage or "auto_enqueue_test",
+                                                 detail=test_id.reason)
+                        logger.warning("review replay pending parent=%s reason=%s",
+                                       parent, test_id.reason)
+                        continue
+                    _expected_sha = (ctx.get("reviewed_sha") or ctx.get("expected_head_sha")
+                                     or ctx.get("head_sha") or "")
+                    if not (isinstance(test_id, str) and test_id
+                            and (successor := mq.get_task(test_id, compact=True)) is not None
+                            and successor.task_type == "test"
+                            and successor.context.get("prev_task_id") == parent
+                            and (not _expected_sha
+                                 or successor.context.get("reviewed_sha") == _expected_sha)
+                            and ("conflict_rebase_admission_id" not in ctx
+                                 or successor.context.get("conflict_rebase_admission_id")
+                                 == ctx.get("conflict_rebase_admission_id"))
+                            and successor.context.get("test_scope") != "targeted"):
+                        if mq.outbox_finish_claim(parent, owner, state="expired"):
+                            mq.record_exec_event(parent, "conflict_resolution_replay_refused",
+                                                 detail=f"no durable matching test ({test_id})")
                         continue
                     if mq.outbox_mark_applied(parent, owner):
                         done.append(parent)
