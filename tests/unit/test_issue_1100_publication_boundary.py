@@ -47,6 +47,15 @@ def fake_gh(live, calls, protection=lambda: STRICT, status=None):
                                    stdout=json.dumps(data or {}), stderr="HTTP 502")
         if url.endswith("/status") and status is not None:
             return SimpleNamespace(returncode=0, stdout=json.dumps(status), stderr="")
+        if "/git/ref/heads/" in url:
+            branch = url.split("/git/ref/heads/", 1)[1]
+            sha = (live().get("base") or {}).get("sha")
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps({"ref": f"refs/heads/{branch}",
+                                   "object": {"type": "commit", "sha": sha}}),
+                stderr="",
+            )
         pr = {key: {"ref": "main", **value} for key, value in live().items()}
         return SimpleNamespace(returncode=0, stdout=json.dumps(pr), stderr="")
     return run

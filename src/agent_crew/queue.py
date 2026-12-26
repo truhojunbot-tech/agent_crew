@@ -8548,6 +8548,9 @@ class TaskQueue:
             conn.execute("BEGIN IMMEDIATE")
             now = time.time()
             attempt = uuid.uuid4().hex
+            prev_ob = conn.execute(
+                "SELECT state FROM cascade_outbox WHERE parent_task_id=?", (parent_task_id,)
+            ).fetchone()
             cur = conn.execute(
                 "UPDATE cascade_outbox SET state='replaying', lease_owner=?, attempt_id=?, "
                 "lease_expires_at=?, updated_at=? "
@@ -8570,6 +8573,8 @@ class TaskQueue:
                     merge = ctx.get("suppressed_merge")
                     if isinstance(merge, dict):
                         merge["attempt"] = merge.get("attempt", 0) + 1
+                        if merge.get("republish") and prev_ob is not None and prev_ob["state"] == "replaying":
+                            merge["republish_recovery"] = True
                         self.patch_context_in_txn(conn, parent_task_id, {"suppressed_merge": merge})
                     else:
                         # Pre-upgrade PASS committed under STOP, without a target.
@@ -8680,6 +8685,468 @@ class TaskQueue:
         finally:
             conn.close()
 
+    _REPUBLISHABLE_REFUSAL_REASONS = frozenset({
+        "base_changed",
+        "receipt_boundary_unavailable",
+        "destination_unresolved",
+        "protection_read_failed",
+        "protection_unknown",
+        "destination_not_strict",
+        "destination_unprotected",
+        "receipt_check_not_required",
+        "receipt_missing",
+        "receipt_inputs_unavailable",
+    })
+
+    @staticmethod
+    def _resolve_lineage_implement_in_txn(conn, review_row):
+        """Walk eligible ``prev_task_id`` edges from ``review_row`` to root implement task."""
+        current = review_row
+        seen: set[str] = set()
+        while current is not None:
+            cid = current["task_id"]
+            if cid in seen:
+                return None
+            seen.add(cid)
+            try:
+                cur_ctx = json.loads(current["context"] or "{}")
+            except (TypeError, ValueError):
+                return None
+            if not isinstance(cur_ctx, dict):
+                return None
+            prev = cur_ctx.get("prev_task_id")
+            if not prev:
+                if current["task_type"] == "implement":
+                    return current
+                return None
+            if not isinstance(prev, str) or prev in seen:
+                return None
+            current = conn.execute(
+                "SELECT task_id, task_type, status, pr_number, summary, context "
+                "FROM tasks WHERE task_id=? AND quarantine_field=''",
+                (prev,),
+            ).fetchone()
+        return None
+
+    @staticmethod
+    def _legacy_refusal_is_unambiguous_in_txn(
+        conn, task_id: str, review_task_id: str, pr_number: int, head_sha: str,
+    ) -> bool:
+        """True only when a pre-fix #1285 gate maps uniquely to this test/review."""
+        for sibling in conn.execute(
+            "SELECT task_id, pr_number, context, error_info FROM tasks "
+            "WHERE task_type='test' AND quarantine_field='' AND status='completed' "
+            "AND task_id != ?",
+            (task_id,),
+        ):
+            try:
+                s_ctx = json.loads(sibling["context"] or "{}")
+                s_info = json.loads(sibling["error_info"] or "{}")
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(s_ctx, dict):
+                continue
+            s_pr = _normalize_pr_number(sibling["pr_number"] or s_ctx.get("pr_number"))
+            if s_pr != pr_number:
+                continue
+            s_script = s_info.get("script_test") if isinstance(s_info, dict) else None
+            s_heads = {
+                s_ctx.get("reviewed_sha") or "",
+                s_ctx.get("expected_head_sha") or "",
+                (s_script.get("head_sha") if isinstance(s_script, dict) else "") or "",
+            }
+            if head_sha in s_heads:
+                return False
+        for rev in conn.execute(
+            "SELECT task_id, pr_number, context FROM tasks "
+            "WHERE task_type='review' AND quarantine_field='' AND status='completed' "
+            "AND verdict='approve' AND task_id != ?",
+            (review_task_id,),
+        ):
+            try:
+                r_ctx = json.loads(rev["context"] or "{}")
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(r_ctx, dict):
+                continue
+            r_pr = _normalize_pr_number(rev["pr_number"] or r_ctx.get("pr_number"))
+            if r_pr != pr_number:
+                continue
+            if (r_ctx.get("reviewed_sha") or r_ctx.get("expected_head_sha")) == head_sha:
+                return False
+        return True
+
+    def _check_prior_refusal_in_txn(
+        self, conn, op, implement_row, task_id: str, review_task_id: str,
+        pr_number: int, head_sha: str, receipt: dict,
+    ) -> str:
+        """Require positive matching prior refusal evidence for this receipt.
+
+        Returns ``""`` when eligible, or a non-empty refusal reason.
+        """
+        last_error = op["last_error"] or ""
+        op_pr = _normalize_pr_number(op["pr_number"])
+        if op_pr and op_pr != pr_number:
+            return "no_prior_refusal"
+        head_prefix = f"head={head_sha} "
+        if not last_error.startswith(head_prefix):
+            return "no_prior_refusal"
+        op_reason = last_error[len(head_prefix):]
+        if op_reason not in self._REPUBLISHABLE_REFUSAL_REASONS:
+            return "unrelated_hold"
+        try:
+            impl_ctx = json.loads(implement_row["context"] or "{}")
+        except (TypeError, ValueError):
+            return "no_prior_refusal"
+        if not isinstance(impl_ctx, dict):
+            return "no_prior_refusal"
+        gate = impl_ctx.get("merge_test_gate")
+        if not isinstance(gate, dict) or not gate:
+            return "no_prior_refusal"
+        if gate.get("resolved"):
+            return "already_republished"
+        if gate.get("stage"):
+            return "unrelated_hold"
+        if implement_row["status"] != "needs_human" or implement_row["summary"] != gate.get("error"):
+            return "unrelated_hold"
+        if gate.get("error") != op_reason:
+            return "unrelated_hold"
+        if _normalize_pr_number(gate.get("pr_number")) != pr_number:
+            return "no_prior_refusal"
+        has_modern_binding = any(
+            k in gate for k in ("test_task_id", "review_task_id", "receipt_digest")
+        )
+        if has_modern_binding:
+            if (gate.get("test_task_id") != task_id
+                    or gate.get("review_task_id") != review_task_id
+                    or gate.get("head_sha") != head_sha
+                    or (gate.get("tested_head_sha") and gate.get("tested_head_sha") != head_sha)
+                    or gate.get("tested_base_sha") != receipt["base_sha"]
+                    or gate.get("receipt_digest") != receipt["digest"]):
+                return "refusal_mismatch"
+            return ""
+        # Pre-fix #1285 legacy gate: must carry receipt_boundary evidence
+        # (reason, tested_head_sha, tested_base_sha) and map unambiguously.
+        if (gate.get("reason") != op_reason
+                or gate.get("tested_head_sha") != head_sha
+                or (gate.get("head_sha") and gate.get("head_sha") != head_sha)
+                or gate.get("tested_base_sha") != receipt["base_sha"]):
+            return "no_prior_refusal"
+        if not self._legacy_refusal_is_unambiguous_in_txn(
+            conn, task_id, review_task_id, pr_number, head_sha
+        ):
+            return "ambiguous_legacy_refusal"
+        return ""
+
+    def republish_settlement_state(self, task_id: str) -> dict:
+        """Read durable settlement status for a republish attempt."""
+        conn = self._connect()
+        try:
+            ev = conn.execute(
+                "SELECT json_extract(fields, '$.outcome') AS outcome, "
+                "json_extract(fields, '$.owner') AS owner "
+                "FROM task_exec_events WHERE task_id=? AND event='receipt_republished' "
+                "AND json_extract(fields, '$.outcome') IN ('published', 'merged') "
+                "ORDER BY rowid DESC LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            ob = conn.execute(
+                "SELECT state, lease_owner, lease_expires_at FROM cascade_outbox "
+                "WHERE parent_task_id=?",
+                (task_id,),
+            ).fetchone()
+            return {
+                "committed": ev is not None,
+                "outcome": ev["outcome"] if ev is not None else "",
+                "owner": ev["owner"] if ev is not None else "",
+                "outbox_state": ob["state"] if ob is not None else "",
+            }
+        finally:
+            conn.close()
+
+    def arm_republish_test_merge(self, task_id: str, owner: str, *, cap: int = 3,
+                                 ttl: Optional[float] = None) -> tuple[Optional[dict], str]:
+        """Atomically claim one republish attempt for a refused PASS test receipt (#1293).
+
+        Requires positive matching prior refusal evidence (PR, head, review,
+        lineage root, and tested receipt) inside the transaction before
+        mutating ``cascade_outbox`` or ``suppressed_merge``. Also allows
+        takeover of an expired unsettled republish lease to reconcile
+        persisted publication without re-writing.
+
+        Returns ``(merge_dict, "")`` when the caller owns the lease, or
+        ``(None, reason)`` without mutating state when preconditions do not hold.
+        """
+        from agent_crew.conformance_gate import validate_recorded_pass_receipt
+
+        ttl = self.CASCADE_LEASE_TTL if ttl is None else ttl
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            now = time.time()
+            row = conn.execute(
+                "SELECT task_id, task_type, status, pr_number, summary, context, error_info, "
+                "quarantine_field FROM tasks WHERE task_id=?", (task_id,),
+            ).fetchone()
+            if row is None:
+                conn.rollback()
+                return None, "task_not_found"
+            if row["quarantine_field"]:
+                conn.rollback()
+                return None, "task_quarantined"
+            if row["task_type"] != "test":
+                conn.rollback()
+                return None, "not_test_task"
+            if row["status"] != "completed":
+                conn.rollback()
+                return None, "test_not_completed"
+            if self._runtime_state_in_txn(conn) != "ACTIVE":
+                conn.rollback()
+                return None, "paused"
+            try:
+                ctx = json.loads(row["context"] or "{}")
+                info = json.loads(row["error_info"] or "{}")
+            except (TypeError, ValueError):
+                conn.rollback()
+                return None, "receipt_corrupt"
+            if not isinstance(ctx, dict) or not isinstance(info, dict):
+                conn.rollback()
+                return None, "receipt_corrupt"
+            script = info.get("script_test")
+            if not isinstance(script, dict) or script.get("outcome") != "PASSED":
+                conn.rollback()
+                return None, "test_not_passed"
+            row_pr = _normalize_pr_number(row["pr_number"])
+            ctx_pr = _normalize_pr_number(ctx.get("pr_number"))
+            if row_pr and ctx_pr and row_pr != ctx_pr:
+                conn.rollback()
+                return None, "pr_number_mismatch"
+            pr_number = row_pr or ctx_pr
+            if not pr_number:
+                conn.rollback()
+                return None, "missing_pr_number"
+            review_task_id = str(ctx.get("prev_task_id") or "").strip()
+            if not review_task_id:
+                conn.rollback()
+                return None, "missing_review_task_id"
+            head_sha = script.get("head_sha")
+            if not isinstance(head_sha, str) or not head_sha.strip():
+                conn.rollback()
+                return None, "missing_head_sha"
+            head_sha = head_sha.strip()
+            ctx_head = ctx.get("reviewed_sha") or ctx.get("expected_head_sha") or ""
+            if ctx_head != head_sha:
+                conn.rollback()
+                return None, "head_changed"
+            receipt, receipt_err = validate_recorded_pass_receipt(script, head_sha)
+            if receipt is None:
+                conn.rollback()
+                return None, receipt_err
+            already = conn.execute(
+                "SELECT 1 FROM task_exec_events WHERE task_id=? AND event='receipt_republished' "
+                "AND json_extract(fields, '$.outcome') IN ('published', 'merged') LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            if already is not None:
+                conn.rollback()
+                return None, "already_republished"
+            superseded = conn.execute(
+                "SELECT 1 FROM tasks WHERE task_type='review' AND quarantine_field='' "
+                "AND CASE WHEN json_valid(context) "
+                "THEN json_extract(context, '$.superseded_review') END IN (?, ?) LIMIT 1",
+                (task_id, review_task_id),
+            ).fetchone()
+            if superseded is not None:
+                conn.rollback()
+                return None, "parent_cancelled_or_superseded"
+            review_row = conn.execute(
+                "SELECT task_id, task_type, status, verdict, pr_number, summary, context "
+                "FROM tasks WHERE task_id=? AND quarantine_field=''",
+                (review_task_id,),
+            ).fetchone()
+            if (review_row is None or review_row["task_type"] != "review"
+                    or review_row["status"] != "completed"
+                    or review_row["verdict"] != "approve"):
+                conn.rollback()
+                return None, "review_not_approved"
+            try:
+                rev_ctx = json.loads(review_row["context"] or "{}")
+            except (TypeError, ValueError):
+                conn.rollback()
+                return None, "review_not_approved"
+            if (not isinstance(rev_ctx, dict)
+                    or _normalize_pr_number(review_row["pr_number"] or rev_ctx.get("pr_number")) != pr_number
+                    or (rev_ctx.get("reviewed_sha") or rev_ctx.get("expected_head_sha")) != head_sha):
+                conn.rollback()
+                return None, "review_mismatch"
+            latest_rev = conn.execute(
+                "SELECT task_id FROM tasks WHERE task_type='review' AND status='completed' "
+                "AND quarantine_field='' "
+                "AND (pr_number=? OR CAST(CASE WHEN json_valid(context) "
+                "THEN json_extract(context, '$.pr_number') END AS TEXT)=?) "
+                "ORDER BY COALESCE(NULLIF(status_changed_at, 0), last_activity_at, created_at) "
+                "DESC, rowid DESC LIMIT 1",
+                (pr_number, str(pr_number)),
+            ).fetchone()
+            if latest_rev is None or latest_rev["task_id"] != review_task_id:
+                conn.rollback()
+                return None, "parent_cancelled_or_superseded"
+            implement_row = self._resolve_lineage_implement_in_txn(conn, review_row)
+            if implement_row is None:
+                conn.rollback()
+                return None, "lineage_unresolved"
+            ob = conn.execute(
+                "SELECT state, lease_owner, lease_expires_at FROM cascade_outbox "
+                "WHERE parent_task_id=?",
+                (task_id,),
+            ).fetchone()
+            existing_merge = ctx.get("suppressed_merge")
+            is_unsettled_republish = (
+                ob is not None
+                and ob["state"] in ("replaying", "pending")
+                and isinstance(existing_merge, dict)
+                and bool(existing_merge.get("republish"))
+                and existing_merge.get("pr_number") == pr_number
+                and existing_merge.get("head_sha") == head_sha
+                and existing_merge.get("review_task_id") == review_task_id
+                and existing_merge.get("receipt_digest") == receipt["digest"]
+            )
+            if ob is not None:
+                if (ob["state"] == "replaying"
+                        and ob["lease_expires_at"] is not None
+                        and ob["lease_expires_at"] >= now):
+                    conn.rollback()
+                    return None, "publish_in_progress"
+                if ob["state"] == "pending" and not is_unsettled_republish:
+                    conn.rollback()
+                    return None, "publish_pending"
+            republish_recovery = is_unsettled_republish
+            op = conn.execute("SELECT * FROM external_op WHERE op_key=?",
+                              (f"merge:pr:{pr_number}",)).fetchone()
+            if op is None:
+                conn.rollback()
+                return None, "no_prior_refusal"
+            last_error = op["last_error"] or ""
+            if republish_recovery:
+                existing_attempt = int(existing_merge.get("attempt") or 1)
+                if op["state"] == "done":
+                    next_attempt = min(max(1, existing_attempt), cap)
+                elif op["state"] == "skipped":
+                    if last_error.startswith(f"head={head_sha} CI pending timed out"):
+                        conn.rollback()
+                        return None, "ci_timeout"
+                    if not last_error or last_error.startswith(f"head={head_sha} "):
+                        next_attempt = min(max(1, existing_attempt), cap)
+                    else:
+                        conn.rollback()
+                        return None, "no_prior_refusal"
+                elif op["state"] == "reserved":
+                    if (last_error.startswith(f"head={head_sha} published")
+                            or last_error.startswith(f"head={head_sha} CI pending")):
+                        next_attempt = min(max(1, existing_attempt), cap)
+                    else:
+                        next_attempt = existing_attempt + 1
+                elif op["state"] == "failed":
+                    stop = merge_receipt_stop(op, head_sha, cap)
+                    if stop:
+                        conn.rollback()
+                        return None, stop
+                    ref_err = self._check_prior_refusal_in_txn(
+                        conn, op, implement_row, task_id, review_task_id,
+                        pr_number, head_sha, receipt)
+                    if ref_err:
+                        conn.rollback()
+                        return None, ref_err
+                    next_attempt = max(int(op["attempt"] or 0), existing_attempt) + 1
+                    if next_attempt > cap:
+                        conn.rollback()
+                        return None, "merge_attempt_cap"
+                else:
+                    conn.rollback()
+                    return None, "no_prior_refusal"
+            else:
+                if op["state"] == "done":
+                    conn.rollback()
+                    return None, "already_merged"
+                if op["state"] == "skipped":
+                    if last_error.startswith(f"head={head_sha} CI pending timed out"):
+                        conn.rollback()
+                        return None, "ci_timeout"
+                    if not last_error or last_error.startswith(f"head={head_sha} "):
+                        conn.rollback()
+                        return None, "already_published"
+                    conn.rollback()
+                    return None, "no_prior_refusal"
+                if op["state"] == "reserved":
+                    conn.rollback()
+                    return None, ("already_published"
+                                  if last_error.startswith(f"head={head_sha} CI pending")
+                                  else "publish_in_progress")
+                if op["state"] != "failed":
+                    conn.rollback()
+                    return None, "no_prior_refusal"
+                stop = merge_receipt_stop(op, head_sha, cap)
+                if stop:
+                    conn.rollback()
+                    return None, stop
+                ref_err = self._check_prior_refusal_in_txn(
+                    conn, op, implement_row, task_id, review_task_id,
+                    pr_number, head_sha, receipt)
+                if ref_err:
+                    conn.rollback()
+                    return None, ref_err
+                next_attempt = int(op["attempt"] or 0) + 1
+                if next_attempt > cap:
+                    conn.rollback()
+                    return None, "merge_attempt_cap"
+            attempt_id = uuid.uuid4().hex
+            if ob is not None:
+                conn.execute(
+                    "UPDATE cascade_outbox SET state='replaying', lease_owner=?, attempt_id=?, "
+                    "lease_expires_at=?, updated_at=? WHERE parent_task_id=?",
+                    (owner, attempt_id, now + ttl, now, task_id),
+                )
+            else:
+                stop_row = self._read_stop_row(conn)
+                result_json = json.dumps({
+                    "task_id": task_id,
+                    "status": "completed",
+                    "summary": row["summary"] or "",
+                    "pr_number": pr_number,
+                    "error_info": info,
+                })
+                conn.execute(
+                    "INSERT INTO cascade_outbox "
+                    "(parent_task_id, task_type, result_json, stop_epoch, state, "
+                    "attempt_id, lease_owner, lease_expires_at, created_at, updated_at) "
+                    "VALUES (?, 'test', ?, ?, 'replaying', ?, ?, ?, ?, ?)",
+                    (task_id, result_json, int(stop_row["epoch"]),
+                     attempt_id, owner, now + ttl, now, now),
+                )
+            merge = {
+                "pr_number": pr_number,
+                "repo": ctx.get("repo") or "",
+                "review_task_id": review_task_id,
+                "test_task_id": task_id,
+                "head_sha": head_sha,
+                "tested_base_sha": receipt["base_sha"],
+                "receipt_digest": receipt["digest"],
+                "pinned_receipt": receipt,
+                "republish_implement_id": implement_row["task_id"],
+                "attempt": next_attempt,
+                "republish": True,
+                "republish_recovery": republish_recovery,
+            }
+            self.patch_context_in_txn(conn, task_id, {"suppressed_merge": merge})
+            conn.commit()
+            return merge, ""
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
+
     def finish_test_merge(self, task_id: str, owner: str, *, outcome: str, cap: int,
                           failure: Optional[dict] = None, retry: bool = False,
                           implement_id: str = "", receipt: Optional[dict] = None,
@@ -8708,14 +9175,45 @@ class TaskQueue:
                 ("pending" if retry else "applied", time.time(), task_id, owner)).rowcount
             if not changed:
                 raise RuntimeError("test merge lease lost")
-            target = merge.get("gate_task_id") or implement_id or task_id
+            republish_succeeded = (bool(merge.get("republish")) and not failure
+                                   and outcome in ("published", "merged"))
+            if republish_succeeded:
+                already_repub = conn.execute(
+                    "SELECT 1 FROM task_exec_events WHERE task_id=? AND event='receipt_republished' "
+                    "AND json_extract(fields, '$.outcome') IN ('published', 'merged') LIMIT 1",
+                    (task_id,),
+                ).fetchone()
+                if already_repub is None:
+                    self._append_exec_event_on(
+                        conn, task_id, "receipt_republished", time.time(),
+                        pr_number=pr, head_sha=head, outcome=outcome,
+                        receipt_digest=merge.get("receipt_digest"),
+                        tested_base_sha=merge.get("tested_base_sha"),
+                        owner=owner)
+            target = (merge.get("gate_task_id") or implement_id
+                      or merge.get("republish_implement_id") or task_id)
             notice = None
-            if failure or merge.get("gate_task_id"):
+            if failure or merge.get("gate_task_id") or (republish_succeeded and target != task_id):
                 previous = conn.execute("SELECT status, summary, context FROM tasks WHERE task_id=?",
                                         (target,)).fetchone()
                 gate = json.loads(previous["context"]).get("merge_test_gate") or {}
                 ours = (gate.get("test_task_id") == task_id and gate.get("pr_number") == pr
                         and gate.get("head_sha") == head and gate.get("replay_owed"))
+                gate_head = (gate.get("head_sha") or gate.get("tested_head_sha") or ""
+                             if isinstance(gate, dict) else "")
+                republish_gate = (
+                    republish_succeeded
+                    and target != task_id
+                    and isinstance(gate, dict)
+                    and not gate.get("resolved")
+                    and gate.get("pr_number") == pr
+                    and gate_head == head
+                    and (not gate.get("test_task_id") or gate.get("test_task_id") == task_id)
+                    and (not gate.get("review_task_id")
+                         or gate.get("review_task_id") == merge.get("review_task_id"))
+                    and (not gate.get("receipt_digest")
+                         or gate.get("receipt_digest") == merge.get("receipt_digest"))
+                )
                 status, summary = previous["status"], previous["summary"]
                 event = None
                 gate_update = None
@@ -8747,10 +9245,13 @@ class TaskQueue:
                     self._append_exec_event_on(conn, target, "merge_bookkeeping_failed", time.time(),
                                                test_task_id=task_id, pr_number=pr, head_sha=head,
                                                replay_owed=retry, **failure)
-                elif ours:
+                elif ours or republish_gate:
                     gate_update = {**gate, "replay_owed": False, "resolved": outcome}
-                    if gate.get("parked") and status == "needs_human" and summary == gate["error"]:
-                        event, summary = "premerge_gate_restore", gate["previous_summary"]
+                    if republish_gate:
+                        gate_update["republished_by"] = task_id
+                    if (gate.get("parked") or republish_gate) and status == "needs_human" and summary == gate.get("error"):
+                        restored_summary = gate.get("previous_summary") or f"republished PR #{pr} ({outcome})"
+                        event, summary = "premerge_gate_restore", restored_summary
                 if gate_update is not None:
                     self.patch_context_in_txn(conn, target, {"merge_test_gate": gate_update})
                 if event and not _task_state.transition(conn, target, event, (status,),
