@@ -22,7 +22,7 @@ The PR fixes writers one by one because the contract never names the full writer
   - ON: `enforced is True`, `tier` valid int, `human_gate_required is (tier == 3)`, `metadata` is a mapping with `risk_tier == tier`, `tier_source` present and equal to `metadata.risk_tier_source`, and in the producer's allowed set.
   - LEGACY: the record is absent, or every one of these keys is absent/null.
   Anything else (partial ON, orphan source, source mismatch, `enforced: null` with any tier/source fact) is malformed and refuses on both live and cancelled rows.
-- **I5 One refusal reader.** `_technical_refusal` (lineage_human_gate.py:4300) reads only through I3/I4 and refuses on any positive or invalid fact; the cancelled-row exception covers only LEGACY/missing.
+- **I5 One refusal reader.** `_technical_refusal` (lineage_human_gate.py:4327) reads only through I3/I4 and refuses on any positive or invalid fact; the cancelled-row exception covers only LEGACY/missing.
 - **I6 Adoption is a handoff.** Duplicate adoption may bind a lineage onto a survivor only if I1 merge of (survivor, refused candidate) succeeds; otherwise fail closed (no adoption, typed refusal) and leave signed receipts untouched.
 
 ## Writer table (head a67aed42)
@@ -40,7 +40,7 @@ The PR fixes writers one by one because the contract never names the full writer
 | W10 | discussion panel | discussion.py:41 (setdefault all False) | default only when absent | ok as is (no source to lose) |
 | C1 | cascade producer | queue.py:3858 -> cascade_contract.decide | sole producer | I4 shapes only |
 | C2 | cascade validator | cascade_contract.py:102-147 | partial relation | I4 full relation |
-| R1 | refusal reader | lineage_human_gate.py:4300-4356 | reads W*/C* | I5 |
+| R1 | refusal reader | lineage_human_gate.py:4327-4356 | reads W*/C* | I5 |
 
 `patch_context` (queue.py:5913, 6780) is the storage path for W2/W6; the merge rule is applied by the caller, not by patch_context.
 
