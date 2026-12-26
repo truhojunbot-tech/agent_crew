@@ -3370,6 +3370,72 @@ def _task_context_open_pr(branch: str, repo: str) -> Optional[int]:
     return int(rows[0]["number"]) if rows else None
 
 
+async def _memory_ingest_loop(
+    storage,
+    *,
+    idle_interval: float,
+    backfill_max_duty: float,
+    backfill_max_sleep: float,
+    clock: Optional[Callable[[], float]] = None,
+    sleep: Optional[Callable[[float], object]] = None,
+    maintain_kwargs: Optional[dict] = None,
+    max_ticks: Optional[int] = None,
+    on_tick: Optional[Callable[[int, dict], None]] = None,
+) -> None:
+    """Poll live-change checks at idle_interval while duty-pacing bulk catch-up (#1431)."""
+    now_fn = clock or (
+        storage._budget_clock().clock if hasattr(storage, "_budget_clock") else time.monotonic
+    )
+    sleep_fn = sleep or asyncio.sleep
+    extra_kwargs = dict(maintain_kwargs or {})
+    next_bulk_at = 0.0
+    error_backoff = 0.0
+    ticks = 0
+    while max_ticks is None or ticks < max_ticks:
+        ticks += 1
+        allow_bulk = now_fn() >= next_bulk_at
+        result: dict = {}
+        try:
+            started = now_fn()
+            result = await asyncio.to_thread(
+                storage.maintain_vectors,
+                allow_bulk=allow_bulk,
+                **extra_kwargs,
+            )
+            finished = now_fn()
+            elapsed = max(0.0, finished - started)
+            action = result.get("action")
+            status = result.get("status", "")
+            if action == "backoff" or status in ("LOCKED", "STAGING_FULL"):
+                error_backoff = (
+                    idle_interval
+                    if error_backoff <= 0.0
+                    else min(backfill_max_sleep, error_backoff * 2.0)
+                )
+                next_bulk_at = max(next_bulk_at, finished + error_backoff)
+            elif result.get("bulk_worked"):
+                error_backoff = 0.0
+                paced = elapsed * (1.0 - backfill_max_duty) / backfill_max_duty
+                cooldown = min(backfill_max_sleep, max(idle_interval, paced))
+                next_bulk_at = finished + cooldown
+            elif not result.get("in_progress"):
+                error_backoff = 0.0
+                next_bulk_at = 0.0
+        except (OSError, ValueError, sqlite3.Error):
+            logger.exception("hybrid memory maintenance failed")
+            error_backoff = (
+                idle_interval
+                if error_backoff <= 0.0
+                else min(backfill_max_sleep, error_backoff * 2.0)
+            )
+            next_bulk_at = now_fn() + error_backoff
+        if on_tick is not None:
+            on_tick(ticks, result)
+        if max_ticks is not None and ticks >= max_ticks:
+            break
+        await sleep_fn(idle_interval)
+
+
 def create_app(
     db_path: str,
     pane_map: Optional[dict] = None,
@@ -3908,18 +3974,12 @@ def create_app(
                     idle_interval,
                     _env_float("AGENT_CREW_MEMORY_BACKFILL_MAX_SLEEP", 15.0),
                 )
-                while True:
-                    sleep_s = idle_interval
-                    try:
-                        started = time.monotonic()
-                        result = await asyncio.to_thread(_ranked_memory.maintain_vectors)
-                        elapsed = max(0.0, time.monotonic() - started)
-                        if result.get("in_progress"):
-                            paced = elapsed * (1.0 - backfill_max_duty) / backfill_max_duty
-                            sleep_s = min(backfill_max_sleep, max(idle_interval, paced))
-                    except (OSError, ValueError, sqlite3.Error):
-                        logger.exception("hybrid memory maintenance failed")
-                    await asyncio.sleep(sleep_s)
+                await _memory_ingest_loop(
+                    _ranked_memory,
+                    idle_interval=idle_interval,
+                    backfill_max_duty=backfill_max_duty,
+                    backfill_max_sleep=backfill_max_sleep,
+                )
             background_tasks.append(asyncio.create_task(memory_ingest()))
             # A daily full-file backup must not delay binding the listener.
             background_tasks.append(asyncio.create_task(memory_backup()))

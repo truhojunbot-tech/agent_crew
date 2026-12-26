@@ -6,6 +6,7 @@ one held lease and one model binding; every new owner starts with none.
 from __future__ import annotations
 
 from array import array
+from bisect import bisect_right
 from contextlib import contextmanager
 from dataclasses import dataclass, replace, asdict
 from enum import Enum
@@ -372,10 +373,35 @@ class VectorAuthority:
         self._change_epoch = 0
         self._idle_ingest_marker = None
         self._maintenance_idle_marker = None
+        self._last_maintenance_token = None
         self._backfill_in_progress = False
         self._backfill_cursor = None
+        self._bulk_committed_cursor = None
+        self._bulk_high_water = None
+        self._live_high_water = None
+        self._bulk_scan_done = False
+        self._catchup_model_key = None
+        self._pending_staged_rowids = set()
+        self._staging_drain_pending = False
+        self._retry_rows = {}
+        self._error_backoff_steps = 0
+        self._error_backoff_until = 0.0
+        self._last_error_status = ''
+        self._reconcile_cursor = None
+        self._procedural_expiries = {}
         self._last_backfill_rowid = None
+        self._last_backfill_scanned_rowid = None
         self._last_backfill_eof = True
+        self._last_backfill_scan_completed = False
+        self._last_backfill_selected_rowids = []
+        self._last_backfill_staged_rowids = []
+        self._last_backfill_unusable_rowids = []
+        self._last_backfill_unusable_shas = {}
+        self._last_backfill_failed_rowids = []
+        self._last_ingest_admitted_rowids = set()
+        self._last_ingest_refused_rowids = set()
+        self._last_ingest_staged_count = 0
+        self._last_ingest_has_more_staged = False
         self._last_ingest = {}
         self._last_stage = {}
         self._local = threading.local()
@@ -512,6 +538,28 @@ class VectorAuthority:
         with self._authority_lock:
             return (id(self.embedder), model, self._publication, self._admission)
 
+    def _monotonic(self):
+        return self._budget_clock().clock() if hasattr(self, '_budget_clock') else time.monotonic()
+
+    def _has_expired_procedural(self):
+        if not self._procedural_expiries:
+            return False
+        now_wall = time.time()
+        return any(exp <= now_wall for exp in self._procedural_expiries.values())
+
+    @staticmethod
+    def _extract_procedural_expiry(layer, raw_value):
+        if layer != 'procedural':
+            return None
+        try:
+            parsed = json.loads(raw_value)
+            exp = parsed.get('lifecycle', {}).get('procedure', {}).get('expires_at')
+            if isinstance(exp, (int, float)) and not isinstance(exp, bool):
+                return float(exp)
+        except (ValueError, TypeError, AttributeError):
+            pass
+        return None
+
     def _vector_db(self, deadline=None):
         import sqlite3
         now = self._budget_clock().clock if hasattr(self, '_budget_clock') else time.monotonic
@@ -520,33 +568,50 @@ class VectorAuthority:
         db.row_factory = sqlite3.Row
         return db
 
-    def _universe(self, db, rowids=None, *, rowids_only=False):
+    def _universe(self, db, rowids=None, *, rowids_only=False,
+                  after_rowid=None, max_rowid=None, order=None,
+                  limit=None, stream=False, missing_vec_for=None):
         from .memory_hybrid import vector_universe_where_sql
+        if rowids is not None and not rowids:
+            return iter(()) if stream else []
         # Admission retention needs identities, not full-corpus payloads.
         projection = 'm.rowid' if rowids_only else 'm.rowid,m.layer,m.key,m.scope,m.value,f.body'
-        sql = ('SELECT ' + projection + ' FROM adr001_memory m '
-               'JOIN adr001_fts f ON f.rowid=m.rowid WHERE ' + vector_universe_where_sql())
+        use_stream = (stream or after_rowid is not None or max_rowid is not None
+                      or order is not None or limit is not None or missing_vec_for is not None)
+        if use_stream and rowids is None:
+            sql = ('SELECT ' + projection + ' FROM adr001_memory m NOT INDEXED '
+                   'CROSS JOIN adr001_fts f ON f.rowid=m.rowid ')
+        else:
+            sql = ('SELECT ' + projection + ' FROM adr001_memory m '
+                   'JOIN adr001_fts f ON f.rowid=m.rowid ')
         params = []
+        if missing_vec_for is not None:
+            sql += ('LEFT JOIN adr001_vec v ON v.rowid=m.rowid '
+                    'AND v.model_id=? AND v.producer_contract_id=? ')
+            params.extend(missing_vec_for)
+        sql += 'WHERE ' + vector_universe_where_sql()
+        if missing_vec_for is not None:
+            sql += ' AND v.rowid IS NULL'
         if rowids is not None:
             sql += ' AND m.rowid IN (' + ','.join('?' for _ in rowids) + ')'
-            params = list(rowids)
-        return db.execute(sql, params).fetchall()
-
-    def _iter_universe_cursor(self, db, *, after_rowid=None):
-        """Stream universe rows in primary rowid B-tree order without full-corpus materialization."""
-        from .memory_hybrid import vector_universe_where_sql
-        where = vector_universe_where_sql()
-        if after_rowid is None:
-            sql = ('SELECT m.rowid,m.layer,m.key,m.scope,m.value,f.body '
-                   'FROM adr001_memory m NOT INDEXED '
-                   'CROSS JOIN adr001_fts f ON f.rowid=m.rowid '
-                   'WHERE ' + where + ' ORDER BY m.rowid')
-            return db.execute(sql)
-        sql = ('SELECT m.rowid,m.layer,m.key,m.scope,m.value,f.body '
-               'FROM adr001_memory m NOT INDEXED '
-               'CROSS JOIN adr001_fts f ON f.rowid=m.rowid '
-               'WHERE m.rowid>? AND ' + where + ' ORDER BY m.rowid')
-        return db.execute(sql, (after_rowid,))
+            params.extend(rowids)
+        if after_rowid is not None:
+            sql += ' AND m.rowid>?'
+            params.append(after_rowid)
+        if max_rowid is not None:
+            sql += ' AND m.rowid<=?'
+            params.append(max_rowid)
+        if order == 'asc':
+            sql += ' ORDER BY m.rowid ASC'
+        elif order == 'desc':
+            sql += ' ORDER BY m.rowid DESC'
+        elif use_stream and rowids is None:
+            sql += ' ORDER BY m.rowid'
+        if limit is not None:
+            sql += ' LIMIT ?'
+            params.append(limit)
+        cur = db.execute(sql, params)
+        return cur if stream else cur.fetchall()
 
     @staticmethod
     def _identity(table, rowid, model, digest):
@@ -608,7 +673,9 @@ class VectorAuthority:
         return stats
 
     def backfill_vectors(self, *, limit=None, batch_size=32, worker_run_id=None,
-                         after_rowid=None, use_cursor=False, **kwargs):
+                         after_rowid=None, max_rowid=None, rowids=None,
+                         skip_rowids=None, retry_value_shas=None,
+                         missing_vec_only=False, order=None, use_cursor=False, **kwargs):
         """Produce bounded durable staging only, even when called by an owner."""
         from contextlib import closing
         import uuid
@@ -621,7 +688,14 @@ class VectorAuthority:
                      expired_purged=0, retained_rows=None, retained_bytes=None)
         self._last_stage = stats
         self._last_backfill_rowid = after_rowid
+        self._last_backfill_scanned_rowid = after_rowid
         self._last_backfill_eof = True
+        self._last_backfill_scan_completed = False
+        self._last_backfill_selected_rowids = []
+        self._last_backfill_staged_rowids = []
+        self._last_backfill_unusable_rowids = []
+        self._last_backfill_unusable_shas = {}
+        self._last_backfill_failed_rowids = []
         if not model.is_known:
             if model.state == 'UNKNOWN' and type(self.embedder) is OnnxMiniLMEmbedder:
                 self.embedder.embed_kind('probe', 'query')
@@ -632,14 +706,31 @@ class VectorAuthority:
         try:
             with closing(self._vector_db()) as db:
                 admission = self._snapshot(model)[3] if self.role == StorageRole.SERVING else None
-                source = (self._iter_universe_cursor(db, after_rowid=after_rowid)
-                          if (use_cursor or after_rowid is not None) else self._universe(db))
+                missing_vec_for = (model.model_id, model.contract_id) if missing_vec_only else None
+                if rowids is not None:
+                    source = self._universe(
+                        db, list(rowids), order=order or 'asc',
+                        missing_vec_for=missing_vec_for, stream=True,
+                    )
+                elif use_cursor or after_rowid is not None or max_rowid is not None or missing_vec_only:
+                    source = self._universe(
+                        db, after_rowid=after_rowid, max_rowid=max_rowid,
+                        order=order or 'asc', missing_vec_for=missing_vec_for, stream=True,
+                    )
+                else:
+                    source = self._universe(db)
                 rows = []
                 last_rowid = after_rowid
                 hit_limit = False
                 try:
                     for r in source:
-                        last_rowid = r['rowid']
+                        rid = r['rowid']
+                        last_rowid = rid
+                        if skip_rowids and rid in skip_rowids:
+                            continue
+                        if retry_value_shas is not None and rid in retry_value_shas:
+                            if sha(r['value']) == retry_value_shas[rid]:
+                                continue
                         if admission is not None and all(
                             self._admitted(db, r, t, d, model, admission) is not None
                             for t, _, d in vector_targets_for_row(r['layer'], r['value'], r['body'], model)
@@ -653,15 +744,21 @@ class VectorAuthority:
                     if hasattr(source, 'close'):
                         source.close()
                 self._last_backfill_rowid = last_rowid
+                self._last_backfill_scanned_rowid = last_rowid
                 self._last_backfill_eof = not hit_limit
+                self._last_backfill_scan_completed = True
         except sqlite3.OperationalError:
             stats.update(status='LOCKED', locked=1)
             return stats
         if limit is not None:
             rows = rows[:limit]
-        for offset in range(0, len(rows), max(1, batch_size)):
+        self._last_backfill_selected_rowids = [r['rowid'] for r in rows]
+        step = max(1, batch_size)
+        for offset in range(0, len(rows), step):
+            chunk_rows = rows[offset:offset + step]
             batch = []
-            for row in rows[offset:offset + max(1, batch_size)]:
+            batch_rowids = []
+            for row in chunk_rows:
                 targets = vector_targets_for_row(row['layer'], row['value'], row['body'], model)
                 parts = {}
                 for table, text, digest in targets:
@@ -670,12 +767,18 @@ class VectorAuthority:
                     current = self.serving_model()
                     if current != model:
                         stats['status'] = current.state
+                        self._last_backfill_failed_rowids.extend(
+                            r['rowid'] for r in rows[offset:]
+                            if r['rowid'] not in self._last_backfill_unusable_shas
+                        )
                         return stats
                     packed = decode(produced.vector)
                     if (produced.producer_kind != 'ONNX' or produced.model_id != model.model_id
                         or produced.contract_id != model.contract_id or produced.actual_input_sha != digest
                         or packed is None or len(packed) != model.dimension):
                         stats['unusable'] += 1
+                        self._last_backfill_unusable_rowids.append(row['rowid'])
+                        self._last_backfill_unusable_shas[row['rowid']] = sha(row['value'])
                         break
                     parts[table] = (produced.actual_input_sha, packed.tobytes())
                 if len(parts) != len(targets):
@@ -688,12 +791,19 @@ class VectorAuthority:
                 size = sum(len(x.encode('utf-8')) if isinstance(x, str) else len(x) if isinstance(x, bytes)
                            else 0 for x in record)
                 batch.append((*record, size, now, now + self.staging_ttl))
+                batch_rowids.append(row['rowid'])
+            if not batch:
+                continue
             result = self._stage_batch(batch)
             for name in ('staged', 'staged_vectors', 'expired_purged'):
                 stats[name] += result[name]
             for name in ('status', 'retained_rows', 'retained_bytes'):
                 stats[name] = result[name]
-            if result['status'] != 'OK':
+            if result['status'] == 'OK':
+                self._last_backfill_staged_rowids.extend(batch_rowids)
+            else:
+                self._last_backfill_failed_rowids.extend(batch_rowids)
+                self._last_backfill_failed_rowids.extend(r['rowid'] for r in rows[offset + step:])
                 stats['locked'] += int(result['status'] == 'LOCKED')
                 break
         return stats
@@ -711,11 +821,39 @@ class VectorAuthority:
     def _after_fence(self):
         pass
 
-    def ingest_vectors(self, *, batch_size=32):
+    def _reconcile_admitted_live(self, db, *, limit=None):
+        """Check liveness for admitted rowids only, optionally bounded to a rotating slice."""
+        admitted_rowids = sorted({i[1] for i in self._admission})
+        if not admitted_rowids:
+            self._reconcile_cursor = None
+            return set(), True
+        if limit is None or len(admitted_rowids) <= limit:
+            checked = admitted_rowids
+            self._reconcile_cursor = None
+            checked_all = True
+        else:
+            idx = (bisect_right(admitted_rowids, self._reconcile_cursor)
+                   if self._reconcile_cursor is not None else 0)
+            checked = admitted_rowids[idx:idx + limit]
+            if len(checked) < limit and idx > 0:
+                checked = checked + admitted_rowids[:min(idx, limit - len(checked))]
+            self._reconcile_cursor = checked[-1] if checked else None
+            checked_all = False
+        live_checked = set()
+        for offset in range(0, len(checked), 500):
+            chunk = checked[offset:offset + 500]
+            live_checked.update(r['rowid'] for r in self._universe(db, chunk, rowids_only=True))
+        return set(checked) - live_checked, checked_all
+
+    def ingest_vectors(self, *, batch_size=32, reconcile_live_limit=None):
         from contextlib import closing
         import sqlite3
         stats = dict(status='OK', admitted=0, materialized_unpublished=0, refused=0,
                      cleanup_pending=0, fenced=0)
+        self._last_ingest_admitted_rowids = set()
+        self._last_ingest_refused_rowids = set()
+        self._last_ingest_staged_count = 0
+        self._last_ingest_has_more_staged = False
         with self._vector_pin() as pin:
             denial = self._denial(pin)
             if denial:
@@ -729,32 +867,48 @@ class VectorAuthority:
                 model = self.serving_model()
                 snapshot = self._snapshot(model)
                 if (token_before is not None
+                        and not self._has_expired_procedural()
                         and self._idle_ingest_marker == (token_before, snapshot)):
                     return stats
                 with closing(self._vector_db()) as db:
-                    staged = db.execute('SELECT * FROM adr001_vec_staging WHERE contract_id=? '
-                                        'AND expires_at>? ORDER BY staged_at LIMIT ?',
-                                        (model.contract_id, time.time(), batch_size)).fetchall()
+                    staged_rows = db.execute('SELECT * FROM adr001_vec_staging WHERE contract_id=? '
+                                             'AND expires_at>? ORDER BY staged_at LIMIT ?',
+                                             (model.contract_id, time.time(), batch_size + 1)).fetchall()
+                    self._last_ingest_has_more_staged = len(staged_rows) > batch_size
+                    staged = staged_rows[:batch_size]
+                    self._last_ingest_staged_count = len(staged)
                     if not staged:
+                        checked_all = True
                         if self._admission:
-                            live_rowids = {r['rowid'] for r in self._universe(db, rowids_only=True)}
-                            with self._authority_lock:
-                                retained = frozenset(i for i in self._admission
-                                                     if i[1] in live_rowids)
-                                if retained != self._admission:
-                                    self._publication += 1
-                                self._admission = retained
-                        if token_before is not None and not self._denial(pin):
+                            dead_rowids, checked_all = self._reconcile_admitted_live(
+                                db, limit=reconcile_live_limit)
+                            if dead_rowids:
+                                with self._authority_lock:
+                                    retained = frozenset(i for i in self._admission
+                                                         if i[1] not in dead_rowids)
+                                    if retained != self._admission:
+                                        self._publication += 1
+                                    self._admission = retained
+                                for rid in dead_rowids:
+                                    self._procedural_expiries.pop(rid, None)
+                        if (checked_all and not self._has_expired_procedural()
+                                and token_before is not None and not self._denial(pin)):
                             self._idle_ingest_marker = (token_before, self._snapshot(model))
                         return stats
                     self._idle_ingest_marker = None
-                    live_rowids = {r['rowid'] for r in self._universe(db, rowids_only=True)}
+                    dead_rowids, _ = self._reconcile_admitted_live(
+                        db, limit=reconcile_live_limit)
                     db.execute('BEGIN IMMEDIATE')
                     pending, consumed, rejected = [], [], []
-                    def reject(item):
+                    refused_rowids = set()
+                    staged_expiries = {}
+                    def reject(item, rowid=None):
                         stats["refused"] += 1
+                        if rowid is not None:
+                            refused_rowids.add(rowid)
                         rejected.append(tuple(item[k] for k in
                             ("row_key","value_sha256","contract_id","worker_run_id")))
+                    resolved = []
                     for item in staged:
                         rows = db.execute('SELECT m.rowid,m.layer,m.key,m.scope,m.value,f.body '
                                           'FROM adr001_memory m JOIN adr001_fts f ON f.rowid=m.rowid '
@@ -763,11 +917,18 @@ class VectorAuthority:
                         if not rows:
                             reject(item)
                             continue
-                        row = rows[0]
-                        effective = self._universe(db, [row['rowid']])
-                        if (not effective or sha(row['value']) != item['value_sha256']
-                            or item['expires_at'] <= time.time() or item['model_id'] != model.model_id):
-                            reject(item)
+                        resolved.append((item, rows[0]))
+                    candidate_rowids = list({row['rowid'] for _, row in resolved})
+                    effective_rowids = (
+                        {r['rowid'] for r in self._universe(db, candidate_rowids, rowids_only=True)}
+                        if candidate_rowids else set()
+                    )
+                    now_wall = time.time()
+                    for item, row in resolved:
+                        rid = row['rowid']
+                        if (rid not in effective_rowids or sha(row['value']) != item['value_sha256']
+                            or item['expires_at'] <= now_wall or item['model_id'] != model.model_id):
+                            reject(item, rid)
                             continue
                         values = []
                         for table, text, digest in vector_targets_for_row(row['layer'], row['value'], row['body'], model):
@@ -776,12 +937,16 @@ class VectorAuthority:
                                           vec=item[prefix+'_vec'], producer_contract_id=item['contract_id'])
                             if not usable_vector(cached, model, digest):
                                 break
-                            values.append((self._identity(table, row['rowid'], model, digest), cached['vec']))
+                            values.append((self._identity(table, rid, model, digest), cached['vec']))
                         else:
                             pending.extend(values)
                             consumed.append(tuple(item[k] for k in ('row_key','value_sha256','contract_id','worker_run_id')))
+                            exp = self._extract_procedural_expiry(row['layer'], row['value'])
+                            if exp is not None:
+                                staged_expiries[rid] = exp
                             continue
-                        reject(item)
+                        reject(item, rid)
+                    self._last_ingest_refused_rowids = refused_rowids
                     if self._denial(pin, snapshot):
                         db.rollback()
                         stats['status'] = self._denial(pin, snapshot)
@@ -790,10 +955,12 @@ class VectorAuthority:
                     affected = {(identity[0], identity[1]) for identity, _ in pending}
                     with self._authority_lock:
                         retained = frozenset(i for i in self._admission
-                                             if i[:2] not in affected and i[1] in live_rowids)
+                                             if i[:2] not in affected and i[1] not in dead_rowids)
                         if retained != self._admission or affected:
                             self._publication += 1
                         self._admission = retained
+                    for rid in dead_rowids:
+                        self._procedural_expiries.pop(rid, None)
                     for identity, blob in pending:
                         table, rowid, model_id, digest, contract = identity
                         if table == 'adr001_vec':
@@ -830,6 +997,13 @@ class VectorAuthority:
                         stats.update(status='fenced_after_commit', fenced=len(pending))
                         self._after_fence()
                         return stats
+                    admitted_rids = {identity[1] for identity, _ in pending}
+                    self._last_ingest_admitted_rowids = admitted_rids
+                    for rid in admitted_rids:
+                        if rid in staged_expiries:
+                            self._procedural_expiries[rid] = staged_expiries[rid]
+                        else:
+                            self._procedural_expiries.pop(rid, None)
                     stats.update(admitted=len(pending), materialized_unpublished=0)
                     self._after_admission()
                     try:
@@ -943,7 +1117,7 @@ class VectorAuthority:
         else:
             coverage, as_of, observed, snapshot = cached
             result = dict(coverage, as_of=as_of,
-                          age_s=max(0.0, time.monotonic() - observed))
+                          age_s=max(0.0, self._monotonic() - observed))
             if coverage['status'] == 'KNOWN':
                 denial = self._cached_coverage_denial(snapshot)
                 if denial:
@@ -956,7 +1130,7 @@ class VectorAuthority:
         if not self._coverage_refresh_lock.acquire(blocking=False):
             return self.cached_vector_status()
         try:
-            as_of, observed = time.time(), time.monotonic()
+            as_of, observed = time.time(), self._monotonic()
             snapshot = self._snapshot()
             coverage = self.vector_coverage()
             # Publish together only after completion. If the scan raises, leave
@@ -969,98 +1143,787 @@ class VectorAuthority:
         finally:
             self._coverage_refresh_lock.release()
 
-    def maintain_vectors(self, *, backfill_limit=32, coverage_refresh_interval=60.0):
+    def _reset_catchup_state(self):
+        self._backfill_in_progress = False
+        self._backfill_cursor = None
+        self._bulk_committed_cursor = None
+        self._bulk_high_water = None
+        self._live_high_water = None
+        self._bulk_scan_done = False
+        self._catchup_model_key = None
+        self._pending_staged_rowids.clear()
+        self._staging_drain_pending = False
+        self._retry_rows.clear()
+        self._error_backoff_steps = 0
+        self._error_backoff_until = 0.0
+        self._last_error_status = ''
+        self._reconcile_cursor = None
+
+    def _bump_error_backoff(self, now, status, base_delay, max_delay):
+        self._error_backoff_steps += 1
+        delay = min(max_delay, base_delay * (2 ** (self._error_backoff_steps - 1)))
+        self._error_backoff_until = now + delay
+        self._last_error_status = status
+
+    def _clear_error_backoff(self):
+        self._error_backoff_steps = 0
+        self._error_backoff_until = 0.0
+        self._last_error_status = ''
+
+    def _record_retry_rows(self, rowids, now, reason, value_shas=None, *,
+                           base_delay=1.0, max_delay=60.0, max_attempts=5):
+        value_shas = value_shas or {}
+        for rid in rowids:
+            prev = self._retry_rows.get(rid)
+            attempts = (prev['attempts'] + 1) if prev is not None else 1
+            if attempts >= max_attempts:
+                next_at = float('inf')
+            else:
+                delay = min(max_delay, base_delay * (2 ** (attempts - 1)))
+                next_at = now + delay
+            self._retry_rows[rid] = {
+                'attempts': attempts,
+                'next_retry_at': next_at,
+                'reason': reason,
+                'value_sha': value_shas.get(rid, prev['value_sha'] if prev is not None else None),
+            }
+
+    def _update_committed_cursor(self):
+        uncommitted = {
+            rid for rid in (self._pending_staged_rowids | set(self._retry_rows))
+            if self._bulk_high_water is None or rid <= self._bulk_high_water
+        }
+        scanned = self._bulk_high_water if self._bulk_scan_done else self._backfill_cursor
+        if scanned is None:
+            self._bulk_committed_cursor = None
+        elif not uncommitted:
+            self._bulk_committed_cursor = scanned
+        else:
+            min_uncommitted = min(uncommitted)
+            self._bulk_committed_cursor = min(scanned, max(0, min_uncommitted - 1))
+
+    def _probe_live_signals(self, model):
+        """O(1) checks for staged rows and highest memory rowid."""
+        from contextlib import closing
+        import sqlite3
+        try:
+            with closing(self._vector_db()) as db:
+                has_staged = False
+                if model.is_known:
+                    has_staged = db.execute(
+                        'SELECT 1 FROM adr001_vec_staging WHERE contract_id=? AND expires_at>? LIMIT 1',
+                        (model.contract_id, time.time()),
+                    ).fetchone() is not None
+                max_rowid = db.execute(
+                    'SELECT COALESCE(MAX(rowid), 0) FROM adr001_memory'
+                ).fetchone()[0]
+                return has_staged, max_rowid, None
+        except sqlite3.OperationalError:
+            return False, None, 'LOCKED'
+
+    def _drain_staging(self, *, batch_size=32, reconcile_live_limit=None,
+                       now=None, retry_base_delay=1.0, retry_max_delay=60.0,
+                       retry_max_attempts=5):
+        ingest_result = self.ingest_vectors(
+            batch_size=batch_size,
+            reconcile_live_limit=reconcile_live_limit,
+        )
+        status = ingest_result.get('status', '')
+        if status == 'OK':
+            admitted_rids = set(self._last_ingest_admitted_rowids)
+            refused_rids = set(self._last_ingest_refused_rowids)
+            self._pending_staged_rowids -= admitted_rids
+            for rid in admitted_rids:
+                self._retry_rows.pop(rid, None)
+            if self._last_ingest_staged_count == 0 and self._pending_staged_rowids:
+                admitted_all = {i[1] for i in self._admission}
+                missing_pending = self._pending_staged_rowids - admitted_all
+                self._pending_staged_rowids.clear()
+                if missing_pending and now is not None:
+                    self._record_retry_rows(
+                        missing_pending, now, 'staging_missing',
+                        base_delay=retry_base_delay, max_delay=retry_max_delay,
+                        max_attempts=retry_max_attempts,
+                    )
+            elif refused_rids & self._pending_staged_rowids:
+                lost = refused_rids & self._pending_staged_rowids
+                self._pending_staged_rowids -= lost
+                admitted_all = {i[1] for i in self._admission}
+                retry_needed = lost - admitted_all
+                if retry_needed and now is not None:
+                    self._record_retry_rows(
+                        retry_needed, now, 'ingest_refused',
+                        base_delay=retry_base_delay, max_delay=retry_max_delay,
+                        max_attempts=retry_max_attempts,
+                    )
+            self._staging_drain_pending = (
+                bool(self._pending_staged_rowids)
+                or self._last_ingest_has_more_staged
+            )
+        else:
+            if self._pending_staged_rowids or status == 'LOCKED':
+                self._staging_drain_pending = True
+        self._update_committed_cursor()
+        return ingest_result
+
+    def _retry_backoff_map(self, now):
+        return {
+            rid: info['value_sha']
+            for rid, info in self._retry_rows.items()
+            if now < info['next_retry_at']
+        }
+
+    def _record_backfill_outcomes(self, now, *, retry_base_delay=1.0,
+                                  retry_max_delay=60.0, retry_max_attempts=5):
+        if self._last_backfill_unusable_rowids:
+            self._record_retry_rows(
+                self._last_backfill_unusable_rowids, now, 'unusable',
+                self._last_backfill_unusable_shas,
+                base_delay=retry_base_delay, max_delay=retry_max_delay,
+                max_attempts=retry_max_attempts,
+            )
+        if self._last_backfill_staged_rowids:
+            self._pending_staged_rowids.update(self._last_backfill_staged_rowids)
+            self._staging_drain_pending = True
+
+    def _highest_handled_rowid(self):
+        handled = []
+        if self._last_backfill_staged_rowids:
+            handled.append(max(self._last_backfill_staged_rowids))
+        if self._last_backfill_unusable_rowids:
+            handled.append(max(self._last_backfill_unusable_rowids))
+        return max(handled) if handled else None
+
+    def maintain_vectors(self, *, backfill_limit=32, coverage_refresh_interval=60.0,
+                         allow_bulk=True, retry_base_delay=1.0, retry_max_delay=60.0,
+                         retry_max_attempts=5, error_backoff_base=1.0,
+                         error_backoff_max=15.0, reconcile_live_limit=256):
         """One bounded maintenance tick for the server background loop (#1431).
 
-        Idle ticks with no DB writes (PRAGMA data_version unchanged) and no
-        authority state change are an O(1) no-op: zero universe scans, zero
-        staging reads, and zero write transactions. Bulk post-restart catch-up
-        advances a bounded rowid cursor without rescanning the full corpus or
-        recomputing full coverage on every 32-row batch.
+        Separates the cheap O(1) live-change check (PRAGMA data_version + bounded
+        live-change handling) from duty-paced bulk catch-up. Preserves one-interval
+        arrival latency for appends, low-rowid updates behind the cursor, and
+        worker-staged rows during catch-up without resetting the bulk scan on the
+        owner's own writes. Tracks scanned vs committed progress separately,
+        retries unusable/failed rows with bounded backoff, drains staging on
+        STAGING_FULL/failed ingest, and backs off no-progress/error ticks without
+        repeated full coverage scans.
         """
+        now = self._monotonic()
         with self._vector_pin() as pin:
             denial = self._denial(pin)
         if denial is not None and denial != 'UNKNOWN_DIMENSION':
             self._maintenance_idle_marker = None
-            self._backfill_in_progress = False
-            self._backfill_cursor = None
+            self._reset_catchup_state()
             cached = self._coverage_cache
             if cached is None or cached[0].get('status') != denial:
                 self.refresh_vector_status()
-            return {'action': 'denied', 'worked': False, 'in_progress': False,
-                    'missing': None, 'status': denial}
+            return {'action': 'denied', 'worked': False, 'bulk_worked': False,
+                    'in_progress': False, 'missing': None, 'status': denial}
+
+        model = self.serving_model()
+        model_key = (id(self.embedder), model.model_id, model.contract_id,
+                     model.binding, model.epoch)
+        if self._catchup_model_key is not None and self._catchup_model_key != model_key:
+            self._reset_catchup_state()
+            self._maintenance_idle_marker = None
 
         token_before = self._db_change_token()
-        snapshot_before = self._snapshot()
+        snapshot_before = self._snapshot(model)
         if (denial is None
                 and not self._backfill_in_progress
+                and not self._has_expired_procedural()
                 and token_before is not None
                 and self._maintenance_idle_marker == (token_before, snapshot_before)
                 and self._coverage_cache is not None):
-            return {'action': 'idle', 'worked': False, 'in_progress': False,
-                    'missing': 0, 'status': 'KNOWN'}
+            return {'action': 'idle', 'worked': False, 'bulk_worked': False,
+                    'in_progress': False, 'missing': 0, 'status': 'KNOWN'}
 
         self._maintenance_idle_marker = None
+
+        # Active catch-up / retry / drain state machine.
         if self._backfill_in_progress and denial is None:
-            if (self._coverage_cache is None
-                    or time.monotonic() - self._last_coverage_refresh_monotonic >= coverage_refresh_interval):
-                self.refresh_vector_status()
-            stage_result = self.backfill_vectors(
-                limit=backfill_limit, after_rowid=self._backfill_cursor, use_cursor=True)
-            if stage_result.get('status') == 'OK' and stage_result.get('staged', 0) > 0:
-                if self._last_backfill_eof:
-                    self._backfill_cursor = None
-                    self._backfill_in_progress = False
-                else:
-                    self._backfill_cursor = self._last_backfill_rowid
-                self.ingest_vectors()
-            elif stage_result.get('status') == 'OK':
-                self._backfill_cursor = None
-                self._backfill_in_progress = False
-                self.ingest_vectors()
-                self.refresh_vector_status()
-            else:
-                self._backfill_in_progress = False
-            return {'action': 'backfill', 'worked': True,
-                    'in_progress': self._backfill_in_progress,
-                    'missing': None, 'status': stage_result.get('status', '')}
+            external_changed = (
+                token_before is None
+                or self._last_maintenance_token is None
+                or token_before != self._last_maintenance_token
+            )
+            in_error_backoff = now < self._error_backoff_until
 
-        ingest_result = self.ingest_vectors()
+            # Cheap O(1) paced fast-path: no bulk allowed, no external change, no drain needed.
+            if not allow_bulk and not external_changed and not self._staging_drain_pending:
+                return {'action': 'paced', 'worked': False, 'bulk_worked': False,
+                        'in_progress': True, 'missing': None, 'status': 'KNOWN'}
+            if in_error_backoff and not external_changed:
+                return {'action': 'backoff', 'worked': False, 'bulk_worked': False,
+                        'in_progress': True, 'missing': None,
+                        'status': self._last_error_status or 'BACKOFF'}
+
+            budget = max(1, backfill_limit)
+            live_worked = False
+            bulk_worked = False
+            reconciled_external = False
+            last_status = 'OK'
+
+            # Priority 1: Live changes (worker staging, new appends, behind-cursor updates)
+            # and pending staging drain.
+            if external_changed or self._staging_drain_pending:
+                has_staged, max_rowid, probe_err = self._probe_live_signals(model)
+                if probe_err == 'LOCKED':
+                    self._bump_error_backoff(now, 'LOCKED', error_backoff_base, error_backoff_max)
+                    return {'action': 'backoff', 'worked': False, 'bulk_worked': False,
+                            'in_progress': True, 'missing': None, 'status': 'LOCKED'}
+
+                # L1: Drain existing staging (worker-staged rows or leftover owner staging).
+                if has_staged or self._staging_drain_pending:
+                    drain = self._drain_staging(
+                        batch_size=backfill_limit,
+                        reconcile_live_limit=None if external_changed else reconcile_live_limit,
+                        now=now, retry_base_delay=retry_base_delay,
+                        retry_max_delay=retry_max_delay, retry_max_attempts=retry_max_attempts,
+                    )
+                    last_status = drain.get('status', 'OK')
+                    if last_status != 'OK':
+                        self._bump_error_backoff(now, last_status, error_backoff_base, error_backoff_max)
+                        self._last_maintenance_token = self._db_change_token()
+                        return {'action': 'backoff', 'worked': False, 'bulk_worked': False,
+                                'in_progress': True, 'missing': None, 'status': last_status}
+                    if external_changed:
+                        reconciled_external = True
+                    if drain.get('admitted', 0) > 0 or drain.get('refused', 0) > 0:
+                        self._clear_error_backoff()
+                        live_worked = True
+                        budget = max(0, budget - self._last_ingest_staged_count)
+                    if self._staging_drain_pending:
+                        # Still more staged rows to drain on the next tick; do not pile on more staging.
+                        self._last_maintenance_token = self._db_change_token()
+                        return {'action': 'drain', 'worked': True, 'bulk_worked': allow_bulk,
+                                'in_progress': True, 'missing': None, 'status': 'OK'}
+
+                # L2: Newly appended rows beyond _live_high_water.
+                if (max_rowid is not None and self._live_high_water is not None
+                        and max_rowid > self._live_high_water and budget > 0):
+                    stage = self.backfill_vectors(
+                        limit=budget, after_rowid=self._live_high_water,
+                        max_rowid=max_rowid, use_cursor=True, order='asc',
+                        skip_rowids=self._pending_staged_rowids,
+                        retry_value_shas=self._retry_backoff_map(now),
+                    )
+                    last_status = stage.get('status', 'OK')
+                    self._record_backfill_outcomes(
+                        now, retry_base_delay=retry_base_delay,
+                        retry_max_delay=retry_max_delay, retry_max_attempts=retry_max_attempts,
+                    )
+                    if last_status == 'OK':
+                        if self._last_backfill_eof or (
+                                self._last_backfill_scanned_rowid is not None
+                                and self._last_backfill_scanned_rowid >= max_rowid):
+                            self._live_high_water = max_rowid
+                        elif self._last_backfill_scanned_rowid is not None:
+                            self._live_high_water = max(
+                                self._live_high_water, self._last_backfill_scanned_rowid)
+                        budget = max(0, budget - len(self._last_backfill_selected_rowids))
+                        if stage.get('staged', 0) > 0:
+                            drain = self._drain_staging(
+                                batch_size=backfill_limit,
+                                reconcile_live_limit=(
+                                    None if (external_changed and not reconciled_external)
+                                    else reconcile_live_limit
+                                ),
+                                now=now, retry_base_delay=retry_base_delay,
+                                retry_max_delay=retry_max_delay,
+                                retry_max_attempts=retry_max_attempts,
+                            )
+                            if drain.get('status') != 'OK':
+                                self._bump_error_backoff(
+                                    now, drain.get('status', 'LOCKED'),
+                                    error_backoff_base, error_backoff_max,
+                                )
+                                self._last_maintenance_token = self._db_change_token()
+                                return {'action': 'backoff', 'worked': True, 'bulk_worked': False,
+                                        'in_progress': True, 'missing': None,
+                                        'status': drain.get('status', 'LOCKED')}
+                            if external_changed:
+                                reconciled_external = True
+                            self._clear_error_backoff()
+                            live_worked = True
+                    elif last_status in ('STAGING_FULL', 'LOCKED'):
+                        handled = self._highest_handled_rowid()
+                        if handled is not None:
+                            self._live_high_water = max(self._live_high_water, handled)
+                        drained_ok = False
+                        if last_status == 'STAGING_FULL':
+                            drain = self._drain_staging(
+                                batch_size=backfill_limit,
+                                reconcile_live_limit=(
+                                    None if (external_changed and not reconciled_external)
+                                    else reconcile_live_limit
+                                ),
+                                now=now, retry_base_delay=retry_base_delay,
+                                retry_max_delay=retry_max_delay,
+                                retry_max_attempts=retry_max_attempts,
+                            )
+                            if drain.get('status') == 'OK' and (
+                                    drain.get('admitted', 0) > 0 or drain.get('refused', 0) > 0):
+                                drained_ok = True
+                                self._clear_error_backoff()
+                        if not drained_ok:
+                            self._bump_error_backoff(
+                                now, last_status, error_backoff_base, error_backoff_max)
+                        self._last_maintenance_token = self._db_change_token()
+                        return {'action': 'drain' if drained_ok else 'backoff',
+                                'worked': drained_ok or live_worked, 'bulk_worked': False,
+                                'in_progress': True, 'missing': None,
+                                'status': 'OK' if drained_ok else last_status}
+
+                # L3: Low-rowid updates / vector deletions behind _backfill_cursor.
+                behind_bound = self._bulk_high_water if self._bulk_scan_done else self._backfill_cursor
+                if external_changed and behind_bound is not None and budget > 0:
+                    stage = self.backfill_vectors(
+                        limit=budget, max_rowid=behind_bound,
+                        missing_vec_only=True, use_cursor=True, order='asc',
+                        skip_rowids=self._pending_staged_rowids,
+                        retry_value_shas=self._retry_backoff_map(now),
+                    )
+                    last_status = stage.get('status', 'OK')
+                    self._record_backfill_outcomes(
+                        now, retry_base_delay=retry_base_delay,
+                        retry_max_delay=retry_max_delay, retry_max_attempts=retry_max_attempts,
+                    )
+                    if last_status == 'OK':
+                        budget = max(0, budget - len(self._last_backfill_selected_rowids))
+                        if stage.get('staged', 0) > 0:
+                            drain = self._drain_staging(
+                                batch_size=backfill_limit,
+                                reconcile_live_limit=(
+                                    None if not reconciled_external else reconcile_live_limit
+                                ),
+                                now=now, retry_base_delay=retry_base_delay,
+                                retry_max_delay=retry_max_delay,
+                                retry_max_attempts=retry_max_attempts,
+                            )
+                            if drain.get('status') != 'OK':
+                                self._bump_error_backoff(
+                                    now, drain.get('status', 'LOCKED'),
+                                    error_backoff_base, error_backoff_max,
+                                )
+                                self._last_maintenance_token = self._db_change_token()
+                                return {'action': 'backoff', 'worked': True, 'bulk_worked': False,
+                                        'in_progress': True, 'missing': None,
+                                        'status': drain.get('status', 'LOCKED')}
+                            reconciled_external = True
+                            self._clear_error_backoff()
+                            live_worked = True
+                    elif last_status in ('STAGING_FULL', 'LOCKED'):
+                        drained_ok = False
+                        if last_status == 'STAGING_FULL':
+                            drain = self._drain_staging(
+                                batch_size=backfill_limit,
+                                reconcile_live_limit=None if not reconciled_external else reconcile_live_limit,
+                                now=now, retry_base_delay=retry_base_delay,
+                                retry_max_delay=retry_max_delay,
+                                retry_max_attempts=retry_max_attempts,
+                            )
+                            if drain.get('status') == 'OK' and (
+                                    drain.get('admitted', 0) > 0 or drain.get('refused', 0) > 0):
+                                drained_ok = True
+                                self._clear_error_backoff()
+                        if not drained_ok:
+                            self._bump_error_backoff(
+                                now, last_status, error_backoff_base, error_backoff_max)
+                        self._last_maintenance_token = self._db_change_token()
+                        return {'action': 'drain' if drained_ok else 'backoff',
+                                'worked': drained_ok or live_worked, 'bulk_worked': False,
+                                'in_progress': True, 'missing': None,
+                                'status': 'OK' if drained_ok else last_status}
+
+                # Ensure external deletions/supersessions revoke admitted rowids immediately.
+                if external_changed and not reconciled_external and self._admission:
+                    drain = self._drain_staging(
+                        batch_size=backfill_limit, reconcile_live_limit=None,
+                        now=now, retry_base_delay=retry_base_delay,
+                        retry_max_delay=retry_max_delay, retry_max_attempts=retry_max_attempts,
+                    )
+                    if drain.get('status') != 'OK':
+                        self._bump_error_backoff(
+                            now, drain.get('status', 'LOCKED'),
+                            error_backoff_base, error_backoff_max,
+                        )
+                        self._last_maintenance_token = self._db_change_token()
+                        return {'action': 'backoff', 'worked': live_worked, 'bulk_worked': False,
+                                'in_progress': True, 'missing': None,
+                                'status': drain.get('status', 'LOCKED')}
+                    reconciled_external = True
+
+            # If bulk pacing cooldown is active, stop after handling live changes.
+            if not allow_bulk:
+                self._last_maintenance_token = self._db_change_token()
+                self._update_committed_cursor()
+                return {'action': 'live' if live_worked else 'paced',
+                        'worked': live_worked, 'bulk_worked': False,
+                        'in_progress': True, 'missing': None, 'status': last_status}
+
+            if in_error_backoff:
+                self._last_maintenance_token = self._db_change_token()
+                return {'action': 'live' if live_worked else 'backoff',
+                        'worked': live_worked, 'bulk_worked': False,
+                        'in_progress': True, 'missing': None,
+                        'status': self._last_error_status or 'BACKOFF'}
+
+            # Priority 2: Bulk catch-up scan across (_backfill_cursor, _bulk_high_water].
+            if not self._bulk_scan_done and budget > 0:
+                if (self._coverage_cache is None
+                        or now - self._last_coverage_refresh_monotonic >= coverage_refresh_interval):
+                    self.refresh_vector_status()
+                stage_result = self.backfill_vectors(
+                    limit=budget, after_rowid=self._backfill_cursor,
+                    max_rowid=self._bulk_high_water, use_cursor=True, order='asc',
+                    skip_rowids=self._pending_staged_rowids,
+                    retry_value_shas=self._retry_backoff_map(now),
+                )
+                last_status = stage_result.get('status', 'OK')
+                self._record_backfill_outcomes(
+                    now, retry_base_delay=retry_base_delay,
+                    retry_max_delay=retry_max_delay, retry_max_attempts=retry_max_attempts,
+                )
+                if last_status == 'OK':
+                    eof = self._last_backfill_eof or (
+                        self._bulk_high_water is not None
+                        and self._last_backfill_scanned_rowid is not None
+                        and self._last_backfill_scanned_rowid >= self._bulk_high_water
+                    )
+                    if eof:
+                        self._bulk_scan_done = True
+                        if self._bulk_high_water is not None:
+                            self._backfill_cursor = self._bulk_high_water
+                    elif self._last_backfill_scanned_rowid is not None:
+                        self._backfill_cursor = self._last_backfill_scanned_rowid
+                    budget = max(0, budget - len(self._last_backfill_selected_rowids))
+                    if stage_result.get('staged', 0) > 0:
+                        drain = self._drain_staging(
+                            batch_size=backfill_limit,
+                            reconcile_live_limit=(
+                                None if (external_changed and not reconciled_external)
+                                else reconcile_live_limit
+                            ),
+                            now=now, retry_base_delay=retry_base_delay,
+                            retry_max_delay=retry_max_delay,
+                            retry_max_attempts=retry_max_attempts,
+                        )
+                        if drain.get('status') != 'OK':
+                            self._bump_error_backoff(
+                                now, drain.get('status', 'LOCKED'),
+                                error_backoff_base, error_backoff_max,
+                            )
+                            self._last_maintenance_token = self._db_change_token()
+                            return {'action': 'backoff', 'worked': True, 'bulk_worked': True,
+                                    'in_progress': True, 'missing': None,
+                                    'status': drain.get('status', 'LOCKED')}
+                        self._clear_error_backoff()
+                        bulk_worked = True
+                    elif stage_result.get('unusable', 0) > 0:
+                        bulk_worked = True
+                elif last_status == 'STAGING_FULL':
+                    handled = self._highest_handled_rowid()
+                    if handled is not None:
+                        self._backfill_cursor = (
+                            handled if self._backfill_cursor is None
+                            else max(self._backfill_cursor, handled)
+                        )
+                    drain = self._drain_staging(
+                        batch_size=backfill_limit,
+                        reconcile_live_limit=reconcile_live_limit,
+                        now=now, retry_base_delay=retry_base_delay,
+                        retry_max_delay=retry_max_delay, retry_max_attempts=retry_max_attempts,
+                    )
+                    drained_ok = drain.get('status') == 'OK' and (
+                        drain.get('admitted', 0) > 0 or drain.get('refused', 0) > 0
+                    )
+                    if drained_ok:
+                        self._clear_error_backoff()
+                    else:
+                        self._bump_error_backoff(
+                            now, 'STAGING_FULL', error_backoff_base, error_backoff_max)
+                    self._last_maintenance_token = self._db_change_token()
+                    self._update_committed_cursor()
+                    return {'action': 'drain' if drained_ok else 'backoff',
+                            'worked': drained_ok or live_worked, 'bulk_worked': drained_ok,
+                            'in_progress': True, 'missing': None,
+                            'status': 'OK' if drained_ok else 'STAGING_FULL'}
+                else:
+                    handled = self._highest_handled_rowid()
+                    if handled is not None:
+                        self._backfill_cursor = (
+                            handled if self._backfill_cursor is None
+                            else max(self._backfill_cursor, handled)
+                        )
+                    self._bump_error_backoff(
+                        now, last_status, error_backoff_base, error_backoff_max)
+                    self._last_maintenance_token = self._db_change_token()
+                    self._update_committed_cursor()
+                    return {'action': 'backoff', 'worked': live_worked, 'bulk_worked': False,
+                            'in_progress': True, 'missing': None, 'status': last_status}
+
+            # Priority 3: Bounded retries for previously unusable / refused rows once bulk scan hits EOF.
+            if (self._bulk_scan_done and not self._staging_drain_pending
+                    and not self._pending_staged_rowids and self._retry_rows):
+                due = sorted(
+                    rid for rid, info in self._retry_rows.items()
+                    if now >= info['next_retry_at']
+                )[:budget]
+                if not due:
+                    self._last_maintenance_token = self._db_change_token()
+                    self._update_committed_cursor()
+                    return {'action': 'live' if live_worked else 'backoff',
+                            'worked': live_worked, 'bulk_worked': False,
+                            'in_progress': True, 'missing': None,
+                            'status': 'RETRY_BACKOFF' if not live_worked else last_status}
+                if budget > 0:
+                    stage_result = self.backfill_vectors(
+                        rowids=due, limit=len(due), order='asc',
+                    )
+                    last_status = stage_result.get('status', 'OK')
+                    if self._last_backfill_scan_completed:
+                        selected_set = set(self._last_backfill_selected_rowids)
+                        for rid in due:
+                            if rid not in selected_set:
+                                self._retry_rows.pop(rid, None)
+                    self._record_backfill_outcomes(
+                        now, retry_base_delay=retry_base_delay,
+                        retry_max_delay=retry_max_delay, retry_max_attempts=retry_max_attempts,
+                    )
+                    if last_status == 'OK':
+                        if stage_result.get('staged', 0) > 0:
+                            drain = self._drain_staging(
+                                batch_size=backfill_limit,
+                                reconcile_live_limit=reconcile_live_limit,
+                                now=now, retry_base_delay=retry_base_delay,
+                                retry_max_delay=retry_max_delay,
+                                retry_max_attempts=retry_max_attempts,
+                            )
+                            if drain.get('status') != 'OK':
+                                self._bump_error_backoff(
+                                    now, drain.get('status', 'LOCKED'),
+                                    error_backoff_base, error_backoff_max,
+                                )
+                                self._last_maintenance_token = self._db_change_token()
+                                return {'action': 'backoff', 'worked': True, 'bulk_worked': True,
+                                        'in_progress': True, 'missing': None,
+                                        'status': drain.get('status', 'LOCKED')}
+                            self._clear_error_backoff()
+                        bulk_worked = True
+                    elif last_status == 'STAGING_FULL':
+                        drain = self._drain_staging(
+                            batch_size=backfill_limit,
+                            reconcile_live_limit=reconcile_live_limit,
+                            now=now, retry_base_delay=retry_base_delay,
+                            retry_max_delay=retry_max_delay,
+                            retry_max_attempts=retry_max_attempts,
+                        )
+                        drained_ok = drain.get('status') == 'OK' and (
+                            drain.get('admitted', 0) > 0 or drain.get('refused', 0) > 0
+                        )
+                        if not drained_ok:
+                            self._bump_error_backoff(
+                                now, 'STAGING_FULL', error_backoff_base, error_backoff_max)
+                        self._last_maintenance_token = self._db_change_token()
+                        self._update_committed_cursor()
+                        return {'action': 'drain' if drained_ok else 'backoff',
+                                'worked': drained_ok or live_worked, 'bulk_worked': drained_ok,
+                                'in_progress': True, 'missing': None,
+                                'status': 'OK' if drained_ok else 'STAGING_FULL'}
+                    else:
+                        self._bump_error_backoff(
+                            now, last_status, error_backoff_base, error_backoff_max)
+                        self._last_maintenance_token = self._db_change_token()
+                        self._update_committed_cursor()
+                        return {'action': 'backoff', 'worked': live_worked, 'bulk_worked': False,
+                                'in_progress': True, 'missing': None, 'status': last_status}
+
+            # Check if bulk catch-up + all pending staging + all retries are cleanly finished.
+            self._update_committed_cursor()
+            if (self._bulk_scan_done
+                    and not self._pending_staged_rowids
+                    and not self._staging_drain_pending
+                    and not self._retry_rows):
+                self._reset_catchup_state()
+            self._last_maintenance_token = self._db_change_token()
+            return {'action': 'backfill' if bulk_worked else ('live' if live_worked else 'paced'),
+                    'worked': bool(bulk_worked or live_worked),
+                    'bulk_worked': bulk_worked,
+                    'in_progress': self._backfill_in_progress,
+                    'missing': None, 'status': last_status}
+
+        # Non-catch-up entry (startup, idle wake, or post-catch-up verification).
+        if now < self._error_backoff_until and (
+                token_before is not None and token_before == self._last_maintenance_token):
+            return {'action': 'backoff', 'worked': False, 'bulk_worked': False,
+                    'in_progress': False, 'missing': None,
+                    'status': self._last_error_status or 'BACKOFF'}
+
+        ingest_result = self._drain_staging(
+            batch_size=backfill_limit, reconcile_live_limit=None,
+            now=now, retry_base_delay=retry_base_delay,
+            retry_max_delay=retry_max_delay, retry_max_attempts=retry_max_attempts,
+        )
+        if ingest_result.get('status') == 'LOCKED':
+            self._bump_error_backoff(now, 'LOCKED', error_backoff_base, error_backoff_max)
+            self._last_maintenance_token = self._db_change_token()
+            return {'action': 'backoff', 'worked': False, 'bulk_worked': False,
+                    'in_progress': False, 'missing': None, 'status': 'LOCKED'}
+
+        if self._staging_drain_pending and denial is None:
+            _, max_rowid, _ = self._probe_live_signals(model)
+            self._backfill_in_progress = True
+            self._bulk_high_water = max_rowid
+            self._live_high_water = max_rowid
+            self._bulk_scan_done = False
+            self._catchup_model_key = model_key
+            self._last_maintenance_token = self._db_change_token()
+            return {'action': 'drain', 'worked': True, 'bulk_worked': True,
+                    'in_progress': True, 'missing': None, 'status': 'OK'}
+
         status = self.refresh_vector_status()
-        if status.get('missing') or status.get('status') == 'UNKNOWN_DIMENSION':
-            stage_result = self.backfill_vectors(
-                limit=backfill_limit, after_rowid=self._backfill_cursor, use_cursor=True)
-            if stage_result.get('status') == 'OK' and stage_result.get('staged', 0) > 0:
-                if self._last_backfill_eof:
-                    self._backfill_cursor = None
-                    self._backfill_in_progress = False
-                else:
-                    self._backfill_cursor = self._last_backfill_rowid
-                    self._backfill_in_progress = True
-                self.ingest_vectors()
-            else:
-                self._backfill_cursor = None
-                self._backfill_in_progress = False
-            return {'action': 'backfill', 'worked': True,
-                    'in_progress': self._backfill_in_progress,
-                    'missing': status.get('missing'),
-                    'status': stage_result.get('status', status.get('status', ''))}
+        if status.get('status') == 'VECTOR_DB_BUSY':
+            self._bump_error_backoff(now, 'VECTOR_DB_BUSY', error_backoff_base, error_backoff_max)
+            self._last_maintenance_token = self._db_change_token()
+            return {'action': 'backoff', 'worked': False, 'bulk_worked': False,
+                    'in_progress': False, 'missing': None, 'status': 'VECTOR_DB_BUSY'}
 
-        self._backfill_cursor = None
-        self._backfill_in_progress = False
+        if status.get('missing') or status.get('status') == 'UNKNOWN_DIMENSION':
+            _, max_rowid, probe_err = self._probe_live_signals(model)
+            if probe_err == 'LOCKED':
+                self._bump_error_backoff(now, 'LOCKED', error_backoff_base, error_backoff_max)
+                self._backfill_in_progress = True
+                self._last_maintenance_token = self._db_change_token()
+                return {'action': 'backoff', 'worked': False, 'bulk_worked': False,
+                        'in_progress': True, 'missing': status.get('missing'), 'status': 'LOCKED'}
+
+            stage_result = self.backfill_vectors(
+                limit=backfill_limit, after_rowid=self._backfill_cursor,
+                max_rowid=max_rowid, use_cursor=True, order='asc',
+            )
+            model_after = self.serving_model()
+            self._catchup_model_key = (
+                id(self.embedder), model_after.model_id, model_after.contract_id,
+                model_after.binding, model_after.epoch,
+            )
+            self._bulk_high_water = max_rowid
+            self._live_high_water = max_rowid
+            stage_status = stage_result.get('status', status.get('status', ''))
+            self._record_backfill_outcomes(
+                now, retry_base_delay=retry_base_delay,
+                retry_max_delay=retry_max_delay, retry_max_attempts=retry_max_attempts,
+            )
+
+            if stage_status == 'OK':
+                eof = self._last_backfill_eof or (
+                    max_rowid is not None
+                    and self._last_backfill_scanned_rowid is not None
+                    and self._last_backfill_scanned_rowid >= max_rowid
+                )
+                self._bulk_scan_done = eof
+                self._backfill_cursor = (
+                    max_rowid if eof else self._last_backfill_scanned_rowid
+                )
+                action = 'backfill'
+                worked = True
+                result_status = 'OK'
+                if stage_result.get('staged', 0) > 0:
+                    drain = self._drain_staging(
+                        batch_size=backfill_limit,
+                        reconcile_live_limit=reconcile_live_limit,
+                        now=now, retry_base_delay=retry_base_delay,
+                        retry_max_delay=retry_max_delay,
+                        retry_max_attempts=retry_max_attempts,
+                    )
+                    if drain.get('status') != 'OK':
+                        self._bump_error_backoff(
+                            now, drain.get('status', 'LOCKED'),
+                            error_backoff_base, error_backoff_max,
+                        )
+                        action = 'backoff'
+                        result_status = drain.get('status', 'LOCKED')
+                    else:
+                        self._clear_error_backoff()
+                self._update_committed_cursor()
+                more_work = (
+                    not self._bulk_scan_done
+                    or bool(self._pending_staged_rowids)
+                    or self._staging_drain_pending
+                    or bool(self._retry_rows)
+                )
+                if more_work:
+                    self._backfill_in_progress = True
+                else:
+                    self._reset_catchup_state()
+                self._last_maintenance_token = self._db_change_token()
+                return {'action': action, 'worked': worked, 'bulk_worked': True,
+                        'in_progress': self._backfill_in_progress,
+                        'missing': status.get('missing'), 'status': result_status}
+
+            if stage_status == 'STAGING_FULL':
+                handled = self._highest_handled_rowid()
+                self._backfill_cursor = handled
+                self._backfill_in_progress = True
+                drain = self._drain_staging(
+                    batch_size=backfill_limit,
+                    reconcile_live_limit=reconcile_live_limit,
+                    now=now, retry_base_delay=retry_base_delay,
+                    retry_max_delay=retry_max_delay, retry_max_attempts=retry_max_attempts,
+                )
+                drained_ok = drain.get('status') == 'OK' and (
+                    drain.get('admitted', 0) > 0 or drain.get('refused', 0) > 0
+                )
+                if drained_ok:
+                    self._clear_error_backoff()
+                else:
+                    self._bump_error_backoff(
+                        now, 'STAGING_FULL', error_backoff_base, error_backoff_max)
+                self._last_maintenance_token = self._db_change_token()
+                self._update_committed_cursor()
+                return {'action': 'drain' if drained_ok else 'backoff',
+                        'worked': drained_ok, 'bulk_worked': drained_ok,
+                        'in_progress': True, 'missing': status.get('missing'),
+                        'status': 'OK' if drained_ok else 'STAGING_FULL'}
+
+            if stage_status == 'LOCKED':
+                handled = self._highest_handled_rowid()
+                self._backfill_cursor = handled
+                self._backfill_in_progress = True
+                self._bump_error_backoff(now, 'LOCKED', error_backoff_base, error_backoff_max)
+                self._last_maintenance_token = self._db_change_token()
+                self._update_committed_cursor()
+                return {'action': 'backoff', 'worked': False, 'bulk_worked': False,
+                        'in_progress': True, 'missing': status.get('missing'),
+                        'status': 'LOCKED'}
+
+            self._reset_catchup_state()
+            self._bump_error_backoff(now, stage_status, error_backoff_base, error_backoff_max)
+            self._last_maintenance_token = self._db_change_token()
+            return {'action': 'backoff', 'worked': False, 'bulk_worked': False,
+                    'in_progress': False, 'missing': status.get('missing'),
+                    'status': stage_status}
+
+        self._reset_catchup_state()
         snapshot_after = self._snapshot()
+        token_after = self._db_change_token()
         cached = self._coverage_cache
         if (status.get('status') == 'KNOWN'
                 and ingest_result.get('status') == 'OK'
                 and ingest_result.get('admitted', 0) == 0
                 and ingest_result.get('refused', 0) == 0
                 and ingest_result.get('cleanup_pending', 0) == 0
+                and not self._has_expired_procedural()
                 and token_before is not None
+                and token_after == token_before
                 and cached is not None
                 and cached[3] == snapshot_after):
             self._maintenance_idle_marker = (token_before, snapshot_after)
-        return {'action': 'refreshed', 'worked': True, 'in_progress': False,
-                'missing': status.get('missing'), 'status': status.get('status', '')}
+        self._last_maintenance_token = token_after
+        return {'action': 'refreshed', 'worked': True, 'bulk_worked': False,
+                'in_progress': False, 'missing': status.get('missing'),
+                'status': status.get('status', '')}
 
     def missing_vector_count(self):
         return self.vector_coverage()['missing']

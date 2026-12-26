@@ -963,11 +963,34 @@ def test_ingest_live_universe_projects_only_rowids(tmp_path, monkeypatch):
 
         monkeypatch.setattr(s, "_vector_db", traced)
         assert s.ingest_vectors()["admitted"] == 2
-        scans = [sql for sql in statements
-                 if sql.startswith("SELECT m.rowid") and "JOIN adr001_fts f" in sql
-                 and "m.rowid IN (" not in sql and "WHERE m.layer=" not in sql]
-        assert len(scans) == 1
-        assert scans[0].split(" FROM ", 1)[0] == "SELECT m.rowid"
+        # Empty admission avoids a full-universe scan; staged effectiveness
+        # checks project only m.rowid via bounded IN queries (#1431).
+        full_scans = [sql for sql in statements
+                      if sql.startswith("SELECT m.rowid") and "JOIN adr001_fts f" in sql
+                      and "m.rowid IN (" not in sql and "WHERE m.layer=" not in sql]
+        assert full_scans == []
+        bounded_checks = [sql for sql in statements
+                          if sql.startswith("SELECT m.rowid") and "JOIN adr001_fts f" in sql
+                          and "m.rowid IN (" in sql]
+        assert len(bounded_checks) == 1
+        assert bounded_checks[0].split(" FROM ", 1)[0] == "SELECT m.rowid"
+
+        # Non-empty admission reconciles admitted rowids with bounded rowid-only
+        # projections, never enumerating the full un-admitted universe.
+        s.put(MemoryRecord("episodic", "extra", {"text": "extra row"},
+                           MemoryScope(project="p")))
+        assert s.backfill_vectors()["status"] == "OK"
+        statements.clear()
+        assert s.ingest_vectors()["admitted"] == 1
+        full_scans = [sql for sql in statements
+                      if sql.startswith("SELECT m.rowid") and "JOIN adr001_fts f" in sql
+                      and "m.rowid IN (" not in sql and "WHERE m.layer=" not in sql]
+        assert full_scans == []
+        bounded_checks = [sql for sql in statements
+                          if sql.startswith("SELECT m.rowid") and "JOIN adr001_fts f" in sql
+                          and "m.rowid IN (" in sql]
+        assert len(bounded_checks) >= 1
+        assert all(sql.split(" FROM ", 1)[0] == "SELECT m.rowid" for sql in bounded_checks)
         with original() as db:
             assert {r["rowid"] for r in s._universe(db, rowids_only=True)} == {
                 r["rowid"] for r in s._universe(db)}
