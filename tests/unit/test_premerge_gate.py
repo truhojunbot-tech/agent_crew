@@ -168,6 +168,8 @@ def test_run_gate_uses_temporary_worktree_and_cleans_up(tmp_path, monkeypatch):
             return SimpleNamespace(returncode=0, stdout=json.dumps([_pr(7, HEAD)]), stderr="")
         if args[:2] == ["gh", "api"] and args[2].startswith("repos/truhojunbot-tech/agent_crew/issues/7/comments?"):
             return SimpleNamespace(returncode=0, stdout=json.dumps([_approved(7, HEAD)]), stderr="")
+        if args[:2] == ["gh", "api"] and args[2].startswith("repos/truhojunbot-tech/agent_crew/pulls/7/reviews?"):
+            return SimpleNamespace(returncode=0, stdout="[]", stderr="")
         if args == ["git", "rev-parse", "origin/main"]:
             return SimpleNamespace(returncode=0, stdout=MAIN + "\n", stderr="")
         if args == ["git", "rev-parse", "FETCH_HEAD"]:
@@ -192,6 +194,7 @@ def _approved(number, sha):
 def test_one_pr_error_does_not_block_later_approved_pr(tmp_path, monkeypatch, capsys):
     prs = [_pr(7, HEAD), _pr(8, OLD)]
     monkeypatch.setattr(gate, "_api_list", lambda endpoint: prs if "/pulls?" in endpoint else
+                        [] if "/reviews?" in endpoint else
                         [_approved(int(endpoint.split("/issues/")[1].split("/")[0]),
                                    HEAD if "/issues/7/" in endpoint else OLD)])
     posted = []
@@ -241,6 +244,7 @@ def test_blackboard_failure_allows_next_pr_and_retries_without_retesting(tmp_pat
     prs = [_pr(7, HEAD), _pr(8, OLD)]
     comments = {7: [_approved(7, HEAD)], 8: [_approved(8, OLD)]}
     monkeypatch.setattr(gate, "_api_list", lambda endpoint: prs if "/pulls?" in endpoint else
+                        [] if "/reviews?" in endpoint else
                         comments[int(endpoint.split("/issues/")[1].split("/")[0])])
     fetched = []
     def checked(args, **_kwargs):
