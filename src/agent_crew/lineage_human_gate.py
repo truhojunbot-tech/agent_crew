@@ -19,6 +19,11 @@ import time
 from agent_crew.protocol import RESULT_COMMIT_CONTEXT_KEY, normalize_pr_number
 from agent_crew.risk_tier import risk_declaration
 from agent_crew.role_mapping import PANE_PROVIDERS, provider_family
+from agent_crew.task_state import TERMINAL_STATUSES
+
+_CLEARED_HUMAN_GATE_STATES = frozenset({"NOT_REQUIRED", "APPROVED", "GRANTED"})
+_LIVE_HUMAN_GATE_STATES = frozenset({"PENDING", "DENIED"})
+_LIVE_RUNTIME_STATES = frozenset({"HOLD", "STOP", "PARK"})
 
 
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -3776,21 +3781,46 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     # human_gate_state is TEXT NOT NULL with no JSON CHECK, so the batch must
     # not json_extract a row the ordered loop may never reach: classify each
     # receipt version here and let the loop raise the first refusal it meets.
-    receipt_verdicts = {}
+    # #1428: a receipt holds only while its owner gate is still live:
+    # human_gate_state PENDING/DENIED (JSON string or object), runtime_state
+    # HOLD/STOP/PARK, or decision='HUMAN_GATE' on a non-terminal row. A
+    # terminal row's HUMAN_GATE receipt with a cleared gate state
+    # (NOT_REQUIRED/APPROVED/GRANTED) no longer holds later rows.
+    open_receipt_verdicts = {}
+    terminal_receipt_verdicts = {}
     for r in conn.execute(
-        "SELECT receipt_id, json_valid(human_gate_state) AS gate_valid, "
-        "decision='HUMAN_GATE' OR runtime_state IN ('HOLD', 'STOP', 'PARK') "
-        "OR CASE WHEN json_valid(human_gate_state) "
-        "THEN json_extract(human_gate_state, '$.state') IN ('PENDING', 'DENIED') END AS held "
+        "SELECT receipt_id, decision, runtime_state, "
+        "json_valid(human_gate_state) AS gate_valid, "
+        "CASE WHEN json_valid(human_gate_state) THEN "
+        "CASE json_type(human_gate_state) "
+        "WHEN 'object' THEN CASE WHEN json_type(human_gate_state, '$.state') = 'text' "
+        "THEN json_extract(human_gate_state, '$.state') END "
+        "WHEN 'text' THEN json_extract(human_gate_state, '$') "
+        "END END AS gate_state "
         "FROM authorization_receipts WHERE receipt_id IN (SELECT value FROM json_each(?))",
         (json.dumps([row["receipt_id"] for row, _ in authority_rows
                      if row["receipt_id"] is not None]),),
     ):
+        rid = r["receipt_id"]
+        gate_valid = bool(r["gate_valid"])
+        gate_state = r["gate_state"]
+        live_hold = (
+            r["runtime_state"] in _LIVE_RUNTIME_STATES
+            or (gate_valid and gate_state in _LIVE_HUMAN_GATE_STATES)
+        )
+        human_gate = r["decision"] == "HUMAN_GATE"
         # Any held version holds the receipt, as the per-row EXISTS did.
-        if r["held"]:
-            receipt_verdicts[r["receipt_id"]] = "owner_gate:receipt"
-        elif not r["gate_valid"]:
-            receipt_verdicts.setdefault(r["receipt_id"], "owner_gate:receipt_corrupt")
+        if live_hold or human_gate:
+            open_receipt_verdicts[rid] = "owner_gate:receipt"
+        elif not gate_valid:
+            open_receipt_verdicts.setdefault(rid, "owner_gate:receipt_corrupt")
+
+        if live_hold:
+            terminal_receipt_verdicts[rid] = "owner_gate:receipt"
+        elif not gate_valid:
+            terminal_receipt_verdicts.setdefault(rid, "owner_gate:receipt_corrupt")
+        elif human_gate and gate_state not in _CLEARED_HUMAN_GATE_STATES:
+            terminal_receipt_verdicts[rid] = "owner_gate:receipt"
     canary_held = {r["task_id"] for r in conn.execute(
         "SELECT task_id FROM tokenomics_shadow_receipts "
         "WHERE task_id IN (SELECT value FROM json_each(?)) "
@@ -3798,10 +3828,13 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         (json.dumps([row["task_id"] for row, _ in authority_rows]),),
     )}
     for row, _ in authority_rows:
-        verdict = (receipt_verdicts.get(str(row["receipt_id"]))
-                   if row["receipt_id"] is not None else None)
-        if verdict:
-            return deny(verdict)
+        if row["receipt_id"] is not None:
+            verdicts = (terminal_receipt_verdicts
+                        if row["status"] in TERMINAL_STATUSES
+                        else open_receipt_verdicts)
+            verdict = verdicts.get(str(row["receipt_id"]))
+            if verdict:
+                return deny(verdict)
         if row["task_id"] in canary_held:
             return deny("owner_gate:canary_HELD")
     if blocker is None and "technical_extra_round" not in context:
