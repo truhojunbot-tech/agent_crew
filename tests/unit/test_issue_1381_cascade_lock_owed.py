@@ -569,3 +569,168 @@ def test_replay_never_steals_a_live_owners_lease(env, monkeypatch):
     assert responses["post"].status_code == 200
     assert len(_reviews(queue, parent)) == 1
     assert queue.outbox_get(parent)["state"] == "applied"
+
+
+# ── round 4: cancelled fallback must not hide a lock-owed review (#1381) ──
+
+
+def test_has_successor_ignores_cancelled_fallback(env):
+    """A cancelled original_task_id fallback never counts as a successor."""
+    from tests.unit.test_late_result_one_chain import _prepare
+
+    queue = _prepare(env._db_path, "pending")
+    assert queue.has_successor("impl-root") is True
+
+    assert queue.cancel("fallback-impl-root-d1") is True
+    assert queue.has_successor("impl-root") is False
+
+    queue.enqueue(TaskRequest(
+        task_id="review-impl-root-r0", task_type="review",
+        description="review", branch="feature",
+        context={"prev_task_id": "impl-root"},
+    ))
+    assert queue.has_successor("impl-root") is True
+
+
+def test_record_cascade_enqueue_failure_checks_intended_successor(env):
+    """Only the intended successor suppresses lock recovery when named."""
+    from agent_crew.pipeline import CASCADE_LOCK_OWED, record_cascade_enqueue_failure
+    from agent_crew.protocol import TaskResult
+    from agent_crew.queue import _CEA_SYSTEM_SUCCESSOR_PROVENANCE
+
+    queue = env
+    parent = "impl-1381-intended"
+    queue.enqueue(TaskRequest(
+        task_id=parent, task_type="implement", description="change",
+        branch="feature", project="agent_crew",
+        context={"repo": "owner/repo", "risk_tier": 1,
+                 "cascade_enqueue_failure": {
+                     "reason": "database is locked",
+                     "missing_step": "review",
+                     "lineage_task_id": parent,
+                     "lineage_root_task_id": parent,
+                     "successor_task_id": f"review-{parent}-r0",
+                 }},
+    ))
+    queue.submit_result(parent, TaskResult(
+        task_id=parent, status="completed", summary="done", pr_number=1381))
+    # Another original_task_id row exists (non-cancelled), but the intended
+    # review successor does not.
+    queue.enqueue(TaskRequest(
+        task_id=f"retry-{parent}-a1", task_type="implement",
+        description="earlier retry", branch="feature", project="agent_crew",
+        context={"original_task_id": parent},
+    ), _successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE)
+    assert queue.has_successor(parent) is True
+    assert queue.outbox_get(parent)["state"] == "applied"
+
+    CASCADE_LOCK_OWED.set(False)
+    record_cascade_enqueue_failure(
+        queue, parent, "review",
+        sqlite3.OperationalError("database is locked"),
+        coordinator_notify_fn=lambda m: True,
+    )
+    assert CASCADE_LOCK_OWED.get() is True
+    assert queue.outbox_get(parent)["state"] == "pending"
+
+    # Once the intended successor exists, a later error does not reopen.
+    queue.enqueue(TaskRequest(
+        task_id=f"review-{parent}-r0", task_type="review",
+        description="review", branch="feature", project="agent_crew",
+        context={"prev_task_id": parent},
+    ))
+    claim = queue.outbox_claim(parent, "owner-check")
+    assert claim and queue.outbox_mark_applied(parent, "owner-check")
+    CASCADE_LOCK_OWED.set(False)
+    record_cascade_enqueue_failure(
+        queue, parent, "review",
+        sqlite3.OperationalError("database is locked"),
+        coordinator_notify_fn=lambda m: True,
+    )
+    assert CASCADE_LOCK_OWED.get() is False
+    assert queue.outbox_get(parent)["state"] == "applied"
+
+
+@pytest.mark.parametrize("release_point", ["after_enqueue_attempts", "before_lease_finish"])
+def test_late_completion_with_cancelled_fallback_under_lock_keeps_review_owed(
+        env, monkeypatch, release_point):
+    """RC finding (8058795358): late completion cancelling a fallback under a
+    real SQLite writer lock must keep its review owed until the first replay."""
+    from agent_crew import server
+    from tests.unit.test_late_result_one_chain import _prepare
+
+    db = env._db_path
+    queue = _prepare(db, "pending")
+    queue.patch_context("impl-root", {"risk_tier": 1, "repo": "owner/repo"})
+    monkeypatch.setattr(server, "verify_task_artifact", lambda *a, **k: (True, "verified"))
+    monkeypatch.setattr(server, "dispatch_base_absent_hold", lambda *a, **k: None)
+    _short_busy(monkeypatch)
+
+    real_enqueue = TaskQueue.enqueue
+    real_finish = server._finish_cascade_lease
+    holder = []
+    review_attempts = 0
+
+    def release_holder():
+        for writer in holder:
+            writer.rollback()
+            writer.close()
+        holder.clear()
+
+    def lock_review_enqueue(self, task, *args, **kwargs):
+        nonlocal review_attempts
+        if task.task_id == "review-impl-root-r0":
+            review_attempts += 1
+            if not holder:
+                writer = sqlite3.connect(db, timeout=0, check_same_thread=False)
+                writer.execute("BEGIN IMMEDIATE")
+                holder.append(writer)
+            try:
+                return real_enqueue(self, task, *args, **kwargs)
+            finally:
+                if release_point == "after_enqueue_attempts" and review_attempts >= 3:
+                    release_holder()
+        return real_enqueue(self, task, *args, **kwargs)
+
+    def finish_after_unlock(*args, **kwargs):
+        if release_point == "before_lease_finish":
+            release_holder()
+        return real_finish(*args, **kwargs)
+
+    monkeypatch.setattr(TaskQueue, "enqueue", lock_review_enqueue)
+    monkeypatch.setattr(server, "_finish_cascade_lease", finish_after_unlock)
+    app = create_app(db, watchdog_disabled=True, anomaly_disabled=True,
+                     identity_required=False, coordinator_notify_fn=lambda m: True)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.post("/tasks/impl-root/result", json={
+            "task_id": "impl-root", "status": "completed",
+            "summary": "original finished", "branch": "feature",
+            "commit": "b" * 40, "pr_number": 1381,
+        })
+    release_holder()
+    monkeypatch.setattr(TaskQueue, "enqueue", real_enqueue)
+    monkeypatch.setattr(server, "_finish_cascade_lease", real_finish)
+
+    assert response.status_code == 200, response.text
+    assert response.json().get("status") != "ignored_late_result", response.text
+    assert review_attempts == 3
+    assert queue.get_task_status("impl-root") == "completed"
+    assert queue.get_task_status("fallback-impl-root-d1") == "cancelled"
+    assert _reviews(queue, "impl-root") == []
+    if release_point == "after_enqueue_attempts":
+        marker = queue.get_task("impl-root").context.get("cascade_enqueue_failure")
+        assert isinstance(marker, dict) and marker.get("successor_task_id") == "review-impl-root-r0"
+    else:
+        assert "cascade_enqueue_failure" not in queue.get_task("impl-root").context
+    assert queue.outbox_get("impl-root")["state"] == "pending"
+
+    replay_app = create_app(db, watchdog_disabled=True, anomaly_disabled=True,
+                            identity_required=False, coordinator_notify_fn=lambda m: True)
+    with TestClient(replay_app) as client:
+        replay = client.post("/admin/replay-suppressed").json()
+    assert replay["pending_remaining"] == 0, replay
+    assert _reviews(queue, "impl-root") == ["review-impl-root-r0"]
+    assert queue.outbox_get("impl-root")["state"] == "applied"
+    with TestClient(replay_app) as client:
+        client.post("/admin/replay-suppressed")
+    assert _reviews(queue, "impl-root") == ["review-impl-root-r0"]

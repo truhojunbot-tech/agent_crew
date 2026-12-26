@@ -1734,19 +1734,29 @@ def finish_cascade_lease(queue: TaskQueue, task_id: str, owner: str, *,
 
 
 def record_cascade_enqueue_failure(queue: TaskQueue, task_id: str, step: str,
-                                   exc: Exception, coordinator_notify_fn=None) -> None:
+                                   exc: Exception, coordinator_notify_fn=None, *,
+                                   successor_task_id: Optional[str] = None) -> None:
     """Keep a failed successor visible on its predecessor and in the notice sink."""
+    context = None
     try:
-        if queue.has_successor(task_id):
+        context = queue.get_task_context(task_id)
+    except Exception:
+        logger.exception("cascade lock marker lookup failed for %s", task_id)
+    failure = context.get("cascade_enqueue_failure") if isinstance(context, dict) else None
+    locked = isinstance(failure, dict) and bool(failure)
+    owed_id = successor_task_id or (
+        failure.get("successor_task_id") if isinstance(failure, dict) else None)
+    try:
+        # #1381: when the intended successor is known, only that task proves the
+        # cascade continued; unrelated or cancelled edges must not suppress
+        # transient-lock recovery.
+        if isinstance(owed_id, str) and owed_id and step != "refusal":
+            if queue.get_task(owed_id, compact=True) is not None:
+                return  # A later side effect failed; the lineage itself continued.
+        elif queue.has_successor(task_id):
             return  # A later side effect failed; the lineage itself continued.
     except Exception:
         logger.exception("cascade successor lookup failed for %s", task_id)
-    locked = False
-    try:
-        context = queue.get_task_context(task_id)
-        locked = isinstance(context, dict) and bool(context.get("cascade_enqueue_failure"))
-    except Exception:
-        logger.exception("cascade lock marker lookup failed for %s", task_id)
     if exception_failure_kind(exc) == FailureKind.TRANSIENT:
         CASCADE_LOCK_OWED.set(True)
         # #1381: a lock leaves the successor owed. Reopen the parent's outbox
@@ -2289,6 +2299,7 @@ def auto_enqueue_fix(
     """
     from agent_crew.lineage_human_gate import LineageSiblingActiveError
 
+    fix_id: Optional[str] = None
     try:
         review_task = queue.get_task(review_task_id)
         if review_task is None:
@@ -2809,7 +2820,7 @@ def auto_enqueue_fix(
         raise
     except MalformedStoredRow as exc:
         record_cascade_enqueue_failure(queue, review_task_id, "fix", exc,
-                                       coordinator_notify_fn)
+                                       coordinator_notify_fn, successor_task_id=fix_id)
         raise
     except AdmissionRefused as exc:
         _record_successor_refused(queue, review_task_id, f"admission:{exc.gate.reason}",
@@ -2823,7 +2834,7 @@ def auto_enqueue_fix(
     except Exception as e:
         logger.warning(f"auto_enqueue_fix: unexpected error: {e}")
         record_cascade_enqueue_failure(queue, review_task_id, "fix", e,
-                                       coordinator_notify_fn)
+                                       coordinator_notify_fn, successor_task_id=fix_id)
         return None
 
 
@@ -3024,6 +3035,7 @@ def auto_enqueue_review(
     Returns the new review task_id, or ``None`` when no review is created.
     Unexpected failures are recorded on the predecessor and noticed.
     """
+    review_id: Optional[str] = None
     try:
         impl_task = queue.get_task(impl_task_id)
         if impl_task is None:
@@ -3400,7 +3412,7 @@ def auto_enqueue_review(
         raise
     except MalformedStoredRow as exc:
         record_cascade_enqueue_failure(queue, impl_task_id, "review", exc,
-                                       coordinator_notify_fn)
+                                       coordinator_notify_fn, successor_task_id=review_id)
         raise
     except AdmissionRefused as exc:
         _record_successor_refused(queue, impl_task_id, f"admission:{exc.gate.reason}",
@@ -3414,7 +3426,7 @@ def auto_enqueue_review(
     except Exception as e:
         logger.warning(f"auto_enqueue_review: unexpected error: {e}")
         record_cascade_enqueue_failure(queue, impl_task_id, "review", e,
-                                       coordinator_notify_fn)
+                                       coordinator_notify_fn, successor_task_id=review_id)
         return None
 
 
@@ -3439,6 +3451,7 @@ def auto_enqueue_test(
     Returns the new test task_id, or ``None`` when no test is created
     (review missing/rejected, exception).
     """
+    test_id: Optional[str] = None
     try:
         review_task = queue.get_task(review_task_id)
         if review_task is None:
@@ -3622,7 +3635,7 @@ def auto_enqueue_test(
     except Exception as e:
         logger.warning(f"auto_enqueue_test: unexpected error: {e}")
         record_cascade_enqueue_failure(queue, review_task_id, "test", e,
-                                       coordinator_notify_fn)
+                                       coordinator_notify_fn, successor_task_id=test_id)
         return None
 
 

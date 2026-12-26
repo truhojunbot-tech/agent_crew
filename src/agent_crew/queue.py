@@ -11274,7 +11274,8 @@ class TaskQueue:
             row = conn.execute(
                 "SELECT 1 FROM tasks WHERE json_valid(context) AND "
                 "(json_extract(context, '$.prev_task_id') = ? OR "
-                "json_extract(context, '$.original_task_id') = ?) LIMIT 1",
+                "(json_extract(context, '$.original_task_id') = ? "
+                "AND status != 'cancelled')) LIMIT 1",
                 (task_id, task_id),
             ).fetchone()
             return row is not None
