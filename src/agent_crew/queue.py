@@ -66,6 +66,7 @@ from agent_crew.risk_tier import (
     _invalid_risk_declaration,
     is_malformed_risk_declaration,
     is_valid_risk_tier,
+    merge_inherited_risk_declaration,
     risk_declaration,
 )
 
@@ -5682,8 +5683,13 @@ class TaskQueue:
                             raise InvalidRiskTierError(
                                 "successor context.risk_tier must equal the root risk tier")
                         context["risk_tier"] = root_tier
-                    if isinstance(root_context.get("risk_declaration"), dict):
-                        context["risk_declaration"] = root_context["risk_declaration"]
+                    root_declaration = root_context.get("risk_declaration")
+                    if root_declaration is not None:
+                        context["risk_declaration"] = merge_inherited_risk_declaration(
+                            root_declaration,
+                            context.get("risk_declaration"),
+                            child_context=context,
+                        )
             if refusal is None and task.task_type == "implement":
                 cap = self._max_open_implement()
                 is_system_successor = (

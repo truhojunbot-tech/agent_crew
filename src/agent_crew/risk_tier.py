@@ -142,7 +142,11 @@ def _explicit_risk_declaration(context: Mapping | None) -> dict | None:
             field: raw.get(field) if isinstance(raw.get(field), bool) else None
             for field in RISK_DECLARATION_FIELDS
         }
-        if any(field in raw and isinstance(raw.get(field), bool) for field in RISK_DECLARATION_FIELDS):
+        if context.get("external_impact") is True or context.get("irreversible") is True:
+            values["safety_or_live_change"] = True
+        if context.get("requires_human_gate") is True or context.get("human_gate_required") is True:
+            values["human_gate_required"] = True
+        if any(isinstance(values[field], bool) for field in RISK_DECLARATION_FIELDS):
             inherited_from = raw.get("inherited_from")
             if isinstance(inherited_from, str) and inherited_from:
                 return {**values, "declaration_source": "explicit", "confidence": "high",
@@ -173,6 +177,89 @@ def _explicit_risk_declaration(context: Mapping | None) -> dict | None:
             "confidence": "high",
         }
     return None
+
+
+def merge_inherited_risk_declaration(
+    root_declaration: object,
+    child_declaration: object,
+    *,
+    child_context: Mapping | None = None,
+) -> dict:
+    """Monotonically merge inherited root risk_declaration with a child's declaration.
+
+    Positive safety/owner/architecture facts from either side are never
+    downgraded to false, and malformed/invalid evidence on either side stays
+    typed invalid while preserving any valid boolean facts.
+    """
+    root_malformed = (
+        root_declaration is not None and is_malformed_risk_declaration(root_declaration)
+    )
+    child_malformed = (
+        child_declaration is not None and is_malformed_risk_declaration(child_declaration)
+    )
+    flags_malformed = isinstance(child_context, Mapping) and any(
+        child_context.get(key) is not None and not isinstance(child_context.get(key), bool)
+        for key in BOOL_RISK_CONTEXT_KEYS
+    )
+    root_map = root_declaration if isinstance(root_declaration, Mapping) else {}
+    child_map = child_declaration if isinstance(child_declaration, Mapping) else {}
+
+    merged: dict[str, bool | None] = {}
+    for field in RISK_DECLARATION_FIELDS:
+        root_val = root_map.get(field) if isinstance(root_map.get(field), bool) else None
+        child_val = child_map.get(field) if isinstance(child_map.get(field), bool) else None
+        if field == "bounded_routine_fix":
+            if root_val is False or child_val is False:
+                merged[field] = False
+            elif root_val is True or child_val is True:
+                merged[field] = True
+            else:
+                merged[field] = None
+        else:
+            if root_val is True or child_val is True:
+                merged[field] = True
+            elif root_val is False or child_val is False:
+                merged[field] = False
+            else:
+                merged[field] = None
+
+    child_top_positive = False
+    if isinstance(child_context, Mapping):
+        if child_context.get("external_impact") is True or child_context.get("irreversible") is True:
+            merged["safety_or_live_change"] = True
+            child_top_positive = True
+        if child_context.get("requires_human_gate") is True or child_context.get("human_gate_required") is True:
+            merged["human_gate_required"] = True
+            child_top_positive = True
+
+    if root_malformed or child_malformed or flags_malformed:
+        return {
+            **merged,
+            "declaration_source": RISK_DECLARATION_INVALID_SOURCE,
+            "confidence": None,
+        }
+
+    if any(isinstance(merged[field], bool) for field in RISK_DECLARATION_FIELDS):
+        child_has_bool = child_top_positive or any(
+            isinstance(child_map.get(field), bool) for field in RISK_DECLARATION_FIELDS
+        )
+        root_conf = root_map.get("confidence")
+        confidence = (
+            "high"
+            if child_has_bool
+            else (root_conf if root_conf in ("high", "medium", "low") else "high")
+        )
+        result = {
+            **merged,
+            "declaration_source": "explicit",
+            "confidence": confidence,
+        }
+        inherited_from = child_map.get("inherited_from") or root_map.get("inherited_from")
+        if isinstance(inherited_from, str) and inherited_from:
+            result["inherited_from"] = inherited_from
+        return result
+
+    return _empty_risk_declaration()
 
 
 def risk_declaration(description: str, context: Mapping | None = None) -> dict:

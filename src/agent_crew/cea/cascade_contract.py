@@ -112,24 +112,38 @@ def is_malformed_cascade_record(record: object) -> bool:
     tier = record.get("tier")
     if tier is not None and not is_valid_risk_tier(tier):
         return True
-    if enforced is True and (tier is None or not isinstance(gate, bool)):
-        return True
-    if enforced is False and tier is not None:
-        return True
-    if tier == TIER_3 and gate is not True:
-        return True
     metadata = record.get("metadata")
+    has_meta_tier_key = False
+    meta_tier = None
     if metadata is not None:
         if not isinstance(metadata, Mapping):
             return True
-        if "risk_tier" in metadata and metadata["risk_tier"] is not None:
+        if "risk_tier" in metadata:
+            has_meta_tier_key = True
             meta_tier = metadata["risk_tier"]
-            if not is_valid_risk_tier(meta_tier):
+            if meta_tier is not None and not is_valid_risk_tier(meta_tier):
                 return True
-            if tier is not None and meta_tier != tier:
-                return True
-            if meta_tier == TIER_3 and gate is not True:
-                return True
+
+    has_tier_fact = tier is not None or meta_tier is not None
+    if enforced is True or has_tier_fact:
+        # Producer only emits tier / metadata.risk_tier under enforcement ON,
+        # always with a concrete valid tier and boolean human_gate_required.
+        if enforced is not True:
+            return True
+        if tier is None or not isinstance(gate, bool):
+            return True
+        if has_meta_tier_key and meta_tier != tier:
+            return True
+        if tier == TIER_3 and gate is not True:
+            return True
+    elif enforced is False:
+        # Enforcement OFF emits no tier and no tier metadata.
+        if has_meta_tier_key:
+            return True
+        if isinstance(metadata, Mapping) and metadata.get("risk_tier_source") is not None:
+            return True
+        if record.get("tier_source") is not None:
+            return True
     return False
 
 
