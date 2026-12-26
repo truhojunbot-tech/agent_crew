@@ -5579,7 +5579,7 @@ def create_app(
                     expected_status="in_progress",
                     before_commit=rebase_restore_before_commit(
                         q(), active_task, terminal_result, repo_cwd=_any_worktree_path()),
-                    dispatcher_failed=status == "failed")
+                    dispatcher_failed=True)
                 try:
                     _claude_cloud.record_terminal_cloud_cost(q(), task_id)
                 except Exception:
