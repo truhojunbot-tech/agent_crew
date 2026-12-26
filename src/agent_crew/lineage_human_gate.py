@@ -21,9 +21,47 @@ from agent_crew.risk_tier import risk_declaration
 from agent_crew.role_mapping import PANE_PROVIDERS, provider_family
 from agent_crew.task_state import TERMINAL_STATUSES
 
-_CLEARED_HUMAN_GATE_STATES = frozenset({"NOT_REQUIRED", "APPROVED", "GRANTED"})
+_CLEARED_HUMAN_GATE_STATES = frozenset({"NOT_REQUIRED", "APPROVED"})
 _LIVE_HUMAN_GATE_STATES = frozenset({"PENDING", "DENIED"})
 _LIVE_RUNTIME_STATES = frozenset({"HOLD", "STOP", "PARK"})
+_CEA_GRANT_KEYS = frozenset({"state", "decision_id"})
+
+
+def _is_live_human_gate_state(parsed_gate) -> bool:
+    """Return True when ``human_gate_state`` records a live PENDING/DENIED hold."""
+    if isinstance(parsed_gate, str):
+        return parsed_gate in _LIVE_HUMAN_GATE_STATES
+    if isinstance(parsed_gate, dict):
+        state = parsed_gate.get("state")
+        return isinstance(state, str) and state in _LIVE_HUMAN_GATE_STATES
+    return False
+
+
+def _is_cleared_human_gate_state(parsed_gate) -> bool:
+    """Return True iff a terminal ``HUMAN_GATE`` receipt's gate state is cleared.
+
+    #1428 allows ``NOT_REQUIRED`` / ``APPROVED`` (string or object form).
+    ``GRANTED`` clears only with the CEA §3 object shape
+    ``{"state": "GRANTED", "decision_id": "<nonempty>"}`` (cea/receipt.py,
+    cea/engine.py::_gate_json); scalar ``"GRANTED"`` or missing/null/empty/
+    wrong-type/extra-key objects fail closed.
+    """
+    if isinstance(parsed_gate, str):
+        return parsed_gate in _CLEARED_HUMAN_GATE_STATES
+    if isinstance(parsed_gate, dict):
+        state = parsed_gate.get("state")
+        if not isinstance(state, str):
+            return False
+        if state in _CLEARED_HUMAN_GATE_STATES:
+            return True
+        if state == "GRANTED":
+            decision_id = parsed_gate.get("decision_id")
+            return (
+                set(parsed_gate.keys()) == _CEA_GRANT_KEYS
+                and isinstance(decision_id, str)
+                and bool(decision_id.strip())
+            )
+    return False
 
 
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -3784,29 +3822,30 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     # #1428: a receipt holds only while its owner gate is still live:
     # human_gate_state PENDING/DENIED (JSON string or object), runtime_state
     # HOLD/STOP/PARK, or decision='HUMAN_GATE' on a non-terminal row. A
-    # terminal row's HUMAN_GATE receipt with a cleared gate state
-    # (NOT_REQUIRED/APPROVED/GRANTED) no longer holds later rows.
+    # terminal row's HUMAN_GATE receipt clears only for NOT_REQUIRED/APPROVED
+    # or a CEA GRANTED object with a valid nonempty string decision_id; every
+    # other shape fails closed.
     open_receipt_verdicts = {}
     terminal_receipt_verdicts = {}
     for r in conn.execute(
         "SELECT receipt_id, decision, runtime_state, "
         "json_valid(human_gate_state) AS gate_valid, "
-        "CASE WHEN json_valid(human_gate_state) THEN "
-        "CASE json_type(human_gate_state) "
-        "WHEN 'object' THEN CASE WHEN json_type(human_gate_state, '$.state') = 'text' "
-        "THEN json_extract(human_gate_state, '$.state') END "
-        "WHEN 'text' THEN json_extract(human_gate_state, '$') "
-        "END END AS gate_state "
+        "CASE WHEN json_valid(human_gate_state) THEN human_gate_state END AS gate_json "
         "FROM authorization_receipts WHERE receipt_id IN (SELECT value FROM json_each(?))",
         (json.dumps([row["receipt_id"] for row, _ in authority_rows
                      if row["receipt_id"] is not None]),),
     ):
         rid = r["receipt_id"]
         gate_valid = bool(r["gate_valid"])
-        gate_state = r["gate_state"]
+        parsed_gate = None
+        if gate_valid:
+            try:
+                parsed_gate = json.loads(r["gate_json"])
+            except (ValueError, TypeError, RecursionError):
+                gate_valid = False
         live_hold = (
             r["runtime_state"] in _LIVE_RUNTIME_STATES
-            or (gate_valid and gate_state in _LIVE_HUMAN_GATE_STATES)
+            or (gate_valid and _is_live_human_gate_state(parsed_gate))
         )
         human_gate = r["decision"] == "HUMAN_GATE"
         # Any held version holds the receipt, as the per-row EXISTS did.
@@ -3819,7 +3858,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
             terminal_receipt_verdicts[rid] = "owner_gate:receipt"
         elif not gate_valid:
             terminal_receipt_verdicts.setdefault(rid, "owner_gate:receipt_corrupt")
-        elif human_gate and gate_state not in _CLEARED_HUMAN_GATE_STATES:
+        elif human_gate and not _is_cleared_human_gate_state(parsed_gate):
             terminal_receipt_verdicts[rid] = "owner_gate:receipt"
     canary_held = {r["task_id"] for r in conn.execute(
         "SELECT task_id FROM tokenomics_shadow_receipts "
