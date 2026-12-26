@@ -332,6 +332,9 @@ def _coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
         # Internal lease keys distinguish outcomes. The external kind is a
         # stable coordinator routing contract; keep reasons in the body.
         notice_kind = kind
+        if kind.startswith(_chatgpt_review.EDITED_REPLY_NOTICE + ":"):
+            # Each edited comment has its own lease, including on delivery retry.
+            notice_kind = _chatgpt_review.EDITED_REPLY_NOTICE
         refusal_reason = (kind[len("successor_refused:"):]
                           if kind.startswith("successor_refused:") else
                           recovered_reason[len("successor_refused: "):]
