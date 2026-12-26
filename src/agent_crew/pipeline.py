@@ -2042,6 +2042,38 @@ def _lineage_root_implement(queue: TaskQueue, review_task, tasks_by_id: dict):
     return found
 
 
+def _fix_implementer_binding(queue: TaskQueue, review_task, tasks_by_id: dict,
+                             implementer_agent) -> Optional[str]:
+    """Return the implementer binding a fix row inherits when its lineage has none (#1411).
+
+    Without one the fix row is unbound and the claimer used to rank it behind
+    every override-tagged row. Only implementer-side sources are read: the
+    lineage's ``implementer_agent``, else the nearest implement row's
+    ``agent_override``, else whoever was attributed with running it. A
+    reviewer's binding never lands on a fix row (#773).
+    """
+    if isinstance(implementer_agent, str) and implementer_agent.strip():
+        return implementer_agent.strip()
+    current, seen = review_task, set()
+    while current is not None and current.task_id not in seen:
+        seen.add(current.task_id)
+        if current.task_type == "implement":
+            ctx = current.context if isinstance(current.context, dict) else {}
+            override = ctx.get("agent_override")
+            if isinstance(override, str) and override.strip():
+                return override.strip()
+            attribution = queue.get_attribution(current.task_id) or {}
+            agent = attribution.get("agent")
+            if (isinstance(agent, str) and agent.strip()
+                    and attribution.get("role") in (None, "", "implementer")):
+                return agent.strip()
+            return None
+        cur_ctx = current.context if isinstance(current.context, dict) else {}
+        prev = cur_ctx.get("prev_task_id")
+        current = (tasks_by_id.get(prev) or queue.get_task(prev)) if isinstance(prev, str) else None
+    return None
+
+
 def extract_acceptance_sections(description: str) -> str:
     """Copy the acceptance and test-gate sections of ``description`` verbatim.
 
@@ -2600,13 +2632,21 @@ def auto_enqueue_fix(
                     "issue_url", "repo"):
             if review_ctx.get(key) is not None:
                 fix_context[key] = review_ctx[key]
+        # #1411 review: the lineage's own implementer (explicit, else the
+        # nearest implement row) is resolved before the pane_map default, and
+        # only it may pin the fix row -- a pane_map role holder is not a
+        # lineage fact and can name the reviewer.
+        inherited = _fix_implementer_binding(queue, review_task, tasks_by_id,
+                                             review_ctx.get("implementer_agent"))
         implementer_agent = (
-            review_ctx.get("implementer_agent")
+            inherited
             or (default_agent_for_role("implementer", pane_map) if pane_map else None)
         )
         if implementer_agent:
             fix_context["implementer_agent"] = implementer_agent
         _carry_lineage_intent(fix_context, review_task, "implementer")
+        if not fix_context.get("agent_override") and inherited:
+            fix_context["agent_override"] = inherited
 
         # EGD Step 2 (#51): carry the contract's recommended round budget next
         # to the cap actually in force, so the gap between them is measurable
