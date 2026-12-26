@@ -29,11 +29,12 @@ import tempfile
 import time
 import xml.etree.ElementTree as ElementTree
 from collections.abc import Callable, Mapping
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager, ExitStack, suppress
 from dataclasses import dataclass, field
+from functools import partial
 from typing import NamedTuple, Optional
 
-from agent_crew.process_cleanup import kill_session
+from agent_crew.process_cleanup import kill_session, process_stat, session_members
 from agent_crew.protocol import TaskResult
 from agent_crew.auto_batch import BatchHandoff
 from agent_crew.host_suite import HostSuiteAbandoned, HostSuiteDeferred, host_suite_slot
@@ -621,14 +622,67 @@ def _test_environment_identity(state: Optional[Mapping], timeout_s: float) -> st
     return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
 
+def terminate_script_group(pgid: int, start_ticks: int, grace_s: float) -> str:
+    """Signal only the recorded session leader, rechecking identity at escalation."""
+    if not (isinstance(pgid, int) and pgid > 1 and isinstance(start_ticks, int)):
+        return "process_group_unavailable"
+    try:
+        if os.getsid(pgid) != pgid or process_stat(pgid)[1] != start_ticks:
+            return "process_group_unavailable"
+        # A worker can close stdout and outlive the shell. Remember original
+        # members so we can still verify the session after the shell is reaped.
+        members = dict(session_members(pgid))
+        if process_stat(pgid)[1] != start_ticks:
+            return "process_group_unavailable"
+        os.killpg(pgid, signal.SIGTERM)
+    except OSError:
+        return "process_group_unavailable"
+    # The shell can be a zombie while a TERM-resistant worker holds stdout.
+    # Do not infer group exit from the leader's state.
+    time.sleep(max(0, grace_s))
+    current = process_stat(pgid)[1]
+    if current is None:
+        if not any(ticks is not None and members.get(pid) == ticks
+                   for pid, ticks in session_members(pgid)):
+            return "script_group_terminated"
+    elif current != start_ticks:
+        return "process_group_unavailable"
+    try:
+        with suppress(ProcessLookupError):
+            os.killpg(pgid, signal.SIGKILL)
+        kill_session(pgid, signal.SIGKILL)
+    except PermissionError:
+        return "process_group_unavailable"
+    return "script_group_terminated"
+
+
+GroupWriter = Callable[[int | None, int | None], bool]
+
+
 def run_command(command: str, cwd: str, timeout_s: float,
-                *, env: Optional[Mapping[str, str]] = None) -> RunOutcome:
+                *, env: Optional[Mapping[str, str]] = None,
+                set_group: GroupWriter | None = None) -> RunOutcome:
     """Run ``command`` in ``cwd``; kill its process group and session on timeout."""
     started = time.monotonic()
     proc = subprocess.Popen(
         ["/bin/sh", "-c", command], cwd=cwd, stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT, text=True, start_new_session=True,
         env=dict(env) if env is not None else test_environment(cwd, {}))
+    if set_group:
+        try:
+            start_ticks = process_stat(proc.pid)[1]
+            if start_ticks is None:
+                raise RuntimeError("cannot identify script process group")
+            if not set_group(proc.pid, start_ticks):
+                raise HostSuiteAbandoned("lease_changed")
+        except BaseException:
+            # DELETE may have won between admission and publication. This
+            # unreaped child is still ours, and no canceller can see it.
+            with suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            kill_session(proc.pid, signal.SIGKILL)
+            proc.communicate()
+            raise
     timed_out = False
     try:
         output, _ = proc.communicate(timeout=timeout_s)
@@ -642,6 +696,10 @@ def run_command(command: str, cwd: str, timeout_s: float,
         except (ProcessLookupError, PermissionError):
             pass
         output, _ = proc.communicate()
+    finally:
+        # Loss of the lease also suppresses base caching and further reruns.
+        if set_group and not set_group(None, None):
+            raise HostSuiteAbandoned("lease_changed")
     counts, ids = parse_test_output(output or "")
     return RunOutcome(exit_code=None if timed_out else proc.returncode, counts=counts,
                       failing_ids=ids, timed_out=timed_out,
@@ -1327,7 +1385,7 @@ def integration_test_task(task, repo: str, project: str) -> bool:
 
 
 def execute_test_task(task, *, repo: str, state: Optional[Mapping], cache_dir: str,
-                      runner: Callable = run_command,
+                      runner: Callable | None = None, set_group: GroupWriter | None = None,
                       load_gate: Optional[HostLoadGate] = None, project: str = "") -> TaskResult:
     """Run one script test. Hand-offs and abandoned waits propagate to the server."""
     ctx = task.context if isinstance(task.context, dict) else {}
@@ -1352,6 +1410,8 @@ def execute_test_task(task, *, repo: str, state: Optional[Mapping], cache_dir: s
             logger.warning("script test: ingress test_scope ignored (§7.2) task_id=%s requested=%r",
                            task.task_id, ctx.get("test_scope"))
         force_full = integration_test_task(task, repo, project)
+        if runner is None:
+            runner = partial(run_command, set_group=set_group)
         record = run_script_test(repo, base_sha=base_sha, head_sha=head_sha, state=state,
                                  cache_dir=cache_dir, runner=runner, load_gate=load_gate,
                                  task_id=task.task_id, priority=getattr(task, "priority", 3),

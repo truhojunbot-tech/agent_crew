@@ -866,6 +866,9 @@ _EXEC_STATE_COLUMN_TYPES = (
     ("last_heartbeat_at", "REAL"),
     ("last_heartbeat_source", "TEXT"),
     ("result_posted_at", "REAL"),
+    ("script_pgid", "INTEGER"),
+    ("script_start_ticks", "INTEGER"),
+    ("script_suite_slot", "TEXT"),
 )
 _DDL_MIGRATE_EXEC_STATE_COLUMNS = tuple(
     f"ALTER TABLE tasks ADD COLUMN {name} {sql_type} DEFAULT NULL"
@@ -9369,7 +9372,8 @@ class TaskQueue:
         try:
             conn.execute("SAVEPOINT exec_end")
             conn.execute(
-                "UPDATE tasks SET lease_owner = NULL, lease_expires_at = NULL"
+                "UPDATE tasks SET lease_owner = NULL, lease_expires_at = NULL,"
+                " script_pgid = NULL, script_start_ticks = NULL, script_suite_slot = NULL"
                 + (", result_posted_at = ?" if posted else "") + " WHERE task_id = ?",
                 ((at, task_id) if posted else (task_id,)))
             self._append_exec_event_on(conn, task_id, event, at, **fields)
@@ -9564,6 +9568,7 @@ class TaskQueue:
                 cur = conn.execute(
                     "UPDATE tasks SET dispatched_at = ?, dispatch_channel = ?, dispatch_agent = ?,"
                     " dispatch_target = ?, dispatch_attempt = COALESCE(dispatch_attempt, 0) + 1,"
+                    " script_pgid = NULL, script_start_ticks = NULL, script_suite_slot = NULL,"
                     " lease_owner = ?, lease_expires_at = ?"
                     " WHERE task_id = ?",
                     (at, channel, agent, target, lease_owner, expires, task_id),
@@ -9617,6 +9622,21 @@ class TaskQueue:
             if raise_on_error:
                 raise
         return None
+
+    def set_script_group(self, task_id: str, lease_owner: str,
+                         pgid: int | None, start_ticks: int | None, slot: str | None = None) -> bool:
+        """Publish or clear one command under its dispatch lease, serialized with cancel."""
+        conn = self._connect()
+        try:
+            updated = conn.execute(
+                "UPDATE tasks SET script_pgid=?, script_start_ticks=?, script_suite_slot=?"
+                " WHERE task_id=? AND status='in_progress' AND lease_owner=?"
+                " AND task_type='test' AND dispatch_agent='script' AND dispatch_target='script_tester'",
+                (pgid, start_ticks, slot, task_id, lease_owner))
+            conn.commit()
+            return bool(updated.rowcount)
+        finally:
+            conn.close()
 
     def bind_dispatch_target(self, task_id: str, *, target: str,
                              lease_owner: Optional[str] = None,
@@ -10542,6 +10562,7 @@ class TaskQueue:
 
     def cancel_with_binding(self, task_id: str, *, reason: str = CANCEL_REASON_ATTEMPT,
                             expected_status: Optional[str] = None,
+                            script_group_out: list[tuple[int, int]] | None = None,
                             stale_before: Optional[float] = None,
                             expected_head_sha: Optional[str] = None,
                             release_backfill: bool = False,
@@ -10581,13 +10602,16 @@ class TaskQueue:
         ``prior_status`` is None for an unknown id; ``dispatch_pane_id`` is the
         server-recorded pane the task was pushed to (#336), read under the same
         write lock so a caller signalling that pane never trusts task context.
+        If requested, return the running script group through ``script_group_out``
+        from that same snapshot, only after the cancellation commits.
         """
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT status, receipt_id, dispatch_pane_id, last_activity_at, "
-                "last_heartbeat_at, context FROM tasks WHERE task_id = ?",
+                "last_heartbeat_at, context, task_type, dispatch_agent, dispatch_target, "
+                "script_pgid, script_start_ticks FROM tasks WHERE task_id = ?",
                 (task_id,)).fetchone()
             if row is None:
                 conn.execute("ROLLBACK")
@@ -10664,6 +10688,10 @@ class TaskQueue:
                 _task_state.transition(conn, dependent[0], "orphan_dependent",
                                        ("pending", "in_progress"))
             conn.commit()
+            if (script_group_out is not None and status == "in_progress"
+                    and row["task_type"] == "test" and row["dispatch_agent"] == "script"
+                    and row["dispatch_target"] == "script_tester" and row["script_pgid"]):
+                script_group_out.append((row["script_pgid"], row["script_start_ticks"]))
             return True, status, pane
         finally:
             conn.close()
