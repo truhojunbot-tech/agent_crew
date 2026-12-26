@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from agent_crew.protocol import TaskRequest
 from agent_crew.queue import QUEUE_SCHEMA_VERSION, TaskQueue
 from agent_crew.server import create_app
 
@@ -30,6 +31,7 @@ SCHEMA_SIGNATURES = {
     12: "cfb2bb014c64d1f3886dc40cd680caf1f52d35cc38eb0cd9ed2be9d2993487e5",
     13: "e5ddceaee17c066afb88b33a6b5f440edfd59f126b93caf95fb1fe0a3589a972",
     14: "fcc2916be2a7dde3a75bd85442da5312790f5e3ee560746a27c11202a40cc39b",
+    15: "50637f9877de795a57b2f7cd846c671672f0fdf557c719c1f028ae1acb806100",
 }
 _SOURCE_ROOT = Path(__file__).resolve().parents[2] / "src" / "agent_crew"
 _DDL_SOURCES = {
@@ -196,3 +198,22 @@ def test_version_13_db_gains_admission_projection_objects_idempotently(tmp_path)
             rows = conn.execute("SELECT id FROM admission_projection_version").fetchall()
         assert present == v14_objects
         assert rows == [(1,)]
+
+
+def test_version_14_db_gains_nullable_script_group_columns_idempotently(tmp_path):
+    """#1377: an existing lease has no known process group after migration."""
+    db = str(tmp_path / "tasks.db")
+    queue = TaskQueue(db)
+    queue.enqueue(TaskRequest(task_id="legacy", task_type="test", description="Run suite"))
+    queue.dequeue(agent="script", role="tester")
+    queue.record_dispatch("legacy", channel="api", agent="script",
+                          target="script_tester", lease_owner="script:legacy")
+    new_columns = ("script_pgid", "script_start_ticks", "script_suite_slot")
+    with sqlite3.connect(db) as conn:
+        for column in new_columns:
+            conn.execute(f"ALTER TABLE tasks DROP COLUMN {column}")
+
+    for _ in range(2):
+        state = TaskQueue(db).get_exec_state("legacy")
+        assert state["lease_owner"] == "script:legacy"
+        assert all(state[column] is None for column in new_columns)
