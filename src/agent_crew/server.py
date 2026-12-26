@@ -8129,6 +8129,7 @@ def create_app(
         impl_task_id: str,
         pr_number: Optional[int] = None,
         result=None,
+        acceptance_id: int | None = None,
     ) -> None:
         """HTTP-side wrapper: run the transport-agnostic cascade then push.
 
@@ -8150,6 +8151,7 @@ def create_app(
             repo_cwd=_any_worktree_path(),
             coordinator_notify_fn=coordinator_notify_fn,
             reviewer_provider=_DISPATCH_ROLE_TO_AGENT.get("reviewer", ""),
+            source_acceptance_id=acceptance_id,
         )
         if isinstance(review_id, str) and review_id:
             try:
@@ -8162,7 +8164,8 @@ def create_app(
               and parent.context.get("review_retry_task_id")):
             _try_push_next("implementer")
 
-    def _auto_enqueue_test(review_task_id: str, repo: str = "") -> None:
+    def _auto_enqueue_test(review_task_id: str, repo: str = "",
+                           acceptance_id: int | None = None) -> None:
         """HTTP-side wrapper: run the transport-agnostic cascade then push.
         See ``_auto_enqueue_review`` for the rationale (#123)."""
         test_id = _pipeline_auto_enqueue_test(
@@ -8173,6 +8176,7 @@ def create_app(
             repo=repo,
             repo_cwd=_any_worktree_path(),
             tester_agent=_DISPATCH_ROLE_TO_AGENT.get("tester"),
+            source_acceptance_id=acceptance_id,
             coordinator_notify_fn=coordinator_notify_fn,
         )
         if test_id:
@@ -8216,7 +8220,8 @@ def create_app(
         ctx_project = str((ctx or {}).get("project") or "").strip()
         return row_project or ctx_project or str(_server_identity()["project"] or "").strip()
 
-    def _requeue_review_at_head(review_task_id: str, pr_number, head: str, ctx) -> None:
+    def _requeue_review_at_head(review_task_id: str, pr_number, head: str, ctx, *,
+                                acceptance_id: int | None = None) -> None:
         """Enqueue one head-anchored review for a PR whose head moved (#304).
 
         The body is shared with the MCP transport (#887); only the project
@@ -8227,9 +8232,11 @@ def create_app(
             project=_successor_project_for(
                 review_task_id, ctx if isinstance(ctx, dict) else {}),
             reviewer_provider=_DISPATCH_ROLE_TO_AGENT.get("reviewer", ""),
+            source_acceptance_id=acceptance_id,
             coordinator_notify_fn=coordinator_notify_fn)
 
-    def _auto_enqueue_fix(review_task_id: str, repo: str = "") -> Optional[str]:
+    def _auto_enqueue_fix(review_task_id: str, repo: str = "",
+                          acceptance_id: int | None = None) -> Optional[str]:
         """HTTP-side wrapper: run the transport-agnostic cascade then push.
         See ``_auto_enqueue_review`` for the rationale (#123, #244)."""
         # The cascade records its own errors, but the invariant it is
@@ -8253,6 +8260,7 @@ def create_app(
                 repo_cwd=_any_worktree_path(),
                 # #314 §4 P0: replay 중엔 fix-budget exhaustion PR comment skip.
                 suppress_side_effects=_REPLAYING.get(),
+                source_acceptance_id=acceptance_id,
                 coordinator_notify_fn=coordinator_notify_fn,
             )
             if fix_id:
@@ -8414,6 +8422,7 @@ def create_app(
                 branch=branch, context=context, project=parent.project),
                 ingress="cascade.fix",
                 _source_acceptance_id=acceptance_id,
+                _source_parent_task_id=test_task_id,
                 _successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE)
         except SupersededAcceptance:
             raise  # The expired lease no longer owns the outbox.
@@ -8497,6 +8506,7 @@ def create_app(
         from agent_crew.queue import TaskAlreadyExistsError as _TAE
         try:
             q().enqueue(successor, ingress="retry.failed_task",
+                        _source_parent_task_id=task_id,
                         _successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE)
         except _TAE:
             logger.info("dispatcher: capacity successor %s already exists", successor.task_id)
@@ -8672,6 +8682,7 @@ def create_app(
             try:
                 q().enqueue(retry_req, ingress="retry.failed_task",
                             _source_acceptance_id=acceptance_id,
+                            _source_parent_task_id=task_id,
                             _successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE)
             except _TAE:
                 logger.info(f"_auto_retry_failed_task: {retry_req.task_id} 이미 존재 — 멱등 skip")
@@ -10568,7 +10579,8 @@ def create_app(
                 pass  # bounded subset retry replaces the generic fix cascade
             elif task_type == "test" and _test_verdict == "failed":
                 logger.info(f"POST /tasks/{task_id}/result: actionable test failure; enqueueing fix")
-                _fix_id = _auto_enqueue_fix(task_id, repo=str((ctx or {}).get("repo") or ""))
+                _fix_id = _auto_enqueue_fix(task_id, repo=str((ctx or {}).get("repo") or ""),
+                                            acceptance_id=task_type.acceptance_id)
                 _round = int((ctx or {}).get("fix_round") or 0) + 1
                 if not _fix_id:
                     try:
@@ -10618,7 +10630,7 @@ def create_app(
             if task_type == "implement" and result.status == "completed":
                 logger.info(f"POST /tasks/{task_id}/result: impl task completed, auto-enqueueing review")
                 _auto_enqueue_review(task_id, pr_number=result.pr_number,
-                                     result=result)
+                                     result=result, acceptance_id=task_type.acceptance_id)
             # Auto-transition: review approved → auto-enqueue test task. Use
             # the defensive verdict resolver so a clean `verdict=null`+`[]`
             # review counts as approved (#100). Skip when the review task was
@@ -10660,7 +10672,8 @@ def create_app(
                             f"POST /tasks/{task_id}/result: could not record the "
                             f"suppressed publication for {task_id}")
                     if _pub.requeue_head:
-                        _requeue_review_at_head(task_id, _review_pr, _pub.requeue_head, ctx)
+                        _requeue_review_at_head(task_id, _review_pr, _pub.requeue_head, ctx,
+                                                acceptance_id=task_type.acceptance_id)
                     _review_pr = None
                 # #314: replay handles durable transitions only. A separate
                 # marker-checked sweep repairs missing review comments (#1394).
@@ -10693,7 +10706,8 @@ def create_app(
                                    task_id)
                 else:
                     logger.info(f"POST /tasks/{task_id}/result: review task approved, auto-enqueueing test")
-                    _auto_enqueue_test(task_id, repo=_review_repo)
+                    _auto_enqueue_test(task_id, repo=_review_repo,
+                                       acceptance_id=task_type.acceptance_id)
             # #244: review requested changes → auto-enqueue the fix. The
             # rejection path used to just end here, so every extra review round
             # needed an operator to hand-enqueue the fix with the findings
@@ -10702,7 +10716,8 @@ def create_app(
             elif (task_type == "review" and _resolve_verdict(result) == "request_changes"
                     and not _batch_failure and _review_result_is_actionable(result)):
                 logger.info(f"POST /tasks/{task_id}/result: review requested changes, auto-enqueueing fix")
-                _auto_enqueue_fix(task_id, repo=_review_repo)
+                _auto_enqueue_fix(task_id, repo=_review_repo,
+                                  acceptance_id=task_type.acceptance_id)
             # #171: test passed → merge the PR. pr_number carried via test context.
             if task_type == "test" and result.status == "completed":
                 test_pr = result.pr_number or _task_ctx.get("pr_number")

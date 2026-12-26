@@ -519,7 +519,7 @@ def build_mcp_server(
             # every watch-ingested issue — and the review is pointed at a commit
             # that never contained the work.
             auto_enqueue_review(queue, task_id, pr_number=result.pr_number,
-                                result=result)
+                                result=result, source_acceptance_id=task_type.acceptance_id)
         elif task_type == "review" and _resolve_verdict(result) == "approve":
             # #887: the #304 head gate HTTP applies before acting on an
             # approval. A verdict about a head that has moved neither spends a
@@ -545,9 +545,10 @@ def build_mcp_server(
                     # without it this transport stranded the lineage.
                     requeue_review_at_head(
                         queue, task_id, _review_pr, _pub.requeue_head, _ctx,
-                        project=_successor_project(queue, queue.get_task(task_id)))
+                        project=_successor_project(queue, queue.get_task(task_id)),
+                        source_acceptance_id=task_type.acceptance_id)
             else:
-                auto_enqueue_test(queue, task_id)
+                auto_enqueue_test(queue, task_id, source_acceptance_id=task_type.acceptance_id)
         elif task_type == "review" and _resolve_verdict(result) == "request_changes":
             # #244: the rejection path must cascade on this transport too,
             # otherwise an MCP-only crew stalls on every request_changes.
@@ -557,12 +558,14 @@ def build_mcp_server(
             # unlike the HTTP wrapper, there is no process-cwd fallback to
             # avoid, only "use what the task context already names."
             auto_enqueue_fix(queue, task_id, repo=(_task_ctx or {}).get("repo") or "",
-                             require_repo_default=True)
+                             require_repo_default=True,
+                             source_acceptance_id=task_type.acceptance_id)
         actionable_test_failure = (task_type == "test"
                                    and handle_test_result(result) == "failed")
         if actionable_test_failure:
             fix_id = auto_enqueue_fix(queue, task_id, repo=(_task_ctx or {}).get("repo") or "",
-                                      require_repo_default=True)
+                                      require_repo_default=True,
+                                      source_acceptance_id=task_type.acceptance_id)
             round_number = int((_task_ctx or {}).get("fix_round") or 0) + 1
             if not fix_id and queue.get_task(fix_task_id(task_id, round_number)) is None:
                 logger.info("MCP test failure %s has no fix successor", task_id)

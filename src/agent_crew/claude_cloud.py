@@ -1042,7 +1042,10 @@ def _enqueue_cloud_retry_once(queue: TaskQueue, task: TaskRequest,
         project=task.project,
     )
     try:
+        accepted = queue.get_result(task.task_id, compact=True)
         queue.enqueue(retry, ingress="retry.failed_task",
+                      _source_acceptance_id=accepted.acceptance_id if accepted else None,
+                      _source_parent_task_id=task.task_id,
                       _successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE)
     except TaskAlreadyExistsError:
         pass  # A repeated reconciliation uses the same successor id.

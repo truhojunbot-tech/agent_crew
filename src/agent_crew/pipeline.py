@@ -1316,6 +1316,7 @@ def _review_round_cap(queue: TaskQueue, predecessor: TaskRequest, review_id: str
 
 def requeue_review_at_head(queue: TaskQueue, review_task_id: str, pr_number, head: str,
                            ctx, *, project: str, reviewer_provider: str = "",
+                           source_acceptance_id: int | None = None,
                            coordinator_notify_fn=None) -> str | ReviewRoundCapReached | None:
     """Enqueue one head-anchored review for a PR whose head moved (#304).
 
@@ -1373,11 +1374,15 @@ def requeue_review_at_head(queue: TaskQueue, review_task_id: str, pr_number, hea
             project=project,
         ),
                       ingress="watchdog.stale_review",
+                      _source_acceptance_id=source_acceptance_id,
+                      _source_parent_task_id=review_task_id,
                       _successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE)
         logger.info(
             f"requeue_review_at_head: enqueued {new_id} for PR #{pr_number} at "
             f"{head[:12]}, superseding {review_task_id} (#304)")
         return new_id
+    except SupersededAcceptance:
+        return None  # The superseded review result no longer owns the head requeue.
     except TaskAlreadyExistsError:
         logger.info(
             f"requeue_review_at_head: {new_id} already exists — another result "
@@ -1619,6 +1624,7 @@ def _inherit_root_risk(tasks_by_id: dict, parent_task, context: dict) -> None:
 def _enqueue_with_inherited_risk(queue: TaskQueue, task: TaskRequest,
                                  tasks_by_id: dict, parent_task, *,
                                  ingress: str, source_acceptance_id: int | None = None,
+                                 source_parent_task_id: str | None = None,
                                  successor_provenance=None,
                                  coordinator_notify_fn=None) -> None:
     """Keep inherited risk out of the broker payload, then record it (#578)."""
@@ -1638,6 +1644,7 @@ def _enqueue_with_inherited_risk(queue: TaskQueue, task: TaskRequest,
         try:
             queue.enqueue(task, ingress=ingress,
                           _source_acceptance_id=source_acceptance_id,
+                          _source_parent_task_id=source_parent_task_id,
                           _successor_provenance=successor_provenance)
             break
         except sqlite3.OperationalError as exc:
@@ -2213,6 +2220,7 @@ def auto_enqueue_fix(
     repo_cwd: str = "",
     require_repo_default: bool = False,
     suppress_side_effects: bool = False,
+    source_acceptance_id: int | None = None,
     coordinator_notify_fn=None,
 ) -> Optional[str]:
     """Create the fix task after an actionable review or test failure (#244, #795).
@@ -2730,7 +2738,11 @@ def auto_enqueue_fix(
                 context=fix_context,
                 project=_successor_project(queue, review_task, server_project),
             ), tasks_by_id, review_task, ingress="cascade.fix",
-                source_acceptance_id=review_result.acceptance_id,
+                source_acceptance_id=(
+                    source_acceptance_id if source_acceptance_id is not None
+                    else review_result.acceptance_id
+                ),
+                source_parent_task_id=review_task_id,
                 successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE,
                 coordinator_notify_fn=coordinator_notify_fn)
         except SupersededAcceptance:
@@ -2981,6 +2993,7 @@ def auto_enqueue_review(
     repo_cwd: str = "",
     coordinator_notify_fn=None,
     reviewer_provider: str = "",
+    source_acceptance_id: int | None = None,
 ) -> str | ReviewRoundCapReached | None:
     """Create the review task that follows a completed impl task.
 
@@ -2999,7 +3012,8 @@ def auto_enqueue_review(
         # Completed implementations are immutable, including when resumed
         # after a gate. Bind both review and missing-PR retry to that result.
         accepted = queue.get_result(impl_task_id, compact=True)
-        acceptance_id = accepted.acceptance_id if accepted else None
+        acceptance_id = (source_acceptance_id if source_acceptance_id is not None
+                         else (accepted.acceptance_id if accepted else None))
         # The whole review/test contract, as admission decided it (§11.2 #14).
         # Everything below reads this; nothing below classifies anything.
         contract = _cascade.stored(impl_task)
@@ -3143,6 +3157,7 @@ def auto_enqueue_review(
                             _ancestor_tasks_by_id(queue, impl_task),
                             impl_task, ingress="retry.failed_task",
                             source_acceptance_id=acceptance_id,
+                            source_parent_task_id=impl_task_id,
                             successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE,
                             coordinator_notify_fn=coordinator_notify_fn,
                         )
@@ -3353,6 +3368,7 @@ def auto_enqueue_review(
                 queue, review_req, _ancestor_tasks_by_id(queue, impl_task),
                 impl_task, ingress="cascade.review",
                 source_acceptance_id=acceptance_id,
+                source_parent_task_id=impl_task_id,
                 successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE,
                 coordinator_notify_fn=coordinator_notify_fn)
         except TaskAlreadyExistsError:
@@ -3401,6 +3417,7 @@ def auto_enqueue_test(
     repo: str = "",
     repo_cwd: str = "",
     tester_agent: Optional[str] = None,
+    source_acceptance_id: int | None = None,
     coordinator_notify_fn=None,
 ) -> Optional[str]:
     """Create the test task that follows an approved review.
@@ -3567,7 +3584,11 @@ def auto_enqueue_test(
             _enqueue_with_inherited_risk(
                 queue, test_req, tasks_by_id, review_task,
                 ingress="cascade.test",
-                source_acceptance_id=review_result.acceptance_id,
+                source_acceptance_id=(
+                    source_acceptance_id if source_acceptance_id is not None
+                    else review_result.acceptance_id
+                ),
+                source_parent_task_id=review_task_id,
                 successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE,
                 coordinator_notify_fn=coordinator_notify_fn)
         except TaskAlreadyExistsError:

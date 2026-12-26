@@ -426,13 +426,23 @@ _TEXT_CAP = 6000
 
 
 @dataclass(frozen=True)
+class _PriorApproval:
+    #: completed ancestor review task that approved an earlier head
+    task_id: str
+    reviewed_sha: str
+    verdict: str = "approve"
+
+
+@dataclass(frozen=True)
 class _Lineage:
     #: the oldest implement ancestor: its description is the spec
     root: Optional[TaskRequest] = None
     #: the newest implement ancestor: the change under review
     nearest: Optional[TaskRequest] = None
-    #: reviewed_sha of the newest review older than ``nearest``
+    #: reviewed_sha of the newest review older than ``nearest`` (or superseded review)
     prev_reviewed_sha: str = ""
+    #: newest completed approved ancestor review (historical; never approval of a new head)
+    inherited_approval: Optional[_PriorApproval] = None
 
 
 def _lineage(conn, task: TaskRequest) -> _Lineage:
@@ -441,6 +451,7 @@ def _lineage(conn, task: TaskRequest) -> _Lineage:
     context = task.context if isinstance(task.context, dict) else {}
     root = nearest = None
     prev_reviewed_sha = ""
+    inherited_approval = None
     seen: set[str] = set()
     current = context.get("prev_task_id")
     while isinstance(current, str) and current and current not in seen:
@@ -454,26 +465,69 @@ def _lineage(conn, task: TaskRequest) -> _Lineage:
         if parent.task_type == "implement":
             root = parent
             nearest = nearest or parent
-        elif (parent.task_type == "review" and nearest is not None and not prev_reviewed_sha
-              and isinstance(parent_context.get("reviewed_sha"), str)):
-            prev_reviewed_sha = parent_context["reviewed_sha"]
+        elif parent.task_type == "review":
+            rsha = parent_context.get("reviewed_sha")
+            if isinstance(rsha, str) and rsha:
+                if not prev_reviewed_sha:
+                    prev_reviewed_sha = rsha
+                if (inherited_approval is None and parent.status == "completed"
+                        and (parent.verdict == "approve"
+                             or (parent.verdict is None and not parent.findings))):
+                    inherited_approval = _PriorApproval(
+                        task_id=parent.task_id, reviewed_sha=rsha, verdict="approve",
+                    )
         current = parent_context.get("prev_task_id")
-    return _Lineage(root, nearest, prev_reviewed_sha)
+    return _Lineage(root, nearest, prev_reviewed_sha, inherited_approval)
 
 
-def _correction_lines(queue: TaskQueue, lineage: _Lineage, head_sha: str) -> list[str]:
-    """What a fix-round successor changed, from rows the queue already holds.
-
-    ⛔The result is evidence for ``head_sha`` only when it reports that exact
-      commit as completed. Anything else is shown as historical/UNBOUND, never
-      as current (review of PR #1208: RCA4's stale evidence, one section down).
-      Only a binding saved with the result identifies its producer. The
-      current dispatch and requested identities cannot fill gaps (#1179)."""
+def _shows_correction(lineage: _Lineage, head_sha: str) -> bool:
     fix = lineage.nearest
-    if fix is None or lineage.root is None or fix.task_id == lineage.root.task_id:
+    if fix is None or lineage.root is None:
+        return False
+    if fix.task_id != lineage.root.task_id:
+        return True
+    app = lineage.inherited_approval
+    return app is not None and app.reviewed_sha.lower() != head_sha.lower()
+
+
+def _producer_evidence_snapshot(queue: TaskQueue, conn, lineage: _Lineage, head_sha: str) -> dict:
+    """Immutable direct-acceptance & inherited-approval snapshot read inside one txn."""
+    fix = lineage.nearest
+    result = queue._result_on(conn, fix.task_id) if fix is not None else None
+    commit = (result.commit or "") if result is not None else ""
+    status = (result.status or "") if result is not None else ""
+    exact_match = bool(
+        result is not None and status == "completed"
+        and commit and commit.lower() == head_sha.lower()
+    )
+    app = lineage.inherited_approval
+    return {
+        "direct_task_id": fix.task_id if fix is not None else None,
+        "acceptance_id": result.acceptance_id if result is not None else None,
+        "producer_attempt": result.producer_attempt if result is not None else None,
+        "producer_agent": result.producer_agent if result is not None else None,
+        "producer_channel": result.producer_channel if result is not None else None,
+        "producer_lease_owner": result.producer_lease_owner if result is not None else None,
+        "acceptance_kind": result.acceptance_kind if result is not None else None,
+        "result_event_id": result.result_event_id if result is not None else None,
+        "accepted_at": result.accepted_at if result is not None else None,
+        "submitted_commit": commit or None,
+        "result_status": status or None,
+        "exact_head_match": exact_match,
+        "inherited_approval": (
+            {"task_id": app.task_id, "reviewed_sha": app.reviewed_sha, "verdict": app.verdict}
+            if app is not None else None
+        ),
+    }
+
+
+def _format_correction_lines(lineage: _Lineage, head_sha: str,
+                             attempt: Optional[int], dispatch_agent: Optional[str],
+                             result) -> list[str]:
+    if not _shows_correction(lineage, head_sha):
         return []
-    attempt, dispatch_agent = queue.get_dispatch_attempt(fix.task_id)
-    result = queue.get_result(fix.task_id)
+    fix = lineage.nearest
+    assert fix is not None
     summary = (result.summary or "").strip() if result is not None else ""
     commit = (result.commit or "") if result is not None else ""
     status = (result.status or "") if result is not None else ""
@@ -492,13 +546,31 @@ def _correction_lines(queue: TaskQueue, lineage: _Lineage, head_sha: str) -> lis
         binding = f"UNBOUND: the result for this head has status {status}"
     else:
         binding = "bound: the completed result reports the current head"
-    return [
+    lines = [
         f"- task: {fix.task_id}",
         f"- recorded dispatch: attempt {attempt if attempt is not None else 'UNKNOWN'}, "
         f"agent {dispatch_agent or 'UNKNOWN'}",
         f"- result-producing attempt/agent: {producer}",
+    ]
+    if result and result.acceptance_id is not None and result.producer_attempt and result.producer_agent:
+        lines.append(
+            f"- result acceptance: id {result.acceptance_id}, "
+            f"kind {result.acceptance_kind or 'UNKNOWN'}, "
+            f"channel {result.producer_channel or 'UNKNOWN'}, "
+            f"commit {commit or '(none reported)'}"
+        )
+    lines += [
         f"- result: status {status or 'UNKNOWN'}, commit {commit or '(none reported)'}",
         f"- evidence binding: {binding}",
+    ]
+    if lineage.inherited_approval is not None:
+        app = lineage.inherited_approval
+        lines.append(
+            f"- inherited prior approval: task {app.task_id}, sha {app.reviewed_sha}, "
+            f"verdict {app.verdict} (historical at {app.reviewed_sha}; "
+            f"not direct acceptance or approval of current head {head_sha})"
+        )
+    lines += [
         f"- previous reviewed sha: {lineage.prev_reviewed_sha or '(not recorded)'}",
         f"- current head: {head_sha}",
         "- changed files: the list below is the whole PR; the delta since the previous "
@@ -510,6 +582,24 @@ def _correction_lines(queue: TaskQueue, lineage: _Lineage, head_sha: str) -> lis
          "the current head)"),
         summary[:_TEXT_CAP] or "(no result summary recorded)",
     ]
+    return lines
+
+
+def _correction_lines(queue: TaskQueue, lineage: _Lineage, head_sha: str) -> list[str]:
+    """What a fix-round successor changed, from rows the queue already holds.
+
+    ⛔The result is evidence for ``head_sha`` only when it reports that exact
+      commit as completed. Anything else is shown as historical/UNBOUND, never
+      as current (review of PR #1208: RCA4's stale evidence, one section down).
+      Only a binding saved with the result identifies its producer. The
+      current dispatch and requested identities cannot fill gaps (#1179)."""
+    if not _shows_correction(lineage, head_sha):
+        return []
+    fix = lineage.nearest
+    assert fix is not None
+    attempt, dispatch_agent = queue.get_dispatch_attempt(fix.task_id)
+    result = queue.get_result(fix.task_id)
+    return _format_correction_lines(lineage, head_sha, attempt, dispatch_agent, result)
 
 
 # Descriptions the cascade writes for review rows it creates itself
@@ -638,13 +728,28 @@ def _request_body(queue, task, task_repo, pr_number, sha, pull, files, thread, p
         conn.execute("BEGIN")
         row = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task.task_id,)).fetchone()
         live = TaskQueue._task_from_row(row)
+        reviewer_lease = {
+            "lease_owner": row["lease_owner"] or None,
+            "dispatch_agent": row["dispatch_agent"] or None,
+            "dispatch_attempt": row["dispatch_attempt"] or None,
+        }
         lease_id = (f"{row['lease_owner']} (attempt {row['dispatch_attempt']})"
                     if row["lease_owner"] and row["dispatch_attempt"] else "")
         lineage = _lineage(conn, live)
         evidence = _lineage_evidence(conn, live)
+        producer_evidence = _producer_evidence_snapshot(queue, conn, lineage, sha)
+        if _shows_correction(lineage, sha):
+            fix = lineage.nearest
+            assert fix is not None
+            fix_attempt, fix_dispatch_agent = queue._dispatch_attempt_on(conn, fix.task_id)
+            fix_result = queue._result_on(conn, fix.task_id)
+            correction = _format_correction_lines(
+                lineage, sha, fix_attempt, fix_dispatch_agent, fix_result,
+            )
+        else:
+            correction = []
 
     acceptance = (lineage.root.description if lineage.root else "")[:_TEXT_CAP]
-    correction = _correction_lines(queue, lineage, sha)
     coordinator = _coordinator_scope(task)
     issue = _issue_link(task, task_repo)
     base = pull["base"]["sha"]
@@ -668,6 +773,7 @@ def _request_body(queue, task, task_repo, pr_number, sha, pull, files, thread, p
                       kind=artifact["kind"], scope=artifact["scope"], base_sha=base,
                       thread=thread, producer=producer, project=task.project or "",
                       requested_at=now, deadline_at=now + timeout_seconds(),
+                      reviewer_lease=reviewer_lease, producer_evidence=producer_evidence,
                       lineage=evidence, semantic_scope=scope), template)
 
 
