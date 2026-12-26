@@ -59,8 +59,15 @@ from agent_crew.role_mapping import (
 from agent_crew.telemetry import TaskTelemetry, TaskTelemetryAdapter, default_telemetry_adapter
 from agent_crew.tokenomics_canary import SUPPRESSED_REASON as _CANARY_SUPPRESSED_REASON
 from agent_crew.tokenomics_shadow import shadow_recommendation, shadow_recommendation_for_task_id
-from agent_crew.risk_tier import (InvalidRiskTierError, RISK_DECLARATION_FIELDS,
-                                  risk_declaration)
+from agent_crew.risk_tier import (
+    BOOL_RISK_CONTEXT_KEYS,
+    InvalidRiskTierError,
+    RISK_DECLARATION_FIELDS,
+    _invalid_risk_declaration,
+    is_malformed_risk_declaration,
+    is_valid_risk_tier,
+    risk_declaration,
+)
 
 
 @dataclass
@@ -673,24 +680,31 @@ def _unknown_risk_declaration() -> dict:
 
 
 def _normalize_risk_declaration(value: object) -> dict:
-    """Keep the serialized #342(C) declaration typed and nullable."""
-    if not isinstance(value, dict):
+    """Keep the serialized #342(C) declaration typed and nullable without erasing invalid inputs."""
+    if value is None:
         return _unknown_risk_declaration()
+    if is_malformed_risk_declaration(value):
+        return _invalid_risk_declaration(value)
     normalized = {
         field: value.get(field) if isinstance(value.get(field), bool) else None
         for field in RISK_DECLARATION_FIELDS
     }
     source = value.get("declaration_source")
     confidence = value.get("confidence")
-    normalized["declaration_source"] = (
-        source if source in {"explicit", "heuristic", "unknown"} else "unknown"
-    )
+    if source == "inherited":
+        normalized["declaration_source"] = "explicit"
+    elif source in {"explicit", "unknown"}:
+        normalized["declaration_source"] = source
+    else:
+        normalized["declaration_source"] = (
+            "explicit"
+            if any(normalized[field] is not None for field in RISK_DECLARATION_FIELDS)
+            else "unknown"
+        )
     normalized["confidence"] = confidence if confidence in {"high", "medium", "low"} else None
     inherited_from = value.get("inherited_from")
     if isinstance(inherited_from, str) and inherited_from:
         normalized["inherited_from"] = inherited_from
-    if value.get("escalated_by") == "classifier_tier3":
-        normalized["escalated_by"] = "classifier_tier3"
     return normalized
 
 
@@ -1557,15 +1571,18 @@ class WorkIntentTargetConflict(ValueError):
 
 
 def validate_http_root_risk(context: dict | None) -> None:
-    """Require a declared tier before any task is admitted."""
+    """Require a declared tier and valid present risk metadata before admission."""
     context = context if isinstance(context, dict) else {}
-    if "risk_tier" in context and (
-            isinstance(context["risk_tier"], bool)
-            or not isinstance(context["risk_tier"], int)
-            or not 0 <= context["risk_tier"] <= 3):
+    if "risk_tier" not in context or not is_valid_risk_tier(context["risk_tier"]):
         raise InvalidRiskTierError("context.risk_tier must be an integer 0-3")
-    if "risk_tier" not in context:
-        raise InvalidRiskTierError("context.risk_tier must be an integer 0-3")
+    if ("risk_declaration" in context
+            and context["risk_declaration"] is not None
+            and is_malformed_risk_declaration(context["risk_declaration"])):
+        raise InvalidRiskTierError("context.risk_declaration is malformed")
+    for key in BOOL_RISK_CONTEXT_KEYS:
+        value = context.get(key)
+        if value is not None and not isinstance(value, bool):
+            raise InvalidRiskTierError(f"context.{key} must be a boolean")
 
 
 def validate_local_inputs(context: dict | None) -> None:

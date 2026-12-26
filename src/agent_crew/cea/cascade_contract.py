@@ -30,7 +30,8 @@ from typing import Mapping, Optional
 
 from agent_crew.risk_tier import (
     TIER_0, TIER_1, TIER_2, TIER_3, cascade_metadata, classify_task,
-    effective_fix_round_cap, risk_tier_enforcement_enabled, shadow_decision)
+    effective_fix_round_cap, is_valid_risk_tier, risk_tier_enforcement_enabled,
+    shadow_decision)
 
 CONTEXT_KEY = "cea_cascade"
 """Where the admission-time answer lives on the task row."""
@@ -84,7 +85,7 @@ class CascadeContract:
     def from_record(cls, record: Mapping) -> "CascadeContract":
         return cls(
             enforced=bool(record.get("enforced")),
-            tier=record.get("tier") if isinstance(record.get("tier"), int) else None,
+            tier=record.get("tier") if is_valid_risk_tier(record.get("tier")) else None,
             tier_source=record.get("tier_source"),
             needs_reviewer=bool(record.get("needs_reviewer", True)),
             needs_tester=bool(record.get("needs_tester", True)),
@@ -96,6 +97,40 @@ class CascadeContract:
             source="admission",
             j7_reviewer=record.get("j7_reviewer"),
             j7_tester=record.get("j7_tester"))
+
+
+def is_malformed_cascade_record(record: object) -> bool:
+    """Return True when a persisted cea_cascade record is malformed or contradictory."""
+    if not isinstance(record, Mapping):
+        return True
+    enforced = record.get("enforced")
+    if enforced is not None and not isinstance(enforced, bool):
+        return True
+    gate = record.get("human_gate_required")
+    if gate is not None and not isinstance(gate, bool):
+        return True
+    tier = record.get("tier")
+    if tier is not None and not is_valid_risk_tier(tier):
+        return True
+    if enforced is True and (tier is None or not isinstance(gate, bool)):
+        return True
+    if enforced is False and tier is not None:
+        return True
+    if tier == TIER_3 and gate is not True:
+        return True
+    metadata = record.get("metadata")
+    if metadata is not None:
+        if not isinstance(metadata, Mapping):
+            return True
+        if "risk_tier" in metadata and metadata["risk_tier"] is not None:
+            meta_tier = metadata["risk_tier"]
+            if not is_valid_risk_tier(meta_tier):
+                return True
+            if tier is not None and meta_tier != tier:
+                return True
+            if meta_tier == TIER_3 and gate is not True:
+                return True
+    return False
 
 
 def decide(description: str, context: Optional[Mapping],
@@ -175,6 +210,7 @@ def record_shadow(queue, task, actual_action: str, ceiling: Optional[int] = None
             "risk-tier shadow receipt failed for %s", getattr(task, "task_id", "unknown"))
 
 
-__all__ = ["CONTEXT_KEY", "CascadeContract", "decide", "record_shadow", "stored",
+__all__ = ["CONTEXT_KEY", "CascadeContract", "decide", "is_malformed_cascade_record",
+           "record_shadow", "stored",
            "TIER_0", "TIER_1", "TIER_2", "TIER_3",
            "classify_task", "effective_fix_round_cap"]

@@ -16,6 +16,58 @@ RISK_DECLARATION_FIELDS = (
     "bounded_routine_fix",
     "human_gate_required",
 )
+RISK_DECLARATION_ALLOWED_KEYS = frozenset(RISK_DECLARATION_FIELDS) | frozenset({
+    "declaration_source",
+    "confidence",
+    "inherited_from",
+    "escalated_by",
+})
+RISK_DECLARATION_INVALID_SOURCE = "invalid"
+BOOL_RISK_CONTEXT_KEYS = (
+    "human_gate_required",
+    "requires_human_gate",
+    "external_impact",
+    "irreversible",
+)
+
+
+def is_valid_risk_tier(value: object) -> bool:
+    """Return True iff ``value`` is a strict integer Council #39 tier 0-3."""
+    return type(value) is int and TIER_0 <= value <= TIER_3
+
+
+def is_malformed_risk_declaration(raw: object) -> bool:
+    """Return True when a present non-null risk_declaration is malformed or contradictory."""
+    if not isinstance(raw, Mapping):
+        return True
+    if any(key not in RISK_DECLARATION_ALLOWED_KEYS for key in raw):
+        return True
+    for field in RISK_DECLARATION_FIELDS:
+        value = raw.get(field)
+        if value is not None and not isinstance(value, bool):
+            return True
+    has_bool = any(isinstance(raw.get(field), bool) for field in RISK_DECLARATION_FIELDS)
+    source = raw.get("declaration_source")
+    if source == RISK_DECLARATION_INVALID_SOURCE:
+        return True
+    if source is not None and source not in ("explicit", "unknown", "inherited"):
+        return True
+    if source in ("explicit", "inherited") and not has_bool:
+        return True
+    if source == "unknown" and has_bool:
+        return True
+    confidence = raw.get("confidence")
+    if confidence is not None and confidence not in ("high", "medium", "low"):
+        return True
+    if source == "unknown" and confidence is not None:
+        return True
+    inherited_from = raw.get("inherited_from")
+    if inherited_from is not None and not (isinstance(inherited_from, str) and inherited_from):
+        return True
+    if raw.get("escalated_by") is not None:
+        return True
+    return False
+
 
 def risk_tier_enforcement_enabled() -> bool:
     """Return whether the Council #39 cascade is explicitly enabled.
@@ -30,9 +82,7 @@ def risk_tier_enforcement_enabled() -> bool:
 
 def _override(context: Mapping | None):
     value = (context or {}).get("risk_tier")
-    if type(value) is not int:
-        return None
-    return value if TIER_0 <= value <= TIER_3 else None
+    return value if is_valid_risk_tier(value) else None
 
 
 def classify_task(description: str, context: Mapping | None = None) -> int:
@@ -51,11 +101,42 @@ def _empty_risk_declaration() -> dict:
     }
 
 
+def _invalid_risk_declaration(raw: object = None, context: Mapping | None = None) -> dict:
+    """Typed invalid declaration preserving any valid boolean facts without marking explicit."""
+    values = {
+        field: (raw.get(field) if isinstance(raw, Mapping) and isinstance(raw.get(field), bool) else None)
+        for field in RISK_DECLARATION_FIELDS
+    }
+    if isinstance(context, Mapping):
+        if context.get("external_impact") is True or context.get("irreversible") is True:
+            values["safety_or_live_change"] = True
+        if context.get("requires_human_gate") is True or context.get("human_gate_required") is True:
+            values["human_gate_required"] = True
+    return {
+        **values,
+        "declaration_source": RISK_DECLARATION_INVALID_SOURCE,
+        "confidence": None,
+    }
+
+
 def _explicit_risk_declaration(context: Mapping | None) -> dict | None:
     """Return only facts an operator actually supplied, never inferred false."""
     if not isinstance(context, Mapping):
         return None
+    raw_present = "risk_declaration" in context and context["risk_declaration"] is not None
     raw = context.get("risk_declaration")
+    malformed_raw = raw_present and is_malformed_risk_declaration(raw)
+    malformed_tier = (
+        "risk_tier" in context
+        and context["risk_tier"] is not None
+        and not is_valid_risk_tier(context["risk_tier"])
+    )
+    malformed_flags = any(
+        context.get(key) is not None and not isinstance(context.get(key), bool)
+        for key in BOOL_RISK_CONTEXT_KEYS
+    )
+    if malformed_raw or malformed_tier or malformed_flags:
+        return _invalid_risk_declaration(raw, context)
     if isinstance(raw, Mapping):
         values = {
             field: raw.get(field) if isinstance(raw.get(field), bool) else None
@@ -74,7 +155,7 @@ def _explicit_risk_declaration(context: Mapping | None) -> dict | None:
     # fact only; they do not prove the other risk facts false.
     if context.get("external_impact") is True or context.get("irreversible") is True:
         values["safety_or_live_change"] = True
-    if context.get("requires_human_gate") is True:
+    if context.get("requires_human_gate") is True or context.get("human_gate_required") is True:
         values["human_gate_required"] = True
     if any(value is True for value in values.values()):
         return {**values, "declaration_source": "explicit", "confidence": "high"}

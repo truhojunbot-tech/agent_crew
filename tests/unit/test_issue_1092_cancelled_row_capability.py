@@ -3,7 +3,11 @@ import json
 import pytest
 
 from agent_crew.lineage_human_gate import _TECHNICAL_AUTHORITY_START, _technical_refusal
+from agent_crew.protocol import TaskRequest
+from agent_crew.queue import TaskQueue, _normalize_risk_declaration
+from agent_crew.risk_tier import InvalidRiskTierError, risk_declaration
 from tests.unit.test_issue_1081cr_lineage_admission import (
+    REPO,
     denied,
     exhausted,
     extra,
@@ -372,3 +376,346 @@ def test_cancelled_child_malformed_risk_evidence_refuses_extra_without_ledger_wr
     )
     assert q.enqueue(extra('extra1')) == 'extra1'
     assert len(_admitted_round_events(q)) == 1
+
+
+_REAL_WRITER_MALFORMED_CASES = (
+    pytest.param(
+        {'risk_tier': 1, 'risk_declaration': {
+            'bounded_routine_fix': True,
+            'safety_or_live_change': 'true',
+            'human_gate_required': False,
+        }},
+        id='tier1_safety_string_true',
+    ),
+    pytest.param(
+        {'risk_tier': 1, 'risk_declaration': {
+            'human_gate_required': 'HOLD',
+            'safety_or_live_change': False,
+        }},
+        id='tier1_human_gate_string_hold',
+    ),
+    pytest.param(
+        {'risk_tier': 1, 'risk_declaration': {'safety_or_live_change': 'true'}},
+        id='tier1_only_malformed_safety',
+    ),
+    pytest.param(
+        {'risk_tier': 1, 'risk_declaration': {'human_gate_required': 'HOLD'}},
+        id='tier1_only_malformed_gate',
+    ),
+    pytest.param(
+        {'risk_tier': 1, 'risk_declaration': 'low'},
+        id='tier1_non_mapping_declaration',
+    ),
+    pytest.param(
+        {'risk_tier': 1, 'risk_declaration': {'owner_gate': 'HOLD'}},
+        id='tier1_unknown_declaration_key',
+    ),
+    pytest.param(
+        {'risk_tier': 1, 'risk_declaration': {'declaration_source': 'explicit'}},
+        id='tier1_explicit_without_bools',
+    ),
+    pytest.param(
+        {'risk_tier': 1, 'risk_declaration': {
+            'declaration_source': 'unknown',
+            'safety_or_live_change': False,
+        }},
+        id='tier1_contradictory_unknown_with_bool',
+    ),
+    pytest.param(
+        {'risk_tier': 1, 'human_gate_required': 'HOLD'},
+        id='tier1_top_level_malformed_gate',
+    ),
+)
+
+
+def _fresh_queue(tmp_db):
+    reloaded = TaskQueue(tmp_db)
+    reloaded._resolve_review_head = lambda *a: ''
+    return reloaded
+
+
+@pytest.mark.parametrize('extra_ctx', _REAL_WRITER_MALFORMED_CASES)
+def test_real_enqueue_normalize_cancel_reload_refuses_corrective_without_ledger_write(
+    q, tmp_db, extra_ctx,
+):
+    """Real q.enqueue -> post-commit normalization -> q.cancel -> fresh reload must keep
+    malformed risk metadata in typed invalid state and refuse corrective rounds with zero
+    admission ledger writes."""
+    two_rounds_spent(q)
+    before_events = len(_admitted_round_events(q))
+    assert before_events == 2
+
+    child_id = 'test-real-malformed'
+    q.enqueue(task(child_id, 'test', prev_task_id='review2', **extra_ctx))
+
+    # Post-commit normalization must not erase malformed inputs to null/explicit/unknown.
+    reloaded = _fresh_queue(tmp_db)
+    persisted = reloaded.get_task_context(child_id)['risk_declaration']
+    assert persisted['declaration_source'] == 'invalid'
+    assert persisted['confidence'] is None
+
+    # Non-cancelled row refuses identically with zero ledger writes.
+    denied(reloaded, corrective(model_escalation=ESCALATION), 'unknown_capability')
+    assert len(_admitted_round_events(reloaded)) == before_events
+
+    # Real cancellation (no SQL UPDATE), then reload from disk.
+    assert reloaded.cancel(child_id) is True
+    reloaded = _fresh_queue(tmp_db)
+    assert reloaded.get_task_status(child_id) == 'cancelled'
+
+    denied(reloaded, corrective(model_escalation=ESCALATION), 'unknown_capability')
+    assert len(_admitted_round_events(reloaded)) == before_events
+
+
+@pytest.mark.parametrize('extra_ctx', _REAL_WRITER_MALFORMED_CASES[:4])
+def test_real_enqueue_normalize_cancel_reload_refuses_extra_without_ledger_write(
+    q, tmp_db, extra_ctx,
+):
+    """Real q.enqueue -> post-commit normalization -> q.cancel -> fresh reload must refuse
+    extra rounds identically on cancelled and non-cancelled rows with zero ledger writes."""
+    exhausted(q)
+    assert _admitted_round_events(q) == []
+
+    child_id = 'test-real-malformed-extra'
+    q.enqueue(task(child_id, 'test', prev_task_id='root', **extra_ctx))
+
+    reloaded = _fresh_queue(tmp_db)
+    persisted = reloaded.get_task_context(child_id)['risk_declaration']
+    assert persisted['declaration_source'] == 'invalid'
+    assert persisted['confidence'] is None
+
+    denied(reloaded, extra('extra1'), 'unknown_capability')
+    assert _admitted_round_events(reloaded) == []
+
+    assert reloaded.cancel(child_id) is True
+    reloaded = _fresh_queue(tmp_db)
+    assert reloaded.get_task_status(child_id) == 'cancelled'
+
+    denied(reloaded, extra('extra1'), 'unknown_capability')
+    assert _admitted_round_events(reloaded) == []
+
+
+def test_real_writer_preserves_explicit_gate_alongside_malformed_field(q, tmp_db):
+    """Malformed sibling field alongside an explicit true gate still refuses with the
+    stricter owner_gate / excluded_capability reason after enqueue->normalize->cancel->reload."""
+    exhausted(q)
+    q.enqueue(task('test-gate-plus-bad', 'test', prev_task_id='root', risk_declaration={
+        'human_gate_required': True,
+        'safety_or_live_change': 'true',
+    }))
+    assert q.cancel('test-gate-plus-bad') is True
+    reloaded = _fresh_queue(tmp_db)
+    persisted = reloaded.get_task_context('test-gate-plus-bad')['risk_declaration']
+    assert persisted['declaration_source'] == 'invalid'
+    assert persisted['human_gate_required'] is True
+    denied(reloaded, extra('extra1'), 'owner_gate')
+    assert _admitted_round_events(reloaded) == []
+
+
+def test_real_writer_controls_absent_valid_explicit_true_tier3_other_repo(
+    tmp_path, monkeypatch,
+):
+    """Controls through real enqueue -> cancel -> reload remain unchanged."""
+    monkeypatch.setenv('AGENT_CREW_REVIEW_FIX_MAX_ROUNDS', '1')
+    monkeypatch.setenv('AGENT_CREW_CEA_MODE', 'off')
+    monkeypatch.delenv('AGENT_CREW_RISK_TIER_ENFORCEMENT', raising=False)
+    monkeypatch.setattr(TaskQueue, '_resolve_review_head', lambda *a: '')
+
+    # 1. Genuinely absent/null legacy cancelled child passes extra round.
+    db1 = str(tmp_path / 'absent.db')
+    q1 = TaskQueue(db1)
+    exhausted(q1)
+    q1.enqueue(TaskRequest(
+        'test-absent', 'test', 'legacy child', project='agent_crew',
+        branch='agent/1081cr-test',
+        context={'issue': 1081, 'pr_number': 1090, 'prev_task_id': 'root'},
+    ))
+    assert q1.get_task_context('test-absent')['risk_declaration']['declaration_source'] == 'unknown'
+    denied(q1, extra('extra1'), 'unknown_capability:repo')
+    assert q1.cancel('test-absent') is True
+    q1_reloaded = _fresh_queue(db1)
+    assert q1_reloaded.enqueue(extra('extra1')) == 'extra1'
+    assert len(_admitted_round_events(q1_reloaded)) == 1
+
+    # 2. Explicit valid tier1/technical cancelled child passes.
+    db2 = str(tmp_path / 'valid.db')
+    q2 = TaskQueue(db2)
+    exhausted(q2)
+    q2.enqueue(task('test-valid', 'test', prev_task_id='root', risk_tier=1, risk_declaration={
+        'safety_or_live_change': False,
+        'broad_architecture_change': False,
+        'bounded_routine_fix': True,
+        'human_gate_required': False,
+    }))
+    assert q2.get_task_context('test-valid')['risk_declaration']['declaration_source'] == 'explicit'
+    assert q2.cancel('test-valid') is True
+    q2_reloaded = _fresh_queue(db2)
+    assert q2_reloaded.enqueue(extra('extra1')) == 'extra1'
+
+    # 3. Explicit safety true cancelled child refuses with excluded_capability.
+    db3 = str(tmp_path / 'safety_true.db')
+    q3 = TaskQueue(db3)
+    exhausted(q3)
+    q3.enqueue(task('test-safety-true', 'test', prev_task_id='root', risk_tier=1, risk_declaration={
+        'safety_or_live_change': True,
+        'human_gate_required': False,
+    }))
+    assert q3.cancel('test-safety-true') is True
+    q3_reloaded = _fresh_queue(db3)
+    denied(q3_reloaded, extra('extra1'), 'excluded_capability')
+    assert _admitted_round_events(q3_reloaded) == []
+
+    # 4. Enforced tier 3 cancelled child produces tier3/true cea_cascade and refuses owner_gate.
+    monkeypatch.setenv('AGENT_CREW_RISK_TIER_ENFORCEMENT', '1')
+    db4 = str(tmp_path / 'tier3.db')
+    q4 = TaskQueue(db4)
+    exhausted(q4)
+    q4.enqueue(task('test-tier3', 'test', prev_task_id='root', risk_tier=3))
+    cascade = q4.get_task_context('test-tier3')['cea_cascade']
+    assert cascade['enforced'] is True
+    assert cascade['tier'] == 3
+    assert cascade['human_gate_required'] is True
+    assert q4.cancel('test-tier3') is True
+    q4_reloaded = _fresh_queue(db4)
+    denied(q4_reloaded, extra('extra1'), 'owner_gate')
+    assert _admitted_round_events(q4_reloaded) == []
+
+    # 5. Other-repo cancelled child refuses conflicting_lineage_repo.
+    db5 = str(tmp_path / 'other_repo.db')
+    q5 = TaskQueue(db5)
+    exhausted(q5)
+    q5.enqueue(task('test-other-repo', 'test', prev_task_id='root', repo='other/repo'))
+    assert q5.cancel('test-other-repo') is True
+    q5_reloaded = _fresh_queue(db5)
+    denied(q5_reloaded, extra('extra1'), 'conflicting_lineage_repo')
+    assert _admitted_round_events(q5_reloaded) == []
+
+
+_MALFORMED_CASCADE_CASES = (
+    {'enforced': True, 'tier': 3, 'human_gate_required': None},
+    {'enforced': True, 'tier': 3, 'human_gate_required': False},
+    {'enforced': True, 'tier': '3', 'human_gate_required': False},
+    {'enforced': True, 'tier': '3', 'human_gate_required': None},
+    {'enforced': True, 'tier': None, 'human_gate_required': False},
+    {'enforced': False, 'tier': 3, 'human_gate_required': False},
+    {'enforced': True, 'tier': 1, 'human_gate_required': False, 'metadata': {'risk_tier': 3}},
+    {'enforced': True, 'tier': 1, 'human_gate_required': False, 'metadata': {'risk_tier': '3'}},
+    {'enforced': 'true', 'tier': 1, 'human_gate_required': False},
+    {'human_gate_required': 'true'},
+)
+
+
+def test_cancelled_child_contradictory_and_malformed_cea_cascade_refuses_both_paths(q, tmp_db):
+    """Contradictory/malformed cea_cascade records are present risk evidence and refuse
+    identically on cancelled and non-cancelled rows with zero ledger writes, while a
+    valid tier3/true record keeps owner_gate."""
+    # Direct unit assertions on _technical_refusal (both live and cancelled).
+    for bad_cascade in _MALFORMED_CASCADE_CASES:
+        ctx = {'cea_cascade': bad_cascade}
+        assert _technical_refusal(ctx) == 'unknown_capability'
+        assert _technical_refusal(ctx, allow_missing_capability=True) == 'unknown_capability'
+    valid_tier3 = {'cea_cascade': {'enforced': True, 'tier': 3, 'human_gate_required': True}}
+    assert _technical_refusal(valid_tier3) == 'owner_gate'
+    assert _technical_refusal(valid_tier3, allow_missing_capability=True) == 'owner_gate'
+    valid_unenforced = {'cea_cascade': {'enforced': False, 'tier': None, 'human_gate_required': False, 'metadata': {}}}
+    assert _technical_refusal(valid_unenforced) == 'unknown_capability'
+    assert _technical_refusal(valid_unenforced, allow_missing_capability=True) is None
+
+    # End-to-end corrective path through real queue persistence/reload.
+    two_rounds_spent(q)
+    before_events = len(_admitted_round_events(q))
+    child_id = 'test-cascade-corr'
+    q.enqueue(task(child_id, 'test', prev_task_id='review2'))
+    for bad_cascade in _MALFORMED_CASCADE_CASES:
+        q.patch_context(child_id, {'cea_cascade': bad_cascade})
+        reloaded = _fresh_queue(tmp_db)
+        denied(reloaded, corrective(model_escalation=ESCALATION), 'unknown_capability')
+        assert len(_admitted_round_events(reloaded)) == before_events
+    assert q.cancel(child_id) is True
+    for bad_cascade in _MALFORMED_CASCADE_CASES:
+        q.patch_context(child_id, {'cea_cascade': bad_cascade})
+        reloaded = _fresh_queue(tmp_db)
+        denied(reloaded, corrective(model_escalation=ESCALATION), 'unknown_capability')
+        assert len(_admitted_round_events(reloaded)) == before_events
+
+    # Correctly formed tier3/true cascade on cancelled row (even with absent risk_tier/declaration) keeps owner_gate.
+    q.patch_context(child_id, {
+        'risk_tier': None,
+        'risk_declaration': None,
+        'cea_cascade': {'enforced': True, 'tier': 3, 'human_gate_required': True},
+    })
+    reloaded = _fresh_queue(tmp_db)
+    denied(reloaded, corrective(model_escalation=ESCALATION), 'owner_gate')
+    assert len(_admitted_round_events(reloaded)) == before_events
+
+
+def test_cancelled_child_contradictory_cea_cascade_refuses_extra_path(q, tmp_db):
+    """Contradictory tier3 cea_cascade on cancelled child refuses extra round with zero ledger writes."""
+    exhausted(q)
+    child_id = 'test-cascade-extra'
+    q.enqueue(task(child_id, 'test', prev_task_id='root'))
+    assert q.cancel(child_id) is True
+    for bad_cascade in (
+        {'enforced': True, 'tier': 3, 'human_gate_required': None},
+        {'enforced': True, 'tier': '3', 'human_gate_required': False},
+    ):
+        q.patch_context(child_id, {'cea_cascade': bad_cascade})
+        reloaded = _fresh_queue(tmp_db)
+        denied(reloaded, extra('extra1'), 'unknown_capability')
+        assert _admitted_round_events(reloaded) == []
+
+    q.patch_context(child_id, {
+        'risk_tier': None,
+        'risk_declaration': None,
+        'cea_cascade': {'enforced': True, 'tier': 3, 'human_gate_required': True},
+    })
+    reloaded = _fresh_queue(tmp_db)
+    denied(reloaded, extra('extra1'), 'owner_gate')
+    assert _admitted_round_events(reloaded) == []
+
+
+def test_http_ingress_and_normalizer_reject_or_mark_malformed_risk_declaration(tmp_db):
+    """Production ingress rejects malformed risk_declaration upfront, while direct
+    risk_declaration/_normalize_risk_declaration preserve the typed invalid state."""
+    q = _fresh_queue(tmp_db)
+    for bad_decl in (
+        {'bounded_routine_fix': True, 'safety_or_live_change': 'true', 'human_gate_required': False},
+        {'human_gate_required': 'HOLD', 'safety_or_live_change': False},
+        'low',
+    ):
+        # Direct contract checks: never erase to explicit or unknown.
+        declared = risk_declaration('work', {'risk_tier': 1, 'risk_declaration': bad_decl})
+        assert declared['declaration_source'] == 'invalid'
+        assert _normalize_risk_declaration(declared)['declaration_source'] == 'invalid'
+        assert _normalize_risk_declaration(bad_decl)['declaration_source'] == 'invalid'
+
+        # HTTP ingress rejects before inserting any row.
+        with pytest.raises(InvalidRiskTierError, match='risk_declaration'):
+            q.enqueue(
+                TaskRequest(
+                    'http-bad-decl', 'implement', 'work', project='agent_crew',
+                    branch='agent/test',
+                    context={'repo': REPO, 'issue': 1081, 'risk_tier': 1, 'risk_declaration': bad_decl},
+                ),
+                ingress='http.tasks',
+            )
+        assert q.get_task('http-bad-decl') is None
+
+    # Valid explicit declaration still passes HTTP ingress.
+    assert q.enqueue(
+        TaskRequest(
+            'http-good-decl', 'implement', 'work', project='agent_crew',
+            branch='agent/test',
+            context={
+                'repo': REPO, 'issue': 1081, 'risk_tier': 1,
+                'risk_declaration': {
+                    'safety_or_live_change': False,
+                    'broad_architecture_change': False,
+                    'bounded_routine_fix': True,
+                    'human_gate_required': False,
+                },
+            },
+        ),
+        ingress='http.tasks',
+    ) == 'http-good-decl'
+    assert q.get_task_context('http-good-decl')['risk_declaration']['declaration_source'] == 'explicit'

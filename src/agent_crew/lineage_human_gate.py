@@ -17,11 +17,15 @@ import re
 import sqlite3
 import time
 
+from agent_crew.cea.cascade_contract import (
+    CONTEXT_KEY as _CEA_CASCADE_CONTEXT_KEY,
+    is_malformed_cascade_record,
+)
 from agent_crew.protocol import RESULT_COMMIT_CONTEXT_KEY, normalize_pr_number
 from agent_crew.risk_tier import (
-    RISK_DECLARATION_FIELDS,
-    TIER_0,
-    TIER_3,
+    BOOL_RISK_CONTEXT_KEYS,
+    is_malformed_risk_declaration,
+    is_valid_risk_tier,
     risk_declaration,
 )
 from agent_crew.role_mapping import PANE_PROVIDERS, provider_family
@@ -4296,64 +4300,23 @@ def record_lineage_extra_round(conn, admission, *, verified_snapshot=None):
     )
 
 
-_RISK_DECLARATION_ALLOWED_KEYS = frozenset(RISK_DECLARATION_FIELDS) | frozenset({
-    "declaration_source",
-    "confidence",
-    "inherited_from",
-    "escalated_by",
-})
-_BOOL_RISK_CONTEXT_KEYS = (
-    "human_gate_required",
-    "requires_human_gate",
-    "external_impact",
-    "irreversible",
-)
-
-
 def _has_malformed_risk_metadata(context: Mapping) -> bool:
-    """Return True when present non-null risk/owner metadata is malformed or ambiguous."""
+    """Return True when present non-null risk/owner metadata is malformed or contradictory."""
     if not isinstance(context, Mapping):
         return True
     if "risk_tier" in context and context["risk_tier"] is not None:
-        tier = context["risk_tier"]
-        if type(tier) is not int or not (TIER_0 <= tier <= TIER_3):
+        if not is_valid_risk_tier(context["risk_tier"]):
             return True
     if "risk_declaration" in context and context["risk_declaration"] is not None:
-        raw = context["risk_declaration"]
-        if not isinstance(raw, Mapping):
+        if is_malformed_risk_declaration(context["risk_declaration"]):
             return True
-        if any(key not in _RISK_DECLARATION_ALLOWED_KEYS for key in raw):
-            return True
-        for field in RISK_DECLARATION_FIELDS:
-            value = raw.get(field)
-            if value is not None and not isinstance(value, bool):
-                return True
-        source = raw.get("declaration_source")
-        if source is not None and source not in ("explicit", "unknown", "inherited"):
-            return True
-        if source in ("explicit", "inherited") and not any(
-            isinstance(raw.get(field), bool) for field in RISK_DECLARATION_FIELDS
-        ):
-            return True
-        confidence = raw.get("confidence")
-        if confidence is not None and confidence not in ("high", "medium", "low"):
-            return True
-        inherited_from = raw.get("inherited_from")
-        if inherited_from is not None and not (isinstance(inherited_from, str) and inherited_from):
-            return True
-        if raw.get("escalated_by") is not None:
-            return True
-    for key in _BOOL_RISK_CONTEXT_KEYS:
+    for key in BOOL_RISK_CONTEXT_KEYS:
         value = context.get(key)
         if value is not None and not isinstance(value, bool):
             return True
-    cascade = context.get("cea_cascade")
-    if cascade is not None:
-        if not isinstance(cascade, Mapping):
-            return True
-        cascade_gate = cascade.get("human_gate_required")
-        if cascade_gate is not None and not isinstance(cascade_gate, bool):
-            return True
+    cascade = context.get(_CEA_CASCADE_CONTEXT_KEY)
+    if cascade is not None and is_malformed_cascade_record(cascade):
+        return True
     for key in ("owner_gate", "owner_status"):
         value = context.get(key)
         if value is not None and value is not False and value != "":
