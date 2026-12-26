@@ -4194,6 +4194,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
             return deny("conflicting_lineage_issue")
     for row, ctx in rows:
         row_repo = ctx.get("repo")
+        # #1092: a cancelled row's missing repo is the gate's repo.
         if (row_repo != repo
                 and not (row["status"] == "cancelled" and row_repo in (None, ""))):
             return deny("unknown_capability:repo")
@@ -4208,9 +4209,9 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     if reason:
         return deny(reason)
     for row, ctx in rows:
-        reason = _technical_refusal(
-            ctx, allow_missing_capability=(row["status"] == "cancelled"),
-        )
+        reason = _technical_refusal(ctx)
+        if reason and row["status"] == "cancelled":
+            reason = _cancelled_row_refusal(ctx, context, reason)
         if reason:
             return deny(reason)
     # Only the derived identifier may enter the one-use ledger.
@@ -4290,7 +4291,32 @@ def record_lineage_extra_round(conn, admission, *, verified_snapshot=None):
     )
 
 
-def _technical_refusal(context: dict, *, allow_missing_capability: bool = False) -> str | None:
+_CAPABILITY_KEYS = ("capability_tags", "capabilities", "capability_class", "capability")
+
+
+def _cancelled_row_refusal(ctx: dict, incoming: dict, reason: str) -> str | None:
+    """#1092: re-run main's check on a cancelled row whose ONLY defect is
+    missing (absent/None) metadata, with those fields taken from the admitted
+    incoming round. Present values are never changed, so any refusal main
+    gives on a present value (invalid tier, unknown/corrupt declaration,
+    cascade gate, owner/excluded flags, bad tags) stands."""
+    filled = dict(ctx)
+    # risk_tier + risk_declaration are one classification: fill only when both
+    # are missing; a stored declaration (even canonical unknown) is evidence.
+    if filled.get("risk_tier") is None and filled.get("risk_declaration") is None:
+        for key in ("risk_tier", "risk_declaration"):
+            filled.pop(key, None)
+            if incoming.get(key) is not None:
+                filled[key] = incoming[key]
+    for key in _CAPABILITY_KEYS:
+        if key in filled and filled[key] is None:
+            filled.pop(key)
+            if incoming.get(key) is not None:
+                filled[key] = incoming[key]
+    return reason if _technical_refusal(filled) else None
+
+
+def _technical_refusal(context: dict) -> str | None:
     declaration = risk_declaration("", context)
     cascade = context.get("cea_cascade")
     if (context.get("risk_tier") == 3
@@ -4308,20 +4334,14 @@ def _technical_refusal(context: dict, *, allow_missing_capability: bool = False)
         return "excluded_capability"
     # Positive technical classification is required; absent/heuristic facts
     # cannot establish that the lineage is outside the owner-only classes.
-    # #1092: a cancelled lineage row with missing declaration/capability
-    # metadata does not block a live lineage; explicit owner/excluded signals
-    # still refuse.
-    if (not allow_missing_capability
-            and (declaration.get("declaration_source") != "explicit"
-                 or declaration.get("safety_or_live_change") is not False
-                 or declaration.get("human_gate_required") is not False)):
+    if (declaration.get("declaration_source") != "explicit"
+            or declaration.get("safety_or_live_change") is not False
+            or declaration.get("human_gate_required") is not False):
         return "unknown_capability"
     for key in ("capability_tags", "capabilities", "capability_class", "capability"):
         if key not in context:
             continue
         tags = context[key]
-        if allow_missing_capability and tags is None:
-            continue
         tags = [tags] if isinstance(tags, str) else tags
         if not isinstance(tags, list):
             return "unknown_capability"
