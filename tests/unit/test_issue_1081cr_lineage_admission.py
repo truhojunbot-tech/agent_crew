@@ -606,16 +606,18 @@ def test_ordinary_independent_fix_preserves_shared_authority(q, hold, caplog):
                 conn.execute("UPDATE tokenomics_shadow_receipts SET canary_applied=1, canary_cea_receipt_id='held' "
                              "WHERE task_id='root'")
             else:
-                field = 'runtime_state' if hold == 'HOLD' else 'decision'
+                updates = ({'runtime_state': 'HOLD'} if hold == 'HOLD'
+                           else {'decision': 'HUMAN_GATE', 'human_gate_state': '"PENDING"'})
                 columns = [row['name'] for row in conn.execute(
                     'PRAGMA table_info(authorization_receipts)') if row['name'] != 'row_id']
-                expressions = ['seq + 1' if col == 'seq' else '?' if col == field else col
+                expressions = ['seq + 1' if col == 'seq' else '?' if col in updates else col
                                for col in columns]
+                params = [updates[col] for col in columns if col in updates]
                 conn.execute(
                     f"INSERT INTO authorization_receipts ({', '.join(columns)}) "
                     f"SELECT {', '.join(expressions)} FROM authorization_receipts "
                     "WHERE receipt_id=(SELECT receipt_id FROM tasks WHERE task_id='root') "
-                    "ORDER BY seq DESC LIMIT 1", (hold,))
+                    "ORDER BY seq DESC LIMIT 1", params)
     fix = auto_enqueue_fix(q, 'b-review', repo=REPO, pr_state_fn=lambda _: 'open')
     if hold:
         assert fix is None
@@ -648,16 +650,18 @@ def test_legacy_cycle_fallback_preserves_exhaustion_and_shared_authority(q, hold
                 conn.execute("UPDATE tokenomics_shadow_receipts SET canary_applied=1, canary_cea_receipt_id='held' "
                              "WHERE task_id='root'")
             else:
-                field = 'runtime_state' if hold == 'HOLD' else 'decision'
+                updates = ({'runtime_state': 'HOLD'} if hold == 'HOLD'
+                           else {'decision': 'HUMAN_GATE', 'human_gate_state': '"PENDING"'})
                 columns = [row['name'] for row in conn.execute(
                     'PRAGMA table_info(authorization_receipts)') if row['name'] != 'row_id']
-                expressions = ['seq + 1' if col == 'seq' else '?' if col == field else col
+                expressions = ['seq + 1' if col == 'seq' else '?' if col in updates else col
                                for col in columns]
+                params = [updates[col] for col in columns if col in updates]
                 conn.execute(
                     f"INSERT INTO authorization_receipts ({', '.join(columns)}) "
                     f"SELECT {', '.join(expressions)} FROM authorization_receipts "
                     "WHERE receipt_id=(SELECT receipt_id FROM tasks WHERE task_id='root') "
-                    "ORDER BY seq DESC LIMIT 1", (hold,))
+                    "ORDER BY seq DESC LIMIT 1", params)
     reason = ('owner_gate:canary_HELD' if hold == 'canary_HELD' else
               'owner_gate:receipt' if hold else 'fix_budget_exhausted')
     denied(q, task('legacy', pr_number=1090), reason)
