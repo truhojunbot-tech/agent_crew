@@ -36,6 +36,14 @@ _PREDISPATCH_TERMINAL_EVENTS = frozenset({
 _NAMED_REPLACEABLE_FAILURE_KINDS = frozenset({
     "provider_limit", "quota_exceeded", "config_error",
 })
+_NAMED_PREDISPATCH_PREP_REASONS = frozenset({
+    "wip_restore_conflict",
+    "worktree_prep_refused",
+    "worktree_unhealthy",
+    "prep_fetch_failed",
+    "no_worktree",
+})
+_NAMED_IDLE_TIMEOUT_REASON = "dispatcher_idle_timeout"
 COORDINATOR = {"athena": "athena-ops", "agent_crew": "agent-crew"}
 
 
@@ -833,7 +841,11 @@ def _replacement_refusal(conn, child, *, named, review_ctx, current_pr_head):
     and may also use the dispatch baseline on rows predating admission stamps.
     """
     row, ctx = child
-    if row["status"] != "failed":
+    status = row["status"]
+    if not named:
+        if status != "failed":
+            return "not_failed"
+    elif status not in ("failed", "timed_out", "needs_human"):
         return "not_failed"
     reason = _replacement_head_refusal(ctx, current_pr_head, named=named, review_ctx=review_ctx)
     if reason:
@@ -857,9 +869,12 @@ def _replacement_refusal(conn, child, *, named, review_ctx, current_pr_head):
     events = set()
     posted = row["result_posted_at"]
     dispatcher_failed = False
+    result_events = []
+    notice_kinds = set()
     for event in conn.execute(
             "SELECT event, at, fields FROM task_exec_events WHERE task_id=?", (row["task_id"],)):
-        events.add(event["event"])
+        name = event["event"]
+        events.add(name)
         try:
             fields = json.loads(event["fields"])
         except (TypeError, ValueError):
@@ -867,20 +882,92 @@ def _replacement_refusal(conn, child, *, named, review_ctx, current_pr_head):
         if not isinstance(fields, dict) or any(fields.get(k) for k in _COMMIT_KEYS):
             return "invalid_or_commit_event"
         # _record_end_on writes both timestamps from the exact same value.
-        if (event["event"] == "dispatcher_failed" and fields.get("status") == "failed"
+        if (name == "dispatcher_failed" and fields.get("status") == status
                 and event["at"] == posted):
             dispatcher_failed = True
-    if (posted is not None and not dispatcher_failed) or events & _RESULT_OR_COMMIT_EVENTS:
+        elif name == "result":
+            result_events.append((event["at"], fields))
+        elif name == "coordinator_notice" and isinstance(fields.get("kind"), str):
+            notice_kinds.add(fields["kind"])
+
+    has_dispatch_evidence = (
+        bool(events & _PREDISPATCH_BLOCKING_EVENTS)
+        or evidence["dispatched_at"] is not None
+        or evidence["last_heartbeat_at"] is not None
+        or any(evidence[k] for k in ("dispatch_channel", "dispatch_agent", "dispatch_target",
+                                     "dispatch_attempt", "push_at", "dispatch_pane_id", "nonce"))
+    )
+
+    err_kind = error.get("kind").strip().lower() if isinstance(error.get("kind"), str) else ""
+    err_reason = error.get("reason").strip().lower() if isinstance(error.get("reason"), str) else ""
+
+    # Before #1299 part B, _fail_if_active passed dispatcher_failed=(status == "failed"),
+    # so dispatcher-authored timed_out and prep needs_human rows wrote a single
+    # "result" event alongside their dispatcher coordinator notice.
+    other_result_or_commit = bool(events & (_RESULT_OR_COMMIT_EVENTS - {"result"}))
+    single_matching_result = (
+        not dispatcher_failed
+        and len(result_events) == 1
+        and posted is not None
+        and result_events[0][0] == posted
+        and result_events[0][1] == {"status": status, "outcome": status}
+    )
+    legacy_dispatcher_idle_timeout = (
+        named
+        and status == "timed_out"
+        and err_reason == _NAMED_IDLE_TIMEOUT_REASON
+        and err_kind == "timeout"
+        and single_matching_result
+        and _NAMED_IDLE_TIMEOUT_REASON in notice_kinds
+    )
+    legacy_prep_needs_human = (
+        named
+        and status == "needs_human"
+        and err_reason in _NAMED_PREDISPATCH_PREP_REASONS
+        and err_kind in ("", "agent_failed")
+        and not has_dispatch_evidence
+        and single_matching_result
+        and "lineage_end" in notice_kinds
+    )
+    dispatcher_ended = (
+        dispatcher_failed or legacy_dispatcher_idle_timeout or legacy_prep_needs_human
+    )
+    if ((posted is not None and not dispatcher_ended) or other_result_or_commit
+            or ("result" in events and not (legacy_dispatcher_idle_timeout or legacy_prep_needs_human))):
         return "worker_result_or_commit"
 
     if named:
-        tags = {v.strip().lower() for v in (error.get("kind"), error.get("reason"))
-                if isinstance(v, str)}
+        tags = {v for v in (err_kind, err_reason) if v}
+        # Pre-dispatch worktree prep failure (#1299 part B): pre-dispatch evidence
+        # replaces the dispatch requirement for these prep failure reasons only.
+        if err_reason in _NAMED_PREDISPATCH_PREP_REASONS:
+            if status not in ("failed", "needs_human"):
+                return "not_failed"
+            if err_kind not in ("", "agent_failed"):
+                return "non_replaceable_failure_kind"
+            if has_dispatch_evidence:
+                return "non_replaceable_failure_kind"
+            if not (dispatcher_ended or events & _PREDISPATCH_TERMINAL_EVENTS):
+                return "non_replaceable_failure_kind"
+            return None
+
+        # Post-spawn idle timeout with no worker result and no pushed commit (#1299 part B).
+        if err_reason == _NAMED_IDLE_TIMEOUT_REASON and err_kind == "timeout":
+            if status not in ("timed_out", "failed"):
+                return "not_failed"
+            if not dispatcher_ended:
+                return "non_replaceable_failure_kind"
+            if "dispatched" not in events and evidence["dispatched_at"] is None:
+                return "missing_dispatch"
+            return None
+
+        if status != "failed":
+            return "not_failed"
         # Before #1403 the dispatcher left exhausted 429s typed as transient.
         legacy_exhausted_429 = (
             dispatcher_failed
-            and error.get("kind") == "transient"
-            and error.get("reason") == "transient_max_retries"
+            and err_kind == "transient"
+            and err_reason == "transient_max_retries"
             and error.get("provider_code") == "http_429"
         )
         if not legacy_exhausted_429 and not tags & _NAMED_REPLACEABLE_FAILURE_KINDS:
@@ -888,10 +975,7 @@ def _replacement_refusal(conn, child, *, named, review_ctx, current_pr_head):
         if "dispatched" not in events and evidence["dispatched_at"] is None:
             return "missing_dispatch"
     else:
-        if (events & _PREDISPATCH_BLOCKING_EVENTS or evidence["dispatched_at"] is not None
-                or evidence["last_heartbeat_at"] is not None
-                or any(evidence[k] for k in ("dispatch_channel", "dispatch_agent", "dispatch_target",
-                                             "dispatch_attempt", "push_at", "dispatch_pane_id", "nonce"))):
+        if has_dispatch_evidence:
             return "dispatched_attempt"
         if not (error.get("kind") or error.get("reason") or events & _PREDISPATCH_TERMINAL_EVENTS):
             return "unproved_failure"
@@ -970,7 +1054,7 @@ def _evidence_ref_resolves(conn, members, roots, value, *, allowed_failed_child=
     if ref in by_id:
         row, ctx = by_id[ref]
         if (allowed_failed_child is not None and ref == allowed_failed_child
-                and row["status"] == "failed"):
+                and row["status"] in ("failed", "timed_out", "needs_human")):
             return True
         return (_is_failed_gate(row, ctx) or durable_cap_refusal(conn, ref) is not None
                 or has_not_run_refusal(conn, row, ctx))
