@@ -298,7 +298,7 @@ def host_suite_slot(*, kind, port=None, project=None, task_id=None, priority=Non
                 retrying_queue = tickets is None
                 delay = max(0.0, next_check - clock())
                 sleep(min(_QUEUE_RETRY_S, delay) if retrying_queue else delay)
-            token = held_suite_slot.set(str(path))
+            token = held_suite_slot.set(handles[slot].name)
             try:
                 yield receipt
             finally:

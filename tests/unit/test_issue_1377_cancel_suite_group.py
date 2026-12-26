@@ -7,13 +7,14 @@ import socket
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
 
-from agent_crew import script_tester
+from agent_crew import host_suite, script_tester
 from agent_crew.queue import TaskQueue
 from tests.unit.test_issue_772_script_test_stage import (  # noqa: F401
     GREEN,
@@ -44,8 +45,8 @@ def _live_group(pgid):
     return live
 
 
-@pytest.mark.parametrize("stage", ["head", "base", "rerun"])
-def test_delete_running_script(stage, server, project, tmp_path, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("stage,slot", [("head", 0), ("base", 0), ("rerun", 0), ("head", 1)])
+def test_delete_running_script(stage, slot, server, project, tmp_path, monkeypatch):  # noqa: F811
     # A failure in an unchanged test, green on base, reaches the real isolated
     # rerun. The child inherits the shell's stdout and refuses TERM.
     address = f"\0suite-{os.getpid()}-{stage}"
@@ -69,13 +70,20 @@ def test_one():
     app, queue = server[0](repo, {"test_command": PYTEST}, notices=[])
     task = _task(head)
     queue.enqueue(task)
-    lock = tmp_path / "host_full_suite.lock"
+    primary = tmp_path / "host_full_suite.lock"
+    lock = primary
+    other_job = nullcontext()
+    if slot == 1:
+        monkeypatch.setenv("AGENT_CREW_HOST_SUITE_SLOTS", "2")
+        monkeypatch.setattr(host_suite, "_has_extra_memory", lambda: True)
+        other_job = host_suite.host_suite_slot(kind="other_job")
+        lock = tmp_path / "host_full_suite.lock.1"
     submit = Mock(side_effect=AssertionError("cancelled executor submitted a result"))
     monkeypatch.setattr(TaskQueue, "submit_result", submit)
     kill = Mock(wraps=os.killpg)
     monkeypatch.setattr(os, "killpg", kill)
     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock, TestClient(app) as client, \
-            ThreadPoolExecutor(1) as pool:
+            ThreadPoolExecutor(1) as pool, other_job:
         sock.bind(address)
         sock.settimeout(75)
         run = pool.submit(app.state.drain_script_tests)
@@ -98,6 +106,10 @@ def test_one():
             with lock.open() as probe:
                 assert not probe.read()
                 fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if slot == 1:
+                assert json.loads(primary.read_text())["kind"] == "other_job"
+                with primary.open() as probe, pytest.raises(BlockingIOError):
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
             elapsed = time.monotonic() - start
             assert elapsed < 10
             assert kill.call_args_list == [((pgid, signal.SIGTERM),), ((pgid, signal.SIGKILL),)]
