@@ -9790,10 +9790,10 @@ def create_app(
                 raise ValueError("work intent identity fields must be nonempty text")
             if body.get("task") is not None:
                 task = TaskRequest(**body["task"])
-                if isinstance(task.context, dict):
+                if isinstance(task.context, dict) and task.context.get("repo") in (None, ""):
                     # #1397: the intent's repo is the task's repo; the review
                     # lineage gate must verify the parent against it.
-                    task.context = {"repo": body["repo"], **task.context}
+                    task.context = {**task.context, "repo": body["repo"]}
                 _validate_task_admission_request(task)
             return q().admit_work_intent(body)
         except TaskAlreadyExistsError as exc:
@@ -9879,7 +9879,7 @@ def create_app(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     def _refuse_review_without_lineage(task: TaskRequest) -> None:
-        """#1397: a review over HTTP must name the implement/fix row it reviews.
+        """#1397: a review over HTTP must descend from an implement/fix row.
 
         athena#1552/#1553/#1557 were manual review rows with no
         ``prev_task_id``. Nothing upstream owned them, so the review result
@@ -9887,7 +9887,12 @@ def create_app(
         (cascade, auto-batch, re-review at a new head) are enqueued in-process
         and never reach this route; they already carry their lineage.
 
-        ⛔Refuse when the parent cannot be verified — a refused review can be
+        Delta/base-sync reviews (#1425) may chain ``prev_task_id`` through
+        prior ``review`` rows on the same PR (and repo when declared); walk
+        that chain until an ``implement`` ancestor on the same PR/repo is
+        reached.
+
+        ⛔Refuse when the lineage cannot be verified — a refused review can be
         re-posted with its lineage; a cascade started from an orphan cannot be
         recalled. ``AGENT_CREW_REVIEW_LINEAGE_REQUIRED=0`` is the rollback.
         """
@@ -9905,40 +9910,74 @@ def create_app(
                 "task_id": task.task_id, "pr_number": task.pr_number,
                 "prev_task_id": ctx.get("prev_task_id")})
 
-        prev_id = ctx.get("prev_task_id")
-        if not isinstance(prev_id, str) or not prev_id.strip():
-            _refuse("review requires context.prev_task_id naming its implement/fix task")
-        try:
-            prev = q().get_task(prev_id)
-        except MalformedStoredRow as exc:
-            _refuse(f"prev_task_id {prev_id!r} is unreadable ({exc})")
-        if prev is None:
-            _refuse(f"prev_task_id {prev_id!r} does not exist")
-        if prev.task_type != "implement":
-            _refuse(f"prev_task_id {prev_id!r} is a {prev.task_type} row, not implement/fix")
-        prev_ctx = prev.context if isinstance(prev.context, dict) else {}
-        # tasks.pr_number already carries the PR a completed result reported.
-        prev_prs = {pr for pr in (
-            normalize_pr_number(prev.pr_number),
-            normalize_pr_number(prev_ctx.get("pr_number")),
-        ) if pr is not None}
-        if task.pr_number not in prev_prs:
-            _refuse(f"prev_task_id {prev_id!r} is not on PR #{task.pr_number} "
-                    f"(its PR: {sorted(prev_prs) or 'unknown'})")
-        # A repo that is declared must be verifiable: an unparseable value or a
-        # parent with no repo cannot prove the review is on the same repo. A
-        # review that names no repo (crew enqueue review) is checked on PR only.
-        raw_repo, raw_prev_repo = ctx.get("repo"), prev_ctx.get("repo")
-        repo = _repo_slug(str(raw_repo or "")).lower()
-        prev_repo = _repo_slug(str(raw_prev_repo or "")).lower()
-        if raw_repo and not repo:
+        raw_repo = ctx.get("repo")
+        repo = _repo_slug(raw_repo).lower() if isinstance(raw_repo, str) else ""
+        if raw_repo not in (None, "") and not repo:
             _refuse(f"context.repo {raw_repo!r} is not an owner/name repo")
-        if raw_prev_repo and not prev_repo:
-            _refuse(f"prev_task_id {prev_id!r} has unparseable repo {raw_prev_repo!r}")
-        if repo and not prev_repo:
-            _refuse(f"prev_task_id {prev_id!r} names no repo to verify against {repo}")
-        if repo and repo != prev_repo:
-            _refuse(f"prev_task_id {prev_id!r} is on repo {prev_repo}, not {repo}")
+
+        hop_id = ctx.get("prev_task_id")
+        if not isinstance(hop_id, str) or not hop_id.strip():
+            _refuse("review requires context.prev_task_id naming its implement/fix task")
+
+        seen: set[str] = set()
+        if isinstance(task.task_id, str) and task.task_id.strip():
+            seen.add(task.task_id)
+        chain_repo = ""
+        max_hops = 64
+
+        for _ in range(max_hops):
+            if hop_id in seen:
+                _refuse(f"review lineage cycle detected at {hop_id!r}")
+            seen.add(hop_id)
+            try:
+                hop = q().get_task(hop_id)
+            except MalformedStoredRow as exc:
+                _refuse(f"prev_task_id {hop_id!r} is unreadable ({exc})")
+            if hop is None:
+                _refuse(f"prev_task_id {hop_id!r} does not exist")
+            if hop.task_type not in ("implement", "review"):
+                _refuse(
+                    f"prev_task_id {hop_id!r} is a {hop.task_type} row, "
+                    "not implement/fix or review")
+
+            hop_ctx = hop.context if isinstance(hop.context, dict) else {}
+            # tasks.pr_number already carries the PR a completed result reported.
+            hop_prs = {pr for pr in (
+                normalize_pr_number(hop.pr_number),
+                normalize_pr_number(hop_ctx.get("pr_number")),
+            ) if pr is not None}
+            if task.pr_number not in hop_prs:
+                _refuse(f"prev_task_id {hop_id!r} is not on PR #{task.pr_number} "
+                        f"(its PR: {sorted(hop_prs) or 'unknown'})")
+
+            # A repo that is declared must be verifiable: an unparseable value or
+            # a hop with no repo cannot prove the review is on the same repo. A
+            # review that names no repo (crew enqueue review) is checked on PR
+            # only, while still refusing conflicting repos across chain hops.
+            raw_hop_repo = hop_ctx.get("repo")
+            hop_repo = _repo_slug(raw_hop_repo).lower() if isinstance(raw_hop_repo, str) else ""
+            if raw_hop_repo not in (None, "") and not hop_repo:
+                _refuse(f"prev_task_id {hop_id!r} has unparseable repo {raw_hop_repo!r}")
+            if repo and not hop_repo:
+                _refuse(f"prev_task_id {hop_id!r} names no repo to verify against {repo}")
+            if repo and repo != hop_repo:
+                _refuse(f"prev_task_id {hop_id!r} is on repo {hop_repo}, not {repo}")
+            if not repo and hop_repo:
+                if chain_repo and hop_repo != chain_repo:
+                    _refuse(f"prev_task_id {hop_id!r} is on repo {hop_repo}, not {chain_repo}")
+                chain_repo = hop_repo
+
+            if hop.task_type == "implement":
+                return
+
+            next_id = hop_ctx.get("prev_task_id")
+            if not isinstance(next_id, str) or not next_id.strip():
+                _refuse(
+                    f"review ancestor {hop_id!r} has no prev_task_id "
+                    "linking to an implement/fix task")
+            hop_id = next_id
+
+        _refuse(f"review lineage exceeded {max_hops} hops without reaching an implement/fix task")
 
     @app.post("/lineages/{task_id}/retire", status_code=200)
     def retire_lineage(task_id: str, body: dict = Body(default_factory=dict),
