@@ -179,7 +179,9 @@ def test_real_sqlite_write_lock_at_record_attribution_commit_fails_closed(tmp_db
         },
     )
 
-    locker = sqlite3.connect(tmp_db, isolation_level=None)
+    # The dispatcher requeues the unspawned claim off the event loop (#1390), so
+    # the hook below releases this lock from a worker thread.
+    locker = sqlite3.connect(tmp_db, isolation_level=None, check_same_thread=False)
     try:
         real_requeue = TaskQueue.requeue_dispatcher_claim
 
