@@ -3,12 +3,14 @@
 A terminal row (completed/cancelled/failed/timed_out) whose receipt recorded
 ``decision='HUMAN_GATE'`` with a cleared gate state (``NOT_REQUIRED``,
 ``APPROVED``, or the CEA ``{"state": "GRANTED", "decision_id": "<nonempty>"}``
-object) and non-held ``runtime_state`` no longer blocks later rows on the same
-issue. Bare ``"GRANTED"`` or grant objects with missing/null/empty/wrong-type
-``decision_id`` or extra keys fail closed. Open rows with
-``decision='HUMAN_GATE'``, ``human_gate_state`` ``PENDING``/``DENIED`` (string
-or object form), ``runtime_state`` ``HOLD``/``STOP``/``PARK``, and corrupt JSON
-still refuse.
+object with unique JSON member names) and non-held ``runtime_state`` no longer
+blocks later rows on the same issue. Bare ``"GRANTED"`` or grant objects with
+missing/null/empty/wrong-type ``decision_id`` or extra keys fail closed.
+Duplicate JSON object keys (including escaped names decoding to the same key
+and nested object duplicates) are rejected fail-closed as corrupt/held in both
+orders. Open rows with ``decision='HUMAN_GATE'``, ``human_gate_state``
+``PENDING``/``DENIED`` (string or object form), ``runtime_state``
+``HOLD``/``STOP``/``PARK``, and corrupt JSON still refuse.
 """
 import pytest
 
@@ -24,6 +26,14 @@ def _set_status(q, task_id, status):
     with q._connect() as conn:
         cur = conn.execute("UPDATE tasks SET status=? WHERE task_id=?", (status, task_id))
         assert cur.rowcount == 1
+
+
+def _admission_ledger_count(q) -> int:
+    with q._connect() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM task_exec_events WHERE event = 'lineage_extra_round_admitted'"
+        ).fetchone()
+        return int(row[0])
 
 
 @pytest.mark.parametrize('status', [
@@ -62,6 +72,7 @@ def test_terminal_row_human_gate_with_cleared_gate_state_does_not_refuse(q, stat
             decision='HUMAN_GATE', runtime_state='ACTIVE', human_gate_state=gate_state,
         )
     assert q.enqueue(extra('admitted-x1')) == 'admitted-x1'
+    assert _admission_ledger_count(q) == 1
 
 
 @pytest.mark.parametrize('status', ['completed', 'cancelled'])
@@ -284,6 +295,174 @@ def test_cleared_terminal_grant_does_not_mask_later_live_hold_with_single_probe(
 
     monkeypatch.setattr(TaskQueue, '_connect', traced)
     denied(q, extra('blocked-live-hold'), 'owner_gate:receipt')
+    selects = [s for s in statements if s.lstrip().upper().startswith('SELECT')]
+    owner_probes = [s for s in selects
+                    if 'FROM authorization_receipts' in s and 'json_each' in s]
+    assert len(owner_probes) == 1
+    assert not any('FROM authorization_receipts WHERE receipt_id=?' in s for s in selects)
+
+
+@pytest.mark.parametrize('status', ['completed', 'cancelled'])
+@pytest.mark.parametrize('gate_state', [
+    '{"state":"DENIED","state":"GRANTED","decision_id":"D"}',
+    '{"state":"GRANTED","decision_id":"D","state":"DENIED"}',
+    '{"state":"PENDING","state":"GRANTED","decision_id":"D"}',
+    '{"state":"GRANTED","decision_id":"D","state":"PENDING"}',
+    '{"state":"GRANTED","decision_id":null,"decision_id":"D"}',
+    '{"state":"GRANTED","decision_id":"D","decision_id":null}',
+    '{"state":"GRANTED","decision_id":"","decision_id":"D"}',
+    '{"state":"GRANTED","decision_id":"D","decision_id":""}',
+])
+def test_terminal_human_gate_duplicate_state_or_decision_id_refuses_in_both_orders(
+    q, status, gate_state,
+):
+    q.enqueue(task('dup-hg', pr_number=99))
+    _set_status(q, 'dup-hg', status)
+    exhausted(q)
+    with q._connect() as conn:
+        _append_receipt_state(
+            conn, 'dup-hg',
+            decision='HUMAN_GATE', runtime_state='ACTIVE', human_gate_state=gate_state,
+        )
+    assert denied(q, extra('blocked-dup-hg')).reason == 'owner_gate:receipt_corrupt'
+    assert _admission_ledger_count(q) == 0
+
+
+@pytest.mark.parametrize('status', ['pending', 'completed', 'cancelled'])
+@pytest.mark.parametrize('gate_state', [
+    '{"state":"DENIED","state":"NOT_REQUIRED"}',
+    '{"state":"NOT_REQUIRED","state":"DENIED"}',
+    '{"state":"PENDING","state":"NOT_REQUIRED"}',
+    '{"state":"NOT_REQUIRED","state":"PENDING"}',
+    '{"state":"DENIED","st\\u0061te":"NOT_REQUIRED"}',
+    '{"st\\u0061te":"NOT_REQUIRED","state":"DENIED"}',
+])
+def test_allow_active_duplicate_state_refuses_open_and_terminal_in_both_orders(
+    q, status, gate_state,
+):
+    q.enqueue(task('dup-allow', pr_number=99))
+    _set_status(q, 'dup-allow', status)
+    exhausted(q)
+    with q._connect() as conn:
+        _append_receipt_state(
+            conn, 'dup-allow',
+            decision='ALLOW', runtime_state='ACTIVE', human_gate_state=gate_state,
+        )
+    assert denied(q, extra('blocked-dup-allow')).reason == 'owner_gate:receipt_corrupt'
+    assert _admission_ledger_count(q) == 0
+
+
+@pytest.mark.parametrize('gate_state', [
+    '{"state":"DENIED","state":"GRANTED","decision_id":"D"}',
+    '{"state":"GRANTED","decision_id":"D","state":"DENIED"}',
+])
+def test_open_human_gate_duplicate_state_refuses_in_both_orders(q, gate_state):
+    q.enqueue(task('open-dup-hg', pr_number=99))
+    _set_status(q, 'open-dup-hg', 'pending')
+    exhausted(q)
+    with q._connect() as conn:
+        _append_receipt_state(
+            conn, 'open-dup-hg',
+            decision='HUMAN_GATE', runtime_state='ACTIVE', human_gate_state=gate_state,
+        )
+    assert denied(q, extra('blocked-open-dup')).reason == 'owner_gate:receipt'
+    assert _admission_ledger_count(q) == 0
+
+
+@pytest.mark.parametrize('decision', ['HUMAN_GATE', 'ALLOW'])
+@pytest.mark.parametrize('gate_state', [
+    '{"state":"GRANTED","state":"GRANTED","decision_id":"D"}',
+    '{"state":"GRANTED","decision_id":"D","decision_id":"D"}',
+    '{"state":"NOT_REQUIRED","state":"NOT_REQUIRED"}',
+    '{"state":"APPROVED","state":"APPROVED"}',
+    '{"state":"DENIED","st\\u0061te":"GRANTED","decision_id":"D"}',
+    '{"st\\u0061te":"GRANTED","decision_id":"D","state":"DENIED"}',
+    '{"state":"GRANTED","dec\\u0069sion_id":null,"decision_id":"D"}',
+    '{"state":"GRANTED","decision_id":"D","dec\\u0069sion_id":null}',
+    '{"state":"GRANTED","decision_id":"D","dec\\u0069sion_id":"D"}',
+    '{"state":"NOT_REQUIRED","meta":{"a":1,"a":2}}',
+])
+def test_same_value_escaped_and_nested_duplicate_keys_refuse_terminal(q, decision, gate_state):
+    q.enqueue(task('dup-same-esc', pr_number=99))
+    finish(q, 'dup-same-esc')
+    exhausted(q)
+    with q._connect() as conn:
+        _append_receipt_state(
+            conn, 'dup-same-esc',
+            decision=decision, runtime_state='ACTIVE', human_gate_state=gate_state,
+        )
+    assert denied(q, extra('blocked-dup-same')).reason == 'owner_gate:receipt_corrupt'
+    assert _admission_ledger_count(q) == 0
+
+
+@pytest.mark.parametrize('versions,expected_reason', [
+    (
+        ('{"state":"GRANTED","decision_id":"D-1428"}',
+         '{"state":"DENIED","state":"GRANTED","decision_id":"D"}'),
+        'owner_gate:receipt_corrupt',
+    ),
+    (
+        ('{"state":"DENIED","state":"GRANTED","decision_id":"D"}',
+         '{"state":"GRANTED","decision_id":"D-1428"}'),
+        'owner_gate:receipt_corrupt',
+    ),
+    (
+        ('{"state":"PENDING"}',
+         '{"state":"DENIED","state":"GRANTED","decision_id":"D"}'),
+        'owner_gate:receipt',
+    ),
+    (
+        ('{"state":"DENIED","state":"GRANTED","decision_id":"D"}',
+         '{"state":"PENDING"}'),
+        'owner_gate:receipt',
+    ),
+])
+def test_mixed_versions_with_duplicate_keys_are_order_independent(
+    q, versions, expected_reason,
+):
+    q.enqueue(task('mixed-dup', pr_number=99))
+    finish(q, 'mixed-dup')
+    exhausted(q)
+    with q._connect() as conn:
+        for gate_state in versions:
+            _append_receipt_state(
+                conn, 'mixed-dup',
+                decision='HUMAN_GATE', runtime_state='ACTIVE', human_gate_state=gate_state,
+            )
+    assert denied(q, extra('blocked-mixed-dup')).reason == expected_reason
+    assert _admission_ledger_count(q) == 0
+
+
+def test_duplicate_key_refusal_keeps_single_batched_probe_and_zero_ledger_writes(
+    q, monkeypatch,
+):
+    q.enqueue(task('later-dup', pr_number=998))
+    finish(q, 'later-dup')
+    q.enqueue(task('first-cleared', pr_number=999))
+    finish(q, 'first-cleared')
+    exhausted(q)
+    with q._connect() as conn:
+        _append_receipt_state(
+            conn, 'first-cleared',
+            decision='HUMAN_GATE', runtime_state='ACTIVE',
+            human_gate_state='{"state":"GRANTED","decision_id":"D-1428"}',
+        )
+        _append_receipt_state(
+            conn, 'later-dup',
+            decision='HUMAN_GATE', runtime_state='ACTIVE',
+            human_gate_state='{"state":"DENIED","state":"GRANTED","decision_id":"D"}',
+        )
+    statements = []
+    connect = TaskQueue._connect
+
+    def traced(self):
+        conn = connect(self)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(TaskQueue, '_connect', traced)
+    assert denied(q, extra('blocked-dup-probe')).reason == 'owner_gate:receipt_corrupt'
+    assert _admission_ledger_count(q) == 0
     selects = [s for s in statements if s.lstrip().upper().startswith('SELECT')]
     owner_probes = [s for s in selects
                     if 'FROM authorization_receipts' in s and 'json_each' in s]

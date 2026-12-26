@@ -27,6 +27,29 @@ _LIVE_RUNTIME_STATES = frozenset({"HOLD", "STOP", "PARK"})
 _CEA_GRANT_KEYS = frozenset({"state", "decision_id"})
 
 
+def _reject_duplicate_json_keys(pairs):
+    """JSON ``object_pairs_hook`` that rejects duplicate object member names."""
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON object key: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _reject_nonstandard_json_constant(constant: str):
+    raise ValueError(f"non-standard JSON constant: {constant!r}")
+
+
+def _parse_human_gate_state(raw_json: str):
+    """Parse ``human_gate_state`` JSON strictly, rejecting duplicate object keys."""
+    return json.loads(
+        raw_json,
+        object_pairs_hook=_reject_duplicate_json_keys,
+        parse_constant=_reject_nonstandard_json_constant,
+    )
+
+
 def _is_live_human_gate_state(parsed_gate) -> bool:
     """Return True when ``human_gate_state`` records a live PENDING/DENIED hold."""
     if isinstance(parsed_gate, str):
@@ -3822,9 +3845,11 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     # #1428: a receipt holds only while its owner gate is still live:
     # human_gate_state PENDING/DENIED (JSON string or object), runtime_state
     # HOLD/STOP/PARK, or decision='HUMAN_GATE' on a non-terminal row. A
-    # terminal row's HUMAN_GATE receipt clears only for NOT_REQUIRED/APPROVED
-    # or a CEA GRANTED object with a valid nonempty string decision_id; every
-    # other shape fails closed.
+    # terminal row's HUMAN_GATE receipt clears only for unique-key
+    # NOT_REQUIRED/APPROVED or a unique-key CEA GRANTED object with a valid
+    # nonempty string decision_id; duplicate JSON object keys (including
+    # escaped names decoding to the same key) are rejected as corrupt/held and
+    # every other shape fails closed.
     open_receipt_verdicts = {}
     terminal_receipt_verdicts = {}
     for r in conn.execute(
@@ -3840,7 +3865,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         parsed_gate = None
         if gate_valid:
             try:
-                parsed_gate = json.loads(r["gate_json"])
+                parsed_gate = _parse_human_gate_state(r["gate_json"])
             except (ValueError, TypeError, RecursionError):
                 gate_valid = False
         live_hold = (
