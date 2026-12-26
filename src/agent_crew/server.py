@@ -3893,18 +3893,33 @@ def create_app(
                 except (OSError, sqlite3.Error):
                     logger.exception("hybrid memory backup failed")
             async def memory_ingest():
-                while True:
+                def _env_float(name: str, default: float) -> float:
                     try:
-                        await asyncio.to_thread(_ranked_memory.ingest_vectors)
-                        # Publish coverage off the health request path each maintenance cycle.
-                        # Recompute missing cache after restart through bounded staging.
-                        status = await asyncio.to_thread(_ranked_memory.refresh_vector_status)
-                        if status.get('missing') or status['status'] == 'UNKNOWN_DIMENSION':
-                            await asyncio.to_thread(_ranked_memory.backfill_vectors, limit=32)
-                            await asyncio.to_thread(_ranked_memory.ingest_vectors)
+                        return float(os.getenv(name, str(default)))
+                    except ValueError:
+                        return default
+
+                idle_interval = max(0.05, _env_float("AGENT_CREW_MEMORY_INGEST_INTERVAL", 1.0))
+                backfill_max_duty = min(
+                    0.5,
+                    max(0.01, _env_float("AGENT_CREW_MEMORY_BACKFILL_MAX_DUTY", 0.10)),
+                )
+                backfill_max_sleep = max(
+                    idle_interval,
+                    _env_float("AGENT_CREW_MEMORY_BACKFILL_MAX_SLEEP", 15.0),
+                )
+                while True:
+                    sleep_s = idle_interval
+                    try:
+                        started = time.monotonic()
+                        result = await asyncio.to_thread(_ranked_memory.maintain_vectors)
+                        elapsed = max(0.0, time.monotonic() - started)
+                        if result.get("in_progress"):
+                            paced = elapsed * (1.0 - backfill_max_duty) / backfill_max_duty
+                            sleep_s = min(backfill_max_sleep, max(idle_interval, paced))
                     except (OSError, ValueError, sqlite3.Error):
                         logger.exception("hybrid memory maintenance failed")
-                    await asyncio.sleep(1)
+                    await asyncio.sleep(sleep_s)
             background_tasks.append(asyncio.create_task(memory_ingest()))
             # A daily full-file backup must not delay binding the listener.
             background_tasks.append(asyncio.create_task(memory_backup()))

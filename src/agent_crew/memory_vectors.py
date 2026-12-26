@@ -364,6 +364,18 @@ class VectorAuthority:
         self._maintenance = threading.Lock()
         self._coverage_refresh_lock = threading.Lock()
         self._coverage_cache = None
+        self._last_coverage_refresh_monotonic = 0.0
+        self._change_lock = threading.Lock()
+        self._change_db = None
+        self._change_db_inode = None
+        self._change_db_pid = None
+        self._change_epoch = 0
+        self._idle_ingest_marker = None
+        self._maintenance_idle_marker = None
+        self._backfill_in_progress = False
+        self._backfill_cursor = None
+        self._last_backfill_rowid = None
+        self._last_backfill_eof = True
         self._last_ingest = {}
         self._last_stage = {}
         self._local = threading.local()
@@ -373,7 +385,51 @@ class VectorAuthority:
         self.staging_ttl = float(os.getenv('AGENT_CREW_MEMORY_STAGING_TTL_SECONDS', '86400'))
         self._lease = ServingLease(self.path) if self.role == StorageRole.SERVING else None
 
+    def _close_change_db_locked(self):
+        import sqlite3
+        if self._change_db is not None and self._change_db_pid == os.getpid():
+            try:
+                self._change_db.close()
+            except sqlite3.Error:
+                pass
+        self._change_db = None
+        self._change_db_inode = None
+        self._change_db_pid = None
+
+    def _db_change_token(self):
+        """Cheap O(1) DB mutation token via PRAGMA data_version on a persistent RO handle."""
+        import sqlite3
+        pid = os.getpid()
+        with self._change_lock:
+            try:
+                st = os.stat(self.path)
+                inode = (st.st_dev, st.st_ino)
+            except OSError:
+                self._close_change_db_locked()
+                return None
+            if (self._change_db is None or self._change_db_inode != inode
+                    or self._change_db_pid != pid):
+                self._close_change_db_locked()
+                try:
+                    uri = Path(self.path).resolve().as_uri() + '?mode=ro'
+                    self._change_db = sqlite3.connect(
+                        uri, uri=True, timeout=.05, check_same_thread=False)
+                    self._change_db_inode = inode
+                    self._change_db_pid = pid
+                    self._change_epoch += 1
+                except sqlite3.Error:
+                    self._change_db = None
+                    return None
+            try:
+                version = self._change_db.execute('PRAGMA data_version').fetchone()[0]
+            except sqlite3.Error:
+                self._close_change_db_locked()
+                return None
+            return (self._change_epoch, inode, version)
+
     def close(self):
+        with self._change_lock:
+            self._close_change_db_locked()
         if self._lease:
             self._lease.close()
 
@@ -476,6 +532,22 @@ class VectorAuthority:
             params = list(rowids)
         return db.execute(sql, params).fetchall()
 
+    def _iter_universe_cursor(self, db, *, after_rowid=None):
+        """Stream universe rows in primary rowid B-tree order without full-corpus materialization."""
+        from .memory_hybrid import vector_universe_where_sql
+        where = vector_universe_where_sql()
+        if after_rowid is None:
+            sql = ('SELECT m.rowid,m.layer,m.key,m.scope,m.value,f.body '
+                   'FROM adr001_memory m NOT INDEXED '
+                   'CROSS JOIN adr001_fts f ON f.rowid=m.rowid '
+                   'WHERE ' + where + ' ORDER BY m.rowid')
+            return db.execute(sql)
+        sql = ('SELECT m.rowid,m.layer,m.key,m.scope,m.value,f.body '
+               'FROM adr001_memory m NOT INDEXED '
+               'CROSS JOIN adr001_fts f ON f.rowid=m.rowid '
+               'WHERE m.rowid>? AND ' + where + ' ORDER BY m.rowid')
+        return db.execute(sql, (after_rowid,))
+
     @staticmethod
     def _identity(table, rowid, model, digest):
         return table, rowid, model.model_id, digest, model.contract_id
@@ -535,7 +607,8 @@ class VectorAuthority:
                          retained_rows=None, retained_bytes=None)
         return stats
 
-    def backfill_vectors(self, *, limit=None, batch_size=32, worker_run_id=None, **kwargs):
+    def backfill_vectors(self, *, limit=None, batch_size=32, worker_run_id=None,
+                         after_rowid=None, use_cursor=False, **kwargs):
         """Produce bounded durable staging only, even when called by an owner."""
         from contextlib import closing
         import uuid
@@ -547,6 +620,8 @@ class VectorAuthority:
                      coverage=None, remaining=None, locked=0, stale=0, unusable=0,
                      expired_purged=0, retained_rows=None, retained_bytes=None)
         self._last_stage = stats
+        self._last_backfill_rowid = after_rowid
+        self._last_backfill_eof = True
         if not model.is_known:
             if model.state == 'UNKNOWN' and type(self.embedder) is OnnxMiniLMEmbedder:
                 self.embedder.embed_kind('probe', 'query')
@@ -556,11 +631,29 @@ class VectorAuthority:
                 return stats
         try:
             with closing(self._vector_db()) as db:
-                rows = self._universe(db)
-                if self.role == StorageRole.SERVING:
-                    admission = self._snapshot(model)[3]
-                    rows = [r for r in rows if not all(self._admitted(db,r,t,d,model,admission) is not None
-                        for t,_,d in vector_targets_for_row(r['layer'],r['value'],r['body'],model))]
+                admission = self._snapshot(model)[3] if self.role == StorageRole.SERVING else None
+                source = (self._iter_universe_cursor(db, after_rowid=after_rowid)
+                          if (use_cursor or after_rowid is not None) else self._universe(db))
+                rows = []
+                last_rowid = after_rowid
+                hit_limit = False
+                try:
+                    for r in source:
+                        last_rowid = r['rowid']
+                        if admission is not None and all(
+                            self._admitted(db, r, t, d, model, admission) is not None
+                            for t, _, d in vector_targets_for_row(r['layer'], r['value'], r['body'], model)
+                        ):
+                            continue
+                        rows.append(r)
+                        if limit is not None and len(rows) >= limit:
+                            hit_limit = True
+                            break
+                finally:
+                    if hasattr(source, 'close'):
+                        source.close()
+                self._last_backfill_rowid = last_rowid
+                self._last_backfill_eof = not hit_limit
         except sqlite3.OperationalError:
             stats.update(status='LOCKED', locked=1)
             return stats
@@ -632,12 +725,29 @@ class VectorAuthority:
                 stats['status'] = 'LOCKED'
                 return stats
             try:
+                token_before = self._db_change_token()
                 model = self.serving_model()
                 snapshot = self._snapshot(model)
+                if (token_before is not None
+                        and self._idle_ingest_marker == (token_before, snapshot)):
+                    return stats
                 with closing(self._vector_db()) as db:
                     staged = db.execute('SELECT * FROM adr001_vec_staging WHERE contract_id=? '
                                         'AND expires_at>? ORDER BY staged_at LIMIT ?',
                                         (model.contract_id, time.time(), batch_size)).fetchall()
+                    if not staged:
+                        if self._admission:
+                            live_rowids = {r['rowid'] for r in self._universe(db, rowids_only=True)}
+                            with self._authority_lock:
+                                retained = frozenset(i for i in self._admission
+                                                     if i[1] in live_rowids)
+                                if retained != self._admission:
+                                    self._publication += 1
+                                self._admission = retained
+                        if token_before is not None and not self._denial(pin):
+                            self._idle_ingest_marker = (token_before, self._snapshot(model))
+                        return stats
+                    self._idle_ingest_marker = None
                     live_rowids = {r['rowid'] for r in self._universe(db, rowids_only=True)}
                     db.execute('BEGIN IMMEDIATE')
                     pending, consumed, rejected = [], [], []
@@ -854,9 +964,103 @@ class VectorAuthority:
             # Age includes the scan duration; the pre-scan authority snapshot
             # conservatively rejects any intervening authority change.
             self._coverage_cache = (dict(coverage), as_of, observed, snapshot)
+            self._last_coverage_refresh_monotonic = observed
             return self.cached_vector_status()
         finally:
             self._coverage_refresh_lock.release()
+
+    def maintain_vectors(self, *, backfill_limit=32, coverage_refresh_interval=60.0):
+        """One bounded maintenance tick for the server background loop (#1431).
+
+        Idle ticks with no DB writes (PRAGMA data_version unchanged) and no
+        authority state change are an O(1) no-op: zero universe scans, zero
+        staging reads, and zero write transactions. Bulk post-restart catch-up
+        advances a bounded rowid cursor without rescanning the full corpus or
+        recomputing full coverage on every 32-row batch.
+        """
+        with self._vector_pin() as pin:
+            denial = self._denial(pin)
+        if denial is not None and denial != 'UNKNOWN_DIMENSION':
+            self._maintenance_idle_marker = None
+            self._backfill_in_progress = False
+            self._backfill_cursor = None
+            cached = self._coverage_cache
+            if cached is None or cached[0].get('status') != denial:
+                self.refresh_vector_status()
+            return {'action': 'denied', 'worked': False, 'in_progress': False,
+                    'missing': None, 'status': denial}
+
+        token_before = self._db_change_token()
+        snapshot_before = self._snapshot()
+        if (denial is None
+                and not self._backfill_in_progress
+                and token_before is not None
+                and self._maintenance_idle_marker == (token_before, snapshot_before)
+                and self._coverage_cache is not None):
+            return {'action': 'idle', 'worked': False, 'in_progress': False,
+                    'missing': 0, 'status': 'KNOWN'}
+
+        self._maintenance_idle_marker = None
+        if self._backfill_in_progress and denial is None:
+            if (self._coverage_cache is None
+                    or time.monotonic() - self._last_coverage_refresh_monotonic >= coverage_refresh_interval):
+                self.refresh_vector_status()
+            stage_result = self.backfill_vectors(
+                limit=backfill_limit, after_rowid=self._backfill_cursor, use_cursor=True)
+            if stage_result.get('status') == 'OK' and stage_result.get('staged', 0) > 0:
+                if self._last_backfill_eof:
+                    self._backfill_cursor = None
+                    self._backfill_in_progress = False
+                else:
+                    self._backfill_cursor = self._last_backfill_rowid
+                self.ingest_vectors()
+            elif stage_result.get('status') == 'OK':
+                self._backfill_cursor = None
+                self._backfill_in_progress = False
+                self.ingest_vectors()
+                self.refresh_vector_status()
+            else:
+                self._backfill_in_progress = False
+            return {'action': 'backfill', 'worked': True,
+                    'in_progress': self._backfill_in_progress,
+                    'missing': None, 'status': stage_result.get('status', '')}
+
+        ingest_result = self.ingest_vectors()
+        status = self.refresh_vector_status()
+        if status.get('missing') or status.get('status') == 'UNKNOWN_DIMENSION':
+            stage_result = self.backfill_vectors(
+                limit=backfill_limit, after_rowid=self._backfill_cursor, use_cursor=True)
+            if stage_result.get('status') == 'OK' and stage_result.get('staged', 0) > 0:
+                if self._last_backfill_eof:
+                    self._backfill_cursor = None
+                    self._backfill_in_progress = False
+                else:
+                    self._backfill_cursor = self._last_backfill_rowid
+                    self._backfill_in_progress = True
+                self.ingest_vectors()
+            else:
+                self._backfill_cursor = None
+                self._backfill_in_progress = False
+            return {'action': 'backfill', 'worked': True,
+                    'in_progress': self._backfill_in_progress,
+                    'missing': status.get('missing'),
+                    'status': stage_result.get('status', status.get('status', ''))}
+
+        self._backfill_cursor = None
+        self._backfill_in_progress = False
+        snapshot_after = self._snapshot()
+        cached = self._coverage_cache
+        if (status.get('status') == 'KNOWN'
+                and ingest_result.get('status') == 'OK'
+                and ingest_result.get('admitted', 0) == 0
+                and ingest_result.get('refused', 0) == 0
+                and ingest_result.get('cleanup_pending', 0) == 0
+                and token_before is not None
+                and cached is not None
+                and cached[3] == snapshot_after):
+            self._maintenance_idle_marker = (token_before, snapshot_after)
+        return {'action': 'refreshed', 'worked': True, 'in_progress': False,
+                'missing': status.get('missing'), 'status': status.get('status', '')}
 
     def missing_vector_count(self):
         return self.vector_coverage()['missing']
