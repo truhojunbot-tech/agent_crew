@@ -65,7 +65,7 @@ def test_u_i201_transient_retry_counter_caps_and_fails(
         spawn_count += 1
         stdout = kwargs.get("stdout")
         if stdout is not None:
-            stdout.write(b'{"status":"ERROR","reason":"TIMEOUT"}\n')
+            stdout.write(b'{"event":"result","result":{"status":"ERROR","reason":"TIMEOUT"}}\n')
             stdout.flush()
         proc = MagicMock()
         proc.returncode = 1

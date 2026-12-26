@@ -7281,14 +7281,26 @@ def create_app(
             # The provider adapter reads only JSON event fields from this
             # attempt. Diagnostic prose and echoed task text carry no policy.
             _provider_failed_at = time.time()
+            # #1378: only a failed attempt (timeout, non-zero exit, or no
+            # result posted) carries provider failure. A completed run's log
+            # can still hold error-shaped lines from tool output.
+            _exit_failed = bool(_timeout_reason) or proc.returncode != 0
+            _attempt_failed = (_exit_failed
+                               or q().get_task_status(task.task_id) == "in_progress")
             _provider_failure = provider_failure_from_log(
                 log_path, since_offset=_task_log_start_offset, agent=agent,
-                failed_at=_provider_failed_at)
-            _failure_kind = failure_kind(_provider_failure)
+                failed_at=_provider_failed_at) if _attempt_failed else None
             if _provider_failure:
-                await _retry_locked_dispatch_write(
+                # A clean exit failed only for want of a result, and one may
+                # land while the log is parsed: annotate only if still
+                # in_progress, atomically, and otherwise drop the failure.
+                _annotated = await _retry_locked_dispatch_write(
                     q().annotate_error_info, task.task_id,
-                    {"provider": agent, **_provider_failure})
+                    {"provider": agent, **_provider_failure},
+                    require_status=None if _exit_failed else "in_progress")
+                if not _annotated and not _exit_failed:
+                    _provider_failure = None
+            _failure_kind = failure_kind(_provider_failure)
             # #202: best-effort provider_session_id capture + compaction
             # detection, scoped to just this task's own output (same
             # since_offset technique as #200, so a previous task's leftover
