@@ -42,6 +42,7 @@ from agent_crew.cea.validator import ValidationOutcome as _CeaOutcome
 from agent_crew import pool_signal
 from agent_crew.lineage_human_gate import (
     DESIGN_CORRECTIVE_V1, TEST_NOT_RUN_CODES, LineageHumanGateError, check_design_route, design_route_binding,
+    _LINK_KEYS as _LINEAGE_LINK_KEYS,
 )
 from agent_crew.context_identity import CONTEXT_SCHEMA_VERSION
 from agent_crew.protocol import (
@@ -5222,6 +5223,38 @@ class TaskQueue:
         finally:
             conn.close()
 
+    @staticmethod
+    def _bind_eligibility(intent, task, context: dict, op_id: str) -> tuple:
+        """Target, risk-tier and causal checks shared by bind and rebind (#1415).
+
+        Returns the task's (repo, issue, risk_tier) as they will be bound.
+        """
+        issue = context.get("issue", intent["issue"])
+        repo = context.get("repo", intent["repo"])
+        same_issue = issue == intent["issue"] and repo == intent["repo"]
+        target = (intent["target_repo"] is not None
+                  and context.get("repo") == intent["target_repo"]
+                  and context.get("issue") == intent["target_issue"]
+                  and isinstance(context.get("issue"), int)
+                  and not isinstance(context.get("issue"), bool))
+        if not same_issue and not target:
+            if (intent["target_repo"] is not None
+                    and issue == intent["target_issue"]
+                    and repo != intent["target_repo"]):
+                raise ValueError("task repo differs from work intent")
+            if repo != intent["repo"] and repo != intent["target_repo"]:
+                raise ValueError("task repo differs from work intent")
+            raise ValueError("task issue differs from work intent")
+        task_tier = context.get("risk_tier", intent["risk_tier"])
+        if (isinstance(task_tier, bool) or not isinstance(task_tier, int)
+                or not 0 <= task_tier <= 3 or task_tier > intent["risk_tier"]):
+            raise ValueError("task risk_tier exceeds work intent ceiling or is invalid")
+        if (task["status"] == "completed"
+                and task["created_at"] < intent["received_at"]
+                and context.get("external_operation_id") != op_id):
+            raise ValueError("completed task predates work intent without causal provenance")
+        return repo, issue, task_tier
+
     def bind_work_intent(self, op_id: str, task_id: str) -> dict:
         conn = self._connect()
         try:
@@ -5240,32 +5273,9 @@ class TaskQueue:
             context = json.loads(task["context"] or "{}")
             if context.get("external_operation_id") not in (None, op_id):
                 raise ValueError("task already bound to another work intent")
-            issue = context.get("issue", intent["issue"])
-            repo = context.get("repo", intent["repo"])
-            same_issue = issue == intent["issue"] and repo == intent["repo"]
-            target = (intent["target_repo"] is not None
-                      and context.get("repo") == intent["target_repo"]
-                      and context.get("issue") == intent["target_issue"]
-                      and isinstance(context.get("issue"), int)
-                      and not isinstance(context.get("issue"), bool))
-            if not same_issue and not target:
-                if (intent["target_repo"] is not None
-                        and issue == intent["target_issue"]
-                        and repo != intent["target_repo"]):
-                    raise ValueError("task repo differs from work intent")
-                if repo != intent["repo"] and repo != intent["target_repo"]:
-                    raise ValueError("task repo differs from work intent")
-                raise ValueError("task issue differs from work intent")
-            task_tier = context.get("risk_tier", intent["risk_tier"])
-            if (isinstance(task_tier, bool) or not isinstance(task_tier, int)
-                    or not 0 <= task_tier <= 3 or task_tier > intent["risk_tier"]):
-                raise ValueError("task risk_tier exceeds work intent ceiling or is invalid")
+            repo, issue, task_tier = self._bind_eligibility(intent, task, context, op_id)
             if task["status"] not in ("pending", "in_progress", "completed"):
                 raise ValueError(f"task is not active: {task['status']}")
-            if (task["status"] == "completed"
-                    and task["created_at"] < intent["received_at"]
-                    and context.get("external_operation_id") != op_id):
-                raise ValueError("completed task predates work intent without causal provenance")
             context["repo"] = repo
             context["issue"] = issue
             context["risk_tier"] = task_tier
@@ -5364,6 +5374,145 @@ class TaskQueue:
                          (state, json.dumps(blocker) if blocker else None, reason or None,
                           authority or None, blocker["next_check_at"] if blocker else None,
                           time.time(), op_id))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        return self.get_work_intent(op_id)
+
+    def unbind_work_intent(self, op_id: str, task_ids: list, *, reason: str,
+                           authority: str, rebind_to: Optional[str] = None) -> dict:
+        """Remove stale task ids from an intent, optionally moving them (#1415).
+
+        Bind is append-only, and the lineage gate reads intents in every
+        state, so a root left behind by a closed PR blocks every later
+        admission for the intent. Only the binding data changes: the intent's
+        ``task_ids`` and each moved task's ``external_operation_id``. Every
+        refusal leaves both intents untouched (one transaction).
+        """
+        if (not isinstance(task_ids, list) or not task_ids
+                or any(not isinstance(t, str) or not t for t in task_ids)):
+            raise TypeError("task_ids must be a nonempty list of task ids")
+        if any(not isinstance(v, str) or not v.strip() for v in (reason, authority)):
+            raise TypeError("reason and authority must be nonblank strings")
+        if rebind_to is not None and (not isinstance(rebind_to, str) or not rebind_to.strip()):
+            raise TypeError("rebind_to must be a work intent id")
+        if rebind_to == op_id:
+            raise ValueError("rebind_to must differ from the source work intent")
+        removed = list(dict.fromkeys(task_ids))
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            intent = conn.execute("SELECT task_ids, project, state, blocker FROM work_intents "
+                                  "WHERE external_operation_id=?", (op_id,)).fetchone()
+            if intent is None:
+                raise KeyError("work intent not found")
+            target = None
+            if rebind_to is not None:
+                target = conn.execute(
+                    "SELECT project, repo, issue, risk_tier, target_repo, target_issue, "
+                    "received_at FROM work_intents WHERE external_operation_id=?",
+                    (rebind_to,)).fetchone()
+                if target is None:
+                    raise KeyError("rebind_to work intent not found")
+                if target["project"] != intent["project"]:
+                    raise ValueError("rebind_to work intent belongs to another project")
+            before = json.loads(intent["task_ids"])
+            unbound = [t for t in removed if t not in before]
+            if unbound:
+                raise ValueError(f"task not bound to this work intent: {', '.join(unbound)}")
+            after = [t for t in before if t not in removed]
+            if not after:
+                raise ValueError("unbind would leave the work intent with no task ids")
+            # A live descendant still bound here would keep running under an
+            # intent whose root no longer explains it. Every lineage link the
+            # gate follows counts, not only prev_task_id: an auto-retry carries
+            # retry_of/original_task_id and no prev_task_id.
+            children = {}
+            for row in conn.execute("SELECT task_id, status, context FROM tasks "
+                                    "WHERE project=?", (intent["project"],)).fetchall():
+                row_context = self._row_context(row)
+                for parent in {row_context.get(key) for key in _LINEAGE_LINK_KEYS}:
+                    if isinstance(parent, str) and parent and parent != row["task_id"]:
+                        children.setdefault(parent, []).append(row)
+            remaining = set(after)
+            frontier, seen = list(removed), set(removed)
+            for parent in frontier:
+                for child in children.get(parent, ()):
+                    if child["task_id"] in seen:
+                        continue
+                    seen.add(child["task_id"])
+                    if (child["task_id"] in remaining
+                            and child["status"] not in TERMINAL_TASK_STATUSES):
+                        raise ValueError(
+                            f"{parent} has a live descendant still bound: "
+                            f"{child['task_id']} ({child['status']})")
+                    frontier.append(child["task_id"])
+            now = time.time()
+            conn.execute("UPDATE work_intents SET task_ids=?, last_progress_at=? "
+                         "WHERE external_operation_id=?", (json.dumps(after), now, op_id))
+            for task_id in removed:
+                row = conn.execute("SELECT context, project, status, created_at FROM tasks "
+                                   "WHERE task_id=?", (task_id,)).fetchone()
+                context = self._row_context(row) if row is not None else {}
+                owned = context.get("external_operation_id") in (None, op_id)
+                if rebind_to is not None:
+                    # Rebind is a bind: it must pass the same target, tier and
+                    # causal checks, and never moves a row it cannot account for.
+                    if row is None:
+                        raise ValueError(f"cannot rebind {task_id}: task not found")
+                    if not owned:
+                        raise ValueError(f"cannot rebind {task_id}: task is bound to "
+                                         "another work intent")
+                    if row["project"] != target["project"]:
+                        raise ValueError(f"cannot rebind {task_id}: task project differs "
+                                         "from work intent")
+                    try:
+                        repo, issue, tier = self._bind_eligibility(
+                            target, row, context, rebind_to)
+                    except ValueError as exc:
+                        raise ValueError(f"cannot rebind {task_id}: {exc}") from exc
+                    context.update(repo=repo, issue=issue, risk_tier=tier,
+                                   external_operation_id=rebind_to)
+                elif row is None or not owned:
+                    continue
+                else:
+                    context.pop("external_operation_id", None)
+                conn.execute("UPDATE tasks SET context=? WHERE task_id=?",
+                             (json.dumps(context), task_id))
+            target_before = target_after = None
+            if rebind_to is not None:
+                target_before = json.loads(conn.execute(
+                    "SELECT task_ids FROM work_intents WHERE external_operation_id=?",
+                    (rebind_to,)).fetchone()["task_ids"])
+                for task_id in removed:
+                    self._bind_work_intent_on(conn, rebind_to, task_id, now,
+                                              project=intent["project"])
+                target_after = json.loads(conn.execute(
+                    "SELECT task_ids FROM work_intents WHERE external_operation_id=?",
+                    (rebind_to,)).fetchone()["task_ids"])
+            self._append_exec_event_on(
+                conn, "work-intent:" + op_id, "work_intent_unbound", now,
+                external_operation_id=op_id, authority=authority, reason=reason,
+                task_ids=removed, before=before, after=after, rebind_to=rebind_to,
+                rebind_before=target_before, rebind_after=target_after)
+            # An automatic unsuccessful-work blocker was computed over the old
+            # binding; recompute it from the remaining ids instead of leaving
+            # it citing a task that is no longer bound.
+            try:
+                blocker = json.loads(intent["blocker"]) if intent["blocker"] else None
+            except (TypeError, ValueError):
+                blocker = None
+            if (intent["state"] == "BLOCKED" and isinstance(blocker, dict)
+                    and blocker.get("blocker_type") == "bound_tasks_unsuccessful"):
+                conn.execute("UPDATE work_intents SET state='BOUND', blocker=NULL, "
+                             "decision_reason=NULL, decision_authority=NULL, "
+                             "next_check_at=NULL WHERE external_operation_id=?", (op_id,))
+            self._terminalize_work_intent_on(conn, op_id, now)
+            if rebind_to is not None:
+                self._terminalize_work_intent_on(conn, rebind_to, now)
             conn.commit()
         except Exception:
             conn.rollback()
@@ -7029,7 +7178,9 @@ class TaskQueue:
            matching task_type WHERE either no override is set or the
            override claims this agent. The latter clause prevents an
            agent from stealing a task explicitly routed to another
-           agent. Stage 2 only runs after stage 1 has no candidate.
+           agent. If the best override is for a different task type,
+           it takes precedence. Within the role, rank both sets by
+           priority, then created_at (#1411).
         3. Neither given: any pending task, ordered by priority.
 
         ``skip_deferred`` (G_DT): the tmux push path passes True so a task
@@ -7127,8 +7278,8 @@ class TaskQueue:
                     if isinstance(impl, str) and impl and provider_family(impl) == family)
             skipped = sorted(skipped)
             skip_sql = f" AND task_id NOT IN ({','.join('?' for _ in skipped)})" if skipped else ""
-            if agent and independent_review_only:
-                if role != "reviewer":
+            if independent_review_only:
+                if not agent or role != "reviewer":
                     conn.execute("ROLLBACK")
                     return None
                 row = conn.execute(
@@ -7185,9 +7336,17 @@ class TaskQueue:
                     (agent, *bound_params, *skipped),
                 ).fetchone()
 
-            if row is None and role:
+            # #106: an off-role override reassigns the agent for this claim.
+            # #1411: within the same role, let an urgent unbound fix compete
+            # with the best override on priority and FIFO.
+            override_row = row
+            row = None
+            task_type_filter = _ROLE_TO_TYPE.get(role)
+            # An independent-review claim is the bound query above or nothing:
+            # stage 2 has no independence filter, so it must not compete.
+            if (role and not independent_review_only
+                    and (override_row is None or override_row["task_type"] == task_type_filter)):
                 # Stage 2 — default role, skipping tasks claimed by others.
-                task_type_filter = _ROLE_TO_TYPE.get(role)
                 if task_type_filter is None:
                     conn.execute("ROLLBACK")
                     raise ValueError(f"Unknown role: {role!r}. Must be one of {list(_ROLE_TO_TYPE)}")
@@ -7229,6 +7388,11 @@ class TaskQueue:
                         """,
                         (task_type_filter, *skipped),
                     ).fetchone()
+            if override_row is not None and (
+                    row is None
+                    or (override_row["priority"], override_row["created_at"])
+                    <= (row["priority"], row["created_at"])):
+                row = override_row
 
             if row is None and not agent and not role:
                 row = conn.execute(
@@ -12616,21 +12780,27 @@ class TaskQueue:
                 "total_tokens": total, "by_issue": by_issue}
 
     def annotate_error_info(self, task_id: str, extra: dict, *,
-                            cascade_outcome: Optional[str] = None) -> None:
+                            cascade_outcome: Optional[str] = None,
+                            require_status: Optional[str] = None) -> bool:
         """Merge ``extra`` into a task's error_info without touching its status.
 
         #482: records where a failed/orphaned task's uncommitted work was
         stashed, next to the reason it ended. Cascade failures also commit their
         current outcome here; historical refusal/cap evidence stays untouched.
+
+        #1378: with ``require_status`` the merge happens only while the row is
+        still in that status, checked in the same transaction, so a result
+        that lands concurrently is never stamped. Returns whether it merged.
         """
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT error_info FROM tasks WHERE task_id = ?",
+            row = conn.execute("SELECT error_info, status FROM tasks WHERE task_id = ?",
                                (task_id,)).fetchone()
-            if row is None:
+            if row is None or (require_status is not None
+                               and row["status"] != require_status):
                 conn.execute("ROLLBACK")
-                return
+                return False
             try:
                 info = json.loads(row["error_info"]) if row["error_info"] else {}
             except (TypeError, ValueError):
@@ -12645,6 +12815,7 @@ class TaskQueue:
                     "UPDATE tasks SET context=json_patch(context, ?) WHERE task_id=?",
                     (json.dumps({"cascade_outcome": cascade_outcome}), task_id))
             conn.execute("COMMIT")
+            return True
         except Exception:
             with contextlib.suppress(Exception):
                 conn.execute("ROLLBACK")

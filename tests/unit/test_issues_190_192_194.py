@@ -6,7 +6,8 @@ from agent_crew.failure_kind import provider_failure_from_log
 
 def _log(tmp_path, record, prose=""):
     path = tmp_path / "dispatch.log"
-    path.write_text(prose + "\n" + json.dumps(record) + "\n")
+    # agy writes its terminal record as a stream-json result event (#1124, #1378).
+    path.write_text(prose + "\n" + json.dumps({"event": "result", "result": record}) + "\n")
     return str(path)
 
 

@@ -167,7 +167,7 @@ def test_u_581_transient_budget_still_applies_to_other_tags(tmp_db, tmp_path, *,
 
     async def fake_subprocess(*args, **kwargs):
         spawns.append(1)
-        kwargs["stdout"].write(b'{"status":"ERROR","reason":"TIMEOUT"}\n')
+        kwargs["stdout"].write(b'{"event":"result","result":{"status":"ERROR","reason":"TIMEOUT"}}\n')
         kwargs["stdout"].flush()
         proc = MagicMock(returncode=1, kill=MagicMock())
         from tests.dispatch_stdin import CapturedStdin
