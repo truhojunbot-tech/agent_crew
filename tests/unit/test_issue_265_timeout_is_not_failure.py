@@ -22,7 +22,7 @@ import time
 import pytest
 
 from agent_crew.protocol import TaskRequest, TaskResult
-from agent_crew.queue import TaskQueue
+from agent_crew.queue import ResultConflict, TaskQueue
 from tests.dispatch_provenance import record_dispatch_provenance
 
 
@@ -380,23 +380,21 @@ def test_a_duplicate_same_status_result_does_not_look_like_a_revision(tmp_db):
 
     time.sleep(0.02)
     q.submit_result(tid, TaskResult(task_id=tid, status="completed",
-                                    summary="fuller"))
+                                    summary="first"))
 
     assert _stamp() == first, "a repeated same-status result moved the clock"
 
 
-def test_the_other_fields_still_update_on_a_repeat(tmp_db):
-    """⛔Freezing the timestamp must not freeze the row. A worker that POSTs
-    again with a fuller summary should still have it recorded."""
+def test_ungranted_revision_preserves_the_other_fields_too(tmp_db):
+    """#1348 supersedes the old same-status overwrite contract."""
     q = TaskQueue(tmp_db)
     tid = _in_progress(q)
-
     q.submit_result(tid, TaskResult(task_id=tid, status="completed", summary="first"))
-    q.submit_result(tid, TaskResult(task_id=tid, status="completed", summary="fuller",
-                                    pr_number=5517))
-
-    task = next(t for t in q.list_tasks() if t.task_id == tid)
-    assert task.summary == "fuller" and task.pr_number == 5517
+    with pytest.raises(ResultConflict):
+        q.submit_result(tid, TaskResult(task_id=tid, status="completed", summary="fuller",
+                                        pr_number=5517))
+    task = q.get_task(tid)
+    assert task.summary == "first" and task.pr_number is None
 
 
 def test_the_late_result_is_evidence_only(tmp_db, tmp_path, *, unused_tcp_port):

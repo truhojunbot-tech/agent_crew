@@ -70,7 +70,7 @@ from agent_crew.pipeline import (
     successor_context as _successor_context,
     MAX_TASK_RETRIES,
     hold_mismatched_pr_result,
-    MISSING_IMPLEMENT_REF_DETAIL,
+    MISSING_IMPLEMENT_REF_DETAIL, result_hint, result_submission_options,
     artifact_gate_applies,
     declared_artifact_kind,
     no_artifact_result, dispatch_base_absent_hold,
@@ -95,9 +95,9 @@ from agent_crew.protocol import (
 from agent_crew.queue import (AdmissionRefused, CompletedReviewRejected, DuplicateReviewError,
                               DuplicateReviewResult, InvalidReviewResult, InvalidRiskTierError,
                               PausedError, ResultBeforeCommit,
-                              LateResultRejected,
+                              LateResultRejected, DuplicateResult, SupersededAcceptance, result_body_sha256,
                               ParkedResultRejected,
-                              TaskAlreadyExistsError,
+                              TaskAlreadyExistsError, StaleDispatchReservation,
                               is_sqlite_locked_error, merge_receipt_stop,
                               retry_on_sqlite_lock,
                               PoolRoute, TaskQueue, WorkIntentTargetConflict, QUEUE_SCHEMA_VERSION,
@@ -6394,8 +6394,7 @@ def create_app(
         # ⛔DISPATCH decides here, before the prompt exists, because the nonce it
         #   mints must be *inside* that prompt — a subprocess cannot be handed
         #   one afterwards. The pid is bound once the process exists
-        #   (`bind_dispatch_target`); binding a target is telemetry, deciding a
-        #   dispatch is not.
+        #   (`bind_dispatch_target`), using the generation returned here.
         # ⛔The reservation goes in BEFORE the dispatch commits — see
         #   `_reserve_dispatch_slot`. From here on every exit path must release
         #   it: the refusal below does so explicitly, everything after the spawn
@@ -6405,12 +6404,12 @@ def create_app(
         timeout_secs = _dispatch_timeout_for_role(role, _ctx)
         _slot = _reserve_dispatch_slot(task.task_id)
         try:
-            _dispatch_nonce = await _retry_locked_dispatch_write(q().record_dispatch,
+            reservation = await _retry_locked_dispatch_write(q().record_dispatch,
                 task.task_id, channel=_DISPATCH_CHANNEL.get(agent, f"{agent}_cli"),
-                agent=agent, target=f"{agent}:pending",
-                lease_owner=f"{agent}:pending",
+                agent=agent, reserve_target=True,
                 lease_seconds=timeout_secs, raise_on_locked=True, raise_on_error=True)
-        except AdmissionRefused as exc:
+            _dispatch_nonce = reservation.nonce
+        except (AdmissionRefused, StaleDispatchReservation) as exc:
             logger.warning("dispatcher: dispatch refused for %s — %s", task.task_id, exc)
             _release_dispatch_slot(task.task_id, _slot)
             _lock_stack.close()
@@ -7175,11 +7174,13 @@ def create_app(
             try:
                 await _retry_locked_dispatch_write(
                     q().bind_dispatch_target,
-                    task.task_id, target=f"pid:{proc.pid}",
+                    task.task_id, reservation=reservation, target=f"pid:{proc.pid}",
                     lease_owner=f"{agent}:pid:{proc.pid}",
                     raise_on_locked=True, raise_on_error=True,
                 )
             except Exception as exc:
+                if isinstance(exc, StaleDispatchReservation) and proc.returncode is not None:
+                    return  # The worker can finish and report before the spawn returns.
                 logger.exception("dispatcher: bind_dispatch_target failed for %s pid=%s",
                                  task.task_id, proc.pid)
                 _bind_session_killed: list[int] = []
@@ -7209,6 +7210,9 @@ def create_app(
                         "dispatcher: failed to reap launched-unattributed child pid=%s for %s",
                         proc.pid, task.task_id,
                     )
+                if isinstance(exc, StaleDispatchReservation):
+                    # Reap our process, but never fail the replacement dispatch.
+                    return
                 _base_bind_reason = (
                     "dispatch_target_bind_locked"
                     if is_sqlite_locked_error(exc)
@@ -7524,11 +7528,11 @@ def create_app(
             if _prompt_path:
                 with contextlib.suppress(OSError):
                     os.unlink(_prompt_path)
+            # A reclaimed task may already have another process and kill timer.
             with _active_dispatch_lock:
-                _active_dispatch_processes.pop(task.task_id, None)
-            # The process is reaped; a cancel's pending SIGKILL now has no
-            # legitimate target and must not outlive it (review of 720ac76).
-            _cancel_pending_kill(task.task_id)
+                if _active_dispatch_processes.get(task.task_id) is _slot:
+                    _active_dispatch_processes.pop(task.task_id, None)
+                    _cancel_pending_kill(task.task_id)
             # #272: release the test-stage lock before anything else in the
             # teardown can raise — a leaked flock would block every later test
             # on this worktree until the process exits.
@@ -8129,6 +8133,7 @@ def create_app(
         impl_task_id: str,
         pr_number: Optional[int] = None,
         result=None,
+        acceptance_id: int | None = None,
     ) -> None:
         """HTTP-side wrapper: run the transport-agnostic cascade then push.
 
@@ -8150,6 +8155,7 @@ def create_app(
             repo_cwd=_any_worktree_path(),
             coordinator_notify_fn=coordinator_notify_fn,
             reviewer_provider=_DISPATCH_ROLE_TO_AGENT.get("reviewer", ""),
+            source_acceptance_id=acceptance_id,
         )
         if isinstance(review_id, str) and review_id:
             try:
@@ -8162,7 +8168,8 @@ def create_app(
               and parent.context.get("review_retry_task_id")):
             _try_push_next("implementer")
 
-    def _auto_enqueue_test(review_task_id: str, repo: str = "") -> None:
+    def _auto_enqueue_test(review_task_id: str, repo: str = "",
+                           acceptance_id: int | None = None) -> None:
         """HTTP-side wrapper: run the transport-agnostic cascade then push.
         See ``_auto_enqueue_review`` for the rationale (#123)."""
         test_id = _pipeline_auto_enqueue_test(
@@ -8173,6 +8180,7 @@ def create_app(
             repo=repo,
             repo_cwd=_any_worktree_path(),
             tester_agent=_DISPATCH_ROLE_TO_AGENT.get("tester"),
+            source_acceptance_id=acceptance_id,
             coordinator_notify_fn=coordinator_notify_fn,
         )
         if test_id:
@@ -8216,7 +8224,8 @@ def create_app(
         ctx_project = str((ctx or {}).get("project") or "").strip()
         return row_project or ctx_project or str(_server_identity()["project"] or "").strip()
 
-    def _requeue_review_at_head(review_task_id: str, pr_number, head: str, ctx) -> None:
+    def _requeue_review_at_head(review_task_id: str, pr_number, head: str, ctx, *,
+                                acceptance_id: int | None = None) -> None:
         """Enqueue one head-anchored review for a PR whose head moved (#304).
 
         The body is shared with the MCP transport (#887); only the project
@@ -8227,9 +8236,11 @@ def create_app(
             project=_successor_project_for(
                 review_task_id, ctx if isinstance(ctx, dict) else {}),
             reviewer_provider=_DISPATCH_ROLE_TO_AGENT.get("reviewer", ""),
+            source_acceptance_id=acceptance_id,
             coordinator_notify_fn=coordinator_notify_fn)
 
-    def _auto_enqueue_fix(review_task_id: str, repo: str = "") -> Optional[str]:
+    def _auto_enqueue_fix(review_task_id: str, repo: str = "",
+                          acceptance_id: int | None = None) -> Optional[str]:
         """HTTP-side wrapper: run the transport-agnostic cascade then push.
         See ``_auto_enqueue_review`` for the rationale (#123, #244)."""
         # The cascade records its own errors, but the invariant it is
@@ -8253,6 +8264,7 @@ def create_app(
                 repo_cwd=_any_worktree_path(),
                 # #314 §4 P0: replay 중엔 fix-budget exhaustion PR comment skip.
                 suppress_side_effects=_REPLAYING.get(),
+                source_acceptance_id=acceptance_id,
                 coordinator_notify_fn=coordinator_notify_fn,
             )
             if fix_id:
@@ -8292,7 +8304,8 @@ def create_app(
             raise RuntimeError(f"unproven test_not_run refusal for {task_id}")
         _coordinator_notice(task_id, *notice)
 
-    def _auto_enqueue_conflict_rebase(test_task_id: str, result: TaskResult) -> Optional[str]:
+    def _auto_enqueue_conflict_rebase(test_task_id: str, result: TaskResult, *,
+                                      acceptance_id: int | None) -> Optional[str]:
         """Rebase the exact PR head a script test could not squash (#854)."""
         def refuse(code: str) -> None:
             _refuse_not_run(test_task_id, code)
@@ -8412,7 +8425,11 @@ def create_app(
                 task_id=rebase_id, task_type="implement", description=description,
                 branch=branch, context=context, project=parent.project),
                 ingress="cascade.fix",
+                _source_acceptance_id=acceptance_id,
+                _source_parent_task_id=test_task_id,
                 _successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE)
+        except SupersededAcceptance:
+            raise  # The expired lease no longer owns the outbox.
         except TaskAlreadyExistsError:
             existing = q().get_task(rebase_id)
             old = existing.context if existing and isinstance(existing.context, dict) else {}
@@ -8493,6 +8510,7 @@ def create_app(
         from agent_crew.queue import TaskAlreadyExistsError as _TAE
         try:
             q().enqueue(successor, ingress="retry.failed_task",
+                        _source_parent_task_id=task_id,
                         _successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE)
         except _TAE:
             logger.info("dispatcher: capacity successor %s already exists", successor.task_id)
@@ -8500,7 +8518,8 @@ def create_app(
                    expected_status="in_progress")
         return successor.task_id
 
-    def _auto_retry_failed_task(task_id: str, result: TaskResult, task_type: str) -> bool:
+    def _auto_retry_failed_task(task_id: str, result: TaskResult, task_type: str, *,
+                                acceptance_id: int | None) -> bool:
         """Auto-retry a failed task if it hasn't exceeded max retries.
         Return whether a retry or provider-limit escalation was recorded."""
         MAX_RETRIES = MAX_TASK_RETRIES
@@ -8643,6 +8662,9 @@ def create_app(
                 }
             retry_context.pop(RESULT_BRANCH_CONTEXT_KEY, None)
             retry_context.pop(RESULT_COMMIT_CONTEXT_KEY, None)
+            # This handoff belongs to a failure, even if its parent was
+            # itself a no_pr_for_review retry of a completed implementation.
+            retry_context.pop("retry_reason", None)
             retry_context["retry_attempt"] = db_retry_attempt + 1
             retry_context["original_task_id"] = task_id
             retry_context["retry_of"] = task_id
@@ -8663,6 +8685,8 @@ def create_app(
             from agent_crew.queue import TaskAlreadyExistsError as _TAE
             try:
                 q().enqueue(retry_req, ingress="retry.failed_task",
+                            _source_acceptance_id=acceptance_id,
+                            _source_parent_task_id=task_id,
                             _successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE)
             except _TAE:
                 logger.info(f"_auto_retry_failed_task: {retry_req.task_id} 이미 존재 — 멱등 skip")
@@ -10161,8 +10185,8 @@ def create_app(
                       before_commit: Optional[ResultBeforeCommit] = None):
         """Accept active results; keep rejected late payloads as exec events.
 
-        System-ended rows return HTTP 409. A late original whose fallback
-        owns the lineage returns an acknowledged, ignored result instead.
+        System-ended rows and replacements after a successor handoff
+        return HTTP 409. Late evidence for a finished fallback is ignored.
 
         ``before_commit`` is handed to :meth:`TaskQueue.submit_result`: a
         reconciler's companion evidence then commits or rolls back with the
@@ -10175,6 +10199,7 @@ def create_app(
         # discuss-task follow-up pushes.
         _task = q().get_task(task_id, compact=True)
         ctx = _task.context if _task else {}
+        request_hash = result_body_sha256(result)
         _artifact_held = None
         _provider_error = result.error_info if isinstance(result.error_info, dict) else {}
         if (_task is not None and _task.task_type == "test" and result.status == "failed"
@@ -10299,35 +10324,19 @@ def create_app(
             except Exception:
                 logger.exception("POST /tasks/%s/result: discuss artifact capture failed",
                                  task_id)
+        # §2.2 / P2 RESULT. Popped, not read: the nonce is a spent credential
+        # and must not reach `result_json`. `presenter` defaults to the task's
+        # dispatch agent only when the worker did not name itself — an asserted
+        # identity either way under P2a, and the receipt records that it is.
+        options = result_submission_options(result, _artifact_held, _artifact_verified,
+                                            request_hash=request_hash,
+                                            worker_entry=_worker_entry)
+        _nonce = options["nonce"]
         # #265: worker-reported failures can still be revised by that worker.
         # Queue admission now refuses a timeout, cancel or dispatcher failure
         # under the write lock, so those statuses never reach revision logging.
         _prior = q().get_task(task_id, compact=True)
         _prior = _prior.status if _prior is not None else ""
-        _adopted_fallback_id = None
-        if (_task is not None and _task.task_type == "implement"
-                and _prior in ("failed", "timed_out") and result.status == "completed"):
-            _fallbacks = q().list_fallback_tasks_for_original(task_id)
-            # Only an unfinished, unique fallback may be withdrawn. The queue
-            # checks the same lineage under its result write lock; if this
-            # snapshot is stale, the fallback still wins and the late result
-            # is retained as evidence only.
-            if len(_fallbacks) == 1 and _fallbacks[0].status in ("pending", "in_progress"):
-                _fallback_id = _fallbacks[0].task_id
-                try:
-                    _cancelled = cancel_task(_fallback_id)
-                    if isinstance(_cancelled, dict) and _cancelled.get("status") == "cancelled":
-                        _adopted_fallback_id = _fallback_id
-                        logger.info("POST /tasks/%s/result: adopted late original; "
-                                    "cancelled fallback %s", task_id, _fallback_id)
-                except Exception:
-                    logger.exception("POST /tasks/%s/result: fallback cancellation failed",
-                                     task_id)
-        # §2.2 / P2 RESULT. Popped, not read: the nonce is a spent credential
-        # and must not reach `result_json`. `presenter` defaults to the task's
-        # dispatch agent only when the worker did not name itself — an asserted
-        # identity either way under P2a, and the receipt records that it is.
-        _nonce, _presenter = result.take_executor_binding()
         merge_owner = "" if _REPLAYING.get() else f"merge-{uuid.uuid4().hex}"
         not_run = (_script_tester.not_run_trigger(result.status, result.error_info)
                    if _task is not None and _task.task_type == "test"
@@ -10335,62 +10344,35 @@ def create_app(
         not_run_owner = f"not-run-{uuid.uuid4().hex}" if not_run else None
         try:
             task_type = retry_on_sqlite_lock(
-                q().submit_result, task_id, result, nonce=_nonce,
-                presenter=_presenter,
+                q().submit_result, task_id, result, request_hash=request_hash, **options,
                 worker_entry=_worker_entry, merge_owner=merge_owner,
                 before_commit=(before_commit if result.status == "completed"
+                               and not _pr_mismatch and _artifact_held is None
                                else rebase_restore_before_commit(
                                    q(), _task, result, repo_cwd=_any_worktree_path())),
-                # This one held result is an invitation
-                # to correct the same execution's refs.
-                # Keep its RUNNING receipt so P2 can
-                # validate the same spent start nonce
-                # on the corrected POST. Other terminal
-                # results still consume their receipt.
-                consume_receipt=not (
-                    _artifact_held is not None and
-                    _artifact_held.startswith(MISSING_IMPLEMENT_REF_DETAIL)
-                ),
                 cascade_owner=not_run_owner,
                 allow_review_replay=_REPLAYING.get(),
-                validate_review=not _REPLAYING.get(),
-                adopted_fallback_task_id=_adopted_fallback_id)
-            try:
-                _claude_cloud.record_terminal_cloud_cost(q(), task_id)
-            except Exception:
-                logger.exception("cloud cost recording failed for task=%s", task_id)
-            try:
-                from agent_crew.memory_delivery import credit_result
-                credit_result(q(), task_id, _nonce)
-            except Exception:
-                logger.exception("dispatcher: delivery credit failed for %s", task_id)
-            capture_result_best_effort(db_path, task_id, result)
-            # #750: quota-core's configured atomic publisher runs off-thread.
-            # A failed or slow emitter cannot change result admission or latency.
-            try:
-                _contract_emit.schedule_emit(_server_identity()["project"])
-            except Exception:
-                logger.exception("quota contract emit scheduling failed for task=%s", task_id)
-            # #348: coordinator-managed loops consume the persisted result,
-            # not this handler's in-memory object. Keep this deliberately
-            # outside submit_result's STOP-atomic transaction: a telemetry-like
-            # ref update must never alter result admission, cascade/outbox, or
-            # pause suppression semantics.
-            _result_ref = {
-                key: value for key, value in (
-                    (RESULT_BRANCH_CONTEXT_KEY, result.branch),
-                    (RESULT_COMMIT_CONTEXT_KEY, result.commit),
-                    ("result_artifact", _artifact_verified),
-                ) if value
-            }
-            if _result_ref:
+                validate_review=not _REPLAYING.get())
+            if isinstance(task_type, DuplicateResult) and not _REPLAYING.get():
+                return {"status": "ok", "duplicate": True,
+                        **result_hint(task_type.hold_detail, task_type.resubmission_token)}
+            if not _REPLAYING.get():
                 try:
-                    retry_on_sqlite_lock(q().merge_task_context, task_id, _result_ref)
+                    _claude_cloud.record_terminal_cloud_cost(q(), task_id)
                 except Exception:
-                    logger.exception(
-                        "POST /tasks/%s/result: could not persist result ref metadata",
-                        task_id,
-                    )
+                    logger.exception("cloud cost recording failed for task=%s", task_id)
+                try:
+                    from agent_crew.memory_delivery import credit_result
+                    credit_result(q(), task_id, _nonce)
+                except Exception:
+                    logger.exception("dispatcher: delivery credit failed for %s", task_id)
+                capture_result_best_effort(db_path, task_id, result)
+                # #750: quota-core's configured atomic publisher runs off-thread.
+                # A failed or slow emitter cannot change result admission or latency.
+                try:
+                    _contract_emit.schedule_emit(_server_identity()["project"])
+                except Exception:
+                    logger.exception("quota contract emit scheduling failed for task=%s", task_id)
             logger.info(f"POST /tasks/{task_id}/result: marked done, task_type={task_type}")
             if _prior in _LATE_RESULT_STATUSES and result.status != _prior:
                 logger.warning(
@@ -10423,15 +10405,14 @@ def create_app(
             logger.warning(f"POST /tasks/{task_id}/result: refused — {exc}")
             raise HTTPException(status_code=409, detail=str(exc))
         except LateResultRejected as exc:
-            # The queue decided this under its write lock and committed only a
-            # late_result evidence event. No attribution or cascade may follow.
+            # Late evidence and immutable-result conflicts never cascade.
             from fastapi.responses import JSONResponse
             logger.warning("POST /tasks/%s/result: %s", task_id, exc)
             if exc.fallback_task_id:
                 return {"status": "ignored_late_result",
                         "fallback_task_id": exc.fallback_task_id}
             return JSONResponse(status_code=409, content={
-                "late_result": True, "accepted": False,
+                "late_result": True, "accepted": False, "code": exc.code,
                 "task_id": task_id, "prior_status": exc.status,
                 "reason": str(exc),
             })
@@ -10537,26 +10518,23 @@ def create_app(
         except Exception:
             _ob = None
         _suppressed = (_ob is None) or (_ob.get("state") == "pending")
+        hint = result_hint(_artifact_held, options["issue_resubmission"]
+                           if options["issue_resubmission"] != _nonce else None)
         if _suppressed:
             _pepoch = (_ob or {}).get("stop_epoch")
             logger.warning(f"POST /tasks/{task_id}/result: [PAUSE-SUPPRESSED] cascade 억제됨 "
                            f"(task_type={task_type}, status={result.status}, outbox=pending, "
                            f"stop_epoch={_pepoch}). result는 저장됨, 후속 stage 미생성.")
             return {"status": "ok", "task_id": task_id, "suppressed_by_pause": True,
-                    "pause_generation": _pepoch, "cascade_suppressed": True}
+                    "pause_generation": _pepoch, "cascade_suppressed": True, **hint}
         if not_run_owner and (_ob["state"] != "replaying" or _ob["lease_owner"] != not_run_owner):
-            # INSERT OR IGNORE retained a previous result or its active lease.
+            # The live cascade no longer holds this lease.
             return {"status": "ok", "duplicate": True}
         if _artifact_held is not None:
             logger.warning("POST /tasks/%s/result: no artifact — %s", task_id, _artifact_held)
             if declared_artifact_kind(_task) == "rebase":
                 _lineage_end_notice(task_id)
-            held = {"status": "ok", "task_id": task_id, "held": "no_artifact",
-                    "reason": "no_artifact", "detail": _artifact_held}
-            if _artifact_held.startswith(MISSING_IMPLEMENT_REF_DETAIL):
-                held.update(missing=["branch", "commit", "pr_number"],
-                            resend="POST the result again with branch, full commit SHA and pr_number")
-            return held
+            return {"status": "ok", "task_id": task_id, **hint}
         if task_type == "test" and isinstance(ctx, dict) and ctx.get("post_recovery_verification"):
             _record = ((result.error_info or {}).get("script_test")
                        if isinstance(result.error_info, dict) else None)
@@ -10605,7 +10583,8 @@ def create_app(
                 pass  # bounded subset retry replaces the generic fix cascade
             elif task_type == "test" and _test_verdict == "failed":
                 logger.info(f"POST /tasks/{task_id}/result: actionable test failure; enqueueing fix")
-                _fix_id = _auto_enqueue_fix(task_id, repo=str((ctx or {}).get("repo") or ""))
+                _fix_id = _auto_enqueue_fix(task_id, repo=str((ctx or {}).get("repo") or ""),
+                                            acceptance_id=task_type.acceptance_id)
                 _round = int((ctx or {}).get("fix_round") or 0) + 1
                 if not _fix_id:
                     try:
@@ -10618,11 +10597,13 @@ def create_app(
             elif not_run_owner:
                 try:
                     if not_run == "script_test_merge_conflict":
-                        _auto_enqueue_conflict_rebase(task_id, result)
+                        _auto_enqueue_conflict_rebase(task_id, result, acceptance_id=task_type.acceptance_id)
                     else:
                         _refuse_not_run(task_id, not_run)
                     if not retry_on_sqlite_lock(q().outbox_mark_applied, task_id, not_run_owner):
                         raise RuntimeError("test_not_run cascade lease lost")
+                except SupersededAcceptance:
+                    return {"status": "ok", "superseded": True}
                 except _PausedError:
                     raise  # STOP already reopened the outbox.
                 except Exception as exc:
@@ -10642,7 +10623,8 @@ def create_app(
                 logger.info(f"POST /tasks/{task_id}/result: task failed with status=failed, evaluating fallback/retry")
                 if _auto_fallback_failed_task(task_id, result, task_type):
                     _lineage_continues_without_task = True  # May be an escalation gate.
-                elif _auto_retry_failed_task(task_id, result, task_type):
+                elif _auto_retry_failed_task(task_id, result, task_type,
+                                             acceptance_id=task_type.acceptance_id):
                     _lineage_continues_without_task = True
             # Auto-transition: impl task completed → auto-enqueue review task.
             # Pass through the PR number from the impl result so the reviewer
@@ -10652,7 +10634,7 @@ def create_app(
             if task_type == "implement" and result.status == "completed":
                 logger.info(f"POST /tasks/{task_id}/result: impl task completed, auto-enqueueing review")
                 _auto_enqueue_review(task_id, pr_number=result.pr_number,
-                                     result=result)
+                                     result=result, acceptance_id=task_type.acceptance_id)
             # Auto-transition: review approved → auto-enqueue test task. Use
             # the defensive verdict resolver so a clean `verdict=null`+`[]`
             # review counts as approved (#100). Skip when the review task was
@@ -10694,7 +10676,8 @@ def create_app(
                             f"POST /tasks/{task_id}/result: could not record the "
                             f"suppressed publication for {task_id}")
                     if _pub.requeue_head:
-                        _requeue_review_at_head(task_id, _review_pr, _pub.requeue_head, ctx)
+                        _requeue_review_at_head(task_id, _review_pr, _pub.requeue_head, ctx,
+                                                acceptance_id=task_type.acceptance_id)
                     _review_pr = None
                 # #314: replay handles durable transitions only. A separate
                 # marker-checked sweep repairs missing review comments (#1394).
@@ -10727,7 +10710,8 @@ def create_app(
                                    task_id)
                 else:
                     logger.info(f"POST /tasks/{task_id}/result: review task approved, auto-enqueueing test")
-                    _auto_enqueue_test(task_id, repo=_review_repo)
+                    _auto_enqueue_test(task_id, repo=_review_repo,
+                                       acceptance_id=task_type.acceptance_id)
             # #244: review requested changes → auto-enqueue the fix. The
             # rejection path used to just end here, so every extra review round
             # needed an operator to hand-enqueue the fix with the findings
@@ -10736,7 +10720,8 @@ def create_app(
             elif (task_type == "review" and _resolve_verdict(result) == "request_changes"
                     and not _batch_failure and _review_result_is_actionable(result)):
                 logger.info(f"POST /tasks/{task_id}/result: review requested changes, auto-enqueueing fix")
-                _auto_enqueue_fix(task_id, repo=_review_repo)
+                _auto_enqueue_fix(task_id, repo=_review_repo,
+                                  acceptance_id=task_type.acceptance_id)
             # #171: test passed → merge the PR. pr_number carried via test context.
             if task_type == "test" and result.status == "completed":
                 test_pr = result.pr_number or _task_ctx.get("pr_number")
@@ -10753,7 +10738,7 @@ def create_app(
             logger.info(f"POST /tasks/{task_id}/result: task_type={task_type} -> role={role}, calling _try_push_next")
             if role:
                 _try_push_next(role)
-        return {"status": "ok"}
+        return {"status": "ok", **hint}
 
     @app.post("/admin/replay-suppressed", status_code=200)
     def replay_suppressed():
@@ -10897,7 +10882,8 @@ def create_app(
                 if trigger == "script_test_merge_conflict":
                     # The accepted result has consumed its CEA receipt. Resume
                     # only the cascade, using the original head and live gate.
-                    _auto_enqueue_conflict_rebase(parent, stored_result)
+                    _auto_enqueue_conflict_rebase(parent, stored_result,
+                                                  acceptance_id=claim["acceptance_id"])
                     _lineage_end_notice(parent)
                     if q().outbox_mark_applied(parent, owner):
                         done.append(parent)

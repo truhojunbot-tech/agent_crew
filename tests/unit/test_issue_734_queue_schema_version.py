@@ -30,6 +30,7 @@ SCHEMA_SIGNATURES = {
     12: "cfb2bb014c64d1f3886dc40cd680caf1f52d35cc38eb0cd9ed2be9d2993487e5",
     13: "e5ddceaee17c066afb88b33a6b5f440edfd59f126b93caf95fb1fe0a3589a972",
     14: "fcc2916be2a7dde3a75bd85442da5312790f5e3ee560746a27c11202a40cc39b",
+    15: "08d5d3acf49b6997616f05eee788155d4ac4fd8a32f2524b1e9a6742f8d61c5a",
 }
 _SOURCE_ROOT = Path(__file__).resolve().parents[2] / "src" / "agent_crew"
 _DDL_SOURCES = {

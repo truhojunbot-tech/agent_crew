@@ -151,8 +151,9 @@ def test_late_revision_cannot_adopt_another_tasks_worktree_head(tmp_path, monkey
             "task_id": "impl-a", "status": "completed", "summary": "late completion",
         })
 
-    assert late.status_code == 200, late.text
-    assert late.json()["held"] == "no_artifact"
+    assert late.status_code == 409, late.text
+    assert "RESULT_CONFLICT" in late.json()["reason"]
+    assert queue.get_result("impl-a").summary == "first task failed"
     assert queue.get_task_status("impl-a") == "failed"
     assert queue.get_result("impl-a").commit == ""
     assert not [task for task in queue.list_tasks()

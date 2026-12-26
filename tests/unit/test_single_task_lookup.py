@@ -121,5 +121,5 @@ def test_result_http_failed_path_uses_no_full_task_scan(tmp_db, monkeypatch):
         result = client.post("/tasks/impl-failed/result", json={
             "task_id": "impl-failed", "status": "failed", "summary": "worker error"})
     assert result.status_code == 200, result.text
-    assert result.json() == {"status": "ok"}
+    assert result.json()["status"] == "ok" and result.json()["resubmission_token"]
     assert queue.get_task("impl-failed").status == "failed"

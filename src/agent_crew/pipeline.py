@@ -19,6 +19,7 @@ functions, run them first, and *then* call ``_try_push_next``.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import logging
 import math
 import os
@@ -27,6 +28,7 @@ import sqlite3
 import json
 import subprocess
 import time
+import uuid
 from datetime import datetime, timezone
 from dataclasses import dataclass, replace
 from typing import Optional
@@ -45,7 +47,8 @@ from agent_crew.protocol import (
     TaskResult,
     normalize_pr_number,
 )
-from agent_crew.queue import (TaskQueue, PausedError, TaskAlreadyExistsError, ResultBeforeCommit,
+from agent_crew.queue import (TaskQueue, PausedError, TaskAlreadyExistsError, SupersededAcceptance,
+                              ResultBeforeCommit,
                               DuplicateReviewError, MalformedStoredRow, AdmissionRefused,
                               _CEA_SYSTEM_SUCCESSOR_PROVENANCE,
                               retry_on_sqlite_lock, risk_declaration)
@@ -811,6 +814,49 @@ def dispatch_base_absent_hold(task: Optional[TaskRequest], result: TaskResult) -
     return None
 
 
+def result_submission_options(result, held, verified, *, worker_entry, request_hash):
+    """Strip the binding and derive a recoverable grant from the original proof.
+
+    Use the pre-verification digest so STOP or changed verifier inputs on
+    retransmission cannot change the proof. Only a digest of the grant is
+    stored. Legacy anonymous callers still get a random first-response token.
+    """
+    binding = result.executor_binding if isinstance(result.executor_binding, dict) else {}
+    token = binding.get("resubmission_token")
+    key = binding.get("recovery_key")
+    nonce, presenter = result.take_executor_binding()
+    proof = nonce or (key if isinstance(key, str) and re.fullmatch(r"[a-fA-F0-9]{32,64}", key) else None)
+    recovery_token = None
+    if worker_entry and proof:
+        recovery_token = hmac.new(proof.encode(), f"resubmit:{request_hash}".encode(),
+                                  hashlib.sha256).hexdigest()
+    missing = held is not None and held.startswith(MISSING_IMPLEMENT_REF_DETAIL)
+    grant = None
+    if missing:
+        grant = nonce or recovery_token or uuid.uuid4().hex
+    elif worker_entry and held is None and result.status == "failed":
+        grant = recovery_token or uuid.uuid4().hex
+    return dict(
+        nonce=nonce, presenter=presenter, consume_receipt=not missing,
+        resubmission_token=token if isinstance(token, str) else None,
+        issue_resubmission=grant, recovery_token=recovery_token,
+        result_refs={"result_artifact": verified},
+    )
+
+
+def result_hint(detail, token):
+    """Shared HTTP/MCP response fields for a hold or its verified replay."""
+    hint = {}
+    if token:
+        hint["resubmission_token"] = token
+    if detail is not None:
+        hint.update(held="no_artifact", reason="no_artifact", detail=detail)
+        if detail.startswith(MISSING_IMPLEMENT_REF_DETAIL):
+            hint.update(missing=["branch", "commit", "pr_number"],
+                        resend="POST the result again with branch, full commit SHA and pr_number")
+    return hint
+
+
 def no_artifact_result(result: TaskResult, detail: str) -> TaskResult:
     """Preserve the worker report while making the absent artifact terminal.
 
@@ -1270,6 +1316,7 @@ def _review_round_cap(queue: TaskQueue, predecessor: TaskRequest, review_id: str
 
 def requeue_review_at_head(queue: TaskQueue, review_task_id: str, pr_number, head: str,
                            ctx, *, project: str, reviewer_provider: str = "",
+                           source_acceptance_id: int | None = None,
                            coordinator_notify_fn=None) -> str | ReviewRoundCapReached | None:
     """Enqueue one head-anchored review for a PR whose head moved (#304).
 
@@ -1327,11 +1374,15 @@ def requeue_review_at_head(queue: TaskQueue, review_task_id: str, pr_number, hea
             project=project,
         ),
                       ingress="watchdog.stale_review",
+                      _source_acceptance_id=source_acceptance_id,
+                      _source_parent_task_id=review_task_id,
                       _successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE)
         logger.info(
             f"requeue_review_at_head: enqueued {new_id} for PR #{pr_number} at "
             f"{head[:12]}, superseding {review_task_id} (#304)")
         return new_id
+    except SupersededAcceptance:
+        return None  # The superseded review result no longer owns the head requeue.
     except TaskAlreadyExistsError:
         logger.info(
             f"requeue_review_at_head: {new_id} already exists — another result "
@@ -1572,7 +1623,9 @@ def _inherit_root_risk(tasks_by_id: dict, parent_task, context: dict) -> None:
 
 def _enqueue_with_inherited_risk(queue: TaskQueue, task: TaskRequest,
                                  tasks_by_id: dict, parent_task, *,
-                                 ingress: str, successor_provenance=None,
+                                 ingress: str, source_acceptance_id: int | None = None,
+                                 source_parent_task_id: str | None = None,
+                                 successor_provenance=None,
                                  coordinator_notify_fn=None) -> None:
     """Keep inherited risk out of the broker payload, then record it (#578)."""
     inherited: dict = {}
@@ -1590,6 +1643,8 @@ def _enqueue_with_inherited_risk(queue: TaskQueue, task: TaskRequest,
     for attempt in range(3):
         try:
             queue.enqueue(task, ingress=ingress,
+                          _source_acceptance_id=source_acceptance_id,
+                          _source_parent_task_id=source_parent_task_id,
                           _successor_provenance=successor_provenance)
             break
         except sqlite3.OperationalError as exc:
@@ -2165,6 +2220,7 @@ def auto_enqueue_fix(
     repo_cwd: str = "",
     require_repo_default: bool = False,
     suppress_side_effects: bool = False,
+    source_acceptance_id: int | None = None,
     coordinator_notify_fn=None,
 ) -> Optional[str]:
     """Create the fix task after an actionable review or test failure (#244, #795).
@@ -2682,8 +2738,15 @@ def auto_enqueue_fix(
                 context=fix_context,
                 project=_successor_project(queue, review_task, server_project),
             ), tasks_by_id, review_task, ingress="cascade.fix",
+                source_acceptance_id=(
+                    source_acceptance_id if source_acceptance_id is not None
+                    else review_result.acceptance_id
+                ),
+                source_parent_task_id=review_task_id,
                 successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE,
                 coordinator_notify_fn=coordinator_notify_fn)
+        except SupersededAcceptance:
+            return None  # The corrected result now owns the cascade.
         except LineageSiblingActiveError as exc:
             _record_successor_refused(
                 queue, review_task_id, exc.reason, str(exc), coordinator_notify_fn)
@@ -2930,6 +2993,7 @@ def auto_enqueue_review(
     repo_cwd: str = "",
     coordinator_notify_fn=None,
     reviewer_provider: str = "",
+    source_acceptance_id: int | None = None,
 ) -> str | ReviewRoundCapReached | None:
     """Create the review task that follows a completed impl task.
 
@@ -2945,6 +3009,11 @@ def auto_enqueue_review(
         if impl_task is None:
             raise LookupError(f"missing predecessor {impl_task_id}")
         impl_ctx = impl_task.context if isinstance(impl_task.context, dict) else {}
+        # Completed implementations are immutable, including when resumed
+        # after a gate. Bind both review and missing-PR retry to that result.
+        accepted = queue.get_result(impl_task_id, compact=True)
+        acceptance_id = (source_acceptance_id if source_acceptance_id is not None
+                         else (accepted.acceptance_id if accepted else None))
         # The whole review/test contract, as admission decided it (§11.2 #14).
         # Everything below reads this; nothing below classifies anything.
         contract = _cascade.stored(impl_task)
@@ -3087,6 +3156,8 @@ def auto_enqueue_review(
                             queue, retry_task,
                             _ancestor_tasks_by_id(queue, impl_task),
                             impl_task, ingress="retry.failed_task",
+                            source_acceptance_id=acceptance_id,
+                            source_parent_task_id=impl_task_id,
                             successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE,
                             coordinator_notify_fn=coordinator_notify_fn,
                         )
@@ -3296,6 +3367,8 @@ def auto_enqueue_review(
             _enqueue_with_inherited_risk(
                 queue, review_req, _ancestor_tasks_by_id(queue, impl_task),
                 impl_task, ingress="cascade.review",
+                source_acceptance_id=acceptance_id,
+                source_parent_task_id=impl_task_id,
                 successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE,
                 coordinator_notify_fn=coordinator_notify_fn)
         except TaskAlreadyExistsError:
@@ -3344,6 +3417,7 @@ def auto_enqueue_test(
     repo: str = "",
     repo_cwd: str = "",
     tester_agent: Optional[str] = None,
+    source_acceptance_id: int | None = None,
     coordinator_notify_fn=None,
 ) -> Optional[str]:
     """Create the test task that follows an approved review.
@@ -3510,6 +3584,11 @@ def auto_enqueue_test(
             _enqueue_with_inherited_risk(
                 queue, test_req, tasks_by_id, review_task,
                 ingress="cascade.test",
+                source_acceptance_id=(
+                    source_acceptance_id if source_acceptance_id is not None
+                    else review_result.acceptance_id
+                ),
+                source_parent_task_id=review_task_id,
                 successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE,
                 coordinator_notify_fn=coordinator_notify_fn)
         except TaskAlreadyExistsError:

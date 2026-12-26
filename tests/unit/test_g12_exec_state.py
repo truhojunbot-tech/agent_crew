@@ -536,7 +536,7 @@ def test_dispatch_decisions_are_identical_with_instrumentation_disabled(tmp_path
 
 def test_a_failing_recorder_never_blocks_a_claim(tmp_db):
     """Drop the history table under a live queue: claims, dispatch records,
-    requeues and results all still commit."""
+    and requeues stay best-effort. Result acceptance requires the end event."""
     q = TaskQueue(tmp_db)
     q.enqueue(_task("x"))
     with sqlite3.connect(tmp_db) as c:
@@ -546,8 +546,9 @@ def test_a_failing_recorder_never_blocks_a_claim(tmp_db):
     q.record_dispatch("x", channel="claude_p", target="pid:1")
     q.requeue("x")
     again = q.dequeue(role="implementer")
-    q.submit_result("x", TaskResult(task_id="x", status="completed", summary="ok"))
+    with pytest.raises(sqlite3.OperationalError, match="task_exec_events"):
+        q.submit_result("x", TaskResult(task_id="x", status="completed", summary="ok"))
 
     assert task.task_id == "x" and again.task_id == "x"
     with sqlite3.connect(tmp_db) as c:
-        assert c.execute("SELECT status FROM tasks WHERE task_id='x'").fetchone()[0] == "completed"
+        assert c.execute("SELECT status FROM tasks WHERE task_id='x'").fetchone()[0] == "in_progress"

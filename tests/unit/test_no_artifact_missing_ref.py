@@ -1,5 +1,7 @@
 """Missing implement refs need an actionable hold and a revisable result."""
 
+import json
+import sqlite3
 import types
 from unittest.mock import MagicMock
 
@@ -195,6 +197,20 @@ def test_held_missing_ref_can_be_corrected_by_same_worker(
             **body, "branch": "feature", "commit": NEW, "pr_number": 5806})
         assert corrected.status_code == 200, corrected.text
         assert corrected.json().get("held") is None, corrected.text
+        accepted = {**body, "branch": "feature", "commit": NEW, "pr_number": 5806}
+        current = queue.outbox_get("impl-missing")
+        replay = client.post("/tasks/impl-missing/result", json=accepted)
+        assert replay.status_code == 200 and replay.json()["duplicate"], replay.text
+        assert json.loads(current["result_json"])["commit"] == NEW
+        for changed in (body, {**accepted, "summary": "tampered"}):
+            assert client.post("/tasks/impl-missing/result", json=changed).status_code == 409
+        assert queue.outbox_get("impl-missing") == current
+        with sqlite3.connect(db) as conn:
+            old, new = conn.execute(
+                "SELECT acceptance_id, superseded_at, body_sha256 FROM result_acceptances "
+                "WHERE task_id='impl-missing' ORDER BY acceptance_id").fetchall()
+            assert old[1] and new[1] is None and old[2] != new[2]
+            assert current["acceptance_id"] == new[0]
     assert next(t for t in queue.list_tasks() if t.task_id == "impl-missing").status == "completed"
     reviews = [t for t in queue.list_tasks() if t.task_type == "review"]
     if mode == "shadow":
@@ -269,3 +285,106 @@ def test_generated_implement_protocol_requires_structured_refs():
     assert "`branch`, full pushed `commit`" in protocol
     assert "`pr_number`" in protocol
     assert "resend the result for the same task" in protocol
+    assert "executor_binding.recovery_key" in protocol
+    assert "SUCCESSOR_OWNS_TASK" in protocol
+
+
+def test_nonce_free_hold_requires_one_use_token_across_transports(tmp_db, monkeypatch):
+    from agent_crew.mcp_server import build_mcp_server
+    from agent_crew.server import create_app
+
+    queue = TaskQueue(tmp_db)
+    task_id = "impl-token"
+    queue.enqueue(TaskRequest(task_id, "implement", "change", branch="main",
+                              context={"worktree_base_sha": BASE, "coordinator_managed": True}))
+    record_dispatch_provenance(queue, task_id)
+    monkeypatch.setattr("agent_crew.server.verify_implement_artifact",
+                        lambda *a, **kw: (False, DETAIL))
+    monkeypatch.setattr("agent_crew.mcp_server.verify_implement_artifact",
+                        lambda *a, **kw: (True, "ok"))
+    body = dict(task_id=task_id, status="completed", summary="done")
+    with TestClient(create_app(tmp_db, watchdog_disabled=True, anomaly_disabled=True)) as client:
+        held = client.post(f"/tasks/{task_id}/result", json=body).json()
+    token = held["resubmission_token"]
+    with TestClient(create_app(tmp_db, watchdog_disabled=True, anomaly_disabled=True)) as client:
+        replay = client.post(f"/tasks/{task_id}/result", json=body).json()
+        assert replay == {"status": "ok", "duplicate": True}
+    submit = build_mcp_server(tmp_db)._tool_manager._tools["submit_result"].fn
+    corrected = dict(body, branch="feature", commit=NEW, pr_number=5806)
+    assert not submit(**corrected)["acknowledged"]
+    assert not submit(**corrected, executor_binding={"resubmission_token": "fake"})["acknowledged"]
+    binding = {"resubmission_token": token}
+    assert submit(**corrected, executor_binding=binding)["acknowledged"]
+    assert submit(**corrected, executor_binding=binding)["duplicate"]
+    assert not submit(**dict(corrected, summary="changed"), executor_binding=binding)["acknowledged"]
+    assert token not in queue.outbox_get(task_id)["result_json"]
+
+
+@pytest.mark.parametrize("transport", ["http", "mcp"])
+@pytest.mark.parametrize("stop", [False, True])
+@pytest.mark.parametrize("proof", ["nonce", "recovery_key"])
+def test_lost_hold_response_is_recoverable_only_with_original_proof(
+        tmp_db, monkeypatch, transport, stop, proof):
+    from agent_crew.mcp_server import build_mcp_server
+    from agent_crew.server import create_app
+    from tests.unit.test_sev0_runtime_authority import authority
+
+    queue = TaskQueue(tmp_db, runtime_authority=authority())
+    queue.enqueue(TaskRequest("lost", "implement", "work", branch="main",
+                              context={"worktree_base_sha": BASE}))
+    nonce, = record_dispatch_provenance(queue, "lost")
+    binding = {proof: nonce if proof == "nonce" else "1f" * 16}
+    captures, reviews = [], []
+
+    def verify(task, result, **kwargs):
+        if result.commit:
+            return True, "ok"
+        if stop:
+            queue.set_stop_epoch(True)
+        return False, DETAIL
+
+    module = "agent_crew.server" if transport == "http" else "agent_crew.mcp_server"
+    monkeypatch.setattr(module + ".verify_implement_artifact", verify)
+    monkeypatch.setattr(module + ".capture_result_best_effort", lambda *a: captures.append(a))
+    monkeypatch.setattr(module + ("._pipeline_auto_enqueue_review" if transport == "http"
+                                  else ".auto_enqueue_review"), lambda *a, **kw: reviews.append(a))
+    with TestClient(create_app(tmp_db, watchdog_disabled=True, anomaly_disabled=True)) as client:
+        if transport == "http":
+            def submit(**body):
+                return client.post("/tasks/lost/result", json=body).json()
+        else:
+            submit = build_mcp_server(tmp_db)._tool_manager._tools["submit_result"].fn
+
+        body = dict(task_id="lost", status="completed", summary="done")
+        lost_binding = binding
+        lost = submit(**body, executor_binding=binding)
+        before = queue.outbox_get("lost")
+        assert before["state"] == ("pending" if stop else "applied")
+        for stranger in ({}, {"presenter": "test-worker"}, {proof: "2e" * 16}):
+            other = submit(**body, executor_binding=stranger)
+            assert "resubmission_token" not in other and "resend" not in other
+        recovered = submit(**body, executor_binding=binding)
+        assert recovered["duplicate"] and recovered["detail"] == lost["detail"] == DETAIL
+        assert recovered["held"] == lost["held"] == "no_artifact"
+        assert recovered["missing"] == ["branch", "commit", "pr_number"]
+        assert queue.outbox_get("lost") == before
+        assert len(captures) == 1 and not reviews
+        assert binding[proof] not in before["result_json"]
+        if stop:
+            assert lost["cascade_suppressed"]
+            queue.set_stop_epoch(False, who="owner:hojun", decision_id="T0-1234")
+        if proof == "recovery_key":
+            token = recovered["resubmission_token"]
+            assert token == lost["resubmission_token"] and token != binding[proof]
+            assert token not in before["result_json"]
+            binding = {"resubmission_token": token}
+        corrected = dict(body, branch="feature", commit=NEW, pr_number=5806, executor_binding=binding)
+        submit(**corrected)
+        after = queue.outbox_get("lost")
+        assert queue.get_result("lost").status == "completed"
+        assert after["acceptance_id"] != before["acceptance_id"]
+        assert submit(**corrected)["duplicate"]
+        stale = submit(**body, executor_binding=lost_binding)
+        assert "resubmission_token" not in stale and "resend" not in stale
+        assert queue.outbox_get("lost") == after
+        assert len(captures) == 2 and len(reviews) == 1
