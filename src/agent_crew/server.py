@@ -3419,6 +3419,11 @@ async def _memory_ingest_loop(
                 paced = elapsed * (1.0 - backfill_max_duty) / backfill_max_duty
                 cooldown = min(backfill_max_sleep, max(idle_interval, paced))
                 next_bulk_at = finished + cooldown
+            elif result.get("worked") and result.get("in_progress"):
+                error_backoff = 0.0
+                paced = elapsed * (1.0 - backfill_max_duty) / backfill_max_duty
+                cooldown = min(backfill_max_sleep, max(idle_interval, paced))
+                next_bulk_at = max(next_bulk_at, finished + cooldown)
             elif not result.get("in_progress"):
                 error_backoff = 0.0
                 next_bulk_at = 0.0

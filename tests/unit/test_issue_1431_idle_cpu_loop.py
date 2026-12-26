@@ -1035,3 +1035,507 @@ def test_bounded_live_id_reconciliation_avoids_full_scans_and_preserves_revocati
     finally:
         worker.close()
         s.close()
+
+
+@pytest.mark.parametrize("burst_size", [1, 32, 33])
+def test_rc_finding1_burst_arrivals_with_capped_retry_discover_without_extra_writes(
+    tmp_path, burst_size
+):
+    """Finding 1: with bulk done at 96 and a capped retry (next_retry_at=inf),
+    1/32/33 arrivals all admit through bounded continuation without another write,
+    and editing the capped-retry row unpins and admits it on the next poll."""
+    path = tmp_path / f"burst_{burst_size}.db"
+    worker = _store(path, StorageRole.WORKER)
+    worker.put(MemoryRecord("episodic", "bad-1", {"text": "BAD_CAP_ROW"}, MemoryScope(project="p")))
+    for i in range(2, 97):
+        worker.put(MemoryRecord("episodic", f"bulk-{i:03d}", {"text": f"bulk row {i}"}, MemoryScope(project="p")))
+
+    clock = [0.0]
+    bad_enabled = [True]
+    emb = _embedder()
+    orig_produce = emb.produce
+
+    def flaky_produce(text, kind="passage"):
+        pv = orig_produce(text, kind)
+        if bad_enabled[0] and "BAD_CAP_ROW" in text:
+            return ProducedVector(
+                pv.producer_kind, pv.model_id, pv.contract_id,
+                pv.actual_prefix, "mismatched-digest", pv.vector,
+            )
+        return pv
+
+    emb.produce = flaky_produce
+    s = HybridMemoryStorage(str(path), embedder=emb, role=StorageRole.SERVING, clock=lambda: clock[0])
+    try:
+        admission_events = []
+        orig_after = s._after_admission
+
+        def record_admission():
+            admission_events.extend(sorted(s._last_ingest_admitted_rowids))
+            orig_after()
+
+        s._after_admission = record_admission
+
+        # Drive bulk catch-up to completion at 96 and exhaust retries on row 1 (next_retry_at=inf).
+        for _ in range(10):
+            clock[0] += 100.0
+            s.maintain_vectors(
+                backfill_limit=32, coverage_refresh_interval=3600.0,
+                retry_base_delay=1.0, retry_max_delay=2.0, retry_max_attempts=2,
+            )
+            if s._bulk_scan_done and 1 in s._retry_rows and s._retry_rows[1]["next_retry_at"] == float("inf"):
+                break
+        assert s._bulk_scan_done is True
+        assert s._retry_rows[1]["next_retry_at"] == float("inf")
+        assert len(s._admission) == 95  # rows 2..96 admitted
+
+        # Append burst_size rows (97..96+burst_size) together in one batch.
+        burst_rowids = []
+        for i in range(burst_size):
+            worker.put(
+                MemoryRecord("episodic", f"burst-{i:03d}", {"text": f"burst entry {i}"}, MemoryScope(project="p"))
+            )
+        with sqlite3.connect(path) as db:
+            burst_rowids = [
+                r[0] for r in db.execute(
+                    "SELECT rowid FROM adr001_memory WHERE key LIKE 'burst-%' ORDER BY rowid ASC"
+                ).fetchall()
+            ]
+        assert len(burst_rowids) == burst_size
+
+        # Poll with allow_bulk=False and ZERO further writes:
+        # Poll 1 handles up to 32 rows; Poll 2 must handle row 33 without any extra write!
+        p1 = s.maintain_vectors(backfill_limit=32, allow_bulk=False, coverage_refresh_interval=3600.0)
+        assert p1["worked"] is True
+        admitted_after_p1 = {rid for rid in burst_rowids if _admitted_digest(s, rid) is not None}
+        assert len(admitted_after_p1) == min(32, burst_size)
+
+        if burst_size > 32:
+            p2 = s.maintain_vectors(backfill_limit=32, allow_bulk=False, coverage_refresh_interval=3600.0)
+            assert p2["worked"] is True
+            admitted_after_p2 = {rid for rid in burst_rowids if _admitted_digest(s, rid) is not None}
+            assert admitted_after_p2 == set(burst_rowids), (
+                f"row 129 starved after bounded burst: missing {set(burst_rowids) - admitted_after_p2}"
+            )
+
+        # No further work on subsequent paced polls once burst is complete.
+        p_idle = s.maintain_vectors(backfill_limit=32, allow_bulk=False, coverage_refresh_interval=3600.0)
+        assert p_idle["worked"] is False
+
+        # Every burst row admitted EXACTLY ONCE.
+        burst_admissions = [rid for rid in admission_events if rid in set(burst_rowids)]
+        assert sorted(burst_admissions) == burst_rowids
+        assert len(burst_admissions) == burst_size
+
+        # Updating the capped-retry row 1 with a new valid value must clear its cap and admit it on next poll.
+        fixed_val = json.dumps({"text": "FIXED_ROW_1"})
+        with sqlite3.connect(path) as db:
+            db.execute("UPDATE adr001_memory SET value=? WHERE rowid=1", (fixed_val,))
+            db.commit()
+        p_fix = s.maintain_vectors(backfill_limit=32, allow_bulk=False, coverage_refresh_interval=3600.0)
+        assert p_fix["worked"] is True
+        assert _admitted_digest(s, 1) == sha(fixed_val)
+        assert 1 not in s._retry_rows
+    finally:
+        worker.close()
+        s.close()
+
+
+def test_rc_finding1_interleaved_commit_delayed_staging_lock_and_restart(tmp_path, monkeypatch):
+    """Finding 1: interleaved append/edit/delete/worker-staging during drain are discovered on
+    the very next poll without another write, delayed staging never double-admits, lock recovery
+    and restart preserve exactly-once admission."""
+    path = tmp_path / "interleaved.db"
+    worker = _store(path, StorageRole.WORKER)
+    _seed(worker, 96, prefix="base")
+
+    clock = [0.0]
+    s = HybridMemoryStorage(str(path), embedder=_embedder(), role=StorageRole.SERVING, clock=lambda: clock[0])
+    try:
+        admission_events = []
+        interleaved_hook = [None]
+        orig_after = s._after_admission
+
+        def on_after_admission():
+            admission_events.extend(sorted(s._last_ingest_admitted_rowids))
+            hook = interleaved_hook[0]
+            if hook is not None:
+                interleaved_hook[0] = None
+                hook()
+            orig_after()
+
+        s._after_admission = on_after_admission
+
+        # Tick 1: first 32 rows admitted, catch-up active at cursor 32.
+        t1 = s.maintain_vectors(backfill_limit=32, coverage_refresh_interval=3600.0)
+        assert t1["in_progress"] is True
+        assert s._backfill_cursor == 32
+
+        # Append row 97. During row 97's drain (_after_admission), concurrently commit:
+        # - row 98 (append)
+        # - row 5 value update (behind cursor)
+        # - row 6 deletion (behind cursor)
+        # - row 99 inserted + worker-staged
+        worker.put(MemoryRecord("episodic", "live-97", {"text": "row 97"}, MemoryScope(project="p")))
+        updated_5 = json.dumps({"text": "interleaved edit on row 5"})
+        ids = {}
+
+        def commit_interleaved():
+            worker.put(MemoryRecord("episodic", "live-98", {"text": "interleaved row 98"}, MemoryScope(project="p")))
+            worker.put(MemoryRecord("episodic", "live-99", {"text": "interleaved worker 99"}, MemoryScope(project="p")))
+            with sqlite3.connect(path) as db:
+                ids["98"] = db.execute("SELECT rowid FROM adr001_memory WHERE key='live-98'").fetchone()[0]
+                ids["99"] = db.execute("SELECT rowid FROM adr001_memory WHERE key='live-99'").fetchone()[0]
+                db.execute("UPDATE adr001_memory SET value=? WHERE rowid=5", (updated_5,))
+                db.execute("DELETE FROM adr001_memory WHERE rowid=6")
+                db.commit()
+            assert worker.backfill_vectors(rowids=[ids["99"]])["staged"] == 1
+
+        interleaved_hook[0] = commit_interleaved
+        with sqlite3.connect(path) as db:
+            ids["97"] = db.execute("SELECT rowid FROM adr001_memory WHERE key='live-97'").fetchone()[0]
+
+        # Poll 1 handles row 97; interleaved commit lands DURING row 97's drain!
+        p1 = s.maintain_vectors(backfill_limit=32, allow_bulk=False, coverage_refresh_interval=3600.0)
+        assert p1["worked"] is True
+        assert _admitted_digest(s, ids["97"]) is not None
+        assert "98" in ids  # hook ran
+
+        owner_embeds_before_p2 = len(s.embedder.timings_ms)
+        # Poll 2 (ZERO extra external writes, allow_bulk=False) MUST discover and apply ALL FOUR!
+        p2 = s.maintain_vectors(backfill_limit=32, allow_bulk=False, coverage_refresh_interval=3600.0)
+        assert p2["worked"] is True
+        assert _admitted_digest(s, ids["98"]) is not None, "interleaved append 98 missed!"
+        assert _admitted_digest(s, ids["99"]) is not None, "interleaved worker-staged 99 missed!"
+        assert _admitted_digest(s, 5) == sha(updated_5), "interleaved behind-cursor edit 5 missed!"
+        assert _admitted_digest(s, 6) is None, "interleaved delete 6 not revoked!"
+        # Owner embedded 98 + 5 (2 rows), NOT worker-staged 99!
+        assert len(s.embedder.timings_ms) - owner_embeds_before_p2 == 2
+
+        # Delayed staging: worker stages row 97 AFTER owner already admitted it.
+        # Next poll must drain/clean staging WITHOUT double-admitting row 97!
+        assert worker.backfill_vectors(rowids=[ids["97"]])["staged"] == 1
+        admissions_of_97_before = admission_events.count(ids["97"])
+        assert admissions_of_97_before == 1
+        s.maintain_vectors(backfill_limit=32, allow_bulk=False, coverage_refresh_interval=3600.0)
+        assert admission_events.count(ids["97"]) == 1, "delayed worker staging double-admitted row 97!"
+        with sqlite3.connect(path) as db:
+            assert db.execute("SELECT count(*) FROM adr001_vec_staging").fetchone()[0] == 0
+
+        # Lock recovery on a live append burst: temporary LOCKED during staging must NOT lose rows.
+        lock_stage = [True]
+        orig_stage = s._stage_batch
+        monkeypatch.setattr(
+            s, "_stage_batch",
+            lambda batch: (
+                dict(status="LOCKED", staged=0, staged_vectors=0, expired_purged=0, retained_rows=None, retained_bytes=None)
+                if lock_stage[0] else orig_stage(batch)
+            ),
+        )
+        worker.put(MemoryRecord("episodic", "live-100", {"text": "locked row 100"}, MemoryScope(project="p")))
+        with sqlite3.connect(path) as db:
+            ids["100"] = db.execute("SELECT rowid FROM adr001_memory WHERE key='live-100'").fetchone()[0]
+        p_lock = s.maintain_vectors(backfill_limit=32, allow_bulk=False, coverage_refresh_interval=3600.0, error_backoff_base=2.0)
+        assert p_lock["action"] == "backoff"
+        assert p_lock["status"] == "LOCKED"
+        assert _admitted_digest(s, ids["100"]) is None
+
+        # Unlock and advance clock past backoff -> row 100 admitted without any extra write!
+        lock_stage[0] = False
+        clock[0] += 3.0
+        p_rec = s.maintain_vectors(backfill_limit=32, allow_bulk=False, coverage_refresh_interval=3600.0, error_backoff_base=2.0)
+        assert p_rec["worked"] is True
+        assert _admitted_digest(s, ids["100"]) is not None
+        assert admission_events.count(ids["100"]) == 1
+    finally:
+        s.close()
+
+    # Restart: fresh owner starts with empty admission, catches up all 99 live rows + interleaved arrival once.
+    s2 = _store(path)
+    try:
+        restarted_admissions = []
+        interleaved_on_boot = [False]
+        orig_after2 = s2._after_admission
+
+        def after_boot_admission():
+            restarted_admissions.extend(sorted(s2._last_ingest_admitted_rowids))
+            if not interleaved_on_boot[0]:
+                interleaved_on_boot[0] = True
+                worker.put(MemoryRecord("episodic", "boot-interleaved", {"text": "arrived during boot"}, MemoryScope(project="p")))
+            orig_after2()
+
+        s2._after_admission = after_boot_admission
+        for _ in range(15):
+            res = s2.maintain_vectors(backfill_limit=32, coverage_refresh_interval=3600.0)
+            if res["action"] == "idle":
+                break
+        assert res["action"] == "idle"
+        assert s2.vector_coverage()["covered"] == 100
+        assert s2.vector_coverage()["missing"] == 0
+        assert len(restarted_admissions) == 100
+        assert len(set(restarted_admissions)) == 100
+    finally:
+        worker.close()
+        s2.close()
+
+
+def test_rc_finding2_examined_work_stays_constant_across_corpus_scale_near_catchup_end(
+    tmp_path, monkeypatch
+):
+    """Finding 2: recurring appends, low-ID edits, and low-ID deletes/supersessions near the
+    end of catch-up must keep total SQLite scanned work O(1) (independent of corpus size),
+    and bulk scans over covered/checkpoint rows must bound examined work per poll."""
+    def measure_near_end(total_rows: int) -> dict:
+        path = tmp_path / f"scale_{total_rows}.db"
+        worker = _store(path, StorageRole.WORKER)
+        # Seed total_rows in one transaction for fast test setup.
+        with sqlite3.connect(path) as db:
+            db.executemany(
+                "INSERT INTO adr001_memory(layer,key,value,scope,version,created) VALUES (?,?,?,?,?,?)",
+                [
+                    ("episodic", f"row-{i:05d}", json.dumps({"text": f"body {i}"}), '{"project":"p"}', 1, 1.0)
+                    for i in range(1, total_rows + 1)
+                ],
+            )
+            db.commit()
+
+        s = _store(path)
+        try:
+            # Fast-forward to near end of catch-up: rows 1..(total_rows - 32) already covered & admitted,
+            # bulk cursor at (total_rows - 32), bulk_high_water at total_rows.
+            covered_end = total_rows - 32
+            model = s.serving_model()
+            vec_blob = np.asarray([1.0, 0.0], dtype=np.float32).tobytes()
+            admitted = set()
+            with sqlite3.connect(path) as db:
+                vec_rows = []
+                for i in range(1, covered_end + 1):
+                    text = f"body {i}"
+                    digest = sha(model.passage_prefix + text)
+                    vec_rows.append((i, model.model_id, digest, vec_blob, model.contract_id))
+                    admitted.add(("adr001_vec", i, model.model_id, digest, model.contract_id))
+                db.executemany(
+                    "INSERT INTO adr001_vec(rowid,model_id,content_sha,vec,producer_contract_id) VALUES (?,?,?,?,?)",
+                    vec_rows,
+                )
+                max_seq = db.execute("SELECT COALESCE(MAX(seq), 0) FROM adr001_vec_changes").fetchone()[0] if db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='adr001_vec_changes'"
+                ).fetchone() else None
+                db.commit()
+
+            s._admission = frozenset(admitted)
+            s._publication = 1
+            s._backfill_in_progress = True
+            s._backfill_cursor = covered_end
+            s._bulk_committed_cursor = covered_end
+            s._bulk_high_water = total_rows
+            s._live_high_water = total_rows
+            if hasattr(s, "_observed_max_rowid"):
+                s._observed_max_rowid = total_rows
+            if hasattr(s, "_change_seq") and max_seq is not None:
+                s._change_seq = max_seq
+                s._observed_change_seq = max_seq
+            s._bulk_scan_done = False
+            s._catchup_model_key = (id(s.embedder), model.model_id, model.contract_id, model.binding, model.epoch)
+            s._last_maintenance_token = s._db_change_token()
+
+            # Instrument EVERY sqlite3 connection opened via _vector_db with progress_handler(100 VM ops).
+            cb_counter = [0]
+            orig_vector_db = s._vector_db
+
+            def metered_vector_db(*args, **kwargs):
+                db = orig_vector_db(*args, **kwargs)
+                db.set_progress_handler(lambda: (cb_counter.__setitem__(0, cb_counter[0] + 1), 0)[1], 100)
+                return db
+
+            monkeypatch.setattr(s, "_vector_db", metered_vector_db)
+            if s._change_db is not None:
+                s._change_db.set_progress_handler(lambda: (cb_counter.__setitem__(0, cb_counter[0] + 1), 0)[1], 100)
+
+            metrics = {"append_cbs": [], "edit_cbs": 0, "delete_cbs": 0}
+
+            # 1) Three recurring external appends on paced ticks (allow_bulk=False).
+            for k in range(3):
+                worker.put(MemoryRecord("episodic", f"app-{k}", {"text": f"recurring append {k}"}, MemoryScope(project="p")))
+                with sqlite3.connect(path) as db:
+                    app_rid = db.execute("SELECT rowid FROM adr001_memory WHERE key=?", (f"app-{k}",)).fetchone()[0]
+                cb_counter[0] = 0
+                res = s.maintain_vectors(backfill_limit=32, allow_bulk=False, coverage_refresh_interval=3600.0)
+                metrics["append_cbs"].append(cb_counter[0])
+                assert res["worked"] is True
+                assert _admitted_digest(s, app_rid) is not None
+
+            # 2) Low-ID edit at rowid=5 (far behind cursor).
+            new_val = json.dumps({"text": "edited low row 5"})
+            with sqlite3.connect(path) as db:
+                db.execute("UPDATE adr001_memory SET value=? WHERE rowid=5", (new_val,))
+                db.commit()
+            cb_counter[0] = 0
+            res = s.maintain_vectors(backfill_limit=32, allow_bulk=False, coverage_refresh_interval=3600.0)
+            metrics["edit_cbs"] = cb_counter[0]
+            assert res["worked"] is True
+            assert _admitted_digest(s, 5) == sha(new_val)
+
+            # 3) Low-ID delete (rowid=6) and supersession (rowid=7) -> immediate revocation!
+            with sqlite3.connect(path) as db:
+                db.execute("DELETE FROM adr001_memory WHERE rowid=6")
+                db.execute("UPDATE adr001_memory SET superseded_by='newer' WHERE rowid=7")
+                db.commit()
+            cb_counter[0] = 0
+            s.maintain_vectors(backfill_limit=32, allow_bulk=False, coverage_refresh_interval=3600.0)
+            metrics["delete_cbs"] = cb_counter[0]
+            assert _admitted_digest(s, 6) is None, "deleted low rowid 6 not immediately revoked"
+            assert _admitted_digest(s, 7) is None, "superseded low rowid 7 not immediately revoked"
+
+            return metrics
+        finally:
+            worker.close()
+            s.close()
+
+    small = measure_near_end(128)
+    large = measure_near_end(2048)
+
+    # Corpus is 16x larger (2048 vs 128), yet per-poll SQLite work MUST NOT scale linearly!
+    # Allow generous constant slack (3x + 50), whereas linear anti-join / full-reconcile scales >10x.
+    assert max(large["append_cbs"]) <= max(small["append_cbs"]) * 3 + 50, (
+        f"append scanned work scaled with corpus size: small={small['append_cbs']} large={large['append_cbs']}"
+    )
+    assert large["edit_cbs"] <= small["edit_cbs"] * 3 + 50, (
+        f"low-ID edit scanned work scaled with corpus size: small={small['edit_cbs']} large={large['edit_cbs']}"
+    )
+    assert large["delete_cbs"] <= small["delete_cbs"] * 3 + 50, (
+        f"low-ID delete scanned work scaled with corpus size: small={small['delete_cbs']} large={large['delete_cbs']}"
+    )
+
+
+def test_rc_finding2_bulk_scan_bounds_examined_rows_over_checkpoints_and_covered(
+    tmp_path, monkeypatch
+):
+    """Finding 2: a bulk tick scanning through many already-covered or checkpoint rows
+    must bound examined rows per poll via scan_limit rather than walking the whole corpus."""
+    def measure_bulk_tick(checkpoint_count: int) -> int:
+        path = tmp_path / f"ckpt_{checkpoint_count}.db"
+        s = _store(path)
+        try:
+            with sqlite3.connect(path) as db:
+                db.executemany(
+                    "INSERT INTO adr001_memory(layer,key,value,scope,version,created) VALUES (?,?,?,?,?,?)",
+                    [
+                        ("checkpoint", f"cp-{i:05d}", json.dumps({"text": f"cp {i}"}), '{"project":"p"}', 1, 1.0)
+                        for i in range(1, checkpoint_count + 1)
+                    ] + [
+                        ("episodic", "tail-row", json.dumps({"text": "tail eligible"}), '{"project":"p"}', 1, 1.0)
+                    ],
+                )
+                db.commit()
+            model = s.serving_model()
+            s._backfill_in_progress = True
+            s._backfill_cursor = 0
+            s._bulk_committed_cursor = 0
+            s._bulk_high_water = checkpoint_count + 1
+            s._live_high_water = checkpoint_count + 1
+            s._bulk_scan_done = False
+            s._catchup_model_key = (id(s.embedder), model.model_id, model.contract_id, model.binding, model.epoch)
+            s._last_maintenance_token = s._db_change_token()
+
+            cb_counter = [0]
+            orig_vector_db = s._vector_db
+
+            def metered_vector_db(*args, **kwargs):
+                db = orig_vector_db(*args, **kwargs)
+                db.set_progress_handler(lambda: (cb_counter.__setitem__(0, cb_counter[0] + 1), 0)[1], 100)
+                return db
+
+            monkeypatch.setattr(s, "_vector_db", metered_vector_db)
+            s.maintain_vectors(backfill_limit=32, allow_bulk=True, coverage_refresh_interval=3600.0)
+            return cb_counter[0]
+        finally:
+            s.close()
+
+    small_cbs = measure_bulk_tick(150)
+    large_cbs = measure_bulk_tick(2500)
+    assert large_cbs <= small_cbs * 3 + 50, (
+        f"bulk scan examined work scaled with checkpoint prefix: small={small_cbs} large={large_cbs}"
+    )
+
+
+def test_rc_server_loop_live_burst_extends_bulk_cooldown_without_delaying_live_polls(tmp_path):
+    """_memory_ingest_loop accounts for live burst CPU in bulk cooldown while still polling
+    live arrivals at idle_interval (1s) and completing a 33-row live burst across consecutive polls."""
+    from agent_crew.server import _memory_ingest_loop
+
+    path = tmp_path / "loop_burst.db"
+    worker = _store(path, StorageRole.WORKER)
+    _seed(worker, 96, prefix="bulk")
+
+    clock = [0.0]
+    sleeps = []
+    emb = _embedder()
+    orig_produce = emb.produce
+
+    def timed_produce(text, kind="passage"):
+        clock[0] += 0.05
+        return orig_produce(text, kind)
+
+    emb.produce = timed_produce
+    s = HybridMemoryStorage(str(path), embedder=emb, role=StorageRole.SERVING, clock=lambda: clock[0])
+    try:
+        burst_rowids = []
+        tick_actions = []
+
+        async def fake_sleep(dt):
+            sleeps.append(dt)
+            clock[0] += dt
+
+        def on_tick(tick_num, result):
+            tick_actions.append((tick_num, round(clock[0], 2), result.get("action"), result.get("bulk_worked")))
+            if tick_num == 2:
+                # Inject a 33-row burst mid-cooldown (bulk cursor is 32).
+                for i in range(33):
+                    worker.put(
+                        MemoryRecord("episodic", f"loop-burst-{i:02d}", {"text": f"lb {i}"}, MemoryScope(project="p"))
+                    )
+                with sqlite3.connect(path) as db:
+                    burst_rowids.extend(
+                        r[0] for r in db.execute(
+                            "SELECT rowid FROM adr001_memory WHERE key LIKE 'loop-burst-%' ORDER BY rowid ASC"
+                        ).fetchall()
+                    )
+            elif tick_num == 3:
+                # First 32 burst rows handled on tick 3 (within 1s!).
+                admitted = {rid for rid in burst_rowids if _admitted_digest(s, rid) is not None}
+                assert len(admitted) == 32
+                assert result["action"] == "live"
+                assert result["bulk_worked"] is False
+            elif tick_num == 4:
+                # 33rd burst row handled on tick 4 with ZERO extra writes (within 1s!).
+                admitted = {rid for rid in burst_rowids if _admitted_digest(s, rid) is not None}
+                assert admitted == set(burst_rowids)
+                assert result["action"] == "live"
+                assert result["bulk_worked"] is False
+            elif tick_num == 12:
+                # Live burst spent ~1.65s of CPU at t~4.2s -> bulk cooldown extended past t=16s,
+                # so tick 12 (t~12.2s) must still be paced (bulk paused while live burst cooled down).
+                assert result["action"] == "paced"
+                assert result["bulk_worked"] is False
+
+        asyncio.run(
+            _memory_ingest_loop(
+                s,
+                idle_interval=1.0,
+                backfill_max_duty=0.10,
+                backfill_max_sleep=15.0,
+                clock=lambda: clock[0],
+                sleep=fake_sleep,
+                maintain_kwargs={"backfill_limit": 32, "coverage_refresh_interval": 3600.0},
+                max_ticks=65,
+                on_tick=on_tick,
+            )
+        )
+        assert sleeps and all(dt == 1.0 for dt in sleeps)
+        assert s.vector_coverage()["covered"] == 129
+        assert s.vector_coverage()["missing"] == 0
+        assert any(a == "idle" for _, _, a, _ in tick_actions)
+    finally:
+        worker.close()
+        s.close()
