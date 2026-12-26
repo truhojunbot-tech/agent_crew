@@ -723,18 +723,42 @@ def _lineage_evidence(conn, task, parsed=None):
     return dict(root=root, edges=edges, intents=intents)
 
 
+def _active_review_lease(row, task_id: str, *, expected_attempt: Optional[int] = None,
+                         check_at: Optional[float] = None) -> bool:
+    """True only when the row holds an active, unexpired ChatGPT dispatch newer than its claim."""
+    if row is None or row["status"] != "in_progress" or row["task_type"] != "review":
+        return False
+    if row["dispatch_channel"] != DISPATCH_CHANNEL or row["dispatch_agent"] != PROVIDER_NAME:
+        return False
+    attempt = row["dispatch_attempt"]
+    baseline = row["dispatch_attempt_at_claim"]
+    if not attempt or baseline is None or attempt <= baseline:
+        return False
+    if expected_attempt is not None and attempt != expected_attempt:
+        return False
+    owner = row["lease_owner"]
+    if not isinstance(owner, str) or owner != f"{PROVIDER_NAME}:{task_id}":
+        return False
+    if check_at is not None:
+        expires = row["lease_expires_at"]
+        if type(expires) not in (int, float) or not math.isfinite(expires) or expires <= check_at:
+            return False
+    return True
+
+
 def _request_body(queue, task, task_repo, pr_number, sha, pull, files, thread, producer, now):
     with closing(queue._connect()) as conn:
         conn.execute("BEGIN")
         row = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task.task_id,)).fetchone()
         live = TaskQueue._task_from_row(row)
+        has_active_lease = _active_review_lease(row, task.task_id)
         reviewer_lease = {
-            "lease_owner": row["lease_owner"] or None,
-            "dispatch_agent": row["dispatch_agent"] or None,
-            "dispatch_attempt": row["dispatch_attempt"] or None,
+            "lease_owner": row["lease_owner"] if has_active_lease else None,
+            "dispatch_agent": row["dispatch_agent"] if has_active_lease else None,
+            "dispatch_attempt": row["dispatch_attempt"] if has_active_lease else None,
         }
         lease_id = (f"{row['lease_owner']} (attempt {row['dispatch_attempt']})"
-                    if row["lease_owner"] and row["dispatch_attempt"] else "")
+                    if has_active_lease else "")
         lineage = _lineage(conn, live)
         evidence = _lineage_evidence(conn, live)
         producer_evidence = _producer_evidence_snapshot(queue, conn, lineage, sha)
@@ -823,6 +847,7 @@ def dispatch_chatgpt_review(
     """Hand at most one pending review to ChatGPT by posting its request."""
     from agent_crew.claude_cloud import _resolve_task_repo
     gh = gh or GhClient()
+    clock_injected = now is not None
     now = time.time() if now is None else now
     role_to_agent = role_to_agent if role_to_agent is not None else {"reviewer": PROVIDER_NAME}
     pending = _claimable(queue, now)
@@ -970,12 +995,23 @@ def dispatch_chatgpt_review(
     # recorded, nothing posted.
     # The transaction elects the only initial poster for this task and sha.
     try:
+        with closing(queue._connect()) as conn:
+            conn.execute("BEGIN")
+            live_row = conn.execute(
+                "SELECT * FROM tasks WHERE task_id=?", (task.task_id,)
+            ).fetchone()
+            check_at = float(now) if clock_injected else max(float(now), time.time())
+            if not _active_review_lease(
+                live_row, task.task_id, expected_attempt=attempt, check_at=check_at,
+            ):
+                raise StaleDispatch("inactive or stale review dispatch")
         request = _request_body(queue, task, task_repo, pr_number, sha, pull, files,
                                 carrier, producer, now)
         outcome, request = retry_on_sqlite_lock(
             queue.freeze_review_request, task.task_id, request=request, attempt=attempt,
             event=REVIEW_REQUEST_FROZEN_EVENT,
-            sha=sha, artifact=_artifact_snapshot(task, sha), at=now, extra={
+            sha=sha, artifact=_artifact_snapshot(task, sha), at=now,
+            _check_wall_clock=not clock_injected, extra={
                 "chatgpt_request_pending_at": now,
                 "chatgpt_request_pending_sha": sha,
                 "chatgpt_request_pending_thread": {"repo": _github._repo_slug(thread_repo),

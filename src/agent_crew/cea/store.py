@@ -241,17 +241,15 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     conn.execute(_DDL_DISPATCH_NONCES)
     # #1348: the receipt attempt counts re-admissions, while the task attempt
     # counts dispatches. Bind both at handoff. Old nonces stay unbound.
-    for _col_ddl in (
-        "ALTER TABLE dispatch_nonces ADD COLUMN dispatch_attempt INTEGER",
-        "ALTER TABLE dispatch_nonces ADD COLUMN dispatch_agent TEXT",
-        "ALTER TABLE dispatch_nonces ADD COLUMN dispatch_channel TEXT",
-        "ALTER TABLE dispatch_nonces ADD COLUMN lease_owner TEXT",
-    ):
-        try:
-            conn.execute(_col_ddl)
-        except sqlite3.OperationalError as exc:
-            if "duplicate column name" not in str(exc).lower():
-                raise
+    _nonce_cols = {row[1] for row in conn.execute("PRAGMA table_info(dispatch_nonces)")}
+    if "dispatch_attempt" not in _nonce_cols:
+        conn.execute("ALTER TABLE dispatch_nonces ADD COLUMN dispatch_attempt INTEGER")
+    if "dispatch_agent" not in _nonce_cols:
+        conn.execute("ALTER TABLE dispatch_nonces ADD COLUMN dispatch_agent TEXT")
+    if "dispatch_channel" not in _nonce_cols:
+        conn.execute("ALTER TABLE dispatch_nonces ADD COLUMN dispatch_channel TEXT")
+    if "lease_owner" not in _nonce_cols:
+        conn.execute("ALTER TABLE dispatch_nonces ADD COLUMN lease_owner TEXT")
     conn.execute(_DDL_INTENT_LINEAGES)
     try:
         conn.execute(_DDL_MIGRATE_LINEAGE_WORK_HASH)

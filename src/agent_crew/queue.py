@@ -884,6 +884,9 @@ _DDL_MIGRATE_DISPATCH_PANE = "ALTER TABLE tasks ADD COLUMN dispatch_pane_id TEXT
 _DDL_MIGRATE_ERROR_INFO = "ALTER TABLE tasks ADD COLUMN error_info TEXT DEFAULT NULL"
 _DDL_MIGRATE_QUARANTINE = "ALTER TABLE tasks ADD COLUMN quarantine_field TEXT NOT NULL DEFAULT ''"
 _DDL_MIGRATE_CLAIM_SOURCE = "ALTER TABLE tasks ADD COLUMN claim_source TEXT NOT NULL DEFAULT ''"
+_DDL_MIGRATE_SOURCE_ACCEPTANCE_ID = (
+    "ALTER TABLE tasks ADD COLUMN source_acceptance_id INTEGER DEFAULT NULL"
+)
 
 # G12 / D6: execution state per task (alfred#51 c5777790815 §2). The tasks
 # table could not say who claimed a task, where it was sent, whether it was
@@ -1470,21 +1473,6 @@ CREATE TABLE IF NOT EXISTS cascade_outbox (
 )
 """
 
-# One ownership predicate for both stored children and proposed inserts.
-# A finished child still owns the handoff. original_task_id alone can also
-# mean ancestry, so only fallback rows use the fallback aliases.
-_SUCCESSOR_OWNS = """
-    child.task_id != parent.task_id AND json_valid(child.context) AND (
-        parent.task_id IN (json_extract(child.context, '$.retry_of'),
-                           json_extract(child.context, '$.prev_task_id'),
-                           json_extract(child.context, '$.auto_rebase_of'))
-        OR (child.task_id LIKE 'fallback-%' AND parent.task_id IN (
-            json_extract(child.context, '$.original_task_id'),
-            json_extract(child.context, '$.fallback_of'),
-            json_extract(child.context, '$.fallback_from_task_id')))
-    )
-"""
-
 # #1348: the outbox is keyed by task, so even across redispatches only one
 # acceptance may own it. Its acceptance_id identifies the exact generation,
 # independently of the replay executor's mutable lease/attempt_id.
@@ -1982,16 +1970,18 @@ class TaskQueue:
         conn.execute(_DDL_CASCADE_OUTBOX)
         conn.execute(_DDL_RESULT_ACCEPTANCES)
         _acc_cols = {row[1] for row in conn.execute("PRAGMA table_info(result_acceptances)")}
-        for _col_name, _col_type in (
-            ("producer_channel", "TEXT"),
-            ("producer_lease_owner", "TEXT"),
-            ("submitted_commit", "TEXT"),
-            ("acceptance_kind", "TEXT"),
-            ("result_event_id", "INTEGER"),
-            ("accepted_at", "REAL"),
-        ):
-            if _col_name not in _acc_cols:
-                conn.execute(f"ALTER TABLE result_acceptances ADD COLUMN {_col_name} {_col_type}")
+        if "producer_channel" not in _acc_cols:
+            conn.execute("ALTER TABLE result_acceptances ADD COLUMN producer_channel TEXT")
+        if "producer_lease_owner" not in _acc_cols:
+            conn.execute("ALTER TABLE result_acceptances ADD COLUMN producer_lease_owner TEXT")
+        if "submitted_commit" not in _acc_cols:
+            conn.execute("ALTER TABLE result_acceptances ADD COLUMN submitted_commit TEXT")
+        if "acceptance_kind" not in _acc_cols:
+            conn.execute("ALTER TABLE result_acceptances ADD COLUMN acceptance_kind TEXT")
+        if "result_event_id" not in _acc_cols:
+            conn.execute("ALTER TABLE result_acceptances ADD COLUMN result_event_id INTEGER")
+        if "accepted_at" not in _acc_cols:
+            conn.execute("ALTER TABLE result_acceptances ADD COLUMN accepted_at REAL")
         conn.execute(_DDL_CURRENT_ACCEPTANCE)
         if "acceptance_id" not in {row[1] for row in conn.execute(
                 "PRAGMA table_info(cascade_outbox)")}:
@@ -2076,6 +2066,12 @@ class TaskQueue:
             if _schema_lock_error(exc):
                 raise
             pass  # column already exists
+        if "source_acceptance_id" not in {row[1] for row in conn.execute("PRAGMA table_info(tasks)")}:
+            try:
+                conn.execute(_DDL_MIGRATE_SOURCE_ACCEPTANCE_ID)
+            except sqlite3.OperationalError as exc:
+                if "duplicate column" not in str(exc).lower():
+                    raise
         # #202: durable context identity + lineage columns on task_attribution.
         for _stmt in _DDL_MIGRATE_ATTRIBUTION_COLUMNS:
             try:
@@ -4065,7 +4061,7 @@ class TaskQueue:
             if self._stop_active_in_txn(conn, point=_cea_validator.ValidationPoint.ENQUEUE):
                 conn.execute("ROLLBACK")
                 raise PausedError(f"enqueue blocked by runtime STOP (task_id={task.task_id})")
-            self._check_successor_source_on(
+            source_acceptance_id = self._check_successor_source_on(
                 conn, task.task_id, context, _source_acceptance_id, _source_parent_task_id,
                 capacity_predecessor=_capacity_predecessor)
             binding = None
@@ -4177,8 +4173,8 @@ class TaskQueue:
                             time.time(), existing_task_id=row["task_id"], cap=cap)
             conn.execute(
                 """
-                INSERT INTO tasks (task_id, task_type, description, branch, priority, context, status, created_at, project, receipt_id, pr_number)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO tasks (task_id, task_type, description, branch, priority, context, status, created_at, project, receipt_id, pr_number, source_acceptance_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     task.task_id,
@@ -4193,6 +4189,7 @@ class TaskQueue:
                     receipt_id,
                     _normalize_pr_number(task.pr_number)
                     or _normalize_pr_number(context.get("pr_number")),
+                    source_acceptance_id,
                 ),
             )
             if _work_intent is not None:
@@ -6971,7 +6968,9 @@ class TaskQueue:
                 or row["dispatch_target"] != f"{target['repo']}#{target['number']}"
                 or row["dispatch_channel"] != cr.DISPATCH_CHANNEL
                 or row["dispatch_agent"] != cr.PROVIDER_NAME
-                or not attempt or row["dispatch_attempt"] != attempt):
+                or not attempt or row["dispatch_attempt"] != attempt
+                or row["dispatch_attempt_at_claim"] is None
+                or row["dispatch_attempt"] <= row["dispatch_attempt_at_claim"]):
             raise cr.StaleDispatch("inactive or stale review dispatch")
         task = cls._task_from_row(row)
         if cr._pinned(task) != (artifact["pr_number"], sha):
@@ -6983,7 +6982,8 @@ class TaskQueue:
         return task
 
     def freeze_review_request(self, task_id: str, *, event: str, sha: str, artifact: dict,
-                              extra: dict, at=None, request=None, attempt=None):
+                              extra: dict, at=None, request=None, attempt=None,
+                              _check_wall_clock: bool = False):
         """Elect the initial poster and persist the exact request and old artifact together."""
         from agent_crew import chatgpt_review as cr
         with self._review_write() as conn:
@@ -6999,14 +6999,32 @@ class TaskQueue:
                         raise cr.RequestBindingConflict("different request already frozen")
                     return "existing", original
                 live_row = conn.execute(
-                    "SELECT lease_owner, dispatch_agent, dispatch_attempt FROM tasks WHERE task_id=?",
+                    "SELECT lease_owner, lease_expires_at, dispatch_agent, dispatch_attempt, "
+                    "dispatch_attempt_at_claim FROM tasks WHERE task_id=?",
                     (task_id,),
                 ).fetchone()
+                check_at = time.time() if at is None else (
+                    max(float(at), time.time()) if _check_wall_clock else float(at)
+                )
+                live_owner = live_row["lease_owner"] if live_row is not None else None
+                live_expires = live_row["lease_expires_at"] if live_row is not None else None
+                expected_owner = f"{cr.PROVIDER_NAME}:{task_id}"
+                if (live_row is None
+                        or not isinstance(live_owner, str) or not live_owner.strip()
+                        or live_owner != expected_owner
+                        or live_row["dispatch_agent"] != cr.PROVIDER_NAME
+                        or live_row["dispatch_attempt"] != attempt
+                        or live_row["dispatch_attempt_at_claim"] is None
+                        or live_row["dispatch_attempt"] <= live_row["dispatch_attempt_at_claim"]
+                        or type(live_expires) not in (int, float)
+                        or not math.isfinite(live_expires)
+                        or live_expires <= check_at):
+                    raise cr.StaleDispatch("reviewer lease missing, mismatched, or expired")
                 live_lease = {
-                    "lease_owner": live_row["lease_owner"] or None,
-                    "dispatch_agent": live_row["dispatch_agent"] or None,
-                    "dispatch_attempt": live_row["dispatch_attempt"] or None,
-                } if live_row is not None else None
+                    "lease_owner": live_owner,
+                    "dispatch_agent": live_row["dispatch_agent"],
+                    "dispatch_attempt": live_row["dispatch_attempt"],
+                }
                 live_producer = (
                     cr._producer_evidence_snapshot(self, conn, cr._lineage(conn, task), sha)
                     if "producer_evidence" in request else None
@@ -7016,7 +7034,7 @@ class TaskQueue:
                         or request["requested_at"] != at
                         or request["deadline_at"] != at + cr.timeout_seconds()
                         or request["lineage"] != cr._lineage_evidence(conn, task)
-                        or ("reviewer_lease" in request and request["reviewer_lease"] != live_lease)
+                        or request.get("reviewer_lease") != live_lease
                         or ("producer_evidence" in request and request["producer_evidence"] != live_producer)
                         or request["project"] != task.project
                         or any(request[k] != artifact[k] for k in
@@ -7671,58 +7689,89 @@ class TaskQueue:
 
     @staticmethod
     def _successor_owns_on(conn, current):
-        # A pre-arranged lineage row can predate the result it points at.
-        # Only children created since this acceptance can be its handoffs.
+        # Prove handoff by the validated parent acceptance generation persisted
+        # on the child under the INSERT lock. Only pre-migration legacy rows
+        # (source_acceptance_id IS NULL) fall back to creation-time ordering.
+        if current is None:
+            return False
         return conn.execute(
-            "WITH parent AS (SELECT parent_task_id AS task_id, created_at FROM cascade_outbox "
-            "WHERE parent_task_id=? AND acceptance_id=?) "
-            f"SELECT 1 FROM parent JOIN tasks child ON {_SUCCESSOR_OWNS} "
-            "WHERE child.created_at >= parent.created_at LIMIT 1",
-            (current["task_id"], current["acceptance_id"])).fetchone() is not None
+            "WITH parent AS ("
+            "  SELECT task_id, acceptance_id FROM result_acceptances "
+            "  WHERE task_id=? AND acceptance_id=?"
+            ") "
+            "SELECT 1 FROM parent JOIN tasks child ON ("
+            "  child.task_id != parent.task_id AND json_valid(child.context) AND ("
+            "    parent.task_id IN (json_extract(child.context, '$.retry_of'), "
+            "                       json_extract(child.context, '$.prev_task_id'), "
+            "                       json_extract(child.context, '$.auto_rebase_of')) "
+            "    OR (child.task_id LIKE 'fallback-%' AND parent.task_id IN ("
+            "        json_extract(child.context, '$.original_task_id'), "
+            "        json_extract(child.context, '$.fallback_of'), "
+            "        json_extract(child.context, '$.fallback_from_task_id')))"
+            "  )"
+            ") "
+            "WHERE child.source_acceptance_id = parent.acceptance_id "
+            "   OR (child.source_acceptance_id IS NULL "
+            "       AND EXISTS (SELECT 1 FROM cascade_outbox o "
+            "                   WHERE o.parent_task_id=parent.task_id "
+            "                     AND o.acceptance_id=parent.acceptance_id "
+            "                     AND child.created_at >= o.created_at)) "
+            "LIMIT 1",
+            (current["task_id"], current["acceptance_id"]),
+        ).fetchone() is not None
 
     @staticmethod
-    def _direct_successor_parents(task_id: str, context: dict) -> set[str]:
-        """Distinguish the direct causal parent from inherited lineage fields."""
+    def _direct_parent_priority(task_id: str, context: dict) -> list[str]:
+        """Ordered direct causal parent IDs (excluding inherited ancestry)."""
         if not isinstance(context, dict):
-            return set()
+            return []
         retry_of = context.get("retry_of")
         if isinstance(retry_of, str) and retry_of and retry_of != task_id:
-            return {retry_of}
+            return [retry_of]
         rebase_of = context.get("auto_rebase_of")
         if isinstance(rebase_of, str) and rebase_of and rebase_of != task_id:
-            return {rebase_of}
+            return [rebase_of]
         if task_id.startswith("fallback-"):
-            fb = {
-                v for k in ("fallback_of", "fallback_from_task_id", "original_task_id")
-                if isinstance((v := context.get(k)), str) and v and v != task_id
-            }
+            fb: list[str] = []
+            for k in ("fallback_of", "fallback_from_task_id", "original_task_id"):
+                v = context.get(k)
+                if isinstance(v, str) and v and v != task_id and v not in fb:
+                    fb.append(v)
             if fb:
                 return fb
         superseded_review = context.get("superseded_review")
         if isinstance(superseded_review, str) and superseded_review and superseded_review != task_id:
-            return {superseded_review}
+            return [superseded_review]
         prev = context.get("prev_task_id")
         if isinstance(prev, str) and prev and prev != task_id:
-            return {prev}
-        return set()
+            return [prev]
+        return []
 
-    @staticmethod
-    def _is_verified_capacity_readmit_on(conn, task_id: str, context: dict,
-                                         source_parent_task_id: str | None) -> bool:
-        """Verify the one child of the current resultless RE_ADMIT dispatch."""
+    @classmethod
+    def _direct_successor_parents(cls, task_id: str, context: dict) -> set[str]:
+        """Distinguish the direct causal parent from inherited lineage fields."""
+        return set(cls._direct_parent_priority(task_id, context))
+
+    @classmethod
+    def _is_verified_capacity_readmit_on(cls, conn, task_id: str, context: dict,
+                                         source_parent_task_id: str | None) -> tuple[bool, int | None]:
+        """Verify the one child of the current resultless RE_ADMIT dispatch.
+
+        Returns ``(verified, inherited_source_acceptance_id)``.
+        """
         retry_of = context.get("retry_of")
         if (not isinstance(retry_of, str) or not retry_of
                 or retry_of == task_id or retry_of != source_parent_task_id
                 or context.get("original_task_id") != retry_of):
-            return False
+            return False, 0
         parent = conn.execute(
-            "SELECT context, created_at, receipt_id, dispatch_attempt FROM tasks "
+            "SELECT context, receipt_id, dispatch_attempt, source_acceptance_id FROM tasks "
             "WHERE task_id=? AND status='in_progress' AND result_posted_at IS NULL "
             "AND NOT EXISTS (SELECT 1 FROM result_acceptances WHERE task_id=tasks.task_id)",
             (retry_of,),
         ).fetchone()
         if parent is None:
-            return False
+            return False, 0
         # A new claim invalidates the event even before its dispatch counter advances.
         event = conn.execute(
             "SELECT event, fields FROM task_exec_events WHERE task_id=? AND event IN "
@@ -7730,7 +7779,7 @@ class TaskQueue:
             "ORDER BY event_id DESC LIMIT 1", (retry_of,),
         ).fetchone()
         if not event or event["event"] != "provider_capacity_readmit":
-            return False
+            return False, 0
         fields = json.loads(event["fields"])
         parent_ctx = json.loads(parent["context"])
         root = parent_ctx.get("provider_capacity_root") or retry_of
@@ -7741,47 +7790,81 @@ class TaskQueue:
                 or fields.get("receipt_id") != parent["receipt_id"]
                 or fields.get("dispatch_attempt") != parent["dispatch_attempt"]
                 or fields.get("waste_reason") != PROVIDER_CAPACITY):
-            return False
+            return False, 0
         for key, field in (("provider_capacity_count", "capacity_refusals"),
                            ("provider_capacity_since", "capacity_since"),
                            ("push_refusal_reason", "provider_tag")):
             if (context.get(key) is None or context[key] != parent_ctx.get(key)
                     or context[key] != fields.get(field)):
-                return False
-        # Both fields can name the same corrected ancestor. Neither may
-        # introduce a different ancestor or outlive a subsequent correction.
+                return False, 0
+        # Compare stored parent generation against the inherited ancestor's
+        # current acceptance rather than wall-clock timestamps.
+        parent_source_acc = parent["source_acceptance_id"]
+        parent_direct = cls._direct_successor_parents(retry_of, parent_ctx)
+        inherited_acc_id: int | None = 0
+        saw_legacy_unrevised = False
         for key in ("prev_task_id", "auto_rebase_of"):
             ancestor = parent_ctx.get(key)
             if context.get(key) != ancestor:
-                return False
+                return False, 0
             if not ancestor:
                 continue
-            if not isinstance(ancestor, str) or conn.execute(
-                "SELECT 1 FROM result_acceptances WHERE task_id=? GROUP BY task_id "
-                "HAVING MAX(superseded_at) > ? OR COUNT(superseded_at) = COUNT(*)",
-                (ancestor, parent["created_at"]),
-            ).fetchone():
-                return False
-        return True
+            if not isinstance(ancestor, str):
+                return False, 0
+            acc_rows = conn.execute(
+                "SELECT acceptance_id, superseded_at FROM result_acceptances WHERE task_id=?",
+                (ancestor,),
+            ).fetchall()
+            if not acc_rows:
+                continue
+            current_ids = {r["acceptance_id"] for r in acc_rows if r["superseded_at"] is None}
+            has_superseded = any(r["superseded_at"] is not None for r in acc_rows)
+            if isinstance(parent_source_acc, int) and parent_source_acc in current_ids:
+                inherited_acc_id = parent_source_acc
+                continue
+            if has_superseded or not current_ids:
+                return False, 0
+            # Explicit legacy handling: a pre-migration parent (NULL) can still
+            # readmit when the ancestor has never been superseded.
+            if parent_source_acc is None:
+                saw_legacy_unrevised = True
+                continue
+            # A prearranged row (0) or a parent bound to a different acceptance
+            # for this direct ancestor cannot claim this generation.
+            if parent_source_acc == 0 or ancestor in parent_direct:
+                return False, 0
+        if inherited_acc_id == 0 and saw_legacy_unrevised:
+            inherited_acc_id = None
+        return True, inherited_acc_id
 
     @classmethod
     def _check_successor_source_on(cls, conn, task_id, context, acceptance_id,
-                                   source_parent_task_id=None, *, capacity_predecessor=""):
+                                   source_parent_task_id=None, *, capacity_predecessor="") -> int | None:
         """Check the proposed handoff under the same writer lock as INSERT.
 
         The ID comes from the result snapshot, never from client context.
-        A completion can legitimately create a review (or a missing-PR
-        retry) after a correction. Check its own generation and direct
-        parent, not whether an inherited ancestor ever had a superseded result.
+        Returns the validated parent acceptance ID to persist on the child row
+        (``0`` when no parent acceptance existed at insert time; ``None`` only
+        when propagating an explicit pre-migration legacy capacity chain).
         """
-        query = ("WITH child(task_id, context) AS (VALUES (?, ?)) "
-                 "SELECT parent.task_id FROM result_acceptances parent "
-                 f"JOIN child ON {_SUCCESSOR_OWNS} ")
         args = (task_id, json.dumps(context))
         direct_parents = cls._direct_successor_parents(task_id, context)
         if acceptance_id is not None:
             matched = conn.execute(
-                query + "WHERE parent.acceptance_id=? AND parent.superseded_at IS NULL",
+                "WITH child(task_id, context) AS (VALUES (?, ?)) "
+                "SELECT parent.task_id FROM result_acceptances parent "
+                "JOIN child ON ("
+                "  child.task_id != parent.task_id AND json_valid(child.context) AND ("
+                "    parent.task_id IN (json_extract(child.context, '$.retry_of'), "
+                "                       json_extract(child.context, '$.prev_task_id'), "
+                "                       json_extract(child.context, '$.auto_rebase_of')) "
+                "    OR (child.task_id LIKE 'fallback-%' AND parent.task_id IN ("
+                "        json_extract(child.context, '$.original_task_id'), "
+                "        json_extract(child.context, '$.fallback_of'), "
+                "        json_extract(child.context, '$.fallback_from_task_id')))"
+                "  )"
+                ") "
+                "WHERE parent.acceptance_id=? AND parent.superseded_at IS NULL",
                 (*args, acceptance_id),
             ).fetchone()
             if (matched is None
@@ -7789,19 +7872,59 @@ class TaskQueue:
                         and matched["task_id"] != source_parent_task_id)
                     or (direct_parents and matched["task_id"] not in direct_parents)):
                 raise SupersededAcceptance(f"source acceptance {acceptance_id} was superseded")
-        else:
-            if capacity_predecessor:
-                if (capacity_predecessor != source_parent_task_id
-                        or not cls._is_verified_capacity_readmit_on(
-                            conn, task_id, context, source_parent_task_id)):
-                    raise SupersededAcceptance("unverified provider capacity retry")
-                return
-            # Legacy/unbound handoffs cannot prove they came from the new
-            # generation. Keep their original behavior for unrevised parents.
-            stale = conn.execute(query + "WHERE parent.superseded_at IS NOT NULL LIMIT 1",
-                                 args).fetchone()
-            if stale:
-                raise SupersededAcceptance(f"failure of {stale['task_id']!r} was superseded")
+            return int(acceptance_id)
+        if capacity_predecessor:
+            ok, inherited_acc_id = cls._is_verified_capacity_readmit_on(
+                conn, task_id, context, source_parent_task_id)
+            if capacity_predecessor != source_parent_task_id or not ok:
+                raise SupersededAcceptance("unverified provider capacity retry")
+            return inherited_acc_id
+        # Legacy/unbound handoffs cannot prove they came from a post-correction
+        # generation. Keep their original behavior for unrevised parents, and
+        # bind the unrevised current acceptance under the INSERT lock if one
+        # already exists (prearranged rows get 0).
+        stale = conn.execute(
+            "WITH child(task_id, context) AS (VALUES (?, ?)) "
+            "SELECT parent.task_id FROM result_acceptances parent "
+            "JOIN child ON ("
+            "  child.task_id != parent.task_id AND json_valid(child.context) AND ("
+            "    parent.task_id IN (json_extract(child.context, '$.retry_of'), "
+            "                       json_extract(child.context, '$.prev_task_id'), "
+            "                       json_extract(child.context, '$.auto_rebase_of')) "
+            "    OR (child.task_id LIKE 'fallback-%' AND parent.task_id IN ("
+            "        json_extract(child.context, '$.original_task_id'), "
+            "        json_extract(child.context, '$.fallback_of'), "
+            "        json_extract(child.context, '$.fallback_from_task_id')))"
+            "  )"
+            ") "
+            "WHERE parent.superseded_at IS NOT NULL LIMIT 1",
+            args,
+        ).fetchone()
+        if stale:
+            raise SupersededAcceptance(f"failure of {stale['task_id']!r} was superseded")
+        current_rows = conn.execute(
+            "WITH child(task_id, context) AS (VALUES (?, ?)) "
+            "SELECT parent.task_id, parent.acceptance_id FROM result_acceptances parent "
+            "JOIN child ON ("
+            "  child.task_id != parent.task_id AND json_valid(child.context) AND ("
+            "    parent.task_id IN (json_extract(child.context, '$.retry_of'), "
+            "                       json_extract(child.context, '$.prev_task_id'), "
+            "                       json_extract(child.context, '$.auto_rebase_of')) "
+            "    OR (child.task_id LIKE 'fallback-%' AND parent.task_id IN ("
+            "        json_extract(child.context, '$.original_task_id'), "
+            "        json_extract(child.context, '$.fallback_of'), "
+            "        json_extract(child.context, '$.fallback_from_task_id')))"
+            "  )"
+            ") "
+            "WHERE parent.superseded_at IS NULL",
+            args,
+        ).fetchall()
+        if current_rows:
+            by_parent = {r["task_id"]: int(r["acceptance_id"]) for r in current_rows}
+            for parent_id in cls._direct_parent_priority(task_id, context):
+                if parent_id in by_parent:
+                    return by_parent[parent_id]
+        return 0
 
     def _duplicate_result_on(self, conn, task_id, row, current, nonce, recovery_token):
         duplicate = DuplicateResult(row["task_type"], current["acceptance_id"] if current else None)

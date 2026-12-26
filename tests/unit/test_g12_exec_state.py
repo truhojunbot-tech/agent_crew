@@ -28,7 +28,7 @@ NEW_COLUMNS = [c for c in EXEC_STATE_COLUMNS if c != "push_at"]
 # receipt store (queue.py `_cea_ensure_schema`) runs first and adds its own
 # nullable `receipt_id`, so the G12 columns do not start the tail. Pinned
 # exactly: a migration that reorders or drops one of these is not additive.
-MIGRATION_ADDED_COLUMNS = ["receipt_id", *NEW_COLUMNS]
+MIGRATION_ADDED_COLUMNS = ["receipt_id", *NEW_COLUMNS, "source_acceptance_id"]
 
 
 def _columns(db):
