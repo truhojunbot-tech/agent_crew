@@ -8878,6 +8878,7 @@ class TaskQueue:
         ``(None, reason)`` without mutating state when preconditions do not hold.
         """
         from agent_crew.conformance_gate import validate_recorded_pass_receipt
+        from agent_crew.script_tester import RECEIPT_ROLLBACK_ENV
 
         ttl = self.CASCADE_LEASE_TTL if ttl is None else ttl
         conn = self._connect()
@@ -8942,6 +8943,9 @@ class TaskQueue:
             if receipt is None:
                 conn.rollback()
                 return None, receipt_err
+            if os.getenv(RECEIPT_ROLLBACK_ENV) == "1":
+                conn.rollback()
+                return None, "strict_receipt_required"
             already = conn.execute(
                 "SELECT 1 FROM task_exec_events WHERE task_id=? AND event='receipt_republished' "
                 "AND json_extract(fields, '$.outcome') IN ('published', 'merged') LIMIT 1",
@@ -9020,7 +9024,11 @@ class TaskQueue:
                 if ob["state"] == "pending" and not is_unsettled_republish:
                     conn.rollback()
                     return None, "publish_pending"
-            republish_recovery = is_unsettled_republish
+            republish_recovery = bool(
+                is_unsettled_republish
+                and (bool(existing_merge.get("republish_recovery"))
+                     or ob["state"] == "replaying")
+            )
             op = conn.execute("SELECT * FROM external_op WHERE op_key=?",
                               (f"merge:pr:{pr_number}",)).fetchone()
             if op is None:
@@ -9036,16 +9044,12 @@ class TaskQueue:
                         conn.rollback()
                         return None, "ci_timeout"
                     if not last_error or last_error.startswith(f"head={head_sha} "):
-                        next_attempt = min(max(1, existing_attempt), cap)
+                        next_attempt = existing_attempt + 1
                     else:
                         conn.rollback()
                         return None, "no_prior_refusal"
                 elif op["state"] == "reserved":
-                    if (last_error.startswith(f"head={head_sha} published")
-                            or last_error.startswith(f"head={head_sha} CI pending")):
-                        next_attempt = min(max(1, existing_attempt), cap)
-                    else:
-                        next_attempt = existing_attempt + 1
+                    next_attempt = existing_attempt + 1
                 elif op["state"] == "failed":
                     stop = merge_receipt_stop(op, head_sha, cap)
                     if stop:

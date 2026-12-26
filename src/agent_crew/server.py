@@ -8895,9 +8895,10 @@ def create_app(
                 if _auto_merge_pr_once(pr_number, repo, repo_cwd, review_task_id,
                                        test_task_id, progress):
                     if report is not None:
+                        deferred_outcome = "pending" if merge.get("republish") else "deferred"
                         report.update(
-                            outcome="deferred",
-                            external_outcome="deferred",
+                            outcome=deferred_outcome,
+                            external_outcome=deferred_outcome,
                             settled=False,
                             reason=progress.get("reason") or "deferred",
                             pr_number=int(pr_number),
@@ -9011,8 +9012,11 @@ def create_app(
         # IMMEDIATE 트랜잭션에서 runtime_stop을 확인해 unpaused일 때만 admit+reserve → STOP이
         # reservation보다 먼저 linearize되면 admitted=False로 차단(별도 STOP 체크와 reserve 사이의
         # TOCTOU 제거). §5: crash(merge 후 done 전)는 재기동 시 reserved 보고 pr_state 재확인.
-        from agent_crew.github import (COORDINATOR_HOLD_LABEL, get_repo,
+        from agent_crew.github import (COORDINATOR_HOLD_LABEL,
+                                       _UNCERTAIN_BOUNDARY_REASONS, get_repo,
                                        independent_review_for_head,
+                                       independent_review_status_description,
+                                       independent_review_status_state,
                                        independent_review_succeeded, head_checks_state,
                                        pr_hold_reason, merge_pr, pr_head_sha, pr_state,
                                        publish_independent_review_status)
@@ -9021,19 +9025,23 @@ def create_app(
         leave_to_coordinator = os.getenv("AGENT_CREW_AUTO_MERGE", "").strip().lower() in (
             "0", "false", "no", "off")
         merge = progress["merge"]
+        is_republish = bool(merge.get("republish"))
+        is_republish_recovery = bool(merge.get("republish_recovery"))
 
-        def defer(*, stopped=False):
+        def defer(*, stopped=False, keep_attempt=False):
             if not test_task_id:
                 return False
             progress["stage"] = "defer_test_merge"
             target = dict(merge)
-            if stopped:
-                # A genuine STOP is not a failed attempt. Use the pinned
-                # PASS head; STOP forbids even a remote head lookup here.
+            if stopped or keep_attempt:
+                # A genuine STOP or an uncertain recovery read is not a failed
+                # attempt. Use the pinned PASS head; STOP forbids remote reads.
                 if target.get("attempt", 1) > 1:
                     target["attempt"] -= 1
                 else:
                     target.pop("attempt", None)
+            if is_republish and not stopped:
+                target["republish_recovery"] = True
             if not mq.defer_test_merge(test_task_id, target, owner=progress["owner"]):
                 raise _MergeBookkeepingError("owed merge outbox not updated")
             return True
@@ -9066,8 +9074,11 @@ def create_app(
         head_sha = pr_head_sha(int(pr_number), repo=_merge_repo) if _merge_repo else ""
         progress["head_sha"] = head_sha
         pinned = merge.get("head_sha")
-        if (progress["replay"] or merge.get("republish")) and pinned:
+        if (progress["replay"] or is_republish) and pinned:
             if not head_sha:
+                if is_republish_recovery:
+                    progress["reason"] = "pr_head_unknown"
+                    return defer(keep_attempt=True)
                 raise _MergeBookkeepingError("pr_head_unknown")
             if pinned != head_sha:
                 progress["reason"] = "head_changed"
@@ -9087,13 +9098,6 @@ def create_app(
 
         if protected(resv):
             return
-        if merge.get("republish_recovery") and resv.get("state") == "skipped":
-            resv_err = resv.get("last_error") or ""
-            if (not resv_err
-                    or (head_sha and resv_err.startswith(f"head={head_sha} ")
-                        and not resv_err.startswith(f"head={head_sha} CI pending timed out"))):
-                progress["outcome"] = "published"
-                return
         if head_sha:
             # Only a current, admitted, unprotected receipt may be charged
             # for a crash. Don't overwrite another head if reset itself fails.
@@ -9137,6 +9141,9 @@ def create_app(
                 fail("PR closed(비가역) — 자동 merge 불가")
             return
         if st == "unknown":
+            if is_republish_recovery:
+                progress["reason"] = "pr_state_unknown"
+                return defer(keep_attempt=True)
             fail(f"kind={FailureKind.TRANSIENT.value} pr_state_unknown")
             if (resv["attempt"] + 1 >= _MAX_MERGE_ATTEMPTS or
                     merge.get("attempt", 1) >= _MAX_MERGE_ATTEMPTS):
@@ -9188,15 +9195,24 @@ def create_app(
         head, reviewer_agent, approved_review_id, reason = independent_review_for_head(
             mq, int(pr_number), _merge_repo, review_task_id)
         if not head:
+            if is_republish_recovery and reason == "PR head unavailable":
+                progress["reason"] = "pr_head_unknown"
+                return defer(keep_attempt=True)
             fail(reason)
             logger.warning("_auto_merge_pr: PR #%s review status refused: %s", pr_number, reason)
             return
         expected, refusal, head_only = None, {}, True
+        if is_republish and os.getenv(_script_tester.RECEIPT_ROLLBACK_ENV) == "1":
+            fail("strict_receipt_required")
+            return
         if os.getenv(_script_tester.RECEIPT_ROLLBACK_ENV) != "1":
             from agent_crew.github import receipt_destination, receipt_destination_head_only
             destination = receipt_destination(_merge_repo, int(pr_number))
-            head_only = receipt_destination_head_only(destination)
+            head_only = False if is_republish else receipt_destination_head_only(destination)
             if destination["reason"] and not head_only:
+                if is_republish_recovery and destination["reason"] in _UNCERTAIN_BOUNDARY_REASONS:
+                    progress["reason"] = destination["reason"]
+                    return defer(keep_attempt=True)
                 retry_on_sqlite_lock(q().patch_context, implement_task.task_id,
                                      {"receipt_destination": destination})
                 fail(destination["reason"])
@@ -9225,6 +9241,9 @@ def create_app(
                     _any_worktree_path(), base_sha, head, receipt_state)
             except Exception:
                 logger.exception("suite receipt inputs unavailable")
+                if is_republish_recovery:
+                    progress["reason"] = "receipt_inputs_unavailable"
+                    return defer(keep_attempt=True)
                 fail("receipt_inputs_unavailable")
                 return
         progress["stage"] = "test_pass_for_head"
@@ -9307,6 +9326,9 @@ def create_app(
             from agent_crew.github import receipt_boundary
             boundary = receipt_boundary(_merge_repo, int(pr_number), expected)
             if boundary["reason"]:
+                if is_republish_recovery and boundary["reason"] in _UNCERTAIN_BOUNDARY_REASONS:
+                    progress["reason"] = boundary["reason"]
+                    return defer(keep_attempt=True)
                 from agent_crew.github import defer_receipt_publication
                 defer_receipt_publication(_merge_repo, int(pr_number), expected)
                 fail(boundary["reason"])
@@ -9323,29 +9345,72 @@ def create_app(
                                         "same_base_publication_blocked", boundary["reason"],
                                         coordinator_notify_fn)
                 return
+        receipt_digest = (merge.get("receipt_digest") or "").strip() if is_republish else ""
+        expected_desc = (
+            independent_review_status_description(
+                reviewer_agent, approved_review_id, expected=expected,
+                receipt_digest=receipt_digest)
+            if is_republish else None
+        )
         already_published = False
-        if merge.get("republish_recovery"):
-            resv_err = (resv.get("last_error") or "") if isinstance(resv, dict) else ""
-            if (isinstance(resv, dict) and resv.get("state") == "reserved"
-                    and (resv_err.startswith(f"head={head} published")
-                         or resv_err.startswith(f"head={head} CI pending"))):
+        if is_republish_recovery:
+            # Always confirm against GitHub with bound review+receipt identity.
+            # Never trust a stale local reserved/skipped marker or guess on an
+            # uncertain remote read.
+            status_state, status_reason = independent_review_status_state(
+                int(pr_number), _merge_repo,
+                expected=expected, refusal=refusal,
+                require_strict=True,
+                expected_description=expected_desc)
+            if status_state == "confirmed":
                 already_published = True
-            elif independent_review_succeeded(int(pr_number), _merge_repo,
-                                              expected=expected, refusal=refusal):
-                already_published = True
+            elif status_state == "unknown":
+                progress["reason"] = status_reason or "review_status_unknown"
+                return defer(keep_attempt=True)
+            elif status_state == "refused":
+                if expected is not None and status_reason in ("base_changed", "head_changed"):
+                    from agent_crew.github import defer_receipt_publication
+                    defer_receipt_publication(_merge_repo, int(pr_number), expected)
+                fail(status_reason or "receipt_boundary_refused")
+                return
             elif merge.get("attempt", 1) > _MAX_MERGE_ATTEMPTS:
                 raise _MergeBookkeepingError("merge attempt cap after expired lease")
         if not already_published:
             progress["stage"] = "publish_independent_review_status"
             if not publish_independent_review_status(
                     _merge_repo, head, approved_review_id, reviewer_agent,
-                    pr_number=int(pr_number), expected=expected, refusal=refusal):
+                    pr_number=int(pr_number), expected=expected, refusal=refusal,
+                    **({"require_strict": True, "receipt_digest": receipt_digest}
+                       if is_republish else {})):
+                if is_republish_recovery and refusal.get("reason") in _UNCERTAIN_BOUNDARY_REASONS:
+                    progress["reason"] = refusal["reason"]
+                    return defer(keep_attempt=True)
+                if (is_republish and refusal.get("reason")
+                        and refusal["reason"] not in _UNCERTAIN_BOUNDARY_REASONS):
+                    fail(refusal["reason"])
+                    return
                 raise _MergeBookkeepingError(refusal.get("reason") or "review status publish failed")
-            if merge.get("republish"):
+            if is_republish:
                 retry_on_sqlite_lock(q().external_op_mark, op_key, "reserved",
                                      last_error=f"head={head} published")
             progress["stage"] = "independent_review_succeeded"
-            if not independent_review_succeeded(int(pr_number), _merge_repo,
+            if is_republish:
+                status_state, status_reason = independent_review_status_state(
+                    int(pr_number), _merge_repo,
+                    expected=expected, refusal=refusal,
+                    require_strict=True,
+                    expected_description=expected_desc)
+                if status_state == "unknown":
+                    progress["reason"] = status_reason or "review_status_unknown"
+                    return defer(keep_attempt=True)
+                if status_state == "refused":
+                    fail(status_reason or "receipt_boundary_refused")
+                    return
+                if status_state != "confirmed":
+                    raise _MergeBookkeepingError(
+                        status_reason or refusal.get("reason")
+                        or "crew/independent-review success missing on PR head")
+            elif not independent_review_succeeded(int(pr_number), _merge_repo,
                     expected=expected, refusal=refusal):
                 raise _MergeBookkeepingError(
                     refusal.get("reason") or "crew/independent-review success missing on PR head")
@@ -9405,7 +9470,8 @@ def create_app(
         # st == 'open' → merge 시도
         progress["stage"] = "merge_pr"
         ok = merge_pr(int(pr_number), merge_method="merge" if _is_batch else "squash", repo=_merge_repo,
-                      **({"expected": expected, "refusal": refusal}
+                      **({"expected": expected, "refusal": refusal,
+                          **({"require_strict": True} if is_republish else {})}
                          if expected is not None else {}))
         if ok:
             if not batch_covered():

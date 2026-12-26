@@ -152,10 +152,11 @@ def test_pass_for_head(queue, review_task_id: str, pr_number: int,
     ``head_only`` fallback.
     """
     from agent_crew.script_tester import validate_receipt, RECEIPT_ROLLBACK_ENV
-    rollback = head_only or os.getenv(RECEIPT_ROLLBACK_ENV) == "1"
+    strict_pin = require_receipt_base or pinned_receipt is not None
+    rollback = (not strict_pin) and (head_only or os.getenv(RECEIPT_ROLLBACK_ENV) == "1")
     if refusal is not None:
         refusal["reason"] = "receipt_missing"
-    if not rollback and expected is None:
+    if not rollback and not strict_pin and expected is None:
         if refusal is not None:
             refusal["reason"] = "receipt_inputs_missing"
         return False
@@ -187,17 +188,21 @@ def test_pass_for_head(queue, review_task_id: str, pr_number: int,
                 and isinstance(record, dict)
                 and record.get("outcome") == "PASSED"
                 and record.get("head_sha") == head_sha):
-            if require_receipt_base or pinned_receipt is not None:
+            if strict_pin:
                 valid_receipt, rec_reason = validate_recorded_pass_receipt(
                     record, head_sha, pinned_receipt=pinned_receipt)
                 if rec_reason:
                     if refusal is not None:
                         refusal["reason"] = rec_reason
                     return False
-                if rollback:
+                if head_only or os.getenv(RECEIPT_ROLLBACK_ENV) == "1":
                     if refusal is not None:
-                        refusal["reason"] = ""
-                    return True
+                        refusal["reason"] = "strict_receipt_required"
+                    return False
+                if expected is None:
+                    if refusal is not None:
+                        refusal["reason"] = "receipt_inputs_missing"
+                    return False
                 reason = validate_receipt(record, expected)
                 if not reason and pinned_receipt is not None:
                     reason = validate_receipt(

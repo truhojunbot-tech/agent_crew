@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+import subprocess
 import time
 from types import SimpleNamespace
 
@@ -26,6 +27,8 @@ from tests.unit.test_issue_959_replay_merge import merge_case  # noqa: F401
 
 def _fake_gh(pull_fn, ref_fn, calls, *, protection=lambda: STRICT, status=SUCCESS):
     """Route GitHub API calls with independent pulls.base.sha vs git/ref/heads/<ref>."""
+    posted = {"state": None, "description": None}
+
     def run(args, *a, **kw):
         calls.append(args)
         url = args[-1]
@@ -47,10 +50,20 @@ def _fake_gh(pull_fn, ref_fn, calls, *, protection=lambda: STRICT, status=SUCCES
                 return SimpleNamespace(returncode=1, stdout="", stderr="HTTP 502")
             return SimpleNamespace(returncode=0, stdout=json.dumps(res), stderr="")
         if url.endswith("/status") and status is not None:
+            if posted["state"] is not None:
+                entry = {"context": "crew/independent-review", "state": posted["state"]}
+                if posted["description"] is not None:
+                    entry["description"] = posted["description"]
+                return SimpleNamespace(returncode=0, stdout=json.dumps({"statuses": [entry]}), stderr="")
             return SimpleNamespace(returncode=0, stdout=json.dumps(status), stderr="")
         if args[:3] == ["gh", "pr", "merge"]:
             return SimpleNamespace(returncode=0, stdout="", stderr="")
-        if "-X" in args and "POST" in args and "/statuses/" in url:
+        if "-X" in args and "POST" in args and any("/statuses/" in str(x) for x in args):
+            for arg in args:
+                if isinstance(arg, str) and arg.startswith("state="):
+                    posted["state"] = arg.split("=", 1)[1]
+                elif isinstance(arg, str) and arg.startswith("description="):
+                    posted["description"] = arg.split("=", 1)[1]
             return SimpleNamespace(returncode=0, stdout="{}", stderr="")
         pull = pull_fn()
         if isinstance(pull, SimpleNamespace):
@@ -827,38 +840,68 @@ def _count_events(queue: TaskQueue, task_id: str, event: str) -> int:
 def _make_stateful_gh(head_sha: str, base_sha: str):
     """Stateful fake GitHub tracking status posts, merge calls, and live PR/status state."""
     state = {
+        "base_sha": base_sha,
+        "head_sha": head_sha,
+        "protection": STRICT,
+        "ref_unreadable": False,
         "review_status": "pending",
+        "review_description": "",
         "pr_state": "open",
         "status_posts": [],
+        "status_reads": 0,
+        "status_read_faults": [],
         "merge_calls": [],
     }
 
     def run(args, *a, **kw):
         url = args[-1]
         if url.endswith("/protection/required_status_checks"):
-            return SimpleNamespace(returncode=0, stdout=json.dumps(STRICT), stderr="")
+            prot = state["protection"]
+            if callable(prot):
+                prot = prot()
+            if isinstance(prot, SimpleNamespace):
+                return prot
+            if prot is None:
+                return SimpleNamespace(returncode=1, stdout="", stderr="HTTP 502")
+            return SimpleNamespace(returncode=0, stdout=json.dumps(prot), stderr="")
         if "/git/ref/heads/" in url:
+            if state["ref_unreadable"]:
+                return SimpleNamespace(returncode=1, stdout="", stderr="HTTP 502")
             branch = url.split("/git/ref/heads/", 1)[1]
             return SimpleNamespace(
                 returncode=0,
                 stdout=json.dumps(
-                    {"ref": f"refs/heads/{branch}", "object": {"type": "commit", "sha": base_sha}}
+                    {
+                        "ref": f"refs/heads/{branch}",
+                        "object": {"type": "commit", "sha": state["base_sha"]},
+                    }
                 ),
                 stderr="",
             )
         if "-X" in args and "POST" in args and any("/statuses/" in str(a) for a in args):
             state["status_posts"].append(args)
-            if "state=success" in args:
-                state["review_status"] = "success"
-            elif "state=pending" in args:
-                state["review_status"] = "pending"
+            for arg in args:
+                if isinstance(arg, str) and arg.startswith("state="):
+                    state["review_status"] = arg.split("=", 1)[1]
+                elif isinstance(arg, str) and arg.startswith("description="):
+                    state["review_description"] = arg.split("=", 1)[1]
             return SimpleNamespace(returncode=0, stdout="{}", stderr="")
         if url.endswith("/status"):
-            payload = {
-                "statuses": [
-                    {"context": "crew/independent-review", "state": state["review_status"]}
-                ]
-            }
+            state["status_reads"] += 1
+            if state["status_read_faults"]:
+                fault = state["status_read_faults"].pop(0)
+                if isinstance(fault, BaseException):
+                    raise fault
+                if callable(fault):
+                    return fault(args)
+                return fault
+            if state["review_status"] is None:
+                payload = {"statuses": []}
+            else:
+                entry = {"context": "crew/independent-review", "state": state["review_status"]}
+                if state["review_description"] is not None:
+                    entry["description"] = state["review_description"]
+                payload = {"statuses": [entry]}
             return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
         if args[:3] == ["gh", "pr", "merge"]:
             state["merge_calls"].append(args)
@@ -867,7 +910,7 @@ def _make_stateful_gh(head_sha: str, base_sha: str):
         return SimpleNamespace(
             returncode=0,
             stdout=json.dumps(
-                {"base": {"ref": "main", "sha": "0" * 40}, "head": {"sha": head_sha}}
+                {"base": {"ref": "main", "sha": "0" * 40}, "head": {"sha": state["head_sha"]}}
             ),
             stderr="",
         )
@@ -1167,9 +1210,10 @@ def test_pinned_pass_validation_rejects_bad_a_even_with_valid_b_in_either_order(
     )
     assert ref_a["reason"] == "missing_tested_base"
 
-    # Pinned validation for B with B's pinned receipt succeeds, and rejects mismatched pin.
+    # Pinned validation for B with B's pinned receipt succeeds ONLY under strict live expected,
+    # and refuses head_only/rollback or missing expected or moved base or mismatched pin.
     ref_b = {}
-    assert has_pass(
+    ok_b = has_pass(
         queue,
         "review-959",
         959,
@@ -1181,6 +1225,27 @@ def test_pinned_pass_validation_rejects_bad_a_even_with_valid_b_in_either_order(
         pinned_receipt=valid_record["receipt"],
         require_receipt_base=True,
     )
+    if head_only:
+        assert not ok_b
+        assert ref_b["reason"] == "strict_receipt_required"
+    else:
+        assert ok_b
+        # Moved live base B must be refused even when pinned_receipt matches stored A.
+        moved_expected = dict(expected_inputs, base_sha="d" * 40)
+        ref_moved = {}
+        assert not has_pass(
+            queue,
+            "review-959",
+            959,
+            head["sha"],
+            expected=moved_expected,
+            refusal=ref_moved,
+            head_only=False,
+            test_task_id="test-959-valid-b",
+            pinned_receipt=valid_record["receipt"],
+            require_receipt_base=True,
+        )
+        assert ref_moved["reason"] == "base_changed"
     wrong_pin = dict(valid_record["receipt"], base_sha="c" * 40)
     ref_mismatch = {}
     assert not has_pass(
@@ -1281,22 +1346,27 @@ def test_republish_http_rejects_missing_base_even_with_valid_sibling_and_head_on
 
 def _wire_stateful_republish_env(monkeypatch, head_sha: str, record: dict):
     base_sha = record["receipt"]["base_sha"]
-    inputs = {
-        "head_sha": head_sha,
-        "base_sha": base_sha,
-        "tree_hash": record["receipt"]["tree_hash"],
-        "suite_command": record["receipt"]["suite_command"],
-        "env_fingerprint": record["receipt"]["env_fingerprint"],
-    }
     gh_state, gh_run = _make_stateful_gh(head_sha, base_sha)
     monkeypatch.setattr(st, "run_script_test", lambda *a, **kw: pytest.fail("must not re-run suite"))
     monkeypatch.setattr("agent_crew.conformance_gate.test_pass_for_head", has_pass)
     monkeypatch.setattr(st, "pr_base_branch", lambda *a: "main")
-    monkeypatch.setattr(st, "resolve_refs", lambda *a, **kw: (base_sha, head_sha))
-    monkeypatch.setattr(st, "expected_receipt", lambda *a: inputs)
+    monkeypatch.setattr(
+        st, "resolve_refs", lambda *a, **kw: (gh_state["base_sha"], gh_state["head_sha"])
+    )
+    monkeypatch.setattr(
+        st,
+        "expected_receipt",
+        lambda repo, b_sha, h_sha, state: {
+            "head_sha": h_sha,
+            "base_sha": b_sha,
+            "tree_hash": record["receipt"]["tree_hash"],
+            "suite_command": record["receipt"]["suite_command"],
+            "env_fingerprint": record["receipt"]["env_fingerprint"],
+        },
+    )
     monkeypatch.setattr(github, "check_gh_installed", lambda: True)
     monkeypatch.setattr(github, "pr_state", lambda *a, **k: gh_state["pr_state"])
-    monkeypatch.setattr(github, "pr_head_sha", lambda *a, **k: head_sha)
+    monkeypatch.setattr(github, "pr_head_sha", lambda *a, **k: gh_state["head_sha"])
     monkeypatch.setattr(github, "publish_independent_review_status", real_publish)
     monkeypatch.setattr(github, "independent_review_succeeded", real_consumer)
     monkeypatch.setattr(github, "merge_pr", real_merge)
@@ -1656,3 +1726,884 @@ def test_republish_restart_replay_suppressed_reconciles_expired_lease(
         0 if leave_to_coordinator else 1
     )
     assert restarted_notices == []
+
+
+
+# ── Part 4: PR #1434 r1 findings (strict live base on republish + 3-state recovery) ──
+
+
+_HEAD_ONLY_DESTINATIONS = [
+    (
+        {**STRICT, "contexts": [], "checks": []},
+        "review_check_not_required",
+    ),
+    (
+        {**STRICT, "strict": False},
+        "destination_not_strict",
+    ),
+    (
+        SimpleNamespace(
+            returncode=1,
+            stdout=json.dumps({"message": "Branch not protected", "status": "404"}),
+            stderr="Branch not protected (HTTP 404)",
+        ),
+        "destination_unprotected",
+    ),
+]
+
+
+def _seed_armed_republish_for_restart(
+    queue: TaskQueue,
+    head_sha: str,
+    record: dict,
+    *,
+    republish_recovery: bool = False,
+    op_state: str = "failed",
+    op_last_error: str | None = None,
+    attempt: int = 2,
+    outbox_state: str = "pending",
+):
+    """Seed an owed republish outbox row directly so restart/replay tests exercise boot recovery."""
+    _seed_refused_republish_state(queue, head_sha, record)
+    if op_state != "failed" or op_last_error is not None:
+        queue.external_op_mark(
+            "merge:pr:959",
+            op_state,
+            last_error=(
+                op_last_error
+                if op_last_error is not None
+                else f"head={head_sha} base_changed"
+            ),
+        )
+    merge_payload = {
+        "pr_number": 959,
+        "repo": "owner/repo",
+        "review_task_id": "review-959",
+        "test_task_id": "test-959",
+        "head_sha": head_sha,
+        "tested_base_sha": record["receipt"]["base_sha"],
+        "receipt_digest": record["receipt"]["digest"],
+        "pinned_receipt": record["receipt"],
+        "republish_implement_id": "impl-959",
+        "attempt": attempt,
+        "republish": True,
+        "republish_recovery": republish_recovery,
+    }
+    queue.patch_context("test-959", {"suppressed_merge": merge_payload})
+    now = time.time()
+    result_json = json.dumps(
+        {
+            "task_id": "test-959",
+            "status": "completed",
+            "summary": "PASS",
+            "pr_number": 959,
+            "error_info": {"script_test": record},
+        }
+    )
+    with sqlite3.connect(queue._db_path) as db:
+        db.execute(
+            "INSERT OR REPLACE INTO cascade_outbox "
+            "(parent_task_id, task_type, result_json, stop_epoch, state, "
+            "attempt_id, lease_owner, lease_expires_at, created_at, updated_at) "
+            "VALUES ('test-959', 'test', ?, 0, ?, ?, ?, ?, ?, ?)",
+            (
+                result_json,
+                outbox_state,
+                "att-prev" if outbox_state == "replaying" else None,
+                "owner-prev" if outbox_state == "replaying" else None,
+                (now - 10.0) if outbox_state == "replaying" else None,
+                now - 20.0,
+                now - 20.0,
+            ),
+        )
+
+
+@pytest.mark.parametrize("protection,dest_reason", _HEAD_ONLY_DESTINATIONS)
+@pytest.mark.parametrize("main_moved", [True, False])
+@pytest.mark.parametrize("entry_point", ["http", "restart"])
+def test_republish_refuses_destination_downgrade_with_stale_or_same_base(
+    merge_case, monkeypatch, protection, dest_reason, main_moved, entry_point
+):
+    """r1 Finding 1: valid refused receipt at A with positive head-only destination never republishes (HTTP or restart)."""
+    queue, app, head, _, _ = merge_case
+    monkeypatch.delenv(st.RECEIPT_ROLLBACK_ENV)
+    monkeypatch.setenv("AGENT_CREW_AUTO_MERGE", "1")
+    base_a = "b" * 40
+    base_b = "c" * 40
+    record = _synthetic_pass_record(head["sha"], base_sha=base_a)
+    if entry_point == "http":
+        _seed_refused_republish_state(queue, head["sha"], record)
+    else:
+        _seed_armed_republish_for_restart(
+            queue, head["sha"], record, republish_recovery=False, outbox_state="pending"
+        )
+    gh_state = _wire_stateful_republish_env(monkeypatch, head["sha"], record)
+    gh_state["base_sha"] = base_b if main_moved else base_a
+    gh_state["protection"] = protection
+
+    headers = {"X-Agent-Crew-Project": "project"}
+    if entry_point == "http":
+        with TestClient(app) as client:
+            resp = client.post("/tasks/test-959/republish", headers=headers)
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["republished"] is False
+        assert body["outcome"] == "refused"
+        assert body["reason"] == dest_reason
+    else:
+        restarted = create_app(
+            queue._db_path, project="project", pane_map={},
+            watchdog_disabled=True, anomaly_disabled=True,
+        )
+        with TestClient(restarted) as client:
+            assert client.post("/admin/replay-suppressed").status_code == 200
+        op = queue.external_op_get("merge:pr:959")
+        assert op["state"] == "failed"
+        assert op["last_error"].endswith(dest_reason)
+
+    assert gh_state["status_posts"] == []
+    assert gh_state["merge_calls"] == []
+    assert _count_events(queue, "test-959", "receipt_republished") == 0
+    assert queue.get_task("impl-959").status == "needs_human"
+
+
+@pytest.mark.parametrize("main_moved", [True, False])
+@pytest.mark.parametrize("entry_point", ["http", "restart"])
+def test_republish_refuses_under_rollback_env_http_and_restart(
+    merge_case, monkeypatch, main_moved, entry_point
+):
+    """r1 Finding 1: AGENT_CREW_SUITE_RECEIPT_ROLLBACK=1 refuses republish on HTTP and restart without writing."""
+    queue, app, head, _, _ = merge_case
+    monkeypatch.setenv(st.RECEIPT_ROLLBACK_ENV, "1")
+    monkeypatch.setenv("AGENT_CREW_AUTO_MERGE", "1")
+    base_a = "b" * 40
+    base_b = "c" * 40
+    record = _synthetic_pass_record(head["sha"], base_sha=base_a)
+    if entry_point == "http":
+        _seed_refused_republish_state(queue, head["sha"], record)
+    else:
+        _seed_armed_republish_for_restart(
+            queue, head["sha"], record, republish_recovery=False, outbox_state="pending"
+        )
+    gh_state = _wire_stateful_republish_env(monkeypatch, head["sha"], record)
+    gh_state["base_sha"] = base_b if main_moved else base_a
+
+    before_outbox = queue.outbox_get("test-959")
+    headers = {"X-Agent-Crew-Project": "project"}
+    if entry_point == "http":
+        with TestClient(app) as client:
+            resp = client.post("/tasks/test-959/republish", headers=headers)
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["republished"] is False
+        assert body["outcome"] == "refused"
+        assert body["reason"] == "strict_receipt_required"
+        assert queue.outbox_get("test-959") == before_outbox
+    else:
+        restarted = create_app(
+            queue._db_path, project="project", pane_map={},
+            watchdog_disabled=True, anomaly_disabled=True,
+        )
+        with TestClient(restarted) as client:
+            assert client.post("/admin/replay-suppressed").status_code == 200
+        op = queue.external_op_get("merge:pr:959")
+        assert op["state"] == "failed"
+        assert op["last_error"].endswith("strict_receipt_required")
+
+    assert gh_state["status_posts"] == []
+    assert gh_state["merge_calls"] == []
+    assert _count_events(queue, "test-959", "receipt_republished") == 0
+    assert queue.get_task("impl-959").status == "needs_human"
+
+
+def test_republish_refuses_midflight_destination_downgrade_at_write_boundary(
+    merge_case, monkeypatch
+):
+    """r1 Finding 1: even if destination is strict at entry and downgrades before POST, require_strict blocks write."""
+    queue, app, head, _, _ = merge_case
+    monkeypatch.delenv(st.RECEIPT_ROLLBACK_ENV)
+    monkeypatch.setenv("AGENT_CREW_AUTO_MERGE", "1")
+    record = _synthetic_pass_record(head["sha"], base_sha="b" * 40)
+    _seed_refused_republish_state(queue, head["sha"], record)
+    gh_state = _wire_stateful_republish_env(monkeypatch, head["sha"], record)
+    prot_reads = {"n": 0}
+
+    def downgrade_on_write():
+        prot_reads["n"] += 1
+        # 1st read: receipt_destination, 2nd read: pre-publish receipt_boundary, 3rd read: inside publish_independent_review_status
+        if prot_reads["n"] >= 3:
+            return {**STRICT, "contexts": [], "checks": []}
+        return STRICT
+
+    gh_state["protection"] = downgrade_on_write
+    with TestClient(app) as client:
+        resp = client.post(
+            "/tasks/test-959/republish", headers={"X-Agent-Crew-Project": "project"}
+        )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["republished"] is False
+    assert body["outcome"] == "refused"
+    assert body["reason"] == "review_check_not_required"
+    assert not any("state=success" in call for call in gh_state["status_posts"])
+    assert gh_state["merge_calls"] == []
+    assert _count_events(queue, "test-959", "receipt_republished") == 0
+    assert queue.get_task("impl-959").status == "needs_human"
+
+
+@pytest.mark.parametrize("entry_point", ["http", "restart"])
+def test_republish_refuses_unreadable_ref_http_and_restart(merge_case, monkeypatch, entry_point):
+    """r1 Finding 1: unreadable git/ref/heads/main never republishes on HTTP or restart."""
+    queue, app, head, _, _ = merge_case
+    monkeypatch.delenv(st.RECEIPT_ROLLBACK_ENV)
+    monkeypatch.setenv("AGENT_CREW_AUTO_MERGE", "1")
+    record = _synthetic_pass_record(head["sha"], base_sha="b" * 40)
+    if entry_point == "http":
+        _seed_refused_republish_state(queue, head["sha"], record)
+    else:
+        _seed_armed_republish_for_restart(
+            queue, head["sha"], record, republish_recovery=False, outbox_state="pending"
+        )
+    gh_state = _wire_stateful_republish_env(monkeypatch, head["sha"], record)
+    gh_state["ref_unreadable"] = True
+
+    if entry_point == "http":
+        with TestClient(app) as client:
+            resp = client.post(
+                "/tasks/test-959/republish", headers={"X-Agent-Crew-Project": "project"}
+            )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["republished"] is False
+        assert body["outcome"] == "refused"
+        assert body["reason"] == "receipt_boundary_unavailable"
+    else:
+        restarted = create_app(
+            queue._db_path, project="project", pane_map={},
+            watchdog_disabled=True, anomaly_disabled=True,
+        )
+        with TestClient(restarted) as client:
+            assert client.post("/admin/replay-suppressed").status_code == 200
+        op = queue.external_op_get("merge:pr:959")
+        assert op["state"] == "failed"
+        assert op["last_error"].endswith("receipt_boundary_unavailable")
+
+    assert not any("state=success" in call for call in gh_state["status_posts"])
+    assert gh_state["merge_calls"] == []
+    assert _count_events(queue, "test-959", "receipt_republished") == 0
+    assert queue.get_task("impl-959").status == "needs_human"
+
+
+@pytest.mark.parametrize(
+    "legacy_mode", ["rollback_env", "review_check_not_required", "destination_not_strict"]
+)
+def test_normal_legacy_path_preserved_under_rollback_and_head_only_destination(
+    merge_case, run_case, monkeypatch, legacy_mode
+):
+    """r1 Finding 1: normal first publication still supports rollback=1 and positive head-only destinations."""
+    queue, app, head, _, _ = merge_case
+    monkeypatch.setenv("AGENT_CREW_AUTO_MERGE", "1")
+    record = _make_pass_record(run_case, head["sha"])
+    gh_state = _wire_stateful_republish_env(monkeypatch, head["sha"], record)
+    if legacy_mode == "rollback_env":
+        monkeypatch.setenv(st.RECEIPT_ROLLBACK_ENV, "1")
+    elif legacy_mode == "review_check_not_required":
+        monkeypatch.delenv(st.RECEIPT_ROLLBACK_ENV)
+        gh_state["protection"] = {**STRICT, "contexts": [], "checks": []}
+    else:
+        monkeypatch.delenv(st.RECEIPT_ROLLBACK_ENV)
+        gh_state["protection"] = {**STRICT, "strict": False}
+    record_dispatch_provenance(queue, "test-959")
+    with TestClient(app) as client:
+        resp = client.post(
+            "/tasks/test-959/result",
+            json={
+                "task_id": "test-959",
+                "status": "completed",
+                "summary": "PASS",
+                "pr_number": 959,
+                "error_info": {"script_test": record},
+            },
+            headers={"X-Agent-Crew-Project": "project"},
+        )
+    assert resp.status_code == 200, resp.text
+    assert sum("state=success" in call for call in gh_state["status_posts"]) == 1
+    assert len(gh_state["merge_calls"]) == 1
+
+
+def test_independent_review_status_state_classifies_confirmed_absent_refused_and_unknown(
+    monkeypatch,
+):
+    """r1 Finding 2: distinguish confirmed matching status, verified absence/unrelated, refusal, and unknown."""
+    monkeypatch.delenv(st.RECEIPT_ROLLBACK_ENV, raising=False)
+    monkeypatch.setattr(github, "check_gh_installed", lambda: True)
+    head_sha = "a" * 40
+    base_sha = "b" * 40
+    expected_inputs = {"head_sha": head_sha, "base_sha": base_sha}
+    digest = "1" * 64
+    desc = github.independent_review_status_description(
+        "codex", "review-959", expected=expected_inputs, receipt_digest=digest
+    )
+    assert len(desc) <= 140
+    # Long review IDs with the same prefix must produce distinct descriptions <= 140 chars.
+    long_desc_a = github.independent_review_status_description(
+        "codex", "review-" + ("x" * 130) + "-a", expected=expected_inputs, receipt_digest=digest
+    )
+    long_desc_b = github.independent_review_status_description(
+        "codex", "review-" + ("x" * 130) + "-b", expected=expected_inputs, receipt_digest=digest
+    )
+    assert len(long_desc_a) <= 140 and len(long_desc_b) <= 140
+    assert long_desc_a != long_desc_b
+
+    gh_state, gh_run = _make_stateful_gh(head_sha, base_sha)
+    monkeypatch.setattr(github.subprocess, "run", gh_run)
+
+    # 1. Verified matching success -> confirmed
+    gh_state["review_status"] = "success"
+    gh_state["review_description"] = desc
+    assert github.independent_review_status_state(
+        959, "owner/repo", expected=expected_inputs, require_strict=True, expected_description=desc
+    ) == ("confirmed", "")
+
+    # 2. Unrelated prior success (different review / missing desc / different digest) -> absent
+    for unrelated in ("codex approved (review-old)", "", None, desc.replace("rcpt=1111", "rcpt=2222")):
+        gh_state["review_status"] = "success"
+        gh_state["review_description"] = unrelated
+        state, reason = github.independent_review_status_state(
+            959, "owner/repo", expected=expected_inputs, require_strict=True, expected_description=desc
+        )
+        assert state == "absent" and reason == "unrelated_review_status"
+
+    # 3. Verified absence / pending -> absent
+    gh_state["review_status"] = None
+    assert github.independent_review_status_state(
+        959, "owner/repo", expected=expected_inputs, require_strict=True, expected_description=desc
+    )[0] == "absent"
+    gh_state["review_status"] = "pending"
+    assert github.independent_review_status_state(
+        959, "owner/repo", expected=expected_inputs, require_strict=True, expected_description=desc
+    ) == ("absent", "review_status_pending")
+
+    # 4. Timeout, HTTP 502, malformed JSON, malformed schema -> unknown
+    gh_state["review_status"] = "success"
+    gh_state["review_description"] = desc
+    for fault in (
+        subprocess.TimeoutExpired(["gh"], 20),
+        SimpleNamespace(returncode=1, stdout="", stderr="HTTP 502"),
+        SimpleNamespace(returncode=0, stdout="not-json", stderr=""),
+        SimpleNamespace(returncode=0, stdout="[]", stderr=""),
+        SimpleNamespace(returncode=0, stdout="{}", stderr=""),
+        SimpleNamespace(returncode=0, stdout='{"statuses": "bad"}', stderr=""),
+        SimpleNamespace(returncode=0, stdout='{"statuses": ["bad"]}', stderr=""),
+        SimpleNamespace(
+            returncode=0,
+            stdout='{"statuses": [{"context": "crew/independent-review", "state": "bogus"}]}',
+            stderr="",
+        ),
+    ):
+        gh_state["status_read_faults"] = [fault]
+        state, _ = github.independent_review_status_state(
+            959, "owner/repo", expected=expected_inputs, require_strict=True, expected_description=desc
+        )
+        assert state == "unknown"
+
+    # 5. Deterministic boundary failure (moved base / downgraded destination) -> refused
+    gh_state["base_sha"] = "c" * 40
+    assert github.independent_review_status_state(
+        959, "owner/repo", expected=expected_inputs, require_strict=True, expected_description=desc
+    ) == ("refused", "base_changed")
+    gh_state["base_sha"] = base_sha
+    gh_state["protection"] = {**STRICT, "contexts": [], "checks": []}
+    assert github.independent_review_status_state(
+        959, "owner/repo", expected=expected_inputs, require_strict=True, expected_description=desc
+    ) == ("refused", "review_check_not_required")
+
+    # 6. Rollback env ignored when require_strict=True
+    monkeypatch.setenv(st.RECEIPT_ROLLBACK_ENV, "1")
+    gh_state["protection"] = STRICT
+    gh_state["base_sha"] = "c" * 40
+    assert github.independent_review_status_state(
+        959, "owner/repo", expected=expected_inputs, require_strict=True, expected_description=desc
+    ) == ("refused", "base_changed")
+
+
+@pytest.mark.parametrize("leave_to_coordinator", [False, True])
+@pytest.mark.parametrize("entry_point", ["http", "restart"])
+@pytest.mark.parametrize("fault_kind", ["timeout", "http_502", "malformed_json", "malformed_schema"])
+def test_republish_recovery_uncertain_status_read_stays_pending_then_reconciles_once(
+    merge_case, monkeypatch, leave_to_coordinator, entry_point, fault_kind
+):
+    """r1 Finding 2: crash-after-POST + uncertain status GET stays pending with 1 total POST, then reconciles cleanly."""
+    queue, app, head, _, notices = merge_case
+    monkeypatch.delenv(st.RECEIPT_ROLLBACK_ENV)
+    monkeypatch.setenv("AGENT_CREW_AUTO_MERGE", "0" if leave_to_coordinator else "1")
+    record = _synthetic_pass_record(head["sha"])
+    _seed_refused_republish_state(queue, head["sha"], record)
+    gh_state = _wire_stateful_republish_env(monkeypatch, head["sha"], record)
+
+    # 1. Crash right after GitHub accepts status POST, before local external_op_mark commits.
+    real_mark = TaskQueue.external_op_mark
+    real_finish = TaskQueue.finish_test_merge
+    crash = {"armed": True}
+
+    def crash_on_post_publish_mark(self, op_key, state, **kw):
+        if crash["armed"] and op_key == "merge:pr:959" and state == "reserved":
+            raise RuntimeError("process crashed right after GitHub status POST")
+        return real_mark(self, op_key, state, **kw)
+
+    def crash_finish(self, *a, **k):
+        if crash["armed"]:
+            crash["armed"] = False
+            raise RuntimeError("lease lost before settlement")
+        return real_finish(self, *a, **k)
+
+    monkeypatch.setattr(TaskQueue, "external_op_mark", crash_on_post_publish_mark)
+    monkeypatch.setattr(TaskQueue, "finish_test_merge", crash_finish)
+
+    headers = {"X-Agent-Crew-Project": "project"}
+    fault_map = {
+        "timeout": subprocess.TimeoutExpired(["gh", "api"], 20),
+        "http_502": SimpleNamespace(returncode=1, stdout="", stderr="HTTP 502"),
+        "malformed_json": SimpleNamespace(returncode=0, stdout="{bad-json", stderr=""),
+        "malformed_schema": SimpleNamespace(returncode=0, stdout='{"statuses": "oops"}', stderr=""),
+    }
+
+    if entry_point == "http":
+        with TestClient(app) as client:
+            r1 = client.post("/tasks/test-959/republish", headers=headers)
+            assert r1.status_code == 200
+            assert r1.json()["republished"] is False
+            assert r1.json()["settled"] is False
+            assert r1.json()["outcome"] == "pending"
+            assert len(gh_state["status_posts"]) == 1
+            assert gh_state["review_status"] == "success"
+            assert _count_events(queue, "test-959", "receipt_republished") == 0
+            assert queue.get_task("impl-959").status == "needs_human"
+            assert notices == []
+
+            # Expire lease and inject ONE uncertain combined-status GET fault on the first recovery attempt.
+            with sqlite3.connect(queue._db_path) as db:
+                db.execute(
+                    "UPDATE cascade_outbox SET lease_expires_at=? WHERE parent_task_id='test-959'",
+                    (time.time() - 10.0,),
+                )
+            gh_state["status_read_faults"] = [fault_map[fault_kind]]
+
+            # 2. First takeover hits uncertain status GET -> stays pending, NO 2nd POST, NO restoration, NO notice!
+            r_uncertain = client.post("/tasks/test-959/republish", headers=headers)
+            assert r_uncertain.status_code == 200, r_uncertain.text
+            b_u = r_uncertain.json()
+            assert b_u["republished"] is False
+            assert b_u["settled"] is False
+            assert b_u["outcome"] == "pending"
+            assert len(gh_state["status_posts"]) == 1
+            assert gh_state["merge_calls"] == []
+            assert _count_events(queue, "test-959", "receipt_republished") == 0
+            assert queue.get_task("impl-959").status == "needs_human"
+            assert queue.outbox_get("test-959")["state"] == "pending"
+            assert notices == []
+
+            # 3. Second takeover reads matching success -> reconciles with 1 total POST, 1 event, 1 restoration!
+            r_ok = client.post("/tasks/test-959/republish", headers=headers)
+            assert r_ok.status_code == 200, r_ok.text
+            b_ok = r_ok.json()
+            assert b_ok["republished"] is True
+            assert b_ok["settled"] is True
+            assert b_ok["outcome"] == ("published" if leave_to_coordinator else "merged")
+            # 4. Duplicate POST after settlement is a no-op.
+            r_dup = client.post("/tasks/test-959/republish", headers=headers)
+            assert r_dup.status_code == 200
+            assert r_dup.json()["republished"] is False
+            assert r_dup.json()["reason"] == "already_republished"
+        effective_notices = notices
+    else:
+        with TestClient(app) as client:
+            r1 = client.post("/tasks/test-959/republish", headers=headers)
+            assert r1.status_code == 200
+            assert r1.json()["republished"] is False
+            assert r1.json()["settled"] is False
+            assert r1.json()["outcome"] == "pending"
+        assert len(gh_state["status_posts"]) == 1
+        assert gh_state["review_status"] == "success"
+        assert _count_events(queue, "test-959", "receipt_republished") == 0
+        assert queue.get_task("impl-959").status == "needs_human"
+        assert notices == []
+
+        with sqlite3.connect(queue._db_path) as db:
+            db.execute(
+                "UPDATE cascade_outbox SET lease_expires_at=? WHERE parent_task_id='test-959'",
+                (time.time() - 10.0,),
+            )
+        gh_state["status_read_faults"] = [fault_map[fault_kind]]
+
+        restarted_notices = []
+        restarted_app = create_app(
+            queue._db_path,
+            project="project",
+            pane_map={},
+            watchdog_disabled=True,
+            anomaly_disabled=True,
+            coordinator_notify_fn=lambda msg: restarted_notices.append(msg) or True,
+        )
+        # Boot-time recovery runs the first replay -> hits uncertain GET -> stays pending!
+        with TestClient(restarted_app) as client2:
+            assert len(gh_state["status_posts"]) == 1
+            assert gh_state["merge_calls"] == []
+            assert _count_events(queue, "test-959", "receipt_republished") == 0
+            assert queue.get_task("impl-959").status == "needs_human"
+            assert queue.outbox_get("test-959")["state"] == "pending"
+            assert restarted_notices == []
+
+            # Subsequent replay once GitHub GET is healthy -> reconciles cleanly!
+            rep = client2.post("/admin/replay-suppressed")
+            assert rep.status_code == 200
+            assert "test-959" in rep.json()["replayed"]
+            # Duplicate POST after settlement is a no-op.
+            r_dup = client2.post("/tasks/test-959/republish", headers=headers)
+            assert r_dup.status_code == 200
+            assert r_dup.json()["republished"] is False
+            assert r_dup.json()["reason"] == "already_republished"
+        effective_notices = restarted_notices
+
+    assert len(gh_state["status_posts"]) == 1
+    assert len(gh_state["merge_calls"]) == (0 if leave_to_coordinator else 1)
+    assert _count_events(queue, "test-959", "receipt_republished") == 1
+    impl = queue.get_task("impl-959")
+    assert impl.status == "completed"
+    assert impl.summary == "implemented #959"
+    assert len([n for n in effective_notices if "kind=lineage_end" in n]) == (
+        0 if leave_to_coordinator else 1
+    )
+    assert not [n for n in effective_notices if "kind=merge_bookkeeping_failed" in n]
+
+
+@pytest.mark.parametrize("leave_to_coordinator", [False, True])
+@pytest.mark.parametrize("entry_point", ["http", "restart"])
+@pytest.mark.parametrize("prior_desc", ["codex approved (review-old)", "", None])
+def test_republish_recovery_rejects_unrelated_prior_success_and_publishes_bound_status(
+    merge_case, monkeypatch, leave_to_coordinator, entry_point, prior_desc
+):
+    """r1 Finding 2: an unrelated prior crew/independent-review success on the same head is not accepted as this review/receipt."""
+    queue, app, head, _, notices = merge_case
+    monkeypatch.delenv(st.RECEIPT_ROLLBACK_ENV)
+    monkeypatch.setenv("AGENT_CREW_AUTO_MERGE", "0" if leave_to_coordinator else "1")
+    record = _synthetic_pass_record(head["sha"])
+    gh_state = _wire_stateful_republish_env(monkeypatch, head["sha"], record)
+    gh_state["review_status"] = "success"
+    gh_state["review_description"] = prior_desc
+
+    headers = {"X-Agent-Crew-Project": "project"}
+    if entry_point == "http":
+        with TestClient(app) as client:
+            _seed_armed_republish_for_restart(
+                queue,
+                head["sha"],
+                record,
+                republish_recovery=True,
+                op_state="reserved",
+                op_last_error="",
+                attempt=1,
+                outbox_state="replaying",
+            )
+            resp = client.post("/tasks/test-959/republish", headers=headers)
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["republished"] is True
+        assert resp.json()["settled"] is True
+    else:
+        _seed_armed_republish_for_restart(
+            queue,
+            head["sha"],
+            record,
+            republish_recovery=True,
+            op_state="reserved",
+            op_last_error="",
+            attempt=1,
+            outbox_state="replaying",
+        )
+        restarted = create_app(
+            queue._db_path, project="project", pane_map={},
+            watchdog_disabled=True, anomaly_disabled=True,
+            coordinator_notify_fn=lambda msg: notices.append(msg) or True,
+        )
+        with TestClient(restarted) as client:
+            assert client.post("/admin/replay-suppressed").status_code == 200
+
+    # Must NOT have accepted the unrelated prior success; must have published THIS review+receipt once.
+    assert len(gh_state["status_posts"]) == 1
+    expected_desc = github.independent_review_status_description(
+        "claude",
+        "review-959",
+        expected={"head_sha": head["sha"], "base_sha": record["receipt"]["base_sha"]},
+        receipt_digest=record["receipt"]["digest"],
+    )
+    assert f"description={expected_desc}" in gh_state["status_posts"][0]
+    assert len(gh_state["merge_calls"]) == (0 if leave_to_coordinator else 1)
+    assert _count_events(queue, "test-959", "receipt_republished") == 1
+    assert queue.get_task("impl-959").status == "completed"
+
+
+@pytest.mark.parametrize("entry_point", ["http", "restart"])
+def test_republish_recovery_unrelated_prior_success_at_attempt_cap_refuses_without_restoring(
+    merge_case, monkeypatch, entry_point
+):
+    """r1 Finding 2: at attempt cap, an unrelated prior success never confirms, publishes, or restores."""
+    queue, app, head, _, _ = merge_case
+    monkeypatch.delenv(st.RECEIPT_ROLLBACK_ENV)
+    monkeypatch.setenv("AGENT_CREW_AUTO_MERGE", "0")
+    record = _synthetic_pass_record(head["sha"])
+    gh_state = _wire_stateful_republish_env(monkeypatch, head["sha"], record)
+    gh_state["review_status"] = "success"
+    gh_state["review_description"] = "claude approved (review-unrelated)"
+
+    headers = {"X-Agent-Crew-Project": "project"}
+    if entry_point == "http":
+        with TestClient(app) as client:
+            _seed_armed_republish_for_restart(
+                queue,
+                head["sha"],
+                record,
+                republish_recovery=True,
+                op_state="reserved",
+                op_last_error="",
+                attempt=3,
+                outbox_state="replaying",
+            )
+            resp = client.post("/tasks/test-959/republish", headers=headers)
+        assert resp.status_code == 200
+        assert resp.json()["republished"] is False
+    else:
+        _seed_armed_republish_for_restart(
+            queue,
+            head["sha"],
+            record,
+            republish_recovery=True,
+            op_state="reserved",
+            op_last_error="",
+            attempt=3,
+            outbox_state="replaying",
+        )
+        restarted = create_app(
+            queue._db_path, project="project", pane_map={},
+            watchdog_disabled=True, anomaly_disabled=True,
+        )
+        with TestClient(restarted) as client:
+            assert client.post("/admin/replay-suppressed").status_code == 200
+
+    assert gh_state["status_posts"] == []
+    assert gh_state["merge_calls"] == []
+    assert _count_events(queue, "test-959", "receipt_republished") == 0
+    assert queue.get_task("impl-959").status == "needs_human"
+
+
+@pytest.mark.parametrize("recovered_base_moved", [True, False])
+def test_republish_recovery_unreadable_ref_stays_pending_then_decides_on_live_base(
+    merge_case, monkeypatch, recovered_base_moved
+):
+    """r1 Findings 1 & 2: unreadable ref during crash recovery stays pending, then refuses B or reconciles A once."""
+    queue, app, head, _, notices = merge_case
+    monkeypatch.delenv(st.RECEIPT_ROLLBACK_ENV)
+    monkeypatch.setenv("AGENT_CREW_AUTO_MERGE", "0")
+    base_a = "b" * 40
+    base_b = "c" * 40
+    record = _synthetic_pass_record(head["sha"], base_sha=base_a)
+    _seed_refused_republish_state(queue, head["sha"], record)
+    gh_state = _wire_stateful_republish_env(monkeypatch, head["sha"], record)
+
+    real_mark = TaskQueue.external_op_mark
+    real_finish = TaskQueue.finish_test_merge
+    crash = {"armed": True}
+
+    def crash_mark(self, op_key, state, **kw):
+        if crash["armed"] and op_key == "merge:pr:959" and state == "reserved":
+            raise RuntimeError("crash after POST")
+        return real_mark(self, op_key, state, **kw)
+
+    def crash_finish(self, *a, **k):
+        if crash["armed"]:
+            crash["armed"] = False
+            raise RuntimeError("lease lost")
+        return real_finish(self, *a, **k)
+
+    monkeypatch.setattr(TaskQueue, "external_op_mark", crash_mark)
+    monkeypatch.setattr(TaskQueue, "finish_test_merge", crash_finish)
+
+    headers = {"X-Agent-Crew-Project": "project"}
+    with TestClient(app) as client:
+        r1 = client.post("/tasks/test-959/republish", headers=headers)
+        assert r1.status_code == 200 and r1.json()["outcome"] == "pending"
+        assert len(gh_state["status_posts"]) == 1
+
+        with sqlite3.connect(queue._db_path) as db:
+            db.execute(
+                "UPDATE cascade_outbox SET lease_expires_at=? WHERE parent_task_id='test-959'",
+                (time.time() - 10.0,),
+            )
+        gh_state["ref_unreadable"] = True
+        r_unreadable = client.post("/tasks/test-959/republish", headers=headers)
+        assert r_unreadable.status_code == 200
+        assert r_unreadable.json()["outcome"] == "pending"
+        assert len(gh_state["status_posts"]) == 1
+        assert _count_events(queue, "test-959", "receipt_republished") == 0
+        assert queue.get_task("impl-959").status == "needs_human"
+        assert notices == []
+
+        # Ref becomes readable again: either main moved to B (refuse) or stayed A (reconcile once).
+        gh_state["ref_unreadable"] = False
+        gh_state["base_sha"] = base_b if recovered_base_moved else base_a
+        r_final = client.post("/tasks/test-959/republish", headers=headers)
+        assert r_final.status_code == 200
+        if recovered_base_moved:
+            assert r_final.json()["republished"] is False
+            assert r_final.json()["outcome"] == "refused"
+            assert r_final.json()["reason"] == "base_changed"
+            assert _count_events(queue, "test-959", "receipt_republished") == 0
+            assert queue.get_task("impl-959").status == "needs_human"
+        else:
+            assert r_final.json()["republished"] is True
+            assert r_final.json()["settled"] is True
+            assert len(gh_state["status_posts"]) == 1
+            assert _count_events(queue, "test-959", "receipt_republished") == 1
+            assert queue.get_task("impl-959").status == "completed"
+
+
+@pytest.mark.parametrize("stale_op_state", ["reserved", "skipped"])
+@pytest.mark.parametrize("remote_mode", ["absent_pending", "timeout_then_publish", "base_moved"])
+@pytest.mark.parametrize("entry_point", ["http", "restart"])
+def test_republish_recovery_stale_local_published_marker_requires_fresh_confirmation(
+    merge_case, monkeypatch, stale_op_state, remote_mode, entry_point
+):
+    """r1 Finding 2: stale local reserved/skipped published marker never skips fresh remote confirmation."""
+    queue, app, head, _, notices = merge_case
+    monkeypatch.delenv(st.RECEIPT_ROLLBACK_ENV)
+    monkeypatch.setenv("AGENT_CREW_AUTO_MERGE", "0")
+    record = _synthetic_pass_record(head["sha"], base_sha="b" * 40)
+    gh_state = _wire_stateful_republish_env(monkeypatch, head["sha"], record)
+    gh_state["review_status"] = "pending"
+    gh_state["review_description"] = "base_changed; same-base merge blocked"
+    if remote_mode == "timeout_then_publish":
+        gh_state["status_read_faults"] = [subprocess.TimeoutExpired(["gh", "api"], 20)]
+    elif remote_mode == "base_moved":
+        gh_state["base_sha"] = "c" * 40
+
+    headers = {"X-Agent-Crew-Project": "project"}
+    if entry_point == "http":
+        with TestClient(app) as client:
+            _seed_armed_republish_for_restart(
+                queue,
+                head["sha"],
+                record,
+                republish_recovery=True,
+                op_state=stale_op_state,
+                op_last_error=f"head={head['sha']} published",
+                attempt=1,
+                outbox_state="replaying",
+            )
+            r1 = client.post("/tasks/test-959/republish", headers=headers)
+            assert r1.status_code == 200, r1.text
+            b1 = r1.json()
+            if remote_mode == "absent_pending":
+                assert b1["republished"] is True
+                assert len(gh_state["status_posts"]) == 1
+                assert _count_events(queue, "test-959", "receipt_republished") == 1
+                assert queue.get_task("impl-959").status == "completed"
+            elif remote_mode == "timeout_then_publish":
+                assert b1["republished"] is False
+                assert b1["outcome"] == "pending"
+                assert gh_state["status_posts"] == []
+                assert _count_events(queue, "test-959", "receipt_republished") == 0
+                assert queue.get_task("impl-959").status == "needs_human"
+                # Next POST sees verified absence -> publishes once and settles!
+                r2 = client.post("/tasks/test-959/republish", headers=headers)
+                assert r2.status_code == 200
+                assert r2.json()["republished"] is True
+                assert len(gh_state["status_posts"]) == 1
+                assert _count_events(queue, "test-959", "receipt_republished") == 1
+                assert queue.get_task("impl-959").status == "completed"
+            else:
+                assert b1["republished"] is False
+                assert b1["outcome"] == "refused"
+                assert b1["reason"] == "base_changed"
+                assert not any("state=success" in call for call in gh_state["status_posts"])
+                assert _count_events(queue, "test-959", "receipt_republished") == 0
+                assert queue.get_task("impl-959").status == "needs_human"
+    else:
+        _seed_armed_republish_for_restart(
+            queue,
+            head["sha"],
+            record,
+            republish_recovery=True,
+            op_state=stale_op_state,
+            op_last_error=f"head={head['sha']} published",
+            attempt=1,
+            outbox_state="replaying",
+        )
+        restarted_notices = []
+        restarted = create_app(
+            queue._db_path, project="project", pane_map={},
+            watchdog_disabled=True, anomaly_disabled=True,
+            coordinator_notify_fn=lambda msg: restarted_notices.append(msg) or True,
+        )
+        with TestClient(restarted) as client:
+            if remote_mode == "absent_pending":
+                assert len(gh_state["status_posts"]) == 1
+                assert _count_events(queue, "test-959", "receipt_republished") == 1
+                assert queue.get_task("impl-959").status == "completed"
+            elif remote_mode == "timeout_then_publish":
+                assert gh_state["status_posts"] == []
+                assert _count_events(queue, "test-959", "receipt_republished") == 0
+                assert queue.get_task("impl-959").status == "needs_human"
+                assert queue.outbox_get("test-959")["state"] == "pending"
+                rep = client.post("/admin/replay-suppressed")
+                assert rep.status_code == 200
+                assert "test-959" in rep.json()["replayed"]
+                assert len(gh_state["status_posts"]) == 1
+                assert _count_events(queue, "test-959", "receipt_republished") == 1
+                assert queue.get_task("impl-959").status == "completed"
+            else:
+                assert not any("state=success" in call for call in gh_state["status_posts"])
+                assert _count_events(queue, "test-959", "receipt_republished") == 0
+                assert queue.get_task("impl-959").status == "needs_human"
+
+
+@pytest.mark.parametrize("leave_to_coordinator", [False, True])
+def test_republish_post_publish_readback_timeout_stays_pending_then_confirms_once(
+    merge_case, monkeypatch, leave_to_coordinator
+):
+    """r1 Finding 2: if confirmation GET right after POST times out, stay pending and confirm on retry with 1 POST."""
+    queue, app, head, _, notices = merge_case
+    monkeypatch.delenv(st.RECEIPT_ROLLBACK_ENV)
+    monkeypatch.setenv("AGENT_CREW_AUTO_MERGE", "0" if leave_to_coordinator else "1")
+    record = _synthetic_pass_record(head["sha"])
+    _seed_refused_republish_state(queue, head["sha"], record)
+    gh_state = _wire_stateful_republish_env(monkeypatch, head["sha"], record)
+    gh_state["status_read_faults"] = [subprocess.TimeoutExpired(["gh", "api"], 20)]
+
+    headers = {"X-Agent-Crew-Project": "project"}
+    with TestClient(app) as client:
+        r1 = client.post("/tasks/test-959/republish", headers=headers)
+        assert r1.status_code == 200, r1.text
+        b1 = r1.json()
+        assert b1["republished"] is False
+        assert b1["settled"] is False
+        assert b1["outcome"] == "pending"
+        assert len(gh_state["status_posts"]) == 1
+        assert gh_state["merge_calls"] == []
+        assert _count_events(queue, "test-959", "receipt_republished") == 0
+        assert queue.get_task("impl-959").status == "needs_human"
+        assert notices == []
+
+        r2 = client.post("/tasks/test-959/republish", headers=headers)
+        assert r2.status_code == 200, r2.text
+        b2 = r2.json()
+        assert b2["republished"] is True
+        assert b2["settled"] is True
+        assert b2["outcome"] == ("published" if leave_to_coordinator else "merged")
+
+    assert len(gh_state["status_posts"]) == 1
+    assert len(gh_state["merge_calls"]) == (0 if leave_to_coordinator else 1)
+    assert _count_events(queue, "test-959", "receipt_republished") == 1
+    assert queue.get_task("impl-959").status == "completed"
+    assert len([n for n in notices if "kind=lineage_end" in n]) == (
+        0 if leave_to_coordinator else 1
+    )
+    assert not [n for n in notices if "kind=merge_bookkeeping_failed" in n]

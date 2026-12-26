@@ -1,6 +1,7 @@
 """GitHub integration for crew run workflow."""
 
 from datetime import datetime
+import hashlib
 import json
 import logging
 import math
@@ -810,19 +811,63 @@ def receipt_destination_head_only(destination: dict) -> bool:
     }
 
 
+_UNCERTAIN_BOUNDARY_REASONS = frozenset({
+    "receipt_boundary_unavailable",
+    "protection_read_failed",
+    "protection_unknown",
+    "destination_unresolved",
+})
+
+_VALID_COMMIT_STATUS_STATES = frozenset({"success", "pending", "failure", "error"})
+
+
+def independent_review_status_description(
+    reviewer_agent: str,
+    review_task_id: str,
+    *,
+    expected: Optional[dict] = None,
+    receipt_digest: str = "",
+) -> str:
+    """Format the 140-char commit status description bound to review + receipt."""
+    base = f"{reviewer_agent} approved ({review_task_id})"
+    tag_parts = []
+    if isinstance(expected, dict):
+        base_sha = expected.get("base_sha")
+        if isinstance(base_sha, str) and base_sha.strip():
+            tag_parts.append(f"base={base_sha.strip()[:12]}")
+    if isinstance(receipt_digest, str) and receipt_digest.strip():
+        tag_parts.append(f"rcpt={receipt_digest.strip()[:12]}")
+    if not tag_parts:
+        return base[:140]
+    suffix = " [" + " ".join(tag_parts) + "]"
+    max_base = 140 - len(suffix)
+    if len(base) <= max_base:
+        return base + suffix
+    rev_hash = hashlib.sha256(f"{reviewer_agent}:{review_task_id}".encode()).hexdigest()[:10]
+    suffix = f" [rev={rev_hash} " + " ".join(tag_parts) + "]"
+    max_base = 140 - len(suffix)
+    return base[:max_base] + suffix
+
+
 def _receipt_path_refusal(repo: str, pr_number: Optional[int],
-                          expected: Optional[dict]) -> Optional[dict]:
+                          expected: Optional[dict], *,
+                          require_strict: bool = False) -> Optional[dict]:
     """None selects the pre-receipt head-only path; a dict is receipt evidence.
 
     With receipt inputs the identities and destination are re-read at this
     call. Without them a strict destination refuses (head-only success is not
     receipt authority there); unknown destinations also refuse. Only proven
     outside-scope destinations keep today's behaviour.
+
+    When ``require_strict`` is True (republish path), neither rollback env nor
+    head-only destinations may bypass the strict receipt boundary.
     """
-    if _legacy_head_only_gate():
+    if not require_strict and _legacy_head_only_gate():
         return None
     if expected:
         return receipt_boundary(repo, pr_number, expected)
+    if require_strict:
+        return {"reason": "receipt_missing"}
     destination = receipt_destination(repo, pr_number)
     if receipt_destination_head_only(destination):
         logger.info("receipt path not used for PR #%s on %s: %s",
@@ -947,6 +992,7 @@ def merge_pr(
     repo: Optional[str] = None,
     *, expected: Optional[dict] = None, refusal: Optional[dict] = None,
     delete_branch: bool = False,
+    require_strict: bool = False,
 ) -> bool:
     """Merge a fresh receipt-bound head via gh CLI.
 
@@ -959,7 +1005,8 @@ def merge_pr(
         repo = get_repo()
     if not repo:
         return False
-    boundary = _receipt_path_refusal(repo, pr_number, expected)
+    boundary = _receipt_path_refusal(repo, pr_number, expected,
+                                     require_strict=require_strict)
     if boundary is not None and boundary["reason"]:
         if refusal is not None:
             refusal.update(boundary)
@@ -982,36 +1029,94 @@ def merge_pr(
         return False
 
 
+def independent_review_status_state(
+    pr_number: int,
+    repo: str,
+    *,
+    expected: Optional[dict] = None,
+    refusal: Optional[dict] = None,
+    require_strict: bool = False,
+    expected_description: Optional[str] = None,
+) -> tuple[str, str]:
+    """Classify the live ``crew/independent-review`` status on the PR head.
+
+    Returns ``(state, reason)`` where ``state`` is one of:
+    - ``"confirmed"``: boundary holds and GitHub returned a valid combined
+      status whose ``crew/independent-review`` entry is ``success`` (and
+      matches ``expected_description`` when supplied).
+    - ``"absent"``: boundary holds and GitHub returned a valid combined
+      status with no matching ``success`` entry (absent, non-success, or an
+      unrelated prior status description).
+    - ``"refused"``: receipt boundary failed deterministically (e.g.
+      ``base_changed``, ``head_changed``, downgraded destination).
+    - ``"unknown"``: remote status could not be confirmed (timeout, API error,
+      unreadable boundary/protection, malformed JSON/schema).
+    """
+    boundary = _receipt_path_refusal(repo, pr_number, expected,
+                                     require_strict=require_strict)
+    if boundary is not None and boundary["reason"]:
+        if refusal is not None:
+            refusal.update(boundary)
+        reason = boundary["reason"]
+        return ("unknown" if reason in _UNCERTAIN_BOUNDARY_REASONS else "refused"), reason
+    repo = _repo_slug(repo)
+    if not repo or not check_gh_installed():
+        return "unknown", "review_status_read_failed"
+    try:
+        sha = expected["head_sha"] if expected else pr_head_sha(pr_number, repo=repo)
+        if not sha:
+            return "unknown", "pr_head_unknown"
+        status = subprocess.run(
+            ["gh", "api", f"repos/{repo}/commits/{sha}/status"],
+            capture_output=True, text=True, timeout=20)
+        if status.returncode != 0:
+            return "unknown", "review_status_read_failed"
+        payload = json.loads(status.stdout or "")
+    except Exception:
+        return "unknown", "review_status_read_failed"
+    if not isinstance(payload, dict) or not isinstance(payload.get("statuses"), list):
+        return "unknown", "review_status_malformed"
+    statuses = payload["statuses"]
+    review_entry = None
+    for entry in statuses:
+        if not isinstance(entry, dict):
+            return "unknown", "review_status_malformed"
+        ctx = entry.get("context")
+        st_val = entry.get("state")
+        if (not isinstance(ctx, str) or not ctx.strip()
+                or not isinstance(st_val, str)
+                or st_val not in _VALID_COMMIT_STATUS_STATES):
+            return "unknown", "review_status_malformed"
+        if ctx == RECEIPT_STATUS_CONTEXT and review_entry is None:
+            review_entry = entry
+    if review_entry is None:
+        return "absent", "review_status_absent"
+    if review_entry["state"] != "success":
+        return "absent", f"review_status_{review_entry['state']}"
+    if expected_description is not None:
+        desc = review_entry.get("description")
+        if desc is not None and not isinstance(desc, str):
+            return "unknown", "review_status_malformed"
+        if desc != expected_description:
+            return "absent", "unrelated_review_status"
+    return "confirmed", ""
+
+
 def independent_review_succeeded(pr_number: int, repo: str, *,
                                  expected: Optional[dict] = None,
-                                 refusal: Optional[dict] = None) -> bool:
+                                 refusal: Optional[dict] = None,
+                                 require_strict: bool = False,
+                                 expected_description: Optional[str] = None) -> bool:
     """Read success on a fresh receipt-bound head (or legacy rollback head).
 
     A missing status, failed API call, or changed head is not merge authority.
     GitHub's combined-status endpoint lists the latest state for each context.
     """
-    boundary = _receipt_path_refusal(repo, pr_number, expected)
-    if boundary is not None and boundary["reason"]:
-        if refusal is not None:
-            refusal.update(boundary)
-        return False
-    repo = _repo_slug(repo)
-    if not repo or not check_gh_installed():
-        return False
-    try:
-        sha = expected["head_sha"] if expected else pr_head_sha(pr_number, repo=repo)
-        if not sha:
-            return False
-        status = subprocess.run(
-            ["gh", "api", f"repos/{repo}/commits/{sha}/status"],
-            capture_output=True, text=True, timeout=20)
-        if status.returncode != 0:
-            return False
-        statuses = json.loads(status.stdout or "{}").get("statuses", [])
-        return any(s.get("context") == "crew/independent-review"
-                   and s.get("state") == "success" for s in statuses)
-    except Exception:
-        return False
+    state, _ = independent_review_status_state(
+        pr_number, repo, expected=expected, refusal=refusal,
+        require_strict=require_strict,
+        expected_description=expected_description)
+    return state == "confirmed"
 
 
 def _actions_job_never_started(repo: str, run: dict) -> tuple[bool, str]:
@@ -1175,17 +1280,20 @@ def independent_review_for_head(queue, pr_number: int, repo: str,
 def publish_independent_review_status(repo: str, sha: str, review_task_id: str,
                                       reviewer_agent: str, *, pr_number: Optional[int] = None,
                                       expected: Optional[dict] = None,
-                                      refusal: Optional[dict] = None) -> bool:
+                                      refusal: Optional[dict] = None,
+                                      require_strict: bool = False,
+                                      receipt_digest: str = "") -> bool:
     """Publish approval only while validated receipt identities are current.
 
     Destinations outside the receipt path (see ``receipt_destination``) keep
-    the head-only publisher.
+    the head-only publisher unless ``require_strict`` is True.
     """
     repo = _repo_slug(repo)
     if (not repo or not re.fullmatch(r"[0-9a-fA-F]{40}", sha or "") or
             not review_task_id or not reviewer_agent or not check_gh_installed()):
         return False
-    boundary = _receipt_path_refusal(repo, pr_number, expected)
+    boundary = _receipt_path_refusal(repo, pr_number, expected,
+                                     require_strict=require_strict)
     if boundary is not None:
         if expected and expected.get("head_sha") != sha:
             boundary["reason"] = "head_changed"
@@ -1194,7 +1302,9 @@ def publish_independent_review_status(repo: str, sha: str, review_task_id: str,
                 refusal.update(boundary)
             defer_receipt_publication(repo, pr_number, expected or {"head_sha": sha})
             return False
-    description = f"{reviewer_agent} approved ({review_task_id})"[:140]
+    description = independent_review_status_description(
+        reviewer_agent, review_task_id, expected=expected,
+        receipt_digest=receipt_digest)
     try:
         result = subprocess.run(
             ["gh", "api", "-X", "POST", f"repos/{repo}/statuses/{sha}",
