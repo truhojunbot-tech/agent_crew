@@ -260,8 +260,10 @@ def _status_writes(conn: sqlite3.Connection, stmt: str) -> tuple:
             continue
         finally:
             conn.set_authorizer(_allow_all)  # 3.10 cannot clear an authorizer
-        # INSERT creates a row; REPLACE (a Delete in the program) overwrites one.
-        replaces = bool(inserts) and any(op[1] == "Delete" for op in program)
+        # SQLite also emits Delete for UPDATE in an INSERT trigger (#1404).
+        # P4 names the affected table. Count unlabelled deletes conservatively.
+        replaces = bool(inserts) and any(
+            op[1] == "Delete" and (not op[5] or op[5].lower() == "tasks") for op in program)
         return (None in writes or replaces), {t for t in writes if t is not None}
     raise Unpreparable(str(error))
 

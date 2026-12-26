@@ -25,6 +25,7 @@ CAP_NOTICE = "successor_refused:conflict_rebase:fix_budget_exhausted"
 
 @pytest.fixture
 def harness(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENT_CREW_AUTO_REBASE_ON_CONFLICT", "1")
     monkeypatch.setenv("AGENT_CREW_DISPATCHER", "0")
     monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
     import agent_crew.github as github
@@ -400,7 +401,8 @@ def test_unreleased_lease_rechecks_stop_and_head_before_retry(harness, monkeypat
     assert notices == []
     head["sha"] = HEAD_2
     client.post("/admin/replay-suppressed")
-    assert _refusals(queue) == [] and _rebase_rounds(queue) == []
+    assert _refusals(queue) == ["successor_refused: test_not_run:head_moved"]
+    assert _rebase_rounds(queue) == []
     assert len(notices) == 1 and "lineage_end" in notices[0]
 
 

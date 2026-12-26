@@ -113,16 +113,16 @@ def test_zero_turn_error_uses_structured_status_not_error_message():
 def test_specific_provider_limit_survives_generic_terminal_event(tmp_path):
     path = tmp_path / "dispatch.log"
     path.write_text(
-        json.dumps({"status": "ERROR", "reason": "QUOTA_EXHAUSTED"}) + "\n"
-        + json.dumps({"status": "ERROR", "error": "no machine code"}) + "\n")
+        json.dumps({"event": "result", "result": {"status": "ERROR", "reason": "QUOTA_EXHAUSTED"}}) + "\n"
+        + json.dumps({"event": "result", "result": {"status": "ERROR", "error": "no machine code"}}) + "\n")
     assert provider_failure_from_log(str(path), agent="gemini")["kind"] == "provider_limit"
 
 
 def test_structured_transient_survives_zero_turn_generic_terminal_event(tmp_path):
     path = tmp_path / "dispatch.log"
     path.write_text(
-        json.dumps({"status": "ERROR", "reason": "UNAVAILABLE"}) + "\n"
-        + json.dumps({"status": "ERROR", "num_turns": 0}) + "\n")
+        json.dumps({"event": "result", "result": {"status": "ERROR", "reason": "UNAVAILABLE"}}) + "\n"
+        + json.dumps({"event": "result", "result": {"status": "ERROR", "num_turns": 0}}) + "\n")
     assert provider_failure_from_log(str(path), agent="gemini")["kind"] == "transient"
 
 

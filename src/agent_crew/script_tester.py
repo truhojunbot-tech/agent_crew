@@ -783,6 +783,7 @@ def _full_suite_slot(load_gate: Optional[HostLoadGate], record: Optional[dict]):
                                            "will_resume": not resumed and not attempt})
                 if attempt or resumed:
                     raise
+                ticket["resume"] = exc.resume
                 if record is not None:
                     record["host_suite_resume_count"] = 1
         if record is not None:
@@ -916,6 +917,12 @@ def run_recording_nodes(runner: Callable, command: str, cwd: str, timeout_s: flo
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _cacheable_base(run: RunOutcome) -> bool:
+    """Only pytest exits 0 and 1 give a verdict. Other exits can leave partial reports."""
+    return (not run.timed_out and type(run.exit_code) is int and run.exit_code in (0, 1)
+            and bool(run.node_outcomes) and not run.node_outcomes_error)
+
+
 def base_outcome(repo: str, base_sha: str, command: str, timeout_s: float,
                  cache_dir: str, state: Optional[Mapping],
                  runner: Callable = run_command, *,
@@ -924,6 +931,8 @@ def base_outcome(repo: str, base_sha: str, command: str, timeout_s: float,
                  worker_cap: Optional[int] = None) -> tuple[RunOutcome, bool]:
     """The base outcome, cached per base sha, command and test environment.
 
+    Only reuse or store runs with integer exit code 0 or 1, no timeout and
+    validated, nonempty node outcomes. Skip incomplete entries already on disk.
     Under ``worker_cap`` a baseline is keyed by the workers it was observed to
     run with (or ``unknown``), never by the requested cap: a base seen with
     more workers than the cap is not reused under it. A base admitted
@@ -950,7 +959,8 @@ def base_outcome(repo: str, base_sha: str, command: str, timeout_s: float,
             continue  # Never reuse lossy identities or other old-format evidence.
         cached = RunOutcome.from_dict(data)
         _use_report_failures(cached)
-        return cached, True
+        if _cacheable_base(cached):
+            return cached, True
     contended = _admit_full_suite(load_gate, record)
     with Checkout(repo, base_sha) as checkout:
         env, launched = test_environment(checkout, state), command
@@ -963,7 +973,7 @@ def base_outcome(repo: str, base_sha: str, command: str, timeout_s: float,
             outcome.worker_cap = worker_cap_receipt(injection, launched, outcome)
     path = path_for(None if worker_cap is None else
                     outcome.worker_cap["observed_workers"] or "unknown")
-    if (not outcome.timed_out and not contended
+    if (_cacheable_base(outcome) and not contended
             and not slot_receipt["host_suite_contended"]):
         os.makedirs(cache_dir, exist_ok=True)
         tmp = f"{path}.{os.getpid()}.tmp"
@@ -1403,6 +1413,28 @@ def execute_test_task(task, *, repo: str, state: Optional[Mapping], cache_dir: s
         record = {"executor": SCRIPT_TESTER, "provider_calls": 0,
                   "outcome": SETUP_ERROR, "detail": str(exc)}
     return record_to_result(task.task_id, record, pr_number=pr_number)
+
+
+def not_run_trigger(status: str, info: dict | None) -> str | None:
+    """#1358: final not_run outcome, including a deferred base comparison.
+
+    A head run alone cannot identify new failures when the base never ran.
+    Intermediate waits never produce a DEFERRED result.
+    """
+    if not isinstance(info, dict):
+        return None
+    script = info.get("script_test")
+    if not isinstance(script, dict) or script.get("new_failures"):
+        return None
+    if (status == "needs_human" and info.get("kind") == "deferred"
+            and script.get("outcome") == "DEFERRED"
+            and info.get("reason") == script.get("reason") == HostSuiteDeferred.reason):
+        return HostSuiteDeferred.reason
+    if (status == "failed" and info.get("kind") != "test_failure" and script.get("head") is None
+            and info.get("reason") == "script_test_merge_conflict"
+            and script.get("outcome") == FAILED and script.get("reason") == "merge_conflict"):
+        return "script_test_merge_conflict"
+    return None
 
 
 def is_script_test_result(result: TaskResult) -> bool:

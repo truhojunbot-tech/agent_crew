@@ -25,6 +25,9 @@ def _log(tmp_path, *lines):
      "timeout", "timeout"),
 ])
 def test_structured_provider_failure(tmp_path, agent, event, kind, code):
+    if agent == "gemini":
+        # agy runs in stream-json mode; its terminal record is wrapped (#1124, #1378).
+        event = {"event": "result", "result": event}
     failure = provider_failure_from_log(
         _log(tmp_path, json.dumps(event)), agent=agent)
     assert failure["kind"] == kind
