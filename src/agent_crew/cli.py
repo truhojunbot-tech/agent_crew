@@ -2914,6 +2914,8 @@ def _run_loop(task: str, db: str, project: str, allow_cross_project: bool, base:
             click.echo(f"  Conformance gate BLOCK — not merging PR #{pr_number}; "
                        f"task {impl_id} needs_human.")
             return
+        if getattr(queue, "repo_path_resolver", None) is None:
+            queue.repo_path_resolver = os.getcwd
         head, reviewer_agent, approved_review_id, reason = github.independent_review_for_head(
             queue, pr_number, resolved_repo, review_id)
         if not head:

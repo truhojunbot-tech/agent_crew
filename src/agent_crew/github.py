@@ -1072,7 +1072,9 @@ def head_checks_state(repo: str, sha: str) -> tuple[str, str]:
 
 
 def independent_review_for_head(queue, pr_number: int, repo: str,
-                                review_task_id: str = "") -> tuple[str, str, str, str]:
+                                review_task_id: str = "", *,
+                                repo_cwd: str = "",
+                                base_branch: str = "") -> tuple[str, str, str, str]:
     """Return (head SHA, reviewer agent, review task id, reason) for the latest independent approval.
 
     Empty SHA means there is no authority to publish a success status or merge.
@@ -1091,8 +1093,38 @@ def independent_review_for_head(queue, pr_number: int, repo: str,
     reviewed_sha = (latest.context or {}).get("reviewed_sha")
     if not isinstance(reviewed_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", reviewed_sha):
         return "", "", "", f"review {latest.task_id} lacks reviewed_sha"
-    if reviewed_sha.lower() != head:
-        return "", "", "", f"PR head {head[:7]} differs from reviewed SHA {reviewed_sha[:7]}"
+    carried_patch_id = None
+    if reviewed_sha.lower() != head.lower():
+        from agent_crew.patch_id import (
+            compute_patch_id,
+            patch_id_carry_enabled,
+            patch_ids_match,
+            record_patch_id_carried,
+            valid_patch_id,
+        )
+        approved_pid = valid_patch_id((latest.context or {}).get("patch_id"))
+        effective_cwd = repo_cwd
+        if not effective_cwd:
+            resolver = getattr(queue, "repo_path_resolver", None)
+            if callable(resolver):
+                try:
+                    effective_cwd = str(resolver() or "").strip()
+                except Exception:
+                    effective_cwd = ""
+        if patch_id_carry_enabled() and approved_pid and effective_cwd:
+            effective_base = (
+                base_branch
+                or str((latest.context or {}).get("base_branch") or "main").strip()
+                or "main"
+            )
+            current_pid = compute_patch_id(
+                effective_cwd, head, base_ref=effective_base,
+                pr_number=pr_number, allow_fetch=True,
+            )
+            if patch_ids_match(approved_pid, current_pid):
+                carried_patch_id = approved_pid
+        if not carried_patch_id:
+            return "", "", "", f"PR head {head[:7]} differs from reviewed SHA {reviewed_sha[:7]}"
     reviewer = queue.get_attribution(latest.task_id) or {}
     author = {}
     current = latest
@@ -1117,6 +1149,15 @@ def independent_review_for_head(queue, pr_number: int, repo: str,
         return "", "", "", "author or reviewer attribution unavailable"
     if provider_family(reviewer_agent) == provider_family(author_agent):
         return "", "", "", f"reviewer agent equals implementer agent ({reviewer_agent})"
+    if carried_patch_id:
+        from agent_crew.patch_id import record_patch_id_carried
+        record_patch_id_carried(
+            queue, latest.task_id,
+            old_head=reviewed_sha.lower(), new_head=head.lower(),
+            patch_id=carried_patch_id, pr_number=pr_number,
+            site="independent_review_for_head",
+        )
+        return head, reviewer_agent, latest.task_id, "independent approval (patch_id carried)"
     return head, reviewer_agent, latest.task_id, "independent approval"
 
 

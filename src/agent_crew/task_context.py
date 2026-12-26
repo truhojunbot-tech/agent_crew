@@ -171,6 +171,7 @@ TASK_CONTEXT_KEYS = frozenset({
     'original_task_id',
     'owner_conflict',
     'parent_receipt_id',
+    'patch_id',
     'paths',
     'perspective',
     'portable_core',

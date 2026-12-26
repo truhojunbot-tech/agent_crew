@@ -1112,6 +1112,9 @@ class ReviewPublication:
     requeue_head: str = ""
     #: The verified PR head for a current, pinned review.
     reviewed_head_sha: str = ""
+    #: #1439: original reviewed SHA and matching patch_id when carried across a clean rebase.
+    carried_from_sha: str = ""
+    patch_id: str = ""
 
 
 def review_publication_decision(
@@ -1121,6 +1124,7 @@ def review_publication_decision(
     head_sha_fn=None,
     repo: str = "",
     repo_cwd: str = "",
+    verdict: str = "",
 ) -> ReviewPublication:
     """May this verdict be posted to the PR, and against what (#304)?
 
@@ -1146,6 +1150,34 @@ def review_publication_decision(
         return ReviewPublication(publish=True, status=status, reason=why,
                                  reviewed_head_sha=head if status == "current" else "")
     if status == "stale":
+        if verdict == "approve" and head and repo_cwd:
+            from agent_crew.patch_id import (
+                compute_patch_id,
+                patch_id_carry_enabled,
+                patch_ids_match,
+                valid_patch_id,
+            )
+            ctx = review_ctx if isinstance(review_ctx, dict) else {}
+            reviewed = str(ctx.get("reviewed_sha") or "").strip().lower()
+            approved_pid = valid_patch_id(ctx.get("patch_id"))
+            if patch_id_carry_enabled() and approved_pid and reviewed:
+                base_branch = str(ctx.get("base_branch") or "main").strip() or "main"
+                current_pid = compute_patch_id(
+                    repo_cwd, head, base_ref=base_branch,
+                    pr_number=int(pr_number) if pr_number else None,
+                    allow_fetch=True,
+                )
+                if patch_ids_match(approved_pid, current_pid):
+                    return ReviewPublication(
+                        publish=True,
+                        status="carried",
+                        reason=(f"reviewed {reviewed[:9]} carried to {head[:9]} "
+                                f"via patch_id {approved_pid[:12]}"),
+                        requeue_head="",
+                        reviewed_head_sha=head,
+                        carried_from_sha=reviewed,
+                        patch_id=approved_pid,
+                    )
         return ReviewPublication(publish=False, status=status, reason=why,
                                  requeue_head=head)
     return ReviewPublication(publish=False, status=status, reason=why)
@@ -3241,6 +3273,15 @@ def auto_enqueue_review(
         #   a junk pin there would read as "the head moved" forever.
         if _pushed_commit:
             review_context["reviewed_sha"] = _pushed_commit
+            if repo_cwd:
+                from agent_crew.patch_id import compute_patch_id
+                _base_branch = str(impl_ctx.get("base_branch") or "main").strip() or "main"
+                _pid = compute_patch_id(
+                    repo_cwd, _pushed_commit, base_ref=_base_branch,
+                    pr_number=pr_number, allow_fetch=False,
+                )
+                if _pid:
+                    review_context["patch_id"] = _pid
 
         if impl_ctx.get("auto_rebase_of"):
             review_context["instructions"] += (
@@ -3302,6 +3343,17 @@ def auto_enqueue_review(
             # 이미 생성됨(replay 재실행/중복 cascade) → 멱등 no-op.
             logger.info(f"auto_enqueue_review: {review_id} 이미 존재 — 멱등 skip")
         except DuplicateReviewError as exc:
+            if exc.carried and not impl_ctx.get("no_tester"):
+                # #1439: approval carried across a clean rebase/update-branch;
+                # run at most one test on the new head, never a new review.
+                auto_enqueue_test(
+                    queue, exc.existing_task_id,
+                    pane_map=pane_map, server_project=server_project,
+                    pr_state_fn=pr_state_fn, repo=_impl_repo, repo_cwd=repo_cwd,
+                    coordinator_notify_fn=coordinator_notify_fn,
+                    carried_head_sha=exc.carried.get("new_head", ""),
+                    carried_patch_id=exc.carried.get("patch_id", ""),
+                )
             return exc.existing_task_id
         return review_id
     except PausedError:
@@ -3345,6 +3397,8 @@ def auto_enqueue_test(
     repo_cwd: str = "",
     tester_agent: Optional[str] = None,
     coordinator_notify_fn=None,
+    carried_head_sha: str = "",
+    carried_patch_id: str = "",
 ) -> Optional[str]:
     """Create the test task that follows an approved review.
 
@@ -3447,7 +3501,16 @@ def auto_enqueue_test(
             _record_successor_refused(queue, review_task_id, f"pr_{pr_stop}",
                                       "test successor stopped", coordinator_notify_fn)
             return None
-        test_id = f"test-{review_task_id}"
+        carried_head = (carried_head_sha or "").strip().lower()
+        review_head = str(
+            review_ctx.get("reviewed_sha") or review_ctx.get("expected_head_sha") or ""
+        ).strip().lower()
+        is_carried_test = bool(
+            carried_head and re.fullmatch(r"[0-9a-f]{40}", carried_head)
+            and carried_head != review_head
+        )
+        test_id = (f"test-{review_task_id}-{carried_head[:12]}"
+                   if is_carried_test else f"test-{review_task_id}")
         existing_test = queue.get_task(test_id)
         if existing_test:
             return test_id
@@ -3456,12 +3519,18 @@ def auto_enqueue_test(
         inherited_tier = review_ctx.get("risk_tier")
         if type(inherited_tier) is int and 0 <= inherited_tier <= 3:
             test_context["risk_tier"] = inherited_tier
-        # Test the exact revision approved by the reviewer. This is also the
-        # artifact component of the test's CEA intent identity.
-        if review_ctx.get("reviewed_sha"):
+        # Test the exact revision approved by the reviewer (or its clean-rebase
+        # carried head under #1439). This is also the artifact component of the
+        # test's CEA intent identity.
+        if is_carried_test:
+            test_context["reviewed_sha"] = carried_head
+        elif review_ctx.get("reviewed_sha"):
             test_context["reviewed_sha"] = review_ctx["reviewed_sha"]
         elif review_ctx.get("expected_head_sha"):
             test_context["expected_head_sha"] = review_ctx["expected_head_sha"]
+        effective_patch_id = carried_patch_id or review_ctx.get("patch_id")
+        if effective_patch_id:
+            test_context["patch_id"] = effective_patch_id
         if review_ctx.get("fix_round") is not None:
             test_context["fix_round"] = review_ctx["fix_round"]
         if enforce_risk_tier:

@@ -96,13 +96,22 @@ def _registry_capability_for_paths(project: str, paths: set[str], registry_path:
 
 def test_pass_for_head(queue, review_task_id: str, pr_number: int,
                        head_sha: str, *, expected=None, refusal=None,
-                       head_only: bool = False) -> bool:
+                       head_only: bool = False, repo_cwd: str = "",
+                       current_patch_id: str = "") -> bool:
     """Require a persisted, structured test PASS for the approved PR revision.
 
     ``head_only`` is the pre-receipt rule for destinations outside the receipt
     path (proven non-strict, unprotected, or review check not required; #1116).
     Unknown protection must be refused by the caller, never passed as head_only.
     """
+    from collections.abc import Mapping
+    from agent_crew.patch_id import (
+        compute_patch_id,
+        patch_id_carry_enabled,
+        patch_ids_match,
+        record_patch_id_carried,
+        valid_patch_id,
+    )
     from agent_crew.script_tester import validate_receipt, RECEIPT_ROLLBACK_ENV
     rollback = head_only or os.getenv(RECEIPT_ROLLBACK_ENV) == "1"
     if refusal is not None:
@@ -117,27 +126,90 @@ def test_pass_for_head(queue, review_task_id: str, pr_number: int,
     if review is None or review.task_type != "review":
         return False
     review_ctx = review.context if isinstance(review.context, dict) else {}
-    if (review_ctx.get("pr_number") != pr_number
-            or (review_ctx.get("reviewed_sha") or review_ctx.get("expected_head_sha")) != head_sha):
+    if review_ctx.get("pr_number") != pr_number:
         return False
-    for task in queue.list_test_tasks_for_pr(pr_number, review_task_id, head_sha):
+    review_sha = review_ctx.get("reviewed_sha") or review_ctx.get("expected_head_sha")
+    review_carried = False
+    carried_patch_id = None
+    if review_sha != head_sha:
+        if (not patch_id_carry_enabled()
+                or getattr(review, "status", None) != "completed"
+                or getattr(review, "verdict", None) != "approve"):
+            return False
+        review_pid = valid_patch_id(review_ctx.get("patch_id"))
+        if not review_pid:
+            return False
+        target_pid = valid_patch_id(current_patch_id)
+        if not target_pid and isinstance(expected, Mapping):
+            target_pid = valid_patch_id(expected.get("patch_id"))
+        if not target_pid:
+            effective_cwd = repo_cwd
+            if not effective_cwd:
+                resolver = getattr(queue, "repo_path_resolver", None)
+                if callable(resolver):
+                    try:
+                        effective_cwd = str(resolver() or "").strip()
+                    except Exception:
+                        effective_cwd = ""
+            if effective_cwd:
+                base_ref = (
+                    (expected.get("base_sha") if isinstance(expected, Mapping) else "")
+                    or str(review_ctx.get("base_branch") or "main").strip()
+                    or "main"
+                )
+                target_pid = compute_patch_id(
+                    effective_cwd, head_sha, base_ref=base_ref,
+                    pr_number=pr_number, allow_fetch=True,
+                )
+        if not patch_ids_match(review_pid, target_pid):
+            return False
+        review_carried = True
+        carried_patch_id = review_pid
+    candidates = queue.list_test_tasks_for_pr(
+        pr_number, review_task_id, None if review_carried else head_sha
+    )
+    for task in candidates:
         if task.task_type != "test":
             continue
         ctx = task.context if isinstance(task.context, dict) else {}
-        if (ctx.get("prev_task_id") != review_task_id
-                or ctx.get("pr_number") != pr_number
-                or (ctx.get("reviewed_sha") or ctx.get("expected_head_sha")) != head_sha):
+        if ctx.get("prev_task_id") != review_task_id or ctx.get("pr_number") != pr_number:
             continue
+        task_sha = ctx.get("reviewed_sha") or ctx.get("expected_head_sha")
         info = task.error_info if isinstance(task.error_info, dict) else {}
         record = info.get("script_test")
-        if (task.status == "completed" and task.pr_number == pr_number
+        if not (task.status == "completed" and task.pr_number == pr_number
                 and isinstance(record, dict)
-                and record.get("outcome") == "PASSED"
-                and record.get("head_sha") == head_sha):
+                and record.get("outcome") == "PASSED"):
+            continue
+        if task_sha == head_sha and record.get("head_sha") == head_sha:
             reason = "" if rollback else validate_receipt(record, expected)
             if refusal is not None:
                 refusal["reason"] = reason
             if not reason:
+                if review_carried and carried_patch_id:
+                    record_patch_id_carried(
+                        queue, review_task_id,
+                        old_head=str(review_sha or ""), new_head=head_sha,
+                        patch_id=carried_patch_id, pr_number=pr_number,
+                        test_task_id=task.task_id, site="test_pass_for_head",
+                    )
+                return True
+        elif (review_carried and not rollback and expected is not None
+              and task_sha and task_sha == record.get("head_sha")):
+            # #1439: a PASS on an earlier head counts iff its tested tree is
+            # the current merge of the carried head.
+            reason = validate_receipt(record, expected)
+            if refusal is not None:
+                refusal["reason"] = reason
+            if not reason and carried_patch_id:
+                record_patch_id_carried(
+                    queue, review_task_id,
+                    old_head=str(review_sha or ""), new_head=head_sha,
+                    patch_id=carried_patch_id, pr_number=pr_number,
+                    test_task_id=task.task_id,
+                    tested_head=str(record.get("head_sha") or ""),
+                    site="test_pass_for_head",
+                )
                 return True
     return False
 

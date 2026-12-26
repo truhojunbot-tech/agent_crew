@@ -1547,8 +1547,9 @@ class DuplicateReviewError(Exception):
 
     code = "DUPLICATE_REVIEW"
 
-    def __init__(self, existing_task_id: str):
+    def __init__(self, existing_task_id: str, *, carried: Optional[dict] = None):
         self.existing_task_id = existing_task_id
+        self.carried = dict(carried) if carried else None
         super().__init__(f"DUPLICATE_REVIEW: existing task {existing_task_id}")
 
 
@@ -1729,6 +1730,7 @@ class TaskQueue:
         # Only the serving dispatcher knows the live provider checkouts.
         self.pool_route: Optional[Callable[[TaskRequest, str], Optional[PoolRoute]]] = None
         self.review_providers: Optional[Callable[[], Sequence[str]]] = None
+        self.repo_path_resolver: Optional[Callable[[], str]] = None
         self._telemetry_adapter = telemetry_adapter or default_telemetry_adapter()
         # ADR P1/P7: the T1 engine and its input providers. ``None`` means "read
         # the environment" and "no providers wired", and no-providers is not a
@@ -3636,6 +3638,7 @@ class TaskQueue:
     def _read_admission_snapshot(
             self, conn, task: TaskRequest, context: dict, *, scope: str,
             verified_owner: bool, resolved_review_sha: str, capacity_predecessor: str,
+            resolved_patch_id: str = "",
             work_intent=None, admitted_receipt=None, comment_records=None,
             pr_states=None, current_pr_head: str = "", allow_pr_state_lookup: bool = False,
             previous: Optional["_AdmissionSnapshot"] = None) -> Optional["_AdmissionSnapshot"]:
@@ -3695,6 +3698,7 @@ class TaskQueue:
                     conn, task, context, now=time.time(),
                     ttl=self.review_reservation_ttl(), expired=[],
                     resolved_sha=resolved_review_sha,
+                    resolved_patch_id=resolved_patch_id,
                     ignore_active_task_id=capacity_predecessor,
                     rows=snapshot.review_rows, contexts=snapshot.review_contexts)
                 if duplicate_id and context.get("allow_duplicate_review") is not True:
@@ -3866,6 +3870,19 @@ class TaskQueue:
         ):
             resolved_review_sha = self._resolve_review_head(task, context)
             unknown_review_head = not resolved_review_sha
+        resolved_patch_id = ""
+        if task.task_type == "review":
+            from agent_crew.patch_id import valid_patch_id
+            pinned_review_sha = next(
+                (context[key].strip().lower() for key in ("reviewed_sha", "expected_head_sha", "head_sha")
+                 if isinstance(context.get(key), str) and _CEA_COMMIT_RE.fullmatch(context[key].strip())),
+                "",
+            )
+            effective_review_sha = resolved_review_sha or pinned_review_sha
+            if effective_review_sha and not valid_patch_id(context.get("patch_id")):
+                resolved_patch_id = self._resolve_review_patch_id(task, context, effective_review_sha)
+                if resolved_patch_id and pinned_review_sha:
+                    context["patch_id"] = resolved_patch_id
         resolved_implement_head = ""
         if task.task_type == "implement" and any(
             k in context for k in ("prev_task_id", "technical_extra_round", "replaces_task_id")
@@ -3881,6 +3898,7 @@ class TaskQueue:
             # as the former locked fallback, with the same data_version fence.
             reads = dict(scope=scope or "", verified_owner=verified_owner,
                          resolved_review_sha=resolved_review_sha,
+                         resolved_patch_id=resolved_patch_id,
                          capacity_predecessor=_capacity_predecessor,
                          work_intent=_work_intent, admitted_receipt=receipt,
                          comment_records=comment_records, pr_states=pr_states,
@@ -3966,9 +3984,12 @@ class TaskQueue:
             admit_at = time.time()
             reservation_ttl = self.review_reservation_ttl()
             expired_reservations: list = []
+            carried_review: dict = {}
             duplicate_id = self._duplicate_review_in_txn(
                 conn, task, context, now=admit_at, ttl=reservation_ttl,
                 expired=expired_reservations, resolved_sha=resolved_review_sha,
+                resolved_patch_id=resolved_patch_id,
+                carried=carried_review,
                 ignore_active_task_id=_capacity_predecessor,
                 rows=snapshot.review_rows,
                 contexts=snapshot.review_contexts)
@@ -3981,7 +4002,17 @@ class TaskQueue:
                     # Discard admission writes without releasing the lock
                     # between validating the survivor and auditing the refusal.
                     conn.execute("ROLLBACK TO review_admission")
-                    if task.task_type == "review":
+                    if carried_review:
+                        from agent_crew.patch_id import PATCH_ID_CARRIED_EVENT
+                        self._append_exec_event_on(
+                            conn, duplicate_id, PATCH_ID_CARRIED_EVENT, admit_at,
+                            old_head=carried_review["old_head"],
+                            new_head=carried_review["new_head"],
+                            patch_id=carried_review["patch_id"],
+                            refused_task_id=task.task_id,
+                            pr_number=carried_review.get("pr_number"),
+                            site="duplicate_review_enqueue")
+                    elif task.task_type == "review":
                         # This review has no row to mark blocked: admission
                         # refused it before the survivor's eventual verdict.
                         # Preserve the same cascade route as a dispatch-time
@@ -3990,9 +4021,10 @@ class TaskQueue:
                             conn, duplicate_id, task, context)
                     self._append_exec_event_on(
                         conn, task.task_id, "duplicate_review_refused", time.time(),
-                        existing_task_id=duplicate_id, code=DuplicateReviewError.code)
+                        existing_task_id=duplicate_id, code=DuplicateReviewError.code,
+                        carried=True if carried_review else None)
                     conn.commit()
-                    raise DuplicateReviewError(duplicate_id)
+                    raise DuplicateReviewError(duplicate_id, carried=carried_review or None)
             if unknown_review_head:
                 self._append_exec_event_on(
                     conn, task.task_id, "duplicate_check_skipped_unknown_head",
@@ -4491,6 +4523,28 @@ class TaskQueue:
         return (sha.strip().lower() if isinstance(sha, str)
                 and _CEA_COMMIT_RE.fullmatch(sha.strip()) else "")
 
+    def _resolve_review_patch_id(self, task: TaskRequest, context: dict, sha: str) -> str:
+        """Compute stable patch-id outside the SQLite write lock (#1439)."""
+        from agent_crew.patch_id import compute_patch_id
+        if not sha or not _CEA_COMMIT_RE.fullmatch(sha):
+            return ""
+        resolver = self.repo_path_resolver
+        if not callable(resolver):
+            return ""
+        try:
+            repo_cwd = str(resolver() or "").strip()
+        except Exception:
+            return ""
+        if not repo_cwd:
+            return ""
+        base_branch = str(context.get("base_branch") or "main").strip() or "main"
+        pr = _normalize_pr_number(context.get("pr_number"))
+        if pr is None:
+            pr = _normalize_pr_number(task.pr_number)
+        return compute_patch_id(
+            repo_cwd, sha, base_ref=base_branch, pr_number=pr, allow_fetch=True,
+        ) or ""
+
     @staticmethod
     def _duplicate_review_in_txn(conn, task: TaskRequest, context: dict, *,
                                  dispatch: bool = False,
@@ -4498,6 +4552,8 @@ class TaskQueue:
                                  ttl: Optional[float] = None,
                                  expired: Optional[list] = None,
                                  resolved_sha: str = "",
+                                 resolved_patch_id: str = "",
+                                 carried: Optional[dict] = None,
                                  ignore_active_task_id: str = "",
                                  rows: Optional[list] = None,
                                  contexts: Optional[dict] = None) -> Optional[str]:
@@ -4576,14 +4632,74 @@ class TaskQueue:
                 return row["task_id"]
             if sha is not None and old_sha == sha:
                 return row["task_id"]
+        # #1439: carry an approved review across a clean rebase/update-branch
+        # when patch_id matches. Only reviews carry; tests still run on the new
+        # merge tree.
+        if task.task_type == "review" and sha is not None:
+            from agent_crew.patch_id import patch_id_carry_enabled, valid_patch_id
+            if patch_id_carry_enabled():
+                new_pid = valid_patch_id(resolved_patch_id or context.get("patch_id"))
+                if new_pid:
+                    latest_row = None
+                    latest_key = None
+                    latest_ctx = None
+                    for row in rows:
+                        if row["status"] != "completed":
+                            continue
+                        old = contexts.get(row["task_id"])
+                        if old is None:
+                            old = contexts[row["task_id"]] = _stored_context(
+                                row["context"], row["task_id"])
+                        old_pr = _normalize_pr_number(old.get("pr_number"))
+                        if old_pr is None:
+                            old_pr = _normalize_pr_number(row["pr_number"])
+                        if pr is not None:
+                            if old_pr != pr:
+                                continue
+                        elif (old_pr is not None or row["branch"] != task.branch
+                              or old.get("prev_task_id") != context.get("prev_task_id")):
+                            continue
+                        row_keys = row.keys() if hasattr(row, "keys") else ()
+                        changed_at = float(
+                            (row["status_changed_at"] if "status_changed_at" in row_keys else 0.0)
+                            or row["last_activity_at"]
+                            or row["created_at"]
+                            or 0.0
+                        )
+                        key = (changed_at, float(row["created_at"] or 0.0), row["task_id"])
+                        if latest_key is None or key > latest_key:
+                            latest_key = key
+                            latest_row = row
+                            latest_ctx = old
+                    if latest_row is not None and latest_ctx is not None:
+                        row_keys = latest_row.keys() if hasattr(latest_row, "keys") else ()
+                        verdict = str((latest_row["verdict"] if "verdict" in row_keys else "")
+                                      or "").strip().lower()
+                        old_sha = (latest_ctx.get("reviewed_sha")
+                                   or latest_ctx.get("expected_head_sha")
+                                   or latest_ctx.get("head_sha"))
+                        old_sha = (old_sha.strip().lower() if isinstance(old_sha, str)
+                                   and _CEA_COMMIT_RE.fullmatch(old_sha.strip()) else None)
+                        old_pid = valid_patch_id(latest_ctx.get("patch_id"))
+                        if (verdict == "approve" and old_sha and old_sha != sha
+                                and old_pid and old_pid == new_pid):
+                            if carried is not None:
+                                carried.update({
+                                    "old_head": old_sha,
+                                    "new_head": sha,
+                                    "patch_id": new_pid,
+                                    "approved_review_id": latest_row["task_id"],
+                                    "pr_number": pr,
+                                })
+                            return latest_row["task_id"]
         return None
 
     @staticmethod
     def _duplicate_review_rows(conn, task: TaskRequest) -> list:
         """The rows :meth:`_duplicate_review_in_txn` matches ``task`` against."""
         return conn.execute(
-            "SELECT task_id, branch, pr_number, context, status, created_at, "
-            "last_activity_at FROM tasks "
+            "SELECT task_id, branch, pr_number, context, status, verdict, created_at, "
+            "last_activity_at, status_changed_at FROM tasks "
             "WHERE project=? AND task_type=? AND task_id<>? "
             "AND quarantine_field='' "
             "AND (status IN ('pending', 'in_progress') "
@@ -4617,12 +4733,30 @@ class TaskQueue:
                 description=row["description"], branch=row["branch"],
                 project=row["project"], context=context, pr_number=row["pr_number"],
             )
-            existing = self._duplicate_review_in_txn(conn, request, context, dispatch=True)
+            carried: dict = {}
+            existing = self._duplicate_review_in_txn(
+                conn, request, context, dispatch=True, carried=carried)
             if existing and context.get("allow_duplicate_review") is not True:
-                if row["task_type"] == "review":
-                    self._adopt_blocked_review_lineage_in_txn(
-                        conn, existing, request, context)
-                summary = f"DUPLICATE_REVIEW: existing task {existing} reviews this head"
+                now = time.time()
+                if carried:
+                    from agent_crew.patch_id import PATCH_ID_CARRIED_EVENT
+                    self._append_exec_event_on(
+                        conn, existing, PATCH_ID_CARRIED_EVENT, now,
+                        old_head=carried["old_head"],
+                        new_head=carried["new_head"],
+                        patch_id=carried["patch_id"],
+                        refused_task_id=task_id,
+                        pr_number=carried.get("pr_number"),
+                        site="duplicate_review_dispatch")
+                    summary = (
+                        f"DUPLICATE_REVIEW: existing task {existing} approved this patch_id "
+                        f"(carried from {carried['old_head'][:9]} to {carried['new_head'][:9]})"
+                    )
+                else:
+                    if row["task_type"] == "review":
+                        self._adopt_blocked_review_lineage_in_txn(
+                            conn, existing, request, context)
+                    summary = f"DUPLICATE_REVIEW: existing task {existing} reviews this head"
                 context["duplicate_review_survivor"] = existing
                 conn.execute(
                     "UPDATE tasks SET status='blocked', summary=?, context=? "
@@ -4630,9 +4764,10 @@ class TaskQueue:
                     (summary, json.dumps(context), task_id),
                 )
                 self._append_exec_event_on(
-                    conn, task_id, "duplicate_review_refused", time.time(),
-                    existing_task_id=existing, code=DuplicateReviewError.code)
-                self._record_end_on(conn, task_id, time.time(), "duplicate_review_refused",
+                    conn, task_id, "duplicate_review_refused", now,
+                    existing_task_id=existing, code=DuplicateReviewError.code,
+                    carried=True if carried else None)
+                self._record_end_on(conn, task_id, now, "duplicate_review_refused",
                                     posted=False, existing_task_id=existing)
                 conn.commit()
                 self.settle_unused_task_receipt(task_id, note=summary)

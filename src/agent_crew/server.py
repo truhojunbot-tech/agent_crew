@@ -3853,6 +3853,7 @@ def create_app(
         state["queue"] = TaskQueue(db_path, cea_providers=_cea_wiring.providers)
         state["queue"].pool_route = _pool_route
         state["queue"].review_providers = _independent_review_providers
+        state["queue"].repo_path_resolver = _any_worktree_path
         if coordinator_notice_sink() == "none":
             logger.error("coordinator notice sink is none; stalled lineages cannot notify a coordinator")
         for task_id, field in state["queue"].quarantined_task_fields():
@@ -4625,6 +4626,18 @@ def create_app(
                         "sync_base_status": record.get("status", "unknown"),
                     })
             if role in ("reviewer", "tester"):
+                from agent_crew.patch_id import compute_patch_id
+                wt = (worktree_path or (worktree_map.get(role) if worktree_map else "")
+                      or _any_worktree_path())
+                base_branch = str((task.context or {}).get("base_branch") or "main").strip() or "main"
+                if prepared_sha and wt:
+                    pid = compute_patch_id(wt, prepared_sha, base_ref=base_branch)
+                    if pid:
+                        base_context["patch_id"] = pid
+                    elif (task.context or {}).get("reviewed_sha") != prepared_sha:
+                        base_context["patch_id"] = None
+                elif not prepared_sha:
+                    base_context["patch_id"] = None
                 if not retry_on_sqlite_lock(q().record_prepared_review_base, task.task_id, base_context):
                     if role == "reviewer":
                         _cascade_completed_duplicate_survivor(task.task_id)
@@ -8222,17 +8235,24 @@ def create_app(
             reviewer_provider=_DISPATCH_ROLE_TO_AGENT.get("reviewer", ""),
         )
         if isinstance(review_id, str) and review_id:
-            try:
-                _apply_review_open_cap()   # #1037: park over the cap before any push
-            except Exception:
-                logger.exception("review open cap check failed after enqueue of %s", review_id)
-            _try_push_next("reviewer")
+            existing_review = q().get_task(review_id, compact=True)
+            if existing_review is not None and existing_review.status == "completed":
+                # #1439: carried approval may have enqueued a test on the new head.
+                _try_push_next("tester")
+            else:
+                try:
+                    _apply_review_open_cap()   # #1037: park over the cap before any push
+                except Exception:
+                    logger.exception("review open cap check failed after enqueue of %s", review_id)
+                _try_push_next("reviewer")
         elif ((parent := q().get_task(impl_task_id)) is not None
               and isinstance(parent.context, dict)
               and parent.context.get("review_retry_task_id")):
             _try_push_next("implementer")
 
-    def _auto_enqueue_test(review_task_id: str, repo: str = "") -> None:
+    def _auto_enqueue_test(review_task_id: str, repo: str = "", *,
+                           carried_head_sha: str = "",
+                           carried_patch_id: str = "") -> None:
         """HTTP-side wrapper: run the transport-agnostic cascade then push.
         See ``_auto_enqueue_review`` for the rationale (#123)."""
         test_id = _pipeline_auto_enqueue_test(
@@ -8244,6 +8264,8 @@ def create_app(
             repo_cwd=_any_worktree_path(),
             tester_agent=_DISPATCH_ROLE_TO_AGENT.get("tester"),
             coordinator_notify_fn=coordinator_notify_fn,
+            carried_head_sha=carried_head_sha,
+            carried_patch_id=carried_patch_id,
         )
         if test_id:
             _try_push_next("tester")
@@ -9082,8 +9104,14 @@ def create_app(
             if not head_sha:
                 raise _MergeBookkeepingError("pr_head_unknown")
             if pinned != head_sha:
-                progress["refusal"] = "head_changed"
-                return
+                from agent_crew.patch_id import compute_patch_id, patch_ids_match
+                _wt = _any_worktree_path()
+                _pinned_pid = compute_patch_id(_wt, pinned, allow_fetch=False) if _wt else None
+                _head_pid = (compute_patch_id(_wt, head_sha, pr_number=int(pr_number), allow_fetch=True)
+                             if _wt and _pinned_pid else None)
+                if not patch_ids_match(_pinned_pid, _head_pid):
+                    progress["refusal"] = "head_changed"
+                    return
 
         def protected(op):
             stop = merge_receipt_stop(op, head_sha, _MAX_MERGE_ATTEMPTS)
@@ -9231,6 +9259,19 @@ def create_app(
                                   head_only=head_only):
             reason = ("structured test PASS for reviewed head missing" if head_only
                       else refusal.get("reason") or "receipt_missing")
+            # #1439: when the approval carried across a clean rebase/update-branch
+            # but no PASS covers the current merge tree yet, run one test on the
+            # new head instead of creating a new review.
+            from agent_crew.patch_id import patch_id_carry_enabled
+            _review_sha = ((review_task.context or {}).get("reviewed_sha")
+                           if review_task and isinstance(review_task.context, dict) else "")
+            if (patch_id_carry_enabled() and _review_sha and _review_sha.lower() != head.lower()
+                    and not mq.list_test_tasks_for_pr(int(pr_number), approved_review_id, head)):
+                _auto_enqueue_test(
+                    approved_review_id, repo=_merge_repo,
+                    carried_head_sha=head,
+                    carried_patch_id=(expected.get("patch_id", "") if isinstance(expected, dict) else ""),
+                )
             if expected is not None:
                 from agent_crew.github import defer_receipt_publication
                 invalidation = defer_receipt_publication(_merge_repo, int(pr_number), expected)
@@ -9250,6 +9291,47 @@ def create_app(
         if expected is not None:
             from agent_crew.github import receipt_boundary
             boundary = receipt_boundary(_merge_repo, int(pr_number), expected)
+            if (boundary["reason"] == "head_changed"
+                    and boundary.get("current_base_sha") == expected.get("base_sha")
+                    and boundary.get("current_head_sha")):
+                from agent_crew.patch_id import (
+                    patch_id_carry_enabled,
+                    patch_ids_match,
+                    record_patch_id_carried,
+                )
+                new_head = str(boundary["current_head_sha"]).strip()
+                if patch_id_carry_enabled() and new_head and new_head != head:
+                    try:
+                        _, fetched_head = _script_tester.resolve_refs(
+                            _any_worktree_path(), base_branch=base_branch,
+                            pr_number=int(pr_number), head_sha=new_head)
+                    except Exception:
+                        fetched_head = new_head
+                    try:
+                        carried_expected = _script_tester.expected_receipt(
+                            _any_worktree_path(), expected["base_sha"],
+                            fetched_head or new_head, receipt_state)
+                    except Exception:
+                        carried_expected = None
+                    if (isinstance(carried_expected, dict)
+                            and patch_ids_match(expected.get("patch_id"),
+                                                carried_expected.get("patch_id"))
+                            and carried_expected.get("tree_hash") == expected.get("tree_hash")
+                            and carried_expected.get("suite_command") == expected.get("suite_command")
+                            and carried_expected.get("env_fingerprint") == expected.get("env_fingerprint")):
+                        rechecked = receipt_boundary(_merge_repo, int(pr_number), carried_expected)
+                        if not rechecked["reason"]:
+                            record_patch_id_carried(
+                                mq, approved_review_id,
+                                old_head=head, new_head=new_head,
+                                patch_id=carried_expected["patch_id"],
+                                pr_number=int(pr_number),
+                                site="same_base_publication_boundary",
+                            )
+                            head = new_head
+                            expected = carried_expected
+                            progress["head_sha"] = head
+                            boundary = rechecked
             if boundary["reason"]:
                 from agent_crew.github import defer_receipt_publication
                 defer_receipt_publication(_merge_repo, int(pr_number), expected)
@@ -9967,9 +10049,12 @@ def create_app(
                 },
             )
         except DuplicateReviewError as e:
+            detail = {"error": e.code, "existing_task_id": e.existing_task_id}
+            if e.carried:
+                detail["patch_id_carried"] = e.carried
             raise HTTPException(
                 status_code=409,
-                detail={"error": e.code, "existing_task_id": e.existing_task_id},
+                detail=detail,
             )
         parked = q().get_task(task_id)
         if parked is not None and parked.status == "needs_human" and (
@@ -10736,6 +10821,27 @@ def create_app(
             if task_type == "review":
                 _review_pr = result.pr_number or (ctx.get("pr_number") if isinstance(ctx, dict) else None)
                 _review_repo, _reviewer_wt = _review_repository(ctx)
+                _review_verdict = _resolve_verdict(result)
+                # #1439: ensure patch_id is stored on every review verdict next to reviewed_sha.
+                if (isinstance(ctx, dict) and result.status == "completed"
+                        and _review_verdict in ("approve", "request_changes")):
+                    from agent_crew.patch_id import compute_patch_id, valid_patch_id
+                    _rev_sha = ctx.get("reviewed_sha")
+                    if _rev_sha and not valid_patch_id(ctx.get("patch_id")):
+                        _wt_for_pid = _reviewer_wt or _any_worktree_path()
+                        if _wt_for_pid:
+                            _base_b = str(ctx.get("base_branch") or "main").strip() or "main"
+                            _pid = compute_patch_id(
+                                _wt_for_pid, _rev_sha, base_ref=_base_b,
+                                pr_number=int(_review_pr) if _review_pr else None,
+                                allow_fetch=False,
+                            )
+                            if _pid:
+                                try:
+                                    retry_on_sqlite_lock(q().patch_context, task_id, {"patch_id": _pid})
+                                    ctx = {**ctx, "patch_id": _pid}
+                                except Exception:
+                                    logger.exception("could not persist patch_id on review %s", task_id)
                 # #304: a verdict describes the commit that was READ. If the PR
                 # head has moved since this review was prepared, posting it
                 # attributes a judgement to code the reviewer never saw — a
@@ -10746,8 +10852,19 @@ def create_app(
                 _pub = review_publication_decision(
                     ctx if isinstance(ctx, dict) else {}, _review_pr,
                     repo=_review_repo,
-                    repo_cwd=_reviewer_wt,
+                    repo_cwd=_reviewer_wt or _any_worktree_path(),
+                    verdict=_review_verdict or "",
                 ) if _review_pr else None
+                if _pub is not None and _pub.status == "carried":
+                    from agent_crew.patch_id import record_patch_id_carried
+                    record_patch_id_carried(
+                        q(), task_id,
+                        old_head=_pub.carried_from_sha,
+                        new_head=_pub.reviewed_head_sha,
+                        patch_id=_pub.patch_id,
+                        pr_number=_review_pr,
+                        site="review_publication",
+                    )
                 if _pub is not None and not _pub.publish:
                     logger.warning(
                         f"POST /tasks/{task_id}/result: NOT publishing this verdict to "
@@ -10797,7 +10914,11 @@ def create_app(
                                    task_id)
                 else:
                     logger.info(f"POST /tasks/{task_id}/result: review task approved, auto-enqueueing test")
-                    _auto_enqueue_test(task_id, repo=_review_repo)
+                    _carried_head = _pub.reviewed_head_sha if (_pub is not None and _pub.status == "carried") else ""
+                    _carried_pid = _pub.patch_id if (_pub is not None and _pub.status == "carried") else ""
+                    _auto_enqueue_test(task_id, repo=_review_repo,
+                                       carried_head_sha=_carried_head,
+                                       carried_patch_id=_carried_pid)
             # #244: review requested changes → auto-enqueue the fix. The
             # rejection path used to just end here, so every extra review round
             # needed an operator to hand-enqueue the fix with the findings

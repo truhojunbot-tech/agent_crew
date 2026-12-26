@@ -37,6 +37,7 @@ from agent_crew.process_cleanup import kill_session
 from agent_crew.protocol import TaskResult
 from agent_crew.auto_batch import BatchHandoff
 from agent_crew.host_suite import HostSuiteAbandoned, HostSuiteDeferred, host_suite_slot
+from agent_crew.patch_id import compute_patch_id, patch_ids_match
 from agent_crew.script_test_selection import selection_plan
 
 logger = logging.getLogger(__name__)
@@ -1047,6 +1048,9 @@ def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional
                     "project": project, "task_id": task_id, "priority": priority,
                     "base_sha": base_sha, "head_sha": head_sha, "rebased": True,
                     "pre_existing": [], "new_failures": [], "flaky": [], "reruns": {}}
+    patch_id = compute_patch_id(repo, head_sha, base_ref=base_sha)
+    if patch_id:
+        record["patch_id"] = patch_id
     try:
         with Checkout(repo, base_sha, head_sha) as checkout:
             config = resolve_test_config(state, checkout)
@@ -1441,6 +1445,8 @@ def run_script_test(*args, **kwargs) -> dict:
     # Seal once after classification, within the existing script_test record.
     receipt = {key: record.get(key) for key in (
         "head_sha", "base_sha", "tree_hash", "suite_command", "env_fingerprint", "outcome")}
+    if record.get("patch_id"):
+        receipt["patch_id"] = record["patch_id"]
     counts = record.get("counts") or {}
     receipt["counts"] = {"passed": counts.get("passed", 0),
                          "failed": counts.get("failed", 0),
@@ -1458,7 +1464,15 @@ def validate_receipt(record, expected: Mapping) -> str:
     payload = {k: v for k, v in receipt.items() if k != "digest"}
     if receipt.get("version") != 1 or receipt.get("digest") != _receipt_digest(payload):
         return "receipt_corrupt"
-    for key, reason in (("head_sha", "head_changed"), ("base_sha", "base_changed"),
+    expected_head = expected.get("head_sha")
+    if not expected_head:
+        return "head_changed"
+    if receipt.get("head_sha") != expected_head:
+        # #1439: a carried receipt counts only when patch_id matches AND the
+        # tested merge tree, base, command, and environment all match below.
+        if not patch_ids_match(receipt.get("patch_id"), expected.get("patch_id")):
+            return "head_changed"
+    for key, reason in (("base_sha", "base_changed"),
                         ("tree_hash", "tree_hash_mismatch"),
                         ("suite_command", "command_mismatch"),
                         ("env_fingerprint", "env_fingerprint_mismatch")):
@@ -1483,6 +1497,10 @@ def expected_receipt(repo: str, base_sha: str, head_sha: str, state: Mapping) ->
             raise ValueError("no test command configured")
         launched, env, _ = cap_xdist_workers(command, test_environment(checkout, state),
                                              max_workers(), cwd=checkout)
-        return {"head_sha": head_sha, "base_sha": base_sha,
-                "tree_hash": _git(checkout, "write-tree").stdout.strip(),
-                "suite_command": launched, "env_fingerprint": environment_fingerprint(env, checkout)}
+        result = {"head_sha": head_sha, "base_sha": base_sha,
+                  "tree_hash": _git(checkout, "write-tree").stdout.strip(),
+                  "suite_command": launched, "env_fingerprint": environment_fingerprint(env, checkout)}
+        patch_id = compute_patch_id(repo, head_sha, base_ref=base_sha)
+        if patch_id:
+            result["patch_id"] = patch_id
+        return result

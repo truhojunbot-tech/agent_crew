@@ -527,7 +527,17 @@ def build_mcp_server(
             _review_pr = result.pr_number or _ctx.get("pr_number")
             _pub = review_publication_decision(
                 _ctx, _review_pr, repo=_ctx.get("repo") or "",
-                repo_cwd=os.getcwd()) if _review_pr else None
+                repo_cwd=os.getcwd(), verdict="approve") if _review_pr else None
+            if _pub is not None and _pub.status == "carried":
+                from agent_crew.patch_id import record_patch_id_carried
+                record_patch_id_carried(
+                    queue, task_id,
+                    old_head=_pub.carried_from_sha,
+                    new_head=_pub.reviewed_head_sha,
+                    patch_id=_pub.patch_id,
+                    pr_number=_review_pr,
+                    site="review_publication",
+                )
             if _pub is not None and not _pub.publish:
                 logger.warning("MCP submit_result: approval NOT acted on for %s — %s (#304)",
                                task_id, _pub.reason)
@@ -546,7 +556,10 @@ def build_mcp_server(
                         queue, task_id, _review_pr, _pub.requeue_head, _ctx,
                         project=_successor_project(queue, queue.get_task(task_id)))
             else:
-                auto_enqueue_test(queue, task_id)
+                _carried_head = _pub.reviewed_head_sha if (_pub is not None and _pub.status == "carried") else ""
+                _carried_pid = _pub.patch_id if (_pub is not None and _pub.status == "carried") else ""
+                auto_enqueue_test(queue, task_id, carried_head_sha=_carried_head,
+                                  carried_patch_id=_carried_pid)
         elif task_type == "review" and _resolve_verdict(result) == "request_changes":
             # #244: the rejection path must cascade on this transport too,
             # otherwise an MCP-only crew stalls on every request_changes.
