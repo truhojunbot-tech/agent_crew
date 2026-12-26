@@ -152,7 +152,7 @@ def test_u776_explicit_model_pin_is_recorded_without_substitution(
 
 
 @pytest.mark.parametrize("output, reason, status", [
-    ('{"status":"ERROR","num_turns":0,"error":"invalid model selection"}\n', "config_error", "needs_human"),
+    ('{"event":"result","result":{"status":"ERROR","num_turns":0,"error":"invalid model selection"}}\n', "config_error", "needs_human"),
     ("provider exited before running tests\n", "provider_test_not_run", "needs_human"),
     ("", "provider_test_not_run", "failed"),
 ])

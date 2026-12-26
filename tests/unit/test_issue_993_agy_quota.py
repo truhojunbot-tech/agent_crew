@@ -62,7 +62,8 @@ def test_log_end_to_end_reads_only_the_terminal_record(tmp_path):
         "error: Individual quota reached. Resets in 1h.",
         'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,'
         '"error":"Individual quota reached. Resets in 1h."}',
-        json.dumps({"status": "ERROR", "error": message, "num_turns": 1}),
+        json.dumps({"event": "result",
+                    "result": {"status": "ERROR", "error": message, "num_turns": 1}}),
     ]) + "\n")
     failure = provider_failure_from_log(str(log), agent="agy")
     assert failure["kind"] == "provider_limit"
