@@ -1,7 +1,7 @@
-"""Named replacement accepts pre-dispatch prep failures and dispatcher_idle_timeout (#1299 part B)."""
+"""Named replacement accepts attempt-bound pre-dispatch prep failures only (#1299 part B)."""
 import asyncio
 import json
-from types import SimpleNamespace
+import time
 
 import pytest
 from fastapi.testclient import TestClient
@@ -60,10 +60,11 @@ def _fail_prep_before_dispatch(
     status: str = "failed",
     dispatcher_failed: bool = True,
     kind: str = "agent_failed",
+    claimed_via: str = "dispatcher",
     extra_error: dict | None = None,
     summary: str | None = None,
 ) -> None:
-    claimed = q.dequeue(agent="codex", role="implementer", claimed_via="dispatcher")
+    claimed = q.dequeue(agent="codex", role="implementer", claimed_via=claimed_via)
     assert claimed is not None and claimed.task_id == "xr1"
     error = {"reason": reason, "kind": kind, "final": status == "failed", **(extra_error or {})}
     q.submit_result(
@@ -115,13 +116,24 @@ def _fail_idle_timeout(
         assert q.claim_coordinator_notice("xr1", reason, detail=f"{reason} (last output 600.2s ago)")
 
 
-def test_wip_restore_conflict_before_dispatch_admits_named_replacement(q, tmp_path):
-    """athena363-design-v19-cx shape: wip_restore_conflict before dispatch, no commit."""
+@pytest.mark.parametrize("pre_pr_event_shape", [False, True])
+def test_wip_restore_conflict_before_dispatch_admits_named_replacement(
+        q, tmp_path, pre_pr_event_shape):
+    """athena363-design-v19-cx shape: wip_restore_conflict at prep, same attempt, no dispatch/commit."""
     _fail_prep_before_dispatch(
         q,
         "wip_restore_conflict",
         extra_error={"wip_stash": "47bfa6a9" + "0" * 32, "wip_restore_error": "Index was not unstashed."},
     )
+    if pre_pr_event_shape:
+        # Existing live rows (like athena363-design-v19-cx) wrote outcome='failed:wip_restore_conflict'
+        # without a separate 'reason' key in dispatcher_failed fields.
+        with q._connect() as conn:
+            conn.execute(
+                "UPDATE task_exec_events SET fields=json_remove(fields, '$.reason') "
+                "WHERE task_id='xr1' AND event='dispatcher_failed'"
+            )
+    assert q.claim_coordinator_notice("xr1", "lineage_end", detail="reason_code=wip_restore_conflict")
     queue = _signed(q, tmp_path)
     assert queue.enqueue(_named_with_evidence(evidence_ref="xr1")) == "rep"
     admissions = [e for e in q.get_exec_state("root")["events"]
@@ -130,28 +142,254 @@ def test_wip_restore_conflict_before_dispatch_admits_named_replacement(q, tmp_pa
     assert admissions[-1]["replaces_task_id"] == "xr1"
 
 
-@pytest.mark.parametrize("reason,status,legacy_needs_human", [
-    ("wip_restore_conflict", "failed", False),
-    ("worktree_prep_refused", "failed", False),
-    ("worktree_prep_refused", "needs_human", False),
-    ("worktree_prep_refused", "needs_human", True),
-    ("worktree_unhealthy", "failed", False),
-    ("worktree_unhealthy", "needs_human", False),
-    ("worktree_unhealthy", "needs_human", True),
-    ("prep_fetch_failed", "failed", False),
-    ("prep_fetch_failed", "needs_human", False),
-    ("prep_fetch_failed", "needs_human", True),
-    ("no_worktree", "failed", False),
+@pytest.mark.parametrize("reason,status", [
+    ("wip_restore_conflict", "failed"),
+    ("no_worktree", "failed"),
+    ("worktree_prep_refused", "needs_human"),
+    ("worktree_unhealthy", "needs_human"),
+    ("prep_fetch_failed", "needs_human"),
 ])
-def test_all_predispatch_prep_reasons_admit_named_replacement(
-        q, tmp_path, reason, status, legacy_needs_human):
-    _fail_prep_before_dispatch(
-        q, reason, status=status, dispatcher_failed=not legacy_needs_human,
-    )
-    if legacy_needs_human:
-        assert q.claim_coordinator_notice("xr1", "lineage_end", detail=f"reason_code={reason}")
+def test_all_predispatch_prep_reasons_admit_named_replacement(q, tmp_path, reason, status):
+    _fail_prep_before_dispatch(q, reason, status=status, dispatcher_failed=True)
     queue = _signed(q, tmp_path)
     assert queue.enqueue(_named_with_evidence(evidence_ref="xr1")) == "rep"
+
+
+def test_predispatch_prep_failure_after_prior_prep_requeue_admits_named_replacement(q, tmp_path):
+    """A pre-dispatch transient prep retry followed by a same-attempt prep failure stays eligible."""
+    claimed = q.dequeue(agent="codex", role="implementer", claimed_via="dispatcher")
+    assert claimed is not None and claimed.task_id == "xr1"
+    assert q.defer_prep_retry("xr1", delay_s=0.0, prep_error="git fetch timed out")
+    _fail_prep_before_dispatch(q, "wip_restore_conflict", status="failed")
+    queue = _signed(q, tmp_path)
+    assert queue.enqueue(_named_with_evidence(evidence_ref="xr1")) == "rep"
+
+
+@pytest.mark.parametrize("reason,bad_status", [
+    ("wip_restore_conflict", "needs_human"),
+    ("no_worktree", "needs_human"),
+    ("worktree_prep_refused", "failed"),
+    ("worktree_unhealthy", "failed"),
+    ("prep_fetch_failed", "failed"),
+])
+def test_prep_failure_wrong_status_for_phase_is_refused(q, tmp_path, reason, bad_status):
+    _fail_prep_before_dispatch(q, reason, status=bad_status, dispatcher_failed=True)
+    queue = _signed(q, tmp_path)
+    denied(queue, named(), "invalid_replacement_target:non_replaceable_failure_kind")
+
+
+@pytest.mark.parametrize("reason", [
+    "worktree_prep_refused",
+    "worktree_unhealthy",
+    "prep_fetch_failed",
+])
+def test_legacy_prep_needs_human_with_result_and_lineage_end_notice_is_refused(q, tmp_path, reason):
+    """Unclear legacy rows with a generic 'result' event + lineage_end notice stay fail-closed."""
+    _fail_prep_before_dispatch(q, reason, status="needs_human", dispatcher_failed=False)
+    assert q.claim_coordinator_notice("xr1", "lineage_end", detail=f"reason_code={reason}")
+    queue = _signed(q, tmp_path)
+    denied(queue, named(), "invalid_replacement_target:worker_result_or_commit")
+
+
+def test_pending_force_failed_with_prep_reason_is_refused(q, tmp_path):
+    """force_fail_pending (no dispatcher claim or prep event) must be refused."""
+    assert q.force_fail_pending(
+        "xr1",
+        "wip_restore_conflict",
+        {"reason": "wip_restore_conflict", "kind": "agent_failed", "final": True},
+    ) == "implement"
+    queue = _signed(q, tmp_path)
+    denied(queue, named(), "invalid_replacement_target:non_replaceable_failure_kind")
+
+
+def test_in_progress_force_failed_without_dispatcher_prep_event_is_refused(q, tmp_path):
+    """Watchdog force_fail on a claimed row without dispatcher_failed must be refused."""
+    claimed = q.dequeue(agent="codex", role="implementer", claimed_via="dispatcher")
+    assert claimed is not None and claimed.task_id == "xr1"
+    assert q.force_fail(
+        "xr1",
+        "wip_restore_conflict",
+        {"reason": "wip_restore_conflict", "kind": "agent_failed", "final": True},
+    ) == "implement"
+    queue = _signed(q, tmp_path)
+    denied(queue, named(), "invalid_replacement_target:non_replaceable_failure_kind")
+
+
+def test_force_failed_coexisting_with_dispatcher_failed_is_refused(q, tmp_path):
+    _fail_prep_before_dispatch(q, "wip_restore_conflict")
+    q.record_exec_event("xr1", "force_failed", from_status="in_progress", reason="wip_restore_conflict")
+    queue = _signed(q, tmp_path)
+    denied(queue, named(), "invalid_replacement_target:non_replaceable_failure_kind")
+
+
+@pytest.mark.parametrize("case,expected", [
+    ("notice_before_dispatch_on_legacy_result", "invalid_replacement_target:worker_result_or_commit"),
+    ("future_notice_on_legacy_result", "invalid_replacement_target:worker_result_or_commit"),
+    ("notice_before_dispatch_prior_attempt", "invalid_replacement_target:non_replaceable_failure_kind"),
+    ("future_notice_on_prep_failure", "invalid_replacement_target:non_replaceable_failure_kind"),
+    ("pre_terminal_lineage_end_notice", "invalid_replacement_target:non_replaceable_failure_kind"),
+])
+def test_stale_or_future_notices_are_refused(q, tmp_path, case, expected):
+    now = time.time()
+    if case == "notice_before_dispatch_on_legacy_result":
+        q.record_exec_event("xr1", "coordinator_notice", at=now - 60, kind="lineage_end")
+        _fail_prep_before_dispatch(q, "prep_fetch_failed", status="needs_human", dispatcher_failed=False)
+    elif case == "future_notice_on_legacy_result":
+        _fail_prep_before_dispatch(q, "prep_fetch_failed", status="needs_human", dispatcher_failed=False)
+        q.record_exec_event("xr1", "coordinator_notice", at=now + 3600, kind="lineage_end")
+    elif case == "notice_before_dispatch_prior_attempt":
+        q.record_exec_event("xr1", "coordinator_notice", at=now - 60, kind="lineage_end")
+        claimed = q.dequeue(agent="codex", role="implementer", claimed_via="dispatcher")
+        assert claimed is not None and claimed.task_id == "xr1"
+        q.record_dispatch(
+            "xr1", channel="subprocess", agent="codex", target="pid:12345",
+            context_patch={"worktree_base_sha": HEAD_A},
+        )
+        q.requeue("xr1")
+        _fail_prep_before_dispatch(q, "wip_restore_conflict")
+    elif case == "future_notice_on_prep_failure":
+        _fail_prep_before_dispatch(q, "wip_restore_conflict")
+        q.record_exec_event("xr1", "coordinator_notice", at=now + 3600, kind="lineage_end")
+    elif case == "pre_terminal_lineage_end_notice":
+        _fail_prep_before_dispatch(q, "wip_restore_conflict")
+        q.record_exec_event("xr1", "coordinator_notice", at=now - 60, kind="lineage_end")
+    queue = _signed(q, tmp_path)
+    denied(queue, named(), expected)
+
+
+@pytest.mark.parametrize("tamper", [
+    "missing_claimed_event",
+    "non_dispatcher_claim_mcp",
+    "non_dispatcher_claim_http_poll",
+    "reversed_timestamps",
+    "reversed_event_order",
+    "future_dispatcher_failed",
+    "claimed_before_created",
+    "requeued_before_dispatcher_failed",
+    "requeued_after_dispatcher_failed",
+    "duplicate_dispatcher_failed",
+    "claimed_at_mismatch",
+    "outcome_reason_mismatch_failed",
+    "missing_reason_on_needs_human",
+    "wrong_reason_on_needs_human",
+    "wrong_kind",
+    "wrong_final_flag",
+    "worker_orphaned_present",
+])
+def test_attempt_binding_and_event_provenance_tampering_refused(q, tmp_path, tamper):
+    if tamper == "non_dispatcher_claim_mcp":
+        _fail_prep_before_dispatch(q, "wip_restore_conflict", claimed_via="mcp")
+    elif tamper == "non_dispatcher_claim_http_poll":
+        _fail_prep_before_dispatch(q, "wip_restore_conflict", claimed_via="http_poll")
+    elif tamper in ("missing_reason_on_needs_human", "wrong_reason_on_needs_human"):
+        _fail_prep_before_dispatch(q, "prep_fetch_failed", status="needs_human")
+    elif tamper == "wrong_kind":
+        _fail_prep_before_dispatch(q, "wip_restore_conflict", kind="timeout")
+    elif tamper == "wrong_final_flag":
+        _fail_prep_before_dispatch(q, "wip_restore_conflict", extra_error={"final": False})
+    else:
+        _fail_prep_before_dispatch(q, "wip_restore_conflict")
+
+    with q._connect() as conn:
+        if tamper == "missing_claimed_event":
+            conn.execute("DELETE FROM task_exec_events WHERE task_id='xr1' AND event='claimed'")
+        elif tamper == "reversed_timestamps":
+            t_claim = conn.execute(
+                "SELECT claimed_at FROM tasks WHERE task_id='xr1'"
+            ).fetchone()[0]
+            earlier = t_claim - 10.0
+            conn.execute("UPDATE tasks SET result_posted_at=? WHERE task_id='xr1'", (earlier,))
+            conn.execute(
+                "UPDATE task_exec_events SET at=? WHERE task_id='xr1' AND event='dispatcher_failed'",
+                (earlier,),
+            )
+        elif tamper == "reversed_event_order":
+            t_fail = conn.execute(
+                "SELECT result_posted_at FROM tasks WHERE task_id='xr1'"
+            ).fetchone()[0]
+            claim_row = conn.execute(
+                "SELECT at, fields FROM task_exec_events WHERE task_id='xr1' AND event='claimed'"
+            ).fetchone()
+            conn.execute("DELETE FROM task_exec_events WHERE task_id='xr1' AND event='claimed'")
+            conn.execute(
+                "INSERT INTO task_exec_events (task_id, event, at, fields) VALUES ('xr1', 'claimed', ?, ?)",
+                (claim_row[0], claim_row[1]),
+            )
+            assert t_fail >= claim_row[0]
+        elif tamper == "future_dispatcher_failed":
+            future = time.time() + 3600.0
+            conn.execute("UPDATE tasks SET result_posted_at=? WHERE task_id='xr1'", (future,))
+            conn.execute(
+                "UPDATE task_exec_events SET at=? WHERE task_id='xr1' AND event='dispatcher_failed'",
+                (future,),
+            )
+        elif tamper == "claimed_before_created":
+            t_claim = conn.execute(
+                "SELECT claimed_at FROM tasks WHERE task_id='xr1'"
+            ).fetchone()[0]
+            conn.execute("UPDATE tasks SET created_at=? WHERE task_id='xr1'", (t_claim + 10.0,))
+        elif tamper == "requeued_before_dispatcher_failed":
+            fail_row = conn.execute(
+                "SELECT at, fields FROM task_exec_events WHERE task_id='xr1' AND event='dispatcher_failed'"
+            ).fetchone()
+            conn.execute(
+                "DELETE FROM task_exec_events WHERE task_id='xr1' AND event='dispatcher_failed'"
+            )
+            conn.execute(
+                "INSERT INTO task_exec_events (task_id, event, at, fields) VALUES ('xr1', 'requeued', ?, '{}')",
+                (fail_row[0],),
+            )
+            conn.execute(
+                "INSERT INTO task_exec_events (task_id, event, at, fields) "
+                "VALUES ('xr1', 'dispatcher_failed', ?, ?)",
+                (fail_row[0], fail_row[1]),
+            )
+        elif tamper == "requeued_after_dispatcher_failed":
+            t_fail = conn.execute(
+                "SELECT result_posted_at FROM tasks WHERE task_id='xr1'"
+            ).fetchone()[0]
+            conn.execute(
+                "INSERT INTO task_exec_events (task_id, event, at, fields) VALUES ('xr1', 'requeued', ?, '{}')",
+                (t_fail,),
+            )
+        elif tamper == "duplicate_dispatcher_failed":
+            fail_row = conn.execute(
+                "SELECT at, fields FROM task_exec_events WHERE task_id='xr1' AND event='dispatcher_failed'"
+            ).fetchone()
+            conn.execute(
+                "INSERT INTO task_exec_events (task_id, event, at, fields) "
+                "VALUES ('xr1', 'dispatcher_failed', ?, ?)",
+                (fail_row[0], fail_row[1]),
+            )
+        elif tamper == "claimed_at_mismatch":
+            t_claim = conn.execute(
+                "SELECT claimed_at FROM tasks WHERE task_id='xr1'"
+            ).fetchone()[0]
+            conn.execute("UPDATE tasks SET claimed_at=? WHERE task_id='xr1'", (t_claim - 1.0,))
+        elif tamper == "outcome_reason_mismatch_failed":
+            conn.execute(
+                "UPDATE task_exec_events SET fields=json_set(fields, '$.outcome', 'failed:exit_1') "
+                "WHERE task_id='xr1' AND event='dispatcher_failed'"
+            )
+        elif tamper == "missing_reason_on_needs_human":
+            conn.execute(
+                "UPDATE task_exec_events SET fields=json_remove(fields, '$.reason') "
+                "WHERE task_id='xr1' AND event='dispatcher_failed'"
+            )
+        elif tamper == "wrong_reason_on_needs_human":
+            conn.execute(
+                "UPDATE task_exec_events SET fields=json_set(fields, '$.reason', 'prepared_base_not_recorded') "
+                "WHERE task_id='xr1' AND event='dispatcher_failed'"
+            )
+        elif tamper == "worker_orphaned_present":
+            conn.execute(
+                "INSERT INTO task_exec_events (task_id, event, at, fields) "
+                "VALUES ('xr1', 'worker_orphaned', ?, '{\"reason\":\"process_group_unavailable\"}')",
+                (time.time(),),
+            )
+
+    queue = _signed(q, tmp_path)
+    denied(queue, named(), "invalid_replacement_target:non_replaceable_failure_kind")
 
 
 def test_prep_failure_after_dispatch_is_still_refused(q, tmp_path):
@@ -171,23 +409,27 @@ def test_prep_failure_with_dispatch_columns_is_refused(q, tmp_path):
 
 @pytest.mark.parametrize("evidence,expected", [
     ("commit_ctx", "invalid_replacement_target:commit_recorded"),
+    ("commit_error", "invalid_replacement_target:commit_recorded"),
     ("commit_summary", "invalid_replacement_target:commit_recorded"),
     ("result_event", "invalid_replacement_target:worker_result_or_commit"),
-    ("needs_human_no_notice", "invalid_replacement_target:worker_result_or_commit"),
+    ("needs_human_no_dispatcher_failed", "invalid_replacement_target:worker_result_or_commit"),
     ("late_result", "invalid_replacement_target:worker_result_or_commit"),
     ("commit_event", "invalid_replacement_target:worker_result_or_commit"),
     ("moved_head", "invalid_replacement_target:unknown_or_moved_pr_head"),
+    ("missing_head", "invalid_replacement_target:unknown_pr_head"),
 ])
-def test_prep_failure_with_commit_result_or_moved_head_is_refused(
+def test_prep_failure_with_commit_result_or_bad_head_is_refused(
         q, tmp_path, monkeypatch, evidence, expected):
     if evidence == "result_event":
         _fail_prep_before_dispatch(q, "wip_restore_conflict", dispatcher_failed=False)
-    elif evidence == "needs_human_no_notice":
+    elif evidence == "needs_human_no_dispatcher_failed":
         _fail_prep_before_dispatch(
             q, "prep_fetch_failed", status="needs_human", dispatcher_failed=False,
         )
     elif evidence == "commit_summary":
         _fail_prep_before_dispatch(q, "wip_restore_conflict", summary="wip_restore_conflict deadbeef")
+    elif evidence == "commit_error":
+        _fail_prep_before_dispatch(q, "wip_restore_conflict", extra_error={"commit": "c" * 40})
     else:
         _fail_prep_before_dispatch(q, "wip_restore_conflict")
     if evidence == "commit_ctx":
@@ -198,6 +440,46 @@ def test_prep_failure_with_commit_result_or_moved_head_is_refused(
         q.record_exec_event("xr1", "commit")
     elif evidence == "moved_head":
         monkeypatch.setattr(TaskQueue, "_resolve_review_head", lambda *a: HEAD_B)
+    elif evidence == "missing_head":
+        monkeypatch.setattr(TaskQueue, "_resolve_review_head", lambda *a: "")
+    queue = _signed(q, tmp_path)
+    denied(queue, named(), expected)
+
+
+@pytest.mark.parametrize("case,expected", [
+    ("idle_timeout_dispatcher_failed", "invalid_replacement_target:not_failed"),
+    ("idle_timeout_legacy_notice", "invalid_replacement_target:not_failed"),
+    ("idle_timeout_orphaned", "invalid_replacement_target:not_failed"),
+    ("idle_timeout_failed_status", "invalid_replacement_target:non_replaceable_failure_kind"),
+    ("hard_timeout", "invalid_replacement_target:not_failed"),
+    ("no_result_submitted", "invalid_replacement_target:not_failed"),
+    ("idle_timeout_without_dispatch", "invalid_replacement_target:not_failed"),
+])
+def test_all_timeout_rows_including_dispatcher_idle_timeout_are_refused(
+        q, tmp_path, case, expected):
+    """Decision: post-dispatch timeouts (incl. dispatcher_idle_timeout) stay non-replaceable."""
+    if case == "idle_timeout_dispatcher_failed":
+        _fail_idle_timeout(q, dispatched=True, dispatcher_failed=True, status="timed_out")
+    elif case == "idle_timeout_legacy_notice":
+        _fail_idle_timeout(
+            q, dispatched=True, dispatcher_failed=False, status="timed_out", legacy_notice=True,
+        )
+    elif case == "idle_timeout_orphaned":
+        _fail_idle_timeout(q, dispatched=True, dispatcher_failed=True, status="timed_out")
+        q.record_exec_event("xr1", "worker_orphaned", reason="process_group_unavailable")
+    elif case == "idle_timeout_failed_status":
+        _fail_idle_timeout(q, dispatched=True, dispatcher_failed=True, status="failed")
+    elif case == "hard_timeout":
+        _fail_idle_timeout(
+            q, dispatched=True, dispatcher_failed=True, status="timed_out", reason="dispatcher_timeout",
+        )
+    elif case == "no_result_submitted":
+        _fail_idle_timeout(
+            q, dispatched=True, dispatcher_failed=True, status="timed_out", reason="no_result_submitted",
+        )
+    elif case == "idle_timeout_without_dispatch":
+        _fail_idle_timeout(q, dispatched=False, dispatcher_failed=True, status="timed_out")
+
     queue = _signed(q, tmp_path)
     denied(queue, named(), expected)
 
@@ -222,149 +504,34 @@ def test_provider_limit_and_legacy_429_paths_unchanged(q, tmp_path):
     assert queue.enqueue(named()) == "rep"
 
 
-def test_second_replacement_of_prep_failure_is_refused(q, tmp_path):
+def test_second_replacement_of_prep_failure_is_refused_across_restart(q, tmp_path):
     _fail_prep_before_dispatch(q, "wip_restore_conflict")
     queue = _signed(q, tmp_path, task_id="rep")
     assert queue.enqueue(_named_with_evidence(task_id="rep")) == "rep"
 
-    queue2 = _signed(q, tmp_path, task_id="rep2")
+    # Simulate process restart with a fresh TaskQueue against the same SQLite DB.
+    reopened = TaskQueue(q.db_path)
+    queue2 = _signed(reopened, tmp_path, task_id="rep2")
     denied(queue2, _named_with_evidence(task_id="rep2"), "replaces_task_id_already_used")
-
-
-@pytest.mark.parametrize("legacy_shape", [False, True])
-def test_dispatcher_idle_timeout_admits_named_replacement(q, tmp_path, legacy_shape):
-    """8105 fix-review-impl-1431 shape: dispatched, idle timeout, no result/commit."""
-    _fail_idle_timeout(
-        q,
-        dispatched=True,
-        dispatcher_failed=not legacy_shape,
-        legacy_notice=legacy_shape,
-    )
-    queue = _signed(q, tmp_path)
-    assert queue.enqueue(_named_with_evidence(evidence_ref="xr1")) == "rep"
-    admissions = [e for e in q.get_exec_state("root")["events"]
-                  if e["event"] == "lineage_extra_round_admitted"]
-    assert admissions[-1]["replacement_kind"] == "named_post_spawn"
-    assert admissions[-1]["replaces_task_id"] == "xr1"
-
-
-@pytest.mark.parametrize("case,expected", [
-    ("worker_forged_result", "invalid_replacement_target:worker_result_or_commit"),
-    ("late_result", "invalid_replacement_target:worker_result_or_commit"),
-    ("extra_result_event", "invalid_replacement_target:worker_result_or_commit"),
-    ("commit_ctx", "invalid_replacement_target:commit_recorded"),
-    ("moved_head", "invalid_replacement_target:unknown_or_moved_pr_head"),
-    ("missing_dispatch", "invalid_replacement_target:missing_dispatch"),
-    ("wrong_kind", "invalid_replacement_target:not_failed"),
-    ("hard_timeout", "invalid_replacement_target:not_failed"),
-    ("no_result_submitted", "invalid_replacement_target:not_failed"),
-])
-def test_dispatcher_idle_timeout_refusal_cases(q, tmp_path, monkeypatch, case, expected):
-    if case == "worker_forged_result":
-        # Worker POSTing timed_out has no dispatcher_failed and no coordinator_notice.
-        _fail_idle_timeout(q, dispatched=True, dispatcher_failed=False, legacy_notice=False)
-    elif case == "missing_dispatch":
-        _fail_idle_timeout(q, dispatched=False, dispatcher_failed=True)
-    elif case == "wrong_kind":
-        _fail_idle_timeout(q, dispatched=True, dispatcher_failed=True, kind="agent_failed")
-    elif case == "hard_timeout":
-        _fail_idle_timeout(q, dispatched=True, dispatcher_failed=True, reason="dispatcher_timeout")
-    elif case == "no_result_submitted":
-        _fail_idle_timeout(q, dispatched=True, dispatcher_failed=True, reason="no_result_submitted")
-    else:
-        _fail_idle_timeout(q, dispatched=True, dispatcher_failed=True)
-
-    if case == "late_result":
-        q.record_exec_event("xr1", "late_result")
-    elif case == "extra_result_event":
-        q.record_exec_event("xr1", "result", status="completed")
-    elif case == "commit_ctx":
-        q.patch_context("xr1", {"commit": "d" * 40})
-    elif case == "moved_head":
-        monkeypatch.setattr(TaskQueue, "_resolve_review_head", lambda *a: HEAD_B)
-
-    queue = _signed(q, tmp_path)
-    denied(queue, named(), expected)
-
-
-def test_second_replacement_of_idle_timeout_is_refused(q, tmp_path):
-    _fail_idle_timeout(q, dispatched=True, dispatcher_failed=True)
-    queue = _signed(q, tmp_path, task_id="rep")
-    assert queue.enqueue(_named_with_evidence(task_id="rep")) == "rep"
-
-    queue2 = _signed(q, tmp_path, task_id="rep2")
-    denied(queue2, _named_with_evidence(task_id="rep2"), "replaces_task_id_already_used")
-
-
-def test_live_server_idle_timeout_records_dispatcher_failed_and_admits_replacement(
-        q, tmp_path, monkeypatch, unused_tcp_port):
-    """End-to-end: _fail_if_active for idle timeout records dispatcher_failed (not worker result)."""
-    wt = tmp_path / "codex"
-    wt.mkdir()
-    state = tmp_path / "state.json"
-    state.write_text(json.dumps({
-        "role_agents": {"implementer": "codex", "reviewer": "claude", "tester": "script"},
-        "worktrees": {"codex": str(wt)},
-    }))
-    monkeypatch.delenv("AGENT_CREW_CONTRACT_EMIT_CMD", raising=False)
-    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "0")
-    monkeypatch.setenv("AGENT_CREW_WORKTREE_SYNC_DISABLED", "1")
-    monkeypatch.setenv("AGENT_CREW_DISPATCH_IDLE_TIMEOUT", "0.02")
-    monkeypatch.setattr(server, "_prepare_worktree_for_task", lambda *a, **kw: HEAD_A)
-    monkeypatch.setattr(server, "_stash_dirty_worktree", lambda *a: "")
-    monkeypatch.setattr(server, "_format_task_message", lambda *a, **kw: "bounded queue fix")
-    monkeypatch.setattr(server, "kill_session", lambda *a, **kw: [33333])
-
-    async def hang_proc(*args, **kwargs):
-        blocker = asyncio.get_running_loop().create_future()
-
-        async def _wait():
-            return await blocker
-
-        return SimpleNamespace(
-            pid=33333,
-            returncode=None,
-            stdin=None,
-            wait=_wait,
-            kill=lambda: blocker.done() or blocker.set_result(-9),
-        )
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", hang_proc)
-    monkeypatch.setattr(server.os, "killpg", lambda *a, **kw: None)
-
-    app = server.create_app(
-        db_path=q.db_path, state_path=str(state), project="agent_crew", port=unused_tcp_port,
-        watchdog_disabled=True, anomaly_disabled=True, coordinator_notify_fn=lambda msg: True,
-    )
-    with TestClient(app):
-        asyncio.run(app.state.dispatch_task(q.dequeue(role="implementer"), "implementer"))
-
-    row = q.get_task("xr1")
-    assert row.status == "timed_out"
-    assert row.error_info["reason"] == "dispatcher_idle_timeout"
-    assert row.error_info["kind"] == "timeout"
-    events = [e["event"] for e in q.get_exec_state("xr1")["events"]]
-    assert "dispatcher_failed" in events
-    assert "result" not in events
-
-    queue = _signed(q, tmp_path)
-    assert queue.enqueue(_named_with_evidence(evidence_ref="xr1")) == "rep"
 
 
 @pytest.mark.parametrize("prep_exc,expected_status,expected_reason", [
     (server.WipRestoreConflict("47bfa6a9" + "0" * 32, "Index was not unstashed."), "failed", "wip_restore_conflict"),
+    (server.WorktreePrepRefused("cannot prepare"), "needs_human", "worktree_prep_refused"),
     (server.WorktreeFetchFailed("fetch timed out"), "needs_human", "prep_fetch_failed"),
     (server.WorktreeUnhealthy("unborn HEAD"), "needs_human", "worktree_unhealthy"),
+    (None, "failed", "no_worktree"),
 ])
 def test_live_server_prep_failure_admits_named_replacement(
         q, tmp_path, monkeypatch, unused_tcp_port, prep_exc, expected_status, expected_reason):
-    """End-to-end: _dispatch_task prep failure -> _fail_if_active -> named replacement admitted."""
+    """End-to-end: dispatcher claim -> _dispatch_task prep failure -> _fail_if_active -> replacement."""
     wt = tmp_path / "codex"
     wt.mkdir()
+    worktrees = {} if expected_reason == "no_worktree" else {"codex": str(wt)}
     state = tmp_path / "state.json"
     state.write_text(json.dumps({
         "role_agents": {"implementer": "codex", "reviewer": "claude", "tester": "script"},
-        "worktrees": {"codex": str(wt)},
+        "worktrees": worktrees,
     }))
     monkeypatch.delenv("AGENT_CREW_CONTRACT_EMIT_CMD", raising=False)
     monkeypatch.setenv("AGENT_CREW_DISPATCHER", "0")
@@ -372,7 +539,7 @@ def test_live_server_prep_failure_admits_named_replacement(
     if isinstance(prep_exc, server.WipRestoreConflict):
         monkeypatch.setattr(server, "_prepare_worktree_for_task", lambda *a, **kw: HEAD_A)
         monkeypatch.setattr(server, "_restore_task_wip", lambda *a, **kw: (_ for _ in ()).throw(prep_exc))
-    else:
+    elif prep_exc is not None:
         monkeypatch.setattr(server, "_prepare_worktree_for_task", lambda *a, **kw: (_ for _ in ()).throw(prep_exc))
 
     app = server.create_app(
@@ -380,15 +547,21 @@ def test_live_server_prep_failure_admits_named_replacement(
         watchdog_disabled=True, anomaly_disabled=True, coordinator_notify_fn=lambda msg: True,
     )
     with TestClient(app):
-        asyncio.run(app.state.dispatch_task(q.dequeue(role="implementer"), "implementer"))
+        claimed = q.dequeue(agent="codex", role="implementer", claimed_via="dispatcher")
+        assert claimed is not None and claimed.task_id == "xr1"
+        asyncio.run(app.state.dispatch_task(claimed, "implementer"))
 
     row = q.get_task("xr1")
     assert row.status == expected_status
     assert row.error_info["reason"] == expected_reason
-    events = [e["event"] for e in q.get_exec_state("xr1")["events"]]
-    assert "dispatcher_failed" in events
-    assert "dispatched" not in events
-    assert "result" not in events
+    exec_events = q.get_exec_state("xr1")["events"]
+    event_names = [e["event"] for e in exec_events]
+    assert "claimed" in event_names
+    assert "dispatcher_failed" in event_names
+    assert "dispatched" not in event_names
+    assert "result" not in event_names
+    df_event = next(e for e in exec_events if e["event"] == "dispatcher_failed")
+    assert df_event["reason"] == expected_reason
 
     queue = _signed(q, tmp_path)
     assert queue.enqueue(_named_with_evidence(evidence_ref="xr1")) == "rep"

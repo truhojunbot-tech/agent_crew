@@ -7794,6 +7794,10 @@ class TaskQueue:
                     and not result.commit and not result.verdict and not result.findings
                     and result.error_info.get("reason") == "prompt_too_large_for_argv"):
                 end_fields["argv_refusal_attempt"] = row["dispatch_attempt"]
+            if (dispatcher_failed and isinstance(result.error_info, dict)
+                    and isinstance(result.error_info.get("reason"), str)
+                    and result.error_info["reason"]):
+                end_fields["reason"] = result.error_info["reason"]
             # G12 / D6: same funnel, same transaction — agent POSTs and
             # internal failures (_fail_if_active) both end the lease here.
             self._record_end_on(conn, task_id, now,
