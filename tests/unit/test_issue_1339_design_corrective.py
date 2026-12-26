@@ -89,7 +89,7 @@ def correction(name='corr', parent='review4', finding='c444', pr=OLD_PR):
     return request
 
 
-def test_one_corrective_counts_locally_and_on_supersession(design_queue):
+def test_one_corrective_per_root_preserves_design_history(design_queue):
     q = design_queue
     assert q.enqueue(correction()) == 'corr'
     review(q, 'corr', 'review5')
@@ -103,7 +103,7 @@ def test_one_corrective_counts_locally_and_on_supersession(design_queue):
     assert history['corrective_rounds'] == 1
     review_of(q, 'super', 'review-super', NEW_PR)
     refuse(q, 'review-super')
-    denied(q, correction('again', 'review-super', 'c555', NEW_PR), 'corrective_rounds_exhausted')
+    assert q.enqueue(correction('again', 'review-super', 'c555', NEW_PR)) == 'again'
 
 
 def remove_admission(q, task_id):
