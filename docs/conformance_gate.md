@@ -19,7 +19,7 @@ For implement task `<task>` and PR `<N>`, the CLI and server write these files n
 <crew dir>/conformance_receipts/<task>-pr<N>.receipt.json
 ```
 
-The change file declares `PRE_MERGE`, the project, a short title and task description, `change_type` (default `modify`), and an issue or PR reference. For each field below, a valid task-context value takes precedence: nonempty strings for `capability_id` and `role`, a boolean for `portable_core`, and a list for `dependencies`. `evidence_source` records `context`, `issue`, `registry_path`, or `derived` according to how `capability_id` was selected; other fields record `context` or `derived`.
+The change file declares `PRE_MERGE`, the project, a short title and task description, `change_type` (default `modify`), and an issue or PR reference. For each field below, a valid task-context value takes precedence: nonempty strings for `capability_id` and `role`, a boolean for `portable_core`, and a list for `dependencies`. `evidence_source` records `context`, `issue`, `registry_path`, or `derived` according to how `capability_id` was selected; other fields record `context` or `derived`. Every changed path is attributed to the records whose `implementation_location` covers it, whatever the declaration source (#1341). Foreign owners of a changed path are added to the gate text, so `OWNER_CONFLICT` does not depend on the title. An explicit `context` or `issue` declaration of an active own record is sent only when it implements every non-test, non-doc path and no path is foreign-owned; otherwise it is recorded as `rejected_declaration` and the derived ID is sent, so the gate reviews or blocks the change.
 
 | Field | Value derived when task context does not supply it |
 | --- | --- |
