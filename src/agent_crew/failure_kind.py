@@ -91,6 +91,7 @@ _GENERIC_WRAPPER_CODES = frozenset({
     "error",
     "failed",
     "failure",
+    "result",
     "turn_failed",
     "turn.failed",
     "internal_error",
@@ -105,6 +106,71 @@ _GENERIC_WRAPPER_CODES = frozenset({
     "http_504",
 })
 
+_QUOTA_LIMIT_ALIASES = frozenset({
+    "resource_exhausted",
+    "quota_exhausted",
+    "insufficient_quota",
+    "rate_limit_exhausted",
+    "codex_quota_exhausted",
+    "usage_limit_exhausted",
+    "usage_limit_exceeded",
+    "ineligible_tier",
+})
+
+_CAPACITY_ALIASES = frozenset({
+    "codex_capacity",
+    "model_capacity_exhausted",
+})
+
+_RATE_OR_QUOTA_COMPANION_CODES = (
+    _QUOTA_LIMIT_ALIASES | _CAPACITY_ALIASES | frozenset({"rate_limited", "throttled"})
+)
+
+_AUTH_ALIASES = frozenset({
+    "authentication_required",
+    "authentication_error",
+    "auth_error",
+    "unauthenticated",
+    "unauthorized",
+    "invalid_api_key",
+})
+
+_BAD_REQUEST_CONFIG_CODES = frozenset({
+    "invalid_model",
+    "invalid_argument",
+    "config_error",
+})
+
+_TIMEOUT_ALIASES = frozenset({
+    "timeout",
+    "deadline_exceeded",
+})
+
+_CODEX_INFO_CODE_KEYS = (
+    "code",
+    "type",
+    "reason",
+    "status",
+    "status_code",
+    "error_code",
+    "http_status",
+    "http_status_code",
+    "api_error_status",
+)
+
+_CODEX_INFO_METADATA_KEYS = frozenset({
+    "message",
+    "details",
+    "retry_after",
+    "retry_delay",
+    "retryDelay",
+    "retry_at",
+    "reset_at",
+    "request_id",
+    "trace_id",
+    "retryable",
+})
+
 
 def _is_specific_provider_code(code: Optional[str]) -> bool:
     return isinstance(code, str) and code.strip().lower() not in _GENERIC_WRAPPER_CODES
@@ -115,31 +181,132 @@ def _normalize_structured_code(value) -> Optional[str]:
         return None
     if isinstance(value, int):
         return f"http_{value}"
-    if isinstance(value, str) and value.strip():
-        return value.strip().lower()
+    if isinstance(value, str):
+        s = value.strip().lower()
+        if not s:
+            return None
+        if s.isdigit():
+            return f"http_{s}"
+        return s
     return None
+
+
+def _extract_codex_error_info_codes(value) -> list:
+    """Collect all structured machine codes from Codex's ``codex_error_info`` field."""
+    found: list = []
+    if isinstance(value, str):
+        if value.strip():
+            found.append(value.strip())
+        return found
+    if isinstance(value, int) and not isinstance(value, bool):
+        found.append(value)
+        return found
+    if isinstance(value, dict):
+        matched_known = False
+        for key in _CODEX_INFO_CODE_KEYS:
+            if key in value:
+                matched_known = True
+                inner = value.get(key)
+                if isinstance(inner, dict):
+                    found.extend(_extract_codex_error_info_codes(inner))
+                elif isinstance(inner, str) and inner.strip():
+                    found.append(inner.strip())
+                elif isinstance(inner, int) and not isinstance(inner, bool):
+                    found.append(inner)
+        if isinstance(value.get("error"), dict):
+            matched_known = True
+            found.extend(_extract_codex_error_info_codes(value["error"]))
+        # Tagged-union variant keys (e.g. {"cyber_policy": {}} or {"cyber_policy": {"type": "timeout"}}).
+        for key, inner in value.items():
+            if not isinstance(key, str) or not key.strip():
+                continue
+            if key in _CODEX_INFO_CODE_KEYS or key == "error" or key in _CODEX_INFO_METADATA_KEYS:
+                continue
+            if isinstance(inner, dict):
+                found.append(key.strip())
+                found.extend(_extract_codex_error_info_codes(inner))
+            elif not matched_known and len(value) == 1:
+                found.append(key.strip())
+    return found
+
+
+def _canonical_cause_key(code: str, *, kind: Optional[str] = None, structured_quota: bool = False) -> str:
+    """Map equivalent structured code aliases to one canonical cause key."""
+    norm = code.strip().lower()
+    if norm in CONTENT_POLICY_REFUSAL_CODES:
+        return "policy_refusal"
+    if norm in _TIMEOUT_ALIASES:
+        return "timeout"
+    if norm in _CAPACITY_ALIASES:
+        return "capacity"
+    if norm in _AUTH_ALIASES:
+        return "auth_error"
+    if norm in _QUOTA_LIMIT_ALIASES and (
+        structured_quota
+        or kind == FailureKind.PROVIDER_LIMIT.value
+        or norm != "resource_exhausted"
+    ):
+        return "provider_limit"
+    return f"code:{norm}"
+
+
+def _collapse_equivalent_specific_codes(
+    specific_codes: list[str], *, structured_quota: bool = False
+) -> tuple[list[str], list[str]]:
+    """Collapse HTTP companion statuses and equivalent aliases before conflict detection.
+
+    Returns ``(deduped_codes, distinct_cause_keys)``. A genuine disagreement
+    between two authoritative causes produces ``len(distinct_cause_keys) > 1``.
+    """
+    codes: list[str] = []
+    for code in specific_codes:
+        if code not in codes:
+            codes.append(code)
+    if structured_quota and "resource_exhausted" not in codes:
+        codes.insert(0, "resource_exhausted")
+
+    code_set = set(codes)
+    if "http_429" in code_set and (code_set & _RATE_OR_QUOTA_COMPANION_CODES):
+        codes = [c for c in codes if c != "http_429"]
+        code_set.discard("http_429")
+    if (code_set & {"http_401", "http_403"}) and (code_set & _AUTH_ALIASES):
+        codes = [c for c in codes if c not in {"http_401", "http_403"}]
+        code_set -= {"http_401", "http_403"}
+    if "http_400" in code_set and (code_set & _BAD_REQUEST_CONFIG_CODES):
+        codes = [c for c in codes if c != "http_400"]
+        code_set.discard("http_400")
+    if (code_set & {"http_408", "http_504"}) and (code_set & _TIMEOUT_ALIASES):
+        codes = [c for c in codes if c not in {"http_408", "http_504"}]
+        code_set -= {"http_408", "http_504"}
+
+    causes: list[str] = []
+    for code in codes:
+        cause = _canonical_cause_key(code, structured_quota=structured_quota)
+        if cause not in causes:
+            causes.append(cause)
+    return codes, causes
 
 
 def _extract_codex_error_info_code(value) -> Optional[str]:
-    """Extract a machine code from Codex's structured ``codex_error_info`` field."""
-    if isinstance(value, str) and value.strip():
-        return value.strip()
-    if isinstance(value, dict):
-        found: list[str] = []
-        for key in ("code", "type", "reason"):
-            inner = value.get(key)
-            if isinstance(inner, str) and inner.strip():
-                found.append(inner.strip())
-        if found:
-            for item in found:
-                if _is_specific_provider_code(item):
-                    return item
-            return found[0]
-        if len(value) == 1:
-            only_key = next(iter(value))
-            if isinstance(only_key, str) and only_key.strip():
-                return only_key.strip()
-    return None
+    """Extract a single unambiguous machine code from Codex's ``codex_error_info`` field."""
+    raw_codes = _extract_codex_error_info_codes(value)
+    specific: list[str] = []
+    generic: list[str] = []
+    for raw in raw_codes:
+        norm = _normalize_structured_code(raw)
+        if not norm:
+            continue
+        if _is_specific_provider_code(norm):
+            if norm not in specific:
+                specific.append(norm)
+        elif norm != "unknown" and norm not in generic:
+            generic.append(norm)
+    if specific:
+        collapsed, causes = _collapse_equivalent_specific_codes(specific)
+        if len(causes) > 1:
+            return None
+        return collapsed[0]
+    return generic[0] if generic else None
 
 
 def content_policy_refusal_code(error_info: Optional[dict]) -> Optional[str]:
@@ -154,16 +321,22 @@ def content_policy_refusal_code(error_info: Optional[dict]) -> Optional[str]:
         return None
     if isinstance(reason, str) and reason.strip().lower() not in {"provider_error", "agent_failed"}:
         return None
-    candidates = [
-        error_info.get("provider_code"),
-        _extract_codex_error_info_code(error_info.get("codex_error_info")),
-    ]
-    for raw in candidates:
-        if isinstance(raw, str):
-            norm = raw.strip().lower()
-            if norm in CONTENT_POLICY_REFUSAL_CODES:
-                return norm
-    return None
+    raw_candidates: list = []
+    if error_info.get("provider_code") is not None:
+        raw_candidates.append(error_info.get("provider_code"))
+    if error_info.get("codex_error_info") is not None:
+        raw_candidates.extend(_extract_codex_error_info_codes(error_info.get("codex_error_info")))
+    specific: list[str] = []
+    for raw in raw_candidates:
+        norm = _normalize_structured_code(raw)
+        if norm and _is_specific_provider_code(norm) and norm not in specific:
+            specific.append(norm)
+    if not specific:
+        return None
+    collapsed, causes = _collapse_equivalent_specific_codes(specific)
+    if len(causes) != 1 or causes[0] != "policy_refusal":
+        return None
+    return collapsed[0]
 
 
 def provider_no_work_failure_code(error_info: Optional[dict]) -> Optional[tuple[str, str]]:
@@ -309,21 +482,27 @@ def classify_provider_record(agent: str, record: dict, *,
     error = error if isinstance(error, dict) else {}
     raw_candidates: list = []
     if agent == "codex":
-        raw_candidates.extend([
-            _extract_codex_error_info_code(record.get("codex_error_info")),
-            _extract_codex_error_info_code(error.get("codex_error_info")),
-        ])
+        raw_candidates.extend(_extract_codex_error_info_codes(record.get("codex_error_info")))
+        raw_candidates.extend(_extract_codex_error_info_codes(error.get("codex_error_info")))
     raw_candidates.extend([
         record.get("code"),
         error.get("code"),
         error.get("type"),
         record.get("status_code"),
+        error.get("status_code"),
+        record.get("error_code"),
+        error.get("error_code"),
         record.get("reason"),
         error.get("reason"),
     ])
-    http_status = record.get("api_error_status") or record.get("http_status")
-    if http_status == 429:
-        raw_candidates.append("http_429")
+    if is_agy_runner(agent):
+        rec_type = record.get("type")
+        if isinstance(rec_type, str) and rec_type.strip().lower() not in {"error", "result"}:
+            raw_candidates.append(rec_type)
+    for src in (record, error):
+        for status_key in ("api_error_status", "http_status"):
+            if src.get(status_key) in (429, "429"):
+                raw_candidates.append("http_429")
     retry_after = record.get("retry_after")
     if not isinstance(retry_after, (int, float)) or isinstance(retry_after, bool) or retry_after < 0:
         retry_after = None
@@ -349,17 +528,13 @@ def classify_provider_record(agent: str, record: dict, *,
         if isinstance(message, str) and _CODEX_QUOTA.match(message):
             if "codex_quota_exhausted" not in specific_codes:
                 specific_codes.append("codex_quota_exhausted")
-            if "http_429" in specific_codes:
-                specific_codes.remove("http_429")
             if retry_after is None:
                 retry_after = _codex_reset_after(
                     message, failed_at if failed_at is not None else time.time())
         elif isinstance(message, str) and _CODEX_CAPACITY.match(message):
             if "codex_capacity" not in specific_codes:
                 specific_codes.append("codex_capacity")
-            if "http_429" in specific_codes:
-                specific_codes.remove("http_429")
-    elif is_agy_runner(agent) and not specific_codes and not generic_codes:
+    elif is_agy_runner(agent) and not structured_quota and not specific_codes and not generic_codes:
         # AGY reports this configuration failure in its terminal JSON error
         # field without a code. Keep the match anchored to that provider event.
         message = record.get("error")
@@ -372,6 +547,18 @@ def classify_provider_record(agent: str, record: dict, *,
             if retry_after is None:
                 retry_after = _agy_reset_after(message)
 
+    collapsed_specific, distinct_causes = _collapse_equivalent_specific_codes(
+        specific_codes, structured_quota=structured_quota
+    )
+    if len(distinct_causes) > 1:
+        return {
+            "kind": FailureKind.AGENT_FAILED.value,
+            "provider_code": "conflict",
+            "provider_code_conflict": True,
+            "conflicting_codes": sorted(collapsed_specific),
+            "retry_after": None,
+        }
+
     if structured_quota:
         failed_at = failed_at if failed_at is not None else time.time()
         retry_after = _agy_structured_retry_after(record, failed_at)
@@ -381,16 +568,8 @@ def classify_provider_record(agent: str, record: dict, *,
             result["retry_at"] = failed_at + retry_after
         return result
 
-    if len(specific_codes) > 1:
-        return {
-            "kind": FailureKind.AGENT_FAILED.value,
-            "provider_code": "conflict",
-            "provider_code_conflict": True,
-            "conflicting_codes": sorted(specific_codes),
-            "retry_after": retry_after,
-        }
-    if len(specific_codes) == 1:
-        code = specific_codes[0].upper()
+    if len(collapsed_specific) >= 1:
+        code = collapsed_specific[0].upper()
     elif generic_codes:
         code = generic_codes[0].upper()
     else:
@@ -464,14 +643,20 @@ def provider_failure_from_log(log_path: str, *, agent: str,
 
     if specific_events:
         distinct_codes: set[str] = set()
+        distinct_causes: set[tuple[str, str]] = set()
         has_conflict = False
         for item in specific_events:
             if item.get("provider_code_conflict"):
                 has_conflict = True
                 distinct_codes.update(item.get("conflicting_codes") or ())
             else:
-                distinct_codes.add(str(item["provider_code"]).lower())
-        if has_conflict or len(distinct_codes) > 1:
+                code_norm = str(item["provider_code"]).lower()
+                distinct_codes.add(code_norm)
+                distinct_causes.add((
+                    item["kind"],
+                    _canonical_cause_key(code_norm, kind=item["kind"]),
+                ))
+        if has_conflict or len(distinct_causes) > 1:
             return {
                 "kind": FailureKind.AGENT_FAILED.value,
                 "provider_code": "conflict",
@@ -479,7 +664,7 @@ def provider_failure_from_log(log_path: str, *, agent: str,
                 "conflicting_codes": sorted(distinct_codes),
                 "retry_after": None,
             }
-        # All specific events agree on the same structured code; keep the
+        # All specific events agree on the same canonical cause; keep the
         # highest-priority / richest representation regardless of trailing generic wrappers.
         best = specific_events[0]
         for item in specific_events[1:]:
@@ -501,13 +686,40 @@ def provider_failure_from_log(log_path: str, *, agent: str,
     return None
 
 
+def _extract_terminal_num_turns(record: dict) -> tuple[bool, Optional[int]]:
+    """Extract strict non-negative integer ``num_turns`` from a terminal record.
+
+    Returns ``(present_and_valid, value)``. Missing, bool, string, negative,
+    or disagreeing nested ``error.num_turns`` all fail closed as ``(False, None)``.
+    """
+    candidates: list[int] = []
+    saw_field = False
+    if "num_turns" in record:
+        saw_field = True
+        value = record.get("num_turns")
+        if type(value) is not int or value < 0:
+            return False, None
+        candidates.append(value)
+    err = record.get("error")
+    if isinstance(err, dict) and "num_turns" in err:
+        saw_field = True
+        value = err.get("num_turns")
+        if type(value) is not int or value < 0:
+            return False, None
+        candidates.append(value)
+    if not saw_field or len(set(candidates)) != 1:
+        return False, None
+    return True, candidates[0]
+
+
 def provider_num_turns_from_log(log_path: str, *, agent: str,
                                 since_offset: int = 0) -> Optional[int]:
     """Read unanimous ``num_turns`` from this attempt's terminal provider JSON records.
 
     Fails closed (returns ``None``) when no terminal record is present, when any
-    terminal record omits or has a malformed/bool ``num_turns``, or when multiple
-    terminal records disagree (e.g. 2 then 0).
+    terminal record omits or has a malformed/bool ``num_turns``, when multiple
+    terminal records disagree (e.g. 2 then 0), or when Codex records completed
+    turn/item activity alongside zero turns.
     """
     try:
         with open(log_path, "rb") as stream:
@@ -518,6 +730,9 @@ def provider_num_turns_from_log(log_path: str, *, agent: str,
     observed: list[int] = []
     codex_completed_activity = False
     for line in data.splitlines():
+        agy_envelope = is_agy_runner(agent) and line.startswith("AGY_ERROR: ")
+        if agy_envelope:
+            line = line.removeprefix("AGY_ERROR: ")
         try:
             record = json.loads(line)
         except (TypeError, ValueError):
@@ -525,29 +740,38 @@ def provider_num_turns_from_log(log_path: str, *, agent: str,
         if not isinstance(record, dict):
             continue
         if is_agy_runner(agent):
+            if agy_envelope:
+                if not _agy_structured_quota(record):
+                    continue
+                ok, value = _extract_terminal_num_turns(record)
+                if not ok:
+                    return None
+                observed.append(value)
+                continue
             if record.get("event") != "result":
                 continue
             inner = record.get("result")
             if not isinstance(inner, dict):
                 return None
-            value = inner.get("num_turns")
-            if type(value) is not int or value < 0:
+            ok, value = _extract_terminal_num_turns(inner)
+            if not ok:
                 return None
             observed.append(value)
         elif agent == "claude":
-            if record.get("type") != "result":
+            rec_type = record.get("type")
+            if rec_type != "result" and not (rec_type == "error" and record.get("is_error") is True):
                 continue
-            value = record.get("num_turns")
-            if type(value) is not int or value < 0:
+            ok, value = _extract_terminal_num_turns(record)
+            if not ok:
                 return None
             observed.append(value)
         elif agent == "codex":
             rec_type = record.get("type")
             if rec_type in {"turn.completed", "item.completed"}:
                 codex_completed_activity = True
-            elif rec_type in {"turn.failed", "error", "result"} and "num_turns" in record:
-                value = record.get("num_turns")
-                if type(value) is not int or value < 0:
+            elif rec_type in {"turn.failed", "error", "result"}:
+                ok, value = _extract_terminal_num_turns(record)
+                if not ok:
                     return None
                 observed.append(value)
         else:

@@ -4,6 +4,7 @@ import base64
 import hashlib
 import itertools
 import json
+import sqlite3
 import subprocess
 import time
 from types import SimpleNamespace
@@ -17,12 +18,13 @@ from agent_crew import server
 from agent_crew.failure_kind import (
     FailureKind,
     classify_provider_record,
+    content_policy_refusal_code,
     provider_failure_from_log,
     provider_no_work_failure_code,
     provider_num_turns_from_log,
 )
 from agent_crew.protocol import TaskResult
-from agent_crew.queue import TaskQueue
+from agent_crew.queue import AdmissionRefused, TaskQueue
 from tests.unit.test_issue_1081cr_lineage_admission import (
     REPO,
     decision_id,
@@ -69,7 +71,8 @@ def _fail_dispatched(
     kind: str = "agent_failed",
     provider_code: str | None = "cyber_policy",
     agent: str = "codex",
-    model: str | None = None,
+    model: str | None = "gpt-5",
+    target: str = "pid:12345",
     head_sha: str = HEAD_A,
     dispatcher_failed: bool = True,
     spend_nonce: bool = False,
@@ -81,11 +84,13 @@ def _fail_dispatched(
     worktree_head_sha: str | None = None,
 ) -> None:
     claimed = queue.dequeue(agent=agent, role="implementer", claimed_via="dispatcher")
+    if claimed is None:
+        claimed = queue.dequeue(role="implementer", claimed_via="dispatcher")
     assert claimed is not None and claimed.task_id == task_id
     patch = {"worktree_base_sha": head_sha, **(context_patch or {})}
     nonce = queue.record_dispatch(
-        task_id, channel="subprocess", agent=agent, target="pid:12345",
-        context_patch=patch,
+        task_id, channel="subprocess", agent=agent, target=target,
+        context_patch=patch, model=model,
     )
     if model is not None:
         queue.record_attribution(task_id, agent=agent, task_type="implement", model=model)
@@ -108,12 +113,18 @@ def _fail_dispatched(
         dispatcher_failed=dispatcher_failed,
     )
     if record_worktree_evidence and status == "failed":
-        queue.record_failed_worktree_evidence(
-            task_id,
-            worktree_clean=worktree_clean,
-            head_sha=(worktree_head_sha if worktree_head_sha is not None else head_sha),
-            release=False,
-        )
+        binding = queue.get_failed_attempt_binding(task_id)
+        if binding is not None:
+            queue.record_failed_worktree_evidence(
+                task_id,
+                worktree_clean=worktree_clean,
+                expected_attempt=binding["dispatch_attempt"],
+                expected_receipt_id=binding["receipt_id"],
+                expected_result_posted_at=binding["result_posted_at"],
+                expected_failure_event_id=binding["failure_event_id"],
+                head_sha=(worktree_head_sha if worktree_head_sha is not None else head_sha),
+                release=False,
+            )
 
 
 def _named_terminal(
@@ -431,8 +442,9 @@ def test_x2_no_work_provider_failure_releases_once_and_keeps_total_at_2(
     ) is True
     assert len(_releases(q)) == 1
 
-    # Replacement admitted on the same finding; total extra rounds remains 2.
-    assert q.enqueue(extra("x2b", parent="review2", finding="c222")) == "x2b"
+    # Replacement admitted on the same finding with explicit matching provider/model pin; total remains 2.
+    assert q.enqueue(extra("x2b", parent="review2", finding="c222",
+                           agent_override="codex", model="gpt-5")) == "x2b"
     with q._connect() as conn:
         assert len(gate._lineage_admissions(conn, {"root"})) == 2
 
@@ -440,12 +452,13 @@ def test_x2_no_work_provider_failure_releases_once_and_keeps_total_at_2(
     _fail_dispatched(
         q, "x2b",
         kind=kind, reason=reason, provider_code=provider_code,
-        agent="codex", extra_error={"provider_num_turns": 0},
+        agent="codex", model="gpt-5", extra_error={"provider_num_turns": 0},
     )
     assert q.release_provider_no_work_failure(
         "x2b", current_head_sha=HEAD_A, worktree_clean=True
     ) is False
-    denied(q, extra("x2c", parent="review2", finding="c222"), "review_already_used")
+    denied(q, extra("x2c", parent="review2", finding="c222",
+                    agent_override="codex", model="gpt-5"), "review_already_used")
 
 
 def test_x2_named_replacement_on_provider_limit_before_first_turn_keeps_total_at_2(
@@ -461,10 +474,11 @@ def test_x2_named_replacement_on_provider_limit_before_first_turn_keeps_total_at
     _fail_dispatched(
         q, "x2",
         kind="provider_limit", reason="provider_limit", provider_code="quota_exhausted",
-        agent="codex", extra_error={"provider_num_turns": 0},
+        agent="codex", model="gpt-5", extra_error={"provider_num_turns": 0},
     )
     req = extra("x2b", parent="review2", finding="c222",
-                capability_id="lineage_design_round", replaces_task_id="x2")
+                capability_id="lineage_design_round", replaces_task_id="x2",
+                agent_override="codex", model="gpt-5")
     req.context["technical_extra_round"]["authorizer"] = "alfred"
     req.context["technical_extra_round"]["replaces_task_id"] = "x2"
     signed_rep = _signed_for_replace(
@@ -711,12 +725,48 @@ def test_f1_f4_restart_observation_before_and_after_worktree_evidence(
         pass
     assert _releases(q) == []
     assert wt_inspect.call_count == 0
+    # Startup marked the lost observation obligation explicitly so a reused tree
+    # can never be inferred clean later.
+    assert q.get_task("term1").error_info.get("worktree_evidence_state") == "unobserved_lost"
+    binding = q.get_failed_attempt_binding("term1")
+    assert binding is not None
+    lost_attempt = q.record_failed_worktree_evidence(
+        "term1", worktree_clean=True,
+        expected_attempt=binding["dispatch_attempt"],
+        expected_receipt_id=binding["receipt_id"],
+        expected_result_posted_at=binding["result_posted_at"],
+        expected_failure_event_id=binding["failure_event_id"],
+        head_sha=HEAD_A, release=True,
+    )
+    assert lost_attempt == {"recorded": False, "released": False, "reason": "obligation_lost"}
     denied(q, terminal("term1b", model="strong"), "terminal_rounds_exhausted")
 
-    # Now persist immutable positive worktree evidence WITHOUT releasing (simulating crash
+
+def test_f1_f4_restart_recovers_persisted_evidence_missing_release(
+    spent, tmp_path, monkeypatch, unused_tcp_port
+):
+    q = spent
+    monkeypatch.setattr(TaskQueue, "_resolve_review_head", lambda *a: HEAD_A)
+    assert q.enqueue(terminal("term1", model="strong")) == "term1"
+    _fail_dispatched(
+        q, "term1", provider_code="cyber_policy", model="strong",
+        record_worktree_evidence=False,
+    )
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "0")
+    wt_inspect = AsyncMock(side_effect=AssertionError("must not re-inspect worktree on restart"))
+    monkeypatch.setattr(server, "_stash_dirty_worktree", wt_inspect)
+
+    # Persist immutable positive worktree evidence WITHOUT releasing (simulating crash
     # between evidence write and release receipt insertion).
+    binding = q.get_failed_attempt_binding("term1")
+    assert binding is not None
     rec = q.record_failed_worktree_evidence(
-        "term1", worktree_clean=True, head_sha=HEAD_A, release=False
+        "term1", worktree_clean=True,
+        expected_attempt=binding["dispatch_attempt"],
+        expected_receipt_id=binding["receipt_id"],
+        expected_result_posted_at=binding["result_posted_at"],
+        expected_failure_event_id=binding["failure_event_id"],
+        head_sha=HEAD_A, release=False,
     )
     assert rec == {"recorded": True, "released": False}
     assert _releases(q) == []
@@ -846,14 +896,21 @@ def test_f2_receipt_x2_rejects_provider_or_model_drift_and_no_target_without_rel
 
     assert q.release_provider_no_work_failure("x2") is True
     # Attempting to swap provider to claude on the freed x2 slot is refused.
-    alt_provider = extra("x2-claude", parent="review2", finding="c222", agent_override="claude")
+    alt_provider = extra("x2-claude", parent="review2", finding="c222",
+                         agent_override="claude", model="gpt-5")
     denied(q, alt_provider, "provider_mismatch")
     # Attempting to attach a different model pin is refused.
-    alt_model = extra("x2-model", parent="review2", finding="c222", model="other-model")
+    alt_model = extra("x2-model", parent="review2", finding="c222",
+                      agent_override="codex", model="other-model")
     denied(q, alt_model, "model_mismatch")
-    # Exact same provider/rung succeeds, consumes once, and blocks duplicate/chained transfers.
-    assert q.enqueue(extra("x2b", parent="review2", finding="c222")) == "x2b"
-    denied(q, extra("x2-dup", parent="review2", finding="c222", replaces_task_id="x2"),
+    # Omitting pins fails closed as UNKNOWN (absent declaration cannot prove continuity).
+    denied(q, extra("x2-unpinned", parent="review2", finding="c222"),
+           "UNKNOWN_LINEAGE:provider_or_model_unknown")
+    # Exact same provider/model/rung succeeds, consumes once, and blocks duplicate/chained transfers.
+    assert q.enqueue(extra("x2b", parent="review2", finding="c222",
+                           agent_override="codex", model="gpt-5")) == "x2b"
+    denied(q, extra("x2-dup", parent="review2", finding="c222", replaces_task_id="x2",
+                    agent_override="codex", model="gpt-5"),
            "replaces_task_id_already_used")
 
 
@@ -1004,12 +1061,13 @@ def test_f3_verified_prelaunch_config_failure_eligible_without_num_turns(q, monk
     _fail_dispatched(
         q, "x2",
         kind="config_error", reason="config_error", provider_code="invalid_model",
-        agent="codex", extra_error={
+        agent="codex", model="gpt-5", target="codex:pending", extra_error={
             "provider_launched": False, "launch_state": "not_launched", "not_run": True,
         },
     )
     assert q.release_provider_no_work_failure("x2") is True
-    assert q.enqueue(extra("x2b", parent="review2", finding="c222")) == "x2b"
+    assert q.enqueue(extra("x2b", parent="review2", finding="c222",
+                           agent_override="codex", model="gpt-5")) == "x2b"
 
 
 # --- Finding 4: Durable recovery, immutability, and no spurious release after named replacement ---
@@ -1024,7 +1082,7 @@ def test_f4_reconcile_recovers_config_error_without_named_target_and_skips_named
     _fail_dispatched(
         q, "x1",
         kind="config_error", reason="config_error", provider_code="invalid_model",
-        agent="codex", extra_error={"provider_num_turns": 0},
+        agent="codex", model="gpt-5", extra_error={"provider_num_turns": 0},
     )
     # Worktree evidence is persisted (release=False) simulating split crash before release.
     assert _releases(q) == []
@@ -1035,21 +1093,33 @@ def test_f4_reconcile_recovers_config_error_without_named_target_and_skips_named
     assert len(_releases(q)) == 1
 
     # Also verify dirty worktree evidence is immutable (cannot be overwritten as clean).
-    assert q.enqueue(extra("x1b")) == "x1b"
+    assert q.enqueue(extra("x1b", agent_override="codex", model="gpt-5")) == "x1b"
     review(q, "x1b", "review2")
     refuse(q, "review2")
     assert q.enqueue(extra("x2", parent="review2", finding="c222")) == "x2"
     _fail_dispatched(
         q, "x2",
         kind="agent_failed", reason="provider_error", provider_code="cyber_policy",
-        record_worktree_evidence=False,
+        model="gpt-5", record_worktree_evidence=False,
     )
+    b2 = q.get_failed_attempt_binding("x2")
+    assert b2 is not None
     q.record_failed_worktree_evidence(
-        "x2", worktree_clean=False, wip_stash=HEAD_C, wip_worktree="/tmp/wt", release=False
+        "x2", worktree_clean=False,
+        expected_attempt=b2["dispatch_attempt"],
+        expected_receipt_id=b2["receipt_id"],
+        expected_result_posted_at=b2["result_posted_at"],
+        expected_failure_event_id=b2["failure_event_id"],
+        wip_stash=HEAD_C, wip_worktree="/tmp/wt", release=False,
     )
     # Second call attempting to flip dirty -> clean must NOT overwrite immutable evidence.
     res = q.record_failed_worktree_evidence(
-        "x2", worktree_clean=True, head_sha=HEAD_A, release=True
+        "x2", worktree_clean=True,
+        expected_attempt=b2["dispatch_attempt"],
+        expected_receipt_id=b2["receipt_id"],
+        expected_result_posted_at=b2["result_posted_at"],
+        expected_failure_event_id=b2["failure_event_id"],
+        head_sha=HEAD_A, release=True,
     )
     assert res["released"] is False
     assert q.get_task("x2").error_info["worktree_clean"] is False
@@ -1162,3 +1232,608 @@ def test_f5_separate_attempts_and_normal_generic_error_classification(tmp_path):
         "retry_after": None,
     }
     assert provider_no_work_failure_code(parsed2) is None
+
+
+# ---------------------------------------------------------------------------
+# 6. Review r1 regressions (ChatGPT c8102516526 Findings 1–5)
+# ---------------------------------------------------------------------------
+
+# --- r1 Finding 1: Caller-bound CAS, observation timestamps, competing terminals, immutable release ---
+
+def test_r1_f1_late_cleanup_from_attempt1_rejected_against_in_progress_attempt2(spent, monkeypatch):
+    q = spent
+    monkeypatch.setattr(TaskQueue, "_resolve_review_head", lambda *a: HEAD_A)
+    assert q.enqueue(terminal("term1", model="strong")) == "term1"
+
+    # Attempt 1 dispatched and then requeued/reclaimed as attempt 2 in_progress.
+    claimed1 = q.dequeue(agent="codex", role="implementer", claimed_via="dispatcher")
+    assert claimed1 is not None and claimed1.task_id == "term1"
+    q.record_dispatch(
+        "term1", channel="subprocess", agent="codex", target="pid:101",
+        context_patch={"worktree_base_sha": HEAD_A}, model="strong",
+    )
+    b1 = q.get_attempt_binding("term1")
+    assert b1 is not None and b1["dispatch_attempt"] == 1
+    q.requeue("term1")
+    assert q.get_task_status("term1") == "pending"
+
+    claimed2 = q.dequeue(agent="codex", role="implementer", claimed_via="dispatcher")
+    assert claimed2 is not None and claimed2.task_id == "term1"
+    q.record_dispatch(
+        "term1", channel="subprocess", agent="codex", target="pid:202",
+        context_patch={"worktree_base_sha": HEAD_A}, model="strong",
+    )
+    b2 = q.get_attempt_binding("term1")
+    assert b2 is not None and b2["dispatch_attempt"] == 2 and b2["status"] == "in_progress"
+
+    # Late cleanup from attempt 1 (or even citing attempt 2 on an active row) is refused.
+    res1 = q.record_failed_worktree_evidence(
+        "term1", worktree_clean=True,
+        expected_attempt=1, expected_receipt_id=b1["receipt_id"],
+        expected_result_posted_at=time.time(), expected_failure_event_id=1,
+        head_sha=HEAD_A, release=True,
+    )
+    assert res1["recorded"] is False and res1["released"] is False
+
+    res2 = q.record_failed_worktree_evidence(
+        "term1", worktree_clean=True,
+        expected_attempt=2, expected_receipt_id=b2["receipt_id"],
+        expected_result_posted_at=time.time(), expected_failure_event_id=1,
+        head_sha=HEAD_A, release=True,
+    )
+    assert res2 == {"recorded": False, "released": False, "reason": "non_terminal_or_completed"}
+    assert q.get_task("term1").error_info is None
+
+
+def test_r1_f1_stale_future_reversed_timestamps_stale_receipt_and_competing_terminals(spent, monkeypatch):
+    q = spent
+    monkeypatch.setattr(TaskQueue, "_resolve_review_head", lambda *a: HEAD_A)
+    assert q.enqueue(terminal("term1", model="strong")) == "term1"
+    _fail_dispatched(
+        q, "term1", provider_code="cyber_policy", model="strong",
+        record_worktree_evidence=False,
+    )
+    b = q.get_failed_attempt_binding("term1")
+    assert b is not None
+
+    # Stale/reversed observed_at (< result_posted_at) refused by CAS.
+    r_stale = q.record_failed_worktree_evidence(
+        "term1", worktree_clean=True,
+        expected_attempt=b["dispatch_attempt"], expected_receipt_id=b["receipt_id"],
+        expected_result_posted_at=b["result_posted_at"],
+        expected_failure_event_id=b["failure_event_id"],
+        observed_at=b["result_posted_at"] - 10.0,
+        head_sha=HEAD_A, release=True,
+    )
+    assert r_stale == {"recorded": False, "released": False, "reason": "stale_observed_at"}
+
+    # Future observed_at (> now) refused by CAS.
+    r_future = q.record_failed_worktree_evidence(
+        "term1", worktree_clean=True,
+        expected_attempt=b["dispatch_attempt"], expected_receipt_id=b["receipt_id"],
+        expected_result_posted_at=b["result_posted_at"],
+        expected_failure_event_id=b["failure_event_id"],
+        observed_at=time.time() + 120.0,
+        head_sha=HEAD_A, release=True,
+    )
+    assert r_future == {"recorded": False, "released": False, "reason": "future_observed_at"}
+
+    # Stale receipt refused by CAS.
+    r_rcpt = q.record_failed_worktree_evidence(
+        "term1", worktree_clean=True,
+        expected_attempt=b["dispatch_attempt"], expected_receipt_id="stale-receipt-id",
+        expected_result_posted_at=b["result_posted_at"],
+        expected_failure_event_id=b["failure_event_id"],
+        head_sha=HEAD_A, release=True,
+    )
+    assert r_rcpt == {"recorded": False, "released": False, "reason": "receipt_mismatch"}
+
+    # Wrong failure_event_id refused by CAS.
+    r_ev = q.record_failed_worktree_evidence(
+        "term1", worktree_clean=True,
+        expected_attempt=b["dispatch_attempt"], expected_receipt_id=b["receipt_id"],
+        expected_result_posted_at=b["result_posted_at"],
+        expected_failure_event_id=b["failure_event_id"] + 999,
+        head_sha=HEAD_A, release=True,
+    )
+    assert r_ev == {"recorded": False, "released": False, "reason": "failure_event_mismatch"}
+
+    # Exact terminal clean control records cleanly (release=False first so we can test predicate tampering).
+    r_ok = q.record_failed_worktree_evidence(
+        "term1", worktree_clean=True,
+        expected_attempt=b["dispatch_attempt"], expected_receipt_id=b["receipt_id"],
+        expected_result_posted_at=b["result_posted_at"],
+        expected_failure_event_id=b["failure_event_id"],
+        head_sha=HEAD_A, release=False,
+    )
+    assert r_ok == {"recorded": True, "released": False}
+
+    # Exact predicate counterexample: worktree_evidence_posted_at = posted - 10 or posted + 10
+    # both fail closed in provider_no_work_evidence.
+    orig_err = q.get_task("term1").error_info
+    for bad_patch in (
+        {"worktree_evidence_posted_at": b["result_posted_at"] - 10.0},
+        {"worktree_evidence_posted_at": b["result_posted_at"] + 10.0},
+        {"worktree_evidence_observed_at": b["result_posted_at"] - 1.0},
+        {"worktree_evidence_observed_at": time.time() + 300.0},
+        # Legacy evidence lacking failure_event_id or posted_at fails closed.
+        {"worktree_evidence_failure_event_id": None},
+        {"worktree_evidence_posted_at": None},
+        {"provider_evidence_posted_at": None},
+    ):
+        tampered = {**orig_err, **bad_patch}
+        with q._connect() as conn:
+            conn.execute("UPDATE tasks SET error_info=? WHERE task_id='term1'", (json.dumps(tampered),))
+            ev, reason = gate.provider_no_work_evidence(conn, "term1")
+            assert ev is None, f"expected fail-closed for {bad_patch}, got {ev}"
+            conn.execute("UPDATE tasks SET error_info=? WHERE task_id='term1'", (json.dumps(orig_err),))
+            conn.commit()
+
+    # Exact control passes and releases once.
+    assert q.release_provider_no_work_failure("term1") is True
+    assert len(_releases(q)) == 1
+
+    # Legacy release receipt missing dispatch_attempt or failure_event_id fails closed at consumer.
+    with q._connect() as conn:
+        rel_row = conn.execute(
+            "SELECT event_id, fields FROM task_exec_events "
+            "WHERE event='lineage_extra_round_released'"
+        ).fetchone()
+        orig_rel = json.loads(rel_row["fields"])
+        for drop_key in ("dispatch_attempt", "result_posted_at", "failure_event_id", "dispatch_model"):
+            legacy_rel = {k: v for k, v in orig_rel.items() if k != drop_key}
+            conn.execute(
+                "UPDATE task_exec_events SET fields=? WHERE event_id=?",
+                (json.dumps(legacy_rel), rel_row["event_id"]),
+            )
+            with pytest.raises(gate.LineageHumanGateError, match="UNKNOWN_LINEAGE:release"):
+                gate.released_admission_records(conn)
+        conn.execute(
+            "UPDATE task_exec_events SET fields=? WHERE event_id=?",
+            (json.dumps(orig_rel), rel_row["event_id"]),
+        )
+        conn.commit()
+
+
+def test_r1_f1_competing_terminal_results_fail_closed(spent, monkeypatch):
+    q = spent
+    monkeypatch.setattr(TaskQueue, "_resolve_review_head", lambda *a: HEAD_A)
+    assert q.enqueue(terminal("term1", model="strong")) == "term1"
+    _fail_dispatched(q, "term1", provider_code="cyber_policy", model="strong")
+    b = q.get_failed_attempt_binding("term1")
+    assert b is not None
+
+    # Inject a second competing dispatcher_failed terminal event.
+    with q._connect() as conn:
+        conn.execute(
+            "INSERT INTO task_exec_events (task_id, event, at, fields) VALUES (?, 'dispatcher_failed', ?, ?)",
+            ("term1", b["result_posted_at"] + 1.0, json.dumps({"status": "failed"})),
+        )
+        conn.commit()
+        ev, reason = gate.provider_no_work_evidence(conn, "term1")
+        assert ev is None and reason == "worker_result_or_commit"
+    assert q.release_provider_no_work_failure("term1") is False
+
+
+# --- r1 Finding 2: Actual attempt-bound provider/model comparison & dispatch pin enforcement ---
+
+def test_r1_f2_empty_contexts_and_declared_vs_actual_provider_refused(q, monkeypatch):
+    monkeypatch.setattr("agent_crew.github.pr_has_comment_containing", lambda *a, **kw: False)
+    monkeypatch.setattr(TaskQueue, "_resolve_review_head", lambda *a: HEAD_A)
+    exhausted(q)
+    assert q.enqueue(extra("x1")) == "x1"
+    review(q, "x1", "review2")
+    refuse(q, "review2")
+
+    # Actual dispatch was gemini / model-A even though orig_ctx is empty.
+    assert q.enqueue(extra("x2", parent="review2", finding="c222")) == "x2"
+    _fail_dispatched(
+        q, "x2",
+        kind="agent_failed", reason="provider_error", provider_code="cyber_policy",
+        agent="gemini", model="model-A",
+    )
+    assert q.release_provider_no_work_failure("x2") is True
+
+    # Direct helper check: both contexts empty with actual attribution gemini/model-A -> UNKNOWN.
+    with q._connect() as conn:
+        reason = gate._same_rung_model_provider_refusal(conn, "x2", {}, {}, context={})
+        assert reason == "UNKNOWN_LINEAGE:provider_or_model_unknown"
+
+        # Stored actual dispatch_agent=gemini while both declared implementers=codex -> provider_mismatch.
+        reason_decl = gate._same_rung_model_provider_refusal(
+            conn, "x2", {}, {"implementer_agent": "codex"},
+            context={"implementer_agent": "codex", "model": "model-A"},
+        )
+        assert reason_decl == "provider_mismatch"
+
+    # Unpinned replacement via enqueue -> denied as UNKNOWN, no rung consumed.
+    denied(q, extra("x2-empty", parent="review2", finding="c222"),
+           "UNKNOWN_LINEAGE:provider_or_model_unknown")
+
+    # Matching explicit pin + actual attribution control succeeds!
+    assert q.enqueue(extra("x2-match", parent="review2", finding="c222",
+                           agent_override="gemini", model="model-A")) == "x2-match"
+    assert q.same_rung_replacement_pin("x2-match") == ("gemini", "model-A")
+
+    # Dispatch-time enforcement: attempting record_dispatch with a changed default model or wrong agent fails!
+    claimed = q.dequeue(agent="gemini", role="implementer", claimed_via="dispatcher")
+    if claimed is None:
+        claimed = q.dequeue(role="implementer", claimed_via="dispatcher")
+    assert claimed is not None and claimed.task_id == "x2-match"
+    with pytest.raises(AdmissionRefused):
+        q.record_dispatch("x2-match", channel="subprocess", agent="codex", target="pid:1", model="model-A")
+    with pytest.raises(AdmissionRefused):
+        q.record_dispatch("x2-match", channel="subprocess", agent="gemini", target="pid:1", model="model-B")
+    with pytest.raises(AdmissionRefused):
+        q.record_dispatch("x2-match", channel="subprocess", agent="gemini", target="pid:1", model="")
+    # Exact pinned agent and model succeeds at dispatch!
+    assert q.record_dispatch("x2-match", channel="subprocess", agent="gemini", target="pid:1", model="model-A") is not None
+
+
+def test_r1_f2_missing_actual_model_fails_closed_no_rung_released(q, tmp_path, monkeypatch):
+    monkeypatch.setattr("agent_crew.github.pr_has_comment_containing", lambda *a, **kw: False)
+    monkeypatch.setattr(TaskQueue, "_resolve_review_head", lambda *a: HEAD_A)
+    exhausted(q)
+    assert q.enqueue(extra("x1")) == "x1"
+    # Unpinned dispatch where actual model was empty / unknown.
+    _fail_dispatched(
+        q, "x1",
+        kind="agent_failed", reason="provider_error", provider_code="cyber_policy",
+        agent="codex", model=None,
+    )
+    with q._connect() as conn:
+        ev, reason = gate.provider_no_work_evidence(conn, "x1")
+        assert ev is None and reason == "UNKNOWN_LINEAGE:provider_or_model_unknown"
+    assert q.release_provider_no_work_failure("x1") is False
+    assert _releases(q) == []
+
+    # Named route also refuses without releasing or consuming a rung.
+    req = extra("x1b", capability_id="lineage_design_round", replaces_task_id="x1",
+                agent_override="codex", model="gpt-5")
+    req.context["technical_extra_round"]["authorizer"] = "alfred"
+    req.context["technical_extra_round"]["replaces_task_id"] = "x1"
+    signed_rep = _signed_for_replace(
+        q, tmp_path, review_id="review1", finding="111", replaces="x1", task_id="x1b"
+    )
+    denied(signed_rep, req, "UNKNOWN_LINEAGE:provider_or_model_unknown")
+
+
+def test_r1_f2_changed_runtime_default_enforces_pinned_model_at_dispatch(
+    q, tmp_path, monkeypatch, unused_tcp_port
+):
+    wt = tmp_path / "codex-wt"
+    head = _init_git_repo(wt)
+    monkeypatch.setattr("agent_crew.github.pr_has_comment_containing", lambda *a, **kw: False)
+    monkeypatch.setattr(TaskQueue, "_resolve_review_head", lambda *a: head)
+    exhausted(q)
+    assert q.enqueue(extra("x1")) == "x1"
+    _fail_dispatched(
+        q, "x1",
+        kind="agent_failed", reason="provider_error", provider_code="cyber_policy",
+        agent="codex", model="model-A", head_sha=head,
+    )
+    assert q.release_provider_no_work_failure("x1") is True
+    assert q.enqueue(extra("x1b", agent_override="codex", model="model-A")) == "x1b"
+
+    # Runtime default changes to model-B before x1b dispatches!
+    monkeypatch.setenv("AGENT_CREW_CODEX_MODEL", "model-B")
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({
+        "role_agents": {"implementer": "codex", "reviewer": "claude", "tester": "script"},
+        "worktrees": {"codex": str(wt)},
+    }))
+    monkeypatch.delenv("AGENT_CREW_CONTRACT_EMIT_CMD", raising=False)
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "0")
+    monkeypatch.setenv("AGENT_CREW_WORKTREE_SYNC_DISABLED", "1")
+    monkeypatch.setattr(server, "_prepare_worktree_for_task", lambda *a, **kw: head)
+    monkeypatch.setattr(server, "_format_task_message", lambda *a, **kw: "fix gate")
+
+    seen_cmds: list[list[str]] = []
+
+    async def fake_codex(*args, stdout, **kwargs):
+        seen_cmds.append(list(args))
+        return SimpleNamespace(pid=12346, returncode=1, wait=AsyncMock(return_value=1))
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_codex)
+    app = server.create_app(
+        db_path=q.db_path, state_path=str(state), project="agent_crew", port=unused_tcp_port,
+        watchdog_disabled=True, anomaly_disabled=True, coordinator_notify_fn=lambda msg: True,
+    )
+    with TestClient(app):
+        claimed = q.dequeue(agent="codex", role="implementer", claimed_via="dispatcher")
+        assert claimed is not None and claimed.task_id == "x1b"
+        asyncio.run(app.state.dispatch_task(claimed, "implementer"))
+
+    assert len(seen_cmds) == 1
+    cmd = seen_cmds[0]
+    assert "--model" in cmd and cmd[cmd.index("--model") + 1] == "model-A"
+    assert q.get_attribution("x1b")["model"] == "model-A"
+
+
+# --- r1 Finding 3: Codex terminal missing num_turns fails closed & strict prelaunch proof ---
+
+@pytest.mark.parametrize("lines,expected", [
+    # Exact ChatGPT counterexample: error num_turns=0 then turn.failed without num_turns -> None.
+    ([
+        {"type": "error", "code": "invalid_model", "num_turns": 0},
+        {"type": "turn.failed", "error": {"code": "invalid_model"}},
+    ], None),
+    # Reversed order -> None.
+    ([
+        {"type": "turn.failed", "error": {"code": "invalid_model"}},
+        {"type": "error", "code": "invalid_model", "num_turns": 0},
+    ], None),
+    # Missing / bool / string / negative turns -> None.
+    ([{"type": "turn.failed", "error": {"code": "invalid_model"}}], None),
+    ([{"type": "error", "code": "invalid_model", "num_turns": False}], None),
+    ([{"type": "error", "code": "invalid_model", "num_turns": True}], None),
+    ([{"type": "error", "code": "invalid_model", "num_turns": "0"}], None),
+    ([{"type": "error", "code": "invalid_model", "num_turns": -1}], None),
+    # Completed activity alongside unanimous 0 turns -> None.
+    ([
+        {"type": "item.completed", "item": {"type": "command_execution"}},
+        {"type": "turn.failed", "num_turns": 0, "error": {"code": "invalid_model"}},
+    ], None),
+    # Unanimous explicit 0 turns across all terminal outcomes (with harmless thread.started) -> 0.
+    ([
+        {"type": "thread.started", "thread_id": "t1"},
+        {"type": "error", "code": "invalid_model", "num_turns": 0},
+        {"type": "turn.failed", "num_turns": 0, "error": {"code": "invalid_model"}},
+    ], 0),
+])
+def test_r1_f3_codex_terminal_activity_and_missing_turns_fail_closed(tmp_path, lines, expected):
+    log = tmp_path / "codex.log"
+    log.write_text("\n".join(json.dumps(line) for line in lines) + "\n")
+    assert provider_num_turns_from_log(str(log), agent="codex") == expected
+
+
+def test_r1_f3_codex_attempt_boundary_and_fake_prelaunch_rejected(q, tmp_path, monkeypatch):
+    # Attempt boundary via since_offset isolates attempt 2 from attempt 1's missing turns.
+    log = tmp_path / "codex_attempts.log"
+    attempt1 = json.dumps({"type": "turn.failed", "error": {"code": "invalid_model"}}) + "\n"
+    attempt2 = json.dumps({"type": "turn.failed", "num_turns": 0, "error": {"code": "invalid_model"}}) + "\n"
+    log.write_text(attempt1 + attempt2)
+    assert provider_num_turns_from_log(str(log), agent="codex", since_offset=0) is None
+    assert provider_num_turns_from_log(str(log), agent="codex", since_offset=len(attempt1.encode())) == 0
+
+    # Fake prelaunch proof when subprocess PID was actually bound must fail closed.
+    monkeypatch.setattr("agent_crew.github.pr_has_comment_containing", lambda *a, **kw: False)
+    monkeypatch.setattr(TaskQueue, "_resolve_review_head", lambda *a: HEAD_A)
+    exhausted(q)
+    assert q.enqueue(extra("x1")) == "x1"
+    _fail_dispatched(
+        q, "x1",
+        kind="config_error", reason="config_error", provider_code="invalid_model",
+        agent="codex", model="gpt-5", target="pid:99999",
+        extra_error={"provider_launched": False, "launch_state": "not_launched", "not_run": True},
+    )
+    assert q.release_provider_no_work_failure("x1") is False
+
+
+# --- r1 Finding 4: Nested code conflicts and AGY structured quota+timeout fail closed ---
+
+@pytest.mark.parametrize("agent,record", [
+    ("codex", {"type": "error", "codex_error_info": {"code": "cyber_policy", "type": "timeout"}}),
+    ("codex", {"type": "error", "codex_error_info": {"code": "timeout", "type": "cyber_policy"}}),
+    ("codex", {"type": "turn.failed", "error": {"codex_error_info": {"cyber_policy": {"type": "timeout"}}}}),
+    ("agy", {
+        "event": "result",
+        "result": {
+            "status": "ERROR",
+            "num_turns": 0,
+            "error": {"status": "RESOURCE_EXHAUSTED", "code": 429, "type": "timeout"},
+        },
+    }),
+    ("gemini", {
+        "status": "RESOURCE_EXHAUSTED",
+        "error_code": 429,
+        "type": "timeout",
+    }),
+])
+def test_r1_f4_nested_and_structured_quota_conflicts_fail_closed(agent, record):
+    parsed = classify_provider_record(agent, record, failed_at=1000)
+    assert parsed is not None
+    assert parsed["kind"] == FailureKind.AGENT_FAILED.value
+    assert parsed["provider_code"] == "conflict"
+    assert parsed["provider_code_conflict"] is True
+    assert provider_no_work_failure_code(parsed) is None
+
+
+def test_r1_f4_controls_ordinary_agy_quota_and_wrapper_policy_pass():
+    # Ordinary AGY structured quota stays eligible provider_limit with retry semantics intact.
+    quota = classify_provider_record(
+        "agy",
+        {
+            "event": "result",
+            "result": {
+                "status": "ERROR",
+                "num_turns": 0,
+                "error": {"status": "RESOURCE_EXHAUSTED", "code": 429, "retry_after": 30},
+            },
+        },
+        failed_at=1000,
+    )
+    assert quota == {
+        "kind": FailureKind.PROVIDER_LIMIT.value,
+        "provider_code": "resource_exhausted",
+        "retry_after": 30.0,
+        "retry_at": 1030.0,
+    }
+    assert provider_no_work_failure_code(quota) == ("provider_limit", "resource_exhausted")
+
+    # Genuine wrapper + policy in either field order passes.
+    for info in (
+        {"code": "cyber_policy", "type": "internal_error"},
+        {"code": "internal_error", "type": "cyber_policy"},
+    ):
+        pol = classify_provider_record("codex", {"type": "error", "codex_error_info": info})
+        assert pol == {
+            "kind": FailureKind.AGENT_FAILED.value,
+            "provider_code": "cyber_policy",
+            "retry_after": None,
+        }
+        assert provider_no_work_failure_code({**pol, "reason": "provider_error"}) == (
+            "policy_refusal", "cyber_policy"
+        )
+
+    # Direct content_policy_refusal_code rejects nested conflicts too.
+    assert content_policy_refusal_code({
+        "kind": "agent_failed",
+        "reason": "provider_error",
+        "codex_error_info": {"code": "cyber_policy", "type": "timeout"},
+    }) is None
+
+
+# --- r1 Finding 5: Recovery hole on DB fault before commit + no destructive cleanup ---
+
+def test_r1_f5_db_fault_preserves_obligation_refuses_reset_and_recovers_on_reconcile(
+    spent, tmp_path, monkeypatch, unused_tcp_port
+):
+    q = spent
+    wt = tmp_path / "codex-wt"
+    head = _init_git_repo(wt)
+    monkeypatch.setattr(TaskQueue, "_resolve_review_head", lambda *a: head)
+    assert q.enqueue(terminal("term1", model="strong")) == "term1"
+
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({
+        "role_agents": {"implementer": "codex", "reviewer": "claude", "tester": "script"},
+        "worktrees": {"codex": str(wt)},
+    }))
+    monkeypatch.delenv("AGENT_CREW_CONTRACT_EMIT_CMD", raising=False)
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "0")
+    monkeypatch.setenv("AGENT_CREW_WORKTREE_SYNC_DISABLED", "1")
+    monkeypatch.setattr(server, "_prepare_worktree_for_task", lambda *a, **kw: head)
+    monkeypatch.setattr(server, "_format_task_message", lambda *a, **kw: "fix gate")
+
+    async def fake_codex(*args, stdout, **kwargs):
+        stdout.write((json.dumps({
+            "type": "error", "message": "Refused", "codex_error_info": "cyber_policy",
+        }) + "\n").encode())
+        return SimpleNamespace(pid=12345, returncode=1, wait=AsyncMock(return_value=1))
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_codex)
+
+    # Inject a persistent DB fault on record_failed_worktree_evidence so commit fails after retries.
+    orig_record = TaskQueue.record_failed_worktree_evidence
+    fault_calls = {"n": 0}
+
+    def failing_record(self, *args, **kwargs):
+        fault_calls["n"] += 1
+        raise sqlite3.OperationalError("simulated disk I/O error")
+
+    monkeypatch.setattr(TaskQueue, "record_failed_worktree_evidence", failing_record)
+
+    # Track whether git checkout/clean was destructively executed.
+    orig_subproc_run = subprocess.run
+    reset_calls: list[list[str]] = []
+
+    def tracking_run(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and len(cmd) >= 4 and cmd[0] == "git" and cmd[3] in ("checkout", "clean"):
+            reset_calls.append(cmd)
+        return orig_subproc_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", tracking_run)
+
+    app = server.create_app(
+        db_path=q.db_path, state_path=str(state), project="agent_crew", port=unused_tcp_port,
+        watchdog_disabled=True, anomaly_disabled=True, coordinator_notify_fn=lambda msg: True,
+    )
+    with TestClient(app):
+        claimed = q.dequeue(agent="codex", role="implementer", claimed_via="dispatcher")
+        assert claimed is not None and claimed.task_id == "term1"
+        asyncio.run(app.state.dispatch_task(claimed, "implementer"))
+
+    assert fault_calls["n"] >= 1
+    # Crucial: reset_safe did NOT stay True on DB fault -> no destructive git checkout/clean!
+    assert reset_calls == []
+    assert _releases(q) == []
+    # Durable obligation spool survived the DB fault!
+    spool_dir = q._worktree_obligation_dir()
+    assert spool_dir is not None and len(list(tmp_path.glob("worktree_evidence_obligations/*.json"))) == 1
+
+    # Restore DB health and simulate a dirty/reused worktree later — recovery MUST use
+    # the immutable pre-reuse spool observation without re-inspecting the worktree!
+    monkeypatch.setattr(TaskQueue, "record_failed_worktree_evidence", orig_record)
+    (wt / "tracked.txt").write_text("later reused tree mutation\n")
+    wt_inspect = AsyncMock(side_effect=AssertionError("must not re-inspect worktree"))
+    monkeypatch.setattr(server, "_stash_dirty_worktree", wt_inspect)
+
+    # Startup/reconcile replays the durable obligation, records clean+head, and releases once.
+    app2 = server.create_app(
+        db_path=q.db_path, state_path=str(state), project="agent_crew", port=unused_tcp_port,
+        watchdog_disabled=True, anomaly_disabled=True, coordinator_notify_fn=lambda msg: True,
+    )
+    with TestClient(app2):
+        pass
+    assert wt_inspect.call_count == 0
+    assert len(_releases(q)) == 1
+    assert list(tmp_path.glob("worktree_evidence_obligations/*.json")) == []
+    # Duplicate reconciliation is idempotent.
+    assert q.reconcile_provider_no_work_releases(mark_lost_obligations=True) == []
+    assert len(_releases(q)) == 1
+    assert q.enqueue(terminal("term1b", model="strong")) == "term1b"
+
+
+def test_r1_f5_dirty_worktree_db_fault_refuses_reset_and_recovers_dirty_no_release(
+    spent, tmp_path, monkeypatch, unused_tcp_port
+):
+    q = spent
+    wt = tmp_path / "codex-wt"
+    head = _init_git_repo(wt)
+    monkeypatch.setattr(TaskQueue, "_resolve_review_head", lambda *a: head)
+    assert q.enqueue(terminal("term1", model="strong")) == "term1"
+
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({
+        "role_agents": {"implementer": "codex", "reviewer": "claude", "tester": "script"},
+        "worktrees": {"codex": str(wt)},
+    }))
+    monkeypatch.delenv("AGENT_CREW_CONTRACT_EMIT_CMD", raising=False)
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "0")
+    monkeypatch.setenv("AGENT_CREW_WORKTREE_SYNC_DISABLED", "1")
+    monkeypatch.setattr(server, "_prepare_worktree_for_task", lambda *a, **kw: head)
+    monkeypatch.setattr(server, "_format_task_message", lambda *a, **kw: "fix gate")
+
+    async def fake_codex(*args, stdout, **kwargs):
+        (wt / "tracked.txt").write_text("uncommitted work\n")
+        stdout.write((json.dumps({
+            "type": "error", "message": "Refused", "codex_error_info": "cyber_policy",
+        }) + "\n").encode())
+        return SimpleNamespace(pid=12345, returncode=1, wait=AsyncMock(return_value=1))
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_codex)
+    orig_record = TaskQueue.record_failed_worktree_evidence
+    monkeypatch.setattr(
+        TaskQueue, "record_failed_worktree_evidence",
+        lambda self, *a, **kw: (_ for _ in ()).throw(sqlite3.OperationalError("db fault")),
+    )
+    orig_subproc_run = subprocess.run
+    reset_calls: list[list[str]] = []
+
+    def tracking_run(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and len(cmd) >= 4 and cmd[0] == "git" and cmd[3] in ("checkout", "clean"):
+            reset_calls.append(cmd)
+        return orig_subproc_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", tracking_run)
+
+    app = server.create_app(
+        db_path=q.db_path, state_path=str(state), project="agent_crew", port=unused_tcp_port,
+        watchdog_disabled=True, anomaly_disabled=True, coordinator_notify_fn=lambda msg: True,
+    )
+    with TestClient(app):
+        claimed = q.dequeue(agent="codex", role="implementer", claimed_via="dispatcher")
+        assert claimed is not None and claimed.task_id == "term1"
+        asyncio.run(app.state.dispatch_task(claimed, "implementer"))
+
+    assert reset_calls == []
+    assert _releases(q) == []
+
+    # Recover DB: spool replays dirty wip_stash evidence and does NOT release the rung.
+    monkeypatch.setattr(TaskQueue, "record_failed_worktree_evidence", orig_record)
+    assert q.reconcile_provider_no_work_releases(mark_lost_obligations=True) == []
+    assert _releases(q) == []
+    assert q.get_task("term1").error_info["worktree_clean"] is False
+    assert q.get_task("term1").error_info.get("wip_stash")
+    denied(q, terminal("term1b", model="strong"), "terminal_rounds_exhausted")

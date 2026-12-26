@@ -917,6 +917,122 @@ def _replacement_refusal(conn, child, *, named, review_ctx, current_pr_head):
     return None
 
 
+def _is_finite_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def actual_attempt_provider_and_model(
+    conn,
+    task_id: str,
+    *,
+    expected_attempt: int | None = None,
+    expected_receipt_id: str | None = None,
+    error_info: dict | None = None,
+) -> tuple[str | None, str | None, str | None]:
+    """Return actual attempt-bound ``(agent, model, error)`` for ``task_id``.
+
+    Reads actual dispatch and attribution records (never declarative context
+    fields). Missing or contradictory evidence fails closed as UNKNOWN.
+    """
+    row = conn.execute(
+        "SELECT dispatch_attempt, dispatch_agent, receipt_id, error_info "
+        "FROM tasks WHERE task_id=?",
+        (task_id,),
+    ).fetchone()
+    if row is None:
+        return None, None, "UNKNOWN_LINEAGE:provider_or_model_unknown"
+    attempt = row["dispatch_attempt"]
+    receipt_id = row["receipt_id"]
+    if type(attempt) is not int or attempt < 1:
+        return None, None, "UNKNOWN_LINEAGE:provider_or_model_unknown"
+    if not isinstance(receipt_id, str) or not receipt_id.strip():
+        return None, None, "UNKNOWN_LINEAGE:provider_or_model_unknown"
+    if expected_attempt is not None and (type(expected_attempt) is not int or attempt != expected_attempt):
+        return None, None, "UNKNOWN_LINEAGE:provider_or_model_unknown"
+    if expected_receipt_id is not None and receipt_id != expected_receipt_id:
+        return None, None, "UNKNOWN_LINEAGE:provider_or_model_unknown"
+
+    raw_agent = row["dispatch_agent"]
+    if not isinstance(raw_agent, str) or not raw_agent.strip():
+        return None, None, "UNKNOWN_LINEAGE:provider_or_model_unknown"
+    actual_agent = raw_agent.strip().lower()
+
+    if error_info is None:
+        try:
+            parsed_err = json.loads(row["error_info"] or "{}")
+            error_info = parsed_err if isinstance(parsed_err, dict) else {}
+        except (TypeError, ValueError):
+            return None, None, "UNKNOWN_LINEAGE:provider_or_model_unknown"
+
+    err_provider = error_info.get("provider") if isinstance(error_info, dict) else None
+    if isinstance(err_provider, str) and err_provider.strip():
+        if err_provider.strip().lower() != actual_agent:
+            return None, None, "UNKNOWN_LINEAGE:provider_or_model_conflict"
+
+    dispatched_models: list[str | None] = []
+    saw_dispatched_model_key = False
+    for ev in conn.execute(
+        "SELECT fields FROM task_exec_events WHERE task_id=? AND event='dispatched' ORDER BY event_id",
+        (task_id,),
+    ):
+        try:
+            fields = json.loads(ev["fields"])
+        except (TypeError, ValueError):
+            return None, None, "UNKNOWN_LINEAGE:provider_or_model_unknown"
+        if not isinstance(fields, dict):
+            return None, None, "UNKNOWN_LINEAGE:provider_or_model_unknown"
+        ev_attempt = fields.get("attempt")
+        if ev_attempt != attempt:
+            continue
+        ev_receipt = fields.get("receipt_id")
+        if ev_receipt is not None and ev_receipt != receipt_id:
+            continue
+        ev_agent = fields.get("agent")
+        if isinstance(ev_agent, str) and ev_agent.strip():
+            if ev_agent.strip().lower() != actual_agent:
+                return None, None, "UNKNOWN_LINEAGE:provider_or_model_conflict"
+        if "model" in fields:
+            saw_dispatched_model_key = True
+            ev_model = fields.get("model")
+            if isinstance(ev_model, str) and ev_model.strip():
+                dispatched_models.append(ev_model.strip())
+            else:
+                dispatched_models.append(None)
+
+    attr = conn.execute(
+        "SELECT agent, model FROM task_attribution WHERE task_id=?",
+        (task_id,),
+    ).fetchone()
+    attr_agent = None
+    attr_model = None
+    if attr is not None:
+        if isinstance(attr["agent"], str) and attr["agent"].strip():
+            attr_agent = attr["agent"].strip().lower()
+            if attr_agent != actual_agent:
+                return None, None, "UNKNOWN_LINEAGE:provider_or_model_conflict"
+        if isinstance(attr["model"], str) and attr["model"].strip():
+            attr_model = attr["model"].strip()
+
+    actual_model: str | None = None
+    if saw_dispatched_model_key:
+        if any(m is None for m in dispatched_models) or len(set(dispatched_models)) != 1:
+            return None, None, "UNKNOWN_LINEAGE:provider_or_model_unknown"
+        actual_model = dispatched_models[0]
+        if attr_model is not None and attr_model != actual_model:
+            return None, None, "UNKNOWN_LINEAGE:provider_or_model_conflict"
+    elif attempt == 1 and attr_model is not None and attr_agent == actual_agent:
+        actual_model = attr_model
+
+    if not actual_model:
+        return None, None, "UNKNOWN_LINEAGE:provider_or_model_unknown"
+
+    err_model = error_info.get("provider_evidence_model") if isinstance(error_info, dict) else None
+    if isinstance(err_model, str) and err_model.strip() and err_model.strip() != actual_model:
+        return None, None, "UNKNOWN_LINEAGE:provider_or_model_conflict"
+
+    return actual_agent, actual_model, None
+
+
 def provider_no_work_evidence(
     conn,
     task_id: str,
@@ -928,11 +1044,13 @@ def provider_no_work_evidence(
 
     Shared by both the release-receipt route (``queue.py``) and the named
     same-rung replacement route (``lineage_human_gate.py``). Missing, malformed,
-    dirty, moved, stale-attempt, or contradictory evidence always fails closed.
+    dirty, moved, stale-attempt, legacy, future/reversed-timestamp, or
+    contradictory evidence always fails closed.
     """
     row = conn.execute(
         "SELECT status, context, error_info, summary, result_posted_at, "
-        "dispatch_attempt, dispatch_agent, receipt_id FROM tasks WHERE task_id=?",
+        "dispatch_attempt, dispatch_agent, dispatch_target, receipt_id "
+        "FROM tasks WHERE task_id=?",
         (task_id,),
     ).fetchone()
     if row is None or row["status"] != "failed":
@@ -951,29 +1069,8 @@ def provider_no_work_evidence(
         return None, "commit_recorded"
 
     posted = row["result_posted_at"]
-    dispatcher_failed = False
-    exec_events = set()
-    for ev in conn.execute(
-            "SELECT event, at, fields FROM task_exec_events WHERE task_id=?", (task_id,)):
-        exec_events.add(ev["event"])
-        try:
-            ev_fields = json.loads(ev["fields"])
-        except (TypeError, ValueError):
-            return None, "invalid_event_fields"
-        if not isinstance(ev_fields, dict) or any(ev_fields.get(k) for k in _COMMIT_KEYS):
-            return None, "invalid_or_commit_event"
-        if (ev["event"] == "dispatcher_failed" and ev_fields.get("status") == "failed"
-                and ev["at"] == posted and posted is not None):
-            dispatcher_failed = True
-    if not dispatcher_failed or exec_events & _RESULT_OR_COMMIT_EVENTS:
-        return None, "worker_result_or_commit"
-
-    if error.get("provider_code_conflict"):
-        return None, "conflicting_provider_code"
-    typed = provider_no_work_failure_code(error)
-    if typed is None:
-        return None, "non_replaceable_failure_kind"
-    category, failure_code = typed
+    if not _is_finite_number(posted):
+        return None, "unproved_terminal_timestamp"
 
     dispatch_attempt = row["dispatch_attempt"]
     receipt_id = row["receipt_id"]
@@ -982,13 +1079,62 @@ def provider_no_work_evidence(
     if not isinstance(receipt_id, str) or not receipt_id.strip():
         return None, "unproved_attempt_binding"
 
+    dispatcher_failed_events: list[tuple[int, float, dict]] = []
+    exec_events = set()
+    all_events: list[tuple[int, str, float, dict]] = []
+    launched_pid_event = False
+    for ev in conn.execute(
+            "SELECT event_id, event, at, fields FROM task_exec_events "
+            "WHERE task_id=? ORDER BY event_id", (task_id,)):
+        exec_events.add(ev["event"])
+        try:
+            ev_fields = json.loads(ev["fields"])
+        except (TypeError, ValueError):
+            return None, "invalid_event_fields"
+        if not isinstance(ev_fields, dict) or any(ev_fields.get(k) for k in _COMMIT_KEYS):
+            return None, "invalid_or_commit_event"
+        all_events.append((ev["event_id"], ev["event"], ev["at"], ev_fields))
+        if ev["event"] in ("dispatched", "target_bound"):
+            tgt = ev_fields.get("target")
+            if isinstance(tgt, str) and tgt.startswith("pid:"):
+                launched_pid_event = True
+        if ev["event"] == "dispatcher_failed":
+            dispatcher_failed_events.append((ev["event_id"], ev["at"], ev_fields))
+    if exec_events & _RESULT_OR_COMMIT_EVENTS or "timed_out" in exec_events:
+        return None, "worker_result_or_commit"
+    if len(dispatcher_failed_events) != 1:
+        return None, "worker_result_or_commit"
+    failure_event_id, failure_event_at, failure_event_fields = dispatcher_failed_events[0]
+    if failure_event_fields.get("status") != "failed" or failure_event_at != posted:
+        return None, "worker_result_or_commit"
+    if ("dispatch_attempt" in failure_event_fields
+            and failure_event_fields.get("dispatch_attempt") != dispatch_attempt):
+        return None, "unproved_attempt_binding"
+    if ("receipt_id" in failure_event_fields
+            and failure_event_fields.get("receipt_id") != receipt_id):
+        return None, "unproved_attempt_binding"
+    for ev_id, ev_name, ev_at, _ in all_events:
+        if ev_name in ("claimed", "dispatched", "requeued", "started", "heartbeat"):
+            if ev_id > failure_event_id or (_is_finite_number(ev_at) and ev_at > posted):
+                return None, "competing_or_subsequent_activity"
+
+    if error.get("provider_code_conflict"):
+        return None, "conflicting_provider_code"
+    typed = provider_no_work_failure_code(error)
+    if typed is None:
+        return None, "non_replaceable_failure_kind"
+    category, failure_code = typed
+
     prov_attempt = error.get("provider_evidence_attempt")
     prov_receipt = error.get("provider_evidence_receipt_id")
+    prov_posted = error.get("provider_evidence_posted_at")
     if (type(prov_attempt) is not int or prov_attempt != dispatch_attempt
-            or prov_receipt != receipt_id):
+            or prov_receipt != receipt_id
+            or not _is_finite_number(prov_posted) or prov_posted != posted):
         return None, "unproved_attempt_binding"
 
-    if error.get("wip_stash") or error.get("wip_stash_error") or error.get("worktree_dirty"):
+    if (error.get("wip_stash") or error.get("wip_stash_error") or error.get("worktree_dirty")
+            or error.get("worktree_evidence_state") == "unobserved_lost"):
         return None, "worktree_edits_recorded"
 
     stored_clean = error.get("worktree_clean")
@@ -999,8 +1145,16 @@ def provider_no_work_evidence(
 
     wt_attempt = error.get("worktree_evidence_attempt")
     wt_receipt = error.get("worktree_evidence_receipt_id")
+    wt_posted = error.get("worktree_evidence_posted_at")
+    wt_event_id = error.get("worktree_evidence_failure_event_id")
+    wt_observed_at = error.get("worktree_evidence_observed_at")
+    now = time.time()
     if (type(wt_attempt) is not int or wt_attempt != dispatch_attempt
-            or wt_receipt != receipt_id):
+            or wt_receipt != receipt_id
+            or not _is_finite_number(wt_posted) or wt_posted != posted
+            or type(wt_event_id) is not int or wt_event_id != failure_event_id
+            or not _is_finite_number(wt_observed_at)
+            or wt_observed_at < posted or wt_observed_at > now):
         return None, "unproved_worktree_attempt_binding"
 
     head_sha = _norm_sha(error.get("worktree_head_sha"))
@@ -1014,6 +1168,15 @@ def provider_no_work_evidence(
     anchors = [sha for sha in (base_sha, admit_sha) if sha is not None]
     if not anchors or any(sha != head_sha for sha in anchors):
         return None, "worktree_head_moved"
+
+    actual_agent, actual_model, attr_err = actual_attempt_provider_and_model(
+        conn, task_id,
+        expected_attempt=dispatch_attempt,
+        expected_receipt_id=receipt_id,
+        error_info=error,
+    )
+    if attr_err or not actual_agent or not actual_model:
+        return None, attr_err or "UNKNOWN_LINEAGE:provider_or_model_unknown"
 
     if category in ("config_error", "provider_limit"):
         if ctx.get("transient_retry_attempt"):
@@ -1029,11 +1192,23 @@ def provider_no_work_evidence(
         if error.get("provider_activity_conflict"):
             return None, "provider_activity_conflict"
         num_turns = error.get("provider_num_turns")
-        explicit_zero_turns = (type(num_turns) is int and num_turns == 0)
+        explicit_zero_turns = (
+            type(num_turns) is int and num_turns == 0
+            and error.get("provider_launched") is not False
+        )
+        raw_target = row["dispatch_target"]
+        launched_pid_target = isinstance(raw_target, str) and raw_target.startswith("pid:")
         explicit_prelaunch = (
-            error.get("provider_launched") is False
+            num_turns is None
+            and error.get("provider_launched") is False
             and error.get("launch_state") == "not_launched"
             and error.get("not_run") is True
+            and error.get("pid") is None
+            and error.get("returncode") is None
+            and error.get("provider_exit_code") is None
+            and not launched_pid_target
+            and not launched_pid_event
+            and failure_event_fields.get("outcome") == "not_run"
         )
         if num_turns is not None and not explicit_zero_turns:
             return None, "provider_activity_nonzero_or_malformed"
@@ -1055,9 +1230,13 @@ def provider_no_work_evidence(
         "head_sha": head_sha,
         "worktree_clean": True,
         "dispatch_attempt": dispatch_attempt,
-        "dispatch_agent": row["dispatch_agent"],
+        "dispatch_agent": actual_agent,
+        "dispatch_model": actual_model,
         "receipt_id": receipt_id,
         "receipt_seq": receipts[-1]["seq"],
+        "result_posted_at": posted,
+        "failure_event_id": failure_event_id,
+        "worktree_observed_at": wt_observed_at,
     }, None)
 
 
@@ -1103,35 +1282,117 @@ def _same_rung_model_provider_refusal(
     *,
     context: dict,
 ) -> str | None:
-    """Verify a freed same-rung slot stays pinned to the exact original model and provider."""
+    """Verify a freed same-rung slot stays pinned to the exact actual model and provider.
+
+    Compares the replacement's explicit, enforceable provider and model pins
+    against the failed attempt's actual attempt-bound ``dispatch_agent`` and
+    recorded model (never equality of empty/declarative context fields). Missing
+    evidence on either side fails closed as ``UNKNOWN_LINEAGE:provider_or_model_unknown``.
+    """
+    actual_agent, actual_model, attr_err = actual_attempt_provider_and_model(conn, survivor)
+    if attr_err or not actual_agent or not actual_model:
+        return attr_err or "UNKNOWN_LINEAGE:provider_or_model_unknown"
+
     orig_pin = orig_fields.get("model_escalation")
     if orig_pin is None:
         orig_pin = orig_ctx.get("model_escalation")
     new_pin = context.get("model_escalation")
     if orig_pin != new_pin:
         return "model_mismatch"
-    if orig_ctx.get("model") != context.get("model"):
+
+    actual_family = provider_family(actual_agent)
+    esc_model: str | None = None
+    if new_pin is not None:
+        if not isinstance(new_pin, dict) or actual_family not in new_pin:
+            return "model_mismatch"
+        raw_esc = new_pin.get(actual_family)
+        if not isinstance(raw_esc, str) or not raw_esc.strip():
+            return "model_mismatch"
+        esc_model = raw_esc.strip()
+
+    ctx_model: str | None = None
+    if "model" in context and context.get("model") is not None:
+        raw_ctx_model = context.get("model")
+        if not isinstance(raw_ctx_model, str) or not raw_ctx_model.strip():
+            return "model_mismatch"
+        ctx_model = raw_ctx_model.strip()
+
+    if esc_model is not None and ctx_model is not None and esc_model != ctx_model:
         return "model_mismatch"
+    new_model = esc_model or ctx_model
 
-    orig_override = orig_ctx.get("agent_override")
-    new_override = context.get("agent_override")
-    orig_impl = orig_override or orig_ctx.get("implementer_agent")
-    new_impl = new_override or context.get("implementer_agent")
-
-    row = conn.execute(
-        "SELECT dispatch_agent FROM tasks WHERE task_id=?", (survivor,)
-    ).fetchone()
-    dispatch_agent = row["dispatch_agent"] if row is not None else None
-
-    if orig_override is not None and new_override != orig_override:
+    new_override_raw = context.get("agent_override")
+    new_impl_raw = context.get("implementer_agent")
+    if new_override_raw is not None and (not isinstance(new_override_raw, str) or not new_override_raw.strip()):
         return "provider_mismatch"
-    if orig_impl is not None:
-        if new_impl != orig_impl:
-            return "provider_mismatch"
-    elif new_impl is not None:
-        if not dispatch_agent or new_impl != dispatch_agent:
-            return "provider_mismatch"
+    if new_impl_raw is not None and (not isinstance(new_impl_raw, str) or not new_impl_raw.strip()):
+        return "provider_mismatch"
+    new_override = new_override_raw.strip().lower() if isinstance(new_override_raw, str) else None
+    new_impl = new_impl_raw.strip().lower() if isinstance(new_impl_raw, str) else None
+    if new_override is not None and new_impl is not None and new_override != new_impl:
+        return "provider_mismatch"
+    new_agent = new_override or new_impl
+
+    if new_model is not None and new_model != actual_model:
+        return "model_mismatch"
+    if new_agent is not None and new_agent != actual_agent:
+        return "provider_mismatch"
+    if new_agent is None or new_model is None:
+        return "UNKNOWN_LINEAGE:provider_or_model_unknown"
     return None
+
+
+def same_rung_replacement_pin(conn, task_id: str) -> tuple[str, str] | None:
+    """Return ``(agent, model)`` pinned when ``task_id`` was admitted on a freed rung."""
+    row = conn.execute(
+        "SELECT fields FROM task_exec_events "
+        "WHERE event='lineage_extra_round_admitted' "
+        "AND json_extract(fields, '$.admitted_task_id')=? "
+        "ORDER BY event_id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    try:
+        fields = json.loads(row["fields"] or "{}")
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(fields, dict):
+        return None
+    pin_agent = fields.get("same_rung_pin_agent")
+    pin_model = fields.get("same_rung_pin_model")
+    if (isinstance(pin_agent, str) and pin_agent.strip()
+            and isinstance(pin_model, str) and pin_model.strip()):
+        return pin_agent.strip().lower(), pin_model.strip()
+    return None
+
+
+def check_same_rung_pin(conn, task_id: str, agent: str | None, model: str | None = None) -> tuple[str, str] | None:
+    """Enforce the admitted same-rung provider and model pin at dispatch."""
+    pin = same_rung_replacement_pin(conn, task_id)
+    if pin is None:
+        return None
+    pinned_agent, pinned_model = pin
+    actual_agent = agent.strip().lower() if isinstance(agent, str) else ""
+    if actual_agent != pinned_agent:
+        raise LineageHumanGateError(task_id, "same_rung_pin:provider_mismatch")
+    if model is not None:
+        eff_model = model.strip() if isinstance(model, str) else ""
+    else:
+        attr = conn.execute(
+            "SELECT agent, model FROM task_attribution WHERE task_id=?",
+            (task_id,),
+        ).fetchone()
+        if (attr is not None
+                and isinstance(attr["agent"], str)
+                and attr["agent"].strip().lower() == pinned_agent
+                and isinstance(attr["model"], str)):
+            eff_model = attr["model"].strip()
+        else:
+            eff_model = ""
+    if eff_model != pinned_model:
+        raise LineageHumanGateError(task_id, "same_rung_pin:model_mismatch")
+    return pin
 
 
 def released_admission_records(conn):
@@ -1149,8 +1410,12 @@ def released_admission_records(conn):
         if original is None:
             raise LineageHumanGateError(event["task_id"], "UNKNOWN_LINEAGE:release")
         admission = json.loads(original["fields"])
-        row = conn.execute("SELECT status, dispatch_attempt, receipt_id FROM tasks WHERE task_id=?",
-                           (admission.get("admitted_task_id"),)).fetchone()
+        admitted_task_id = admission.get("admitted_task_id")
+        row = conn.execute(
+            "SELECT status, dispatch_attempt, receipt_id, result_posted_at, dispatch_agent "
+            "FROM tasks WHERE task_id=?",
+            (admitted_task_id,),
+        ).fetchone()
         is_provider_failure = fields.get("release_kind") == "provider_no_work_failure"
         expected_status = "failed" if is_provider_failure else "cancelled"
         if (admission_id in released or fields.get("admission") != admission
@@ -1162,16 +1427,38 @@ def released_admission_records(conn):
             base_sha = _norm_sha(fields.get("base_sha"))
             head_sha = _norm_sha(fields.get("head_sha"))
             rec_attempt = fields.get("dispatch_attempt")
+            rec_posted = fields.get("result_posted_at")
+            rec_failure_ev_id = fields.get("failure_event_id")
+            rec_agent = fields.get("dispatch_agent")
+            rec_model = fields.get("dispatch_model")
             if (not base_sha or base_sha != head_sha
                     or fields.get("worktree_clean") is not True
                     or not isinstance(fields.get("failure_code"), str)
                     or not fields["failure_code"].strip()
-                    or ("dispatch_attempt" in fields and (
-                        type(rec_attempt) is not int or rec_attempt != row["dispatch_attempt"]))
+                    or type(rec_attempt) is not int or rec_attempt < 1
+                    or rec_attempt != row["dispatch_attempt"]
+                    or not isinstance(fields.get("receipt_id"), str)
+                    or not fields["receipt_id"].strip()
                     or fields.get("receipt_id") != row["receipt_id"]
+                    or not _is_finite_number(rec_posted)
+                    or rec_posted != row["result_posted_at"]
+                    or type(rec_failure_ev_id) is not int or rec_failure_ev_id < 1
+                    or not isinstance(rec_agent, str) or not rec_agent.strip()
+                    or not isinstance(rec_model, str) or not rec_model.strip()
                     or admission.get("replaces_admission_event_id") is not None
                     or admission.get("replaces_task_id") is not None
                     or admission.get("replaces_rung_event_id") is not None):
+                raise LineageHumanGateError(event["task_id"], "UNKNOWN_LINEAGE:release")
+            ev, _ = provider_no_work_evidence(conn, admitted_task_id)
+            if (ev is None
+                    or ev["dispatch_attempt"] != rec_attempt
+                    or ev["receipt_id"] != fields.get("receipt_id")
+                    or ev["result_posted_at"] != rec_posted
+                    or ev["failure_event_id"] != rec_failure_ev_id
+                    or ev["dispatch_agent"] != rec_agent.strip().lower()
+                    or ev["dispatch_model"] != rec_model.strip()
+                    or ev["head_sha"] != head_sha
+                    or ev["failure_code"] != fields.get("failure_code")):
                 raise LineageHumanGateError(event["task_id"], "UNKNOWN_LINEAGE:release")
         released[admission_id] = fields
     return released
@@ -4499,6 +4786,11 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         a.get("grant_kind") == "corrective_round" for a in admissions)
     if corrective and has_corrective:
         return deny("corrective_rounds_exhausted")
+    def _deny_same_rung_pin(pin_reason: str):
+        if pin_reason.startswith("UNKNOWN_LINEAGE:"):
+            return deny(pin_reason)
+        return deny(f"invalid_replacement_target:{pin_reason}")
+
     if terminal_round:
         if inherited.get("terminal_rounds", 0):
             return deny("terminal_rounds_exhausted")
@@ -4545,7 +4837,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                 conn, pin_survivor, pin_fields, by_id[pin_survivor][1], context=context
             )
             if pin_reason:
-                return deny(f"invalid_replacement_target:{pin_reason}")
+                return _deny_same_rung_pin(pin_reason)
     elif reconciliation is not None:
         if (inherited_extra or total != 2 or has_design or has_corrective
                 or any(a.get("grant_kind") != "technical_extra_round" for a in admissions)):
@@ -4556,7 +4848,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                 conn, pin_survivor, pin_fields, by_id[pin_survivor][1], context=context
             )
             if pin_reason:
-                return deny(f"invalid_replacement_target:{pin_reason}")
+                return _deny_same_rung_pin(pin_reason)
     elif corrective:
         if has_design:
             # #1339: only the signed design's own refused review can open
@@ -4598,7 +4890,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                 conn, pin_survivor, pin_fields, by_id[pin_survivor][1], context=context
             )
             if pin_reason:
-                return deny(f"invalid_replacement_target:{pin_reason}")
+                return _deny_same_rung_pin(pin_reason)
     # A changed or conflicting PR can disqualify a fresh allowance, but
     # cannot turn a replacement's spent x1 into a second technical slot.
     elif total >= 2 or (replacement_root and admissions):
@@ -4609,7 +4901,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
             conn, pin_survivor, pin_fields, by_id[pin_survivor][1], context=context
         )
         if pin_reason:
-            return deny(f"invalid_replacement_target:{pin_reason}")
+            return _deny_same_rung_pin(pin_reason)
     # The next refusal must descend from the last admitted round; an unrelated
     # old refusal sharing the issue cannot authorize concurrent work.
     if admissions and admissions[-1].get("admitted_task_id") not in ancestors:
@@ -4639,7 +4931,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     # Only the derived identifier may enter the one-use ledger.
     grant = dict(grant)
     for key in ("design_decision_id", "replacement_kind", "replaces_admission_event_id",
-                "replaces_rung_event_id",
+                "replaces_rung_event_id", "same_rung_pin_agent", "same_rung_pin_model",
                 "design_policy_hash", "design_policy_generation"):
         grant.pop(key, None)
     grant.pop("corrective_design_task_id", None)
@@ -4670,6 +4962,12 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         extra_replacement_fields["replaces_task_id"] = released_replacement_target
     elif same_rung_pin_check is not None:
         extra_replacement_fields["replaces_task_id"] = same_rung_pin_check[0]
+    if same_rung_pin_check is not None:
+        pin_agent, pin_model, pin_err = actual_attempt_provider_and_model(conn, same_rung_pin_check[0])
+        if pin_err or not pin_agent or not pin_model:
+            return _deny_same_rung_pin(pin_err or "UNKNOWN_LINEAGE:provider_or_model_unknown")
+        extra_replacement_fields["same_rung_pin_agent"] = pin_agent
+        extra_replacement_fields["same_rung_pin_model"] = pin_model
     admission = (root, {
         **grant, "finding": finding, "root_task_id": root,
         "review_task_id": review_id, "admitted_task_id": task_id,

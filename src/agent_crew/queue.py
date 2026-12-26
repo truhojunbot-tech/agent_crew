@@ -42,8 +42,9 @@ from agent_crew.cea.validator import ValidationOutcome as _CeaOutcome
 from agent_crew import pool_signal
 from agent_crew.failure_kind import provider_no_work_failure_code
 from agent_crew.lineage_human_gate import (
-    DESIGN_CORRECTIVE_V1, TEST_NOT_RUN_CODES, LineageHumanGateError, check_design_route, design_route_binding,
-    provider_no_work_evidence,
+    DESIGN_CORRECTIVE_V1, TEST_NOT_RUN_CODES, LineageHumanGateError, check_design_route,
+    check_same_rung_pin, design_route_binding, provider_no_work_evidence,
+    same_rung_replacement_pin,
     _LINK_KEYS as _LINEAGE_LINK_KEYS,
 )
 from agent_crew.context_identity import CONTEXT_SCHEMA_VERSION
@@ -7709,6 +7710,7 @@ class TaskQueue:
             # needs the reason as badly as one that sees "it failed", and leaving
             # the field null there is exactly what made the cause unreadable.
             # `needs_human` also needs its stop reason for a coordinator to act.
+            now = time.time()
             error_info_json = None
             if (result.status in ("failed", "timed_out", "blocked", "needs_human")
                     or (task_type in ("test", "discuss") and result.status == "completed")) and result.error_info:
@@ -7724,6 +7726,11 @@ class TaskQueue:
                     if ("provider_evidence_receipt_id" not in persisted_error
                             and isinstance(_receipt_id, str) and _receipt_id.strip()):
                         persisted_error["provider_evidence_receipt_id"] = _receipt_id
+                    if "provider_evidence_posted_at" not in persisted_error:
+                        persisted_error["provider_evidence_posted_at"] = now
+                    if ("worktree_evidence_state" not in persisted_error
+                            and "worktree_clean" not in persisted_error):
+                        persisted_error["worktree_evidence_state"] = "pending"
                 error_info_json = json.dumps(persisted_error)
             # ⛔`status_changed_at` moves only when the status actually moves.
             #   Stamping it on every submission made a duplicate same-status
@@ -7751,7 +7758,7 @@ class TaskQueue:
                     result.pr_number,
                     error_info_json,
                     result.status,
-                    time.time(),
+                    now,
                     task_id,
                 ),
             )
@@ -7786,7 +7793,6 @@ class TaskQueue:
                 reason = result.error_info.get("reason")
                 if reason:
                     outcome = f"failed:{reason}"
-            now = time.time()
             conn.execute(
                 "UPDATE task_attribution SET status=?, outcome=?, completed_at=?, updated_at=? WHERE task_id=?",
                 (result.status, outcome, now, now, task_id),
@@ -7802,6 +7808,11 @@ class TaskQueue:
                 end_fields["receipt_attempt"] = (
                     spent["attempt"] if _cea_store.consumed_by_execute_start(spent)
                     and spent["receipt_id"] == _receipt_id else 0)
+            if dispatcher_failed and result.status == "failed":
+                if type(row["dispatch_attempt"]) is int and row["dispatch_attempt"] >= 1:
+                    end_fields["dispatch_attempt"] = row["dispatch_attempt"]
+                if isinstance(_receipt_id, str) and _receipt_id.strip():
+                    end_fields["receipt_id"] = _receipt_id
             if (dispatcher_failed and prior_status == "in_progress" and result.status == "failed"
                     and outcome == "not_run" and row["result_posted_at"] is None
                     and not result.commit and not result.verdict and not result.findings
@@ -9452,7 +9463,8 @@ class TaskQueue:
                         ts: Optional[float] = None,
                         raise_on_locked: bool = False,
                         raise_on_error: bool = False,
-                        context_patch: Optional[dict] = None) -> Optional[str]:
+                        context_patch: Optional[dict] = None,
+                        model: Optional[str] = None) -> Optional[str]:
         """Record that a claimed task was handed to a worker — the P2 DISPATCH point.
 
         ``channel`` uses D6's vocabulary: ``tmux_pane``, ``claude_p``,
@@ -9501,6 +9513,7 @@ class TaskQueue:
                     effective.update(context_patch or {})
                     try:
                         check_design_route(conn, task_id, effective, agent)
+                        check_same_rung_pin(conn, task_id, agent, model)
                     except LineageHumanGateError as exc:
                         point = _cea_validator.ValidationPoint.DISPATCH
                         result = _cea_validator.ValidationResult(
@@ -9599,11 +9612,16 @@ class TaskQueue:
                     attempt = conn.execute(
                         "SELECT dispatch_attempt FROM tasks WHERE task_id = ?", (task_id,)
                     ).fetchone()[0]
-                    self._append_exec_event_on(
-                        conn, task_id, "dispatched", at, channel=channel, agent=agent,
-                        target=target, attempt=attempt, lease_owner=lease_owner,
-                        receipt_attempt=receipt["attempt"] if design_dispatch and nonce else None,
-                        lease_expires_at=expires)
+                    dispatched_extra: dict = {
+                        "channel": channel, "agent": agent, "target": target,
+                        "attempt": attempt, "lease_owner": lease_owner,
+                        "receipt_id": dispatch_row["receipt_id"],
+                        "receipt_attempt": receipt["attempt"] if design_dispatch and nonce else None,
+                        "lease_expires_at": expires,
+                    }
+                    if model is not None:
+                        dispatched_extra["model"] = model.strip() if isinstance(model, str) else ""
+                    self._append_exec_event_on(conn, task_id, "dispatched", at, **dispatched_extra)
                 conn.commit()
                 return nonce
             except Exception:
@@ -10530,6 +10548,10 @@ class TaskQueue:
                 "worktree_clean": True,
                 "dispatch_attempt": ev["dispatch_attempt"],
                 "dispatch_agent": ev["dispatch_agent"],
+                "dispatch_model": ev["dispatch_model"],
+                "result_posted_at": ev["result_posted_at"],
+                "failure_event_id": ev["failure_event_id"],
+                "worktree_observed_at": ev["worktree_observed_at"],
             }
 
         eligible = ("cancelled",) if backfill else ("pending", "queued", pool_signal.WAITING_POOL_STATUS)
@@ -10606,24 +10628,177 @@ class TaskQueue:
             "receipt_seq": receipts[-1]["seq"], "backfill": backfill,
         }
 
+    def same_rung_replacement_pin(self, task_id: str) -> Optional[tuple[str, str]]:
+        """Return ``(agent, model)`` pinned at admission if ``task_id`` reuses a freed rung."""
+        conn = self._connect()
+        try:
+            return same_rung_replacement_pin(conn, task_id)
+        finally:
+            conn.close()
+
+    def get_attempt_binding(self, task_id: str) -> Optional[dict]:
+        """Return the current attempt/receipt binding for ``task_id``."""
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT status, dispatch_attempt, receipt_id, result_posted_at "
+                "FROM tasks WHERE task_id=?",
+                (task_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                "status": row["status"],
+                "dispatch_attempt": row["dispatch_attempt"],
+                "receipt_id": row["receipt_id"],
+                "result_posted_at": row["result_posted_at"],
+            }
+        finally:
+            conn.close()
+
+    def get_failed_attempt_binding(
+        self,
+        task_id: str,
+        *,
+        expected_attempt: Optional[int] = None,
+        expected_receipt_id: Optional[str] = None,
+    ) -> Optional[dict]:
+        """Return the immutable terminal failure identity for a ``dispatcher_failed`` task."""
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT status, dispatch_attempt, receipt_id, result_posted_at "
+                "FROM tasks WHERE task_id=?",
+                (task_id,),
+            ).fetchone()
+            if row is None or row["status"] != "failed":
+                return None
+            attempt = row["dispatch_attempt"]
+            receipt_id = row["receipt_id"]
+            posted = row["result_posted_at"]
+            if type(attempt) is not int or attempt < 1:
+                return None
+            if not isinstance(receipt_id, str) or not receipt_id.strip():
+                return None
+            if not isinstance(posted, (int, float)) or isinstance(posted, bool) or not math.isfinite(posted):
+                return None
+            if expected_attempt is not None and attempt != expected_attempt:
+                return None
+            if expected_receipt_id is not None and receipt_id != expected_receipt_id:
+                return None
+            df_events = conn.execute(
+                "SELECT event_id, at, fields FROM task_exec_events "
+                "WHERE task_id=? AND event='dispatcher_failed' ORDER BY event_id",
+                (task_id,),
+            ).fetchall()
+            if len(df_events) != 1:
+                return None
+            ev = df_events[0]
+            try:
+                ev_fields = json.loads(ev["fields"] or "{}")
+            except (TypeError, ValueError):
+                return None
+            if not isinstance(ev_fields, dict) or ev_fields.get("status") != "failed" or ev["at"] != posted:
+                return None
+            return {
+                "dispatch_attempt": attempt,
+                "receipt_id": receipt_id,
+                "result_posted_at": posted,
+                "failure_event_id": ev["event_id"],
+            }
+        finally:
+            conn.close()
+
+    def _worktree_obligation_dir(self) -> Optional[str]:
+        if not self.db_path or self.db_path == ":memory:":
+            return None
+        return os.path.join(
+            os.path.dirname(os.path.abspath(self.db_path)),
+            "worktree_evidence_obligations",
+        )
+
+    def _worktree_obligation_path(
+        self, task_id: str, expected_attempt: int, expected_receipt_id: str
+    ) -> Optional[str]:
+        base = self._worktree_obligation_dir()
+        if not base:
+            return None
+        key = hashlib.sha256(
+            f"{task_id}|{expected_attempt}|{expected_receipt_id}".encode("utf-8")
+        ).hexdigest()[:32]
+        return os.path.join(base, f"{key}.json")
+
+    def persist_worktree_evidence_obligation(self, obligation: dict) -> Optional[str]:
+        """Durably write an attempt-bound worktree observation before DB commit.
+
+        Survives a failed DB transaction or process crash so reconciliation can
+        replay the exact pre-reuse observation without ever re-inspecting a
+        reused worktree.
+        """
+        task_id = obligation.get("task_id")
+        attempt = obligation.get("expected_attempt")
+        receipt_id = obligation.get("expected_receipt_id")
+        if (not isinstance(task_id, str) or not task_id
+                or type(attempt) is not int or attempt < 1
+                or not isinstance(receipt_id, str) or not receipt_id.strip()):
+            return None
+        path = self._worktree_obligation_path(task_id, attempt, receipt_id)
+        if not path:
+            return None
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp_path = f"{path}.tmp.{os.getpid()}.{time.time_ns()}"
+        payload = json.dumps(obligation, sort_keys=True)
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+        return path
+
+    def clear_worktree_evidence_obligation(
+        self, task_id: str, expected_attempt: int, expected_receipt_id: str
+    ) -> None:
+        path = self._worktree_obligation_path(task_id, expected_attempt, expected_receipt_id)
+        if path:
+            with contextlib.suppress(OSError):
+                os.unlink(path)
+
     def record_failed_worktree_evidence(
         self,
         task_id: str,
         *,
         worktree_clean: bool,
+        expected_attempt: Optional[int] = None,
+        expected_receipt_id: Optional[str] = None,
+        expected_result_posted_at: Optional[float] = None,
+        expected_failure_event_id: Optional[int] = None,
+        observed_at: Optional[float] = None,
         head_sha: Optional[str] = None,
         wip_stash: Optional[str] = None,
         wip_stash_error: Optional[str] = None,
         wip_worktree: Optional[str] = None,
         release: bool = True,
     ) -> dict:
-        """Atomically persist immutable attempt-bound worktree evidence and release once if eligible.
+        """Atomically persist immutable caller-bound worktree evidence and release once if eligible.
 
-        Commits the worktree inspection outcome and (when eligible) the
-        ``lineage_extra_round_released`` receipt inside one ``BEGIN IMMEDIATE``
-        transaction so a crash cannot split them. Existing worktree evidence for
-        the same attempt is immutable and never overwritten.
+        Requires caller-supplied attempt, receipt, and (for clean/no-work proof)
+        terminal failure identity checked inside one ``BEGIN IMMEDIATE`` CAS
+        transaction so delayed cleanup from an earlier attempt, active rows,
+        future/reversed timestamps, and competing terminal results fail closed.
         """
+        is_dirty_stash = bool(wip_stash or wip_stash_error)
+        if type(expected_attempt) is not int or expected_attempt < 1:
+            return {"recorded": False, "released": False, "reason": "invalid_expected_attempt"}
+        if not isinstance(expected_receipt_id, str) or not expected_receipt_id.strip():
+            return {"recorded": False, "released": False, "reason": "invalid_expected_receipt_id"}
+        if not is_dirty_stash:
+            if (not isinstance(expected_result_posted_at, (int, float))
+                    or isinstance(expected_result_posted_at, bool)
+                    or not math.isfinite(expected_result_posted_at)):
+                return {"recorded": False, "released": False, "reason": "invalid_expected_posted_at"}
+            if type(expected_failure_event_id) is not int or expected_failure_event_id < 1:
+                return {"recorded": False, "released": False, "reason": "invalid_expected_failure_event_id"}
+
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -10632,21 +10807,103 @@ class TaskQueue:
                 "FROM tasks WHERE task_id=?",
                 (task_id,),
             ).fetchone()
-            if row is None or row["status"] == "completed":
+            if (row is None or row["status"] not in TERMINAL_TASK_STATUSES
+                    or row["status"] == "completed"):
                 conn.rollback()
-                return {"recorded": False, "released": False}
+                return {"recorded": False, "released": False, "reason": "non_terminal_or_completed"}
+            if row["dispatch_attempt"] != expected_attempt:
+                conn.rollback()
+                return {"recorded": False, "released": False, "reason": "attempt_mismatch"}
+            if row["receipt_id"] != expected_receipt_id:
+                conn.rollback()
+                return {"recorded": False, "released": False, "reason": "receipt_mismatch"}
+
+            write_now = time.time()
+            obs = write_now if observed_at is None else observed_at
+            if not isinstance(obs, (int, float)) or isinstance(obs, bool) or not math.isfinite(obs):
+                conn.rollback()
+                return {"recorded": False, "released": False, "reason": "invalid_observed_at"}
+            if obs > write_now:
+                conn.rollback()
+                return {"recorded": False, "released": False, "reason": "future_observed_at"}
+
+            if not is_dirty_stash:
+                if row["status"] != "failed":
+                    conn.rollback()
+                    return {"recorded": False, "released": False, "reason": "not_failed"}
+                if row["result_posted_at"] != expected_result_posted_at:
+                    conn.rollback()
+                    return {"recorded": False, "released": False, "reason": "posted_at_mismatch"}
+                if obs < expected_result_posted_at:
+                    conn.rollback()
+                    return {"recorded": False, "released": False, "reason": "stale_observed_at"}
+                events = conn.execute(
+                    "SELECT event_id, event, at, fields FROM task_exec_events "
+                    "WHERE task_id=? ORDER BY event_id",
+                    (task_id,),
+                ).fetchall()
+                df_events = [e for e in events if e["event"] == "dispatcher_failed"]
+                if len(df_events) != 1 or df_events[0]["event_id"] != expected_failure_event_id:
+                    conn.rollback()
+                    return {"recorded": False, "released": False, "reason": "failure_event_mismatch"}
+                try:
+                    df_fields = json.loads(df_events[0]["fields"] or "{}")
+                except (TypeError, ValueError):
+                    conn.rollback()
+                    return {"recorded": False, "released": False, "reason": "failure_event_mismatch"}
+                if (not isinstance(df_fields, dict)
+                        or df_fields.get("status") != "failed"
+                        or df_events[0]["at"] != expected_result_posted_at):
+                    conn.rollback()
+                    return {"recorded": False, "released": False, "reason": "failure_event_mismatch"}
+                for e in events:
+                    if e["event"] in ("result", "commit", "timed_out"):
+                        conn.rollback()
+                        return {"recorded": False, "released": False, "reason": "competing_terminal_event"}
+                    if e["event"] in ("claimed", "dispatched", "requeued", "started", "heartbeat"):
+                        if e["event_id"] > expected_failure_event_id or e["at"] > expected_result_posted_at:
+                            conn.rollback()
+                            return {"recorded": False, "released": False, "reason": "subsequent_activity"}
+            else:
+                if expected_result_posted_at is not None:
+                    if (not isinstance(expected_result_posted_at, (int, float))
+                            or isinstance(expected_result_posted_at, bool)
+                            or not math.isfinite(expected_result_posted_at)
+                            or row["result_posted_at"] != expected_result_posted_at):
+                        conn.rollback()
+                        return {"recorded": False, "released": False, "reason": "posted_at_mismatch"}
+                    if obs < expected_result_posted_at:
+                        conn.rollback()
+                        return {"recorded": False, "released": False, "reason": "stale_observed_at"}
+                if expected_failure_event_id is not None:
+                    if type(expected_failure_event_id) is not int or expected_failure_event_id < 1:
+                        conn.rollback()
+                        return {"recorded": False, "released": False, "reason": "failure_event_mismatch"}
+                    ev_row = conn.execute(
+                        "SELECT 1 FROM task_exec_events WHERE task_id=? AND event_id=?",
+                        (task_id, expected_failure_event_id),
+                    ).fetchone()
+                    if ev_row is None:
+                        conn.rollback()
+                        return {"recorded": False, "released": False, "reason": "failure_event_mismatch"}
+
             try:
                 info = json.loads(row["error_info"]) if row["error_info"] else {}
             except (TypeError, ValueError):
                 info = {}
             if not isinstance(info, dict):
                 info = {"previous": info}
-            attempt = row["dispatch_attempt"]
-            receipt_id = row["receipt_id"]
+            if info.get("worktree_evidence_state") == "unobserved_lost":
+                conn.rollback()
+                return {"recorded": False, "released": False, "reason": "obligation_lost"}
+
             already_recorded = (
                 ("worktree_clean" in info
-                 and info.get("worktree_evidence_attempt") == attempt
-                 and info.get("worktree_evidence_receipt_id") == receipt_id)
+                 and info.get("worktree_evidence_attempt") == expected_attempt
+                 and info.get("worktree_evidence_receipt_id") == expected_receipt_id
+                 and (is_dirty_stash
+                      or (info.get("worktree_evidence_posted_at") == expected_result_posted_at
+                          and info.get("worktree_evidence_failure_event_id") == expected_failure_event_id)))
                 or bool(info.get("wip_stash"))
                 or bool(info.get("wip_stash_error"))
                 or bool(info.get("worktree_dirty"))
@@ -10672,11 +10929,14 @@ class TaskQueue:
                     info["worktree_clean"] = (worktree_clean is True and norm_head is not None)
                     if norm_head is not None:
                         info["worktree_head_sha"] = norm_head
-                if type(attempt) is int and attempt >= 1 and isinstance(receipt_id, str) and receipt_id.strip():
-                    info["worktree_evidence_attempt"] = attempt
-                    info["worktree_evidence_receipt_id"] = receipt_id
-                    if row["result_posted_at"] is not None:
-                        info["worktree_evidence_posted_at"] = row["result_posted_at"]
+                info["worktree_evidence_attempt"] = expected_attempt
+                info["worktree_evidence_receipt_id"] = expected_receipt_id
+                if expected_result_posted_at is not None:
+                    info["worktree_evidence_posted_at"] = expected_result_posted_at
+                if expected_failure_event_id is not None:
+                    info["worktree_evidence_failure_event_id"] = expected_failure_event_id
+                info["worktree_evidence_observed_at"] = obs
+                info["worktree_evidence_state"] = "recorded"
                 conn.execute(
                     "UPDATE tasks SET error_info=? WHERE task_id=?",
                     (json.dumps(info), task_id),
@@ -10727,12 +10987,68 @@ class TaskQueue:
         finally:
             conn.close()
 
-    def reconcile_provider_no_work_releases(self) -> list[str]:
-        """Idempotently emit missing provider_no_work_failure release receipts from stored evidence.
+    def reconcile_provider_no_work_releases(self, *, mark_lost_obligations: bool = False) -> list[str]:
+        """Idempotently recover worktree evidence obligations and missing release receipts.
 
-        Uses only immutable, attempt-bound evidence already persisted in SQLite.
-        Never re-inspects any worktree and never dispatches or admits work.
+        Phase 1 replays durable write-ahead obligation files written before any
+        failed DB commit, using only the immutable pre-reuse observation (never
+        re-inspecting any worktree).
+        Phase 2 emits missing ``provider_no_work_failure`` release receipts from
+        immutable evidence already persisted in SQLite.
+        Phase 3 (startup only, ``mark_lost_obligations=True``) marks any failed
+        row still in ``worktree_evidence_state='pending'`` without a persisted
+        observation as ``unobserved_lost`` so a reused tree is never inferred
+        clean and the slot stays held under existing policy.
         """
+        released: list[str] = []
+
+        # Phase 1: replay durable attempt-bound observation spool files.
+        deferred_spool_tids: set[str] = set()
+        spool_dir = self._worktree_obligation_dir()
+        if spool_dir and os.path.isdir(spool_dir):
+            for name in sorted(os.listdir(spool_dir)):
+                if not name.endswith(".json"):
+                    continue
+                path = os.path.join(spool_dir, name)
+                try:
+                    with open(path, "r", encoding="utf-8") as fh:
+                        obligation = json.load(fh)
+                except (OSError, ValueError):
+                    with contextlib.suppress(OSError):
+                        os.unlink(path)
+                    continue
+                if not isinstance(obligation, dict) or not isinstance(obligation.get("task_id"), str):
+                    with contextlib.suppress(OSError):
+                        os.unlink(path)
+                    continue
+                tid = obligation["task_id"]
+                try:
+                    rec = self.record_failed_worktree_evidence(
+                        tid,
+                        worktree_clean=bool(obligation.get("worktree_clean")),
+                        expected_attempt=obligation.get("expected_attempt"),
+                        expected_receipt_id=obligation.get("expected_receipt_id"),
+                        expected_result_posted_at=obligation.get("expected_result_posted_at"),
+                        expected_failure_event_id=obligation.get("expected_failure_event_id"),
+                        observed_at=obligation.get("observed_at"),
+                        head_sha=obligation.get("head_sha"),
+                        wip_stash=obligation.get("wip_stash"),
+                        wip_stash_error=obligation.get("wip_stash_error"),
+                        wip_worktree=obligation.get("wip_worktree"),
+                        release=bool(obligation.get("release", True)),
+                    )
+                except sqlite3.Error:
+                    # DB fault persists — keep the durable obligation file for the next tick/restart.
+                    deferred_spool_tids.add(tid)
+                    logger.exception("reconcile: DB fault replaying worktree obligation for %s", tid)
+                    continue
+                if rec.get("released") and tid not in released:
+                    released.append(tid)
+                # Either durably recorded or permanently rejected by immutable CAS — clear spool entry.
+                with contextlib.suppress(OSError):
+                    os.unlink(path)
+
+        # Phase 2: recover missing release receipts from already-persisted SQLite evidence.
         conn = self._connect()
         try:
             candidates = [
@@ -10762,10 +11078,61 @@ class TaskQueue:
             ]
         finally:
             conn.close()
-        released: list[str] = []
         for tid in candidates:
-            if self.release_provider_no_work_failure(tid):
+            if self.release_provider_no_work_failure(tid) and tid not in released:
                 released.append(tid)
+
+        # Phase 3 (startup only): explicitly close lost obligations whose observation
+        # never reached spool or DB before crash so a reused tree is never inferred clean.
+        if mark_lost_obligations:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                lost_rows = conn.execute(
+                    "SELECT task_id, error_info, dispatch_attempt, receipt_id, result_posted_at "
+                    "FROM tasks "
+                    "WHERE status = 'failed' "
+                    "  AND json_valid(error_info) "
+                    "  AND json_extract(error_info, '$.worktree_evidence_state') = 'pending' "
+                    "  AND json_extract(error_info, '$.worktree_clean') IS NULL"
+                ).fetchall()
+                now = time.time()
+                for lrow in lost_rows:
+                    ltid = lrow["task_id"]
+                    if ltid in deferred_spool_tids:
+                        continue
+                    if (type(lrow["dispatch_attempt"]) is int and lrow["dispatch_attempt"] >= 1
+                            and isinstance(lrow["receipt_id"], str) and lrow["receipt_id"].strip()):
+                        spath = self._worktree_obligation_path(
+                            ltid, lrow["dispatch_attempt"], lrow["receipt_id"]
+                        )
+                        if spath and os.path.exists(spath):
+                            continue
+                    try:
+                        info = json.loads(lrow["error_info"] or "{}")
+                    except (TypeError, ValueError):
+                        continue
+                    if not isinstance(info, dict):
+                        continue
+                    info["worktree_evidence_state"] = "unobserved_lost"
+                    conn.execute(
+                        "UPDATE tasks SET error_info=? WHERE task_id=?",
+                        (json.dumps(info), ltid),
+                    )
+                    self._append_exec_event_on(
+                        conn, ltid, "worktree_evidence_lost", now,
+                        dispatch_attempt=lrow["dispatch_attempt"],
+                        receipt_id=lrow["receipt_id"],
+                        result_posted_at=lrow["result_posted_at"],
+                    )
+                conn.commit()
+            except Exception:
+                with contextlib.suppress(Exception):
+                    conn.rollback()
+                raise
+            finally:
+                conn.close()
+
         return released
 
     def cancel_with_binding(self, task_id: str, *, reason: str = CANCEL_REASON_ATTEMPT,
@@ -12044,7 +12411,7 @@ class TaskQueue:
                      risk_declaration_source, risk_declaration_confidence)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(task_id) DO UPDATE SET
-                    status=excluded.status, updated_at=excluded.updated_at,
+                    agent=excluded.agent, status=excluded.status, updated_at=excluded.updated_at,
                     model=excluded.model, context_id=excluded.context_id,
                     provider_session_id=excluded.provider_session_id,
                     context_policy=excluded.context_policy,

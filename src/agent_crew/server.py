@@ -3886,7 +3886,10 @@ def create_app(
         except Exception:
             logger.exception("HOLD: test_not_run refusal recovery failed")
         try:
-            await asyncio.to_thread(state["queue"].reconcile_provider_no_work_releases)
+            await asyncio.to_thread(
+                state["queue"].reconcile_provider_no_work_releases,
+                mark_lost_obligations=True,
+            )
         except Exception:
             logger.exception("provider no-work release recovery at startup failed — rows remain recoverable")
         # A result may have committed under STOP just before a swap. Drain its
@@ -5779,8 +5782,30 @@ def create_app(
             return
         if _refuse_self_review(task, agent):
             return
+        _same_rung_pin = q().same_rung_replacement_pin(task.task_id)
+        if _same_rung_pin is not None and agent != _same_rung_pin[0]:
+            logger.error(
+                "dispatcher: refusing task=%s — same_rung_pin provider mismatch "
+                "(pinned=%s resolved=%s)", task.task_id, _same_rung_pin[0], agent,
+            )
+            _fail_if_active(
+                task.task_id, "config_error",
+                status="needs_human" if task.task_type == "test" else "failed",
+                details={
+                    "provider": agent,
+                    "provider_code": "config_error",
+                    "launch_state": "not_launched",
+                    "provider_launched": False,
+                    "not_run": True,
+                    "same_rung_pin_agent": _same_rung_pin[0],
+                    "resolved_agent": agent,
+                },
+                kind=FailureKind.CONFIG_ERROR.value,
+            )
+            return
         _gemini_model: Optional[str] = (
-            _pool_signal.resolve_gemini_task_model(task.context, agent=agent)
+            (_same_rung_pin[1] if _same_rung_pin is not None
+             else _pool_signal.resolve_gemini_task_model(task.context, agent=agent))
             if is_gemini_family(agent) else None
         )
         # Explicit retry/failover targets can differ from the queued binding.
@@ -5896,7 +5921,24 @@ def create_app(
         # argv cannot drift. An unpinned Claude/Codex model remains unknown.
         # For Gemini, reuse the exact resolved target checked by the share gate
         # above so gate model == dispatched argv model (#1171 × #1216).
-        if is_gemini_family(agent):
+        if _same_rung_pin is not None:
+            _pinned_model = _same_rung_pin[1]
+            if is_agy_claude(agent) and _pinned_model not in _KNOWN_AGY_CLAUDE_MODELS:
+                logger.error(
+                    "dispatcher: refusing task=%s — config_error: unknown agy-claude pin %r",
+                    task.task_id, _pinned_model,
+                )
+                _lock_stack.close()
+                _fail_if_active(
+                    task.task_id, "config_error",
+                    status="needs_human" if task.task_type == "test" else "failed",
+                    details={"provider": agent, "error": f"unknown agy-claude pin {_pinned_model!r}",
+                             "launch_state": "not_launched", "provider_launched": False, "not_run": True},
+                    kind=FailureKind.CONFIG_ERROR.value,
+                )
+                return
+            _known_model = _pinned_model
+        elif is_gemini_family(agent):
             _known_model = (
                 _gemini_model if _gemini_model is not None
                 else _resolve_gemini_model()
@@ -6462,12 +6504,16 @@ def create_app(
         # the wall-clock kill below must agree on the same budget.
         timeout_secs = _dispatch_timeout_for_role(role, _ctx)
         _slot = _reserve_dispatch_slot(task.task_id)
+        _dispatch_attempt_binding: Optional[dict] = None
         try:
             _dispatch_nonce = await _retry_locked_dispatch_write(q().record_dispatch,
                 task.task_id, channel=_DISPATCH_CHANNEL.get(agent, f"{agent}_cli"),
                 agent=agent, target=f"{agent}:pending",
                 lease_owner=f"{agent}:pending",
-                lease_seconds=timeout_secs, raise_on_locked=True, raise_on_error=True)
+                lease_seconds=timeout_secs, raise_on_locked=True, raise_on_error=True,
+                model=_known_model)
+            _dispatch_attempt_binding = await _retry_locked_dispatch_write(
+                q().get_attempt_binding, task.task_id)
         except AdmissionRefused as exc:
             logger.warning("dispatcher: dispatch refused for %s — %s", task.task_id, exc)
             _release_dispatch_slot(task.task_id, _slot)
@@ -7352,8 +7398,9 @@ def create_app(
                 log_path, since_offset=_task_log_start_offset, agent=agent,
             ) if _attempt_failed else None
             if _provider_failure:
+                _provider_failure = {**_provider_failure, "provider_launched": True}
                 if _provider_num_turns is not None:
-                    _provider_failure = {**_provider_failure, "provider_num_turns": _provider_num_turns}
+                    _provider_failure["provider_num_turns"] = _provider_num_turns
                 # A clean exit failed only for want of a result, and one may
                 # land while the log is parsed: annotate only if still
                 # in_progress, atomically, and otherwise drop the failure.
@@ -7620,56 +7667,195 @@ def create_app(
             # Stash it first, named after the task; completed tasks are reset
             # exactly as before.
             _reset_safe = False
-            _post_status = q().get_task_status(task.task_id)
             try:
+                _post_status = q().get_task_status(task.task_id)
                 if wt and _post_status != "completed":
                     _wip = await asyncio.to_thread(_stash_dirty_worktree, wt, task.task_id)
+                    _observed_at = time.time()
+                    _exp_attempt = (_dispatch_attempt_binding or {}).get("dispatch_attempt")
+                    _exp_receipt = (_dispatch_attempt_binding or {}).get("receipt_id")
+                    _failed_binding = (
+                        await _retry_locked_dispatch_write(
+                            q().get_failed_attempt_binding,
+                            task.task_id,
+                            expected_attempt=_exp_attempt,
+                            expected_receipt_id=_exp_receipt,
+                        )
+                        if (_post_status == "failed" and _exp_attempt and _exp_receipt)
+                        else None
+                    )
                     if _wip is None:
                         logger.error("dispatcher: stash failed for %s task=%s in %s; "
                                      "manual recovery required; refusing reset", role,
                                      task.task_id, wt)
-                        await _retry_locked_dispatch_write(
-                            q().record_failed_worktree_evidence,
-                            task.task_id,
-                            worktree_clean=False,
-                            wip_stash_error="manual_recovery_required",
-                            wip_worktree=wt,
-                            release=False,
-                        )
-                    else:
-                        _reset_safe = True
-                    if _wip:
-                        await _retry_locked_dispatch_write(
-                            q().record_failed_worktree_evidence,
-                            task.task_id,
-                            worktree_clean=False,
-                            wip_stash=_wip,
-                            wip_worktree=wt,
-                            release=False,
-                        )
-                    elif _wip == "" and _post_status == "failed":
+                        if _failed_binding is not None:
+                            _err_obligation = {
+                                "task_id": task.task_id,
+                                "worktree_clean": False,
+                                "expected_attempt": _failed_binding["dispatch_attempt"],
+                                "expected_receipt_id": _failed_binding["receipt_id"],
+                                "expected_result_posted_at": _failed_binding["result_posted_at"],
+                                "expected_failure_event_id": _failed_binding["failure_event_id"],
+                                "observed_at": _observed_at,
+                                "wip_stash_error": "manual_recovery_required",
+                                "wip_worktree": wt,
+                                "release": False,
+                            }
+                            with contextlib.suppress(OSError):
+                                q().persist_worktree_evidence_obligation(_err_obligation)
+                            _rec = await _retry_locked_dispatch_write(
+                                q().record_failed_worktree_evidence,
+                                task.task_id,
+                                worktree_clean=False,
+                                expected_attempt=_failed_binding["dispatch_attempt"],
+                                expected_receipt_id=_failed_binding["receipt_id"],
+                                expected_result_posted_at=_failed_binding["result_posted_at"],
+                                expected_failure_event_id=_failed_binding["failure_event_id"],
+                                observed_at=_observed_at,
+                                wip_stash_error="manual_recovery_required",
+                                wip_worktree=wt,
+                                release=False,
+                            )
+                            if _rec.get("recorded"):
+                                q().clear_worktree_evidence_obligation(
+                                    task.task_id,
+                                    _failed_binding["dispatch_attempt"],
+                                    _failed_binding["receipt_id"],
+                                )
+                        elif _exp_attempt and _exp_receipt and _post_status in (
+                            "timed_out", "blocked", "needs_human", "cancelled", "orphaned"
+                        ):
+                            await _retry_locked_dispatch_write(
+                                q().record_failed_worktree_evidence,
+                                task.task_id,
+                                worktree_clean=False,
+                                expected_attempt=_exp_attempt,
+                                expected_receipt_id=_exp_receipt,
+                                observed_at=_observed_at,
+                                wip_stash_error="manual_recovery_required",
+                                wip_worktree=wt,
+                                release=False,
+                            )
+                        else:
+                            await _retry_locked_dispatch_write(
+                                q().annotate_error_info,
+                                task.task_id,
+                                {"wip_stash_error": "manual_recovery_required", "wip_worktree": wt},
+                            )
+                    elif _wip:
+                        if _failed_binding is not None:
+                            _dirty_obligation = {
+                                "task_id": task.task_id,
+                                "worktree_clean": False,
+                                "expected_attempt": _failed_binding["dispatch_attempt"],
+                                "expected_receipt_id": _failed_binding["receipt_id"],
+                                "expected_result_posted_at": _failed_binding["result_posted_at"],
+                                "expected_failure_event_id": _failed_binding["failure_event_id"],
+                                "observed_at": _observed_at,
+                                "wip_stash": _wip,
+                                "wip_worktree": wt,
+                                "release": False,
+                            }
+                            with contextlib.suppress(OSError):
+                                q().persist_worktree_evidence_obligation(_dirty_obligation)
+                            _rec = await _retry_locked_dispatch_write(
+                                q().record_failed_worktree_evidence,
+                                task.task_id,
+                                worktree_clean=False,
+                                expected_attempt=_failed_binding["dispatch_attempt"],
+                                expected_receipt_id=_failed_binding["receipt_id"],
+                                expected_result_posted_at=_failed_binding["result_posted_at"],
+                                expected_failure_event_id=_failed_binding["failure_event_id"],
+                                observed_at=_observed_at,
+                                wip_stash=_wip,
+                                wip_worktree=wt,
+                                release=False,
+                            )
+                            if _rec.get("recorded"):
+                                q().clear_worktree_evidence_obligation(
+                                    task.task_id,
+                                    _failed_binding["dispatch_attempt"],
+                                    _failed_binding["receipt_id"],
+                                )
+                                _reset_safe = True
+                        elif _post_status in ("pending", "waiting_pool"):
+                            if await _retry_locked_dispatch_write(
+                                q().annotate_error_info,
+                                task.task_id,
+                                {"wip_stash": _wip, "wip_worktree": wt},
+                                require_status=_post_status,
+                            ):
+                                _reset_safe = True
+                        elif _exp_attempt and _exp_receipt:
+                            _rec = await _retry_locked_dispatch_write(
+                                q().record_failed_worktree_evidence,
+                                task.task_id,
+                                worktree_clean=False,
+                                expected_attempt=_exp_attempt,
+                                expected_receipt_id=_exp_receipt,
+                                observed_at=_observed_at,
+                                wip_stash=_wip,
+                                wip_worktree=wt,
+                                release=False,
+                            )
+                            if _rec.get("recorded"):
+                                _reset_safe = True
+                    elif _wip == "" and _failed_binding is not None:
                         _worktree_head_sha = None
                         _head_proc = await asyncio.to_thread(
                             subprocess.run,
                             ["git", "-C", wt, "rev-parse", "HEAD"],
                             capture_output=True, text=True, timeout=15,
                         )
+                        _observed_at = time.time()
                         if _head_proc.returncode == 0:
                             _cand = _head_proc.stdout.strip().lower()
                             if len(_cand) == 40 and all(c in "0123456789abcdef" for c in _cand):
                                 _worktree_head_sha = _cand
+                        _clean_obligation = {
+                            "task_id": task.task_id,
+                            "worktree_clean": bool(_worktree_head_sha),
+                            "expected_attempt": _failed_binding["dispatch_attempt"],
+                            "expected_receipt_id": _failed_binding["receipt_id"],
+                            "expected_result_posted_at": _failed_binding["result_posted_at"],
+                            "expected_failure_event_id": _failed_binding["failure_event_id"],
+                            "observed_at": _observed_at,
+                            "head_sha": _worktree_head_sha,
+                            "release": True,
+                        }
+                        try:
+                            q().persist_worktree_evidence_obligation(_clean_obligation)
+                        except OSError:
+                            logger.exception(
+                                "dispatcher: failed to persist worktree obligation spool for task=%s",
+                                task.task_id,
+                            )
                         _rec = await _retry_locked_dispatch_write(
                             q().record_failed_worktree_evidence,
                             task.task_id,
                             worktree_clean=bool(_worktree_head_sha),
+                            expected_attempt=_failed_binding["dispatch_attempt"],
+                            expected_receipt_id=_failed_binding["receipt_id"],
+                            expected_result_posted_at=_failed_binding["result_posted_at"],
+                            expected_failure_event_id=_failed_binding["failure_event_id"],
+                            observed_at=_observed_at,
                             head_sha=_worktree_head_sha,
                             release=True,
                         )
-                        if _rec.get("released"):
-                            logger.info(
-                                "dispatcher: released extra-round slot for no-work provider failure task=%s",
+                        if _rec.get("recorded"):
+                            q().clear_worktree_evidence_obligation(
                                 task.task_id,
+                                _failed_binding["dispatch_attempt"],
+                                _failed_binding["receipt_id"],
                             )
+                            _reset_safe = True
+                            if _rec.get("released"):
+                                logger.info(
+                                    "dispatcher: released extra-round slot for no-work provider failure task=%s",
+                                    task.task_id,
+                                )
+                    elif _wip == "":
+                        _reset_safe = True
                 else:
                     _reset_safe = True
             except Exception:
