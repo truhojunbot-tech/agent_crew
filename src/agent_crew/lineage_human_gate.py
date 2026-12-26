@@ -4193,7 +4193,9 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         if row_issue is not None and row_issue != issue:
             return deny("conflicting_lineage_issue")
     for row, ctx in rows:
-        if ctx.get("repo") != repo:
+        row_repo = ctx.get("repo")
+        if (row_repo != repo
+                and not (row["status"] == "cancelled" and row_repo in (None, ""))):
             return deny("unknown_capability:repo")
         row_issue = ctx.get("issue", ctx.get("issue_number"))
         if row_issue is not None and row_issue != issue:
@@ -4202,8 +4204,13 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         if (not isinstance(created, (int, float)) or not math.isfinite(created)
                 or created < _TECHNICAL_AUTHORITY_START):
             return deny("nonretroactive_lineage")
-    for ctx in [context] + [ctx for _, ctx in rows]:
-        reason = _technical_refusal(ctx)
+    reason = _technical_refusal(context)
+    if reason:
+        return deny(reason)
+    for row, ctx in rows:
+        reason = _technical_refusal(
+            ctx, allow_missing_capability=(row["status"] == "cancelled"),
+        )
         if reason:
             return deny(reason)
     # Only the derived identifier may enter the one-use ledger.
@@ -4283,7 +4290,7 @@ def record_lineage_extra_round(conn, admission, *, verified_snapshot=None):
     )
 
 
-def _technical_refusal(context: dict) -> str | None:
+def _technical_refusal(context: dict, *, allow_missing_capability: bool = False) -> str | None:
     declaration = risk_declaration("", context)
     cascade = context.get("cea_cascade")
     if (context.get("risk_tier") == 3
@@ -4301,14 +4308,20 @@ def _technical_refusal(context: dict) -> str | None:
         return "excluded_capability"
     # Positive technical classification is required; absent/heuristic facts
     # cannot establish that the lineage is outside the owner-only classes.
-    if (declaration.get("declaration_source") != "explicit"
-            or declaration.get("safety_or_live_change") is not False
-            or declaration.get("human_gate_required") is not False):
+    # #1092: a cancelled lineage row with missing declaration/capability
+    # metadata does not block a live lineage; explicit owner/excluded signals
+    # still refuse.
+    if (not allow_missing_capability
+            and (declaration.get("declaration_source") != "explicit"
+                 or declaration.get("safety_or_live_change") is not False
+                 or declaration.get("human_gate_required") is not False)):
         return "unknown_capability"
     for key in ("capability_tags", "capabilities", "capability_class", "capability"):
         if key not in context:
             continue
         tags = context[key]
+        if allow_missing_capability and tags is None:
+            continue
         tags = [tags] if isinstance(tags, str) else tags
         if not isinstance(tags, list):
             return "unknown_capability"
