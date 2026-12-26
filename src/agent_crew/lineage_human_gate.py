@@ -1370,6 +1370,19 @@ def admit_superseding_root(conn, *, project, description, task_context, task_id,
     return {"cap_inherited_from": history}
 
 
+def _plain_admission(root, fields, ctx):
+    """Whether a stored admission event is a plain 405-v1.1 grant (#1383).
+
+    Any design, replacement or corrective field, or a review other than the
+    row's own predecessor, makes it something else.
+    """
+    return (fields.get("root_task_id") == root
+            and fields.get("grant_kind") == "technical_extra_round"
+            and fields.get("review_task_id") == ctx.get("prev_task_id")
+            and not any(key.startswith(("design_", "replace", "corrective_"))
+                        for key in fields))
+
+
 def _reconcile_design_history(conn, members, events):
     """Check raw grants before release filtering or inheriting a cap (#1339).
 
@@ -1412,6 +1425,21 @@ def _reconcile_design_history(conn, members, events):
         if receipt["note"] == DESIGN_CORRECTIVE_V1:
             corrections.add(node)
 
+    def marked(ctx):
+        # A stored marker can flag missing proof, never supply authority.
+        grant = ctx.get("technical_extra_round")
+        return isinstance(grant, dict) and (
+            "design_reconciliation" in grant or "replaces_task_id" in grant)
+
+    # #1383: the admission event records what was admitted. A sole plain
+    # grant counts as plain even under a design capability or receipt.
+    # Decided before any check reads ``designs``; corrections never qualify.
+    plain = {node for node, (_, ctx) in tasks.items()
+             if node not in corrections and not marked(ctx)
+             and len(grants.get(node, [])) == 1
+             and _plain_admission(*grants[node][0], ctx)}
+    designs -= plain
+
     if designs:
         # A spent child can disappear from the context graph along with
         # its event. Follow the immutable reverse edge too, starting at the
@@ -1431,9 +1459,8 @@ def _reconcile_design_history(conn, members, events):
     for node, (row, ctx) in tasks.items():
         records = grants.get(node, [])
         grant = ctx.get("technical_extra_round")
-        # A stored marker can flag missing proof, never supply authority.
-        marked = isinstance(grant, dict) and "design_reconciliation" in grant
-        if (node in designs or marked or ctx.get("capability_id") == "lineage_design_round"
+        if node not in plain and (
+                node in designs or marked(ctx) or ctx.get("capability_id") == "lineage_design_round"
                 or any("design_reconciliation" in f for _, f in records)):
             if len(records) != 1 or node not in designs:
                 hold(node)
@@ -1442,7 +1469,8 @@ def _reconcile_design_history(conn, members, events):
                     or fields.get("review_task_id") != ctx.get("prev_task_id")
                     or not isinstance(fields.get("authorizer"), str)
                     or fields["authorizer"] not in lineage_authorizers(row["project"])
-                    or (marked and fields.get("design_reconciliation") != grant["design_reconciliation"])
+                    or (isinstance(grant, dict) and "design_reconciliation" in grant
+                        and fields.get("design_reconciliation") != grant["design_reconciliation"])
                     or ("design_reconciliation" in fields
                         and fields.get("grant_kind") not in ("technical_extra_round", "terminal_cause_round"))
                     or ("design_reconciliation" not in fields
@@ -3627,7 +3655,8 @@ def _fresh_replacement_cap(root, by_id, inherited, pr, parsed):
 def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                              task_context, task_id, verified_owner=False,
                              parsed=None, record=True, comment_records=None,
-                             current_pr_head=None, verify_execute_start=None):
+                             current_pr_head=None, verify_execute_start=None,
+                             admitted_receipt=None):
     """Check and record admission under the task writer's BEGIN IMMEDIATE.
 
     #1194: ``parsed`` is :func:`_project_rows` already read for ``project``.
@@ -3945,9 +3974,27 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                                   allowed_failed_child=allowed_evidence_child):
         return deny("invalid_failure_rca:evidence_ref_unresolved")
 
+    # #1383: the row's capability, the receipt's intent and the grant must
+    # name the same kind of round, or the receipt says design while the
+    # ledger records a plain grant (or the reverse).
+    design_capability = context.get("capability_id") == "lineage_design_round"
+    says_design = [design_capability]
+    identity = ((admitted_receipt or {}).get("provenance") or {}).get("intent_identity")
+    if isinstance(identity, dict):
+        says_design.append(identity.get("capability_id") == "lineage_design_round")
+    design_grant = reconciliation is not None or has_grant_replaces
+    # #1391: a terminal round's RCA category already chose the route. A
+    # DESIGN/REQUIREMENT round on the design capability that lacks its
+    # reconciliation is missing the reconciliation, not mismatched.
+    if terminal_round and (category in ("DESIGN", "REQUIREMENT")) != (reconciliation is not None):
+        return deny("invalid_technical_extra_round:design_reconciliation")
+    if ((any(says_design) and not design_grant)
+            or (design_grant and not all(says_design)
+                and (reconciliation is not None or design_capability))):
+        return deny("invalid_technical_extra_round:design_capability_mismatch")
     decision_id = None
     if reconciliation is not None or has_grant_replaces:
-        if context.get("capability_id") != "lineage_design_round":
+        if not design_capability:
             return deny("design_authority:invalid_capability")
         parts = (repo, str(issue), root, review_id, finding, task_id, str(reconciliation))
         # A distinct, longer tuple cannot collide with a design-only binding.
