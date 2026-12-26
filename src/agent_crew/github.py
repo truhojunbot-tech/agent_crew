@@ -337,6 +337,62 @@ def pr_landing_metadata(pr_number: int, repo: Optional[str] = None,
     return unknown
 
 
+def pr_closure_metadata(pr_number: int, repo: Optional[str] = None,
+                        timeout: float = 20.0, cwd: Optional[str] = None) -> dict:
+    """Return ``{"state": ..., "merged": ..., "closed_at": ...}`` for a PR (#1290).
+
+    Reads ``repos/{repo}/pulls/{pr_number}`` in one REST call. Returns
+    ``{"state": "closed", "merged": False, "closed_at": <iso>}`` ONLY when
+    GitHub confirms the PR is closed, explicitly unmerged (``merged is False``
+    and ``merged_at`` is null/empty), and has a valid timezone-aware
+    ``closed_at`` timestamp. Fails closed to
+    ``{"state": "unknown", "merged": None, "closed_at": None}`` on any error
+    or missing/contradictory payload.
+    """
+    unknown = {"state": "unknown", "merged": None, "closed_at": None}
+    if type(pr_number) is not int or pr_number <= 0 or not check_gh_installed():
+        return unknown
+    if not repo:
+        repo = get_repo(cwd=cwd)
+    slug = _repo_slug(repo)
+    if not slug:
+        return unknown
+    try:
+        r = subprocess.run(
+            ["gh", "api", f"repos/{slug}/pulls/{pr_number}"],
+            capture_output=True, text=True, timeout=timeout)
+        if r.returncode != 0:
+            return unknown
+        data = json.loads(r.stdout or "{}")
+    except Exception:
+        return unknown
+    if not isinstance(data, dict):
+        return unknown
+    raw_num = data.get("number")
+    if raw_num is not None and (type(raw_num) is not int or raw_num != pr_number):
+        return unknown
+    raw_state = (data.get("state") or "").upper() if isinstance(data.get("state"), str) else ""
+    merged_flag = data.get("merged")
+    merged_at_raw = data.get("merged_at")
+    closed_at_raw = data.get("closed_at")
+    closed_at_ts = _parse_github_iso_timestamp(closed_at_raw) if closed_at_raw else None
+    closed_at_iso = closed_at_raw.strip() if isinstance(closed_at_raw, str) and closed_at_ts is not None else None
+    if merged_flag is True or merged_at_raw:
+        merged_at_ts = _parse_github_iso_timestamp(merged_at_raw) if merged_at_raw else None
+        if merged_flag is not True or raw_state not in ("CLOSED", "MERGED") or merged_at_ts is None:
+            return unknown
+        return {"state": "merged", "merged": True, "closed_at": closed_at_iso}
+    if raw_state == "OPEN":
+        if merged_flag not in (False, None) or closed_at_raw:
+            return unknown
+        return {"state": "open", "merged": False, "closed_at": None}
+    if raw_state == "CLOSED":
+        if merged_flag is not False or closed_at_iso is None:
+            return unknown
+        return {"state": "closed", "merged": False, "closed_at": closed_at_iso}
+    return unknown
+
+
 COORDINATOR_HOLD_LABEL = "crew:hold"
 COORDINATOR_HOLD = "coordinator_hold"
 HOLD_LABEL_UNREADABLE = "coordinator_hold_unreadable"

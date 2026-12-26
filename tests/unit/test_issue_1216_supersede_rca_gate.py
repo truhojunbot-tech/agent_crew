@@ -128,7 +128,7 @@ def test_superseding_root_with_rca_inherits_the_spent_fix_rounds(q):
     inherited = q.get_task('super').context['cap_inherited_from']
     assert inherited == {'pr_numbers': [OLD_PR], 'root_task_ids': ['root'],
                          'fix_rounds': 1, 'extra_rounds': 0, 'corrective_rounds': 0,
-                         'exhausted': True}
+                         'terminal_rounds': 0, 'exhausted': True}
     # The cap does not restart at 0: with max 1 and 1 inherited, no fix round.
     review_of(q, 'super', 'review-super', NEW_PR)
     notices = []
