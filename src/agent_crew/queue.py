@@ -53,7 +53,8 @@ from agent_crew.protocol import (
 from agent_crew.role_mapping import (
     GEMINI_ATHENA_ONLY, ROLE_BOUND_PROVIDERS, TASK_TYPE_TO_ROLE, RoleResolutionError,
     effective_role_mapping, enforce_agy_claude_role, is_agy_claude,
-    gemini_athena_only_refusal, gemini_context_refusal, is_gemini_family, provider_family, provider_task_types,
+    gemini_athena_only_refusal, gemini_context_refusal, is_gemini_family, provider_family,
+    provider_pin_refusal, provider_task_types,
     refuse_gemini_implementer_unbound, refuse_gemini_outside_athena, role_policy_refusal,
 )
 from agent_crew.telemetry import TaskTelemetry, TaskTelemetryAdapter, default_telemetry_adapter
@@ -5623,6 +5624,9 @@ class TaskQueue:
             if ingress is not None:
                 validate_http_root_risk(context)
                 validate_local_inputs(context)
+                _pin_refusal = provider_pin_refusal(task.task_type, context)
+                if _pin_refusal is not None:
+                    raise ValueError(_pin_refusal)
             if _successor_provenance is _CEA_SYSTEM_SUCCESSOR_PROVENANCE:
                 if (ingress == "cascade.fix" and context.get("artifact_kind") != "rebase"
                         and (type(context.get("fix_round")) is not int
@@ -6744,7 +6748,7 @@ class TaskQueue:
         return merged
 
     _ROUTE_FIELDS = frozenset({"agent_override", "implementer_agent", "reviewer_agent",
-                               "model_escalation"})
+                               "model_escalation", "provider_pin"})
 
     @staticmethod
     def _check_route_patch(conn, task_id, merged):

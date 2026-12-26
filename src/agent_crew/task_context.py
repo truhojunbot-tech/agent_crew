@@ -193,6 +193,7 @@ TASK_CONTEXT_KEYS = frozenset({
     'provider_capacity_count',
     'provider_capacity_root',
     'provider_capacity_since',
+    'provider_pin',
     'provider_session_id',
     'push_not_before',
     'push_refusal_reason',
