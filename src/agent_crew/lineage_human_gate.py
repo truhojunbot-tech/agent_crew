@@ -3025,13 +3025,19 @@ def _build_landed_index(by_id, parsed, intents=()):
                     disqualified = True
                     break
                 if status != "cancelled" and tid not in approved_ancestors:
-                    if r_pr in (None, latest_pr):
-                        disqualified = True
-                        break
-                    r_at = _terminal_result_at(r, require_posted=False)
-                    if r_at is None or r_at >= approve_at:
-                        disqualified = True
-                        break
+                    if status in _ADVERSE_TASK_STATUSES:
+                        r_at = _terminal_result_at(r, require_posted=False)
+                        if r_at is None or r_at >= approve_at:
+                            disqualified = True
+                            break
+                    else:
+                        if r_pr in (None, latest_pr):
+                            disqualified = True
+                            break
+                        r_at = _terminal_result_at(r, require_posted=False)
+                        if r_at is None or r_at >= approve_at:
+                            disqualified = True
+                            break
             elif ttype == "test":
                 if status == "failed" or r["verdict"] in _FAILED_VERDICTS:
                     t_at = _terminal_result_at(r, require_posted=False)
@@ -3089,6 +3095,34 @@ def _lineage_prs(root, *, superseded_by, root_prs):
     return prs
 
 
+def _terminal_leaves(root, *, superseded_by, tainted_roots):
+    """Terminal superseding leaves reachable from ``root``, else ``None``."""
+    if root is None or root in tainted_roots:
+        return None
+    if root not in superseded_by:
+        return {root}
+    active, finished, leaves = set(), set(), set()
+    stack = [(root, False)]
+    while stack:
+        node, leaving = stack.pop()
+        if leaving:
+            active.remove(node)
+            finished.add(node)
+            continue
+        if node in active or node in tainted_roots:
+            return None
+        if node in finished:
+            continue
+        active.add(node)
+        stack.append((node, True))
+        children = superseded_by.get(node)
+        if children:
+            stack.extend((child, False) for child in children)
+        else:
+            leaves.add(node)
+    return leaves or None
+
+
 def _landing_checks(root, row, *, candidates, superseded_by, tainted_roots, target_repo):
     """Leaf checks required for ``row``'s lineage to count as landed, else ``None``.
 
@@ -3097,32 +3131,10 @@ def _landing_checks(root, row, *, candidates, superseded_by, tainted_roots, targ
     root/successor, cyclic supersession, missing result timestamp, no strictly
     later approval or completed fix on the authoritative PR, or cross-repo mismatch).
     """
-    if root is None or root in tainted_roots:
+    leaves = _terminal_leaves(
+        root, superseded_by=superseded_by, tainted_roots=tainted_roots)
+    if not leaves:
         return None
-    if root not in superseded_by:
-        leaves = {root}
-    else:
-        active, finished, leaves = set(), set(), set()
-        stack = [(root, False)]
-        while stack:
-            node, leaving = stack.pop()
-            if leaving:
-                active.remove(node)
-                finished.add(node)
-                continue
-            if node in active or node in tainted_roots:
-                return None
-            if node in finished:
-                continue
-            active.add(node)
-            stack.append((node, True))
-            children = superseded_by.get(node)
-            if children:
-                stack.extend((child, False) for child in children)
-            else:
-                leaves.add(node)
-        if not leaves:
-            return None
     row_at = _terminal_result_at(row, require_posted=False)
     if row_at is None:
         return None
@@ -3141,6 +3153,67 @@ def _landing_checks(root, row, *, candidates, superseded_by, tainted_roots, targ
             return None
         required.append((leaf_repo, leaf_pr, expected_sha, evidence_at, row_at, row["task_type"]))
     return required
+
+
+def _root_landing_checks(root, *, candidates, superseded_by, tainted_roots, target_repo):
+    """Leaf checks required for ``root``'s own chain to count as merged-terminal (#1414)."""
+    leaves = _terminal_leaves(
+        root, superseded_by=superseded_by, tainted_roots=tainted_roots)
+    if not leaves:
+        return None
+    required = []
+    for leaf in sorted(leaves):
+        cand = candidates.get(leaf)
+        if cand is None:
+            return None
+        leaf_repo, leaf_pr, expected_sha, evidence_at, _approved = cand
+        if target_repo and leaf_repo != target_repo:
+            return None
+        required.append((leaf_repo, leaf_pr, expected_sha, evidence_at))
+    return required
+
+
+def _is_root_landed_with_metadata(checks, pr_states):
+    """Require a later merge for every leaf of a root, matching head when recorded (#1414)."""
+    if not checks or not pr_states:
+        return False
+    for leaf_repo, leaf_pr, expected_sha, evidence_at in checks:
+        meta = _normalize_pr_metadata(pr_states.get((leaf_repo, leaf_pr)))
+        if meta["state"] != "merged":
+            return False
+        if expected_sha is not None and meta["head_sha"] != expected_sha:
+            return False
+        merged_at = meta["merged_at"]
+        if merged_at is None or merged_at <= evidence_at:
+            return False
+    return True
+
+
+def _parse_continuation_of(context, *, task_id):
+    """Parse optional ``continuation_of`` provenance declaration (#1414).
+
+    Accepts a single non-empty stripped task ID string or a non-empty list of
+    unique non-empty stripped task ID strings, none naming ``task_id`` itself.
+    Returns ``(refs, error)``.
+    """
+    if not isinstance(context, dict) or "continuation_of" not in context:
+        return [], None
+    raw = context["continuation_of"]
+    if isinstance(raw, str):
+        items = [raw]
+    elif isinstance(raw, list) and raw:
+        items = raw
+    else:
+        return [], "invalid_continuation_of"
+    refs = []
+    seen = set()
+    for item in items:
+        if (not isinstance(item, str) or not item.strip() or item != item.strip()
+                or item == task_id or item in seen):
+            return [], "invalid_continuation_of"
+        seen.add(item)
+        refs.append(item)
+    return refs, None
 
 
 def _is_landed_with_metadata(checks, pr_states):
@@ -3276,7 +3349,7 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
     admitted = next((item for item in intents if item['external_operation_id'] == op), None)
     if work_intent is not None:
         admitted = {**work_intent, 'task_ids': []}
-    linked, _ = _lineage_links(context)
+    linked, link_error = _lineage_links(context)
     if admitted is None and linked:
         matches = [item for item in intents if set(item['task_ids']) & linked]
         if len(matches) == 1:
@@ -3292,8 +3365,14 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
         if recorded_target == target:
             target_ids.update(intent['task_ids'])
     seeds = (linked - {task_id}) | set(inherited_roots)
-    if not _landed_prefetch_needed(conn, parsed, task_id=task_id, pr=pr, seeds=seeds,
-                                   bound=bound, target=target, target_ids=target_ids):
+    continuation_refs, cont_err = _parse_continuation_of(context, task_id=task_id)
+    has_continuation = (
+        bool(continuation_refs) and not cont_err and not link_error
+        and not seeds and not bound and 'technical_extra_round' not in context
+    )
+    if not has_continuation and not _landed_prefetch_needed(
+            conn, parsed, task_id=task_id, pr=pr, seeds=seeds,
+            bound=bound, target=target, target_ids=target_ids):
         return pr_states
     by_id = {row['task_id']: (row, ctx) for row, ctx, *_ in parsed}
     roots_by_id, candidates, superseded_by, tainted_roots, root_prs = _build_landed_index(
@@ -3357,6 +3436,30 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
             target_repo=target[0])
         if checks:
             needed.update((item[0], item[1]) for item in checks)
+    if has_continuation and all(target):
+        for ref in continuation_refs:
+            ref_root = roots_by_id.get(ref)
+            if ref_root is None:
+                continue
+            if retired_records is None:
+                retired_records = _retired_lineage_records(conn, project=project)
+                if retired_records:
+                    retire_index = _root_retirement_index(parsed, roots_by_id)
+            if retired_records:
+                if ref_root not in retired_check_cache:
+                    retired_check_cache[ref_root] = _is_retired_root(
+                        ref_root, conn=conn, retired_records=retired_records,
+                        superseded_by=superseded_by, tainted_roots=tainted_roots,
+                        root_prs=root_prs, retire_index=retire_index,
+                        target_repo=target[0],
+                    )
+                if retired_check_cache[ref_root]:
+                    continue
+            checks = _root_landing_checks(
+                ref_root, candidates=candidates, superseded_by=superseded_by,
+                tainted_roots=tainted_roots, target_repo=target[0])
+            if checks:
+                needed.update((item[0], item[1]) for item in checks)
     for repo, pr_num in sorted(needed):
         if (repo, pr_num) not in pr_states:
             pr_states[(repo, pr_num)] = _lookup_pr_metadata(repo, pr_num)
@@ -3416,7 +3519,10 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
     admitted = next((item for item in intents if item['external_operation_id'] == op), None)
     if work_intent is not None:
         admitted = {**work_intent, 'task_ids': []}
-    linked, _ = _lineage_links(context)
+    linked, link_error = _lineage_links(context)
+    continuation_refs, cont_err = _parse_continuation_of(context, task_id=task_id)
+    if cont_err:
+        raise LineageHumanGateError(task_id, cont_err)
     if admitted is None and linked:
         matches = [item for item in intents if set(item['task_ids']) & linked]
         if len(matches) == 1:
@@ -3453,6 +3559,8 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
     resolved_roots = None
     retire_index = None
     retired_check_cache = {}
+    skipped_terminal_roots = set()
+    declared_terminal_roots = set()
     failed = []
     eligible = []
     for row, ctx, *_ in parsed:
@@ -3465,6 +3573,16 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
                 or in_bound):
             continue
         eligible.append((row, ctx, same_pr, in_bound))
+    has_same_pr_rows = pr is not None and any(
+        row['pr_number'] == pr or _checked_row_pr(row, ctx)[0] == pr
+        for row, ctx, *_ in parsed
+        if not target[0] or not ctx.get('repo') or ctx.get('repo') == target[0]
+    )
+    is_fresh_root = (
+        not link_error and not error and not seeds and not inherited_roots
+        and not bound and not has_same_pr_rows
+        and 'technical_extra_round' not in context
+    )
     failed_ids = _failed_correction_ids(conn, (row for row, *_ in eligible))
     for row, ctx, same_pr, in_bound in eligible:
         if row['task_id'] in failed_ids:
@@ -3505,6 +3623,7 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
                                 target_repo=target[0],
                             )
                         if retired_check_cache[row_root]:
+                            skipped_terminal_roots.add(row_root)
                             continue
                     if can_skip_landed:
                         checks = _landing_checks(
@@ -3512,9 +3631,79 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
                             superseded_by=superseded_by, tainted_roots=tainted_roots,
                             target_repo=target[0])
                         if _is_landed_with_metadata(checks, pr_states):
+                            skipped_terminal_roots.update(chain_roots)
                             continue
             failed.append(row['task_id'])
+    if continuation_refs:
+        if not is_fresh_root:
+            raise LineageHumanGateError(task_id, 'invalid_continuation_of:not_root')
+        if not all(target):
+            raise LineageHumanGateError(task_id, 'invalid_continuation_of:target_required')
+        if retired_records is None:
+            retired_records = _retired_lineage_records(conn, project=project)
+        if landed_index is None:
+            landed_index = _build_landed_index(by_id, parsed, intents=intents)
+            resolved_roots = {landed_index[0].get(node) for node in resolved_ids} - {None}
+            retire_index = _root_retirement_index(parsed, landed_index[0])
+        roots_by_id, candidates, superseded_by, tainted_roots, root_prs = landed_index
+        for ref in continuation_refs:
+            if ref not in by_id:
+                raise LineageHumanGateError(task_id, 'unresolved_continuation_of')
+            ref_root = roots_by_id.get(ref)
+            if ref_root is None or ref_root in tainted_roots:
+                raise LineageHumanGateError(task_id, 'UNKNOWN_LINEAGE:continuation_of')
+            ref_members = retire_index['members_by_root'].get(ref_root, ())
+            same_target_root = (
+                retire_index['root_repos'].get(ref_root) == {target[0]}
+                and (
+                    ref_root in target_roots
+                    or any(
+                        (by_id[mid][1].get('repo'),
+                         by_id[mid][1].get('issue', by_id[mid][1].get('issue_number'))) == target
+                        for mid in ref_members
+                    )
+                )
+            )
+            if not same_target_root:
+                raise LineageHumanGateError(task_id, 'conflicting_continuation_of')
+            ref_chain = _lineage_chain_roots(ref_root, superseded_by=superseded_by)
+            ref_terminal = False
+            if retired_records:
+                if _retired_reappeared_in_supersession(
+                    ref_root, retired_records=retired_records,
+                    superseded_by=superseded_by,
+                ):
+                    raise LineageHumanGateError(
+                        ref_root, 'UNKNOWN_LINEAGE:retired_lineage_superseded')
+                if ref_root not in retired_check_cache:
+                    retired_check_cache[ref_root] = _is_retired_root(
+                        ref_root, conn=conn,
+                        retired_records=retired_records,
+                        superseded_by=superseded_by,
+                        tainted_roots=tainted_roots,
+                        root_prs=root_prs,
+                        retire_index=retire_index,
+                        target_repo=target[0],
+                    )
+                if retired_check_cache[ref_root]:
+                    declared_terminal_roots.add(ref_root)
+                    ref_terminal = True
+            if not ref_terminal and pr_states:
+                checks = _root_landing_checks(
+                    ref_root, candidates=candidates,
+                    superseded_by=superseded_by, tainted_roots=tainted_roots,
+                    target_repo=target[0])
+                if _is_root_landed_with_metadata(checks, pr_states):
+                    declared_terminal_roots.update(ref_chain)
+                    ref_terminal = True
+            if not ref_terminal:
+                raise LineageHumanGateError(ref_root, 'continuation_of_not_terminal')
     if not failed:
+        if is_fresh_root and (skipped_terminal_roots or declared_terminal_roots):
+            context = {
+                **context,
+                'continuation_of': sorted(skipped_terminal_roots | declared_terminal_roots),
+            }
         return context
     if not error and resolved_ids.intersection(failed):
         return context
@@ -3586,6 +3775,11 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
             raise LineageHumanGateError(nodes[0], 'UNKNOWN_LINEAGE:correction_scope_unrecorded')
         if own_scope & other_scope:
             raise LineageHumanGateError(nodes[0], 'UNKNOWN_LINEAGE:independence_unproven')
+    if is_fresh_root and declared_terminal_roots:
+        context = {
+            **context,
+            'continuation_of': sorted(skipped_terminal_roots | declared_terminal_roots),
+        }
     return context
 
 

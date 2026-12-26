@@ -3554,6 +3554,7 @@ class TaskQueue:
         pr_number = (_normalize_pr_number(task.pr_number)
                      or _normalize_pr_number(context.get("pr_number")))
         original_root = context.get("lineage_root_task_id")
+        original_continuation = context.get("continuation_of")
         inherited_roots = declared_supersession_roots(parsed or [], task.description, context)
         # #1092: a fallback reuses only previously fetched PR evidence.
         if allow_pr_state_lookup and parsed:
@@ -3587,6 +3588,8 @@ class TaskQueue:
             parsed=parsed if task.project == scope else None)
         if context.get("lineage_root_task_id") != original_root:
             inherit = {**(inherit or {}), "lineage_root_task_id": context["lineage_root_task_id"]}
+        if context.get("continuation_of") != original_continuation:
+            inherit = {**(inherit or {}), "continuation_of": context["continuation_of"]}
         return grant, survivor, inherit
 
     def retire_closed_lineage(self, task_id: str, *, project: Optional[str] = None,

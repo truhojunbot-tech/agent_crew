@@ -24,6 +24,8 @@ TASK_CONTEXT_KEYS = frozenset({
     # #1253: ``admission_head_sha`` is server-stamped at admission (refused on
     # the HTTP boundary); ``replaces_task_id`` names the exact void/spent child.
     'admission_head_sha',
+    # #1414: provenance to prior terminal chain root(s) on a fresh implement root.
+    'continuation_of',
     'replaces_task_id',
     'failure_rca',
     'model_escalation',
