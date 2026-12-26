@@ -1,7 +1,7 @@
 # #1092 scope ruling for PR #1437 (r6: rule prototyped and tested first)
 
-Baseline main 92830dd2 (its gate code equals b826df96's parent). Storage-wide work (r1-r3) stays PARKED in #1450.
-r6 replaces the r5 value predicate. The rule below was implemented on b826df96 and run before this note was written.
+Baseline main 92830dd2 (gate code = b826df96's parent). r1-r3 storage-wide work stays PARKED in #1450. Replaces r5's
+value predicate; the rule below was implemented on b826df96 and tested before this note was written.
 
 ## Rule (one sentence)
 A cancelled lineage row passes only if main's `_technical_refusal` passes on the same row with ONLY its missing
@@ -53,11 +53,8 @@ when the refusal came from an absent/None field above. No erased or present-but-
 - `admit_lineage_extra_round`: cancelled-row repo skip (b826); incoming checked first; per row
   `reason = _technical_refusal(ctx)`, and only for `status == "cancelled"` `_cancelled_row_refusal(ctx, context, reason)`.
 - `_cancelled_row_refusal(ctx, incoming, reason)`: new, fill rule above, returns `reason` or None.
-- `_technical_refusal`: reverted to main. Tests: b826's 3 direct `allow_missing_capability` asserts now call the new
-  helper; 5 r6 tests added.
-
+- `_technical_refusal`: reverted to main. b826's 3 direct `allow_missing_capability` asserts: 2 use the new helper, 1 main's.
 ## Non-closed limits (not claimed closed)
 - main accepts a corrupt declaration / invalid tier / contradictory cascade next to another valid positive. The gate
   keeps that verdict for cancelled rows too (equal, not wider). PARKED in #1450.
-
 Rollback: revert the #1437 squash; no schema or stored-row change.
