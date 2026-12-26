@@ -14,7 +14,7 @@ from array import array
 from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 import asyncio
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -64,23 +64,77 @@ def ranked_health(store=None):
                 "rejoin_ewma_ms": 1000 * getattr(store, "_rejoin_ewma", .0005)}
 
 
-def partial_response(reason: str, started: float, *, model_id: str = "", omitted=()) -> dict:
+def _default_clock() -> float:
+    return time.monotonic()
+
+
+def _default_sleep(seconds: float) -> None:
+    time.sleep(seconds)
+
+
+def _default_wait_event(event: threading.Event, timeout: float) -> bool:
+    return event.wait(timeout)
+
+
+async def _default_wait_future(future, timeout: float):
+    return await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(future)), timeout)
+
+
+def _default_spawn(fn: Callable[[], None]) -> None:
+    threading.Thread(target=fn, daemon=True).start()
+
+
+def _default_submit(fn: Callable[[], object]):
+    return _RANKED_EXECUTOR.submit(fn)
+
+
+@dataclass
+class RetrievalBudgetClock:
+    """#1388: injectable clock and wait/sleep seam for the retrieval budget path.
+
+    Production defaults use ``time.monotonic``, ``time.sleep``,
+    ``Event.wait``, and ``asyncio.wait_for``. Tests inject a deterministic
+    virtual clock so deadline assertions never depend on wall-time margins.
+    """
+    clock: Callable[[], float] = _default_clock
+    sleep: Callable[[float], None] = _default_sleep
+    wait_event: Callable[[threading.Event, float], bool] = _default_wait_event
+    wait_future: Callable[[object, float], object] = _default_wait_future
+    spawn: Callable[[Callable[[], None]], None] = _default_spawn
+    submit: Callable[[Callable[[], object]], object] = _default_submit
+    make_event: Callable[[], threading.Event] = threading.Event
+
+
+_DEFAULT_BUDGET_CLOCK = RetrievalBudgetClock()
+
+
+def budget_clock(store=None) -> RetrievalBudgetClock:
+    """Return the retrieval budget clock/wait seam for ``store`` or the default."""
+    override = getattr(store, "_budget_clock_override", None) if store is not None else None
+    return override if override is not None else _DEFAULT_BUDGET_CLOCK
+
+
+def partial_response(reason: str, started: float, *, model_id: str = "", omitted=(),
+                     clock: Optional[Callable[[], float]] = None) -> dict:
     """Pure callback: no SQLite, payload hashing, or unverified consumables."""
+    now = clock or _DEFAULT_BUDGET_CLOCK.clock
     return {"contract": "v6", "status": "PARTIAL", "reason": reason,
             "head": [], "middle": [], "standing_overflow": [], "mode": "fallback",
             "as_of": None, "omitted": list(omitted), "pending_vectors": 0,
-            "latency_ms": (time.monotonic() - started) * 1000,
+            "latency_ms": (now() - started) * 1000,
             "trimmed_bytes": 0, "standing_trimmed": 0, "model_id": model_id,
             "head_hash": "", "head_bytes": 0, "superseded_served": 0}
 
 
 async def retrieve_ranked_bounded(store, scope, query, role, k, byte_budget, *, deadline=None):
     """Dedicated bounded executor; a stuck read cannot consume the default pool."""
-    started = time.monotonic()
+    bc = budget_clock(store)
+    now = bc.clock
+    started = now()
     deadline = deadline if deadline is not None else started + LATENCY_BUDGET_SECONDS
     if not _RANKED_SLOTS.acquire(blocking=False):
-        return partial_response("saturated", started)
-    cancel = threading.Event()
+        return partial_response("saturated", started, clock=now)
+    cancel = bc.make_event()
     state = {"abandoned": False, "done": False}
     response_state = {}
     def work():
@@ -94,12 +148,11 @@ async def retrieve_ranked_bounded(store, scope, query, role, k, byte_budget, *, 
                 if state["abandoned"]:
                     _RANKED_GAUGES["ranked_abandoned_inflight"] -= 1
                     _RANKED_GAUGES["ranked_abandoned_overrun_ms"] += max(
-                        0, time.monotonic()-deadline) * 1000
+                        0, now() - deadline) * 1000
             _RANKED_SLOTS.release()
-    future = _RANKED_EXECUTOR.submit(work)
+    future = bc.submit(work)
     try:
-        return await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(future)),
-                                      max(0, deadline - time.monotonic()))
+        return await bc.wait_future(future, max(0, deadline - now()))
     except asyncio.TimeoutError:
         if hasattr(store, "_record_fallback"):
             store._record_fallback(cancel)
@@ -109,13 +162,13 @@ async def retrieve_ranked_bounded(store, scope, query, role, k, byte_budget, *, 
             if not state["done"]:
                 state["abandoned"] = True
                 _RANKED_GAUGES["ranked_abandoned_inflight"] += 1
-        result = partial_response("deadline", started)
+        result = partial_response("deadline", started, clock=now)
         snapshot = response_state.get('head_fallback')
         rows, verification, trimmed = json.loads(snapshot) if snapshot is not None else ([], 'unverified', 0)
         rendered = json.dumps(rows, sort_keys=True, ensure_ascii=False).encode()
         denial = None
         if hasattr(store, '_vector_pin'):
-            with store._vector_pin(time.perf_counter() + .001) as pin:
+            with store._vector_pin(now() + .001) as pin:
                 denial = store._denial(pin)
         result.update(head=rows, head_verification=verification, standing_trimmed=trimmed,
                       head_hash=hashlib.sha256(rendered).hexdigest(), head_bytes=len(rendered),
@@ -127,7 +180,7 @@ async def retrieve_ranked_bounded(store, scope, query, role, k, byte_budget, *, 
         raise
     except Exception:
         cancel.set()
-        return partial_response("error", started)
+        return partial_response("error", started, clock=now)
 
 
 class RetrievalBudgetExceeded(TimeoutError):
@@ -341,8 +394,20 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
     """Scope in SQLite first; rank only those rowids with FTS5 and cosine."""
 
     def __init__(self, path: str, *, embedder=_UNSET,
-                 role: StorageRole = StorageRole.WORKER):
+                 role: StorageRole = StorageRole.WORKER,
+                 clock: Optional[Callable[[], float]] = None,
+                 sleep: Optional[Callable[[float], None]] = None,
+                 budget_clock: Optional[RetrievalBudgetClock] = None):
         super().__init__(path, busy_timeout_seconds=30.0)
+        if budget_clock is not None:
+            self._budget_clock_override = budget_clock
+        elif clock is not None or sleep is not None:
+            self._budget_clock_override = RetrievalBudgetClock(
+                clock=clock or _default_clock,
+                sleep=sleep or _default_sleep,
+            )
+        else:
+            self._budget_clock_override = None
         self.backfill(startup=True)
         self.embedder = configured_embedder() if embedder is _UNSET else embedder
         self.model_id = str(getattr(self.embedder, "model_id", "")) if self.embedder else ""
@@ -351,6 +416,9 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
         self.budget_retry_count = 0
         self._fallback_lock = threading.Lock()
         self.last_retrieval_mode = "lexical_only"
+
+    def _budget_clock(self) -> RetrievalBudgetClock:
+        return budget_clock(self)
 
     def _record_fallback(self, marker: Optional[threading.Event] = None) -> None:
         lock = getattr(self, "_fallback_lock", _RANKED_GAUGE_LOCK)
@@ -384,12 +452,13 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
         """Rejoin selected rowids immediately before rendering a response."""
         if not rows:
             return []
+        now = self._budget_clock().clock
         clause, params = _scope_sql(scope)
         ids = [row["rowid"] for row in rows]
-        remaining = .05 if deadline is None else max(0, deadline - time.perf_counter())
+        remaining = .05 if deadline is None else max(0, deadline - now())
         with closing(sqlite3.connect(self.path, timeout=min(.05, remaining))) as db:
             if deadline is not None:
-                db.set_progress_handler(lambda: int(time.perf_counter() >= deadline), 100)
+                db.set_progress_handler(lambda: int(now() >= deadline), 100)
             effective = {row[0] for row in db.execute(
                 "SELECT m.rowid FROM adr001_memory m WHERE m.rowid IN (" +
                 ",".join("?" for _ in ids) + ") AND " + clause +
@@ -450,13 +519,14 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
 
     def render_head(self, project: str, fleet: str = "", *, deadline=None, cancel=None) -> dict:
         """Deterministic SQL view used by both dispatch and the HTTP hook."""
+        now = self._budget_clock().clock
         clause, params = _scope_sql(MemoryScope(project=project, fleet=fleet))
         prefix = ("SELECT m.rowid,m.layer,m.key,m.value,m.scope,m.version,m.created,m.incarnation "
                   "FROM adr001_memory m WHERE " + clause + " AND " + _effective_sql())
-        deadline = deadline if deadline is not None else time.monotonic() + LATENCY_BUDGET_SECONDS
+        deadline = deadline if deadline is not None else now() + LATENCY_BUDGET_SECONDS
         with closing(sqlite3.connect(Path(self.path).resolve().as_uri() + "?mode=ro", uri=True,
-                                     timeout=max(0, deadline-time.monotonic()))) as db:
-            db.set_progress_handler(lambda: time.monotonic() >= deadline
+                                     timeout=max(0, deadline - now()))) as db:
+            db.set_progress_handler(lambda: now() >= deadline
                                     or (cancel is not None and cancel.is_set()), 1000)
             principles = _servable([_row_record(row) for row in db.execute(
                 prefix + " AND m.layer='procedural' AND "
@@ -530,8 +600,10 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
         # Read-only lexical adapters do not initialize serving authority.
         if not hasattr(self, '_local'):
             return self._lexical_middle(candidates, query)[0], False
+        bc = self._budget_clock()
+        now = bc.clock
         # Direct callers receive exactly the same owner check as full retrieval.
-        deadline = getattr(self._local, 'deadline', time.perf_counter() + .270)
+        deadline = getattr(self._local, 'deadline', now() + .270)
         with self._vector_pin(deadline) as pin:
             lexical, bm25, order = self._lexical_middle(candidates, query)
             self._local.lexical = lexical
@@ -560,7 +632,7 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
             if not _QUERY_SLOT.acquire(blocking=False):
                 self._local.reason = 'VECTOR_BUDGET_EXCEEDED'
                 return lexical, False
-            completed, output = threading.Event(), []
+            completed, output = bc.make_event(), []
             embedder = self.embedder
             def query_work():
                 try:
@@ -572,8 +644,8 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
                 finally:
                     _QUERY_SLOT.release()
                     completed.set()
-            threading.Thread(target=query_work, daemon=True).start()
-            if not completed.wait(max(0, deadline - time.perf_counter())):
+            bc.spawn(query_work)
+            if not bc.wait_event(completed, max(0, deadline - now())):
                 self._local.reason = self._denial(pin, snapshot) or 'VECTOR_BUDGET_EXCEEDED'
                 return lexical, False
             denial = self._denial(pin, snapshot)
@@ -592,7 +664,7 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
                 -(1/(RRF_K+bm25[row['rowid']]) if row['rowid'] in bm25 else 0)
                 -(1/(RRF_K+ranks[row['rowid']]) if row['rowid'] in ranks else 0), order[row['rowid']]))
             denial = self._denial(pin, snapshot)
-            if time.perf_counter() >= deadline:
+            if now() >= deadline:
                 denial = denial or 'VECTOR_BUDGET_EXCEEDED'
             self._local.reason = denial
             if denial:
@@ -610,10 +682,12 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
         Use a bounded slot because even opening SQLite can block. Only this
         caller publishes the completed bytes; late validation is discarded.
         """
+        bc = self._budget_clock()
+        now = bc.clock
         snapshot = state.get('head_snapshot')
-        if snapshot is None or time.perf_counter() >= deadline:
+        if snapshot is None or now() >= deadline:
             return [], 'unverified', 0
-        finished, output = threading.Event(), []
+        finished, output = bc.make_event(), []
         if not self._retrieve_slot.acquire(blocking=False):
             return [], 'unverified', 0
         def validate():
@@ -627,33 +701,34 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
                     self._rejoin_authority(rows, scope, deadline, threading.Event())
                 rendered = json.dumps((rows, 'verified', head['standing_trimmed']),
                                       sort_keys=True, ensure_ascii=False).encode()
-                if time.perf_counter() < deadline:
+                if now() < deadline:
                     output.append(rendered)
             except Exception:
                 logger.debug('timeout head could not be verified', exc_info=True)
             finally:
                 self._retrieve_slot.release()
                 finished.set()
-        threading.Thread(target=validate, daemon=True).start()
-        if (finished.wait(max(0, deadline-time.perf_counter())) and output
-                and time.perf_counter() < deadline):
+        bc.spawn(validate)
+        if (bc.wait_event(finished, max(0, deadline - now())) and output
+                and now() < deadline):
             state['head_fallback'] = output[0]
             return json.loads(output[0])
         return [], 'unverified', 0
 
     def _rejoin_authority(self, rows, scope, deadline, cancel):
         """One read snapshot checks complete identities and full family uniqueness."""
-        started = time.monotonic()
+        now = self._budget_clock().clock
+        started = now()
         if deadline - started < max(.001, 2 * getattr(self, "_rejoin_ewma", .0005)):
             raise RetrievalBudgetExceeded("rejoin reserve")
         def check():
-            if time.monotonic() >= deadline or cancel.is_set():
+            if now() >= deadline or cancel.is_set():
                 raise RetrievalBudgetExceeded("rejoin deadline")
         receipts = []
         uri = Path(self.path).resolve().as_uri() + "?mode=ro"
         stat = Path(self.path).stat()
         with closing(sqlite3.connect(uri, uri=True, timeout=max(0, deadline-started))) as db:
-            db.set_progress_handler(lambda: time.monotonic() >= deadline or cancel.is_set(), 1000)
+            db.set_progress_handler(lambda: now() >= deadline or cancel.is_set(), 1000)
             db.execute("BEGIN")
             snapshot_wall = time.time()
             version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -684,7 +759,7 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
                 })
             maximum = db.execute("SELECT max(rowid) FROM adr001_memory").fetchone()[0]
             check()
-        elapsed = time.monotonic() - started
+        elapsed = now() - started
         self._rejoin_ewma = .8 * getattr(self, "_rejoin_ewma", elapsed) + .2 * elapsed
         return {"snapshot_txn_started_at": {"monotonic": started, "wall": snapshot_wall},
                 "max_rowid_seen": maximum, "identities": receipts}
@@ -694,9 +769,11 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
         # Isolate all blocking SQLite/native work; late results never mutate the response.
         if not hasattr(self, '_local'):
             self._init_vectors(StorageRole.WORKER)
-        started = time.perf_counter()
-        marker = fallback_marker or threading.Event()
-        completed = threading.Event()
+        bc = self._budget_clock()
+        now = bc.clock
+        started = now()
+        marker = fallback_marker or bc.make_event()
+        completed = bc.make_event()
         output = []
         state = response_state if response_state is not None else {}
         deadline = min(started + .295, deadline) if deadline is not None else started + .295
@@ -706,15 +783,15 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
             def work():
                 try:
                     output.append(self._retrieve_ranked_once(scope, query, role, k, byte_budget,
-                        max(0, deadline-time.perf_counter()), retry_allowed=False, fallback_marker=marker,
+                        max(0, deadline - now()), retry_allowed=False, fallback_marker=marker,
                         response_state=state))
                 except Exception:
                     logger.exception('ranked response assembly failed')
                 finally:
                     self._retrieve_slot.release()
                     completed.set()
-            threading.Thread(target=work, daemon=True).start()
-        if entered and completed.wait(max(0, min(started + .270, deadline - .025) - time.perf_counter())) and output:
+            bc.spawn(work)
+        if entered and bc.wait_event(completed, max(0, min(started + .270, deadline - .025) - now())) and output:
             timed_out = False
             result = output[0]
             # Preserve an already rejoined normal head if the outer HTTP task
@@ -727,7 +804,7 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
         else:
             timed_out = True
             self._record_fallback(marker)
-            with self._vector_pin(time.perf_counter()+.001) as pin:
+            with self._vector_pin(now() + .001) as pin:
                 reason = self._denial(pin) or state.get('vector_unavailable') or 'VECTOR_BUDGET_EXCEEDED'
             rows, verification, standing_trimmed = self._timeout_head(scope, state, deadline)
             rendered = json.dumps(rows, sort_keys=True, ensure_ascii=False).encode()
@@ -742,7 +819,7 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
         result.setdefault('as_of', None)
         result.setdefault('omitted', [])
         result.setdefault('standing_overflow', [])
-        result['attempt_latency_ms'] = (time.perf_counter()-started)*1000
+        result['attempt_latency_ms'] = (now() - started) * 1000
         # Timeout receipts retain the dispatcher budget; actual elapsed time is separate.
         result['latency_ms'] = (LATENCY_BUDGET_SECONDS * 1000 if timed_out
                                 else result['attempt_latency_ms'])
@@ -753,7 +830,8 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
 
     def _retrieve_ranked_once(self, scope, query, role, k, byte_budget, budget_seconds, *,
                               retry_allowed=False, fallback_marker=None, response_state=None):
-        deadline = time.perf_counter() + min(budget_seconds, LATENCY_BUDGET_SECONDS)
+        now = self._budget_clock().clock
+        deadline = now() + min(budget_seconds, LATENCY_BUDGET_SECONDS)
         self._local.deadline = deadline - VECTOR_RENDER_RESERVE
         with self._vector_pin(deadline) as pin:
             self._local.response_pin = pin
@@ -794,7 +872,8 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
                               retry_allowed: bool,
                               fallback_marker: Optional[threading.Event],
                               response_state: Optional[dict]) -> dict:
-        started = time.perf_counter()
+        now = self._budget_clock().clock
+        started = now()
         deadline = started + budget_seconds
         budget_ms = budget_seconds * 1000
         head = self.render_head(scope.project, scope.fleet, deadline=deadline, cancel=fallback_marker)
@@ -807,20 +886,20 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
         candidates = []
         pending = 0
         try:
-            if time.perf_counter() >= deadline:
+            if now() >= deadline:
                 raise RetrievalBudgetExceeded("head exceeded retrieval budget")
-            with closing(sqlite3.connect(self.path, timeout=max(0, deadline-time.perf_counter()))) as db:
-                db.set_progress_handler(lambda: time.perf_counter() >= deadline
+            with closing(sqlite3.connect(self.path, timeout=max(0, deadline - now()))) as db:
+                db.set_progress_handler(lambda: now() >= deadline
                                         or (fallback_marker is not None and fallback_marker.is_set()), 1000)
                 candidates = self._candidates(db, scope, query)
-            if time.perf_counter() >= deadline:
+            if now() >= deadline:
                 raise RetrievalBudgetExceeded("candidate lookup exceeded retrieval budget")
             head_ids = {r["rowid"] for r in head["records"]}
             middle = [r for r in candidates if r["rowid"] not in head_ids]
             pending = self._lazy_embed(middle, deadline)
             if response_state is not None:
                 response_state["pending"] = pending
-            if time.perf_counter() >= deadline:
+            if now() >= deadline:
                 raise RetrievalBudgetExceeded("embedding exceeded retrieval budget")
             middle, vector_used = self._rank_middle(middle, query)
             overflow_ids = {r["rowid"] for r in head["standing_overflow"]}
@@ -840,7 +919,7 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
             captured_middle = list(selected)
             # Refresh effectiveness at the point of rendering, after ranking.
             selected = self.effective_rows(selected, scope)
-            elapsed = (time.perf_counter() - started) * 1000
+            elapsed = (now() - started) * 1000
             if elapsed > budget_ms:
                 raise RetrievalBudgetExceeded(f"retrieval exceeded {budget_ms:.0f} ms")
             mode = "hybrid" if vector_used else "lexical_only"
@@ -865,7 +944,7 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
             selected = bounded
             trimmed = 0
             mode = "fallback"
-            elapsed = (time.perf_counter() - started) * 1000
+            elapsed = (now() - started) * 1000
         # Rejoin every rendered row after ranking, including head rows. A
         # second writer may have superseded one while this call was ranking.
         # Only a successful head rejoin verifies the head; a failed one is
@@ -897,7 +976,7 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
             response_state['vector_unavailable'] = self._local.reason
         rendered_head = json.dumps(head["records"], sort_keys=True, ensure_ascii=False).encode()
         head["head_hash"] = hashlib.sha256(rendered_head).hexdigest()
-        elapsed = (time.perf_counter() - started) * 1000
+        elapsed = (now() - started) * 1000
         if elapsed > budget_ms and mode != "fallback":
             if retry_allowed:
                 raise RetrievalBudgetExceeded(f"render exceeded {budget_ms:.0f} ms")

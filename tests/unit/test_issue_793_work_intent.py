@@ -520,6 +520,113 @@ def _setup_approved_lineage(tmp_path):
     return queue
 
 
+def _later_test_round(tmp_path, *, root="impl-793", blocker_type="bound_tasks_unsuccessful",
+                      parent="review-2"):
+    queue = _setup_approved_lineage(tmp_path)
+    queue.enqueue(TaskRequest(**_lineage_task(
+        "test-old", "test", "review-1", lineage_root_task_id="impl-793", fix_round=0)))
+    _fail(queue, "test-old")
+    blocker = _assert_blocked_on(queue, "test-old=failed")["blocker"]
+    queue.enqueue(TaskRequest(**_lineage_task(
+        "test-new", "test", parent, lineage_root_task_id=root, fix_round=1)))
+    # Enqueue reopens BOUND. Reproduce a persisted blocker at result time.
+    queue.decide_work_intent("directive-1", "BLOCKED",
+                             blocker={**blocker, "blocker_type": blocker_type})
+    return queue
+
+
+def test_blocked_intent_recovers_once_on_later_test_round(tmp_path):
+    queue = _later_test_round(tmp_path)
+    due = queue.get_work_intent("directive-1")["next_check_at"]
+    _complete(queue, "test-new")
+    intent = queue.get_work_intent("directive-1")
+    assert intent["state"] == "SUCCESS"
+    assert intent["blocker"] is intent["next_check_at"] is None
+    assert intent["decision_authority"] == "agent_crew:task_result"
+    assert "test-old" in intent["decision_reason"]
+    with pytest.raises(ValueError, match="terminal SUCCESS"):
+        _complete(queue, "test-new")
+    assert queue.advance_work_intents(due + 1) == []
+    assert queue.get_work_intent("directive-1") == intent
+
+
+def test_newest_test_failure_keeps_blocker_and_single_notice(tmp_path):
+    queue = _later_test_round(tmp_path)
+    # A passing older test must never cover a newer failure.
+    _complete(queue, "test-old")
+    before = queue.get_work_intent("directive-1")
+    _fail(queue, "test-new")
+    assert queue.get_work_intent("directive-1") == before
+    due = before["next_check_at"]
+    assert queue.advance_work_intents(due) == [
+        ("directive-1", f"work_intent_blocked_due:{due}")]
+    assert queue.advance_work_intents(due + 1) == []
+    assert queue.get_work_intent("directive-1")["state"] == "BLOCKED"
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"root": "other-root"}, {"blocker_type": "dependency"}, {"parent": "review-1"},
+])
+def test_other_lineage_blocker_or_same_review_cannot_recover(tmp_path, kwargs):
+    queue = _later_test_round(tmp_path, **kwargs)
+    before = queue.get_work_intent("directive-1")
+    _complete(queue, "test-new")
+    queue.advance_work_intents(before["next_check_at"] - 1)
+    assert queue.get_work_intent("directive-1") == before
+
+
+@pytest.mark.parametrize("sweep", [False, True])
+def test_rebased_pipeline_supersedes_cancelled_test_and_human_rebase(tmp_path, sweep):
+    """#1282: the new pipeline restarts its round counter at the hand review."""
+    queue = _setup_approved_lineage(tmp_path)
+    queue.enqueue(TaskRequest(**_lineage_task(
+        "test-old", "test", "review-1", lineage_root_task_id="impl-793", fix_round=1)))
+    assert queue.cancel("test-old")
+    queue.enqueue(TaskRequest(**_lineage_task(
+        "rebase", "implement", "test-old", lineage_root_task_id="impl-793",
+        artifact_kind="rebase", fix_round=1)))
+    _fail(queue, "rebase", "needs_human")
+    blocked = _assert_blocked_on(queue, "test-old=cancelled", "rebase=needs_human")
+    for spec in (_lineage_task("hand-review", "review", "rebase"),
+                 _lineage_task("fix", "implement", "hand-review",
+                               lineage_root_task_id="hand-review", fix_round=1),
+                 _lineage_task("review-new", "review", "fix",
+                               lineage_root_task_id="hand-review", fix_round=1),
+                 _lineage_task("test-new", "test", "review-new",
+                               lineage_root_task_id="hand-review", fix_round=1)):
+        queue.enqueue(TaskRequest(**spec), ingress="http.tasks")
+    _complete(queue, "hand-review", verdict="request_changes", findings=["fix needed"])
+    _complete(queue, "fix")
+    _complete(queue, "review-new", verdict="approve")
+    assert queue.get_work_intent("directive-1")["state"] == "BOUND"
+    if sweep:
+        # The old code already accepted the test and sent the due notice.
+        queue.decide_work_intent("directive-1", "BLOCKED", blocker=blocked["blocker"])
+        with sqlite3.connect(queue.db_path) as conn:
+            conn.execute("UPDATE tasks SET status='completed' WHERE task_id='test-new'")
+            conn.execute("UPDATE work_intents SET next_check_at=NULL")
+        assert queue.advance_work_intents(blocked["next_check_at"] + 1) == []
+    else:
+        _complete(queue, "test-new")
+    intent = queue.get_work_intent("directive-1")
+    assert intent["state"] == "SUCCESS"
+    assert intent["blocker"] is intent["next_check_at"] is None
+    assert all(name in intent["decision_reason"] for name in ("test-old", "rebase"))
+
+
+def test_same_round_sibling_review_cannot_answer_human_request(tmp_path):
+    queue = TaskQueue(str(tmp_path / "tasks.db"))
+    queue.admit_work_intent(_intent(task=_task()))
+    _complete(queue, "impl-793")
+    queue.enqueue(TaskRequest(**_lineage_task("held", "review", "impl-793")))
+    _fail(queue, "held", "needs_human")
+    queue.enqueue(TaskRequest(**_lineage_task("sibling", "review", "impl-793")))
+    _complete(queue, "sibling", verdict="approve")
+    queue.enqueue(TaskRequest(**_lineage_task("test", "test", "sibling")))
+    _complete(queue, "test")
+    _assert_blocked_on(queue, "held=needs_human")
+
+
 def test_failed_full_suite_test_not_superseded_by_other_scope_test(tmp_path):
     """Review of PR #822 at 4afcda7, finding 1: a shared PR/branch is not proof
     of a retry. A later completed test the dispatcher sent out with a

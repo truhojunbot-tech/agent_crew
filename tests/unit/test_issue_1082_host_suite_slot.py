@@ -82,7 +82,8 @@ def test_slot_contended_base_is_not_cached(tmp_path, monkeypatch, with_record):
 
     def runner(*args, **kwargs):
         runs.append(clock.now)
-        return script_tester.RunOutcome(exit_code=1, failing_ids=["test_a.py::test_a"])
+        return script_tester.RunOutcome(exit_code=1, counts={"failed": 1},
+                                        node_outcomes={"test_a.py::test_a": "failed"})
 
     gate = script_tester.HostLoadGate(read_load=lambda: 0,
                                       clock=clock.clock, sleep=clock.sleep)
@@ -126,7 +127,8 @@ def test_head_slot_contention_does_not_prevent_clean_base_cache(tmp_path, monkey
 
     def runner(*args, **kwargs):
         runs.append(True)
-        return script_tester.RunOutcome(exit_code=0)
+        return script_tester.RunOutcome(exit_code=0, counts={"passed": 1},
+                                        node_outcomes={"test_a.py::test_a": "passed"})
 
     args = (str(tmp_path), "base", "python3 -m pytest -q", 60,
             str(tmp_path / "cache"), {})

@@ -16,6 +16,8 @@ import time
 from enum import Enum
 from typing import Optional
 
+from agent_crew.role_mapping import is_agy_runner
+
 
 class FailureKind(str, Enum):
     PROVIDER_LIMIT = "provider_limit"
@@ -146,21 +148,21 @@ def classify_provider_record(agent: str, record: dict, *,
     if not isinstance(record, dict):
         return None
     # AGY stream-json wraps its former terminal JSON record in a result event.
-    if agent in {"gemini", "agy"} and "event" in record:
+    if is_agy_runner(agent) and "event" in record:
         # Progress fields describe a step, not the outcome of the invocation.
         if record.get("event") != "result":
             return None
         record = record.get("result")
         if not isinstance(record, dict):
             return None
-    structured_quota = agent in {"gemini", "agy"} and _agy_structured_quota(record)
+    structured_quota = is_agy_runner(agent) and _agy_structured_quota(record)
     if agent == "claude":
         if record.get("type") not in {"result", "error"} or record.get("is_error") is not True:
             return None
     elif agent == "codex":
         if record.get("type") not in {"error", "turn.failed"}:
             return None
-    elif agent in {"gemini", "agy"}:
+    elif is_agy_runner(agent):
         if (not structured_quota and str(record.get("status") or "").upper() != "ERROR"
                 and record.get("type") != "error"):
             return None
@@ -194,7 +196,7 @@ def classify_provider_record(agent: str, record: dict, *,
                     message, failed_at if failed_at is not None else time.time())
         elif isinstance(message, str) and _CODEX_CAPACITY.match(message):
             code = "CODEX_CAPACITY"
-    elif agent in {"gemini", "agy"} and not code:
+    elif is_agy_runner(agent) and not code:
         # AGY reports this configuration failure in its terminal JSON error
         # field without a code. Keep the match anchored to that provider event.
         message = record.get("error")
@@ -254,7 +256,7 @@ def provider_failure_from_log(log_path: str, *, agent: str,
                 FailureKind.CONFIG_ERROR.value: 2,
                 FailureKind.PROVIDER_LIMIT.value: 3}
     for line in data.splitlines():
-        agy_envelope = agent in {"agy", "gemini"} and line.startswith("AGY_ERROR: ")
+        agy_envelope = is_agy_runner(agent) and line.startswith("AGY_ERROR: ")
         if agy_envelope:
             line = line.removeprefix("AGY_ERROR: ")
         try:
@@ -262,6 +264,12 @@ def provider_failure_from_log(log_path: str, *, agent: str,
         except (TypeError, ValueError):
             continue
         if agy_envelope and (not isinstance(record, dict) or not _agy_structured_quota(record)):
+            continue
+        # #1378: agy runs in stream-json mode, so its only provider-owned
+        # outcome lines are the terminal ``event: result`` record and the
+        # ``AGY_ERROR:`` envelope. Any other JSON line is echoed tool output.
+        if (is_agy_runner(agent) and not agy_envelope
+                and not (isinstance(record, dict) and record.get("event") == "result")):
             continue
         classified = classify_provider_record(agent, record, failed_at=failed_at)
         if classified and (failure is None or

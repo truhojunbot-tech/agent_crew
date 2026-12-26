@@ -283,7 +283,8 @@ def test_released_design_keeps_reconciliation_spent(q, tmp_path, comment):
 
 
 @pytest.mark.parametrize('supersede', [False, True])
-def test_design_closes_lineage_to_all_fourth_grants(q, tmp_path, supersede):
+@pytest.mark.parametrize('kind', ['plain', 'design', 'corrective'])
+def test_design_closes_original_lineage_but_replacement_gets_local_grants(q, tmp_path, supersede, kind):
     two_plain(q)
     signed_queue(q, tmp_path).enqueue(design('third', 'review3'))
     review(q, 'third', 'review4')
@@ -295,14 +296,17 @@ def test_design_closes_lineage_to_all_fourth_grants(q, tmp_path, supersede):
         assert q.get_task('super').context['cap_inherited_from']['extra_rounds'] == 3
         parent = review_of(q, 'super', 'review-super', NEW_PR)
         refuse(q, parent)
-    for request in (
-        extra('plain4', parent, 'c444'),
-        design('design4', parent, comment=7671297930, finding='c444'),
-        corrective('corr4', parent, 'c444', model_escalation={'claude': 'claude-fable-5-1'}),
-    ):
-        if supersede:
-            request.context['pr_number'] = NEW_PR
-        request.context['technical_extra_round']['failure_rca']['evidence_ref'] = parent
+    request = {
+        'plain': extra('plain4', parent, 'c444'),
+        'design': design('design4', parent, comment=7671297930, finding='c444'),
+        'corrective': corrective('corr4', parent, 'c444', model_escalation={'claude': 'claude-fable-5-1'}),
+    }[kind]
+    if supersede:
+        request.context['pr_number'] = NEW_PR
+    request.context['technical_extra_round']['failure_rca']['evidence_ref'] = parent
+    if supersede and kind != 'design':
+        assert q.enqueue(request) == request.task_id
+    else:
         denied(q, request, 'extra_rounds_exhausted')
 
 
