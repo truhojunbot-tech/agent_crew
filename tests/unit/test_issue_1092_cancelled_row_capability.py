@@ -173,3 +173,202 @@ def test_cancelled_child_explicit_gates_nonretroactive_and_incoming_still_refuse
     assert _technical_refusal({'risk_tier': None}, allow_missing_capability=True) is None
     assert _technical_refusal({'risk_tier': 1, 'capability_tags': None}, allow_missing_capability=True) is None
     assert _technical_refusal({'risk_tier': 1, 'capability_tags': 123}, allow_missing_capability=True) == 'unknown_capability'
+
+
+def _admitted_round_events(q, root_id='root'):
+    return [
+        event for event in q.get_exec_state(root_id)['events']
+        if event['event'] == 'lineage_extra_round_admitted'
+    ]
+
+
+_MALFORMED_RISK_CASES = (
+    (
+        {'risk_declaration': {'human_gate_required': False, 'safety_or_live_change': 'true'}},
+        ('repo', 'risk_tier'),
+    ),
+    (
+        {'risk_declaration': {'human_gate_required': 'HOLD', 'safety_or_live_change': False}},
+        ('repo', 'risk_tier'),
+    ),
+    (
+        {'risk_tier': '3'},
+        ('repo', 'risk_declaration'),
+    ),
+    (
+        {'risk_tier': '1'},
+        ('repo', 'risk_declaration'),
+    ),
+    (
+        {'risk_tier': True},
+        ('repo', 'risk_declaration'),
+    ),
+    (
+        {'risk_tier': 4},
+        ('repo', 'risk_declaration'),
+    ),
+    (
+        {'risk_declaration': {'safety_or_live_change': 'true'}},
+        ('repo', 'risk_tier'),
+    ),
+    (
+        {'risk_tier': 1, 'risk_declaration': {'safety_or_live_change': 'true'}},
+        ('repo',),
+    ),
+    (
+        {'risk_declaration': {'human_gate_required': 'HOLD'}},
+        ('repo', 'risk_tier'),
+    ),
+    (
+        {'risk_declaration': {'broad_architecture_change': 'yes'}},
+        ('repo', 'risk_tier'),
+    ),
+    (
+        {'risk_declaration': 'low'},
+        ('repo', 'risk_tier'),
+    ),
+    (
+        {'risk_declaration': {'declaration_source': 'explicit'}},
+        ('repo', 'risk_tier'),
+    ),
+    (
+        {'risk_declaration': {'declaration_source': 'inherited'}},
+        ('repo', 'risk_tier'),
+    ),
+    (
+        {'risk_declaration': {'declaration_source': 'heuristic'}},
+        ('repo', 'risk_tier'),
+    ),
+    (
+        {'risk_declaration': {'owner_gate': 'HOLD'}},
+        ('repo', 'risk_tier'),
+    ),
+    (
+        {'human_gate_required': 'true'},
+        ('repo', 'risk_tier', 'risk_declaration'),
+    ),
+    (
+        {'external_impact': 'true'},
+        ('repo', 'risk_tier', 'risk_declaration'),
+    ),
+    (
+        {'cea_cascade': {'human_gate_required': 'true'}},
+        ('repo', 'risk_tier', 'risk_declaration'),
+    ),
+)
+
+_UNKNOWN_RISK_DECLARATION = {
+    'safety_or_live_change': None,
+    'broad_architecture_change': None,
+    'bounded_routine_fix': None,
+    'human_gate_required': None,
+    'declaration_source': 'unknown',
+    'confidence': None,
+}
+
+
+def test_cancelled_child_malformed_risk_evidence_refuses_corrective_without_ledger_write(q):
+    """Malformed/ambiguous non-null risk evidence refuses corrective rounds identically
+    on cancelled and non-cancelled siblings and writes no admission ledger event."""
+    two_rounds_spent(q)
+    base_ctx, _ = _add_child(q, 'test-malformed-cancelled', 'review2', status='cancelled')
+    before_events = len(_admitted_round_events(q))
+    assert before_events == 2
+
+    for patch, drop_keys in _MALFORMED_RISK_CASES:
+        reasons = {}
+        for status in ('completed', 'cancelled'):
+            # Keep repo on non-cancelled rows so they reach _technical_refusal
+            # rather than failing earlier on unknown_capability:repo.
+            effective_drops = (
+                tuple(k for k in drop_keys if k != 'repo')
+                if status != 'cancelled' else drop_keys
+            )
+            _set_child_state(
+                q, 'test-malformed-cancelled', base_ctx=base_ctx, status=status,
+                context_patch=patch, drop_keys=effective_drops,
+            )
+            err = denied(q, corrective(model_escalation=ESCALATION), 'unknown_capability')
+            reasons[status] = err.reason
+            assert len(_admitted_round_events(q)) == before_events
+        assert reasons['cancelled'] == reasons['completed'] == 'unknown_capability'
+
+    # Positive control: genuinely null/unknown legacy risk_declaration still admits when cancelled,
+    # while refusing on a non-cancelled sibling.
+    _set_child_state(
+        q, 'test-malformed-cancelled', base_ctx=base_ctx, status='completed',
+        context_patch={'risk_declaration': _UNKNOWN_RISK_DECLARATION},
+        drop_keys=('repo', 'risk_tier'),
+    )
+    denied(q, corrective(model_escalation=ESCALATION), 'unknown_capability:repo')
+    _set_child_state(
+        q, 'test-malformed-cancelled', base_ctx=base_ctx, status='completed',
+        context_patch={'risk_declaration': _UNKNOWN_RISK_DECLARATION},
+        drop_keys=('risk_tier',),
+    )
+    denied(q, corrective(model_escalation=ESCALATION), 'unknown_capability')
+    assert len(_admitted_round_events(q)) == before_events
+
+    _set_child_state(
+        q, 'test-malformed-cancelled', base_ctx=base_ctx, status='cancelled',
+        context_patch={'risk_declaration': _UNKNOWN_RISK_DECLARATION},
+        drop_keys=('repo', 'risk_tier'),
+    )
+    assert q.enqueue(corrective(model_escalation=ESCALATION)) == 'corr'
+    assert len(_admitted_round_events(q)) == before_events + 1
+
+
+def test_cancelled_child_malformed_risk_evidence_refuses_extra_without_ledger_write(q):
+    """Malformed/ambiguous non-null risk evidence refuses extra rounds identically
+    on cancelled and non-cancelled siblings and writes no admission ledger event."""
+    exhausted(q)
+    base_ctx, _ = _add_child(q, 'test-malformed-extra', 'root', status='cancelled')
+    assert _admitted_round_events(q) == []
+
+    for patch, drop_keys in _MALFORMED_RISK_CASES:
+        reasons = {}
+        for status in ('completed', 'cancelled'):
+            effective_drops = (
+                tuple(k for k in drop_keys if k != 'repo')
+                if status != 'cancelled' else drop_keys
+            )
+            _set_child_state(
+                q, 'test-malformed-extra', base_ctx=base_ctx, status=status,
+                context_patch=patch, drop_keys=effective_drops,
+            )
+            err = denied(q, extra('extra1'), 'unknown_capability')
+            reasons[status] = err.reason
+            assert _admitted_round_events(q) == []
+        assert reasons['cancelled'] == reasons['completed'] == 'unknown_capability'
+
+    # Explicit true in risk_declaration still returns owner_gate / excluded_capability.
+    for patch, expected in (
+        ({'risk_declaration': {'human_gate_required': True, 'safety_or_live_change': False}},
+         'owner_gate'),
+        ({'risk_declaration': {'human_gate_required': False, 'safety_or_live_change': True}},
+         'excluded_capability'),
+    ):
+        _set_child_state(
+            q, 'test-malformed-extra', base_ctx=base_ctx, status='cancelled',
+            context_patch=patch, drop_keys=('repo', 'risk_tier'),
+        )
+        denied(q, extra('extra1'), expected)
+        assert _admitted_round_events(q) == []
+
+    # Direct unit assertions on _technical_refusal for every malformed case.
+    for patch, _ in _MALFORMED_RISK_CASES:
+        assert _technical_refusal(patch) == 'unknown_capability'
+        assert _technical_refusal(patch, allow_missing_capability=True) == 'unknown_capability'
+    assert _technical_refusal({'risk_declaration': _UNKNOWN_RISK_DECLARATION}) == 'unknown_capability'
+    assert _technical_refusal(
+        {'risk_declaration': _UNKNOWN_RISK_DECLARATION}, allow_missing_capability=True,
+    ) is None
+
+    # Positive control: genuinely absent risk metadata on cancelled sibling admits extra round.
+    _set_child_state(
+        q, 'test-malformed-extra', base_ctx=base_ctx, status='cancelled',
+        context_patch={'risk_tier': None, 'risk_declaration': None},
+        drop_keys=('repo',),
+    )
+    assert q.enqueue(extra('extra1')) == 'extra1'
+    assert len(_admitted_round_events(q)) == 1

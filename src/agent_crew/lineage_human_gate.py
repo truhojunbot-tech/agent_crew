@@ -6,6 +6,7 @@ No status, outbox, or round-disposition inference belongs in this gate.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -17,7 +18,12 @@ import sqlite3
 import time
 
 from agent_crew.protocol import RESULT_COMMIT_CONTEXT_KEY, normalize_pr_number
-from agent_crew.risk_tier import risk_declaration
+from agent_crew.risk_tier import (
+    RISK_DECLARATION_FIELDS,
+    TIER_0,
+    TIER_3,
+    risk_declaration,
+)
 from agent_crew.role_mapping import PANE_PROVIDERS, provider_family
 
 
@@ -4290,6 +4296,71 @@ def record_lineage_extra_round(conn, admission, *, verified_snapshot=None):
     )
 
 
+_RISK_DECLARATION_ALLOWED_KEYS = frozenset(RISK_DECLARATION_FIELDS) | frozenset({
+    "declaration_source",
+    "confidence",
+    "inherited_from",
+    "escalated_by",
+})
+_BOOL_RISK_CONTEXT_KEYS = (
+    "human_gate_required",
+    "requires_human_gate",
+    "external_impact",
+    "irreversible",
+)
+
+
+def _has_malformed_risk_metadata(context: Mapping) -> bool:
+    """Return True when present non-null risk/owner metadata is malformed or ambiguous."""
+    if not isinstance(context, Mapping):
+        return True
+    if "risk_tier" in context and context["risk_tier"] is not None:
+        tier = context["risk_tier"]
+        if type(tier) is not int or not (TIER_0 <= tier <= TIER_3):
+            return True
+    if "risk_declaration" in context and context["risk_declaration"] is not None:
+        raw = context["risk_declaration"]
+        if not isinstance(raw, Mapping):
+            return True
+        if any(key not in _RISK_DECLARATION_ALLOWED_KEYS for key in raw):
+            return True
+        for field in RISK_DECLARATION_FIELDS:
+            value = raw.get(field)
+            if value is not None and not isinstance(value, bool):
+                return True
+        source = raw.get("declaration_source")
+        if source is not None and source not in ("explicit", "unknown", "inherited"):
+            return True
+        if source in ("explicit", "inherited") and not any(
+            isinstance(raw.get(field), bool) for field in RISK_DECLARATION_FIELDS
+        ):
+            return True
+        confidence = raw.get("confidence")
+        if confidence is not None and confidence not in ("high", "medium", "low"):
+            return True
+        inherited_from = raw.get("inherited_from")
+        if inherited_from is not None and not (isinstance(inherited_from, str) and inherited_from):
+            return True
+        if raw.get("escalated_by") is not None:
+            return True
+    for key in _BOOL_RISK_CONTEXT_KEYS:
+        value = context.get(key)
+        if value is not None and not isinstance(value, bool):
+            return True
+    cascade = context.get("cea_cascade")
+    if cascade is not None:
+        if not isinstance(cascade, Mapping):
+            return True
+        cascade_gate = cascade.get("human_gate_required")
+        if cascade_gate is not None and not isinstance(cascade_gate, bool):
+            return True
+    for key in ("owner_gate", "owner_status"):
+        value = context.get(key)
+        if value is not None and value is not False and value != "":
+            return True
+    return False
+
+
 def _technical_refusal(context: dict, *, allow_missing_capability: bool = False) -> str | None:
     declaration = risk_declaration("", context)
     cascade = context.get("cea_cascade")
@@ -4298,7 +4369,7 @@ def _technical_refusal(context: dict, *, allow_missing_capability: bool = False)
             or context.get("human_gate_required") is True
             or context.get("requires_human_gate") is True
             or context.get("owner_conflict")
-            or (isinstance(cascade, dict) and cascade.get("human_gate_required") is True)
+            or (isinstance(cascade, Mapping) and cascade.get("human_gate_required") is True)
             or any(context.get(key) in ("HOLD", "STOP", "PARK", "HUMAN_GATE", "HELD")
                    for key in ("owner_gate", "owner_status"))):
         return "owner_gate"
@@ -4306,11 +4377,15 @@ def _technical_refusal(context: dict, *, allow_missing_capability: bool = False)
             or context.get("external_impact") is True
             or context.get("irreversible") is True):
         return "excluded_capability"
+    # Present non-null risk/owner metadata that is malformed or ambiguous is
+    # not missing capability metadata — refuse even on cancelled rows (#1092).
+    if _has_malformed_risk_metadata(context):
+        return "unknown_capability"
     # Positive technical classification is required; absent/heuristic facts
     # cannot establish that the lineage is outside the owner-only classes.
-    # #1092: a cancelled lineage row with missing declaration/capability
-    # metadata does not block a live lineage; explicit owner/excluded signals
-    # still refuse.
+    # #1092: a cancelled lineage row with genuinely missing/null declaration
+    # or capability metadata does not block a live lineage; explicit
+    # owner/excluded/malformed signals still refuse.
     if (not allow_missing_capability
             and (declaration.get("declaration_source") != "explicit"
                  or declaration.get("safety_or_live_change") is not False
