@@ -265,6 +265,12 @@ def provider_failure_from_log(log_path: str, *, agent: str,
             continue
         if agy_envelope and (not isinstance(record, dict) or not _agy_structured_quota(record)):
             continue
+        # #1378: agy runs in stream-json mode, so its only provider-owned
+        # outcome lines are the terminal ``event: result`` record and the
+        # ``AGY_ERROR:`` envelope. Any other JSON line is echoed tool output.
+        if (is_agy_runner(agent) and not agy_envelope
+                and not (isinstance(record, dict) and record.get("event") == "result")):
+            continue
         classified = classify_provider_record(agent, record, failed_at=failed_at)
         if classified and (failure is None or
                            priority[classified["kind"]] >= priority[failure["kind"]]):

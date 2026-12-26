@@ -232,7 +232,7 @@ def test_extra_round_without_rca_is_a_typed_hold(q):
     assert q.enqueue(extra('extra1')) == 'extra1'
 
 
-def test_inherited_extra_rounds_count_against_the_superseding_root(q):
+def test_inherited_extra_rounds_preserved_with_fresh_x1(q):
     exhausted(q)
     q.enqueue(extra('extra1'))
     review(q, 'extra1', 'review2')
@@ -247,7 +247,7 @@ def test_inherited_extra_rounds_count_against_the_superseding_root(q):
     refuse(q, 'review-super')
     request = extra('third', 'review-super', 'c333', pr_number=NEW_PR)
     request.context['technical_extra_round']['failure_rca']['evidence_ref'] = 'review-super'
-    denied(q, request, 'extra_rounds_exhausted')
+    assert q.enqueue(request) == 'third'
 
 
 # --- §5: corrective admission on the same lineage -----------------------------
@@ -460,8 +460,8 @@ def test_escalation_on_a_root_without_marker_still_needs_the_record(q):
 # P1 RCA_EVIDENCE_SHAPE_ONLY: evidence_ref resolved by syntax alone (any comment
 # suffix, any task id or head anywhere in the project). P1 CAP_HISTORY_UNKNOWN_AS_
 # ZERO: an unknown superseded PR inherited a zero history, i.e. the cap reset.
-# P1 CORRECTIVE_HISTORY_RESET: a superseding root could spend a second corrective
-# round because only the new root's own admissions were consulted.
+# #1420 retains corrective history but permits one local corrective round on
+# an RCA-backed replacement PR.
 
 def test_fabricated_comment_reference_is_not_evidence(q):
     spend_fix_rounds(q)
@@ -472,16 +472,17 @@ def test_fabricated_comment_reference_is_not_evidence(q):
                'invalid_failure_rca:evidence_ref_unresolved')
 
 
-def test_comment_reference_resolves_through_the_failed_review_that_recorded_it(q):
+@pytest.mark.parametrize('evidence', [
+    'c7649494239', 'issuecomment-7649494239',
+    f'https://github.com/{REPO}/pull/{OLD_PR}#issuecomment-7649494239',
+])
+def test_comment_reference_resolves_through_the_failed_review_that_recorded_it(q, evidence):
     spend_fix_rounds(q)
     q.patch_context('review2', {'chatgpt_reply_comment_id': 7649494239,
                                 'chatgpt_reply_url': f'https://github.com/{REPO}/pull/'
                                                      f'{OLD_PR}#issuecomment-7649494239'})
-    for index, evidence in enumerate(
-            ('c7649494239', 'issuecomment-7649494239',
-             f'https://github.com/{REPO}/pull/{OLD_PR}#issuecomment-7649494239')):
-        name = f'super{index}'
-        assert q.enqueue(root(name, SUPERSEDING, failure_rca={**ROOT_RCA, 'evidence_ref': evidence})) == name
+    assert q.enqueue(root('super', SUPERSEDING,
+                          failure_rca={**ROOT_RCA, 'evidence_ref': evidence})) == 'super'
 
 
 def test_evidence_must_identify_a_failed_gate_of_the_superseded_lineage(q):
@@ -557,7 +558,7 @@ def test_successor_shortcut_needs_a_stored_predecessor(q):
                                task_context=request.context, task_id='fix-super')
 
 
-def test_inherited_corrective_round_is_spent_for_the_superseding_root(q):
+def test_inherited_corrective_round_preserved_with_fresh_corrective(q):
     two_rounds_spent(q)
     escalation = {'claude': 'claude-fable-5-1'}
     assert q.enqueue(corrective(model_escalation=escalation)) == 'corr'
@@ -569,9 +570,8 @@ def test_inherited_corrective_round_is_spent_for_the_superseding_root(q):
     assert inherited['extra_rounds'] == 3 and inherited['corrective_rounds'] == 1
     review_of(q, 'super', 'review-super', NEW_PR)
     refuse(q, 'review-super')
-    denied(q, corrective('corr2', 'review-super', 'c444', rca={'evidence_ref': 'review-super'},
-                         pr_number=NEW_PR, model_escalation=escalation),
-           'corrective_rounds_exhausted')
+    assert q.enqueue(corrective('corr2', 'review-super', 'c444', rca={'evidence_ref': 'review-super'},
+                                pr_number=NEW_PR, model_escalation=escalation)) == 'corr2'
 
 
 def test_design_review_ref_must_resolve_to_an_approved_review(q, monkeypatch):

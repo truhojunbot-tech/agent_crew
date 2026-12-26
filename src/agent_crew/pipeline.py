@@ -37,7 +37,7 @@ from agent_crew.fallback import (
     default_agent_for_role,
 )
 from agent_crew.failure_kind import FailureKind, exception_failure_kind
-from agent_crew.lineage_human_gate import LineageHumanGateError
+from agent_crew.lineage_human_gate import DESIGN_ARTIFACT_KIND, LineageHumanGateError
 from agent_crew.loop import _resolve_verdict, handle_test_result
 from agent_crew.role_mapping import default_agent_for_role as baseline_agent_for_role
 from agent_crew.protocol import (
@@ -377,7 +377,7 @@ def verify_implement_artifact(
 #: every task rejected both structurally. `none` is deliberately absent — a
 #: task with no artifact has nothing a gate can prove.
 ARTIFACT_KIND_CONTEXT_KEY = "artifact_kind"
-ARTIFACT_KINDS = ("commit", "rebase", "report", "review")
+ARTIFACT_KINDS = ("commit", "rebase", "report", "review", DESIGN_ARTIFACT_KIND)
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 #: A ref name git will not read as an option, a range or a path escape.
 _SAFE_REF_RE = re.compile(r"^(?!-)(?!.*\.\.)[A-Za-z0-9._/-]+$")
@@ -434,6 +434,8 @@ def verify_task_artifact(
         return verify_report_artifact(task, result, repo_cwd=repo_cwd)
     if kind == "review":
         return verify_review_artifact(task, result)
+    if kind == DESIGN_ARTIFACT_KIND:
+        return verify_design_artifact(task, result)
     return False, (f"unsupported artifact_kind {kind!r}; declare one of "
                    f"{', '.join(ARTIFACT_KINDS)}")
 
@@ -721,6 +723,48 @@ def verify_report_artifact(
     if hashlib.sha256(content.encode("utf-8")).hexdigest() != sha:
         return False, "report sha256 does not match its content"
     return True, f"report {len(content)} chars sha256={sha} ({source})"
+
+
+def verify_design_artifact(task: TaskRequest, result: TaskResult) -> tuple[bool, str]:
+    """Require a PR design binding and independent evidence of the reviewed head."""
+    if task.task_type != "review":
+        return False, "design:review_required"
+    context = task.context if isinstance(task.context, dict) else {}
+    # HTTP admits design_binding directly. ChatGPT freezes it inside scope,
+    # after which mutable context must never substitute for a missing binding.
+    frozen = context.get(TaskQueue.FROZEN_REQUEST_KEY)
+    if TaskQueue.FROZEN_REQUEST_KEY in context:
+        if not isinstance(frozen, dict) or frozen.get("kind") != DESIGN_ARTIFACT_KIND:
+            return False, "design:kind_mismatch"
+        scope = frozen.get("scope")
+        binding = scope.get("design_binding") if isinstance(scope, dict) else None
+    else:
+        binding = context.get("design_binding")
+    if (not isinstance(binding, dict) or binding.get("kind") != "pr"
+            or type(binding.get("pr_number")) is not int):
+        return False, "design:binding_required"
+
+    pr = binding["pr_number"]
+    numbers = [n for n in (task.pr_number, result.pr_number) if n is not None]
+    requested = context.get("pr_number")
+    if requested is not None:
+        numbers.append(normalize_pr_number(requested) if isinstance(requested, str) else requested)
+    if frozen is not None:
+        numbers.append(frozen.get("pr_number"))
+    if pr <= 0 or any(type(n) is not int or n != pr for n in numbers):
+        return False, "design:pr_mismatch"
+
+    head = binding.get("head_sha")
+    if not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head):
+        return False, "design:head_required"
+    reviewed = context.get("reviewed_sha")
+    if frozen is None and not reviewed and not result.commit:
+        return False, "design:head_required"
+    if ((frozen is not None and frozen.get("sha") != head)
+            or (reviewed is not None and reviewed != head)
+            or (result.commit and result.commit != head)):
+        return False, "design:head_mismatch"
+    return verify_review_artifact(task, result)
 
 
 def verify_review_artifact(task: TaskRequest, result: TaskResult) -> tuple[bool, str]:
@@ -2082,6 +2126,38 @@ def _lineage_root_implement(queue: TaskQueue, review_task, tasks_by_id: dict):
     return found
 
 
+def _fix_implementer_binding(queue: TaskQueue, review_task, tasks_by_id: dict,
+                             implementer_agent) -> Optional[str]:
+    """Return the implementer binding a fix row inherits when its lineage has none (#1411).
+
+    Without one the fix row is unbound and the claimer used to rank it behind
+    every override-tagged row. Only implementer-side sources are read: the
+    lineage's ``implementer_agent``, else the nearest implement row's
+    ``agent_override``, else whoever was attributed with running it. A
+    reviewer's binding never lands on a fix row (#773).
+    """
+    if isinstance(implementer_agent, str) and implementer_agent.strip():
+        return implementer_agent.strip()
+    current, seen = review_task, set()
+    while current is not None and current.task_id not in seen:
+        seen.add(current.task_id)
+        if current.task_type == "implement":
+            ctx = current.context if isinstance(current.context, dict) else {}
+            override = ctx.get("agent_override")
+            if isinstance(override, str) and override.strip():
+                return override.strip()
+            attribution = queue.get_attribution(current.task_id) or {}
+            agent = attribution.get("agent")
+            if (isinstance(agent, str) and agent.strip()
+                    and attribution.get("role") in (None, "", "implementer")):
+                return agent.strip()
+            return None
+        cur_ctx = current.context if isinstance(current.context, dict) else {}
+        prev = cur_ctx.get("prev_task_id")
+        current = (tasks_by_id.get(prev) or queue.get_task(prev)) if isinstance(prev, str) else None
+    return None
+
+
 def extract_acceptance_sections(description: str) -> str:
     """Copy the acceptance and test-gate sections of ``description`` verbatim.
 
@@ -2640,13 +2716,21 @@ def auto_enqueue_fix(
                     "issue_url", "repo"):
             if review_ctx.get(key) is not None:
                 fix_context[key] = review_ctx[key]
+        # #1411 review: the lineage's own implementer (explicit, else the
+        # nearest implement row) is resolved before the pane_map default, and
+        # only it may pin the fix row -- a pane_map role holder is not a
+        # lineage fact and can name the reviewer.
+        inherited = _fix_implementer_binding(queue, review_task, tasks_by_id,
+                                             review_ctx.get("implementer_agent"))
         implementer_agent = (
-            review_ctx.get("implementer_agent")
+            inherited
             or (default_agent_for_role("implementer", pane_map) if pane_map else None)
         )
         if implementer_agent:
             fix_context["implementer_agent"] = implementer_agent
         _carry_lineage_intent(fix_context, review_task, "implementer")
+        if not fix_context.get("agent_override") and inherited:
+            fix_context["agent_override"] = inherited
 
         # EGD Step 2 (#51): carry the contract's recommended round budget next
         # to the cap actually in force, so the gap between them is measurable

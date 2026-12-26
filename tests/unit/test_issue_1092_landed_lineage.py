@@ -307,7 +307,7 @@ def test_unrelated_intent_skips_landed_prefetch_during_gate_recheck(q, monkeypat
     seen, builds, probes = [], [], []
     links = gate._lineage_links
     build = gate._build_landed_index
-    refusal = gate.durable_cap_refusal
+    refusals = gate.durable_cap_refusals
 
     def race(ctx):
         if 'script_test' in ctx:
@@ -318,15 +318,15 @@ def test_unrelated_intent_skips_landed_prefetch_during_gate_recheck(q, monkeypat
                                    "'HOLD') WHERE task_id='root'")
         return links(ctx)
 
-    def record_probe(conn, task_id):
-        if task_id.startswith('other-'):
-            probes.append(task_id)
-        return refusal(conn, task_id)
+    def record_probe(conn, task_ids):
+        ids = list(task_ids)
+        probes.extend(node for node in ids if node.startswith('other-'))
+        return refusals(conn, ids)
 
     monkeypatch.setattr(gate, '_lineage_links', race)
     monkeypatch.setattr(gate, '_build_landed_index',
                         lambda *a, **k: builds.append(1) or build(*a, **k))
-    monkeypatch.setattr(gate, 'durable_cap_refusal', record_probe)
+    monkeypatch.setattr(gate, 'durable_cap_refusals', record_probe)
     denied(q, extra('incoming'), 'owner_gate')
     assert builds == []
     assert probes == []
@@ -1037,7 +1037,7 @@ def test_cross_repo_same_issue_number_stays_isolated(q, monkeypatch):
     (None, True), (None, False), ({}, False),
     ({'repo': ATHENA_REPO, 'issue': 888, 'prev_task_id': 'missing'}, False),
 ])
-def test_pr_metadata_lookup_runs_outside_write_lock_even_on_locked_reread(
+def test_pr_metadata_lookup_runs_outside_write_lock_even_on_refresh(
         q, trace, monkeypatch, broken, cancelled):
     """github.pr_landing_metadata is never called while a SQLite write lock is held."""
     if cancelled:
@@ -1066,7 +1066,7 @@ def test_pr_metadata_lookup_runs_outside_write_lock_even_on_locked_reread(
     assert observed == [(ATHENA_REPO, PR_LANDED, False)]
     assert len(begins(trace)) >= 1
 
-    # 2. Racing commit between precheck and BEGIN IMMEDIATE forces the locked
+    # 2. Racing commit between precheck and BEGIN IMMEDIATE forces the final
     # fallback: pr_landing_metadata must still NEVER be called inside the write lock.
     observed.clear()
     precheck = TaskQueue._admission_precheck
@@ -1096,10 +1096,10 @@ def test_pr_metadata_lookup_runs_outside_write_lock_even_on_locked_reread(
     monkeypatch.setattr(TaskQueue, '_admission_precheck', racing)
     assert q.enqueue(_new_root('raced-root')) == 'raced-root'
     assert observed == [(ATHENA_REPO, PR_LANDED, False)]
-    assert True in index_locks  # The warm locked path rebuilt the index.
+    assert index_locks and not any(index_locks)  # #1404: even the final refresh runs unlocked.
 
-    # 3. If precheck returns None (forcing a cold locked fallback with empty pr_states),
-    # the locked path fails closed with ZERO pr_landing_metadata calls under the write lock.
+    # 3. If precheck returns None (forcing a cold fallback with empty pr_states),
+    # the fallback fails closed with ZERO pr_landing_metadata calls under the write lock.
     observed.clear()
     monkeypatch.setattr(TaskQueue, '_admission_precheck', lambda *a, **kw: None)
     denied(q, _new_root('cold-locked-root'), 'UNKNOWN_LINEAGE:work_intent_unresolved')

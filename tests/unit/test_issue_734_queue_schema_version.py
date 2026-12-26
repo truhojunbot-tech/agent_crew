@@ -29,6 +29,7 @@ SCHEMA_SIGNATURES = {
     11: "ce08127508b03a036c110a30e3cbe6dbaa8f185513b2c2dbaa17b8fbf6315f6a",
     12: "cfb2bb014c64d1f3886dc40cd680caf1f52d35cc38eb0cd9ed2be9d2993487e5",
     13: "e5ddceaee17c066afb88b33a6b5f440edfd59f126b93caf95fb1fe0a3589a972",
+    14: "fcc2916be2a7dde3a75bd85442da5312790f5e3ee560746a27c11202a40cc39b",
 }
 _SOURCE_ROOT = Path(__file__).resolve().parents[2] / "src" / "agent_crew"
 _DDL_SOURCES = {
@@ -169,3 +170,29 @@ def test_version_12_reopen_installs_design_index_idempotently(tmp_path):
                 "SELECT name,sql FROM sqlite_schema WHERE tbl_name='design_corrective_admissions' "
                 "AND sql IS NOT NULL ORDER BY name").fetchall() == expected
             assert conn.execute("SELECT COUNT(*) FROM design_corrective_admissions").fetchone()[0] == 0
+
+
+def test_version_13_db_gains_admission_projection_objects_idempotently(tmp_path):
+    """#1404: v14 adds an index, a version table and its triggers to v13 DBs."""
+    db = str(tmp_path / "tasks.db")
+    TaskQueue(db)
+    v14_objects = {
+        ("index", "idx_completed_review_parent"),
+        ("table", "admission_projection_version"),
+        ("trigger", "admission_projection_insert"),
+        ("trigger", "admission_projection_delete"),
+        ("trigger", "admission_projection_update"),
+    }
+    with sqlite3.connect(db) as conn:
+        for kind, name in sorted(v14_objects, reverse=True):
+            conn.execute(f"DROP {kind.upper()} {name}")
+
+    for _ in range(2):
+        TaskQueue(db)
+        with sqlite3.connect(db) as conn:
+            present = set(conn.execute(
+                "SELECT type, name FROM sqlite_master WHERE name IN (?,?,?,?,?)",
+                [name for _, name in v14_objects]).fetchall())
+            rows = conn.execute("SELECT id FROM admission_projection_version").fetchall()
+        assert present == v14_objects
+        assert rows == [(1,)]
