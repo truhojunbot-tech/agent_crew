@@ -61,6 +61,8 @@ def test_inherited_live_style_memory_db_remains_untouched(tmp_path):
     # host's optional ranked-memory backend configuration.
     env.pop("AGENT_CREW_MEMORY_BACKEND", None)
     env.pop("AGENT_CREW_MEMORY_DB", None)
+    # The parent's reporting plugin and JUnit path belong to the outer run.
+    env.pop("PYTEST_ADDOPTS", None)
     root = Path(__file__).resolve().parents[2]
     # HOME isolation hides user-site packages from the child interpreter.
     env["PYTHONPATH"] = os.pathsep.join((str(root / "src"),

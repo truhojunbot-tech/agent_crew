@@ -33,6 +33,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 def _pytest_subprocess_env(env=None):
     """Keep installed test dependencies visible when a fixture isolates HOME."""
     result = dict(os.environ if env is None else env)
+    result.pop("PYTEST_ADDOPTS", None)  # Keep probes out of the parent's JUnit report.
     result["PYTHONPATH"] = os.pathsep.join(path for path in sys.path if path)
     return result
 
