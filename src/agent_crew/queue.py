@@ -8971,7 +8971,8 @@ class TaskQueue:
             conn.close()
 
     def external_op_mark(self, op_key: str, state: str, *, last_error: Optional[str] = None,
-                         inc_attempt: bool = False) -> None:
+                         inc_attempt: bool = False,
+                         notice: tuple[str, str, str] | None = None) -> None:
         """external_op 상태 전이. state='done'이면 done_at 기록. inc_attempt면 attempt+1(재시도 backoff/cap용)."""
         conn = self._connect()
         try:
@@ -8984,6 +8985,10 @@ class TaskQueue:
                 conn.execute(
                     "UPDATE external_op SET state=?, last_error=?, done_at=? WHERE op_key=?",
                     (state, last_error, done_at, op_key))
+            if notice:
+                # Once a terminal receipt leaves the CI scan, only the
+                # watchdog can recover a notice interrupted before delivery.
+                self._queue_coordinator_notice_on(conn, *notice)
             conn.commit()
         finally:
             conn.close()

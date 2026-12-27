@@ -339,6 +339,8 @@ def _coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
         if kind.startswith(_chatgpt_review.EDITED_REPLY_NOTICE + ":"):
             # Each edited comment has its own lease, including on delivery retry.
             notice_kind = _chatgpt_review.EDITED_REPLY_NOTICE
+        elif kind.startswith(_notice_policy.MERGE_RECHECK_FAILED + ":"):
+            notice_kind = _notice_policy.MERGE_RECHECK_FAILED
         refusal_reason = (kind[len("successor_refused:"):]
                           if kind.startswith("successor_refused:") else
                           recovered_reason[len("successor_refused: "):]
@@ -9125,10 +9127,19 @@ def create_app(
                 return
             progress["receipt"] = resv
 
-        def fail(reason: str) -> None:
-            retry_on_sqlite_lock(q().external_op_mark, op_key, "failed",
-                                 last_error=f"head={head_sha or 'unknown'} {reason}",
-                                 inc_attempt=True)
+        def fail(reason: str, *, timeout_head: str = "", has_notice: bool = False) -> None:
+            error = f"head={timeout_head or head_sha or 'unknown'} {reason}"
+            notice = None
+            # A dispatcher recheck has no PASS lease or subsequent lineage_end.
+            # Keep the existing dedicated gate notices as the sole wake there.
+            if not progress["owner"] and not has_notice:
+                attempt = resv["attempt"] + (0 if timeout_head else 1)
+                kind = _notice_policy.merge_recheck_kind(pr_number, attempt, error)
+                notice = (review_task_id, kind, f"pr_number={pr_number} {error}")
+            mq.external_op_mark(op_key, "skipped" if timeout_head else "failed",
+                                last_error=error, inc_attempt=not timeout_head, notice=notice)
+            if notice:
+                coordinator_notice_once(mq, *notice, coordinator_notify_fn)
 
         if not _merge_repo:
             fail("repo identity unresolved (no explicit repo, no "
@@ -9253,7 +9264,7 @@ def create_app(
                 invalidation = defer_receipt_publication(_merge_repo, int(pr_number), expected)
                 retry_on_sqlite_lock(q().patch_context, implement_task.task_id,
                                      {"receipt_status_invalidation": invalidation})
-            fail(reason)
+            fail(reason, has_notice=True)
             retry_on_sqlite_lock(q().mark_needs_human, implement_task.task_id, reason,
                                  {"merge_test_gate": {"error": reason,
                                                        "pr_number": int(pr_number),
@@ -9270,7 +9281,7 @@ def create_app(
             if boundary["reason"]:
                 from agent_crew.github import defer_receipt_publication
                 defer_receipt_publication(_merge_repo, int(pr_number), expected)
-                fail(boundary["reason"])
+                fail(boundary["reason"], has_notice=True)
                 retry_on_sqlite_lock(q().mark_needs_human, implement_task.task_id,
                                      boundary["reason"],
                                      {"merge_test_gate": {"error": boundary["reason"],
@@ -9306,8 +9317,7 @@ def create_app(
             match = re.match(rf"head={re.escape(head)} CI pending since=([0-9.]+)", previous)
             since = float(match.group(1)) if match else time.time()
             if time.time() - since >= 120:
-                retry_on_sqlite_lock(q().external_op_mark, op_key, "skipped",
-                                     last_error=f"head={head} CI pending timed out: {ci_detail}")
+                fail(f"CI pending timed out: {ci_detail}", timeout_head=head)
                 logger.info("_auto_merge_pr: PR #%s CI pending beyond 120s; merge left to coordinator",
                             pr_number)
                 return

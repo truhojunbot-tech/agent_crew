@@ -50,6 +50,7 @@ _TAG_ID_RE = re.compile(r"[^A-Za-z0-9_.:\-]")
 #: One wake per (item, reason) within this window.
 DEFAULT_DEDUPE_TTL_S = 86400.0
 WAKE_KEY_EVENT = "notice_wake_key"
+MERGE_RECHECK_FAILED = "merge_ci_recheck_failed"
 
 _FIELD_RE = re.compile(r"(?<![\w/])([a-z_]+)=(\S*)")
 _URL_RE = re.compile(r"https?://\S+")
@@ -158,8 +159,7 @@ def decide(kind: str, fields: dict, facts: NoticeFacts, *, task_id: str = "",
         return Decision(True, "review_unpublished", key, evidence)
     if (kind == "lineage_end" and fields.get("_merge_failed")
             and fields.get("status") == "completed"):
-        # Plain fail(reason) exits in _auto_merge_pr_once emit no notice of
-        # their own: a completed test whose merge:pr:<n> op failed must wake.
+        # Immediate merge failures can rely on the completed test's notice.
         return Decision(True, "merge_failed", key, evidence)
     if kind == "lineage_end" and fields.get("status") in ("completed", "cancelled"):
         # A finished lineage is a record. Approved-unmerged PRs are owned by
@@ -303,17 +303,24 @@ def policy_enabled() -> bool:
         "0", "false", "off", "no")
 
 
-def _merge_op_failed(queue, pr: int) -> bool:
-    """True when the stored ``merge:pr:<pr>`` op failed or was refused."""
+def merge_recheck_kind(pr: int, attempt: int, error: str) -> str:
+    """Scope the review's delivery lease to this merge attempt and head."""
+    return f"{MERGE_RECHECK_FAILED}:{pr}:{attempt}:{_id_digest(error)}"
+
+
+def _merge_op_failed(queue, pr: int, review_id: str | None) -> bool:
+    """Does this failure still need a wake from the completed test?"""
     op = queue.external_op_get(f"merge:pr:{pr}") if queue is not None else None
     if not isinstance(op, dict):
         return False
     state = op.get("state")
-    if state == "failed":
-        return True
-    if state == "skipped" and "CI pending timed out" in (op.get("last_error") or ""):
-        return True
-    return False
+    error = op.get("last_error") or ""
+    if state != "failed" and not (state == "skipped" and "CI pending timed out" in error):
+        return False
+    # A late or retried lineage_end must not wake again for a recheck
+    # whose notice was committed with this exact failure.
+    kind = merge_recheck_kind(pr, op["attempt"], error)
+    return not review_id or queue.coordinator_notice_detail(review_id, kind) is None
 
 
 def annotate(queue, task, task_id: str, kind: str, message: str, detail: str, *,
@@ -346,10 +353,8 @@ def annotate(queue, task, task_id: str, kind: str, message: str, detail: str, *,
             # verdict from the PR: that review is unresolved, not a record.
             if ctx.get("review_publication"):
                 fields["_review_unpublished"] = "1"
-            # Plain fail(reason) exits in _auto_merge_pr_once emit no notice of
-            # their own: a completed test whose merge:pr:<n> op failed must wake.
             if (kind == "lineage_end" and getattr(task, "task_type", None) == "test"
-                    and pr and _merge_op_failed(queue, pr)):
+                    and pr and _merge_op_failed(queue, pr, ctx.get("prev_task_id"))):
                 fields["_merge_failed"] = "1"
         facts = gather_facts(queue, task, kind, fields, task_id, detail, pr_lookup=pr_lookup)
         decision = decide(kind, fields, facts, task_id=task_id, detail=detail)
