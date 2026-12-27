@@ -383,7 +383,8 @@ def test_pr(number, head, main, work_dir, record=None):
     try:
         with (db.parent / "state.json").open() as stream:
             state = json.load(stream)
-        expected = script_tester.expected_receipt(str(ROOT), main, head, state)
+        expected = script_tester.expected_receipt(
+            str(ROOT), main, head, state, str(db.parent / "script_test_cache"), number, "agent_crew")
         queue = TaskQueue(str(db), read_only=True)
         for task in queue.list_test_tasks_for_pr(number):
             if task.task_type != "test" or (task.context or {}).get("pr_number") != number:
@@ -391,7 +392,7 @@ def test_pr(number, head, main, work_dir, record=None):
             if task.status != "completed" or task.pr_number != number:
                 continue
             evidence = (task.error_info or {}).get("script_test")
-            reason = script_tester.validate_receipt(evidence, expected)
+            reason = script_tester.validate_receipt(evidence, expected, task=task)
             if not reason:
                 if record is not None:
                     record["receipt"] = evidence["receipt"]

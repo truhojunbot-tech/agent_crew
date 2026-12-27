@@ -116,6 +116,14 @@ def select_tests(checkout: str, roots: list[str], changed: set[str]) -> list[str
     return test_attributions(checkout, roots, changed)[0]
 
 
+def shared_configuration_changed(changed: set[str]) -> bool:
+    shared = {'conftest.py', 'pytest.ini', '.pytest.ini', 'pytest.toml', '.pytest.toml',
+              'pyproject.toml', 'setup.cfg', 'setup.py', 'tox.ini', 'uv.lock', 'poetry.lock',
+              'Pipfile', 'Pipfile.lock', 'pdm.lock'}
+    return any(Path(p).name in shared or any(part.startswith('requirements') for part in Path(p).parts)
+               for p in changed)
+
+
 def selection_plan(checkout: str, command: str,
                    changed: set[str] | None | Callable[[], set[str] | None],
                    *, project: str = '', force_full: bool = False) -> dict:
@@ -126,7 +134,9 @@ def selection_plan(checkout: str, command: str,
                 'command': command, 'scope_fallback': 'invalid_scope'}
     plan = {'effective_test_scope': 'full_suite',
             'test_scope_source': scope['source_kind'], 'command': command}
-    if force_full or scope['source_kind'] != 'operator' or scope['full_suite']:
+    if force_full or scope['full_suite']:
+        return {**plan, 'force_full': True}
+    if scope['source_kind'] != 'operator':
         return plan
     if callable(changed):
         changed = changed()
@@ -134,11 +144,12 @@ def selection_plan(checkout: str, command: str,
     parts = pytest_parts(command)
     if changed is None or parts is None:
         return {**plan, 'scope_fallback': 'unsupported_command_or_diff'}
-    if any(Path(p).name in {'conftest.py', 'pytest.ini', 'pyproject.toml', 'setup.cfg',
-                           'setup.py', 'tox.ini', 'uv.lock', 'poetry.lock'}
-           or any(part.startswith('requirements') for part in Path(p).parts)
-           for p in changed):
+    if shared_configuration_changed(changed):
         return {**plan, 'scope_fallback': 'shared_test_configuration'}
+    # A mapped Python change must not hide consumers of changed data files.
+    # Non-Python-only diffs retain the operator's empty-selection handling.
+    if plan['non_python_changes'] and any(path.endswith('.py') for path in changed):
+        return {**plan, 'scope_fallback': 'mixed_non_python_changes'}
     options, roots = parts
     try:
         selected, attributions = test_attributions(checkout, roots, changed)

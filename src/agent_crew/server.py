@@ -114,6 +114,7 @@ from agent_crew import claude_cloud as _claude_cloud
 from agent_crew import chatgpt_review as _chatgpt_review
 from agent_crew import script_tester as _script_tester
 from agent_crew import pool_signal as _pool_signal
+from agent_crew import notice_policy as _notice_policy
 from agent_crew import contract_emit as _contract_emit
 from agent_crew.cea import wiring as cea_wiring
 from agent_crew.fallback import load_fallback_chains
@@ -510,9 +511,12 @@ def _coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
             return
         quarantine_field = (queue.quarantine_field(task_id)
                             if kind == "malformed_stored_row" else "")
-        task = None if quarantine_field else queue.get_task(task_id)
+        # Work-intent notices resolve the intent first: an ordinary task may
+        # carry the same id text (Codex PR 1452 r4 P1-4).
         intent = (queue.get_work_intent(task_id[len("work-intent:"):])
-                  if task is None and task_id.startswith("work-intent:") else None)
+                  if not quarantine_field and kind.startswith("work_intent")
+                  and task_id.startswith("work-intent:") else None)
+        task = None if quarantine_field or intent is not None else queue.get_task(task_id)
         if task is None and intent is None and not quarantine_field:
             return
         ctx = task.context if task is not None and isinstance(task.context, dict) else {}
@@ -522,6 +526,8 @@ def _coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
         if kind.startswith(_chatgpt_review.EDITED_REPLY_NOTICE + ":"):
             # Each edited comment has its own lease, including on delivery retry.
             notice_kind = _chatgpt_review.EDITED_REPLY_NOTICE
+        elif kind.startswith(_notice_policy.MERGE_RECHECK_FAILED + ":"):
+            notice_kind = _notice_policy.MERGE_RECHECK_FAILED
         refusal_reason = (kind[len("successor_refused:"):]
                           if kind.startswith("successor_refused:") else
                           recovered_reason[len("successor_refused: "):]
@@ -585,10 +591,20 @@ def _coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
                 queue.record_unresolved_conflict_notice(task_id, kind)
             return
         claimed = True
+        # Owner 20988/20996: decide code-checkable states here, wake only on
+        # the first (item, reason), and carry the evidence (notice_policy).
+        decision = None
+        if not quarantine_field:
+            message, decision = _notice_policy.annotate(
+                queue, task, task_id, notice_kind, message, safe_detail,
+                limit=1000,
+                repo=ctx.get('repo') if task is not None else None)
         if notify_fn is not None:
             delivered = bool(notify_fn(message))
         else:
             delivered = _deliver_coordinator_notice(message)
+        if delivered:
+            _notice_policy.record_wake(queue, task_id, decision)
         retryable = queue.finish_coordinator_notice(task_id, kind, delivered=delivered)
         claimed = False
         if not delivered:
@@ -1705,15 +1721,23 @@ def _restore_task_wip(queue: TaskQueue, task: TaskRequest, worktree_path: str) -
     info = current.error_info if isinstance(current.error_info, dict) else {}
     sha = info.get("wip_stash")
     context = current.context if isinstance(current.context, dict) else {}
-    source_id = context.get("retry_of")
-    if not sha and isinstance(source_id, str) and source_id != task.task_id:
+    restored_from = None
+    if not sha:
+        source_id = context.get("retry_of")
+        if not isinstance(source_id, str) or not source_id:
+            # Ordinary HTTP tasks can name a source without passing the lineage gate.
+            source_id = context.get("replaces_task_id")
+            if (not isinstance(source_id, str) or not source_id
+                    or not queue.has_replacement_admission(task.task_id, source_id)):
+                return ""
+        if source_id == task.task_id:
+            return ""
         source = queue.get_task(source_id)
         source_info = source.error_info if source and isinstance(source.error_info, dict) else {}
         sha = source_info.get("wip_stash")
-        if source_info.get("wip_restored") == sha:
-            sha = None
-    if not sha:
-        return ""
+        if not sha or source_info.get("wip_restored") == sha:
+            return ""
+        restored_from = source_id
     if info.get("wip_restored") == sha:
         return sha
 
@@ -1729,6 +1753,10 @@ def _restore_task_wip(queue: TaskQueue, task: TaskRequest, worktree_path: str) -
                                    f"git {args[0]} failed")
         queue.annotate_error_info(task.task_id, {"wip_restored": sha})
         task.error_info = {**info, "wip_restored": sha}
+        event_fields = {"wip_stash": sha}
+        if restored_from:
+            event_fields["source_task_id"] = restored_from
+        queue.record_exec_event(task.task_id, "wip_restored", **event_fields)
         logger.info("restored WIP stash %s for task=%s in %s", sha, task.task_id, worktree_path)
         return sha
     except Exception as exc:
@@ -4194,11 +4222,14 @@ def create_app(
 
     @app.exception_handler(LineageHumanGateError)
     async def lineage_human_gate_handler(request, exc):
-        return _JSONResponse(status_code=409, content={"detail": {
+        detail = {
             "error": exc.code, "reason": exc.reason,
             "blocking_task_id": exc.blocking_task_id,
             "admitted_task_id": exc.admitted_task_id,
-        }})
+        }
+        if getattr(exc, "next_admissible", None) is not None:
+            detail["next_admissible"] = exc.next_admissible
+        return _JSONResponse(status_code=409, content={"detail": detail})
 
     @app.exception_handler(_PausedError)
     async def _paused_error_handler(request, exc):  # noqa: ANN001
@@ -5841,7 +5872,8 @@ def create_app(
                     expected_status="in_progress",
                     before_commit=rebase_restore_before_commit(
                         q(), active_task, terminal_result, repo_cwd=_any_worktree_path()),
-                    dispatcher_failed=status == "failed")
+                    dispatcher_failed=status == "failed",
+                    dispatcher_timeout=status == "timed_out")
                 try:
                     _claude_cloud.record_terminal_cloud_cost(q(), task_id)
                 except Exception:
@@ -6842,6 +6874,7 @@ def create_app(
                 task_id=task.task_id, task_type=task.task_type, role=role,
                 **_pack_kwargs,
                 repo_path=wt, branch=task.branch,
+                description=task.description or "",
                 episodes_path=os.path.join(_state_dir, "episodes.jsonl"),
                 # #240: persisted procedures reach the dispatch from here.
                 # Passed explicitly rather than derived inside the builder so
@@ -6934,6 +6967,7 @@ def create_app(
                     task_id=task.task_id, task_type=task.task_type, role=role,
                     **_pack_kwargs,
                     repo_path=wt, branch=task.branch,
+                    description=task.description or "",
                     episodes_path=os.path.join(_state_dir, "episodes.jsonl"),
                     procedures_path=os.path.join(_state_dir, "procedures.jsonl"),
                     shadow_path=os.path.join(_state_dir, "procedure_shadow.jsonl"),
@@ -6969,6 +7003,7 @@ def create_app(
                     task_id=task.task_id, task_type=task.task_type, role=role,
                     **_pack_kwargs,
                     repo_path=wt, branch=task.branch,
+                    description=task.description or "",
                     episodes_path=os.path.join(_state_dir, "episodes.jsonl"),
                     procedures_path=os.path.join(_state_dir, "procedures.jsonl"),
                     shadow_path=os.path.join(_state_dir, "procedure_shadow.jsonl"),
@@ -7003,6 +7038,13 @@ def create_app(
                         "has_issue": _cpack.TYPE_ISSUE in _item_types,
                         "has_acceptance_criteria": _cpack.TYPE_AC in _item_types,
                         "has_linked_review": _cpack.TYPE_REVIEW in _item_types,
+                        # #1048: recorded, not inferred from the `fix-` prefix.
+                        "fix_round": _cpack._ctx_int(
+                            _ctx.get("fix_round") if isinstance(_ctx, dict) else 0),
+                        "no_ac": any(
+                            item.artifact_type == _cpack.TYPE_ISSUE
+                            and "no_ac=true" in (item.provenance or "")
+                            for item in _shadow_pack.items),
                     },
                 )
             except Exception:
@@ -9318,10 +9360,19 @@ def create_app(
                 return
             progress["receipt"] = resv
 
-        def fail(reason: str) -> None:
-            retry_on_sqlite_lock(q().external_op_mark, op_key, "failed",
-                                 last_error=f"head={head_sha or 'unknown'} {reason}",
-                                 inc_attempt=True)
+        def fail(reason: str, *, timeout_head: str = "", has_notice: bool = False) -> None:
+            error = f"head={timeout_head or head_sha or 'unknown'} {reason}"
+            notice = None
+            # A dispatcher recheck has no PASS lease or subsequent lineage_end.
+            # Keep the existing dedicated gate notices as the sole wake there.
+            if not progress["owner"] and not has_notice:
+                attempt = resv["attempt"] + (0 if timeout_head else 1)
+                kind = _notice_policy.merge_recheck_kind(pr_number, attempt, error)
+                notice = (review_task_id, kind, f"pr_number={pr_number} {error}")
+            mq.external_op_mark(op_key, "skipped" if timeout_head else "failed",
+                                last_error=error, inc_attempt=not timeout_head, notice=notice)
+            if notice:
+                coordinator_notice_once(mq, *notice, coordinator_notify_fn)
 
         if not _merge_repo:
             fail("repo identity unresolved (no explicit repo, no "
@@ -9430,7 +9481,9 @@ def create_app(
                     fail("head_changed")
                     return
                 expected = _script_tester.expected_receipt(
-                    _any_worktree_path(), base_sha, head, receipt_state)
+                    _any_worktree_path(), base_sha, head, receipt_state,
+                    os.path.join(os.path.dirname(db_path), "script_test_cache"),
+                    int(pr_number), _server_identity()["project"])
             except Exception:
                 logger.exception("suite receipt inputs unavailable")
                 fail("receipt_inputs_unavailable")
@@ -9446,7 +9499,7 @@ def create_app(
                 invalidation = defer_receipt_publication(_merge_repo, int(pr_number), expected)
                 retry_on_sqlite_lock(q().patch_context, implement_task.task_id,
                                      {"receipt_status_invalidation": invalidation})
-            fail(reason)
+            fail(reason, has_notice=True)
             retry_on_sqlite_lock(q().mark_needs_human, implement_task.task_id, reason,
                                  {"merge_test_gate": {"error": reason,
                                                        "pr_number": int(pr_number),
@@ -9463,7 +9516,7 @@ def create_app(
             if boundary["reason"]:
                 from agent_crew.github import defer_receipt_publication
                 defer_receipt_publication(_merge_repo, int(pr_number), expected)
-                fail(boundary["reason"])
+                fail(boundary["reason"], has_notice=True)
                 retry_on_sqlite_lock(q().mark_needs_human, implement_task.task_id,
                                      boundary["reason"],
                                      {"merge_test_gate": {"error": boundary["reason"],
@@ -9499,8 +9552,7 @@ def create_app(
             match = re.match(rf"head={re.escape(head)} CI pending since=([0-9.]+)", previous)
             since = float(match.group(1)) if match else time.time()
             if time.time() - since >= 120:
-                retry_on_sqlite_lock(q().external_op_mark, op_key, "skipped",
-                                     last_error=f"head={head} CI pending timed out: {ci_detail}")
+                fail(f"CI pending timed out: {ci_detail}", timeout_head=head)
                 logger.info("_auto_merge_pr: PR #%s CI pending beyond 120s; merge left to coordinator",
                             pr_number)
                 return

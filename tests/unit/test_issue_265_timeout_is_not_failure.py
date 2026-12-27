@@ -218,8 +218,13 @@ def test_a_dispatcher_timeout_ends_the_task_as_timed_out(
 
 def test_idle_timeout_reports_its_limit_and_output_age(tmp_path, monkeypatch, *, unused_tcp_port):
     monkeypatch.setenv("AGENT_CREW_DISPATCH_IDLE_TIMEOUT", "0.02")
-    task = _dispatch_outcome(tmp_path, monkeypatch, behaviour="hang", unused_tcp_port=unused_tcp_port)
+    task, db = _dispatch_outcome(tmp_path, monkeypatch, behaviour="hang",
+                                 unused_tcp_port=unused_tcp_port, return_db=True)
     assert task.status == "timed_out"
+    state = TaskQueue(db).get_exec_state(task.task_id)
+    result = next(e for e in state["events"] if e["event"] == "result")
+    assert result["at"] == state["result_posted_at"]
+    assert result["result_origin"] == "dispatcher"
     assert task.error_info["reason"] == "dispatcher_idle_timeout"
     assert task.error_info["timeout_limit_s"] == 0.02
     assert task.error_info["last_output_age_s"] >= 0.02
