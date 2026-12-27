@@ -1285,7 +1285,7 @@ def test_rc_finding2_examined_work_stays_constant_across_corpus_scale_near_catch
     """Finding 2: recurring appends, low-ID edits, and low-ID deletes/supersessions near the
     end of catch-up must keep total SQLite scanned work O(1) (independent of corpus size),
     and bulk scans over covered/checkpoint rows must bound examined work per poll."""
-    def measure_near_end(total_rows: int) -> dict:
+    def measure_near_end(total_rows: int, historical_changes: int) -> dict:
         path = tmp_path / f"scale_{total_rows}.db"
         worker = _store(path, StorageRole.WORKER)
         # Seed total_rows in one transaction for fast test setup.
@@ -1318,9 +1318,11 @@ def test_rc_finding2_examined_work_stays_constant_across_corpus_scale_near_catch
                     "INSERT INTO adr001_vec(rowid,model_id,content_sha,vec,producer_contract_id) VALUES (?,?,?,?,?)",
                     vec_rows,
                 )
-                max_seq = db.execute("SELECT COALESCE(MAX(seq), 0) FROM adr001_vec_changes").fetchone()[0] if db.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='adr001_vec_changes'"
-                ).fetchone() else None
+                db.executemany(
+                    "INSERT INTO adr001_vec_changes(mem_rowid,kind) VALUES(1,'upsert')",
+                    [()] * (historical_changes - total_rows),
+                )
+                max_seq = db.execute("SELECT MAX(seq) FROM adr001_vec_changes").fetchone()[0]
                 db.commit()
 
             s._admission = frozenset(admitted)
@@ -1332,9 +1334,8 @@ def test_rc_finding2_examined_work_stays_constant_across_corpus_scale_near_catch
             s._live_high_water = total_rows
             if hasattr(s, "_observed_max_rowid"):
                 s._observed_max_rowid = total_rows
-            if hasattr(s, "_change_seq") and max_seq is not None:
-                s._change_seq = max_seq
-                s._observed_change_seq = max_seq
+            s._change_seq = max_seq
+            s._observed_change_seq = max_seq
             s._bulk_scan_done = False
             s._catchup_model_key = (id(s.embedder), model.model_id, model.contract_id, model.binding, model.epoch)
             s._last_maintenance_token = s._db_change_token()
@@ -1352,7 +1353,7 @@ def test_rc_finding2_examined_work_stays_constant_across_corpus_scale_near_catch
             if s._change_db is not None:
                 s._change_db.set_progress_handler(lambda: (cb_counter.__setitem__(0, cb_counter[0] + 1), 0)[1], 100)
 
-            metrics = {"append_cbs": [], "edit_cbs": 0, "delete_cbs": 0}
+            metrics = {"append_cbs": [], "edit_cbs": 0, "delete_cbs": 0, "prune_cbs": []}
 
             # 1) Three recurring external appends on paced ticks (allow_bulk=False).
             for k in range(3):
@@ -1387,13 +1388,31 @@ def test_rc_finding2_examined_work_stays_constant_across_corpus_scale_near_catch
             assert _admitted_digest(s, 6) is None, "deleted low rowid 6 not immediately revoked"
             assert _admitted_digest(s, 7) is None, "superseded low rowid 7 not immediately revoked"
 
+            # Cross the old 128-change threshold with a tail beyond the 64-row
+            # consumption budget. Meter the entire poll, including its DELETE.
+            with sqlite3.connect(path) as db:
+                db.executemany("UPDATE adr001_memory SET version=version+1 WHERE rowid=1", [()] * 129)
+                db.commit()
+                last_seq = db.execute("SELECT MAX(seq) FROM adr001_vec_changes").fetchone()[0]
+                # The fourth poll is paced, with no new work to trigger cleanup.
+                for unconsumed in (65, 1, 0, 0):
+                    before = db.execute("SELECT COUNT(*) FROM adr001_vec_changes").fetchone()[0]
+                    cb_counter[0] = 0
+                    s.maintain_vectors(backfill_limit=32, allow_bulk=False)
+                    metrics["prune_cbs"].append(cb_counter[0])
+                    remaining, first = db.execute("SELECT COUNT(*), MIN(seq) FROM adr001_vec_changes").fetchone()
+                    assert last_seq - s._change_seq == unconsumed
+                    assert before - remaining == min(128, before - unconsumed)
+                    if remaining:
+                        assert first == last_seq - remaining + 1
+
             return metrics
         finally:
             worker.close()
             s.close()
 
-    small = measure_near_end(128)
-    large = measure_near_end(2048)
+    small = measure_near_end(128, 128)
+    large = measure_near_end(2048, 46_525)
 
     # Corpus is 16x larger (2048 vs 128), yet per-poll SQLite work MUST NOT scale linearly!
     # Allow generous constant slack (3x + 50), whereas linear anti-join / full-reconcile scales >10x.
@@ -1406,6 +1425,98 @@ def test_rc_finding2_examined_work_stays_constant_across_corpus_scale_near_catch
     assert large["delete_cbs"] <= small["delete_cbs"] * 3 + 50, (
         f"low-ID delete scanned work scaled with corpus size: small={small['delete_cbs']} large={large['delete_cbs']}"
     )
+    assert max(large["prune_cbs"]) <= max(small["prune_cbs"]) * 3 + 50, (
+        f"prune work scaled with backlog: small={small['prune_cbs']} large={large['prune_cbs']}"
+    )
+
+
+def test_restart_prunes_in_chunks_and_retries_locked_idle_tick(tmp_path, monkeypatch):
+    path = tmp_path / "prune.db"
+    s = _store(path)
+    try:
+        _seed(s, 1)
+        assert s.backfill_vectors()["status"] == "OK"
+        assert s.ingest_vectors()["admitted"] == 1
+        with sqlite3.connect(path) as db:
+            # Startup sees 3 full chunks. No live writes after this point.
+            db.executemany("UPDATE adr001_memory SET version=version+1", [()] * 383)
+            db.commit()
+
+            def remaining():
+                return db.execute("SELECT COUNT(*) FROM adr001_vec_changes").fetchone()[0]
+
+            assert remaining() == 384
+            assert s.maintain_vectors()["action"] == "refreshed"
+            assert remaining() == 256
+            monkeypatch.setattr(s, "_universe", lambda *a, **kw: pytest.fail("cleanup rescanned memory"))
+            db.execute("BEGIN IMMEDIATE")
+            locked = s.maintain_vectors()
+            assert locked["status"] == "LOCKED" and not locked["worked"]
+            assert remaining() == 256
+            db.rollback()
+            for expected in (128, 0):
+                s.maintain_vectors()
+                assert remaining() == expected
+
+        monkeypatch.setattr(s, "_vector_db", lambda *a, **kw: pytest.fail("idle reopened DB"))
+        for _ in range(4):
+            assert s.maintain_vectors()["action"] == "idle"
+    finally:
+        s.close()
+
+
+def test_idle_prune_preserves_update_committed_before_delete(tmp_path, monkeypatch):
+    path = tmp_path / "arrival.db"
+    s = _store(path)
+    try:
+        _seed(s, 1)
+        assert s.backfill_vectors()["status"] == "OK"
+        assert s.ingest_vectors()["admitted"] == 1
+        with sqlite3.connect(path) as db:
+            db.executemany("UPDATE adr001_memory SET version=version+1", [()] * 128)
+            db.commit()
+            assert s.maintain_vectors()["action"] == "refreshed"
+            consumed = s._change_seq
+            new_value = json.dumps({"text": "arrived during idle cleanup"})
+            prune = s._prune_change_log
+
+            def concurrent_update():
+                db.execute("UPDATE adr001_memory SET value=?", (new_value,))
+                db.commit()
+                return prune()
+
+            with monkeypatch.context() as patch:
+                patch.setattr(s, "_prune_change_log", concurrent_update)
+                s.maintain_vectors()
+            arrivals = db.execute("SELECT seq,kind FROM adr001_vec_changes ORDER BY seq").fetchall()
+            assert [seq for seq, _ in arrivals] == [consumed + 1, consumed + 2]
+            assert {kind for _, kind in arrivals} == {"upsert", "vec_del"}
+            s.maintain_vectors()
+            assert _admitted_digest(s, 1) == sha(new_value)
+            assert s._change_seq == consumed + 2
+    finally:
+        s.close()
+
+
+def test_metadata_only_polls_drain_change_log_without_more_writes(tmp_path, monkeypatch):
+    path = tmp_path / "metadata.db"
+    s = _store(path)
+    try:
+        _seed(s, 1)
+        assert s.maintain_vectors()["action"] == "backfill"
+        assert s.maintain_vectors()["action"] == "refreshed"
+        with sqlite3.connect(path) as db:
+            for _ in range(130):
+                db.execute("UPDATE adr001_memory SET version=version+1")
+                db.commit()
+                s.maintain_vectors()
+            for _ in range(3):
+                s.maintain_vectors()
+            assert db.execute("SELECT COUNT(*) FROM adr001_vec_changes").fetchone()[0] == 0
+        monkeypatch.setattr(s, "_vector_db", lambda *a, **kw: pytest.fail("idle reopened DB"))
+        assert s.maintain_vectors()["action"] == "idle"
+    finally:
+        s.close()
 
 
 def test_rc_finding2_bulk_scan_bounds_examined_rows_over_checkpoints_and_covered(

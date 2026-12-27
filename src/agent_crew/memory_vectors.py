@@ -376,6 +376,9 @@ def ensure_vector_schema(db):
         END''')
 
 
+_CHANGE_PRUNE_LIMIT = 128
+
+
 class VectorAuthority:
     """Storage mixin: all mutation is maintenance, never on retrieval threads."""
     def _init_vectors(self, role):
@@ -409,7 +412,7 @@ class VectorAuthority:
         self._last_probe_change_seq = None
         self._live_dirty_rowids = set()
         self._baseline_ready = False
-        self._unpruned_change_count = 0
+        self._pruned_change_seq = 0
         self._behind_scan_cursor = None
         self._bulk_scan_done = False
         self._catchup_model_key = None
@@ -1327,7 +1330,7 @@ class VectorAuthority:
             self._observed_change_seq = 0
             self._catchup_model_key = None
             self._baseline_ready = False
-            self._unpruned_change_count = 0
+            self._pruned_change_seq = 0
 
     def _bump_error_backoff(self, now, status, base_delay, max_delay):
         self._error_backoff_steps += 1
@@ -1415,17 +1418,20 @@ class VectorAuthority:
         return has_staged, max_rowid, self._last_probe_change_seq, probe_err
 
     def _finalize_tick_token(self, model):
-        """Race-free boundary check before saving _last_maintenance_token.
+        """Prune once, save a race-free change token and return whether cleanup committed.
 
         Reads token_snap BEFORE probing (has_staged, max_rowid, max_seq). Any commit
         at or before token_snap is guaranteed visible in the probe and persisted into
         pending live state; any commit after token_snap advances data_version next tick.
         """
+        # Each exit finalizes at most once. Include our own cleanup commit in
+        # the token, then probe for live arrivals that raced with the DELETE.
+        pruned = self._prune_change_log()
         token_snap = self._db_change_token()
         has_staged, max_rowid, max_seq, probe_err = self._probe_live_state(model)
         if probe_err is not None:
             self._last_maintenance_token = None
-            return
+            return pruned
         if has_staged:
             self._staging_drain_pending = True
         if max_rowid is not None:
@@ -1434,19 +1440,39 @@ class VectorAuthority:
         if max_seq is not None and max_seq > self._observed_change_seq:
             self._observed_change_seq = max_seq
         self._last_maintenance_token = token_snap
+        return pruned
+
+    def _has_pending_prune(self):
+        # Startup adopts the existing log high-water mark without reading its
+        # rows. Compare watermarks so this backlog also gets cleaned up.
+        return self._change_seq is not None and self._change_seq > self._pruned_change_seq
 
     def _prune_change_log(self):
+        """Delete one ordered chunk, never crossing the consumed boundary."""
         from contextlib import closing
         import sqlite3
-        if self._change_seq is None or self._unpruned_change_count < 128:
-            return
+        if not self._has_pending_prune():
+            return False
+        consumed = self._change_seq
         try:
             with closing(self._vector_db()) as db:
-                db.execute('DELETE FROM adr001_vec_changes WHERE seq<=?', (self._change_seq,))
+                deleted = db.execute(
+                    'DELETE FROM adr001_vec_changes WHERE seq IN ('
+                    'SELECT seq FROM adr001_vec_changes WHERE seq<=? ORDER BY seq LIMIT ?)',
+                    (consumed, _CHANGE_PRUNE_LIMIT),
+                ).rowcount
+                # Check an exact-size final chunk without counting the backlog
+                # or scheduling another write transaction on an empty log.
+                more = deleted == _CHANGE_PRUNE_LIMIT and db.execute(
+                    'SELECT 1 FROM adr001_vec_changes WHERE seq<=? LIMIT 1', (consumed,),
+                ).fetchone() is not None
                 db.commit()
-            self._unpruned_change_count = 0
+            if not more:
+                self._pruned_change_seq = consumed
+            return True
         except sqlite3.OperationalError:
-            pass
+            # Keep the old watermark so even an otherwise idle poll retries.
+            return False
 
     def _reconcile_expired_procedural(self):
         from contextlib import closing
@@ -1563,7 +1589,6 @@ class VectorAuthority:
                 self._change_seq = batch_last_seq
                 if batch_last_seq > self._observed_change_seq:
                     self._observed_change_seq = batch_last_seq
-                self._unpruned_change_count += len(rows)
                 return revoked, len(rows), None
         except sqlite3.OperationalError:
             return False, 0, 'LOCKED'
@@ -1702,6 +1727,12 @@ class VectorAuthority:
                 and token_before is not None
                 and self._maintenance_idle_marker == (token_before, snapshot_before)
                 and self._coverage_cache is not None):
+            if self._has_pending_prune():
+                pruned = self._finalize_tick_token(model)
+                self._maintenance_idle_marker = (self._last_maintenance_token, snapshot_before)
+                return {'action': 'prune' if pruned else 'backoff', 'worked': pruned, 'bulk_worked': False,
+                        'in_progress': self._has_pending_prune() or self._has_pending_live_work(),
+                        'missing': 0, 'status': 'KNOWN' if pruned else 'LOCKED'}
             return {'action': 'idle', 'worked': False, 'bulk_worked': False,
                     'in_progress': False, 'missing': 0, 'status': 'KNOWN'}
 
@@ -1718,19 +1749,23 @@ class VectorAuthority:
             expired_proc = self._has_expired_procedural()
             in_error_backoff = now < self._error_backoff_until
 
-            # Cheap O(1) fast-paths: zero DB opens when backed off or paced with no live work.
+            # Cleanup also progresses during bulk cooldown and retry backoff.
             if in_error_backoff and not external_changed:
+                if self._has_pending_prune():
+                    self._finalize_tick_token(model)
                 return {'action': 'backoff', 'worked': False, 'bulk_worked': False,
                         'in_progress': True, 'missing': None,
                         'status': self._last_error_status or 'BACKOFF'}
             if not allow_bulk and not external_changed and not pending_live and not expired_proc:
+                if self._has_pending_prune():
+                    self._finalize_tick_token(model)
                 return {'action': 'paced', 'worked': False, 'bulk_worked': False,
                         'in_progress': True, 'missing': None, 'status': 'KNOWN'}
 
             budget = max(1, backfill_limit)
             live_worked = False
             bulk_worked = False
-            did_db_work = False
+            did_db_work = self._has_pending_prune()
             last_status = 'OK'
             live_reconcile_limit = (
                 0 if self._change_seq is not None
@@ -1805,7 +1840,6 @@ class VectorAuthority:
                         live_worked = True
                         budget = max(0, budget - self._last_ingest_staged_count)
                     if self._staging_drain_pending:
-                        self._prune_change_log()
                         self._finalize_tick_token(model)
                         return {'action': 'drain', 'worked': True, 'bulk_worked': allow_bulk,
                                 'in_progress': True, 'missing': None, 'status': 'OK'}
@@ -1869,7 +1903,6 @@ class VectorAuthority:
                         if not drained_ok:
                             self._bump_error_backoff(
                                 now, last_status, error_backoff_base, error_backoff_max)
-                        self._prune_change_log()
                         self._finalize_tick_token(model)
                         return {'action': 'drain' if drained_ok else 'backoff',
                                 'worked': drained_ok or live_worked, 'bulk_worked': False,
@@ -2019,7 +2052,6 @@ class VectorAuthority:
             # If bulk pacing cooldown is active, stop after handling live changes.
             if not allow_bulk:
                 if did_db_work:
-                    self._prune_change_log()
                     self._finalize_tick_token(model)
                 self._update_committed_cursor()
                 return {'action': 'live' if live_worked else 'paced',
@@ -2028,7 +2060,6 @@ class VectorAuthority:
 
             if in_error_backoff:
                 if did_db_work:
-                    self._prune_change_log()
                     self._finalize_tick_token(model)
                 return {'action': 'live' if live_worked else 'backoff',
                         'worked': live_worked, 'bulk_worked': False,
@@ -2080,7 +2111,6 @@ class VectorAuthority:
                                 now, drain.get('status', 'LOCKED'),
                                 error_backoff_base, error_backoff_max,
                             )
-                            self._prune_change_log()
                             self._finalize_tick_token(model)
                             return {'action': 'backoff', 'worked': True, 'bulk_worked': True,
                                     'in_progress': True, 'missing': None,
@@ -2108,7 +2138,6 @@ class VectorAuthority:
                     else:
                         self._bump_error_backoff(
                             now, 'STAGING_FULL', error_backoff_base, error_backoff_max)
-                    self._prune_change_log()
                     self._finalize_tick_token(model)
                     self._update_committed_cursor()
                     return {'action': 'drain' if drained_ok else 'backoff',
@@ -2124,7 +2153,6 @@ class VectorAuthority:
                         )
                     self._bump_error_backoff(
                         now, last_status, error_backoff_base, error_backoff_max)
-                    self._prune_change_log()
                     self._finalize_tick_token(model)
                     self._update_committed_cursor()
                     return {'action': 'backoff', 'worked': live_worked, 'bulk_worked': False,
@@ -2139,7 +2167,6 @@ class VectorAuthority:
                 )[:budget]
                 if not due:
                     if did_db_work:
-                        self._prune_change_log()
                         self._finalize_tick_token(model)
                     self._update_committed_cursor()
                     return {'action': 'live' if live_worked else 'backoff',
@@ -2175,7 +2202,6 @@ class VectorAuthority:
                                     now, drain.get('status', 'LOCKED'),
                                     error_backoff_base, error_backoff_max,
                                 )
-                                self._prune_change_log()
                                 self._finalize_tick_token(model)
                                 return {'action': 'backoff', 'worked': True, 'bulk_worked': True,
                                         'in_progress': True, 'missing': None,
@@ -2194,7 +2220,6 @@ class VectorAuthority:
                         if not drained_ok:
                             self._bump_error_backoff(
                                 now, 'STAGING_FULL', error_backoff_base, error_backoff_max)
-                        self._prune_change_log()
                         self._finalize_tick_token(model)
                         self._update_committed_cursor()
                         return {'action': 'drain' if drained_ok else 'backoff',
@@ -2204,7 +2229,6 @@ class VectorAuthority:
                     else:
                         self._bump_error_backoff(
                             now, last_status, error_backoff_base, error_backoff_max)
-                        self._prune_change_log()
                         self._finalize_tick_token(model)
                         self._update_committed_cursor()
                         return {'action': 'backoff', 'worked': live_worked, 'bulk_worked': False,
@@ -2212,7 +2236,6 @@ class VectorAuthority:
 
             # Recheck boundary BEFORE deciding catch-up is finished so interleaved commits survive.
             if did_db_work:
-                self._prune_change_log()
                 self._finalize_tick_token(model)
             self._update_committed_cursor()
             if (self._bulk_scan_done
@@ -2232,6 +2255,8 @@ class VectorAuthority:
         if now < self._error_backoff_until and (
                 token_before is not None and token_before == self._last_maintenance_token
                 and not self._has_pending_live_work()):
+            if self._has_pending_prune():
+                self._finalize_tick_token(model)
             return {'action': 'backoff', 'worked': False, 'bulk_worked': False,
                     'in_progress': False, 'missing': None,
                     'status': self._last_error_status or 'BACKOFF'}
@@ -2293,7 +2318,6 @@ class VectorAuthority:
                         self._bulk_scan_done = True
                         self._bulk_high_water = self._live_high_water
                         self._catchup_model_key = model_key
-                        self._prune_change_log()
                         self._finalize_tick_token(model)
                         return {'action': 'drain', 'worked': True, 'bulk_worked': False,
                                 'in_progress': True, 'missing': None, 'status': 'OK'}
@@ -2351,7 +2375,6 @@ class VectorAuthority:
                                 now, stage_status, error_backoff_base, error_backoff_max)
                         action = 'drain' if drained_ok else 'backoff'
                         result_status = 'OK' if drained_ok else stage_status
-                    self._prune_change_log()
                     self._finalize_tick_token(model)
                     more_work = (
                         self._has_pending_live_work()
@@ -2372,7 +2395,6 @@ class VectorAuthority:
                     self._bulk_scan_done = True
                     self._bulk_high_water = self._live_high_water
                     self._catchup_model_key = model_key
-                    self._prune_change_log()
                     self._finalize_tick_token(model)
                     return {'action': 'live', 'worked': True, 'bulk_worked': False,
                             'in_progress': True, 'missing': None, 'status': 'OK'}
@@ -2544,7 +2566,12 @@ class VectorAuthority:
                 self._observed_max_rowid = init_max_rowid
         self._reset_catchup_state(clear_baseline=False)
         snapshot_after = self._snapshot()
+        # Verify coverage against the pre-prune token. Latch the post-prune
+        # token only after checking for arrivals so cleanup cannot wake itself.
         token_after = self._db_change_token()
+        self._last_maintenance_token = token_after
+        if self._has_pending_prune():
+            self._finalize_tick_token(model)
         cached = self._coverage_cache
         if (status.get('status') == 'KNOWN'
                 and ingest_result.get('status') == 'OK'
@@ -2557,8 +2584,7 @@ class VectorAuthority:
                 and token_after == token_before
                 and cached is not None
                 and cached[3] == snapshot_after):
-            self._maintenance_idle_marker = (token_before, snapshot_after)
-        self._last_maintenance_token = token_after
+            self._maintenance_idle_marker = (self._last_maintenance_token, snapshot_after)
         return {'action': 'refreshed', 'worked': True, 'bulk_worked': False,
                 'in_progress': False, 'missing': status.get('missing'),
                 'status': status.get('status', '')}
