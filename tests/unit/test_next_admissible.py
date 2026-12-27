@@ -44,7 +44,7 @@ def test_durable_refusal_without_refused_row_gets_no_hint(q):
     assert error.next_admissible is None
 
 
-def test_extra_rounds_exhausted_names_the_design_round(q):
+def _two_rounds_used(q):
     exhausted(q)
     q.enqueue(extra('extra1'))
     review(q, 'extra1', 'review2')
@@ -52,40 +52,50 @@ def test_extra_rounds_exhausted_names_the_design_round(q):
     q.enqueue(extra('extra2', 'review2', 'c222'))
     review(q, 'extra2', 'review3')
     refuse(q, 'review3')
+
+
+def test_extra_rounds_exhausted_gets_no_design_hint(q):
+    # A design round's signed decision is verified only on the recording
+    # path, so the read-only gate cannot vouch for it (Codex PR 1452 r3 P1-1).
+    _two_rounds_used(q)
     error = denied(q, extra('third', 'review3', 'c333'), 'extra_rounds_exhausted')
-    hint = error.next_admissible
-    assert hint['rung'] == 'design_round'
-    assert hint['set'] == {
-        'context.prev_task_id': 'review3',
-        'context.capability_id': 'lineage_design_round',
-        'context.technical_extra_round.grant_kind': 'technical_extra_round',
-        'context.technical_extra_round.design_reconciliation': 1,
-        'context.technical_extra_round.authorizer': 'alfred',
-    }
-    # The decision itself still needs its signed DR; record=False skips only that.
-    assert hint['gate_dry_run'] == 'admitted'
-    assert any('design_decision_id' in r for r in hint['requires'])
+    assert error.next_admissible is None
 
 
-def test_design_capability_refusal_names_the_capability(q):
-    exhausted(q)
-    q.enqueue(extra('extra1'))
-    review(q, 'extra1', 'review2')
-    refuse(q, 'review2')
-    q.enqueue(extra('extra2', 'review2', 'c222'))
-    review(q, 'extra2', 'review3')
-    refuse(q, 'review3')
+def test_design_capability_refusal_gets_no_hint(q):
+    _two_rounds_used(q)
     request = extra('dr1', 'review3', 'c333')
     request.context['technical_extra_round'].update(
         authorizer='alfred', design_reconciliation=8094496603)
-    # Quota's #528 ask: a comment id as the round number and no capability.
     error = denied(q, request, 'invalid_technical_extra_round:design_capability_mismatch')
-    assert error.next_admissible['set'] == {
-        'context.capability_id': 'lineage_design_round',
-        'context.technical_extra_round.design_reconciliation': 1,
-        'context.technical_extra_round.authorizer': 'alfred',
-    }
-    assert error.next_admissible['gate_dry_run'] == 'admitted'
+    assert error.next_admissible is None
+
+
+def test_drafted_design_or_corrective_grant_gets_no_predecessor_hint(q):
+    exhausted(q)
+    q.enqueue(extra('extra1'))
+    review(q, 'extra1', 'review2')
+    refuse(q, 'review2')
+    for update in ({'design_reconciliation': 1, 'authorizer': 'alfred'},
+                   {'grant_kind': 'corrective_round'}):
+        ctx = extra('dup', 'review', 'c222').context
+        ctx['technical_extra_round'].update(update)
+        with q._connect() as conn:
+            assert na.next_admissible_for_refusal(
+                conn, project='agent_crew', reason='review_already_used', task_id='dup',
+                context=ctx, dry_run=lambda c: None) is None
+
+
+def test_reused_task_id_gets_no_hint(q):
+    # Codex PR 1452 r3 P1-2: the repost would fail on the task id itself.
+    exhausted(q)
+    q.enqueue(extra('extra1'))
+    review(q, 'extra1', 'review2')
+    refuse(q, 'review2')
+    from agent_crew.lineage_human_gate import LineageHumanGateError
+    with pytest.raises(LineageHumanGateError, match='review_already_used') as e:
+        q.enqueue(extra('extra1', 'review', 'c222'))
+    assert e.value.next_admissible is None
 
 
 @pytest.mark.parametrize('reason', [

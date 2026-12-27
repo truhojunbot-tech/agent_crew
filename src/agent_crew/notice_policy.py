@@ -122,8 +122,11 @@ def wake_key(kind: str, fields: dict, task_id: str, detail: str) -> str:
         return f"pool_hold_parked|{reason_class(fields.get('reason', '') + ' ' + detail)}"
     if kind == "lineage_end" or kind.startswith("lineage_end:"):
         reason = f"{fields.get('task_type', '')}:{fields.get('status', '')}:{fields.get('reason_code', '')}"
-        return f"lineage_end|{item_of(fields, task_id)}|{reason}|{reason_class(detail)}"
-    return f"{kind}|{item_of(fields, task_id)}|{reason_class(detail)}"
+        return (f"lineage_end|{item_of(fields, task_id)}|{_safe_id(task_id)}|{reason}"
+                f"|{reason_class(detail)}")
+    # The raw row id is part of the key: dedupe is one row repeating one
+    # notice, never two rows whose ids differ only in numbers (PR 1452 r3).
+    return f"{kind}|{item_of(fields, task_id)}|{_safe_id(task_id)}|{reason_class(detail)}"
 
 
 def decide(kind: str, fields: dict, facts: NoticeFacts, *, task_id: str = "",
@@ -149,11 +152,15 @@ def decide(kind: str, fields: dict, facts: NoticeFacts, *, task_id: str = "",
     if kind == "chatgpt_review_reposted":
         # The crew already reposted; the timeout notice is the action point.
         return Decision(False, "crew_reposted", key)
+    if is_merge_path(kind):
+        # A remote merge does not settle failed local bookkeeping, and a newer
+        # row does not either: merge-path failures always wake.
+        return Decision(True, "merge_path", key, evidence)
     if facts.pr_state == "merged":
         return Decision(False, "pr_merged", key)
     if facts.pr_state == "closed":
         return Decision(False, "pr_closed", key)
-    if facts.superseded_by and not is_merge_path(kind):
+    if facts.superseded_by:
         return Decision(False, f"superseded_by={newer}", key)
     if facts.duplicate_of:
         return Decision(False, f"dup_of={dup}", key)
@@ -308,11 +315,12 @@ def annotate(queue, task, task_id: str, kind: str, message: str, detail: str, *,
         return message, None
     try:
         fields = parse_fields(message)
-        # Identity from the stored row, so bodies without a PR do not share a key.
+        # Identity only from stored rows: parsed body text never names the PR,
+        # repo, branch or lineage (work-intent notices have no row, so they
+        # carry no PR identity and get no PR lookup).
+        for name in _IDENTITY_FIELDS:
+            fields.pop(name, None)
         if task is not None:
-            # The stored row is the authority; parsed identity is dropped.
-            for name in _IDENTITY_FIELDS:
-                fields.pop(name, None)
             ctx = task.context if isinstance(task.context, dict) else {}
             fields["_project"] = getattr(task, "project", "") or ""
             stored_repo = repo if repo is not None else ctx.get("repo")

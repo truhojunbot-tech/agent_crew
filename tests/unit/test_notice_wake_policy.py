@@ -307,3 +307,32 @@ def test_body_fields_do_not_override_the_stored_pr(tmp_path):
 def test_merge_bookkeeping_failure_is_merge_path():
     assert policy.is_merge_path("merge_bookkeeping_failed")
     assert policy.is_merge_path("merge_replay_refused")
+
+
+def test_two_failed_rows_in_one_lineage_do_not_dedup(tmp_path):
+    # Codex PR 1452 r3 P1-4: ids differing only in numbers are distinct rows.
+    queue = TaskQueue(str(tmp_path / "tasks.db"))
+    _row(queue, "review-1", pr=7, branch="main")
+    _row(queue, "review-2", pr=7, branch="main", lineage_root_task_id="review-1")
+    keys = [policy.annotate(queue, queue.get_task(t), t, "needs_human", "x reason=r", "r",
+                            pr_lookup=lambda *a: {"state": "open"})[1].key
+            for t in ("review-1", "review-2")]
+    assert keys[0] != keys[1]
+
+
+def test_work_intent_body_never_names_a_pr(tmp_path):
+    # Codex PR 1452 r3 P1-3: no stored row, so no PR identity and no lookup.
+    queue = TaskQueue(str(tmp_path / "tasks.db"))
+    calls = []
+    _, d = policy.annotate(queue, None, "wi-1", "work_intent_stalled",
+                           "external_operation_id=job pr_number=1 repo=o/r", "stalled",
+                           pr_lookup=lambda *a: calls.append(a) or {"state": "merged"})
+    assert d.wake and calls == []
+
+
+@pytest.mark.parametrize("state", ["merged", "closed"])
+def test_merge_bookkeeping_failure_wakes_on_a_merged_pr(state):
+    # Codex PR 1452 r3 P1-5: a remote merge does not settle local bookkeeping.
+    d = policy.decide("merge_bookkeeping_failed", {"pr_number": "7"},
+                      policy.NoticeFacts(pr_state=state))
+    assert d.wake

@@ -3592,6 +3592,8 @@ class TaskQueue:
                     candidate.get("capability_id") or identity.get("capability_id"))
             # The whole read-only admission sequence of this enqueue, so a hint
             # never passes one gate and fails the next.
+            if conn.execute("SELECT 1 FROM tasks WHERE task_id=?", (task.task_id,)).fetchone():
+                return "task_id_exists"
             try:
                 admit(candidate, receipt)
                 admit_superseding_root(

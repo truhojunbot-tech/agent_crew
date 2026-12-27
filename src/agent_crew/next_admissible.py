@@ -19,7 +19,7 @@ import json
 from typing import Callable, Optional
 
 from agent_crew.lineage_human_gate import (
-    LineageHumanGateError, durable_cap_refusal, lineage_authorizers, released_admissions,
+    LineageHumanGateError, durable_cap_refusals, lineage_authorizers, released_admissions,
 )
 
 LADDER_AUTHORITY_REF = "truhojunbot-tech/alfred#405 c8094649816"
@@ -117,13 +117,11 @@ def ladder_state(conn, rows: _Rows, root):
 
 def _refused_unused(conn, rows: _Rows, root):
     """Review/test rows of this lineage that recorded a cap refusal and have no live child."""
-    found = []
-    for node in rows.lineage(root):
-        row, _ = rows.by_id[node]
-        if row["task_type"] not in ("review", "test") or rows.live_children(node):
-            continue
-        if durable_cap_refusal(conn, node):
-            found.append(row)
+    leaves = [rows.by_id[node][0] for node in rows.lineage(root)
+              if rows.by_id[node][0]["task_type"] in ("review", "test")
+              and not rows.live_children(node)]
+    refused = durable_cap_refusals(conn, [r["task_id"] for r in leaves])
+    found = [r for r in leaves if r["task_id"] in refused]
     found.sort(key=lambda r: (r["created_at"] or 0, r["task_id"]), reverse=True)
     return [r["task_id"] for r in found]
 
@@ -180,10 +178,6 @@ def _repost(patch, drop=(), *, context, dry_run, requires=(), rung=None):
     return hint
 
 
-_DESIGN_REQUIRES = ["design_decision_id signed in the policy snapshot "
-                    "(python -m agent_crew.design_decision_id)"]
-
-
 def next_admissible_for_refusal(conn, *, project, reason, task_id, context,
                                 blocking_task_id=None, parsed=None,
                                 dry_run: Optional[DryRun] = None):
@@ -199,20 +193,16 @@ def next_admissible_for_refusal(conn, *, project, reason, task_id, context,
     root = rows.root(prev)
     state = ladder_state(conn, rows, root)
 
-    if reason in ("design_authority:invalid_capability",
-                  "invalid_technical_extra_round:design_capability_mismatch"):
-        if "design_reconciliation" not in grant:
-            return None
-        patch = {"context.capability_id": "lineage_design_round",
-                 "context.technical_extra_round.design_reconciliation": state["designs"] + 1,
-                 "context.technical_extra_round.authorizer": "alfred"}
-        return _repost(patch, context=context, dry_run=dry_run, requires=_DESIGN_REQUIRES)
-
     if reason in ("review_already_used", "durable_refusal_required", "fix_budget_exhausted"):
         # Only a drafted grant whose predecessor moves to an already-refused,
         # unused review/test. A step that needs a future test or review to
         # record its refusal first is not a hint (the gate cannot judge it yet).
-        if not grant:
+        # Only a plain technical round: a design round's signed decision binds
+        # its predecessor, and a corrective round needs a judged model, so the
+        # gate's read-only path cannot vouch for either (PR 1452 r3).
+        if (not grant or grant.get("grant_kind") != "technical_extra_round"
+                or "design_reconciliation" in grant
+                or context.get("capability_id") == "lineage_design_round"):
             return None
         drop = (["context.replaces_task_id"] if "replaces_task_id" in context else []) + (
             ["context.technical_extra_round.replaces_task_id"]
@@ -227,15 +217,12 @@ def next_admissible_for_refusal(conn, *, project, reason, task_id, context,
         return None
 
     if reason == "extra_rounds_exhausted":
-        # Try the mechanical rungs in ladder order; the gate decides which (if
-        # any) is open, including replacement allowances and voided admissions.
-        # The corrective round needs a judged model and is never proposed.
-        for rung, requires in (("technical_extra_round", ()),
-                               ("design_round", _DESIGN_REQUIRES)):
-            hint = _repost(_rung_patch(project, rung, state, prev), context=context,
-                           dry_run=dry_run, requires=requires, rung=rung)
-            if hint is not None:
-                return hint
+        # Only the technical round; the gate decides whether one is open
+        # (replacement allowances, voided admissions). Design rounds need a
+        # signed decision the read-only path does not verify; corrective
+        # rounds need a judged model. Neither is proposed.
+        return _repost(_rung_patch(project, "technical_extra_round", state, prev),
+                       context=context, dry_run=dry_run, rung="technical_extra_round")
     return None
 
 
