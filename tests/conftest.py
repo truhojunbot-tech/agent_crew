@@ -193,6 +193,7 @@ def _isolate_shadow_memory_environment(monkeypatch, tmp_path):
     scrub = pytest.MonkeyPatch()
     for key in tuple(os.environ):
         if key.startswith(("AGENT_CREW_SHADOW_MEMORY_", "AGENT_CREW_ADR001_",
+                           "AGENT_CREW_CHECKPOINT_RETENTION",
                            "AGENT_CREW_FORGE_", "AGENT_CREW_CONTEXT_PACK")):
             scrub.delenv(key)
     monkeypatch.setenv("HOME", str(tmp_path))
