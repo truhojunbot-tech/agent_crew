@@ -2946,7 +2946,9 @@ def _run_loop(task: str, db: str, project: str, allow_cross_project: bool, base:
                 if current_head != head:
                     raise ValueError("head_changed")
                 expected = script_tester.expected_receipt(
-                    os.getcwd(), receipt_base, head, receipt_state)
+                    os.getcwd(), receipt_base, head, receipt_state,
+                    os.path.join(os.path.dirname(os.path.abspath(db)), "script_test_cache"),
+                    pr_number, _adapter_project(queue, project))
             except Exception as exc:
                 click.echo(f"Warning: cannot auto-merge PR #{pr_number} — receipt_inputs_unavailable: {exc}")
                 return
