@@ -639,3 +639,422 @@ def test_cli_review_rooted_design_conformance_allow(tmp_path, monkeypatch):
     assert "conformance" not in saved
     assert saved["conformance_gate"]["merge_allowed"] is True
 
+
+# ---------------------------------------------------------------------------
+# PR #1457 review fixes: author conflict across chain & conformance reconciliation
+# ---------------------------------------------------------------------------
+
+def _enqueue_review_chain(
+    queue: TaskQueue,
+    *,
+    pr_number: int = 1452,
+    root_id: str = "review-chain-r0",
+    succ_id: str = "review-chain-r1",
+    root_ctx: dict | None = None,
+    succ_ctx: dict | None = None,
+    root_desc: str = "Initial review of PR #1452",
+    succ_desc: str = "Delta review of PR #1452",
+    root_reviewer: str = "codex",
+    succ_reviewer: str = "gemini",
+) -> None:
+    r0_ctx = {"pr_number": pr_number, "repo": REPO, "reviewed_sha": OLD_HEAD}
+    if root_ctx:
+        r0_ctx.update(root_ctx)
+    queue.enqueue(TaskRequest(
+        task_id=root_id, task_type="review", branch="alfred/batch-1227",
+        description=root_desc, context=r0_ctx,
+    ))
+    _complete_review(queue, root_id, verdict="request_changes",
+                     pr_number=pr_number, reviewer=root_reviewer, ts=10.0)
+
+    r1_ctx = {
+        "prev_task_id": root_id, "pr_number": pr_number, "repo": REPO,
+        "reviewed_sha": HEAD, "allow_duplicate_review": True,
+    }
+    if succ_ctx:
+        r1_ctx.update(succ_ctx)
+    queue.enqueue(TaskRequest(
+        task_id=succ_id, task_type="review", branch="alfred/batch-1227",
+        description=succ_desc, context=r1_ctx,
+    ))
+    _complete_review(queue, succ_id, verdict="approve",
+                     pr_number=pr_number, reviewer=succ_reviewer, ts=20.0)
+
+
+@pytest.mark.parametrize(
+    "root_author,succ_author,reviewer,should_allow",
+    [
+        # Finding 1 exact case: root declares gemini, successor declares codex, reviewer is gemini.
+        ("gemini", "codex", "gemini", False),
+        # Reverse order: root declares codex, successor declares gemini, reviewer is gemini.
+        ("codex", "gemini", "gemini", False),
+        # Reverse reviewer match: root declares codex, successor declares gemini, reviewer is codex.
+        ("codex", "gemini", "codex", False),
+        # Contradictory author families even when neither matches reviewer (both orders).
+        ("claude", "codex", "gemini", False),
+        ("codex", "claude", "gemini", False),
+        # Alias matches reviewer across chain (both orders).
+        ("agy", "codex", "gemini", False),
+        ("codex", "agy", "gemini", False),
+        ("agy", None, "gemini", False),
+        (None, "agy", "gemini", False),
+        ("agy-claude", None, "claude_cloud", False),
+        ("claude_cloud", "claude", "agy-claude", False),
+        # Consistent independent declarations (including aliases and single-side declarations).
+        ("gemini", "agy", "codex", True),
+        ("agy", "gemini-2.5", "codex", True),
+        ("claude", "agy-claude", "codex", True),
+        ("claude_cloud", "claude", "codex", True),
+        ("claude", "claude", "codex", True),
+        ("claude", None, "codex", True),
+        (None, "claude", "codex", True),
+        # Truly undeclared external PR.
+        (None, None, "codex", True),
+        (None, None, "gemini", True),
+    ],
+)
+def test_independent_review_for_head_review_chain_declared_authors(
+        tmp_path, monkeypatch, root_author, succ_author, reviewer, should_allow):
+    _patch_github(monkeypatch, head=HEAD)
+    queue = TaskQueue(str(tmp_path / "tasks.db"))
+
+    root_ctx = {"implementer_agent": root_author} if root_author is not None else {}
+    succ_ctx = {"implementer_agent": succ_author} if succ_author is not None else {}
+    _enqueue_review_chain(
+        queue, root_ctx=root_ctx, succ_ctx=succ_ctx, succ_reviewer=reviewer,
+    )
+
+    sha, agent, review_id, reason = github.independent_review_for_head(
+        queue, 1452, REPO, "review-chain-r1",
+    )
+    if should_allow:
+        assert (sha, agent, review_id, reason) == (
+            HEAD, reviewer, "review-chain-r1", "independent approval",
+        )
+    else:
+        assert sha == ""
+        assert agent == ""
+        assert review_id == ""
+        assert reason
+
+
+def test_independent_review_for_head_rejects_non_string_declared_author(tmp_path, monkeypatch):
+    _patch_github(monkeypatch, head=HEAD)
+    queue = TaskQueue(str(tmp_path / "tasks.db"))
+    _enqueue_review_chain(
+        queue, root_ctx={"implementer_agent": ["codex"]}, succ_ctx={}, succ_reviewer="gemini",
+    )
+    sha, _, _, reason = github.independent_review_for_head(queue, 1452, REPO, "review-chain-r1")
+    assert sha == ""
+    assert "implementer_agent" in reason
+
+
+@pytest.mark.parametrize("root_author,succ_author,reviewer", [
+    ("gemini", "codex", "gemini"),
+    ("claude", "codex", "gemini"),
+    ("agy", "codex", "gemini"),
+])
+def test_server_and_cli_refuse_conflicting_or_self_declared_authors(
+        tmp_path, monkeypatch, root_author, succ_author, reviewer):
+    monkeypatch.delenv("AGENT_CREW_CONFORMANCE_GATE_CMD", raising=False)
+
+    # Server path
+    server_dir = tmp_path / "server"
+    server_dir.mkdir()
+    calls_srv, _ = _patch_github(monkeypatch, head=HEAD)
+    q_srv = TaskQueue(str(server_dir / "tasks.db"))
+    _enqueue_review_chain(
+        q_srv,
+        root_ctx={"implementer_agent": root_author},
+        succ_ctx={"implementer_agent": succ_author},
+        succ_reviewer=reviewer,
+    )
+    q_srv.enqueue(TaskRequest(
+        task_id="test-srv-author", task_type="test", branch="alfred/batch-1227",
+        description="Test PR #1452",
+        context={"prev_task_id": "review-chain-r1", "pr_number": 1452,
+                 "repo": REPO, "reviewed_sha": HEAD},
+    ))
+    _submit_server_test(server_dir, q_srv, "test-srv-author", pr_number=1452, head_sha=HEAD)
+    assert calls_srv == []
+    assert q_srv.external_op_get("merge:pr:1452")["state"] == "failed"
+    assert q_srv.get_task_status("review-chain-r1") == "completed"
+
+    # CLI path
+    cli_dir = tmp_path / "cli"
+    cli_dir.mkdir()
+    calls_cli, _ = _patch_github(monkeypatch, head=HEAD)
+    db_cli = cli_dir / "tasks.db"
+    q_cli = TaskQueue(str(db_cli))
+    _enqueue_review_chain(
+        q_cli,
+        root_ctx={"implementer_agent": root_author},
+        succ_ctx={"implementer_agent": succ_author},
+        succ_reviewer=reviewer,
+    )
+    q_cli.enqueue(TaskRequest(
+        task_id="test-cli-author", task_type="test", branch="alfred/batch-1227",
+        description="Test PR #1452",
+        context={"prev_task_id": "review-chain-r1", "pr_number": 1452,
+                 "repo": REPO, "reviewed_sha": HEAD},
+    ))
+    _complete_test_pass(q_cli, "test-cli-author", pr_number=1452, head_sha=HEAD)
+    merged = cli._auto_merge_pr(
+        1452, REPO, queue=q_cli, review_id="review-chain-r1",
+        project="agent_crew", db=str(db_cli),
+    )
+    assert merged is False
+    assert calls_cli == []
+    assert q_cli.get_task_status("review-chain-r1") == "completed"
+
+
+_CONFORMANCE_BLOCK_CASES = [
+    pytest.param(
+        {"design_conformance": {"governing_design": "#1456", "conforms": True, "why": "ok"}},
+        "Root review",
+        {},
+        'Delta review\n\n## Design conformance (auto)\n```json\n{"verdict": "BLOCK", "why": "breaks invariant"}\n```\n',
+        id="root_ctx_allow_vs_succ_desc_block",
+    ),
+    pytest.param(
+        {},
+        'Root review\n\n## Design conformance (auto)\n```json\n{"verdict": "BLOCK", "why": "breaks invariant"}\n```\n',
+        {"design_conformance": {"governing_design": "#1456", "conforms": True, "why": "ok"}},
+        "Delta review",
+        id="root_desc_block_vs_succ_ctx_allow",
+    ),
+    pytest.param(
+        {},
+        "Root review",
+        {"design_conformance": {"governing_design": "#1456", "conforms": True, "why": "ok"}},
+        'Delta review\n\n## Design conformance (auto)\n```json\n{"conforms": false, "why": "conflict"}\n```\n',
+        id="same_task_ctx_allow_vs_desc_conforms_false",
+    ),
+    pytest.param(
+        {"design_conformance": {"governing_design": "#1456", "conforms": True, "why": "ok"}},
+        "Root review",
+        {},
+        'Delta review\n\n## Design conformance (auto)\n```json\n{"conforms": false, "why": "truncated',
+        id="root_ctx_allow_vs_succ_truncated_fence",
+    ),
+    pytest.param(
+        {},
+        "Root review",
+        {},
+        'Delta review\n\n## Design conformance (auto)\n```json\n{"conforms": false, "why": "truncated',
+        id="truncated_json_fence_eof",
+    ),
+    pytest.param(
+        {},
+        "Root review",
+        {},
+        'Delta review\n\n## Design conformance (auto)\n```json\n{"conforms": false\n\n## Prior directives\n- note\n',
+        id="truncated_json_fence_before_next_heading",
+    ),
+    pytest.param(
+        {},
+        "Root review",
+        {},
+        "Delta review\n\n## Design conformance (auto)\n```\n{\"conforms\": false}\n```\n",
+        id="non_json_fence_under_conformance_heading",
+    ),
+    pytest.param(
+        {},
+        "Root review",
+        {},
+        "Delta review\n\n## Design conformance (auto)\nBLOCK: violates spec\n",
+        id="prose_under_conformance_heading",
+    ),
+    pytest.param(
+        {},
+        "Root review",
+        {},
+        "Delta review\n\n## Design conformance (auto)\n```json\n```\n",
+        id="empty_json_fence",
+    ),
+    pytest.param(
+        {},
+        "Root review",
+        {"design_conformance": None},
+        "Delta review",
+        id="explicit_null_context_design_conformance",
+    ),
+    pytest.param(
+        {},
+        "Root review",
+        {"design_conformance": {"conforms": True, "verdict": "BLOCK"}},
+        "Delta review",
+        id="payload_internal_conflict_conforms_true_verdict_block",
+    ),
+    pytest.param(
+        {},
+        "Root review",
+        {},
+        (
+            'Delta review\n\n## Design conformance (auto)\n```json\n{"conforms": true}\n```\n\n'
+            '## Design conformance (override)\n```json\n{"verdict": "BLOCK"}\n```\n'
+        ),
+        id="multiple_description_sections_allow_then_block",
+    ),
+]
+
+
+@pytest.mark.parametrize("root_ctx,root_desc,succ_ctx,succ_desc", _CONFORMANCE_BLOCK_CASES)
+def test_server_review_rooted_conformance_conflicts_and_malformed_block_merge(
+        tmp_path, monkeypatch, root_ctx, root_desc, succ_ctx, succ_desc):
+    monkeypatch.delenv("AGENT_CREW_CONFORMANCE_GATE_CMD", raising=False)
+    calls, _ = _patch_github(monkeypatch, head=HEAD)
+    queue = TaskQueue(str(tmp_path / "tasks.db"))
+
+    _enqueue_review_chain(
+        queue, root_ctx=root_ctx, root_desc=root_desc,
+        succ_ctx=succ_ctx, succ_desc=succ_desc, succ_reviewer="codex",
+    )
+    queue.enqueue(TaskRequest(
+        task_id="test-dc-srv", task_type="test", branch="alfred/batch-1227",
+        description="Test PR #1452",
+        context={"prev_task_id": "review-chain-r1", "pr_number": 1452,
+                 "repo": REPO, "reviewed_sha": HEAD},
+    ))
+    _submit_server_test(tmp_path, queue, "test-dc-srv", pr_number=1452, head_sha=HEAD)
+
+    assert calls == []
+    op = queue.external_op_get("merge:pr:1452")
+    assert op["state"] == "failed"
+    assert "design_conformance" in op["last_error"]
+    saved = queue.get_task_context("review-chain-r1")
+    assert saved.get("conformance") != "external_pr_no_implement"
+    assert saved["conformance_gate"]["merge_allowed"] is False
+    assert saved["conformance_gate"]["verdict"] == "BLOCK"
+    assert queue.get_task_status("review-chain-r1") == "completed"
+
+
+@pytest.mark.parametrize("root_ctx,root_desc,succ_ctx,succ_desc", _CONFORMANCE_BLOCK_CASES)
+def test_cli_review_rooted_conformance_conflicts_and_malformed_block_merge(
+        tmp_path, monkeypatch, root_ctx, root_desc, succ_ctx, succ_desc):
+    monkeypatch.delenv("AGENT_CREW_CONFORMANCE_GATE_CMD", raising=False)
+    calls, _ = _patch_github(monkeypatch, head=HEAD)
+    db = tmp_path / "tasks.db"
+    queue = TaskQueue(str(db))
+
+    _enqueue_review_chain(
+        queue, root_ctx=root_ctx, root_desc=root_desc,
+        succ_ctx=succ_ctx, succ_desc=succ_desc, succ_reviewer="codex",
+    )
+    queue.enqueue(TaskRequest(
+        task_id="test-dc-cli", task_type="test", branch="alfred/batch-1227",
+        description="Test PR #1452",
+        context={"prev_task_id": "review-chain-r1", "pr_number": 1452,
+                 "repo": REPO, "reviewed_sha": HEAD},
+    ))
+    _complete_test_pass(queue, "test-dc-cli", pr_number=1452, head_sha=HEAD)
+
+    merged = cli._auto_merge_pr(
+        1452, REPO, queue=queue, review_id="review-chain-r1",
+        project="agent_crew", db=str(db),
+    )
+    assert merged is False
+    assert calls == []
+    saved = queue.get_task_context("review-chain-r1")
+    assert saved.get("conformance") != "external_pr_no_implement"
+    assert saved["conformance_gate"]["merge_allowed"] is False
+    assert saved["conformance_gate"]["verdict"] == "BLOCK"
+    assert queue.get_task_status("review-chain-r1") == "completed"
+
+
+def test_single_review_truncated_json_fence_blocked_on_server_and_cli(tmp_path, monkeypatch):
+    """Exact single-review truncated fence case from review finding #2."""
+    monkeypatch.delenv("AGENT_CREW_CONFORMANCE_GATE_CMD", raising=False)
+    truncated_desc = (
+        "Review PR #1452\n\n"
+        "## Design conformance (auto)\n"
+        "```json\n"
+        '{"governing_design": "#1456", "conforms": false, "why": "cut off'
+    )
+
+    # Server
+    srv_dir = tmp_path / "srv"
+    srv_dir.mkdir()
+    calls_srv, _ = _patch_github(monkeypatch, head=HEAD)
+    q_srv = TaskQueue(str(srv_dir / "tasks.db"))
+    q_srv.enqueue(TaskRequest(
+        task_id="review-trunc-only", task_type="review", branch="alfred/batch-1227",
+        description=truncated_desc,
+        context={"pr_number": 1452, "repo": REPO, "reviewed_sha": HEAD},
+    ))
+    _complete_review(q_srv, "review-trunc-only", verdict="approve", pr_number=1452, reviewer="codex")
+    q_srv.enqueue(TaskRequest(
+        task_id="test-trunc-srv", task_type="test", branch="alfred/batch-1227",
+        description="Test PR #1452",
+        context={"prev_task_id": "review-trunc-only", "pr_number": 1452,
+                 "repo": REPO, "reviewed_sha": HEAD},
+    ))
+    _submit_server_test(srv_dir, q_srv, "test-trunc-srv", pr_number=1452, head_sha=HEAD)
+    assert calls_srv == []
+    assert q_srv.external_op_get("merge:pr:1452")["state"] == "failed"
+    assert q_srv.get_task_context("review-trunc-only").get("conformance") != "external_pr_no_implement"
+    assert q_srv.get_task_status("review-trunc-only") == "completed"
+
+    # CLI
+    cli_dir = tmp_path / "cli"
+    cli_dir.mkdir()
+    calls_cli, _ = _patch_github(monkeypatch, head=HEAD)
+    db_cli = cli_dir / "tasks.db"
+    q_cli = TaskQueue(str(db_cli))
+    q_cli.enqueue(TaskRequest(
+        task_id="review-trunc-cli", task_type="review", branch="alfred/batch-1227",
+        description=truncated_desc,
+        context={"pr_number": 1452, "repo": REPO, "reviewed_sha": HEAD},
+    ))
+    _complete_review(q_cli, "review-trunc-cli", verdict="approve", pr_number=1452, reviewer="codex")
+    q_cli.enqueue(TaskRequest(
+        task_id="test-trunc-cli", task_type="test", branch="alfred/batch-1227",
+        description="Test PR #1452",
+        context={"prev_task_id": "review-trunc-cli", "pr_number": 1452,
+                 "repo": REPO, "reviewed_sha": HEAD},
+    ))
+    _complete_test_pass(q_cli, "test-trunc-cli", pr_number=1452, head_sha=HEAD)
+    merged = cli._auto_merge_pr(
+        1452, REPO, queue=q_cli, review_id="review-trunc-cli",
+        project="agent_crew", db=str(db_cli),
+    )
+    assert merged is False
+    assert calls_cli == []
+    assert q_cli.get_task_context("review-trunc-cli").get("conformance") != "external_pr_no_implement"
+    assert q_cli.get_task_status("review-trunc-cli") == "completed"
+
+
+def test_consistent_allowing_conformance_across_chain_and_sources_merges(tmp_path, monkeypatch):
+    monkeypatch.delenv("AGENT_CREW_CONFORMANCE_GATE_CMD", raising=False)
+    calls, _ = _patch_github(monkeypatch, head=HEAD)
+    db = tmp_path / "tasks.db"
+    queue = TaskQueue(str(db))
+
+    _enqueue_review_chain(
+        queue,
+        root_ctx={"design_conformance": {"governing_design": "#1456", "conforms": True, "why": "ok"}},
+        succ_desc=(
+            "Delta review\n\n## Design conformance (auto)\n```json\n"
+            '{"governing_design": "#1456", "conforms": true, "why": "still ok"}\n```\n\n'
+            "Please verify tests.\n"
+        ),
+        succ_reviewer="codex",
+    )
+    queue.enqueue(TaskRequest(
+        task_id="test-consistent-dc", task_type="test", branch="alfred/batch-1227",
+        description="Test PR #1452",
+        context={"prev_task_id": "review-chain-r1", "pr_number": 1452,
+                 "repo": REPO, "reviewed_sha": HEAD},
+    ))
+    _complete_test_pass(queue, "test-consistent-dc", pr_number=1452, head_sha=HEAD)
+
+    merged = cli._auto_merge_pr(
+        1452, REPO, queue=queue, review_id="review-chain-r1",
+        project="agent_crew", db=str(db),
+    )
+    assert merged is True
+    assert calls == ["status", "merge"]
+    saved = queue.get_task_context("review-chain-r1")
+    assert "conformance" not in saved
+    assert saved["conformance_gate"]["merge_allowed"] is True
+

@@ -1129,14 +1129,35 @@ def independent_review_for_head(queue, pr_number: int, repo: str,
     if not author_agent:
         if not reached_review_root:
             return "", "", "", "author or reviewer attribution unavailable"
-        declared_author = next(
-            (ctx.get("implementer_agent") for ctx in visited_contexts
-             if isinstance(ctx.get("implementer_agent"), str)
-             and ctx.get("implementer_agent").strip()),
-            None,
-        )
-        if declared_author and provider_family(reviewer_agent) == provider_family(declared_author):
+        declared_families: set[str] = set()
+        for ctx in visited_contexts:
+            if "implementer_agent" not in ctx or ctx["implementer_agent"] is None:
+                continue
+            raw_author = ctx["implementer_agent"]
+            if not isinstance(raw_author, str):
+                return "", "", "", "invalid declared implementer_agent"
+            cleaned = raw_author.strip()
+            if not cleaned:
+                continue
+            family = provider_family(cleaned)
+            if not family:
+                return "", "", "", "invalid declared implementer_agent"
+            declared_families.add(family)
+        reviewer_family = provider_family(reviewer_agent)
+        matches_reviewer = bool(reviewer_family and reviewer_family in declared_families)
+        has_conflict = len(declared_families) > 1
+        if matches_reviewer and has_conflict:
+            families = ", ".join(sorted(declared_families))
+            return (
+                "", "", "",
+                f"reviewer agent equals implementer agent ({reviewer_agent}); "
+                f"conflicting declared implementer_agent families ({families})",
+            )
+        if matches_reviewer:
             return "", "", "", f"reviewer agent equals implementer agent ({reviewer_agent})"
+        if has_conflict:
+            families = ", ".join(sorted(declared_families))
+            return "", "", "", f"conflicting declared implementer_agent families ({families})"
         return head, reviewer_agent, latest.task_id, "independent approval"
     if provider_family(reviewer_agent) == provider_family(author_agent):
         return "", "", "", f"reviewer agent equals implementer agent ({reviewer_agent})"

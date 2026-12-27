@@ -16,10 +16,12 @@ _PRIVATE_FLEET_IMPORT = re.compile(r"^\s*(?:from|import)\s+alfred(?:\.|\s|$)")
 _PRIVATE_HOME_LITERAL = re.compile(
     r"""(['"])[^'"\n]*?/home/[^/'"\s]+/""" + "alf" + r"""red/[^'"\n]*?\1""")
 _SHA40_RE = re.compile(r"[0-9a-fA-F]{40}")
-_DESIGN_CONFORMANCE_BLOCK = re.compile(
-    r"^##\s+Design\s+conformance\b[^\n]*\n+```json\s*\n(.*?)\n```",
-    re.IGNORECASE | re.MULTILINE | re.DOTALL,
+_DESIGN_CONFORMANCE_HEADING = re.compile(
+    r"^[ \t]*#{1,6}[ \t]+Design[ \t]+conformance\b[^\n]*$",
+    re.IGNORECASE | re.MULTILINE,
 )
+_MARKDOWN_HEADING = re.compile(r"^[ \t]*#{1,6}[ \t]+\S", re.MULTILINE)
+_FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*([^\s`~]*)[ \t]*$")
 _INVALID_DESIGN_CONFORMANCE = object()
 
 
@@ -151,22 +153,232 @@ def _lineage_chain(lineage: MergeLineage) -> list:
     return chain
 
 
-def _extract_review_design_conformance(lineage: MergeLineage) -> tuple[bool, object, str]:
-    """Read ``design_conformance`` from the review context or description block."""
-    chain = _lineage_chain(lineage)
-    for task in chain:
-        ctx = task.context if isinstance(task.context, dict) else {}
-        if "design_conformance" in ctx and ctx["design_conformance"] is not None:
-            return True, ctx["design_conformance"], task.task_id
-    for task in chain:
-        desc = task.description if isinstance(getattr(task, "description", None), str) else ""
-        match = _DESIGN_CONFORMANCE_BLOCK.search(desc)
-        if match:
+@dataclass(frozen=True)
+class _ReviewDesignConformanceDeclaration:
+    """One design conformance declaration extracted from a review context or description."""
+
+    source_kind: str  # "context" or "description"
+    source_task_id: str
+    payload: object
+    parse_error: str = ""
+
+
+def _extract_description_design_conformance_blocks(
+    desc: str,
+    task_id: str,
+) -> list[_ReviewDesignConformanceDeclaration]:
+    """Extract all Design conformance JSON blocks from ``desc``.
+
+    Returns one declaration per parsed JSON block or malformed
+    ``## Design conformance`` section. An empty list means no Design
+    conformance section was present in ``desc``.
+    """
+    if not desc:
+        return []
+    declarations: list[_ReviewDesignConformanceDeclaration] = []
+    for heading in _DESIGN_CONFORMANCE_HEADING.finditer(desc):
+        section_start = heading.end()
+        next_heading = _MARKDOWN_HEADING.search(desc, section_start)
+        section_end = next_heading.start() if next_heading else len(desc)
+        lines = desc[section_start:section_end].splitlines()
+
+        idx = 0
+        found_in_section = False
+        while idx < len(lines):
+            line = lines[idx]
+            if not line.strip():
+                idx += 1
+                continue
+            fence_match = _FENCE_OPEN_RE.match(line)
+            if not fence_match:
+                if not found_in_section:
+                    declarations.append(_ReviewDesignConformanceDeclaration(
+                        source_kind="description",
+                        source_task_id=task_id,
+                        payload=_INVALID_DESIGN_CONFORMANCE,
+                        parse_error=(
+                            f"malformed design_conformance section on review {task_id}: "
+                            "expected json fence"
+                        ),
+                    ))
+                    found_in_section = True
+                    break
+                # Allow trailing non-fenced review instructions after a valid closed block.
+                idx += 1
+                continue
+
+            found_in_section = True
+            fence_marker = fence_match.group(1)
+            fence_lang = fence_match.group(2).lower()
+            fence_char = fence_marker[0]
+            close_re = re.compile(
+                rf"^[ \t]*{re.escape(fence_char)}{{{len(fence_marker)},}}[ \t]*$"
+            )
+            idx += 1
+            body_lines: list[str] = []
+            closed = False
+            while idx < len(lines):
+                if close_re.match(lines[idx]):
+                    closed = True
+                    idx += 1
+                    break
+                body_lines.append(lines[idx])
+                idx += 1
+            if not closed:
+                declarations.append(_ReviewDesignConformanceDeclaration(
+                    source_kind="description",
+                    source_task_id=task_id,
+                    payload=_INVALID_DESIGN_CONFORMANCE,
+                    parse_error=(
+                        f"malformed design_conformance on review {task_id}: "
+                        "unclosed json fence"
+                    ),
+                ))
+                break
+            if fence_lang != "json":
+                declarations.append(_ReviewDesignConformanceDeclaration(
+                    source_kind="description",
+                    source_task_id=task_id,
+                    payload=_INVALID_DESIGN_CONFORMANCE,
+                    parse_error=(
+                        f"malformed design_conformance on review {task_id}: "
+                        "expected json fence"
+                    ),
+                ))
+                continue
+            raw_json = "\n".join(body_lines).strip()
+            if not raw_json:
+                declarations.append(_ReviewDesignConformanceDeclaration(
+                    source_kind="description",
+                    source_task_id=task_id,
+                    payload=_INVALID_DESIGN_CONFORMANCE,
+                    parse_error=(
+                        f"malformed design_conformance on review {task_id}: "
+                        "empty json fence"
+                    ),
+                ))
+                continue
             try:
-                return True, json.loads(match.group(1)), task.task_id
+                parsed = json.loads(raw_json)
             except ValueError:
-                return True, _INVALID_DESIGN_CONFORMANCE, task.task_id
-    return False, None, ""
+                declarations.append(_ReviewDesignConformanceDeclaration(
+                    source_kind="description",
+                    source_task_id=task_id,
+                    payload=_INVALID_DESIGN_CONFORMANCE,
+                    parse_error=(
+                        f"malformed design_conformance on review {task_id}: "
+                        "invalid json"
+                    ),
+                ))
+                continue
+            declarations.append(_ReviewDesignConformanceDeclaration(
+                source_kind="description",
+                source_task_id=task_id,
+                payload=parsed,
+            ))
+        if not found_in_section:
+            declarations.append(_ReviewDesignConformanceDeclaration(
+                source_kind="description",
+                source_task_id=task_id,
+                payload=_INVALID_DESIGN_CONFORMANCE,
+                parse_error=(
+                    f"malformed design_conformance section on review {task_id}: "
+                    "empty section"
+                ),
+            ))
+    return declarations
+
+
+def _extract_review_design_conformance(
+    lineage: MergeLineage,
+) -> list[_ReviewDesignConformanceDeclaration]:
+    """Collect all ``design_conformance`` declarations from context and description on the chain."""
+    declarations: list[_ReviewDesignConformanceDeclaration] = []
+    for task in _lineage_chain(lineage):
+        ctx = task.context if isinstance(task.context, dict) else {}
+        if "design_conformance" in ctx:
+            declarations.append(_ReviewDesignConformanceDeclaration(
+                source_kind="context",
+                source_task_id=task.task_id,
+                payload=ctx["design_conformance"],
+            ))
+        desc = task.description if isinstance(getattr(task, "description", None), str) else ""
+        declarations.extend(_extract_description_design_conformance_blocks(desc, task.task_id))
+    return declarations
+
+
+def _evaluate_review_design_conformance_declaration(
+    decl: _ReviewDesignConformanceDeclaration,
+    *,
+    pr_number: int,
+) -> tuple[bool, str, bool | None, str]:
+    """Validate one review design_conformance declaration -> (merge_allowed, verdict, conforms, error)."""
+    if decl.parse_error:
+        return False, "BLOCK", None, decl.parse_error
+    payload = decl.payload
+    if payload is _INVALID_DESIGN_CONFORMANCE or not isinstance(payload, dict):
+        return (
+            False, "BLOCK", None,
+            f"invalid design_conformance ({decl.source_kind}) on review {decl.source_task_id}",
+        )
+    has_conforms = "conforms" in payload
+    has_verdict = "verdict" in payload
+    if not has_conforms and not has_verdict:
+        return (
+            False, "BLOCK", None,
+            f"invalid design_conformance ({decl.source_kind}) on review {decl.source_task_id}: "
+            "missing conforms/verdict",
+        )
+    conforms: bool | None = None
+    if has_conforms:
+        if not isinstance(payload["conforms"], bool):
+            return (
+                False, "BLOCK", None,
+                f"invalid design_conformance.conforms ({decl.source_kind}) on review "
+                f"{decl.source_task_id}",
+            )
+        conforms = payload["conforms"]
+    reported: str | None = None
+    if has_verdict:
+        raw_verdict = payload["verdict"]
+        if not isinstance(raw_verdict, str):
+            return (
+                False, "BLOCK", conforms,
+                f"invalid design_conformance.verdict ({decl.source_kind}) on review "
+                f"{decl.source_task_id}: {raw_verdict!r}",
+            )
+        reported = raw_verdict.strip().upper()
+        if reported not in ("ALLOW", "REVIEW", "BLOCK"):
+            return (
+                False, "BLOCK", conforms,
+                f"invalid design_conformance.verdict ({decl.source_kind}) on review "
+                f"{decl.source_task_id}: {reported!r}",
+            )
+    if conforms is False and reported in ("ALLOW", "REVIEW"):
+        return (
+            False, "BLOCK", False,
+            f"conflicting design_conformance ({decl.source_kind}) on review {decl.source_task_id}: "
+            f"conforms=false with verdict={reported}",
+        )
+    if conforms is True and reported == "BLOCK":
+        return (
+            False, "BLOCK", True,
+            f"conflicting design_conformance ({decl.source_kind}) on review {decl.source_task_id}: "
+            "conforms=true with verdict=BLOCK",
+        )
+    if conforms is False:
+        why = str(payload.get("why") or "conforms=false").strip()
+        return (
+            False, "BLOCK", False,
+            f"design_conformance rejected ({decl.source_kind} on review {decl.source_task_id}): {why}",
+        )
+    if reported == "BLOCK":
+        return (
+            False, "BLOCK", conforms,
+            f"design_conformance verdict BLOCK ({decl.source_kind} on review {decl.source_task_id}) "
+            f"on PR #{pr_number}",
+        )
+    return True, reported or "ALLOW", conforms, ""
 
 
 def _review_design_conformance_allows_merge(
@@ -178,15 +390,16 @@ def _review_design_conformance_allows_merge(
 ) -> bool | ConformancePersistenceFailure:
     """Check review-rooted design conformance or record external skip (#1456).
 
-    When ``design_conformance`` is present on the review lineage, evaluate it
-    fail-closed. When absent, skip with recorded ``conformance: external_pr_no_implement``.
+    When ``design_conformance`` is present anywhere on the review lineage
+    (context or description), reconcile every declaration fail-closed. When
+    genuinely absent, skip with recorded ``conformance: external_pr_no_implement``.
     Never mutates the completed review row's status to ``needs_human``.
     """
     from agent_crew.queue import retry_on_sqlite_lock
 
     task_id = lineage.review_task.task_id
-    found, payload, source_task_id = _extract_review_design_conformance(lineage)
-    if not found:
+    declarations = _extract_review_design_conformance(lineage)
+    if not declarations:
         record = {
             "conformance": "external_pr_no_implement",
             "pr_number": int(pr_number),
@@ -206,43 +419,34 @@ def _review_design_conformance_allows_merge(
             return ConformancePersistenceFailure(exc)
         return True
 
-    error = ""
-    verdict = "ALLOW"
-    conforms = None
-    if payload is _INVALID_DESIGN_CONFORMANCE or not isinstance(payload, dict):
-        error = f"invalid design_conformance on review {source_task_id}"
-        verdict = "BLOCK"
-    else:
-        has_conforms = "conforms" in payload
-        has_verdict = "verdict" in payload
-        if not has_conforms and not has_verdict:
-            error = f"invalid design_conformance on review {source_task_id}: missing conforms/verdict"
-            verdict = "BLOCK"
-        if has_conforms:
-            if not isinstance(payload["conforms"], bool):
-                error = f"invalid design_conformance.conforms on review {source_task_id}"
-                verdict = "BLOCK"
-            else:
-                conforms = payload["conforms"]
-                if conforms is False:
-                    why = str(payload.get("why") or "conforms=false").strip()
-                    error = f"design_conformance rejected: {why}"
-                    verdict = "BLOCK"
-        if not error and has_verdict:
-            reported = str(payload["verdict"]).strip().upper()
-            if reported == "BLOCK":
-                error = f"design_conformance verdict BLOCK on PR #{pr_number}"
-                verdict = "BLOCK"
-            elif reported in ("ALLOW", "REVIEW"):
-                verdict = reported
-            else:
-                error = f"invalid design_conformance.verdict: {reported!r}"
-                verdict = "BLOCK"
+    evaluated = [
+        (decl, *_evaluate_review_design_conformance_declaration(decl, pr_number=pr_number))
+        for decl in declarations
+    ]
+    failures = [item for item in evaluated if not item[1]]
+    allowances = [item for item in evaluated if item[1]]
 
-    merge_allowed = not error and verdict != "BLOCK"
+    if failures:
+        primary_decl, _, _, conforms, primary_error = failures[0]
+        error = (
+            f"conflicting design_conformance across review lineage: {primary_error}"
+            if allowances else primary_error
+        )
+        verdict = "BLOCK"
+        source_task_id = primary_decl.source_task_id
+        merge_allowed = False
+    else:
+        primary_decl = allowances[0][0]
+        verdict = "REVIEW" if any(item[2] == "REVIEW" for item in allowances) else "ALLOW"
+        conforms = True if any(item[3] is True for item in allowances) else None
+        source_task_id = primary_decl.source_task_id
+        error = ""
+        merge_allowed = True
+
     record = {
         "verdict": verdict,
         "source": "review_design_conformance",
+        "source_kind": primary_decl.source_kind,
         "source_task_id": source_task_id,
         "pr_number": int(pr_number),
         "head_sha": head_sha,
