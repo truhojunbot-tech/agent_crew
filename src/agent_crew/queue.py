@@ -9072,7 +9072,8 @@ class TaskQueue:
     @staticmethod
     def _latest_notice_on(conn, task_id: str, kind: str):
         return conn.execute(
-            "SELECT event, at, event_id FROM task_exec_events WHERE task_id=? "
+            "SELECT event, at, event_id, json_extract(fields, '$.posted') AS posted "
+            "FROM task_exec_events WHERE task_id=? "
             "AND event IN ('coordinator_notice', 'coordinator_notice_failed', "
             "'coordinator_notice_ack_pending', 'coordinator_notice_delivered', "
             "'coordinator_notice_unresolved', 'coordinator_notice_gave_up') "
@@ -9103,12 +9104,15 @@ class TaskQueue:
             reason = "lease_expired" if expired_claim_id is not None else "transport_uncertain"
             self._unresolved_notice_on(conn, task_id, kind, latest["event_id"], reason)
 
-    def claim_coordinator_notice(self, task_id: str, kind: str, *, detail: str | None = None) -> bool:
+    def claim_coordinator_notice(self, task_id: str, kind: str, *, detail: str | None = None,
+                                 posted: bool = True) -> bool:
         """Lease a terminal-stall notice using the existing exec event log.
 
         The claim is durable across watchdog ticks and process restarts. It is
         taken under the queue write lock so two reconcilers cannot both wake
-        the coordinator for the same task and reason (#773).
+        the coordinator for the same task and reason (#773). When ``posted`` is
+        False (#1441), record one terminal ``coordinator_notice`` event with
+        ``posted=false`` so state-only notices stay audited without retrying.
         """
         conn = self._connect()
         try:
@@ -9138,6 +9142,9 @@ class TaskQueue:
                 conn.rollback()
                 return False
             if latest and latest["event"] == "coordinator_notice":
+                if latest["posted"] == 0:
+                    conn.rollback()
+                    return False
                 if now - latest["at"] < _COORDINATOR_NOTICE_LEASE_S:
                     conn.rollback()
                     return False
@@ -9146,6 +9153,11 @@ class TaskQueue:
                                                "lease_expired")
                     conn.commit()
                     return False
+            if not posted:
+                self._append_exec_event_on(conn, task_id, "coordinator_notice",
+                                           now, kind=kind, detail=detail, posted=False)
+                conn.commit()
+                return True
             attempts = conn.execute(
                 "SELECT COUNT(*) FROM task_exec_events WHERE task_id=? "
                 "AND event='coordinator_notice' "
@@ -9289,7 +9301,8 @@ class TaskQueue:
                 # A pre-upgrade ack_pending may follow a committed delivery.
                 "GROUP BY task_id, kind HAVING kind NOT GLOB ? "
                 "OR MAX(event='coordinator_notice_delivered')=0) "
-                "SELECT e.task_id, latest.kind, e.event, e.at, e.event_id FROM latest "
+                "SELECT e.task_id, latest.kind, e.event, e.at, e.event_id, "
+                "json_extract(e.fields, '$.posted') AS posted FROM latest "
                 "JOIN task_exec_events e ON e.event_id=latest.event_id "
                 "WHERE NOT (latest.kind='successor_refused' AND EXISTS ("
                 "SELECT 1 FROM task_exec_events u WHERE u.task_id=latest.task_id "
@@ -9298,8 +9311,10 @@ class TaskQueue:
             ).fetchall()
             now = time.time()
             retryable = []
-            for task_id, kind, event, at, event_id in rows:
+            for task_id, kind, event, at, event_id, posted in rows:
                 if event == "coordinator_notice":
+                    if posted == 0:
+                        continue
                     if now - at < _COORDINATOR_NOTICE_LEASE_S:
                         continue
                     if kind.startswith(CONFLICT_REBASE_NOTICE_PREFIX):
@@ -11251,6 +11266,38 @@ class TaskQueue:
                 "(json_extract(context, '$.prev_task_id') = ? OR "
                 "json_extract(context, '$.original_task_id') = ?) LIMIT 1",
                 (task_id, task_id),
+            ).fetchone()
+            return row is not None
+        finally:
+            conn.close()
+
+    def has_live_successor(self, task_id: str) -> bool:
+        """Return True when any descendant of task_id is still live (#1441)."""
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "WITH RECURSIVE succ(tid) AS ("
+                "  SELECT task_id FROM tasks WHERE json_valid(context) AND ("
+                "    json_extract(context, '$.prev_task_id') = ? OR "
+                "    json_extract(context, '$.original_task_id') = ? OR "
+                "    json_extract(context, '$.retry_of') = ? OR "
+                "    json_extract(context, '$.fallback_of') = ? OR "
+                "    json_extract(context, '$.fallback_from_task_id') = ?"
+                "  ) "
+                "  UNION "
+                "  SELECT t.task_id FROM tasks t JOIN succ s ON json_valid(t.context) AND ("
+                "    json_extract(t.context, '$.prev_task_id') = s.tid OR "
+                "    json_extract(t.context, '$.original_task_id') = s.tid OR "
+                "    json_extract(t.context, '$.retry_of') = s.tid OR "
+                "    json_extract(t.context, '$.fallback_of') = s.tid OR "
+                "    json_extract(t.context, '$.fallback_from_task_id') = s.tid"
+                "  )"
+                ") "
+                "SELECT 1 FROM tasks t JOIN succ s ON t.task_id = s.tid "
+                "WHERE t.status IN ('pending', 'in_progress', 'waiting_pool') "
+                "OR (t.status = 'blocked' AND t.error_info LIKE '%\"codex_quota_hold\"%') "
+                "LIMIT 1",
+                (task_id, task_id, task_id, task_id, task_id),
             ).fetchone()
             return row is not None
         finally:

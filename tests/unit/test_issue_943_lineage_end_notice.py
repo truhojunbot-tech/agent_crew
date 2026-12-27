@@ -68,11 +68,24 @@ def test_B_successor_suppresses_parent_and_merged_leaf_carries_pr(harness, monke
         assert _result(client, "review-943", verdict="approve", pr_number=943).status_code == 200
         record_dispatch_provenance(queue, "test-943")
         assert _result(client, "test-943", pr_number=943).status_code == 200
-    assert len(notices) == 1
+    assert notices == []
     assert queue.external_op_get("merge:pr:943")["state"] == "done"
-    assert "task_id=test-943" in notices[0]
-    assert "pr_number=943" in notices[0]
-    assert "lineage_head=impl-943" in notices[0]
+    # #1441: merged-PR lineage_end is state-only (recorded posted=false, not posted).
+    leaf_notices = [
+        e for e in queue.get_exec_state("test-943")["events"]
+        if e["event"] == "coordinator_notice" and e.get("kind") == "lineage_end"
+    ]
+    assert len(leaf_notices) == 1
+    assert leaf_notices[0]["posted"] is False
+    detail = leaf_notices[0]["detail"]
+    assert "task_id=test-943" in detail
+    assert "pr_number=943" in detail
+    assert "lineage_head=impl-943" in detail
+    for parent_id in ("impl-943", "review-943"):
+        assert not [
+            e for e in queue.get_exec_state(parent_id)["events"]
+            if e["event"] == "coordinator_notice" and e.get("kind") == "lineage_end"
+        ]
 
 
 @pytest.mark.parametrize("status", ["needs_human", "failed"])
@@ -694,7 +707,8 @@ def test_pre_upgrade_saved_repo_less_payload_preserves_original_evidence(
     if delivery_state == "delivered":
         assert notices == []  # Never replay a closed delivery to add routing.
     else:
-        assert notices == [f"agent_crew coordinator notice: kind=lineage_end {saved}"]
+        assert len(notices) == 1
+        assert notices[0].startswith(f"agent_crew coordinator notice: kind=lineage_end {saved}")
         # This stays unresolved for a shared target, unlike a legacy claim
         # with no saved detail (which can be reconstructed from task context).
         assert "repo=" not in notices[0]
