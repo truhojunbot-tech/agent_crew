@@ -43,7 +43,7 @@ MERGE_PATH_KINDS = frozenset({
 #: Identity fields that come from the stored row when there is one. Text in a
 #: task id or detail must never override them (``task=x pr_number=1``).
 _IDENTITY_FIELDS = ("pr_number", "pr", "repo", "branch", "lineage_head", "lineage_root",
-                    "_review_unpublished")
+                    "_review_unpublished", "_merge_failed")
 #: Branch names that many unrelated rows share; never a supersession key.
 _SHARED_BRANCHES = frozenset({"", "main", "master", "HEAD"})
 _TAG_ID_RE = re.compile(r"[^A-Za-z0-9_.:\-]")
@@ -156,6 +156,11 @@ def decide(kind: str, fields: dict, facts: NoticeFacts, *, task_id: str = "",
         # A verdict withheld from the PR leaves nothing published and no
         # follow-up row: the coordinator must decide (Codex PR 1452 crew P1).
         return Decision(True, "review_unpublished", key, evidence)
+    if (kind == "lineage_end" and fields.get("_merge_failed")
+            and fields.get("status") == "completed"):
+        # Plain fail(reason) exits in _auto_merge_pr_once emit no notice of
+        # their own: a completed test whose merge:pr:<n> op failed must wake.
+        return Decision(True, "merge_failed", key, evidence)
     if kind == "lineage_end" and fields.get("status") in ("completed", "cancelled"):
         # A finished lineage is a record. Approved-unmerged PRs are owned by
         # the merge driver (alfred#768) and pr inventory, not by a wake.
@@ -298,6 +303,19 @@ def policy_enabled() -> bool:
         "0", "false", "off", "no")
 
 
+def _merge_op_failed(queue, pr: int) -> bool:
+    """True when the stored ``merge:pr:<pr>`` op failed or was refused."""
+    op = queue.external_op_get(f"merge:pr:{pr}") if queue is not None else None
+    if not isinstance(op, dict):
+        return False
+    state = op.get("state")
+    if state == "failed":
+        return True
+    if state == "skipped" and "CI pending timed out" in (op.get("last_error") or ""):
+        return True
+    return False
+
+
 def annotate(queue, task, task_id: str, kind: str, message: str, detail: str, *,
              pr_lookup=None, limit: int = 1000,
              repo: Optional[str] = None) -> tuple[str, Optional[Decision]]:
@@ -328,6 +346,11 @@ def annotate(queue, task, task_id: str, kind: str, message: str, detail: str, *,
             # verdict from the PR: that review is unresolved, not a record.
             if ctx.get("review_publication"):
                 fields["_review_unpublished"] = "1"
+            # Plain fail(reason) exits in _auto_merge_pr_once emit no notice of
+            # their own: a completed test whose merge:pr:<n> op failed must wake.
+            if (kind == "lineage_end" and getattr(task, "task_type", None) == "test"
+                    and pr and _merge_op_failed(queue, pr)):
+                fields["_merge_failed"] = "1"
         facts = gather_facts(queue, task, kind, fields, task_id, detail, pr_lookup=pr_lookup)
         decision = decide(kind, fields, facts, task_id=task_id, detail=detail)
         tag = decision.tag()

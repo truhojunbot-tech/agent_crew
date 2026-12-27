@@ -377,3 +377,39 @@ def test_withheld_review_wake_uses_stored_context_only(tmp_path, context, expect
     sent = _send(queue, "review-a", "lineage_end",
                  "task_type=review status=completed _review_unpublished=1")
     assert expected in sent[0]
+
+
+@pytest.mark.parametrize("op_state, last_error, expected", [
+    ("failed", "head=aaaa CI red: unit", "wake=coordinator why=merge_failed"),
+    ("skipped", "head=aaaa CI pending timed out: unit", "wake=coordinator why=merge_failed"),
+    ("done", None, "wake=none why=terminal_completed"),
+    ("skipped", None, "wake=none why=terminal_completed"),
+    ("reserved", "head=aaaa CI pending since=1: unit", "wake=none why=terminal_completed"),
+    (None, None, "wake=none why=terminal_completed"),
+])
+def test_completed_test_merge_op_wake_uses_stored_op_only(tmp_path, op_state, last_error, expected):
+    queue = TaskQueue(str(tmp_path / "tasks.db"))
+    _task(queue, "test-a", task_type="test", pr_number=615)
+    if op_state is not None:
+        queue.external_op_reserve("merge:pr:615", pr_number=615)
+        queue.external_op_mark("merge:pr:615", op_state, last_error=last_error)
+    sent = _send(queue, "test-a", "lineage_end",
+                 "task_type=test status=completed _merge_failed=1")
+    assert expected in sent[0]
+
+
+@pytest.mark.parametrize("task_type, status, expected", [
+    ("implement", "completed", "wake=none why=terminal_completed"),
+    ("review", "completed", "wake=none why=terminal_completed"),
+    ("discuss", "completed", "wake=none why=terminal_completed"),
+    ("test", "cancelled", "wake=none why=terminal_cancelled"),
+])
+def test_unrelated_or_cancelled_task_stays_quiet_despite_failed_merge_op(
+        tmp_path, task_type, status, expected):
+    queue = TaskQueue(str(tmp_path / "tasks.db"))
+    _task(queue, "task-a", task_type=task_type, pr_number=615)
+    queue.external_op_reserve("merge:pr:615", pr_number=615)
+    queue.external_op_mark("merge:pr:615", "failed", last_error="head=aaaa CI red: unit")
+    sent = _send(queue, "task-a", "lineage_end",
+                 f"task_type={task_type} status={status}")
+    assert expected in sent[0]
