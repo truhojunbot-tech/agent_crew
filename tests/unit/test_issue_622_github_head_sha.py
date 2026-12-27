@@ -64,8 +64,9 @@ def test_independent_review_status_reads_ssh_repo(monkeypatch):
 
     def run(args, **kwargs):
         calls.append(args)
-        return subprocess.CompletedProcess(args, 0, json.dumps({"statuses": [
-            {"context": "crew/independent-review", "state": "success"}]}), "")
+        return subprocess.CompletedProcess(args, 0, json.dumps({
+            "sha": sha, "total_count": 1, "statuses": [
+                {"context": "crew/independent-review", "state": "success"}]}), "")
 
     monkeypatch.setattr(github.subprocess, "run", run)
     assert github.independent_review_succeeded(42, "git@github.com:o/r")

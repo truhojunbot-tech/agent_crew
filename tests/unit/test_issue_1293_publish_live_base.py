@@ -50,12 +50,24 @@ def _fake_gh(pull_fn, ref_fn, calls, *, protection=lambda: STRICT, status=SUCCES
                 return SimpleNamespace(returncode=1, stdout="", stderr="HTTP 502")
             return SimpleNamespace(returncode=0, stdout=json.dumps(res), stderr="")
         if url.endswith("/status") and status is not None:
+            req_sha = url.split("/commits/", 1)[1].split("/status", 1)[0]
             if posted["state"] is not None:
                 entry = {"context": "crew/independent-review", "state": posted["state"]}
                 if posted["description"] is not None:
                     entry["description"] = posted["description"]
-                return SimpleNamespace(returncode=0, stdout=json.dumps({"statuses": [entry]}), stderr="")
-            return SimpleNamespace(returncode=0, stdout=json.dumps(status), stderr="")
+                payload = {
+                    "state": posted["state"],
+                    "sha": req_sha,
+                    "total_count": 1,
+                    "statuses": [entry],
+                }
+                return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
+            payload = dict(status)
+            if "sha" not in payload:
+                payload["sha"] = req_sha
+            if "total_count" not in payload and isinstance(payload.get("statuses"), list):
+                payload["total_count"] = len(payload["statuses"])
+            return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
         if args[:3] == ["gh", "pr", "merge"]:
             return SimpleNamespace(returncode=0, stdout="", stderr="")
         if "-X" in args and "POST" in args and any("/statuses/" in str(x) for x in args):
@@ -846,12 +858,25 @@ def _make_stateful_gh(head_sha: str, base_sha: str):
         "ref_unreadable": False,
         "review_status": "pending",
         "review_description": "",
+        "other_statuses": [],
+        "status_page_size": 30,
         "pr_state": "open",
         "status_posts": [],
+        "accepted_status_posts": [],
+        "status_post_faults": [],
         "status_reads": 0,
+        "status_read_urls": [],
         "status_read_faults": [],
         "merge_calls": [],
     }
+
+    def _apply_status_post(args):
+        state["accepted_status_posts"].append(args)
+        for arg in args:
+            if isinstance(arg, str) and arg.startswith("state="):
+                state["review_status"] = arg.split("=", 1)[1]
+            elif isinstance(arg, str) and arg.startswith("description="):
+                state["review_description"] = arg.split("=", 1)[1]
 
     def run(args, *a, **kw):
         url = args[-1]
@@ -880,14 +905,25 @@ def _make_stateful_gh(head_sha: str, base_sha: str):
             )
         if "-X" in args and "POST" in args and any("/statuses/" in str(a) for a in args):
             state["status_posts"].append(args)
-            for arg in args:
-                if isinstance(arg, str) and arg.startswith("state="):
-                    state["review_status"] = arg.split("=", 1)[1]
-                elif isinstance(arg, str) and arg.startswith("description="):
-                    state["review_description"] = arg.split("=", 1)[1]
+            if state["status_post_faults"]:
+                fault = state["status_post_faults"].pop(0)
+                if callable(fault):
+                    return fault(args, _apply_status_post)
+                if isinstance(fault, tuple) and len(fault) == 2:
+                    accepted, outcome = fault
+                    if accepted:
+                        _apply_status_post(args)
+                    if isinstance(outcome, BaseException):
+                        raise outcome
+                    return outcome
+                if isinstance(fault, BaseException):
+                    raise fault
+                return fault
+            _apply_status_post(args)
             return SimpleNamespace(returncode=0, stdout="{}", stderr="")
-        if url.endswith("/status"):
+        if "/status" in url and "/commits/" in url:
             state["status_reads"] += 1
+            state["status_read_urls"].append(url)
             if state["status_read_faults"]:
                 fault = state["status_read_faults"].pop(0)
                 if isinstance(fault, BaseException):
@@ -895,13 +931,29 @@ def _make_stateful_gh(head_sha: str, base_sha: str):
                 if callable(fault):
                     return fault(args)
                 return fault
-            if state["review_status"] is None:
-                payload = {"statuses": []}
-            else:
+            page = 1
+            if "?page=" in url:
+                page = int(url.split("?page=", 1)[1].split("&", 1)[0])
+            entries = list(state["other_statuses"])
+            if state["review_status"] is not None:
                 entry = {"context": "crew/independent-review", "state": state["review_status"]}
                 if state["review_description"] is not None:
                     entry["description"] = state["review_description"]
-                payload = {"statuses": [entry]}
+                entries.append(entry)
+            page_size = int(state["status_page_size"])
+            start = (page - 1) * page_size
+            page_entries = entries[start : start + page_size]
+            combined_state = (
+                "failure"
+                if any(e.get("state") in ("failure", "error") for e in entries)
+                else ("pending" if (not entries or any(e.get("state") == "pending" for e in entries)) else "success")
+            )
+            payload = {
+                "state": combined_state,
+                "sha": state["head_sha"],
+                "total_count": len(entries),
+                "statuses": page_entries,
+            }
             return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
         if args[:3] == ["gh", "pr", "merge"]:
             state["merge_calls"].append(args)
@@ -1345,6 +1397,7 @@ def test_republish_http_rejects_missing_base_even_with_valid_sibling_and_head_on
 
 
 def _wire_stateful_republish_env(monkeypatch, head_sha: str, record: dict):
+    monkeypatch.setenv("AGENT_CREW_DISPATCH_INTERVAL", "3600")
     base_sha = record["receipt"]["base_sha"]
     gh_state, gh_run = _make_stateful_gh(head_sha, base_sha)
     monkeypatch.setattr(st, "run_script_test", lambda *a, **kw: pytest.fail("must not re-run suite"))
@@ -2084,20 +2137,110 @@ def test_independent_review_status_state_classifies_confirmed_absent_refused_and
         959, "owner/repo", expected=expected_inputs, require_strict=True, expected_description=desc
     ) == ("absent", "review_status_pending")
 
-    # 4. Timeout, HTTP 502, malformed JSON, malformed schema -> unknown
+    # 4. Timeout, HTTP 502, malformed JSON, malformed schema, wrong/missing SHA,
+    #    missing/bad total_count, conflicting duplicates -> unknown
     gh_state["review_status"] = "success"
     gh_state["review_description"] = desc
+    wrong_sha = "f" * 40
     for fault in (
         subprocess.TimeoutExpired(["gh"], 20),
         SimpleNamespace(returncode=1, stdout="", stderr="HTTP 502"),
         SimpleNamespace(returncode=0, stdout="not-json", stderr=""),
         SimpleNamespace(returncode=0, stdout="[]", stderr=""),
         SimpleNamespace(returncode=0, stdout="{}", stderr=""),
-        SimpleNamespace(returncode=0, stdout='{"statuses": "bad"}', stderr=""),
-        SimpleNamespace(returncode=0, stdout='{"statuses": ["bad"]}', stderr=""),
+        SimpleNamespace(returncode=0, stdout=json.dumps({"sha": head_sha, "total_count": 1, "statuses": "bad"}), stderr=""),
+        SimpleNamespace(returncode=0, stdout=json.dumps({"sha": head_sha, "total_count": 1, "statuses": ["bad"]}), stderr=""),
         SimpleNamespace(
             returncode=0,
-            stdout='{"statuses": [{"context": "crew/independent-review", "state": "bogus"}]}',
+            stdout=json.dumps({
+                "sha": head_sha,
+                "total_count": 1,
+                "statuses": [{"context": "crew/independent-review", "state": "bogus"}],
+            }),
+            stderr="",
+        ),
+        # Wrong SHA with matching review status & intended description -> NOT confirmed (unknown)
+        SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({
+                "state": "success",
+                "sha": wrong_sha,
+                "total_count": 1,
+                "statuses": [{
+                    "context": "crew/independent-review",
+                    "state": "success",
+                    "description": desc,
+                }],
+            }),
+            stderr="",
+        ),
+        # Missing SHA with matching review status & intended description -> NOT confirmed (unknown)
+        SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({
+                "state": "success",
+                "total_count": 1,
+                "statuses": [{
+                    "context": "crew/independent-review",
+                    "state": "success",
+                    "description": desc,
+                }],
+            }),
+            stderr="",
+        ),
+        # Missing total_count / bool total_count / over-count -> unknown
+        SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({
+                "state": "success",
+                "sha": head_sha,
+                "statuses": [{
+                    "context": "crew/independent-review",
+                    "state": "success",
+                    "description": desc,
+                }],
+            }),
+            stderr="",
+        ),
+        SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({
+                "state": "success",
+                "sha": head_sha,
+                "total_count": True,
+                "statuses": [{
+                    "context": "crew/independent-review",
+                    "state": "success",
+                    "description": desc,
+                }],
+            }),
+            stderr="",
+        ),
+        SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({
+                "state": "success",
+                "sha": head_sha,
+                "total_count": 1,
+                "statuses": [
+                    {"context": "ci/build", "state": "success"},
+                    {"context": "crew/independent-review", "state": "success", "description": desc},
+                ],
+            }),
+            stderr="",
+        ),
+        # Conflicting duplicate contexts (success first, failure later) -> NOT confirmed (unknown)
+        SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({
+                "state": "failure",
+                "sha": head_sha,
+                "total_count": 2,
+                "statuses": [
+                    {"context": "crew/independent-review", "state": "success", "description": desc},
+                    {"context": "crew/independent-review", "state": "failure", "description": "overridden"},
+                ],
+            }),
             stderr="",
         ),
     ):
@@ -2106,6 +2249,148 @@ def test_independent_review_status_state_classifies_confirmed_absent_refused_and
             959, "owner/repo", expected=expected_inputs, require_strict=True, expected_description=desc
         )
         assert state == "unknown"
+
+    # 4b. Paginated combined status: 30 other contexts on page 1, total_count=31,
+    #     bound crew/independent-review success on page 2 -> confirmed (reads page 1 & page 2).
+    gh_state["other_statuses"] = [
+        {"context": f"ci/check-{i:02d}", "state": "success", "description": "ok"}
+        for i in range(30)
+    ]
+    gh_state["review_status"] = "success"
+    gh_state["review_description"] = desc
+    gh_state["status_read_urls"].clear()
+    assert github.independent_review_status_state(
+        959, "owner/repo", expected=expected_inputs, require_strict=True, expected_description=desc
+    ) == ("confirmed", "")
+    assert gh_state["status_read_urls"] == [
+        f"repos/owner/repo/commits/{head_sha}/status",
+        f"repos/owner/repo/commits/{head_sha}/status?page=2",
+    ]
+
+    # 4c. Complete paginated absence (31 other contexts across 2 pages, no review entry) -> absent
+    gh_state["other_statuses"] = [
+        {"context": f"ci/check-{i:02d}", "state": "success", "description": "ok"}
+        for i in range(31)
+    ]
+    gh_state["review_status"] = None
+    assert github.independent_review_status_state(
+        959, "owner/repo", expected=expected_inputs, require_strict=True, expected_description=desc
+    ) == ("absent", "review_status_absent")
+
+    # 4d. Failed or inconsistent pagination -> unknown (never absent or confirmed):
+    page1_30 = [
+        {"context": f"ci/check-{i:02d}", "state": "success", "description": "ok"}
+        for i in range(30)
+    ]
+    page1_resp = SimpleNamespace(
+        returncode=0,
+        stdout=json.dumps({
+            "state": "success",
+            "sha": head_sha,
+            "total_count": 31,
+            "statuses": page1_30,
+        }),
+        stderr="",
+    )
+    for page2_fault in (
+        # Page 2 transport/HTTP failure
+        subprocess.TimeoutExpired(["gh"], 20),
+        SimpleNamespace(returncode=1, stdout="", stderr="HTTP 502"),
+        # Page 2 empty before total_count reached
+        SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({"state": "success", "sha": head_sha, "total_count": 31, "statuses": []}),
+            stderr="",
+        ),
+        # Page 2 changes total_count mid-pagination
+        SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({
+                "state": "success",
+                "sha": head_sha,
+                "total_count": 32,
+                "statuses": [{"context": "crew/independent-review", "state": "success", "description": desc}],
+            }),
+            stderr="",
+        ),
+        # Page 2 has wrong SHA
+        SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({
+                "state": "success",
+                "sha": wrong_sha,
+                "total_count": 31,
+                "statuses": [{"context": "crew/independent-review", "state": "success", "description": desc}],
+            }),
+            stderr="",
+        ),
+        # Page 2 has duplicate non-review context (offset shift)
+        SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({
+                "state": "success",
+                "sha": head_sha,
+                "total_count": 31,
+                "statuses": [{"context": "ci/check-29", "state": "success", "description": "ok"}],
+            }),
+            stderr="",
+        ),
+        # Page 2 has over-count (2 entries bringing total to 32 > 31)
+        SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({
+                "state": "success",
+                "sha": head_sha,
+                "total_count": 31,
+                "statuses": [
+                    {"context": "crew/independent-review", "state": "success", "description": desc},
+                    {"context": "ci/extra", "state": "success", "description": "ok"},
+                ],
+            }),
+            stderr="",
+        ),
+    ):
+        gh_state["status_read_faults"] = [page1_resp, page2_fault]
+        state, _ = github.independent_review_status_state(
+            959, "owner/repo", expected=expected_inputs, require_strict=True, expected_description=desc
+        )
+        assert state == "unknown"
+
+    # Conflicting duplicate crew/independent-review split across page 1 (success) and page 2 (failure) -> unknown
+    gh_state["status_read_faults"] = [
+        SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({
+                "state": "success",
+                "sha": head_sha,
+                "total_count": 31,
+                "statuses": [
+                    {"context": "crew/independent-review", "state": "success", "description": desc},
+                    *page1_30[:29],
+                ],
+            }),
+            stderr="",
+        ),
+        SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({
+                "state": "failure",
+                "sha": head_sha,
+                "total_count": 31,
+                "statuses": [
+                    {"context": "crew/independent-review", "state": "failure", "description": "bad"},
+                ],
+            }),
+            stderr="",
+        ),
+    ]
+    assert github.independent_review_status_state(
+        959, "owner/repo", expected=expected_inputs, require_strict=True, expected_description=desc
+    )[0] == "unknown"
+
+    gh_state["other_statuses"] = []
+    gh_state["review_status"] = "success"
+    gh_state["review_description"] = desc
 
     # 5. Deterministic boundary failure (moved base / downgraded destination) -> refused
     gh_state["base_sha"] = "c" * 40
@@ -2566,17 +2851,35 @@ def test_republish_recovery_stale_local_published_marker_requires_fresh_confirma
 
 
 @pytest.mark.parametrize("leave_to_coordinator", [False, True])
+@pytest.mark.parametrize("entry_point", ["http", "restart"])
+@pytest.mark.parametrize(
+    "fault_mode",
+    [
+        "readback_timeout",
+        "accepted_post_timeout",
+        "accepted_post_nonzero",
+    ],
+)
 def test_republish_post_publish_readback_timeout_stays_pending_then_confirms_once(
-    merge_case, monkeypatch, leave_to_coordinator
+    merge_case, monkeypatch, leave_to_coordinator, entry_point, fault_mode
 ):
-    """r1 Finding 2: if confirmation GET right after POST times out, stay pending and confirm on retry with 1 POST."""
+    """x2 P1 Finding 1 & r1 Finding 2: accepted POST with lost ACK (timeout/nonzero) or readback timeout stays pending, then confirms once on fresh strict GET over HTTP and restart."""
     queue, app, head, _, notices = merge_case
     monkeypatch.delenv(st.RECEIPT_ROLLBACK_ENV)
     monkeypatch.setenv("AGENT_CREW_AUTO_MERGE", "0" if leave_to_coordinator else "1")
+    monkeypatch.setattr(st, "run_script_test", lambda *a, **kw: pytest.fail("extra suite forbidden"))
     record = _synthetic_pass_record(head["sha"])
     _seed_refused_republish_state(queue, head["sha"], record)
     gh_state = _wire_stateful_republish_env(monkeypatch, head["sha"], record)
-    gh_state["status_read_faults"] = [subprocess.TimeoutExpired(["gh", "api"], 20)]
+
+    if fault_mode == "readback_timeout":
+        gh_state["status_read_faults"] = [subprocess.TimeoutExpired(["gh", "api"], 20)]
+    elif fault_mode == "accepted_post_timeout":
+        gh_state["status_post_faults"] = [(True, subprocess.TimeoutExpired(["gh", "api"], 20))]
+    else:
+        gh_state["status_post_faults"] = [
+            (True, SimpleNamespace(returncode=1, stdout="", stderr="HTTP 502 Bad Gateway"))
+        ]
 
     headers = {"X-Agent-Crew-Project": "project"}
     with TestClient(app) as client:
@@ -2587,23 +2890,500 @@ def test_republish_post_publish_readback_timeout_stays_pending_then_confirms_onc
         assert b1["settled"] is False
         assert b1["outcome"] == "pending"
         assert len(gh_state["status_posts"]) == 1
+        assert len(gh_state["accepted_status_posts"]) == 1
         assert gh_state["merge_calls"] == []
         assert _count_events(queue, "test-959", "receipt_republished") == 0
         assert queue.get_task("impl-959").status == "needs_human"
+        assert queue.outbox_get("test-959")["state"] == "pending"
+        suppressed = queue.get_task_context("test-959").get("suppressed_merge") or {}
+        assert suppressed.get("republish") is True
+        assert suppressed.get("republish_recovery") is True
+        assert suppressed.get("review_task_id") == "review-959"
+        assert suppressed.get("receipt_digest") == record["receipt"]["digest"]
+        assert suppressed.get("attempt") == 2
         assert notices == []
 
-        r2 = client.post("/tasks/test-959/republish", headers=headers)
-        assert r2.status_code == 200, r2.text
-        b2 = r2.json()
-        assert b2["republished"] is True
-        assert b2["settled"] is True
-        assert b2["outcome"] == ("published" if leave_to_coordinator else "merged")
+        if entry_point == "http":
+            r2 = client.post("/tasks/test-959/republish", headers=headers)
+            assert r2.status_code == 200, r2.text
+            b2 = r2.json()
+            assert b2["republished"] is True
+            assert b2["settled"] is True
+            assert b2["outcome"] == ("published" if leave_to_coordinator else "merged")
+            # Duplicate POST after settlement must be a no-op (no cap reset / no 2nd write).
+            r_dup = client.post("/tasks/test-959/republish", headers=headers)
+            assert r_dup.status_code == 200
+            assert r_dup.json()["republished"] is False
+            assert r_dup.json()["reason"] == "already_republished"
+            effective_notices = notices
+
+    if entry_point == "restart":
+        restarted_notices = []
+        restarted_app = create_app(
+            queue._db_path,
+            project="project",
+            pane_map={},
+            watchdog_disabled=True,
+            anomaly_disabled=True,
+            coordinator_notify_fn=lambda msg: restarted_notices.append(msg) or True,
+        )
+        with TestClient(restarted_app) as client2:
+            # Boot recovery reconciled once via fresh strict GET; duplicate POST is a no-op.
+            r_dup = client2.post("/tasks/test-959/republish", headers=headers)
+            assert r_dup.status_code == 200
+            assert r_dup.json()["republished"] is False
+            assert r_dup.json()["reason"] == "already_republished"
+        effective_notices = restarted_notices
 
     assert len(gh_state["status_posts"]) == 1
+    assert len(gh_state["accepted_status_posts"]) == 1
+    assert len(gh_state["merge_calls"]) == (0 if leave_to_coordinator else 1)
+    assert _count_events(queue, "test-959", "receipt_republished") == 1
+    impl = queue.get_task("impl-959")
+    assert impl.status == "completed"
+    assert impl.summary == "implemented #959"
+    assert len([n for n in effective_notices if "kind=lineage_end" in n]) == (
+        0 if leave_to_coordinator else 1
+    )
+    assert not [n for n in effective_notices if "kind=merge_bookkeeping_failed" in n]
+
+
+@pytest.mark.parametrize("leave_to_coordinator", [False, True])
+@pytest.mark.parametrize("entry_point", ["http", "restart"])
+@pytest.mark.parametrize("post_fault_kind", ["timeout", "nonzero"])
+def test_republish_never_accepted_ambiguous_post_unknown_get_stays_pending_then_absent_retries_once_within_cap(
+    merge_case, monkeypatch, leave_to_coordinator, entry_point, post_fault_kind
+):
+    """x2 P1 Finding 1: never-accepted ambiguous POST -> unknown GET stays pending with 0 repeat POSTs -> verified absence retries once within cap and settles once."""
+    queue, app, head, _, notices = merge_case
+    monkeypatch.delenv(st.RECEIPT_ROLLBACK_ENV)
+    monkeypatch.setenv("AGENT_CREW_AUTO_MERGE", "0" if leave_to_coordinator else "1")
+    monkeypatch.setattr(st, "run_script_test", lambda *a, **kw: pytest.fail("extra suite forbidden"))
+    record = _synthetic_pass_record(head["sha"])
+    _seed_refused_republish_state(queue, head["sha"], record)
+    gh_state = _wire_stateful_republish_env(monkeypatch, head["sha"], record)
+
+    fault = (
+        (False, subprocess.TimeoutExpired(["gh", "api"], 20))
+        if post_fault_kind == "timeout"
+        else (False, SimpleNamespace(returncode=1, stdout="", stderr="connection reset by peer"))
+    )
+    gh_state["status_post_faults"] = [fault]
+
+    headers = {"X-Agent-Crew-Project": "project"}
+    with TestClient(app) as client:
+        # 1. First POST is never accepted remotely and loses transport -> stays pending (attempt=2).
+        r1 = client.post("/tasks/test-959/republish", headers=headers)
+        assert r1.status_code == 200, r1.text
+        assert r1.json()["republished"] is False
+        assert r1.json()["settled"] is False
+        assert r1.json()["outcome"] == "pending"
+        assert len(gh_state["status_posts"]) == 1
+        assert len(gh_state["accepted_status_posts"]) == 0
+        assert _count_events(queue, "test-959", "receipt_republished") == 0
+        assert queue.get_task("impl-959").status == "needs_human"
+        assert queue.outbox_get("test-959")["state"] == "pending"
+        assert notices == []
+
+        # 2. Next strict GET returns unknown -> stays pending, NO 2nd POST, NO restore, NO cap burn!
+        gh_state["status_read_faults"] = [subprocess.TimeoutExpired(["gh", "api"], 20)]
+        if entry_point == "http":
+            r2 = client.post("/tasks/test-959/republish", headers=headers)
+            assert r2.status_code == 200, r2.text
+            assert r2.json()["republished"] is False
+            assert r2.json()["settled"] is False
+            assert r2.json()["outcome"] == "pending"
+            assert len(gh_state["status_posts"]) == 1
+            assert len(gh_state["accepted_status_posts"]) == 0
+            assert _count_events(queue, "test-959", "receipt_republished") == 0
+            assert queue.get_task("impl-959").status == "needs_human"
+            assert queue.get_task_context("test-959")["suppressed_merge"]["attempt"] == 2
+            assert notices == []
+
+            # 3. Next strict GET sees verified absence (pending) -> retries ONCE within cap (attempt=3) -> settles once!
+            r3 = client.post("/tasks/test-959/republish", headers=headers)
+            assert r3.status_code == 200, r3.text
+            b3 = r3.json()
+            assert b3["republished"] is True
+            assert b3["settled"] is True
+            assert b3["outcome"] == ("published" if leave_to_coordinator else "merged")
+            effective_notices = notices
+
+    if entry_point == "restart":
+        restarted_notices = []
+        restarted_app = create_app(
+            queue._db_path,
+            project="project",
+            pane_map={},
+            watchdog_disabled=True,
+            anomaly_disabled=True,
+            coordinator_notify_fn=lambda msg: restarted_notices.append(msg) or True,
+        )
+        # Boot recovery hits unknown GET -> stays pending, NO repeat POST, NO restore, attempt stays 2.
+        with TestClient(restarted_app) as client2:
+            assert len(gh_state["status_posts"]) == 1
+            assert len(gh_state["accepted_status_posts"]) == 0
+            assert _count_events(queue, "test-959", "receipt_republished") == 0
+            assert queue.get_task("impl-959").status == "needs_human"
+            assert queue.outbox_get("test-959")["state"] == "pending"
+            assert queue.get_task_context("test-959")["suppressed_merge"]["attempt"] == 2
+            assert restarted_notices == []
+
+            # Next replay sees verified absence -> retries ONCE within cap and settles once!
+            rep = client2.post("/admin/replay-suppressed")
+            assert rep.status_code == 200
+            assert "test-959" in rep.json()["replayed"]
+        effective_notices = restarted_notices
+
+    # 1 failed never-accepted POST + 1 successful retry POST = 1 successful status write!
+    assert len(gh_state["status_posts"]) == 2
+    assert len(gh_state["accepted_status_posts"]) == 1
     assert len(gh_state["merge_calls"]) == (0 if leave_to_coordinator else 1)
     assert _count_events(queue, "test-959", "receipt_republished") == 1
     assert queue.get_task("impl-959").status == "completed"
-    assert len([n for n in notices if "kind=lineage_end" in n]) == (
+    assert queue.get_task("impl-959").summary == "implemented #959"
+    assert len([n for n in effective_notices if "kind=lineage_end" in n]) == (
         0 if leave_to_coordinator else 1
     )
-    assert not [n for n in notices if "kind=merge_bookkeeping_failed" in n]
+    assert not [n for n in effective_notices if "kind=merge_bookkeeping_failed" in n]
+
+
+@pytest.mark.parametrize("leave_to_coordinator", [False, True])
+@pytest.mark.parametrize("entry_point", ["http", "restart"])
+@pytest.mark.parametrize("accepted_remotely", [True, False])
+def test_republish_ambiguous_post_on_final_cap_attempt_confirms_if_accepted_or_refuses_if_absent(
+    merge_case, monkeypatch, leave_to_coordinator, entry_point, accepted_remotely
+):
+    """x2 P1 Finding 1: on final cap attempt (op.attempt=2, cap=3), accepted ambiguous POST still confirms via strict GET; never-accepted refuses at cap without posting again or resetting cap."""
+    queue, app, head, _, notices = merge_case
+    monkeypatch.delenv(st.RECEIPT_ROLLBACK_ENV)
+    monkeypatch.setenv("AGENT_CREW_AUTO_MERGE", "0" if leave_to_coordinator else "1")
+    monkeypatch.setattr(st, "run_script_test", lambda *a, **kw: pytest.fail("extra suite forbidden"))
+    record = _synthetic_pass_record(head["sha"])
+    _seed_refused_republish_state(queue, head["sha"], record)
+    # Bump initial op.attempt to 2 so the first republish attempt is attempt 3 (final allowed under cap=3).
+    queue.external_op_mark(
+        "merge:pr:959",
+        "failed",
+        last_error=f"head={head['sha']} base_changed",
+        inc_attempt=True,
+    )
+    assert queue.external_op_get("merge:pr:959")["attempt"] == 2
+
+    gh_state = _wire_stateful_republish_env(monkeypatch, head["sha"], record)
+    gh_state["status_post_faults"] = [
+        (accepted_remotely, subprocess.TimeoutExpired(["gh", "api"], 20))
+    ]
+
+    headers = {"X-Agent-Crew-Project": "project"}
+    with TestClient(app) as client:
+        r1 = client.post("/tasks/test-959/republish", headers=headers)
+        assert r1.status_code == 200, r1.text
+        assert r1.json()["republished"] is False
+        assert r1.json()["outcome"] == "pending"
+        assert len(gh_state["status_posts"]) == 1
+        assert queue.get_task_context("test-959")["suppressed_merge"]["attempt"] == 3
+
+        if entry_point == "http":
+            r2 = client.post("/tasks/test-959/republish", headers=headers)
+            assert r2.status_code == 200, r2.text
+            if accepted_remotely:
+                assert r2.json()["republished"] is True
+                assert r2.json()["settled"] is True
+            else:
+                assert r2.json()["republished"] is False
+                assert r2.json()["settled"] is True
+                assert r2.json()["outcome"] == "refused"
+                assert r2.json()["reason"] == "merge_attempt_cap"
+                # No cap reset: a subsequent republish call must still refuse at cap.
+                r3 = client.post("/tasks/test-959/republish", headers=headers)
+                assert r3.status_code == 200
+                assert r3.json()["republished"] is False
+                assert r3.json()["reason"] == "merge_attempt_cap"
+            effective_notices = notices
+
+    if entry_point == "restart":
+        restarted_notices = []
+        restarted_app = create_app(
+            queue._db_path,
+            project="project",
+            pane_map={},
+            watchdog_disabled=True,
+            anomaly_disabled=True,
+            coordinator_notify_fn=lambda msg: restarted_notices.append(msg) or True,
+        )
+        with TestClient(restarted_app) as client2:
+            r3 = client2.post("/tasks/test-959/republish", headers=headers)
+            assert r3.status_code == 200
+            assert r3.json()["republished"] is False
+            assert r3.json()["reason"] == (
+                "already_republished" if accepted_remotely else "merge_attempt_cap"
+            )
+        effective_notices = restarted_notices
+
+    # Never posts a 2nd time in either branch!
+    assert len(gh_state["status_posts"]) == 1
+    if accepted_remotely:
+        assert len(gh_state["accepted_status_posts"]) == 1
+        assert len(gh_state["merge_calls"]) == (0 if leave_to_coordinator else 1)
+        assert _count_events(queue, "test-959", "receipt_republished") == 1
+        assert queue.get_task("impl-959").status == "completed"
+        assert len([n for n in effective_notices if "kind=lineage_end" in n]) == (
+            0 if leave_to_coordinator else 1
+        )
+    else:
+        assert len(gh_state["accepted_status_posts"]) == 0
+        assert gh_state["merge_calls"] == []
+        assert _count_events(queue, "test-959", "receipt_republished") == 0
+        assert queue.get_task("impl-959").status == "needs_human"
+        assert queue.external_op_get("merge:pr:959")["attempt"] >= 3
+    assert not [n for n in effective_notices if "kind=merge_bookkeeping_failed" in n]
+
+
+@pytest.mark.parametrize("entry_point", ["http", "restart"])
+def test_republish_ambiguous_post_deterministic_boundary_refusal_stays_closed(
+    merge_case, monkeypatch, entry_point
+):
+    """x2 P1 Finding 1: after an ambiguous POST, a deterministic boundary change (base moved) stays closed without extra success writes or restoration."""
+    queue, app, head, _, notices = merge_case
+    monkeypatch.delenv(st.RECEIPT_ROLLBACK_ENV)
+    monkeypatch.setenv("AGENT_CREW_AUTO_MERGE", "0")
+    record = _synthetic_pass_record(head["sha"], base_sha="b" * 40)
+    _seed_refused_republish_state(queue, head["sha"], record)
+    gh_state = _wire_stateful_republish_env(monkeypatch, head["sha"], record)
+    gh_state["status_post_faults"] = [
+        (True, subprocess.TimeoutExpired(["gh", "api"], 20))
+    ]
+
+    headers = {"X-Agent-Crew-Project": "project"}
+    with TestClient(app) as client:
+        r1 = client.post("/tasks/test-959/republish", headers=headers)
+        assert r1.status_code == 200 and r1.json()["outcome"] == "pending"
+        assert sum("state=success" in call for call in gh_state["status_posts"]) == 1
+
+        # Base branch advances before recovery GET -> deterministic refusal!
+        gh_state["base_sha"] = "c" * 40
+        if entry_point == "http":
+            r2 = client.post("/tasks/test-959/republish", headers=headers)
+            assert r2.status_code == 200
+            assert r2.json()["republished"] is False
+            assert r2.json()["outcome"] == "refused"
+            assert r2.json()["reason"] == "base_changed"
+
+    if entry_point == "restart":
+        restarted_app = create_app(
+            queue._db_path,
+            project="project",
+            pane_map={},
+            watchdog_disabled=True,
+            anomaly_disabled=True,
+        )
+        with TestClient(restarted_app):
+            pass
+
+    assert sum("state=success" in call for call in gh_state["status_posts"]) == 1
+    assert any("state=pending" in call for call in gh_state["status_posts"])
+    assert _count_events(queue, "test-959", "receipt_republished") == 0
+    assert queue.get_task("impl-959").status == "needs_human"
+    assert queue.outbox_get("test-959")["state"] == "applied"
+    assert queue.external_op_get("merge:pr:959")["attempt"] == 2
+
+
+@pytest.mark.parametrize("leave_to_coordinator", [False, True])
+@pytest.mark.parametrize("entry_point", ["http", "restart"])
+def test_republish_recovery_confirms_bound_status_on_page_2_without_second_post(
+    merge_case, monkeypatch, leave_to_coordinator, entry_point
+):
+    """x2 P1 Finding 2: 30 other contexts on page 1 + total_count=31 + bound status on page 2 confirms once with 0 extra POSTs."""
+    queue, app, head, _, notices = merge_case
+    monkeypatch.delenv(st.RECEIPT_ROLLBACK_ENV)
+    monkeypatch.setenv("AGENT_CREW_AUTO_MERGE", "0" if leave_to_coordinator else "1")
+    monkeypatch.setattr(st, "run_script_test", lambda *a, **kw: pytest.fail("extra suite forbidden"))
+    record = _synthetic_pass_record(head["sha"])
+    _seed_refused_republish_state(queue, head["sha"], record)
+    gh_state = _wire_stateful_republish_env(monkeypatch, head["sha"], record)
+    gh_state["other_statuses"] = [
+        {"context": f"ci/job-{i:02d}", "state": "success", "description": "passed"}
+        for i in range(30)
+    ]
+    gh_state["status_post_faults"] = [
+        (True, subprocess.TimeoutExpired(["gh", "api"], 20))
+    ]
+
+    headers = {"X-Agent-Crew-Project": "project"}
+    with TestClient(app) as client:
+        r1 = client.post("/tasks/test-959/republish", headers=headers)
+        assert r1.status_code == 200 and r1.json()["outcome"] == "pending"
+        assert len(gh_state["status_posts"]) == 1
+
+        if entry_point == "http":
+            r2 = client.post("/tasks/test-959/republish", headers=headers)
+            assert r2.status_code == 200, r2.text
+            assert r2.json()["republished"] is True
+            assert r2.json()["settled"] is True
+            effective_notices = notices
+
+    if entry_point == "restart":
+        restarted_notices = []
+        restarted_app = create_app(
+            queue._db_path,
+            project="project",
+            pane_map={},
+            watchdog_disabled=True,
+            anomaly_disabled=True,
+            coordinator_notify_fn=lambda msg: restarted_notices.append(msg) or True,
+        )
+        with TestClient(restarted_app):
+            pass
+        effective_notices = restarted_notices
+
+    # Must have read page 1 AND page 2, confirmed the page-2 bound status, and NEVER posted a 2nd time!
+    assert any(u.endswith(f"/commits/{head['sha']}/status?page=2") for u in gh_state["status_read_urls"])
+    assert len(gh_state["status_posts"]) == 1
+    assert len(gh_state["accepted_status_posts"]) == 1
+    assert len(gh_state["merge_calls"]) == (0 if leave_to_coordinator else 1)
+    assert _count_events(queue, "test-959", "receipt_republished") == 1
+    assert queue.get_task("impl-959").status == "completed"
+    assert len([n for n in effective_notices if "kind=lineage_end" in n]) == (
+        0 if leave_to_coordinator else 1
+    )
+
+
+@pytest.mark.parametrize("entry_point", ["http", "restart"])
+@pytest.mark.parametrize(
+    "bad_payload_kind",
+    ["wrong_sha", "missing_sha", "failed_page2", "conflicting_duplicates"],
+)
+def test_republish_recovery_unknown_combined_status_never_posts_or_restores_then_confirms_once(
+    merge_case, monkeypatch, entry_point, bad_payload_kind
+):
+    """x2 P1 Finding 2: recovery receiving wrong/missing SHA, failed pagination, or conflicting duplicates neither posts nor restores, then confirms once on a clean response."""
+    queue, app, head, _, notices = merge_case
+    monkeypatch.delenv(st.RECEIPT_ROLLBACK_ENV)
+    monkeypatch.setenv("AGENT_CREW_AUTO_MERGE", "0")
+    record = _synthetic_pass_record(head["sha"])
+    _seed_refused_republish_state(queue, head["sha"], record)
+    gh_state = _wire_stateful_republish_env(monkeypatch, head["sha"], record)
+    gh_state["status_post_faults"] = [
+        (True, subprocess.TimeoutExpired(["gh", "api"], 20))
+    ]
+    expected_desc = github.independent_review_status_description(
+        "claude",
+        "review-959",
+        expected={"head_sha": head["sha"], "base_sha": record["receipt"]["base_sha"]},
+        receipt_digest=record["receipt"]["digest"],
+    )
+
+    headers = {"X-Agent-Crew-Project": "project"}
+    with TestClient(app) as client:
+        r1 = client.post("/tasks/test-959/republish", headers=headers)
+        assert r1.status_code == 200 and r1.json()["outcome"] == "pending"
+        assert len(gh_state["status_posts"]) == 1
+
+        if bad_payload_kind == "wrong_sha":
+            gh_state["status_read_faults"] = [
+                SimpleNamespace(
+                    returncode=0,
+                    stdout=json.dumps({
+                        "state": "success",
+                        "sha": "e" * 40,
+                        "total_count": 1,
+                        "statuses": [{
+                            "context": "crew/independent-review",
+                            "state": "success",
+                            "description": expected_desc,
+                        }],
+                    }),
+                    stderr="",
+                )
+            ]
+        elif bad_payload_kind == "missing_sha":
+            gh_state["status_read_faults"] = [
+                SimpleNamespace(
+                    returncode=0,
+                    stdout=json.dumps({
+                        "state": "success",
+                        "total_count": 1,
+                        "statuses": [{
+                            "context": "crew/independent-review",
+                            "state": "success",
+                            "description": expected_desc,
+                        }],
+                    }),
+                    stderr="",
+                )
+            ]
+        elif bad_payload_kind == "failed_page2":
+            page1_30 = [
+                {"context": f"ci/job-{i:02d}", "state": "success", "description": "ok"}
+                for i in range(30)
+            ]
+            gh_state["status_read_faults"] = [
+                SimpleNamespace(
+                    returncode=0,
+                    stdout=json.dumps({
+                        "state": "success",
+                        "sha": head["sha"],
+                        "total_count": 31,
+                        "statuses": page1_30,
+                    }),
+                    stderr="",
+                ),
+                SimpleNamespace(returncode=1, stdout="", stderr="HTTP 502"),
+            ]
+        else:
+            gh_state["status_read_faults"] = [
+                SimpleNamespace(
+                    returncode=0,
+                    stdout=json.dumps({
+                        "state": "failure",
+                        "sha": head["sha"],
+                        "total_count": 2,
+                        "statuses": [
+                            {"context": "crew/independent-review", "state": "success", "description": expected_desc},
+                            {"context": "crew/independent-review", "state": "failure", "description": "conflict"},
+                        ],
+                    }),
+                    stderr="",
+                )
+            ]
+
+        if entry_point == "http":
+            r_bad = client.post("/tasks/test-959/republish", headers=headers)
+            assert r_bad.status_code == 200
+            assert r_bad.json()["republished"] is False
+            assert r_bad.json()["settled"] is False
+            assert r_bad.json()["outcome"] == "pending"
+            assert len(gh_state["status_posts"]) == 1
+            assert _count_events(queue, "test-959", "receipt_republished") == 0
+            assert queue.get_task("impl-959").status == "needs_human"
+            assert queue.outbox_get("test-959")["state"] == "pending"
+
+            r_ok = client.post("/tasks/test-959/republish", headers=headers)
+            assert r_ok.status_code == 200
+            assert r_ok.json()["republished"] is True
+            assert r_ok.json()["settled"] is True
+
+    if entry_point == "restart":
+        restarted_app = create_app(
+            queue._db_path,
+            project="project",
+            pane_map={},
+            watchdog_disabled=True,
+            anomaly_disabled=True,
+        )
+        with TestClient(restarted_app) as client2:
+            # Boot recovery received unknown combined status -> stayed pending with 0 extra POSTs / 0 restores.
+            assert len(gh_state["status_posts"]) == 1
+            assert _count_events(queue, "test-959", "receipt_republished") == 0
+            assert queue.get_task("impl-959").status == "needs_human"
+            assert queue.outbox_get("test-959")["state"] == "pending"
+
+            # Next replay gets clean complete response -> confirms once!
+            rep = client2.post("/admin/replay-suppressed")
+            assert rep.status_code == 200
+            assert "test-959" in rep.json()["replayed"]
+
+    assert len(gh_state["status_posts"]) == 1
+    assert _count_events(queue, "test-959", "receipt_republished") == 1
+    assert queue.get_task("impl-959").status == "completed"

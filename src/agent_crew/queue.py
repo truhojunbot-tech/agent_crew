@@ -9036,7 +9036,7 @@ class TaskQueue:
                 return None, "no_prior_refusal"
             last_error = op["last_error"] or ""
             if republish_recovery:
-                existing_attempt = int(existing_merge.get("attempt") or 1)
+                existing_attempt = int(existing_merge.get("attempt") or 0)
                 if op["state"] == "done":
                     next_attempt = min(max(1, existing_attempt), cap)
                 elif op["state"] == "skipped":
@@ -9061,10 +9061,10 @@ class TaskQueue:
                     if ref_err:
                         conn.rollback()
                         return None, ref_err
+                    # Do not reject next_attempt > cap before _auto_merge_pr_once
+                    # performs a fresh strict GET: an ambiguous POST sent on the
+                    # final allowed attempt may already be remotely green.
                     next_attempt = max(int(op["attempt"] or 0), existing_attempt) + 1
-                    if next_attempt > cap:
-                        conn.rollback()
-                        return None, "merge_attempt_cap"
                 else:
                     conn.rollback()
                     return None, "no_prior_refusal"
@@ -9421,15 +9421,25 @@ class TaskQueue:
             conn.close()
 
     def external_op_mark(self, op_key: str, state: str, *, last_error: Optional[str] = None,
-                         inc_attempt: bool = False) -> None:
+                         inc_attempt: bool = False, min_attempt: Optional[int] = None) -> None:
         """external_op 상태 전이. state='done'이면 done_at 기록. inc_attempt면 attempt+1(재시도 backoff/cap용)."""
         conn = self._connect()
         try:
             done_at = time.time() if state == "done" else None
-            if inc_attempt:
+            if inc_attempt and min_attempt is not None:
+                conn.execute(
+                    "UPDATE external_op SET state=?, last_error=?, "
+                    "attempt=MAX(attempt+1, ?), done_at=? WHERE op_key=?",
+                    (state, last_error, int(min_attempt), done_at, op_key))
+            elif inc_attempt:
                 conn.execute(
                     "UPDATE external_op SET state=?, last_error=?, attempt=attempt+1, done_at=? WHERE op_key=?",
                     (state, last_error, done_at, op_key))
+            elif min_attempt is not None:
+                conn.execute(
+                    "UPDATE external_op SET state=?, last_error=?, "
+                    "attempt=MAX(attempt, ?), done_at=? WHERE op_key=?",
+                    (state, last_error, int(min_attempt), done_at, op_key))
             else:
                 conn.execute(
                     "UPDATE external_op SET state=?, last_error=?, done_at=? WHERE op_key=?",

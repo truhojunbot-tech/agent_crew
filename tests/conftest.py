@@ -377,8 +377,10 @@ def _gh_write_argv(argv) -> bool:
             parts[3:] == ["--jq", ".head.sha"]):
         return False                     # Exact PR-head REST read (#606).
     if (len(parts) == 3 and parts[1] == "api" and
-            re.fullmatch(r"repos/[^/]+/[^/]+/commits/[0-9a-fA-F]{40}/status", parts[2])):
-        return False                     # Exact combined-status REST read.
+            re.fullmatch(
+                r"repos/[^/]+/[^/]+/commits/[0-9a-fA-F]{40}/status(?:\?page=[1-9]\d*)?",
+                parts[2])):
+        return False                     # Exact combined-status REST read (incl. pagination).
     if (len(parts) == 3 and parts[1] == "api" and (
             re.fullmatch(r"repos/[^/]+/[^/]+/pulls/\d+", parts[2]) or
             re.fullmatch(r"repos/[^/]+/[^/]+/branches/[^/]+/protection/"

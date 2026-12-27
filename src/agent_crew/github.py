@@ -1029,6 +1029,78 @@ def merge_pr(
         return False
 
 
+_MAX_STATUS_PAGES = 100
+
+
+def _read_combined_commit_statuses(repo: str, sha: str) -> tuple[Optional[list[dict]], str]:
+    """Read and validate all pages of GitHub's combined commit status endpoint.
+
+    Returns ``(statuses, "")`` only on a complete, SHA-bound, count-consistent,
+    unique-context observation across all pages; otherwise ``(None, reason)``.
+    """
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", sha):
+        return None, "pr_head_unknown"
+    expected_sha = sha.lower()
+    all_statuses: list[dict] = []
+    seen_contexts: set[str] = set()
+    expected_total_count: Optional[int] = None
+    page = 1
+    while True:
+        endpoint = (
+            f"repos/{repo}/commits/{sha}/status"
+            if page == 1
+            else f"repos/{repo}/commits/{sha}/status?page={page}"
+        )
+        try:
+            proc = subprocess.run(
+                ["gh", "api", endpoint],
+                capture_output=True, text=True, timeout=20)
+            if proc.returncode != 0:
+                return None, "review_status_read_failed"
+            payload = json.loads(proc.stdout or "")
+        except Exception:
+            return None, "review_status_read_failed"
+        if not isinstance(payload, dict):
+            return None, "review_status_malformed"
+        resp_sha = payload.get("sha")
+        if (not isinstance(resp_sha, str)
+                or not re.fullmatch(r"[0-9a-fA-F]{40}", resp_sha)
+                or resp_sha.lower() != expected_sha):
+            return None, "review_status_sha_mismatch"
+        total_count = payload.get("total_count")
+        if type(total_count) is not int or total_count < 0:
+            return None, "review_status_malformed"
+        if expected_total_count is None:
+            expected_total_count = total_count
+        elif total_count != expected_total_count:
+            return None, "review_status_pagination_inconsistent"
+        page_statuses = payload.get("statuses")
+        if not isinstance(page_statuses, list):
+            return None, "review_status_malformed"
+        for entry in page_statuses:
+            if not isinstance(entry, dict):
+                return None, "review_status_malformed"
+            ctx = entry.get("context")
+            st_val = entry.get("state")
+            desc = entry.get("description")
+            if (not isinstance(ctx, str) or not ctx.strip()
+                    or not isinstance(st_val, str)
+                    or st_val not in _VALID_COMMIT_STATUS_STATES
+                    or (desc is not None and not isinstance(desc, str))):
+                return None, "review_status_malformed"
+            if ctx in seen_contexts:
+                return None, "review_status_duplicate_context"
+            seen_contexts.add(ctx)
+        all_statuses.extend(page_statuses)
+        if len(all_statuses) > expected_total_count:
+            return None, "review_status_count_mismatch"
+        if len(all_statuses) == expected_total_count:
+            return all_statuses, ""
+        if not page_statuses or page >= _MAX_STATUS_PAGES:
+            return None, "review_status_pagination_incomplete"
+        page += 1
+
+
 def independent_review_status_state(
     pr_number: int,
     repo: str,
@@ -1041,16 +1113,17 @@ def independent_review_status_state(
     """Classify the live ``crew/independent-review`` status on the PR head.
 
     Returns ``(state, reason)`` where ``state`` is one of:
-    - ``"confirmed"``: boundary holds and GitHub returned a valid combined
-      status whose ``crew/independent-review`` entry is ``success`` (and
-      matches ``expected_description`` when supplied).
-    - ``"absent"``: boundary holds and GitHub returned a valid combined
-      status with no matching ``success`` entry (absent, non-success, or an
-      unrelated prior status description).
+    - ``"confirmed"``: boundary holds and GitHub returned a complete, SHA-bound,
+      unique-context combined status whose ``crew/independent-review`` entry is
+      ``success`` (and matches ``expected_description`` when supplied).
+    - ``"absent"``: boundary holds and GitHub returned a complete, SHA-bound,
+      unique-context combined status with no matching ``success`` entry
+      (absent, non-success, or an unrelated prior status description).
     - ``"refused"``: receipt boundary failed deterministically (e.g.
       ``base_changed``, ``head_changed``, downgraded destination).
     - ``"unknown"``: remote status could not be confirmed (timeout, API error,
-      unreadable boundary/protection, malformed JSON/schema).
+      unreadable boundary/protection, SHA mismatch, incomplete/inconsistent
+      pagination, duplicate contexts, or malformed JSON/schema).
     """
     boundary = _receipt_path_refusal(repo, pr_number, expected,
                                      require_strict=require_strict)
@@ -1064,40 +1137,23 @@ def independent_review_status_state(
         return "unknown", "review_status_read_failed"
     try:
         sha = expected["head_sha"] if expected else pr_head_sha(pr_number, repo=repo)
-        if not sha:
-            return "unknown", "pr_head_unknown"
-        status = subprocess.run(
-            ["gh", "api", f"repos/{repo}/commits/{sha}/status"],
-            capture_output=True, text=True, timeout=20)
-        if status.returncode != 0:
-            return "unknown", "review_status_read_failed"
-        payload = json.loads(status.stdout or "")
     except Exception:
         return "unknown", "review_status_read_failed"
-    if not isinstance(payload, dict) or not isinstance(payload.get("statuses"), list):
-        return "unknown", "review_status_malformed"
-    statuses = payload["statuses"]
-    review_entry = None
-    for entry in statuses:
-        if not isinstance(entry, dict):
-            return "unknown", "review_status_malformed"
-        ctx = entry.get("context")
-        st_val = entry.get("state")
-        if (not isinstance(ctx, str) or not ctx.strip()
-                or not isinstance(st_val, str)
-                or st_val not in _VALID_COMMIT_STATUS_STATES):
-            return "unknown", "review_status_malformed"
-        if ctx == RECEIPT_STATUS_CONTEXT and review_entry is None:
-            review_entry = entry
+    if not sha:
+        return "unknown", "pr_head_unknown"
+    statuses, read_err = _read_combined_commit_statuses(repo, sha)
+    if statuses is None:
+        return "unknown", read_err or "review_status_read_failed"
+    review_entry = next(
+        (entry for entry in statuses if entry["context"] == RECEIPT_STATUS_CONTEXT),
+        None,
+    )
     if review_entry is None:
         return "absent", "review_status_absent"
     if review_entry["state"] != "success":
         return "absent", f"review_status_{review_entry['state']}"
     if expected_description is not None:
-        desc = review_entry.get("description")
-        if desc is not None and not isinstance(desc, str):
-            return "unknown", "review_status_malformed"
-        if desc != expected_description:
+        if review_entry.get("description") != expected_description:
             return "absent", "unrelated_review_status"
     return "confirmed", ""
 
@@ -1313,6 +1369,17 @@ def publish_independent_review_status(repo: str, sha: str, review_task_id: str,
             capture_output=True, text=True, timeout=20)
         if result.returncode != 0:
             _log_gh_failure("publish_independent_review_status", repo, None, result)
+            if refusal is not None:
+                refusal["reason"] = "review_status_publish_ambiguous"
+                refusal["publish_ambiguous"] = True
         return result.returncode == 0
+    except subprocess.TimeoutExpired:
+        if refusal is not None:
+            refusal["reason"] = "review_status_publish_timeout"
+            refusal["publish_ambiguous"] = True
+        return False
     except Exception:
+        if refusal is not None:
+            refusal["reason"] = "review_status_publish_ambiguous"
+            refusal["publish_ambiguous"] = True
         return False

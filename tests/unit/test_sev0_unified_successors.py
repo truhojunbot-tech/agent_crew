@@ -68,8 +68,9 @@ def test_independent_status_must_succeed_on_pr_head(monkeypatch):
     monkeypatch.setattr(github, "receipt_destination",
                         lambda *a: {"reason": "destination_not_strict"})
     responses = [Mock(returncode=0, stdout=sha + "\n"),
-                 Mock(returncode=0, stdout=json.dumps({"statuses": [
-                     {"context": "crew/independent-review", "state": "success"}]}))]
+                 Mock(returncode=0, stdout=json.dumps({
+                     "sha": sha, "total_count": 1, "statuses": [
+                         {"context": "crew/independent-review", "state": "success"}]}))]
     calls = []
 
     def run(args, **kwargs):
@@ -83,5 +84,6 @@ def test_independent_status_must_succeed_on_pr_head(monkeypatch):
     for statuses in ([], [{"context": "crew/independent-review", "state": "pending"}],
                      [{"context": "other", "state": "success"}]):
         responses[:] = [Mock(returncode=0, stdout=sha + "\n"),
-                        Mock(returncode=0, stdout=json.dumps({"statuses": statuses}))]
+                        Mock(returncode=0, stdout=json.dumps({
+                            "sha": sha, "total_count": len(statuses), "statuses": statuses}))]
         assert github.independent_review_succeeded(51, "owner/repo") is False

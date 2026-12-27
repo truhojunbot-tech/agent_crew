@@ -46,7 +46,12 @@ def fake_gh(live, calls, protection=lambda: STRICT, status=None):
             return SimpleNamespace(returncode=1 if data is None else 0,
                                    stdout=json.dumps(data or {}), stderr="HTTP 502")
         if url.endswith("/status") and status is not None:
-            return SimpleNamespace(returncode=0, stdout=json.dumps(status), stderr="")
+            payload = dict(status)
+            if "sha" not in payload:
+                payload["sha"] = (live().get("head") or {}).get("sha", "")
+            if "total_count" not in payload and isinstance(payload.get("statuses"), list):
+                payload["total_count"] = len(payload["statuses"])
+            return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
         if "/git/ref/heads/" in url:
             branch = url.split("/git/ref/heads/", 1)[1]
             sha = (live().get("base") or {}).get("sha")
