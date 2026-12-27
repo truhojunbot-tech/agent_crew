@@ -365,3 +365,12 @@ def test_sibling_on_another_pr_or_only_sharing_a_root_does_not_supersede(tmp_pat
     assert policy.superseding_row(queue, queue.get_task("rev"), 1090) == ""
     _row(queue, "fix", pr=1090, branch="feat", prev_task_id="rev")
     assert policy.superseding_row(queue, queue.get_task("rev"), 1090) == "fix"
+
+
+def test_withheld_review_publication_wakes_and_body_cannot_set_it():
+    facts = policy.NoticeFacts()
+    fields = {"status": "completed", "task_type": "review", "_review_unpublished": "1"}
+    assert policy.decide("lineage_end", fields, facts, task_id="r").why == "review_unpublished"
+    fields.pop("_review_unpublished")
+    assert policy.decide("lineage_end", fields, facts, task_id="r").wake is False
+    assert "_review_unpublished" in policy._IDENTITY_FIELDS

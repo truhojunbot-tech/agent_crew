@@ -42,7 +42,8 @@ MERGE_PATH_KINDS = frozenset({
 })
 #: Identity fields that come from the stored row when there is one. Text in a
 #: task id or detail must never override them (``task=x pr_number=1``).
-_IDENTITY_FIELDS = ("pr_number", "pr", "repo", "branch", "lineage_head", "lineage_root")
+_IDENTITY_FIELDS = ("pr_number", "pr", "repo", "branch", "lineage_head", "lineage_root",
+                    "_review_unpublished")
 #: Branch names that many unrelated rows share; never a supersession key.
 _SHARED_BRANCHES = frozenset({"", "main", "master", "HEAD"})
 _TAG_ID_RE = re.compile(r"[^A-Za-z0-9_.:\-]")
@@ -151,6 +152,10 @@ def decide(kind: str, fields: dict, facts: NoticeFacts, *, task_id: str = "",
         # lineage_end:<failure> (e.g. cascade_enqueue_failed) is a broken
         # cascade, never a finished record.
         return Decision(True, "lineage_end_failure", key, evidence)
+    if kind == "lineage_end" and fields.get("_review_unpublished"):
+        # A verdict withheld from the PR leaves nothing published and no
+        # follow-up row: the coordinator must decide (Codex PR 1452 crew P1).
+        return Decision(True, "review_unpublished", key, evidence)
     if kind == "lineage_end" and fields.get("status") in ("completed", "cancelled"):
         # A finished lineage is a record. Approved-unmerged PRs are owned by
         # the merge driver (alfred#768) and pr inventory, not by a wake.
@@ -319,6 +324,10 @@ def annotate(queue, task, task_id: str, kind: str, message: str, detail: str, *,
             if getattr(task, "branch", None):
                 fields["branch"] = task.branch
             fields["_lineage"] = lineage_root_of(task)
+            # The server stores review_publication only when it withheld a
+            # verdict from the PR: that review is unresolved, not a record.
+            if ctx.get("review_publication"):
+                fields["_review_unpublished"] = "1"
         facts = gather_facts(queue, task, kind, fields, task_id, detail, pr_lookup=pr_lookup)
         decision = decide(kind, fields, facts, task_id=task_id, detail=detail)
         tag = decision.tag()

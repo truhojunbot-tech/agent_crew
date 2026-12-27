@@ -701,3 +701,26 @@ def test_pre_upgrade_saved_repo_less_payload_preserves_original_evidence(
         # This stays unresolved for a shared target, unlike a legacy claim
         # with no saved detail (which can be reconstructed from task context).
         assert "repo=" not in notices[0]
+
+
+def test_withheld_review_verdict_wakes_the_coordinator(harness, monkeypatch):
+    # PR 1452 crew review P1: the PR head is unreadable, so the server
+    # withholds the approval and enqueues no tester or review. main sent a
+    # plain lineage_end; the wake policy must not file it as a record.
+    app, queue, notices = harness
+    monkeypatch.setattr("agent_crew.github.pr_state", lambda *a, **k: "open")
+    monkeypatch.setattr("agent_crew.github.pr_head_sha", lambda *a, **k: None)
+    posted = []
+    monkeypatch.setattr("agent_crew.github.post_review_comment",
+                        lambda *a, **k: posted.append(a) or True)
+    _task(queue, "review-pub-943", "review", pr_number=943, repo="owner/repo",
+          base_branch="main", reviewed_sha="b" * 40)
+    with TestClient(app) as client:
+        record_dispatch_provenance(queue, "review-pub-943")
+        response = _result(client, "review-pub-943", verdict="approve", pr_number=943)
+    assert response.status_code == 200, response.text
+    assert queue.get_task("review-pub-943").context.get("review_publication")
+    assert posted == []
+    assert len(notices) == 1
+    assert "kind=lineage_end" in notices[0]
+    assert "wake=coordinator why=review_unpublished" in notices[0]
