@@ -3625,7 +3625,7 @@ class TaskQueue:
         except LineageHumanGateError as exc:
             from agent_crew.next_admissible import attach
             raise attach(exc, conn, project=scope, task_id=task.task_id, context=context,
-                         parsed=parsed, dry_run=dry_run)
+                         parsed=parsed, dry_run=None)  # no hints: PR 1452 r5
         # Declared supersession needs the same RCA record and inherits that
         # lineage's cap history. Inherited history, never root independence.
         try:

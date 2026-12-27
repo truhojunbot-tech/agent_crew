@@ -327,7 +327,8 @@ def _coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
         # Work-intent notices resolve the intent first: an ordinary task may
         # carry the same id text (Codex PR 1452 r4 P1-4).
         intent = (queue.get_work_intent(task_id[len("work-intent:"):])
-                  if not quarantine_field and task_id.startswith("work-intent:") else None)
+                  if not quarantine_field and kind.startswith("work_intent")
+                  and task_id.startswith("work-intent:") else None)
         task = None if quarantine_field or intent is not None else queue.get_task(task_id)
         if task is None and intent is None and not quarantine_field:
             return

@@ -25,13 +25,9 @@ def test_review_already_used_names_the_unused_refused_review(q):
     review(q, 'extra1', 'review2')
     refuse(q, 'review2')
     error = denied(q, extra('dup', 'review', 'c222'), 'review_already_used')
-    hint = error.next_admissible
-    assert hint['action'] == 'repost'
-    assert hint['set'] == {'context.prev_task_id': 'review2'}
-    assert hint['drop'] == []
-    assert hint['gate_dry_run'] == 'admitted'
-    assert hint['authority'] == na.LADDER_AUTHORITY_REF
-    # The hint is exactly what the gate then admits.
+    # No hint on the enqueue path (PR 1452 r5: the read-only path cannot
+    # vouch for receipts and work-intent binding); the repost still admits.
+    assert getattr(error, 'next_admissible', None) is None
     assert q.enqueue(extra('dup', 'review2', 'c222')) == 'dup'
 
 
@@ -134,7 +130,7 @@ def test_http_409_carries_next_admissible(q):
     assert response.status_code == 409, response.text
     detail = response.json()['detail']
     assert detail['reason'] == 'review_already_used'
-    assert detail['next_admissible']['set'] == {'context.prev_task_id': 'review2'}
+    assert 'next_admissible' not in detail
 
 
 def test_hint_failure_never_changes_the_refusal(q, monkeypatch):

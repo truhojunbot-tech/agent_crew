@@ -101,7 +101,8 @@ def test_newer_live_row_on_same_branch_supersedes(tmp_path):
     _task(queue, "impl-new", branch="agent/x", task_type="implement",
           replaces_task_id="impl-old")
     sent = _send(queue, "impl-old", "work_intent_stalled", "no progress 2h")
-    assert sent[0].endswith("wake=none why=superseded_by=impl-new")
+    # A newer row never silences a notice (PR 1452 r5).
+    assert "wake=coordinator" in sent[0]
     # The newest row itself still wakes.
     assert "wake=coordinator" in _send(queue, "impl-new", "work_intent_stalled", "x")[0]
 
@@ -114,8 +115,9 @@ def test_merged_pr_does_not_wake(tmp_path, monkeypatch):
     queue = TaskQueue(str(tmp_path / "tasks.db"))
     _task(queue, "review-m", pr_number=42)
     sent = _send(queue, "review-m", "successor_refused:review_round_cap", "cap 2")
-    assert sent[0].endswith("wake=none why=pr_merged")
-    assert asked == [(42, "")] or asked[0][0] == 42
+    # PR state never silences a notice (PR 1452 r5) and is not looked up.
+    assert "wake=coordinator" in sent[0]
+    assert asked == []
 
 
 def test_finished_lineage_end_skips_lookups(tmp_path, monkeypatch):

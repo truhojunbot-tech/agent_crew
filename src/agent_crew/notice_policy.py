@@ -272,24 +272,11 @@ def gather_facts(queue, task, kind: str, fields: dict, task_id: str, detail: str
     now = time.time() if now is None else now
     if settled_without_facts(kind, fields, detail):
         return NoticeFacts()
-    pr_number = _pr_number(fields, task)
-    state, head = "unknown", ""
-    repo = fields.get("repo") or ""
-    # Only an explicit owner/repo is looked up: an empty repo would fall back
-    # to the server cwd's repo, which can be another project's PR.
-    if pr_number and "/" in repo and (
-            pr_lookup is not None or (pr_lookup_enabled() and not _on_event_loop())):
-        try:
-            meta = (pr_lookup or _default_pr_lookup)(pr_number, repo)
-            state = str(meta.get("state") or "unknown")
-            head = str(meta.get("head_sha") or "")
-        except Exception:
-            logger.exception("notice policy: PR lookup failed pr=%s", pr_number)
-    try:
-        newer = superseding_row(queue, task, pr_number)
-    except Exception:
-        logger.exception("notice policy: superseding lookup failed task=%s", task_id)
-        newer = ""
+    # Only one suppression is applied: the same row repeating the same
+    # notice. PR state and newer rows are not read: five review rounds on
+    # PR 1452 showed each can hide an unresolved decision (wrong PR, unrelated
+    # sibling, unrecovered artifact), so neither may silence a notice.
+    newer, state, head = "", "unknown", ""
     try:
         dup = earlier_wake(queue, wake_key(kind, fields, task_id, detail), now=now,
                            ttl=float(os.getenv("AGENT_CREW_NOTICE_DEDUPE_TTL_S",
