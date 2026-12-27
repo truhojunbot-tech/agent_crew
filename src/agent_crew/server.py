@@ -43,6 +43,7 @@ from agent_crew.memory import (
     shadow_retrieve_bounded,
     shadow_telemetry,
 )
+from agent_crew import memory_ingest as _memory_ingest
 from agent_crew.memory_capture import capture_result_best_effort, capture_merge_best_effort, task_lineage
 from agent_crew.memory_runtime import (SHADOW_MEMORY_DEFAULT_TIMEOUT_SECONDS,
                                        SHADOW_RETRIEVAL_MAX_ROWS,
@@ -3890,6 +3891,14 @@ def create_app(
         except Exception:
             logger.exception("outbox replay at startup failed — rows remain recoverable")
         background_tasks: list[asyncio.Task] = []
+        ingest_config = os.getenv("AGENT_CREW_MEMORY_INGEST_CONFIG", "").strip()
+        if ingest_config:
+            try:
+                interval = _memory_ingest.load_config(ingest_config).get("interval_seconds", 900)
+                background_tasks.append(asyncio.create_task(
+                    _memory_ingest.periodic_ingest(ingest_config, interval)))
+            except Exception:
+                logger.exception("memory ingest schedule configuration invalid")
         if _ranked_memory is not None:
             async def memory_backup():
                 try:
@@ -9065,6 +9074,15 @@ def create_app(
             from agent_crew.auto_batch import close_superseded
             return close_superseded(mq, _batch_task, _any_worktree_path())
 
+        def capture_merged():
+            capture_merge_best_effort(db_path, review_task_id)
+            ingest_config = os.getenv("AGENT_CREW_MEMORY_INGEST_CONFIG", "").strip()
+            if ingest_config:
+                try:
+                    _memory_ingest.launch_postmerge_ingest(ingest_config)
+                except Exception:
+                    logger.exception("memory ingest launch failed after merge")
+
         def reconcile_done():
             if not batch_covered():
                 mq.external_op_mark(op_key, "failed", last_error="batch_coverage_unproven")
@@ -9128,7 +9146,7 @@ def create_app(
                 return
             retry_on_sqlite_lock(q().external_op_mark, op_key, "done")
             progress["outcome"] = "merged"
-            capture_merge_best_effort(db_path, review_task_id)
+            capture_merged()
             return
         if st == "closed":
             progress["refusal"] = "pr_closed"
@@ -9333,7 +9351,7 @@ def create_app(
                 return
             retry_on_sqlite_lock(q().external_op_mark, op_key, "done")
             progress["outcome"] = "merged"
-            capture_merge_best_effort(db_path, review_task_id)
+            capture_merged()
             logger.info(f"_auto_merge_pr: merged PR #{pr_number} (squash) → done(receipt) — #171/§5")
         else:
             fail(refusal.get("reason") or "gh pr merge 실패")
