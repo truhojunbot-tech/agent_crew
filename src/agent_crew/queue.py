@@ -3569,18 +3569,73 @@ class TaskQueue:
             task_id=task.task_id, pr=pr_number, work_intent=work_intent,
             admitted_receipt=admitted_receipt, verify_receipt=self.cea_engine(scope).verify,
             inherited_roots=inherited_roots, pr_states=pr_states)
-        grant = admit_lineage_extra_round(
-            conn, project=scope, pr_number=pr_number,
-            issue_number=context.get("issue", context.get("issue_number")),
-            task_context=context, task_id=task.task_id,
-            verified_owner=verified_owner, parsed=parsed, record=False,
-            comment_records=comment_records, verify_execute_start=_cea_store.consumed_by_execute_start,
-            current_pr_head=current_pr_head, admitted_receipt=admitted_receipt)
+        def admit(task_context, receipt=admitted_receipt):
+            return admit_lineage_extra_round(
+                conn, project=scope, pr_number=pr_number,
+                issue_number=task_context.get("issue", task_context.get("issue_number")),
+                task_context=task_context, task_id=task.task_id,
+                verified_owner=verified_owner, parsed=parsed, record=False,
+                comment_records=comment_records,
+                verify_execute_start=_cea_store.consumed_by_execute_start,
+                current_pr_head=current_pr_head, admitted_receipt=receipt)
+
+        def dry_run(candidate):
+            # The gate itself judges the hint; nothing is recorded (record=False).
+            # A repost mints a fresh receipt whose intent names the candidate's
+            # capability, so the dry run must not judge it by the old intent.
+            receipt = admitted_receipt
+            identity = ((receipt or {}).get("provenance") or {}).get("intent_identity")
+            if isinstance(identity, dict):
+                import copy as _copy
+                receipt = _copy.deepcopy(receipt)
+                receipt["provenance"]["intent_identity"]["capability_id"] = (
+                    candidate.get("capability_id") or identity.get("capability_id"))
+            # The whole read-only admission sequence of this enqueue, so a hint
+            # never passes one gate and fails the next.
+            if conn.execute("SELECT 1 FROM tasks WHERE task_id=?", (task.task_id,)).fetchone():
+                return "task_id_exists"
+            # Work-intent binding and lineage resolution are not on this
+            # read-only path, so no hint for any request or lineage that a
+            # work intent touches (Codex PR 1452 r4 P1-1).
+            if work_intent or candidate.get("external_operation_id"):
+                return "work_intent_bound"
+            linked = {candidate.get("prev_task_id"), candidate.get("lineage_root_task_id")} - {None, ""}
+            for (raw,) in conn.execute("SELECT task_ids FROM work_intents WHERE project=?", (scope,)):
+                try:
+                    if linked & set(json.loads(raw or "[]")):
+                        return "work_intent_bound"
+                except (TypeError, ValueError):
+                    return "work_intent_bound"
+            try:
+                admit(candidate, receipt)
+                admit_superseding_root(
+                    conn, project=scope, description=task.description,
+                    task_context=candidate, task_id=task.task_id, parsed=parsed)
+            except LineageHumanGateError as refusal:
+                return refusal.reason
+            if active_implement_sibling(
+                    conn, project=task.project, pr_number=pr_number,
+                    task_context=candidate, task_id=task.task_id,
+                    parsed=parsed if task.project == scope else None):
+                return "active_sibling"
+            return None
+
+        try:
+            grant = admit(context)
+        except LineageHumanGateError as exc:
+            from agent_crew.next_admissible import attach
+            raise attach(exc, conn, project=scope, task_id=task.task_id, context=context,
+                         parsed=parsed, dry_run=None)  # no hints: PR 1452 r5
         # Declared supersession needs the same RCA record and inherits that
         # lineage's cap history. Inherited history, never root independence.
-        inherit = admit_superseding_root(
-            conn, project=scope, description=task.description,
-            task_context=context, task_id=task.task_id, parsed=parsed)
+        try:
+            inherit = admit_superseding_root(
+                conn, project=scope, description=task.description,
+                task_context=context, task_id=task.task_id, parsed=parsed)
+        except LineageHumanGateError as exc:
+            from agent_crew.next_admissible import attach
+            raise attach(exc, conn, project=scope, task_id=task.task_id, context=context,
+                         parsed=parsed)
         survivor = active_implement_sibling(
             conn, project=task.project, pr_number=pr_number,
             task_context=context, task_id=task.task_id,
@@ -7499,6 +7554,7 @@ class TaskQueue:
                       consume_receipt: bool = True,
                       expected_status: Optional[str] = None,
                       dispatcher_failed: bool = False,
+                      dispatcher_timeout: bool = False,
                       allow_review_replay: bool = False,
                       cascade_owner: str | None = None,
                       validate_review: bool = False,
@@ -7781,6 +7837,17 @@ class TaskQueue:
             # Bind the dispatcher refusal to this reservation in the same
             # transaction. Worker error_info cannot mint this evidence (#1282).
             end_fields = {}
+            if result.status == "timed_out":
+                # Only _fail_if_active can attest to a dispatcher timeout.
+                # Neither a worker's error_info nor the shared result timestamp
+                # distinguishes the two writers (#1459).
+                if worker_entry:
+                    end_fields["result_origin"] = "worker"
+                elif (dispatcher_timeout and expected_status == "in_progress"
+                      and row["result_posted_at"] is None and not result.commit):
+                    end_fields["result_origin"] = "dispatcher"
+                else:
+                    end_fields["result_origin"] = "internal"
             if (task_type == "implement" and result.status == "completed" and nonce
                     and task_context.get("capability_id") == "lineage_design_round"):
                 # Receipt attempts and dispatch counters can diverge on requeue.
@@ -7798,7 +7865,8 @@ class TaskQueue:
             # internal failures (_fail_if_active) both end the lease here.
             self._record_end_on(conn, task_id, now,
                                 "dispatcher_failed" if dispatcher_failed else "result",
-                                posted=True, strict=dispatcher_failed or bool(cascade_owner),
+                                posted=True, strict=(dispatcher_failed or result.status == "timed_out"
+                                                     or bool(cascade_owner)),
                                 status=result.status, outcome=outcome, **end_fields)
             reviewed_for_refresh = None
             if task_type == "review" and result.status == "completed":
@@ -8916,7 +8984,8 @@ class TaskQueue:
             conn.close()
 
     def external_op_mark(self, op_key: str, state: str, *, last_error: Optional[str] = None,
-                         inc_attempt: bool = False) -> None:
+                         inc_attempt: bool = False,
+                         notice: tuple[str, str, str] | None = None) -> None:
         """external_op 상태 전이. state='done'이면 done_at 기록. inc_attempt면 attempt+1(재시도 backoff/cap용)."""
         conn = self._connect()
         try:
@@ -8929,6 +8998,10 @@ class TaskQueue:
                 conn.execute(
                     "UPDATE external_op SET state=?, last_error=?, done_at=? WHERE op_key=?",
                     (state, last_error, done_at, op_key))
+            if notice:
+                # Once a terminal receipt leaves the CI scan, only the
+                # watchdog can recover a notice interrupted before delivery.
+                self._queue_coordinator_notice_on(conn, *notice)
             conn.commit()
         finally:
             conn.close()
@@ -10457,6 +10530,17 @@ class TaskQueue:
                                         expected_status=expected_status,
                                         stale_before=stale_before,
                                         expected_head_sha=expected_head_sha)[0]
+
+    def has_replacement_admission(self, task_id: str, source_id: str) -> bool:
+        """Replacement authority lives on the lineage root, outside task context."""
+        with contextlib.closing(self._connect()) as conn:
+            return conn.execute(
+                "SELECT 1 FROM task_exec_events WHERE event='lineage_extra_round_admitted' "
+                "AND json_extract(fields, '$.admitted_task_id')=? "
+                "AND json_extract(fields, '$.replaces_task_id')=? "
+                "AND json_extract(fields, '$.replacement_kind') IN ('named_post_spawn', 'void_predispatch') "
+                "LIMIT 1", (task_id, source_id),
+            ).fetchone() is not None
 
     def _extra_round_release_evidence_on(self, conn, task_id, *, backfill=False):
         """Read complete persisted pre-dispatch evidence under the cancel lock.
