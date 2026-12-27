@@ -1005,7 +1005,10 @@ def _selection_digest(snapshot, checkout, command, env) -> str | None:
     digest = snapshot.verified_digest()
     if not digest:
         return None
-    changed = pr_test_paths(checkout, snapshot.base_sha)[1]
+    try:
+        changed = pr_test_paths(checkout, snapshot.base_sha)[1]
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return None
     # Line coverage cannot identify consumers of fixtures, schemas or scripts.
     if (changed and all(path.endswith(".py") for path in changed)
             and not shared_configuration_changed(changed)
@@ -1191,7 +1194,7 @@ def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional
                 record["suite_command"] = suite_command
                 record["env_fingerprint"] = environment_fingerprint(suite_env, checkout)
                 if (not plan.get("force_full") and not plan.get("collection_command")
-                        and plan.get("scope_fallback") != "invalid_scope"):
+                        and not plan.get("scope_fallback")):
                     candidate = script_testmon.Snapshot.for_suite(
                         cache_dir, base_sha, command, _test_environment_identity(state, timeout_s))
                     digest = _selection_digest(candidate, checkout, command, suite_env)
@@ -1446,9 +1449,6 @@ def head_has_workflows(repo: str, head_sha: str) -> bool:
     return any(path.endswith((".yml", ".yaml")) for path in result.stdout.splitlines())
 
 
-_INTEGRATION_MARKER = re.compile(r"(?:^|[^A-Za-z0-9])(?:integration|union)(?:$|[^A-Za-z0-9])", re.I)
-
-
 def _scope_requires_full(repo: str, project: str, has_snapshot: bool) -> bool:
     from agent_crew.testing_policy import load_scope
     try:
@@ -1458,31 +1458,29 @@ def _scope_requires_full(repo: str, project: str, has_snapshot: bool) -> bool:
     return scope["full_suite"] or (scope["source_kind"] != "operator" and not has_snapshot)
 
 
-def _integration_task_marker(task) -> bool:
-    ctx = task.context or {}
-    return (any(ctx.get(key) for key in ("integration_pr", "is_integration", "is_integration_pr"))
-            or bool(_INTEGRATION_MARKER.search(getattr(task, "branch", "") or "")))
-
-
 def _pr_requires_full(repo: str, pr_number: int | None) -> bool:
     """Unknown PR metadata keeps the full command at execution and publication."""
-    if not pr_number:
+    if type(pr_number) is not int or pr_number <= 0:
         return True
     try:
         args = ["gh", "pr", "view", str(pr_number), "--json", "headRefName,title,labels"]
         # Resolve against the tested checkout's remote, not an ingress repo hint.
         proc = subprocess.run(args, cwd=repo, capture_output=True, text=True, timeout=30, check=True)
         data = json.loads(proc.stdout)
-        return any(_INTEGRATION_MARKER.search(value) for value in
-                   [data["headRefName"], data["title"], *[label["name"] for label in data["labels"]]])
+        # The squash already contains the whole union. Only missing or
+        # malformed metadata vetoes selection, never the PR's naming.
+        return not (isinstance(data["headRefName"], str) and data["headRefName"].strip()
+                    and isinstance(data["title"], str) and data["title"].strip()
+                    and isinstance(data["labels"], list)
+                    and all(isinstance(label["name"], str) and label["name"].strip()
+                            for label in data["labels"]))
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
         return True
 
 
 def integration_test_task(task, repo: str, project: str, has_snapshot: bool = False) -> bool:
-    """Task context can request more testing but can never authorize a reduction."""
+    """Check scope and metadata before selecting from the squashed PR diff."""
     return (_scope_requires_full(repo, project, has_snapshot)
-            or _integration_task_marker(task)
             or _pr_requires_full(repo, (task.context or {}).get("pr_number")))
 
 
@@ -1621,8 +1619,6 @@ def validate_receipt(record, expected: Mapping, *, task=None) -> str:
         if not expected.get(key) or receipt.get(key) != expected[key]:
             return reason
     mode = receipt.get("selection_mode", "full")  # pre-selection v1 receipts were full
-    if mode == "testmon" and task is not None and _integration_task_marker(task):
-        return "selection_mode_mismatch"
     if (mode != expected.get("selection_mode", "full")
             and not (mode == "full" and expected.get("allow_full_fallback"))):
         return "selection_mode_mismatch"

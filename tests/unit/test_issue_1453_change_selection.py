@@ -66,7 +66,9 @@ def test_mixed_change_runs_untraced_data_consumer(example, operator):
         scope.write_text('{"full_suite": false}')
     record = st.run_script_test(**example, project="demo")
     assert record["outcome"] == st.FAILED
-    assert record["effective_test_scope"] == "full_suite"
+    assert record["effective_test_scope"] == ("targeted" if operator else "full_suite")
+    if operator:
+        assert record["selected_test_files"] == ["tests/test_other.py", "tests/test_thing.py"]
     assert record["receipt"]["selection_mode"] == "full"
     assert record["new_failures"] == ["tests/test_other.py::test_other"]
 
@@ -171,7 +173,7 @@ def test_publication_checks_current_scope_and_pr(example, monkeypatch, requireme
     monkeypatch.setattr(premerge_gate, "ROOT", Path(example["repo"]))
     mock_pr(monkeypatch, requirement)
     message, code = premerge_gate.test_pr(7, example["head_sha"], example["base_sha"], None)
-    if requirement == "ordinary":
+    if requirement in ("ordinary", "context", "union"):
         assert code == 0, message
     else:
         assert code == 75 and "selection_mode_mismatch" in message
@@ -236,7 +238,7 @@ def test_bad_data_and_shared_changes_never_select(example, monkeypatch):
         assert record["receipt"]["selection_mode"] == "full"
         assert record["outcome"] == st.PASSED
 
-    for patch in ({"complete": False}, {"exit_code": 2}, {"exit_code": True},
+    for patch in ({"base_sha": "stale"}, {"complete": False}, {"exit_code": 2}, {"exit_code": True},
                   {"collected": 1}, {"full_count": 3}, {"datafile_digest": "bad"}):
         path.write_text(json.dumps({**original, **patch}))
         check()
@@ -246,6 +248,11 @@ def test_bad_data_and_shared_changes_never_select(example, monkeypatch):
     for change in ("tests/conftest.py", "pyproject.toml", "requirements/dev.txt", "pytest.ini"):
         monkeypatch.setattr(st, "pr_test_paths", lambda *a, change=change: (set(), {change}))
         check()
+    def timeout(*args):
+        raise subprocess.TimeoutExpired("git", 300)
+
+    monkeypatch.setattr(st, "pr_test_paths", timeout)
+    check()
     monkeypatch.setattr(st, "pr_test_paths", lambda *a: (set(), None))
     check()
     monkeypatch.setattr(st, "pr_test_paths", lambda *a: (set(), {"src/thing.py"}))
@@ -271,15 +278,15 @@ def test_testmon_error_retries_plain_pytest(example):
     assert record["receipt"]["datafile_digest"] is None
 
 
-def test_execute_default_scope_selects_only_for_ordinary_pr(example, monkeypatch):
+def test_execute_default_scope_selects_for_integration_and_ordinary_pr(example, monkeypatch):
     seed(example)
     monkeypatch.setattr(st, "head_has_workflows", lambda *a: False)
     mock_pr(monkeypatch)
-    for integration, mode in [(False, "testmon"), (True, "full")]:
+    for integration in (False, True):
         result = st.execute_test_task(_task(example["head_sha"], integration_pr=integration),
                                       repo=example["repo"], state=example["state"],
                                       cache_dir=example["cache_dir"])
-        assert result.error_info["script_test"]["receipt"]["selection_mode"] == mode
+        assert result.error_info["script_test"]["receipt"]["selection_mode"] == "testmon"
 
 
 def test_crew_command_with_xdist_and_no_cacheprovider(example):
@@ -341,3 +348,15 @@ def test_plugin_unavailable_on_base_uses_full_suite(tmp_path, monkeypatch):
     run, _ = st.base_outcome("repo", "base", "pytest", 60, str(tmp_path / "cache"), {}, runner)
     assert run.clean and calls == [True, False]
     assert not list((tmp_path / "cache/testmon").glob("*.json"))
+
+
+@pytest.mark.parametrize("example", [{"src/unmapped.py": "VALUE = 1"}], indirect=True)
+def test_operator_fallback_cannot_be_overridden_by_coverage(example):
+    seed(example)
+    scope = Path(example["cache_dir"]).parent / "demo" / "test_scope.json"
+    scope.parent.mkdir()
+    scope.write_text('{"full_suite": false}')
+    record = st.run_script_test(**example, project="demo")
+    assert record["scope_fallback"] == "unmapped_change:src/unmapped.py"
+    assert record["receipt"]["selection_mode"] == "full"
+    assert record["counts"] == {"passed": 2}
