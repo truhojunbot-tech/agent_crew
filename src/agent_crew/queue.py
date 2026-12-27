@@ -7816,10 +7816,11 @@ class TaskQueue:
             # Bind the dispatcher refusal to this reservation in the same
             # transaction. Worker error_info cannot mint this evidence (#1282).
             end_fields = {}
-            if (task_type == "implement" and result.status == "completed" and nonce
+            if (task_type == "implement" and result.status in ("completed", "needs_human") and nonce
                     and task_context.get("capability_id") == "lineage_design_round"):
                 # Receipt attempts and dispatch counters can diverge on requeue.
-                # Bind the result only to its own spent EXECUTE_START nonce.
+                # Bind the result (including a PR-mismatch needs_human hold, #1430)
+                # only to its own spent EXECUTE_START nonce.
                 spent = _cea_store.nonce_row(conn, nonce)
                 end_fields["receipt_attempt"] = (
                     spent["attempt"] if _cea_store.consumed_by_execute_start(spent)

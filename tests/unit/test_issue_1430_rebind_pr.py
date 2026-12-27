@@ -21,18 +21,22 @@ Covers:
 - HTTP route POST /lineages/{task_id}/rebind-pr end-to-end with POST /tasks
   admitting the corrective after rebind.
 """
+from dataclasses import replace
 import json
 
 import pytest
 from fastapi.testclient import TestClient
 
 from agent_crew import github
+from agent_crew.cea.store import consumed_by_execute_start
 from agent_crew.lineage_human_gate import (
     LINEAGE_PR_REBOUND_EVENT,
     LineageHumanGateError,
+    _design_producer,
+    design_route_binding,
     successor_pr_identity,
 )
-from agent_crew.pipeline import hold_mismatched_pr_result
+from agent_crew.pipeline import hold_mismatched_pr_result, no_artifact_result
 from agent_crew.protocol import RESULT_COMMIT_CONTEXT_KEY, TaskResult
 from agent_crew.queue import TaskQueue
 
@@ -170,10 +174,16 @@ def _setup_design_mismatch(q, tmp_path, *, old_pr=OLD_PR, new_pr=NEW_PR, commit=
 def _setup_simple_mismatch(q, name="root-mm", *, old_pr=OLD_PR, new_pr=NEW_PR, commit=PUSHED_SHA,
                            status="needs_human", kind="implement", record_commit=True):
     q.enqueue(task(name, kind, pr_number=old_pr))
-    res = TaskResult(
-        task_id=name, status=status, summary="mismatch result",
+    raw = TaskResult(
+        task_id=name,
+        status="completed" if status == "needs_human" else status,
+        summary="opened replacement PR",
         pr_number=new_pr, commit=commit if record_commit else "",
     )
+    if status == "needs_human" and old_pr != new_pr:
+        res, _ = hold_mismatched_pr_result(name, raw, q.get_task(name).context)
+    else:
+        res = replace(raw, status=status)
     q.submit_result(name, res)
     if record_commit and commit:
         q.merge_task_context(name, {RESULT_COMMIT_CONTEXT_KEY: commit})
@@ -287,13 +297,13 @@ def test_replacement_root_pr_mismatch_rebound_restores_fresh_corrective_without_
     q.enqueue(req)
     # Simulate context still carrying OLD_PR when implementer opened NEW_PR and was held.
     q.merge_task_context("r1", {"pr_number": OLD_PR, RESULT_COMMIT_CONTEXT_KEY: PUSHED_SHA})
-    q.submit_result(
-        "r1",
-        TaskResult(
-            task_id="r1", status="needs_human",
-            summary="[agent_crew] PR MISMATCH", pr_number=NEW_PR, commit=PUSHED_SHA,
-        ),
+    raw_r1 = TaskResult(
+        task_id="r1", status="completed",
+        summary="opened replacement PR", pr_number=NEW_PR, commit=PUSHED_SHA,
     )
+    held_r1, mismatch = hold_mismatched_pr_result("r1", raw_r1, q.get_task("r1").context)
+    assert mismatch == (OLD_PR, NEW_PR)
+    q.submit_result("r1", held_r1)
     q.enqueue(task("rev-r1", "review", prev_task_id="r1", pr_number=NEW_PR))
     q.submit_result(
         "rev-r1",
@@ -472,12 +482,21 @@ def test_corrupt_rebind_event_fails_closed(q, tmp_path, monkeypatch):
 def test_successor_pr_identity_with_rebind_helper():
     ctx = {"repo": REPO, "pr_number": OLD_PR}
     assert successor_pr_identity(NEW_PR, ctx) is None
-    valid = {"repo": REPO, "before_pr_number": OLD_PR, "after_pr_number": NEW_PR}
+    valid = {
+        "repo": REPO,
+        "before_pr_number": OLD_PR,
+        "after_pr_number": NEW_PR,
+        "pushed_commit": PUSHED_SHA,
+    }
     assert successor_pr_identity(NEW_PR, ctx, rebind=valid) == (REPO, NEW_PR)
-    # Wrong repo or wrong PR numbers fail closed.
+    # Wrong repo, wrong PR numbers, missing pushed_commit, or conflicting context SHA fail closed.
     assert successor_pr_identity(NEW_PR, ctx, rebind={**valid, "repo": "other/repo"}) is None
     assert successor_pr_identity(NEW_PR, ctx, rebind={**valid, "before_pr_number": 9999}) is None
     assert successor_pr_identity(NEW_PR, ctx, rebind={**valid, "after_pr_number": 9999}) is None
+    assert successor_pr_identity(NEW_PR, ctx, rebind={k: v for k, v in valid.items() if k != "pushed_commit"}) is None
+    assert successor_pr_identity(
+        NEW_PR, {**ctx, RESULT_COMMIT_CONTEXT_KEY: OTHER_SHA}, rebind=valid,
+    ) is None
 
 
 # ── Lock discipline (#1194) & concurrency ────────────────────────────────────
@@ -632,3 +651,437 @@ def test_http_rebind_pr_endpoint_end_to_end(tmp_path, monkeypatch):
         r_after = client.post("/tasks", json=corr_payload, headers=headers)
         assert r_after.status_code == 201, r_after.text
         assert r_after.json()["task_id"] == "corr"
+
+
+# ── Review round 1 regressions (#1430 / PR #1436) ────────────────────────────
+
+
+def test_rebind_refuses_prefilled_context_sha_with_missing_result_commit(q, monkeypatch):
+    """Finding 1: enqueue context carrying result_commit=A must NOT satisfy rebind
+    when the authoritative held result has an empty commit."""
+    req = task("prefill-sha", "implement", pr_number=OLD_PR)
+    req.context[RESULT_COMMIT_CONTEXT_KEY] = PUSHED_SHA
+    q.enqueue(req)
+    raw = TaskResult(
+        task_id="prefill-sha", status="completed",
+        summary="opened replacement PR", pr_number=NEW_PR, commit="",
+    )
+    held, mismatch = hold_mismatched_pr_result("prefill-sha", raw, q.get_task("prefill-sha").context)
+    assert mismatch == (OLD_PR, NEW_PR)
+    q.submit_result("prefill-sha", held)
+
+    calls = _mock_github(
+        monkeypatch,
+        closures={(REPO, OLD_PR): _closed_unmerged()},
+        metadata={(REPO, NEW_PR): _pr_meta(PUSHED_SHA)},
+    )
+    with pytest.raises(LineageHumanGateError) as exc:
+        q.rebind_lineage_pr("prefill-sha", authority="alfred", authority_grant=GRANT_REF)
+    assert exc.value.reason == "rebind_pushed_commit_unresolved"
+    assert calls == []
+    assert _rebind_events(q, "prefill-sha") == []
+
+
+def test_rebind_requires_outbox_tied_to_task_pr_and_posting_time(q, monkeypatch):
+    """Finding 1: outbox must exist and match task_id, new_pr, and result_posted_at;
+    context alone cannot establish the commit, while a valid outbox without context
+    result_commit still succeeds."""
+    _mock_github(
+        monkeypatch,
+        closures={(REPO, OLD_PR): _closed_unmerged()},
+        metadata={(REPO, NEW_PR): _pr_meta(PUSHED_SHA)},
+    )
+
+    # Missing outbox row -> refused even when context has result_commit.
+    _setup_simple_mismatch(q, "no-outbox")
+    with q._connect() as conn:
+        conn.execute("DELETE FROM cascade_outbox WHERE parent_task_id='no-outbox'")
+        conn.commit()
+    with pytest.raises(LineageHumanGateError) as exc:
+        q.rebind_lineage_pr("no-outbox", authority="alfred", authority_grant=GRANT_REF)
+    assert exc.value.reason == "rebind_pushed_commit_unresolved"
+
+    # Mismatched posting timestamp between tasks.result_posted_at and outbox.created_at -> refused.
+    _setup_simple_mismatch(q, "bad-ts")
+    with q._connect() as conn:
+        conn.execute("UPDATE cascade_outbox SET created_at=created_at-1 WHERE parent_task_id='bad-ts'")
+        conn.commit()
+    with pytest.raises(LineageHumanGateError) as exc:
+        q.rebind_lineage_pr("bad-ts", authority="alfred", authority_grant=GRANT_REF)
+    assert exc.value.reason == "rebind_pushed_commit_unresolved"
+
+    # Outbox missing pr_number -> refused.
+    _setup_simple_mismatch(q, "no-pr-outbox")
+    with q._connect() as conn:
+        raw_json = conn.execute(
+            "SELECT result_json FROM cascade_outbox WHERE parent_task_id='no-pr-outbox'"
+        ).fetchone()["result_json"]
+        data = json.loads(raw_json)
+        data["pr_number"] = None
+        conn.execute(
+            "UPDATE cascade_outbox SET result_json=? WHERE parent_task_id='no-pr-outbox'",
+            (json.dumps(data),),
+        )
+        conn.commit()
+    with pytest.raises(LineageHumanGateError) as exc:
+        q.rebind_lineage_pr("no-pr-outbox", authority="alfred", authority_grant=GRANT_REF)
+    assert exc.value.reason == "rebind_pushed_commit_unresolved"
+
+    # Valid authoritative outbox commit with NO result_commit in context -> succeeds.
+    q.enqueue(task("outbox-only", "implement", pr_number=OLD_PR))
+    raw = TaskResult(
+        task_id="outbox-only", status="completed",
+        summary="opened replacement PR", pr_number=NEW_PR, commit=PUSHED_SHA,
+    )
+    held, _ = hold_mismatched_pr_result("outbox-only", raw, q.get_task("outbox-only").context)
+    q.submit_result("outbox-only", held)
+    assert RESULT_COMMIT_CONTEXT_KEY not in q.get_task("outbox-only").context
+    res = q.rebind_lineage_pr("outbox-only", authority="alfred", authority_grant=GRANT_REF)
+    assert res["rebound"] is True
+    assert res["pushed_commit"] == PUSHED_SHA
+
+
+def test_rebind_preserves_no_artifact_failure_and_blocks_corrective(q, tmp_path, monkeypatch):
+    """Finding 2: wrapping a result in no_artifact_result before hold_mismatched_pr_result
+    (server.py order) must stay blocked from rebind and corrective admission."""
+    two_plain(q)
+    signed_queue(q, tmp_path).enqueue(design("third", "review3"))
+    nonce = dispatch_design(q, "claude")
+    assert q.start_execution("third", nonce)["nonce_spent"]
+
+    raw_result = TaskResult(
+        task_id="third", status="completed", summary="opened replacement PR",
+        pr_number=NEW_PR, commit=PUSHED_SHA, branch="agent/third-new-pr",
+    )
+    failed_artifact = no_artifact_result(raw_result, "commit not pushed")
+    held_result, mismatch = hold_mismatched_pr_result(
+        "third", failed_artifact, q.get_task("third").context,
+    )
+    assert mismatch == (OLD_PR, NEW_PR)
+    assert held_result.status == "needs_human"
+    q.submit_result("third", held_result, nonce=nonce)
+    q.merge_task_context("third", {RESULT_COMMIT_CONTEXT_KEY: PUSHED_SHA})
+    assert q.get_task("third").error_info["reason"] == "no_artifact"
+
+    q.enqueue(task("review4", "review", prev_task_id="third", pr_number=NEW_PR))
+    q.submit_result(
+        "review4",
+        TaskResult(
+            task_id="review4", status="completed", summary="review findings",
+            pr_number=NEW_PR, verdict="request_changes",
+            findings=["HIGH queue.py:1 - finding"],
+        ),
+    )
+    refuse(q, "review4")
+
+    calls = _mock_github(
+        monkeypatch,
+        closures={(REPO, OLD_PR): _closed_unmerged()},
+        metadata={(REPO, NEW_PR): _pr_meta(PUSHED_SHA)},
+    )
+    with pytest.raises(LineageHumanGateError) as exc:
+        q.rebind_lineage_pr("third", authority="alfred", authority_grant=GRANT_REF)
+    assert exc.value.reason == "rebind_artifact_failed"
+    assert calls == []
+    assert _rebind_events(q, "third") == []
+    denied(q, correction(pr=NEW_PR), "conflicting_lineage_pr")
+
+    # Even if a rebind event existed in task_exec_events, admission re-checks
+    # the live held-result evidence and keeps the corrective blocked.
+    with q._connect() as conn:
+        conn.execute(
+            "INSERT INTO task_exec_events (task_id, event, at, fields) VALUES (?, ?, ?, ?)",
+            (
+                "third",
+                LINEAGE_PR_REBOUND_EVENT,
+                1796000000.0,
+                json.dumps({
+                    "evidence_version": 1,
+                    "project": "agent_crew",
+                    "repo": REPO,
+                    "task_id": "third",
+                    "root_task_id": "root",
+                    "before_pr_number": OLD_PR,
+                    "after_pr_number": NEW_PR,
+                    "old_pr_closed_at": CLOSED_AT,
+                    "old_pr_merged": False,
+                    "new_pr_state": "open",
+                    "new_pr_head_sha": PUSHED_SHA,
+                    "pushed_commit": PUSHED_SHA,
+                    "authority": "alfred",
+                    "authority_grant": GRANT_REF,
+                }),
+            ),
+        )
+        conn.commit()
+    denied(q, correction(pr=NEW_PR), "conflicting_lineage_pr")
+
+
+@pytest.mark.parametrize("reported_status,use_hold", [
+    ("failed", True),
+    ("needs_human", True),
+    ("needs_human", False),
+])
+def test_rebind_refuses_non_completed_or_unheld_mismatch_results(
+    q, monkeypatch, reported_status, use_hold,
+):
+    """Finding 2: only a PR mismatch that held an otherwise valid completed
+    implementation may be rebound."""
+    name = f"non-comp-{reported_status}-{int(use_hold)}"
+    q.enqueue(task(name, "implement", pr_number=OLD_PR))
+    raw = TaskResult(
+        task_id=name, status=reported_status, summary="worker stopped",
+        pr_number=NEW_PR, commit=PUSHED_SHA,
+    )
+    res = hold_mismatched_pr_result(name, raw, q.get_task(name).context)[0] if use_hold else raw
+    q.submit_result(name, res)
+    q.merge_task_context(name, {RESULT_COMMIT_CONTEXT_KEY: PUSHED_SHA})
+
+    calls = _mock_github(
+        monkeypatch,
+        closures={(REPO, OLD_PR): _closed_unmerged()},
+        metadata={(REPO, NEW_PR): _pr_meta(PUSHED_SHA)},
+    )
+    with pytest.raises(LineageHumanGateError) as exc:
+        q.rebind_lineage_pr(name, authority="alfred", authority_grant=GRANT_REF)
+    assert exc.value.reason == "rebind_result_not_valid_completion"
+    assert calls == []
+
+
+@pytest.mark.parametrize("bad_nonce", ["wrong-nonce", None])
+def test_held_design_wrong_or_missing_result_nonce_fails_closed(q, tmp_path, monkeypatch, bad_nonce):
+    """Finding 3: with CEA off, spending the start nonce and submitting a mismatched
+    design result with a different or missing nonce (worker_entry=True) must NOT
+    attribute the held design to Claude or admit the corrective after rebind."""
+    two_plain(q)
+    signed_queue(q, tmp_path).enqueue(design("third", "review3"))
+    nonce = dispatch_design(q, "claude")
+    assert q.start_execution("third", nonce)["nonce_spent"]
+
+    raw_result = TaskResult(
+        task_id="third", status="completed", summary="opened replacement PR",
+        pr_number=NEW_PR, commit=PUSHED_SHA, branch="agent/third-new-pr",
+    )
+    held_result, mismatch = hold_mismatched_pr_result("third", raw_result, q.get_task("third").context)
+    assert mismatch == (OLD_PR, NEW_PR)
+    q.submit_result("third", held_result, nonce=bad_nonce, worker_entry=True)
+    q.merge_task_context("third", {RESULT_COMMIT_CONTEXT_KEY: PUSHED_SHA})
+
+    q.enqueue(task("review4", "review", prev_task_id="third", pr_number=NEW_PR))
+    q.submit_result(
+        "review4",
+        TaskResult(
+            task_id="review4", status="completed", summary="review findings",
+            pr_number=NEW_PR, verdict="request_changes",
+            findings=["HIGH queue.py:1 - finding"],
+        ),
+    )
+    refuse(q, "review4")
+
+    _mock_github(
+        monkeypatch,
+        closures={(REPO, OLD_PR): _closed_unmerged()},
+        metadata={(REPO, NEW_PR): _pr_meta(PUSHED_SHA)},
+    )
+    res = q.rebind_lineage_pr("third", authority="alfred", authority_grant=GRANT_REF)
+    assert res["rebound"] is True
+    denied(q, correction(pr=NEW_PR), "corrective_round:design_producer_unknown")
+
+
+def test_held_design_reassignment_requires_producing_attempt_nonce(q, tmp_path, monkeypatch):
+    """Finding 3: after reassigning a design round from codex (attempt 1) to claude
+    (attempt 2), submitting the held mismatch with codex's stale attempt-1 nonce
+    fails closed (even if attempt-1's nonce was marked spent by EXECUTE_START),
+    whereas submitting with claude's spent attempt-2 nonce attributes to claude
+    and admits the corrective after rebind."""
+    _mock_github(
+        monkeypatch,
+        closures={(REPO, OLD_PR): _closed_unmerged()},
+        metadata={(REPO, NEW_PR): _pr_meta(PUSHED_SHA)},
+    )
+
+    # Case A: stale attempt-1 (codex) nonce posted after reassignment to attempt 2 (claude).
+    q_stale = TaskQueue(str(tmp_path / "stale_reassign.db"))
+    two_plain(q_stale)
+    s1_dir = tmp_path / "s1"
+    s1_dir.mkdir()
+    signed = signed_queue(q_stale, s1_dir)
+    retryable = TaskQueue(
+        q_stale.db_path,
+        cea_config=replace(signed.cea_config(), default_max_attempts=2),
+        cea_providers=signed._cea_providers,
+    )
+    retryable.enqueue(design("third", "review3"))
+    nonce1 = dispatch_design(q_stale, "codex")
+    assert nonce1
+    retryable.requeue("third")
+    nonce2 = dispatch_design(retryable, "claude")
+    assert nonce2 and nonce2 != nonce1
+    assert q_stale.start_execution("third", nonce2)["nonce_spent"]
+    # Simulate attempt 1's nonce having been spent by EXECUTE_START so receipt_attempt=1 != 2.
+    with q_stale._connect() as conn:
+        conn.execute(
+            "UPDATE dispatch_nonces SET used_at='2026-12-26T00:00:00Z', used_by='EXECUTE_START' "
+            "WHERE nonce=?",
+            (nonce1,),
+        )
+        conn.commit()
+
+    raw_a = TaskResult(
+        task_id="third", status="completed", summary="opened replacement PR",
+        pr_number=NEW_PR, commit=PUSHED_SHA, branch="agent/third-new-pr",
+    )
+    held_a, _ = hold_mismatched_pr_result("third", raw_a, q_stale.get_task("third").context)
+    q_stale.submit_result("third", held_a, nonce=nonce1, worker_entry=True)
+    q_stale.merge_task_context("third", {RESULT_COMMIT_CONTEXT_KEY: PUSHED_SHA})
+    q_stale.enqueue(task("review4", "review", prev_task_id="third", pr_number=NEW_PR))
+    q_stale.submit_result(
+        "review4",
+        TaskResult(
+            task_id="review4", status="completed", summary="review findings",
+            pr_number=NEW_PR, verdict="request_changes",
+            findings=["HIGH queue.py:1 - finding"],
+        ),
+    )
+    refuse(q_stale, "review4")
+    assert q_stale.rebind_lineage_pr("third", authority="alfred", authority_grant=GRANT_REF)["rebound"]
+    denied(q_stale, correction(pr=NEW_PR), "corrective_round:design_producer_unknown")
+
+    # Case B: attempt-2 (claude) spent nonce matches producing attempt -> admitted as claude.
+    two_plain(q)
+    s2_dir = tmp_path / "s2"
+    s2_dir.mkdir()
+    signed_b = signed_queue(q, s2_dir)
+    retryable_b = TaskQueue(
+        q.db_path,
+        cea_config=replace(signed_b.cea_config(), default_max_attempts=2),
+        cea_providers=signed_b._cea_providers,
+    )
+    retryable_b.enqueue(design("third", "review3"))
+    nonce_b1 = dispatch_design(q, "codex")
+    assert nonce_b1
+    retryable_b.requeue("third")
+    nonce_b2 = dispatch_design(retryable_b, "claude")
+    assert nonce_b2 and nonce_b2 != nonce_b1
+    assert q.start_execution("third", nonce_b2)["nonce_spent"]
+
+    raw_b = TaskResult(
+        task_id="third", status="completed", summary="opened replacement PR",
+        pr_number=NEW_PR, commit=PUSHED_SHA, branch="agent/third-new-pr",
+    )
+    held_b, _ = hold_mismatched_pr_result("third", raw_b, q.get_task("third").context)
+    q.submit_result("third", held_b, nonce=nonce_b2, worker_entry=True)
+    q.merge_task_context("third", {RESULT_COMMIT_CONTEXT_KEY: PUSHED_SHA})
+    q.enqueue(task("review4", "review", prev_task_id="third", pr_number=NEW_PR))
+    q.submit_result(
+        "review4",
+        TaskResult(
+            task_id="review4", status="completed", summary="review findings",
+            pr_number=NEW_PR, verdict="request_changes",
+            findings=["HIGH queue.py:1 - finding"],
+        ),
+    )
+    refuse(q, "review4")
+    assert q.rebind_lineage_pr("third", authority="alfred", authority_grant=GRANT_REF)["rebound"]
+    assert q.enqueue(correction(pr=NEW_PR)) == "corr"
+    with q._connect() as conn:
+        assert design_route_binding(conn, "corr")["design_producer_family"] == "claude"
+
+
+def test_held_design_ambiguous_missing_provenance_fails_closed(q, tmp_path, monkeypatch):
+    """Finding 3: a held needs_human design without design_dispatch/design_result
+    provenance must fail closed instead of falling back to the legacy branch."""
+    _setup_design_mismatch(q, tmp_path)
+    _mock_github(
+        monkeypatch,
+        closures={(REPO, OLD_PR): _closed_unmerged()},
+        metadata={(REPO, NEW_PR): _pr_meta(PUSHED_SHA)},
+    )
+    assert q.rebind_lineage_pr("third", authority="alfred", authority_grant=GRANT_REF)["rebound"]
+    with q._connect() as conn:
+        conn.execute("ALTER TABLE authorization_receipts RENAME TO saved_receipts")
+        conn.execute("CREATE TABLE authorization_receipts AS SELECT * FROM saved_receipts")
+        conn.execute(
+            "UPDATE authorization_receipts SET receipt_json=json_remove(receipt_json, "
+            "'$.provenance.design_dispatch','$.provenance.design_result') WHERE task_id='third'"
+        )
+        conn.commit()
+    denied(q, correction(pr=NEW_PR), "corrective_round:design_producer_unknown")
+
+
+def test_conflicting_commit_after_valid_rebind_invalidates_admission_exception(
+    q, tmp_path, monkeypatch,
+):
+    """Finding 4: after a valid rebind with pushed_commit=A, changing result_commit
+    from A to B via merge_task_context must invalidate the rebind exception on
+    repeat rebind, corrective admission, and direct _design_producer checks."""
+    _setup_design_mismatch(q, tmp_path)
+    _mock_github(
+        monkeypatch,
+        closures={(REPO, OLD_PR): _closed_unmerged()},
+        metadata={(REPO, NEW_PR): _pr_meta(PUSHED_SHA)},
+    )
+    rebound = q.rebind_lineage_pr("third", authority="alfred", authority_grant=GRANT_REF)
+    assert rebound["rebound"] is True
+
+    # Mutate result_commit from A to B while outbox still says A.
+    q.merge_task_context("third", {RESULT_COMMIT_CONTEXT_KEY: OTHER_SHA})
+
+    with pytest.raises(LineageHumanGateError) as exc:
+        q.rebind_lineage_pr("third", authority="alfred", authority_grant=GRANT_REF)
+    assert exc.value.reason == "rebind_pushed_commit_unresolved"
+
+    # Admission must recheck current result evidence against event SHA and refuse.
+    denied(q, correction(pr=NEW_PR), "conflicting_lineage_pr")
+    with q._connect() as conn:
+        assert _design_producer(conn, "third", consumed_by_execute_start, rebind=rebound) is None
+
+
+def test_conflicting_commit_after_valid_rebind_invalidates_replacement_root_cap(
+    q, monkeypatch,
+):
+    """Finding 4 on #1420 replacement root admission path: mutating result_commit
+    after a valid rebind must also revoke the fresh replacement corrective slot."""
+    two_rounds_spent(q)
+    q.enqueue(corrective(model_escalation={"claude": "claude-fable-5-1"}))
+    review(q, "corr", "review4")
+    refuse(q, "review4")
+
+    req = root(
+        "r1", supersedes=OLD_PR, fix_round_grant=0,
+        failure_rca={**ROOT_RCA, "superseded_pr": OLD_PR, "evidence_ref": "review4"},
+    )
+    q.enqueue(req)
+    q.merge_task_context("r1", {"pr_number": OLD_PR, RESULT_COMMIT_CONTEXT_KEY: PUSHED_SHA})
+    raw_r1 = TaskResult(
+        task_id="r1", status="completed",
+        summary="opened replacement PR", pr_number=NEW_PR, commit=PUSHED_SHA,
+    )
+    held_r1, _ = hold_mismatched_pr_result("r1", raw_r1, q.get_task("r1").context)
+    q.submit_result("r1", held_r1)
+    q.enqueue(task("rev-r1", "review", prev_task_id="r1", pr_number=NEW_PR))
+    q.submit_result(
+        "rev-r1",
+        TaskResult(
+            task_id="rev-r1", status="completed", summary="review findings",
+            pr_number=NEW_PR, verdict="request_changes",
+            findings=["HIGH queue.py:1 - finding"],
+        ),
+    )
+    refuse(q, "rev-r1")
+
+    _mock_github(
+        monkeypatch,
+        closures={(REPO, OLD_PR): _closed_unmerged()},
+        metadata={(REPO, NEW_PR): _pr_meta(PUSHED_SHA)},
+    )
+    assert q.rebind_lineage_pr("r1", authority="alfred", authority_grant=GRANT_REF)["rebound"]
+
+    # Mutate result_commit after valid rebind -> replacement root loses fresh cap.
+    q.merge_task_context("r1", {RESULT_COMMIT_CONTEXT_KEY: OTHER_SHA})
+    corr_req = corrective(
+        "r1-corr", "rev-r1", "c666", pr_number=NEW_PR,
+        rca={"evidence_ref": "rev-r1"},
+        model_escalation={"claude": "claude-fable-5-1"},
+    )
+    denied(q, corr_req, "corrective_rounds_exhausted")

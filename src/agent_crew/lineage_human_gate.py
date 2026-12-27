@@ -809,16 +809,19 @@ def successor_pr_identity(pr_number, context, *, rebind=None):
         return None
     if len(numbers) == 1:
         return repo, numbers.pop()
-    if (isinstance(rebind, dict)
-            and rebind.get("repo") == repo
-            and type(rebind.get("before_pr_number")) is int
-            and type(rebind.get("after_pr_number")) is int
-            and rebind["before_pr_number"] > 0
-            and rebind["after_pr_number"] > 0
-            and rebind["before_pr_number"] != rebind["after_pr_number"]
-            and normalize_pr_number(context.get("pr_number")) == rebind["before_pr_number"]
-            and normalize_pr_number(pr_number) == rebind["after_pr_number"]):
-        return repo, rebind["after_pr_number"]
+    if isinstance(rebind, dict):
+        pushed = rebind.get("pushed_commit")
+        if (isinstance(pushed, str) and _COMMIT_SHA_RE.fullmatch(pushed)
+                and rebind.get("repo") == repo
+                and type(rebind.get("before_pr_number")) is int
+                and type(rebind.get("after_pr_number")) is int
+                and rebind["before_pr_number"] > 0
+                and rebind["after_pr_number"] > 0
+                and rebind["before_pr_number"] != rebind["after_pr_number"]
+                and normalize_pr_number(context.get("pr_number")) == rebind["before_pr_number"]
+                and normalize_pr_number(pr_number) == rebind["after_pr_number"]
+                and _rebind_context_commit_consistent(context, pushed)):
+            return repo, rebind["after_pr_number"]
     return None
 
 
@@ -1499,7 +1502,7 @@ def _design_producer(conn, design_id, verify_execute_start, *, rebind=None):
         return None
     row = rows[0]
     if row["status"] == "needs_human":
-        if not _rebind_matches_row(dict(row), _parse_context(row["context"]), rebind):
+        if not _live_rebind_valid(conn, design_id, rebind):
             return None
     receipt = _parse_context(row["receipt_json"])
     if (receipt.get("task_id") != design_id or receipt.get("state") != "CONSUMED"
@@ -1518,7 +1521,7 @@ def _design_producer(conn, design_id, verify_execute_start, *, rebind=None):
         return None
     dispatch = provenance.get("design_dispatch")
     result = provenance.get("design_result")
-    if dispatch is None and result is None:
+    if row["status"] == "completed" and dispatch is None and result is None:
         # Before v1 no receipt identified the producing attempt after a
         # reassignment. Only a single claim/dispatch with a matching result
         # and spent execute-start nonce is unambiguous.
@@ -1529,15 +1532,6 @@ def _design_producer(conn, design_id, verify_execute_start, *, rebind=None):
             (design_id, row["result_posted_at"])).fetchone()
         legacy = _parse_context(posted["result_json"]) if posted else {}
         if legacy.get("task_id") != design_id or legacy.get("status") != row["status"]:
-            return None
-    elif row["status"] == "needs_human":
-        # A PR-mismatch hold rewrites status to needs_human before submit_result,
-        # so design_result may be omitted on the receipt while design_dispatch and
-        # the spent execute-start nonce still bind the producing attempt (#1430).
-        if (dispatch != {"agent": row["dispatch_agent"], "at": row["dispatched_at"],
-                         "attempt": row["dispatch_attempt"], "receipt_attempt": row["attempt"]}
-                or (result is not None and result != {
-                    "at": row["result_posted_at"], "receipt_attempt": row["attempt"]})):
             return None
     elif (dispatch != {"agent": row["dispatch_agent"], "at": row["dispatched_at"],
                        "attempt": row["dispatch_attempt"], "receipt_attempt": row["attempt"]}
@@ -2689,6 +2683,23 @@ def retire_closed_lineage(conn, *, project, task_id, authority="coordinator",
     }
 
 
+_PR_MISMATCH_MARKER = "[agent_crew] PR MISMATCH"
+
+
+def _rebind_context_commit_consistent(ctx, pushed_commit: str) -> bool:
+    """True iff optional commit fields in ``ctx`` do not conflict with ``pushed_commit``."""
+    if not isinstance(ctx, dict):
+        return False
+    candidates = [pushed_commit, ctx.get(RESULT_COMMIT_CONTEXT_KEY)]
+    ctx_artifact = ctx.get("result_artifact")
+    if ctx_artifact is not None:
+        if not isinstance(ctx_artifact, dict):
+            return False
+        candidates.append(ctx_artifact.get("commit"))
+    sha, conflict = _checked_shas(candidates)
+    return not conflict and sha == pushed_commit
+
+
 def _rebind_matches_row(row, ctx, rebind) -> bool:
     """True iff ``rebind`` is a validated ``lineage_pr_rebound`` record for ``(row, ctx)``."""
     if not isinstance(rebind, dict):
@@ -2697,7 +2708,9 @@ def _rebind_matches_row(row, ctx, rebind) -> bool:
         return False
     if row.get("task_type") not in (None, "implement"):
         return False
-    repo = ctx.get("repo") if isinstance(ctx, dict) else None
+    if not isinstance(ctx, dict):
+        return False
+    repo = ctx.get("repo")
     if not isinstance(repo, str) or rebind.get("repo") != repo:
         return False
     before_pr = rebind.get("before_pr_number")
@@ -2706,8 +2719,13 @@ def _rebind_matches_row(row, ctx, rebind) -> bool:
             or type(after_pr) is not int or after_pr <= 0
             or before_pr == after_pr):
         return False
+    pushed_commit = rebind.get("pushed_commit")
+    if not isinstance(pushed_commit, str) or not _COMMIT_SHA_RE.fullmatch(pushed_commit):
+        return False
+    if not _rebind_context_commit_consistent(ctx, pushed_commit):
+        return False
     row_pr = normalize_pr_number(row.get("pr_number"))
-    ctx_pr = normalize_pr_number(ctx.get("pr_number")) if isinstance(ctx, dict) else None
+    ctx_pr = normalize_pr_number(ctx.get("pr_number"))
     return ctx_pr == before_pr and row_pr == after_pr
 
 
@@ -2717,6 +2735,129 @@ def _row_rebind(row, ctx, rebound_prs):
         return None
     rebind = rebound_prs.get(row["task_id"])
     return rebind if _rebind_matches_row(row, ctx, rebind) else None
+
+
+def _rebind_error_info_refusal(raw_row_error, posted_error):
+    """Return a typed refusal reason when a held mismatch row recorded error_info."""
+    if raw_row_error is None and posted_error is None:
+        return None
+    for candidate in (raw_row_error, posted_error):
+        if candidate is None:
+            continue
+        parsed = candidate
+        if isinstance(candidate, str):
+            try:
+                parsed = json.loads(candidate)
+            except (TypeError, ValueError):
+                parsed = None
+        if isinstance(parsed, dict) and parsed.get("reason") == "no_artifact":
+            return "rebind_artifact_failed"
+    return "rebind_result_not_valid_completion"
+
+
+def _rebind_row_evidence(conn, row, ctx, old_pr, new_pr):
+    """Verify authoritative held-result evidence and extract pushed_commit (#1430).
+
+    Requires:
+    - An authoritative ``cascade_outbox`` record tied to this task, implement
+      type, ``needs_human`` status, ``new_pr``, and ``row['result_posted_at']``.
+    - Evidence that the PR-mismatch hold wrapped an otherwise valid
+      ``completed`` implementation (no stored ``error_info`` on the row or
+      outbox, and matching ``hold_mismatched_pr_result`` summary showing
+      ``The reported status was 'completed';``).
+    - A valid 40-hex commit from the posted outbox result itself; task context
+      metadata (``result_commit``, ``result_artifact.commit``) is checked only
+      for consistency and can never establish the commit on its own.
+    """
+    task_id = row["task_id"]
+    posted_at = _valid_epoch(row.get("result_posted_at"))
+    if posted_at is None:
+        return None, "rebind_pushed_commit_unresolved"
+    outbox = conn.execute(
+        "SELECT task_type, result_json, created_at FROM cascade_outbox "
+        "WHERE parent_task_id=? AND created_at=?",
+        (task_id, posted_at),
+    ).fetchone()
+    if outbox is None or outbox["task_type"] != "implement":
+        return None, "rebind_pushed_commit_unresolved"
+    try:
+        posted = json.loads(outbox["result_json"])
+    except (TypeError, ValueError):
+        return None, "rebind_pushed_commit_unresolved"
+    if not isinstance(posted, dict):
+        return None, "rebind_pushed_commit_unresolved"
+    if posted.get("task_id") != task_id or posted.get("status") != "needs_human":
+        return None, "rebind_pushed_commit_unresolved"
+    raw_posted_pr = posted.get("pr_number")
+    posted_pr = normalize_pr_number(raw_posted_pr) if type(raw_posted_pr) in (int, str) else None
+    if posted_pr != new_pr:
+        return None, "rebind_pushed_commit_unresolved"
+
+    error_refusal = _rebind_error_info_refusal(row.get("error_info"), posted.get("error_info"))
+    if error_refusal is not None:
+        return None, error_refusal
+
+    expected_prefix = (
+        f"{_PR_MISMATCH_MARKER}: this task was dispatched for PR #{old_pr}, "
+        f"but the result reports PR #{new_pr}. The reported status was 'completed';"
+    )
+    posted_summary = posted.get("summary")
+    row_summary = row.get("summary")
+    if (not isinstance(posted_summary, str)
+            or not isinstance(row_summary, str)
+            or row_summary != posted_summary
+            or not posted_summary.startswith(expected_prefix)):
+        return None, "rebind_result_not_valid_completion"
+
+    outbox_sha, outbox_conflict = _checked_shas([posted.get("commit")])
+    if outbox_conflict or not outbox_sha:
+        return None, "rebind_pushed_commit_unresolved"
+    posted_artifact = posted.get("artifact")
+    if posted_artifact is not None:
+        if not isinstance(posted_artifact, dict):
+            return None, "rebind_pushed_commit_unresolved"
+        art_sha, art_conflict = _checked_shas([outbox_sha, posted_artifact.get("commit")])
+        if art_conflict or art_sha != outbox_sha:
+            return None, "rebind_pushed_commit_unresolved"
+    if not _rebind_context_commit_consistent(ctx, outbox_sha):
+        return None, "rebind_pushed_commit_unresolved"
+    return outbox_sha, None
+
+
+def _live_rebind_valid(conn, task_id, rebind, *, project=None) -> bool:
+    """Re-verify live DB row & outbox evidence against a ``lineage_pr_rebound`` record."""
+    if not isinstance(rebind, dict):
+        return False
+    pushed_commit = rebind.get("pushed_commit")
+    if not isinstance(pushed_commit, str) or not _COMMIT_SHA_RE.fullmatch(pushed_commit):
+        return False
+    live = conn.execute(
+        "SELECT task_id, task_type, status, pr_number, project, context, "
+        "result_posted_at, summary, error_info "
+        "FROM tasks WHERE task_id=?",
+        (task_id,),
+    ).fetchone()
+    if live is None:
+        return False
+    live_row = dict(live)
+    ev_fields = rebind.get("fields")
+    ev_project = ev_fields.get("project") if isinstance(ev_fields, dict) else None
+    if project is not None and live_row["project"] != project:
+        return False
+    if ev_project is not None and live_row["project"] != ev_project:
+        return False
+    try:
+        live_ctx = json.loads(live_row["context"])
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(live_ctx, dict):
+        return False
+    if not _rebind_matches_row(live_row, live_ctx, rebind):
+        return False
+    current_sha, err = _rebind_row_evidence(
+        conn, live_row, live_ctx, rebind["before_pr_number"], rebind["after_pr_number"],
+    )
+    return err is None and current_sha == pushed_commit
 
 
 def _parse_pr_rebind_event(event_task_id, raw_fields, *, project=None):
@@ -2819,7 +2960,9 @@ def _rebound_pr_records(conn, *, project=None, rows=None):
     """Valid per-task ``lineage_pr_rebound`` records from ``task_exec_events`` (#1430).
 
     When ``rows`` is supplied, skip the table scan unless at least one row is a
-    ``needs_human`` PR-mismatch candidate.
+    ``needs_human`` PR-mismatch candidate. Re-verifies every candidate event
+    against live DB/outbox evidence so stale or conflicting evidence invalidates
+    the exception on every admission path.
     """
     if rows is not None and not any(
         row["status"] == "needs_human"
@@ -2830,38 +2973,19 @@ def _rebound_pr_records(conn, *, project=None, rows=None):
     ):
         return {}
     rebound, _ = _load_rebound_prs(conn, project=project)
-    return rebound
-
-
-def _rebind_row_pushed_commit(conn, task_id, ctx, new_pr):
-    """Extract the verified 40-hex pushed commit for a PR-mismatch row, failing closed."""
-    candidates = [ctx.get(RESULT_COMMIT_CONTEXT_KEY)]
-    artifact = ctx.get("result_artifact")
-    if isinstance(artifact, dict):
-        candidates.append(artifact.get("commit"))
-    outbox = conn.execute(
-        "SELECT result_json FROM cascade_outbox WHERE parent_task_id=?",
-        (task_id,),
-    ).fetchone()
-    if outbox is not None:
-        try:
-            posted = json.loads(outbox["result_json"])
-        except (TypeError, ValueError):
-            return None
-        if not isinstance(posted, dict):
-            return None
-        posted_pr = posted.get("pr_number")
-        if posted_pr is not None and normalize_pr_number(posted_pr) != new_pr:
-            return None
-        candidates.append(posted.get("commit"))
-    sha, conflict = _checked_shas(candidates)
-    return None if conflict or not sha else sha
+    if not rebound:
+        return {}
+    return {
+        tid: rec for tid, rec in rebound.items()
+        if _live_rebind_valid(conn, tid, rec, project=project)
+    }
 
 
 def _rebind_target(conn, *, project, task_id):
     """Resolve and validate a ``needs_human`` PR-mismatch row for rebinding (#1430)."""
     row = conn.execute(
-        "SELECT task_id, task_type, status, pr_number, project, context "
+        "SELECT task_id, task_type, status, pr_number, project, context, "
+        "result_posted_at, summary, error_info "
         "FROM tasks WHERE task_id=? AND project=?",
         (task_id, project),
     ).fetchone()
@@ -2887,9 +3011,9 @@ def _rebind_target(conn, *, project, task_id):
     repo = ctx.get("repo")
     if not isinstance(repo, str) or not _REPO_SLUG_RE.fullmatch(repo):
         raise LineageHumanGateError(task_id, "UNKNOWN_LINEAGE:rebind_repo_unresolved")
-    pushed_commit = _rebind_row_pushed_commit(conn, task_id, ctx, new_pr)
-    if not pushed_commit:
-        raise LineageHumanGateError(task_id, "rebind_pushed_commit_unresolved")
+    pushed_commit, evidence_err = _rebind_row_evidence(conn, row, ctx, old_pr, new_pr)
+    if evidence_err is not None or not pushed_commit:
+        raise LineageHumanGateError(task_id, evidence_err or "rebind_pushed_commit_unresolved")
     parsed = _project_rows(conn, project)
     by_id = {r["task_id"]: (r, c) for r, c, *_ in parsed}
     root = _parsed_root(by_id, task_id)
