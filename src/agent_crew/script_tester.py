@@ -32,13 +32,15 @@ import xml.etree.ElementTree as ElementTree
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import NamedTuple, Optional
 
 from agent_crew.process_cleanup import kill_session
 from agent_crew.protocol import TaskResult
 from agent_crew.auto_batch import BatchHandoff
 from agent_crew.host_suite import HostSuiteAbandoned, HostSuiteDeferred, host_suite_slot
-from agent_crew.script_test_selection import selection_plan
+from agent_crew import script_testmon
+from agent_crew.script_test_selection import selection_plan, shared_configuration_changed
 
 logger = logging.getLogger(__name__)
 
@@ -401,6 +403,9 @@ class RunOutcome:
     node_outcomes_error: Optional[str] = None
     node_failure_counts: Optional[dict] = None
     unsafe_nodeids: list = field(default_factory=list)
+    # Transient evidence from the pytest controller, including under xdist.
+    collected: int | None = None
+    testmon_mode: str | None = None
 
     @property
     def clean(self) -> bool:
@@ -783,8 +788,19 @@ _NODEID_PROPERTY = "agent_crew_nodeid"
 # Loaded into the target interpreter, including xdist workers. Take identity
 # directly from pytest's report; JUnit classname/name cannot recover paths.
 _NODEID_PLUGIN = """
+import json
+from pathlib import Path
 import pytest
 from _pytest.junitxml import bin_xml_escape
+
+def pytest_sessionfinish(session):
+    if hasattr(session.config, "workerinput"):
+        return
+    tm = getattr(session.config, "testmon_config", None)
+    mode = None
+    if getattr(tm, "collect", False):
+        mode = "select" if getattr(tm, "select", False) else "record"
+    Path(__file__).with_suffix(".json").write_text(json.dumps([session.testscollected, mode]))
 
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_makereport(item, call):
@@ -891,6 +907,12 @@ def run_recording_nodes(runner: Callable, command: str, cwd: str, timeout_s: flo
             filter(None, [env.get("PYTEST_ADDOPTS", ""), shlex.quote(f"--junitxml={path}"),
                           "-p _agent_crew_nodeids"]))
         outcome = runner(command, cwd, timeout_s, env=env)
+        try:
+            collected, mode = json.loads((Path(tmp) / "_agent_crew_nodeids.json").read_text())
+            if type(collected) is int and collected >= 0:
+                outcome.collected, outcome.testmon_mode = collected, mode
+        except (OSError, TypeError, ValueError):
+            pass
         if outcome.node_outcomes is None and outcome.node_outcomes_error is None:
             (outcome.node_outcomes, outcome.node_outcomes_error,
              outcome.node_failure_counts, outcome.unsafe_nodeids) = _read_junit_evidence(path)
@@ -904,6 +926,90 @@ def _cacheable_base(run: RunOutcome) -> bool:
     """Only pytest exits 0 and 1 give a verdict. Other exits can leave partial reports."""
     return (not run.timed_out and type(run.exit_code) is int and run.exit_code in (0, 1)
             and bool(run.node_outcomes) and not run.node_outcomes_error)
+
+
+def _publish_testmon_base(snapshot, path, run, runner, command, checkout, timeout_s, env):
+    """Independently collect the plain suite before trusting a testmon run."""
+    if (not _cacheable_base(run) or run.testmon_mode != "record"
+            or run.collected != len(run.node_outcomes) or run.duration_s >= timeout_s):
+        return
+    try:
+        full = run_recording_nodes(runner, command + " --collect-only", checkout,
+                                   timeout_s - run.duration_s, env)
+        run.duration_s += full.duration_s
+        if full.clean and full.collected == run.collected and not full.testmon_mode:
+            snapshot.publish(path, run.exit_code, full.collected, run.node_outcomes)
+    except (OSError, subprocess.SubprocessError, sqlite3.Error):
+        logger.warning("Cannot verify or store testmon snapshot", exc_info=True)
+
+
+def _suite_run(runner: Callable, command: str, checkout: str, timeout_s: float, env: dict, *,
+               snapshot: script_testmon.Snapshot | None = None,
+               selection_digest: str | None = None) -> tuple[RunOutcome, bool]:
+    """Instrument a fresh full base or an isolated head copy, within one slot."""
+    if not snapshot:
+        return run_recording_nodes(runner, command, checkout, timeout_s, env), False
+
+    spent = 0.0
+    try:
+        cache_dir = snapshot.data.parent.parent
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=cache_dir) as tmp:
+            path = Path(tmp) / "suite.testmondata"
+            if selection_digest and not snapshot.copy_to(path, selection_digest):
+                raise OSError("testmon snapshot changed while waiting for slot")
+            flags = "--testmon" if selection_digest else "--testmon --testmon-noselect"
+            # testmon 2.2 checks pytest's "lf" even when the cache plugin is
+            # disabled. Explicit selection skips that check on plain commands.
+            if selection_digest and "no:cacheprovider" in command:
+                flags += " --testmon-forceselect"
+            instrumented = {**env, "TESTMON_DATAFILE": str(path),
+                            "PYTEST_ADDOPTS": (env.get("PYTEST_ADDOPTS", "") + " " + flags).strip()}
+            run = run_recording_nodes(runner, command, checkout, timeout_s, instrumented)
+            if run.timed_out:
+                return run, bool(selection_digest)
+            if selection_digest:
+                if (_cacheable_base(run) and run.testmon_mode == "select"
+                        and run.collected == len(run.node_outcomes)):
+                    return run, True
+            elif _cacheable_base(run) or "testmon" not in run.output_tail.lower():
+                # Preserve the original verdict on ordinary collection errors
+                # and interruptions. Neither can authorize a snapshot.
+                _publish_testmon_base(snapshot, path, run, runner, command, checkout, timeout_s, env)
+                return run, False
+            spent = run.duration_s
+    except (OSError, subprocess.SubprocessError, sqlite3.Error):
+        logger.warning("Testmon unavailable, running plain suite", exc_info=True)
+    if spent >= timeout_s:
+        return RunOutcome(None, timed_out=True, duration_s=spent), False
+    run = run_recording_nodes(runner, command, checkout, timeout_s - spent, env)
+    run.duration_s += spent
+    return run, False
+
+
+def _target_has_testmon(command: str, checkout: str, env: dict) -> bool:
+    """Probe the target interpreter without starting pytest, even on receipt reuse."""
+    interpreters = _pytest_interpreters(shlex.split(command), env, checkout)
+    if not interpreters:
+        return False
+    try:
+        return subprocess.run([interpreters[0], "-c", "import testmon"], cwd=checkout, env=env,
+                              capture_output=True, timeout=10, check=False).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _selection_digest(snapshot, checkout, command, env) -> str | None:
+    if not script_testmon.supported(command, env):
+        return None
+    digest = snapshot.verified_digest()
+    if not digest:
+        return None
+    changed = pr_test_paths(checkout, snapshot.base_sha)[1]
+    if (changed and not shared_configuration_changed(changed)
+            and _target_has_testmon(command, checkout, env)):
+        return digest
+    return None
 
 
 def base_outcome(repo: str, base_sha: str, command: str, timeout_s: float,
@@ -951,7 +1057,13 @@ def base_outcome(repo: str, base_sha: str, command: str, timeout_s: float,
             launched, env, injection = cap_xdist_workers(command, env, worker_cap,
                                                          cwd=checkout)
         with _full_suite_slot(load_gate, record) as slot_receipt:
-            outcome = run_recording_nodes(runner, launched, checkout, timeout_s, env)
+            snapshot = None
+            if (script_testmon.supported(command, env)
+                    and not (record or {}).get("collection_command")
+                    and not contended and not slot_receipt["host_suite_contended"]
+                    and _target_has_testmon(command, checkout, env)):
+                snapshot = script_testmon.Snapshot.for_suite(cache_dir, base_sha, command, identity)
+            outcome, _ = _suite_run(runner, launched, checkout, timeout_s, env, snapshot=snapshot)
         if worker_cap is not None:
             outcome.worker_cap = worker_cap_receipt(injection, launched, outcome)
     path = path_for(None if worker_cap is None else
@@ -1048,6 +1160,7 @@ def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional
     """
     record: dict = {"executor": SCRIPT_TESTER, "provider_calls": 0,
                     "project": project, "task_id": task_id, "priority": priority,
+                    "selection_mode": "full", "datafile_digest": None, "selected_node_count": 0,
                     "base_sha": base_sha, "head_sha": head_sha, "rebased": True,
                     "pre_existing": [], "new_failures": [], "flaky": [], "reruns": {}}
     try:
@@ -1066,12 +1179,22 @@ def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional
             # Resolve the actual launch before even a targeted --collect-only.
             # Empty selections still require collection and cannot pass.
             cap = max_workers()
+            snapshot = None
             if plan["command"]:
                 command = record["command"] = plan["command"]
                 suite_command, suite_env, injection = cap_xdist_workers(
                     command, head_env, cap, cwd=checkout)
                 record["suite_command"] = suite_command
                 record["env_fingerprint"] = environment_fingerprint(suite_env, checkout)
+                if (not plan.get("force_full") and not plan.get("collection_command")
+                        and plan.get("scope_fallback") != "invalid_scope"):
+                    candidate = script_testmon.Snapshot.for_suite(
+                        cache_dir, base_sha, command, _test_environment_identity(state, timeout_s))
+                    digest = _selection_digest(candidate, checkout, command, suite_env)
+                    if digest:
+                        snapshot = candidate
+                        record.update(selection_mode="testmon", datafile_digest=digest,
+                                      effective_test_scope="targeted")
                 if receipt_lookup and _reuse_suite_receipt(record, receipt_lookup):
                     return record
             collection_duration = 0.0
@@ -1101,8 +1224,15 @@ def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional
                     return record
             _admit_full_suite(load_gate, record)
             with _full_suite_slot(load_gate, record):
-                head = run_recording_nodes(
-                    runner, suite_command, checkout, timeout_s - collection_duration, suite_env)
+                head, selected = _suite_run(
+                    runner, suite_command, checkout, timeout_s - collection_duration, suite_env,
+                    snapshot=snapshot, selection_digest=record["datafile_digest"])
+            if snapshot and not selected:
+                record.update(selection_mode="full", datafile_digest=None,
+                              effective_test_scope="full_suite", scope_fallback="testmon_unavailable")
+            record["selected_node_count"] = (
+                head.collected if head.collected is not None else len(head.node_outcomes or {})
+                or sum(n for k, n in head.counts.items() if k != "deselected"))
             record["worker_cap"] = worker_cap_receipt(injection, suite_command, head)
             record["head"] = head.to_dict()
             record["counts"] = dict(head.counts)
@@ -1237,7 +1367,9 @@ def _counts_text(counts: Mapping) -> str:
 def record_to_result(task_id: str, record: Mapping, pr_number=None) -> TaskResult:
     """Include the scope decision for every verdict, including failures."""
     result = _record_to_result(task_id, record, pr_number)
-    if record.get('scope_fallback'):
+    if record.get("selection_mode") == "testmon":
+        result.summary += f"; testmon selected={record['selected_node_count']}"
+    elif record.get('scope_fallback'):
         result.summary += (f"; scope={record['effective_test_scope']}"
                            f" reason={record['scope_fallback']}")
     return result
@@ -1255,7 +1387,7 @@ def _record_to_result(task_id: str, record: Mapping, pr_number=None) -> TaskResu
                       f"{record.get('ci_not_gated')})" if record.get("ci_not_gated") else "")
                    + (f"; pre_existing failures not blamed on PR: {len(pre)}" if pre else "")
                    + (f"; flaky: {', '.join(flaky[:20])}" if flaky else ""))
-        if record.get("effective_test_scope") == "targeted":
+        if record.get("effective_test_scope") == "targeted" and record.get("selection_mode") != "testmon":
             files = record.get("selected_test_files", [])
             summary += f"; targeted selected={len(files)}"
             summary += (f" files={', '.join(files)}" if files else
@@ -1310,7 +1442,7 @@ def head_has_workflows(repo: str, head_sha: str) -> bool:
     return any(path.endswith((".yml", ".yaml")) for path in result.stdout.splitlines())
 
 
-def integration_test_task(task, repo: str, project: str) -> bool:
+def integration_test_task(task, repo: str, project: str, has_snapshot: bool = False) -> bool:
     """Integration markers only increase scope; verify PR metadata before reducing.
 
     Unknown PR metadata keeps the full command. Task context can request more
@@ -1321,7 +1453,7 @@ def integration_test_task(task, repo: str, project: str) -> bool:
         scope = load_scope(repo, project)
     except (OSError, ValueError):
         return True
-    if scope["source_kind"] != "operator" or scope["full_suite"]:
+    if scope["full_suite"] or (scope["source_kind"] != "operator" and not has_snapshot):
         return True
     ctx = task.context or {}
     if ctx.get("integration_pr") or ctx.get("is_integration") or ctx.get("is_integration_pr"):
@@ -1368,7 +1500,9 @@ def execute_test_task(task, *, repo: str, state: Optional[Mapping], cache_dir: s
         if ctx.get("test_scope") not in (None, ""):
             logger.warning("script test: ingress test_scope ignored (§7.2) task_id=%s requested=%r",
                            task.task_id, ctx.get("test_scope"))
-        force_full = integration_test_task(task, repo, project)
+        has_snapshot = script_testmon.enabled() and any(
+            (Path(cache_dir) / "testmon").glob(f"{base_sha}-*.json"))
+        force_full = integration_test_task(task, repo, project, has_snapshot)
         record = run_script_test(repo, base_sha=base_sha, head_sha=head_sha, state=state,
                                  cache_dir=cache_dir, runner=runner, load_gate=load_gate,
                                  receipt_lookup=receipt_lookup,
@@ -1449,7 +1583,8 @@ def run_script_test(*args, **kwargs) -> dict:
     record = _run_script_test(*args, **kwargs)
     # Seal once after classification, within the existing script_test record.
     receipt = {key: record.get(key) for key in (
-        "head_sha", "base_sha", "tree_hash", "suite_command", "env_fingerprint", "outcome")}
+        "head_sha", "base_sha", "tree_hash", "suite_command", "env_fingerprint", "outcome",
+        "selection_mode", "datafile_digest", "selected_node_count")}
     counts = record.get("counts") or {}
     receipt["counts"] = {"passed": counts.get("passed", 0),
                          "failed": counts.get("failed", 0),
@@ -1473,6 +1608,21 @@ def validate_receipt(record, expected: Mapping) -> str:
                         ("env_fingerprint", "env_fingerprint_mismatch")):
         if not expected.get(key) or receipt.get(key) != expected[key]:
             return reason
+    mode = receipt.get("selection_mode", "full")  # pre-selection v1 receipts were full
+    if (mode != expected.get("selection_mode", "full")
+            and not (mode == "full" and expected.get("allow_full_fallback"))):
+        return "selection_mode_mismatch"
+    if "selection_mode" in receipt and (
+            type(receipt.get("selected_node_count")) is not int or receipt["selected_node_count"] < 0):
+        return "receipt_corrupt"
+    if mode == "testmon":
+        if (not receipt.get("datafile_digest")
+                or receipt["datafile_digest"] != expected.get("datafile_digest")):
+            return "datafile_digest_mismatch"
+        if not receipt["selected_node_count"]:
+            return "receipt_corrupt"
+    elif mode != "full" or receipt.get("datafile_digest") is not None:
+        return "receipt_corrupt"
     counts = receipt.get("counts")
     if (not isinstance(counts, dict) or any(type(counts.get(k)) is not int or counts[k] < 0
             for k in ("passed", "failed", "new_failures"))):
@@ -1508,6 +1658,7 @@ def _reuse_suite_receipt(record: dict, lookup: ReceiptLookup) -> bool:
                     or any(counts.get(k, 0) != receipt["counts"][k] for k in ("passed", "failed"))):
                 continue
             record.update(outcome=PASSED, duration_s=0.0, counts=counts,
+                          selected_node_count=receipt.get("selected_node_count", sum(counts.values())),
                           pre_existing=prior.get("pre_existing", []), flaky=prior.get("flaky", []),
                           reused_receipt={"task_id": task_id, "digest": receipt["digest"]})
             return True
@@ -1516,14 +1667,25 @@ def _reuse_suite_receipt(record: dict, lookup: ReceiptLookup) -> bool:
     return False
 
 
-def expected_receipt(repo: str, base_sha: str, head_sha: str, state: Mapping) -> dict:
+def expected_receipt(repo: str, base_sha: str, head_sha: str, state: Mapping,
+                     cache_dir: str = "") -> dict:
     """Reconstruct current inputs without running a suite."""
     with Checkout(repo, base_sha, head_sha) as checkout:
-        command = resolve_test_config(state, checkout).command
+        config = resolve_test_config(state, checkout)
+        command = config.command
         if not command:
             raise ValueError("no test command configured")
         launched, env, _ = cap_xdist_workers(command, test_environment(checkout, state),
                                              max_workers(), cwd=checkout)
+        digest = None
+        if cache_dir:
+            snapshot = script_testmon.Snapshot.for_suite(
+                cache_dir, base_sha, command, _test_environment_identity(state, config.timeout_s))
+            digest = _selection_digest(snapshot, checkout, command, env)
+        # Publication can also accept the plain run after a cold start or a
+        # plugin failure. Dispatch reuse always requires the exact mode.
         return {"head_sha": head_sha, "base_sha": base_sha,
+                "selection_mode": "testmon" if digest else "full",
+                "datafile_digest": digest, "allow_full_fallback": bool(digest),
                 "tree_hash": _git(checkout, "write-tree").stdout.strip(),
                 "suite_command": launched, "env_fingerprint": environment_fingerprint(env, checkout)}

@@ -383,7 +383,8 @@ def test_pr(number, head, main, work_dir, record=None):
     try:
         with (db.parent / "state.json").open() as stream:
             state = json.load(stream)
-        expected = script_tester.expected_receipt(str(ROOT), main, head, state)
+        expected = script_tester.expected_receipt(
+            str(ROOT), main, head, state, str(db.parent / "script_test_cache"))
         queue = TaskQueue(str(db), read_only=True)
         for task in queue.list_test_tasks_for_pr(number):
             if task.task_type != "test" or (task.context or {}).get("pr_number") != number:
