@@ -146,6 +146,10 @@ def selection_plan(checkout: str, command: str,
         return {**plan, 'scope_fallback': 'unsupported_command_or_diff'}
     if shared_configuration_changed(changed):
         return {**plan, 'scope_fallback': 'shared_test_configuration'}
+    # A mapped Python change must not hide consumers of changed data files.
+    # Non-Python-only diffs retain the operator's empty-selection handling.
+    if plan['non_python_changes'] and any(path.endswith('.py') for path in changed):
+        return {**plan, 'scope_fallback': 'mixed_non_python_changes'}
     options, roots = parts
     try:
         selected, attributions = test_attributions(checkout, roots, changed)

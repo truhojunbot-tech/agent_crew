@@ -1006,7 +1006,9 @@ def _selection_digest(snapshot, checkout, command, env) -> str | None:
     if not digest:
         return None
     changed = pr_test_paths(checkout, snapshot.base_sha)[1]
-    if (changed and not shared_configuration_changed(changed)
+    # Line coverage cannot identify consumers of fixtures, schemas or scripts.
+    if (changed and all(path.endswith(".py") for path in changed)
+            and not shared_configuration_changed(changed)
             and _target_has_testmon(command, checkout, env)):
         return digest
     return None
@@ -1060,9 +1062,11 @@ def base_outcome(repo: str, base_sha: str, command: str, timeout_s: float,
             snapshot = None
             if (script_testmon.supported(command, env)
                     and not (record or {}).get("collection_command")
-                    and not contended and not slot_receipt["host_suite_contended"]
-                    and _target_has_testmon(command, checkout, env)):
-                snapshot = script_testmon.Snapshot.for_suite(cache_dir, base_sha, command, identity)
+                    and not contended and not slot_receipt["host_suite_contended"]):
+                # Worker-specific result caches share a single sealed snapshot.
+                candidate = script_testmon.Snapshot.for_suite(cache_dir, base_sha, command, identity)
+                if not candidate.verified_digest() and _target_has_testmon(command, checkout, env):
+                    snapshot = candidate
             outcome, _ = _suite_run(runner, launched, checkout, timeout_s, env, snapshot=snapshot)
         if worker_cap is not None:
             outcome.worker_cap = worker_cap_receipt(injection, launched, outcome)
@@ -1442,36 +1446,44 @@ def head_has_workflows(repo: str, head_sha: str) -> bool:
     return any(path.endswith((".yml", ".yaml")) for path in result.stdout.splitlines())
 
 
-def integration_test_task(task, repo: str, project: str, has_snapshot: bool = False) -> bool:
-    """Integration markers only increase scope; verify PR metadata before reducing.
+_INTEGRATION_MARKER = re.compile(r"(?:^|[^A-Za-z0-9])(?:integration|union)(?:$|[^A-Za-z0-9])", re.I)
 
-    Unknown PR metadata keeps the full command. Task context can request more
-    testing but can never authorize a reduction.
-    """
+
+def _scope_requires_full(repo: str, project: str, has_snapshot: bool) -> bool:
     from agent_crew.testing_policy import load_scope
     try:
         scope = load_scope(repo, project)
     except (OSError, ValueError):
         return True
-    if scope["full_suite"] or (scope["source_kind"] != "operator" and not has_snapshot):
-        return True
+    return scope["full_suite"] or (scope["source_kind"] != "operator" and not has_snapshot)
+
+
+def _integration_task_marker(task) -> bool:
     ctx = task.context or {}
-    if ctx.get("integration_pr") or ctx.get("is_integration") or ctx.get("is_integration_pr"):
-        return True
-    marker = re.compile(r"(?:^|[^A-Za-z0-9])(?:integration|union)(?:$|[^A-Za-z0-9])", re.I)
-    if marker.search(task.branch or ""):
-        return True
-    if not ctx.get("pr_number"):
+    return (any(ctx.get(key) for key in ("integration_pr", "is_integration", "is_integration_pr"))
+            or bool(_INTEGRATION_MARKER.search(getattr(task, "branch", "") or "")))
+
+
+def _pr_requires_full(repo: str, pr_number: int | None) -> bool:
+    """Unknown PR metadata keeps the full command at execution and publication."""
+    if not pr_number:
         return True
     try:
-        args = ["gh", "pr", "view", str(ctx["pr_number"]), "--json", "headRefName,title,labels"]
+        args = ["gh", "pr", "view", str(pr_number), "--json", "headRefName,title,labels"]
         # Resolve against the tested checkout's remote, not an ingress repo hint.
         proc = subprocess.run(args, cwd=repo, capture_output=True, text=True, timeout=30, check=True)
         data = json.loads(proc.stdout)
-        return any(marker.search(value) for value in
+        return any(_INTEGRATION_MARKER.search(value) for value in
                    [data["headRefName"], data["title"], *[label["name"] for label in data["labels"]]])
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
         return True
+
+
+def integration_test_task(task, repo: str, project: str, has_snapshot: bool = False) -> bool:
+    """Task context can request more testing but can never authorize a reduction."""
+    return (_scope_requires_full(repo, project, has_snapshot)
+            or _integration_task_marker(task)
+            or _pr_requires_full(repo, (task.context or {}).get("pr_number")))
 
 
 def execute_test_task(task, *, repo: str, state: Optional[Mapping], cache_dir: str,
@@ -1594,7 +1606,7 @@ def run_script_test(*args, **kwargs) -> dict:
     return record
 
 
-def validate_receipt(record, expected: Mapping) -> str:
+def validate_receipt(record, expected: Mapping, *, task=None) -> str:
     """Empty reason means PASS; missing or mismatched evidence fails closed."""
     receipt = record.get("receipt") if isinstance(record, Mapping) else None
     if not isinstance(receipt, dict):
@@ -1609,6 +1621,8 @@ def validate_receipt(record, expected: Mapping) -> str:
         if not expected.get(key) or receipt.get(key) != expected[key]:
             return reason
     mode = receipt.get("selection_mode", "full")  # pre-selection v1 receipts were full
+    if mode == "testmon" and task is not None and _integration_task_marker(task):
+        return "selection_mode_mismatch"
     if (mode != expected.get("selection_mode", "full")
             and not (mode == "full" and expected.get("allow_full_fallback"))):
         return "selection_mode_mismatch"
@@ -1668,7 +1682,7 @@ def _reuse_suite_receipt(record: dict, lookup: ReceiptLookup) -> bool:
 
 
 def expected_receipt(repo: str, base_sha: str, head_sha: str, state: Mapping,
-                     cache_dir: str = "") -> dict:
+                     cache_dir: str = "", pr_number: int | None = None, project: str = "") -> dict:
     """Reconstruct current inputs without running a suite."""
     with Checkout(repo, base_sha, head_sha) as checkout:
         config = resolve_test_config(state, checkout)
@@ -1678,10 +1692,15 @@ def expected_receipt(repo: str, base_sha: str, head_sha: str, state: Mapping,
         launched, env, _ = cap_xdist_workers(command, test_environment(checkout, state),
                                              max_workers(), cwd=checkout)
         digest = None
-        if cache_dir:
+        # Dispatch checks the project worktree and selection checks the squash.
+        # A full-suite requirement in either location vetoes a selected PASS.
+        if (cache_dir and not _scope_requires_full(repo, project, has_snapshot=True)
+                and not _scope_requires_full(checkout, project, has_snapshot=True)):
             snapshot = script_testmon.Snapshot.for_suite(
                 cache_dir, base_sha, command, _test_environment_identity(state, config.timeout_s))
             digest = _selection_digest(snapshot, checkout, command, env)
+            if digest and _pr_requires_full(repo, pr_number):
+                digest = None
         # Publication can also accept the plain run after a cold start or a
         # plugin failure. Dispatch reuse always requires the exact mode.
         return {"head_sha": head_sha, "base_sha": base_sha,

@@ -1,6 +1,7 @@
 """Immutable, per-base pytest-testmon snapshots in the script tester state directory."""
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -92,5 +93,12 @@ class Snapshot:
             "datafile_digest": digest(path),
         }))
         self.data.parent.mkdir(exist_ok=True)
-        os.replace(path, self.data)
-        os.replace(meta, self.metadata)
+        # Another base run can finish after our cache check. Serialize writers
+        # across that final check and both renames. Readers only trust a pair
+        # once its digest matches, and that pair is never replaced.
+        with self.data.with_suffix(".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if self.verified_digest():
+                return
+            os.replace(path, self.data)
+            os.replace(meta, self.metadata)
