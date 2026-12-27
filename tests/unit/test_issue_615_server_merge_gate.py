@@ -371,6 +371,8 @@ def test_merge_failure_exits_wake_coordinator(tmp_path, monkeypatch, exit_case):
 
 def test_merge_succeeded_stays_wake_none(tmp_path, monkeypatch):
     monkeypatch.delenv("AGENT_CREW_AUTO_MERGE", raising=False)
+    # #1441 suppresses merged lineage ends by default. Check the tag on delivery.
+    monkeypatch.setenv("AGENT_CREW_NOTICE_ACTIONABLE_ONLY", "0")
     monkeypatch.setattr(
         "agent_crew.conformance_gate._conformance_gate_allows_merge",
         lambda *a, **k: True,

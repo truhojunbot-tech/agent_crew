@@ -30,6 +30,7 @@ SCHEMA_SIGNATURES = {
     12: "cfb2bb014c64d1f3886dc40cd680caf1f52d35cc38eb0cd9ed2be9d2993487e5",
     13: "e5ddceaee17c066afb88b33a6b5f440edfd59f126b93caf95fb1fe0a3589a972",
     14: "fcc2916be2a7dde3a75bd85442da5312790f5e3ee560746a27c11202a40cc39b",
+    15: "2389720fd125ff808b449683f4e2a6d41595f568c85d5726c7a5ca99ee9ef7b0",
 }
 _SOURCE_ROOT = Path(__file__).resolve().parents[2] / "src" / "agent_crew"
 _DDL_SOURCES = {
@@ -196,3 +197,17 @@ def test_version_13_db_gains_admission_projection_objects_idempotently(tmp_path)
             rows = conn.execute("SELECT id FROM admission_projection_version").fetchall()
         assert present == v14_objects
         assert rows == [(1,)]
+
+
+def test_version_14_merge_receipt_keeps_unknown_repository(tmp_path):
+    db = str(tmp_path / "tasks.db")
+    queue = TaskQueue(db)
+    queue.external_op_reserve("merge:pr:1", 1)
+    queue.external_op_mark("merge:pr:1", "done")
+    with sqlite3.connect(db) as conn:
+        conn.execute("ALTER TABLE external_op DROP COLUMN merge_repo")
+    for _ in range(2):
+        receipt = TaskQueue(db).external_op_get("merge:pr:1")
+        assert receipt["state"] == "done"
+        assert receipt["pr_number"] == 1
+        assert receipt["merge_repo"] is None

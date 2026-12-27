@@ -68,7 +68,13 @@ def test_malformed_row_always_wakes():
 
 # ── through the emitter ──────────────────────────────────────────────────
 
-def test_second_copy_of_same_hold_does_not_wake(tmp_path):
+@pytest.fixture
+def deliver_state_notices(monkeypatch):
+    # #1441 normally records pool holds without sending them to the wake policy.
+    monkeypatch.setenv("AGENT_CREW_NOTICE_ACTIONABLE_ONLY", "0")
+
+
+def test_second_copy_of_same_hold_does_not_wake(tmp_path, deliver_state_notices):
     queue = TaskQueue(str(tmp_path / "tasks.db"))
     _task(queue, "review-a", branch="agent/a")
     _task(queue, "review-b", branch="agent/b")
@@ -78,7 +84,7 @@ def test_second_copy_of_same_hold_does_not_wake(tmp_path):
     assert second[0].endswith("wake=none why=dup_of=review-a")
 
 
-def test_dedupe_window_expires(tmp_path, monkeypatch):
+def test_dedupe_window_expires(tmp_path, monkeypatch, deliver_state_notices):
     monkeypatch.setenv("AGENT_CREW_NOTICE_DEDUPE_TTL_S", "0")
     queue = TaskQueue(str(tmp_path / "tasks.db"))
     _task(queue, "review-a", branch="agent/a")
@@ -87,7 +93,7 @@ def test_dedupe_window_expires(tmp_path, monkeypatch):
     assert "wake=coordinator" in _send(queue, "review-b", "pool_hold_parked", "hold")[0]
 
 
-def test_failed_delivery_records_no_wake_key(tmp_path):
+def test_failed_delivery_records_no_wake_key(tmp_path, deliver_state_notices):
     queue = TaskQueue(str(tmp_path / "tasks.db"))
     _task(queue, "review-a", branch="agent/a")
     _task(queue, "review-b", branch="agent/b")
@@ -131,7 +137,7 @@ def test_finished_lineage_end_skips_lookups(tmp_path, monkeypatch):
     assert sent[0].endswith("wake=none why=terminal_completed")
 
 
-def test_policy_off_leaves_message_unchanged(tmp_path, monkeypatch):
+def test_policy_off_leaves_message_unchanged(tmp_path, monkeypatch, deliver_state_notices):
     monkeypatch.setenv("AGENT_CREW_NOTICE_WAKE_POLICY", "0")
     queue = TaskQueue(str(tmp_path / "tasks.db"))
     _task(queue, "review-a")
@@ -145,7 +151,7 @@ def test_tagged_message_stays_within_limit(tmp_path):
     assert len(sent[0]) <= 1000 and "wake=coordinator" in sent[0]
 
 
-def test_policy_error_fails_open(tmp_path, monkeypatch):
+def test_policy_error_fails_open(tmp_path, monkeypatch, deliver_state_notices):
     monkeypatch.setattr(policy, "gather_facts", lambda *a, **k: 1 / 0)
     queue = TaskQueue(str(tmp_path / "tasks.db"))
     _task(queue, "review-a")
@@ -387,7 +393,11 @@ def test_withheld_review_wake_uses_stored_context_only(tmp_path, context, expect
     ("reserved", "head=aaaa CI pending since=1: unit", "wake=none why=terminal_completed"),
     (None, None, "wake=none why=terminal_completed"),
 ])
-def test_completed_test_merge_op_wake_uses_stored_op_only(tmp_path, op_state, last_error, expected):
+def test_completed_test_merge_op_wake_uses_stored_op_only(
+        tmp_path, monkeypatch, op_state, last_error, expected):
+    if op_state == "done":
+        # Exercise the wake tag when merged lineage ends are delivered (#1441).
+        monkeypatch.setenv("AGENT_CREW_NOTICE_ACTIONABLE_ONLY", "0")
     queue = TaskQueue(str(tmp_path / "tasks.db"))
     _task(queue, "test-a", task_type="test", pr_number=615)
     if op_state is not None:
