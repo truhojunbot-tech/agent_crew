@@ -350,6 +350,9 @@ def _lineage_pr_is_merged(queue: TaskQueue, task, ctx: dict) -> bool:
     info = getattr(task, "error_info", None)
     if isinstance(info, dict) and str(info.get("reason") or "").strip() == "pr_merged":
         return True
+    task_id = getattr(task, "task_id", None)
+    if task_id and queue.lineage_pr_is_merged(task_id):
+        return True
     return False
 
 
@@ -539,7 +542,10 @@ def _coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
         notice_class, state_reason = _classify_coordinator_notice(
             queue, task, ctx, notice_kind, lineage_end=lineage_end)
         if notice_class == "state" and _notice_actionable_only():
-            if queue.claim_coordinator_notice(task_id, kind, detail=safe_detail, posted=False):
+            if queue.claim_coordinator_notice(
+                task_id, kind, detail=safe_detail, posted=False,
+                state_reason=state_reason,
+            ):
                 logger.info(
                     "coordinator notice suppressed (state=%s) task=%s kind=%s %s",
                     state_reason or notice_kind, task_id, notice_kind, safe_detail,

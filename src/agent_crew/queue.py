@@ -8769,6 +8769,8 @@ class TaskQueue:
                 if target != task_id and notice[0] == target and conn.execute(
                         "SELECT 1 FROM task_exec_events WHERE task_id=? AND event IN "
                         "('coordinator_notice_pending','coordinator_notice') "
+                        "AND (event = 'coordinator_notice_pending' "
+                        "     OR COALESCE(json_extract(fields, '$.posted'), 1) != 0) "
                         "AND json_extract(fields, '$.kind')=? LIMIT 1", (target, notice[1])).fetchone():
                     notice = (task_id, notice[1], notice[2])
                 self._append_exec_event_on(conn, notice[0], "coordinator_notice_pending",
@@ -9050,6 +9052,8 @@ class TaskQueue:
         if not conn.execute(
             "SELECT 1 FROM task_exec_events WHERE task_id=? "
             "AND event IN ('coordinator_notice_pending', 'coordinator_notice') "
+            "AND (event = 'coordinator_notice_pending' "
+            "     OR COALESCE(json_extract(fields, '$.posted'), 1) != 0) "
             "AND json_extract(fields, '$.kind')=?", (task_id, kind),
         ).fetchone():
             self._append_exec_event_on(conn, task_id, "coordinator_notice_pending",
@@ -9097,7 +9101,7 @@ class TaskQueue:
         with contextlib.closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             latest = self._latest_notice_on(conn, task_id, kind)
-            if not latest or latest["event"] != "coordinator_notice":
+            if not latest or latest["event"] != "coordinator_notice" or latest["posted"] == 0:
                 return
             if expired_claim_id is not None and latest["event_id"] != expired_claim_id:
                 return
@@ -9105,14 +9109,15 @@ class TaskQueue:
             self._unresolved_notice_on(conn, task_id, kind, latest["event_id"], reason)
 
     def claim_coordinator_notice(self, task_id: str, kind: str, *, detail: str | None = None,
-                                 posted: bool = True) -> bool:
+                                 posted: bool = True, state_reason: str | None = None) -> bool:
         """Lease a terminal-stall notice using the existing exec event log.
 
         The claim is durable across watchdog ticks and process restarts. It is
         taken under the queue write lock so two reconcilers cannot both wake
         the coordinator for the same task and reason (#773). When ``posted`` is
-        False (#1441), record one terminal ``coordinator_notice`` event with
-        ``posted=false`` so state-only notices stay audited without retrying.
+        False (#1441), record a suppressed ``coordinator_notice`` observation
+        with ``posted=false`` (deduplicating repeated suppressions without
+        blocking a later actionable delivery claim or consuming attempts).
         """
         conn = self._connect()
         try:
@@ -9120,6 +9125,15 @@ class TaskQueue:
             if kind == "successor_refused" and conn.execute(
                 "SELECT 1 FROM task_exec_events WHERE task_id=? "
                 "AND event='legacy_refusal_unresolved'", (task_id,),
+            ).fetchone():
+                conn.rollback()
+                return False
+            if conn.execute(
+                "SELECT 1 FROM task_exec_events WHERE task_id=? "
+                "AND event IN ('coordinator_notice_delivered', "
+                "'coordinator_notice_unresolved', 'coordinator_notice_gave_up') "
+                "AND json_extract(fields, '$.kind')=? LIMIT 1",
+                (task_id, kind),
             ).fetchone():
                 conn.rollback()
                 return False
@@ -9136,32 +9150,33 @@ class TaskQueue:
                     logger.exception("conflict notice ack still pending task=%s kind=%s",
                                      task_id, kind)
                 return False
-            if latest and latest["event"] in ("coordinator_notice_delivered",
-                                              "coordinator_notice_unresolved",
-                                              "coordinator_notice_gave_up"):
-                conn.rollback()
-                return False
             if latest and latest["event"] == "coordinator_notice":
                 if latest["posted"] == 0:
-                    conn.rollback()
-                    return False
-                if now - latest["at"] < _COORDINATOR_NOTICE_LEASE_S:
-                    conn.rollback()
-                    return False
-                if kind.startswith(CONFLICT_REBASE_NOTICE_PREFIX):
-                    self._unresolved_notice_on(conn, task_id, kind, latest["event_id"],
-                                               "lease_expired")
-                    conn.commit()
-                    return False
+                    if not posted:
+                        conn.rollback()
+                        return False
+                else:
+                    if now - latest["at"] < _COORDINATOR_NOTICE_LEASE_S:
+                        conn.rollback()
+                        return False
+                    if kind.startswith(CONFLICT_REBASE_NOTICE_PREFIX):
+                        self._unresolved_notice_on(conn, task_id, kind, latest["event_id"],
+                                                   "lease_expired")
+                        conn.commit()
+                        return False
             if not posted:
+                fields = {"kind": kind, "detail": detail, "posted": False}
+                if state_reason is not None:
+                    fields["state_reason"] = state_reason
                 self._append_exec_event_on(conn, task_id, "coordinator_notice",
-                                           now, kind=kind, detail=detail, posted=False)
+                                           now, **fields)
                 conn.commit()
                 return True
             attempts = conn.execute(
                 "SELECT COUNT(*) FROM task_exec_events WHERE task_id=? "
                 "AND event='coordinator_notice' "
-                "AND json_extract(fields, '$.kind')=?",
+                "AND json_extract(fields, '$.kind')=? "
+                "AND COALESCE(json_extract(fields, '$.posted'), 1) != 0",
                 (task_id, kind),
             ).fetchone()[0]
             if attempts >= _COORDINATOR_NOTICE_MAX_ATTEMPTS:
@@ -9221,12 +9236,14 @@ class TaskQueue:
         return kind, None
 
     def coordinator_notice_detail(self, task_id: str, kind: str) -> str | None:
-        """Read the original payload, including after a failure or lease expiry."""
+        """Read the original delivery payload, including after a failure or lease expiry."""
         conn = self._connect()
         try:
             row = conn.execute(
                 "SELECT json_extract(fields, '$.detail') FROM task_exec_events "
                 "WHERE task_id=? AND event IN ('coordinator_notice', 'coordinator_notice_pending') "
+                "AND (event = 'coordinator_notice_pending' "
+                "     OR COALESCE(json_extract(fields, '$.posted'), 1) != 0) "
                 "AND json_extract(fields, '$.kind')=? "
                 "AND json_extract(fields, '$.detail') IS NOT NULL "
                 "ORDER BY event_id LIMIT 1", (task_id, kind)).fetchone()
@@ -9261,7 +9278,7 @@ class TaskQueue:
                     return False
                 # A late failure cannot reopen an already reconciled claim.
                 latest = self._latest_notice_on(conn, task_id, kind)
-                if not latest or latest["event"] != "coordinator_notice":
+                if not latest or latest["event"] != "coordinator_notice" or latest["posted"] == 0:
                     conn.rollback()
                     return False
             self._append_exec_event_on(
@@ -9273,7 +9290,8 @@ class TaskQueue:
                 attempts = conn.execute(
                     "SELECT COUNT(*) FROM task_exec_events WHERE task_id=? "
                     "AND event='coordinator_notice' "
-                    "AND json_extract(fields, '$.kind')=?",
+                    "AND json_extract(fields, '$.kind')=? "
+                    "AND COALESCE(json_extract(fields, '$.posted'), 1) != 0",
                     (task_id, kind),
                 ).fetchone()[0]
                 retryable = attempts < _COORDINATOR_NOTICE_MAX_ATTEMPTS
@@ -9288,6 +9306,28 @@ class TaskQueue:
         finally:
             conn.close()
 
+    def _suppressed_notice_is_now_actionable_on(
+        self, conn, task_id: str, kind: str, state_reason: str | None,
+    ) -> bool:
+        """Return True when a live-successor suppression has become actionable (#1441)."""
+        is_live_suppression = (
+            state_reason == "live_successor"
+            or (state_reason is None
+                and (kind == "lineage_end" or kind.startswith("lineage_end:")))
+        )
+        if not is_live_suppression:
+            return False
+        row = conn.execute(
+            "SELECT status FROM tasks WHERE task_id = ?", (task_id,),
+        ).fetchone()
+        if row is None or row["status"] not in ("completed", "needs_human", "failed", "cancelled"):
+            return False
+        if self._has_live_successor_on(conn, task_id):
+            return False
+        if self._lineage_pr_is_merged_on(conn, task_id):
+            return False
+        return True
+
     def retryable_coordinator_notices(self) -> list[tuple[str, str]]:
         """Reconcile expired conflict claims and return only actionable retries."""
         conn = self._connect()
@@ -9298,22 +9338,28 @@ class TaskQueue:
                 "WHERE event IN ('coordinator_notice_pending', 'coordinator_notice', 'coordinator_notice_failed', "
                 "'coordinator_notice_ack_pending', 'coordinator_notice_delivered', "
                 "'coordinator_notice_unresolved', 'coordinator_notice_gave_up') "
-                # A pre-upgrade ack_pending may follow a committed delivery.
-                "GROUP BY task_id, kind HAVING kind NOT GLOB ? "
-                "OR MAX(event='coordinator_notice_delivered')=0) "
+                # A pre-upgrade ack_pending may follow a committed delivery;
+                # delivered, unresolved, and gave_up fences permanently close a key.
+                "GROUP BY task_id, kind HAVING "
+                "MAX(event IN ('coordinator_notice_delivered', "
+                "'coordinator_notice_unresolved', 'coordinator_notice_gave_up'))=0) "
                 "SELECT e.task_id, latest.kind, e.event, e.at, e.event_id, "
-                "json_extract(e.fields, '$.posted') AS posted FROM latest "
+                "json_extract(e.fields, '$.posted') AS posted, "
+                "json_extract(e.fields, '$.state_reason') AS state_reason "
+                "FROM latest "
                 "JOIN task_exec_events e ON e.event_id=latest.event_id "
                 "WHERE NOT (latest.kind='successor_refused' AND EXISTS ("
                 "SELECT 1 FROM task_exec_events u WHERE u.task_id=latest.task_id "
                 "AND u.event='legacy_refusal_unresolved'))",
-                (CONFLICT_REBASE_NOTICE_PREFIX + "*",)
             ).fetchall()
             now = time.time()
             retryable = []
-            for task_id, kind, event, at, event_id, posted in rows:
+            for task_id, kind, event, at, event_id, posted, state_reason in rows:
                 if event == "coordinator_notice":
                     if posted == 0:
+                        if self._suppressed_notice_is_now_actionable_on(
+                                conn, task_id, kind, state_reason):
+                            retryable.append((task_id, kind))
                         continue
                     if now - at < _COORDINATOR_NOTICE_LEASE_S:
                         continue
@@ -11271,35 +11317,112 @@ class TaskQueue:
         finally:
             conn.close()
 
+    @staticmethod
+    def _has_live_successor_on(conn, task_id: str) -> bool:
+        row = conn.execute(
+            "WITH RECURSIVE succ(tid) AS ("
+            "  SELECT task_id FROM tasks WHERE json_valid(context) AND ("
+            "    json_extract(context, '$.prev_task_id') = ? OR "
+            "    json_extract(context, '$.original_task_id') = ? OR "
+            "    json_extract(context, '$.retry_of') = ? OR "
+            "    json_extract(context, '$.fallback_of') = ? OR "
+            "    json_extract(context, '$.fallback_from_task_id') = ?"
+            "  ) "
+            "  UNION "
+            "  SELECT t.task_id FROM tasks t JOIN succ s ON json_valid(t.context) AND ("
+            "    json_extract(t.context, '$.prev_task_id') = s.tid OR "
+            "    json_extract(t.context, '$.original_task_id') = s.tid OR "
+            "    json_extract(t.context, '$.retry_of') = s.tid OR "
+            "    json_extract(t.context, '$.fallback_of') = s.tid OR "
+            "    json_extract(t.context, '$.fallback_from_task_id') = s.tid"
+            "  )"
+            ") "
+            "SELECT 1 FROM tasks t JOIN succ s ON t.task_id = s.tid "
+            "WHERE t.status IN ('pending', 'in_progress', 'waiting_pool') "
+            "OR (t.status = 'blocked' AND t.error_info LIKE '%\"codex_quota_hold\"%') "
+            "LIMIT 1",
+            (task_id, task_id, task_id, task_id, task_id),
+        ).fetchone()
+        return row is not None
+
     def has_live_successor(self, task_id: str) -> bool:
         """Return True when any descendant of task_id is still live (#1441)."""
         conn = self._connect()
         try:
-            row = conn.execute(
-                "WITH RECURSIVE succ(tid) AS ("
-                "  SELECT task_id FROM tasks WHERE json_valid(context) AND ("
-                "    json_extract(context, '$.prev_task_id') = ? OR "
-                "    json_extract(context, '$.original_task_id') = ? OR "
-                "    json_extract(context, '$.retry_of') = ? OR "
-                "    json_extract(context, '$.fallback_of') = ? OR "
-                "    json_extract(context, '$.fallback_from_task_id') = ?"
-                "  ) "
-                "  UNION "
-                "  SELECT t.task_id FROM tasks t JOIN succ s ON json_valid(t.context) AND ("
-                "    json_extract(t.context, '$.prev_task_id') = s.tid OR "
-                "    json_extract(t.context, '$.original_task_id') = s.tid OR "
-                "    json_extract(t.context, '$.retry_of') = s.tid OR "
-                "    json_extract(t.context, '$.fallback_of') = s.tid OR "
-                "    json_extract(t.context, '$.fallback_from_task_id') = s.tid"
-                "  )"
-                ") "
-                "SELECT 1 FROM tasks t JOIN succ s ON t.task_id = s.tid "
-                "WHERE t.status IN ('pending', 'in_progress', 'waiting_pool') "
-                "OR (t.status = 'blocked' AND t.error_info LIKE '%\"codex_quota_hold\"%') "
-                "LIMIT 1",
-                (task_id, task_id, task_id, task_id, task_id),
-            ).fetchone()
-            return row is not None
+            return self._has_live_successor_on(conn, task_id)
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _task_row_pr_merged_on(conn, pr_number, ctx: dict, error_info) -> bool:
+        candidates = [
+            _normalize_pr_number(pr_number),
+            _normalize_pr_number(ctx.get("pr_number")),
+        ]
+        suppressed_merge = ctx.get("suppressed_merge")
+        if isinstance(suppressed_merge, dict):
+            candidates.append(_normalize_pr_number(suppressed_merge.get("pr_number")))
+        for pr in candidates:
+            if pr is not None:
+                row = conn.execute(
+                    "SELECT state FROM external_op WHERE op_key = ?",
+                    (f"merge:pr:{pr}",),
+                ).fetchone()
+                if row and row[0] == "done":
+                    return True
+        if str(ctx.get("pr_state") or "").strip().lower() == "merged":
+            return True
+        if (str(ctx.get("lineage_terminal_reason") or "").strip() == "successor_refused: pr_merged"
+                or str(ctx.get("cascade_outcome") or "").strip() == "successor_refused: pr_merged"):
+            return True
+        if isinstance(error_info, dict) and str(error_info.get("reason") or "").strip() == "pr_merged":
+            return True
+        return False
+
+    def _lineage_pr_is_merged_on(self, conn, task_id: str) -> bool:
+        """Return True when local durable state proves task_id's lineage PR is merged (#1441)."""
+        rows = conn.execute(
+            "WITH RECURSIVE lin(tid) AS ("
+            "  SELECT ? "
+            "  UNION "
+            "  SELECT t.task_id FROM tasks t JOIN lin s ON json_valid(t.context) AND ("
+            "    json_extract(t.context, '$.prev_task_id') = s.tid OR "
+            "    json_extract(t.context, '$.original_task_id') = s.tid OR "
+            "    json_extract(t.context, '$.retry_of') = s.tid OR "
+            "    json_extract(t.context, '$.fallback_of') = s.tid OR "
+            "    json_extract(t.context, '$.fallback_from_task_id') = s.tid"
+            "  )"
+            ") "
+            "SELECT t.pr_number, t.context, t.error_info "
+            "FROM tasks t JOIN lin s ON t.task_id = s.tid",
+            (task_id,),
+        ).fetchall()
+        for row in rows:
+            ctx = {}
+            if row["context"]:
+                try:
+                    parsed = json.loads(row["context"])
+                    if isinstance(parsed, dict):
+                        ctx = parsed
+                except (TypeError, ValueError):
+                    ctx = {}
+            info = None
+            if row["error_info"]:
+                try:
+                    parsed_info = json.loads(row["error_info"])
+                    if isinstance(parsed_info, dict):
+                        info = parsed_info
+                except (TypeError, ValueError):
+                    info = None
+            if self._task_row_pr_merged_on(conn, row["pr_number"], ctx, info):
+                return True
+        return False
+
+    def lineage_pr_is_merged(self, task_id: str) -> bool:
+        """Return True when local durable state proves this lineage's PR is merged (#1441)."""
+        conn = self._connect()
+        try:
+            return self._lineage_pr_is_merged_on(conn, task_id)
         finally:
             conn.close()
 

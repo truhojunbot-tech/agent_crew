@@ -3,13 +3,15 @@
 import json
 import logging
 import sqlite3
+import threading
 import time
 
 import pytest
+from fastapi.testclient import TestClient
 
 from agent_crew import server
 from agent_crew.protocol import TaskRequest, TaskResult
-from agent_crew.queue import TaskQueue
+from agent_crew.queue import CONFLICT_REBASE_NOTICE_PREFIX, TaskQueue
 
 
 def _queue(tmp_path):
@@ -339,3 +341,327 @@ def test_unknown_new_kind_fails_open_to_actionable(tmp_path, monkeypatch):
     assert len(posted) == 1
     assert "kind=brand_new_future_kind" in posted[0]
     assert " fix: " in posted[0]
+
+
+# ── State-transition & reconciliation regressions (PR #1462 r0 review) ──────
+
+def test_same_key_live_to_terminal_unmerged_reconciles_across_restart(
+        tmp_path, monkeypatch):
+    monkeypatch.delenv("AGENT_CREW_NOTICE_ACTIONABLE_ONLY", raising=False)
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "0")
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    db = str(tmp_path / "tasks.db")
+    queue = TaskQueue(db)
+    _enqueue(queue, "parent-live-term", "implement", pr_number=1460, status="completed")
+    _enqueue(queue, "child-live-term", "review", pr_number=1460, status="in_progress",
+             context={"prev_task_id": "parent-live-term"})
+    posted = []
+
+    server.coordinator_notice_once(
+        queue, "parent-live-term", "lineage_end",
+        "task_id=parent-live-term repo=truhojunbot-tech/agent_crew status=completed",
+        notify_fn=lambda msg: posted.append(msg) or True,
+    )
+    # Repeated suppression while still live stays deduplicated.
+    server.coordinator_notice_once(
+        queue, "parent-live-term", "lineage_end",
+        "task_id=parent-live-term repo=truhojunbot-tech/agent_crew status=completed",
+        notify_fn=lambda msg: posted.append(msg) or True,
+    )
+    assert posted == []
+    events = _notice_events(queue, "parent-live-term")
+    assert len(events) == 1
+    assert events[0][0] == "coordinator_notice"
+    assert events[0][1]["posted"] is False
+    assert events[0][1]["state_reason"] == "live_successor"
+    assert queue.retryable_coordinator_notices() == []
+
+    # Child becomes terminal without merge.
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE tasks SET status='failed' WHERE task_id='child-live-term'")
+
+    # Simulate restart with a fresh app & queue on the same SQLite DB.
+    restarted_queue = TaskQueue(db)
+    assert restarted_queue.retryable_coordinator_notices() == [
+        ("parent-live-term", "lineage_end"),
+    ]
+    restarted_posts = []
+    app = server.create_app(
+        db, project="agent_crew", pane_map={}, identity_required=False,
+        watchdog_disabled=True, anomaly_disabled=True,
+        coordinator_notify_fn=lambda msg: restarted_posts.append(msg) or True,
+    )
+    with TestClient(app):
+        app.state.watchdog_tick(time.time())
+        # Second tick and explicit repeat call must not duplicate delivery.
+        app.state.watchdog_tick(time.time())
+        server.coordinator_notice_once(
+            restarted_queue, "parent-live-term", "lineage_end",
+            "task_id=parent-live-term repo=truhojunbot-tech/agent_crew status=completed",
+            notify_fn=lambda msg: restarted_posts.append(msg) or True,
+        )
+
+    assert len(restarted_posts) == 1
+    assert "kind=lineage_end" in restarted_posts[0]
+    assert "task_id=parent-live-term" in restarted_posts[0]
+    assert " fix: " in restarted_posts[0]
+    assert restarted_queue.retryable_coordinator_notices() == []
+    event_names = [e for e, _ in _notice_events(restarted_queue, "parent-live-term")]
+    assert event_names == [
+        "coordinator_notice",           # initial suppressed observation
+        "coordinator_notice",           # actionable delivery claim
+        "coordinator_notice_delivered", # permanent delivery fence
+    ]
+
+
+def test_same_key_live_to_terminal_unmerged_explicit_call_and_no_duplicate(
+        tmp_path, monkeypatch):
+    monkeypatch.delenv("AGENT_CREW_NOTICE_ACTIONABLE_ONLY", raising=False)
+    queue = _queue(tmp_path)
+    _enqueue(queue, "parent-explicit", "implement", pr_number=1461, status="completed")
+    _enqueue(queue, "child-explicit", "review", pr_number=1461, status="pending",
+             context={"prev_task_id": "parent-explicit"})
+    posted = []
+
+    server.coordinator_notice_once(
+        queue, "parent-explicit", "lineage_end",
+        "task_id=parent-explicit repo=truhojunbot-tech/agent_crew status=completed",
+        notify_fn=lambda msg: posted.append(msg) or True,
+    )
+    assert posted == []
+
+    with sqlite3.connect(queue._db_path) as conn:
+        conn.execute("UPDATE tasks SET status='cancelled' WHERE task_id='child-explicit'")
+
+    server.coordinator_notice_once(
+        queue, "parent-explicit", "lineage_end",
+        "task_id=parent-explicit repo=truhojunbot-tech/agent_crew status=completed",
+        notify_fn=lambda msg: posted.append(msg) or True,
+    )
+    assert len(posted) == 1
+    assert " fix: " in posted[0]
+
+    # Neither flag=1 nor flag=0 may post again after actual delivery.
+    server.coordinator_notice_once(
+        queue, "parent-explicit", "lineage_end",
+        "task_id=parent-explicit repo=truhojunbot-tech/agent_crew status=completed",
+        notify_fn=lambda msg: posted.append(msg) or True,
+    )
+    monkeypatch.setenv("AGENT_CREW_NOTICE_ACTIONABLE_ONLY", "0")
+    server.coordinator_notice_once(
+        queue, "parent-explicit", "lineage_end",
+        "task_id=parent-explicit repo=truhojunbot-tech/agent_crew status=completed",
+        notify_fn=lambda msg: posted.append(msg) or True,
+    )
+    assert len(posted) == 1
+    assert queue.retryable_coordinator_notices() == []
+
+
+def test_same_key_live_to_terminal_concurrent_callers_post_once(
+        tmp_path, monkeypatch):
+    monkeypatch.delenv("AGENT_CREW_NOTICE_ACTIONABLE_ONLY", raising=False)
+    db = str(tmp_path / "tasks.db")
+    queue = TaskQueue(db)
+    _enqueue(queue, "parent-race", "implement", pr_number=1462, status="completed")
+    _enqueue(queue, "child-race", "review", pr_number=1462, status="in_progress",
+             context={"prev_task_id": "parent-race"})
+    server.coordinator_notice_once(
+        queue, "parent-race", "lineage_end",
+        "task_id=parent-race repo=truhojunbot-tech/agent_crew status=completed",
+        notify_fn=lambda msg: True,
+    )
+
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE tasks SET status='failed' WHERE task_id='child-race'")
+
+    # Bypass in-process _notice_inflight by invoking _coordinator_notice_once
+    # across distinct TaskQueue connections (simulating concurrent processes /
+    # reconcilers racing on SQLite BEGIN IMMEDIATE).
+    workers = 4
+    barrier = threading.Barrier(workers)
+    posted = []
+    lock = threading.Lock()
+    errors = []
+
+    def worker():
+        local_q = TaskQueue(db)
+        try:
+            barrier.wait(timeout=5)
+            server._coordinator_notice_once(
+                local_q, "parent-race", "lineage_end",
+                "task_id=parent-race repo=truhojunbot-tech/agent_crew status=completed",
+                notify_fn=lambda msg: (lock.acquire(), posted.append(msg), lock.release(), True)[-1],
+            )
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(workers)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+
+    assert errors == []
+    assert len(posted) == 1
+    assert queue.retryable_coordinator_notices() == []
+
+
+def test_same_key_still_live_and_live_to_merged_stay_silent(tmp_path, monkeypatch):
+    monkeypatch.delenv("AGENT_CREW_NOTICE_ACTIONABLE_ONLY", raising=False)
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "0")
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    db = str(tmp_path / "tasks.db")
+    queue = TaskQueue(db)
+
+    # Case A: child stays live.
+    _enqueue(queue, "parent-still-live", "implement", pr_number=1463, status="completed")
+    _enqueue(queue, "child-still-live", "review", pr_number=1463, status="in_progress",
+             context={"prev_task_id": "parent-still-live"})
+
+    # Case B: child carries PR and merges it before becoming terminal.
+    _enqueue(queue, "parent-to-merged", "implement", pr_number=None, status="completed")
+    _enqueue(queue, "child-to-merged", "test", pr_number=1464, status="in_progress",
+             context={"prev_task_id": "parent-to-merged"})
+
+    posted = []
+    for pid in ("parent-still-live", "parent-to-merged"):
+        server.coordinator_notice_once(
+            queue, pid, "lineage_end",
+            f"task_id={pid} repo=truhojunbot-tech/agent_crew status=completed",
+            notify_fn=lambda msg: posted.append(msg) or True,
+        )
+    assert posted == []
+
+    # Merge PR #1464 and complete child-to-merged; child-still-live stays live.
+    queue.external_op_reserve("merge:pr:1464", 1464)
+    queue.external_op_mark("merge:pr:1464", "done")
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE tasks SET status='completed' WHERE task_id='child-to-merged'")
+
+    restarted_q = TaskQueue(db)
+    assert restarted_q.retryable_coordinator_notices() == []
+    app = server.create_app(
+        db, project="agent_crew", pane_map={}, identity_required=False,
+        watchdog_disabled=True, anomaly_disabled=True,
+        coordinator_notify_fn=lambda msg: posted.append(msg) or True,
+    )
+    with TestClient(app):
+        app.state.watchdog_tick(time.time())
+        for pid in ("parent-still-live", "parent-to-merged"):
+            server.coordinator_notice_once(
+                restarted_q, pid, "lineage_end",
+                f"task_id={pid} repo=truhojunbot-tech/agent_crew status=completed",
+                notify_fn=lambda msg: posted.append(msg) or True,
+            )
+
+    assert posted == []
+    assert restarted_q.retryable_coordinator_notices() == []
+
+
+@pytest.mark.parametrize("kind,mode", [
+    ("pool_hold_parked", "static"),
+    ("lineage_end", "live_child"),
+    ("lineage_end", "merged_pr"),
+])
+def test_flag_one_to_zero_posts_previously_suppressed_key_once(
+        tmp_path, monkeypatch, kind, mode):
+    monkeypatch.setenv("AGENT_CREW_NOTICE_ACTIONABLE_ONLY", "1")
+    queue = _queue(tmp_path)
+    _enqueue(queue, "parent-flag-flip", "implement", pr_number=1465, status="completed")
+    if mode == "live_child":
+        _enqueue(queue, "child-flag-flip", "review", pr_number=1465, status="in_progress",
+                 context={"prev_task_id": "parent-flag-flip"})
+    elif mode == "merged_pr":
+        queue.external_op_reserve("merge:pr:1465", 1465)
+        queue.external_op_mark("merge:pr:1465", "done")
+    posted = []
+
+    server.coordinator_notice_once(
+        queue, "parent-flag-flip", kind, "initial state detail",
+        notify_fn=lambda msg: posted.append(msg) or True,
+    )
+    assert posted == []
+    assert _notice_events(queue, "parent-flag-flip")[0][1]["posted"] is False
+
+    # Flip flag 1 -> 0: an explicit call on the same key must now post once.
+    monkeypatch.setenv("AGENT_CREW_NOTICE_ACTIONABLE_ONLY", "0")
+    server.coordinator_notice_once(
+        queue, "parent-flag-flip", kind, "explicit flag-zero detail",
+        notify_fn=lambda msg: posted.append(msg) or True,
+    )
+    assert len(posted) == 1
+    assert f"kind={kind}" in posted[0]
+    assert "explicit flag-zero detail" in posted[0]
+
+    # Subsequent calls (flag 0 or flag 1) must stay deduplicated after delivery.
+    server.coordinator_notice_once(
+        queue, "parent-flag-flip", kind, "duplicate under flag 0",
+        notify_fn=lambda msg: posted.append(msg) or True,
+    )
+    monkeypatch.setenv("AGENT_CREW_NOTICE_ACTIONABLE_ONLY", "1")
+    server.coordinator_notice_once(
+        queue, "parent-flag-flip", kind, "duplicate under flag 1",
+        notify_fn=lambda msg: posted.append(msg) or True,
+    )
+    assert len(posted) == 1
+    assert queue.retryable_coordinator_notices() == []
+
+
+def test_suppressed_observations_excluded_from_attempts_and_fences_retained(
+        tmp_path, monkeypatch):
+    monkeypatch.delenv("AGENT_CREW_NOTICE_ACTIONABLE_ONLY", raising=False)
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "0")
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    db = str(tmp_path / "tasks.db")
+    queue = TaskQueue(db)
+    _enqueue(queue, "parent-attempts", "implement", pr_number=1466, status="completed")
+    _enqueue(queue, "child-attempts", "review", pr_number=1466, status="in_progress",
+             context={"prev_task_id": "parent-attempts"})
+
+    # Record initial suppressed observation.
+    server.coordinator_notice_once(
+        queue, "parent-attempts", "lineage_end",
+        "task_id=parent-attempts repo=truhojunbot-tech/agent_crew status=completed",
+        notify_fn=lambda msg: True,
+    )
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE tasks SET status='failed' WHERE task_id='child-attempts'")
+
+    # Delivery fails 3 times: the earlier posted=false observation must NOT
+    # consume any of the 3 delivery attempts.
+    attempts = []
+    app = server.create_app(
+        db, project="agent_crew", pane_map={}, identity_required=False,
+        watchdog_disabled=True, anomaly_disabled=True,
+        coordinator_notify_fn=lambda msg: attempts.append(msg) or False,
+    )
+    with TestClient(app):
+        for _ in range(5):
+            app.state.watchdog_tick(time.time())
+    assert len(attempts) == 3
+    events = _notice_events(queue, "parent-attempts")
+    assert sum(1 for e, f in events if e == "coordinator_notice" and f.get("posted") is False) == 1
+    assert sum(1 for e, f in events if e == "coordinator_notice" and f.get("posted") is not False) == 3
+    assert sum(1 for e, _ in events if e == "coordinator_notice_failed") == 3
+    assert sum(1 for e, _ in events if e == "coordinator_notice_gave_up") == 1
+    assert queue.retryable_coordinator_notices() == []
+    # gave_up fence blocks both actionable and suppressed claims.
+    assert not queue.claim_coordinator_notice("parent-attempts", "lineage_end", posted=True)
+    assert not queue.claim_coordinator_notice("parent-attempts", "lineage_end", posted=False)
+
+    # Uncertain (unresolved) and delivered fences must also hold against both
+    # posted=False and posted=True claims.
+    _enqueue(queue, "task-unresolved", "test", pr_number=1467, status="failed")
+    conflict_kind = f"{CONFLICT_REBASE_NOTICE_PREFIX}fix_budget_exhausted"
+    assert queue.claim_coordinator_notice("task-unresolved", conflict_kind, detail="x")
+    queue.record_unresolved_conflict_notice("task-unresolved", conflict_kind)
+    assert not queue.claim_coordinator_notice("task-unresolved", conflict_kind, posted=False)
+    assert not queue.claim_coordinator_notice("task-unresolved", conflict_kind, posted=True)
+    assert queue.retryable_coordinator_notices() == []
+
+    _enqueue(queue, "task-delivered", "implement", pr_number=1468, status="failed")
+    assert queue.claim_coordinator_notice("task-delivered", "lineage_end", detail="x")
+    queue.finish_coordinator_notice("task-delivered", "lineage_end", delivered=True)
+    assert not queue.claim_coordinator_notice("task-delivered", "lineage_end", posted=False)
+    assert not queue.claim_coordinator_notice("task-delivered", "lineage_end", posted=True)
+    assert queue.retryable_coordinator_notices() == []
