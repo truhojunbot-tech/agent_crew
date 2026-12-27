@@ -740,3 +740,50 @@ def test_withheld_review_verdict_wakes_the_coordinator(harness, monkeypatch):
     assert "kind=lineage_end" in notices[0]
     assert "status=completed" in notices[0]
     assert "wake=coordinator why=review_unpublished" in notices[0]
+
+
+@pytest.mark.parametrize("fail_first", [False, True])
+def test_mismatched_review_wakes_once_across_restart(harness, monkeypatch, fail_first):
+    import time
+    from agent_crew.server import notify_lineage_end
+
+    _, queue, notices = harness
+    monkeypatch.delenv("AGENT_CREW_NOTICE_ACTIONABLE_ONLY", raising=False)
+    monkeypatch.delenv("AGENT_CREW_NOTICE_WAKE_POLICY", raising=False)
+    monkeypatch.setattr("agent_crew.github.pr_state",
+                        lambda pr, **kw: "merged" if pr == 1 else "open")
+    name = "review-mismatch-1441"
+    _task(queue, name, "review", pr_number=1090, repo="owner/repo",
+          reviewed_sha="b" * 40)
+    queue.external_op_reserve("merge:pr:1", 1)
+    queue.external_op_mark("merge:pr:1", "done", merge_repo="owner/repo")
+
+    def restart(sink):
+        return create_app(queue._db_path, project="agent_crew", pane_map={},
+                          identity_required=False, watchdog_disabled=True,
+                          anomaly_disabled=True, coordinator_notify_fn=sink)
+
+    def record(message):
+        notices.append(message)
+        return True
+
+    with TestClient(restart((lambda message: False) if fail_first else record)) as client:
+        record_dispatch_provenance(queue, name)
+        response = _result(client, name, verdict="approve", pr_number=1)
+        assert response.status_code == 200, response.text
+        assert response.json()["held"] == "pr_number_mismatch"
+    stored = queue.get_task(name)
+    assert (stored.status, stored.pr_number, stored.context["pr_number"]) == (
+        "needs_human", 1, 1090)
+    assert not any(e.get("posted") is False for e in queue.get_exec_state(name)["events"])
+    assert len(notices) == (0 if fail_first else 1)
+    app = restart(record)
+    with TestClient(app):
+        app.state.watchdog_tick(time.time())
+        app.state.watchdog_tick(time.time())
+    reopened = TaskQueue(queue._db_path)
+    notify_lineage_end(reopened, name, notify_fn=record)
+    assert len(notices) == 1
+    assert "status=needs_human" in notices[0]
+    assert "wake=coordinator" in notices[0]
+    assert reopened.retryable_coordinator_notices() == []

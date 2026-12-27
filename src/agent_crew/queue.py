@@ -39,7 +39,7 @@ from agent_crew.cea.intent import (
 from agent_crew.cea.schema import canonical_json as _cea_canonical_json
 from agent_crew.cea.store import ensure_schema as _cea_ensure_schema
 from agent_crew.cea.validator import ValidationOutcome as _CeaOutcome
-from agent_crew import pool_signal
+from agent_crew import notice_policy, pool_signal
 from agent_crew.lineage_human_gate import (
     DESIGN_CORRECTIVE_V1, TEST_NOT_RUN_CODES, LineageHumanGateError, check_design_route, design_route_binding,
     _LINK_KEYS as _LINEAGE_LINK_KEYS,
@@ -734,7 +734,7 @@ _TYPE_TO_ROLE = {
 
 # Bump when tasks.db DDL or CLI write semantics change. The CLI and server
 # compare this protocol version before the CLI opens a served DB for writing.
-QUEUE_SCHEMA_VERSION = 14
+QUEUE_SCHEMA_VERSION = 15
 
 _DDL_GATES = """
 CREATE TABLE IF NOT EXISTS gates (
@@ -1432,7 +1432,8 @@ CREATE TABLE IF NOT EXISTS external_op (
     last_error    TEXT,
     admitted_epoch INTEGER,
     reserved_at   REAL NOT NULL DEFAULT 0,
-    done_at       REAL
+    done_at       REAL,
+    merge_repo    TEXT
 )
 """
 _DDL_WORK_INTENTS = """
@@ -1870,6 +1871,11 @@ class TaskQueue:
             if _schema_lock_error(exc):
                 raise
             pass  # column already exists
+        try:
+            conn.execute("ALTER TABLE external_op ADD COLUMN merge_repo TEXT")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column name" not in str(exc).lower():
+                raise
         try:
             conn.execute("ALTER TABLE pr_announcements ADD COLUMN claim_token TEXT NOT NULL DEFAULT ''")
         except Exception as exc:
@@ -8986,20 +8992,18 @@ class TaskQueue:
             conn.close()
 
     def external_op_mark(self, op_key: str, state: str, *, last_error: Optional[str] = None,
-                         inc_attempt: bool = False,
+                         inc_attempt: bool = False, merge_repo: str | None = None,
                          notice: tuple[str, str, str] | None = None) -> None:
         """external_op 상태 전이. state='done'이면 done_at 기록. inc_attempt면 attempt+1(재시도 backoff/cap용)."""
         conn = self._connect()
         try:
             done_at = time.time() if state == "done" else None
-            if inc_attempt:
-                conn.execute(
-                    "UPDATE external_op SET state=?, last_error=?, attempt=attempt+1, done_at=? WHERE op_key=?",
-                    (state, last_error, done_at, op_key))
-            else:
-                conn.execute(
-                    "UPDATE external_op SET state=?, last_error=?, done_at=? WHERE op_key=?",
-                    (state, last_error, done_at, op_key))
+            # PR numbers are repository-local. Bind the successful receipt
+            # atomically to the repo actually checked or merged by the driver.
+            conn.execute(
+                "UPDATE external_op SET state=?, last_error=?, attempt=attempt+?, "
+                "done_at=?, merge_repo=? WHERE op_key=?",
+                (state, last_error, int(inc_attempt), done_at, merge_repo, op_key))
             if notice:
                 # Once a terminal receipt leaves the CI scan, only the
                 # watchdog can recover a notice interrupted before delivery.
@@ -9380,26 +9384,17 @@ class TaskQueue:
             conn.close()
 
     def _suppressed_notice_is_now_actionable_on(
-        self, conn, task_id: str, kind: str, state_reason: str | None,
+        self, conn, task_id: str, kind: str,
     ) -> bool:
-        """Return True when a live-successor suppression has become actionable (#1441)."""
-        is_live_suppression = (
-            state_reason == "live_successor"
-            or (state_reason is None
-                and (kind == "lineage_end" or kind.startswith("lineage_end:")))
-        )
-        if not is_live_suppression:
+        """Recheck even older merged_pr observations made without repo identity."""
+        if not isinstance(kind, str) or (kind != "lineage_end" and not kind.startswith("lineage_end:")):
             return False
-        row = conn.execute(
-            "SELECT status FROM tasks WHERE task_id = ?", (task_id,),
+        row = self._task_rows(
+            conn, "WHERE task_id=? AND quarantine_field=''", (task_id,),
         ).fetchone()
         if row is None or row["status"] not in ("completed", "needs_human", "failed", "cancelled"):
             return False
-        if self._has_live_successor_on(conn, task_id):
-            return False
-        if self._lineage_pr_is_merged_on(conn, task_id):
-            return False
-        return True
+        return self._lineage_notice_state_on(conn, self._task_from_row(row), kind) is None
 
     def retryable_coordinator_notices(self) -> list[tuple[str, str]]:
         """Reconcile expired conflict claims and return only actionable retries."""
@@ -9417,8 +9412,7 @@ class TaskQueue:
                 "MAX(event IN ('coordinator_notice_delivered', "
                 "'coordinator_notice_unresolved', 'coordinator_notice_gave_up'))=0) "
                 "SELECT e.task_id, latest.kind, e.event, e.at, e.event_id, "
-                "json_extract(e.fields, '$.posted') AS posted, "
-                "json_extract(e.fields, '$.state_reason') AS state_reason "
+                "json_extract(e.fields, '$.posted') AS posted "
                 "FROM latest "
                 "JOIN task_exec_events e ON e.event_id=latest.event_id "
                 "WHERE NOT (latest.kind='successor_refused' AND EXISTS ("
@@ -9427,11 +9421,10 @@ class TaskQueue:
             ).fetchall()
             now = time.time()
             retryable = []
-            for task_id, kind, event, at, event_id, posted, state_reason in rows:
+            for task_id, kind, event, at, event_id, posted in rows:
                 if event == "coordinator_notice":
                     if posted == 0:
-                        if self._suppressed_notice_is_now_actionable_on(
-                                conn, task_id, kind, state_reason):
+                        if self._suppressed_notice_is_now_actionable_on(conn, task_id, kind):
                             retryable.append((task_id, kind))
                         continue
                     if now - at < _COORDINATOR_NOTICE_LEASE_S:
@@ -11438,33 +11431,51 @@ class TaskQueue:
             conn.close()
 
     @staticmethod
-    def _task_row_pr_merged_on(conn, pr_number, ctx: dict, error_info) -> bool:
-        candidates = [
-            _normalize_pr_number(pr_number),
-            _normalize_pr_number(ctx.get("pr_number")),
-        ]
-        suppressed_merge = ctx.get("suppressed_merge")
-        if isinstance(suppressed_merge, dict):
-            candidates.append(_normalize_pr_number(suppressed_merge.get("pr_number")))
-        for pr in candidates:
-            if pr is not None:
-                row = conn.execute(
-                    "SELECT state FROM external_op WHERE op_key = ?",
-                    (f"merge:pr:{pr}",),
-                ).fetchone()
-                if row and row[0] == "done":
-                    return True
+    def _notice_pr_identity(pr_number, ctx: dict) -> tuple[str, int | None] | None:
+        """Reject ambiguous evidence. A PR-less parent can still inherit a child's PR."""
+        repo = ctx.get("repo")
+        if not isinstance(repo, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+            return None
+        merge = ctx.get("suppressed_merge", {})
+        if not isinstance(merge, dict):
+            return None
+        merge_repo = merge.get("repo", repo)
+        if not isinstance(merge_repo, str) or merge_repo.casefold() != repo.casefold():
+            return None
+        pr = None
+        for raw in (pr_number, ctx.get("pr_number"), merge.get("pr_number")):
+            if raw is None:
+                continue
+            value = _normalize_pr_number(raw) if isinstance(raw, (int, str)) else None
+            if value is None or (pr is not None and value != pr):
+                return None
+            pr = value
+        return repo.casefold(), pr
+
+    @staticmethod
+    def _task_row_pr_merged_on(conn, repo: str, pr: int, ctx: dict, error_info) -> bool:
+        receipt = conn.execute(
+            "SELECT state, merge_repo FROM external_op WHERE op_key=? AND pr_number=?",
+            (f"merge:pr:{pr}", pr),
+        ).fetchone()
+        if (receipt and receipt["state"] == "done"
+                and (receipt["merge_repo"] or "").casefold() == repo):
+            return True
         if str(ctx.get("pr_state") or "").strip().lower() == "merged":
             return True
         if (str(ctx.get("lineage_terminal_reason") or "").strip() == "successor_refused: pr_merged"
                 or str(ctx.get("cascade_outcome") or "").strip() == "successor_refused: pr_merged"):
             return True
-        if isinstance(error_info, dict) and str(error_info.get("reason") or "").strip() == "pr_merged":
-            return True
-        return False
+        return isinstance(error_info, dict) and str(error_info.get("reason") or "").strip() == "pr_merged"
 
-    def _lineage_pr_is_merged_on(self, conn, task_id: str) -> bool:
-        """Return True when local durable state proves task_id's lineage PR is merged (#1441)."""
+    def _lineage_pr_is_merged_on(self, conn, task: TaskRequest) -> bool:
+        """Only compatible descendants can prove a merge for this task."""
+        identity = self._notice_pr_identity(task.pr_number, task.context)
+        if identity is None:
+            return False
+        repo, pr = identity
+        if pr and self._task_row_pr_merged_on(conn, repo, pr, task.context, task.error_info):
+            return True
         rows = conn.execute(
             "WITH RECURSIVE lin(tid) AS ("
             "  SELECT ? "
@@ -11478,37 +11489,46 @@ class TaskQueue:
             "  )"
             ") "
             "SELECT t.pr_number, t.context, t.error_info "
-            "FROM tasks t JOIN lin s ON t.task_id = s.tid",
-            (task_id,),
-        ).fetchall()
+            "FROM tasks t JOIN lin s ON t.task_id = s.tid WHERE t.task_id != ?",
+            (task.task_id, task.task_id),
+        )
+        merged = False
         for row in rows:
-            ctx = {}
-            if row["context"]:
-                try:
-                    parsed = json.loads(row["context"])
-                    if isinstance(parsed, dict):
-                        ctx = parsed
-                except (TypeError, ValueError):
-                    ctx = {}
-            info = None
-            if row["error_info"]:
-                try:
-                    parsed_info = json.loads(row["error_info"])
-                    if isinstance(parsed_info, dict):
-                        info = parsed_info
-                except (TypeError, ValueError):
-                    info = None
-            if self._task_row_pr_merged_on(conn, row["pr_number"], ctx, info):
-                return True
-        return False
+            ctx = self._row_context(row)
+            child = self._notice_pr_identity(row["pr_number"], ctx)
+            if child is None or child[0] != repo:
+                return False
+            child_pr = child[1]
+            if child_pr is None:
+                continue
+            if pr is not None and child_pr != pr:
+                return False
+            pr = child_pr
+            try:
+                info = json.loads(row["error_info"] or "null")
+            except (TypeError, ValueError):
+                return False
+            merged = merged or self._task_row_pr_merged_on(conn, repo, pr, ctx, info)
+        return merged
 
     def lineage_pr_is_merged(self, task_id: str) -> bool:
-        """Return True when local durable state proves this lineage's PR is merged (#1441)."""
-        conn = self._connect()
-        try:
-            return self._lineage_pr_is_merged_on(conn, task_id)
-        finally:
-            conn.close()
+        task = self.get_task(task_id, compact=True)
+        with contextlib.closing(self._connect()) as conn:
+            return task is not None and self._lineage_pr_is_merged_on(conn, task)
+
+    def _lineage_notice_state_on(self, conn, task: TaskRequest, kind: str) -> str | None:
+        if notice_policy.requires_lineage_wake(self, task, kind):
+            return None
+        if self._lineage_pr_is_merged_on(conn, task):
+            return "merged_pr"
+        if self._has_live_successor_on(conn, task.task_id):
+            return "live_successor"
+        return None
+
+    def lineage_notice_state(self, task: TaskRequest, kind: str) -> str | None:
+        """One suppression decision for the emitter and watchdog recovery."""
+        with contextlib.closing(self._connect()) as conn:
+            return self._lineage_notice_state_on(conn, task, kind)
 
     def latest_completed_review_for_pr(self, pr_number: int) -> Optional[TaskRequest]:
         """Read only the latest completed review for a PR, tolerating legacy rows.

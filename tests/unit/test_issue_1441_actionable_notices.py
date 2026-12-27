@@ -95,7 +95,7 @@ def test_lineage_end_with_merged_pr_is_not_posted(tmp_path, monkeypatch, caplog)
     queue = _queue(tmp_path)
     _enqueue(queue, "test-merged-1441", "test", pr_number=1441, status="completed")
     queue.external_op_reserve("merge:pr:1441", 1441)
-    queue.external_op_mark("merge:pr:1441", "done")
+    queue.external_op_mark("merge:pr:1441", "done", merge_repo="truhojunbot-tech/agent_crew")
     posted = []
 
     with caplog.at_level(logging.INFO, logger="agent_crew.server"):
@@ -313,7 +313,7 @@ def test_flag_zero_posts_merged_lineage_end_as_before(tmp_path, monkeypatch):
     queue = _queue(tmp_path)
     _enqueue(queue, "test-merged-flag0", "test", pr_number=1450, status="completed")
     queue.external_op_reserve("merge:pr:1450", 1450)
-    queue.external_op_mark("merge:pr:1450", "done")
+    queue.external_op_mark("merge:pr:1450", "done", merge_repo="truhojunbot-tech/agent_crew")
     posted = []
 
     server.notify_lineage_end(
@@ -534,7 +534,7 @@ def test_same_key_still_live_and_live_to_merged_stay_silent(tmp_path, monkeypatc
 
     # Merge PR #1464 and complete child-to-merged; child-still-live stays live.
     queue.external_op_reserve("merge:pr:1464", 1464)
-    queue.external_op_mark("merge:pr:1464", "done")
+    queue.external_op_mark("merge:pr:1464", "done", merge_repo="truhojunbot-tech/agent_crew")
     with sqlite3.connect(db) as conn:
         conn.execute("UPDATE tasks SET status='completed' WHERE task_id='child-to-merged'")
 
@@ -573,7 +573,7 @@ def test_flag_one_to_zero_posts_previously_suppressed_key_once(
                  context={"prev_task_id": "parent-flag-flip"})
     elif mode == "merged_pr":
         queue.external_op_reserve("merge:pr:1465", 1465)
-        queue.external_op_mark("merge:pr:1465", "done")
+        queue.external_op_mark("merge:pr:1465", "done", merge_repo="truhojunbot-tech/agent_crew")
     posted = []
 
     server.coordinator_notice_once(
@@ -665,3 +665,82 @@ def test_suppressed_observations_excluded_from_attempts_and_fences_retained(
     assert not queue.claim_coordinator_notice("task-delivered", "lineage_end", posted=False)
     assert not queue.claim_coordinator_notice("task-delivered", "lineage_end", posted=True)
     assert queue.retryable_coordinator_notices() == []
+
+
+@pytest.mark.parametrize("task_type,kind,context,why", [
+    ("review", "lineage_end:cascade_enqueue_failed:test",
+     {"cascade_outcome": "cascade_enqueue_failed:test"}, "lineage_end_failure"),
+    ("review", "lineage_end", {"review_publication": "unknown"}, "review_unpublished"),
+    ("test", "lineage_end", {}, "merge_failed"),
+])
+def test_explicit_wake_precedes_merged_marker_and_live_child(
+        tmp_path, task_type, kind, context, why):
+    queue = _queue(tmp_path)
+    _enqueue(queue, "unresolved", task_type, pr_number=1090, status="completed",
+             context={"pr_state": "merged", **context})
+    _enqueue(queue, "child", context={"prev_task_id": "unresolved"})
+    if task_type == "test":
+        queue.external_op_reserve("merge:pr:1090", 1090)
+        queue.external_op_mark("merge:pr:1090", "failed", last_error="CI red")
+    assert queue.claim_coordinator_notice("unresolved", kind, posted=False,
+                                          state_reason="merged_pr")
+    assert queue.retryable_coordinator_notices() == [("unresolved", kind)]
+    posted = []
+    for _ in range(2):
+        server.notify_lineage_end(queue, "unresolved",
+                                  notify_fn=lambda msg: posted.append(msg) or True)
+    assert len(posted) == 1
+    assert f"wake=coordinator why={why}" in posted[0]
+    assert queue.retryable_coordinator_notices() == []
+
+
+@pytest.mark.parametrize("child_pr,child_repo", [
+    (1, "truhojunbot-tech/agent_crew"), (1090, "other/repo"), (1090, ""),
+])
+def test_unrelated_descendant_merge_does_not_block_retry(tmp_path, child_pr, child_repo):
+    queue = _queue(tmp_path)
+    _enqueue(queue, "parent", pr_number=1090, status="completed")
+    _enqueue(queue, "child", pr_number=child_pr, status="completed",
+             context={"prev_task_id": "parent", "repo": child_repo, "pr_state": "merged"})
+    assert queue.claim_coordinator_notice("parent", "lineage_end", posted=False,
+                                          state_reason="live_successor")
+    assert not queue.lineage_pr_is_merged("parent")
+    assert _queue(tmp_path).retryable_coordinator_notices() == [("parent", "lineage_end")]
+
+
+@pytest.mark.parametrize("repo,receipt_repo", [
+    ("owner/repo", None), ("owner/repo", "other/repo"), ("", "owner/repo"),
+])
+def test_receipt_without_matching_repository_cannot_silence_notice(
+        tmp_path, repo, receipt_repo):
+    queue = _queue(tmp_path)
+    _enqueue(queue, "held", "review", pr_number=1, status="needs_human",
+             context={"repo": repo})
+    queue.external_op_reserve("merge:pr:1", 1)
+    queue.external_op_mark("merge:pr:1", "done", merge_repo=receipt_repo)
+    assert not queue.lineage_pr_is_merged("held")
+    notices = []
+    server.notify_lineage_end(queue, "held", notify_fn=lambda msg: notices.append(msg) or True)
+    assert len(notices) == 1 and "wake=coordinator" in notices[0]
+
+
+@pytest.mark.parametrize("merged", [1, 1090])
+def test_restart_recovers_old_merged_suppression_of_held_review(tmp_path, merged):
+    queue = _queue(tmp_path)
+    _enqueue(queue, "held", "review", pr_number=1090, status="needs_human",
+             context={"pr_state": "merged"})
+    with sqlite3.connect(queue._db_path) as conn:
+        conn.execute("UPDATE tasks SET pr_number=1 WHERE task_id='held'")
+    queue.external_op_reserve(f"merge:pr:{merged}", merged)
+    queue.external_op_mark(f"merge:pr:{merged}", "done", merge_repo="truhojunbot-tech/agent_crew")
+    assert queue.claim_coordinator_notice("held", "lineage_end", posted=False,
+                                          state_reason="merged_pr")
+    reopened = _queue(tmp_path)
+    assert not reopened.lineage_pr_is_merged("held")
+    assert reopened.retryable_coordinator_notices() == [("held", "lineage_end")]
+    notices = []
+    for _ in range(2):
+        server.coordinator_notice_once(reopened, "held", "lineage_end", "delivery retry",
+                                       notify_fn=lambda msg: notices.append(msg) or True)
+    assert len(notices) == 1 and "wake=coordinator" in notices[0]
+    assert _queue(tmp_path).retryable_coordinator_notices() == []

@@ -329,49 +329,18 @@ def _notice_actionable_only() -> bool:
     )
 
 
-def _lineage_pr_is_merged(queue: TaskQueue, task, ctx: dict) -> bool:
-    """Return True when local durable state proves this task's PR is merged."""
-    candidates = [
-        normalize_pr_number(getattr(task, "pr_number", None)),
-        normalize_pr_number(ctx.get("pr_number")),
-    ]
-    suppressed_merge = ctx.get("suppressed_merge")
-    if isinstance(suppressed_merge, dict):
-        candidates.append(normalize_pr_number(suppressed_merge.get("pr_number")))
-    for pr in candidates:
-        if pr is not None:
-            op = queue.external_op_get(f"merge:pr:{pr}")
-            if op and op.get("state") == "done":
-                return True
-    if str(ctx.get("pr_state") or "").strip().lower() == "merged":
-        return True
-    if (str(ctx.get("lineage_terminal_reason") or "").strip() == "successor_refused: pr_merged"
-            or str(ctx.get("cascade_outcome") or "").strip() == "successor_refused: pr_merged"):
-        return True
-    info = getattr(task, "error_info", None)
-    if isinstance(info, dict) and str(info.get("reason") or "").strip() == "pr_merged":
-        return True
-    task_id = getattr(task, "task_id", None)
-    if task_id and queue.lineage_pr_is_merged(task_id):
-        return True
-    return False
-
-
 def _classify_coordinator_notice(
-    queue: TaskQueue, task, ctx: dict, notice_kind: str, *, lineage_end: bool,
+    queue: TaskQueue, task, notice_kind: str, *, lineage_end: bool,
 ) -> tuple[str, Optional[str]]:
     """Return ``('actionable'|'state', state_reason_or_none)`` (#1441)."""
     lookup = "lineage_end" if lineage_end else notice_kind
     kind_class = COORDINATOR_NOTICE_CLASS.get(lookup, "actionable")
     if kind_class == "state":
         return "state", notice_kind
-    if kind_class == "lineage_end":
-        if task is not None:
-            if _lineage_pr_is_merged(queue, task, ctx):
-                return "state", "merged_pr"
-            if queue.has_live_successor(task.task_id):
-                return "state", "live_successor"
-        return "actionable", None
+    if kind_class == "lineage_end" and task is not None:
+        reason = queue.lineage_notice_state(task, notice_kind)
+        if reason:
+            return "state", reason
     return "actionable", None
 
 
@@ -546,7 +515,7 @@ def _coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
         detail_limit = 800 if lineage_end else 300
         safe_detail = detail.split("\npane_tail:", 1)[0].replace("\n", " ")[:detail_limit]
         notice_class, state_reason = _classify_coordinator_notice(
-            queue, task, ctx, notice_kind, lineage_end=lineage_end)
+            queue, task, notice_kind, lineage_end=lineage_end)
         if notice_class == "state" and _notice_actionable_only():
             if queue.claim_coordinator_notice(
                 task_id, kind, detail=safe_detail, posted=False,
@@ -3570,9 +3539,6 @@ def notify_lineage_end(queue: TaskQueue, task_id: str, *,
     task = queue.get_task(task_id, compact=True)
     if task is None or task.status not in ("completed", "needs_human", "failed", "cancelled"):
         return
-    # A retry or a previously inserted successor still continues the lineage.
-    if retry_kind is None and queue.has_successor(task_id):
-        return
     ctx = task.context if isinstance(task.context, dict) else {}
     # #914 already claimed a durable notice for this refused successor.
     # Sending lineage_end as well would wake the coordinator twice for one end.
@@ -3583,9 +3549,14 @@ def notify_lineage_end(queue: TaskQueue, task_id: str, *,
         outcome = retry_kind[len("lineage_end:"):]
     if retry_kind is None and str(outcome or "").startswith("successor_refused:"):
         return
-    detail = _lineage_end_task_detail(queue, task, retry_kind=retry_kind)
     kind = (f"lineage_end:{outcome}" if isinstance(outcome, str)
             and outcome.startswith("cascade_enqueue_failed:") else "lineage_end")
+    # A normal continuation needs no end notice. An unresolved decision
+    # still needs its own wake, even if a successor was already inserted.
+    if (retry_kind is None and queue.has_successor(task_id)
+            and not _notice_policy.requires_lineage_wake(queue, task, kind)):
+        return
+    detail = _lineage_end_task_detail(queue, task, retry_kind=retry_kind)
     if retry_kind is not None:
         _coordinator_notice_once(queue, task_id, retry_kind, detail, notify_fn)
     else:
@@ -9386,7 +9357,7 @@ def create_app(
             if not batch_covered():
                 fail("batch_merged_artifact_unproven")
                 return
-            retry_on_sqlite_lock(q().external_op_mark, op_key, "done")
+            retry_on_sqlite_lock(q().external_op_mark, op_key, "done", merge_repo=_merge_repo)
             progress["outcome"] = "merged"
             capture_merge_best_effort(db_path, review_task_id)
             return
@@ -9592,7 +9563,7 @@ def create_app(
             if not batch_covered():
                 fail("batch_merged_artifact_unproven")
                 return
-            retry_on_sqlite_lock(q().external_op_mark, op_key, "done")
+            retry_on_sqlite_lock(q().external_op_mark, op_key, "done", merge_repo=_merge_repo)
             progress["outcome"] = "merged"
             capture_merge_best_effort(db_path, review_task_id)
             logger.info(f"_auto_merge_pr: merged PR #{pr_number} (squash) → done(receipt) — #171/§5")
