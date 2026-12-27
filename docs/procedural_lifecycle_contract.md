@@ -27,12 +27,14 @@ as evidence. They are not copied.
   "kind": "procedure_candidate",         // marks a lifecycle row
   "title": "...", "text": "<rule>",      // existing readers render these
   "source_ref": "...",                    // existing provider's source_ref
+  "prov": {"writer": "<writer id>"},      // the MemoryWriter that last wrote the row (#1154)
   "lifecycle": {
     "contract": "agent_crew.procedural_lifecycle/v1",
     "candidate_id": "cand-<sha256(project \0 source_event_id)[:16]>",
     "source_event_id": "...",            // stable source identity (idempotency key)
     "project": "...",                     // project scope (also in row scope)
     "origin": "project_procedure" | "owner_principle",
+    "proposed_by": "<writer id>",         // the MemoryWriter that created the candidate
     "decision_ref": "...",                // originating decision reference
     "source_ref": "...",                  // originating source reference
     "evidence": [{"kind","ref","uri","excerpt"}],   // procedural_memory.Evidence
@@ -47,6 +49,18 @@ as evidence. They are not copied.
     "supersedes": "<candidate_id>" | "",
     "superseded_by": "<candidate_id>" | "",
     "procedure": null | { /* procedural_memory.Procedure.to_dict() */ },
+    "adoption_receipt": absent | {        // written once at candidate -> active (#716)
+      "contract": "agent_crew.adoption_receipt/v1",
+      "proposal_id": "<candidate_id>", "procedure_id": "proc-...",
+      "approver", "approver_role", "proposer",
+      "adopted_at": 0.0,                  // the lifecycle's clock, under the write lock
+      "version", "procedure_version",
+      "procedure_sha256"},                // sha256 of the adopted procedure content
+    "withdrawal": absent | {              // written once at active -> deprecated (#716 B06)
+      "contract": "agent_crew.adoption_withdrawal/v1",
+      "action": "superseded", "at": 0.0,  // the same lifecycle clock sample as the successor's adopted_at
+      "version",                          // the deprecated row's version
+      "by", "role", "superseded_by"},
     "history": [{"at","action","from","to","by","reason", ...}]  // append-only
   }
 }
@@ -65,6 +79,122 @@ as evidence. They are not copied.
 | disposition / approver / time | `lifecycle.disposition` plus a `history[]` entry |
 | supersession | `lifecycle.supersedes` / `lifecycle.superseded_by`, with the old row `deprecated_procedure` |
 | missing-evidence refs | `lifecycle.missing_evidence` |
+| adoption receipt (proposal, approver, proposer, time, version, content hash) | `lifecycle.adoption_receipt`, read with `adoption_receipt(storage, project, candidate_id)` |
+| withdrawal (time, version, action, approver, successor) | `lifecycle.withdrawal`, read with `adoption_receipt(storage, project=..., candidate_id=..., reviewer=...)` |
+
+### Adoption receipt (#716, athena#878)
+
+- `promote_candidate` writes the receipt in the same compare-and-set as the
+  transition. Its time is `procedural_lifecycle._clock()` (the lifecycle's own
+  clock). The caller's `now=` only checks existing procedures' expiry during
+  validation; no stored field carries it. No public parameter sets the time:
+  replay tests monkeypatch `_clock`, production code cannot reach it.
+- `adopted_at` is sampled while `compare_and_set` holds the write lock, inside
+  the one transaction that commits the transition (the lifecycle passes a
+  callable that builds its writes under the lock). No second write touches the
+  receipt. It precedes the commit by the commit's duration.
+- **What `adopted_at` proves and does not.** It is provenance of *when the
+  lifecycle adopted* the procedure. It is **not** a point-in-time visibility
+  bound: no reader may use it as a cutoff for "a decision at time T could have
+  seen this lesson". Whether a decision used a lesson is proved by that
+  decision's own read evidence (`decision_id`, Athena-Ops' successor work),
+  never by comparing times.
+- **Only the lifecycle writes a receipt.** The one receipt writer is
+  `memory_runtime._lifecycle_compare_and_set`, called only by
+  `promote_candidate` (adoption, plus deprecation of a superseded row in the
+  same transaction). It is not a method of `MemoryWriter` and no public write
+  API has a flag or keyword that reaches it. Under the write lock it re-reads
+  the **effective logical heads** (`SQLiteMemoryStorage._resolve_effective_head`,
+  #1170 — following `key@v…` revisions and refusing superseded, invalidated or
+  stale targets with `EFFECTIVE_HEAD_MISMATCH` surfaced as `False`, updating by
+  effective head `rowid`); the lifecycle checks the prior row is the candidate it
+  validated (candidate state, no receipt, approver qualified for its origin)
+  and the superseded row is unchanged, then samples `_clock`. The storage
+  rule (`_lifecycle_write_rule`) then requires: adoption only from a stored
+  candidate, to active, with a receipt that names the write's version and
+  passes `validated_adoption_receipt`; on a receipted row, only active →
+  deprecated with byte-identical receipt, unchanged content hash, unchanged
+  non-lifecycle fields and append-only history. Else `RECEIPT_INVALID` /
+  `RECEIPT_IMMUTABLE`.
+- **Generic writes never adopt.** `put`, the version+1 `_append_revision`,
+  `put_many`/`put_if_absent`, `put_many_shadow` and `compare_and_set` (list
+  and callable form, storage and `MemoryWriter`) refuse a new head that adds
+  a receipt where the current head had none (`RECEIPT_LIFECYCLE_ONLY`, however
+  self-consistent it looks) or that changes a receipted row in any way — its
+  receipt, the content it binds, or anything else (`RECEIPT_IMMUTABLE`).
+  This is mistake-proofing like `MemoryWriter`; a process that writes the DB
+  file directly is out of scope, which is why readers validate too.
+- **The receipt binds content.** `procedure_sha256` =
+  `memory_runtime.procedure_sha256(procedure)`: sha256 of the canonical JSON
+  (sorted keys, no whitespace) of every stored procedure field except the
+  lifecycle ones (`state`, `history`) — `procedure_id`, `version`, `rule`,
+  `required_action`, `scope`, `evidence`, `enforcement` and the rest that is
+  served. Readers recompute it; a mismatch is `RECEIPT_INVALID` and held out.
+  Deprecation changes only `state`/`history`, so the hash survives it. A
+  changed rule needs a new candidate and a new promote.
+- The receipt proves **which content the lifecycle adopted and when**. It
+  does not prove what any decision read.
+- One read contract: `memory_runtime.validated_adoption_receipt`. The receipt
+  has exactly its fields and contract and agrees with the row's candidate id,
+  origin's approver role, proposer, procedure (id, version, approver,
+  `effective_at == adopted_at`, content hash), both promotion history entries (with role) and,
+  for an active row, its disposition. `adopted_at` is not ahead of the
+  reader's current clock (a future-dated receipt is malformed or clock-skewed;
+  this is a sanity check against *now*, not a historical cutoff). Failures: `RECEIPT_MISSING`,
+  `RECEIPT_INVALID`, `RECEIPT_NOT_EFFECTIVE`.
+- Append-only: a row that already has a receipt is never promoted again, and
+  supersession copies the old row's receipt unchanged into its deprecated row.
+- `adoption_receipt(...)` takes a candidate id, a `procedure:` key or the
+  receipt's `procedure_id` and returns `{"receipt", "procedure_sha256", "row_status",
+  "active"}` (`procedure_sha256` identifies the exact adopted content) for
+  a receipt that passes the read contract (a deprecated row's receipt is
+  history, `active: false`), else None.
+
+### Withdrawal stamp and reviewed read (#716 B06, athena#878)
+
+B06 extends the A01 receipt above; it does not add a second receipt producer.
+
+- **One writer.** The supersession inside `promote_candidate` (the same
+  `_lifecycle_compare_and_set` transaction that adopts the successor) writes
+  `lifecycle.withdrawal` on the deprecated row. `at` is the transaction's single
+  lifecycle clock sample, `version` is the deprecated row's new version. The
+  caller's `now` never reaches it.
+- **Write rule.** `_lifecycle_write_rule` requires exactly one new withdrawal on
+  every receipted active → deprecated write, at that write's version, passing
+  `memory_runtime.validated_withdrawal` (exact fields and contract; agrees with
+  `superseded_by`, the `superseded` disposition's by/role/time and the
+  `superseded` history entry; version after the receipt's; time not before the
+  adoption). It refuses `WITHDRAWAL_MISSING` / `WITHDRAWAL_INVALID` otherwise.
+  An adoption may not carry a withdrawal.
+- **Write-once.** A withdrawn row is a receipted row, so every generic write is
+  `RECEIPT_IMMUTABLE`; a generic write that adds or changes a withdrawal on any
+  row is `RECEIPT_LIFECYCLE_ONLY`. The lifecycle never re-deprecates a deprecated row.
+- **Reviewed read.** `adoption_receipt(storage, *, project,
+  candidate_id, reviewer, fleet="")` authorizes with `reviewer_may_read` before
+  looking up a row. It returns `{contract, candidate_id, refusal: "", key,
+  version, transition: "promote", to_status: "active", at, approver,
+  approver_role, receipt: "key@vN", withdrawn, withdrawal, withdrawal_refusal}`.
+  `contract` is `agent_crew.adoption_receipt_read/v1`. `version`, `at`, and
+  approver fields come from the existing validated A01 adoption receipt;
+  `at` is its transaction-clock `adopted_at`, never disposition or history time.
+  `key` is the stored procedure key. `to_status` names the adoption transition's
+  destination, not the current row status. After supersession, `withdrawn` is
+  True and the original adoption's `key@vN`, version and time remain unchanged.
+  `withdrawal` carries the validated withdrawal stamp, or None while active.
+  A deprecated row without a stamp still has `withdrawn: true`, with
+  `withdrawal: null, withdrawal_refusal: "WITHDRAWAL_MISSING"`; no withdrawal
+  time is guessed. A tampered stamp is `WITHDRAWAL_INVALID`.
+  The nested validated view is an internal helper, `_reviewed_adoption_receipt`.
+- **Typed refusals.** Otherwise `{"contract", "candidate_id", "refusal"}` with no
+  receipt and no time: `UNAUTHORIZED` (nothing about the row is disclosed,
+  not even whether it exists), `NOT_FOUND`, `NOT_PROMOTED`, or the receipt's
+  hold reason (`RECEIPT_MISSING` for a row adopted before receipts, `RECEIPT_INVALID`).
+- **Compatibility.** Additive. The stored lifecycle contract stays
+  `agent_crew.procedural_lifecycle/v1`, the receipt stays
+  `agent_crew.adoption_receipt/v1`. Omitting `reviewer` from
+  `adoption_receipt(...)` preserves the existing trusted A01 shape and None
+  behavior. Explicit `reviewer=None` is refused, never treated as omission.
+  The new stamp and the new read carry their own `/v1` contracts. No backfill.
 
 ## 2. Lifecycle: reuses `procedural_memory`
 
@@ -118,15 +248,22 @@ is a deterministic read for an external due scanner.
 
 | Function | Purpose |
 |---|---|
-| `create_at_decision(storage, project, source_event_id, decision_ref, source_ref, title, rule, trigger, evidence, scope, ..., origin, supersedes, due_policy)` | Idempotent create. A re-delivery returns `action="duplicate"` and the same row; the first write wins at the primary key |
-| `promote_candidate(storage, project, candidate_id, approver, additional_evidence=None, authoritative_text="")` | candidate → validated → active (+ supersession) |
-| `reject_candidate(storage, project, candidate_id, approver, reason)` | → `rejected_lesson`; needs a reason |
-| `hold_candidate(storage, project, candidate_id, approver, missing_evidence, recheck_at, due_policy)` | records missing evidence and a new `due_at` |
+| `create_at_decision(writer, project, source_event_id, decision_ref, source_ref, title, rule, trigger, evidence, scope, ..., origin, supersedes, due_policy)` | Idempotent create. A re-delivery returns `action="duplicate"` and the same row; the first write wins at the primary key |
+| `promote_candidate(writer, project, candidate_id, approver, additional_evidence=None, authoritative_text="")` | candidate → validated → active (+ supersession) |
+| `reject_candidate(writer, project, candidate_id, approver, reason)` | → `rejected_lesson`; needs a reason |
+| `hold_candidate(writer, project, candidate_id, approver, missing_evidence, recheck_at, due_policy)` | records missing evidence and a new `due_at` |
 | `pending_candidates(storage, project, reviewer)` | unresolved (incl. held) rows. Returns nothing for an unauthorized or other-project reviewer |
 | `due_candidates(storage, project, reviewer, now)` | pending rows with `due_at <= now` |
 | `candidate(storage, project, candidate_id, reviewer)` | one row, any status, with history |
 | `active_procedures(storage, project)` / `active_rows(...)` | active view through the same filter as every live reader; returns `procedural_memory.Procedure` objects for `match_procedures` |
 | `TransitionOutcome.to_dict()` | exported, auditable outcome for an external decision-post adapter |
+
+The four transitions take a registry-bound `MemoryWriter` (`storage.writer(id)`)
+and write only through it (#1154). A writer whose registry entry does not own
+the project, the `procedure:` key prefix and the `procedural` layer is refused
+with `MemoryWriteRefused` and writes nothing. Every write stamps
+`prov.writer` with the writer id; a record without it is refused. Reads use
+`writer.storage`.
 
 Every call takes `fleet=""` and reads and writes that fleet exactly. Project and
 fleet equality is strict, so a fleet-ancestor row or another project's row is
@@ -141,8 +278,13 @@ authority. A procedural row that has the lifecycle marker (`kind ==
 "active_procedure"`, the stored procedure passes the shared validator
 `procedural_memory.procedure_from_stored` (required fields, every field's
 dataclass type, a scope with exactly the `Scope` keys holding lists of text,
-well-formed evidence, no unknown fields), its `state` is active and its
-`expires_at` is still ahead. Any failure means not served; a row that claims to
+well-formed evidence, no unknown fields), its `state` is active, its
+`expires_at` is still ahead and its `adoption_receipt` passes
+`validated_adoption_receipt`. An active row without one (written before #716)
+is held out with the typed reason `RECEIPT_MISSING`; a mismatched one with
+`RECEIPT_INVALID`, a future one with `RECEIPT_NOT_EFFECTIVE` (`ProcedureHeldOut`,
+`procedure_hold_reason`, `procedural_lifecycle.held_out_rows`). It is never
+backfilled with a guessed time. Any failure means not served; a row that claims to
 be active but fails is logged once. Readers never raise on stored data.
 
 `procedural_servable_sql` is only a **coarse prefilter** (status, required

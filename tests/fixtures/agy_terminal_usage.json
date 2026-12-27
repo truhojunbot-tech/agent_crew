@@ -1,0 +1,11 @@
+{
+  "status": "SUCCESS",
+  "num_turns": 14,
+  "usage": {
+    "input_tokens": 2123336,
+    "output_tokens": 74660,
+    "thinking_tokens": 39417,
+    "cache_read_tokens": 34329691,
+    "total_tokens": 2197996
+  }
+}

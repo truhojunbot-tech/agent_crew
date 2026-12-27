@@ -103,6 +103,8 @@ post-merge 낭비의 토큰 비용은 attribution이 남아있지 않아 "코멘
 | announcement atomic claim | 동시 result의 중복 escalation | ⏳ PR #251 |
 | reviewed-SHA pinning | 이미 고쳐진 finding의 fix task 재생성 | ❌ 미구현 (#253) |
 | result↔task PR 대조 | 다른 PR을 보고 온 결과가 cascade를 구동하는 것 | ⏳ PR #270 (#268) |
+| superseding-root RCA gate + cap 상속 (`cap_inherited_from`) | "supersedes #N" 새 root로 fix cap을 0부터 다시 시작하는 것 | ⏳ #1216 |
+| corrective_round (RCA + 독립 리뷰어 + `model_escalation`) | cap 소진 후 RCA 없는 extra round / 새 root | ⏳ #1216 |
 
 원칙:
 1. **round cap은 lineage를 제한할 뿐, 그 작업이 여전히 유효한지는 말해주지 않는다.**

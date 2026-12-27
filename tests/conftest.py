@@ -89,6 +89,27 @@ def legacy_gemini_tester_policy(monkeypatch):
     monkeypatch.setitem(role_mapping.ROLE_PROVIDER_POLICY, "tester", ("gemini", "script"))
 
 
+@pytest.fixture(autouse=True)
+def _gemini_allowed_everywhere_unless_policy_test(monkeypatch, request):
+    """#924c: let generic dispatch tests run gemini on tmp non-athena projects.
+
+    Production keeps non-implement Gemini roles Athena-only through
+    ``role_mapping.gemini_allowed_for_project``. Tests that exercise dispatch
+    mechanics with a gemini agent are not about that policy, so this widens it
+    for them only. Tests marked ``gemini_policy`` keep the real allowlist.
+    """
+    if request.node.get_closest_marker("gemini_policy"):
+        return
+    from agent_crew import role_mapping
+    real = role_mapping.gemini_allowed_for_project
+    monkeypatch.setattr(role_mapping, "gemini_allowed_for_project",
+                        lambda project, *, task_type=None: True)
+    # #1102: the widening is for dispatch mechanics, not role policy. Keep the
+    # real rule for the implementation role, which requires a named crew.
+    monkeypatch.setattr(role_mapping, "_gemini_may_implement",
+                        lambda project: real(project, task_type="implement"))
+
+
 def pytest_configure(config):
     """Prove to the CEA engine that this interpreter is a test harness.
 
@@ -179,18 +200,35 @@ def _isolate_shadow_memory_environment(monkeypatch, tmp_path):
     scrub.undo()
 
 
+def gemini_pace_signal(fraction=1, *, age=0, state="OK", family="gemini"):
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+    fetched = (now - timedelta(seconds=age)).isoformat()
+    observation = {"state": "AVAILABLE", "remaining_fraction": fraction,
+                   "reset_at": (now + timedelta(hours=2)).isoformat(),
+                   "reason": "agy_api_quota"}
+    name = "Gemini 4 Neon (High)"
+    bucket = {**observation, "family": family, "fetched_at": fetched,
+              "model_ids": ["gemini-4-neon-high"], "display_name": name,
+              "display_names": [name]}
+    return {"generated_at": now.isoformat(), "pools": {
+        "gemini": {**observation, "source": "gemini_monitor/quota_cache.json:agy_api_quota"},
+        "agy_buckets": {"state": state, "fetched_at": fetched, "buckets": [bucket]}}}
+
+
 @pytest.fixture(autouse=True)
 def _isolate_pool_signal(monkeypatch, tmp_path):
     """Never read the live Quota pool signal (#1033): point it at a tmp file
     reading a fresh ``open``. A missing file is UNKNOWN and parks every
     Claude implement/fix round, so tests that want that remove it."""
     import json as _json
-    from datetime import datetime, timezone
     from agent_crew import pool_signal
+    monkeypatch.setenv("AGENT_CREW_GEMINI_MODEL", "Gemini 4 Neon (High)")
     path = tmp_path / "pool-signal" / "pace_signal.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(_json.dumps({
-        "generated_at": datetime.now(timezone.utc).isoformat(),
+        **gemini_pace_signal(),
         "balance": {"action": "none", "reason": "",
                     "numbers": {"admissions_rule": "open",
                                 "admissions_rule_reason": "test default"}}}))
@@ -198,6 +236,30 @@ def _isolate_pool_signal(monkeypatch, tmp_path):
     # #1047: never read the live Quota grants file; absent means no grants.
     monkeypatch.setenv(pool_signal.POOL_GRANTS_ENV,
                        str(tmp_path / "pool-signal" / "pool_grants.json"))
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _idle_host_load(monkeypatch, tmp_path):
+    """Never hold a script test on the real host load (#1082): the gate would
+    really sleep. Tests of the gate inject their own reader, sleep and clock."""
+    from agent_crew import script_tester
+    monkeypatch.setenv("AGENT_CREW_HOST_SUITE_LOCK", str(tmp_path / "host_full_suite.lock"))
+    monkeypatch.delenv("AGENT_CREW_HOST_SUITE_SLOTS", raising=False)
+    monkeypatch.delenv("AGENT_CREW_HOST_SUITE_MIN_MEM_GB", raising=False)
+    monkeypatch.setattr(script_tester, "read_load_5m", lambda: 0.0)
+    monkeypatch.delenv(script_tester.MAX_LOAD_ENV, raising=False)
+    monkeypatch.delenv(script_tester.WORKERS_ENV, raising=False)
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _no_pr_labels(monkeypatch):
+    """Read every PR as unlabelled (#1082): the merge-time hold check would
+    otherwise ask real `gh` about fake repos, fail, and block every merge.
+    Hold tests patch ``pr_label_names`` themselves."""
+    from agent_crew import github
+    monkeypatch.setattr(github, "pr_label_names", lambda *a, **k: set())
     yield
 
 
@@ -317,6 +379,11 @@ def _gh_write_argv(argv) -> bool:
     if (len(parts) == 3 and parts[1] == "api" and
             re.fullmatch(r"repos/[^/]+/[^/]+/commits/[0-9a-fA-F]{40}/status", parts[2])):
         return False                     # Exact combined-status REST read.
+    if (len(parts) == 3 and parts[1] == "api" and (
+            re.fullmatch(r"repos/[^/]+/[^/]+/pulls/\d+", parts[2]) or
+            re.fullmatch(r"repos/[^/]+/[^/]+/branches/[^/]+/protection/"
+                         r"required_status_checks", parts[2]))):
+        return False                     # Exact PR / required-checks REST reads (#1100).
     if (len(parts) == 6 and parts[1:3] == ["api", "--paginate"] and
             re.fullmatch(r"repos/[^/]+/[^/]+/issues/\d+/events", parts[3]) and
             parts[4:] == ["--jq", '.[] | select(.event=="closed") | .actor.login']):
@@ -800,3 +867,28 @@ def _p6_runtime_authority():
         yield
     finally:
         _queue.set_default_runtime_authority(None)
+
+
+@pytest.fixture
+def unprotected_pr_destination(monkeypatch):
+    """Supply typed outside-scope evidence while exercising the real probe."""
+    real_run = subprocess.run
+    reads = []
+
+    def run(args, *positional, **kwargs):
+        if (len(args) == 3 and args[:2] == ["gh", "api"]
+                and re.fullmatch(r"repos/[^/]+/[^/]+/pulls/\d+", args[2])):
+            reads.append(args[2])
+            return subprocess.CompletedProcess(
+                args, 0, json.dumps({"base": {"ref": "main"}}), "")
+        if (len(args) == 3 and args[:2] == ["gh", "api"]
+                and re.fullmatch(r"repos/[^/]+/[^/]+/branches/main/protection/"
+                                 r"required_status_checks", args[2])):
+            reads.append(args[2])
+            return subprocess.CompletedProcess(
+                args, 1, json.dumps({"status": "404", "message": "Branch not protected"}),
+                "gh: Branch not protected (HTTP 404)")
+        return real_run(args, *positional, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    return reads

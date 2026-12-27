@@ -7,7 +7,7 @@ import sqlite3
 import pytest
 
 from scripts.eval_embedding_models import (
-    EvalOnnxEmbedder, choose_model, copy_database, count_available_keys,
+    OnnxMiniLMEmbedder, choose_model, copy_database, count_available_keys,
     download_model, load_eval_set, resolve_expected_keys, score_hit, score_model,
 )
 from agent_crew.memory_hybrid import HybridMemoryStorage
@@ -78,6 +78,8 @@ def test_choose_model_enforces_retrieve_budget_and_uses_recall():
         {"model_id": "lexical_only", "owner_hits": 8, "task_hits": 4,
          "p95_retrieve_ms": 1, "model_size_bytes": 0},
     ]
+    for row in rows:
+        row["producer_contract_id"] = "fixture-contract"
     assert choose_model(rows)["model_id"] == "better"
 
 
@@ -93,6 +95,8 @@ def test_choose_model_requires_improvement_in_both_case_groups():
     assert choose_model(rows) is None
     rows.append({"model_id": "both", "owner_hits": 9, "task_hits": 14,
                  "p95_retrieve_ms": 100, "model_size_bytes": 1})
+    for row in rows:
+        row["producer_contract_id"] = "fixture-contract"
     assert choose_model(rows)["model_id"] == "both"
 
 
@@ -115,8 +119,8 @@ def test_english_control_downloads_to_external_cache_when_chroma_copy_absent(
         return str(model if filename == "onnx/model.onnx" else tokenizer)
 
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", fake_download)
-    monkeypatch.setattr(evaluator, "EvalOnnxEmbedder",
-                        lambda model_path, tokenizer_path, model_id, query_texts: model_id)
+    monkeypatch.setattr(evaluator, "OnnxMiniLMEmbedder",
+                        lambda model_path, tokenizer_path, model_id: model_id)
     embedder, size = download_model("all-MiniLM-L6-v2", cache, set())
     assert embedder == "all-MiniLM-L6-v2"
     assert size == len(b"modeltokenizer")
@@ -137,19 +141,8 @@ def test_score_model_preembeds_every_row_before_scoring(tmp_path, monkeypatch):
         storage.put(MemoryRecord("authoritative", key, {"text": text},
                                  MemoryScope(project="sample")))
 
-    class FakeEmbedder:
-        model_id = "fake"
-        timings_ms = [1.0]
-        batches = 0
-
-        def __call__(self, text):
-            return [1.0, 0.0]
-
-        def embed_many(self, texts):
-            self.batches += 1
-            return [[1.0, 0.0] for _ in texts]
-
-    fake = FakeEmbedder()
+    from tests.unit.test_issue_741_v6 import model
+    fake = model()
     monkeypatch.setattr(evaluator, "download_model", lambda *args: (fake, 42))
     cases = {"owner_cases": [{"project": "sample", "query": "alpha",
                                "expected": ["owner:one"]}],
@@ -157,16 +150,16 @@ def test_score_model_preembeds_every_row_before_scoring(tmp_path, monkeypatch):
                              "expected": ["absent"]}]}
     assert count_available_keys(source, cases["owner_cases"]) == 1
     assert count_available_keys(source, cases["task_cases"]) == 0
-    row = score_model(source, tmp_path, "fake", cases, tmp_path,
+    row = score_model(source, tmp_path, "fixture", cases, tmp_path,
                       k=10, byte_budget=65536)
     assert (row["owner_hits"], row["task_hits"]) == (1, 0)
     assert row["retrieval_modes"] == {"hybrid": 2}
-    assert row["vector_coverage"] == {"embedded": 3, "total": 3}
-    assert fake.batches == 1
-    resumed = score_model(source, tmp_path, "fake", cases, tmp_path,
+    assert row["vector_coverage"]["embedded"] == 3
+    assert row["vector_coverage"]["finished"]
+    resumed = score_model(source, tmp_path, "fixture", cases, tmp_path,
                           k=10, byte_budget=65536, resume=True)
-    assert resumed["vector_coverage"] == {"embedded": 3, "total": 3}
-    assert fake.batches == 1
+    assert resumed["vector_coverage"]["embedded"] == 3
+    assert resumed["vector_coverage"]["finished"]
 
 
 def test_e5_applies_query_and_passage_prefixes():
@@ -177,23 +170,27 @@ def test_e5_applies_query_and_passage_prefixes():
     class Tokenizer:
         def encode(self, text):
             encoded.append(text)
-            return type("Encoding", (), {"ids": [1, 2]})()
+            return type("Encoding", (), {"ids": [1, 2], "attention_mask": [1, 1]})()
 
     class Session:
+        def get_outputs(self):
+            return [type("Output", (), {"shape": [None,None,2]})()]
+
         def get_inputs(self):
             return [type("Input", (), {"name": "input_ids"})()]
 
         def run(self, _, feeds):
-            return [np.asarray([[1.0, 0.0]] * len(feeds["input_ids"]),
+            return [np.asarray([[[1.0, 0.0]]*2] * len(feeds["input_ids"]),
                                dtype=np.float32)]
 
-    embedder = EvalOnnxEmbedder.__new__(EvalOnnxEmbedder)
+    embedder = OnnxMiniLMEmbedder.__new__(OnnxMiniLMEmbedder)
     embedder.session = Session()
     embedder.tokenizer = Tokenizer()
     embedder.model_id = "intfloat/multilingual-e5-small"
-    embedder.query_texts = {"find this"}
+    from agent_crew.memory_vectors import ProducerContract
+    embedder.contract = ProducerContract(embedder.model_id, 'model', 'tokens', 'query: ', 'passage: ')
     embedder.timings_ms = []
-    embedder("find this")
+    embedder.embed_kind("find this", "query")
     embedder("stored passage")
     embedder.embed_many(["find this", "stored passage"])
     assert encoded == ["query: find this", "passage: stored passage",

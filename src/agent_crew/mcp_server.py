@@ -36,7 +36,7 @@ except ImportError:  # pragma: no cover — surfaced loud at import time
 
 from agent_crew.loop import _resolve_verdict, handle_test_result
 from agent_crew.discuss_artifacts import MISSING_WARNING as DISCUSS_ARTIFACT_MISSING, capture_discuss_result
-from agent_crew.failure_kind import FailureKind
+from agent_crew.failure_kind import exception_failure_kind
 from agent_crew.pipeline import (
     auto_enqueue_fix,
     auto_enqueue_review,
@@ -45,6 +45,7 @@ from agent_crew.pipeline import (
     auto_fallback_failed_task,    hold_mismatched_pr_result,
     artifact_gate_applies, declared_artifact_kind, dispatch_base_absent_hold, no_artifact_result,
     verify_implement_artifact, verify_task_artifact, review_publication_decision,
+    rebase_restore_before_commit, RebaseRestoreError,
     requeue_review_at_head, _successor_project,
 )
 from agent_crew.protocol import (
@@ -53,7 +54,8 @@ from agent_crew.protocol import (
 from agent_crew.memory_capture import capture_result_best_effort
 from agent_crew.queue import (
     AdmissionRefused, CompletedReviewRejected, DuplicateReviewResult, InvalidReviewResult,
-    LateResultRejected, PausedError as _PausedError, TaskQueue, claim_lease_seconds,
+    LateResultRejected, ParkedResultRejected, PausedError as _PausedError, TaskQueue,
+    claim_lease_seconds, is_sqlite_locked_error, retry_on_sqlite_lock,
 )
 from agent_crew.role_mapping import (
     KNOWN_ROLE_AGENTS, RoleResolutionError, TASK_TYPE_TO_ROLE, anonymous_pull_refusal,
@@ -114,6 +116,73 @@ def build_mcp_server(
     queue = TaskQueue(db_path)
     mcp = FastMCP(name)
 
+    def _record_pull_dispatch_or_recover(
+        task: TaskRequest, *, agent: str,
+    ) -> tuple[Optional[str], Optional[dict[str, Any]]]:
+        """Record MCP pull dispatch strictly; fail closed with bounded recovery."""
+        try:
+            nonce = retry_on_sqlite_lock(
+                queue.record_dispatch,
+                task.task_id, channel="api", agent=agent or None,
+                target=f"mcp:{agent or 'anonymous'}",
+                lease_owner=f"mcp:{agent or 'anonymous'}",
+                lease_seconds=claim_lease_seconds(),
+                raise_on_locked=True, raise_on_error=True,
+            )
+            return nonce, None
+        except AdmissionRefused as exc:
+            return None, {"task_id": task.task_id, "dispatch_refused": str(exc)}
+        except Exception as exc:
+            logger.exception("MCP get_next_task: record_dispatch failed for %s", task.task_id)
+            if is_sqlite_locked_error(exc):
+                reason = "record_dispatch_locked"
+                recovered = False
+                try:
+                    retry_on_sqlite_lock(queue.requeue, task.task_id, reason=reason)
+                    recovered = retry_on_sqlite_lock(queue.get_task_status, task.task_id) == "pending"
+                except Exception:
+                    logger.exception("MCP get_next_task: bounded requeue failed for %s", task.task_id)
+                return None, {
+                    "task_id": task.task_id,
+                    "dispatch_refused": reason,
+                    "recovered": recovered,
+                    "launch_state": "not_launched",
+                    "error": str(exc)[:300],
+                }
+            reason = "dispatch_record_failed"
+            recovered = False
+            try:
+                retry_on_sqlite_lock(
+                    queue.submit_result,
+                    task.task_id,
+                    TaskResult(
+                        task_id=task.task_id,
+                        status="failed",
+                        summary=f"{reason}: {str(exc)[:200]}",
+                        error_info={
+                            "reason": reason,
+                            "launch_state": "not_launched",
+                            "provider_launched": False,
+                            "delivery": "mcp",
+                            "error": str(exc)[:300],
+                            "exception_type": type(exc).__name__,
+                            "final": False,
+                        },
+                    ),
+                    expected_status="in_progress",
+                    dispatcher_failed=True,
+                )
+                recovered = retry_on_sqlite_lock(queue.get_task_status, task.task_id) == "failed"
+            except Exception:
+                logger.exception("MCP get_next_task: fail-closed recovery failed for %s", task.task_id)
+            return None, {
+                "task_id": task.task_id,
+                "dispatch_refused": reason,
+                "recovered": recovered,
+                "launch_state": "not_launched",
+                "error": str(exc)[:300],
+            }
+
     @mcp.tool()
     def get_next_task(
         agent: str = "",
@@ -123,15 +192,11 @@ def build_mcp_server(
 
         Resolution order matches `queue.dequeue` semantics:
 
-        - Tasks whose ``context.agent_override`` claims this agent come
-          first, regardless of task_type. Operator overrides
-          (``crew run --reviewer gemini``) and the rate-limit fallback
-          chain (#81) both rely on this path for dynamic role
-          reassignment.
-        - Otherwise the agent's *default* role is consulted — codex
-          picks implement, claude picks review, gemini picks test —
-          excluding tasks claimed by another agent's override. Pass an
-          explicit ``role=`` to override the default.
+        - If the best ``context.agent_override`` for this agent assigns
+          work outside the requested role, that assignment comes first.
+        - Within the requested role, eligible overrides and unbound
+          tasks compete by priority, then creation time. The role
+          defaults to the agent's usual role unless ``role=`` is set.
 
         Returns the task as a JSON-friendly dict, or ``None`` when the
         queue has no work ready. Tasks transition to ``in_progress``
@@ -152,62 +217,83 @@ def build_mcp_server(
         anonymous = anonymous_pull_refusal(resolved_role, agent)
         if anonymous is not None:
             return {"task_id": None, "dispatch_refused": anonymous}
-        task = queue.dequeue(agent=agent, role=resolved_role, claimed_via="mcp")
+        try:
+            task = retry_on_sqlite_lock(
+                queue.dequeue, agent=agent, role=resolved_role, claimed_via="mcp")
+        except Exception as exc:
+            if is_sqlite_locked_error(exc):
+                logger.exception("MCP get_next_task: dequeue locked for agent=%s role=%s", agent, resolved_role)
+                return {
+                    "task_id": None,
+                    "dispatch_refused": "dequeue_locked",
+                    "recovered": True,
+                    "launch_state": "not_launched",
+                    "error": str(exc)[:300],
+                }
+            raise
         if task is None:
             return None
         # #889: the same role policy the push dispatcher enforces. The claim
         # has committed, so leave the task needs_human rather than deliver it.
         role_of_task = TASK_TYPE_TO_ROLE.get(task.task_type)
-        refusal = role_policy_refusal(role_of_task, agent)
+        refusal = role_policy_refusal(role_of_task, agent, queue.queue_project)
         if refusal is not None:
             try:
-                queue.submit_result(task.task_id, TaskResult(
-                    task_id=task.task_id, status="needs_human", summary=refusal,
-                    error_info={"reason": refusal, "final": False,
-                                "role": role_of_task, "agent": agent}),
+                retry_on_sqlite_lock(
+                    queue.submit_result, task.task_id, TaskResult(
+                        task_id=task.task_id, status="needs_human", summary=refusal,
+                        error_info={"reason": refusal, "final": False,
+                                    "role": role_of_task, "agent": agent}),
                     expected_status="in_progress")
             except Exception:
                 logger.exception("role-policy refusal could not end task=%s", task.task_id)
             return {"task_id": task.task_id, "dispatch_refused": refusal}
-        try:
-            nonce = queue.record_dispatch(task.task_id, channel="api", agent=agent or None,
-                                          target=f"mcp:{agent or 'anonymous'}",
-                                          lease_owner=f"mcp:{agent or 'anonymous'}",
-                                          lease_seconds=claim_lease_seconds())
-        except AdmissionRefused as exc:
-            return {"task_id": task.task_id, "dispatch_refused": str(exc)}
+        nonce, refusal_payload = _record_pull_dispatch_or_recover(task, agent=agent)
+        if refusal_payload is not None:
+            return refusal_payload
         try:
             return _task_to_dict(task, nonce=nonce)
-        except Exception:
+        except Exception as exc:
             logger.exception("MCP task guard failed for %s", task.task_id)
-            queue.submit_result(task.task_id, TaskResult(
-                task_id=task.task_id, status="needs_human", summary="task guard unavailable",
-                error_info={"kind": FailureKind.CONFIG_ERROR.value,
-                            "reason": "guard_unavailable", "final": True}),
+            retry_on_sqlite_lock(
+                queue.submit_result, task.task_id, TaskResult(
+                    task_id=task.task_id, status="needs_human", summary="task guard unavailable",
+                    error_info={"kind": exception_failure_kind(exc).value,
+                                "reason": "guard_unavailable", "final": True}),
                 expected_status="in_progress")
             return {"task_id": task.task_id, "dispatch_refused": "guard_unavailable"}
 
     @mcp.tool()
     def get_next_discuss_task(agent: str) -> Optional[dict[str, Any]]:
         """Discussion-channel variant — fan-out queue keyed on agent."""
-        task = queue.dequeue_discuss_for_agent(agent, claimed_via="mcp")
+        try:
+            task = retry_on_sqlite_lock(
+                queue.dequeue_discuss_for_agent, agent, claimed_via="mcp")
+        except Exception as exc:
+            if is_sqlite_locked_error(exc):
+                logger.exception("MCP get_next_discuss_task: dequeue locked for agent=%s", agent)
+                return {
+                    "task_id": None,
+                    "dispatch_refused": "dequeue_locked",
+                    "recovered": True,
+                    "launch_state": "not_launched",
+                    "error": str(exc)[:300],
+                }
+            raise
         if task is None:
             return None
-        try:
-            nonce = queue.record_dispatch(task.task_id, channel="api", agent=agent or None,
-                                          target=f"mcp:{agent or 'anonymous'}",
-                                          lease_owner=f"mcp:{agent or 'anonymous'}",
-                                          lease_seconds=claim_lease_seconds())
-        except AdmissionRefused as exc:
-            return {"task_id": task.task_id, "dispatch_refused": str(exc)}
+        nonce, refusal_payload = _record_pull_dispatch_or_recover(task, agent=agent)
+        if refusal_payload is not None:
+            return refusal_payload
         try:
             return _task_to_dict(task, nonce=nonce)
-        except Exception:
+        except Exception as exc:
             logger.exception("MCP discuss guard failed for %s", task.task_id)
-            queue.submit_result(task.task_id, TaskResult(
-                task_id=task.task_id, status="needs_human", summary="task guard unavailable",
-                error_info={"kind": FailureKind.CONFIG_ERROR.value,
-                            "reason": "guard_unavailable", "final": True}),
+            retry_on_sqlite_lock(
+                queue.submit_result, task.task_id, TaskResult(
+                    task_id=task.task_id, status="needs_human", summary="task guard unavailable",
+                    error_info={"kind": exception_failure_kind(exc).value,
+                                "reason": "guard_unavailable", "final": True}),
                 expected_status="in_progress")
             return {"task_id": task.task_id, "dispatch_refused": "guard_unavailable"}
 
@@ -315,10 +401,18 @@ def build_mcp_server(
         # in `result_json` (see `TaskResult.executor_binding`).
         _nonce, _presenter = result.take_executor_binding()
         try:
-            task_type = queue.submit_result(task_id, result, nonce=_nonce,
-                                            presenter=_presenter,
-                                            validate_review=True)
+            task_type = retry_on_sqlite_lock(
+                queue.submit_result, task_id, result, nonce=_nonce,
+                presenter=_presenter,
+                before_commit=rebase_restore_before_commit(
+                    queue, _task, result,
+                    repo_cwd=str((_task_ctx or {}).get("artifact_repo_path") or os.getcwd())),
+                validate_review=True,
+                # #1050: the worker-facing entry point.
+                worker_entry=True)
             capture_result_best_effort(queue.db_path, task_id, result)
+        except RebaseRestoreError as exc:
+            return {"acknowledged": False, "error": str(exc)}
         except AdmissionRefused as exc:
             # Both transports or neither: HTTP answers 409 for a refused P2
             # RESULT, so MCP refuses the same submission rather than letting
@@ -333,6 +427,10 @@ def build_mcp_server(
                     "task_id": task_id, "prior_status": exc.status, "error": str(exc)}
         except CompletedReviewRejected as exc:
             return {"acknowledged": False, "accepted": False, "error": str(exc)}
+        except ParkedResultRejected as exc:
+            # #1050: same refusal as HTTP's 409 — nothing was written.
+            return {"acknowledged": False, "parked": True, "accepted": False,
+                    "task_id": task_id, "prior_status": exc.status, "error": str(exc)}
         except DuplicateReviewResult:
             return {"acknowledged": True, "task_id": task_id, "task_type": "review",
                     "duplicate": True}
@@ -352,7 +450,7 @@ def build_mcp_server(
         }
         if _result_ref:
             try:
-                queue.merge_task_context(task_id, _result_ref)
+                retry_on_sqlite_lock(queue.merge_task_context, task_id, _result_ref)
             except Exception:
                 logger.exception("MCP submit_result: could not persist result ref metadata for %s", task_id)
         if _discuss_missing:
@@ -360,6 +458,9 @@ def build_mcp_server(
             coordinator_notice_once(queue, task_id, DISCUSS_ARTIFACT_MISSING,
                                     "summary names a file that is missing or empty "
                                     f"and findings is empty: {', '.join(_discuss_missing)[:200]}")
+        if (mismatch or _artifact_held is not None) and declared_artifact_kind(_task) == "rebase":
+            from agent_crew.server import notify_lineage_end
+            notify_lineage_end(queue, task_id)
         if mismatch:
             requested, reported = mismatch
             return {"acknowledged": True, "task_id": task_id, "task_type": task_type,
@@ -431,7 +532,7 @@ def build_mcp_server(
                 logger.warning("MCP submit_result: approval NOT acted on for %s — %s (#304)",
                                task_id, _pub.reason)
                 try:
-                    queue.patch_context(task_id, {
+                    retry_on_sqlite_lock(queue.patch_context, task_id, {
                         "review_publication": _pub.status,
                         "review_publication_reason": _pub.reason,
                     })
@@ -473,7 +574,7 @@ def build_mcp_server(
         """Heartbeat — update last_activity_at so the watchdog stays quiet
         while the agent is making slow but real progress."""
         try:
-            queue.bump_activity(task_id)
+            retry_on_sqlite_lock(queue.bump_activity, task_id)
         except Exception as e:
             return {"acknowledged": False, "error": str(e)}
         return {"acknowledged": True, "task_id": task_id}

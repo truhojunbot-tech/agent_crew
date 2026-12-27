@@ -68,8 +68,9 @@ def test_codex_output_session_id_uses_first_started_event():
     ("renew_rehydrate", "implement", {}, "Previous decisions summary", False, "Owner approved the plan"),
     ("renew_rehydrate", "implement", {"fix_round": 1}, "Previous decisions summary", True, None),
 ])
+@pytest.mark.parametrize("storage_state", ["disabled", "absent", "unprovisioned", "failed", "empty"])
 def test_dispatch_renewal(tmp_path, monkeypatch, unused_tcp_port,
-                          mode, task_type, context, summary, expected_resume, owner_text):
+                          mode, task_type, context, summary, expected_resume, owner_text, storage_state):
     wt = tmp_path / "codex"
     wt.mkdir()
     (wt / ".git").mkdir()
@@ -106,6 +107,16 @@ def test_dispatch_renewal(tmp_path, monkeypatch, unused_tcp_port,
     monkeypatch.setattr(sv, "codex_latest_compaction_summary",
                         lambda *args, **kw: summary)
     memory_provider = None
+    monkeypatch.setenv("AGENT_CREW_ADR001_MEMORY_ENABLED",
+                       "0" if storage_state == "disabled" else "1")
+    monkeypatch.delenv("AGENT_CREW_SHADOW_MEMORY_DB", raising=False)
+    if storage_state in {"unprovisioned", "failed", "empty"}:
+        memory_path = tmp_path / "evidence.db"
+        if storage_state == "empty":
+            SQLiteMemoryStorage(str(memory_path))
+        elif storage_state == "failed":
+            memory_path.write_text("invalid SQLite")
+        monkeypatch.setenv("AGENT_CREW_SHADOW_MEMORY_DB", str(memory_path))
     if owner_text:
         storage = SQLiteMemoryStorage(str(tmp_path / "owner.db"))
         capture_owner_statement(
@@ -130,6 +141,9 @@ def test_dispatch_renewal(tmp_path, monkeypatch, unused_tcp_port,
             task = queue.dequeue(role="implementer")
             assert task is not None
             asyncio.run(app.state.dispatch_task(task, "implementer"))
+        served = queue.get_task_context("second")["memory_served"]
+        expected_status = {"disabled": "DISABLED", "empty": "OK"}.get(storage_state, "UNKNOWN")
+        assert served["status"] == expected_status
         cmd = commands[-1]
         assert ("resume" in cmd) == expected_resume
         if not expected_resume:
@@ -137,6 +151,13 @@ def test_dispatch_renewal(tmp_path, monkeypatch, unused_tcp_port,
             assert "ADR-001 7.7 renewal checkpoint" in inputs[-1].text()
             assert "feat/test" in inputs[-1].text()
             checkpoint = json.loads(inputs[-1].text().split("\n", 1)[1].split("\n", 1)[0])
+            status = checkpoint["owner_authority_facts_status"]
+            if owner_text or storage_state == "empty":
+                assert status == "OK"
+            elif storage_state == "disabled":
+                assert status == "DISABLED"
+            else:
+                assert status.startswith("UNKNOWN")
             assert checkpoint["owner_authority_facts"] == (
                 [{"source_ref": "session.jsonl", "text": owner_text}]
                 if owner_text else [])

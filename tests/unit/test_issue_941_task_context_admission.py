@@ -131,3 +131,12 @@ def test_internal_context_writers_are_allowlisted():
                     written.update(key.value for key in node.args[0].keys
                                    if isinstance(key, ast.Constant) and isinstance(key.value, str))
     assert written <= TASK_CONTEXT_KEYS, sorted(written - TASK_CONTEXT_KEYS)
+
+
+def test_memory_delivery_is_reserved_at_admission(tmp_db):
+    """#716: a client cannot forge the server-owned delivery proof."""
+    app = _app(tmp_db)
+    forged = _post(app, _payload("forged-delivery", {"memory_delivery": {
+        "nonce": "n", "state": "delivered", "required_keys": ["task:x:decision"]}}))
+    assert forged.status_code == 422
+    assert forged.json()["detail"] == "reserved_context_key:memory_delivery"

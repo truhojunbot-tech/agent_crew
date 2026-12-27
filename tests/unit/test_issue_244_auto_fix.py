@@ -32,6 +32,7 @@ from agent_crew.pipeline import (
 )
 from agent_crew.protocol import TaskRequest, TaskResult
 from agent_crew.queue import TaskQueue
+from tests.dispatch_provenance import record_dispatch_provenance
 
 BRANCH = "agent/claude/244-x"
 
@@ -60,7 +61,7 @@ def _review(q, *, findings=(FINDING,), summary="request_changes: fix the cap",
             verdict="request_changes", status="completed", pr_number=None,
             context=None, project="", branch=BRANCH):
     review_id = f"review-{uuid.uuid4().hex[:8]}"
-    ctx = {"prev_task_id": "impl-1", "risk_tier": 1}
+    ctx = {"risk_tier": 1}
     if pr_number is not None:
         ctx["pr_number"] = pr_number
     ctx.update(context or {})
@@ -292,6 +293,7 @@ def test_the_counter_survives_the_round_trip_through_a_new_review(q, monkeypatch
     """
     # This test exercises the review-to-fix cap, independently of the newer
     # per-provider review admission cap.
+    monkeypatch.setenv("AGENT_CREW_REVIEW_FIX_MAX_ROUNDS", "3")
     monkeypatch.delenv("AGENT_CREW_REVIEW_MAX_ROUNDS_CLAUDE", raising=False)
     review_id = _review(q, pr_number=241)
     rounds = []
@@ -315,26 +317,25 @@ def test_the_counter_survives_the_round_trip_through_a_new_review(q, monkeypatch
     assert len([t for t in q.list_tasks() if t.task_type == "implement"]) == 3
 
 
-# ── 5. bounded, but never silently ────────────────────────────────────
+# ── 5. full findings ────────────────────────────────────
 
 
-def test_a_long_finding_is_truncated_visibly(q):
+def test_a_long_finding_is_preserved(q):
     review_id = _review(q, findings=["X" * 5000])
 
     desc = _task(q, auto_enqueue_fix(q, review_id, pr_state_fn=_open)).description
 
-    assert "truncated" in desc
-    assert review_id in desc, "it must say where the full text lives"
+    assert "X" * 5000 in desc
+    assert review_id in desc
 
 
-def test_excess_findings_are_counted_not_dropped(q):
+def test_all_findings_reach_description(q):
     review_id = _review(q, findings=[f"finding {i}" for i in range(30)])
 
     fix = _task(q, auto_enqueue_fix(q, review_id, pr_state_fn=_open))
 
-    assert "finding 0" in fix.description
-    assert "10 further findings omitted" in fix.description
-    # ...and nothing is lost: the full list is still in the context.
+    for i in range(30):
+        assert f"- finding {i}" in fix.description.splitlines()
     assert len(fix.context["review_findings"]) == 30
 
 
@@ -398,6 +399,7 @@ def test_http_request_changes_result_enqueues_a_fix(tmp_db, open_review_pr):
     push = _RecordingPush()
     with TestClient(_server(tmp_db, push)) as client:
         _enqueue_review(client, "review-http-1")
+        record_dispatch_provenance(tmp_db, "review-http-1")
         assert _post_review_result(client, "review-http-1").status_code == 200
 
     fixes = [t for t in TaskQueue(tmp_db).list_tasks() if t.task_type == "implement"]
@@ -413,6 +415,7 @@ def test_http_coordinator_managed_review_enqueues_fix(tmp_db, open_review_pr):
     push = _RecordingPush()
     with TestClient(_server(tmp_db, push)) as client:
         _enqueue_review(client, "review-http-2", {"coordinator_managed": True})
+        record_dispatch_provenance(tmp_db, "review-http-2")
         assert _post_review_result(client, "review-http-2").status_code == 200
 
     assert len([t for t in TaskQueue(tmp_db).list_tasks()
@@ -426,6 +429,7 @@ def test_http_approved_review_still_goes_to_test_not_fix(tmp_db, open_review_pr)
     push = _RecordingPush()
     with TestClient(_server(tmp_db, push)) as client:
         _enqueue_review(client, "review-http-3")
+        record_dispatch_provenance(tmp_db, "review-http-3")
         assert _post_review_result(client, "review-http-3", verdict="approve",
                                    findings=[], summary="Reviewed the changes and approved the implementation.").status_code == 200
 
@@ -446,6 +450,7 @@ def test_http_result_submission_survives_a_broken_cascade(tmp_db, monkeypatch, o
     push = _RecordingPush()
     with TestClient(_server(tmp_db, push)) as client:
         _enqueue_review(client, "review-http-4")
+        record_dispatch_provenance(tmp_db, "review-http-4")
         assert _post_review_result(client, "review-http-4").status_code == 200
 
 
@@ -607,7 +612,9 @@ def test_http_duplicate_result_post_enqueues_one_fix(tmp_db, open_review_pr):
     push = _RecordingPush()
     with TestClient(_server(tmp_db, push)) as client:
         _enqueue_review(client, "review-http-dup")
+        record_dispatch_provenance(tmp_db, "review-http-dup")
         assert _post_review_result(client, "review-http-dup").status_code == 200
+        record_dispatch_provenance(tmp_db, "review-http-dup")
         assert _post_review_result(client, "review-http-dup").status_code == 200
 
     fixes = [t for t in TaskQueue(tmp_db).list_tasks() if t.task_type == "implement"]

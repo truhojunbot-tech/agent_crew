@@ -17,7 +17,7 @@ from click.core import ParameterSource
 from agent_crew import setup as setup_module
 from agent_crew.cea_launch import client_command, parse_env_file, resolve_cea_file
 from agent_crew.conformance_gate import (
-    _conformance_gate_allows_merge, _registry_capability_for_paths,
+    ConformancePersistenceFailure, _conformance_gate_allows_merge, _registry_capability_for_paths,
     test_pass_for_head,
 )
 from agent_crew.pipeline import ARTIFACT_KINDS
@@ -29,6 +29,8 @@ from agent_crew.role_mapping import (
     default_role_mapping,
     effective_role_mapping,
     is_gemini_family,
+    pane_provider,
+    provider_family,
     resolve_agent_role,
     validate_explicit_role_agents,
 )
@@ -36,6 +38,16 @@ from agent_crew.role_mapping import (
 _DEFAULT_BASE = os.path.expanduser("~/.agent_crew")
 _DEFAULT_AGENTS = "codex,claude"
 logger = logging.getLogger(__name__)
+
+
+def _merge_held(pr_number: int, repo: str) -> bool:
+    """Re-read the coordinator hold right before a CLI auto-merge (#1082)."""
+    from agent_crew import github
+    hold = github.pr_hold_reason(pr_number, repo=repo)
+    if hold:
+        click.echo(f"  Not merging PR #{pr_number} — {hold} "
+                   f"(label {github.COORDINATOR_HOLD_LABEL}); merge left to coordinator.")
+    return bool(hold)
 
 
 def _proj_dir(base: str, project: str) -> str:
@@ -625,6 +637,7 @@ _HEALTHY_PANE_COMMANDS_LEGACY = {
     "claude": {"claude", "node"},
     "codex":  {"codex", "node"},
     "gemini": {"gemini", "agy", "node"},
+    "agy-claude": {"agy", "node"},
 }
 _HEALTHY_PANE_COMMAND_DISPATCHER = {"python", "python3"}
 _DEAD_PANE_COMMANDS = {"bash", "sh", "zsh", "fish", "dash"}
@@ -662,7 +675,8 @@ def _detect_dead_agent_panes(
                 # canonical shell-prompt case above.
                 pass
         else:
-            healthy = _HEALTHY_PANE_COMMANDS_LEGACY.get(agent, set())
+            healthy = (_HEALTHY_PANE_COMMANDS_LEGACY.get(agent)
+                       or _HEALTHY_PANE_COMMANDS_LEGACY.get(pane_provider(agent), set()))
             if cmd and healthy and cmd not in healthy:
                 # Same conservative rule — only the explicit shell case
                 # above counts as "dead". An unknown command may be a
@@ -2819,6 +2833,14 @@ def _run_loop(task: str, db: str, project: str, allow_cross_project: bool, base:
             )
             raise click.exceptions.Exit(0)
 
+        # #1050: a pool-parked row never ran, so this deadline says nothing
+        # about it. Leave it queued for the next open; posting a failure here
+        # would spend a retry attempt and log a false wrapper_timeout.
+        if task_status_now == "waiting_pool":
+            click.echo(f"Task {task_id!r} parked waiting_pool; still queued. "
+                       f"Check: crew status {project or '(project)'}")
+            raise click.exceptions.Exit(3)
+
         # The dispatcher owns a running task and enforces its own hard and
         # output-idle limits. A pane-less provider has no tmux activity for
         # this wrapper to inspect, so its deadline cannot decide failure.
@@ -2879,11 +2901,16 @@ def _run_loop(task: str, db: str, project: str, allow_cross_project: bool, base:
         if not resolved_repo:
             click.echo("Warning: cannot auto-merge — repo not determined")
             return
-        if not _conformance_gate_allows_merge(
-                queue, impl_id, project=_adapter_project(queue, project),
-                pr_number=pr_number, title=task.split('\n')[0][:72], task_desc=task,
-                issue=issue, repo=resolved_repo, receipt_dir=os.path.join(
-                    os.path.dirname(os.path.abspath(db)), "conformance_receipts")):
+        decision = _conformance_gate_allows_merge(
+            queue, impl_id, project=_adapter_project(queue, project),
+            pr_number=pr_number, title=task.split('\n')[0][:72], task_desc=task,
+            issue=issue, repo=resolved_repo, receipt_dir=os.path.join(
+                os.path.dirname(os.path.abspath(db)), "conformance_receipts"))
+        if isinstance(decision, ConformancePersistenceFailure):
+            click.echo(f"Warning: could not record conformance gate receipt: {decision.error} "
+                       f"— not merging PR #{pr_number}.")
+            return
+        if not decision:
             click.echo(f"  Conformance gate BLOCK — not merging PR #{pr_number}; "
                        f"task {impl_id} needs_human.")
             return
@@ -2892,8 +2919,45 @@ def _run_loop(task: str, db: str, project: str, allow_cross_project: bool, base:
         if not head:
             click.echo(f"Warning: cannot auto-merge PR #{pr_number} — {reason}")
             return
-        if not test_pass_for_head(queue, review_id, pr_number, head):
-            reason = "structured test PASS for reviewed head missing"
+        from agent_crew import script_tester
+        expected, refusal, head_only = None, {}, True
+        if os.getenv(script_tester.RECEIPT_ROLLBACK_ENV) != "1":
+            destination = github.receipt_destination(resolved_repo, pr_number)
+            head_only = github.receipt_destination_head_only(destination)
+            if destination["reason"] and not head_only:
+                queue.patch_context(impl_id, {"receipt_destination": destination})
+                click.echo(f"Warning: cannot auto-merge PR #{pr_number} — {destination['reason']}")
+                return
+            if head_only:
+                # Proven outside-scope destination: pre-receipt path.
+                queue.patch_context(impl_id, {"receipt_destination": destination})
+                click.echo(f"  Receipt path not used for PR #{pr_number} — "
+                           f"{destination['reason']}")
+        if not head_only:
+            try:
+                with open(os.path.join(os.path.dirname(os.path.abspath(db)),
+                                       "state.json")) as stream:
+                    receipt_state = json.load(stream)
+                receipt_base_branch = script_tester.pr_base_branch(pr_number, resolved_repo)
+                if not receipt_base_branch:
+                    raise ValueError("base branch unavailable")
+                receipt_base, current_head = script_tester.resolve_refs(
+                    os.getcwd(), base_branch=receipt_base_branch, pr_number=pr_number)
+                if current_head != head:
+                    raise ValueError("head_changed")
+                expected = script_tester.expected_receipt(
+                    os.getcwd(), receipt_base, head, receipt_state)
+            except Exception as exc:
+                click.echo(f"Warning: cannot auto-merge PR #{pr_number} — receipt_inputs_unavailable: {exc}")
+                return
+        if not test_pass_for_head(queue, review_id, pr_number, head,
+                                  expected=expected, refusal=refusal,
+                                  head_only=head_only):
+            reason = ("structured test PASS for reviewed head missing" if head_only
+                      else refusal.get("reason") or "receipt_missing")
+            if expected is not None:
+                invalidation = github.defer_receipt_publication(resolved_repo, pr_number, expected)
+                queue.patch_context(impl_id, {"receipt_status_invalidation": invalidation})
             queue.mark_needs_human(impl_id, reason,
                                    {"merge_test_gate": {"error": reason,
                                                          "pr_number": pr_number,
@@ -2901,19 +2965,29 @@ def _run_loop(task: str, db: str, project: str, allow_cross_project: bool, base:
             click.echo(f"Warning: cannot auto-merge PR #{pr_number} — "
                        f"{reason}")
             return
+        if expected is not None:
+            boundary = github.receipt_boundary(resolved_repo, pr_number, expected)
+            if boundary["reason"]:
+                github.defer_receipt_publication(resolved_repo, pr_number, expected)
+                queue.mark_needs_human(impl_id, boundary["reason"],
+                                       {"merge_test_gate": {"error": boundary["reason"],
+                                                            "pr_number": pr_number, **boundary}})
+                click.echo(f"Warning: cannot publish or merge PR #{pr_number} — {boundary['reason']}")
+                return
         if not github.publish_independent_review_status(
-                resolved_repo, head, approved_review_id, reviewer_agent):
-            click.echo(f"Warning: cannot auto-merge PR #{pr_number} — independent-review status failed")
+                resolved_repo, head, approved_review_id, reviewer_agent,
+                pr_number=pr_number, expected=expected, refusal=refusal):
+            click.echo(f"Warning: cannot auto-merge PR #{pr_number} — "
+                       f"{refusal.get('reason') or 'independent-review status failed'}")
             return
-        r = subprocess.run(
-            ["gh", "pr", "merge", str(pr_number), "--repo", resolved_repo,
-             "--squash", "--delete-branch"],
-            capture_output=True, text=True,
-        )
-        if r.returncode == 0:
+        if _merge_held(pr_number, resolved_repo):  # #1082: re-read last
+            return
+        if github.merge_pr(pr_number, repo=resolved_repo, delete_branch=True,
+                           **({"expected": expected, "refusal": refusal}
+                              if expected is not None else {})):
             click.echo(f"  Auto-merged PR #{pr_number}.")
         else:
-            click.echo(f"Warning: auto-merge failed: {r.stderr.strip()}")
+            click.echo(f"Warning: auto-merge failed: {refusal.get('reason') or 'gh pr merge failed'}")
 
     def _create_and_report_pr(branch_name: str, repo_url: str, task_desc: str) -> None:
         """Create a GitHub PR and report the result."""
@@ -2959,11 +3033,14 @@ def _run_loop(task: str, db: str, project: str, allow_cross_project: bool, base:
             _run_worktrees = _pstate.get("worktrees", {})
             _run_role_to_agent, _ = effective_role_mapping(_pstate, project=project)
     for option, chosen in (("--implementer", implementer), ("--reviewer", reviewer)):
-        if chosen and chosen not in _run_role_to_agent.values():
+        pane_key = pane_provider(chosen)
+        if chosen and chosen not in _run_role_to_agent.values() and not (
+            chosen in _run_worktrees or (pane_key and pane_key in _run_worktrees)
+        ):
             raise click.ClickException(
                 f"{option} {chosen!r} has no claimable role on this server; "
                 f"role map: {_run_role_to_agent}")
-    if implementer and reviewer and implementer == reviewer:
+    if implementer and reviewer and provider_family(implementer) == provider_family(reviewer):
         raise click.ClickException("--reviewer must differ from --implementer")
 
     # Fast server liveness check — avoid the 70+ second task-wait timeout when
@@ -3300,6 +3377,60 @@ def _post_gh_discussion_comment(node_id: str, body: str) -> str:
     return data["data"]["addDiscussionComment"]["comment"]["id"]
 
 
+
+_POST_TO_RE = re.compile(r"^(?:(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#)?(?P<num>[1-9][0-9]*)$")
+
+
+def _parse_post_to(value: str) -> tuple[str, int]:
+    """Parse `--post-to` as `N` or `OWNER/REPO#N` (#997) -> (repo, issue).
+
+    Empty input means "do not post" and returns ("", 0). A bare number leaves
+    `repo` empty so the caller resolves it from the project's own checkout.
+    """
+    raw = (value or "").strip()
+    if not raw:
+        return "", 0
+    match = _POST_TO_RE.match(raw)
+    if match is None:
+        raise click.UsageError(
+            f"--post-to must be an issue number or OWNER/REPO#N, got {raw!r}")
+    return match.group("repo") or "", int(match.group("num"))
+
+
+def _discuss_post_repo(project: str, project_state: dict | None) -> str:
+    """Resolve the GitHub repo `--post-to` should target from PROJECT's own
+    registered checkouts (#997).
+
+    `get_repo()` without `cwd` reads the caller's working directory, which for
+    a cross-project `crew discuss` is a different repository: on 2026-11-05
+    an apify-forge synthesis landed on alfred#150. So the repo comes from the
+    project's `state.json` worktrees (then `repo_path`), and never from cwd.
+    Raises ClickException when nothing resolves, so the caller aborts before
+    spending any provider call on a discussion it cannot deliver.
+    """
+    from agent_crew.github import get_repo
+
+    state = project_state if isinstance(project_state, dict) else {}
+    candidates: list[str] = []
+    worktrees = state.get("worktrees")
+    if isinstance(worktrees, dict):
+        candidates.extend(path for path in worktrees.values() if isinstance(path, str) and path)
+    repo_path = state.get("repo_path")
+    if isinstance(repo_path, str) and repo_path:
+        candidates.append(repo_path)
+    for path in candidates:
+        if not os.path.isdir(path):
+            continue
+        repo = get_repo(cwd=path)
+        if repo:
+            return repo
+    raise click.ClickException(
+        f"--post-to: cannot resolve the GitHub repo for project {project!r} from its "
+        f"registered worktrees ({', '.join(candidates) or 'none registered'}). "
+        "Refusing to fall back to the current directory's repo; run `crew setup` "
+        "for the project or pass --post-to OWNER/REPO#N."
+    )
+
 @crew.command()
 @click.argument("topic")
 @click.option("--agents", default="",
@@ -3327,17 +3458,20 @@ def _post_gh_discussion_comment(node_id: str, body: str) -> str:
               help="Post each agent opinion as a GitHub Discussion comment "
                    "(https://github.com/OWNER/REPO/discussions/NNN). "
                    "Each comment is prefixed with [agent: NAME].")
-@click.option("--post-to", default=0, type=int, metavar="ISSUE",
+@click.option("--post-to", default="", metavar="ISSUE",
               help="Post the final synthesis as a comment on this GitHub issue "
-                   "number once the discussion completes (#219). No effect with "
+                   "once the discussion completes (#219). Either a bare number, "
+                   "resolved against the --project's registered worktree repo "
+                   "(never the caller's cwd, #997), or OWNER/REPO#N. No effect with "
                    "--nowait, since there's no synthesis yet when that returns.")
 def discuss(topic: str, agents: str, perspectives: str, rounds: int, risk_tier: int | None,
             then_run: bool,
             db: str, project: str, allow_cross_project: bool, base: str, output: str, branch: str,
-            timeout: int, nowait: bool, github_discussion: str, post_to: int):
+            timeout: int, nowait: bool, github_discussion: str, post_to: str):
     """Start a panel discussion on TOPIC. TOPIC must not be empty."""
     if not topic.strip():
         raise click.UsageError("topic must not be empty")
+    post_to_repo, post_to_issue = _parse_post_to(post_to)
     if risk_tier is None:
         raw_tier = os.getenv("AGENT_CREW_DEFAULT_RISK_TIER", "").strip()
         if raw_tier not in {"0", "1", "2", "3"}:
@@ -3353,7 +3487,8 @@ def discuss(topic: str, agents: str, perspectives: str, rounds: int, risk_tier: 
         db = project_state["db"]
 
     from agent_crew.discussion import (
-        DEFAULT_PERSPECTIVES, assign_perspectives, build_synthesis, enqueue_panel_tasks
+        DEFAULT_PERSPECTIVES, DISCUSS_NO_DECISION, assign_perspectives, build_synthesis,
+        enqueue_panel_tasks,
     )
     from agent_crew.loop import enqueue_implement
     import time
@@ -3372,7 +3507,7 @@ def discuss(topic: str, agents: str, perspectives: str, rounds: int, risk_tier: 
     # tasks queued forever (the analyst/critic/advocate misfire).
     if project_state:
         pane_map = project_state.get("pane_map") or {}
-        unknown = [a for a in agent_list if a not in pane_map]
+        unknown = [a for a in agent_list if a not in pane_map and pane_provider(a) not in pane_map]
         if unknown:
             known = sorted(
                 k for k in pane_map.keys()
@@ -3457,6 +3592,12 @@ def discuss(topic: str, agents: str, perspectives: str, rounds: int, risk_tier: 
             click.echo(f"  {agent} ({perspectives_map[agent]}): {tid}")
         return
 
+    # #997: pin the --post-to repo before any panel task is enqueued. With
+    # --project this is the project's own checkout, never the caller's cwd;
+    # an unresolvable repo aborts here, before a provider call is spent.
+    if post_to_issue and not post_to_repo and project:
+        post_to_repo = _discuss_post_repo(project, project_state or _read_state(base, project))
+
     # GitHub Discussion setup — resolve node ID once before the rounds loop.
     _gh_node_id: str = ""
     if github_discussion:
@@ -3527,17 +3668,20 @@ def discuss(topic: str, agents: str, perspectives: str, rounds: int, risk_tier: 
                 except Exception as e:
                     click.echo(f"  WARNING: failed to post GitHub comment for {pr['agent']}: {e}", err=True)
 
+        # #997: no synthesizer step exists yet, so say so. The sections below
+        # hold panel opinions only; a decision nobody made must not be posted.
         synthesis_label = (
             f"Round {round_num} synthesis."
             if not missing
             else f"Round {round_num} PARTIAL synthesis ({len(panel_results)}/{len(task_ids)} agents; "
                  f"missing task_ids: {', '.join(missing)})."
-        )
+        ) + " No synthesizer ran; the panel opinions above are the complete output."
         final_synthesis = build_synthesis(
             panel_results,
             topic=topic,
             synthesis=synthesis_label,
-            decision="Proceed as discussed." if not missing else "Review partial before deciding.",
+            decision=DISCUSS_NO_DECISION if not missing
+            else DISCUSS_NO_DECISION + " Review the partial panel before deciding.",
         )
         prior_synthesis = final_synthesis
 
@@ -3550,13 +3694,15 @@ def discuss(topic: str, agents: str, perspectives: str, rounds: int, risk_tier: 
         with open(output, "w") as f:
             f.write(final_synthesis)
 
-        if post_to:
+        if post_to_issue:
             from agent_crew.github import post_discussion_comment
-            if post_discussion_comment(post_to, topic, final_synthesis):
-                click.echo(f"Synthesis posted to issue #{post_to}")
+            target = f"{post_to_repo}#{post_to_issue}" if post_to_repo else f"#{post_to_issue}"
+            if post_discussion_comment(post_to_issue, topic, final_synthesis,
+                                       repo=post_to_repo or None):
+                click.echo(f"Synthesis posted to issue {target}")
             else:
                 click.echo(
-                    f"Warning: failed to post synthesis to issue #{post_to} "
+                    f"Warning: failed to post synthesis to issue {target} "
                     f"(gh not installed, no repo detected, or the gh call failed) "
                     f"— synthesis is still in {output}",
                     err=True,
@@ -3947,13 +4093,13 @@ def poll(repo: str, db: str, project: str, base: str, branch: str,
                    "for review, or the review id for test).")
 @click.option("--risk-tier", type=click.IntRange(0, 3), default=None,
               help="Root risk tier 0-3 (or AGENT_CREW_DEFAULT_RISK_TIER)")
-@click.option("--priority", default=3, type=int, show_default=True)
+@click.option("--priority", type=int, help="Pin priority (defaults to inherited priority or 3).")
 @click.option("--task-id", default="",
               help="Override task_id (default: <type>-<random8hex>)")
 def enqueue(task_type: str, description: str, project: str, db: str, base: str,
             branch: str, pr_number: int, reviewed_sha: str,
             artifact_kind: str | None, risk_tier: int | None,
-            prev_task_id: str, priority: int,
+            prev_task_id: str, priority: int | None,
             task_id: str):
     """Enqueue a single TASK_TYPE task without entering the loop.
 
@@ -4046,10 +4192,11 @@ def enqueue(task_type: str, description: str, project: str, db: str, base: str,
         "task_type": task_type,
         "description": description,
         "branch": branch,
-        "priority": priority,
         "context": context,
         "project": project,
     }
+    if priority is not None:
+        payload["priority"] = priority
     if task_type in {"review", "test"}:
         payload["pr_number"] = pr_number
 

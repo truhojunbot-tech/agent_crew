@@ -74,6 +74,8 @@ AGENT_FILES = {
     "codex": "AGENTS.md",
     "claude": ".claude/CLAUDE.md",
     "gemini": "GEMINI.md",
+    "agy": "GEMINI.md",
+    "agy-claude": "GEMINI.md",
 }
 
 # Marker-bracketed block — the only region `write()` touches in
@@ -552,9 +554,14 @@ If the task context declares `artifact_kind`, the server checks that contract
 instead of the default commit rule. A result that does not satisfy it is
 stored as `failed` with `reason: no_artifact`.
 - `commit` (also the rule when nothing is declared): a new commit on top of the dispatch base, pushed.
-- `rebase`: push the rebased branch; its commit must descend from `origin/<context.rebase_onto>`
-  and carry the same change you were dispatched with (patch-equivalent commits, or one squash
-  of them). If the rebase needed conflict resolution, report `needs_human` instead.
+- `rebase` requires a new head descending from `origin/<context.rebase_onto>`.
+  - With `context.auto_rebase_of` set, resolve conflicts preserving both sides' intent.
+    Run targeted tests, push with `--force-with-lease` against `context.rebase_source_sha`
+    and report `completed` for independent review and script testing.
+  - For a manual rebase, keep patch-equivalent commits or one equivalent squash.
+    If conflict resolution is needed, report `needs_human` without pushing.
+  - Never push a `needs_human` or `failed` rebase. If already pushed, report the exact
+    replacement SHA in `commit` so the server can restore the original head safely.
 - `report`: do not commit. Send `"artifact": {"body": "<report>", "sha256": "<sha256 of body>"}`.
   If the report is committed, send `"path"` plus `commit` instead of `"body"`.
 - `review`: `verdict` plus the reviewed `pr_number`; `approve` requires `findings: []`, while `request_changes` needs only changes required to approve.

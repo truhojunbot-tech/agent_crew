@@ -1,6 +1,7 @@
 """Golden scenarios from the Context Forge contract and token-cap injection."""
 
 import asyncio
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -203,7 +204,15 @@ def test_dispatch_gate_only_on_token_cap(tmp_path, monkeypatch, unused_tcp_port)
     assert gated["events"][0]["pack_tokens"] > 0
     assert gated["events"][0]["fresh_reason"] == "token_cap"
     assert len(gated["resets"]) == 1
-    assert gated["patches"] == off["patches"]
+    # #716: each dispatch records its own ``memory_delivery`` (fresh nonce,
+    # sha256 of the bytes actually delivered). The gated prompt differs by
+    # design, so compare everything else and bind each hash to its message.
+    for run in (off, gated):
+        delivery = [p["memory_delivery"] for p in run["patches"] if "memory_delivery" in p]
+        assert delivery and all(d["payload_sha256"] == hashlib.sha256(
+            run["message"].encode()).hexdigest() for d in delivery)
+    assert ([p for p in gated["patches"] if "memory_delivery" not in p]
+            == [p for p in off["patches"] if "memory_delivery" not in p])
     assert not any(key.startswith("context_pack_") for key in gated["row_context"])
 
 

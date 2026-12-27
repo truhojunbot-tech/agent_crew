@@ -2,7 +2,7 @@
 
 import pytest
 
-from agent_crew.pipeline import MAX_EMBEDDED_FINDINGS, auto_enqueue_review
+from agent_crew.pipeline import auto_enqueue_review
 from agent_crew.protocol import TaskRequest, TaskResult
 from agent_crew.queue import TaskQueue
 
@@ -19,7 +19,7 @@ def _task(queue, task_id):
 
 
 @pytest.mark.parametrize("link_key", ["prev_task_id", "review_task_id"])
-def test_fix_round_review_embeds_prior_findings_and_omission_note(tmp_db, link_key):
+def test_fix_round_review_embeds_all_prior_findings(tmp_db, link_key):
     queue = TaskQueue(tmp_db)
     findings = [f"HIGH src/module_{i}.py:{i + 1} - finding {i}" for i in range(23)]
     queue.enqueue(TaskRequest(
@@ -50,11 +50,8 @@ def test_fix_round_review_embeds_prior_findings_and_omission_note(tmp_db, link_k
     instructions = context["instructions"]
     assert ("PRIOR REVIEW FINDINGS (round 2, from review-prior) - verify each "
             "is resolved at the current head; state per finding resolved/unresolved:") in instructions
-    for finding in findings[:MAX_EMBEDDED_FINDINGS]:
+    for finding in findings:
         assert finding in instructions
-    assert findings[MAX_EMBEDDED_FINDINGS] not in instructions
-    assert "3 further findings omitted here" in instructions
-    assert "GET /tasks/review-prior" in instructions
 
 
 def test_round_zero_review_instructions_are_unchanged(tmp_db):

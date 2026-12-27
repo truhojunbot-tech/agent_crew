@@ -18,10 +18,16 @@ from agent_crew.protocol import TaskRequest, TaskResult
 from agent_crew.queue import TaskQueue
 from agent_crew.role_mapping import DEFAULT_ROLE_TO_AGENT
 from agent_crew.server import create_app
+from tests.dispatch_provenance import record_dispatch_provenance
 
 pytestmark = pytest.mark.usefixtures("admit_crew_run")  # #1006: subject is not admission
 
 PYTEST = f"{sys.executable} -m pytest -q -p no:cacheprovider"
+
+
+def _suite(command):
+    """A full-suite launch: PYTEST, or PYTEST bounded by the #1082 worker cap."""
+    return command in (PYTEST, f"{PYTEST} --maxprocesses=4")
 PR = 7
 
 
@@ -91,6 +97,31 @@ def project(tmp_path):
         return str(clone), head
 
     return build
+
+
+@pytest.fixture
+def waive_any_failure(monkeypatch):
+    """Rerun-mechanics tests: treat every failure as waiver-eligible (#1082).
+
+    Their PR-added ``test_b.py`` would otherwise be refused the waiver as the
+    PR's own test; eligibility itself is tested in test_issue_1082_new_test_waiver_and_hold.
+    """
+    # These runner doubles model exact reports; identity validation has its own
+    # real-pytest and missing-evidence controls in the waiver tests.
+    use_reports = script_tester._use_report_failures
+
+    def supply_mock_reports(run):
+        if run.node_outcomes is None and run.exit_code in (0, 1):
+            run.node_outcomes = {node: "failed" for node in run.failing_ids}
+            run.node_outcomes_error = None
+            run.counts["failed"] = len(run.failing_ids)
+        use_reports(run)
+
+    monkeypatch.setattr(script_tester, "_use_report_failures", supply_mock_reports)
+    monkeypatch.setattr(script_tester, "no_waiver_reasons", lambda *a: {})
+    monkeypatch.setattr(script_tester, "base_pass_vetoes", lambda *a: {})
+    monkeypatch.setattr(script_tester, "rerun_passed",
+                        lambda run, node_id: run.exit_code == 0 and not run.failing_ids)
 
 
 GREEN = {"tests/test_a.py": "def test_one():\n    assert True\n"}
@@ -176,6 +207,7 @@ def test_failure_parser_excludes_log_lines_and_collection_paths():
     assert ids == ["tests/test_x.py::test_real"]
 
 
+@pytest.mark.usefixtures("waive_any_failure")
 @pytest.mark.parametrize("rerun_exit_codes, expected_outcome, expected_flaky, expected_reruns", [
     ([0], "PASSED", ["tests/test_b.py::test_two"], 1),
     ([1, 0], "PASSED", ["tests/test_b.py::test_two"], 2),
@@ -195,7 +227,7 @@ def test_new_failure_is_judged_from_isolated_head_reruns(
         if len(calls) == 1:
             return script_tester.RunOutcome(exit_code=1, failing_ids=[node],
                                             counts={"failed": 1}, duration_s=3)
-        if command == PYTEST:
+        if _suite(command):
             return script_tester.RunOutcome(exit_code=0, duration_s=2)
         code = rerun_exit_codes.pop(0)
         return script_tester.RunOutcome(exit_code=code, duration_s=1,
@@ -209,9 +241,15 @@ def test_new_failure_is_judged_from_isolated_head_reruns(
     assert record["flaky"] == expected_flaky
     assert record["new_failures"] == ([] if expected_flaky else [node])
     assert len(record["reruns"][node]) == expected_reruns
-    rerun_calls = [call for call in calls if call[0] != PYTEST]
+    rerun_calls = [call for call in calls if not _suite(call[0])]
     assert all(command.endswith(" " + node) for command, _, _ in rerun_calls)
-    assert all(cwd == calls[0][1] and env == calls[0][2]
+    # Recording adds a private report plugin and output path to each run.
+    def without_recording(env):
+        env = dict(env)
+        assert "--junitxml=" in env.pop("PYTEST_ADDOPTS")
+        env["PYTHONPATH"] = env["PYTHONPATH"].split(os.pathsep, 1)[-1]
+        return env
+    assert all(cwd == calls[0][1] and without_recording(env) == without_recording(calls[0][2])
                for _, cwd, env in rerun_calls)
     result = script_tester.record_to_result("test-flake", record)
     assert result.status == ("completed" if expected_flaky else "failed")
@@ -219,6 +257,7 @@ def test_new_failure_is_judged_from_isolated_head_reruns(
         assert node in result.summary and "flaky" in result.summary
 
 
+@pytest.mark.usefixtures("waive_any_failure")
 def test_isolated_rerun_timeout_is_incomplete(project, tmp_path):
     repo, head_sha = project(GREEN, {"tests/test_b.py": "def test_two():\n    assert False\n"})
     base_sha, _ = script_tester.resolve_refs(
@@ -226,7 +265,7 @@ def test_isolated_rerun_timeout_is_incomplete(project, tmp_path):
     node = "tests/test_b.py::test_two"
 
     def runner(command, cwd, timeout_s, *, env=None):
-        if command != PYTEST:
+        if not _suite(command):
             return script_tester.RunOutcome(exit_code=None, timed_out=True, duration_s=10)
         if "test_b.py" in os.listdir(os.path.join(cwd, "tests")):
             return script_tester.RunOutcome(exit_code=1, failing_ids=[node], duration_s=1)
@@ -241,6 +280,7 @@ def test_isolated_rerun_timeout_is_incomplete(project, tmp_path):
     assert script_tester.record_to_result("test-rerun-timeout", record).status == "needs_human"
 
 
+@pytest.mark.usefixtures("waive_any_failure")
 def test_many_new_failures_do_not_start_unbounded_reruns(project, tmp_path):
     repo, head_sha = project(GREEN, {"tests/test_b.py": "def test_two():\n    assert False\n"})
     base_sha, _ = script_tester.resolve_refs(
@@ -250,7 +290,7 @@ def test_many_new_failures_do_not_start_unbounded_reruns(project, tmp_path):
 
     def runner(command, cwd, timeout_s, *, env=None):
         calls.append(command)
-        if command != PYTEST:
+        if not _suite(command):
             pytest.fail("a large failure set must not start isolated reruns")
         if "test_b.py" in os.listdir(os.path.join(cwd, "tests")):
             return script_tester.RunOutcome(exit_code=1, failing_ids=ids)
@@ -270,9 +310,10 @@ def test_many_new_failures_do_not_start_unbounded_reruns(project, tmp_path):
     assert result.findings == [f"new failure: {node}" for node in ids]
     from agent_crew.loop import handle_test_result
     assert handle_test_result(result) == "failed"
-    assert calls == [PYTEST, PYTEST]
+    assert len(calls) == 2 and all(_suite(call) for call in calls)
 
 
+@pytest.mark.usefixtures("waive_any_failure")
 @pytest.mark.parametrize("command", ["pytest tests/unit", "make test", "pytest -q && echo done"])
 def test_non_plain_command_does_not_rerun_whole_suite(project, tmp_path, command):
     repo, head_sha = project(GREEN, {"tests/test_b.py": "def test_two():\n    assert False\n"})
@@ -305,6 +346,7 @@ def test_non_plain_command_does_not_rerun_whole_suite(project, tmp_path, command
     assert calls == [command, command]
 
 
+@pytest.mark.usefixtures("waive_any_failure")
 def test_isolated_reruns_share_bounded_watchdog_allowance(project, tmp_path):
     repo, head_sha = project(GREEN, {"tests/test_b.py": "def test_two():\n    assert False\n"})
     base_sha, _ = script_tester.resolve_refs(
@@ -313,7 +355,7 @@ def test_isolated_reruns_share_bounded_watchdog_allowance(project, tmp_path):
     rerun_timeouts = []
 
     def runner(command, cwd, timeout_s, *, env=None):
-        if command != PYTEST:
+        if not _suite(command):
             rerun_timeouts.append(timeout_s)
             return script_tester.RunOutcome(exit_code=1, failing_ids=[node])
         if "test_b.py" in os.listdir(os.path.join(cwd, "tests")):
@@ -330,6 +372,7 @@ def test_isolated_reruns_share_bounded_watchdog_allowance(project, tmp_path):
     assert record["rerun_budget_s"] == 600
 
 
+@pytest.mark.usefixtures("waive_any_failure")
 @pytest.mark.parametrize("candidate_count", [3, 4, 5])
 def test_default_limit_reruns_three_through_five_candidates(project, tmp_path, candidate_count):
     repo, head_sha = project(GREEN, {"tests/test_b.py": "def test_two():\n    assert False\n"})
@@ -340,7 +383,7 @@ def test_default_limit_reruns_three_through_five_candidates(project, tmp_path, c
 
     def runner(command, cwd, timeout_s, *, env=None):
         calls.append(command)
-        if command != PYTEST:
+        if not _suite(command):
             return script_tester.RunOutcome(exit_code=0)
         if "test_b.py" in os.listdir(os.path.join(cwd, "tests")):
             return script_tester.RunOutcome(exit_code=1, failing_ids=ids)
@@ -384,6 +427,7 @@ def test_rerun_limit_and_budget_config_from_env_and_state(monkeypatch, tmp_path,
     assert "rerun_budget_s" in caplog.text
 
 
+@pytest.mark.usefixtures("waive_any_failure")
 def test_configured_rerun_budget_limits_attempt_time(project, tmp_path, monkeypatch):
     repo, head_sha = project(GREEN, {"tests/test_b.py": "def test_two():\n    assert False\n"})
     base_sha, _ = script_tester.resolve_refs(
@@ -393,7 +437,7 @@ def test_configured_rerun_budget_limits_attempt_time(project, tmp_path, monkeypa
     monkeypatch.setenv("AGENT_CREW_SCRIPT_TEST_RERUN_BUDGET_S", "0.05")
 
     def runner(command, cwd, timeout_s, *, env=None):
-        if command != PYTEST:
+        if not _suite(command):
             timeouts.append(timeout_s)
             return script_tester.RunOutcome(exit_code=0)
         if "test_b.py" in os.listdir(os.path.join(cwd, "tests")):
@@ -407,6 +451,7 @@ def test_configured_rerun_budget_limits_attempt_time(project, tmp_path, monkeypa
     assert len(timeouts) == 1 and 0 < timeouts[0] <= 0.05
 
 
+@pytest.mark.usefixtures("waive_any_failure")
 def test_unjudged_rerun_is_incomplete_and_notifies_once(project, server, monkeypatch):
     build, pushes, spawns, merges = server
     repo, head = project(GREEN, {"tests/test_b.py": "def test_two():\n    assert False\n"})
@@ -415,7 +460,7 @@ def test_unjudged_rerun_is_incomplete_and_notifies_once(project, server, monkeyp
     node = "tests/test_b.py::test_two"
 
     def runner(command, cwd, timeout_s, *, env=None):
-        if command != PYTEST:
+        if not _suite(command):
             return script_tester.RunOutcome(exit_code=2, output_tail="collection failed")
         if "test_b.py" in os.listdir(os.path.join(cwd, "tests")):
             return script_tester.RunOutcome(exit_code=1, failing_ids=[node])
@@ -525,8 +570,9 @@ def test_timeout_is_incomplete_with_duration_and_no_verdict(project, tmp_path, t
                 exit_code=None, timed_out=True, duration_s=12,
                 failing_ids=["tests/test_b.py::test_two"])
         return script_tester.RunOutcome(
-            exit_code=1, timed_out=False, duration_s=2,
-            failing_ids=["tests/test_b.py::test_two"])
+            exit_code=1, timed_out=False, duration_s=2, counts={"failed": 1},
+            failing_ids=["tests/test_b.py::test_two"],
+            node_outcomes={"tests/test_b.py::test_two": "failed"})
 
     record = script_tester.run_script_test(
         repo, base_sha=base_sha, head_sha=head_sha,
@@ -758,6 +804,7 @@ def test_server_new_failure_fails_without_retry_or_merge(project, server):
     _assert_script_attribution(queue, done.task_id, outcome="failed", suite_started=True)
 
 
+@pytest.mark.usefixtures("waive_any_failure")
 def test_server_flaky_head_failure_has_no_implement_successor(
         project, server, monkeypatch):
     build, pushes, spawns, _ = server
@@ -766,7 +813,7 @@ def test_server_flaky_head_failure_has_no_implement_successor(
     node = "tests/test_b.py::test_two"
 
     def runner(command, cwd, timeout_s, *, env=None):
-        if command != PYTEST:
+        if not _suite(command):
             return script_tester.RunOutcome(exit_code=0, counts={"passed": 1})
         if "test_b.py" in os.listdir(os.path.join(cwd, "tests")):
             return script_tester.RunOutcome(exit_code=1, failing_ids=[node])
@@ -854,6 +901,7 @@ def test_approved_review_cascades_into_a_script_test(project, server, monkeypatc
                                                          "base_branch": "main"}))
     with TestClient(app) as client:
         assert queue.dequeue(role="reviewer") is not None
+        record_dispatch_provenance(queue, review)
         resp = client.post(f"/tasks/{review}/result", headers={"X-Agent-Crew-Project": "proj"},
                            json={"task_id": review, "status": "completed",
                                  "summary": "Approved: the change is small and covered by tests.",

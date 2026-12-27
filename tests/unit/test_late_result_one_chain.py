@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 from agent_crew.protocol import TaskRequest, TaskResult
 from agent_crew.queue import TaskQueue, _CEA_SYSTEM_SUCCESSOR_PROVENANCE
 from agent_crew.server import create_app
+from tests.dispatch_provenance import record_dispatch_provenance
 
 
 def _prepare(db, fallback_status=None, original_status="failed"):
@@ -14,6 +15,7 @@ def _prepare(db, fallback_status=None, original_status="failed"):
                               description="work", branch="feature",
                               context={"crew_run_branch": True}))
     assert queue.dequeue(role="implementer")
+    record_dispatch_provenance(queue, "impl-root")
     queue.submit_result("impl-root", TaskResult(
         task_id="impl-root", status=original_status, summary="wrapper failed"))
     if fallback_status is not None:

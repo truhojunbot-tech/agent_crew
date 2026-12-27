@@ -14,7 +14,6 @@ import pytest
 pytestmark = pytest.mark.usefixtures("pinned_task_transport")
 
 from agent_crew.pipeline import (
-    MAX_FINDING_CHARS,
     auto_enqueue_fix,
     extract_acceptance_sections,
 )
@@ -127,13 +126,22 @@ def test_second_round_walks_prev_chain_without_lineage_key(q):
     assert HEADING in fix2.description
 
 
-def test_long_finding_still_capped_with_pointer(q):
+def test_fix_carries_full_findings_and_review_source(q):
     _root(q, ACCEPTANCE)
-    review_id = _review(q, findings=("F" * (MAX_FINDING_CHARS + 500),))
+    findings = [f"finding {i}" for i in range(21)]
+    findings.append("  " + "F" * 1500 + "\nRegression tail — preserve this  \n")
+    request = "https://github.com/org/repo/pull/1233#issuecomment-10"
+    reply = "https://github.com/org/repo/pull/1233#issuecomment-11"
+    sha = "ab" * 20
+    review_id = _review(q, findings=findings, context={
+        "reviewed_sha": sha, "chatgpt_request_url": request, "chatgpt_reply_url": reply,
+    })
     fix = _fix(q, review_id)
-    assert "F" * MAX_FINDING_CHARS in fix.description
-    assert "F" * (MAX_FINDING_CHARS + 1) not in fix.description
-    assert f"[... truncated; full text in review task {review_id}]" in fix.description
+    expected = "\n".join(f"- {finding}" for finding in findings)
+    assert expected.encode() in fix.description.encode()
+    assert fix.context["review_findings"] == findings
+    for source in (request, reply, sha):
+        assert source in fix.description
 
 
 def test_missing_root_row_still_enqueues_findings_with_warning(q, caplog):
@@ -145,13 +153,16 @@ def test_missing_root_row_still_enqueues_findings_with_warning(q, caplog):
     assert any("no root implement task" in r.getMessage() for r in caplog.records)
 
 
-def test_prev_cycle_does_not_hang(q):
+def test_prev_cycle_does_not_hang(q, caplog):
     review_id = _review(q, prev="review-loop")
     q.enqueue(TaskRequest(task_id="review-loop", task_type="review",
                           description="r", branch=BRANCH,
                           context={"prev_task_id": review_id}))
-    fix = _fix(q, review_id)
-    assert "Parent acceptance and test gate" not in fix.description
+    # #1094 rejects persisted cycles at admission; acceptance traversal still
+    # terminates, but it must no longer produce an admitted fix for this graph.
+    assert auto_enqueue_fix(q, review_id, pr_state_fn=_open) is None
+    assert "cyclic_lineage" in caplog.text
+    assert q.get_task(f"fix-{review_id}-r1") is None
 
 
 def test_heading_section_runs_to_same_level_heading():
@@ -164,3 +175,11 @@ def test_heading_section_runs_to_same_level_heading():
 def test_plain_marker_stops_at_non_list_paragraph():
     description = "Intro.\n\nDone when:\n- a\n\n- b\n\nUnrelated prose."
     assert extract_acceptance_sections(description) == "Done when:\n- a\n\n- b"
+
+
+@pytest.mark.parametrize("marker", ["Out of scope", "out of scope", "OUT OF SCOPE"])
+def test_separate_out_of_scope_paragraph_copied_byte_for_byte(marker):
+    out_of_scope = f"{marker}: other markers; enqueue logic.\nKeep tasks.db unchanged."
+    expected = f"{ACCEPTANCE}\n\n{out_of_scope}"
+    description = f"Problem statement.\n\n{expected}\n\nUnrelated background."
+    assert extract_acceptance_sections(description).encode() == expected.encode()

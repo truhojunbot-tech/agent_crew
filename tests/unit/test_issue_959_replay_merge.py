@@ -9,11 +9,13 @@ from agent_crew import github, pause
 from agent_crew.protocol import TaskRequest, TaskResult
 from agent_crew.queue import TaskQueue
 from agent_crew.server import create_app
+from tests.dispatch_provenance import record_dispatch_provenance
 
 
 @pytest.fixture
 def merge_case(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    monkeypatch.setenv("AGENT_CREW_SUITE_RECEIPT_ROLLBACK", "1")
     monkeypatch.setattr(pause, "GLOBAL_PAUSE_FILE", str(tmp_path / "global-pause.json"))
     # The resume authority is covered elsewhere; this fixture isolates merge replay.
     monkeypatch.setattr(TaskQueue, "_authorize_legacy_loosening_in_txn",
@@ -67,6 +69,7 @@ def _submit_with_stop_race(client, queue, monkeypatch):
         return original(self, key, pr_number)
 
     monkeypatch.setattr(TaskQueue, "external_op_reserve", stop_before_merge)
+    record_dispatch_provenance(queue, "test-959")
     response = client.post("/tasks/test-959/result", json={
         "task_id": "test-959", "status": "completed", "summary": "PASS",
         "pr_number": 959, "error_info": {"script_test": {
@@ -144,23 +147,16 @@ def test_closed_pr_refuses_with_one_typed_notice(merge_case, monkeypatch):
     assert queue.outbox_get("test-959")["state"] == "applied"
 
 
-def test_head_lookup_failure_still_records_owed_merge(merge_case, monkeypatch):
+def test_stop_uses_pass_head_without_remote_lookup(merge_case, monkeypatch):
     queue, app, head, merges, notices = merge_case
     original = github.pr_head_sha
-    calls = 0
-
-    def flaky_head(*args, **kwargs):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            raise RuntimeError("head lookup unavailable")
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(github, "pr_head_sha", flaky_head)
+    calls = []
+    monkeypatch.setattr(github, "pr_head_sha", lambda *a, **kw: calls.append(1) or original(*a, **kw))
     with TestClient(app) as client:
         _submit_with_stop_race(client, queue, monkeypatch)
         assert queue.outbox_get("test-959")["state"] == "pending"
-        assert queue.get_task_context("test-959")["suppressed_merge"]["head_sha"] == ""
+        assert queue.get_task_context("test-959")["suppressed_merge"]["head_sha"] == head["sha"]
+        assert not calls
         _resume(queue)
         client.post("/admin/replay-suppressed")
     assert merges == [1]
@@ -210,6 +206,7 @@ def test_unknown_pr_state_is_owed_then_replays_merge_and_publishes_status(
                         lambda *a, **k: publications.append(1) or True)
     head["state"] = "unknown"
     with TestClient(app) as client:
+        record_dispatch_provenance(queue, "test-959")
         _submit_unknown_merge(client)
         assert merges == [] and publications == []
         assert queue.outbox_get("test-959")["state"] == "pending"
@@ -228,6 +225,7 @@ def test_unknown_pr_state_replay_stops_at_attempt_cap_and_notices_once(
     queue, app, head, merges, notices = merge_case
     head["state"] = "unknown"
     with TestClient(app) as client:
+        record_dispatch_provenance(queue, "test-959")
         _submit_unknown_merge(client)
         for _ in range(5):
             client.post("/admin/replay-suppressed")
@@ -244,6 +242,7 @@ def test_unknown_pr_state_then_terminal_state_ends_owed_merge(
     queue, app, head, merges, notices = merge_case
     head["state"] = "unknown"
     with TestClient(app) as client:
+        record_dispatch_provenance(queue, "test-959")
         _submit_unknown_merge(client)
         head["state"] = state
         client.post("/admin/replay-suppressed")

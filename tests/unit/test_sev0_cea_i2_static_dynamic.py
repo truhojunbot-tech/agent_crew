@@ -343,8 +343,9 @@ PENDING_WRITERS = {
                  "reset_stale_to_pending", "defer_push_delivery",
                  "defer_provider_capacity", "defer_prep_retry"},
 }
-#: callers of those writers that are themselves "paths back" (server/cli).
-REQUEUE_CALLERS = {"server.py": {"_requeue_orphans", "requeue"}, "cli.py": {"recover"}}
+#: callers of those writers that are themselves "paths back".
+REQUEUE_CALLERS = {"server.py": {"_requeue_orphans", "requeue"}, "cli.py": {"recover"},
+                   "auto_batch.py": {"publish_review", "at_acquire"}}
 
 
 def _pending_writes():
@@ -432,15 +433,27 @@ def test_static_requeue_callers_are_inventoried():
     calls = {}
     for p, body in _sources().items():
         rel = p.relative_to(SRC).as_posix()
+        # Match direct calls (.requeue(...) ) and retry-wrapped bound-method
+        # references (retry_on_sqlite_lock(q.requeue, ...), _retry_locked_dispatch_write(q().requeue, ...)).
         n = len(re.findall(r"\.(requeue|reset_stale_to_pending|defer_push_delivery"
-                           r"|defer_provider_capacity)\(", body))
+                           r"|defer_provider_capacity)\s*[\(,]", body))
         if n and rel != "queue.py":
             calls[rel] = n
     # #759 requeues an unverified cloud fix; #797 requeues capped claims through the CEA gate for local fallback or notice.
     # The retired pane push path no longer contributes requeue call sites.
     # #1000 requeues a claimed chatgpt review whose PR could not be read, before any request is posted.
-    assert calls == {"chatgpt_review.py": 1, "claude_cloud.py": 4, "cli.py": 1,
-                     "server.py": 10}, calls
+    # #1179 adds fail-closed SQLite-lock recovery requeues (all through queue.requeue / §8 gate):
+    #   - chatgpt_review.py:476 (record_dispatch_locked), chatgpt_review.py:489 (attribution_unrecorded)
+    #   - claude_cloud.py:1409 (record_dispatch_locked), claude_cloud.py:1468 (attribution_unrecorded)
+    #   - mcp_server.py:140 (MCP pull record_dispatch_locked)
+    #   - server.py:4906 (script test record_dispatch_locked), server.py:4934 (script test attribution_unrecorded),
+    #     server.py:8842 (HTTP GET /tasks/next record_dispatch_locked)
+    # #1010 adds two pre-post requeues, both before any request is posted:
+    #   - chatgpt_review.py request_thread_unreadable, request_intent_locked
+    # #1229: publish_review returns a mismatched builder claim. at_acquire
+    # requeues the owner to reconcile, join or begin an integration review wait.
+    assert calls == {"auto_batch.py": 4, "chatgpt_review.py": 5, "claude_cloud.py": 6,
+                     "cli.py": 1, "mcp_server.py": 1, "server.py": 13}, calls
 
 
 def _claimed(tmp_path, name, mode, *, config=None):

@@ -3,6 +3,7 @@
 import ast
 import hashlib
 import re
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -26,6 +27,9 @@ SCHEMA_SIGNATURES = {
     9: "45e1c81521d215e86b4171bb96cd72834f1a88445d4d4401d4f060e73ca28a8b",
     10: "d6f9f7976fd8dae601d9db7470d7e017dc1c4f0e5f99835e7c011c0ff68b819a",
     11: "ce08127508b03a036c110a30e3cbe6dbaa8f185513b2c2dbaa17b8fbf6315f6a",
+    12: "cfb2bb014c64d1f3886dc40cd680caf1f52d35cc38eb0cd9ed2be9d2993487e5",
+    13: "e5ddceaee17c066afb88b33a6b5f440edfd59f126b93caf95fb1fe0a3589a972",
+    14: "fcc2916be2a7dde3a75bd85442da5312790f5e3ee560746a27c11202a40cc39b",
 }
 _SOURCE_ROOT = Path(__file__).resolve().parents[2] / "src" / "agent_crew"
 _DDL_SOURCES = {
@@ -116,3 +120,79 @@ def test_generated_receipt_columns_require_version_bump(tmp_path, replacement):
     assert changed != sources["cea/store.py"]
     assert (_schema_signature({**sources, "cea/store.py": changed})
             != SCHEMA_SIGNATURES[QUEUE_SCHEMA_VERSION])
+
+
+def test_version_11_attribution_migrates_to_12_idempotently(tmp_path):
+    """Preserve pre-bump rows and leave newly added evidence unknown."""
+    db = str(tmp_path / "tasks.db")
+    queue = TaskQueue(db)
+    queue.record_attribution("legacy", project="demo", agent="script")
+    new_columns = ("selected_test_files", "selection_hash", "scope_fallback")
+    # Version 11 has all current columns except these three additions.
+    with sqlite3.connect(db) as conn:
+        for column in new_columns:
+            conn.execute(f"ALTER TABLE task_attribution DROP COLUMN {column}")
+        before = conn.execute("SELECT * FROM task_attribution").fetchone()
+        old_columns = [row[1] for row in conn.execute(
+            "PRAGMA table_info(task_attribution)")]
+
+    for _ in range(2):
+        queue = TaskQueue(db)
+        row = queue.get_attribution("legacy")
+        assert tuple(row[column] for column in old_columns) == before
+        assert all(row[column] is None for column in new_columns)
+
+    queue.record_test_economics(
+        "legacy", selected_test_files=["tests/test_example.py"],
+        selection_hash="digest", scope_fallback="unmapped_change:src/example.py")
+    reopened = TaskQueue(db).get_attribution("legacy")
+    assert reopened["selected_test_files"] == '["tests/test_example.py"]'
+    assert reopened["selection_hash"] == "digest"
+    assert reopened["scope_fallback"] == "unmapped_change:src/example.py"
+
+
+def test_version_12_reopen_installs_design_index_idempotently(tmp_path):
+    db = str(tmp_path / "tasks.db")
+    queue = TaskQueue(db)
+    queue.record_attribution("legacy", project="demo", agent="script")
+    with sqlite3.connect(db) as conn:
+        # The only v13 additions are the index table and its two triggers.
+        expected = conn.execute(
+            "SELECT name,sql FROM sqlite_schema WHERE tbl_name='design_corrective_admissions' "
+            "AND sql IS NOT NULL ORDER BY name").fetchall()
+        assert len(expected) == 3
+        conn.execute("DROP TABLE design_corrective_admissions")
+    for _ in range(2):
+        queue = TaskQueue(db)
+        assert queue.get_attribution("legacy")["agent"] == "script"
+        with sqlite3.connect(db) as conn:
+            assert conn.execute(
+                "SELECT name,sql FROM sqlite_schema WHERE tbl_name='design_corrective_admissions' "
+                "AND sql IS NOT NULL ORDER BY name").fetchall() == expected
+            assert conn.execute("SELECT COUNT(*) FROM design_corrective_admissions").fetchone()[0] == 0
+
+
+def test_version_13_db_gains_admission_projection_objects_idempotently(tmp_path):
+    """#1404: v14 adds an index, a version table and its triggers to v13 DBs."""
+    db = str(tmp_path / "tasks.db")
+    TaskQueue(db)
+    v14_objects = {
+        ("index", "idx_completed_review_parent"),
+        ("table", "admission_projection_version"),
+        ("trigger", "admission_projection_insert"),
+        ("trigger", "admission_projection_delete"),
+        ("trigger", "admission_projection_update"),
+    }
+    with sqlite3.connect(db) as conn:
+        for kind, name in sorted(v14_objects, reverse=True):
+            conn.execute(f"DROP {kind.upper()} {name}")
+
+    for _ in range(2):
+        TaskQueue(db)
+        with sqlite3.connect(db) as conn:
+            present = set(conn.execute(
+                "SELECT type, name FROM sqlite_master WHERE name IN (?,?,?,?,?)",
+                [name for _, name in v14_objects]).fetchall())
+            rows = conn.execute("SELECT id FROM admission_projection_version").fetchall()
+        assert present == v14_objects
+        assert rows == [(1,)]

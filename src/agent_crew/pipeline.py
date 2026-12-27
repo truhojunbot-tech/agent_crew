@@ -34,19 +34,21 @@ from typing import Optional
 from agent_crew.fallback import (
     default_agent_for_role,
 )
-from agent_crew.failure_kind import FailureKind
+from agent_crew.failure_kind import FailureKind, exception_failure_kind
+from agent_crew.lineage_human_gate import DESIGN_ARTIFACT_KIND, LineageHumanGateError
 from agent_crew.loop import _resolve_verdict, handle_test_result
 from agent_crew.role_mapping import default_agent_for_role as baseline_agent_for_role
 from agent_crew.protocol import (
+    DefaultPriority,
     GateRequest,
     TaskRequest,
     TaskResult,
     normalize_pr_number,
 )
-from agent_crew.queue import (TaskQueue, PausedError, TaskAlreadyExistsError,
-                              DuplicateReviewError, MalformedStoredRow,
+from agent_crew.queue import (TaskQueue, PausedError, TaskAlreadyExistsError, ResultBeforeCommit,
+                              DuplicateReviewError, MalformedStoredRow, AdmissionRefused,
                               _CEA_SYSTEM_SUCCESSOR_PROVENANCE,
-                              risk_declaration)
+                              retry_on_sqlite_lock, risk_declaration)
 from agent_crew.tokenomics_shadow import shadow_recommendation_for_task_id
 from agent_crew import tokenomics_canary as _tokenomics_canary
 # §11.2 #14: the review/test contract comes from admission, already decided.
@@ -119,14 +121,16 @@ def successor_context(parent_context: object) -> dict:
     if not isinstance(parent_context, dict):
         return {}
     return {key: value for key, value in parent_context.items()
-            if not key.startswith("cea_")}
+            if not key.startswith("cea_") and key != "rebase_restored_from"}
 
 
 _LINEAGE_INTENT_FIELDS = (
     "repo", "issue", "issue_number", "issue_title", "issue_body", "issue_url",
-    "base_branch", "coordinator_managed", "coordinator_generation",
+    "base_branch", "coordinator_managed", "coordinator_generation", "constituent_prs",
+    "auto_batch_attempt", "auto_batch_source_tasks", "auto_batch_sources",
+    "auto_batch_abandoned",
     "implementer_agent", "reviewer_agent", "no_tester", "risk_tier",
-    "lineage_root_task_id", "external_operation_id",
+    "lineage_root_task_id", "external_operation_id", "fix_round_grant",
 )
 
 
@@ -140,6 +144,10 @@ def _carry_lineage_intent(context: dict, parent_task: TaskRequest, role: str) ->
     for key in _LINEAGE_INTENT_FIELDS:
         if key in parent:
             context.setdefault(key, parent[key])
+    if parent.get("auto_batch_sources"):
+        for key in ("authority_decision_ids", "scope_anchors", "capability_id", "risk_declaration"):
+            if key in parent:
+                context[key] = parent[key]
     context.setdefault("lineage_root_task_id",
                        parent.get("lineage_root_task_id") or parent_task.task_id)
     choice = parent.get("reviewer_agent" if role == "reviewer" else
@@ -187,7 +195,7 @@ def _rounds_cap_wait_seconds() -> float:
         return 120.0
 
 
-#: Bounds on how much review text is copied into the fix task description.
+#: Bounds only for the GitHub exhaustion comment.
 MAX_EMBEDDED_FINDINGS = 20
 MAX_FINDING_CHARS = 1000
 
@@ -367,7 +375,7 @@ def verify_implement_artifact(
 #: every task rejected both structurally. `none` is deliberately absent — a
 #: task with no artifact has nothing a gate can prove.
 ARTIFACT_KIND_CONTEXT_KEY = "artifact_kind"
-ARTIFACT_KINDS = ("commit", "rebase", "report", "review")
+ARTIFACT_KINDS = ("commit", "rebase", "report", "review", DESIGN_ARTIFACT_KIND)
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 #: A ref name git will not read as an option, a range or a path escape.
 _SAFE_REF_RE = re.compile(r"^(?!-)(?!.*\.\.)[A-Za-z0-9._/-]+$")
@@ -424,6 +432,8 @@ def verify_task_artifact(
         return verify_report_artifact(task, result, repo_cwd=repo_cwd)
     if kind == "review":
         return verify_review_artifact(task, result)
+    if kind == DESIGN_ARTIFACT_KIND:
+        return verify_design_artifact(task, result)
     return False, (f"unsupported artifact_kind {kind!r}; declare one of "
                    f"{', '.join(ARTIFACT_KINDS)}")
 
@@ -474,9 +484,11 @@ def _diff_patch_id(repo_cwd: str, old: str, new: str) -> Optional[str]:
 def verify_rebase_artifact(
     task: TaskRequest, result: TaskResult, *, repo_cwd: str,
 ) -> tuple[bool, str]:
-    """A rebase is proven by carrying the SAME change onto the declared target.
+    """Check target ancestry and the pushed artifact for both rebase contracts.
 
-    Location alone is not proof (review of 37cb8af, P1): any new commit on
+    A conflict auto-rebase (#1342) must name the exact new PR head. Its
+    independent reviewer checks the resolution, which can change patch IDs.
+    For manual rebases location alone is not proof (#374): any new commit on
     top of main passes "descends from origin/main and is pushed", including
     a force-push that threw the dispatched feature away. So:
 
@@ -491,10 +503,6 @@ def verify_rebase_artifact(
       for one (``git patch-id --stable``), or — for a squash — the whole
       change must be. An added empty commit or a dropped one breaks the
       one-for-one match; a changed or unrelated diff breaks both.
-
-    A rebase that needed conflict resolution changes the patch and fails
-    here. That is deliberate: this gate cannot tell a resolution from a
-    rewrite, and a human can.
     """
     context = task.context if isinstance(task.context, dict) else {}
     target = str(context.get("rebase_onto") or "").strip()
@@ -512,6 +520,9 @@ def verify_rebase_artifact(
         return False, "rebase target or branch is not a plain ref name"
     if branch == target:
         return False, "rebased branch is the rebase target"
+    auto = bool(context.get("auto_rebase_of"))
+    if auto and branch != task.branch:
+        return False, "auto-rebase must update the dispatched PR branch"
     try:
         if _git(repo_cwd, "fetch", "origin", git_fetch_refspec(target), "--quiet").returncode != 0:
             return False, f"rebase target origin/{target} unavailable"
@@ -524,9 +535,11 @@ def verify_rebase_artifact(
         if head.returncode != 0 or tip.returncode != 0:
             return False, "rebase refs are not resolvable after fetch"
         head_sha, tip_sha = head.stdout.strip(), tip.stdout.strip()
-        if not commit:
-            commit = head_sha
-            result.commit = commit
+        # Only publish an inferred SHA on success. On rejection a remote
+        # observation alone must never authorize rolling back someone else's push.
+        commit = commit or head_sha
+        if auto and commit != head_sha:
+            return False, "auto-rebase commit is not the pushed PR head"
         if _git(repo_cwd, "rev-parse", "--verify", f"{commit}^{{commit}}").returncode != 0:
             return False, "reported commit is not resolvable after fetching the pushed branch"
         if commit != head_sha and _git(
@@ -556,9 +569,14 @@ def verify_rebase_artifact(
                                 floor, onto_sha).returncode != 0:
             return False, f"reported commit does not descend from origin/{target}"
 
-        # ── same content ────────────────────────────────────────────────
         if not source:
             return False, "rebase contract requires the dispatched head (worktree_base_sha)"
+        if auto:
+            result.commit = commit
+            return True, (f"rebased onto origin/{target} ({onto_sha[:12]}); "
+                          f"pushed {commit} to origin/{branch} for independent review")
+
+        # Manual rebases still need #374's same-content proof.
         if _git(repo_cwd, "rev-parse", "--verify", f"{source}^{{commit}}").returncode != 0:
             return False, "dispatched head is not resolvable; cannot prove the same content"
         fork = _git(repo_cwd, "merge-base", source, onto_sha)
@@ -574,16 +592,74 @@ def verify_rebase_artifact(
         if not after or None in after:
             return False, "rebased range is empty or contains an empty commit"
         if after == [p for p in before if p is not None]:
+            result.commit = commit
             return True, (f"rebased {len(after)} commit(s) onto origin/{target} ({onto_sha[:12]}), "
                           f"patch-equivalent to dispatched {source[:12]}; pushed to origin/{branch}")
         whole_before = _diff_patch_id(repo_cwd, fork_sha, source)
         whole_after = _diff_patch_id(repo_cwd, onto_sha, commit)
         if whole_before and whole_before == whole_after and len(after) < len(before):
+            result.commit = commit
             return True, (f"squashed {len(before)}→{len(after)} commit(s) onto origin/{target}; "
                           f"same total change as dispatched {source[:12]}")
         return False, "rebased commits are not patch-equivalent to the dispatched change"
     except Exception as exc:  # git availability is evidence, not a bypass.
         return False, f"artifact verification unavailable: {type(exc).__name__}"
+
+
+class RebaseRestoreError(RuntimeError):
+    """The original PR head could not safely be restored. Keep the result uncommitted."""
+
+
+def rebase_restore_before_commit(
+    queue: TaskQueue, task: Optional[TaskRequest], result: TaskResult, *, repo_cwd: str,
+) -> Optional[ResultBeforeCommit]:
+    """Prepare a rollback outside the write lock, push only after result admission.
+
+    A late, refused or replayed result must never roll back another worker's
+    head. Pin the lease to the worker's commit, including when the worker
+    omitted the SHA but left it checked out in its dispatched worktree.
+    """
+    if (task is None or declared_artifact_kind(task) != "rebase" or task.task_type != "implement"
+            or result.status not in ("failed", "needs_human")
+            or task.status not in ("pending", "in_progress")):
+        return None
+    ctx = task.context
+    branch = task.branch or ""
+    source = str(ctx.get("rebase_source_sha") or ctx.get("worktree_base_sha") or "").strip()
+    if (not _SAFE_REF_RE.fullmatch(branch) or branch == str(ctx.get("rebase_onto") or "").strip()
+            or not re.fullmatch(r"[0-9a-f]{40}", source)):
+        raise RebaseRestoreError("cannot safely identify the dispatched rebase branch and source")
+    worktree = (queue.get_attribution(task.task_id) or {}).get("worktree_path")
+    cwd = worktree or repo_cwd
+    if not cwd:
+        raise RebaseRestoreError("rebase repository unavailable")
+    ref = f"refs/heads/{branch}"
+    try:
+        remote = _git(cwd, "ls-remote", "--exit-code", "--refs", "origin", ref)
+        head, _, name = remote.stdout.strip().partition("\t")
+        if remote.returncode or name != ref or not re.fullmatch(r"[0-9a-f]{40}", head):
+            raise RebaseRestoreError(f"cannot verify origin/{branch} before ending rebase")
+        if head == source:
+            return None
+        expected = result.commit or _git(cwd, "rev-parse", "--verify", "HEAD").stdout.strip()
+        if expected.lower() != head or (result.branch and result.branch != branch):
+            raise RebaseRestoreError(f"origin/{branch} differs from the worker head; refusing restore")
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RebaseRestoreError("rebase head lookup failed") from exc
+
+    def restore(conn, _gate, _now):
+        if queue._runtime_state_in_txn(conn) != "ACTIVE":
+            raise RebaseRestoreError("runtime stopped; rebase restore pending")
+        queue.patch_context_in_txn(conn, task.task_id, {"rebase_restored_from": head})
+        try:
+            pushed = _git(cwd, "push", f"--force-with-lease={ref}:{head}",
+                          "origin", f"{source}:{ref}", timeout=8)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RebaseRestoreError("rebase restore push failed") from exc
+        if pushed.returncode:
+            raise RebaseRestoreError(f"lease-protected restore of origin/{branch} to {source} failed")
+
+    return restore
 
 
 def verify_report_artifact(
@@ -645,6 +721,48 @@ def verify_report_artifact(
     if hashlib.sha256(content.encode("utf-8")).hexdigest() != sha:
         return False, "report sha256 does not match its content"
     return True, f"report {len(content)} chars sha256={sha} ({source})"
+
+
+def verify_design_artifact(task: TaskRequest, result: TaskResult) -> tuple[bool, str]:
+    """Require a PR design binding and independent evidence of the reviewed head."""
+    if task.task_type != "review":
+        return False, "design:review_required"
+    context = task.context if isinstance(task.context, dict) else {}
+    # HTTP admits design_binding directly. ChatGPT freezes it inside scope,
+    # after which mutable context must never substitute for a missing binding.
+    frozen = context.get(TaskQueue.FROZEN_REQUEST_KEY)
+    if TaskQueue.FROZEN_REQUEST_KEY in context:
+        if not isinstance(frozen, dict) or frozen.get("kind") != DESIGN_ARTIFACT_KIND:
+            return False, "design:kind_mismatch"
+        scope = frozen.get("scope")
+        binding = scope.get("design_binding") if isinstance(scope, dict) else None
+    else:
+        binding = context.get("design_binding")
+    if (not isinstance(binding, dict) or binding.get("kind") != "pr"
+            or type(binding.get("pr_number")) is not int):
+        return False, "design:binding_required"
+
+    pr = binding["pr_number"]
+    numbers = [n for n in (task.pr_number, result.pr_number) if n is not None]
+    requested = context.get("pr_number")
+    if requested is not None:
+        numbers.append(normalize_pr_number(requested) if isinstance(requested, str) else requested)
+    if frozen is not None:
+        numbers.append(frozen.get("pr_number"))
+    if pr <= 0 or any(type(n) is not int or n != pr for n in numbers):
+        return False, "design:pr_mismatch"
+
+    head = binding.get("head_sha")
+    if not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head):
+        return False, "design:head_required"
+    reviewed = context.get("reviewed_sha")
+    if frozen is None and not reviewed and not result.commit:
+        return False, "design:head_required"
+    if ((frozen is not None and frozen.get("sha") != head)
+            or (reviewed is not None and reviewed != head)
+            or (result.commit and result.commit != head)):
+        return False, "design:head_mismatch"
+    return verify_review_artifact(task, result)
 
 
 def verify_review_artifact(task: TaskRequest, result: TaskResult) -> tuple[bool, str]:
@@ -1065,10 +1183,10 @@ def _approved_test_fix_sha(queue: TaskQueue, fix: TaskRequest) -> str:
             or fix_round > review_fix_max_rounds()):
         return ""
     parent_id = context.get("prev_task_id")
-    test = queue.get_task(parent_id) if isinstance(parent_id, str) else None
+    test = queue.get_task(parent_id, compact=True) if isinstance(parent_id, str) else None
     if test is None or test.task_type != "test":
         return ""
-    test_result = queue.get_result(test.task_id)
+    test_result = queue.get_result(test.task_id, compact=True)
     if test_result is None or handle_test_result(test_result) != "failed":
         return ""
     test_context = test.context if isinstance(test.context, dict) else {}
@@ -1143,8 +1261,7 @@ def _review_round_cap(queue: TaskQueue, predecessor: TaskRequest, review_id: str
         "review_blocked_count": count,
         "review_blocked_cap": cap,
     })
-    from agent_crew.server import coordinator_notice_once
-    coordinator_notice_once(
+    _record_successor_refused(
         queue, predecessor.task_id, outcome.reason,
         f"lineage_root={root} pr_number={pr_number or ''} head_sha={head_sha or ''} "
         f"provider={provider} count={count} cap={cap}", coordinator_notify_fn)
@@ -1173,8 +1290,13 @@ def requeue_review_at_head(queue: TaskQueue, review_task_id: str, pr_number, hea
     context = {k: v for k, v in base.items()
                if k in ("pr_number", "repo", "project", "no_tester",
                         "coordinator_managed", "checklist_layers",
-                        "findings_only", "agent_override", "reviewer_agent",
+                        "findings_only", "agent_override", "reviewer_agent", "implementer_agent",
                         "lineage_root_task_id")}
+    # Keep the origin of a temporary Codex preference so the dispatcher can
+    # revisit it at the new head instead of treating it as an explicit pin.
+    binding = base.get("independent_review_binding")
+    if isinstance(binding, dict) and binding.get("replaced") == "chatgpt":
+        context["independent_review_binding"] = binding
     context.update({"pr_number": int(pr_number), "superseded_review": review_task_id,
                     "expected_head_sha": head, "prev_task_id": review_task_id})
     inherited_tier = base.get("risk_tier")
@@ -1199,7 +1321,6 @@ def requeue_review_at_head(queue: TaskQueue, review_task_id: str, pr_number, hea
             description=f"Review PR #{pr_number} at {head[:12]} "
                         f"(re-dispatched: {review_task_id} reviewed an older head)",
             branch=base.get("branch") or "main",
-            priority=3,
             context=context,
             # s4j: a re-dispatched review is the same project as the review
             # it supersedes.
@@ -1220,7 +1341,7 @@ def requeue_review_at_head(queue: TaskQueue, review_task_id: str, pr_number, hea
         # #314 §4 P0: STOP race — reopen the parent (review) outbox so a
         # result-carrying replay after resume recovers this re-dispatch.
         try:
-            queue.outbox_reopen(review_task_id)
+            retry_on_sqlite_lock(queue.outbox_reopen, review_task_id)
         except Exception:
             logger.exception(f"requeue_review_at_head: outbox_reopen({review_task_id}) failed")
         raise
@@ -1343,7 +1464,62 @@ def _lineage_root_task_id(tasks_by_id: dict, task) -> str:
         current = tasks_by_id[prev]
 
 
-def _ancestor_tasks_by_id(queue: TaskQueue, task) -> dict:
+#: Per-lineage budget of automated fix rounds (#1039). Set by the coordinator on
+#: the implement task from the #44 row or Quota grant; successors carry it along.
+FIX_ROUND_GRANT_KEY = "fix_round_grant"
+
+
+def lineage_inherited_fix_rounds(tasks_by_id: dict, task) -> int:
+    """Fix rounds the lineage root inherited from the PR it supersedes (#1216).
+
+    Admission stamps ``cap_inherited_from`` on a superseding root; the rounds
+    its predecessor lineage already spent are subtracted from this lineage's
+    cap so a fresh root is not a cap reset. ``0`` for an ordinary lineage.
+    """
+    current = task
+    seen: set = set()
+    while current is not None and current.task_id not in seen:
+        seen.add(current.task_id)
+        ctx = current.context if isinstance(current.context, dict) else {}
+        inherited = ctx.get("cap_inherited_from")
+        if isinstance(inherited, dict):
+            rounds = inherited.get("fix_rounds")
+            if type(rounds) is not int or rounds < 0:
+                raise MalformedStoredRow(
+                    f"malformed cap_inherited_from for task {current.task_id}")
+            return rounds
+        prev = ctx.get("prev_task_id")
+        current = tasks_by_id.get(prev) if isinstance(prev, str) else None
+    return 0
+
+
+def lineage_fix_round_grant(tasks_by_id: dict, task) -> Optional[int]:
+    """Smallest ``fix_round_grant`` anywhere on the lineage, or ``None`` (#1039).
+
+    The grant is narrow-only: a successor carrying a larger value cannot widen
+    what the root was granted, so the minimum over every ancestor wins. An
+    absent key on every ancestor means today's behaviour (the port ceiling).
+    Contexts are operator-writable JSON, so a malformed value is reported the
+    same way as a malformed ``fix_round`` rather than silently widened.
+    """
+    grant: Optional[int] = None
+    current = task
+    seen: set = set()
+    while current is not None and current.task_id not in seen:
+        seen.add(current.task_id)
+        ctx = current.context if isinstance(current.context, dict) else {}
+        if FIX_ROUND_GRANT_KEY in ctx:
+            raw = ctx[FIX_ROUND_GRANT_KEY]
+            if type(raw) is not int or raw < 0:
+                raise MalformedStoredRow(
+                    f"malformed {FIX_ROUND_GRANT_KEY} for task {current.task_id}")
+            grant = raw if grant is None else min(grant, raw)
+        prev = ctx.get("prev_task_id")
+        current = tasks_by_id.get(prev) if isinstance(prev, str) else None
+    return grant
+
+
+def _ancestor_tasks_by_id(queue: TaskQueue, task, *, eligible_only: bool = False) -> dict:
     """Load only the requested task's lineage, never unrelated stored rows."""
     tasks = {}
     current = task
@@ -1351,7 +1527,10 @@ def _ancestor_tasks_by_id(queue: TaskQueue, task) -> dict:
         tasks[current.task_id] = current
         ctx = current.context if isinstance(current.context, dict) else {}
         prev = ctx.get("prev_task_id")
-        current = queue.get_task(prev) if isinstance(prev, str) else None
+        if not isinstance(prev, str) or prev in tasks:
+            break
+        current = (queue.get_eligible_task(prev) if eligible_only
+                   else queue.get_task(prev, compact=True))
     return tasks
 
 
@@ -1399,7 +1578,10 @@ def _enqueue_with_inherited_risk(queue: TaskQueue, task: TaskRequest,
     inherited: dict = {}
     _inherit_root_risk(tasks_by_id, parent_task, inherited)
     if "risk_tier" in inherited:
-        task.context = {**task.context, "risk_tier": inherited["risk_tier"]}
+        tier = inherited["risk_tier"]
+        if task.context.get("auto_batch_sources"):
+            tier = max(tier, task.context.get("risk_tier", tier))
+        task.context = {**task.context, "risk_tier": tier}
     elif isinstance(task.context, dict) and "risk_tier" not in task.context:
         parent_context = parent_task.context if isinstance(parent_task.context, dict) else {}
         tier = parent_context.get("risk_tier")
@@ -1411,7 +1593,7 @@ def _enqueue_with_inherited_risk(queue: TaskQueue, task: TaskRequest,
                           _successor_provenance=successor_provenance)
             break
         except sqlite3.OperationalError as exc:
-            if "locked" not in str(exc).lower():
+            if exception_failure_kind(exc) != FailureKind.TRANSIENT:
                 raise
             if attempt < 2:
                 time.sleep(0.05 * (2 ** attempt))
@@ -1426,8 +1608,9 @@ def _enqueue_with_inherited_risk(queue: TaskQueue, task: TaskRequest,
                 "successor_task_id": task.task_id,
             }
             try:
-                queue.merge_task_context(parent_task.task_id,
-                                         {"cascade_enqueue_failure": failure})
+                retry_on_sqlite_lock(
+                    queue.merge_task_context, parent_task.task_id,
+                    {"cascade_enqueue_failure": failure})
             except Exception:
                 logger.exception("cascade lock marker failed for %s", parent_task.task_id)
             from agent_crew.server import coordinator_notice_once
@@ -1439,11 +1622,12 @@ def _enqueue_with_inherited_risk(queue: TaskQueue, task: TaskRequest,
                 fallback_on_claim_lock=True,
             )
             raise
-    if "risk_declaration" in inherited:
+    if "risk_declaration" in inherited and not task.context.get("auto_batch_sources"):
         try:
             context = task.context if isinstance(task.context, dict) else {}
-            queue.patch_context(task.task_id, {"risk_declaration": risk_declaration(
-                task.description, {**context, **inherited})})
+            retry_on_sqlite_lock(
+                queue.patch_context, task.task_id, {"risk_declaration": risk_declaration(
+                    task.description, {**context, **inherited})})
         except Exception:
             logger.exception("inherited risk telemetry failed for %s", task.task_id)
 
@@ -1452,18 +1636,23 @@ def _record_successor_refused(queue: TaskQueue, task_id: str, reason: str,
                               detail: str, coordinator_notify_fn=None) -> None:
     """Make a refused successor visible instead of ending the lineage silently (#914).
 
-    Records the terminal reason on the task and sends one durable coordinator
-    notice (#864). Best effort: a refusal must never crash the cascade.
+    Records the terminal reason and sends one durable notice per outcome
+    (#864). Best effort: a refusal must never crash the cascade.
     """
     terminal = f"successor_refused: {reason}"
     try:
-        queue.merge_task_context(task_id, {"lineage_terminal_reason": terminal})
-    except Exception:
+        retry_on_sqlite_lock(queue.record_successor_refusal, task_id, reason)
+        if queue.has_successor(task_id):
+            return  # Keep refusal evidence, but the lineage already continued.
+    except Exception as exc:
         logger.exception("successor refusal marker failed for %s", task_id)
+        record_cascade_enqueue_failure(queue, task_id, "refusal", exc,
+                                       coordinator_notify_fn)
+        return
     try:
         from agent_crew.server import coordinator_notice_once
-        coordinator_notice_once(queue, task_id, "successor_refused",
-                                f"{terminal} {detail} — lineage ended, needs a human",
+        coordinator_notice_once(queue, task_id, f"successor_refused:{reason}",
+                                f"{terminal} {detail} — successor not enqueued",
                                 coordinator_notify_fn)
     except Exception:
         logger.exception("successor refusal notice failed for %s", task_id)
@@ -1484,12 +1673,13 @@ def record_cascade_enqueue_failure(queue: TaskQueue, task_id: str, step: str,
     except Exception:
         logger.exception("cascade lock marker lookup failed for %s", task_id)
     try:
-        queue.annotate_error_info(task_id, {
-            "kind": FailureKind.TRANSIENT.value if locked else FailureKind.CONFIG_ERROR.value,
-            "reason": "cascade_enqueue_failed",
-            "cascade_step": step,
-            "cascade_error_type": type(exc).__name__,
-        })
+        retry_on_sqlite_lock(
+            queue.annotate_error_info, task_id, {
+                "kind": exception_failure_kind(exc).value,
+                "reason": "cascade_enqueue_failed",
+                "cascade_step": step,
+                "cascade_error_type": type(exc).__name__,
+            }, cascade_outcome=f"cascade_enqueue_failed:{step}:{type(exc).__name__}")
         if not locked:  # The lock path already sent its one coordinator notice.
             from agent_crew.server import notify_lineage_end
             notify_lineage_end(queue, task_id, notify_fn=coordinator_notify_fn)
@@ -1803,27 +1993,9 @@ def fix_task_id(review_task_id: str, fix_round: int) -> str:
     return f"fix-{review_task_id}-r{int(fix_round)}"
 
 
-def _findings_block(findings: list, review_task_id: str) -> str:
-    """Render review findings for the fix task description.
-
-    Bounded — but never silently. A dropped finding is a defect the fix task
-    would not know to address, so what was omitted is stated along with where
-    to read the rest.
-    """
-    items = [str(f).strip() for f in (findings or []) if str(f).strip()]
-    shown = items[:MAX_EMBEDDED_FINDINGS]
-    lines = []
-    for f in shown:
-        if len(f) > MAX_FINDING_CHARS:
-            f = (f[:MAX_FINDING_CHARS]
-                 + f" [... truncated; full text in review task {review_task_id}]")
-        lines.append(f"- {f}")
-    if len(items) > len(shown):
-        lines.append(
-            f"- [... {len(items) - len(shown)} further findings omitted here — "
-            f"read them all via GET /tasks/{review_task_id}]"
-        )
-    return "\n".join(lines)
+def _findings_block(findings: list) -> str:
+    """Keep every actionable finding verbatim in fix and follow-up review tasks."""
+    return "\n".join(f"- {finding}" for finding in findings if str(finding).strip())
 
 
 #: Root-context keys that state how the work is accepted. A fix round is judged
@@ -1831,7 +2003,7 @@ def _findings_block(findings: list, review_task_id: str) -> str:
 ROOT_ACCEPTANCE_CONTEXT_KEYS = ("acceptance_verbatim", "verification_contract",
                                 "test_gate", "ops_deps")
 _ACCEPTANCE_MARKER = re.compile(
-    r"^(acceptance|done when|test gate|full suite)\b", re.IGNORECASE)
+    r"^(acceptance|done when|test gate|full suite|out of scope)\b", re.IGNORECASE)
 _FULL_SUITE_COMMAND = re.compile(r"\bpytest\b.*\stests\b")
 _MD_HEADING = re.compile(r"^(#{1,6})\s")
 _LIST_OR_CONTINUATION = re.compile(r"^(\s+\S|\s*([-*+]|\d+[.)]|[A-Za-z][.)])\s)")
@@ -1870,12 +2042,45 @@ def _lineage_root_implement(queue: TaskQueue, review_task, tasks_by_id: dict):
     return found
 
 
+def _fix_implementer_binding(queue: TaskQueue, review_task, tasks_by_id: dict,
+                             implementer_agent) -> Optional[str]:
+    """Return the implementer binding a fix row inherits when its lineage has none (#1411).
+
+    Without one the fix row is unbound and the claimer used to rank it behind
+    every override-tagged row. Only implementer-side sources are read: the
+    lineage's ``implementer_agent``, else the nearest implement row's
+    ``agent_override``, else whoever was attributed with running it. A
+    reviewer's binding never lands on a fix row (#773).
+    """
+    if isinstance(implementer_agent, str) and implementer_agent.strip():
+        return implementer_agent.strip()
+    current, seen = review_task, set()
+    while current is not None and current.task_id not in seen:
+        seen.add(current.task_id)
+        if current.task_type == "implement":
+            ctx = current.context if isinstance(current.context, dict) else {}
+            override = ctx.get("agent_override")
+            if isinstance(override, str) and override.strip():
+                return override.strip()
+            attribution = queue.get_attribution(current.task_id) or {}
+            agent = attribution.get("agent")
+            if (isinstance(agent, str) and agent.strip()
+                    and attribution.get("role") in (None, "", "implementer")):
+                return agent.strip()
+            return None
+        cur_ctx = current.context if isinstance(current.context, dict) else {}
+        prev = cur_ctx.get("prev_task_id")
+        current = (tasks_by_id.get(prev) or queue.get_task(prev)) if isinstance(prev, str) else None
+    return None
+
+
 def extract_acceptance_sections(description: str) -> str:
     """Copy the acceptance and test-gate sections of ``description`` verbatim.
 
     A section starts at a marker line: a line whose text, after any leading
     ``#``/``*``/``-``/``>`` and whitespace, starts with ``Acceptance``,
-    ``Done when``, ``Test gate`` or ``Full suite`` (case-insensitive).
+    ``Done when``, ``Test gate``, ``Full suite`` or ``Out of scope``
+    (case-insensitive).
 
       * A markdown heading marker runs until the next heading of the same or a
         higher level.
@@ -1998,26 +2203,35 @@ def auto_enqueue_fix(
     Callers swallow the ``None`` — auto-enqueue must never crash a result
     submission.
     """
+    from agent_crew.lineage_human_gate import LineageSiblingActiveError
+
     try:
         review_task = queue.get_task(review_task_id)
         if review_task is None:
-            return None
+            raise LookupError(f"missing predecessor {review_task_id}")
 
         review_result = queue.get_result(review_task_id)
         if not review_result:
-            return None
+            raise LookupError(f"missing result for {review_task_id}")
         failed_test = review_task.task_type == "test"
         if failed_test:
             script = (review_result.error_info or {}).get("script_test") if isinstance(
                 review_result.error_info, dict) else None
-            if (handle_test_result(review_result) != "failed"
-                    or not (review_result.findings or
-                            (isinstance(script, dict) and script.get("new_failures")))):
+            if handle_test_result(review_result) != "failed":
+                return None  # This result belongs to another transition.
+            if not (review_result.findings or
+                    (isinstance(script, dict) and script.get("new_failures"))):
+                _record_successor_refused(queue, review_task_id, "no_actionable_findings",
+                                          "failed test supplied no findings", coordinator_notify_fn)
                 return None
         if not failed_test and _resolve_verdict(review_result) != "request_changes":
             return None
 
         review_ctx = review_task.context if isinstance(review_task.context, dict) else {}
+        if review_ctx.get("auto_batch_abandoned"):
+            _record_successor_refused(queue, review_task_id, "integration_wait_expired",
+                                      "source tests resumed; no duplicate union suite", coordinator_notify_fn)
+            return None
         cascade_branch = (review_ctx.get("cascade_branch")
                           if review_ctx.get("duplicate_review_lineage_from") else None)
         cascade_branch = cascade_branch or review_task.branch
@@ -2027,6 +2241,8 @@ def auto_enqueue_fix(
                 f"auto_enqueue_fix: skipping cross-project fix — review "
                 f"project={review_project!r}, server project={server_project!r}"
             )
+            _record_successor_refused(queue, review_task_id, "cross_project",
+                                      "successor belongs to another project", coordinator_notify_fn)
             return None
 
         # #457: a findings-only review (red-team / audit) reports; it does not
@@ -2037,6 +2253,8 @@ def auto_enqueue_fix(
                 f"auto_enqueue_fix: {review_task_id} is findings_only — findings "
                 f"recorded, no automated fix (#457)"
             )
+            _record_successor_refused(queue, review_task_id, "findings_only",
+                                      "fix successor stopped", coordinator_notify_fn)
             return None
         # #457: a fix commits to the reviewed branch. On the default branch that
         # would be an unreviewed direct push, so never automate it.
@@ -2047,30 +2265,27 @@ def auto_enqueue_fix(
             logger.warning(
                 "auto_enqueue_fix: %s cannot verify default branch for %r — "
                 "not creating an automated fix (#457)", review_task_id, repo)
-            if not failed_test:
-                _record_successor_refused(
-                    queue, review_task_id, "default_branch_unverified",
-                    f"repo={repo!r}", coordinator_notify_fn)
+            _record_successor_refused(
+                queue, review_task_id, "default_branch_unverified",
+                f"repo={repo!r}", coordinator_notify_fn)
             return None
         if _normalize_branch(cascade_branch) in default_branches:
             logger.warning(
                 f"auto_enqueue_fix: {review_task_id} reviewed default branch "
                 f"{cascade_branch!r} — not creating an automated fix (#457)"
             )
-            # A failed test already gets test_failed_no_successor from the
-            # result handler; a review had only this log line (#914).
-            if not failed_test:
-                _record_successor_refused(
-                    queue, review_task_id, "default_branch",
-                    f"branch={cascade_branch!r}", coordinator_notify_fn)
+            _record_successor_refused(
+                queue, review_task_id, "default_branch",
+                f"branch={cascade_branch!r}", coordinator_notify_fn)
             return None
 
         pr_number = review_result.pr_number or review_ctx.get("pr_number")
         # #250: a terminal PR ends the cascade regardless of the round budget.
-        # Checked BEFORE the budget so an exhausted lineage on a merged PR stays
-        # silent instead of announcing itself to an already-decided artifact.
-        if _skip_terminal_pr(queue, "auto_enqueue_fix", review_task_id, pr_number,
-                             pr_state_fn=pr_state_fn, repo=repo, repo_cwd=repo_cwd):
+        # Checked before the budget so a terminal PR records its own reason.
+        if (pr_stop := _skip_terminal_pr(queue, "auto_enqueue_fix", review_task_id, pr_number,
+                             pr_state_fn=pr_state_fn, repo=repo, repo_cwd=repo_cwd)):
+            _record_successor_refused(queue, review_task_id, f"pr_{pr_stop}",
+                                      "fix successor stopped", coordinator_notify_fn)
             return None
 
         # #253: the finding has to be about the CURRENT code, not about a state
@@ -2085,6 +2300,8 @@ def auto_enqueue_fix(
                 f"current ({why}) — not creating follow-up work. The review result is "
                 f"still recorded; only the cascade stops (#253)."
             )
+            _record_successor_refused(queue, review_task_id, "stale_finding",
+                                      "fix successor stopped", coordinator_notify_fn)
             return None
 
         # The operator ceiling remains the baseline. The quota-core citation
@@ -2095,6 +2312,16 @@ def auto_enqueue_fix(
         baseline_cap = contract.fix_round_cap(review_fix_max_rounds())
         tasks_by_id = _ancestor_tasks_by_id(queue, review_task)
         lineage_root_id = _lineage_root_task_id(tasks_by_id, review_task)
+        # #1039: a per-lineage grant narrows the port ceiling, never widens it.
+        # The canary below narrows again, so the cap in force is the minimum
+        # of all three.
+        fix_round_grant = lineage_fix_round_grant(tasks_by_id, review_task)
+        if fix_round_grant is not None:
+            baseline_cap = min(baseline_cap, fix_round_grant)
+        # #1216: a superseding root counts against the lineage it replaced.
+        inherited_rounds = lineage_inherited_fix_rounds(tasks_by_id, review_task)
+        if inherited_rounds:
+            baseline_cap = max(0, baseline_cap - inherited_rounds)
         # A prior evaluation may already have held this lineage at the canary
         # cap. That decision is durable: replay must not recompute against a
         # newer clock or a changed/missing contract and enqueue the held fix.
@@ -2106,6 +2333,8 @@ def auto_enqueue_fix(
                 "auto_enqueue_fix: lineage %s already has held canary fix %s; "
                 "not re-evaluating review %s",
                 lineage_root_id, held["canary_cea_receipt_id"], review_task_id)
+            _record_successor_refused(queue, review_task_id, "owner_gate:canary_HELD",
+                                      "canary continuation held", coordinator_notify_fn)
             return None
         try:
             prior_counterfactual = json.loads((held or {}).get("canary_counterfactual") or "null")
@@ -2118,19 +2347,25 @@ def auto_enqueue_fix(
         prior_switch_on = (same_review_observation
                            and prior_counterfactual.get("switch_on") is True)
         if prior_switch_on and prior_counterfactual.get("pending_reresolve"):
+            _record_successor_refused(queue, review_task_id, "canary_pending_reresolve",
+                                      "canary continuation held", coordinator_notify_fn)
             return None
         counterfactual_cap, canary_citation, canary_reason = _canary_round_cap(
             tasks_by_id, review_task, baseline_cap, queue, server_project)
         switch_enabled = _tokenomics_canary.rounds_cap_enabled()
         canary_pinned = _round_cap_pinned(tasks_by_id, review_task, queue, server_project)
         if prior_switch_on and not prior_counterfactual.get("pending_reresolve"):
-            counterfactual_cap = prior_counterfactual["counterfactual_cap"]
+            # #1039: the saved cap predates any grant that narrowed the lineage
+            # since (review of PR #1072). The restored decision is durable, but
+            # it may only narrow the cap in force, never widen it past the grant.
+            counterfactual_cap = min(prior_counterfactual["counterfactual_cap"], baseline_cap)
             canary_citation = json.loads((held or {}).get("canary_recommendation_json") or "{}")
             canary_reason = (held or {}).get("canary_reason") or canary_reason
         max_rounds = counterfactual_cap if switch_enabled and canary_pinned else baseline_cap
         if canary_pinned:
             try:
-                queue.record_shadow_rounds_vs_cap(
+                retry_on_sqlite_lock(
+                    queue.record_shadow_rounds_vs_cap,
                     lineage_root_id,
                     recommended=(canary_citation or {}).get(
                         "recommended_max_review_fix_rounds"),
@@ -2152,7 +2387,8 @@ def auto_enqueue_fix(
             verdict_state = queue.get_exec_state(review_task_id)
             verdict_at = (verdict_state or {}).get("result_posted_at")
             if isinstance(verdict_at, (int, float)):
-                queue.record_tokenomics_canary_receipt(
+                retry_on_sqlite_lock(
+                    queue.record_tokenomics_canary_receipt,
                     lineage_root_id,
                     decision_source=(canary_citation or {}).get("decision_source") or "baseline",
                     recommendation=canary_citation or {}, applied=False,
@@ -2165,6 +2401,8 @@ def auto_enqueue_fix(
                         "repo": repo, "repo_cwd": repo_cwd,
                         "require_repo_default": require_repo_default,
                     }), reason="switch_on:pending_reresolve", preserve_applied=True)
+                _record_successor_refused(queue, review_task_id, "canary_pending_reresolve",
+                                          "canary continuation held", coordinator_notify_fn)
                 return None
         would_fire = (canary_pinned and counterfactual_cap < baseline_cap
                       and fix_round > counterfactual_cap and fix_round <= baseline_cap)
@@ -2187,7 +2425,8 @@ def auto_enqueue_fix(
                         "stale_reason": canary_reason,
                         "server_project": server_project,
                     })
-                queue.record_tokenomics_canary_receipt(
+                retry_on_sqlite_lock(
+                    queue.record_tokenomics_canary_receipt,
                     lineage_root_id,
                     decision_source=(canary_citation or {}).get("decision_source") or "baseline",
                     recommendation=canary_citation or {}, applied=False,
@@ -2202,7 +2441,8 @@ def auto_enqueue_fix(
                                 for t in tasks_by_id.values()):
             # A switch turned on after baseline enqueue cannot retrospectively
             # claim it suppressed work that already exists.
-            queue.record_tokenomics_canary_receipt(
+            retry_on_sqlite_lock(
+                queue.record_tokenomics_canary_receipt,
                 lineage_root_id, decision_source="quota_core_contract",
                 recommendation=canary_citation or {}, applied=False,
                 counterfactual="", reason="fix_already_enqueued",
@@ -2210,7 +2450,8 @@ def auto_enqueue_fix(
             return None
         if switch_enabled and canary_pinned and not canary_fired and not prior_switch_on:
             try:
-                queue.record_tokenomics_canary_receipt(
+                retry_on_sqlite_lock(
+                    queue.record_tokenomics_canary_receipt,
                     lineage_root_id, decision_source=(canary_citation or {}).get(
                         "decision_source") or "baseline",
                     recommendation=canary_citation or {}, applied=False,
@@ -2234,29 +2475,54 @@ def auto_enqueue_fix(
                 except Exception:
                     logger.exception("auto_enqueue_fix: canary HUMAN_GATE failed for %s", review_task_id)
                     try:
-                        queue.record_tokenomics_canary_receipt(
+                        retry_on_sqlite_lock(
+                            queue.record_tokenomics_canary_receipt,
                             lineage_root_id, decision_source="quota_core_contract",
                             recommendation=canary_citation or {}, applied=False,
                             counterfactual=json.dumps(counterfactual),
                             reason="human_gate_failed", preserve_applied=True)
                     except Exception:
                         logger.exception("auto_enqueue_fix: canary failure receipt failed for %s", lineage_root_id)
+                    raise
             logger.warning(
                 f"auto_enqueue_fix: review {review_task_id} requested changes but "
                 f"the automated fix budget is spent (round {fix_round} > "
                 f"max {max_rounds}) — stopping, this needs a human"
             )
-            if failed_test:
-                # A failed test has no reviewer comment to publish. The server
-                # sends its coordinator notice when no fix was created.
-                return None
             # #914: the PR comment needs a PR and is skipped on replay; the
-            # durable marker and notice do not. A canary hold is a HUMAN_GATE
-            # that may still release the fix, so it is not a terminal refusal.
+            # durable marker and notice do not. Canary reasons cannot authorize
+            # an extra round; only durable cap refusals can.
+            grant_exhausted = (fix_round_grant is not None
+                               and fix_round > fix_round_grant)
+            # Reviews and failed tests share the same durable refusal contract.
             if not canary_fired:
+                if grant_exhausted and not review_ctx.get("lineage_terminal_reason"):
+                    # #1039: the typed event tells the lineage's grant apart
+                    # from the port ceiling in GET /tasks/{id} and tasks.db.
+                    # The marker below is durable, so a replayed result POST
+                    # records the event once, like the comment and the notice.
+                    try:
+                        retry_on_sqlite_lock(
+                            queue.record_exec_event,
+                            review_task_id, "fix_grant_exhausted",
+                            grant=fix_round_grant, round=fix_round, max=max_rounds)
+                    except Exception:
+                        logger.exception(
+                            "auto_enqueue_fix: fix_grant_exhausted event failed for %s",
+                            review_task_id)
                 _record_successor_refused(
-                    queue, review_task_id, "fix_rounds_exhausted",
-                    f"round={fix_round} max={max_rounds}", coordinator_notify_fn)
+                    queue, review_task_id,
+                    "fix_grant_exhausted" if grant_exhausted else "fix_rounds_exhausted",
+                    f"round={fix_round} max={max_rounds}"
+                    + (f" grant={fix_round_grant}" if fix_round_grant is not None else "")
+                    + (f" inherited_rounds={inherited_rounds}" if inherited_rounds else ""),
+                    coordinator_notify_fn)
+            if canary_fired:
+                _record_successor_refused(queue, review_task_id, "owner_gate:canary_HELD",
+                                          "canary continuation held", coordinator_notify_fn)
+            if failed_test:
+                # A failed test has no reviewer comment to publish.
+                return None
             # #314 §4 P0: replay 중에는 exhaustion PR comment를 게시하지 않는다(중복 방지).
             if suppress_side_effects:
                 logger.debug(f"auto_enqueue_fix: replay 중 — fix-budget exhaustion comment skip "
@@ -2280,7 +2546,7 @@ def auto_enqueue_fix(
                     comment_fn=comment_fn, already_announced_fn=already_announced_fn,
                     queue=queue, repo=repo, repo_cwd=repo_cwd)
                 try:
-                    queue.external_op_mark(_cop, "done")
+                    retry_on_sqlite_lock(queue.external_op_mark, _cop, "done")
                 except Exception:
                     logger.exception(f"auto_enqueue_fix: external_op_mark({_cop}) 실패")
             return None
@@ -2294,13 +2560,15 @@ def auto_enqueue_fix(
                     finding = f"new failure: {node_id}"
                     if finding not in findings:
                         findings.append(finding)
-        findings_text = _findings_block(findings, review_task_id)
+        findings_text = _findings_block(findings)
         summary = (review_result.summary or "").strip()
         if not findings_text and not summary:
             logger.warning(
                 f"auto_enqueue_fix: review {review_task_id} requested changes with "
                 f"neither findings nor a summary — nothing to act on, skipping"
             )
+            _record_successor_refused(queue, review_task_id, "no_actionable_findings",
+                                      "fix successor stopped", coordinator_notify_fn)
             return None
 
         where = (f"PR #{pr_number}" if pr_number
@@ -2310,6 +2578,13 @@ def auto_enqueue_fix(
             f"{'test failure' if failed_test else 'request_changes'} "
             f"(automated fix round {fix_round}/{max_rounds}).",
         ]
+        for label, key in (("Source request", "chatgpt_request"),
+                           ("Review reply", "chatgpt_reply")):
+            source = review_ctx.get(f"{key}_url") or review_ctx.get(f"{key}_comment_id")
+            if source:
+                parts.append(f"{label}: {source}")
+        if review_ctx.get("reviewed_sha"):
+            parts.append(f"Reviewed head: {review_ctx['reviewed_sha']}")
         if summary:
             parts.append(f"\nReviewer summary: {summary}")
         if findings_text:
@@ -2344,6 +2619,9 @@ def auto_enqueue_fix(
                 fix_context[key] = root_ctx[key]
         if failed_test:
             fix_context["feedback"] = findings_text
+        if fix_round_grant is not None:
+            # Carried as the lineage minimum, so a successor never widens it.
+            fix_context[FIX_ROUND_GRANT_KEY] = fix_round_grant
         inherited_tier = review_ctx.get("risk_tier")
         if type(inherited_tier) is int and 0 <= inherited_tier <= 3:
             fix_context["risk_tier"] = inherited_tier
@@ -2354,13 +2632,21 @@ def auto_enqueue_fix(
                     "issue_url", "repo"):
             if review_ctx.get(key) is not None:
                 fix_context[key] = review_ctx[key]
+        # #1411 review: the lineage's own implementer (explicit, else the
+        # nearest implement row) is resolved before the pane_map default, and
+        # only it may pin the fix row -- a pane_map role holder is not a
+        # lineage fact and can name the reviewer.
+        inherited = _fix_implementer_binding(queue, review_task, tasks_by_id,
+                                             review_ctx.get("implementer_agent"))
         implementer_agent = (
-            review_ctx.get("implementer_agent")
+            inherited
             or (default_agent_for_role("implementer", pane_map) if pane_map else None)
         )
         if implementer_agent:
             fix_context["implementer_agent"] = implementer_agent
         _carry_lineage_intent(fix_context, review_task, "implementer")
+        if not fix_context.get("agent_override") and inherited:
+            fix_context["agent_override"] = inherited
 
         # EGD Step 2 (#51): carry the contract's recommended round budget next
         # to the cap actually in force, so the gap between them is measurable
@@ -2398,7 +2684,13 @@ def auto_enqueue_fix(
             ), tasks_by_id, review_task, ingress="cascade.fix",
                 successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE,
                 coordinator_notify_fn=coordinator_notify_fn)
+        except LineageSiblingActiveError as exc:
+            _record_successor_refused(
+                queue, review_task_id, exc.reason, str(exc), coordinator_notify_fn)
+            return None
         except (sqlite3.IntegrityError, TaskAlreadyExistsError):
+            if queue.get_task(fix_id) is None:
+                raise  # An integrity failure without a winner is a real error.
             # A concurrent submission (or replay 재실행) won the insert. That is the
             # mechanism working, not an error: exactly one fix task exists.
             logger.info(
@@ -2408,7 +2700,8 @@ def auto_enqueue_fix(
             return None
         if citation is not None:
             try:
-                queue.record_shadow_rounds_vs_cap(
+                retry_on_sqlite_lock(
+                    queue.record_shadow_rounds_vs_cap,
                     fix_id,
                     recommended=citation["recommended_max_review_fix_rounds"],
                     actual_cap=max_rounds)
@@ -2424,12 +2717,25 @@ def auto_enqueue_fix(
     except PausedError:
         # #314 §4 P0-2: STOP race — 부모(review) outbox reopen + 전파.
         try:
-            queue.outbox_reopen(review_task_id)
+            retry_on_sqlite_lock(queue.outbox_reopen, review_task_id)
         except Exception:
             logger.exception(f"auto_enqueue_fix: outbox_reopen({review_task_id}) 실패")
+        _record_successor_refused(queue, review_task_id, "owner_gate:runtime_STOP",
+                                  "outbox reopened for resume", coordinator_notify_fn)
         raise
-    except MalformedStoredRow:
+    except MalformedStoredRow as exc:
+        record_cascade_enqueue_failure(queue, review_task_id, "fix", exc,
+                                       coordinator_notify_fn)
         raise
+    except AdmissionRefused as exc:
+        _record_successor_refused(queue, review_task_id, f"admission:{exc.gate.reason}",
+                                  str(exc), coordinator_notify_fn)
+        return None
+    except LineageHumanGateError as exc:
+        logger.warning("auto_enqueue_fix: successor refused: %s", exc)
+        _record_successor_refused(queue, review_task_id, exc.reason, str(exc),
+                                  coordinator_notify_fn)
+        return None
     except Exception as e:
         logger.warning(f"auto_enqueue_fix: unexpected error: {e}")
         record_cascade_enqueue_failure(queue, review_task_id, "fix", e,
@@ -2637,7 +2943,7 @@ def auto_enqueue_review(
     try:
         impl_task = queue.get_task(impl_task_id)
         if impl_task is None:
-            return None
+            raise LookupError(f"missing predecessor {impl_task_id}")
         impl_ctx = impl_task.context if isinstance(impl_task.context, dict) else {}
         # The whole review/test contract, as admission decided it (§11.2 #14).
         # Everything below reads this; nothing below classifies anything.
@@ -2659,6 +2965,8 @@ def auto_enqueue_review(
                              "before review/test continuation."),
                 ))
             logger.warning("auto_enqueue_review: Tier 3 task %s held at %s", impl_task_id, gate_id)
+            _record_successor_refused(queue, impl_task_id, "HUMAN_GATE:tier3",
+                                      "review successor stopped", coordinator_notify_fn)
             return None
         from agent_crew.github import get_repo
         _impl_repo = (impl_ctx.get("repo") or "") or (
@@ -2710,6 +3018,8 @@ def auto_enqueue_review(
                 f"auto_enqueue_review: skipping cross-project review — "
                 f"impl project={impl_project!r}, server project={server_project!r}"
             )
+            _record_successor_refused(queue, impl_task_id, "cross_project",
+                                      "successor belongs to another project", coordinator_notify_fn)
             return None
 
         # #1022: a declared report has no PR by contract, so there is nothing
@@ -2719,6 +3029,8 @@ def auto_enqueue_review(
                 f"auto_enqueue_review: {impl_task_id} declared artifact_kind=report "
                 f"— no review, no PR-opening retry (#1022)"
             )
+            _record_successor_refused(queue, impl_task_id, "artifact_report",
+                                      "review successor stopped", coordinator_notify_fn)
             return None
 
         # A crew-run branch's CLI may open the PR after this result (#666).
@@ -2736,7 +3048,7 @@ def auto_enqueue_review(
                 pr_number = found_pr
             else:
                 reason = "no_pr_for_review"
-                queue.patch_context(impl_task_id, {
+                retry_on_sqlite_lock(queue.patch_context, impl_task_id, {
                     "review_blocked_reason": reason,
                     "review_target_branch": impl_task.branch,
                 })
@@ -2766,7 +3078,7 @@ def auto_enqueue_review(
                             f"Original task: {impl_task.description}"
                         ),
                         branch=impl_task.branch,
-                        priority=impl_task.priority + 1,
+                        priority=DefaultPriority.for_retry(impl_task.priority),
                         context=retry_context,
                         project=_successor_project(queue, impl_task, server_project),
                     )
@@ -2783,21 +3095,24 @@ def auto_enqueue_review(
                     else:
                         logger.info("auto_enqueue_review: %s will open the PR", retry_id)
                 if retry_id and queue.get_task(retry_id) is not None:
-                    queue.patch_context(impl_task_id, {"review_retry_task_id": retry_id})
+                    retry_on_sqlite_lock(
+                        queue.patch_context, impl_task_id, {"review_retry_task_id": retry_id})
                 from agent_crew.server import coordinator_notice_once
 
                 notice_kind = reason if retry_id else "no_pr_for_review_exhausted"
                 if not retry_id:
-                    queue.patch_context(impl_task_id, {
+                    _record_successor_refused(queue, impl_task_id, notice_kind,
+                                              "retry cap exhausted; open a PR for the pushed branch", coordinator_notify_fn)
+                    retry_on_sqlite_lock(queue.patch_context, impl_task_id, {
                         "review_blocked_reason": notice_kind,
                     })
-                coordinator_notice_once(
-                    queue, impl_ctx.get("lineage_root_task_id") or impl_task_id,
-                    notice_kind,
-                    f"reason={reason} branch={impl_task.branch} " +
-                    (f"implementer_retry={retry_id}" if retry_id else
-                     "retry cap exhausted; open a PR for the pushed branch"),
-                )
+                if retry_id:
+                    coordinator_notice_once(
+                        queue, impl_ctx.get("lineage_root_task_id") or impl_task_id,
+                        notice_kind,
+                        f"reason={reason} branch={impl_task.branch} implementer_retry={retry_id}",
+                        coordinator_notify_fn,
+                    )
                 logger.warning(
                     "auto_enqueue_review: %s has no open PR for branch %s",
                     impl_task_id, impl_task.branch,
@@ -2805,8 +3120,10 @@ def auto_enqueue_review(
                 return None
 
         # #250: reviewing a merged/closed PR cannot change the artifact.
-        if _skip_terminal_pr(queue, "auto_enqueue_review", impl_task_id, pr_number,
-                             pr_state_fn=pr_state_fn, repo=_impl_repo, repo_cwd=repo_cwd):
+        if (pr_stop := _skip_terminal_pr(queue, "auto_enqueue_review", impl_task_id, pr_number,
+                             pr_state_fn=pr_state_fn, repo=_impl_repo, repo_cwd=repo_cwd)):
+            _record_successor_refused(queue, impl_task_id, f"pr_{pr_stop}",
+                                      "review successor stopped", coordinator_notify_fn)
             return None
 
         # #161: no-PR guard — if the impl task has neither a branch nor a
@@ -2844,13 +3161,12 @@ def auto_enqueue_review(
                 f"from a stale local copy."
             )
 
-        # Identify which agent actually implemented this task. Prefer the
-        # explicit override (set by upstream fallback), else fall back to
-        # the role's default mapping. Recorded so the rate-limit fallback
-        # handler can skip it during reviewer selection (#117 — self-review
-        # prevention).
+        # A role-default implementation may have neither an override nor a
+        # pane (headless dispatcher). Use the worker that actually ran it.
         implementer_agent = (
-            impl_ctx.get("agent_override")
+            (queue.get_attribution(impl_task_id) or {}).get("agent")
+            or impl_ctx.get("agent_override")
+            or impl_ctx.get("implementer_agent")
             or (default_agent_for_role("implementer", pane_map) if pane_map else None)
         )
 
@@ -2887,7 +3203,7 @@ def auto_enqueue_review(
                         f"\n\nPRIOR REVIEW FINDINGS (round {round_no}, from "
                         f"{prior_review.task_id}) - verify each is resolved at the "
                         "current head; state per finding resolved/unresolved:\n"
-                        + _findings_block(prior_result.findings or [], prior_review.task_id)
+                        + _findings_block(prior_result.findings or [])
                     )
         if enforce_risk_tier:
             review_context.update(risk)
@@ -2926,8 +3242,15 @@ def auto_enqueue_review(
         if _pushed_commit:
             review_context["reviewed_sha"] = _pushed_commit
 
+        if impl_ctx.get("auto_rebase_of"):
+            review_context["instructions"] += (
+                f"\n\nCheck the conflict resolution against the original PR head "
+                f"{impl_ctx.get('rebase_source_sha')} and origin/{impl_ctx.get('rebase_onto')}. "
+                "Request changes if the new head drops either side's intent."
+            )
+
         approved_sha = _approved_test_fix_sha(queue, impl_task)
-        if (approved_sha and _pushed_commit
+        if (not impl_ctx.get("auto_batch_sources") and approved_sha and _pushed_commit
                 and _pushed_commit.lower() != approved_sha.lower()):
             review_context["delta_review"] = True
             review_context["approved_sha"] = approved_sha
@@ -2954,6 +3277,7 @@ def auto_enqueue_review(
         review_req = TaskRequest(
             task_id=review_id,
             task_type="review",  # type: ignore[arg-type]
+            priority=impl_task.priority,
             description=compact_desc,
             branch=impl_task.branch,
             context=review_context,
@@ -2984,12 +3308,25 @@ def auto_enqueue_review(
         # #314 §4 P0-2: STOP race — successor enqueue가 원자 거부됨. 부모(impl) outbox를 reopen해
         # 재개 후 result-carrying replay로 이 review를 복구하고, PausedError를 전파(handler suppressed 200).
         try:
-            queue.outbox_reopen(impl_task_id)
+            retry_on_sqlite_lock(queue.outbox_reopen, impl_task_id)
         except Exception:
             logger.exception(f"auto_enqueue_review: outbox_reopen({impl_task_id}) 실패")
+        _record_successor_refused(queue, impl_task_id, "owner_gate:runtime_STOP",
+                                  "outbox reopened for resume", coordinator_notify_fn)
         raise
-    except MalformedStoredRow:
+    except MalformedStoredRow as exc:
+        record_cascade_enqueue_failure(queue, impl_task_id, "review", exc,
+                                       coordinator_notify_fn)
         raise
+    except AdmissionRefused as exc:
+        _record_successor_refused(queue, impl_task_id, f"admission:{exc.gate.reason}",
+                                  str(exc), coordinator_notify_fn)
+        return None
+    except LineageHumanGateError as exc:
+        logger.warning("auto_enqueue_review: successor refused: %s", exc)
+        _record_successor_refused(queue, impl_task_id, exc.reason, str(exc),
+                                  coordinator_notify_fn)
+        return None
     except Exception as e:
         logger.warning(f"auto_enqueue_review: unexpected error: {e}")
         record_cascade_enqueue_failure(queue, impl_task_id, "review", e,
@@ -3021,20 +3358,24 @@ def auto_enqueue_test(
     try:
         review_task = queue.get_task(review_task_id)
         if review_task is None:
-            return None
+            raise LookupError(f"missing predecessor {review_task_id}")
 
         # Use the defensive verdict resolver from loop.py so reviewers that
         # post `verdict=null` with empty findings still trip the auto-test
         # (#100).
         review_result = queue.get_result(review_task_id)
         if not review_result:
-            return None
+            raise LookupError(f"missing result for {review_task_id}")
         if _resolve_verdict(review_result) != "approve":
             return None
 
         # Propagate upstream agent identities so review/test fallback can
         # avoid self-review and self-test (#117).
         review_ctx = review_task.context if isinstance(review_task.context, dict) else {}
+        if review_ctx.get("auto_batch_abandoned"):
+            _record_successor_refused(queue, review_task_id, "integration_wait_expired",
+                                      "source tests resumed; no duplicate union suite", coordinator_notify_fn)
+            return None
         cascade_branch = (review_ctx.get("cascade_branch")
                           if review_ctx.get("duplicate_review_lineage_from") else None)
         cascade_branch = cascade_branch or review_task.branch
@@ -3046,7 +3387,8 @@ def auto_enqueue_test(
                 _, citation, reason = _canary_round_cap(
                     tasks_by_id, review_task,
                     contract.fix_round_cap(review_fix_max_rounds()), queue, server_project)
-                queue.record_tokenomics_canary_receipt(
+                retry_on_sqlite_lock(
+                    queue.record_tokenomics_canary_receipt,
                     _lineage_root_task_id(tasks_by_id, review_task),
                     decision_source=(citation or {}).get(
                         "decision_source") or "baseline",
@@ -3072,6 +3414,8 @@ def auto_enqueue_test(
                     message=(f"Tier 3 human/independent gate for {review_task_id}: "
                              "approve before test continuation."),
                 ))
+            _record_successor_refused(queue, review_task_id, "HUMAN_GATE:tier3",
+                                      "test continuation held", coordinator_notify_fn)
             return None
         from agent_crew.github import get_repo
         def lineage_field(field: str) -> str:
@@ -3098,8 +3442,10 @@ def auto_enqueue_test(
 
         pr_number = review_ctx.get("pr_number")
         # #250: same gate — a merged PR does not need testing on our account.
-        if _skip_terminal_pr(queue, "auto_enqueue_test", review_task_id, pr_number,
-                             pr_state_fn=pr_state_fn, repo=_test_repo, repo_cwd=repo_cwd):
+        if (pr_stop := _skip_terminal_pr(queue, "auto_enqueue_test", review_task_id, pr_number,
+                             pr_state_fn=pr_state_fn, repo=_test_repo, repo_cwd=repo_cwd)):
+            _record_successor_refused(queue, review_task_id, f"pr_{pr_stop}",
+                                      "test successor stopped", coordinator_notify_fn)
             return None
         test_id = f"test-{review_task_id}"
         existing_test = queue.get_task(test_id)
@@ -3154,6 +3500,7 @@ def auto_enqueue_test(
         test_req = TaskRequest(
             task_id=test_id,
             task_type="test",  # type: ignore[arg-type]
+            priority=review_task.priority,
             description=compact_desc,
             branch=cascade_branch,
             context=test_context,
@@ -3173,10 +3520,21 @@ def auto_enqueue_test(
     except PausedError:
         # #314 §4 P0-2: STOP race — 부모(review) outbox reopen + 전파.
         try:
-            queue.outbox_reopen(review_task_id)
+            retry_on_sqlite_lock(queue.outbox_reopen, review_task_id)
         except Exception:
             logger.exception(f"auto_enqueue_test: outbox_reopen({review_task_id}) 실패")
+        _record_successor_refused(queue, review_task_id, "owner_gate:runtime_STOP",
+                                  "outbox reopened for resume", coordinator_notify_fn)
         raise
+    except AdmissionRefused as exc:
+        _record_successor_refused(queue, review_task_id, f"admission:{exc.gate.reason}",
+                                  str(exc), coordinator_notify_fn)
+        return None
+    except LineageHumanGateError as exc:
+        logger.warning("auto_enqueue_test: successor refused: %s", exc)
+        _record_successor_refused(queue, review_task_id, exc.reason, str(exc),
+                                  coordinator_notify_fn)
+        return None
     except Exception as e:
         logger.warning(f"auto_enqueue_test: unexpected error: {e}")
         record_cascade_enqueue_failure(queue, review_task_id, "test", e,

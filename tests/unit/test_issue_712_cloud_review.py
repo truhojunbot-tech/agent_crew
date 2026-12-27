@@ -78,7 +78,7 @@ def test_review_comment_reconciles_through_result_handler(queue, verdict, findin
     outcome = cloud.reconcile_cloud_dispatch(
         queue, task,
         pr_comments_fn=lambda pr, repo=None: [{"body": _comment(verdict, findings=findings)}],
-        submit_review_result_fn=lambda task_id, result: submitted.append((task_id, result)) or {"status": "ok"},
+        submit_review_result_fn=lambda task_id, result, **_kw: submitted.append((task_id, result)) or {"status": "ok"},
     )
     assert outcome.action == "review_completed"
     assert len(submitted) == 1
@@ -97,7 +97,7 @@ def test_wrong_marker_sha_fails_closed_and_uses_fallback(queue, monkeypatch):
     outcome = cloud.reconcile_cloud_dispatch(
         queue, task,
         pr_comments_fn=lambda pr, repo=None: [{"body": _comment(sha=OTHER_SHA)}],
-        submit_review_result_fn=lambda *_: pytest.fail("wrong SHA submitted"),
+        submit_review_result_fn=lambda *_, **__: pytest.fail("wrong SHA submitted"),
     )
     assert outcome.action == "failed"
     assert queue.get_task(task.task_id).status == "failed"
@@ -115,7 +115,7 @@ def test_malformed_review_comment_fails_closed(queue, monkeypatch, body):
                         lambda *args, **kwargs: None)
     outcome = cloud.reconcile_cloud_dispatch(
         queue, task, pr_comments_fn=lambda pr, repo=None: [{"body": body}],
-        submit_review_result_fn=lambda *_: pytest.fail("malformed review submitted"),
+        submit_review_result_fn=lambda *_, **__: pytest.fail("malformed review submitted"),
     )
     assert outcome.action == "failed"
     assert queue.get_task(task.task_id).status == "failed"
@@ -129,7 +129,7 @@ def test_stale_review_without_comment_ends_without_retry(queue, monkeypatch):
                         lambda *args, **kwargs: None)
     outcome = cloud.reconcile_cloud_dispatch(
         queue, task, pr_comments_fn=lambda pr, repo=None: [],
-        submit_review_result_fn=lambda *_: pytest.fail("stale review submitted"),
+        submit_review_result_fn=lambda *_, **__: pytest.fail("stale review submitted"),
     )
     assert outcome.action == "failed"
     assert queue.get_task(f"retry-{task.task_id}-a1") is None
@@ -203,7 +203,7 @@ def test_cloud_and_local_review_use_same_server_fix_cascade(tmp_path, monkeypatc
         app = create_app(db_path=queue._db_path, project="agent_crew",
                          watchdog_disabled=True)
         with TestClient(app) as client:
-            def submit(task_id, result):
+            def submit(task_id, result, **_kw):
                 response = client.post(
                     f"/tasks/{task_id}/result", json=result.__dict__,
                     headers={"X-Agent-Crew-Project": "agent_crew"})

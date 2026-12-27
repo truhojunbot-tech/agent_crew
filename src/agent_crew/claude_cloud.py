@@ -50,10 +50,12 @@ from typing import Callable, List, Optional
 
 from agent_crew import github as _github
 from agent_crew.failure_kind import FailureKind
-from agent_crew.protocol import TaskRequest, TaskResult
+from agent_crew.lineage_human_gate import LineageHumanGateError
+from agent_crew.protocol import DefaultPriority, TaskRequest, TaskResult
 from agent_crew.role_mapping import provider_family
 from agent_crew.queue import (AdmissionRefused, TaskAlreadyExistsError, TaskQueue,
-                              _CEA_SYSTEM_SUCCESSOR_PROVENANCE)
+                              _CEA_SYSTEM_SUCCESSOR_PROVENANCE,
+                              is_sqlite_locked_error, retry_on_sqlite_lock)
 
 logger = logging.getLogger(__name__)
 
@@ -309,7 +311,7 @@ def _cloud_cost_overlaps(queue: TaskQueue, task_id: str, started: float,
     """Global credit cannot be split between intersecting cloud intervals."""
     overlaps = []
     settle_seconds = cloud_cost_settle_seconds()
-    for other in queue.list_tasks():
+    for other in queue.list_tasks_with_context_key_prefix("cloud_"):
         context = other.context if isinstance(other.context, dict) else {}
         for is_shadow, prefix in ((False, "cloud_"), (True, "cloud_shadow_")):
             if other.task_id == task_id and is_shadow == shadow:
@@ -343,17 +345,17 @@ def _cloud_cost_status(before: object, after: object, overlaps: list[str], *,
 
 
 def _record_reconciled_cloud_cost(queue: TaskQueue, task: TaskRequest) -> None:
-    context = queue.get_task_context(task.task_id)
+    context = queue.get_task_context(task.task_id, compact=True)
     if context.get("cloud_cost_finalized_at"):
         return
     before = context.get("cloud_credit_used_before")
     ended = context.get("cloud_ended_at") or time.time()
     started = context.get("cloud_attempt_started_at") or context.get("cloud_launched_at")
     if not context.get("cloud_cost_pending_at"):
-        queue.record_cloud_cost(task.task_id, before, None, None, status="PENDING_SETTLE")
-        queue.patch_context(task.task_id, {"cloud_ended_at": ended,
-                                          "cloud_cost_pending_at": time.time(),
-                                          "cloud_usd": None})
+        retry_on_sqlite_lock(queue.record_cloud_cost, task.task_id, before, None, None, status="PENDING_SETTLE")
+        retry_on_sqlite_lock(queue.patch_context, task.task_id, {"cloud_ended_at": ended,
+                                                                 "cloud_cost_pending_at": time.time(),
+                                                                 "cloud_usd": None})
         return
     settle_end = ended + cloud_cost_settle_seconds()
     if time.time() < settle_end:
@@ -369,16 +371,16 @@ def _record_reconciled_cloud_cost(queue: TaskQueue, task: TaskRequest) -> None:
     if _await_fresh_reading(status, after_fetched_at, settle_end):
         return
     usd = round(after - before, 6) if status == "MEASURED" else None
-    queue.record_cloud_cost(task.task_id, before, after, usd,
-                            status=status, overlaps=overlaps)
-    queue.patch_context(task.task_id, {"cloud_credit_used_after": after, "cloud_usd": usd,
-                                      "cloud_credit_after_fetched_at": after_fetched_at,
-                                      "cloud_cost_overlaps": overlaps,
-                                      "cloud_cost_finalized_at": time.time()})
+    retry_on_sqlite_lock(queue.record_cloud_cost, task.task_id, before, after, usd,
+                         status=status, overlaps=overlaps)
+    retry_on_sqlite_lock(queue.patch_context, task.task_id, {"cloud_credit_used_after": after, "cloud_usd": usd,
+                                                             "cloud_credit_after_fetched_at": after_fetched_at,
+                                                             "cloud_cost_overlaps": overlaps,
+                                                             "cloud_cost_finalized_at": time.time()})
 
 
 def _record_shadow_review_cost(queue: TaskQueue, task_id: str) -> None:
-    context = queue.get_task_context(task_id)
+    context = queue.get_task_context(task_id, compact=True)
     if context.get("cloud_shadow_cost_finalized_at"):
         return
     before = context.get("cloud_shadow_credit_used_before")
@@ -388,12 +390,12 @@ def _record_shadow_review_cost(queue: TaskQueue, task_id: str) -> None:
     attribution_id = f"cloud-shadow:{task_id}"
     if not context.get("cloud_shadow_cost_pending_at"):
         shadow_status = context.get("cloud_shadow_status") or "failed"
-        queue.update_attribution_status(attribution_id, shadow_status)
-        queue.update_attribution_outcome(attribution_id, shadow_status)
-        queue.record_cloud_cost(attribution_id, before, None, None, status="PENDING_SETTLE")
-        queue.patch_context(task_id, {"cloud_shadow_ended_at": ended,
-                                      "cloud_shadow_cost_pending_at": time.time(),
-                                      "cloud_shadow_usd": None})
+        retry_on_sqlite_lock(queue.update_attribution_status, attribution_id, shadow_status)
+        retry_on_sqlite_lock(queue.update_attribution_outcome, attribution_id, shadow_status)
+        retry_on_sqlite_lock(queue.record_cloud_cost, attribution_id, before, None, None, status="PENDING_SETTLE")
+        retry_on_sqlite_lock(queue.patch_context, task_id, {"cloud_shadow_ended_at": ended,
+                                                            "cloud_shadow_cost_pending_at": time.time(),
+                                                            "cloud_shadow_usd": None})
         return
     settle_end = ended + cloud_cost_settle_seconds()
     if time.time() < settle_end:
@@ -410,18 +412,18 @@ def _record_shadow_review_cost(queue: TaskQueue, task_id: str) -> None:
     if _await_fresh_reading(status, after_fetched_at, settle_end):
         return
     usd = round(after - before, 6) if status == "MEASURED" else None
-    queue.record_cloud_cost(attribution_id, before, after, usd,
-                            status=status, overlaps=overlaps)
-    queue.patch_context(task_id, {"cloud_shadow_credit_used_after": after,
-                                  "cloud_shadow_credit_after_fetched_at": after_fetched_at,
-                                  "cloud_shadow_usd": usd,
-                                  "cloud_shadow_cost_overlaps": overlaps,
-                                  "cloud_shadow_cost_finalized_at": time.time()})
+    retry_on_sqlite_lock(queue.record_cloud_cost, attribution_id, before, after, usd,
+                         status=status, overlaps=overlaps)
+    retry_on_sqlite_lock(queue.patch_context, task_id, {"cloud_shadow_credit_used_after": after,
+                                                        "cloud_shadow_credit_after_fetched_at": after_fetched_at,
+                                                        "cloud_shadow_usd": usd,
+                                                        "cloud_shadow_cost_overlaps": overlaps,
+                                                        "cloud_shadow_cost_finalized_at": time.time()})
 
 
 def record_terminal_cloud_cost(queue: TaskQueue, task_id: str) -> None:
     """Close a cloud credit interval after any terminal write."""
-    task = queue.get_task(task_id)
+    task = queue.get_task(task_id, compact=True)
     attribution = queue.get_attribution(task_id)
     if (task is not None and task.status in {"completed", "failed", "cancelled",
                                              "timed_out", "needs_human"}
@@ -696,10 +698,8 @@ def _resolve_resume_session_id(queue: TaskQueue, task: TaskRequest) -> Optional[
     if not isinstance(prev, str) or not prev:
         return None
     try:
-        from agent_crew.pipeline import _lineage_root_task_id
-        tasks_by_id = {t.task_id: t for t in queue.list_tasks()}
-        if task.task_id not in tasks_by_id:
-            tasks_by_id[task.task_id] = task
+        from agent_crew.pipeline import _ancestor_tasks_by_id, _lineage_root_task_id
+        tasks_by_id = _ancestor_tasks_by_id(queue, task)
         root_id = _lineage_root_task_id(tasks_by_id, task)
     except Exception:
         logger.exception("claude_cloud: lineage lookup failed for %s", task.task_id)
@@ -939,7 +939,7 @@ def _fail_closed_dispatch(queue: TaskQueue, task: TaskRequest, task_type: str,
     gets a chance to reroute it — never a new fallback policy (acceptance
     test 8)."""
     logger.warning("claude_cloud: dispatch failed closed for %s — %s", task.task_id, reason)
-    context = queue.get_task_context(task.task_id)
+    context = queue.get_task_context(task.task_id, compact=True)
     ended = time.time()
     retryable = retryable and failure_kind in {FailureKind.TRANSIENT.value, FailureKind.TIMEOUT.value}
     queue.patch_context(task.task_id, {"cloud_ended_at": ended,
@@ -954,24 +954,26 @@ def _fail_closed_dispatch(queue: TaskQueue, task: TaskRequest, task_type: str,
     elif prompt_text:
         error_info.update({"reason": "cloud_launch_interactive_prompt",
                            "retryable": False, "prompt_text": prompt_text[:300]})
-    queue.force_fail(task.task_id, reason, error_info=error_info)
+    retry_on_sqlite_lock(queue.force_fail, task.task_id, reason, error_info=error_info)
     # #989: no attribution row yet means no launch was attempted, so this row
     # must not be charged the UNKNOWN-session estimate.
-    launched = queue.get_attribution(task.task_id) is not None
+    launched = retry_on_sqlite_lock(queue.get_attribution, task.task_id) is not None
     if not launched:
-        queue.record_attribution(task_id=task.task_id, project=task.project or "",
-                                 agent=CLOUD_PROVIDER_NAME,
-                                 role="reviewer" if task_type == "review" else "implementer",
-                                 task_type=task_type, git_branch=task.branch or "",
-                                 status="failed", provider_session_id=context.get("cloud_session_id") or "",
-                                 started_at=context.get("cloud_attempt_started_at") or ended,
-                                 **_attribution_lineage(task))
+        retry_on_sqlite_lock(
+            queue.record_attribution, task_id=task.task_id, project=task.project or "",
+            agent=CLOUD_PROVIDER_NAME,
+            role="reviewer" if task_type == "review" else "implementer",
+            task_type=task_type, git_branch=task.branch or "",
+            status="failed", provider_session_id=context.get("cloud_session_id") or "",
+            started_at=context.get("cloud_attempt_started_at") or ended,
+            **_attribution_lineage(task))
     else:
-        queue.update_attribution_status(task.task_id, "failed")
-    queue.update_attribution_outcome(task.task_id, "failed")
-    queue.record_cloud_cost(task.task_id, context.get("cloud_credit_used_before"),
-                            None, None, status=("UNKNOWN_NO_FRESH_READING" if launched
-                                                else "NOT_LAUNCHED"), overlaps=[])
+        retry_on_sqlite_lock(queue.update_attribution_status, task.task_id, "failed")
+    retry_on_sqlite_lock(queue.update_attribution_outcome, task.task_id, "failed")
+    retry_on_sqlite_lock(
+        queue.record_cloud_cost, task.task_id, context.get("cloud_credit_used_before"),
+        None, None, status=("UNKNOWN_NO_FRESH_READING" if launched else "NOT_LAUNCHED"),
+        overlaps=[])
     result = TaskResult(task_id=task.task_id, status="failed", summary=reason[:2000])
     fallback_created = False
     try:
@@ -1036,7 +1038,7 @@ def _enqueue_cloud_retry_once(queue: TaskQueue, task: TaskRequest,
     retry = TaskRequest(
         task_id=retry_id, task_type=task.task_type,
         description=task.description, branch=task.branch,
-        priority=task.priority + 1, context=retry_context,
+        priority=DefaultPriority.for_retry(task.priority), context=retry_context,
         project=task.project,
     )
     try:
@@ -1176,12 +1178,17 @@ def _route_capped_implement(queue: TaskQueue, *, state_path: Optional[str],
     queue.annotate_error_info(task.task_id, reason)
     local = _local_implementer(task, state_path)
     if local:
-        queue.patch_context(task.task_id, {
-            "agent_override": local, "fallback_from_task_id": task.task_id,
-            "cloud_cap_skip": reason})
-        queue.requeue(task.task_id, reason="cloud_daily_cap_local_fallback")
-        logger.info("claude_cloud: cap rerouted %s to %s", task.task_id, local)
-        return
+        try:
+            routed = queue.patch_context(task.task_id, {
+                "agent_override": local, "fallback_from_task_id": task.task_id,
+                "cloud_cap_skip": reason})
+        except LineageHumanGateError as exc:
+            logger.warning("claude_cloud: local fallback held: %s", exc)
+        else:
+            if routed:
+                queue.requeue(task.task_id, reason="cloud_daily_cap_local_fallback")
+                logger.info("claude_cloud: cap rerouted %s to %s", task.task_id, local)
+                return
     first_notice = not (task.context or {}).get("cloud_cap_no_local_notified")
     queue.patch_context(task.task_id, {"cloud_cap_skip": reason,
                                        "cloud_cap_no_local_notified": True,
@@ -1390,15 +1397,24 @@ def dispatch_cloud_for_role(
             "cloud_pr_head_at_launch": prior_pr_head,
             "cloud_branch_message_at_launch": prior_branch_message,
         } if prior_pr_head else None)
-        queue.record_dispatch(
+        retry_on_sqlite_lock(
+            queue.record_dispatch,
             task.task_id, channel=DISPATCH_CHANNEL, agent=CLOUD_PROVIDER_NAME,
             target="pending", lease_owner=f"cloud:{task.task_id}",
             context_patch=launch_context,
+            raise_on_locked=True, raise_on_error=True,
         )
     except AdmissionRefused as exc:
         logger.warning("claude_cloud: dispatch refused for %s — %s", task.task_id, exc)
         return CloudDispatchOutcome(False, task_id=task.task_id, skipped_reason="admission_refused")
-    if prior_pr_head and queue.get_task_context(task.task_id).get(
+    except Exception as exc:
+        logger.exception("claude_cloud: dispatch record failed for %s", task.task_id)
+        if is_sqlite_locked_error(exc):
+            retry_on_sqlite_lock(queue.requeue, task.task_id, reason="record_dispatch_locked")
+            return CloudDispatchOutcome(False, task_id=task.task_id, skipped_reason="record_dispatch_locked")
+        return _fail_closed_dispatch(queue, task, task_type, f"dispatch_record_failed: {exc}",
+                                     failure_kind=FailureKind.AGENT_FAILED.value)
+    if prior_pr_head and queue.get_task_context(task.task_id, compact=True).get(
             "cloud_pr_head_at_launch") != prior_pr_head:
         logger.warning("claude_cloud: launch head was not persisted for %s; leaving pending",
                        task.task_id)
@@ -1442,14 +1458,23 @@ def dispatch_cloud_for_role(
     credit_before, credit_before_fetched_at = _credit_parts(read_cloud_credit_used())
     attempt_started_at = time.time()
     prev_task_id = (task.context or {}).get("prev_task_id") if isinstance(task.context, dict) else ""
-    queue.record_attribution(
-        task_id=task.task_id, project=task.project or "", agent=CLOUD_PROVIDER_NAME,
-        role=role, task_type=task.task_type, worktree_path="", git_branch=task.branch or "",
-        status="in_progress", previous_task_id=prev_task_id or "",
-        started_at=attempt_started_at, **_attribution_lineage(task),
-    )
-    queue.record_cloud_cost(task.task_id, credit_before, None, None)
-    queue.patch_context(task.task_id, {
+    try:
+        retry_on_sqlite_lock(
+            queue.record_attribution,
+            task_id=task.task_id, project=task.project or "", agent=CLOUD_PROVIDER_NAME,
+            role=role, task_type=task.task_type, worktree_path="", git_branch=task.branch or "",
+            status="in_progress", previous_task_id=prev_task_id or "",
+            started_at=attempt_started_at, **_attribution_lineage(task),
+        )
+    except Exception as exc:
+        logger.exception("claude_cloud: attribution record failed for %s", task.task_id)
+        if is_sqlite_locked_error(exc):
+            retry_on_sqlite_lock(queue.requeue, task.task_id, reason="attribution_unrecorded")
+            return CloudDispatchOutcome(False, task_id=task.task_id, skipped_reason="attribution_unrecorded")
+        return _fail_closed_dispatch(queue, task, task_type, f"attribution_unrecorded: {exc}",
+                                     failure_kind=FailureKind.AGENT_FAILED.value)
+    retry_on_sqlite_lock(queue.record_cloud_cost, task.task_id, credit_before, None, None)
+    retry_on_sqlite_lock(queue.patch_context, task.task_id, {
         "cloud_attempt_started_at": attempt_started_at,
         "cloud_credit_used_before": credit_before,
         "cloud_credit_before_fetched_at": credit_before_fetched_at,
@@ -1533,14 +1558,15 @@ def dispatch_cloud_for_role(
         prev = task.context.get("prev_task_id")
         prev_task_id = prev if isinstance(prev, str) else ""
     launched_at = time.time()
-    queue.record_attribution(
+    retry_on_sqlite_lock(
+        queue.record_attribution,
         task_id=task.task_id, project=task.project or "", agent=CLOUD_PROVIDER_NAME,
         role=role, task_type=task.task_type, worktree_path="", git_branch=task.branch or "",
         status="in_progress", provider_session_id=launch.session_id or "",
         previous_task_id=prev_task_id, started_at=launched_at,
         **_attribution_lineage(task),
     )
-    queue.patch_context(task.task_id, {
+    retry_on_sqlite_lock(queue.patch_context, task.task_id, {
         "cloud_session_url": launch.session_url,
         "cloud_session_id": launch.session_id,
         "cloud_launched_at": launched_at,
@@ -1552,7 +1578,7 @@ def dispatch_cloud_for_role(
                                    "repo": _github._repo_slug(effective_repo).casefold(),
                                    "cwd": cwd},
     })
-    queue.set_push_at(task.task_id, pane_id=f"cloud:{launch.session_id}")
+    retry_on_sqlite_lock(queue.set_push_at, task.task_id, pane_id=f"cloud:{launch.session_id}")
     logger.info("claude_cloud: dispatched %s session_id=%s url=%s",
                 task.task_id, launch.session_id, launch.session_url)
     return CloudDispatchOutcome(True, task_id=task.task_id, session_id=launch.session_id,
@@ -1570,10 +1596,10 @@ def launch_shadow_review(queue: TaskQueue, task: TaskRequest, *, run_fn: Optiona
     """Launch a comparison review without claiming or completing the local task."""
     if not cloud_shadow_enabled() or task.task_type != "review":
         return False
-    current = queue.get_task_context(task.task_id)
+    current = queue.get_task_context(task.task_id, compact=True)
     if current.get("cloud_shadow_launch_reserved_at") or current.get("cloud_shadow_session_id"):
         return _log_shadow_skip(task, "already_reserved")
-    shadow_active = sum(1 for row in queue.list_tasks()
+    shadow_active = sum(1 for row in queue.list_tasks_with_context_key_prefix("cloud_shadow_")
                         if (row.context or {}).get("cloud_shadow_session_id")
                         and not (row.context or {}).get("cloud_shadow_ended_at"))
     if shadow_active + queue.count_in_progress_by_dispatch_channel(DISPATCH_CHANNEL) >= cloud_max_concurrency():
@@ -1608,14 +1634,19 @@ def launch_shadow_review(queue: TaskQueue, task: TaskRequest, *, run_fn: Optiona
     credit_before, credit_before_fetched_at = _credit_parts(read_cloud_credit_used())
     attempt_started_at = time.time()
     attribution_id = f"cloud-shadow:{task.task_id}"
-    queue.record_attribution(
-        task_id=attribution_id, project=task.project or "", agent=CLOUD_PROVIDER_NAME,
-        role="reviewer", task_type="review", worktree_path="",
-        git_branch=task.branch or "", status="in_progress",
-        started_at=attempt_started_at, **_attribution_lineage(task),
-    )
-    queue.record_cloud_cost(attribution_id, credit_before, None, None)
-    queue.patch_context(task.task_id, {
+    try:
+        retry_on_sqlite_lock(
+            queue.record_attribution,
+            task_id=attribution_id, project=task.project or "", agent=CLOUD_PROVIDER_NAME,
+            role="reviewer", task_type="review", worktree_path="",
+            git_branch=task.branch or "", status="in_progress",
+            started_at=attempt_started_at, **_attribution_lineage(task),
+        )
+    except Exception:
+        logger.exception("claude_cloud: shadow attribution record failed for %s", task.task_id)
+        return _log_shadow_skip(task, "attribution_unrecorded")
+    retry_on_sqlite_lock(queue.record_cloud_cost, attribution_id, credit_before, None, None)
+    retry_on_sqlite_lock(queue.patch_context, task.task_id, {
         "cloud_shadow_attempt_started_at": attempt_started_at,
         "cloud_shadow_credit_used_before": credit_before,
         "cloud_shadow_credit_before_fetched_at": credit_before_fetched_at,
@@ -1627,23 +1658,24 @@ def launch_shadow_review(queue: TaskQueue, task: TaskRequest, *, run_fn: Optiona
         launch = parse_cloud_launch_output(proc.stdout or "") if proc.returncode == 0 else None
     except Exception:
         logger.exception("claude_cloud: shadow launch failed for %s", task.task_id)
-        queue.patch_context(task.task_id, {"cloud_shadow_status": "failed",
-                                           "cloud_shadow_ended_at": time.time()})
+        retry_on_sqlite_lock(queue.patch_context, task.task_id, {"cloud_shadow_status": "failed",
+                                                                 "cloud_shadow_ended_at": time.time()})
         _record_shadow_review_cost(queue, task.task_id)
         return False
     if not launch or not launch.dispatched:
-        queue.patch_context(task.task_id, {"cloud_shadow_status": "failed",
-                                           "cloud_shadow_ended_at": time.time()})
+        retry_on_sqlite_lock(queue.patch_context, task.task_id, {"cloud_shadow_status": "failed",
+                                                                 "cloud_shadow_ended_at": time.time()})
         _record_shadow_review_cost(queue, task.task_id)
         return False
-    queue.record_attribution(
+    retry_on_sqlite_lock(
+        queue.record_attribution,
         task_id=attribution_id, project=task.project or "", agent=CLOUD_PROVIDER_NAME,
         role="reviewer", task_type="review", worktree_path="",
         git_branch=task.branch or "", status="in_progress",
         provider_session_id=launch.session_id or "", started_at=attempt_started_at,
         **_attribution_lineage(task),
     )
-    queue.patch_context(task.task_id, {
+    retry_on_sqlite_lock(queue.patch_context, task.task_id, {
         "cloud_shadow_session_id": launch.session_id,
         "cloud_shadow_session_url": launch.session_url,
         "cloud_shadow_launched_at": time.time(),
@@ -1667,7 +1699,7 @@ def reconcile_shadow_reviews(queue: TaskQueue, *, pr_comments_fn=None) -> None:
             _record_shadow_review_cost(queue, task.task_id)
         if not context.get("cloud_shadow_session_id"):
             continue
-        result = queue.get_result(task.task_id)
+        result = queue.get_result(task.task_id, compact=True)
         if result and result.verdict and not context.get("cloud_shadow_local_verdict"):
             queue.patch_context(task.task_id, {"cloud_shadow_local_verdict": result.verdict})
         if context.get("cloud_shadow_ended_at"):
@@ -1682,7 +1714,7 @@ def reconcile_shadow_reviews(queue: TaskQueue, *, pr_comments_fn=None) -> None:
                     raise ValueError("multiple marked comments")
                 review = parse_cloud_review_comment(matches[0], task_id=task.task_id,
                                                     reviewed_sha=sha, pr_number=pr)
-                queue.patch_context(task.task_id, {
+                retry_on_sqlite_lock(queue.patch_context, task.task_id, {
                     "cloud_shadow_status": "completed",
                     "cloud_shadow_verdict": review.verdict,
                     "cloud_shadow_findings": review.findings,
@@ -1691,9 +1723,9 @@ def reconcile_shadow_reviews(queue: TaskQueue, *, pr_comments_fn=None) -> None:
                 _record_shadow_review_cost(queue, task.task_id)
                 continue
         except ValueError as exc:
-            queue.patch_context(task.task_id, {"cloud_shadow_status": "failed",
-                                              "cloud_shadow_error": str(exc),
-                                              "cloud_shadow_ended_at": time.time()})
+            retry_on_sqlite_lock(queue.patch_context, task.task_id, {"cloud_shadow_status": "failed",
+                                                                     "cloud_shadow_error": str(exc),
+                                                                     "cloud_shadow_ended_at": time.time()})
             _record_shadow_review_cost(queue, task.task_id)
             continue
         except Exception:
@@ -1993,7 +2025,7 @@ def reconcile_cloud_dispatch(
                 return CloudReconciliationOutcome(
                     task.task_id, "still_dispatched", pr_number=pr_number,
                     detail="review not yet confirmed for discovered PR; will retry")
-            queue.submit_result(task.task_id, result)
+            retry_on_sqlite_lock(queue.submit_result, task.task_id, result)
             return CloudReconciliationOutcome(task.task_id, "pr_ready", pr_number=pr_number)
 
     message = commit_message_fn(branch, repo=effective_repo)
@@ -2022,7 +2054,7 @@ def reconcile_cloud_dispatch(
                         f"unobservable via GitHub, needs manual investigation")[:4000],
                 branch=branch,
             )
-            queue.submit_result(task.task_id, stale_result)
+            retry_on_sqlite_lock(queue.submit_result, task.task_id, stale_result)
             return CloudReconciliationOutcome(task.task_id, "needs_decision",
                                               detail="stale: no observable outcome")
         return CloudReconciliationOutcome(
@@ -2041,7 +2073,7 @@ def reconcile_cloud_dispatch(
     status = _OUTCOME_STATUS[token]
     result = TaskResult(task_id=task.task_id, status=status,
                         summary=f"claude_cloud: {token} {detail}"[:4000], branch=branch)
-    queue.submit_result(task.task_id, result)
+    retry_on_sqlite_lock(queue.submit_result, task.task_id, result)
     if status == "failed":
         try:
             from agent_crew.pipeline import auto_fallback_failed_task

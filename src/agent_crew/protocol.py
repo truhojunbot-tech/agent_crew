@@ -42,13 +42,22 @@ def normalize_pr_number(value) -> Optional[int]:
     return n if n > 0 else None
 
 
+class DefaultPriority(int):
+    """An enqueue fallback. A plain int, even 3, is an explicit priority pin."""
+
+    @classmethod
+    def for_retry(cls, priority: int):
+        # Retain the old retry fallback if the parent is absent at insertion.
+        return cls(min(5, priority + 1))
+
+
 @dataclass
 class TaskRequest:
     task_id: str
     task_type: Literal["implement", "review", "test", "discuss"]
     description: str
     branch: str = ""
-    priority: int = 3
+    priority: int = DefaultPriority(3)
     context: dict = field(default_factory=dict)
     project: str = ""  # owner/name form, e.g. "org/myrepo". Used to detect cross-project routing.
     status: str = "pending"  # DB status; populated by list_tasks, not stored on enqueue

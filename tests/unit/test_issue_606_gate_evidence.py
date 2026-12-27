@@ -14,6 +14,7 @@ from agent_crew.github import publish_independent_review_status as real_publish_
 from agent_crew.cli import _conformance_gate_allows_merge, _registry_capability_for_paths
 from agent_crew.protocol import TaskRequest
 from agent_crew.queue import TaskQueue
+from tests.dispatch_provenance import record_dispatch_provenance
 
 
 CHECKER = Path("/home/truhojun/alfred/tools/contract_registry.py")
@@ -277,16 +278,25 @@ def test_independent_approval_publishes_status(tmp_path, monkeypatch):
 
     def run(args, **kwargs):
         calls.append(args)
+        if args == ["gh", "api", "repos/owner/repo/pulls/606"]:
+            return subprocess.CompletedProcess(
+                args, 0, json.dumps({"base": {"ref": "main"}}), "")
+        if args == ["gh", "api", "repos/owner/repo/branches/main/protection/"
+                    "required_status_checks"]:
+            # A protected branch that does not require the receipt status.
+            return subprocess.CompletedProcess(
+                args, 0, json.dumps({"strict": True, "contexts": ["unit"], "checks": []}), "")
+        assert args[:4] == ["gh", "api", "-X", "POST"]
         return subprocess.CompletedProcess(args, 0, "{}", "")
 
     monkeypatch.setattr(github.subprocess, "run", run)
     sha, reviewer, review_id, reason = github.independent_review_for_head(
         q, 606, "owner/repo", "review-a")
     assert (sha, reviewer, review_id) == ("a" * 40, "claude", "review-a")
-    assert real_publish_status("owner/repo", sha, review_id, reviewer)
-    assert calls[0][:5] == ["gh", "api", "-X", "POST", f"repos/owner/repo/statuses/{sha}"]
-    assert "context=crew/independent-review" in calls[0]
-    assert len(calls) == 1
+    assert real_publish_status("owner/repo", sha, review_id, reviewer, pr_number=606)
+    assert calls[2][:5] == ["gh", "api", "-X", "POST", f"repos/owner/repo/statuses/{sha}"]
+    assert "context=crew/independent-review" in calls[2]
+    assert len(calls) == 3
 
 
 @pytest.mark.parametrize("reviewer,head,reason_part", [
@@ -354,11 +364,13 @@ def _server_review_fixture(tmp_path, monkeypatch, *, reviewer, head, publish=Tru
     app = create_app(db_path=db, pane_map={}, push_fn=lambda *a, **k: None,
                      watchdog_disabled=True, anomaly_disabled=True)
     with TestClient(app) as client:
+        record_dispatch_provenance(q, "review-server")
         response = client.post("/tasks/review-server/result", json={
             "task_id": "review-server", "status": "completed",
             "summary": "Reviewed the PR head and found no blocking changes.",
             "verdict": "approve", "findings": [], "pr_number": 606})
         assert response.status_code == 200, response.text
+        record_dispatch_provenance(q, "test-review-server")
         response = client.post("/tasks/test-review-server/result", json={
             "task_id": "test-review-server", "status": "completed",
             "summary": "passed", "pr_number": 606,
@@ -381,7 +393,8 @@ def test_server_refuses_nonindependent_or_moved_review(tmp_path, monkeypatch,
     assert op["state"] == "failed" and reason_part in op["last_error"]
 
 
-def test_server_publish_failure_blocks_merge(tmp_path, monkeypatch):
+def test_server_publish_failure_blocks_merge(
+        tmp_path, monkeypatch, unprotected_pr_destination):
     calls, op = _server_review_fixture(tmp_path, monkeypatch, reviewer="claude",
                                        head="a" * 40, publish=False)
     assert calls == ["status"]

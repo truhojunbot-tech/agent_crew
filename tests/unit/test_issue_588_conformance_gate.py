@@ -15,6 +15,7 @@ from click.testing import CliRunner
 
 from agent_crew import cli as cli_module
 from agent_crew.cli import _conformance_gate_allows_merge, crew
+from agent_crew.conformance_gate import ConformancePersistenceFailure
 from agent_crew.protocol import TaskRequest, TaskResult
 from agent_crew.queue import TaskQueue
 
@@ -266,7 +267,8 @@ def test_block_does_not_merge_and_needs_human(tmp_path, monkeypatch, gate, comme
 
 # --- end to end through `crew run --auto-merge` -----------------------------
 
-def _run_auto_merge(tmp_path, monkeypatch, review_evidence=None, events=None):
+def _run_auto_merge(tmp_path, monkeypatch, review_evidence=None, events=None,
+                    destination=None, publisher=None):
     # This suite tests the merge gate. Supply the review row that the server
     # normally creates after an implement result; crew run only follows it.
     def server_review(queue, stage, parent, timeout):
@@ -289,12 +291,15 @@ def _run_auto_merge(tmp_path, monkeypatch, review_evidence=None, events=None):
                           pr_number=42)
     monkeypatch.setattr(TaskQueue, "get_result", fake_result)
     monkeypatch.setattr("agent_crew.github.check_gh_installed", lambda: True)
+    # A strict destination keeps the receipt path (#1100); no live protection read.
+    monkeypatch.setattr("agent_crew.github.receipt_destination",
+                        lambda *a: destination if destination is not None else {"reason": ""})
     monkeypatch.setattr("agent_crew.github.pr_head_sha", lambda *a, **k: "a" * 40)
     monkeypatch.setattr("agent_crew.github.independent_review_for_head",
                         lambda q, pr, repo, review_id: review_evidence or
                         ("a" * 40, "claude", review_id, "ok"))
     monkeypatch.setattr("agent_crew.github.publish_independent_review_status",
-                        lambda *a, **k: (events.append("status") if events is not None else None) is None)
+                        publisher or (lambda *a, **k: (events.append("status") if events is not None else None) is None))
     merges = []
     real_run = subprocess.run
 
@@ -330,6 +335,30 @@ def test_crew_run_no_tester_does_not_merge_even_with_gate_verdict(
     assert merges == []
     assert q.get_task_context(impl_id)["conformance_gate"]["verdict"] == verdict
     assert len(comments) == (1 if verdict == "REVIEW" else 0)
+
+
+@pytest.mark.parametrize("verdict", ["ALLOW", "BLOCK"])
+def test_missing_task_is_not_a_recorded_verdict(tmp_path, monkeypatch, gate, comments, verdict):
+    monkeypatch.setenv("FAKE_GATE_MODE", verdict)
+    decision = _gate(TaskQueue(str(tmp_path / "tasks.db")), tmp_path)
+    assert isinstance(decision, ConformancePersistenceFailure)
+    assert not decision and not comments
+
+
+def test_crew_run_refuses_unrecorded_review(tmp_path, monkeypatch, gate, comments):
+    monkeypatch.setenv("FAKE_GATE_MODE", "REVIEW")
+    patch = TaskQueue.patch_context
+
+    def fail_receipt(self, task_id, extra):
+        if "conformance_gate" in extra:
+            raise OSError("receipt write failed")
+        return patch(self, task_id, extra)
+
+    monkeypatch.setattr(TaskQueue, "patch_context", fail_receipt)
+    merges, _, _, output = _run_auto_merge(tmp_path, monkeypatch)
+    assert not merges and not comments
+    assert "receipt write failed" in output and "not merging PR #42" in output
+    assert "Conformance gate BLOCK" not in output
 
 
 def test_crew_run_block_does_not_merge(tmp_path, monkeypatch, gate, comments):

@@ -30,13 +30,23 @@ from typing import Optional
 
 from . import procedural_memory as pm
 from .memory_runtime import (
-    PROCEDURE_CANDIDATE_KIND, MemoryRecord, MemoryScope, SQLiteMemoryStorage,
-    procedural_row_servable, servable_procedure,
+    EFFECTIVE_HEAD_MISMATCH, PROCEDURE_CANDIDATE_KIND, RECEIPT_CONTRACT, RECEIPT_IMMUTABLE,
+    RECEIPT_INVALID, RECEIPT_LIFECYCLE_ONLY, RECEIPT_MISSING, RECEIPT_NOT_EFFECTIVE,
+    WITHDRAWAL_CONTRACT, WITHDRAWAL_INVALID, WITHDRAWAL_MISSING,
+    MemoryRecord, MemoryScope, MemoryWriter, ProcedureHeldOut,
+    SQLiteMemoryStorage, _lifecycle_compare_and_set, procedural_row_servable,
+    procedure_hold_reason, procedure_sha256, servable_procedure, validated_adoption_receipt,
+    validated_withdrawal,
 )
 
 CONTRACT_VERSION = "agent_crew.procedural_lifecycle/v1"
 KEY_PREFIX = "procedure:"
 LAYER = "procedural"
+
+#: The lifecycle's own clock for the candidate -> active transition (#716).
+#: ⛔Not a parameter of any public function: a production caller cannot supply
+#:   the adoption time. Replay tests monkeypatch this attribute; nothing else may.
+_clock = time.time
 
 # ── approver contract ─────────────────────────────────────────────────
 ROLE_PROJECT_COORDINATOR = "project_coordinator"
@@ -108,6 +118,7 @@ class TransitionOutcome:
     missing_evidence: list = field(default_factory=list)
     superseded: str = ""
     reasons: list = field(default_factory=list)
+    receipt: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -194,6 +205,15 @@ def _require_storage(storage) -> SQLiteMemoryStorage:
     return storage
 
 
+def _require_writer(writer) -> MemoryWriter:
+    # Every lifecycle write goes through the registry-bound handle (#1154 G2):
+    # a writer whose entry does not own ``procedure:`` rows writes nothing.
+    if not isinstance(writer, MemoryWriter):
+        raise TypeError("procedural lifecycle writes need a registry-bound MemoryWriter")
+    _require_storage(writer.storage)
+    return writer
+
+
 def _scope(project: str, fleet: str) -> MemoryScope:
     if not project:
         raise ValueError("project is required")
@@ -203,7 +223,7 @@ def _scope(project: str, fleet: str) -> MemoryScope:
 def _rows(storage, project: str, fleet: str, exact_key: str = "") -> list:
     storage = _require_storage(storage)
     records = storage.retrieve(_scope(project, fleet), exact_key=exact_key,
-                               include_inactive_procedures=True)
+                               include_inactive_procedures=True, layers={LAYER})
     # Strict project and fleet equality: a fleet ancestor or another project's
     # row is never a candidate of this project.
     return [CandidateRow(r.key, r.scope.project, r.version, r.value) for r in records
@@ -215,6 +235,9 @@ def _rows(storage, project: str, fleet: str, exact_key: str = "") -> list:
 
 def _load(storage, project: str, fleet: str, candidate_id: str) -> Optional[CandidateRow]:
     rows = _rows(storage, project, fleet, candidate_key(candidate_id))
+    if len(rows) > 1:
+        from .memory_runtime import EffectiveHeadAmbiguous
+        raise EffectiveHeadAmbiguous(candidate_id)
     return rows[0] if rows else None
 
 
@@ -273,6 +296,12 @@ def _record(project: str, fleet: str, key: str, value: dict, version: int) -> Me
     return MemoryRecord(LAYER, key, value, _scope(project, fleet), version)
 
 
+def _stamped(writer: MemoryWriter, value: dict) -> dict:
+    """``value`` naming ``writer`` as its provenance; the writer refuses rows without it."""
+    prov = value.get("prov") if isinstance(value.get("prov"), dict) else {}
+    return {**value, "prov": {**prov, "writer": writer.writer_id}}
+
+
 def _history(lifecycle: dict, entry: dict) -> None:
     lifecycle["history"] = list(lifecycle.get("history") or []) + [entry]
 
@@ -280,7 +309,7 @@ def _history(lifecycle: dict, entry: dict) -> None:
 # ── 1. idempotent create at decision ──────────────────────────────────
 
 
-def create_at_decision(storage, *, project: str, source_event_id: str,
+def create_at_decision(writer: MemoryWriter, *, project: str, source_event_id: str,
                        decision_ref: str, source_ref: str, title: str, rule: str,
                        trigger: dict, evidence: Optional[list] = None,
                        scope=None, required_action: str = "",
@@ -314,6 +343,7 @@ def create_at_decision(storage, *, project: str, source_event_id: str,
     if reasons:
         return _refuse(ACTION_CREATE, project, candidate_id, reasons)
 
+    storage = _require_writer(writer).storage
     existing = _load(storage, project, fleet, candidate_id)
     if existing is not None:
         return _duplicate(existing)
@@ -325,6 +355,7 @@ def create_at_decision(storage, *, project: str, source_event_id: str,
         "source_event_id": source_event_id,
         "project": project,
         "origin": origin,
+        "proposed_by": writer.writer_id,
         "decision_ref": decision_ref,
         "source_ref": source_ref,
         "evidence": [asdict(e) for e in ev],
@@ -348,7 +379,8 @@ def create_at_decision(storage, *, project: str, source_event_id: str,
     key = candidate_key(candidate_id)
     # put() never overwrites an equal-or-newer version, so a racing second
     # delivery is a no-op at the primary key; the read-back says who won.
-    storage.put(_record(project, fleet, key, value, 1))
+    value = _stamped(writer, value)
+    writer.put(_record(project, fleet, key, value, 1))
     stored = _load(storage, project, fleet, candidate_id)
     if stored is None:
         return _refuse(ACTION_CREATE, project, candidate_id, ["write was not visible"])
@@ -382,7 +414,7 @@ def _guard(storage, action: str, project: str, fleet: str, candidate_id: str,
     return row, None
 
 
-def promote_candidate(storage, *, project: str, candidate_id: str, approver: Approver,
+def promote_candidate(writer: MemoryWriter, *, project: str, candidate_id: str, approver: Approver,
                       additional_evidence: Optional[list] = None,
                       authoritative_text: str = "", fleet: str = "",
                       now: Optional[float] = None) -> TransitionOutcome:
@@ -390,7 +422,23 @@ def promote_candidate(storage, *, project: str, candidate_id: str, approver: App
 
     ``additional_evidence`` is how a held candidate is rechecked: the evidence
     the hold said was missing is supplied here and validated with the rest.
+
+    ⛔The transition time is the lifecycle's own clock (`_clock`), never the
+      caller's. ``now`` only checks existing procedures' expiry during
+      validation; it reaches no stored field. The transition writes one
+      append-only adoption receipt (see `adoption_receipt`). Its ``adopted_at``
+      is sampled while compare_and_set holds the write lock, in the
+      transaction that commits the transition, so it precedes the commit by
+      the commit's duration. It is provenance of when the lifecycle adopted,
+      not a point-in-time visibility bound. The receipt's ``procedure_sha256``
+      binds the adopted content. This is the only receipt writer: it commits
+      through `memory_runtime._lifecycle_compare_and_set`, which re-reads the
+      candidate (and the superseded row) under the lock and checks candidate
+      state, approver qualification and the receipt before writing. Generic
+      writes refuse to add a receipt (``RECEIPT_LIFECYCLE_ONLY``) or change a
+      receipted row (``RECEIPT_IMMUTABLE``).
     """
+    storage = _require_writer(writer).storage
     row, refused = _guard(storage, ACTION_PROMOTE, project, fleet, candidate_id, approver)
     if refused:
         return refused
@@ -399,6 +447,10 @@ def promote_candidate(storage, *, project: str, candidate_id: str, approver: App
     if not (pm.can_transition(status, pm.VALIDATED) and pm.can_transition(pm.VALIDATED, pm.ACTIVE)):
         return _refuse(ACTION_PROMOTE, project, candidate_id,
                        [f"cannot promote from {status}"], row, approver.identity)
+    if lifecycle.get("adoption_receipt") is not None:
+        return _refuse(ACTION_PROMOTE, project, candidate_id,
+                       ["adoption receipt already recorded; receipts are append-only"],
+                       row, approver.identity)
     reasons = []
     for name in ("decision_ref", "source_ref", "source_event_id"):
         if not str(lifecycle.get(name) or "").strip():
@@ -428,50 +480,93 @@ def promote_candidate(storage, *, project: str, candidate_id: str, approver: App
     if reasons:
         return _refuse(ACTION_PROMOTE, project, candidate_id, reasons, row, approver.identity)
 
-    t = now or time.time()
-    procedure = pm.promote(
-        lesson, approved_by=approver.identity, validation=validation,
-        supersedes=(target.lifecycle["procedure"]["procedure_id"] if target else ""), now=t)
-    lifecycle.update({
-        "status": pm.ACTIVE,
-        "evidence": [asdict(e) for e in lesson.evidence],
-        "missing_evidence": [],
-        "disposition": {"action": ACTION_PROMOTE, "by": approver.identity,
-                        "role": approver.role, "at": t, "reason": ""},
-        "procedure": procedure.to_dict(),
-    })
-    _history(lifecycle, {"at": t, "action": ACTION_PROMOTE, "from": status,
-                         "to": pm.VALIDATED, "by": approver.identity, "reason": ""})
-    _history(lifecycle, {"at": t, "action": ACTION_PROMOTE, "from": pm.VALIDATED,
-                         "to": pm.ACTIVE, "by": approver.identity, "reason": ""})
-    writes = [(_record(project, fleet, row.key, {**row.value, "lifecycle": lifecycle},
-                       row.version + 1), row.version)]
-    if target is not None:
-        old = copy.deepcopy(target.lifecycle)
-        deprecated = pm.deprecate(_procedure_from(old["procedure"]), by=approver.identity,
-                                  reason=f"superseded by {candidate_id}", now=t)
-        old.update({"status": pm.DEPRECATED, "superseded_by": candidate_id,
-                    "procedure": deprecated.to_dict(),
-                    "disposition": {"action": ACTION_SUPERSEDED, "by": approver.identity,
-                                    "role": approver.role, "at": t,
-                                    "reason": f"superseded by {candidate_id}"}})
-        _history(old, {"at": t, "action": ACTION_SUPERSEDED, "from": pm.ACTIVE,
-                       "to": pm.DEPRECATED, "by": approver.identity,
-                       "reason": f"superseded by {candidate_id}"})
-        writes.append((_record(project, fleet, target.key, {**target.value, "lifecycle": old},
-                               target.version + 1), target.version))
-    if not _require_storage(storage).compare_and_set(writes):
+    stamped = {}
+
+    def transition(read) -> Optional[list]:
+        # Called under the write lock, inside the transaction that commits it:
+        # re-check the effective logical heads (#1170 — refuses superseded,
+        # invalidated or stale rows), then sample the adoption time.
+        prior = read(_record(project, fleet, row.key, {}, row.version), row.version)
+        prior_life = (prior or {}).get("lifecycle")
+        if (prior != row.value or not isinstance(prior_life, dict)
+                or prior_life.get("status") != pm.CANDIDATE
+                or prior_life.get("adoption_receipt") is not None
+                or approver_reasons(approver, project=project,
+                                    origin=str(prior_life.get("origin") or ""))):
+            return None
+        if target is not None:
+            target_prior = read(_record(project, fleet, target.key, {}, target.version),
+                                target.version)
+            if target_prior != target.value:
+                return None
+        t = stamped["at"] = _clock()
+        procedure = pm.promote(
+            lesson, approved_by=approver.identity, validation=validation,
+            supersedes=(target.lifecycle["procedure"]["procedure_id"] if target else ""), now=t)
+        receipt = {"contract": RECEIPT_CONTRACT, "proposal_id": candidate_id,
+                   "procedure_id": procedure.procedure_id,
+                   "approver": approver.identity, "approver_role": approver.role,
+                   "proposer": str(lifecycle.get("proposed_by") or ""),
+                   "adopted_at": t, "version": row.version + 1,
+                   "procedure_version": procedure.version,
+                   "procedure_sha256": procedure_sha256(procedure.to_dict())}
+        new = copy.deepcopy(lifecycle)
+        new.update({
+            "status": pm.ACTIVE,
+            "evidence": [asdict(e) for e in lesson.evidence],
+            "missing_evidence": [],
+            "disposition": {"action": ACTION_PROMOTE, "by": approver.identity,
+                            "role": approver.role, "at": t, "reason": ""},
+            "procedure": procedure.to_dict(),
+            "adoption_receipt": receipt,
+        })
+        _history(new, {"at": t, "action": ACTION_PROMOTE, "from": status,
+                       "to": pm.VALIDATED, "by": approver.identity,
+                       "role": approver.role, "reason": ""})
+        _history(new, {"at": t, "action": ACTION_PROMOTE, "from": pm.VALIDATED,
+                       "to": pm.ACTIVE, "by": approver.identity,
+                       "role": approver.role, "reason": ""})
+        stamped["receipt"] = receipt
+        writes = [(_record(project, fleet, row.key,
+                           _stamped(writer, {**row.value, "lifecycle": new}),
+                           row.version + 1), row.version)]
+        if target is not None:
+            old = copy.deepcopy(target.lifecycle)
+            deprecated = pm.deprecate(_procedure_from(old["procedure"]), by=approver.identity,
+                                      reason=f"superseded by {candidate_id}", now=t)
+            old.update({"status": pm.DEPRECATED, "superseded_by": candidate_id,
+                        "procedure": deprecated.to_dict(),
+                        "disposition": {"action": ACTION_SUPERSEDED, "by": approver.identity,
+                                        "role": approver.role, "at": t,
+                                        "reason": f"superseded by {candidate_id}"}})
+            _history(old, {"at": t, "action": ACTION_SUPERSEDED, "from": pm.ACTIVE,
+                           "to": pm.DEPRECATED, "by": approver.identity,
+                           "reason": f"superseded by {candidate_id}"})
+            # Write-once withdrawal stamp (B06): same clock sample, the
+            # deprecated row's own version. `_lifecycle_write_rule` checks it.
+            old["withdrawal"] = {"contract": WITHDRAWAL_CONTRACT, "action": ACTION_SUPERSEDED,
+                                 "at": t, "version": target.version + 1,
+                                 "by": approver.identity, "role": approver.role,
+                                 "superseded_by": candidate_id}
+            writes.append((_record(project, fleet, target.key,
+                                   _stamped(writer, {**target.value, "lifecycle": old}),
+                                   target.version + 1), target.version))
+        return writes
+
+    if not _lifecycle_compare_and_set(writer, transition):
         return _refuse(ACTION_PROMOTE, project, candidate_id,
                        ["concurrent transition; re-read and retry"], row, approver.identity)
     return _outcome(ACTION_PROMOTE, project, candidate_id, ok=True, from_status=status,
-                    to_status=pm.ACTIVE, version=row.version + 1, at=t,
+                    to_status=pm.ACTIVE, version=row.version + 1, at=stamped["at"],
                     by=approver.identity, due_at=row.due_at,
-                    superseded=target.candidate_id if target else "")
+                    superseded=target.candidate_id if target else "",
+                    receipt=copy.deepcopy(stamped["receipt"]))
 
 
-def reject_candidate(storage, *, project: str, candidate_id: str, approver: Approver,
+def reject_candidate(writer: MemoryWriter, *, project: str, candidate_id: str, approver: Approver,
                      reason: str, fleet: str = "",
                      now: Optional[float] = None) -> TransitionOutcome:
+    storage = _require_writer(writer).storage
     row, refused = _guard(storage, ACTION_REJECT, project, fleet, candidate_id, approver)
     if refused:
         return refused
@@ -489,10 +584,10 @@ def reject_candidate(storage, *, project: str, candidate_id: str, approver: Appr
                                       "role": approver.role, "at": t, "reason": reason}})
     _history(lifecycle, {"at": t, "action": ACTION_REJECT, "from": row.status,
                          "to": lesson.state, "by": approver.identity, "reason": reason})
-    return _commit(storage, ACTION_REJECT, project, fleet, row, lifecycle, approver, t)
+    return _commit(writer, ACTION_REJECT, project, fleet, row, lifecycle, approver, t)
 
 
-def hold_candidate(storage, *, project: str, candidate_id: str, approver: Approver,
+def hold_candidate(writer: MemoryWriter, *, project: str, candidate_id: str, approver: Approver,
                    missing_evidence: list, recheck_at: float, reason: str = "",
                    fleet: str = "", due_policy: DuePolicy = DuePolicy(),
                    now: Optional[float] = None) -> TransitionOutcome:
@@ -501,6 +596,7 @@ def hold_candidate(storage, *, project: str, candidate_id: str, approver: Approv
     ⛔A hold is not a lifecycle state change: the row stays `candidate_lesson`
       and therefore stays out of every active reader.
     """
+    storage = _require_writer(writer).storage
     row, refused = _guard(storage, ACTION_HOLD, project, fleet, candidate_id, approver)
     if refused:
         return refused
@@ -522,14 +618,14 @@ def hold_candidate(storage, *, project: str, candidate_id: str, approver: Approv
     _history(lifecycle, {"at": t, "action": ACTION_HOLD, "from": row.status,
                          "to": row.status, "by": approver.identity, "reason": reason,
                          "missing_evidence": missing, "due_at": float(recheck_at)})
-    return _commit(storage, ACTION_HOLD, project, fleet, row, lifecycle, approver, t)
+    return _commit(writer, ACTION_HOLD, project, fleet, row, lifecycle, approver, t)
 
 
-def _commit(storage, action: str, project: str, fleet: str, row: CandidateRow,
+def _commit(writer: MemoryWriter, action: str, project: str, fleet: str, row: CandidateRow,
             lifecycle: dict, approver: Approver, t: float) -> TransitionOutcome:
-    record = _record(project, fleet, row.key, {**row.value, "lifecycle": lifecycle},
-                     row.version + 1)
-    if not _require_storage(storage).compare_and_set([(record, row.version)]):
+    record = _record(project, fleet, row.key,
+                     _stamped(writer, {**row.value, "lifecycle": lifecycle}), row.version + 1)
+    if not writer.compare_and_set([(record, row.version)]):
         return _refuse(action, project, row.candidate_id,
                        ["concurrent transition; re-read and retry"], row, approver.identity)
     return _outcome(action, project, row.candidate_id, ok=True, from_status=row.status,
@@ -585,7 +681,7 @@ def active_rows(storage, *, project: str, fleet: str = "") -> list:
     Each row is re-checked with the shared validator, so a row that is not
     servable is skipped here even if a storage backend let it through.
     """
-    records = _require_storage(storage).retrieve(_scope(project, fleet))
+    records = _require_storage(storage).retrieve(_scope(project, fleet), layers={LAYER})
     return [CandidateRow(r.key, r.scope.project, r.version, r.value) for r in records
             if r.layer == LAYER and r.scope.project == project and r.scope.fleet == fleet
             and r.value.get("kind") == PROCEDURE_CANDIDATE_KIND
@@ -600,3 +696,153 @@ def active_procedures(storage, *, project: str, fleet: str = "") -> list:
     """
     return [p for r in active_rows(storage, project=project, fleet=fleet)
             for p in [_servable(r)] if p is not None]
+
+
+def _receipt_rows(storage, project: str, fleet: str, candidate_id) -> list:
+    """The row named by a candidate id, ``procedure:`` key or receipt ``procedure_id``."""
+    ident = str(candidate_id or "").removeprefix(KEY_PREFIX)
+    if not ident:
+        return []
+    row = _load(storage, project, fleet, ident)
+    return [row] if row is not None else [
+        r for r in _rows(storage, project, fleet)
+        if isinstance(r.lifecycle.get("adoption_receipt"), dict)
+        and r.lifecycle["adoption_receipt"].get("procedure_id") == ident
+        and r.lifecycle["adoption_receipt"].get("proposal_id") == r.candidate_id]
+
+
+_REVIEWER_OMITTED = object()
+
+
+def adoption_receipt(storage, *, project: str, candidate_id: str,
+                     reviewer=_REVIEWER_OMITTED, fleet: str = "") -> Optional[dict]:
+    """Read the existing A01 receipt, optionally through the authorized B06 adapter.
+
+    With ``reviewer`` supplied, returns the accepted flat B06 receipt:
+    ``key/version/transition/to_status/at/approver/approver_role``, a
+    ``receipt`` identifier (``key@vN``), and ``withdrawn``: None while active,
+    otherwise the verified ``{at, version, action}`` withdrawal stamp. Missing
+    or invalid withdrawal state returns a typed refusal. The identity and
+    time always name the original adoption, even after withdrawal. Typed
+    refusals disclose no receipt. Explicit ``reviewer=None`` is unauthorized.
+    Omitting ``reviewer`` preserves the trusted A01 read described below.
+
+    ``candidate_id`` may also be the ``procedure:`` key or the receipt's
+    ``procedure_id``. Returns ``{"receipt", "procedure_sha256", "row_status",
+    "active"}``; ``procedure_sha256`` identifies the exact content adopted:
+    ``active`` is whether the procedure is served now; a deprecated procedure
+    keeps the receipt of its own adoption as history (``active`` False).
+    None for a row that was never promoted, one written before receipts
+    existed (`RECEIPT_MISSING`, never given a guessed time) or one whose
+    receipt fails `validated_adoption_receipt`; `held_out_rows` says which.
+
+    ⛔``adopted_at`` says when the lifecycle adopted, not when a reader could
+      first see it; it is not a point-in-time visibility cutoff. Whether a
+      decision used a lesson is proved by the decision's own read evidence.
+    """
+    if reviewer is not _REVIEWER_OMITTED:
+        view = _reviewed_adoption_receipt(
+            storage, project=project, candidate_id=candidate_id, reviewer=reviewer,
+            fleet=fleet)
+        if view["refusal"]:
+            return view
+        if view["withdrawal_refusal"]:
+            return {"contract": RECEIPT_READ_CONTRACT,
+                    "candidate_id": view["candidate_id"],
+                    "refusal": view["withdrawal_refusal"]}
+        withdrawal = view["withdrawal"]
+        receipt = view["receipt"]
+        key, version = view["key"], receipt["version"]
+        return {"contract": RECEIPT_READ_CONTRACT, "candidate_id": view["candidate_id"],
+                "refusal": "", "key": key, "version": version,
+                "transition": ACTION_PROMOTE, "to_status": "active",
+                "at": receipt["adopted_at"], "approver": receipt["approver"],
+                "approver_role": receipt["approver_role"], "receipt": f"{key}@v{version}",
+                "withdrawn": ({field: withdrawal[field] for field in ("at", "version", "action")}
+                              if withdrawal is not None else None),
+                "withdrawal": view["withdrawal"],
+                "withdrawal_refusal": view["withdrawal_refusal"]}
+    for r in _receipt_rows(storage, project, fleet, candidate_id):
+        if r.status not in (pm.ACTIVE, pm.DEPRECATED):
+            continue
+        try:
+            receipt = validated_adoption_receipt(r.value)
+        except ProcedureHeldOut:
+            continue
+        return {"receipt": copy.deepcopy(receipt),
+                "procedure_sha256": receipt["procedure_sha256"], "row_status": r.status,
+                "active": _servable(r) is not None}
+    return None
+
+
+RECEIPT_READ_CONTRACT = "agent_crew.adoption_receipt_read/v1"
+#: Typed refusals of the authorized `adoption_receipt` adapter; never a guessed receipt.
+READ_UNAUTHORIZED = "UNAUTHORIZED"
+READ_NOT_FOUND = "NOT_FOUND"
+READ_NOT_PROMOTED = "NOT_PROMOTED"
+
+
+def _reviewed_adoption_receipt(storage, *, project: str, candidate_id: str,
+                               reviewer: Approver, fleet: str = "") -> dict:
+    """`adoption_receipt` for an authorized reviewer, with its withdrawal (#716 B06).
+
+    Internal validated view used by the B06 public adapter. Same receipt as
+    `adoption_receipt` (the lifecycle's one receipt, `validated_adoption_receipt`);
+    it adds read authorization, typed refusals and the withdrawal stamp.
+
+    Returns ``{"contract", "candidate_id", "refusal": "", "key", "receipt",
+    "procedure_sha256", "row_status", "active", "withdrawal",
+    "withdrawal_refusal"}``. ``withdrawal`` is None while the procedure is
+    active; on a superseded row it is the write-once ``{contract, action, at,
+    version, by, role, superseded_by}`` stamp, whose ``at`` is the lifecycle
+    clock of the superseding transaction. A row deprecated before the stamp
+    existed has ``withdrawal`` None and ``withdrawal_refusal``
+    ``WITHDRAWAL_MISSING`` (never backfilled or guessed).
+
+    Otherwise ``{"contract", "candidate_id", "refusal"}`` with no receipt and
+    no time: ``UNAUTHORIZED`` (the reviewer may not read this project; nothing
+    about the row is disclosed), ``NOT_FOUND``, ``NOT_PROMOTED``, or the
+    receipt's own hold reason (``RECEIPT_MISSING`` for a row adopted before
+    receipts existed, ``RECEIPT_INVALID``).
+    """
+    def refuse(code: str) -> dict:
+        return {"contract": RECEIPT_READ_CONTRACT, "candidate_id": str(candidate_id or ""),
+                "refusal": code}
+    if not reviewer_may_read(reviewer, project):
+        return refuse(READ_UNAUTHORIZED)
+    rows = _receipt_rows(storage, project, fleet, candidate_id)
+    if not rows:
+        return refuse(READ_NOT_FOUND)
+    row = rows[0]
+    if row.status not in (pm.ACTIVE, pm.DEPRECATED):
+        return refuse(READ_NOT_PROMOTED)
+    try:
+        receipt = validated_adoption_receipt(row.value)
+    except ProcedureHeldOut as exc:
+        return refuse(exc.reason)
+    withdrawal, withdrawal_refusal = None, ""
+    try:
+        withdrawal = validated_withdrawal(row.value)
+    except ProcedureHeldOut as exc:
+        withdrawal_refusal = exc.reason
+    return {"contract": RECEIPT_READ_CONTRACT, "candidate_id": row.candidate_id,
+            "refusal": "", "key": row.key, "receipt": copy.deepcopy(receipt),
+            "procedure_sha256": receipt["procedure_sha256"], "row_status": row.status,
+            "active": _servable(row) is not None,
+            "withdrawal": copy.deepcopy(withdrawal), "withdrawal_refusal": withdrawal_refusal}
+
+
+def held_out_rows(storage, *, project: str, fleet: str = "") -> list:
+    """``(row, reason)`` for rows that claim active but validated serving holds out.
+
+    The reason is a ``RECEIPT_*`` code (missing, invalid or not yet effective
+    receipt, #716) or ``UNSERVABLE``.
+    """
+    out = []
+    for r in _rows(storage, project, fleet):
+        if r.status != pm.ACTIVE:
+            continue
+        reason = procedure_hold_reason(r.value)
+        if reason:
+            out.append((r, reason))
+    return out

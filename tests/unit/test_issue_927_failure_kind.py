@@ -2,15 +2,17 @@
 
 import inspect
 import json
+import sqlite3
 
 import pytest
 from fastapi.testclient import TestClient
 
 from agent_crew import claude_cloud, instructions, pipeline, server
-from agent_crew.failure_kind import FailureKind, classify_provider_record, provider_failure_from_log
+from agent_crew.failure_kind import FailureKind, classify_provider_record, provider_failure_from_log, exception_failure_kind
 from agent_crew.loop import handle_test_result
 from agent_crew.protocol import TaskRequest, TaskResult
 from agent_crew.queue import RuntimeTransitionRefused, TaskQueue
+from tests.dispatch_provenance import record_dispatch_provenance
 
 
 def test_failure_routing_does_not_search_summary_findings_or_pane_text():
@@ -49,6 +51,7 @@ def test_exhaustion_gate_uses_kind_even_when_prose_is_identical(
                             anomaly_disabled=True, identity_required=False,
                             fallback_disabled=True)
     with TestClient(app) as client:
+        record_dispatch_provenance(queue, "quota-task")
         response = client.post("/tasks/quota-task/result", json={
             "task_id": "quota-task", "status": "failed",
             "summary": "quota exhausted", "findings": ["rate limit exceeded"],
@@ -110,16 +113,16 @@ def test_zero_turn_error_uses_structured_status_not_error_message():
 def test_specific_provider_limit_survives_generic_terminal_event(tmp_path):
     path = tmp_path / "dispatch.log"
     path.write_text(
-        json.dumps({"status": "ERROR", "reason": "QUOTA_EXHAUSTED"}) + "\n"
-        + json.dumps({"status": "ERROR", "error": "no machine code"}) + "\n")
+        json.dumps({"event": "result", "result": {"status": "ERROR", "reason": "QUOTA_EXHAUSTED"}}) + "\n"
+        + json.dumps({"event": "result", "result": {"status": "ERROR", "error": "no machine code"}}) + "\n")
     assert provider_failure_from_log(str(path), agent="gemini")["kind"] == "provider_limit"
 
 
 def test_structured_transient_survives_zero_turn_generic_terminal_event(tmp_path):
     path = tmp_path / "dispatch.log"
     path.write_text(
-        json.dumps({"status": "ERROR", "reason": "UNAVAILABLE"}) + "\n"
-        + json.dumps({"status": "ERROR", "num_turns": 0}) + "\n")
+        json.dumps({"event": "result", "result": {"status": "ERROR", "reason": "UNAVAILABLE"}}) + "\n"
+        + json.dumps({"event": "result", "result": {"status": "ERROR", "num_turns": 0}}) + "\n")
     assert provider_failure_from_log(str(path), agent="gemini")["kind"] == "transient"
 
 
@@ -150,3 +153,13 @@ def test_legacy_drain_without_trigger_kind_cannot_self_undrain(tmp_path):
         conn.close()
     with pytest.raises(RuntimeTransitionRefused):
         q.transition_runtime_state("ACTIVE", who="operator:alfred")
+
+
+@pytest.mark.parametrize("code,expected", [
+    (5, "transient"), (6, "transient"), (261, "transient"),
+    (262, "transient"), (1, "config_error"), (10, "config_error"),
+])
+def test_sqlite_exception_primary_and_extended_codes(code, expected):
+    exc = sqlite3.OperationalError("opaque SQLite diagnostic")
+    exc.sqlite_errorcode = code
+    assert exception_failure_kind(exc).value == expected

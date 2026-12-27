@@ -1,4 +1,4 @@
-"""#889: one role -> allowed-providers policy; gemini never implements."""
+"""#889: one role -> allowed-providers policy; implementation requires an allowed provider."""
 
 import asyncio
 import json
@@ -64,20 +64,19 @@ def _post(client, task_id, task_type, context=None, branch="agent/x"):
 
 
 @pytest.mark.parametrize("context", [
-    {"agent_override": "gemini"},
-    {"implementer_agent": "gemini"},
-    {"agent_override": "gemini", "implementer_agent": "gemini"},
-    {"agent_override": "gemini_cli"},
+    {"agent_override": "script"},
+    {"implementer_agent": "script"},
+    {"agent_override": "script", "implementer_agent": "script"},
 ])
-def test_enqueue_refuses_gemini_implement(tmp_path, context):
+def test_enqueue_refuses_script_implement(tmp_path, context):
     with TestClient(_app(tmp_path)) as client:
         resp = _post(client, "impl-889", "implement", context)
     assert resp.status_code == 422, resp.text
     assert "role_policy" in resp.text
 
 
-def test_enqueue_refuses_implement_when_role_is_gemini(tmp_path):
-    roles = {"implementer": "gemini", "reviewer": "claude", "tester": "script"}
+def test_enqueue_refuses_implement_when_role_is_script(tmp_path):
+    roles = {"implementer": "script", "reviewer": "claude", "tester": "script"}
     with TestClient(_app(tmp_path, roles=roles)) as client:
         resp = _post(client, "impl-889", "implement")
     assert resp.status_code == 422, resp.text
@@ -109,7 +108,7 @@ def test_policy_endpoint(tmp_path):
     with TestClient(_app(tmp_path)) as client:
         resp = client.get("/policy/roles")
     assert resp.status_code == 200
-    assert resp.json()["roles"] == role_policy()
+    assert resp.json()["roles"] == role_policy("demo")
     assert resp.json()["task_type_to_role"]["implement"] == "implementer"
 
 
@@ -144,20 +143,20 @@ def _dispatch(tmp_path, monkeypatch, task, roles=ROLES):
     assert "role_policy" in result.summary
 
 
-def test_dispatch_refuses_fix_round_routed_to_gemini(tmp_path, monkeypatch):
+def test_dispatch_refuses_fix_round_routed_to_script(tmp_path, monkeypatch):
     """Cascade-built fix rounds bypass HTTP admission; dispatch still refuses."""
     _dispatch(tmp_path, monkeypatch, TaskRequest(
         task_id="fix-review-889-r1", task_type="implement", description="fix",
         branch="agent/889", project="demo",
-        context={"agent_override": "gemini", "implementer_agent": "gemini",
+        context={"agent_override": "script", "implementer_agent": "script",
                  "fix_round": 1, "prev_task_id": "review-889"}))
 
 
-def test_dispatch_refuses_role_default_gemini(tmp_path, monkeypatch):
+def test_dispatch_refuses_role_default_script(tmp_path, monkeypatch):
     _dispatch(tmp_path, monkeypatch, TaskRequest(
         task_id="impl-889", task_type="implement", description="impl",
         branch="agent/889", project="demo"),
-        roles={"implementer": "gemini", "reviewer": "claude", "tester": "script"})
+        roles={"implementer": "script", "reviewer": "claude", "tester": "script"})
 
 
 def test_dispatch_refuses_explicit_dispatch_agent(tmp_path, monkeypatch):
@@ -182,7 +181,7 @@ def test_dispatch_refuses_explicit_dispatch_agent(tmp_path, monkeypatch):
         queue.enqueue(TaskRequest(task_id="retry-889", task_type="implement",
                                   description="retry", branch="agent/889", project="demo"))
         asyncio.run(app.state.dispatch_task(queue.dequeue(role="implementer"),
-                                            "implementer", dispatch_agent="gemini"))
+                                            "implementer", dispatch_agent="script"))
         result = queue.get_result("retry-889")
     assert result is not None and result.status == "needs_human"
 
@@ -195,18 +194,15 @@ def _queued_implement(db):
 
 
 def test_http_pull_refuses_implement_for_gemini(tmp_path, monkeypatch):
-    """GET /tasks/next is a delivery route: gemini never receives implement work."""
+    """GET /tasks/next is a delivery route: gemini only receives explicitly bound implement work."""
     monkeypatch.setenv("AGENT_CREW_DELIVERY", "push")
     app = _app(tmp_path)
     with TestClient(app) as client:
         queue = _queued_implement(str(tmp_path / "tasks.db"))
         resp = client.get("/tasks/next", params={"agent": "gemini", "role": "implementer"},
                           headers={"X-Agent-Crew-Project": "demo"})
-    assert resp.status_code == 409, resp.text
-    assert "role_policy" in resp.text
-    result = queue.get_result("impl-pull-889")
-    assert result is not None and result.status == "needs_human"
-    assert "role_policy" in result.summary
+    assert resp.status_code == 200 and resp.json() is None
+    assert queue.get_task_status("impl-pull-889") == "pending"
 
 
 def test_http_pull_delivers_implement_to_codex(tmp_path, monkeypatch):
@@ -232,11 +228,8 @@ def test_mcp_pull_refuses_implement_for_gemini(tmp_path):
     db = str(tmp_path / "tasks.db")
     queue = _queued_implement(db)
     payload = _mcp_get_next(db, agent="gemini", role="implementer")
-    assert payload["task_id"] == "impl-pull-889"
-    assert "role_policy" in payload["dispatch_refused"]
-    assert "description" not in payload
-    result = queue.get_result("impl-pull-889")
-    assert result is not None and result.status == "needs_human"
+    assert payload is None
+    assert queue.get_task_status("impl-pull-889") == "pending"
 
 
 def test_mcp_pull_delivers_implement_to_codex(tmp_path):

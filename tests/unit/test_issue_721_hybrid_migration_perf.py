@@ -75,5 +75,13 @@ def test_hybrid_startup_fallback_is_visible_in_health(monkeypatch, tmp_path, cap
     app = create_app(str(tmp_path / "tasks.db"), watchdog_disabled=True,
                      anomaly_disabled=True)
     health = TestClient(app).get("/health").json()
-    assert health["hybrid_memory"] == {"available": False, "startup_fallback_count": 1}
+    hybrid = health["hybrid_memory"]
+    assert {key: hybrid[key] for key in ("available", "startup_fallback_count")} == {
+        "available": False, "startup_fallback_count": 1}
+    # #716 adds the bounded ranked executor's gauges; with no store they are
+    # the idle values, and nothing else is reported.
+    assert set(hybrid) == {"available", "startup_fallback_count", "workers",
+                           "ranked_abandoned_inflight", "ranked_abandoned_overrun_ms",
+                           "rejoin_ewma_ms"}
+    assert hybrid["ranked_abandoned_inflight"] == 0
     assert "hybrid memory unavailable: database is locked" in caplog.text

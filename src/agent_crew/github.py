@@ -1,10 +1,14 @@
 """GitHub integration for crew run workflow."""
 
+from datetime import datetime
 import json
 import logging
+import math
+import os
 import re
 import subprocess
 from typing import Optional
+from urllib.parse import quote
 
 from agent_crew.role_mapping import provider_family
 
@@ -254,6 +258,181 @@ def pr_state(pr_number: int, repo: Optional[str] = None,
     if state in ("MERGED", "CLOSED"):
         return "merged" if state == "MERGED" else "closed"
     return "unknown"
+
+
+def _parse_github_iso_timestamp(value) -> Optional[float]:
+    """Parse an ISO-8601 timezone-aware GitHub timestamp to UTC epoch seconds."""
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    if raw.endswith(("Z", "z")):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return None
+    ts = dt.timestamp()
+    return ts if math.isfinite(ts) and ts > 0 else None
+
+
+def pr_landing_metadata(pr_number: int, repo: Optional[str] = None,
+                        timeout: float = 20.0, cwd: Optional[str] = None) -> dict:
+    """Return ``{"state": ..., "head_sha": ..., "merged_at": ...}`` for a PR (#1092).
+
+    Reads ``repos/{repo}/pulls/{pr_number}`` in one REST call (the same
+    endpoint :func:`pr_head_sha` and :func:`receipt_boundary` use) so merge
+    state, merge timestamp, and source ``head.sha`` come from a single
+    snapshot. ``head_sha`` is the PR branch's source HEAD commit, never the
+    squash/merge commit SHA on the base branch. Fails closed to
+    ``{"state": "unknown", "head_sha": "", "merged_at": None}`` on any error
+    or missing/contradictory payload.
+    """
+    unknown = {"state": "unknown", "head_sha": "", "merged_at": None}
+    if type(pr_number) is not int or pr_number <= 0 or not check_gh_installed():
+        return unknown
+    if not repo:
+        repo = get_repo(cwd=cwd)
+    slug = _repo_slug(repo)
+    if not slug:
+        return unknown
+    try:
+        r = subprocess.run(
+            ["gh", "api", f"repos/{slug}/pulls/{pr_number}"],
+            capture_output=True, text=True, timeout=timeout)
+        if r.returncode != 0:
+            return unknown
+        data = json.loads(r.stdout or "{}")
+    except Exception:
+        return unknown
+    if not isinstance(data, dict):
+        return unknown
+    if data.get("number") is not None and data.get("number") != pr_number:
+        return unknown
+    head = data.get("head")
+    raw_sha = head.get("sha") if isinstance(head, dict) else None
+    head_sha = ""
+    if isinstance(raw_sha, str):
+        candidate = raw_sha.strip().lower()
+        if re.fullmatch(r"[0-9a-f]{40}", candidate):
+            head_sha = candidate
+    raw_state = (data.get("state") or "").upper() if isinstance(data.get("state"), str) else ""
+    merged_flag = data.get("merged")
+    merged_at_raw = data.get("merged_at")
+    merged_at = _parse_github_iso_timestamp(merged_at_raw) if merged_at_raw else None
+    if merged_flag is True or merged_at_raw:
+        if (merged_flag is not True or raw_state not in ("CLOSED", "MERGED")
+                or merged_at is None or not head_sha):
+            return unknown
+        return {"state": "merged", "head_sha": head_sha, "merged_at": merged_at}
+    if merged_flag not in (False, None):
+        return unknown
+    if raw_state == "OPEN":
+        return {"state": "open", "head_sha": head_sha, "merged_at": None}
+    if raw_state == "CLOSED":
+        return {"state": "closed", "head_sha": head_sha, "merged_at": None}
+    return unknown
+
+
+def pr_closure_metadata(pr_number: int, repo: Optional[str] = None,
+                        timeout: float = 20.0, cwd: Optional[str] = None) -> dict:
+    """Return ``{"state": ..., "merged": ..., "closed_at": ...}`` for a PR (#1290).
+
+    Reads ``repos/{repo}/pulls/{pr_number}`` in one REST call. Returns
+    ``{"state": "closed", "merged": False, "closed_at": <iso>}`` ONLY when
+    GitHub confirms the PR is closed, explicitly unmerged (``merged is False``
+    and ``merged_at`` is null/empty), and has a valid timezone-aware
+    ``closed_at`` timestamp. Fails closed to
+    ``{"state": "unknown", "merged": None, "closed_at": None}`` on any error
+    or missing/contradictory payload.
+    """
+    unknown = {"state": "unknown", "merged": None, "closed_at": None}
+    if type(pr_number) is not int or pr_number <= 0 or not check_gh_installed():
+        return unknown
+    if not repo:
+        repo = get_repo(cwd=cwd)
+    slug = _repo_slug(repo)
+    if not slug:
+        return unknown
+    try:
+        r = subprocess.run(
+            ["gh", "api", f"repos/{slug}/pulls/{pr_number}"],
+            capture_output=True, text=True, timeout=timeout)
+        if r.returncode != 0:
+            return unknown
+        data = json.loads(r.stdout or "{}")
+    except Exception:
+        return unknown
+    if not isinstance(data, dict):
+        return unknown
+    raw_num = data.get("number")
+    if raw_num is not None and (type(raw_num) is not int or raw_num != pr_number):
+        return unknown
+    raw_state = (data.get("state") or "").upper() if isinstance(data.get("state"), str) else ""
+    merged_flag = data.get("merged")
+    merged_at_raw = data.get("merged_at")
+    closed_at_raw = data.get("closed_at")
+    closed_at_ts = _parse_github_iso_timestamp(closed_at_raw) if closed_at_raw else None
+    closed_at_iso = closed_at_raw.strip() if isinstance(closed_at_raw, str) and closed_at_ts is not None else None
+    if merged_flag is True or merged_at_raw:
+        merged_at_ts = _parse_github_iso_timestamp(merged_at_raw) if merged_at_raw else None
+        if merged_flag is not True or raw_state not in ("CLOSED", "MERGED") or merged_at_ts is None:
+            return unknown
+        return {"state": "merged", "merged": True, "closed_at": closed_at_iso}
+    if raw_state == "OPEN":
+        if merged_flag not in (False, None) or closed_at_raw:
+            return unknown
+        return {"state": "open", "merged": False, "closed_at": None}
+    if raw_state == "CLOSED":
+        if merged_flag is not False or closed_at_iso is None:
+            return unknown
+        return {"state": "closed", "merged": False, "closed_at": closed_at_iso}
+    return unknown
+
+
+COORDINATOR_HOLD_LABEL = "crew:hold"
+COORDINATOR_HOLD = "coordinator_hold"
+HOLD_LABEL_UNREADABLE = "coordinator_hold_unreadable"
+
+
+def pr_label_names(pr_number: int, repo: Optional[str] = None,
+                   timeout: float = 20.0) -> Optional[set]:
+    """The PR's label names, or None when they could not be read."""
+    if not pr_number or not repo or not check_gh_installed():
+        return None
+    try:
+        r = subprocess.run(
+            ["gh", "pr", "view", str(pr_number), "--repo", repo, "--json", "labels"],
+            capture_output=True, text=True, timeout=timeout)
+        if r.returncode != 0:
+            return None
+        labels = json.loads(r.stdout or "").get("labels")
+    except Exception:
+        return None
+    if not isinstance(labels, list):
+        return None
+    names = [label.get("name") if isinstance(label, dict) else None for label in labels]
+    if not all(isinstance(name, str) and name for name in names):
+        return None  # an unreadable entry could be the hold
+    return set(names)
+
+
+def pr_hold_reason(pr_number: int, repo: Optional[str] = None) -> Optional[str]:
+    """Why an auto-merge of this PR must not happen now, or None (#1082).
+
+    Re-reads the PR labels at merge time. ``crew:hold`` is the coordinator's
+    written hold: ``coordinator_hold``. A labels read that fails for any
+    reason blocks too (``coordinator_hold_unreadable``): an unread hold is
+    not an absent hold. The coordinator adds and removes the label; this
+    never writes to GitHub.
+    """
+    names = pr_label_names(pr_number, repo=repo)
+    if names is None:
+        return HOLD_LABEL_UNREADABLE
+    return COORDINATOR_HOLD if COORDINATOR_HOLD_LABEL in names else None
 
 
 def get_pr_closure_actor(pr_number: int, repo: Optional[str] = None,
@@ -537,12 +716,187 @@ def get_pr_url(repo: Optional[str], pr_number: str) -> str:
     return f"https://github.com/{repo}/pull/{pr_number}"
 
 
+def _legacy_head_only_gate() -> bool:
+    from agent_crew.script_tester import RECEIPT_ROLLBACK_ENV
+    return os.getenv(RECEIPT_ROLLBACK_ENV) == "1"
+
+
+RECEIPT_STATUS_CONTEXT = "crew/independent-review"
+
+
+def _required_checks_evidence(repo: str, branch: Optional[str]) -> dict:
+    """Reason "" only when *branch* requires strict, up-to-date receipt status.
+
+    GitHub's strict required checks are what close the race left after our last
+    base read: a head-bound success cannot merge once the base moves. Only a
+    proven outside-scope destination may use the pre-receipt head-only path;
+    unreadable or malformed protection evidence refuses authority.
+    """
+    evidence = {"destination_branch": branch or "", "reason": "destination_unresolved"}
+    if not repo or not isinstance(branch, str) or not branch:
+        return evidence
+    try:
+        result = subprocess.run(
+            ["gh", "api", f"repos/{repo}/branches/{quote(branch, safe='')}"
+                          "/protection/required_status_checks"],
+            capture_output=True, text=True, timeout=20)
+    except Exception:
+        logger.exception("required status checks lookup failed")
+        evidence["reason"] = "protection_read_failed"
+        return evidence
+    if result.returncode != 0:
+        # stderr is diagnostic text, not proof that this destination is
+        # unprotected. Require the API's specific, typed 404 response.
+        try:
+            error = json.loads(result.stdout or "")
+        except (TypeError, ValueError):
+            error = None
+        unprotected = (isinstance(error, dict)
+                       and error.get("status") in ("404", 404)
+                       and error.get("message") == "Branch not protected")
+        evidence["reason"] = ("destination_unprotected" if unprotected
+                              else "protection_read_failed")
+        return evidence
+    try:
+        data = json.loads(result.stdout or "")
+        strict = data["strict"]
+        if not any(key in data for key in ("contexts", "checks")):
+            raise ValueError("required check identities missing")
+        contexts, checks = data.get("contexts", []), data.get("checks", [])
+        if (not isinstance(contexts, list) or
+                any(not isinstance(context, str) or not context.strip()
+                    for context in contexts) or
+                not isinstance(checks, list) or
+                any(not isinstance(check, dict) or
+                    not isinstance(check.get("context"), str) or
+                    not check["context"].strip() for check in checks)):
+            raise ValueError("malformed required check identities")
+        contexts = set(contexts) | {check["context"] for check in checks}
+    except Exception:
+        evidence["reason"] = "protection_unknown"
+        return evidence
+    evidence["destination_strict"] = strict
+    evidence["reason"] = ("protection_unknown" if not isinstance(strict, bool)
+                          else "destination_not_strict" if not strict
+                          else "review_check_not_required"
+                          if RECEIPT_STATUS_CONTEXT not in contexts
+                          else "")
+    return evidence
+
+
+def receipt_destination(repo: str, pr_number: Optional[int]) -> dict:
+    """Decide whether this PR's destination may use the suite receipt path."""
+    repo = _repo_slug(repo)
+    evidence = {"reason": "destination_unresolved"}
+    if not repo or not pr_number:
+        return evidence
+    try:
+        current = subprocess.run(
+            ["gh", "api", f"repos/{repo}/pulls/{pr_number}"],
+            capture_output=True, text=True, timeout=20)
+        if current.returncode != 0:
+            return evidence
+        branch = json.loads(current.stdout)["base"]["ref"]
+    except Exception:
+        logger.exception("receipt destination lookup failed")
+        return evidence
+    return _required_checks_evidence(repo, branch)
+
+
+def receipt_destination_head_only(destination: dict) -> bool:
+    """Only positive evidence of an outside-scope destination permits fallback."""
+    return destination.get("reason") in {
+        "destination_unprotected", "destination_not_strict", "review_check_not_required",
+    }
+
+
+def _receipt_path_refusal(repo: str, pr_number: Optional[int],
+                          expected: Optional[dict]) -> Optional[dict]:
+    """None selects the pre-receipt head-only path; a dict is receipt evidence.
+
+    With receipt inputs the identities and destination are re-read at this
+    call. Without them a strict destination refuses (head-only success is not
+    receipt authority there); unknown destinations also refuse. Only proven
+    outside-scope destinations keep today's behaviour.
+    """
+    if _legacy_head_only_gate():
+        return None
+    if expected:
+        return receipt_boundary(repo, pr_number, expected)
+    destination = receipt_destination(repo, pr_number)
+    if receipt_destination_head_only(destination):
+        logger.info("receipt path not used for PR #%s on %s: %s",
+                    pr_number, repo, destination["reason"])
+        return None
+    destination["reason"] = destination["reason"] or "receipt_missing"
+    return destination
+
+
+def receipt_boundary(repo: str, pr_number: Optional[int], expected: Optional[dict]) -> dict:
+    """Re-read identities and destination strictness for a validated receipt.
+
+    Strict required checks enforce freshness across the remaining read/write
+    race; --match-head-commit also pins the merge to the approved head. A
+    destination that is no longer strict refuses the receipt path.
+    """
+    evidence = {"reason": "receipt_missing"}
+    if not expected or not expected.get("head_sha") or not expected.get("base_sha"):
+        return evidence
+    evidence.update(reason="receipt_boundary_unavailable",
+                    tested_base_sha=expected["base_sha"],
+                    tested_head_sha=expected["head_sha"])
+    repo = _repo_slug(repo)
+    if not repo or not pr_number:
+        return evidence
+    try:
+        current = subprocess.run(
+            ["gh", "api", f"repos/{repo}/pulls/{pr_number}"],
+            capture_output=True, text=True, timeout=20)
+        if current.returncode == 0:
+            data = json.loads(current.stdout)
+            base, head = data["base"]["sha"], data["head"]["sha"]
+            evidence.update(current_base_sha=base, current_head_sha=head)
+            evidence["reason"] = ("head_changed" if head != expected["head_sha"]
+                                  else "base_changed" if base != expected["base_sha"]
+                                  else "")
+            if not evidence["reason"]:
+                evidence.update(_required_checks_evidence(repo, data["base"].get("ref")))
+    except Exception:
+        logger.exception("same-base boundary lookup failed")
+    return evidence
+
+
+def defer_receipt_publication(repo: str, pr_number: Optional[int], expected: dict) -> dict:
+    """Invalidate a prior success when receipt validation or freshness fails."""
+    evidence = receipt_boundary(repo, pr_number, expected)
+    evidence["reason"] = evidence["reason"] or "receipt_invalid"
+    evidence["invalidation_published"] = False
+    repo = _repo_slug(repo)
+    sha = expected.get("head_sha", "")
+    if not repo or not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", sha):
+        return evidence
+    # Invalidate a previously persisted success even when the identity lookup
+    # fails. Failure to write pending remains a local refusal, never a PASS.
+    try:
+        result = subprocess.run(
+            ["gh", "api", "-X", "POST", f"repos/{repo}/statuses/{sha}",
+             "-f", "state=pending", "-f", "context=crew/independent-review",
+             "-f", f"description={evidence['reason']}; same-base merge blocked"],
+            capture_output=True, text=True, timeout=20)
+        evidence["invalidation_published"] = result.returncode == 0
+    except Exception:
+        logger.exception("same-base status invalidation failed")
+    return evidence
+
+
 def merge_pr(
     pr_number: int,
     merge_method: str = "squash",
     repo: Optional[str] = None,
+    *, expected: Optional[dict] = None, refusal: Optional[dict] = None,
+    delete_branch: bool = False,
 ) -> bool:
-    """Merge a GitHub PR via gh CLI. Returns True on success.
+    """Merge a fresh receipt-bound head via gh CLI.
 
     merge_method must be one of: squash, merge, rebase.
     Failures are swallowed and return False so callers never crash the pipeline (#171).
@@ -553,12 +907,19 @@ def merge_pr(
         repo = get_repo()
     if not repo:
         return False
+    boundary = _receipt_path_refusal(repo, pr_number, expected)
+    if boundary is not None and boundary["reason"]:
+        if refusal is not None:
+            refusal.update(boundary)
+        return False
     try:
         result = subprocess.run(
             [
                 "gh", "pr", "merge", str(pr_number),
                 f"--{merge_method}",
                 "--repo", repo,
+                *(["--delete-branch"] if delete_branch else []),
+                *(["--match-head-commit", expected["head_sha"]] if expected else []),
             ],
             capture_output=True,
             text=True,
@@ -569,17 +930,24 @@ def merge_pr(
         return False
 
 
-def independent_review_succeeded(pr_number: int, repo: str) -> bool:
-    """Require a successful independent-review commit status on the PR head.
+def independent_review_succeeded(pr_number: int, repo: str, *,
+                                 expected: Optional[dict] = None,
+                                 refusal: Optional[dict] = None) -> bool:
+    """Read success on a fresh receipt-bound head (or legacy rollback head).
 
     A missing status, failed API call, or changed head is not merge authority.
     GitHub's combined-status endpoint lists the latest state for each context.
     """
+    boundary = _receipt_path_refusal(repo, pr_number, expected)
+    if boundary is not None and boundary["reason"]:
+        if refusal is not None:
+            refusal.update(boundary)
+        return False
     repo = _repo_slug(repo)
     if not repo or not check_gh_installed():
         return False
     try:
-        sha = pr_head_sha(pr_number, repo=repo)
+        sha = expected["head_sha"] if expected else pr_head_sha(pr_number, repo=repo)
         if not sha:
             return False
         status = subprocess.run(
@@ -737,7 +1105,7 @@ def independent_review_for_head(queue, pr_number: int, repo: str,
         if not parent_id or parent_id in seen:
             break
         seen.add(parent_id)
-        parent = queue.get_task(parent_id)
+        parent = queue.get_task(parent_id, compact=True)
         if parent is None:
             break
         if parent.task_type == "implement":
@@ -753,12 +1121,27 @@ def independent_review_for_head(queue, pr_number: int, repo: str,
 
 
 def publish_independent_review_status(repo: str, sha: str, review_task_id: str,
-                                      reviewer_agent: str) -> bool:
-    """Publish validated review evidence as the protected-branch status."""
+                                      reviewer_agent: str, *, pr_number: Optional[int] = None,
+                                      expected: Optional[dict] = None,
+                                      refusal: Optional[dict] = None) -> bool:
+    """Publish approval only while validated receipt identities are current.
+
+    Destinations outside the receipt path (see ``receipt_destination``) keep
+    the head-only publisher.
+    """
     repo = _repo_slug(repo)
     if (not repo or not re.fullmatch(r"[0-9a-fA-F]{40}", sha or "") or
             not review_task_id or not reviewer_agent or not check_gh_installed()):
         return False
+    boundary = _receipt_path_refusal(repo, pr_number, expected)
+    if boundary is not None:
+        if expected and expected.get("head_sha") != sha:
+            boundary["reason"] = "head_changed"
+        if boundary["reason"]:
+            if refusal is not None:
+                refusal.update(boundary)
+            defer_receipt_publication(repo, pr_number, expected or {"head_sha": sha})
+            return False
     description = f"{reviewer_agent} approved ({review_task_id})"[:140]
     try:
         result = subprocess.run(

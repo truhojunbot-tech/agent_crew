@@ -64,7 +64,7 @@ def test_startup_migrates_legacy_generation_zero_and_resolves_collisions(tmp_pat
     }
     with sqlite3.connect(path) as db:
         db.execute(
-            "INSERT INTO adr001_memory VALUES (?,?,?,?,?,?)",
+            "INSERT INTO adr001_memory(layer,key,value,scope,version,created) VALUES (?,?,?,?,?,?)",
             ("procedural", "rule", '{"version":"legacy"}', json.dumps(legacy_scope), 1, time.time()),
         )
     store.put(MemoryRecord(
@@ -72,6 +72,9 @@ def test_startup_migrates_legacy_generation_zero_and_resolves_collisions(tmp_pat
         MemoryScope(fleet="f", project="p"), version=2,
     ))
 
+    # Model a database created by the old build, before migration markers.
+    with sqlite3.connect(path) as db:
+        db.execute("DROP TABLE adr001_migrations")
     SQLiteMemoryStorage(str(path))
 
     with sqlite3.connect(path) as db:

@@ -7,7 +7,7 @@ import uuid
 
 import click
 
-from agent_crew.protocol import GateRequest, TaskRequest, TaskResult, normalize_pr_number
+from agent_crew.protocol import DefaultPriority, GateRequest, TaskRequest, TaskResult, normalize_pr_number
 from agent_crew.tokenomics_canary import REUSED_FROM_KEY, SUPPRESSED_REASON
 
 DEFAULT_MAX_ITER: int = 5
@@ -23,22 +23,24 @@ def _post_task_http(port: int, req: TaskRequest) -> str:
     tmux push path (see server.py::post_task). Any CLI caller that wants the
     agent pane to actually receive the task must route through HTTP.
     """
-    payload = json.dumps({
+    payload = {
         "task_id": req.task_id,
         "task_type": req.task_type,
         "description": req.description,
         "branch": req.branch,
-        "priority": req.priority,
         "pr_number": req.pr_number,
         "context": req.context,
         # s4j: the project rides over the wire too. Dropping it here made the
         # `--port` variant of these helpers admit project-less through
         # `http.tasks` even once the in-process variant named one.
         "project": req.project,
-    }).encode()
+    }
+    # Sending the default as an integer would pin the successor to priority 3.
+    if not isinstance(req.priority, DefaultPriority):
+        payload["priority"] = req.priority
     http_req = urllib.request.Request(
         f"http://127.0.0.1:{port}/tasks",
-        data=payload,
+        data=json.dumps(payload).encode(),
         headers={"Content-Type": "application/json",
                  "X-Agent-Crew-Project": req.project},
         method="POST",

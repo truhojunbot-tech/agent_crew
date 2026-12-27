@@ -24,19 +24,27 @@ import shlex
 import shutil
 import signal
 import site
+import sqlite3
 import subprocess
 import tempfile
 import time
-from collections.abc import Callable, Mapping
+import xml.etree.ElementTree as ElementTree
+from collections.abc import Callable, Iterable, Mapping
+from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass, field
 from typing import NamedTuple, Optional
 
+from agent_crew.process_cleanup import kill_session
 from agent_crew.protocol import TaskResult
+from agent_crew.auto_batch import BatchHandoff
+from agent_crew.host_suite import HostSuiteAbandoned, HostSuiteDeferred, host_suite_slot
+from agent_crew.script_test_selection import selection_plan
 
 logger = logging.getLogger(__name__)
 
 #: The tester role's agent name for this stage (role_mapping default).
 SCRIPT_TESTER = "script"
+ReceiptLookup = Callable[[str, str], Iterable[tuple[str, dict]]]
 DEFAULT_TEST_COMMAND = "python3 -m pytest -q"
 DEFAULT_TEST_TIMEOUT_S = 1800.0
 
@@ -84,6 +92,277 @@ def _rerun_limit(state: Mapping, key: str, env_key: str, default: int | float,
         return default
 
 
+MAX_LOAD_ENV = "AGENT_CREW_SCRIPT_TEST_MAX_LOAD"
+WORKERS_ENV = "AGENT_CREW_SCRIPT_TEST_WORKERS"
+DEFAULT_MAX_LOAD = 20.0
+DEFAULT_WORKERS = 4
+LOAD_RECHECK_S = 120.0
+LOAD_MAX_WAIT_S = 3600.0
+HOST_BUSY_WAIT_EVENT = "host_busy_wait"
+_LOADAVG_PATH = "/proc/loadavg"
+
+
+def read_load_5m() -> Optional[float]:
+    """The host's 5-minute load average; ``None`` when it cannot be read."""
+    try:
+        with open(_LOADAVG_PATH) as f:
+            value = float(f.read().split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def max_load() -> float:
+    """``AGENT_CREW_SCRIPT_TEST_MAX_LOAD``: 5-min load under which a full suite starts."""
+    return float(_rerun_limit({}, "max_load", MAX_LOAD_ENV, DEFAULT_MAX_LOAD, integer=False))
+
+
+def max_workers() -> int:
+    """``AGENT_CREW_SCRIPT_TEST_WORKERS``: xdist worker cap for a full suite."""
+    return int(_rerun_limit({}, "workers", WORKERS_ENV, DEFAULT_WORKERS, integer=True))
+
+
+@dataclass
+class HostLoadGate:
+    """#1082: hold a full suite while the host is loaded, for a bounded time.
+
+    The load is read every ``recheck_s`` for at most ``max_wait_s``; after that
+    the suite runs anyway and the record says ``load_contended``. ``sleep``,
+    ``clock`` and ``read_load`` are injectable so tests never really wait.
+    ``on_wait_start`` fires once per wait; ``on_check`` on every reading.
+    """
+    max_load: float = DEFAULT_MAX_LOAD
+    recheck_s: float = LOAD_RECHECK_S
+    max_wait_s: float = LOAD_MAX_WAIT_S
+    read_load: Optional[Callable[[], Optional[float]]] = None
+    sleep: Callable[[float], None] = time.sleep
+    clock: Callable[[], float] = time.monotonic
+    on_wait_start: Optional[Callable[[dict], None]] = None
+    on_check: Optional[Callable[[dict], None]] = None
+    port: Optional[int] = None
+    on_deferred: Optional[Callable[[dict], None]] = None
+    on_acquired: Optional[Callable[[], None]] = None
+    check_active: Optional[Callable[[], bool]] = None
+
+    @classmethod
+    def from_env(cls, *, cancel_event=None, **kwargs) -> "HostLoadGate":
+        if cancel_event is not None:
+            kwargs.setdefault("sleep", cancel_event.wait)
+        return cls(max_load=max_load(), **kwargs)
+
+    def confirm_launch(self) -> bool:
+        """Verify the lease under flock and across the one-time acquisition hook."""
+        if self.on_acquired is not None:
+            if self.check_active and not self.check_active():
+                return False
+            callback, self.on_acquired = self.on_acquired, None
+            callback()
+        return self.check_active is None or self.check_active()
+
+    def wait_for_rerun(self, deadline: float) -> None:
+        """An isolated launch needs the same lease, within the existing rerun budget."""
+        while self.check_active and not self.check_active():
+            if self.on_check:
+                self.on_check({"rerun_wait": True})
+            remaining = deadline - self.clock()
+            if remaining <= 0:
+                return
+            self.sleep(min(self.recheck_s, remaining))
+
+    def admit(self) -> dict:
+        """Block until the suite may start; return the admission evidence."""
+        read = self.read_load or read_load_5m
+        started = self.clock()
+        readings: list = []
+        while True:
+            if self.check_active:
+                self.check_active()
+            load = read()
+            waited = self.clock() - started
+            readings.append({"load_5m": load, "waited_s": round(waited, 3)})
+            if self.on_check:
+                self.on_check(readings[-1])
+            if load is None or load < self.max_load:
+                return {"max_load": self.max_load, "readings": readings,
+                        "waited_s": round(waited, 3), "load_contended": False,
+                        **({"load_unavailable": True} if load is None else {})}
+            if waited >= self.max_wait_s:
+                return {"max_load": self.max_load, "readings": readings,
+                        "waited_s": round(waited, 3), "load_contended": True}
+            if len(readings) == 1 and self.on_wait_start:
+                self.on_wait_start({"load_5m": load, "max_load": self.max_load,
+                                    "recheck_s": self.recheck_s,
+                                    "max_wait_s": self.max_wait_s})
+            self.sleep(min(self.recheck_s, self.max_wait_s - waited))
+
+
+_MAXPROCESSES = "--maxprocesses"
+_SHELL_EXPANSION = re.compile(r"[$`]")
+# Anything that would make an appended word mean something other than one more
+# pytest argument: operators, redirects, subshells, comments, continuations.
+_SHELL_SYNTAX = re.compile(r"[;&|<>()#\n\\]")
+
+
+def _direct_pytest(command: str, words: list[str]) -> bool:
+    """Whether ``command`` is one plain pytest argv, safe to extend at its end."""
+    return (bool(words) and not _SHELL_SYNTAX.search(command)
+            and _pytest_launcher(words, 0) is not None and "--" not in words
+            and sum(_pytest_launcher(words, i) is not None for i in range(len(words))) == 1)
+
+
+def _maxprocesses_values(words: list[str]) -> list[str]:
+    """Every ``--maxprocesses`` value in ``words``, in order (argparse: last wins)."""
+    values = []
+    for index, word in enumerate(words):
+        if word.startswith(_MAXPROCESSES + "="):
+            values.append(word[len(_MAXPROCESSES) + 1:])
+        elif word == _MAXPROCESSES:
+            values.append(words[index + 1] if index + 1 < len(words) else "")
+    return values
+
+
+def _within(value: str, cap: int) -> bool:
+    return bool(re.fullmatch(r"\d+", value)) and 0 < int(value) <= cap
+
+
+def _pytest_launcher(words: list[str], index: int) -> Optional[str]:
+    """``module`` for ``python -m pytest``, ``script`` for ``pytest``, else None."""
+    name = os.path.basename(words[index])
+    if re.fullmatch(r"python(?:\d+(?:\.\d+)?)?", name) and words[index + 1:index + 3] == [
+            "-m", "pytest"]:
+        return "module"
+    if name in {"pytest", "py.test"} and words[index - 1:index] != ["-m"]:
+        return "script"
+    return None
+
+
+def _pytest_interpreters(words: list[str], env: Mapping[str, str],
+                         cwd: str) -> Optional[list[str]]:
+    """The interpreter of every pytest launcher in ``words``; None if any is unknown."""
+    interpreters = []
+    for index, word in enumerate(words):
+        launcher_kind = _pytest_launcher(words, index)
+        if launcher_kind == "module":
+            interpreter = word
+        elif launcher_kind == "script":
+            launcher = shutil.which(word, path=env.get("PATH", os.defpath)) if (
+                os.sep not in word) else os.path.join(cwd, word)
+            try:
+                with open(launcher or "", "rb") as f:
+                    shebang = f.readline().decode(errors="replace")[2:].split()
+            except OSError:
+                return None
+            if shebang[:1] and os.path.basename(shebang[0]) == "env":
+                shebang = shebang[1:]
+            if not shebang or not re.fullmatch(r"python(?:\d+(?:\.\d+)?)?",
+                                               os.path.basename(shebang[0])):
+                return None                       # an sh wrapper or unknown launcher
+            interpreter = shebang[0]
+        else:
+            continue
+        resolved = (shutil.which(interpreter, path=env.get("PATH", os.defpath))
+                    if os.sep not in interpreter else os.path.join(cwd, interpreter))
+        if not resolved:
+            return None
+        interpreters.append(resolved)
+    return interpreters or None
+
+
+def _target_has_xdist(interpreter: str, env: Mapping[str, str], cwd: str) -> bool:
+    """Whether the interpreter the command runs pytest with can import xdist."""
+    try:
+        return subprocess.run([interpreter, "-c", "import xdist"], cwd=cwd, env=dict(env),
+                              capture_output=True, timeout=60).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def cap_xdist_workers(command: str, env: Mapping[str, str], cap: int, *,
+                      cwd: str) -> tuple[str, dict[str, str], dict]:
+    """Bound a full suite's xdist workers by ``cap``; returns (command, env, evidence).
+
+    A direct pytest launch (one plain pytest argv, no shell syntax) gets
+    ``--maxprocesses=<cap>`` appended as its last argument, which wins over any
+    earlier value: ``injection`` is ``appended`` and the bound is enforced
+    (scope decision on #1082). Every other command is best-effort through
+    ``PYTEST_ADDOPTS`` as below.
+
+    Such a command is never rewritten: it runs under ``/bin/sh -c``, so redirects,
+    pipes, variables and chained commands keep their meaning (review of #1083).
+    pytest reads ini ``addopts``, then ``PYTEST_ADDOPTS``, then the command's
+    own arguments, and the last ``--maxprocesses`` wins; xdist then bounds any
+    ``-n`` by it. The option is injected only where pytest accepts it: every
+    pytest the command launches can load xdist, and no larger or unreadable
+    value follows in the command. Otherwise the env is unchanged and
+    ``injection`` is ``skipped`` with a ``reason``.
+
+    Shell-local assignments, ini settings and launchers can still change what
+    runs, so the cap is a request, never a claim: ``worker_cap_receipt``
+    records it next to the workers the run explicitly reported, if any.
+    """
+    env = dict(env)
+    evidence: dict = {"cap_requested": cap, "mechanism": f"PYTEST_ADDOPTS {_MAXPROCESSES}"}
+
+    def skipped(reason: str) -> tuple[str, dict[str, str], dict]:
+        return command, env, {**evidence, "injection": "skipped", "reason": reason}
+
+    addopts = env.get("PYTEST_ADDOPTS", "")
+    try:
+        words, addopt_words = shlex.split(command), shlex.split(addopts)
+    except ValueError:
+        return skipped("unparseable")
+    if any(_SHELL_EXPANSION.search(word) for word in words):
+        return skipped("command_expands_at_runtime")
+    if "PYTEST_DISABLE_PLUGIN_AUTOLOAD" in env or "no:xdist" in words + addopt_words:
+        return skipped("xdist_disabled")
+    interpreters = _pytest_interpreters(words, env, cwd)
+    if interpreters is None:
+        return skipped("pytest_launcher_unresolved")
+    if not all(_target_has_xdist(interpreter, env, cwd) for interpreter in interpreters):
+        return skipped("xdist_unavailable")
+    if _direct_pytest(command, words):
+        return f"{command} {_MAXPROCESSES}={cap}", env, {
+            "cap_requested": cap, "mechanism": f"argv {_MAXPROCESSES}",
+            "injection": "appended"}
+    if not all(_within(value, cap) for value in _maxprocesses_values(words)):
+        return skipped("command_overrides_cap")
+    addopt_values = _maxprocesses_values(addopt_words)
+    if addopt_values and _within(addopt_values[-1], cap):
+        return command, env, {**evidence, "injection": "already_configured",
+                              "configured": int(addopt_values[-1])}
+    env["PYTEST_ADDOPTS"] = " ".join([addopts, f"{_MAXPROCESSES}={cap}"]).strip()
+    return command, env, {**evidence, "injection": "injected"}
+
+
+_XDIST_WORKERS_RE = re.compile(
+    r"^(?:created: \d+/(\d+) workers?|(\d+) workers? \[\d+ items?\])\s*$", re.M)
+
+
+def observed_xdist_workers(output: str) -> Optional[int]:
+    """The worker count of an explicit xdist line in ``output``, else None.
+
+    A summary without such a line proves nothing: quiet flags, plugins and
+    redirected invocations all hide it, so the count stays unknown.
+    """
+    workers = [int(a or b) for a, b in _XDIST_WORKERS_RE.findall(output)]
+    return max(workers) if workers else None
+
+
+def worker_cap_receipt(injection: Mapping, command: str, outcome: "RunOutcome") -> dict:
+    """The requested cap and the observed workers; never a claim of enforcement.
+
+    ``observed_workers`` is kept only when the command visibly launches exactly
+    one pytest, so the output cannot belong to a different invocation.
+    """
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        words = []
+    launches = sum(_pytest_launcher(words, index) is not None for index in range(len(words)))
+    return {**injection,
+            "observed_workers": outcome.observed_workers if launches == 1 else None}
+
+
 CI_GATE_ENV = "AGENT_CREW_SCRIPT_TEST_CI_GATE"
 # #1038: CI states that establish no job ran a step: no check at all, or every
 # failure is an Actions job with no runner and no steps (billing block). Only
@@ -114,6 +393,14 @@ class RunOutcome:
     timed_out: bool = False
     duration_s: float = 0.0
     output_tail: str = ""
+    observed_workers: Optional[int] = None        # None: the run did not report it
+    worker_cap: Optional[dict] = None
+    #: Per-node outcomes this run recorded itself (pytest nodeid -> passed /
+    #: failed / error / skipped); None when it recorded none (#1082).
+    node_outcomes: Optional[dict] = None
+    node_outcomes_error: Optional[str] = None
+    node_failure_counts: Optional[dict] = None
+    unsafe_nodeids: list = field(default_factory=list)
 
     @property
     def clean(self) -> bool:
@@ -122,14 +409,30 @@ class RunOutcome:
     def to_dict(self) -> dict:
         return {"exit_code": self.exit_code, "counts": dict(self.counts),
                 "failing_ids": list(self.failing_ids), "timed_out": self.timed_out,
-                "duration_s": round(self.duration_s, 3)}
+                "unsafe_nodeids": list(self.unsafe_nodeids),
+                "duration_s": round(self.duration_s, 3),
+                "observed_workers": self.observed_workers,
+                **({"worker_cap": dict(self.worker_cap)} if self.worker_cap else {}),
+                **({"node_outcomes": dict(self.node_outcomes)}
+                   if self.node_outcomes is not None else {}),
+                **({"node_failure_counts": dict(self.node_failure_counts)}
+                   if self.node_failure_counts is not None else {}),
+                **({"node_outcomes_error": self.node_outcomes_error}
+                   if self.node_outcomes_error else {})}
 
     @classmethod
     def from_dict(cls, data: Mapping) -> "RunOutcome":
         return cls(exit_code=data.get("exit_code"), counts=dict(data.get("counts") or {}),
                    failing_ids=list(data.get("failing_ids") or []),
                    timed_out=bool(data.get("timed_out")),
-                   duration_s=float(data.get("duration_s") or 0.0))
+                   duration_s=float(data.get("duration_s") or 0.0),
+                   observed_workers=data.get("observed_workers"),
+                   worker_cap=data.get("worker_cap"),
+                   node_outcomes=(dict(data["node_outcomes"])
+                                  if isinstance(data.get("node_outcomes"), Mapping) else None),
+                   node_outcomes_error=data.get("node_outcomes_error"),
+                   node_failure_counts=data.get("node_failure_counts"),
+                   unsafe_nodeids=list(data.get("unsafe_nodeids") or []))
 
 
 def resolve_test_config(state: Optional[Mapping], checkout: str) -> TestConfig:
@@ -178,7 +481,7 @@ def _after_balanced_group(line: str, start: int) -> Optional[int]:
 
 
 def parse_test_output(text: str) -> tuple[dict, list]:
-    """Pytest summary counts and failing parent node ids."""
+    """Pytest summary counts and diagnostic (potentially lossy) parent IDs."""
     ids = []
     for line in (text or "").splitlines():
         match = _ID_RE.match(line)
@@ -322,7 +625,7 @@ def _test_environment_identity(state: Optional[Mapping], timeout_s: float) -> st
 
 def run_command(command: str, cwd: str, timeout_s: float,
                 *, env: Optional[Mapping[str, str]] = None) -> RunOutcome:
-    """Run ``command`` in ``cwd``; kill its process group on timeout."""
+    """Run ``command`` in ``cwd``; kill its process group and session on timeout."""
     started = time.monotonic()
     proc = subprocess.Popen(
         ["/bin/sh", "-c", command], cwd=cwd, stdout=subprocess.PIPE,
@@ -335,6 +638,9 @@ def run_command(command: str, cwd: str, timeout_s: float,
         timed_out = True
         try:
             os.killpg(proc.pid, signal.SIGKILL)
+            session_killed = kill_session(proc.pid, signal.SIGKILL)
+            logger.warning("script test timeout: pid=%s session_killed=%s",
+                           proc.pid, session_killed)
         except (ProcessLookupError, PermissionError):
             pass
         output, _ = proc.communicate()
@@ -342,7 +648,8 @@ def run_command(command: str, cwd: str, timeout_s: float,
     return RunOutcome(exit_code=None if timed_out else proc.returncode, counts=counts,
                       failing_ids=ids, timed_out=timed_out,
                       duration_s=time.monotonic() - started,
-                      output_tail=(output or "")[-_OUTPUT_TAIL_CHARS:])
+                      output_tail=(output or "")[-_OUTPUT_TAIL_CHARS:],
+                      observed_workers=observed_xdist_workers(output or ""))
 
 
 def _git(repo: str, *args: str, check: bool = True) -> subprocess.CompletedProcess:
@@ -420,33 +727,327 @@ def _cache_path(cache_dir: str, base_sha: str, command: str,
     return os.path.join(cache_dir, f"{base_sha}-{digest}.json")
 
 
+def _admit_full_suite(load_gate: Optional[HostLoadGate], record: Optional[dict]) -> bool:
+    """Hold a full suite on host load (#1082) and keep the evidence in ``record``.
+
+    Returns whether the suite was admitted ``load_contended``.
+    """
+    if load_gate is None:
+        return False
+    admission = load_gate.admit()
+    if record is not None:
+        record.setdefault("host_load", []).append(admission)
+        if admission["load_contended"]:
+            record["load_contended"] = True
+    return admission["load_contended"]
+
+
+@contextmanager
+def _full_suite_slot(load_gate: Optional[HostLoadGate], record: Optional[dict]):
+    ticket = {key: record.get(key) for key in ("project", "task_id", "priority")} if record else {}
+    timing = ({"clock": load_gate.clock, "sleep": load_gate.sleep,
+               "on_check": load_gate.on_check, "port": load_gate.port,
+               "check_active": load_gate.check_active, "confirm_launch": load_gate.confirm_launch}
+              if load_gate is not None else {})
+    with ExitStack() as stack:
+        # Resume once in the same task/executor binding; never enter unlocked.
+        for attempt in range(2):
+            try:
+                # Each entry (including resume) checks before its first ticket.
+                receipt = stack.enter_context(host_suite_slot(kind="script_test", **ticket, **timing))
+                break
+            except HostSuiteDeferred as exc:
+                if record is not None:
+                    record.setdefault("host_suite", []).append(exc.receipt)
+                    record["queue_wait_s"] = record.get("queue_wait_s", 0) + exc.receipt["queue_wait_s"]
+                resumed = bool(record and record.get("host_suite_resume_count"))
+                if load_gate is not None and load_gate.on_deferred:
+                    load_gate.on_deferred({**exc.receipt, "resume_count": int(resumed),
+                                           "will_resume": not resumed and not attempt})
+                if attempt or resumed:
+                    raise
+                ticket["resume"] = exc.resume
+                if record is not None:
+                    record["host_suite_resume_count"] = 1
+        if record is not None:
+            record.setdefault("host_suite", []).append(receipt)
+            record["queue_wait_s"] = round(
+                record.get("queue_wait_s", 0.0) + receipt["queue_wait_s"], 3)
+            record["host_suite_contended"] = False
+        yield receipt
+
+
+BASE_CACHE_FORMAT = 5  # 5: reject identities altered by JUnit escaping (#1131)
+NODEID_NOT_JUNIT_SAFE = "nodeid_not_junit_safe"
+_NODEID_PROPERTY = "agent_crew_nodeid"
+# Loaded into the target interpreter, including xdist workers. Take identity
+# directly from pytest's report; JUnit classname/name cannot recover paths.
+_NODEID_PLUGIN = """
+import pytest
+from _pytest.junitxml import bin_xml_escape
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    outcome = yield
+    report = outcome.get_result()
+    report.user_properties = [
+        (key, value) for key, value in report.user_properties
+        if key not in ("agent_crew_nodeid", "agent_crew_phase", "agent_crew_nodeid_unsafe")
+    ] + [("agent_crew_nodeid", report.nodeid), ("agent_crew_phase", report.when)]
+    if bin_xml_escape(report.nodeid) != report.nodeid:
+        report.user_properties.append(("agent_crew_nodeid_unsafe", "1"))
+"""
+
+
+def read_junit_outcomes(path: str) -> tuple[Optional[dict], Optional[str]]:
+    """Exact report identities, never reconstructed from JUnit display names."""
+    outcomes, error, _, unsafe = _read_junit_evidence(path)
+    if unsafe:
+        return None, NODEID_NOT_JUNIT_SAFE
+    return outcomes, error
+
+
+def _read_junit_evidence(path: str):
+    try:
+        root = ElementTree.parse(path).getroot()
+    except (OSError, ElementTree.ParseError):
+        return None, BASE_OUTCOMES_MISSING, None, []
+    outcomes, phases = {}, {}
+    unsafe = set()
+    counts = {"failed": 0, "errors": 0}
+    rank = {"passed": 0, "skipped": 1, "failed": 2, "error": 3}
+    for case in root.iter("testcase"):
+        kinds = {child.tag for child in case}
+        for child in case:
+            if child.tag == "error" and child.get("message") == "collection failure":
+                return None, BASE_COLLECTION_ERROR, None, []
+            if child.tag in ("failure", "error"):
+                counts["failed" if child.tag == "failure" else "errors"] += 1
+        outcome = ("error" if "error" in kinds else "failed" if "failure" in kinds
+                   else "skipped" if "skipped" in kinds else "passed")
+        props = case.findall("properties/property")
+        identities = [prop.get("value") for prop in props
+                      if prop.get("name") == _NODEID_PROPERTY]
+        if len(identities) != 1 or not identities[0] or "::" not in identities[0]:
+            return None, BASE_OUTCOMES_MISSING, None, []
+        key = identities[0]
+        if any(prop.get("name") == "agent_crew_nodeid_unsafe" for prop in props):
+            unsafe.add(key)
+        phase = [prop.get("value") for prop in props
+                 if prop.get("name") == "agent_crew_phase"]
+        if key in outcomes:
+            # JUnit emits separate cases for call failure + teardown error.
+            # Identical or absent phase evidence is ambiguous, not another pass.
+            if (phase != ["teardown"] or phases[key] != {"call"}
+                    or outcomes[key] != "failed" or outcome != "error"):
+                return None, BASE_OUTCOMES_MISSING, None, []
+        phases.setdefault(key, set()).update(phase)
+        if rank[outcome] >= rank.get(outcomes.get(key), -1):
+            outcomes[key] = outcome
+    return outcomes, None, counts, sorted(unsafe)
+
+
+def _use_report_failures(run: RunOutcome) -> None:
+    """Only report-derived IDs can support attribution or a flaky waiver.
+
+    Terminal IDs remain diagnostic when evidence is unavailable, but callers
+    must reject attribution in that case. Count reports, not unique parents:
+    several subtest failures (or call + teardown failures) can share a node.
+    """
+    if run.node_outcomes is None or run.node_outcomes_error:
+        return
+    failed = [node for node, outcome in run.node_outcomes.items()
+              if outcome in ("failed", "error")]
+    observed = run.node_failure_counts
+    if observed is None:
+        # Injected runners can provide their own exact per-node outcomes.
+        observed = {"failed": sum(v == "failed" for v in run.node_outcomes.values()),
+                    "errors": sum(v == "error" for v in run.node_outcomes.values())}
+    expected = {key: run.counts.get(key, 0) for key in ("failed", "errors")}
+    if (observed != expected or (run.exit_code == 0 and failed)
+            or (run.exit_code == 1 and not failed)):
+        run.node_outcomes_error = "report_failure_counts_inconsistent"
+        run.node_outcomes = None
+        return
+    run.failing_ids = failed
+
+
+def run_recording_nodes(runner: Callable, command: str, cwd: str, timeout_s: float,
+                        env: Mapping[str, str]) -> RunOutcome:
+    """Run ``command`` with pytest writing junitxml; attach the per-node outcomes.
+
+    A command that does not run pytest (or drops the option) records nothing,
+    and nothing it ran can then be waived. A runner may supply its own
+    ``node_outcomes``.
+    """
+    tmp = tempfile.mkdtemp(prefix="agent_crew_junit_")
+    try:
+        path = os.path.join(tmp, "nodes.xml")
+        with open(os.path.join(tmp, "_agent_crew_nodeids.py"), "w") as plugin:
+            plugin.write(_NODEID_PLUGIN)
+        env = dict(env)
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, [tmp, env.get("PYTHONPATH", "")]))
+        env["PYTEST_ADDOPTS"] = " ".join(
+            filter(None, [env.get("PYTEST_ADDOPTS", ""), shlex.quote(f"--junitxml={path}"),
+                          "-p _agent_crew_nodeids"]))
+        outcome = runner(command, cwd, timeout_s, env=env)
+        if outcome.node_outcomes is None and outcome.node_outcomes_error is None:
+            (outcome.node_outcomes, outcome.node_outcomes_error,
+             outcome.node_failure_counts, outcome.unsafe_nodeids) = _read_junit_evidence(path)
+        _use_report_failures(outcome)
+        return outcome
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _cacheable_base(run: RunOutcome) -> bool:
+    """Only pytest exits 0 and 1 give a verdict. Other exits can leave partial reports."""
+    return (not run.timed_out and type(run.exit_code) is int and run.exit_code in (0, 1)
+            and bool(run.node_outcomes) and not run.node_outcomes_error)
+
+
 def base_outcome(repo: str, base_sha: str, command: str, timeout_s: float,
                  cache_dir: str, state: Optional[Mapping],
-                 runner: Callable = run_command) -> tuple[RunOutcome, bool]:
-    """The base outcome, cached per base sha, command and test environment."""
-    path = _cache_path(cache_dir, base_sha, command,
-                       _test_environment_identity(state, timeout_s))
-    try:
-        with open(path) as f:
-            return RunOutcome.from_dict(json.load(f)), True
-    except (OSError, ValueError):
-        pass
+                 runner: Callable = run_command, *,
+                 load_gate: Optional[HostLoadGate] = None,
+                 record: Optional[dict] = None,
+                 worker_cap: Optional[int] = None) -> tuple[RunOutcome, bool]:
+    """The base outcome, cached per base sha, command and test environment.
+
+    Only reuse or store runs with integer exit code 0 or 1, no timeout and
+    validated, nonempty node outcomes. Skip incomplete entries already on disk.
+    Under ``worker_cap`` a baseline is keyed by the workers it was observed to
+    run with (or ``unknown``), never by the requested cap: a base seen with
+    more workers than the cap is not reused under it. A base admitted
+    ``load_contended`` is used for this run but not cached as a clean baseline.
+    Slot contention defers without running.
+    """
+    identity = _test_environment_identity(state, timeout_s)
+
+    def path_for(workers) -> str:
+        if worker_cap is None:
+            return _cache_path(cache_dir, base_sha, command, identity)
+        return _cache_path(cache_dir, base_sha, command, f"{identity}-w{workers}")
+
+    keys = [None] if worker_cap is None else [*range(worker_cap, 0, -1), "unknown"]
+    for key in keys:
+        try:
+            with open(path_for(key)) as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, Mapping):
+            continue
+        if data.get("cache_format") != BASE_CACHE_FORMAT:
+            continue  # Never reuse lossy identities or other old-format evidence.
+        cached = RunOutcome.from_dict(data)
+        _use_report_failures(cached)
+        if _cacheable_base(cached):
+            return cached, True
+    contended = _admit_full_suite(load_gate, record)
     with Checkout(repo, base_sha) as checkout:
-        outcome = runner(command, checkout, timeout_s,
-                         env=test_environment(checkout, state))
-    if not outcome.timed_out:
+        env, launched = test_environment(checkout, state), command
+        if worker_cap is not None:
+            launched, env, injection = cap_xdist_workers(command, env, worker_cap,
+                                                         cwd=checkout)
+        with _full_suite_slot(load_gate, record) as slot_receipt:
+            outcome = run_recording_nodes(runner, launched, checkout, timeout_s, env)
+        if worker_cap is not None:
+            outcome.worker_cap = worker_cap_receipt(injection, launched, outcome)
+    path = path_for(None if worker_cap is None else
+                    outcome.worker_cap["observed_workers"] or "unknown")
+    if (_cacheable_base(outcome) and not contended
+            and not slot_receipt["host_suite_contended"]):
         os.makedirs(cache_dir, exist_ok=True)
         tmp = f"{path}.{os.getpid()}.tmp"
         with open(tmp, "w") as f:
-            json.dump(outcome.to_dict(), f)
+            json.dump({**outcome.to_dict(), "cache_format": BASE_CACHE_FORMAT}, f)
         os.replace(tmp, path)
     return outcome, False
 
 
-def run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional[Mapping],
-                    cache_dir: str, runner: Callable = run_command) -> dict:
-    """Run the stage and return its durable record (``outcome`` is the verdict)."""
+NEW_TEST_NO_WAIVER = "new_test_no_waiver"
+PR_PATHS_UNKNOWN = "pr_changed_paths_unknown"
+BASE_PASS_UNPROVEN = "base_pass_unproven"
+BASE_RUN_INCOMPLETE = "base_run_incomplete"
+BASE_OUTCOMES_MISSING = "base_outcomes_missing"
+BASE_OUTCOMES_OLD_FORMAT = "base_outcomes_old_format"
+BASE_COLLECTION_ERROR = "base_collection_error"
+RERUN_PASS_UNPROVEN = "rerun_pass_unproven"
+
+
+def _git_paths(checkout: str, *args: str) -> Optional[set]:
+    proc = _git(checkout, *args, check=False)
+    if proc.returncode != 0:
+        return None
+    return {line.strip() for line in proc.stdout.splitlines() if line.strip()}
+
+
+def pr_test_paths(checkout: str, base_sha: str) -> tuple[Optional[set], Optional[set]]:
+    """``(base_paths, changed_paths)`` of the squashed PR; either None if unreadable."""
+    return (_git_paths(checkout, "ls-tree", "-r", "--name-only", base_sha),
+            _git_paths(checkout, "diff", "--cached", "--name-only", "--no-renames",
+                       base_sha))
+
+
+def no_waiver_reasons(candidates, base_paths: Optional[set],
+                      changed: Optional[set]) -> dict:
+    """Head failures the PR's paths already refuse the flaky waiver (#1082).
+
+    A test in a file the PR adds or edits is the PR's own claim, and one
+    failure of it is a new failure. This is only the cheap veto: a file left
+    untouched can still collect ids that base never had (cases imported from
+    a module the PR changed), so ``base_pass_vetoes`` must still find each
+    remaining id passed in the base suite. Unreadable paths waive nothing (fail closed).
+    """
+    if base_paths is None or changed is None:
+        return {node_id: PR_PATHS_UNKNOWN for node_id in candidates}
+    reasons = {}
+    for node_id in candidates:
+        path = node_id.split("::", 1)[0]
+        if path not in base_paths or path in changed:
+            reasons[node_id] = NEW_TEST_NO_WAIVER
+    return reasons
+
+
+def node_outcome(outcomes: Optional[Mapping], node_id: str) -> Optional[str]:
+    """The recorded outcome of ``node_id``, or None if it was not recorded."""
+    return None if outcomes is None else outcomes.get(node_id)
+
+
+def base_pass_vetoes(candidates, base: RunOutcome) -> dict:
+    """Waiver candidates the base suite itself did not record as passed (#1082).
+
+    Only the canonical base suite is comparable with the head suite: a node
+    run alone on base can pass where the full base suite skipped it. Missing,
+    old or incomplete base evidence waives nothing (fail closed).
+    """
+    if base.node_outcomes is None:
+        reason = base.node_outcomes_error or BASE_OUTCOMES_MISSING
+        return {node_id: reason for node_id in candidates}
+    return {node_id: BASE_PASS_UNPROVEN for node_id in candidates
+            if node_outcome(base.node_outcomes, node_id) != "passed"}
+
+
+def rerun_passed(run: RunOutcome, node_id: str) -> bool:
+    """The head rerun recorded ``node_id`` itself as passed, not skipped or absent."""
+    return (run.exit_code == 0 and not run.timed_out and not run.failing_ids
+            and node_id not in run.unsafe_nodeids
+            and node_outcome(run.node_outcomes, node_id) == "passed")
+
+
+def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional[Mapping],
+                    cache_dir: str, runner: Callable = run_command,
+                    load_gate: Optional[HostLoadGate] = None, project: str = "",
+                    receipt_lookup: Optional[ReceiptLookup] = None,
+                    force_full: bool = False, task_id: str = "", priority: int = 3) -> dict:
+    """Run the stage and return its durable record (``outcome`` is the verdict).
+
+    Full suites (head and uncached base) wait on ``load_gate`` and run with
+    their xdist workers capped; isolated reruns use the plain environment.
+    """
     record: dict = {"executor": SCRIPT_TESTER, "provider_calls": 0,
+                    "project": project, "task_id": task_id, "priority": priority,
                     "base_sha": base_sha, "head_sha": head_sha, "rebased": True,
                     "pre_existing": [], "new_failures": [], "flaky": [], "reruns": {}}
     try:
@@ -457,31 +1058,109 @@ def run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional[
             if not command:
                 record["outcome"] = SKIPPED_NO_TEST_COMMAND
                 return record
+            record["tree_hash"] = _git(checkout, "write-tree").stdout.strip()
             head_env = test_environment(checkout, state)
-            head = runner(command, checkout, timeout_s, env=head_env)
+            plan = selection_plan(checkout, command, lambda: pr_test_paths(checkout, base_sha)[1],
+                                  project=project, force_full=force_full)
+            record.update({k: v for k, v in plan.items() if k not in {"command", "rerun_prefix"}})
+            # Resolve the actual launch before even a targeted --collect-only.
+            # Empty selections still require collection and cannot pass.
+            cap = max_workers()
+            if plan["command"]:
+                command = record["command"] = plan["command"]
+                suite_command, suite_env, injection = cap_xdist_workers(
+                    command, head_env, cap, cwd=checkout)
+                record["suite_command"] = suite_command
+                record["env_fingerprint"] = environment_fingerprint(suite_env, checkout)
+                if receipt_lookup and _reuse_suite_receipt(record, receipt_lookup):
+                    return record
+            collection_duration = 0.0
+            if plan.get("collection_command"):
+                collect_command, collect_env, _ = cap_xdist_workers(
+                    plan["collection_command"], head_env, cap, cwd=checkout)
+                record["collection_command"] = collect_command
+                _admit_full_suite(load_gate, record)
+                with _full_suite_slot(load_gate, record):
+                    collection = runner(collect_command, checkout, timeout_s, env=collect_env)
+                record["collection"] = collection.to_dict()
+                collection_duration = collection.duration_s
+                record["duration_s"] = collection_duration
+                if not collection.clean:
+                    record.update(outcome=INCOMPLETE if collection.timed_out else FAILED,
+                                  reason="collection_failed", output_tail=collection.output_tail)
+                    return record
+                if not plan["selected_test_files"]:
+                    record.update(outcome=INCOMPLETE, reason='no_selected_tests', counts={}, selected=0,
+                                  suite_command=collect_command,
+                                  env_fingerprint=environment_fingerprint(collect_env, checkout))
+                    return record
+                # Collection shares the head budget; the existing watchdog allows
+                # one head budget plus one base budget and bounded reruns.
+                if timeout_s <= collection_duration:
+                    record.update(outcome=INCOMPLETE, reason="script_test_timeout")
+                    return record
+            _admit_full_suite(load_gate, record)
+            with _full_suite_slot(load_gate, record):
+                head = run_recording_nodes(
+                    runner, suite_command, checkout, timeout_s - collection_duration, suite_env)
+            record["worker_cap"] = worker_cap_receipt(injection, suite_command, head)
             record["head"] = head.to_dict()
             record["counts"] = dict(head.counts)
-            record["duration_s"] = head.duration_s
+            record["duration_s"] = head.duration_s + collection_duration
             if head.timed_out:
                 record.update(outcome=INCOMPLETE, reason="script_test_timeout")
                 return record
+            if ((head.exit_code == 1 and
+                 (head.node_outcomes is None or head.node_outcomes_error))
+                    or head.node_outcomes_error == "report_failure_counts_inconsistent"):
+                record.update(outcome=FAILED, reason="head_failure_identity_unproven")
+                return record
             if head.failing_ids:
                 base, cached = base_outcome(repo, base_sha, command, timeout_s,
-                                            cache_dir, state, runner)
+                                            cache_dir, state, runner,
+                                            load_gate=load_gate, record=record,
+                                            worker_cap=cap)
                 record["base"] = {**base.to_dict(), "cached": cached}
+                if base.node_outcomes is not None:
+                    # The full map lives in the base cache; the record keeps its size.
+                    record["base"]["node_outcomes"] = len(base.node_outcomes)
                 record["duration_s"] += base.duration_s
                 if base.timed_out:
                     record.update(outcome=INCOMPLETE, reason="script_test_timeout")
                     return record
-                base_ids = set(base.failing_ids)
+                if ((base.worker_cap or {}).get("observed_workers") or 0) > cap:
+                    # Not comparable with a head bounded by the cap (#1082).
+                    record.update(outcome=INCOMPLETE, reason="script_test_base_over_cap")
+                    return record
+                base_ids = (set(base.failing_ids) if base.node_outcomes is not None
+                            and not base.node_outcomes_error and base.exit_code in (0, 1)
+                            else set())
+                # These keys are diagnostic only: the writer changed their identity.
+                # Either side may collide with a literal "#x.." ID on the other.
+                unsafe_ids = set(head.unsafe_nodeids) | set(base.unsafe_nodeids)
+                base_ids -= unsafe_ids
                 record["pre_existing"] = [i for i in head.failing_ids if i in base_ids]
                 candidates = [i for i in head.failing_ids if i not in base_ids]
-                if head.exit_code == 1:
+                if base.exit_code in (0, 1):
+                    no_waiver = no_waiver_reasons(candidates,
+                                                  *pr_test_paths(checkout, base_sha))
+                    no_waiver.update(base_pass_vetoes(
+                        [i for i in candidates if i not in no_waiver], base))
+                    record["base_node_outcomes"] = {
+                        i: node_outcome(base.node_outcomes, i) for i in candidates}
+                else:
+                    # A base that did not finish has no evidence about any id.
+                    no_waiver = {node_id: BASE_RUN_INCOMPLETE for node_id in candidates}
+                no_waiver.update({i: NODEID_NOT_JUNIT_SAFE
+                                  for i in candidates if i in unsafe_ids})
+                record["no_waiver"] = no_waiver
+                waivable = [i for i in candidates if i not in no_waiver]
+                if head.exit_code == 1 and waivable:
                     skip_reason = ("script_test_rerun_limit"
-                                   if len(candidates) > config.max_rerun_candidates else None)
+                                   if len(waivable) > config.max_rerun_candidates else None)
                     rerun_commands = ({
-                        node_id: _isolated_rerun_command(command, node_id)
-                        for node_id in candidates
+                        node_id: _isolated_rerun_command(plan.get("rerun_prefix", command), node_id)
+                        for node_id in waivable
                     } if not skip_reason else {})
                     if not skip_reason and any(
                             value is None for value in rerun_commands.values()):
@@ -492,31 +1171,48 @@ def run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional[
                         record["reruns_skipped"] = skip_reason
                     else:
                         record["rerun_budget_s"] = min(config.rerun_budget_s, timeout_s)
-                        rerun_deadline = time.monotonic() + record["rerun_budget_s"]
-                        for node_id in candidates:
+                        clock = load_gate.clock if load_gate else time.monotonic
+                        rerun_deadline = clock() + record["rerun_budget_s"]
+                        for node_id in waivable:
                             attempts = record["reruns"][node_id] = []
                             for _ in range(2):
-                                remaining = rerun_deadline - time.monotonic()
+                                if load_gate:
+                                    load_gate.wait_for_rerun(rerun_deadline)
+                                remaining = rerun_deadline - clock()
                                 if remaining <= 0:
                                     record.update(outcome=INCOMPLETE,
                                                   reason="script_test_timeout")
                                     return record
-                                rerun = runner(rerun_commands[node_id], checkout,
-                                               min(timeout_s, remaining), env=head_env)
+                                rerun = run_recording_nodes(
+                                    runner, rerun_commands[node_id], checkout,
+                                    min(timeout_s, remaining), head_env)
                                 attempts.append(rerun.to_dict())
                                 record["duration_s"] += rerun.duration_s
                                 if rerun.timed_out:
                                     record.update(outcome=INCOMPLETE,
                                                   reason="script_test_timeout")
                                     return record
-                                if rerun.exit_code == 0 and not rerun.failing_ids:
+                                if rerun_passed(rerun, node_id):
                                     record["flaky"].append(node_id)
+                                    break
+                                if rerun.exit_code == 0 and not rerun.failing_ids:
+                                    # Clean exit, but the node was skipped,
+                                    # deselected or never collected.
+                                    no_waiver[node_id] = (
+                                        NODEID_NOT_JUNIT_SAFE if node_id in rerun.unsafe_nodeids
+                                        else RERUN_PASS_UNPROVEN)
                                     break
                                 if rerun.exit_code != 1 or node_id not in rerun.failing_ids:
                                     record.update(outcome=INCOMPLETE,
                                                   reason="script_test_rerun_unjudged")
                                     return record
                 record["new_failures"] = [i for i in candidates if i not in record["flaky"]]
+                if not record["no_waiver"]:
+                    del record["no_waiver"]
+    except HostSuiteDeferred as exc:
+        record.update(outcome="DEFERRED", reason=exc.reason, owner=exc.receipt.get("holder"))
+        return record
+
     except MergeConflict as exc:
         record.update(outcome=FAILED, reason="merge_conflict", detail=str(exc))
         return record
@@ -539,6 +1235,15 @@ def _counts_text(counts: Mapping) -> str:
 
 
 def record_to_result(task_id: str, record: Mapping, pr_number=None) -> TaskResult:
+    """Include the scope decision for every verdict, including failures."""
+    result = _record_to_result(task_id, record, pr_number)
+    if record.get('scope_fallback'):
+        result.summary += (f"; scope={record['effective_test_scope']}"
+                           f" reason={record['scope_fallback']}")
+    return result
+
+
+def _record_to_result(task_id: str, record: Mapping, pr_number=None) -> TaskResult:
     """Map the stage record onto the existing test task result contract."""
     outcome = record.get("outcome")
     info = {"script_test": dict(record)}
@@ -550,6 +1255,11 @@ def record_to_result(task_id: str, record: Mapping, pr_number=None) -> TaskResul
                       f"{record.get('ci_not_gated')})" if record.get("ci_not_gated") else "")
                    + (f"; pre_existing failures not blamed on PR: {len(pre)}" if pre else "")
                    + (f"; flaky: {', '.join(flaky[:20])}" if flaky else ""))
+        if record.get("effective_test_scope") == "targeted":
+            files = record.get("selected_test_files", [])
+            summary += f"; targeted selected={len(files)}"
+            summary += (f" files={', '.join(files)}" if files else
+                        "; collection only; no tests executed, no full-suite pass claimed")
         return TaskResult(task_id, "completed", summary, pr_number=pr_number, error_info=info)
     if outcome == SKIPPED_NO_TEST_COMMAND:
         return TaskResult(task_id, "needs_human",
@@ -564,18 +1274,22 @@ def record_to_result(task_id: str, record: Mapping, pr_number=None) -> TaskResul
                           "PR left for the coordinator gate",
                           pr_number=pr_number,
                           error_info={**info, "kind": "config_error"})
-    if outcome == INCOMPLETE:
+    if outcome in (INCOMPLETE, "DEFERRED"):
         return TaskResult(task_id, "needs_human",
-                          f"script test {INCOMPLETE}: {record.get('reason')}; "
+                          f"script test {outcome}: {record.get('reason')}; "
                           "PR left for the coordinator gate",
                           pr_number=pr_number,
-                          error_info={**info, "kind": "timeout",
+                          error_info={**info, "kind": "deferred" if outcome == "DEFERRED" else "timeout",
                                       "reason": record.get("reason")})
     reason = record.get("reason") or "failed"
     new = record.get("new_failures") or []
     summary = f"script test {FAILED} ({reason}): {_counts_text(record.get('counts') or {})}"
     if new:
         summary += f"; new failures: {', '.join(new[:20])}"
+    no_waiver = record.get("no_waiver") or {}
+    if no_waiver:
+        summary += (f"; not waived as flaky ({', '.join(sorted(set(no_waiver.values())))}): "
+                    f"{len(no_waiver)}")
     flaky = record.get("flaky") or []
     if flaky:
         summary += f"; flaky: {', '.join(flaky[:20])}"
@@ -596,9 +1310,43 @@ def head_has_workflows(repo: str, head_sha: str) -> bool:
     return any(path.endswith((".yml", ".yaml")) for path in result.stdout.splitlines())
 
 
+def integration_test_task(task, repo: str, project: str) -> bool:
+    """Integration markers only increase scope; verify PR metadata before reducing.
+
+    Unknown PR metadata keeps the full command. Task context can request more
+    testing but can never authorize a reduction.
+    """
+    from agent_crew.testing_policy import load_scope
+    try:
+        scope = load_scope(repo, project)
+    except (OSError, ValueError):
+        return True
+    if scope["source_kind"] != "operator" or scope["full_suite"]:
+        return True
+    ctx = task.context or {}
+    if ctx.get("integration_pr") or ctx.get("is_integration") or ctx.get("is_integration_pr"):
+        return True
+    marker = re.compile(r"(?:^|[^A-Za-z0-9])(?:integration|union)(?:$|[^A-Za-z0-9])", re.I)
+    if marker.search(task.branch or ""):
+        return True
+    if not ctx.get("pr_number"):
+        return True
+    try:
+        args = ["gh", "pr", "view", str(ctx["pr_number"]), "--json", "headRefName,title,labels"]
+        # Resolve against the tested checkout's remote, not an ingress repo hint.
+        proc = subprocess.run(args, cwd=repo, capture_output=True, text=True, timeout=30, check=True)
+        data = json.loads(proc.stdout)
+        return any(marker.search(value) for value in
+                   [data["headRefName"], data["title"], *[label["name"] for label in data["labels"]]])
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return True
+
+
 def execute_test_task(task, *, repo: str, state: Optional[Mapping], cache_dir: str,
-                      runner: Callable = run_command) -> TaskResult:
-    """Run one ``test`` task by script. Never raises; never calls a provider."""
+                      runner: Callable = run_command,
+                      receipt_lookup: Optional[ReceiptLookup] = None,
+                      load_gate: Optional[HostLoadGate] = None, project: str = "") -> TaskResult:
+    """Run one script test. Hand-offs and abandoned waits propagate to the server."""
     ctx = task.context if isinstance(task.context, dict) else {}
     pr_number = ctx.get("pr_number")
     pr_number = pr_number if isinstance(pr_number, int) and not isinstance(pr_number, bool) else None
@@ -617,8 +1365,15 @@ def execute_test_task(task, *, repo: str, state: Optional[Mapping], cache_dir: s
             repo, base_branch=base_branch, pr_number=pr_number,
             head_sha=ctx.get("reviewed_sha") or ctx.get("expected_head_sha") or "",
             branch=task.branch or "")
+        if ctx.get("test_scope") not in (None, ""):
+            logger.warning("script test: ingress test_scope ignored (§7.2) task_id=%s requested=%r",
+                           task.task_id, ctx.get("test_scope"))
+        force_full = integration_test_task(task, repo, project)
         record = run_script_test(repo, base_sha=base_sha, head_sha=head_sha, state=state,
-                                 cache_dir=cache_dir, runner=runner)
+                                 cache_dir=cache_dir, runner=runner, load_gate=load_gate,
+                                 receipt_lookup=receipt_lookup,
+                                 task_id=task.task_id, priority=getattr(task, "priority", 3),
+                                 project=project, force_full=force_full)
         record["base_branch"] = base_branch
         if record.get("outcome") == PASSED and head_has_workflows(repo, head_sha):
             from agent_crew.github import get_repo, head_checks_state
@@ -639,6 +1394,8 @@ def execute_test_task(task, *, repo: str, state: Optional[Mapping], cache_dir: s
                 record.update(outcome=FAILED, reason="ci_red")
             else:
                 record.update(outcome=INCOMPLETE, reason=f"ci_{ci_state}")
+    except (BatchHandoff, HostSuiteAbandoned):
+        raise
     except Exception as exc:  # noqa: BLE001 — the stage reports, never crashes
         logger.exception("script test setup failed for %s", task.task_id)
         record = {"executor": SCRIPT_TESTER, "provider_calls": 0,
@@ -646,5 +1403,127 @@ def execute_test_task(task, *, repo: str, state: Optional[Mapping], cache_dir: s
     return record_to_result(task.task_id, record, pr_number=pr_number)
 
 
+def not_run_trigger(status: str, info: dict | None) -> str | None:
+    """#1358: final not_run outcome, including a deferred base comparison.
+
+    A head run alone cannot identify new failures when the base never ran.
+    Intermediate waits never produce a DEFERRED result.
+    """
+    if not isinstance(info, dict):
+        return None
+    script = info.get("script_test")
+    if not isinstance(script, dict) or script.get("new_failures"):
+        return None
+    if (status == "needs_human" and info.get("kind") == "deferred"
+            and script.get("outcome") == "DEFERRED"
+            and info.get("reason") == script.get("reason") == HostSuiteDeferred.reason):
+        return HostSuiteDeferred.reason
+    if (status == "failed" and info.get("kind") != "test_failure" and script.get("head") is None
+            and info.get("reason") == "script_test_merge_conflict"
+            and script.get("outcome") == FAILED and script.get("reason") == "merge_conflict"):
+        return "script_test_merge_conflict"
+    return None
+
+
 def is_script_test_result(result: TaskResult) -> bool:
     return isinstance(result.error_info, dict) and "script_test" in result.error_info
+
+
+RECEIPT_ROLLBACK_ENV = "AGENT_CREW_SUITE_RECEIPT_ROLLBACK"
+
+
+def _receipt_digest(value: Mapping) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True,
+                                    separators=(",", ":")).encode()).hexdigest()
+
+
+def environment_fingerprint(env: Mapping, checkout: str) -> str:
+    """Hash explicit names/values; normalize only the generated checkout path."""
+    values = dict(env)
+    if values.get("PYTHONPATH") == os.path.join(checkout, "src"):
+        values["PYTHONPATH"] = "<CHECKOUT>/src"
+    return _receipt_digest(values)
+
+
+def run_script_test(*args, **kwargs) -> dict:
+    record = _run_script_test(*args, **kwargs)
+    # Seal once after classification, within the existing script_test record.
+    receipt = {key: record.get(key) for key in (
+        "head_sha", "base_sha", "tree_hash", "suite_command", "env_fingerprint", "outcome")}
+    counts = record.get("counts") or {}
+    receipt["counts"] = {"passed": counts.get("passed", 0),
+                         "failed": counts.get("failed", 0),
+                         "new_failures": len(record.get("new_failures") or [])}
+    receipt["version"] = 1
+    record["receipt"] = {**receipt, "digest": _receipt_digest(receipt)}
+    return record
+
+
+def validate_receipt(record, expected: Mapping) -> str:
+    """Empty reason means PASS; missing or mismatched evidence fails closed."""
+    receipt = record.get("receipt") if isinstance(record, Mapping) else None
+    if not isinstance(receipt, dict):
+        return "receipt_missing"
+    payload = {k: v for k, v in receipt.items() if k != "digest"}
+    if receipt.get("version") != 1 or receipt.get("digest") != _receipt_digest(payload):
+        return "receipt_corrupt"
+    for key, reason in (("head_sha", "head_changed"), ("base_sha", "base_changed"),
+                        ("tree_hash", "tree_hash_mismatch"),
+                        ("suite_command", "command_mismatch"),
+                        ("env_fingerprint", "env_fingerprint_mismatch")):
+        if not expected.get(key) or receipt.get(key) != expected[key]:
+            return reason
+    counts = receipt.get("counts")
+    if (not isinstance(counts, dict) or any(type(counts.get(k)) is not int or counts[k] < 0
+            for k in ("passed", "failed", "new_failures"))):
+        return "receipt_corrupt"
+    if counts["new_failures"]:
+        return "new_failures"
+    if receipt.get("outcome") != PASSED or record.get("outcome") != PASSED:
+        return "suite_not_passed"
+    return ""
+
+
+def _reuse_suite_receipt(record: dict, lookup: ReceiptLookup) -> bool:
+    """Reuse only an original crew run. Leave CI and publication to this task."""
+    if os.getenv("AGENT_CREW_SUITE_RECEIPT_REUSE") == "0":
+        return False
+    try:
+        for task_id, prior in lookup(record["project"], record["head_sha"]):
+            if (task_id == record["task_id"] or prior.get("task_id") != task_id
+                    or prior.get("project") != record["project"]
+                    or prior.get("executor") != SCRIPT_TESTER
+                    or prior.get("new_failures") or validate_receipt(prior, record)):
+                continue
+            # Exit 1 can pass after classifying pre-existing or flaky failures.
+            # Reuse rows have no head run, so provenance never forms a chain.
+            head = prior.get("head")
+            if (not isinstance(head, dict) or head.get("timed_out")
+                    or type(head.get("exit_code")) is not int or head["exit_code"] not in (0, 1)):
+                continue
+            receipt = prior["receipt"]
+            counts = prior.get("counts")
+            if (not isinstance(counts, dict) or counts != head.get("counts")
+                    or any(type(n) is not int or n < 0 for n in counts.values())
+                    or any(counts.get(k, 0) != receipt["counts"][k] for k in ("passed", "failed"))):
+                continue
+            record.update(outcome=PASSED, duration_s=0.0, counts=counts,
+                          pre_existing=prior.get("pre_existing", []), flaky=prior.get("flaky", []),
+                          reused_receipt={"task_id": task_id, "digest": receipt["digest"]})
+            return True
+    except sqlite3.Error:
+        logger.warning("Script receipt lookup failed, running suite", exc_info=True)
+    return False
+
+
+def expected_receipt(repo: str, base_sha: str, head_sha: str, state: Mapping) -> dict:
+    """Reconstruct current inputs without running a suite."""
+    with Checkout(repo, base_sha, head_sha) as checkout:
+        command = resolve_test_config(state, checkout).command
+        if not command:
+            raise ValueError("no test command configured")
+        launched, env, _ = cap_xdist_workers(command, test_environment(checkout, state),
+                                             max_workers(), cwd=checkout)
+        return {"head_sha": head_sha, "base_sha": base_sha,
+                "tree_hash": _git(checkout, "write-tree").stdout.strip(),
+                "suite_command": launched, "env_fingerprint": environment_fingerprint(env, checkout)}

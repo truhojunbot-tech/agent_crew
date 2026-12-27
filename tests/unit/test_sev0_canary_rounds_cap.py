@@ -19,6 +19,14 @@ from fastapi.testclient import TestClient
 ROOT = "impl-canary-rounds"
 
 
+@pytest.fixture(autouse=True)
+def _isolated_round_cap_environment(monkeypatch):
+    # Worker dispatch settings are not this suite's baseline. In particular,
+    # _review refreshes its fixture policy: never point it at a live policy.
+    monkeypatch.setenv("AGENT_CREW_REVIEW_FIX_MAX_ROUNDS", "3")
+    monkeypatch.delenv("AGENT_CREW_TOKENOMICS_POLICY_PATH", raising=False)
+
+
 @pytest.fixture
 def q(tmp_db):
     queue = TaskQueue(tmp_db)
@@ -451,6 +459,9 @@ def test_other_lineage_uses_baseline(q, tmp_path, monkeypatch):
     monkeypatch.setenv(CANARY_ENV, ROOT)
     monkeypatch.setenv(ROUNDS_CAP_ENV, "1")
     _contract(tmp_path, monkeypatch)
+    q.enqueue(TaskRequest("unrelated", "implement", "other root", branch="canary-branch",
+                          context={"crew_run_branch": True}))
+    q.submit_result("unrelated", TaskResult("unrelated", "completed", "done"))
     review = _review(q, root="unrelated")
     assert _run(q, review) is not None
     assert q.get_tokenomics_shadow_receipt(ROOT)["canary_applied"] is None

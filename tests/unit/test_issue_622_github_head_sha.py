@@ -56,6 +56,7 @@ def test_get_repo_keeps_github_host_boundary(remote, expected, monkeypatch):
 
 
 def test_independent_review_status_reads_ssh_repo(monkeypatch):
+    monkeypatch.setenv("AGENT_CREW_SUITE_RECEIPT_ROLLBACK", "1")
     sha = "a" * 40
     calls = []
     monkeypatch.setattr(github, "check_gh_installed", lambda: True)
@@ -72,6 +73,7 @@ def test_independent_review_status_reads_ssh_repo(monkeypatch):
 
 
 def test_publish_independent_review_status_uses_ssh_repo(monkeypatch):
+    monkeypatch.setenv("AGENT_CREW_SUITE_RECEIPT_ROLLBACK", "1")
     sha = "a" * 40
     calls = []
     monkeypatch.setattr(github, "check_gh_installed", lambda: True)
