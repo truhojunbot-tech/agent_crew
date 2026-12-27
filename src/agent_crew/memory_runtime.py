@@ -27,12 +27,82 @@ SHADOW_PRUNE_BATCH_ROWS = 50
 SHADOW_RETRIEVAL_MAX_ROWS = 50
 SHADOW_MEMORY_DEFAULT_TIMEOUT_SECONDS = 0.25
 SHADOW_MEMORY_CAPTURE_TIMEOUT_SECONDS = 0.05
+CHECKPOINT_RETENTION_ENV = "AGENT_CREW_CHECKPOINT_RETENTION"
+DEFAULT_CHECKPOINT_RETENTION_N = 5
+DEFAULT_CHECKPOINT_BATCH_SIZE = 50
 _REVISION_KEY_SUFFIX = re.compile(r"@v[0-9]+-[0-9a-f]{32}$")
 
 
 def _logical_revision_key(key: str) -> str:
     """Expose the stable memory identity instead of its physical revision key."""
     return _REVISION_KEY_SUFFIX.sub("", key)
+
+
+def prune_checkpoint_revisions(path: str) -> None:
+    """Run one opt-in pass over an existing ADR-001 DB, across all scopes."""
+    mode = os.getenv(CHECKPOINT_RETENTION_ENV, "").strip().lower()
+    dry_run = mode == "dry-run"
+    if not dry_run and mode not in {"1", "true", "yes", "on"}:
+        return
+    try:
+        keep = int(os.getenv("AGENT_CREW_CHECKPOINT_RETENTION_N",
+                             str(DEFAULT_CHECKPOINT_RETENTION_N)))
+        batch = int(os.getenv("AGENT_CREW_CHECKPOINT_RETENTION_BATCH_SIZE",
+                              str(DEFAULT_CHECKPOINT_BATCH_SIZE)))
+        if not (0 <= keep < 2**63 and 0 < batch < 2**63):
+            raise ValueError
+    except ValueError:
+        logger.warning("Skipping checkpoint retention: invalid revision count or batch size")
+        return
+
+    uri = Path(path).expanduser().resolve().as_uri() + ("?mode=ro" if dry_run else "?mode=rw")
+    totals = {}
+    try:
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            db.create_function("adr001_logical_key", 1, _logical_revision_key, deterministic=True)
+            if "superseded_by" not in {r[1] for r in db.execute("PRAGMA table_info(adr001_memory)")}:
+                return
+            # Include a zero report for scopes already within the limit.
+            totals = {scope: (0, 0) for scope, in db.execute(
+                "SELECT DISTINCT scope FROM adr001_memory WHERE layer='checkpoint'")}
+            # Rank history once, outside the main DB write transactions. Heads
+            # never participate in the ranking, even when keep is zero. Stage
+            # only metadata so a large backlog need not fit in Python memory.
+            db.execute("""CREATE TEMP TABLE prune_candidates AS
+                SELECT id,key,scope,version,superseded_by FROM (
+                    SELECT rowid AS id,key,scope,version,superseded_by,
+                           row_number() OVER (
+                               PARTITION BY adr001_logical_key(key),scope
+                               ORDER BY version DESC,rowid DESC) AS revision
+                    FROM adr001_memory
+                    WHERE layer='checkpoint' AND superseded_by IS NOT NULL
+                ) WHERE revision > ? ORDER BY revision DESC""", (keep,))
+            count = db.execute("SELECT count(*) FROM prune_candidates").fetchone()[0]
+            # CREATE TABLE AS assigns consecutive rowids starting at one.
+            # Recheck the physical identity and supersession in the statement
+            # itself: other writers can run between any two batches.
+            # NOT INDEXED keeps SQLite on rowid lookups instead of walking
+            # the entire checkpoint PK prefix for every batch.
+            candidates = """ FROM adr001_memory NOT INDEXED
+                WHERE layer='checkpoint' AND rowid IN (
+                SELECT c.id FROM prune_candidates c CROSS JOIN adr001_memory m
+                WHERE c.rowid BETWEEN ? AND ? AND m.rowid=c.id
+                  AND m.key=c.key AND m.scope=c.scope AND m.version=c.version
+                  AND m.superseded_by=c.superseded_by)"""
+            metrics = "scope,length(CAST(value AS BLOB))"
+            sql = ("SELECT " + metrics + candidates if dry_run else
+                   "DELETE" + candidates + " RETURNING " + metrics)
+            for start in range(1, count + 1, batch):
+                with db:
+                    rows = db.execute(sql, (start, min(count, start + batch - 1))).fetchall()
+                for scope, size in rows:
+                    n, freed = totals.get(scope, (0, 0))
+                    totals[scope] = (n + 1, freed + (size or 0))
+    finally:
+        # Include already committed batches even if a later batch failed.
+        for scope, (n, freed) in (totals or {"all": (0, 0)}).items():
+            logger.info("checkpoint retention scope=%s dry_run=%s pruned_rows=%d freed_bytes=%d",
+                        scope, dry_run, n, freed)
 
 
 def shadow_sqlite_timeout_seconds(*, capture: bool = False) -> float:

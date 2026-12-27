@@ -372,11 +372,21 @@ observe (task↔context attribution, retry/fallback lineage, restart recovery).
 | `AGENT_CREW_MAIN_BRANCH` | `main` | Default main branch name |
 | `AGENT_CREW_SHADOW_MEMORY_ENABLED` | off | Enable bounded, telemetry-only memory retrieval at dispatch |
 | `AGENT_CREW_SHADOW_MEMORY_DB` | unset | Existing SQLite memory file for shadow retrieval (canonical path: `~/.agent_crew/memory/adr001_memory.db`); missing files use the null provider |
+| `AGENT_CREW_CHECKPOINT_RETENTION` | off | Run once at server startup. Use `dry-run` for a read-only preview or `on` to prune superseded checkpoints. |
+| `AGENT_CREW_CHECKPOINT_RETENTION_N` | `5` | Number of prior revisions to retain per logical key and full scope, in addition to the current row. Zero keeps only the current row. |
+| `AGENT_CREW_CHECKPOINT_RETENTION_BATCH_SIZE` | `50` | Maximum rows per committed deletion batch. Must be positive. |
 | `AGENT_CREW_SHADOW_MEMORY_CAPTURE_ENABLED` | on when DB set | Independent switch for best-effort terminal-result capture (`0` disables writes) |
 | `AGENT_CREW_SHADOW_MEMORY_TIMEOUT_SECONDS` | `0.05` | Maximum wait for a shadow retrieval before dispatch continues |
 | `GH_TOKEN` / `GITHUB_TOKEN` | — | GitHub API token (for triage/PR features) |
 | `TELEGRAM_BOT_TOKEN` | — | Telegram bot token (for notifications) |
 | `TELEGRAM_CHAT_ID` | — | Telegram chat ID for notifications |
+
+Checkpoint retention covers **all scopes** in `AGENT_CREW_MEMORY_DB`, falling
+back to `AGENT_CREW_SHADOW_MEMORY_DB` when unset. Before enabling deletion,
+keep a pre-prune SQLite backup and review the dry-run logs. Each scope's
+`pruned_rows` and `freed_bytes` report projected totals in dry-run mode and
+committed totals in apply mode. Bytes measure stored values. The database file
+may stay the same size. Disabling retention stops future runs.
 
 When `AGENT_CREW_SHADOW_MEMORY_DB` names an existing file, terminal task results
 also capture project-scoped episodic, decision, and failure evidence in that
