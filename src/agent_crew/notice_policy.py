@@ -34,10 +34,15 @@ logger = logging.getLogger(__name__)
 #: is exactly the state the notice reports.
 _LIVE_STATUSES = ("pending", "in_progress", "blocked")
 #: Merge-path notices report work the crew could not finish itself; a newer
-#: row on the same PR never answers them.
+#: row on the same PR never answers them. Every ``merge_*`` kind counts too
+#: (bookkeeping, replay, gate refusals).
 MERGE_PATH_KINDS = frozenset({
     "merge_left_to_coordinator", "merge_test_pass_missing", "same_base_publication_blocked",
+    "merge_bookkeeping_failed", "merge_replay_refused",
 })
+#: Identity fields that come from the stored row when there is one. Text in a
+#: task id or detail must never override them (``task=x pr_number=1``).
+_IDENTITY_FIELDS = ("pr_number", "pr", "repo", "branch", "lineage_head", "lineage_root")
 #: Branch names that many unrelated rows share; never a supersession key.
 _SHARED_BRANCHES = frozenset({"", "main", "master", "HEAD"})
 _TAG_ID_RE = re.compile(r"[^A-Za-z0-9_.:\-]")
@@ -91,18 +96,23 @@ def reason_class(detail: str) -> str:
     return " ".join(text.split())[:120]
 
 
+def is_merge_path(kind: str) -> bool:
+    return kind in MERGE_PATH_KINDS or kind.startswith("merge_")
+
+
 def item_of(fields: dict, task_id: str) -> str:
-    """The item a notice is about. ``annotate`` fills ``_project``/``_pr``/
-    ``_lineage`` from the stored row, so a body without a PR still keys on it."""
+    """The item a notice is about: PR or branch, always with its lineage, so
+    two independent roots on one PR never share a key. ``annotate`` fills
+    ``_project``/``_pr``/``_lineage`` from the stored row."""
     repo = fields.get("repo") or fields.get("_project") or ""
-    pr = fields.get("pr_number") or fields.get("pr") or fields.get("_pr") or ""
-    if pr:
-        return f"{repo}#pr{pr}"
-    branch = fields.get("branch") or ""
-    if branch and branch not in _SHARED_BRANCHES:
-        return f"{repo}@{branch}"
     lineage = (fields.get("lineage_head") or fields.get("lineage_root")
                or fields.get("_lineage") or task_id)
+    pr = fields.get("pr_number") or fields.get("pr") or fields.get("_pr") or ""
+    if pr:
+        return f"{repo}#pr{pr}:{lineage}"
+    branch = fields.get("branch") or ""
+    if branch and branch not in _SHARED_BRANCHES:
+        return f"{repo}@{branch}:{lineage}"
     return f"{repo}:{lineage}"
 
 
@@ -112,7 +122,7 @@ def wake_key(kind: str, fields: dict, task_id: str, detail: str) -> str:
         return f"pool_hold_parked|{reason_class(fields.get('reason', '') + ' ' + detail)}"
     if kind == "lineage_end" or kind.startswith("lineage_end:"):
         reason = f"{fields.get('task_type', '')}:{fields.get('status', '')}:{fields.get('reason_code', '')}"
-        return f"lineage_end|{item_of(fields, task_id)}|{reason}"
+        return f"lineage_end|{item_of(fields, task_id)}|{reason}|{reason_class(detail)}"
     return f"{kind}|{item_of(fields, task_id)}|{reason_class(detail)}"
 
 
@@ -143,7 +153,7 @@ def decide(kind: str, fields: dict, facts: NoticeFacts, *, task_id: str = "",
         return Decision(False, "pr_merged", key)
     if facts.pr_state == "closed":
         return Decision(False, "pr_closed", key)
-    if facts.superseded_by and kind not in MERGE_PATH_KINDS:
+    if facts.superseded_by and not is_merge_path(kind):
         return Decision(False, f"superseded_by={newer}", key)
     if facts.duplicate_of:
         return Decision(False, f"dup_of={dup}", key)
@@ -290,7 +300,8 @@ def policy_enabled() -> bool:
 
 
 def annotate(queue, task, task_id: str, kind: str, message: str, detail: str, *,
-             pr_lookup=None, limit: int = 1000) -> tuple[str, Optional[Decision]]:
+             pr_lookup=None, limit: int = 1000,
+             repo: Optional[str] = None) -> tuple[str, Optional[Decision]]:
     """Return the message with its wake tag. Fails open: on any error the
     original message goes out unchanged (it wakes as before)."""
     if not policy_enabled():
@@ -299,11 +310,20 @@ def annotate(queue, task, task_id: str, kind: str, message: str, detail: str, *,
         fields = parse_fields(message)
         # Identity from the stored row, so bodies without a PR do not share a key.
         if task is not None:
-            fields.setdefault("_project", getattr(task, "project", "") or "")
+            # The stored row is the authority; parsed identity is dropped.
+            for name in _IDENTITY_FIELDS:
+                fields.pop(name, None)
+            ctx = task.context if isinstance(task.context, dict) else {}
+            fields["_project"] = getattr(task, "project", "") or ""
+            stored_repo = repo if repo is not None else ctx.get("repo")
+            if isinstance(stored_repo, str) and stored_repo:
+                fields["repo"] = stored_repo
             pr = _pr_number({}, task)
             if pr:
-                fields.setdefault("_pr", str(pr))
-            fields.setdefault("_lineage", lineage_root_of(task))
+                fields["pr_number"] = str(pr)
+            if getattr(task, "branch", None):
+                fields["branch"] = task.branch
+            fields["_lineage"] = lineage_root_of(task)
         facts = gather_facts(queue, task, kind, fields, task_id, detail, pr_lookup=pr_lookup)
         decision = decide(kind, fields, facts, task_id=task_id, detail=detail)
         tag = decision.tag()

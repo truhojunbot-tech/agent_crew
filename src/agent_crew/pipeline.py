@@ -1649,21 +1649,10 @@ def _record_successor_refused(queue: TaskQueue, task_id: str, reason: str,
         record_cascade_enqueue_failure(queue, task_id, "refusal", exc,
                                        coordinator_notify_fn)
         return
-    hint = ""
-    if reason in ("fix_rounds_exhausted", "fix_budget_exhausted", "fix_grant_exhausted"):
-        try:
-            nxt = queue.next_admissible_for_review(task_id)
-            if nxt is not None:
-                # Notices are capped at 300 chars: the full patch is a durable
-                # event on this row, the notice names the rung up front.
-                queue.record_exec_event(task_id, "next_admissible", **nxt)
-                hint = f"next_admissible={nxt['rung']} (event next_admissible on {task_id}); "
-        except Exception:
-            logger.exception("next_admissible hint failed for %s", task_id)
     try:
         from agent_crew.server import coordinator_notice_once
         coordinator_notice_once(queue, task_id, f"successor_refused:{reason}",
-                                f"{hint}{terminal} {detail} — successor not enqueued",
+                                f"{terminal} {detail} — successor not enqueued",
                                 coordinator_notify_fn)
     except Exception:
         logger.exception("successor refusal notice failed for %s", task_id)

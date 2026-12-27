@@ -99,14 +99,10 @@ def test_post_matches_per_row_admission_with_bounded_event_reads(
     small_answer, small_count, _ = _post(small, trace)
     answer, count, elapsed = _post(q, trace)
     print(f"{case}: 7 rows {small_count} statements, 700 rows {count} in {elapsed:.3f}s")
-    # next_admissible names the lineage's newest review, which grows with the seed.
     hint = answer[1].get("detail", {}).pop("next_admissible", None)
     small_hint = small_answer[1].get("detail", {}).pop("next_admissible", None)
-    if case == "legacy":
-        assert hint["steps"][0]["prev_task_id"] == "t699"
-        assert small_hint["steps"][0]["prev_task_id"] == "t6"
-        hint["steps"][0]["prev_task_id"] = small_hint["steps"][0]["prev_task_id"]
-    assert hint == small_hint
+    # No hint the gate cannot admit now (PR 1452 r2: multi-step hints removed).
+    assert hint is None and small_hint is None
     assert answer == small_answer
     if blocker:
         assert answer == (409, {"detail": {"error": "LINEAGE_HUMAN_GATE",
@@ -135,8 +131,5 @@ def test_post_matches_per_row_admission_with_bounded_event_reads(
     per_row_answer, per_row_count, _ = _post(reference, trace)
     assert per_row_count >= 700
     per_row_hint = per_row_answer[1].get("detail", {}).pop("next_admissible", None)
-    if case == "legacy":
-        assert per_row_hint["steps"][0]["prev_task_id"] == "t699"
-        per_row_hint["steps"][0]["prev_task_id"] = "t6"
-    assert per_row_hint == hint
+    assert per_row_hint is None and hint is None
     assert answer == per_row_answer

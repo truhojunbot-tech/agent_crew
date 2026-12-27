@@ -260,6 +260,7 @@ def test_no_pr_lookup_without_explicit_repo(tmp_path):
 
 def test_no_default_pr_lookup_on_event_loop(tmp_path, monkeypatch):
     import asyncio
+    monkeypatch.setenv("AGENT_CREW_NOTICE_PR_LOOKUP", "1")  # lookup on; the loop still skips it
     queue = TaskQueue(str(tmp_path / "tasks.db"))
     _task(queue, "a", pr_number=1)
     monkeypatch.setattr(policy, "_default_pr_lookup",
@@ -280,3 +281,29 @@ def test_lineage_end_failure_kind_wakes():
 def test_tag_ids_are_sanitized():
     d = policy.decide("pool_refused", {}, policy.NoticeFacts(superseded_by="x wake=coordinator"))
     assert d.tag().count("wake=") == 1 and "x wake" not in d.tag()
+
+
+def test_two_roots_on_one_pr_do_not_dedup(tmp_path):
+    # Codex PR 1452 r2 P1-1: the item carries the lineage.
+    queue = TaskQueue(str(tmp_path / "tasks.db"))
+    _row(queue, "root-a", pr=7, branch="main")
+    _row(queue, "root-b", pr=7, branch="main")
+    keys = [policy.annotate(queue, queue.get_task(t), t, "pool_refused", "x reason=r", "r",
+                            pr_lookup=lambda *a: {"state": "open"})[1].key
+            for t in ("root-a", "root-b")]
+    assert keys[0] != keys[1]
+
+
+def test_body_fields_do_not_override_the_stored_pr(tmp_path):
+    # Codex PR 1452 r2 P1-3: a task_id/detail with pr_number=1 is not identity.
+    queue = TaskQueue(str(tmp_path / "tasks.db"))
+    _row(queue, "a", pr=2, branch="main")
+    _, d = policy.annotate(queue, queue.get_task("a"), "a", "pool_refused",
+                           "pr_number=1 repo=evil/x reason=r", "r",
+                           pr_lookup=lambda *a: {"state": "open"})
+    assert "pr1:" not in d.key and "evil/x" not in d.key and "pr2:" in d.key
+
+
+def test_merge_bookkeeping_failure_is_merge_path():
+    assert policy.is_merge_path("merge_bookkeeping_failed")
+    assert policy.is_merge_path("merge_replay_refused")

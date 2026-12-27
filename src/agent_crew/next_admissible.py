@@ -4,17 +4,18 @@ A coordinator whose enqueue is refused with ``LINEAGE_HUMAN_GATE`` used to ask
 Alfred which shape the gate would take. When the answer follows from the
 stored lineage alone, the refusal now carries it as ``next_admissible``.
 
-This module grants nothing. It reads the same rows the gate reads, proposes
-the rung the existing ladder already allows (pre-authorized by
-``LADDER_AUTHORITY_REF``), and, when a ``dry_run`` callback is supplied,
-checks the proposal against the gate itself (``record=False``). Judgement
-codes (owner gates, terminal rounds, conflicting PRs, receipts) get no hint.
+This module grants nothing and predicts nothing. It builds candidate reposts
+from the stored lineage and returns the first one the gate's own read-only
+admission sequence admits (``dry_run``: lineage gate, superseding-root gate,
+active sibling; nothing recorded). No dry run, no admission, or a step that
+depends on evidence not yet recorded (a future review or test): no hint.
+Judgement codes (owner gates, terminal rounds, corrective model, conflicting
+PRs, receipts) get no hint.
 """
 from __future__ import annotations
 
 import copy
 import json
-import re
 from typing import Callable, Optional
 
 from agent_crew.lineage_human_gate import (
@@ -31,16 +32,10 @@ MECHANICAL_REASONS = frozenset({
     "extra_rounds_exhausted",
     "design_authority:invalid_capability",
     "invalid_technical_extra_round:design_capability_mismatch",
-    "invalid_replacement_target:not_failed",
 })
 
 DryRun = Callable[[dict], Optional[str]]
 
-#: Rungs whose exact fields depend on judgement (corrective model) or on
-#: project-wide state the hint does not read (design reconciliation ids are
-#: unique across all admissions). Without a gate dry run they are named only.
-_UNVERIFIED_RUNGS = frozenset({"design_round", "corrective_round"})
-_SHA_RE = re.compile(r"[0-9a-f]{7,40}")
 
 
 def _ctx(text):
@@ -120,24 +115,6 @@ def ladder_state(conn, rows: _Rows, root):
     }
 
 
-def next_rung(state):
-    """The rung the gate's counters allow next, or ``None`` for judgement.
-
-    x1/x2 technical, then the design round, then the corrective round. A
-    terminal-cause round needs a judged cause and stays with a human.
-    """
-    if state["has_terminal"]:
-        return None
-    if state["total"] < 2 and not state["designs"]:
-        return "technical_extra_round"
-    if (state["total"] == 2 and not state["inherited_extra"] and not state["designs"]
-            and not state["has_corrective"]):
-        return "design_round"
-    if not state["has_corrective"] and (state["total"] < 3 or state["designs"]):
-        return "corrective_round"
-    return None
-
-
 def _refused_unused(conn, rows: _Rows, root):
     """Review/test rows of this lineage that recorded a cap refusal and have no live child."""
     found = []
@@ -151,27 +128,17 @@ def _refused_unused(conn, rows: _Rows, root):
     return [r["task_id"] for r in found]
 
 
-def _latest_review(rows: _Rows, root):
-    reviews = [rows.by_id[n][0] for n in rows.lineage(root)
-               if rows.by_id[n][0]["task_type"] == "review"]
-    reviews.sort(key=lambda r: (r["created_at"] or 0, r["task_id"]), reverse=True)
-    return reviews[0]["task_id"] if reviews else None
-
-
 def _rung_patch(project, rung, state, review_id):
     grant = {}
     patch = {"context.prev_task_id": review_id}
     if rung == "technical_extra_round":
         grant["grant_kind"] = "technical_extra_round"
+        authorizers = sorted(lineage_authorizers(project) - {"alfred"}) or ["alfred"]
+        grant["authorizer"] = authorizers[0]
     elif rung == "design_round":
         grant.update(grant_kind="technical_extra_round",
                      design_reconciliation=state["designs"] + 1, authorizer="alfred")
         patch["context.capability_id"] = "lineage_design_round"
-    elif rung == "corrective_round":
-        grant["grant_kind"] = "corrective_round"
-    if rung != "design_round":
-        authorizers = sorted(lineage_authorizers(project) - {"alfred"}) or ["alfred"]
-        grant["authorizer"] = authorizers[0]
     for key, value in grant.items():
         patch[f"context.technical_extra_round.{key}"] = value
     return patch
@@ -196,148 +163,80 @@ def _apply(context, patch, drop=()):
     return out
 
 
-def _repost(patch, drop=(), *, context=None, dry_run=None, requires=()):
-    """A repost hint only when the gate itself admits it (record=False).
+def _repost(patch, drop=(), *, context, dry_run, requires=(), rung=None):
+    """A repost hint only when the gate's full read-only admission admits it.
 
     A hint the gate would refuse is worse than none: the coordinator reposts
-    it and spends a refusal. Without a dry run there is no hint.
+    it and spends a refusal.
     """
-    if dry_run is None or context is None:
-        return None
     if dry_run(_apply(context, patch, drop)):
         return None
     hint = {"action": "repost", "set": patch, "drop": list(drop),
             "authority": LADDER_AUTHORITY_REF, "gate_dry_run": "admitted"}
+    if rung:
+        hint["rung"] = rung
     if requires:
         hint["requires"] = list(requires)
     return hint
 
 
-def _named_rung(rung):
-    """Unverified rungs: the name and what it needs, never guessed fields."""
-    hint = {"rung": rung, "verify": "repost and read the 409 next_admissible"}
-    if rung == "design_round":
-        hint["requires"] = ["design_decision_id signed in the policy snapshot "
-                            "(python -m agent_crew.design_decision_id)"]
-    elif rung == "corrective_round":
-        hint["requires"] = ["approved design review", "model_escalation naming the "
-                            "implementer family and the model in corrective_strategy"]
-    return hint
+_DESIGN_REQUIRES = ["design_decision_id signed in the policy snapshot "
+                    "(python -m agent_crew.design_decision_id)"]
 
 
 def next_admissible_for_refusal(conn, *, project, reason, task_id, context,
                                 blocking_task_id=None, parsed=None,
                                 dry_run: Optional[DryRun] = None):
     """The exact fields to repost after a mechanical refusal, else ``None``."""
-    if reason not in MECHANICAL_REASONS or not isinstance(context, dict):
+    if dry_run is None or reason not in MECHANICAL_REASONS or not isinstance(context, dict):
         return None
     rows = _Rows(conn, project, parsed)
     prev = context.get("prev_task_id")
     grant = context.get("technical_extra_round")
     grant = grant if isinstance(grant, dict) else {}
-
-    if reason in ("design_authority:invalid_capability",
-                  "invalid_technical_extra_round:design_capability_mismatch"):
-        if "design_reconciliation" not in grant:
-            return None
-        root = rows.root(prev) if isinstance(prev, str) else None
-        state = ladder_state(conn, rows, root) if root else {"designs": 0}
-        patch = {"context.capability_id": "lineage_design_round",
-                 "context.technical_extra_round.design_reconciliation": state["designs"] + 1,
-                 "context.technical_extra_round.authorizer": "alfred"}
-        return _repost(patch, context=context, dry_run=dry_run,
-                       requires=["design_decision_id signed in the policy snapshot "
-                                 "(python -m agent_crew.design_decision_id)"])
-
-    if reason == "invalid_replacement_target:not_failed":
-        target = context.get("replaces_task_id") or grant.get("replaces_task_id")
-        entry = rows.by_id.get(target)
-        if entry is None:
-            return None
-        head = entry[1].get("result_commit")
-        if not isinstance(head, str) or not _SHA_RE.fullmatch(head):
-            return None
-        return {"action": "review_then_corrective", "authority": LADDER_AUTHORITY_REF,
-                "steps": [
-                    {"task_type": "review", "prev_task_id": target, "reviewed_sha": head,
-                     "pr_number": entry[0]["pr_number"] or entry[1].get("pr_number")},
-                    {"task_type": "implement", "set": {"context.prev_task_id": "$steps[0].task_id"},
-                     "drop": ["context.replaces_task_id",
-                              "context.technical_extra_round.replaces_task_id"]},
-                ]}
-
     if not isinstance(prev, str) or prev not in rows.by_id:
         return None
     root = rows.root(prev)
     state = ladder_state(conn, rows, root)
 
+    if reason in ("design_authority:invalid_capability",
+                  "invalid_technical_extra_round:design_capability_mismatch"):
+        if "design_reconciliation" not in grant:
+            return None
+        patch = {"context.capability_id": "lineage_design_round",
+                 "context.technical_extra_round.design_reconciliation": state["designs"] + 1,
+                 "context.technical_extra_round.authorizer": "alfred"}
+        return _repost(patch, context=context, dry_run=dry_run, requires=_DESIGN_REQUIRES)
+
     if reason in ("review_already_used", "durable_refusal_required", "fix_budget_exhausted"):
-        if grant:
-            for candidate in _refused_unused(conn, rows, root):
-                if candidate == prev:
-                    continue
-                drop = (["context.replaces_task_id"] if "replaces_task_id" in context else []) + (
-                    ["context.technical_extra_round.replaces_task_id"]
-                    if "replaces_task_id" in grant else [])
-                return _repost({"context.prev_task_id": candidate}, drop,
-                               context=context, dry_run=dry_run)
-        review = _latest_review(rows, root)
-        if review is None:
+        # Only a drafted grant whose predecessor moves to an already-refused,
+        # unused review/test. A step that needs a future test or review to
+        # record its refusal first is not a hint (the gate cannot judge it yet).
+        if not grant:
             return None
-        # A drafted grant is kept as drafted; only its predecessor moves.
-        rung = grant.get("grant_kind") if grant else next_rung(state)
-        if rung is None:
-            return None
-        if grant:
-            then = {"set": {"context.prev_task_id": "$steps[0].task_id"}}
-        elif rung in _UNVERIFIED_RUNGS:
-            then = _named_rung(rung)
-        else:
-            then = {"set": _rung_patch(project, rung, state, "$steps[0].task_id")}
-        return {"action": "test_then_round", "authority": LADDER_AUTHORITY_REF,
-                "rung": rung,
-                "steps": [
-                    {"task_type": "test", "prev_task_id": review,
-                     "why": "the crew records successor_refused on a failing test"},
-                    {"task_type": "implement", **then,
-                     "only_if": "the test row fails with successor_refused"},
-                ]}
+        drop = (["context.replaces_task_id"] if "replaces_task_id" in context else []) + (
+            ["context.technical_extra_round.replaces_task_id"]
+            if "replaces_task_id" in grant else [])
+        for candidate in _refused_unused(conn, rows, root):
+            if candidate == prev:
+                continue
+            hint = _repost({"context.prev_task_id": candidate}, drop,
+                           context=context, dry_run=dry_run)
+            if hint is not None:
+                return hint
+        return None
 
     if reason == "extra_rounds_exhausted":
-        rung = next_rung(state)
-        if rung is None:
-            return None
-        # The corrective model is judgement; the other rungs are only proposed
-        # once the gate's own dry run admits them (the design id included).
-        if rung == "corrective_round" or dry_run is None:
-            return {"action": "repost", "authority": LADDER_AUTHORITY_REF,
-                    "set": {"context.prev_task_id": prev}, **_named_rung(rung)}
-        requires = (["design_decision_id signed in the policy snapshot "
-                     "(python -m agent_crew.design_decision_id)"] if rung == "design_round" else [])
-        hint = _repost(_rung_patch(project, rung, state, prev), context=context,
-                       dry_run=dry_run, requires=requires)
-        if hint is not None:
-            hint["rung"] = rung
-        return hint
+        # Try the mechanical rungs in ladder order; the gate decides which (if
+        # any) is open, including replacement allowances and voided admissions.
+        # The corrective round needs a judged model and is never proposed.
+        for rung, requires in (("technical_extra_round", ()),
+                               ("design_round", _DESIGN_REQUIRES)):
+            hint = _repost(_rung_patch(project, rung, state, prev), context=context,
+                           dry_run=dry_run, requires=requires, rung=rung)
+            if hint is not None:
+                return hint
     return None
-
-
-def next_admissible_for_review(conn, *, project, review_task_id, parsed=None):
-    """The next rung for a review/test whose successor was cap-refused (notice use)."""
-    rows = _Rows(conn, project, parsed)
-    if review_task_id not in rows.by_id:
-        return None
-    root = rows.root(review_task_id)
-    state = ladder_state(conn, rows, root)
-    rung = next_rung(state)
-    if rung is None:
-        return None
-    if rung in _UNVERIFIED_RUNGS:
-        return {"action": "enqueue", "root": root, "authority": LADDER_AUTHORITY_REF,
-                **_named_rung(rung)}
-    patch = _rung_patch(project, rung, state, review_task_id)
-    return {"action": "enqueue", "rung": rung, "root": root, "set": patch,
-            "authority": LADDER_AUTHORITY_REF}
 
 
 def attach(exc: LineageHumanGateError, conn, **kwargs):

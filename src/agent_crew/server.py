@@ -384,7 +384,8 @@ def _coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
         if not quarantine_field:
             message, decision = _notice_policy.annotate(
                 queue, task, task_id, notice_kind, message, safe_detail,
-                limit=1000)
+                limit=1000,
+                repo=ctx.get('repo') if task is not None else None)
         if notify_fn is not None:
             delivered = bool(notify_fn(message))
         else:

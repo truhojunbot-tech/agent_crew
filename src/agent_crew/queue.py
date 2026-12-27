@@ -3590,10 +3590,20 @@ class TaskQueue:
                 receipt = _copy.deepcopy(receipt)
                 receipt["provenance"]["intent_identity"]["capability_id"] = (
                     candidate.get("capability_id") or identity.get("capability_id"))
+            # The whole read-only admission sequence of this enqueue, so a hint
+            # never passes one gate and fails the next.
             try:
                 admit(candidate, receipt)
+                admit_superseding_root(
+                    conn, project=scope, description=task.description,
+                    task_context=candidate, task_id=task.task_id, parsed=parsed)
             except LineageHumanGateError as refusal:
                 return refusal.reason
+            if active_implement_sibling(
+                    conn, project=task.project, pr_number=pr_number,
+                    task_context=candidate, task_id=task.task_id,
+                    parsed=parsed if task.project == scope else None):
+                return "active_sibling"
             return None
 
         try:
@@ -7074,19 +7084,6 @@ class TaskQueue:
             (task_id,),
         ).fetchone()
         return event["event_id"] if event else None
-
-    def next_admissible_for_review(self, task_id: str) -> Optional[dict]:
-        """The ladder's next rung for a cap-refused review/test (advisory, read-only)."""
-        from agent_crew.next_admissible import next_admissible_for_review
-        conn = self._connect()
-        try:
-            row = conn.execute("SELECT project FROM tasks WHERE task_id=?", (task_id,)).fetchone()
-            if row is None:
-                return None
-            return next_admissible_for_review(conn, project=row["project"],
-                                              review_task_id=task_id)
-        finally:
-            conn.close()
 
     def record_successor_refusal(self, task_id: str, reason: str = "", *,
                                  backfill: bool = False,
