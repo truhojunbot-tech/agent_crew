@@ -1496,15 +1496,23 @@ def _restore_task_wip(queue: TaskQueue, task: TaskRequest, worktree_path: str) -
     info = current.error_info if isinstance(current.error_info, dict) else {}
     sha = info.get("wip_stash")
     context = current.context if isinstance(current.context, dict) else {}
-    source_id = context.get("retry_of")
-    if not sha and isinstance(source_id, str) and source_id != task.task_id:
+    restored_from = None
+    if not sha:
+        source_id = context.get("retry_of")
+        if not isinstance(source_id, str) or not source_id:
+            # Ordinary HTTP tasks can name a source without passing the lineage gate.
+            source_id = context.get("replaces_task_id")
+            if (not isinstance(source_id, str) or not source_id
+                    or not queue.has_replacement_admission(task.task_id, source_id)):
+                return ""
+        if source_id == task.task_id:
+            return ""
         source = queue.get_task(source_id)
         source_info = source.error_info if source and isinstance(source.error_info, dict) else {}
         sha = source_info.get("wip_stash")
-        if source_info.get("wip_restored") == sha:
-            sha = None
-    if not sha:
-        return ""
+        if not sha or source_info.get("wip_restored") == sha:
+            return ""
+        restored_from = source_id
     if info.get("wip_restored") == sha:
         return sha
 
@@ -1520,6 +1528,10 @@ def _restore_task_wip(queue: TaskQueue, task: TaskRequest, worktree_path: str) -
                                    f"git {args[0]} failed")
         queue.annotate_error_info(task.task_id, {"wip_restored": sha})
         task.error_info = {**info, "wip_restored": sha}
+        event_fields = {"wip_stash": sha}
+        if restored_from:
+            event_fields["source_task_id"] = restored_from
+        queue.record_exec_event(task.task_id, "wip_restored", **event_fields)
         logger.info("restored WIP stash %s for task=%s in %s", sha, task.task_id, worktree_path)
         return sha
     except Exception as exc:
@@ -5632,7 +5644,8 @@ def create_app(
                     expected_status="in_progress",
                     before_commit=rebase_restore_before_commit(
                         q(), active_task, terminal_result, repo_cwd=_any_worktree_path()),
-                    dispatcher_failed=status == "failed")
+                    dispatcher_failed=status == "failed",
+                    dispatcher_timeout=status == "timed_out")
                 try:
                     _claude_cloud.record_terminal_cloud_cost(q(), task_id)
                 except Exception:

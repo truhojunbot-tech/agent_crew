@@ -33,8 +33,12 @@ _RESULT_OR_COMMIT_EVENTS = frozenset({
 _PREDISPATCH_TERMINAL_EVENTS = frozenset({
     "force_failed", "dispatcher_failed", "pre_dispatch_refused", "failed",
 })
+_NAMED_REPLACEABLE_TIMEOUT_KINDS = frozenset({
+    "timeout", "dispatcher_idle_timeout",
+})
 _NAMED_REPLACEABLE_FAILURE_KINDS = frozenset({
     "provider_limit", "quota_exceeded", "config_error",
+    *_NAMED_REPLACEABLE_TIMEOUT_KINDS,
 })
 COORDINATOR = {"athena": "athena-ops", "agent_crew": "agent-crew"}
 
@@ -833,7 +837,8 @@ def _replacement_refusal(conn, child, *, named, review_ctx, current_pr_head):
     and may also use the dispatch baseline on rows predating admission stamps.
     """
     row, ctx = child
-    if row["status"] != "failed":
+    allowed_statuses = ("failed", "timed_out") if named else ("failed",)
+    if row["status"] not in allowed_statuses:
         return "not_failed"
     reason = _replacement_head_refusal(ctx, current_pr_head, named=named, review_ctx=review_ctx)
     if reason:
@@ -851,15 +856,21 @@ def _replacement_refusal(conn, child, *, named, review_ctx, current_pr_head):
         return "invalid_error_info"
     if not isinstance(error, dict):
         return "invalid_error_info"
+    if row["status"] == "timed_out" and error.get("final") is not False:
+        return "final_timeout"
     if any(ctx.get(k) for k in _COMMIT_KEYS) or _SUMMARY_COMMIT_RE.search(evidence["summary"] or ""):
         return "commit_recorded"
 
     events = set()
     posted = row["result_posted_at"]
     dispatcher_failed = False
+    timeout_result = None
+    legacy_timeout_notice = False
     for event in conn.execute(
-            "SELECT event, at, fields FROM task_exec_events WHERE task_id=?", (row["task_id"],)):
-        events.add(event["event"])
+            "SELECT event, at, fields FROM task_exec_events WHERE task_id=? ORDER BY event_id",
+            (row["task_id"],)):
+        ev_name = event["event"]
+        events.add(ev_name)
         try:
             fields = json.loads(event["fields"])
         except (TypeError, ValueError):
@@ -867,10 +878,33 @@ def _replacement_refusal(conn, child, *, named, review_ctx, current_pr_head):
         if not isinstance(fields, dict) or any(fields.get(k) for k in _COMMIT_KEYS):
             return "invalid_or_commit_event"
         # _record_end_on writes both timestamps from the exact same value.
-        if (event["event"] == "dispatcher_failed" and fields.get("status") == "failed"
+        if (ev_name == "dispatcher_failed" and fields.get("status") == "failed"
                 and event["at"] == posted):
             dispatcher_failed = True
-    if (posted is not None and not dispatcher_failed) or events & _RESULT_OR_COMMIT_EVENTS:
+            continue
+        if (named and row["status"] == "timed_out" and ev_name == "result"
+                and fields.get("outcome") == "timed_out"
+                and fields.get("status") in (None, "timed_out")
+                and posted is not None and event["at"] == posted
+                and timeout_result is None):
+            timeout_result = fields
+            continue
+        if ev_name in _RESULT_OR_COMMIT_EVENTS:
+            return "worker_result_or_commit"
+        # Older dispatchers claimed this notice only after _fail_if_active
+        # successfully ended the attempt. A worker POST didn't claim it.
+        if (ev_name == "coordinator_notice" and timeout_result is not None
+                and event["at"] >= posted
+                and fields.get("kind") in ("dispatcher_idle_timeout", "dispatcher_timeout")
+                and fields["kind"] == error.get("reason")
+                and evidence["summary"] and fields.get("detail") == evidence["summary"]):
+            legacy_timeout_notice = True
+    if row["status"] == "timed_out":
+        if timeout_result is None or not (
+                timeout_result.get("result_origin") == "dispatcher"
+                or ("result_origin" not in timeout_result and legacy_timeout_notice)):
+            return "worker_result_or_commit"
+    elif posted is not None and not dispatcher_failed:
         return "worker_result_or_commit"
 
     if named:
@@ -883,8 +917,13 @@ def _replacement_refusal(conn, child, *, named, review_ctx, current_pr_head):
             and error.get("reason") == "transient_max_retries"
             and error.get("provider_code") == "http_429"
         )
-        if not legacy_exhausted_429 and not tags & _NAMED_REPLACEABLE_FAILURE_KINDS:
+        matched_kinds = tags & _NAMED_REPLACEABLE_FAILURE_KINDS
+        if not legacy_exhausted_429 and not matched_kinds:
             return "non_replaceable_failure_kind"
+        if (not legacy_exhausted_429
+                and matched_kinds <= _NAMED_REPLACEABLE_TIMEOUT_KINDS
+                and error.get("final") is not False):
+            return "final_timeout"
         if "dispatched" not in events and evidence["dispatched_at"] is None:
             return "missing_dispatch"
     else:
@@ -970,7 +1009,7 @@ def _evidence_ref_resolves(conn, members, roots, value, *, allowed_failed_child=
     if ref in by_id:
         row, ctx = by_id[ref]
         if (allowed_failed_child is not None and ref == allowed_failed_child
-                and row["status"] == "failed"):
+                and row["status"] in ("failed", "timed_out")):
             return True
         return (_is_failed_gate(row, ctx) or durable_cap_refusal(conn, ref) is not None
                 or has_not_run_refusal(conn, row, ctx))
