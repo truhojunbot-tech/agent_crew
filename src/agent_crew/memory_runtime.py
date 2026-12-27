@@ -83,15 +83,23 @@ def prune_checkpoint_revisions(path: str) -> None:
             # itself: other writers can run between any two batches.
             # NOT INDEXED keeps SQLite on rowid lookups instead of walking
             # the entire checkpoint PK prefix for every batch.
-            candidates = """ FROM adr001_memory NOT INDEXED
-                WHERE layer='checkpoint' AND rowid IN (
-                SELECT c.id FROM prune_candidates c CROSS JOIN adr001_memory m
-                WHERE c.rowid BETWEEN ? AND ? AND m.rowid=c.id
-                  AND m.key=c.key AND m.scope=c.scope AND m.version=c.version
-                  AND m.superseded_by=c.superseded_by)"""
-            metrics = "scope,length(CAST(value AS BLOB))"
-            sql = ("SELECT " + metrics + candidates if dry_run else
-                   "DELETE" + candidates + " RETURNING " + metrics)
+            # Keep both statements literal for the single-status-writer guard.
+            if dry_run:
+                sql = """SELECT scope,length(CAST(value AS BLOB))
+                    FROM adr001_memory NOT INDEXED
+                    WHERE layer='checkpoint' AND rowid IN (
+                        SELECT c.id FROM prune_candidates c CROSS JOIN adr001_memory m
+                        WHERE c.rowid BETWEEN ? AND ? AND m.rowid=c.id
+                          AND m.key=c.key AND m.scope=c.scope AND m.version=c.version
+                          AND m.superseded_by=c.superseded_by)"""
+            else:
+                sql = """DELETE FROM adr001_memory NOT INDEXED
+                    WHERE layer='checkpoint' AND rowid IN (
+                        SELECT c.id FROM prune_candidates c CROSS JOIN adr001_memory m
+                        WHERE c.rowid BETWEEN ? AND ? AND m.rowid=c.id
+                          AND m.key=c.key AND m.scope=c.scope AND m.version=c.version
+                          AND m.superseded_by=c.superseded_by)
+                    RETURNING scope,length(CAST(value AS BLOB))"""
             for start in range(1, count + 1, batch):
                 with db:
                     rows = db.execute(sql, (start, min(count, start + batch - 1))).fetchall()

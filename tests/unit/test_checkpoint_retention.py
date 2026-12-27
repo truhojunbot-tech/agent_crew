@@ -52,14 +52,18 @@ def test_retains_head_and_n_per_logical_key_and_full_scope(store, monkeypatch, c
         family = (mr._logical_revision_key(key), json.loads(scope)["task_id"])
         if layer == "checkpoint" and version <= last_pruned.get(family, 0):
             victims.append(row)
-    monkeypatch.setenv(FLAG, "on")
     caplog.set_level(logging.INFO, logger=mr.__name__)
-    mr.prune_checkpoint_revisions(store.path)
+    for mode in ("dry-run", "on"):
+        monkeypatch.setenv(FLAG, mode)
+        caplog.clear()
+        mr.prune_checkpoint_revisions(store.path)
+        if mode == "dry-run":
+            assert rows(store) == before
+        for scope in {r[2] for r in victims}:
+            sizes = [len(r[4].encode()) for r in victims if r[2] == scope]
+            assert any(scope in line and f"pruned_rows={len(sizes)}" in line and
+                       f"freed_bytes={sum(sizes)}" in line for line in caplog.messages)
     assert rows(store) == [r for r in before if r not in victims]
-    for scope in {r[2] for r in victims}:
-        sizes = [len(r[4].encode()) for r in victims if r[2] == scope]
-        assert any(scope in line and f"pruned_rows={len(sizes)}" in line and
-                   f"freed_bytes={sum(sizes)}" in line for line in caplog.messages)
     assert store.retrieve(SCOPE, exact_key="state", layers={"checkpoint"})[0].version == 7
     caplog.clear()
     mr.prune_checkpoint_revisions(store.path)
