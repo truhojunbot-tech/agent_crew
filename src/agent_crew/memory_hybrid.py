@@ -445,6 +445,8 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
             db.commit()
             self._run_migration_once(db, "hybrid_vec_staging_v1", ensure_vector_schema)
             db.commit()
+            self._run_migration_once(db, "hybrid_vec_changes_v1", ensure_vector_schema)
+            db.commit()
             self.vector_schema_ms = (time.perf_counter() - vector_schema_started)*1000
         self._revision_columns = True
 
