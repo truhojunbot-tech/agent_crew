@@ -137,6 +137,23 @@ def wake_key(kind: str, fields: dict, task_id: str, detail: str) -> str:
     return f"{kind}|{item_of(fields, task_id)}|{_id_digest(task_id)}|{reason_class(detail)}"
 
 
+def explicit_lineage_wake(kind: str, fields: dict) -> Optional[str]:
+    """These unresolved decisions take precedence over state-only filtering."""
+    if kind.startswith("lineage_end:"):
+        # lineage_end:<failure> (e.g. cascade_enqueue_failed) is a broken
+        # cascade, never a finished record.
+        return "lineage_end_failure"
+    if kind == "lineage_end" and fields.get("_review_unpublished"):
+        # A verdict withheld from the PR leaves nothing published and no
+        # follow-up row: the coordinator must decide (Codex PR 1452 crew P1).
+        return "review_unpublished"
+    if (kind == "lineage_end" and fields.get("_merge_failed")
+            and fields.get("status") == "completed"):
+        # Immediate merge failures can rely on the completed test's notice.
+        return "merge_failed"
+    return None
+
+
 def decide(kind: str, fields: dict, facts: NoticeFacts, *, task_id: str = "",
            detail: str = "") -> Decision:
     """Pure wake decision for one coordinator notice."""
@@ -149,18 +166,9 @@ def decide(kind: str, fields: dict, facts: NoticeFacts, *, task_id: str = "",
         return Decision(True, "malformed_row", key, evidence)
     if kind.startswith("cascade_enqueue_locked_"):
         return Decision(True, "cascade_lock_no_replay", key, evidence)
-    if kind.startswith("lineage_end:"):
-        # lineage_end:<failure> (e.g. cascade_enqueue_failed) is a broken
-        # cascade, never a finished record.
-        return Decision(True, "lineage_end_failure", key, evidence)
-    if kind == "lineage_end" and fields.get("_review_unpublished"):
-        # A verdict withheld from the PR leaves nothing published and no
-        # follow-up row: the coordinator must decide (Codex PR 1452 crew P1).
-        return Decision(True, "review_unpublished", key, evidence)
-    if (kind == "lineage_end" and fields.get("_merge_failed")
-            and fields.get("status") == "completed"):
-        # Immediate merge failures can rely on the completed test's notice.
-        return Decision(True, "merge_failed", key, evidence)
+    reason = explicit_lineage_wake(kind, fields)
+    if reason:
+        return Decision(True, reason, key, evidence)
     if kind == "lineage_end" and fields.get("status") in ("completed", "cancelled"):
         # A finished lineage is a record. Approved-unmerged PRs are owned by
         # the merge driver (alfred#768) and pr inventory, not by a wake.
@@ -323,6 +331,31 @@ def _merge_op_failed(queue, pr: int, review_id: str | None) -> bool:
     return not review_id or queue.coordinator_notice_detail(review_id, kind) is None
 
 
+def lineage_wake_fields(queue, task, kind: str) -> dict:
+    """Stored evidence shared by suppression, recovery and wake annotation."""
+    if kind != "lineage_end":
+        return {}
+    ctx = task.context if isinstance(task.context, dict) else {}
+    if ctx.get("review_publication"):
+        return {"_review_unpublished": "1"}
+    if getattr(task, "task_type", None) == "test":
+        pr = _pr_number({}, task)
+        if pr and _merge_op_failed(queue, pr, ctx.get("prev_task_id")):
+            return {"_merge_failed": "1"}
+    return {}
+
+
+def requires_lineage_wake(queue, task, kind: str) -> bool:
+    # A #268 hold is a pending decision even if another row continues work.
+    if task.status == "needs_human":
+        from agent_crew.pipeline import pr_number_mismatch
+        if pr_number_mismatch(task.pr_number, task.context.get("pr_number")):
+            return True
+    fields = lineage_wake_fields(queue, task, kind)
+    fields["status"] = task.status
+    return explicit_lineage_wake(kind, fields) is not None
+
+
 def annotate(queue, task, task_id: str, kind: str, message: str, detail: str, *,
              pr_lookup=None, limit: int = 1000,
              repo: Optional[str] = None) -> tuple[str, Optional[Decision]]:
@@ -349,13 +382,7 @@ def annotate(queue, task, task_id: str, kind: str, message: str, detail: str, *,
             if getattr(task, "branch", None):
                 fields["branch"] = task.branch
             fields["_lineage"] = lineage_root_of(task)
-            # The server stores review_publication only when it withheld a
-            # verdict from the PR: that review is unresolved, not a record.
-            if ctx.get("review_publication"):
-                fields["_review_unpublished"] = "1"
-            if (kind == "lineage_end" and getattr(task, "task_type", None) == "test"
-                    and pr and _merge_op_failed(queue, pr, ctx.get("prev_task_id"))):
-                fields["_merge_failed"] = "1"
+            fields.update(lineage_wake_fields(queue, task, kind))
         facts = gather_facts(queue, task, kind, fields, task_id, detail, pr_lookup=pr_lookup)
         decision = decide(kind, fields, facts, task_id=task_id, detail=detail)
         tag = decision.tag()

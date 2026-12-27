@@ -45,10 +45,12 @@ from agent_crew.memory import (
 )
 from agent_crew import memory_ingest as _memory_ingest
 from agent_crew.memory_capture import capture_result_best_effort, capture_merge_best_effort, task_lineage
-from agent_crew.memory_runtime import (SHADOW_MEMORY_DEFAULT_TIMEOUT_SECONDS,
+from agent_crew.memory_runtime import (CHECKPOINT_RETENTION_ENV,
+                                       SHADOW_MEMORY_DEFAULT_TIMEOUT_SECONDS,
                                        SHADOW_RETRIEVAL_MAX_ROWS,
                                        SQLiteMemoryStorage, MemoryScope,
-                                       dispatch_memory_block, memory_enabled)
+                                       dispatch_memory_block, memory_enabled,
+                                       prune_checkpoint_revisions)
 from agent_crew.context_identity import (
     append_attribution_jsonl,
     detect_context_compaction,
@@ -299,6 +301,162 @@ def coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
             _notice_inflight.discard(key)
 
 
+_NOTICE_ACTIONABLE_ONLY_ENV = "AGENT_CREW_NOTICE_ACTIONABLE_ONLY"
+
+# #1441: single classification table for coordinator notice kinds.
+# - "actionable": post to blackboard with a one-line fix: hint.
+# - "state": record task_exec_events coordinator_notice with posted=false and
+#   log to server log; do not post.
+# - "lineage_end": actionable only when the lineage ended unmerged with no live
+#   successor; otherwise state.
+# Unknown new kinds fail open to "actionable".
+COORDINATOR_NOTICE_CLASS: dict[str, str] = {
+    "successor_refused": "actionable",
+    "same_base_publication_blocked": "actionable",
+    "merge_test_pass_missing": "actionable",
+    "chatgpt_review_missing_pinned_pr_or_sha": "actionable",
+    "dispatcher_idle_timeout": "actionable",
+    "dispatcher_timeout": "actionable",
+    "cascade_enqueue_locked_review": "actionable",
+    "lineage_end": "lineage_end",
+    "pool_hold_parked": "state",
+    "chatgpt_review_reposted": "state",
+    "superseded_by_union": "state",
+}
+
+
+def _notice_actionable_only() -> bool:
+    """Default 1 (post only actionable kinds); 0 restores posting every kind."""
+    return os.getenv(_NOTICE_ACTIONABLE_ONLY_ENV, "1").strip().lower() not in (
+        "0", "false", "no", "off",
+    )
+
+
+def _classify_coordinator_notice(
+    queue: TaskQueue, task, notice_kind: str, *, lineage_end: bool,
+) -> tuple[str, Optional[str]]:
+    """Return ``('actionable'|'state', state_reason_or_none)`` (#1441)."""
+    lookup = "lineage_end" if lineage_end else notice_kind
+    kind_class = COORDINATOR_NOTICE_CLASS.get(lookup, "actionable")
+    if kind_class == "state":
+        return "state", notice_kind
+    if kind_class == "lineage_end" and task is not None:
+        reason = queue.lineage_notice_state(task, notice_kind)
+        if reason:
+            return "state", reason
+    return "actionable", None
+
+
+def _extract_notice_reason(refusal_reason: Optional[str], detail: str, task) -> str:
+    if refusal_reason:
+        return refusal_reason.strip()
+    match = re.search(r"\b(?:refusal_reason|reason_code)=([^\s]+)", detail)
+    if match and match.group(1) not in ("other", ""):
+        return match.group(1)
+    token = detail.strip().split(None, 1)[0] if detail.strip() else ""
+    if token in ("base_changed", "head_changed", "receipt_missing",
+                 "receipt_boundary_unavailable", "pr_closed", "pr_merged"):
+        return token
+    info = getattr(task, "error_info", None)
+    if isinstance(info, dict):
+        reason = str(info.get("reason") or "").strip()
+        if reason:
+            return reason
+    return ""
+
+
+def _fix_rounds_ladder_hint(reason: str, ctx: dict) -> str:
+    if ctx.get("design_reconciliation") or ctx.get("grant_kind") == "design_round":
+        return "next ladder rung: corrective_round+model_escalation"
+    if reason == "fix_grant_exhausted" or ctx.get("fix_round_grant"):
+        return "next ladder rung: design round or corrective_round+model_escalation"
+    return "next ladder rung: x1 grant (or design round / corrective_round+model_escalation)"
+
+
+def _coordinator_notice_fix_hint(
+    notice_kind: str,
+    *,
+    refusal_reason: Optional[str] = None,
+    detail: str = "",
+    task=None,
+    ctx: Optional[dict] = None,
+) -> str:
+    """Derive a one-line fix hint from the notice kind and reason code (#1441)."""
+    ctx = ctx if isinstance(ctx, dict) else {}
+    reason = _extract_notice_reason(refusal_reason, detail, task)
+
+    if reason in ("fix_rounds_exhausted", "fix_budget_exhausted", "fix_grant_exhausted"):
+        return _fix_rounds_ladder_hint(reason, ctx)
+    if reason == "base_changed" or (
+            notice_kind in ("same_base_publication_blocked", "merge_test_pass_missing")
+            and "base_changed" in detail):
+        return "update-branch + delta review"
+    if reason == "head_changed" or (
+            notice_kind in ("same_base_publication_blocked", "merge_test_pass_missing")
+            and "head_changed" in detail):
+        return "re-review current PR head and re-run test"
+
+    if notice_kind == "same_base_publication_blocked":
+        return "update-branch + re-run script test on current base"
+    if notice_kind == "merge_test_pass_missing":
+        return "re-run script test on reviewed PR head"
+    if notice_kind == "chatgpt_review_missing_pinned_pr_or_sha":
+        return "re-enqueue review with explicit pr_number and reviewed_sha"
+    if notice_kind in ("dispatcher_idle_timeout", "dispatcher_timeout"):
+        return "inspect pane/log and retry or narrow task scope"
+    if notice_kind.startswith("cascade_enqueue_locked_"):
+        return "enqueue missing successor once queue lock clears"
+    if notice_kind == "no_pr_for_review_exhausted":
+        return "push branch, open PR, and enqueue review with pr_number"
+    if notice_kind == "malformed_stored_row":
+        return "inspect quarantined task row and repair or cancel"
+
+    if notice_kind == "successor_refused":
+        if reason == "default_branch":
+            return "push changes to a feature branch and re-enqueue"
+        if reason == "no_branch_no_pr":
+            return "push branch, open PR, and enqueue review with pr_number"
+        if reason in ("pr_closed", "pr_merged"):
+            return "verify PR state and close or re-target lineage"
+        if reason == "pr_unknown":
+            return "verify GitHub PR state and re-enqueue successor"
+        if reason in ("stale_finding", "no_actionable_findings"):
+            return "inspect review findings and enqueue explicit follow-up if needed"
+        if reason.startswith("HUMAN_GATE:"):
+            return "obtain owner approval before enqueueing successor"
+        if reason == "owner_gate:runtime_STOP":
+            return "wait for owner resume then replay suppressed cascade"
+        if reason in ("owner_gate:canary_HELD", "canary_pending_reresolve"):
+            return "check tokenomics canary state and re-admit when open"
+        if reason == "cross_project":
+            return "re-enqueue on the target project queue"
+        if reason == "integration_wait_expired":
+            return "re-enqueue successor after integration wait clears"
+        if reason.startswith("admission:"):
+            return "resolve admission gate refusal and re-enqueue with required evidence"
+        return "inspect refusal reason and enqueue successor or close lineage"
+
+    if notice_kind == "lineage_end" or notice_kind.startswith("lineage_end:"):
+        if reason == "cascade_enqueue_failed":
+            return "inspect cascade enqueue error and enqueue missing successor"
+        if reason == "no_artifact":
+            return "verify pushed commit/PR and re-submit or re-enqueue"
+        if "test_not_run_provider=true" in detail:
+            return "check test runner/provider failure and re-run test"
+        status = getattr(task, "status", None)
+        if status == "needs_human":
+            return "inspect needs_human reason and unblock or re-enqueue"
+        if status == "failed":
+            return "inspect failure reason and retry or re-scope task"
+        if status == "cancelled":
+            return "confirm cancellation or re-enqueue replacement task"
+        if status == "completed":
+            return "review completed output and merge or close lineage"
+        return "inspect lineage leaf and take next coordinator action"
+
+    return "inspect task and take next coordinator action"
+
+
 def _coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
                             detail: str = "", notify_fn=None, *,
                             fallback_on_claim_lock: bool = False) -> None:
@@ -359,17 +517,38 @@ def _coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
         lineage_end = notice_kind == "lineage_end" or notice_kind.startswith("lineage_end:")
         detail_limit = 800 if lineage_end else 300
         safe_detail = detail.split("\npane_tail:", 1)[0].replace("\n", " ")[:detail_limit]
+        notice_class, state_reason = _classify_coordinator_notice(
+            queue, task, notice_kind, lineage_end=lineage_end)
+        if notice_class == "state" and _notice_actionable_only():
+            if queue.claim_coordinator_notice(
+                task_id, kind, detail=safe_detail, posted=False,
+                state_reason=state_reason,
+            ):
+                logger.info(
+                    "coordinator notice suppressed (state=%s) task=%s kind=%s %s",
+                    state_reason or notice_kind, task_id, notice_kind, safe_detail,
+                )
+            return
+        fix_suffix = ""
+        if notice_class == "actionable":
+            fix_hint = _coordinator_notice_fix_hint(
+                notice_kind, refusal_reason=refusal_reason,
+                detail=safe_detail, task=task, ctx=ctx,
+            )
+            fix_suffix = f" fix: {fix_hint}"
         if quarantine_field:
             message = (f"agent_crew coordinator notice: task={task_id} "
-                       f"kind=malformed_stored_row field={quarantine_field}")
+                       f"kind=malformed_stored_row field={quarantine_field}{fix_suffix}")
         elif lineage_end:
             # C3: lineage ends allow only typed fields, including the repo
             # routing key; branch/session context stays out of this body.
-            message = f"agent_crew coordinator notice: kind=lineage_end {safe_detail}"
+            message = f"agent_crew coordinator notice: kind=lineage_end {safe_detail}{fix_suffix}"
         else:
-            message = (f"agent_crew coordinator notice: task={task_id} kind={notice_kind} "
-                       f"branch={task.branch if task else ''} repo={intent['repo'] if intent else ctx.get('repo') or ''} "
-                       f"session_url={ctx.get('cloud_session_url') or ''} {safe_detail}")[:1000]
+            base = (f"agent_crew coordinator notice: task={task_id} kind={notice_kind} "
+                    f"branch={task.branch if task else ''} repo={intent['repo'] if intent else ctx.get('repo') or ''} "
+                    f"session_url={ctx.get('cloud_session_url') or ''} {safe_detail}")
+            budget = max(0, 1000 - len(fix_suffix))
+            message = f"{base[:budget]}{fix_suffix}"[:1000]
         if not queue.claim_coordinator_notice(task_id, kind, detail=safe_detail):
             return
         if kind.startswith(CONFLICT_REBASE_NOTICE_PREFIX):
@@ -420,8 +599,9 @@ def _coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
             if first:
                 if not message:
                     safe_detail = detail.split("\npane_tail:", 1)[0].replace("\n", " ")[:300]
-                    message = (f"agent_crew coordinator notice: task={task_id} "
-                               f"kind={kind} {safe_detail}")[:1000]
+                    fix_suffix = f" fix: {_coordinator_notice_fix_hint(kind, detail=safe_detail)}"
+                    base = f"agent_crew coordinator notice: task={task_id} kind={kind} {safe_detail}"
+                    message = f"{base[:max(0, 1000 - len(fix_suffix))]}{fix_suffix}"[:1000]
                 try:
                     if notify_fn is not None:
                         delivered = bool(notify_fn(message))
@@ -3362,9 +3542,6 @@ def notify_lineage_end(queue: TaskQueue, task_id: str, *,
     task = queue.get_task(task_id, compact=True)
     if task is None or task.status not in ("completed", "needs_human", "failed", "cancelled"):
         return
-    # A retry or a previously inserted successor still continues the lineage.
-    if retry_kind is None and queue.has_successor(task_id):
-        return
     ctx = task.context if isinstance(task.context, dict) else {}
     # #914 already claimed a durable notice for this refused successor.
     # Sending lineage_end as well would wake the coordinator twice for one end.
@@ -3375,9 +3552,14 @@ def notify_lineage_end(queue: TaskQueue, task_id: str, *,
         outcome = retry_kind[len("lineage_end:"):]
     if retry_kind is None and str(outcome or "").startswith("successor_refused:"):
         return
-    detail = _lineage_end_task_detail(queue, task, retry_kind=retry_kind)
     kind = (f"lineage_end:{outcome}" if isinstance(outcome, str)
             and outcome.startswith("cascade_enqueue_failed:") else "lineage_end")
+    # A normal continuation needs no end notice. An unresolved decision
+    # still needs its own wake, even if a successor was already inserted.
+    if (retry_kind is None and queue.has_successor(task_id)
+            and not _notice_policy.requires_lineage_wake(queue, task, kind)):
+        return
+    detail = _lineage_end_task_detail(queue, task, retry_kind=retry_kind)
     if retry_kind is not None:
         _coordinator_notice_once(queue, task_id, retry_kind, detail, notify_fn)
     else:
@@ -3401,6 +3583,77 @@ def _task_context_open_pr(branch: str, repo: str) -> Optional[int]:
         raise RuntimeError("open PR lookup failed")
     rows = json.loads(result.stdout or "[]")
     return int(rows[0]["number"]) if rows else None
+
+
+async def _memory_ingest_loop(
+    storage,
+    *,
+    idle_interval: float,
+    backfill_max_duty: float,
+    backfill_max_sleep: float,
+    clock: Optional[Callable[[], float]] = None,
+    sleep: Optional[Callable[[float], object]] = None,
+    maintain_kwargs: Optional[dict] = None,
+    max_ticks: Optional[int] = None,
+    on_tick: Optional[Callable[[int, dict], None]] = None,
+) -> None:
+    """Poll live-change checks at idle_interval while duty-pacing bulk catch-up (#1431)."""
+    now_fn = clock or (
+        storage._budget_clock().clock if hasattr(storage, "_budget_clock") else time.monotonic
+    )
+    sleep_fn = sleep or asyncio.sleep
+    extra_kwargs = dict(maintain_kwargs or {})
+    next_bulk_at = 0.0
+    error_backoff = 0.0
+    ticks = 0
+    while max_ticks is None or ticks < max_ticks:
+        ticks += 1
+        allow_bulk = now_fn() >= next_bulk_at
+        result: dict = {}
+        try:
+            started = now_fn()
+            result = await asyncio.to_thread(
+                storage.maintain_vectors,
+                allow_bulk=allow_bulk,
+                **extra_kwargs,
+            )
+            finished = now_fn()
+            elapsed = max(0.0, finished - started)
+            action = result.get("action")
+            status = result.get("status", "")
+            if action == "backoff" or status in ("LOCKED", "STAGING_FULL"):
+                error_backoff = (
+                    idle_interval
+                    if error_backoff <= 0.0
+                    else min(backfill_max_sleep, error_backoff * 2.0)
+                )
+                next_bulk_at = max(next_bulk_at, finished + error_backoff)
+            elif result.get("bulk_worked"):
+                error_backoff = 0.0
+                paced = elapsed * (1.0 - backfill_max_duty) / backfill_max_duty
+                cooldown = min(backfill_max_sleep, max(idle_interval, paced))
+                next_bulk_at = finished + cooldown
+            elif result.get("worked") and result.get("in_progress"):
+                error_backoff = 0.0
+                paced = elapsed * (1.0 - backfill_max_duty) / backfill_max_duty
+                cooldown = min(backfill_max_sleep, max(idle_interval, paced))
+                next_bulk_at = max(next_bulk_at, finished + cooldown)
+            elif not result.get("in_progress"):
+                error_backoff = 0.0
+                next_bulk_at = 0.0
+        except (OSError, ValueError, sqlite3.Error):
+            logger.exception("hybrid memory maintenance failed")
+            error_backoff = (
+                idle_interval
+                if error_backoff <= 0.0
+                else min(backfill_max_sleep, error_backoff * 2.0)
+            )
+            next_bulk_at = now_fn() + error_backoff
+        if on_tick is not None:
+            on_tick(ticks, result)
+        if max_ticks is not None and ticks >= max_ticks:
+            break
+        await sleep_fn(idle_interval)
 
 
 def create_app(
@@ -3490,13 +3743,13 @@ def create_app(
             _memory_provider = NullMemoryProvider()
     _ranked_memory = None
     _ranked_startup_fallback_count = 0
+    memory_db = (os.getenv("AGENT_CREW_MEMORY_DB") or
+                 os.getenv("AGENT_CREW_SHADOW_MEMORY_DB") or "").strip()
     if os.getenv("AGENT_CREW_MEMORY_BACKEND", "").strip().lower() == "hybrid":
         from agent_crew.memory_hybrid import HybridMemoryStorage, StorageRole, backup_daily
-        ranked_db = (os.getenv("AGENT_CREW_MEMORY_DB") or
-                     os.getenv("AGENT_CREW_SHADOW_MEMORY_DB") or "").strip()
-        if ranked_db and os.path.isfile(os.path.expanduser(ranked_db)):
+        if memory_db and os.path.isfile(os.path.expanduser(memory_db)):
             try:
-                _ranked_memory = HybridMemoryStorage(os.path.expanduser(ranked_db), role=StorageRole.SERVING)
+                _ranked_memory = HybridMemoryStorage(os.path.expanduser(memory_db), role=StorageRole.SERVING)
             except (OSError, ValueError, sqlite3.Error) as exc:
                 logger.warning("hybrid memory unavailable: %s", exc)
                 _ranked_startup_fallback_count += 1
@@ -3919,6 +4172,13 @@ def create_app(
         except Exception:
             logger.exception("outbox replay at startup failed — rows remain recoverable")
         background_tasks: list[asyncio.Task] = []
+        if memory_db and os.getenv(CHECKPOINT_RETENTION_ENV):
+            async def checkpoint_retention():
+                try:
+                    await asyncio.to_thread(prune_checkpoint_revisions, memory_db)
+                except (OSError, sqlite3.Error):
+                    logger.exception("checkpoint retention failed")
+            background_tasks.append(asyncio.create_task(checkpoint_retention()))
         ingest_config = os.getenv("AGENT_CREW_MEMORY_INGEST_CONFIG", "").strip()
         if ingest_config:
             try:
@@ -3934,18 +4194,27 @@ def create_app(
                 except (OSError, sqlite3.Error):
                     logger.exception("hybrid memory backup failed")
             async def memory_ingest():
-                while True:
+                def _env_float(name: str, default: float) -> float:
                     try:
-                        await asyncio.to_thread(_ranked_memory.ingest_vectors)
-                        # Publish coverage off the health request path each maintenance cycle.
-                        # Recompute missing cache after restart through bounded staging.
-                        status = await asyncio.to_thread(_ranked_memory.refresh_vector_status)
-                        if status.get('missing') or status['status'] == 'UNKNOWN_DIMENSION':
-                            await asyncio.to_thread(_ranked_memory.backfill_vectors, limit=32)
-                            await asyncio.to_thread(_ranked_memory.ingest_vectors)
-                    except (OSError, ValueError, sqlite3.Error):
-                        logger.exception("hybrid memory maintenance failed")
-                    await asyncio.sleep(1)
+                        return float(os.getenv(name, str(default)))
+                    except ValueError:
+                        return default
+
+                idle_interval = max(0.05, _env_float("AGENT_CREW_MEMORY_INGEST_INTERVAL", 1.0))
+                backfill_max_duty = min(
+                    0.5,
+                    max(0.01, _env_float("AGENT_CREW_MEMORY_BACKFILL_MAX_DUTY", 0.10)),
+                )
+                backfill_max_sleep = max(
+                    idle_interval,
+                    _env_float("AGENT_CREW_MEMORY_BACKFILL_MAX_SLEEP", 15.0),
+                )
+                await _memory_ingest_loop(
+                    _ranked_memory,
+                    idle_interval=idle_interval,
+                    backfill_max_duty=backfill_max_duty,
+                    backfill_max_sleep=backfill_max_sleep,
+                )
             background_tasks.append(asyncio.create_task(memory_ingest()))
             # A daily full-file backup must not delay binding the listener.
             background_tasks.append(asyncio.create_task(memory_backup()))
@@ -9195,7 +9464,7 @@ def create_app(
             if not batch_covered():
                 fail("batch_merged_artifact_unproven")
                 return
-            retry_on_sqlite_lock(q().external_op_mark, op_key, "done")
+            retry_on_sqlite_lock(q().external_op_mark, op_key, "done", merge_repo=_merge_repo)
             progress["outcome"] = "merged"
             capture_merged()
             return
@@ -9401,7 +9670,7 @@ def create_app(
             if not batch_covered():
                 fail("batch_merged_artifact_unproven")
                 return
-            retry_on_sqlite_lock(q().external_op_mark, op_key, "done")
+            retry_on_sqlite_lock(q().external_op_mark, op_key, "done", merge_repo=_merge_repo)
             progress["outcome"] = "merged"
             capture_merged()
             logger.info(f"_auto_merge_pr: merged PR #{pr_number} (squash) → done(receipt) — #171/§5")

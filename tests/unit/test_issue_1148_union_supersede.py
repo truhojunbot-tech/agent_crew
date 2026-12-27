@@ -76,8 +76,16 @@ def test_owner_regression_and_nonancestor(setup):
         events = queue.get_exec_state(task_id)["events"]
         assert any(event["event"] == "union_superseded" for event in events)
     assert queue.get_task("divergent").status == "pending"
-    assert len(notices) == 2
-    assert all("re-enqueue" in notice and "not be revived automatically" in notice for notice in notices)
+    # #1441: superseded_by_union is a state kind — recorded posted=false, not posted.
+    assert notices == []
+    recorded = [
+        e for task_id in ids for e in queue.get_exec_state(task_id)["events"]
+        if e["event"] == "coordinator_notice" and e.get("kind") == "superseded_by_union"
+    ]
+    assert len(recorded) == 2
+    assert all(e["posted"] is False for e in recorded)
+    assert all("re-enqueue" in e["detail"] and "not be revived automatically" in e["detail"]
+               for e in recorded)
     queue.cancel("test-union-1006")
     assert all(queue.get_task(task_id).status == "cancelled" for task_id in ids)
 
@@ -190,7 +198,12 @@ def test_approved_review_creates_union_test_and_supersedes(setup):
     assert test_id == "test-review-union"
     assert queue.get_task("test-988").status == "cancelled"
     assert queue.get_task("test-988").context["cancel_reason"] == f"superseded_by_union:{test_id}"
-    assert len(notices) == 1
+    assert notices == []
+    recorded = [
+        e for e in queue.get_exec_state("test-988")["events"]
+        if e["event"] == "coordinator_notice" and e.get("kind") == "superseded_by_union"
+    ]
+    assert len(recorded) == 1 and recorded[0]["posted"] is False
 
 
 def test_expected_head_outranks_old_review_pin(setup):
