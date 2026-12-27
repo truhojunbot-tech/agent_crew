@@ -1271,7 +1271,9 @@ class SQLiteMemoryStorage:
 
     def put_many_shadow(self, records: list[MemoryRecord], *, retire_keys: tuple[str, ...] = (),
                         max_rows_per_project: int = SHADOW_RETENTION_ROWS_PER_PROJECT,
-                        allow_natural_revival: bool = False) -> None:
+                        allow_natural_revival: bool = False,
+                        supersede_keys: tuple[str, ...] = (),
+                        write_budget_seconds: float | None = None) -> None:
         """Batch derived evidence in one bounded transaction, pruning old captures."""
         if not records:
             return
@@ -1279,13 +1281,28 @@ class SQLiteMemoryStorage:
         if not project or any(r.scope.project != project or r.layer not in {
                 "episodic", "decision", "failure_pattern"} for r in records):
             raise ValueError("shadow batch requires one project and derived layers")
+        if supersede_keys and len(records) != 1:
+            raise ValueError("supersession requires a single replacement")
         with closing(sqlite3.connect(self.path, timeout=shadow_sqlite_timeout_seconds(capture=True))) as db:
             db.execute("BEGIN IMMEDIATE")
+            if write_budget_seconds is not None:
+                deadline = time.monotonic() + write_budget_seconds
+                db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
             self._ensure_revision_columns(db)
             for record in records:
                 scope = _canonical_scope_json(record.scope)
                 self._append_revision(db, record, scope, project_wide=True,
                                       allow_natural_revival=allow_natural_revival)
+            if supersede_keys:
+                # Explicit working-file pointers change natural keys across
+                # commits. Retire their previous heads in the same transaction.
+                replacement = records[0]
+                head = self._family_rows(db, replacement.key, layer=replacement.layer,
+                                         project=project)[0][1]
+                db.executemany(
+                    "UPDATE adr001_memory SET superseded_by=? WHERE layer=? AND key=? "
+                    "AND key<>? AND superseded_by IS NULL AND json_extract(scope,'$.project')=?",
+                    [(head, replacement.layer, key, head, project) for key in supersede_keys])
             for key in retire_keys:
                 head = self._revision_head(db, "failure_pattern", key, project)
                 if head:
@@ -1316,6 +1333,8 @@ class SQLiteMemoryStorage:
                   AND (superseded_by IS NOT NULL OR invalidated_at IS NOT NULL)
                 ORDER BY created DESC,rowid DESC LIMIT ? OFFSET ?)""",
                 (project, SHADOW_PRUNE_BATCH_ROWS, max_rows_per_project))
+            if write_budget_seconds is not None and time.monotonic() >= deadline:
+                raise TimeoutError("shadow batch write deadline exceeded")
             db.commit()
             self._revision_columns = True
 

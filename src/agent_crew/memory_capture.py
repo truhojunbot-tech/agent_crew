@@ -5,23 +5,27 @@ This module only writes observations. It does not promote procedures or enable
 """
 from __future__ import annotations
 
-import json
 import hashlib
+import json
 import logging
 import os
 import re
+import sqlite3
 import subprocess
 from contextlib import closing, nullcontext
+from fnmatch import fnmatchcase
 from pathlib import Path
-import sqlite3
 from time import perf_counter
 from urllib.parse import urlparse
 
+from agent_crew.context_identity import record_context_event
 from agent_crew.memory_runtime import (
-    MemoryRecord, MemoryScope, SQLiteMemoryStorage, ingest_blackboard_entry,
+    MemoryRecord,
+    MemoryScope,
+    SQLiteMemoryStorage,
+    ingest_blackboard_entry,
     shadow_sqlite_timeout_seconds,
 )
-from agent_crew.context_identity import record_context_event
 
 logger = logging.getLogger(__name__)
 
@@ -201,6 +205,27 @@ def task_lineage(db_path: str, task_id: str, *,
         return tuple(predecessors), pr_number
 
 
+# Match the ADR-001 owner-channel token shapes before truncating excerpts.
+_SECRET = re.compile(
+    r"ghp_[A-Za-z0-9]{36}(?![A-Za-z0-9])|github_pat_[A-Za-z0-9_]{22,}"
+    r"|sk-(?:ant|proj)-[A-Za-z0-9_-]{20,}|(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}"
+    r"|xox[abpr]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}(?![0-9A-Z])"
+    r"|(?<![0-9])\d{8,10}:[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])"
+    r"|-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----"
+    r"(?:[\s\S]*?-----END (?:[A-Z0-9]+ )?PRIVATE KEY-----)?"
+)
+
+
+def _redact(value):
+    if isinstance(value, str):
+        return _SECRET.sub("[REDACTED]", value)
+    if isinstance(value, dict):
+        return {_redact(k): _redact(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact(item) for item in value]
+    return value
+
+
 def capture_task_outcome_record(storage: SQLiteMemoryStorage, db_path: str,
                                 task_id: str, *, write: bool = True,
                                 source_db: sqlite3.Connection | None = None) -> MemoryRecord | None:
@@ -278,15 +303,21 @@ def capture_task_outcome_record(storage: SQLiteMemoryStorage, db_path: str,
                        ([f"{project} PR #{pr_number}"] if pr_number else []),
         "source_ref": f"crew-task:{project}:{task_id}",
     }
-    record = MemoryRecord("episodic", f"task_outcome:{project}:{task_id}", value,
+    if _SECRET.search(task_id):
+        raise ValueError("secret in task identity")
+    record = MemoryRecord("episodic", f"task_outcome:{project}:{task_id}", _redact(value),
                           MemoryScope(project=project))
     if write:
         storage.put_many_shadow([record])
     return record
 
 
+# Leave half a second of the five-second lock budget for commit or rollback.
+_BACKFILL_WRITE_SECONDS = 4.5
+
+
 def backfill_task_outcomes(storage: SQLiteMemoryStorage,
-                           task_dbs: list[str]) -> int:
+                           task_dbs: list[str], *, batch_size: int = 100) -> int:
     """Replay terminal tasks from explicit crew DB paths; return changed rows."""
     changed = 0
     for db_path in task_dbs:
@@ -296,6 +327,7 @@ def backfill_task_outcomes(storage: SQLiteMemoryStorage,
             storage._ensure_revision_columns(memory)
             storage._revision_columns = True
             memory.commit()
+            meta = storage._family_meta(memory)
             db.row_factory = sqlite3.Row
             task_ids = [row[0] for row in db.execute(
                 "SELECT task_id FROM tasks WHERE status IN "
@@ -303,28 +335,26 @@ def backfill_task_outcomes(storage: SQLiteMemoryStorage,
             batches: dict[str, list[MemoryRecord]] = {}
             for task_id in task_ids:
                 try:
-                    source_project = db.execute(
-                        "SELECT project FROM tasks WHERE task_id=?", (task_id,),
-                    ).fetchone()[0]
-                    project = canonical_project(source_project or Path(db_path).parent.name)
-                    key = f"task_outcome:{project}:{task_id}"
-                    heads = storage._family_rows(memory, key, layer="episodic", project=project)
-                    before = (heads[0][2],) if heads else None
                     record = capture_task_outcome_record(storage, db_path, task_id,
                                                          write=False, source_db=db)
+                    if record is None:
+                        continue
+                    project = record.scope.project
+                    heads = storage._family_rows(memory, record.key, layer=record.layer,
+                                                 project=project, meta=meta)
                 except ValueError as exc:
-                    logger.warning("task outcome backfill skipped %s: %s", task_id, exc)
+                    logger.warning("task outcome backfill skipped %s: %s", _redact(task_id), exc)
                     continue
-                if record is not None and (before is None or json.loads(before[0]) != record.value):
+                if not heads or json.loads(heads[0][2]) != record.value:
                     changed += 1
                     batch = batches.setdefault(record.scope.project, [])
                     batch.append(record)
-                    if len(batch) >= 100:
-                        storage.put_many_shadow(batch)
+                    if len(batch) >= batch_size:
+                        storage.put_many_shadow(batch, write_budget_seconds=_BACKFILL_WRITE_SECONDS)
                         batch.clear()
             for batch in batches.values():
                 if batch:
-                    storage.put_many_shadow(batch)
+                    storage.put_many_shadow(batch, write_budget_seconds=_BACKFILL_WRITE_SECONDS)
     return changed
 
 
@@ -346,7 +376,10 @@ def capture_document_pointer(storage: SQLiteMemoryStorage, *, repo: str,
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ValueError("document commit must be a full Git SHA")
     canonical = canonical_project(project, repo=repo)
-    lines = [line.strip() for line in content.splitlines() if line.strip()]
+    if _SECRET.search(repo) or _SECRET.search(path):
+        raise ValueError("secret in document identity")
+    clean = _redact(content)
+    lines = [line.strip() for line in clean.splitlines() if line.strip()]
     heading = next((line.lstrip("# ").strip() for line in lines
                     if line.startswith("#")), "")
     title = _pointer_text(heading or Path(path).stem.replace("_", " "),
@@ -354,7 +387,7 @@ def capture_document_pointer(storage: SQLiteMemoryStorage, *, repo: str,
     summary = next((line for line in lines if line != heading and not line.startswith("#")), "")
     if path.endswith(".json"):
         try:
-            document = json.loads(content)
+            document = _redact(json.loads(content))
             summary = str(next((document[key] for key in ("summary", "decision", "verdict", "pass_if")
                                 if key in document), summary)) if isinstance(document, dict) else summary
         except (TypeError, ValueError):
@@ -374,9 +407,9 @@ def capture_document_pointer(storage: SQLiteMemoryStorage, *, repo: str,
     return record
 
 
-def _decision_document_path(path: str) -> bool:
+def _decision_document_path(path: str, patterns: tuple[str, ...] = ()) -> bool:
     """Select committed governance, ADR, spec, prereg, and verdict sources."""
-    return (path == "CLAUDE.md" or
+    return (path == "CLAUDE.md" or any(fnmatchcase(path, p) for p in patterns) or
             (path.startswith(("governance/adr/", "docs/decisions/", "docs/specs/"))
              and path.endswith(".md")) or
             (path.startswith("docs/research/") and "prereg" in path.lower()
@@ -387,7 +420,9 @@ def _decision_document_path(path: str) -> bool:
 def backfill_document_pointers(storage: SQLiteMemoryStorage,
                                repos: list[tuple[str, str]],
                                explicit_files: dict[str, set[str]] | None = None,
-                               historic_files: dict[str, list[tuple[str, str]]] | None = None) -> int:
+                               historic_files: dict[str, list[tuple[str, str]]] | None = None,
+                               *, doc_patterns: dict[str, list[str]] | None = None,
+                               batch_size: int = 100) -> int:
     """Idempotently scan explicit Git repositories and capture committed docs.
 
     A later committed file revision gets its own key. Explicit untracked files
@@ -402,20 +437,25 @@ def backfill_document_pointers(storage: SQLiteMemoryStorage,
         memory.commit()
         for repo, root in repos:
             root_path = Path(root).expanduser().resolve()
-            def git(*args: str) -> str:
+            def git(*args: str, root=root_path) -> str:
                 return subprocess.check_output(
-                    ["git", "-C", str(root_path), *args], text=True,
-                    stderr=subprocess.DEVNULL).strip()
+                    ["git", "-C", str(root), *args], text=True,
+                    stderr=subprocess.DEVNULL, timeout=30).strip()
 
-            ref = next((candidate for candidate in ("HEAD", "origin/main")
-                        if subprocess.run(["git", "-C", str(root_path), "rev-parse",
-                                           "--verify", "--quiet", candidate],
-                                          capture_output=True).returncode == 0), None)
-            if ref is None:
+            # Pin the published snapshot for the entire scan, even if another
+            # worktree fetches while we read individual file revisions.
+            for candidate in ("origin/HEAD", "origin/main", "origin/master", "HEAD"):
+                try:
+                    ref = git("rev-parse", "--verify", "--quiet", f"{candidate}^{{commit}}")
+                    break
+                except subprocess.CalledProcessError:
+                    continue
+            else:
                 raise ValueError(f"no committed Git ref in {root_path}")
             project = canonical_project(repo.rsplit("/", 1)[-1], repo=repo)
             tracked = set(git("ls-tree", "-r", "--name-only", ref).splitlines())
-            paths = sorted({path for path in tracked if _decision_document_path(path)} |
+            patterns = tuple((doc_patterns or {}).get(repo, ()))
+            paths = sorted({path for path in tracked if _decision_document_path(path, patterns)} |
                            (explicit_files or {}).get(repo, set()))
             sources = [(path, ref) for path in paths]
             sources.extend((path, revision) for path, revision in
@@ -429,18 +469,21 @@ def backfill_document_pointers(storage: SQLiteMemoryStorage,
                     if source_ref == ref:
                         commit = git("log", "-1", "--format=%H", ref, "--", path)
                     else:
-                        commit = git("rev-parse", "--verify", f"{source_ref}^{{commit}}")
+                        commit = git("rev-parse", "--verify", "--end-of-options", f"{source_ref}^{{commit}}")
                     if not commit:
                         continue
                     content = subprocess.check_output(
-                        ["git", "-C", str(root_path), "show", f"{source_ref}:{path}"],
-                        text=True, stderr=subprocess.DEVNULL)
+                        ["git", "-C", str(root_path), "show", f"{commit}:{path}"],
+                        text=True, stderr=subprocess.DEVNULL, timeout=30)
                 else:
                     # Explicit local verdicts can be untracked. Anchor the
                     # pointer to the repo snapshot and record their content
                     # digest; never pretend that HEAD contains the file.
-                    commit = git("rev-parse", ref)
-                    content = (root_path / path).read_text(encoding="utf-8")
+                    commit = ref
+                    local = (root_path / path).resolve()
+                    if not local.is_relative_to(root_path):
+                        raise ValueError("working document escapes repository")
+                    content = local.read_text(encoding="utf-8")
                 record = capture_document_pointer(
                     storage, repo=repo, project=project, path=path,
                     commit=commit, content=content, write=False,
@@ -454,25 +497,17 @@ def backfill_document_pointers(storage: SQLiteMemoryStorage,
                         "SELECT key,value FROM adr001_memory "
                         "WHERE json_extract(value,'$.kind')='doc_pointer' "
                         "AND json_extract(value,'$.source_state')='working_file' "
+                        "AND json_extract(scope,'$.project')=? "
                         "AND json_extract(value,'$.repo')=? "
                         "AND json_extract(value,'$.path')=? "
                         "AND superseded_by IS NULL",
-                        (repo, path)).fetchall()
+                        (project, repo, path)).fetchall()
                     if any(json.loads(value).get("content_sha256") ==
                            record.value["content_sha256"] for _, value in previous):
                         continue
-                    storage.put_many_shadow([record], allow_natural_revival=True)
-                    head = storage._family_rows(
-                        memory, record.key, layer=record.layer, project=project)[0][1]
-                    memory.execute(
-                        "UPDATE adr001_memory SET superseded_by=? WHERE key<>? "
-                        "AND superseded_by IS NULL "
-                        "AND json_extract(value,'$.kind')='doc_pointer' "
-                        "AND json_extract(value,'$.source_state')='working_file' "
-                        "AND json_extract(value,'$.repo')=? "
-                        "AND json_extract(value,'$.path')=?",
-                        (head, head, repo, path))
-                    memory.commit()
+                    storage.put_many_shadow(
+                        [record], allow_natural_revival=True, write_budget_seconds=_BACKFILL_WRITE_SECONDS,
+                        supersede_keys=tuple(key for key, _ in previous))
                     changed += 1
                     continue
                 heads = storage._family_rows(
@@ -482,11 +517,11 @@ def backfill_document_pointers(storage: SQLiteMemoryStorage,
                     continue
                 batch.append(record)
                 changed += 1
-                if len(batch) >= 100:
-                    storage.put_many_shadow(batch)
+                if len(batch) >= batch_size:
+                    storage.put_many_shadow(batch, write_budget_seconds=_BACKFILL_WRITE_SECONDS)
                     batch.clear()
             if batch:
-                storage.put_many_shadow(batch)
+                storage.put_many_shadow(batch, write_budget_seconds=_BACKFILL_WRITE_SECONDS)
     return changed
 
 
