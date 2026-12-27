@@ -15,6 +15,250 @@ _PRIVATE_FLEET_IMPORT = re.compile(r"^\s*(?:from|import)\s+alfred(?:\.|\s|$)")
 # Split the project name so an added line containing this detector is not evidence.
 _PRIVATE_HOME_LITERAL = re.compile(
     r"""(['"])[^'"\n]*?/home/[^/'"\s]+/""" + "alf" + r"""red/[^'"\n]*?\1""")
+_SHA40_RE = re.compile(r"[0-9a-fA-F]{40}")
+_DESIGN_CONFORMANCE_BLOCK = re.compile(
+    r"^##\s+Design\s+conformance\b[^\n]*\n+```json\s*\n(.*?)\n```",
+    re.IGNORECASE | re.MULTILINE | re.DOTALL,
+)
+_INVALID_DESIGN_CONFORMANCE = object()
+
+
+def _task_bound_to_pr(task, pr_number: int) -> bool:
+    """Return True when ``task`` is bound exclusively to ``pr_number``."""
+    ctx = task.context if isinstance(task.context, dict) else {}
+    values: list[int] = []
+    for raw in (getattr(task, "pr_number", None), ctx.get("pr_number")):
+        if raw is None or raw == "":
+            continue
+        if isinstance(raw, bool):
+            return False
+        if isinstance(raw, int):
+            values.append(raw)
+        elif isinstance(raw, str) and raw.isdigit():
+            values.append(int(raw))
+        else:
+            return False
+    return bool(values) and all(val == int(pr_number) for val in values)
+
+
+@dataclass(frozen=True)
+class ConformancePersistenceFailure:
+    """No durable verdict. Preserve the original exception for leased replay."""
+
+    error: Exception
+
+    def __bool__(self) -> bool:
+        return False
+
+
+@dataclass(frozen=True)
+class MergeLineage:
+    """Resolved merge gate lineage (implement-rooted or review-rooted; #1456)."""
+
+    kind: str
+    root_task: object
+    review_task: object
+    ancestors: dict
+    error: str = ""
+
+
+def resolve_merge_lineage(queue, review_task_id: str, pr_number: int,
+                          head_sha: str = "", *, head_sha_fn=None) -> MergeLineage:
+    """Resolve the lineage for auto-merge: implement-rooted (unchanged) or review-rooted (#1456).
+
+    A review-rooted lineage is accepted only when its root is a crew review row
+    with no predecessor (``prev_task_id``/``retry_of``/``original_task_id``),
+    every task in the review chain is bound to ``pr_number``, and ``review_task``
+    (the root or its r-successor) has verdict ``approve`` at the current PR head.
+    """
+    from agent_crew.pipeline import _ancestor_tasks_by_id, _lineage_root_task_id
+
+    review_task = queue.get_eligible_task(review_task_id) if review_task_id else None
+    tasks_by_id = _ancestor_tasks_by_id(queue, review_task, eligible_only=True)
+    root_task = (tasks_by_id.get(_lineage_root_task_id(tasks_by_id, review_task))
+                 if review_task else None)
+    root_ctx = (root_task.context
+                if root_task is not None and isinstance(root_task.context, dict) else {})
+
+    # Implement-rooted path (unchanged). A nonempty predecessor at the stopping
+    # point means a missing, quarantined or cyclic edge.
+    if (root_task is not None and root_task.task_type == "implement"
+            and not root_ctx.get("prev_task_id")):
+        return MergeLineage(
+            kind="implement", root_task=root_task,
+            review_task=review_task, ancestors=tasks_by_id,
+        )
+
+    # Review-rooted path (#1456): externally built PRs whose lineage starts at
+    # a crew review row with no predecessor.
+    if (review_task is None or review_task.task_type != "review"
+            or root_task is None or root_task.task_type != "review"
+            or any(root_ctx.get(key) for key in ("prev_task_id", "retry_of", "original_task_id"))
+            or not all(t.task_type == "review" for t in tasks_by_id.values())):
+        return MergeLineage(
+            kind="", root_task=root_task, review_task=review_task, ancestors=tasks_by_id,
+            error=f"conformance gate lineage unresolved for review {review_task_id}",
+        )
+
+    if not all(_task_bound_to_pr(t, pr_number) for t in tasks_by_id.values()):
+        return MergeLineage(
+            kind="", root_task=root_task, review_task=review_task, ancestors=tasks_by_id,
+            error=f"review-rooted lineage not bound to PR #{pr_number} for review {review_task_id}",
+        )
+
+    resolved_head = head_sha or (head_sha_fn() if head_sha_fn is not None else "")
+    if not resolved_head:
+        return MergeLineage(
+            kind="", root_task=root_task, review_task=review_task, ancestors=tasks_by_id,
+            error="PR head unavailable",
+        )
+
+    review_ctx = review_task.context if isinstance(review_task.context, dict) else {}
+    reviewed_sha = review_ctx.get("reviewed_sha") or review_ctx.get("expected_head_sha")
+    if not isinstance(reviewed_sha, str) or not _SHA40_RE.fullmatch(reviewed_sha):
+        return MergeLineage(
+            kind="", root_task=root_task, review_task=review_task, ancestors=tasks_by_id,
+            error=f"review {review_task_id} lacks reviewed_sha",
+        )
+    if reviewed_sha.lower() != resolved_head.lower():
+        return MergeLineage(
+            kind="", root_task=root_task, review_task=review_task, ancestors=tasks_by_id,
+            error=f"PR head {resolved_head[:7]} differs from reviewed SHA {reviewed_sha[:7]}",
+        )
+    if review_task.status != "completed" or review_task.verdict != "approve":
+        return MergeLineage(
+            kind="", root_task=root_task, review_task=review_task, ancestors=tasks_by_id,
+            error=(f"review {review_task_id} is "
+                   f"{review_task.verdict or review_task.status or 'without verdict'}"),
+        )
+
+    return MergeLineage(
+        kind="review", root_task=root_task, review_task=review_task, ancestors=tasks_by_id,
+    )
+
+
+def _lineage_chain(lineage: MergeLineage) -> list:
+    """Return review tasks ordered from ``review_task`` back to ``root_task``."""
+    chain = []
+    current = lineage.review_task
+    seen = set()
+    while current is not None and current.task_id not in seen:
+        seen.add(current.task_id)
+        chain.append(current)
+        ctx = current.context if isinstance(current.context, dict) else {}
+        prev = ctx.get("prev_task_id")
+        current = lineage.ancestors.get(prev) if isinstance(prev, str) else None
+    return chain
+
+
+def _extract_review_design_conformance(lineage: MergeLineage) -> tuple[bool, object, str]:
+    """Read ``design_conformance`` from the review context or description block."""
+    chain = _lineage_chain(lineage)
+    for task in chain:
+        ctx = task.context if isinstance(task.context, dict) else {}
+        if "design_conformance" in ctx and ctx["design_conformance"] is not None:
+            return True, ctx["design_conformance"], task.task_id
+    for task in chain:
+        desc = task.description if isinstance(getattr(task, "description", None), str) else ""
+        match = _DESIGN_CONFORMANCE_BLOCK.search(desc)
+        if match:
+            try:
+                return True, json.loads(match.group(1)), task.task_id
+            except ValueError:
+                return True, _INVALID_DESIGN_CONFORMANCE, task.task_id
+    return False, None, ""
+
+
+def _review_design_conformance_allows_merge(
+    queue,
+    lineage: MergeLineage,
+    *,
+    pr_number: int,
+    head_sha: str,
+) -> bool | ConformancePersistenceFailure:
+    """Check review-rooted design conformance or record external skip (#1456).
+
+    When ``design_conformance`` is present on the review lineage, evaluate it
+    fail-closed. When absent, skip with recorded ``conformance: external_pr_no_implement``.
+    Never mutates the completed review row's status to ``needs_human``.
+    """
+    from agent_crew.queue import retry_on_sqlite_lock
+
+    task_id = lineage.review_task.task_id
+    found, payload, source_task_id = _extract_review_design_conformance(lineage)
+    if not found:
+        record = {
+            "conformance": "external_pr_no_implement",
+            "pr_number": int(pr_number),
+            "head_sha": head_sha,
+            "merge_allowed": True,
+            "skipped": True,
+        }
+        extra = {
+            "conformance": "external_pr_no_implement",
+            "conformance_gate": record,
+        }
+        try:
+            written = retry_on_sqlite_lock(queue.patch_context, task_id, extra)
+            if not written:
+                raise RuntimeError(f"conformance skip record not saved for {task_id}")
+        except Exception as exc:
+            return ConformancePersistenceFailure(exc)
+        return True
+
+    error = ""
+    verdict = "ALLOW"
+    conforms = None
+    if payload is _INVALID_DESIGN_CONFORMANCE or not isinstance(payload, dict):
+        error = f"invalid design_conformance on review {source_task_id}"
+        verdict = "BLOCK"
+    else:
+        has_conforms = "conforms" in payload
+        has_verdict = "verdict" in payload
+        if not has_conforms and not has_verdict:
+            error = f"invalid design_conformance on review {source_task_id}: missing conforms/verdict"
+            verdict = "BLOCK"
+        if has_conforms:
+            if not isinstance(payload["conforms"], bool):
+                error = f"invalid design_conformance.conforms on review {source_task_id}"
+                verdict = "BLOCK"
+            else:
+                conforms = payload["conforms"]
+                if conforms is False:
+                    why = str(payload.get("why") or "conforms=false").strip()
+                    error = f"design_conformance rejected: {why}"
+                    verdict = "BLOCK"
+        if not error and has_verdict:
+            reported = str(payload["verdict"]).strip().upper()
+            if reported == "BLOCK":
+                error = f"design_conformance verdict BLOCK on PR #{pr_number}"
+                verdict = "BLOCK"
+            elif reported in ("ALLOW", "REVIEW"):
+                verdict = reported
+            else:
+                error = f"invalid design_conformance.verdict: {reported!r}"
+                verdict = "BLOCK"
+
+    merge_allowed = not error and verdict != "BLOCK"
+    record = {
+        "verdict": verdict,
+        "source": "review_design_conformance",
+        "source_task_id": source_task_id,
+        "pr_number": int(pr_number),
+        "head_sha": head_sha,
+        "merge_allowed": merge_allowed,
+    }
+    if conforms is not None:
+        record["conforms"] = conforms
+    if error:
+        record["error"] = error
+    try:
+        written = retry_on_sqlite_lock(queue.patch_context, task_id, {"conformance_gate": record})
+        if not written:
+            raise RuntimeError(f"conformance record not saved for {task_id}")
+    except Exception as exc:
+        return ConformancePersistenceFailure(exc)
+    return merge_allowed
 
 
 def _registry_capability_for_paths(project: str, paths: set[str], registry_path: str,
@@ -140,16 +384,6 @@ def test_pass_for_head(queue, review_task_id: str, pr_number: int,
             if not reason:
                 return True
     return False
-
-
-@dataclass(frozen=True)
-class ConformancePersistenceFailure:
-    """No durable verdict. Preserve the original exception for leased replay."""
-
-    error: Exception
-
-    def __bool__(self) -> bool:
-        return False
 
 
 def _record_conformance_gate(queue, task_id: str, record: dict,
