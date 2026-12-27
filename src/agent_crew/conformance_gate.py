@@ -163,6 +163,16 @@ class _ReviewDesignConformanceDeclaration:
     parse_error: str = ""
 
 
+def _decode_conformance_object(pairs: list[tuple[str, object]]) -> dict:
+    """Reject ambiguous decisions before JSON decoding can discard a value."""
+    result = {}
+    for key, value in pairs:
+        if key in ("verdict", "conforms") and key in result:
+            raise ValueError(f"duplicate decision key {key}")
+        result[key] = value
+    return result
+
+
 def _extract_description_design_conformance_blocks(
     desc: str,
     task_id: str,
@@ -259,15 +269,15 @@ def _extract_description_design_conformance_blocks(
                 ))
                 continue
             try:
-                parsed = json.loads(raw_json)
-            except ValueError:
+                parsed = json.loads(raw_json, object_pairs_hook=_decode_conformance_object)
+            except ValueError as exc:
                 declarations.append(_ReviewDesignConformanceDeclaration(
                     source_kind="description",
                     source_task_id=task_id,
                     payload=_INVALID_DESIGN_CONFORMANCE,
                     parse_error=(
                         f"malformed design_conformance on review {task_id}: "
-                        "invalid json"
+                        f"invalid json ({exc})"
                     ),
                 ))
                 continue

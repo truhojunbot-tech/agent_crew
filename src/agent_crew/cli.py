@@ -57,6 +57,7 @@ def _auto_merge_pr(
     *,
     queue,
     review_id: str,
+    review_only: bool = False,
     impl_id: str = "",
     project: str = "",
     task: str = "",
@@ -101,6 +102,17 @@ def _auto_merge_pr(
         click.echo(f"Warning: cannot auto-merge PR #{pr_number} — "
                    f"conformance gate lineage unresolved for review {review_id}")
         return False
+
+    if review_only:
+        if not is_review_rooted:
+            click.echo("--review-id requires a review-rooted lineage.")
+            return False
+        for ancestor in lineage.ancestors.values():
+            declared = ancestor.context.get("repo")
+            if declared and (not isinstance(declared, str)
+                             or github._repo_slug(declared).lower() != resolved_repo.lower()):
+                click.echo(f"Review {ancestor.task_id} specifies a different repository.")
+                return False
 
     if is_review_rooted:
         decision = _review_design_conformance_allows_merge(
@@ -2809,8 +2821,63 @@ def _require_run_admission(repo: str, issue) -> dict:
     return verdict
 
 
+def _open_run_queue(db: str, project: str, allow_cross_project: bool, base: str, *,
+                    require_panes: bool):
+    """Resolve the same project and verify server identity for both run modes."""
+    if not db:
+        project = _select_project(base, project, allow_cross_project)
+        state = _read_state(base, project)
+        if state is None:
+            raise click.ClickException(f"project {project!r} not found in {os.path.expanduser(base)}/")
+        db = state["db"]
+
+    # Pane liveness check — if any required pane is dead, refuse to run.
+    # A dead pane means tasks will be pushed but silently lost; the user must
+    # run 'crew recover' first to restore the panes.
+    if project and require_panes:
+        _st = _read_state(base, project)
+        if _st:
+            _pane_ids = _st.get("pane_ids") or []
+            _dead = [p for p in _pane_ids if not _pane_alive(p)]
+            if _dead:
+                raise click.ClickException(
+                    f"Dead panes detected — run crew recover first "
+                    f"(dead: {', '.join(_dead)})"
+                )
+
+    # A live port can have been recycled for another project. Verify before
+    # opening the queue or enqueuing work into the wrong server (#362).
+    if project:
+        _identity_state = _read_state(base, project)
+        _identity_port = (_identity_state or {}).get("port")
+        if _identity_port:
+            _verify_project_server(_identity_port, project)
+
+    queue = _writable_queue(db, base=base, project=project)
+    return queue, db, project
+
+
+def _merge_existing_review(queue, db: str, review_id: str, repo: str) -> None:
+    """Use the stored review's PR binding without creating or adopting tasks."""
+    from agent_crew import github
+
+    review = queue.get_eligible_task(review_id)
+    if review is None or review.task_type != "review":
+        raise click.ClickException(f"No eligible review with ID {review_id!r}")
+    pr_number = normalize_pr_number(review.pr_number or review.context.get("pr_number"))
+    if not pr_number:
+        raise click.ClickException(f"Review {review_id} has no valid PR number")
+    target = repo or review.context.get("repo")
+    slug = github._repo_slug(target) if isinstance(target, str) else ""
+    if not slug:
+        raise click.ClickException(f"Review {review_id} needs a valid repository (owner/repo or --repo)")
+    if not _auto_merge_pr(pr_number, slug, queue=queue, review_id=review_id,
+                          review_only=True, db=db):
+        raise click.exceptions.Exit(1)
+
+
 @crew.command("run")
-@click.argument("task")
+@click.argument("task", required=False)
 @click.option("--db", default="", help="SQLite DB path (standalone)")
 @click.option("--project", default="", help="Project name (reads DB from state)")
 @click.option("--allow-cross-project", is_flag=True, help="Allow targeting a different cwd project")
@@ -2830,14 +2897,29 @@ def _require_run_admission(repo: str, issue) -> dict:
 @click.option("--repo", default="", help="GitHub repo (owner/repo format)")
 @click.option("--implementer", default="", help="Agent for implementation (claude/codex/gemini)")
 @click.option("--reviewer", default="", help="Agent for review (claude/codex/gemini)")
-@click.option("--auto-merge", is_flag=True, help="Auto-merge PR via gh when loop completes successfully")
-def run_cmd(task: str, db: str, project: str, allow_cross_project: bool, base: str,
+@click.option("--auto-merge", is_flag=True, help="Auto-merge PR via gh after review and test gates pass")
+@click.option("--review-id", metavar="ID",
+              help="With --auto-merge, use an existing external PR review and its test evidence. Omit TASK.")
+def run_cmd(task: str | None, db: str, project: str, allow_cross_project: bool, base: str,
             max_iter: int, no_tester: bool, branch: str, risk_tier: int | None,
             issue: int | None, artifact_kind: str | None, timeout: int,
             create_issue: bool, create_pr: bool, repo: str,
-            implementer: str, reviewer: str, auto_merge: bool):
-    """Run TASK through the code-review loop."""
+            implementer: str, reviewer: str, auto_merge: bool, review_id: str | None):
+    """Run TASK through the code-review loop or merge an existing external review."""
     import urllib.error
+    if review_id is not None:
+        if not review_id.strip() or not auto_merge or task is not None:
+            raise click.UsageError("Use --review-id ID with --auto-merge and without TASK")
+        ctx = click.get_current_context()
+        for option in ("create_issue", "create_pr", "issue", "artifact_kind", "branch",
+                       "max_iter", "no_tester", "implementer", "reviewer", "timeout", "risk_tier"):
+            if ctx.get_parameter_source(option) == ParameterSource.COMMANDLINE:
+                raise click.UsageError(f"--{option.replace('_', '-')} cannot be used with --review-id")
+        queue, db, project = _open_run_queue(db, project, allow_cross_project, base, require_panes=False)
+        return _merge_existing_review(queue, db, review_id, repo)
+
+    if task is None:
+        raise click.MissingParameter(param_hint="TASK", param_type="argument")
     try:
         return _run_loop(task, db, project, allow_cross_project, base, max_iter, no_tester,
                          branch, risk_tier, issue, artifact_kind, timeout, create_issue,
@@ -2881,26 +2963,7 @@ def _run_loop(task: str, db: str, project: str, allow_cross_project: bool, base:
     # #762: the server cwd is another repo; carry --repo on the task itself.
     repo_context = {"repo": repo} if repo else {}
 
-    if not db:
-        project = _select_project(base, project, allow_cross_project)
-        state = _read_state(base, project)
-        if state is None:
-            raise click.ClickException(f"project {project!r} not found in {os.path.expanduser(base)}/")
-        db = state["db"]
-
-    # Pane liveness check — if any required pane is dead, refuse to run.
-    # A dead pane means tasks will be pushed but silently lost; the user must
-    # run 'crew recover' first to restore the panes.
-    if project:
-        _st = _read_state(base, project)
-        if _st:
-            _pane_ids = _st.get("pane_ids") or []
-            _dead = [p for p in _pane_ids if not _pane_alive(p)]
-            if _dead:
-                raise click.ClickException(
-                    f"Dead panes detected — run crew recover first "
-                    f"(dead: {', '.join(_dead)})"
-                )
+    queue, db, project = _open_run_queue(db, project, allow_cross_project, base, require_panes=True)
 
     from agent_crew.loop import (
         DEFAULT_MAX_ITER,
@@ -2917,16 +2980,6 @@ def _run_loop(task: str, db: str, project: str, allow_cross_project: bool, base:
 
     if max_iter <= 0:
         max_iter = DEFAULT_MAX_ITER
-
-    # A live port can have been recycled for another project. Verify before
-    # opening the queue or enqueuing work into the wrong server (#362).
-    if project:
-        _identity_state = _read_state(base, project)
-        _identity_port = (_identity_state or {}).get("port")
-        if _identity_port:
-            _verify_project_server(_identity_port, project)
-
-    queue = _writable_queue(db, base=base, project=project)
 
     wait_timeout = float(timeout)
 

@@ -5,6 +5,7 @@ import sqlite3
 import subprocess
 
 import pytest
+from click.testing import CliRunner
 from fastapi.testclient import TestClient
 
 from agent_crew import cli, conformance_gate, github
@@ -476,6 +477,12 @@ def _complete_test_pass(queue: TaskQueue, task_id: str, *, pr_number: int,
     ))
 
 
+def _run_review_merge(db, review_id, *extra):
+    return CliRunner().invoke(cli.crew, [
+        "run", "--db", str(db), "--auto-merge", "--review-id", review_id, *extra,
+    ])
+
+
 def test_cli_review_rooted_approve_and_pass_publishes_and_merges(tmp_path, monkeypatch):
     monkeypatch.delenv("AGENT_CREW_CONFORMANCE_GATE_CMD", raising=False)
     calls, published = _patch_github(monkeypatch, head=HEAD)
@@ -507,18 +514,25 @@ def test_cli_review_rooted_approve_and_pass_publishes_and_merges(tmp_path, monke
     ))
     _complete_test_pass(queue, "test-cli-1452", pr_number=1452, head_sha=HEAD)
 
-    merged = cli._auto_merge_pr(
-        1452, REPO, queue=queue, review_id="review-cli-r1",
-        project="agent_crew", db=str(db),
-    )
-    assert merged is True
+    result = _run_review_merge(db, "review-cli-r1")
+    assert result.exit_code == 0, result.output
+    assert "Auto-merged PR #1452" in result.output
+    assert {t.task_id for t in queue.list_tasks()} == {
+        "review-cli-r0", "review-cli-r1", "test-cli-1452",
+    }
     assert calls == ["status", "merge"]
     assert published == [(REPO, HEAD, "review-cli-r1", "codex")]
     assert queue.get_task_context("review-cli-r1")["conformance"] == "external_pr_no_implement"
 
 
-@pytest.mark.parametrize("case", ["rc", "head_mismatch", "missing_pass", "dc_block"])
-def test_cli_review_rooted_refusals(tmp_path, monkeypatch, case):
+@pytest.mark.parametrize("case,reason", [
+    ("rc", "request_changes"),
+    ("head_mismatch", "differs from reviewed SHA"),
+    ("missing_pass", "structured test PASS"),
+    ("dc_block", "Conformance gate BLOCK"),
+    ("wrong_repo", "repository"),
+])
+def test_cli_review_rooted_refusals(tmp_path, monkeypatch, case, reason):
     monkeypatch.delenv("AGENT_CREW_CONFORMANCE_GATE_CMD", raising=False)
     pr_head = OTHER_HEAD if case == "head_mismatch" else HEAD
     calls, _ = _patch_github(monkeypatch, head=pr_head)
@@ -547,14 +561,27 @@ def test_cli_review_rooted_refusals(tmp_path, monkeypatch, case):
         ))
         _complete_test_pass(queue, "test-cli-ref", pr_number=1452, head_sha=HEAD)
 
-    merged = cli._auto_merge_pr(
-        1452, REPO, queue=queue, review_id="review-cli-ref",
-        project="agent_crew", db=str(db),
-    )
-    assert merged is False
+    repo = "other/repo" if case == "wrong_repo" else REPO
+    result = _run_review_merge(db, "review-cli-ref", "--repo", repo)
+    assert result.exit_code == 1, result.output
+    assert reason in result.output
     assert calls == []
     if case == "missing_pass":
         assert queue.get_task_status("review-cli-ref") == "completed"
+
+
+@pytest.mark.parametrize("args", [
+    ["--review-id", "review-cli-ref"],
+    ["--auto-merge", "--review-id", ""],
+    ["--auto-merge", "--review-id", "review-cli-ref", "implement this"],
+    ["--auto-merge", "--review-id", "review-cli-ref", "--create-pr"],
+])
+def test_cli_review_selection_rejects_ambiguous_invocations(tmp_path, args):
+    db = tmp_path / "tasks.db"
+    result = CliRunner().invoke(cli.crew, ["run", "--db", str(db), *args])
+    assert result.exit_code == 2, result.output
+    assert "--review-id" in result.output
+    assert not db.exists()
 
 
 def test_cli_implement_root_path_unchanged(tmp_path, monkeypatch):
@@ -585,6 +612,13 @@ def test_cli_implement_root_path_unchanged(tmp_path, monkeypatch):
                  "repo": REPO, "reviewed_sha": HEAD},
     ))
     _complete_test_pass(queue, "test-cli-1456", pr_number=1456, head_sha=HEAD)
+
+    # The external selector cannot run an implementation gate with missing inputs.
+    result = _run_review_merge(db, "review-cli-1456")
+    assert result.exit_code == 1, result.output
+    assert "review-rooted" in result.output
+    assert queue.get_task_status("impl-cli-1456") == "completed"
+    assert calls == []
 
     # Gate unset -> refused and implement task marked needs_human.
     merged = cli._auto_merge_pr(
@@ -629,11 +663,13 @@ def test_cli_review_rooted_design_conformance_allow(tmp_path, monkeypatch):
     ))
     _complete_test_pass(queue, "test-cli-dc-ok", pr_number=1452, head_sha=HEAD)
 
-    merged = cli._auto_merge_pr(
-        1452, REPO, queue=queue, review_id="review-cli-dc-ok",
-        project="agent_crew", db=str(db),
-    )
-    assert merged is True
+    cli._write_state(str(tmp_path), "agent_crew", {"db": str(db)})
+    monkeypatch.delenv("AGENT_CREW_DEFAULT_RISK_TIER", raising=False)
+    result = CliRunner().invoke(cli.crew, [
+        "run", "--project", "agent_crew", "--base", str(tmp_path),
+        "--auto-merge", "--review-id", "review-cli-dc-ok",
+    ])
+    assert result.exit_code == 0, result.output
     assert calls == ["status", "merge"]
     saved = queue.get_task_context("review-cli-dc-ok")
     assert "conformance" not in saved
@@ -809,6 +845,20 @@ def test_server_and_cli_refuse_conflicting_or_self_declared_authors(
 
 
 _CONFORMANCE_BLOCK_CASES = [
+    *(
+        pytest.param(
+            {}, "Root review", {},
+            f"Delta review\n\n## Design conformance\n```json\n{payload}\n```\n",
+            id=f"duplicate_{case}",
+        )
+        for case, payload in [
+            ("verdict_block_allow", '{"verdict":"BLOCK","verdict":"ALLOW"}'),
+            ("verdict_allow_block", '{"verdict":"ALLOW","verdict":"BLOCK"}'),
+            ("conforms_false_true", '{"conforms":false,"conforms":true}'),
+            ("conforms_true_false", '{"conforms":true,"conforms":false}'),
+            ("escaped_verdict", r'{"verdict":"ALLOW","verdi\u0063t":"ALLOW"}'),
+        ]
+    ),
     pytest.param(
         {"design_conformance": {"governing_design": "#1456", "conforms": True, "why": "ok"}},
         "Root review",
@@ -949,11 +999,9 @@ def test_cli_review_rooted_conformance_conflicts_and_malformed_block_merge(
     ))
     _complete_test_pass(queue, "test-dc-cli", pr_number=1452, head_sha=HEAD)
 
-    merged = cli._auto_merge_pr(
-        1452, REPO, queue=queue, review_id="review-chain-r1",
-        project="agent_crew", db=str(db),
-    )
-    assert merged is False
+    result = _run_review_merge(db, "review-chain-r1")
+    assert result.exit_code == 1, result.output
+    assert "Conformance gate BLOCK" in result.output
     assert calls == []
     saved = queue.get_task_context("review-chain-r1")
     assert saved.get("conformance") != "external_pr_no_implement"
