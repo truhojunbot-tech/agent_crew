@@ -280,7 +280,12 @@ def test_merged_fix_without_rereview_admits_fresh_root(q, monkeypatch):
 
 
 def test_admission_without_same_target_failure_skips_landed_prefetch(q, monkeypatch):
-    """#1236: a completed implement alone must not trigger the landed pre-fetch."""
+    """#1236: a completed implement on another issue (or same-PR non-root without
+    same-target failures) must not trigger the landed pre-fetch.
+
+    (#1414: a fresh root on the SAME issue as a completed PR-bound implement
+    intentionally discovers that prior root's merge state for continuation_of.)
+    """
     _live_lineage(q, approve=False, rounds=0)
     q.enqueue(_athena_task('other-rev', 'review', issue=UMBRELLA_ISSUE + 1, pr_number=PR_LANDED + 1))
     _complete(q, 'other-rev', pr_number=PR_LANDED + 1, verdict='request_changes')
@@ -289,7 +294,8 @@ def test_admission_without_same_target_failure_skips_landed_prefetch(q, monkeypa
     original = gate._build_landed_index
     monkeypatch.setattr(gate, '_build_landed_index',
                         lambda *a, **k: builds.append(1) or original(*a, **k))
-    assert q.enqueue(_new_root()) == 'impl-new-root'
+    assert q.enqueue(_new_root('impl-unrelated-issue', issue=UMBRELLA_ISSUE + 2)) == 'impl-unrelated-issue'
+    assert q.enqueue(_athena_task('impl-same-pr', issue=UMBRELLA_ISSUE, pr_number=PR_LANDED)) == 'impl-same-pr'
     assert calls == []
     assert builds == []
 
@@ -1065,6 +1071,10 @@ def test_pr_metadata_lookup_runs_outside_write_lock_even_on_refresh(
     assert q.enqueue(_new_root('normal-root')) == 'normal-root'
     assert observed == [(ATHENA_REPO, PR_LANDED, False)]
     assert len(begins(trace)) >= 1
+    # Clear the admitted pending root before testing the racing refresh on the
+    # same issue (#1414 keeps a live pending chain blocking unbound roots).
+    with q._connect() as conn:
+        conn.execute("DELETE FROM tasks WHERE task_id='normal-root'")
 
     # 2. Racing commit between precheck and BEGIN IMMEDIATE forces the final
     # fallback: pr_landing_metadata must still NEVER be called inside the write lock.

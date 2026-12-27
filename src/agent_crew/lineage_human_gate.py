@@ -3312,16 +3312,40 @@ def _has_non_root_marker(context):
     return _has_orphaned_correction_marker(context)
 
 
+def _has_landing_candidate_row(row, ctx):
+    """Cheap conservative superset of rows that can produce a landed candidate (#1092, #1414).
+
+    Covers both shapes :func:`_build_landed_index` can accept:
+    - a completed PR-bound ``implement`` with a posted result timestamp
+      (:func:`_unreviewed_fix`, with no review or only cancelled reviews);
+    - a completed PR-bound pinned ``approve`` review with a posted result timestamp.
+    """
+    if row["status"] != "completed":
+        return False
+    pr_num, pr_err = _checked_row_pr(row, ctx)
+    if pr_err or pr_num is None:
+        return False
+    if _terminal_result_at(row, require_posted=True) is None:
+        return False
+    if row["task_type"] == "implement":
+        return True
+    if row["task_type"] == "review" and row["verdict"] == "approve":
+        return _checked_review_sha(ctx, expected_pr=pr_num) is not None
+    return False
+
+
 def _landed_prefetch_needed(conn, parsed, *, task_id, pr, seeds, bound, target, target_ids,
-                            check_clean_approved=False):
+                            check_clean_prior=False):
     """Cheap superset of the rows the landed pre-fetch could act on (#1092, #1236, #1414).
 
     Building the landed index re-parses every lineage context, so it runs only
     when a failed, request_changes or cap-refused row outside the admitted
     request's own chain and PR shares its target directly or through a recorded
     intent and its lineage holds a completed PR-bound implement or an approval,
-    OR (for a fresh root candidate) when a same-target prior chain has a
-    completed pinned-approved review whose merge status must be verified.
+    OR (for a fresh root candidate) when any same-target prior chain holds a
+    candidate shape :func:`_build_landed_index` / :func:`_unreviewed_fix` can
+    accept (completed PR-bound implement or pinned approval) whose merge status
+    must be verified.
     """
     if not all(target):
         return False
@@ -3345,14 +3369,13 @@ def _landed_prefetch_needed(conn, parsed, *, task_id, pr, seeds, bound, target, 
             continue
         eligible.append(row)
         eligible_pairs.append((row, ctx))
-    if check_clean_approved and any(
-        row["task_type"] == "review" and row["status"] == "completed"
-        and row["verdict"] == "approve"
-        and _checked_row_pr(row, ctx)[0] is not None
-        and _checked_review_sha(ctx, expected_pr=_checked_row_pr(row, ctx)[0]) is not None
-        for row, ctx in eligible_pairs
-    ):
-        return True
+    if not eligible:
+        return False
+    if check_clean_prior:
+        if any(_has_landing_candidate_row(row, ctx) for row, ctx in eligible_pairs):
+            return True
+        if any(_lineage_can_land(parsed, row["task_id"]) for row in eligible):
+            return True
     failed = _failed_correction_ids(conn, eligible)
     return any(row["task_id"] in failed and _lineage_can_land(parsed, row["task_id"])
                for row in eligible)
@@ -3401,11 +3424,14 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
                admitted.get('target_issue') or admitted.get('issue')) if admitted else
               (context.get('repo'), context.get('issue', context.get('issue_number'))))
     target_ids = set()
-    for intent in intents:
-        recorded_target = (intent.get('target_repo') or intent.get('repo'),
-                           intent.get('target_issue') or intent.get('issue'))
-        if recorded_target == target:
-            target_ids.update(intent['task_ids'])
+    if all(target):
+        for intent in intents:
+            recorded_target = (intent.get('target_repo') or intent.get('repo'),
+                               intent.get('target_issue') or intent.get('issue'))
+            if recorded_target == target:
+                for node in intent['task_ids']:
+                    if node != task_id and node not in bound:
+                        target_ids.add(node)
     seeds = (linked - {task_id}) | set(inherited_roots)
     has_same_pr_rows = pr is not None and any(
         row["pr_number"] == pr or _checked_row_pr(row, ctx)[0] == pr
@@ -3421,7 +3447,7 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
     if not has_continuation and not _landed_prefetch_needed(
             conn, parsed, task_id=task_id, pr=pr, seeds=seeds,
             bound=bound, target=target, target_ids=target_ids,
-            check_clean_approved=is_fresh_root_candidate):
+            check_clean_prior=is_fresh_root_candidate):
         return pr_states
     by_id = {row['task_id']: (row, ctx) for row, ctx, *_ in parsed}
     roots_by_id, candidates, superseded_by, tainted_roots, root_prs = _build_landed_index(
@@ -3443,6 +3469,8 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
     needed = set()
     eligible = []
     for row, ctx, *_ in parsed:
+        if row['task_id'] == task_id:
+            continue
         same_target = bool(target[0] and target[1] and target == (
             ctx.get('repo'), ctx.get('issue', ctx.get('issue_number'))))
         same_pr = pr is not None and row['pr_number'] == pr
@@ -3594,13 +3622,20 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
                admitted.get('target_issue') or admitted.get('issue')) if admitted else
               (context.get('repo'), context.get('issue', context.get('issue_number'))))
     target_roots = set()
+    unresolved_target_intent_ids = set()
     if all(target):
         for intent in intents:
             recorded_target = (intent.get('target_repo') or intent.get('repo'),
                                intent.get('target_issue') or intent.get('issue'))
             if recorded_target == target:
-                target_roots.update(_parsed_root(by_id, node) for node in intent['task_ids'])
-        target_roots.discard(None)
+                for node in intent['task_ids']:
+                    if node == task_id or node in bound:
+                        continue
+                    node_root = _parsed_root(by_id, node)
+                    if node not in by_id or node_root is None:
+                        unresolved_target_intent_ids.add(node)
+                    else:
+                        target_roots.add(node_root)
     # Root self-markers are declarations, not stored edges (as in
     # _resolved_chain): a candidate naming itself as root resolves nothing.
     seeds = {node for node in _lineage_links(context)[0] if node != task_id}
@@ -3701,8 +3736,12 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
     all_prior_terminal = False
     terminal_prior_roots = set()
     nonterminal_prior_roots = set()
-    unresolved_prior_task = None
-    if is_fresh_root and all(target) and prior_target_rows:
+    unresolved_prior_task = (
+        sorted(unresolved_target_intent_ids)[0]
+        if (is_fresh_root and all(target) and unresolved_target_intent_ids) else None
+    )
+    prior_checked = False
+    if is_fresh_root and all(target) and (prior_target_rows or unresolved_target_intent_ids):
         if retired_records is None:
             retired_records = _retired_lineage_records(conn, project=project)
         need_prior_check = (
@@ -3710,15 +3749,14 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
             or bool(failed_ids)
             or bool(pr_states)
             or bool(retired_records)
+            or bool(unresolved_target_intent_ids)
             or any(
-                row['task_type'] == 'review' and row['status'] == 'completed'
-                and row['verdict'] == 'approve'
-                and _checked_row_pr(row, ctx)[0] is not None
-                and _checked_review_sha(ctx, expected_pr=_checked_row_pr(row, ctx)[0]) is not None
+                _has_landing_candidate_row(row, ctx) or _lineage_can_land(parsed, row['task_id'])
                 for row, ctx in prior_target_rows
             )
         )
         if need_prior_check:
+            prior_checked = True
             if landed_index is None:
                 landed_index = _build_landed_index(by_id, parsed, intents=intents)
                 resolved_roots = {landed_index[0].get(node) for node in resolved_ids} - {None}
@@ -3851,20 +3889,40 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
             blocker = (unresolved_prior_task
                        or (sorted(nonterminal_prior_roots)[0] if nonterminal_prior_roots else task_id))
             raise LineageHumanGateError(blocker, 'continuation_of_not_terminal')
+    has_prior_terminal_or_failure = bool(
+        failed_ids or terminal_prior_roots or unresolved_prior_task is not None
+    )
+    live_nonterminal_roots = (
+        sorted(nonterminal_prior_roots)
+        if (is_fresh_root and prior_checked and not all_prior_terminal
+            and has_prior_terminal_or_failure) else []
+    )
     if not failed:
         if is_fresh_root and all_prior_terminal and (terminal_prior_roots or declared_terminal_roots):
             context = {
                 **context,
                 'continuation_of': sorted(terminal_prior_roots | declared_terminal_roots),
             }
-        return context
-    if not error and resolved_ids.intersection(failed):
+            return context
+        if is_fresh_root and prior_checked and not all_prior_terminal:
+            if unresolved_prior_task is not None:
+                raise LineageHumanGateError(
+                    unresolved_prior_task, 'UNKNOWN_LINEAGE:work_intent_binding')
+            if not live_nonterminal_roots:
+                return context
+        else:
+            return context
+    if failed and not error and resolved_ids.intersection(failed):
         return context
 
-    # From here the request claims to be independent of a failed correction.
+    # From here the request claims to be independent of a failed correction
+    # or a non-terminal prior chain on the same target (#1216, #1414).
     failed_roots = {}
     for node in failed:
         failed_roots.setdefault(_parsed_root(by_id, node) or node, []).append(node)
+    for root in live_nonterminal_roots:
+        failed_roots.setdefault(root, [root])
+    first_blocker = next(iter(failed), None) or live_nonterminal_roots[0]
 
     def members_of(root, nodes):
         members = {node for node in by_id if (_parsed_root(by_id, node) or node) == root}
@@ -3881,7 +3939,7 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
             # A stored edge that does not resolve (dangling reference, cycle,
             # unreadable metadata) is refused as exactly that, never read as
             # independence from the failed correction.
-            raise LineageHumanGateError(next(iter(failed)), error)
+            raise LineageHumanGateError(first_blocker, error)
         on_own_pr = {root for root, nodes in failed_roots.items()
                      if pr is not None and any(
                          node in by_id and by_id[node][0]['pr_number'] == pr for node in nodes)}
@@ -3895,7 +3953,7 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
         # or several failed roots to choose among. Nothing here can prove
         # independence, so nothing here admits a root (rev3.1 D1-a, the
         # counterexample of c7668038759).
-        raise LineageHumanGateError(next(iter(failed)), 'UNKNOWN_LINEAGE:work_intent_unresolved')
+        raise LineageHumanGateError(first_blocker, 'UNKNOWN_LINEAGE:work_intent_unresolved')
 
     def lineage_scope(task_ids):
         """Union of every member's recorded scope, or ``None`` when any member
@@ -3913,7 +3971,7 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
     own_scope = _receipt_scope(admitted_receipt, verify_receipt)
     bound_scope = lineage_scope(bound)
     if own_scope is None or bound_scope is None:
-        raise LineageHumanGateError(next(iter(failed)), 'UNKNOWN_LINEAGE:admitted_authority_scope')
+        raise LineageHumanGateError(first_blocker, 'UNKNOWN_LINEAGE:admitted_authority_scope')
     own_scope = own_scope | bound_scope
     for root, nodes in failed_roots.items():
         if not holders[root]:
@@ -3928,10 +3986,13 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
             raise LineageHumanGateError(nodes[0], 'UNKNOWN_LINEAGE:correction_scope_unrecorded')
         if own_scope & other_scope:
             raise LineageHumanGateError(nodes[0], 'UNKNOWN_LINEAGE:independence_unproven')
+    if is_fresh_root and prior_checked and unresolved_prior_task is not None:
+        raise LineageHumanGateError(
+            unresolved_prior_task, 'UNKNOWN_LINEAGE:work_intent_binding')
     if continuation_refs:
         # Never certify a terminal-chain continuation while an unskipped failed
         # chain still exists on the same target (even with disjoint scope).
-        raise LineageHumanGateError(next(iter(failed)), 'continuation_of_not_terminal')
+        raise LineageHumanGateError(first_blocker, 'continuation_of_not_terminal')
     return context
 
 

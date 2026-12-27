@@ -1055,11 +1055,11 @@ def test_exhausted_merged_plus_clean_merged_discovers_both_and_normalizes_refs(
 
 
 @pytest.mark.parametrize('b_state', ['open', 'unknown', 'closed_unretired'])
-def test_exhausted_merged_plus_clean_nonterminal_does_not_certify_terminal_root(
+def test_exhausted_merged_plus_clean_nonterminal_refuses_explicit_and_implicit_unbound(
         tmp_path, monkeypatch, trace, b_state):
     """A merged + B clean approved but OPEN/UNKNOWN/closed-unretired queries BOTH PRs
-    outside the write lock, refuses explicit continuation_of, and never stamps
-    continuation_of on an implicit root; retiring closed-unmerged B enables [A, B]."""
+    outside the write lock and refuses BOTH explicit continuation_of and omitted-declaration
+    unbound roots; retiring closed-unmerged B makes all prior chains terminal -> [A, B]."""
     db_path = str(tmp_path / f'mixed_{b_state}.db')
     queue = TaskQueue(db_path)
     root_a, _, _ = _exhausted_and_approved_chain(
@@ -1099,20 +1099,21 @@ def test_exhausted_merged_plus_clean_nonterminal_does_not_certify_terminal_root(
         )
         assert (ATHENA_REPO, 1542, False) in observed
 
-    # Implicit fresh root queries BOTH PRs and does NOT get certified with continuation_of.
+    # Implicit unbound root (omitted continuation_of, no work_intent/scope) queries BOTH PRs
+    # outside the write lock and refuses instead of getting a silently fresh budget.
     observed.clear()
-    assert queue.enqueue(_athena_task('impl-not-certified', repo=ATHENA_REPO,
-                                      issue=1540, pr_number=None)) == 'impl-not-certified'
+    denied(
+        queue,
+        _athena_task('impl-not-certified', repo=ATHENA_REPO, issue=1540, pr_number=None),
+        'UNKNOWN_LINEAGE:work_intent_unresolved',
+    )
     assert sorted(observed) == [(ATHENA_REPO, 1541, False), (ATHENA_REPO, 1542, False)]
     reloaded = TaskQueue(db_path)
-    assert 'continuation_of' not in reloaded.get_task('impl-not-certified').context
+    assert reloaded.get_task('impl-not-certified') is None
     assert _extra_grant_event_count(reloaded) == grants_before
 
-    # When B is closed unmerged, retiring B via #1290 (in a clean queue without
-    # impl-not-certified pending) makes all prior roots terminal -> [A, B].
+    # When B is closed unmerged, retiring B via #1290 makes all prior roots terminal -> [A, B].
     if b_state == 'closed_unretired':
-        with reloaded._connect() as conn:
-            conn.execute("DELETE FROM tasks WHERE task_id='impl-not-certified'")
         _mock_closure(monkeypatch, {(ATHENA_REPO, 1542): _closed_unmerged(CLOSED_AT)})
         assert reloaded.retire_closed_lineage(root_b, authority='alfred')['retired'] is True
         observed.clear()
@@ -1120,9 +1121,9 @@ def test_exhausted_merged_plus_clean_nonterminal_does_not_certify_terminal_root(
             'impl-after-b-retired', repo=ATHENA_REPO, issue=1540, pr_number=None,
         )) == 'impl-after-b-retired'
         assert observed == [(ATHENA_REPO, 1541, False)]
-        assert TaskQueue(db_path).get_task('impl-after-b-retired').context['continuation_of'] == [
-            root_a, root_b,
-        ]
+        stored = TaskQueue(db_path).get_task('impl-after-b-retired')
+        assert stored.context['continuation_of'] == [root_a, root_b]
+        assert _extra_grant_event_count(TaskQueue(db_path)) == grants_before
 
 
 def test_orphaned_correction_and_replacement_markers_refused(q, monkeypatch):
@@ -1213,3 +1214,364 @@ def test_disjoint_scope_independent_admission_preserved_without_forged_continuat
         external_operation_id='op-c', changed_paths=['src/module_c.py'],
     )) == 'ind-c-clean'
     assert 'continuation_of' not in q.get_task('ind-c-clean').context
+
+
+# ── r2 regressions (c8102013916): candidate superset, omitted mixed-state, unresolved intents ──
+
+
+@pytest.mark.parametrize('with_cancelled_review', [False, True])
+def test_unreviewed_or_cancelled_review_completed_impl_implicit_explicit_parity(
+        tmp_path, monkeypatch, trace, with_cancelled_review):
+    """Completed PR-bound implement with exact head and no review (or only cancelled
+    reviews) achieves implicit/explicit parity, fetches outside BEGIN IMMEDIATE,
+    normalizes continuation_of=['A'] across restart, writes zero grants, and fails
+    closed on open, unknown, mismatched SHA, and earlier/equal merge timestamps."""
+    suffix = 'cancelled' if with_cancelled_review else 'norev'
+    issue = 1610 if not with_cancelled_review else 1611
+    pr_num = 1615 if not with_cancelled_review else 1616
+
+    def _seed_queue(db_file):
+        queue = TaskQueue(str(db_file))
+        queue.enqueue(_athena_task('prior-a', repo=ATHENA_REPO, issue=issue, pr_number=pr_num))
+        _complete(queue, 'prior-a', pr_number=pr_num, commit=HEAD_A)
+        queue.merge_task_context('prior-a', {'result_commit': HEAD_A})
+        with queue._connect() as conn:
+            conn.execute(
+                "UPDATE tasks SET result_posted_at=100.0, status_changed_at=100.0 "
+                "WHERE task_id='prior-a'",
+            )
+        if with_cancelled_review:
+            queue.enqueue(_athena_task(
+                'prior-a-rev-cancelled', 'review', repo=ATHENA_REPO, issue=issue,
+                pr_number=pr_num, prev_task_id='prior-a', reviewed_sha=HEAD_A,
+            ))
+            assert queue.cancel('prior-a-rev-cancelled')
+        return queue
+
+    # Negative controls: open, unknown, mismatched SHA, earlier merge, equal merge.
+    for label, meta in (
+        ('open', _open(HEAD_A)),
+        ('unknown', {'state': 'unknown', 'head_sha': '', 'merged_at': None}),
+        ('wrong-sha', _merged(HEAD_B, merged_at=200.0)),
+        ('earlier-ts', _merged(HEAD_A, merged_at=90.0)),
+        ('equal-ts', _merged(HEAD_A, merged_at=100.0)),
+    ):
+        neg_q = _seed_queue(tmp_path / f'unrev_neg_{suffix}_{label}.db')
+        observed = []
+
+        def guarded_neg(pr_number, repo=None, timeout=20.0, cwd=None, _meta=meta):
+            observed.append((repo, int(pr_number), trace.write_open()))
+            return _meta
+
+        monkeypatch.setattr(github, 'pr_landing_metadata', guarded_neg)
+        denied(
+            neg_q,
+            _athena_task(f'exp-{label}', repo=ATHENA_REPO, issue=issue, pr_number=None,
+                         continuation_of=['prior-a']),
+            'continuation_of_not_terminal',
+        )
+        assert observed == [(ATHENA_REPO, pr_num, False)]
+        observed.clear()
+        assert neg_q.enqueue(
+            _athena_task(f'imp-{label}', repo=ATHENA_REPO, issue=issue, pr_number=None)
+        ) == f'imp-{label}'
+        assert observed == [(ATHENA_REPO, pr_num, False)]
+        assert 'continuation_of' not in neg_q.get_task(f'imp-{label}').context
+        assert _extra_grant_event_count(neg_q) == 0
+
+    # Positive controls: implicit and explicit both fetch outside write lock and stamp ['prior-a'].
+    for mode in ('implicit', 'explicit'):
+        db_file = tmp_path / f'unrev_pos_{suffix}_{mode}.db'
+        pos_q = _seed_queue(db_file)
+        observed = []
+
+        def guarded_pos(pr_number, repo=None, timeout=20.0, cwd=None):
+            observed.append((repo, int(pr_number), trace.write_open()))
+            return _merged(HEAD_A, merged_at=200.0)
+
+        monkeypatch.setattr(github, 'pr_landing_metadata', guarded_pos)
+        extra_ctx = {'continuation_of': 'prior-a'} if mode == 'explicit' else {}
+        assert pos_q.enqueue(_athena_task(
+            f'fresh-{mode}', repo=ATHENA_REPO, issue=issue, pr_number=None, **extra_ctx,
+        )) == f'fresh-{mode}'
+        assert observed == [(ATHENA_REPO, pr_num, False)]
+        reloaded = TaskQueue(str(db_file))
+        stored = reloaded.get_task(f'fresh-{mode}')
+        assert stored is not None
+        assert stored.context['continuation_of'] == ['prior-a']
+        assert 'cap_inherited_from' not in stored.context
+        assert _extra_grant_event_count(reloaded) == 0
+
+
+def test_mixed_merged_a_and_clean_open_b_disjoint_scope_and_bound_correction_controls(
+        tmp_path, monkeypatch, trace):
+    """A exhausted+merged + B clean pinned-approved OPEN on another PR:
+    - explicit and omitted declarations both refuse an unbound fresh root;
+    - verified disjoint-scope work_intent admits without continuation_of (while
+      overlapping scope or explicit continuation_of still refuses);
+    - a bound correction on B retains B's fix budget;
+    - once B also merges, all-terminal A+B admits with fresh budget and [A, B] persisted."""
+    db_path = str(tmp_path / 'mixed_controls.db')
+    queue = TaskQueue(db_path)
+    root_a, _, _ = _exhausted_and_approved_chain(
+        queue, prefix='ca', repo=ATHENA_REPO, issue=1620, pr_number=1621, approved_sha=HEAD_A,
+    )
+    grants_before = _extra_grant_event_count(queue)
+    _mock_landing(monkeypatch, {(ATHENA_REPO, 1621): _merged(HEAD_A)})
+
+    # Clean pinned-approved chain B on PR 1622 with recorded work_intent and scope.
+    queue.enqueue(_athena_task(
+        'cb-root', repo=ATHENA_REPO, issue=1620, pr_number=1622,
+        fix_round_grant=0, changed_paths=['src/module_b.py'],
+    ))
+    _complete(queue, 'cb-root', pr_number=1622, commit=HEAD_B)
+    queue.enqueue(_athena_task(
+        'cb-approve', 'review', repo=ATHENA_REPO, issue=1620, pr_number=1622,
+        prev_task_id='cb-root', reviewed_sha=HEAD_B, fix_round_grant=0,
+        changed_paths=['src/module_b.py'],
+    ))
+    _complete(queue, 'cb-approve', pr_number=1622, verdict='approve')
+    with queue._connect() as conn:
+        for op_id, ids in (('op-cb', ('cb-root', 'cb-approve')), ('op-cc', ()), ('op-overlap', ())):
+            queue._insert_work_intent_on(conn, dict(
+                external_operation_id=op_id, project='agent_crew',
+                repo=ATHENA_REPO, issue=1620,
+                coordinator_identity='coordinator', coordinator_session='session',
+                priority=1, risk_tier=1, execution_slo_s=300,
+            ), None, 1)
+            for nid in ids:
+                queue._bind_work_intent_on(conn, op_id, nid, 2, project='agent_crew')
+
+    observed = []
+
+    def guarded_open(pr_number, repo=None, timeout=20.0, cwd=None):
+        observed.append((repo, int(pr_number), trace.write_open()))
+        if int(pr_number) == 1621:
+            return _merged(HEAD_A)
+        if int(pr_number) == 1622:
+            return _open(HEAD_B)
+        return {'state': 'unknown', 'head_sha': '', 'merged_at': None}
+
+    monkeypatch.setattr(github, 'pr_landing_metadata', guarded_open)
+
+    # Unbound omitted declaration and explicit continuation_of both refuse.
+    denied(
+        queue,
+        _athena_task('unbound-omitted', repo=ATHENA_REPO, issue=1620, pr_number=None),
+        'UNKNOWN_LINEAGE:work_intent_unresolved',
+    )
+    assert sorted(observed) == [(ATHENA_REPO, 1621, False), (ATHENA_REPO, 1622, False)]
+    denied(
+        queue,
+        _athena_task('unbound-explicit', repo=ATHENA_REPO, issue=1620, pr_number=None,
+                     continuation_of=[root_a]),
+        'continuation_of_not_terminal',
+    )
+
+    # Overlapping scope and forged continuation_of under a disjoint intent both refuse.
+    denied(
+        queue,
+        _athena_task('overlap-c', repo=ATHENA_REPO, issue=1620, pr_number=None,
+                     external_operation_id='op-overlap', changed_paths=['src/module_b.py']),
+        'UNKNOWN_LINEAGE:independence_unproven',
+    )
+    denied(
+        queue,
+        _athena_task('disjoint-forged-cont', repo=ATHENA_REPO, issue=1620, pr_number=None,
+                     external_operation_id='op-cc', changed_paths=['src/module_c.py'],
+                     continuation_of=[root_a]),
+        'continuation_of_not_terminal',
+    )
+
+    # Verified disjoint-scope intent control admits without continuation_of!
+    assert queue.enqueue(_athena_task(
+        'disjoint-c', repo=ATHENA_REPO, issue=1620, pr_number=None,
+        external_operation_id='op-cc', changed_paths=['src/module_c.py'],
+    )) == 'disjoint-c'
+    assert 'continuation_of' not in queue.get_task('disjoint-c').context
+
+    # Bound correction on B retains B's own cap (exhausting B blocks bound fixes on B).
+    queue.enqueue(_athena_task(
+        'cb-rc', 'review', repo=ATHENA_REPO, issue=1620, pr_number=1622,
+        prev_task_id='cb-root', reviewed_sha=HEAD_C, fix_round_grant=0,
+    ))
+    _complete(queue, 'cb-rc', pr_number=1622, verdict='request_changes')
+    assert auto_enqueue_fix(
+        queue, 'cb-rc', repo=ATHENA_REPO, pr_state_fn=lambda _: 'open',
+        head_sha_fn=lambda *a, **k: HEAD_C,
+        already_announced_fn=lambda *a, **k: True,
+        comment_fn=lambda *a: None, coordinator_notify_fn=lambda _: True,
+    ) is None
+    denied(
+        queue,
+        _athena_task('cb-bound-fix', repo=ATHENA_REPO, issue=1620, pr_number=1622,
+                     prev_task_id='cb-rc'),
+        'fix_budget_exhausted',
+    )
+    assert _extra_grant_event_count(queue) == grants_before
+
+    # Separate clean DB: all-terminal A+B admits with fresh budget and [A, B] persisted.
+    db_all = str(tmp_path / 'mixed_all_terminal.db')
+    q_all = TaskQueue(db_all)
+    ra, _, _ = _exhausted_and_approved_chain(
+        q_all, prefix='ta', repo=ATHENA_REPO, issue=1620, pr_number=1621, approved_sha=HEAD_A,
+    )
+    grants_all = _extra_grant_event_count(q_all)
+    _mock_landing(monkeypatch, {(ATHENA_REPO, 1621): _merged(HEAD_A)})
+    rb, _ = _clean_approved_chain(
+        q_all, prefix='tb', repo=ATHENA_REPO, issue=1620, pr_number=1622, approved_sha=HEAD_B,
+    )
+    _mock_landing(monkeypatch, {
+        (ATHENA_REPO, 1621): _merged(HEAD_A),
+        (ATHENA_REPO, 1622): _merged(HEAD_B),
+    })
+    assert q_all.enqueue(_athena_task(
+        'fresh-ab', repo=ATHENA_REPO, issue=1620, pr_number=None,
+    )) == 'fresh-ab'
+    reloaded = TaskQueue(db_all)
+    assert reloaded.get_task('fresh-ab').context['continuation_of'] == [ra, rb]
+    assert 'cap_inherited_from' not in reloaded.get_task('fresh-ab').context
+    assert _extra_grant_event_count(reloaded) == grants_all
+
+
+def test_unresolved_work_intent_members_refuse_terminal_certification(
+        tmp_path, monkeypatch, trace):
+    """Unresolved same-target work_intents task_ids (missing-only, dangling-only, or
+    mixed known/missing) refuse terminal certification instead of being dropped;
+    empty not-yet-admitted current intent, wrong-target dangling intent, actual pending
+    member omitting issue, and all-resolvable terminal members behave as required."""
+    def _add_intent(queue, op_id, task_ids, *, repo=ATHENA_REPO, issue=1630):
+        with queue._connect() as conn:
+            queue._insert_work_intent_on(conn, dict(
+                external_operation_id=op_id, project='agent_crew',
+                repo=repo, issue=issue,
+                coordinator_identity='coordinator', coordinator_session='session',
+                priority=1, risk_tier=1, execution_slo_s=300,
+            ), None, 1)
+            for nid in task_ids:
+                queue._bind_work_intent_on(conn, op_id, nid, 2, project='agent_crew')
+
+    # 1. Missing-only same-target work_intent alongside merged A: refuses both explicit & implicit.
+    q1 = TaskQueue(str(tmp_path / 'missing_alongside_a.db'))
+    root_a, _ = _clean_approved_chain(
+        q1, prefix='ua', repo=ATHENA_REPO, issue=1630, pr_number=1631, approved_sha=HEAD_A,
+    )
+    _add_intent(q1, 'op-missing', ['missing-prior'])
+    _mock_landing(monkeypatch, {(ATHENA_REPO, 1631): _merged(HEAD_A)})
+    denied(
+        q1,
+        _athena_task('exp-missing', repo=ATHENA_REPO, issue=1630, pr_number=None,
+                     continuation_of=[root_a]),
+        'continuation_of_not_terminal',
+    )
+    denied(
+        q1,
+        _athena_task('imp-missing', repo=ATHENA_REPO, issue=1630, pr_number=None),
+        'UNKNOWN_LINEAGE:work_intent_binding',
+    )
+
+    # 2. Dangling-only group (no extant tasks on the target at all): refuses implicit root.
+    q2 = TaskQueue(str(tmp_path / 'dangling_only.db'))
+    _add_intent(q2, 'op-dangling-only', ['missing-prior'], issue=1632)
+    denied(
+        q2,
+        _athena_task('imp-dangling-only', repo=ATHENA_REPO, issue=1632, pr_number=None),
+        'UNKNOWN_LINEAGE:work_intent_binding',
+    )
+
+    # 3. Mixed known + missing members in one same-target work_intent: refuses both.
+    q3 = TaskQueue(str(tmp_path / 'mixed_known_missing.db'))
+    ra3, _ = _clean_approved_chain(
+        q3, prefix='um', repo=ATHENA_REPO, issue=1633, pr_number=1634, approved_sha=HEAD_A,
+    )
+    _add_intent(q3, 'op-mixed', [ra3, 'missing-prior'], issue=1633)
+    _mock_landing(monkeypatch, {(ATHENA_REPO, 1634): _merged(HEAD_A)})
+    denied(
+        q3,
+        _athena_task('exp-mixed', repo=ATHENA_REPO, issue=1633, pr_number=None,
+                     continuation_of=[ra3]),
+        'UNKNOWN_LINEAGE:continuation_of',
+    )
+    denied(
+        q3,
+        _athena_task('imp-mixed', repo=ATHENA_REPO, issue=1633, pr_number=None),
+        'UNKNOWN_LINEAGE:work_intent_binding',
+    )
+
+    # 4. Positive control: actual extant pending row B omitting issue, bound to same-target intent.
+    q4 = TaskQueue(str(tmp_path / 'pending_member.db'))
+    ra4, _ = _clean_approved_chain(
+        q4, prefix='up', repo=ATHENA_REPO, issue=1635, pr_number=1636, approved_sha=HEAD_A,
+    )
+    pending_b = TaskRequest(
+        task_id='pending-b-no-issue', task_type='implement', description='pending',
+        project='agent_crew', branch='agent/pending-b', pr_number=None,
+        context={'repo': ATHENA_REPO, 'risk_tier': 1, 'crew_run_branch': True},
+    )
+    assert q4.enqueue(pending_b) == 'pending-b-no-issue'
+    _add_intent(q4, 'op-pending-b', ['pending-b-no-issue'], issue=1635)
+    _mock_landing(monkeypatch, {(ATHENA_REPO, 1636): _merged(HEAD_A)})
+    denied(
+        q4,
+        _athena_task('exp-pending-b', repo=ATHENA_REPO, issue=1635, pr_number=None,
+                     continuation_of=[ra4]),
+        'continuation_of_not_terminal',
+    )
+    denied(
+        q4,
+        _athena_task('imp-pending-b', repo=ATHENA_REPO, issue=1635, pr_number=None),
+        'UNKNOWN_LINEAGE:work_intent_unresolved',
+    )
+
+    # 5. Wrong-target exclusion + legitimate empty current intent + all-resolvable terminal
+    #    members (including a merged root omitting issue in its own context) + restart readback.
+    db5 = str(tmp_path / 'all_resolvable_terminal.db')
+    q5 = TaskQueue(db5)
+    ra5, _ = _clean_approved_chain(
+        q5, prefix='ut', repo=ATHENA_REPO, issue=1637, pr_number=1638, approved_sha=HEAD_A,
+    )
+    # Chain B omits issue in its own task contexts, bound via same-target work_intent.
+    b_no_issue = TaskRequest(
+        task_id='tb-no-issue', task_type='implement', description='b',
+        project='agent_crew', branch='agent/tb-no-issue', pr_number=1639,
+        context={'repo': ATHENA_REPO, 'pr_number': 1639, 'risk_tier': 1, 'crew_run_branch': True},
+    )
+    assert q5.enqueue(b_no_issue) == 'tb-no-issue'
+    _complete(q5, 'tb-no-issue', pr_number=1639, commit=HEAD_B)
+    b_approve = TaskRequest(
+        task_id='tb-no-issue-approve', task_type='review', description='approve b',
+        project='agent_crew', branch='agent/tb-no-issue', pr_number=1639,
+        context={'repo': ATHENA_REPO, 'pr_number': 1639, 'prev_task_id': 'tb-no-issue',
+                 'reviewed_sha': HEAD_B, 'risk_tier': 1},
+    )
+    assert q5.enqueue(b_approve) == 'tb-no-issue-approve'
+    _complete(q5, 'tb-no-issue-approve', pr_number=1639, verdict='approve')
+    _add_intent(q5, 'op-tb', ['tb-no-issue', 'tb-no-issue-approve'], issue=1637)
+    # Empty not-yet-admitted current intent for the incoming root: allowed!
+    _add_intent(q5, 'op-incoming-empty', [], issue=1637)
+    # Wrong-target dangling intent on another issue: excluded!
+    _add_intent(q5, 'op-wrong-target-missing', ['missing-other-issue'], issue=9999)
+
+    observed = []
+
+    def guarded_all(pr_number, repo=None, timeout=20.0, cwd=None):
+        observed.append((repo, int(pr_number), trace.write_open()))
+        if int(pr_number) == 1638:
+            return _merged(HEAD_A)
+        if int(pr_number) == 1639:
+            return _merged(HEAD_B)
+        return {'state': 'unknown', 'head_sha': '', 'merged_at': None}
+
+    monkeypatch.setattr(github, 'pr_landing_metadata', guarded_all)
+    assert q5.enqueue(_athena_task(
+        'fresh-all-resolvable', repo=ATHENA_REPO, issue=1637, pr_number=None,
+        external_operation_id='op-incoming-empty',
+    )) == 'fresh-all-resolvable'
+    assert sorted(observed) == [(ATHENA_REPO, 1638, False), (ATHENA_REPO, 1639, False)]
+
+    reloaded5 = TaskQueue(db5)
+    stored5 = reloaded5.get_task('fresh-all-resolvable')
+    assert stored5 is not None
+    assert stored5.context['continuation_of'] == sorted([ra5, 'tb-no-issue'])
+    assert 'cap_inherited_from' not in stored5.context
+    assert _extra_grant_event_count(reloaded5) == 0
