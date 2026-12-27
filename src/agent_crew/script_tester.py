@@ -1155,6 +1155,46 @@ def rerun_passed(run: RunOutcome, node_id: str) -> bool:
             and node_outcome(run.node_outcomes, node_id) == "passed")
 
 
+@dataclass
+class _SuitePlan:
+    selection: dict
+    head_env: dict
+    cap: int
+    command: str
+    env: dict
+    injection: dict
+    snapshot: script_testmon.Snapshot | None = None
+    digest: str | None = None
+
+    def receipt_inputs(self, checkout: str) -> dict:
+        return {"suite_command": self.command,
+                "env_fingerprint": environment_fingerprint(self.env, checkout),
+                "selection_mode": "testmon" if self.digest else "full",
+                "datafile_digest": self.digest}
+
+
+def _plan_suite(checkout: str, base_sha: str, config: TestConfig, state: Mapping | None,
+                cache_dir: str, *, project: str, force_full: bool) -> _SuitePlan:
+    """Resolve the exact launch on the staged squash, before collection or reuse."""
+    head_env = test_environment(checkout, state)
+    plan = selection_plan(checkout, config.command, lambda: pr_test_paths(checkout, base_sha)[1],
+                          project=project, force_full=force_full)
+    # An empty selection cannot pass. Only a previous plain full run can publish.
+    command = plan["command"] or config.command
+    cap = max_workers()
+    launched, env, injection = cap_xdist_workers(command, head_env, cap, cwd=checkout)
+    suite = _SuitePlan(plan, head_env, cap, launched, env, injection)
+    if (cache_dir and not plan.get("force_full") and not plan.get("collection_command")
+            and not plan.get("scope_fallback")):
+        candidate = script_testmon.Snapshot.for_suite(
+            cache_dir, base_sha, command, _test_environment_identity(state, config.timeout_s))
+        digest = _selection_digest(candidate, checkout, command, env)
+        if digest:
+            suite.snapshot, suite.digest = candidate, digest
+            plan["effective_test_scope"] = "targeted"
+    return suite
+
+
 def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional[Mapping],
                     cache_dir: str, runner: Callable = run_command,
                     load_gate: Optional[HostLoadGate] = None, project: str = "",
@@ -1179,29 +1219,13 @@ def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional
                 record["outcome"] = SKIPPED_NO_TEST_COMMAND
                 return record
             record["tree_hash"] = _git(checkout, "write-tree").stdout.strip()
-            head_env = test_environment(checkout, state)
-            plan = selection_plan(checkout, command, lambda: pr_test_paths(checkout, base_sha)[1],
-                                  project=project, force_full=force_full)
+            suite = _plan_suite(checkout, base_sha, config, state, cache_dir,
+                                project=project, force_full=force_full)
+            plan, head_env, cap = suite.selection, suite.head_env, suite.cap
             record.update({k: v for k, v in plan.items() if k not in {"command", "rerun_prefix"}})
-            # Resolve the actual launch before even a targeted --collect-only.
-            # Empty selections still require collection and cannot pass.
-            cap = max_workers()
-            snapshot = None
             if plan["command"]:
                 command = record["command"] = plan["command"]
-                suite_command, suite_env, injection = cap_xdist_workers(
-                    command, head_env, cap, cwd=checkout)
-                record["suite_command"] = suite_command
-                record["env_fingerprint"] = environment_fingerprint(suite_env, checkout)
-                if (not plan.get("force_full") and not plan.get("collection_command")
-                        and not plan.get("scope_fallback")):
-                    candidate = script_testmon.Snapshot.for_suite(
-                        cache_dir, base_sha, command, _test_environment_identity(state, timeout_s))
-                    digest = _selection_digest(candidate, checkout, command, suite_env)
-                    if digest:
-                        snapshot = candidate
-                        record.update(selection_mode="testmon", datafile_digest=digest,
-                                      effective_test_scope="targeted")
+                record.update(suite.receipt_inputs(checkout))
                 if receipt_lookup and _reuse_suite_receipt(record, receipt_lookup):
                     return record
             collection_duration = 0.0
@@ -1232,15 +1256,15 @@ def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional
             _admit_full_suite(load_gate, record)
             with _full_suite_slot(load_gate, record):
                 head, selected = _suite_run(
-                    runner, suite_command, checkout, timeout_s - collection_duration, suite_env,
-                    snapshot=snapshot, selection_digest=record["datafile_digest"])
-            if snapshot and not selected:
+                    runner, suite.command, checkout, timeout_s - collection_duration,
+                    suite.env, snapshot=suite.snapshot, selection_digest=suite.digest)
+            if suite.snapshot and not selected:
                 record.update(selection_mode="full", datafile_digest=None,
                               effective_test_scope="full_suite", scope_fallback="testmon_unavailable")
             record["selected_node_count"] = (
                 head.collected if head.collected is not None else len(head.node_outcomes or {})
                 or sum(n for k, n in head.counts.items() if k != "deselected"))
-            record["worker_cap"] = worker_cap_receipt(injection, suite_command, head)
+            record["worker_cap"] = worker_cap_receipt(suite.injection, suite.command, head)
             record["head"] = head.to_dict()
             record["counts"] = dict(head.counts)
             record["duration_s"] = head.duration_s + collection_duration
@@ -1478,10 +1502,18 @@ def _pr_requires_full(repo: str, pr_number: int | None) -> bool:
         return True
 
 
+def _has_snapshot(cache_dir: str, base_sha: str) -> bool:
+    return bool(cache_dir) and script_testmon.enabled() and any(
+        (Path(cache_dir) / "testmon").glob(f"{base_sha}-*.json"))
+
+
+def _requires_full(repo: str, project: str, has_snapshot: bool, pr_number: int | None) -> bool:
+    return _scope_requires_full(repo, project, has_snapshot) or _pr_requires_full(repo, pr_number)
+
+
 def integration_test_task(task, repo: str, project: str, has_snapshot: bool = False) -> bool:
     """Check scope and metadata before selecting from the squashed PR diff."""
-    return (_scope_requires_full(repo, project, has_snapshot)
-            or _pr_requires_full(repo, (task.context or {}).get("pr_number")))
+    return _requires_full(repo, project, has_snapshot, (task.context or {}).get("pr_number"))
 
 
 def execute_test_task(task, *, repo: str, state: Optional[Mapping], cache_dir: str,
@@ -1510,8 +1542,7 @@ def execute_test_task(task, *, repo: str, state: Optional[Mapping], cache_dir: s
         if ctx.get("test_scope") not in (None, ""):
             logger.warning("script test: ingress test_scope ignored (§7.2) task_id=%s requested=%r",
                            task.task_id, ctx.get("test_scope"))
-        has_snapshot = script_testmon.enabled() and any(
-            (Path(cache_dir) / "testmon").glob(f"{base_sha}-*.json"))
+        has_snapshot = _has_snapshot(cache_dir, base_sha)
         force_full = integration_test_task(task, repo, project, has_snapshot)
         record = run_script_test(repo, base_sha=base_sha, head_sha=head_sha, state=state,
                                  cache_dir=cache_dir, runner=runner, load_gate=load_gate,
@@ -1612,6 +1643,13 @@ def validate_receipt(record, expected: Mapping, *, task=None) -> str:
     payload = {k: v for k, v in receipt.items() if k != "digest"}
     if receipt.get("version") != 1 or receipt.get("digest") != _receipt_digest(payload):
         return "receipt_corrupt"
+    # Publication may supply a second exact launch for the configured full suite.
+    # Dispatch passes only its own launch. Neither alternative changes the squash.
+    full = expected.get("full_launch")
+    if (isinstance(full, Mapping) and receipt.get("selection_mode", "full") == "full"
+            and receipt.get("suite_command") == full.get("suite_command")):
+        expected = {**expected, "suite_command": full.get("suite_command"),
+                    "env_fingerprint": full.get("env_fingerprint")}
     for key, reason in (("head_sha", "head_changed"), ("base_sha", "base_changed"),
                         ("tree_hash", "tree_hash_mismatch"),
                         ("suite_command", "command_mismatch"),
@@ -1680,27 +1718,19 @@ def _reuse_suite_receipt(record: dict, lookup: ReceiptLookup) -> bool:
 def expected_receipt(repo: str, base_sha: str, head_sha: str, state: Mapping,
                      cache_dir: str = "", pr_number: int | None = None, project: str = "") -> dict:
     """Reconstruct current inputs without running a suite."""
+    force_full = _requires_full(repo, project, _has_snapshot(cache_dir, base_sha), pr_number)
     with Checkout(repo, base_sha, head_sha) as checkout:
         config = resolve_test_config(state, checkout)
-        command = config.command
-        if not command:
+        if not config.command:
             raise ValueError("no test command configured")
-        launched, env, _ = cap_xdist_workers(command, test_environment(checkout, state),
-                                             max_workers(), cwd=checkout)
-        digest = None
-        # Dispatch checks the project worktree and selection checks the squash.
-        # A full-suite requirement in either location vetoes a selected PASS.
-        if (cache_dir and not _scope_requires_full(repo, project, has_snapshot=True)
-                and not _scope_requires_full(checkout, project, has_snapshot=True)):
-            snapshot = script_testmon.Snapshot.for_suite(
-                cache_dir, base_sha, command, _test_environment_identity(state, config.timeout_s))
-            digest = _selection_digest(snapshot, checkout, command, env)
-            if digest and _pr_requires_full(repo, pr_number):
-                digest = None
-        # Publication can also accept the plain run after a cold start or a
-        # plugin failure. Dispatch reuse always requires the exact mode.
-        return {"head_sha": head_sha, "base_sha": base_sha,
-                "selection_mode": "testmon" if digest else "full",
-                "datafile_digest": digest, "allow_full_fallback": bool(digest),
-                "tree_hash": _git(checkout, "write-tree").stdout.strip(),
-                "suite_command": launched, "env_fingerprint": environment_fingerprint(env, checkout)}
+        tree_hash = _git(checkout, "write-tree").stdout.strip()
+        suite = _plan_suite(checkout, base_sha, config, state, cache_dir,
+                            project=project, force_full=force_full)
+        expected = {"head_sha": head_sha, "base_sha": base_sha, "tree_hash": tree_hash,
+                    **suite.receipt_inputs(checkout), "allow_full_fallback": bool(suite.digest)}
+        if suite.selection["command"] and suite.selection["command"] != config.command:
+            launched, env, _ = cap_xdist_workers(
+                config.command, suite.head_env, suite.cap, cwd=checkout)
+            expected["full_launch"] = {"suite_command": launched,
+                                       "env_fingerprint": environment_fingerprint(env, checkout)}
+        return expected
