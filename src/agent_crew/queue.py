@@ -39,7 +39,7 @@ from agent_crew.cea.intent import (
 from agent_crew.cea.schema import canonical_json as _cea_canonical_json
 from agent_crew.cea.store import ensure_schema as _cea_ensure_schema
 from agent_crew.cea.validator import ValidationOutcome as _CeaOutcome
-from agent_crew import pool_signal
+from agent_crew import notice_policy, pool_signal
 from agent_crew.lineage_human_gate import (
     DESIGN_CORRECTIVE_V1, TEST_NOT_RUN_CODES, LineageHumanGateError, check_design_route, design_route_binding,
     _LINK_KEYS as _LINEAGE_LINK_KEYS,
@@ -734,7 +734,7 @@ _TYPE_TO_ROLE = {
 
 # Bump when tasks.db DDL or CLI write semantics change. The CLI and server
 # compare this protocol version before the CLI opens a served DB for writing.
-QUEUE_SCHEMA_VERSION = 14
+QUEUE_SCHEMA_VERSION = 15
 
 _DDL_GATES = """
 CREATE TABLE IF NOT EXISTS gates (
@@ -1432,7 +1432,8 @@ CREATE TABLE IF NOT EXISTS external_op (
     last_error    TEXT,
     admitted_epoch INTEGER,
     reserved_at   REAL NOT NULL DEFAULT 0,
-    done_at       REAL
+    done_at       REAL,
+    merge_repo    TEXT
 )
 """
 _DDL_WORK_INTENTS = """
@@ -1870,6 +1871,11 @@ class TaskQueue:
             if _schema_lock_error(exc):
                 raise
             pass  # column already exists
+        try:
+            conn.execute("ALTER TABLE external_op ADD COLUMN merge_repo TEXT")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column name" not in str(exc).lower():
+                raise
         try:
             conn.execute("ALTER TABLE pr_announcements ADD COLUMN claim_token TEXT NOT NULL DEFAULT ''")
         except Exception as exc:
@@ -8837,6 +8843,8 @@ class TaskQueue:
                 if target != task_id and notice[0] == target and conn.execute(
                         "SELECT 1 FROM task_exec_events WHERE task_id=? AND event IN "
                         "('coordinator_notice_pending','coordinator_notice') "
+                        "AND (event = 'coordinator_notice_pending' "
+                        "     OR COALESCE(json_extract(fields, '$.posted'), 1) != 0) "
                         "AND json_extract(fields, '$.kind')=? LIMIT 1", (target, notice[1])).fetchone():
                     notice = (task_id, notice[1], notice[2])
                 self._append_exec_event_on(conn, notice[0], "coordinator_notice_pending",
@@ -8984,20 +8992,18 @@ class TaskQueue:
             conn.close()
 
     def external_op_mark(self, op_key: str, state: str, *, last_error: Optional[str] = None,
-                         inc_attempt: bool = False,
+                         inc_attempt: bool = False, merge_repo: str | None = None,
                          notice: tuple[str, str, str] | None = None) -> None:
         """external_op 상태 전이. state='done'이면 done_at 기록. inc_attempt면 attempt+1(재시도 backoff/cap용)."""
         conn = self._connect()
         try:
             done_at = time.time() if state == "done" else None
-            if inc_attempt:
-                conn.execute(
-                    "UPDATE external_op SET state=?, last_error=?, attempt=attempt+1, done_at=? WHERE op_key=?",
-                    (state, last_error, done_at, op_key))
-            else:
-                conn.execute(
-                    "UPDATE external_op SET state=?, last_error=?, done_at=? WHERE op_key=?",
-                    (state, last_error, done_at, op_key))
+            # PR numbers are repository-local. Bind the successful receipt
+            # atomically to the repo actually checked or merged by the driver.
+            conn.execute(
+                "UPDATE external_op SET state=?, last_error=?, attempt=attempt+?, "
+                "done_at=?, merge_repo=? WHERE op_key=?",
+                (state, last_error, int(inc_attempt), done_at, merge_repo, op_key))
             if notice:
                 # Once a terminal receipt leaves the CI scan, only the
                 # watchdog can recover a notice interrupted before delivery.
@@ -9123,6 +9129,8 @@ class TaskQueue:
         if not conn.execute(
             "SELECT 1 FROM task_exec_events WHERE task_id=? "
             "AND event IN ('coordinator_notice_pending', 'coordinator_notice') "
+            "AND (event = 'coordinator_notice_pending' "
+            "     OR COALESCE(json_extract(fields, '$.posted'), 1) != 0) "
             "AND json_extract(fields, '$.kind')=?", (task_id, kind),
         ).fetchone():
             self._append_exec_event_on(conn, task_id, "coordinator_notice_pending",
@@ -9145,7 +9153,8 @@ class TaskQueue:
     @staticmethod
     def _latest_notice_on(conn, task_id: str, kind: str):
         return conn.execute(
-            "SELECT event, at, event_id FROM task_exec_events WHERE task_id=? "
+            "SELECT event, at, event_id, json_extract(fields, '$.posted') AS posted "
+            "FROM task_exec_events WHERE task_id=? "
             "AND event IN ('coordinator_notice', 'coordinator_notice_failed', "
             "'coordinator_notice_ack_pending', 'coordinator_notice_delivered', "
             "'coordinator_notice_unresolved', 'coordinator_notice_gave_up') "
@@ -9169,19 +9178,23 @@ class TaskQueue:
         with contextlib.closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             latest = self._latest_notice_on(conn, task_id, kind)
-            if not latest or latest["event"] != "coordinator_notice":
+            if not latest or latest["event"] != "coordinator_notice" or latest["posted"] == 0:
                 return
             if expired_claim_id is not None and latest["event_id"] != expired_claim_id:
                 return
             reason = "lease_expired" if expired_claim_id is not None else "transport_uncertain"
             self._unresolved_notice_on(conn, task_id, kind, latest["event_id"], reason)
 
-    def claim_coordinator_notice(self, task_id: str, kind: str, *, detail: str | None = None) -> bool:
+    def claim_coordinator_notice(self, task_id: str, kind: str, *, detail: str | None = None,
+                                 posted: bool = True, state_reason: str | None = None) -> bool:
         """Lease a terminal-stall notice using the existing exec event log.
 
         The claim is durable across watchdog ticks and process restarts. It is
         taken under the queue write lock so two reconcilers cannot both wake
-        the coordinator for the same task and reason (#773).
+        the coordinator for the same task and reason (#773). When ``posted`` is
+        False (#1441), record a suppressed ``coordinator_notice`` observation
+        with ``posted=false`` (deduplicating repeated suppressions without
+        blocking a later actionable delivery claim or consuming attempts).
         """
         conn = self._connect()
         try:
@@ -9189,6 +9202,15 @@ class TaskQueue:
             if kind == "successor_refused" and conn.execute(
                 "SELECT 1 FROM task_exec_events WHERE task_id=? "
                 "AND event='legacy_refusal_unresolved'", (task_id,),
+            ).fetchone():
+                conn.rollback()
+                return False
+            if conn.execute(
+                "SELECT 1 FROM task_exec_events WHERE task_id=? "
+                "AND event IN ('coordinator_notice_delivered', "
+                "'coordinator_notice_unresolved', 'coordinator_notice_gave_up') "
+                "AND json_extract(fields, '$.kind')=? LIMIT 1",
+                (task_id, kind),
             ).fetchone():
                 conn.rollback()
                 return False
@@ -9205,24 +9227,33 @@ class TaskQueue:
                     logger.exception("conflict notice ack still pending task=%s kind=%s",
                                      task_id, kind)
                 return False
-            if latest and latest["event"] in ("coordinator_notice_delivered",
-                                              "coordinator_notice_unresolved",
-                                              "coordinator_notice_gave_up"):
-                conn.rollback()
-                return False
             if latest and latest["event"] == "coordinator_notice":
-                if now - latest["at"] < _COORDINATOR_NOTICE_LEASE_S:
-                    conn.rollback()
-                    return False
-                if kind.startswith(CONFLICT_REBASE_NOTICE_PREFIX):
-                    self._unresolved_notice_on(conn, task_id, kind, latest["event_id"],
-                                               "lease_expired")
-                    conn.commit()
-                    return False
+                if latest["posted"] == 0:
+                    if not posted:
+                        conn.rollback()
+                        return False
+                else:
+                    if now - latest["at"] < _COORDINATOR_NOTICE_LEASE_S:
+                        conn.rollback()
+                        return False
+                    if kind.startswith(CONFLICT_REBASE_NOTICE_PREFIX):
+                        self._unresolved_notice_on(conn, task_id, kind, latest["event_id"],
+                                                   "lease_expired")
+                        conn.commit()
+                        return False
+            if not posted:
+                fields = {"kind": kind, "detail": detail, "posted": False}
+                if state_reason is not None:
+                    fields["state_reason"] = state_reason
+                self._append_exec_event_on(conn, task_id, "coordinator_notice",
+                                           now, **fields)
+                conn.commit()
+                return True
             attempts = conn.execute(
                 "SELECT COUNT(*) FROM task_exec_events WHERE task_id=? "
                 "AND event='coordinator_notice' "
-                "AND json_extract(fields, '$.kind')=?",
+                "AND json_extract(fields, '$.kind')=? "
+                "AND COALESCE(json_extract(fields, '$.posted'), 1) != 0",
                 (task_id, kind),
             ).fetchone()[0]
             if attempts >= _COORDINATOR_NOTICE_MAX_ATTEMPTS:
@@ -9282,12 +9313,14 @@ class TaskQueue:
         return kind, None
 
     def coordinator_notice_detail(self, task_id: str, kind: str) -> str | None:
-        """Read the original payload, including after a failure or lease expiry."""
+        """Read the original delivery payload, including after a failure or lease expiry."""
         conn = self._connect()
         try:
             row = conn.execute(
                 "SELECT json_extract(fields, '$.detail') FROM task_exec_events "
                 "WHERE task_id=? AND event IN ('coordinator_notice', 'coordinator_notice_pending') "
+                "AND (event = 'coordinator_notice_pending' "
+                "     OR COALESCE(json_extract(fields, '$.posted'), 1) != 0) "
                 "AND json_extract(fields, '$.kind')=? "
                 "AND json_extract(fields, '$.detail') IS NOT NULL "
                 "ORDER BY event_id LIMIT 1", (task_id, kind)).fetchone()
@@ -9322,7 +9355,7 @@ class TaskQueue:
                     return False
                 # A late failure cannot reopen an already reconciled claim.
                 latest = self._latest_notice_on(conn, task_id, kind)
-                if not latest or latest["event"] != "coordinator_notice":
+                if not latest or latest["event"] != "coordinator_notice" or latest["posted"] == 0:
                     conn.rollback()
                     return False
             self._append_exec_event_on(
@@ -9334,7 +9367,8 @@ class TaskQueue:
                 attempts = conn.execute(
                     "SELECT COUNT(*) FROM task_exec_events WHERE task_id=? "
                     "AND event='coordinator_notice' "
-                    "AND json_extract(fields, '$.kind')=?",
+                    "AND json_extract(fields, '$.kind')=? "
+                    "AND COALESCE(json_extract(fields, '$.posted'), 1) != 0",
                     (task_id, kind),
                 ).fetchone()[0]
                 retryable = attempts < _COORDINATOR_NOTICE_MAX_ATTEMPTS
@@ -9349,6 +9383,19 @@ class TaskQueue:
         finally:
             conn.close()
 
+    def _suppressed_notice_is_now_actionable_on(
+        self, conn, task_id: str, kind: str,
+    ) -> bool:
+        """Recheck even older merged_pr observations made without repo identity."""
+        if not isinstance(kind, str) or (kind != "lineage_end" and not kind.startswith("lineage_end:")):
+            return False
+        row = self._task_rows(
+            conn, "WHERE task_id=? AND quarantine_field=''", (task_id,),
+        ).fetchone()
+        if row is None or row["status"] not in ("completed", "needs_human", "failed", "cancelled"):
+            return False
+        return self._lineage_notice_state_on(conn, self._task_from_row(row), kind) is None
+
     def retryable_coordinator_notices(self) -> list[tuple[str, str]]:
         """Reconcile expired conflict claims and return only actionable retries."""
         conn = self._connect()
@@ -9359,20 +9406,27 @@ class TaskQueue:
                 "WHERE event IN ('coordinator_notice_pending', 'coordinator_notice', 'coordinator_notice_failed', "
                 "'coordinator_notice_ack_pending', 'coordinator_notice_delivered', "
                 "'coordinator_notice_unresolved', 'coordinator_notice_gave_up') "
-                # A pre-upgrade ack_pending may follow a committed delivery.
-                "GROUP BY task_id, kind HAVING kind NOT GLOB ? "
-                "OR MAX(event='coordinator_notice_delivered')=0) "
-                "SELECT e.task_id, latest.kind, e.event, e.at, e.event_id FROM latest "
+                # A pre-upgrade ack_pending may follow a committed delivery;
+                # delivered, unresolved, and gave_up fences permanently close a key.
+                "GROUP BY task_id, kind HAVING "
+                "MAX(event IN ('coordinator_notice_delivered', "
+                "'coordinator_notice_unresolved', 'coordinator_notice_gave_up'))=0) "
+                "SELECT e.task_id, latest.kind, e.event, e.at, e.event_id, "
+                "json_extract(e.fields, '$.posted') AS posted "
+                "FROM latest "
                 "JOIN task_exec_events e ON e.event_id=latest.event_id "
                 "WHERE NOT (latest.kind='successor_refused' AND EXISTS ("
                 "SELECT 1 FROM task_exec_events u WHERE u.task_id=latest.task_id "
                 "AND u.event='legacy_refusal_unresolved'))",
-                (CONFLICT_REBASE_NOTICE_PREFIX + "*",)
             ).fetchall()
             now = time.time()
             retryable = []
-            for task_id, kind, event, at, event_id in rows:
+            for task_id, kind, event, at, event_id, posted in rows:
                 if event == "coordinator_notice":
+                    if posted == 0:
+                        if self._suppressed_notice_is_now_actionable_on(conn, task_id, kind):
+                            retryable.append((task_id, kind))
+                        continue
                     if now - at < _COORDINATOR_NOTICE_LEASE_S:
                         continue
                     if kind.startswith(CONFLICT_REBASE_NOTICE_PREFIX):
@@ -11339,6 +11393,142 @@ class TaskQueue:
             return row is not None
         finally:
             conn.close()
+
+    @staticmethod
+    def _has_live_successor_on(conn, task_id: str) -> bool:
+        row = conn.execute(
+            "WITH RECURSIVE succ(tid) AS ("
+            "  SELECT task_id FROM tasks WHERE json_valid(context) AND ("
+            "    json_extract(context, '$.prev_task_id') = ? OR "
+            "    json_extract(context, '$.original_task_id') = ? OR "
+            "    json_extract(context, '$.retry_of') = ? OR "
+            "    json_extract(context, '$.fallback_of') = ? OR "
+            "    json_extract(context, '$.fallback_from_task_id') = ?"
+            "  ) "
+            "  UNION "
+            "  SELECT t.task_id FROM tasks t JOIN succ s ON json_valid(t.context) AND ("
+            "    json_extract(t.context, '$.prev_task_id') = s.tid OR "
+            "    json_extract(t.context, '$.original_task_id') = s.tid OR "
+            "    json_extract(t.context, '$.retry_of') = s.tid OR "
+            "    json_extract(t.context, '$.fallback_of') = s.tid OR "
+            "    json_extract(t.context, '$.fallback_from_task_id') = s.tid"
+            "  )"
+            ") "
+            "SELECT 1 FROM tasks t JOIN succ s ON t.task_id = s.tid "
+            "WHERE t.status IN ('pending', 'in_progress', 'waiting_pool') "
+            "OR (t.status = 'blocked' AND t.error_info LIKE '%\"codex_quota_hold\"%') "
+            "LIMIT 1",
+            (task_id, task_id, task_id, task_id, task_id),
+        ).fetchone()
+        return row is not None
+
+    def has_live_successor(self, task_id: str) -> bool:
+        """Return True when any descendant of task_id is still live (#1441)."""
+        conn = self._connect()
+        try:
+            return self._has_live_successor_on(conn, task_id)
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _notice_pr_identity(pr_number, ctx: dict) -> tuple[str, int | None] | None:
+        """Reject ambiguous evidence. A PR-less parent can still inherit a child's PR."""
+        repo = ctx.get("repo")
+        if not isinstance(repo, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+            return None
+        merge = ctx.get("suppressed_merge", {})
+        if not isinstance(merge, dict):
+            return None
+        merge_repo = merge.get("repo", repo)
+        if not isinstance(merge_repo, str) or merge_repo.casefold() != repo.casefold():
+            return None
+        pr = None
+        for raw in (pr_number, ctx.get("pr_number"), merge.get("pr_number")):
+            if raw is None:
+                continue
+            value = _normalize_pr_number(raw) if isinstance(raw, (int, str)) else None
+            if value is None or (pr is not None and value != pr):
+                return None
+            pr = value
+        return repo.casefold(), pr
+
+    @staticmethod
+    def _task_row_pr_merged_on(conn, repo: str, pr: int, ctx: dict, error_info) -> bool:
+        receipt = conn.execute(
+            "SELECT state, merge_repo FROM external_op WHERE op_key=? AND pr_number=?",
+            (f"merge:pr:{pr}", pr),
+        ).fetchone()
+        if (receipt and receipt["state"] == "done"
+                and (receipt["merge_repo"] or "").casefold() == repo):
+            return True
+        if str(ctx.get("pr_state") or "").strip().lower() == "merged":
+            return True
+        if (str(ctx.get("lineage_terminal_reason") or "").strip() == "successor_refused: pr_merged"
+                or str(ctx.get("cascade_outcome") or "").strip() == "successor_refused: pr_merged"):
+            return True
+        return isinstance(error_info, dict) and str(error_info.get("reason") or "").strip() == "pr_merged"
+
+    def _lineage_pr_is_merged_on(self, conn, task: TaskRequest) -> bool:
+        """Only compatible descendants can prove a merge for this task."""
+        identity = self._notice_pr_identity(task.pr_number, task.context)
+        if identity is None:
+            return False
+        repo, pr = identity
+        if pr and self._task_row_pr_merged_on(conn, repo, pr, task.context, task.error_info):
+            return True
+        rows = conn.execute(
+            "WITH RECURSIVE lin(tid) AS ("
+            "  SELECT ? "
+            "  UNION "
+            "  SELECT t.task_id FROM tasks t JOIN lin s ON json_valid(t.context) AND ("
+            "    json_extract(t.context, '$.prev_task_id') = s.tid OR "
+            "    json_extract(t.context, '$.original_task_id') = s.tid OR "
+            "    json_extract(t.context, '$.retry_of') = s.tid OR "
+            "    json_extract(t.context, '$.fallback_of') = s.tid OR "
+            "    json_extract(t.context, '$.fallback_from_task_id') = s.tid"
+            "  )"
+            ") "
+            "SELECT t.pr_number, t.context, t.error_info "
+            "FROM tasks t JOIN lin s ON t.task_id = s.tid WHERE t.task_id != ?",
+            (task.task_id, task.task_id),
+        )
+        merged = False
+        for row in rows:
+            ctx = self._row_context(row)
+            child = self._notice_pr_identity(row["pr_number"], ctx)
+            if child is None or child[0] != repo:
+                return False
+            child_pr = child[1]
+            if child_pr is None:
+                continue
+            if pr is not None and child_pr != pr:
+                return False
+            pr = child_pr
+            try:
+                info = json.loads(row["error_info"] or "null")
+            except (TypeError, ValueError):
+                return False
+            merged = merged or self._task_row_pr_merged_on(conn, repo, pr, ctx, info)
+        return merged
+
+    def lineage_pr_is_merged(self, task_id: str) -> bool:
+        task = self.get_task(task_id, compact=True)
+        with contextlib.closing(self._connect()) as conn:
+            return task is not None and self._lineage_pr_is_merged_on(conn, task)
+
+    def _lineage_notice_state_on(self, conn, task: TaskRequest, kind: str) -> str | None:
+        if notice_policy.requires_lineage_wake(self, task, kind):
+            return None
+        if self._lineage_pr_is_merged_on(conn, task):
+            return "merged_pr"
+        if self._has_live_successor_on(conn, task.task_id):
+            return "live_successor"
+        return None
+
+    def lineage_notice_state(self, task: TaskRequest, kind: str) -> str | None:
+        """One suppression decision for the emitter and watchdog recovery."""
+        with contextlib.closing(self._connect()) as conn:
+            return self._lineage_notice_state_on(conn, task, kind)
 
     def latest_completed_review_for_pr(self, pr_number: int) -> Optional[TaskRequest]:
         """Read only the latest completed review for a PR, tolerating legacy rows.
