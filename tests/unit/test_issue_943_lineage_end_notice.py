@@ -719,8 +719,10 @@ def test_withheld_review_verdict_wakes_the_coordinator(harness, monkeypatch):
         record_dispatch_provenance(queue, "review-pub-943")
         response = _result(client, "review-pub-943", verdict="approve", pr_number=943)
     assert response.status_code == 200, response.text
-    assert queue.get_task("review-pub-943").context.get("review_publication")
+    assert queue.get_task("review-pub-943").context["review_publication"] == "unknown"
+    assert [task.task_id for task in queue.list_tasks()] == ["review-pub-943"]
     assert posted == []
     assert len(notices) == 1
     assert "kind=lineage_end" in notices[0]
+    assert "status=completed" in notices[0]
     assert "wake=coordinator why=review_unpublished" in notices[0]
