@@ -284,6 +284,8 @@ def _no_live_coordinator_notice_sink(monkeypatch):
     """
     monkeypatch.delenv("AGENT_CREW_COORDINATOR_NOTICE_CMD", raising=False)
     monkeypatch.delenv("TELEGRAM_CHAT_ID", raising=False)
+    # Notice wake policy: never ask real `gh` about fixture PRs.
+    monkeypatch.setenv("AGENT_CREW_NOTICE_PR_LOOKUP", "0")
 
 
 #: Every function in `agent_crew.github` that MUTATES something on GitHub.

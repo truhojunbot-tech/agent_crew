@@ -114,6 +114,7 @@ from agent_crew import claude_cloud as _claude_cloud
 from agent_crew import chatgpt_review as _chatgpt_review
 from agent_crew import script_tester as _script_tester
 from agent_crew import pool_signal as _pool_signal
+from agent_crew import notice_policy as _notice_policy
 from agent_crew import contract_emit as _contract_emit
 from agent_crew.cea import wiring as cea_wiring
 from agent_crew.fallback import load_fallback_chains
@@ -323,9 +324,12 @@ def _coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
             return
         quarantine_field = (queue.quarantine_field(task_id)
                             if kind == "malformed_stored_row" else "")
-        task = None if quarantine_field else queue.get_task(task_id)
+        # Work-intent notices resolve the intent first: an ordinary task may
+        # carry the same id text (Codex PR 1452 r4 P1-4).
         intent = (queue.get_work_intent(task_id[len("work-intent:"):])
-                  if task is None and task_id.startswith("work-intent:") else None)
+                  if not quarantine_field and kind.startswith("work_intent")
+                  and task_id.startswith("work-intent:") else None)
+        task = None if quarantine_field or intent is not None else queue.get_task(task_id)
         if task is None and intent is None and not quarantine_field:
             return
         ctx = task.context if task is not None and isinstance(task.context, dict) else {}
@@ -335,6 +339,8 @@ def _coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
         if kind.startswith(_chatgpt_review.EDITED_REPLY_NOTICE + ":"):
             # Each edited comment has its own lease, including on delivery retry.
             notice_kind = _chatgpt_review.EDITED_REPLY_NOTICE
+        elif kind.startswith(_notice_policy.MERGE_RECHECK_FAILED + ":"):
+            notice_kind = _notice_policy.MERGE_RECHECK_FAILED
         refusal_reason = (kind[len("successor_refused:"):]
                           if kind.startswith("successor_refused:") else
                           recovered_reason[len("successor_refused: "):]
@@ -377,10 +383,20 @@ def _coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
                 queue.record_unresolved_conflict_notice(task_id, kind)
             return
         claimed = True
+        # Owner 20988/20996: decide code-checkable states here, wake only on
+        # the first (item, reason), and carry the evidence (notice_policy).
+        decision = None
+        if not quarantine_field:
+            message, decision = _notice_policy.annotate(
+                queue, task, task_id, notice_kind, message, safe_detail,
+                limit=1000,
+                repo=ctx.get('repo') if task is not None else None)
         if notify_fn is not None:
             delivered = bool(notify_fn(message))
         else:
             delivered = _deliver_coordinator_notice(message)
+        if delivered:
+            _notice_policy.record_wake(queue, task_id, decision)
         retryable = queue.finish_coordinator_notice(task_id, kind, delivered=delivered)
         claimed = False
         if not delivered:
@@ -3997,11 +4013,14 @@ def create_app(
 
     @app.exception_handler(LineageHumanGateError)
     async def lineage_human_gate_handler(request, exc):
-        return _JSONResponse(status_code=409, content={"detail": {
+        detail = {
             "error": exc.code, "reason": exc.reason,
             "blocking_task_id": exc.blocking_task_id,
             "admitted_task_id": exc.admitted_task_id,
-        }})
+        }
+        if getattr(exc, "next_admissible", None) is not None:
+            detail["next_admissible"] = exc.next_admissible
+        return _JSONResponse(status_code=409, content={"detail": detail})
 
     @app.exception_handler(_PausedError)
     async def _paused_error_handler(request, exc):  # noqa: ANN001
@@ -9132,10 +9151,19 @@ def create_app(
                 return
             progress["receipt"] = resv
 
-        def fail(reason: str) -> None:
-            retry_on_sqlite_lock(q().external_op_mark, op_key, "failed",
-                                 last_error=f"head={head_sha or 'unknown'} {reason}",
-                                 inc_attempt=True)
+        def fail(reason: str, *, timeout_head: str = "", has_notice: bool = False) -> None:
+            error = f"head={timeout_head or head_sha or 'unknown'} {reason}"
+            notice = None
+            # A dispatcher recheck has no PASS lease or subsequent lineage_end.
+            # Keep the existing dedicated gate notices as the sole wake there.
+            if not progress["owner"] and not has_notice:
+                attempt = resv["attempt"] + (0 if timeout_head else 1)
+                kind = _notice_policy.merge_recheck_kind(pr_number, attempt, error)
+                notice = (review_task_id, kind, f"pr_number={pr_number} {error}")
+            mq.external_op_mark(op_key, "skipped" if timeout_head else "failed",
+                                last_error=error, inc_attempt=not timeout_head, notice=notice)
+            if notice:
+                coordinator_notice_once(mq, *notice, coordinator_notify_fn)
 
         if not _merge_repo:
             fail("repo identity unresolved (no explicit repo, no "
@@ -9262,7 +9290,7 @@ def create_app(
                 invalidation = defer_receipt_publication(_merge_repo, int(pr_number), expected)
                 retry_on_sqlite_lock(q().patch_context, implement_task.task_id,
                                      {"receipt_status_invalidation": invalidation})
-            fail(reason)
+            fail(reason, has_notice=True)
             retry_on_sqlite_lock(q().mark_needs_human, implement_task.task_id, reason,
                                  {"merge_test_gate": {"error": reason,
                                                        "pr_number": int(pr_number),
@@ -9279,7 +9307,7 @@ def create_app(
             if boundary["reason"]:
                 from agent_crew.github import defer_receipt_publication
                 defer_receipt_publication(_merge_repo, int(pr_number), expected)
-                fail(boundary["reason"])
+                fail(boundary["reason"], has_notice=True)
                 retry_on_sqlite_lock(q().mark_needs_human, implement_task.task_id,
                                      boundary["reason"],
                                      {"merge_test_gate": {"error": boundary["reason"],
@@ -9315,8 +9343,7 @@ def create_app(
             match = re.match(rf"head={re.escape(head)} CI pending since=([0-9.]+)", previous)
             since = float(match.group(1)) if match else time.time()
             if time.time() - since >= 120:
-                retry_on_sqlite_lock(q().external_op_mark, op_key, "skipped",
-                                     last_error=f"head={head} CI pending timed out: {ci_detail}")
+                fail(f"CI pending timed out: {ci_detail}", timeout_head=head)
                 logger.info("_auto_merge_pr: PR #%s CI pending beyond 120s; merge left to coordinator",
                             pr_number)
                 return

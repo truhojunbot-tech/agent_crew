@@ -3569,18 +3569,73 @@ class TaskQueue:
             task_id=task.task_id, pr=pr_number, work_intent=work_intent,
             admitted_receipt=admitted_receipt, verify_receipt=self.cea_engine(scope).verify,
             inherited_roots=inherited_roots, pr_states=pr_states)
-        grant = admit_lineage_extra_round(
-            conn, project=scope, pr_number=pr_number,
-            issue_number=context.get("issue", context.get("issue_number")),
-            task_context=context, task_id=task.task_id,
-            verified_owner=verified_owner, parsed=parsed, record=False,
-            comment_records=comment_records, verify_execute_start=_cea_store.consumed_by_execute_start,
-            current_pr_head=current_pr_head, admitted_receipt=admitted_receipt)
+        def admit(task_context, receipt=admitted_receipt):
+            return admit_lineage_extra_round(
+                conn, project=scope, pr_number=pr_number,
+                issue_number=task_context.get("issue", task_context.get("issue_number")),
+                task_context=task_context, task_id=task.task_id,
+                verified_owner=verified_owner, parsed=parsed, record=False,
+                comment_records=comment_records,
+                verify_execute_start=_cea_store.consumed_by_execute_start,
+                current_pr_head=current_pr_head, admitted_receipt=receipt)
+
+        def dry_run(candidate):
+            # The gate itself judges the hint; nothing is recorded (record=False).
+            # A repost mints a fresh receipt whose intent names the candidate's
+            # capability, so the dry run must not judge it by the old intent.
+            receipt = admitted_receipt
+            identity = ((receipt or {}).get("provenance") or {}).get("intent_identity")
+            if isinstance(identity, dict):
+                import copy as _copy
+                receipt = _copy.deepcopy(receipt)
+                receipt["provenance"]["intent_identity"]["capability_id"] = (
+                    candidate.get("capability_id") or identity.get("capability_id"))
+            # The whole read-only admission sequence of this enqueue, so a hint
+            # never passes one gate and fails the next.
+            if conn.execute("SELECT 1 FROM tasks WHERE task_id=?", (task.task_id,)).fetchone():
+                return "task_id_exists"
+            # Work-intent binding and lineage resolution are not on this
+            # read-only path, so no hint for any request or lineage that a
+            # work intent touches (Codex PR 1452 r4 P1-1).
+            if work_intent or candidate.get("external_operation_id"):
+                return "work_intent_bound"
+            linked = {candidate.get("prev_task_id"), candidate.get("lineage_root_task_id")} - {None, ""}
+            for (raw,) in conn.execute("SELECT task_ids FROM work_intents WHERE project=?", (scope,)):
+                try:
+                    if linked & set(json.loads(raw or "[]")):
+                        return "work_intent_bound"
+                except (TypeError, ValueError):
+                    return "work_intent_bound"
+            try:
+                admit(candidate, receipt)
+                admit_superseding_root(
+                    conn, project=scope, description=task.description,
+                    task_context=candidate, task_id=task.task_id, parsed=parsed)
+            except LineageHumanGateError as refusal:
+                return refusal.reason
+            if active_implement_sibling(
+                    conn, project=task.project, pr_number=pr_number,
+                    task_context=candidate, task_id=task.task_id,
+                    parsed=parsed if task.project == scope else None):
+                return "active_sibling"
+            return None
+
+        try:
+            grant = admit(context)
+        except LineageHumanGateError as exc:
+            from agent_crew.next_admissible import attach
+            raise attach(exc, conn, project=scope, task_id=task.task_id, context=context,
+                         parsed=parsed, dry_run=None)  # no hints: PR 1452 r5
         # Declared supersession needs the same RCA record and inherits that
         # lineage's cap history. Inherited history, never root independence.
-        inherit = admit_superseding_root(
-            conn, project=scope, description=task.description,
-            task_context=context, task_id=task.task_id, parsed=parsed)
+        try:
+            inherit = admit_superseding_root(
+                conn, project=scope, description=task.description,
+                task_context=context, task_id=task.task_id, parsed=parsed)
+        except LineageHumanGateError as exc:
+            from agent_crew.next_admissible import attach
+            raise attach(exc, conn, project=scope, task_id=task.task_id, context=context,
+                         parsed=parsed)
         survivor = active_implement_sibling(
             conn, project=task.project, pr_number=pr_number,
             task_context=context, task_id=task.task_id,
@@ -8929,7 +8984,8 @@ class TaskQueue:
             conn.close()
 
     def external_op_mark(self, op_key: str, state: str, *, last_error: Optional[str] = None,
-                         inc_attempt: bool = False) -> None:
+                         inc_attempt: bool = False,
+                         notice: tuple[str, str, str] | None = None) -> None:
         """external_op 상태 전이. state='done'이면 done_at 기록. inc_attempt면 attempt+1(재시도 backoff/cap용)."""
         conn = self._connect()
         try:
@@ -8942,6 +8998,10 @@ class TaskQueue:
                 conn.execute(
                     "UPDATE external_op SET state=?, last_error=?, done_at=? WHERE op_key=?",
                     (state, last_error, done_at, op_key))
+            if notice:
+                # Once a terminal receipt leaves the CI scan, only the
+                # watchdog can recover a notice interrupted before delivery.
+                self._queue_coordinator_notice_on(conn, *notice)
             conn.commit()
         finally:
             conn.close()
