@@ -5461,6 +5461,7 @@ def create_app(
             result = _script_tester.execute_test_task(
                 task, repo=repo_path, state=state,
                 cache_dir=os.path.join(os.path.dirname(db_path), "script_test_cache"),
+                receipt_lookup=q().iter_script_test_results,
                 load_gate=load_gate, project=_server_identity()["project"])
         except _script_tester.HostSuiteAbandoned as exc:
             q().record_exec_event(task.task_id, "host_suite_abandoned",

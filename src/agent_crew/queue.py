@@ -17,7 +17,7 @@ import time
 import uuid
 from dataclasses import dataclass, field as dataclass_field, replace
 from datetime import datetime, timezone
-from typing import Callable, List, Mapping, Optional, Sequence, TypeVar
+from typing import Callable, Iterator, List, Mapping, Optional, Sequence, TypeVar
 
 from agent_crew.anomaly import _extract_repo_from_url, auto_detect_expected_repos
 from agent_crew.cea import adapters as _cea_adapters
@@ -11289,6 +11289,23 @@ class TaskQueue:
             return [self._task_from_row(row) for row in rows]
         finally:
             conn.close()
+
+    def iter_script_test_results(self, project: str, head_sha: str) -> Iterator[tuple[str, dict]]:
+        """Read compact results from crew script dispatches, newest first.
+
+        Context is supplied at enqueue and can contain a script_test object.
+        Only the result persisted on completion is evidence of a run.
+        """
+        with contextlib.closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT task_id, error_info FROM tasks "
+                "WHERE task_type='test' AND status='completed' AND quarantine_field='' "
+                "AND project=? AND dispatch_agent='script' AND dispatch_target='script_tester' "
+                "AND CASE WHEN json_valid(error_info) THEN "
+                "json_extract(error_info, '$.script_test.head_sha') END = ? "
+                "ORDER BY rowid DESC", (project, head_sha))
+            for row in rows:
+                yield row["task_id"], json.loads(row["error_info"])["script_test"]
 
     def list_test_tasks_for_pr(self, pr_number: int, review_id: Optional[str] = None,
                                head_sha: Optional[str] = None) -> List[TaskRequest]:

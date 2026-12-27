@@ -24,11 +24,12 @@ import shlex
 import shutil
 import signal
 import site
+import sqlite3
 import subprocess
 import tempfile
 import time
 import xml.etree.ElementTree as ElementTree
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass, field
 from typing import NamedTuple, Optional
@@ -43,6 +44,7 @@ logger = logging.getLogger(__name__)
 
 #: The tester role's agent name for this stage (role_mapping default).
 SCRIPT_TESTER = "script"
+ReceiptLookup = Callable[[str, str], Iterable[tuple[str, dict]]]
 DEFAULT_TEST_COMMAND = "python3 -m pytest -q"
 DEFAULT_TEST_TIMEOUT_S = 1800.0
 
@@ -1037,6 +1039,7 @@ def rerun_passed(run: RunOutcome, node_id: str) -> bool:
 def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional[Mapping],
                     cache_dir: str, runner: Callable = run_command,
                     load_gate: Optional[HostLoadGate] = None, project: str = "",
+                    receipt_lookup: Optional[ReceiptLookup] = None,
                     force_full: bool = False, task_id: str = "", priority: int = 3) -> dict:
     """Run the stage and return its durable record (``outcome`` is the verdict).
 
@@ -1060,10 +1063,21 @@ def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional
             plan = selection_plan(checkout, command, lambda: pr_test_paths(checkout, base_sha)[1],
                                   project=project, force_full=force_full)
             record.update({k: v for k, v in plan.items() if k not in {"command", "rerun_prefix"}})
+            # Resolve the actual launch before even a targeted --collect-only.
+            # Empty selections still require collection and cannot pass.
+            cap = max_workers()
+            if plan["command"]:
+                command = record["command"] = plan["command"]
+                suite_command, suite_env, injection = cap_xdist_workers(
+                    command, head_env, cap, cwd=checkout)
+                record["suite_command"] = suite_command
+                record["env_fingerprint"] = environment_fingerprint(suite_env, checkout)
+                if receipt_lookup and _reuse_suite_receipt(record, receipt_lookup):
+                    return record
             collection_duration = 0.0
             if plan.get("collection_command"):
                 collect_command, collect_env, _ = cap_xdist_workers(
-                    plan["collection_command"], head_env, max_workers(), cwd=checkout)
+                    plan["collection_command"], head_env, cap, cwd=checkout)
                 record["collection_command"] = collect_command
                 _admit_full_suite(load_gate, record)
                 with _full_suite_slot(load_gate, record):
@@ -1085,13 +1099,6 @@ def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional
                 if timeout_s <= collection_duration:
                     record.update(outcome=INCOMPLETE, reason="script_test_timeout")
                     return record
-                command = plan["command"]
-                record["command"] = command
-            cap = max_workers()
-            suite_command, suite_env, injection = cap_xdist_workers(
-                command, head_env, cap, cwd=checkout)
-            record["suite_command"] = suite_command
-            record["env_fingerprint"] = environment_fingerprint(suite_env, checkout)
             _admit_full_suite(load_gate, record)
             with _full_suite_slot(load_gate, record):
                 head = run_recording_nodes(
@@ -1337,6 +1344,7 @@ def integration_test_task(task, repo: str, project: str) -> bool:
 
 def execute_test_task(task, *, repo: str, state: Optional[Mapping], cache_dir: str,
                       runner: Callable = run_command,
+                      receipt_lookup: Optional[ReceiptLookup] = None,
                       load_gate: Optional[HostLoadGate] = None, project: str = "") -> TaskResult:
     """Run one script test. Hand-offs and abandoned waits propagate to the server."""
     ctx = task.context if isinstance(task.context, dict) else {}
@@ -1363,6 +1371,7 @@ def execute_test_task(task, *, repo: str, state: Optional[Mapping], cache_dir: s
         force_full = integration_test_task(task, repo, project)
         record = run_script_test(repo, base_sha=base_sha, head_sha=head_sha, state=state,
                                  cache_dir=cache_dir, runner=runner, load_gate=load_gate,
+                                 receipt_lookup=receipt_lookup,
                                  task_id=task.task_id, priority=getattr(task, "priority", 3),
                                  project=project, force_full=force_full)
         record["base_branch"] = base_branch
@@ -1473,6 +1482,38 @@ def validate_receipt(record, expected: Mapping) -> str:
     if receipt.get("outcome") != PASSED or record.get("outcome") != PASSED:
         return "suite_not_passed"
     return ""
+
+
+def _reuse_suite_receipt(record: dict, lookup: ReceiptLookup) -> bool:
+    """Reuse only an original crew run. Leave CI and publication to this task."""
+    if os.getenv("AGENT_CREW_SUITE_RECEIPT_REUSE") == "0":
+        return False
+    try:
+        for task_id, prior in lookup(record["project"], record["head_sha"]):
+            if (task_id == record["task_id"] or prior.get("task_id") != task_id
+                    or prior.get("project") != record["project"]
+                    or prior.get("executor") != SCRIPT_TESTER
+                    or prior.get("new_failures") or validate_receipt(prior, record)):
+                continue
+            # Exit 1 can pass after classifying pre-existing or flaky failures.
+            # Reuse rows have no head run, so provenance never forms a chain.
+            head = prior.get("head")
+            if (not isinstance(head, dict) or head.get("timed_out")
+                    or type(head.get("exit_code")) is not int or head["exit_code"] not in (0, 1)):
+                continue
+            receipt = prior["receipt"]
+            counts = prior.get("counts")
+            if (not isinstance(counts, dict) or counts != head.get("counts")
+                    or any(type(n) is not int or n < 0 for n in counts.values())
+                    or any(counts.get(k, 0) != receipt["counts"][k] for k in ("passed", "failed"))):
+                continue
+            record.update(outcome=PASSED, duration_s=0.0, counts=counts,
+                          pre_existing=prior.get("pre_existing", []), flaky=prior.get("flaky", []),
+                          reused_receipt={"task_id": task_id, "digest": receipt["digest"]})
+            return True
+    except sqlite3.Error:
+        logger.warning("Script receipt lookup failed, running suite", exc_info=True)
+    return False
 
 
 def expected_receipt(repo: str, base_sha: str, head_sha: str, state: Mapping) -> dict:

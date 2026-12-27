@@ -62,6 +62,14 @@ names and values are hashed in sorted order. Publication reconstructs these
 inputs without launching pytest. Missing/corrupt receipts, changed inputs and
 new failures refuse publication with a typed reason.
 
+Before collection or suite launch, the script tester looks in the project's
+`tasks.db` for a completed crew script run with a valid PASS receipt matching
+all five inputs. On a match, the new row records the original counts and
+`script_test.reused_receipt` with the source task ID and digest. CI checks and
+the independent review gate still run for the current task. Set
+`AGENT_CREW_SUITE_RECEIPT_REUSE=0` on the dispatcher to run each suite again.
+This flag leaves the base cache and publication rules unchanged.
+
 Premerge reads the same task database read-only (`AGENT_CREW_PREMERGE_DB`, default
 `~/.agent_crew/agent_crew/tasks.db`) and its adjacent `state.json`. A missing or
 mismatched receipt reports WAITING with owner `agent_crew script tester`; it does
