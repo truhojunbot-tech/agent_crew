@@ -291,7 +291,10 @@ def test_real_flake_in_unchanged_test_that_passes_on_base_is_waived(project, tmp
     assert record["flaky"] == [node] and "no_waiver" not in record
     assert record["base_node_outcomes"] == {node: "passed"}
     # Evidence came from real junitxml: the base suite's own record of the node.
-    assert len(calls) == 3   # head suite, base suite, one head rerun; no base rerun
+    # The optional testmon completeness check only collects the base.
+    executions = [cmd for cmd in calls if "--collect-only" not in cmd]
+    assert len(executions) == 3  # head suite, base suite, one head rerun; no base rerun
+    assert executions[0] == executions[1] and node in executions[2]
 
 
 def test_incomplete_base_run_waives_nothing(project, tmp_path):

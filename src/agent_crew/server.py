@@ -9234,7 +9234,9 @@ def create_app(
                     fail("head_changed")
                     return
                 expected = _script_tester.expected_receipt(
-                    _any_worktree_path(), base_sha, head, receipt_state)
+                    _any_worktree_path(), base_sha, head, receipt_state,
+                    os.path.join(os.path.dirname(db_path), "script_test_cache"),
+                    int(pr_number), _server_identity()["project"])
             except Exception:
                 logger.exception("suite receipt inputs unavailable")
                 fail("receipt_inputs_unavailable")
