@@ -1727,6 +1727,11 @@ class TaskQueue:
                  read_only: bool = False, runtime_authority=None,
                  cea_config=None, cea_providers=None):
         self._db_path = db_path
+        # Watchdog attempts are separate from accepted shadow decisions. A
+        # restart may retry pending evidence once, without altering citations.
+        self._shadow_sweep_attempts: dict[str, tuple] = {}
+        self._shadow_task_version: Optional[int] = None
+        self._shadow_task_inputs: dict[str, Optional[sqlite3.Row]] = {}
         # Only the serving dispatcher knows the live provider checkouts.
         self.pool_route: Optional[Callable[[TaskRequest, str], Optional[PoolRoute]]] = None
         self.review_providers: Optional[Callable[[], Sequence[str]]] = None
@@ -8075,15 +8080,19 @@ class TaskQueue:
         return reviewed_id
 
     @staticmethod
-    def _refresh_shadow_economics(conn: sqlite3.Connection, task_id: str, now: float,
-                                  outcome: Optional[str] = None) -> None:
-        economics = conn.execute(
+    def _shadow_economics_inputs(conn: sqlite3.Connection, task_id: str) -> Optional[sqlite3.Row]:
+        return conn.execute(
             """SELECT uncached_input_tokens, cache_write_tokens, cache_read_tokens,
                       output_tokens, reasoning_tokens, context_window_tokens,
                       outcome, retry_of, fallback_of, required_context_recalled,
                       recall_not_applicable,
                       codex_thread_cumulative
                FROM task_attribution WHERE task_id=?""", (task_id,)).fetchone()
+
+    @staticmethod
+    def _refresh_shadow_economics(conn: sqlite3.Connection, task_id: str, now: float,
+                                  outcome: Optional[str] = None) -> None:
+        economics = TaskQueue._shadow_economics_inputs(conn, task_id)
         economics_json = None
         if economics is not None:
             economics_values = dict(economics)
@@ -8354,14 +8363,57 @@ class TaskQueue:
              task_id),
         )
 
+    @staticmethod
+    def _shadow_sweep_receipt(conn: sqlite3.Connection, task_id: str,
+                              cutoff: float) -> Optional[sqlite3.Row]:
+        # Compare the state left by the attempt, including crossing the settle
+        # deadline. updated_at is only a scheduling hint, not a refresh input.
+        return conn.execute(
+            """SELECT created_at, created_at <= ?, shadow_contract_sha, shadow_decision_source,
+                      shadow_reason, shadow_resolved_at, evidence_updated_at, evidence_json
+               FROM tokenomics_shadow_receipts WHERE task_id=?""", (cutoff, task_id)).fetchone()
+
+    def _shadow_sweep_dependencies(self, conn: sqlite3.Connection, task_id: str) -> tuple:
+        """Track inputs that can change independently of the receipt or policy.
+
+        A predecessor may post a result or acquire a stored decision while
+        the live contract stays put. Use narrow reads on the sweep connection
+        rather than loading tasks and execution histories on every idle tick.
+        """
+        lineage = {}
+        current = task_id
+        while current and current not in lineage:
+            if current not in self._shadow_task_inputs:
+                self._shadow_task_inputs[current] = conn.execute(
+                    """SELECT result_posted_at,
+                              CASE WHEN json_valid(context) THEN
+                                  json_extract(context, '$.prev_task_id') END AS parent,
+                              CASE WHEN json_valid(context) THEN
+                                  json_extract(context, '$.risk_declaration') END AS risk
+                       FROM tasks WHERE task_id=?""", (current,)).fetchone()
+            task = self._shadow_task_inputs[current]
+            if task is None:
+                break
+            citation = None
+            if current != task_id:
+                citation = conn.execute(
+                    """SELECT shadow_contract_sha, shadow_policy_version,
+                              shadow_recommendation_json, quality_recommendation_json,
+                              quality_evidence_state, quality_veto_reason
+                       FROM tokenomics_shadow_receipts WHERE task_id=?
+                         AND shadow_decision_source='quota_core_contract'""", (current,)).fetchone()
+            lineage[current] = (task, citation)
+            if not isinstance(task["parent"], str):
+                break
+            current = task["parent"]
+        return self._shadow_economics_inputs(conn, task_id), lineage
 
     def reresolve_tokenomics_shadow_receipts(self, *,
                                             limit: int = TOKENOMICS_SHADOW_SWEEP_LIMIT) -> int:
-        """Bounded catch-up; oldest last-attempted receipt goes first.
+        """Refresh the oldest changed receipts, up to the batch limit.
 
-        A pending verdict may wait indefinitely for quota-core. Refreshing it
-        advances updated_at even when the prior decision is kept, so it cannot
-        monopolize the limit and starve baseline settlement.
+        Pending evidence can outlive many ticks. Remember successful attempts
+        even when the cited decision must stay untouched until a fresh report.
         """
         if limit < 1:
             raise ValueError("limit must be positive")
@@ -8369,8 +8421,21 @@ class TaskQueue:
         contract_sha = shadow_recommendation_for_task_id("").get("contract_sha")
         if contract_sha is None:
             return 0
+        cutoff = now - TOKENOMICS_SHADOW_SETTLE_SECONDS
+        attempts = self._shadow_sweep_attempts
+        selected = []
         conn = self._connect()
         try:
+            # #1404's triggers cover task insert/delete, context and
+            # result_posted_at. Reuse only those columns until they change;
+            # receipt citations and attribution can change independently.
+            version = conn.execute(
+                "SELECT version FROM admission_projection_version WHERE id=1").fetchone()[0]
+            if version != self._shadow_task_version:
+                self._shadow_task_inputs.clear()
+                self._shadow_task_version = version
+            # Allow room for all previously attempted rows so skipping them
+            # cannot consume the batch or starve a changed receipt.
             rows = conn.execute(
                 """SELECT task_id FROM tokenomics_shadow_receipts
                    WHERE COALESCE(shadow_reason, '') != 'UNKNOWN_NOT_IN_CONTRACT'
@@ -8379,8 +8444,24 @@ class TaskQueue:
                           OR (evidence_updated_at IS NOT NULL
                               AND evidence_updated_at > COALESCE(shadow_resolved_at, 0)))
                    ORDER BY updated_at, created_at, task_id LIMIT ?""",
-                (now - TOKENOMICS_SHADOW_SETTLE_SECONDS, contract_sha, limit),
+                (cutoff, contract_sha, limit + len(attempts)),
             ).fetchall()
+            for row in rows:
+                task_id = row["task_id"]
+                try:
+                    dependencies = self._shadow_sweep_dependencies(conn, task_id)
+                    receipt = self._shadow_sweep_receipt(conn, task_id, cutoff)
+                    if attempts.get(task_id) != (contract_sha, dependencies, receipt):
+                        selected.append((task_id, dependencies))
+                except Exception:
+                    logger.exception("tokenomics shadow input check failed for %s", task_id)
+                if len(selected) == limit:
+                    break
+            if len(rows) < limit + len(attempts):
+                # The query covered all candidates. Drop settled/deleted rows.
+                eligible = {row["task_id"] for row in rows}
+                attempts = {k: v for k, v in attempts.items() if k in eligible}
+                self._shadow_sweep_attempts = attempts
         finally:
             conn.close()
         # #1277: one write transaction for the whole batch instead of one per
@@ -8389,26 +8470,27 @@ class TaskQueue:
         # of lock errors on 8105. Inputs are read first, outside the lock, and
         # a SAVEPOINT keeps one bad row from undoing the others.
         prepared = []
-        for row in rows:
+        for task_id, dependencies in selected:
             try:
-                prepared.append((row["task_id"], self._shadow_refresh_inputs(row["task_id"])))
+                prepared.append((task_id, dependencies, self._shadow_refresh_inputs(task_id)))
             except Exception:
-                logger.exception("tokenomics shadow re-resolution failed for %s", row["task_id"])
+                logger.exception("tokenomics shadow re-resolution failed for %s", task_id)
         if not prepared:
             return 0
-        resolved = 0
+        refreshed = {}
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
-            for task_id, inputs in prepared:
+            for task_id, dependencies, inputs in prepared:
                 conn.execute("SAVEPOINT shadow_row")
                 try:
                     self._refresh_shadow_in_txn(conn, task_id, *inputs, now, None, True)
+                    receipt = self._shadow_sweep_receipt(conn, task_id, cutoff)
                 except Exception:
                     conn.execute("ROLLBACK TO shadow_row")
                     logger.exception("tokenomics shadow re-resolution failed for %s", task_id)
                 else:
-                    resolved += 1
+                    refreshed[task_id] = (contract_sha, dependencies, receipt)
                 conn.execute("RELEASE shadow_row")
             conn.commit()
         except Exception:
@@ -8417,7 +8499,8 @@ class TaskQueue:
             raise
         finally:
             conn.close()
-        return resolved
+        attempts.update(refreshed)
+        return len(refreshed)
 
     @staticmethod
     def _codex_token_observations(
