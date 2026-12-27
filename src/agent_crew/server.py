@@ -114,6 +114,7 @@ from agent_crew import claude_cloud as _claude_cloud
 from agent_crew import chatgpt_review as _chatgpt_review
 from agent_crew import script_tester as _script_tester
 from agent_crew import pool_signal as _pool_signal
+from agent_crew import notice_policy as _notice_policy
 from agent_crew import contract_emit as _contract_emit
 from agent_crew.cea import wiring as cea_wiring
 from agent_crew.fallback import load_fallback_chains
@@ -377,10 +378,19 @@ def _coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
                 queue.record_unresolved_conflict_notice(task_id, kind)
             return
         claimed = True
+        # Owner 20988/20996: decide code-checkable states here, wake only on
+        # the first (item, reason), and carry the evidence (notice_policy).
+        decision = None
+        if not quarantine_field:
+            message, decision = _notice_policy.annotate(
+                queue, task, task_id, notice_kind, message, safe_detail,
+                limit=1000)
         if notify_fn is not None:
             delivered = bool(notify_fn(message))
         else:
             delivered = _deliver_coordinator_notice(message)
+        if delivered:
+            _notice_policy.record_wake(queue, task_id, decision)
         retryable = queue.finish_coordinator_notice(task_id, kind, delivered=delivered)
         claimed = False
         if not delivered:

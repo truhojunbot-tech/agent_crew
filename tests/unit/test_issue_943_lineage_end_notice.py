@@ -156,7 +156,9 @@ def test_C3_unknown_reason_and_summary_do_not_reach_notice_sink(harness, monkeyp
                   if "=" in part)
     assert set(fields) == {"kind", "task_id", "lineage_head", "task_type",
                            "status", "pr_number", "issue", "repo", "reason_code",
-                           "test_not_run_provider"}
+                           "test_not_run_provider",
+                           # Code-made wake decision (notice_policy), no task text.
+                           "wake", "why", "ev"}
 
 
 def test_C3_known_reason_code_passes_through(harness):
@@ -694,7 +696,8 @@ def test_pre_upgrade_saved_repo_less_payload_preserves_original_evidence(
     if delivery_state == "delivered":
         assert notices == []  # Never replay a closed delivery to add routing.
     else:
-        assert notices == [f"agent_crew coordinator notice: kind=lineage_end {saved}"]
+        assert len(notices) == 1
+        assert notices[0].startswith(f"agent_crew coordinator notice: kind=lineage_end {saved} wake=")
         # This stays unresolved for a shared target, unlike a legacy claim
         # with no saved detail (which can be reconstructed from task context).
         assert "repo=" not in notices[0]
