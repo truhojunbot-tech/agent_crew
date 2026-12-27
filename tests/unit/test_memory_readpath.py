@@ -4,7 +4,12 @@ import sqlite3
 import pytest
 
 from agent_crew.context_pack import FailurePatternProvider, RetrievalQuery
-from agent_crew.memory_hybrid import HybridMemoryStorage, _scope_sql, _effective_sql, _row_record
+from agent_crew.memory_hybrid import (
+    HybridMemoryStorage,
+    _effective_sql,
+    _row_record,
+    _scope_sql,
+)
 from agent_crew.memory_runtime import MemoryRecord, MemoryScope
 
 SCOPE = MemoryScope(project="alfred")
@@ -131,3 +136,31 @@ def test_benchmark_only_opens_readonly_connections(store, monkeypatch):
     assert len(result["results"]) == 9
     assert len(opened) == 19
     assert Path(store.path).read_bytes() == before
+
+
+def test_project_and_authoritative_layer_use_primary_key(tmp_path, monkeypatch):
+    from agent_crew.memory_runtime import SQLiteMemoryStorage
+
+    storage = SQLiteMemoryStorage(str(tmp_path / "memory.db"))
+    scope = MemoryScope(project="athena")
+    put(storage, "owner:local", layer="authoritative", scope=scope)
+    put(storage, "owner:foreign", layer="authoritative")
+    put(storage, "history", layer="checkpoint", scope=scope)
+    statements = []
+    connect = sqlite3.connect
+
+    def traced(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        db.set_trace_callback(statements.append)
+        return db
+
+    monkeypatch.setattr(sqlite3, "connect", traced)
+    assert [r.key for r in storage.retrieve(scope, layers={"authoritative"})] == ["owner:local"]
+    sql = next(s for s in statements if s.startswith("SELECT layer,key,value,scope,version"))
+    assert "'athena'" in sql
+    with connect(storage.path) as db:
+        plan = " ".join(r[3] for r in db.execute("EXPLAIN QUERY PLAN " + sql))
+    assert "SEARCH adr001_memory" in plan and "(layer=?)" in plan
+    assert "sqlite_autoindex_adr001_memory_1" in plan or "PRIMARY KEY" in plan
+    assert "idx_adr001_shadow_project_pr" not in plan
+    assert "SCAN adr001_memory" not in plan

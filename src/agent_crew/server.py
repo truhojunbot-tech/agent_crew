@@ -44,10 +44,12 @@ from agent_crew.memory import (
     shadow_telemetry,
 )
 from agent_crew.memory_capture import capture_result_best_effort, capture_merge_best_effort, task_lineage
-from agent_crew.memory_runtime import (SHADOW_MEMORY_DEFAULT_TIMEOUT_SECONDS,
+from agent_crew.memory_runtime import (CHECKPOINT_RETENTION_ENV,
+                                       SHADOW_MEMORY_DEFAULT_TIMEOUT_SECONDS,
                                        SHADOW_RETRIEVAL_MAX_ROWS,
                                        SQLiteMemoryStorage, MemoryScope,
-                                       dispatch_memory_block, memory_enabled)
+                                       dispatch_memory_block, memory_enabled,
+                                       prune_checkpoint_revisions)
 from agent_crew.context_identity import (
     append_attribution_jsonl,
     detect_context_compaction,
@@ -3669,13 +3671,13 @@ def create_app(
             _memory_provider = NullMemoryProvider()
     _ranked_memory = None
     _ranked_startup_fallback_count = 0
+    memory_db = (os.getenv("AGENT_CREW_MEMORY_DB") or
+                 os.getenv("AGENT_CREW_SHADOW_MEMORY_DB") or "").strip()
     if os.getenv("AGENT_CREW_MEMORY_BACKEND", "").strip().lower() == "hybrid":
         from agent_crew.memory_hybrid import HybridMemoryStorage, StorageRole, backup_daily
-        ranked_db = (os.getenv("AGENT_CREW_MEMORY_DB") or
-                     os.getenv("AGENT_CREW_SHADOW_MEMORY_DB") or "").strip()
-        if ranked_db and os.path.isfile(os.path.expanduser(ranked_db)):
+        if memory_db and os.path.isfile(os.path.expanduser(memory_db)):
             try:
-                _ranked_memory = HybridMemoryStorage(os.path.expanduser(ranked_db), role=StorageRole.SERVING)
+                _ranked_memory = HybridMemoryStorage(os.path.expanduser(memory_db), role=StorageRole.SERVING)
             except (OSError, ValueError, sqlite3.Error) as exc:
                 logger.warning("hybrid memory unavailable: %s", exc)
                 _ranked_startup_fallback_count += 1
@@ -4098,6 +4100,13 @@ def create_app(
         except Exception:
             logger.exception("outbox replay at startup failed — rows remain recoverable")
         background_tasks: list[asyncio.Task] = []
+        if memory_db and os.getenv(CHECKPOINT_RETENTION_ENV):
+            async def checkpoint_retention():
+                try:
+                    await asyncio.to_thread(prune_checkpoint_revisions, memory_db)
+                except (OSError, sqlite3.Error):
+                    logger.exception("checkpoint retention failed")
+            background_tasks.append(asyncio.create_task(checkpoint_retention()))
         if _ranked_memory is not None:
             async def memory_backup():
                 try:
