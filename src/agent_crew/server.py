@@ -3985,11 +3985,14 @@ def create_app(
 
     @app.exception_handler(LineageHumanGateError)
     async def lineage_human_gate_handler(request, exc):
-        return _JSONResponse(status_code=409, content={"detail": {
+        detail = {
             "error": exc.code, "reason": exc.reason,
             "blocking_task_id": exc.blocking_task_id,
             "admitted_task_id": exc.admitted_task_id,
-        }})
+        }
+        if getattr(exc, "next_admissible", None) is not None:
+            detail["next_admissible"] = exc.next_admissible
+        return _JSONResponse(status_code=409, content={"detail": detail})
 
     @app.exception_handler(_PausedError)
     async def _paused_error_handler(request, exc):  # noqa: ANN001

@@ -61,10 +61,12 @@ def lineage_authorizers(project: str) -> set[str]:
 class LineageHumanGateError(Exception):
     code = "LINEAGE_HUMAN_GATE"
 
-    def __init__(self, blocking_task_id, reason, admitted_task_id=None):
+    def __init__(self, blocking_task_id, reason, admitted_task_id=None, next_admissible=None):
         self.blocking_task_id = blocking_task_id
         self.reason = reason
         self.admitted_task_id = admitted_task_id
+        # Advisory repost fields for mechanical refusals (agent_crew.next_admissible).
+        self.next_admissible = next_admissible
         super().__init__(f"{self.code}: {reason}; blocking_task_id={blocking_task_id}"
                          f"; admitted_task_id={admitted_task_id}")
 
