@@ -1497,12 +1497,17 @@ def _restore_task_wip(queue: TaskQueue, task: TaskRequest, worktree_path: str) -
     sha = info.get("wip_stash")
     context = current.context if isinstance(current.context, dict) else {}
     source_id = context.get("retry_of")
-    if not sha and isinstance(source_id, str) and source_id != task.task_id:
+    if not isinstance(source_id, str) or not source_id:
+        source_id = context.get("replaces_task_id")
+    restored_from = None
+    if not sha and isinstance(source_id, str) and source_id and source_id != task.task_id:
         source = queue.get_task(source_id)
         source_info = source.error_info if source and isinstance(source.error_info, dict) else {}
         sha = source_info.get("wip_stash")
         if source_info.get("wip_restored") == sha:
             sha = None
+        elif sha:
+            restored_from = source_id
     if not sha:
         return ""
     if info.get("wip_restored") == sha:
@@ -1520,6 +1525,10 @@ def _restore_task_wip(queue: TaskQueue, task: TaskRequest, worktree_path: str) -
                                    f"git {args[0]} failed")
         queue.annotate_error_info(task.task_id, {"wip_restored": sha})
         task.error_info = {**info, "wip_restored": sha}
+        event_fields = {"wip_stash": sha}
+        if restored_from:
+            event_fields["source_task_id"] = restored_from
+        queue.record_exec_event(task.task_id, "wip_restored", **event_fields)
         logger.info("restored WIP stash %s for task=%s in %s", sha, task.task_id, worktree_path)
         return sha
     except Exception as exc:
