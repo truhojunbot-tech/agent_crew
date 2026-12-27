@@ -864,10 +864,11 @@ def _replacement_refusal(conn, child, *, named, review_ctx, current_pr_head):
     events = set()
     posted = row["result_posted_at"]
     dispatcher_failed = False
-    server_timed_out = False
-    has_worker_result_or_commit = False
+    timeout_result = None
+    legacy_timeout_notice = False
     for event in conn.execute(
-            "SELECT event, at, fields FROM task_exec_events WHERE task_id=?", (row["task_id"],)):
+            "SELECT event, at, fields FROM task_exec_events WHERE task_id=? ORDER BY event_id",
+            (row["task_id"],)):
         ev_name = event["event"]
         events.add(ev_name)
         try:
@@ -885,13 +886,25 @@ def _replacement_refusal(conn, child, *, named, review_ctx, current_pr_head):
                 and fields.get("outcome") == "timed_out"
                 and fields.get("status") in (None, "timed_out")
                 and posted is not None and event["at"] == posted
-                and not server_timed_out):
-            server_timed_out = True
+                and timeout_result is None):
+            timeout_result = fields
             continue
         if ev_name in _RESULT_OR_COMMIT_EVENTS:
-            has_worker_result_or_commit = True
-    if ((posted is not None and not (dispatcher_failed or server_timed_out))
-            or has_worker_result_or_commit):
+            return "worker_result_or_commit"
+        # Older dispatchers claimed this notice only after _fail_if_active
+        # successfully ended the attempt. A worker POST didn't claim it.
+        if (ev_name == "coordinator_notice" and timeout_result is not None
+                and event["at"] >= posted
+                and fields.get("kind") in ("dispatcher_idle_timeout", "dispatcher_timeout")
+                and fields["kind"] == error.get("reason")
+                and evidence["summary"] and fields.get("detail") == evidence["summary"]):
+            legacy_timeout_notice = True
+    if row["status"] == "timed_out":
+        if timeout_result is None or not (
+                timeout_result.get("result_origin") == "dispatcher"
+                or ("result_origin" not in timeout_result and legacy_timeout_notice)):
+            return "worker_result_or_commit"
+    elif posted is not None and not dispatcher_failed:
         return "worker_result_or_commit"
 
     if named:

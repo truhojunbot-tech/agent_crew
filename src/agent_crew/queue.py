@@ -7499,6 +7499,7 @@ class TaskQueue:
                       consume_receipt: bool = True,
                       expected_status: Optional[str] = None,
                       dispatcher_failed: bool = False,
+                      dispatcher_timeout: bool = False,
                       allow_review_replay: bool = False,
                       cascade_owner: str | None = None,
                       validate_review: bool = False,
@@ -7781,6 +7782,17 @@ class TaskQueue:
             # Bind the dispatcher refusal to this reservation in the same
             # transaction. Worker error_info cannot mint this evidence (#1282).
             end_fields = {}
+            if result.status == "timed_out":
+                # Only _fail_if_active can attest to a dispatcher timeout.
+                # Neither a worker's error_info nor the shared result timestamp
+                # distinguishes the two writers (#1459).
+                if worker_entry:
+                    end_fields["result_origin"] = "worker"
+                elif (dispatcher_timeout and expected_status == "in_progress"
+                      and row["result_posted_at"] is None and not result.commit):
+                    end_fields["result_origin"] = "dispatcher"
+                else:
+                    end_fields["result_origin"] = "internal"
             if (task_type == "implement" and result.status == "completed" and nonce
                     and task_context.get("capability_id") == "lineage_design_round"):
                 # Receipt attempts and dispatch counters can diverge on requeue.
@@ -7798,7 +7810,8 @@ class TaskQueue:
             # internal failures (_fail_if_active) both end the lease here.
             self._record_end_on(conn, task_id, now,
                                 "dispatcher_failed" if dispatcher_failed else "result",
-                                posted=True, strict=dispatcher_failed or bool(cascade_owner),
+                                posted=True, strict=(dispatcher_failed or result.status == "timed_out"
+                                                     or bool(cascade_owner)),
                                 status=result.status, outcome=outcome, **end_fields)
             reviewed_for_refresh = None
             if task_type == "review" and result.status == "completed":
@@ -10457,6 +10470,17 @@ class TaskQueue:
                                         expected_status=expected_status,
                                         stale_before=stale_before,
                                         expected_head_sha=expected_head_sha)[0]
+
+    def has_replacement_admission(self, task_id: str, source_id: str) -> bool:
+        """Replacement authority lives on the lineage root, outside task context."""
+        with contextlib.closing(self._connect()) as conn:
+            return conn.execute(
+                "SELECT 1 FROM task_exec_events WHERE event='lineage_extra_round_admitted' "
+                "AND json_extract(fields, '$.admitted_task_id')=? "
+                "AND json_extract(fields, '$.replaces_task_id')=? "
+                "AND json_extract(fields, '$.replacement_kind') IN ('named_post_spawn', 'void_predispatch') "
+                "LIMIT 1", (task_id, source_id),
+            ).fetchone() is not None
 
     def _extra_round_release_evidence_on(self, conn, task_id, *, backfill=False):
         """Read complete persisted pre-dispatch evidence under the cancel lock.

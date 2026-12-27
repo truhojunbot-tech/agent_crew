@@ -62,6 +62,16 @@ def _stash(wt, task_id):
     return sha
 
 
+def _dispatch(queue, task_id, worktree_base_sha=HEAD_A, agent="codex"):
+    claimed = queue.dequeue(agent=agent, role="implementer", claimed_via="dispatcher")
+    assert claimed is not None and claimed.task_id == task_id
+    patch = {"worktree_base_sha": worktree_base_sha} if worktree_base_sha else None
+    queue.record_dispatch(
+        task_id, channel="subprocess", agent=agent, target="pid:14590",
+        context_patch=patch,
+    )
+
+
 def _simulate_timeout(
     queue: TaskQueue,
     task_id: str,
@@ -77,13 +87,7 @@ def _simulate_timeout(
     extra_error_info: dict | None = None,
 ) -> None:
     """Reproduce a dispatched attempt ended by the dispatcher on timeout."""
-    claimed = queue.dequeue(agent=agent, role="implementer", claimed_via="dispatcher")
-    assert claimed is not None and claimed.task_id == task_id
-    patch = {"worktree_base_sha": worktree_base_sha} if worktree_base_sha else None
-    queue.record_dispatch(
-        task_id, channel="subprocess", agent=agent, target="pid:14590",
-        context_patch=patch,
-    )
+    _dispatch(queue, task_id, worktree_base_sha, agent)
     error_info = {"kind": kind, "reason": reason}
     if final is not None:
         error_info["final"] = final
@@ -99,6 +103,7 @@ def _simulate_timeout(
         ),
         expected_status="in_progress",
         dispatcher_failed=dispatcher_failed,
+        dispatcher_timeout=status == "timed_out",
     )
 
 
@@ -122,6 +127,7 @@ def test_non_final_timed_out_row_admits_named_replacement(q, tmp_path, monkeypat
     result_events = [e for e in state["events"] if e["event"] == "result"]
     assert len(result_events) == 1
     assert result_events[0]["outcome"] == "timed_out"
+    assert result_events[0]["result_origin"] == "dispatcher"
 
     # Without a signed named grant (plain replaces_task_id), timed_out stays refused.
     with pytest.raises(gate.LineageHumanGateError, match="review_already_used"):
@@ -136,6 +142,55 @@ def test_non_final_timed_out_row_admits_named_replacement(q, tmp_path, monkeypat
     assert admissions[-1]["replacement_kind"] == "named_post_spawn"
     assert admissions[-1]["replaces_task_id"] == "xr1"
     assert admissions[-1]["admitted_task_id"] == "rep"
+
+
+def test_worker_http_timeout_cannot_authorize_replacement(q, tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "0")
+    monkeypatch.delenv("AGENT_CREW_CONTRACT_EMIT_CMD", raising=False)
+    app = server.create_app(str(q.db_path), project="agent_crew",
+                            watchdog_disabled=True, anomaly_disabled=True)
+    with TestClient(app) as client:
+        _setup_xr1(q, monkeypatch)
+        _dispatch(q, "xr1")
+        resp = client.post(
+            "/tasks/xr1/result", headers={"X-Agent-Crew-Project": "agent_crew"},
+            json={"task_id": "xr1", "status": "timed_out",
+                  "summary": "dispatcher_idle_timeout (last output 600.1s ago)",
+                  "error_info": {"kind": "timeout", "reason": "dispatcher_idle_timeout",
+                                 "final": False, "result_origin": "dispatcher"}},
+        )
+        assert resp.status_code == 200, resp.text
+    assert q.get_task("xr1").status == "timed_out"
+    result = next(e for e in q.get_exec_state("xr1")["events"] if e["event"] == "result")
+    assert result["result_origin"] == "worker"
+    # Even a matching notice cannot turn explicit worker evidence into a legacy timeout.
+    assert q.claim_coordinator_notice("xr1", "dispatcher_idle_timeout", detail=q.get_task("xr1").summary)
+    queue = signed_queue(q, tmp_path, binding=BINDING, principals=["alfred"])
+    denied(queue, named(), "worker_result_or_commit")
+
+
+@pytest.mark.parametrize("notice", ["matching", "missing", "stale", "wrong_reason", "wrong_detail"])
+def test_legacy_timeout_requires_later_matching_dispatcher_notice(q, tmp_path, monkeypatch, notice):
+    _setup_xr1(q, monkeypatch)
+    _simulate_timeout(q, "xr1")
+    with q._connect() as conn:
+        conn.execute(
+            "UPDATE task_exec_events SET fields=json_remove(fields, '$.result_origin') "
+            "WHERE task_id='xr1' AND event='result'"
+        )
+    if notice != "missing":
+        reason = "dispatcher_timeout" if notice == "wrong_reason" else "dispatcher_idle_timeout"
+        detail = "unrelated" if notice == "wrong_detail" else q.get_task("xr1").summary
+        if notice == "stale":
+            posted = q.get_exec_state("xr1")["result_posted_at"]
+            q.record_exec_event("xr1", "coordinator_notice", at=posted - 1, kind=reason, detail=detail)
+        else:
+            assert q.claim_coordinator_notice("xr1", reason, detail=detail)
+    queue = signed_queue(q, tmp_path, binding=BINDING, principals=["alfred"])
+    if notice == "matching":
+        assert queue.enqueue(named()) == "rep"
+    else:
+        denied(queue, named(), "worker_result_or_commit")
 
 
 def test_non_final_timed_out_child_can_be_evidence_ref(q, tmp_path, monkeypatch):
@@ -190,6 +245,7 @@ def test_non_final_failed_timeout_admits_named_replacement(q, tmp_path, monkeypa
     ("late_result", "worker_result_or_commit"),
     ("result_posted_event", "worker_result_or_commit"),
     ("second_result_event", "worker_result_or_commit"),
+    ("missing_result", "worker_result_or_commit"),
     ("mismatched_result_at", "worker_result_or_commit"),
     ("completed_outcome", "worker_result_or_commit"),
 ])
@@ -210,6 +266,10 @@ def test_timed_out_with_worker_result_or_commit_stays_refused(
         q.record_exec_event("xr1", "result_posted")
     elif tamper == "second_result_event":
         q.record_exec_event("xr1", "result", status="failed", outcome="failed")
+    elif tamper == "missing_result":
+        with q._connect() as conn:
+            conn.execute("DELETE FROM task_exec_events WHERE task_id='xr1' AND event='result'")
+            conn.execute("UPDATE tasks SET result_posted_at=NULL WHERE task_id='xr1'")
     elif tamper == "mismatched_result_at":
         with q._connect() as conn:
             conn.execute(
@@ -254,34 +314,32 @@ def test_same_review_and_finding_cannot_be_admitted_twice(q, tmp_path, monkeypat
     denied(q, extra("xr-dup"), "review_already_used")
 
 
-def test_restore_task_wip_uses_replaces_task_id_when_retry_of_absent(tmp_path):
+def test_unrelated_http_task_cannot_restore_another_tasks_stash(q, tmp_path, monkeypatch):
     wt = _worktree(tmp_path)
-    sha = _stash(wt, "impl-timed-out")
-    db = str(tmp_path / "tasks.db")
-    queue = TaskQueue(db)
-    queue.enqueue(TaskRequest(
-        task_id="impl-timed-out", task_type="implement", description="work",
-        branch="main", project="demo", context={},
+    sha = _stash(wt, "source")
+    q.enqueue(TaskRequest(
+        task_id="source", task_type="implement", description="work",
+        branch="agent/source", project="agent_crew", context={},
     ))
-    queue.annotate_error_info("impl-timed-out", {"wip_stash": sha})
-    queue.enqueue(TaskRequest(
-        task_id="impl-replacement", task_type="implement", description="resume",
-        branch="main", project="demo", context={"replaces_task_id": "impl-timed-out"},
-    ))
-    replacement = queue.get_task("impl-replacement")
-    restored = server._restore_task_wip(queue, replacement, str(wt))
-
-    assert restored == sha
-    assert (wt / "app.py").read_text() == "value = 2\n"
-    assert (wt / "wip_note.py").read_text() == "saved = True\n"
-    assert queue.get_task("impl-replacement").error_info["wip_restored"] == sha
-    events = [
-        e for e in queue.get_exec_state("impl-replacement")["events"]
-        if e["event"] == "wip_restored"
-    ]
-    assert len(events) == 1
-    assert events[0]["wip_stash"] == sha
-    assert events[0]["source_task_id"] == "impl-timed-out"
+    q.annotate_error_info("source", {"wip_stash": sha})
+    monkeypatch.setenv("AGENT_CREW_DISPATCHER", "0")
+    app = server.create_app(str(q.db_path), project="agent_crew",
+                            watchdog_disabled=True, anomaly_disabled=True)
+    with TestClient(app) as client:
+        resp = client.post(
+            "/tasks", headers={"X-Agent-Crew-Project": "agent_crew"},
+            json={"task_id": "unrelated", "task_type": "implement", "description": "work",
+                  "branch": "agent/other", "project": "agent_crew",
+                  "context": {"replaces_task_id": "source"}},
+        )
+        assert resp.status_code == 201, resp.text
+    task = q.get_task("unrelated")
+    assert task.context["replaces_task_id"] == "source"
+    restored = server._restore_task_wip(q, task, str(wt))
+    assert (wt / "app.py").read_text() == "value = 1\n"
+    assert not (wt / "wip_note.py").exists()
+    assert restored == ""
+    assert not any(e["event"] == "wip_restored" for e in q.get_exec_state("unrelated")["events"])
 
 
 def test_restore_task_wip_prefers_retry_of_and_skips_already_restored_source(tmp_path):
@@ -312,7 +370,7 @@ def test_restore_task_wip_prefers_retry_of_and_skips_already_restored_source(tmp
     assert server._restore_task_wip(queue, queue.get_task("impl-both"), str(wt)) == sha_retry
     assert (wt / "app.py").read_text() == "value = 3\n"
 
-    # If the replaces_task_id source already restored its stash, skip re-applying it.
+    # If the admitted source already restored its stash, skip re-applying it.
     _git(wt, "reset", "--hard", "HEAD")
     _git(wt, "clean", "-fd")
     queue.annotate_error_info("src-replace", {"wip_restored": sha_replace})
@@ -321,6 +379,9 @@ def test_restore_task_wip_prefers_retry_of_and_skips_already_restored_source(tmp
         branch="main", project="demo",
         context={"replaces_task_id": "src-replace"},
     ))
+    queue.record_exec_event("root", "lineage_extra_round_admitted",
+                            admitted_task_id="impl-already-restored",
+                            replaces_task_id="src-replace", replacement_kind="named_post_spawn")
     assert server._restore_task_wip(queue, queue.get_task("impl-already-restored"), str(wt)) == ""
     assert (wt / "app.py").read_text() == "value = 1\n"
 
@@ -375,6 +436,9 @@ def test_e2e_timed_out_replacement_over_http_restores_wip_stash(q, tmp_path, mon
             headers={"X-Agent-Crew-Project": "agent_crew"},
         )
         assert resp.status_code == 201, resp.text
+        assert q.has_replacement_admission("rep", "xr1")
+        assert not q.has_replacement_admission("other", "xr1")
+        assert not q.has_replacement_admission("rep", "other")
 
         # Second admission for the same review/finding is refused.
         dup = named()
