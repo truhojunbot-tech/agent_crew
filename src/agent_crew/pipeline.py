@@ -1613,11 +1613,13 @@ def _enqueue_with_inherited_risk(queue: TaskQueue, task: TaskRequest,
                     {"cascade_enqueue_failure": failure})
             except Exception:
                 logger.exception("cascade lock marker failed for %s", parent_task.task_id)
+            replay = _cascade_lock_replay(queue, parent_task)
             from agent_crew.server import coordinator_notice_once
             coordinator_notice_once(
                 queue, parent_task.task_id, f"cascade_enqueue_locked_{step}",
                 f"lineage={lineage} missing_step={step} successor={task.task_id} "
-                "reason=database is locked",
+                f"reason=database is locked auto_replay={replay}"
+                + (" outbox_reopened=1" if replay == "reopened" else ""),
                 coordinator_notify_fn,
                 fallback_on_claim_lock=True,
             )
@@ -1656,6 +1658,41 @@ def _record_successor_refused(queue: TaskQueue, task_id: str, reason: str,
                                 coordinator_notify_fn)
     except Exception:
         logger.exception("successor refusal notice failed for %s", task_id)
+
+
+#: Owner 20988/20996: a successor lost to "database is locked" was re-enqueued
+#: by hand from a coordinator wake. The parent's outbox already holds the
+#: result, so reopening it makes the executor replay the whole cascade
+#: idempotently (the PausedError path does the same). Off by default; the
+#: dry run only names what it would do and the notice still wakes.
+CASCADE_LOCK_REPLAY_ENV = "AGENT_CREW_AUTO_CASCADE_LOCK_REPLAY"
+CASCADE_LOCK_REPLAY_MAX = 3
+
+
+def _cascade_lock_replay(queue: TaskQueue, parent_task) -> str:
+    """Reopen the parent's cascade outbox after a locked successor enqueue.
+
+    Returns ``reopened``, ``dry_run``, ``cap`` (``CASCADE_LOCK_REPLAY_MAX``
+    reopens already spent on this parent), ``no_outbox`` or ``error``.
+    """
+    try:
+        context = queue.get_task_context(parent_task.task_id)
+        context = context if isinstance(context, dict) else {}
+        spent = context.get("cascade_lock_reopens")
+        spent = spent if type(spent) is int and spent >= 0 else 0
+        if spent >= CASCADE_LOCK_REPLAY_MAX:
+            return "cap"
+        if os.getenv(CASCADE_LOCK_REPLAY_ENV, "").strip().lower() not in ("1", "true", "on", "yes"):
+            logger.info("cascade lock replay dry-run: would reopen outbox of %s",
+                        parent_task.task_id)
+            return "dry_run"
+        retry_on_sqlite_lock(queue.merge_task_context, parent_task.task_id,
+                             {"cascade_lock_reopens": spent + 1})
+        return "reopened" if retry_on_sqlite_lock(
+            queue.outbox_reopen, parent_task.task_id) else "no_outbox"
+    except Exception:
+        logger.exception("cascade lock replay failed for %s", parent_task.task_id)
+        return "error"
 
 
 def record_cascade_enqueue_failure(queue: TaskQueue, task_id: str, step: str,
