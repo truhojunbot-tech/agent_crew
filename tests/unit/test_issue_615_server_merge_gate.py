@@ -38,7 +38,8 @@ def checker(tmp_path, monkeypatch):
 
 def _submit_test(tmp_path, monkeypatch, *, title, gate_enabled=True,
                  change_type="create", gate_failure="", status_details=None,
-                 ci_state=None, test_record=None):
+                 ci_state=None, test_record=None, notices=None,
+                 independent_review=None, merge_ok=True):
     if not gate_enabled:
         monkeypatch.delenv("AGENT_CREW_CONFORMANCE_GATE_CMD", raising=False)
     db = str(tmp_path / "tasks.db")
@@ -62,8 +63,10 @@ def _submit_test(tmp_path, monkeypatch, *, title, gate_enabled=True,
     calls = []
     monkeypatch.setattr(github, "pr_state", lambda *a, **k: "open")
     monkeypatch.setattr(github, "pr_head_sha", lambda *a, **k: "a" * 40)
+    review_result = (("a" * 40, "claude", "review-615", "ok")
+                     if independent_review is None else independent_review)
     monkeypatch.setattr(github, "independent_review_for_head",
-                        lambda *a, **k: ("a" * 40, "claude", "review-615", "ok"))
+                        lambda *a, **k: review_result)
     def publish_status(*args, **kwargs):
         calls.append("status")
         if status_details is not None:
@@ -77,7 +80,8 @@ def _submit_test(tmp_path, monkeypatch, *, title, gate_enabled=True,
                         lambda *a: {"reason": "destination_not_strict"})
     monkeypatch.setattr(github, "head_checks_state",
                         lambda *a, **k: ci_state.pop(0) if ci_state else ("none", ""))
-    monkeypatch.setattr(github, "merge_pr", lambda *a, **k: calls.append("merge") or True)
+    monkeypatch.setattr(github, "merge_pr",
+                        lambda *a, **k: (calls.append("merge"), merge_ok)[1])
     monkeypatch.setattr(github, "post_pr_comment",
                         lambda *a, **k: calls.append("comment") or True)
     real_run = subprocess.run
@@ -96,9 +100,11 @@ def _submit_test(tmp_path, monkeypatch, *, title, gate_enabled=True,
         return real_run(args, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", run)
+    notify_fn = (lambda message: notices.append(message) or True) if notices is not None else None
     app = create_app(db, pane_map={}, project="agent_crew",
                      push_fn=lambda *a, **k: None,
-                     watchdog_disabled=True, anomaly_disabled=True)
+                     watchdog_disabled=True, anomaly_disabled=True,
+                     coordinator_notify_fn=notify_fn)
     test_record = ({"outcome": "PASSED", "head_sha": "a" * 40}
                    if test_record is None else test_record)
     with TestClient(app) as client:
@@ -330,3 +336,70 @@ def test_opt_out_publishes_each_approved_head(tmp_path, monkeypatch, checker):
     assert response.status_code == 200, response.text
     assert calls[-2:] == ["status", "merge"]
     assert queue.external_op_get("merge:pr:615")["state"] == "done"
+
+
+@pytest.mark.parametrize("exit_case", [
+    "conformance_gate_refused",
+    "independent_review_refused",
+    "ci_red",
+    "gh_merge_failed",
+])
+def test_merge_failure_exits_wake_coordinator(tmp_path, monkeypatch, exit_case):
+    monkeypatch.delenv("AGENT_CREW_AUTO_MERGE", raising=False)
+    notices = []
+    kwargs = {"title": "add widget", "change_type": "modify", "notices": notices}
+    if exit_case == "conformance_gate_refused":
+        kwargs["gate_enabled"] = False
+    else:
+        monkeypatch.setattr(
+            "agent_crew.conformance_gate._conformance_gate_allows_merge",
+            lambda *a, **k: True,
+        )
+        if exit_case == "independent_review_refused":
+            kwargs["independent_review"] = (None, None, None, "independent review missing")
+        elif exit_case == "ci_red":
+            kwargs["ci_state"] = [("red", "unit")]
+        elif exit_case == "gh_merge_failed":
+            kwargs["merge_ok"] = False
+    queue, _ = _submit_test(tmp_path, monkeypatch, **kwargs)
+    assert queue.external_op_get("merge:pr:615")["state"] == "failed"
+    assert len(notices) == 1
+    assert "kind=lineage_end" in notices[0]
+    assert "status=completed" in notices[0]
+    assert "wake=coordinator why=merge_failed" in notices[0]
+
+
+def test_merge_succeeded_stays_wake_none(tmp_path, monkeypatch):
+    monkeypatch.delenv("AGENT_CREW_AUTO_MERGE", raising=False)
+    monkeypatch.setattr(
+        "agent_crew.conformance_gate._conformance_gate_allows_merge",
+        lambda *a, **k: True,
+    )
+    notices = []
+    queue, calls = _submit_test(
+        tmp_path, monkeypatch, title="add widget", change_type="modify",
+        notices=notices,
+    )
+    assert calls == ["status", "merge"]
+    assert queue.external_op_get("merge:pr:615")["state"] == "done"
+    assert len(notices) == 1
+    assert "kind=lineage_end" in notices[0]
+    assert "wake=none why=terminal_completed" in notices[0]
+
+
+def test_merge_opt_out_stays_wake_none(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENT_CREW_AUTO_MERGE", "0")
+    monkeypatch.setattr(
+        "agent_crew.conformance_gate._conformance_gate_allows_merge",
+        lambda *a, **k: True,
+    )
+    notices = []
+    queue, calls = _submit_test(
+        tmp_path, monkeypatch, title="add widget", change_type="modify",
+        notices=notices,
+    )
+    assert calls == ["status"]
+    assert queue.external_op_get("merge:pr:615")["state"] == "skipped"
+    assert len(notices) == 1
+    assert "kind=lineage_end" in notices[0]
+    assert "wake=none why=terminal_completed" in notices[0]

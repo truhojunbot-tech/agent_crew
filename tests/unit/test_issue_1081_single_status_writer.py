@@ -77,6 +77,8 @@ DYNAMIC_ALLOWLIST = {
         1, "read-only sibling SELECT on tasks with constant _ADMISSION_CONTEXT projection"),
     ("lineage_human_gate.py", "refresh_project_rows"): (
         1, "read-only project SELECT on tasks with constant _ADMISSION_CONTEXT projection"),
+    ("notice_policy.py", "superseding_row"): (
+        1, "read-only SELECT on tasks; WHERE built from constant pr_number/branch clauses and _LIVE_STATUSES marks"),
     ("memory_hybrid.py", "_rejoin_authority"): (
         1, "read-only exact-rowid scope applicability query"),
     ("memory_hybrid.py", "_candidates"): (
@@ -791,7 +793,7 @@ def test_every_dynamic_allowlist_entry_has_a_reason_and_exact_count(schema):
     assert {w: len(locs) for w, locs in dynamic.items()} == {
         w: n for w, (n, _) in DYNAMIC_ALLOWLIST.items()}
     assert all(why.strip() for _, why in DYNAMIC_ALLOWLIST.values())
-    assert sum(n for n, _ in DYNAMIC_ALLOWLIST.values()) == 47
+    assert sum(n for n, _ in DYNAMIC_ALLOWLIST.values()) == 48
 
 
 
