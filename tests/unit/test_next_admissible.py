@@ -152,3 +152,45 @@ def test_hint_failure_never_changes_the_refusal(q, monkeypatch):
     monkeypatch.setattr(na, 'next_admissible_for_refusal', boom)
     error = denied(q, extra('dup', 'review', 'c222'), 'review_already_used')
     assert error.next_admissible is None
+
+
+# ── PR 1452 review regressions ───────────────────────────────────────────
+
+def _parsed(*rows):
+    return [({"task_id": t, "task_type": "implement", "status": "failed",
+              "created_at": 1.0, "pr_number": 5}, ctx) for t, ctx in rows]
+
+
+@pytest.mark.parametrize("head", ["\ud800abcdef0", "zzzzzzz", "abc"])
+def test_replacement_hint_needs_a_hex_head(head):
+    parsed = _parsed(("target", {"result_commit": head}))
+    assert na.next_admissible_for_refusal(
+        None, project="p", reason="invalid_replacement_target:not_failed", task_id="new",
+        context={"replaces_task_id": "target"}, parsed=parsed) is None
+
+
+def test_replacement_hint_names_reviewed_sha():
+    parsed = _parsed(("target", {"result_commit": "abcdef0123"}))
+    hint = na.next_admissible_for_refusal(
+        None, project="p", reason="invalid_replacement_target:not_failed", task_id="new",
+        context={"replaces_task_id": "target"}, parsed=parsed)
+    assert hint["steps"][0]["reviewed_sha"] == "abcdef0123"
+    assert "review_sha" not in hint["steps"][0]
+
+
+def test_attach_drops_an_unencodable_hint(monkeypatch):
+    from agent_crew.lineage_human_gate import LineageHumanGateError
+    monkeypatch.setattr(na, "next_admissible_for_refusal", lambda *a, **k: {"x": "\ud800"})
+    exc = LineageHumanGateError("b", "review_already_used")
+    assert na.attach(exc, None, project="p", task_id="t", context={}).next_admissible is None
+
+
+def test_corrective_rung_is_named_without_guessed_fields():
+    hint = na._named_rung("corrective_round")
+    assert "set" not in hint and hint["rung"] == "corrective_round"
+
+
+def test_repost_without_admitting_dry_run_is_no_hint():
+    assert na._repost({"context.prev_task_id": "r"}, context={}, dry_run=None) is None
+    assert na._repost({"context.prev_task_id": "r"}, context={},
+                      dry_run=lambda c: "extra_rounds_exhausted") is None

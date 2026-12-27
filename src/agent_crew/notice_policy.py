@@ -18,6 +18,7 @@ Nothing here changes admission, refusal or ladder logic.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -28,8 +29,18 @@ from typing import Callable, Optional
 
 logger = logging.getLogger(__name__)
 
-#: Rows on the same PR/branch in these states mean the lineage moved on.
-_LIVE_STATUSES = ("pending", "in_progress", "blocked", "completed")
+#: Rows on the same PR/branch in these states mean the lineage moved on. A
+#: completed row is not one: a finished review/test under a merge-path notice
+#: is exactly the state the notice reports.
+_LIVE_STATUSES = ("pending", "in_progress", "blocked")
+#: Merge-path notices report work the crew could not finish itself; a newer
+#: row on the same PR never answers them.
+MERGE_PATH_KINDS = frozenset({
+    "merge_left_to_coordinator", "merge_test_pass_missing", "same_base_publication_blocked",
+})
+#: Branch names that many unrelated rows share; never a supersession key.
+_SHARED_BRANCHES = frozenset({"", "main", "master", "HEAD"})
+_TAG_ID_RE = re.compile(r"[^A-Za-z0-9_.:\-]")
 #: One wake per (item, reason) within this window.
 DEFAULT_DEDUPE_TTL_S = 86400.0
 WAKE_KEY_EVENT = "notice_wake_key"
@@ -60,6 +71,12 @@ class Decision:
         return f" wake=coordinator why={self.why}" + (f" ev={self.evidence}" if self.evidence else "")
 
 
+def _safe_id(value: str) -> str:
+    """Stored ids go into the tag after the body sanitizer; they must not
+    carry spaces or ``=`` that would read as another field."""
+    return _TAG_ID_RE.sub("_", str(value or ""))[:120]
+
+
 def parse_fields(message: str) -> dict:
     fields: dict = {}
     for name, value in _FIELD_RE.findall(message or ""):
@@ -75,21 +92,25 @@ def reason_class(detail: str) -> str:
 
 
 def item_of(fields: dict, task_id: str) -> str:
-    repo = fields.get("repo") or ""
-    pr = fields.get("pr_number") or fields.get("pr") or ""
+    """The item a notice is about. ``annotate`` fills ``_project``/``_pr``/
+    ``_lineage`` from the stored row, so a body without a PR still keys on it."""
+    repo = fields.get("repo") or fields.get("_project") or ""
+    pr = fields.get("pr_number") or fields.get("pr") or fields.get("_pr") or ""
     if pr:
         return f"{repo}#pr{pr}"
     branch = fields.get("branch") or ""
-    if branch:
+    if branch and branch not in _SHARED_BRANCHES:
         return f"{repo}@{branch}"
-    return f"{repo}:{fields.get('lineage_head') or fields.get('lineage_root') or task_id}"
+    lineage = (fields.get("lineage_head") or fields.get("lineage_root")
+               or fields.get("_lineage") or task_id)
+    return f"{repo}:{lineage}"
 
 
 def wake_key(kind: str, fields: dict, task_id: str, detail: str) -> str:
     if kind == "pool_hold_parked":
         # One hold decision parks many rows; the item is the hold itself.
         return f"pool_hold_parked|{reason_class(fields.get('reason', '') + ' ' + detail)}"
-    if kind == "lineage_end":
+    if kind == "lineage_end" or kind.startswith("lineage_end:"):
         reason = f"{fields.get('task_type', '')}:{fields.get('status', '')}:{fields.get('reason_code', '')}"
         return f"lineage_end|{item_of(fields, task_id)}|{reason}"
     return f"{kind}|{item_of(fields, task_id)}|{reason_class(detail)}"
@@ -99,14 +120,18 @@ def decide(kind: str, fields: dict, facts: NoticeFacts, *, task_id: str = "",
            detail: str = "") -> Decision:
     """Pure wake decision for one coordinator notice."""
     key = wake_key(kind, fields, task_id, detail)
-    evidence = (f"pr:{facts.pr_state}{'@' + facts.pr_head[:8] if facts.pr_head else ''}"
-                f",live:{facts.superseded_by or 'none'}")
+    newer, dup = _safe_id(facts.superseded_by), _safe_id(facts.duplicate_of)
+    head = _safe_id(facts.pr_head[:8])
+    evidence = (f"pr:{_safe_id(facts.pr_state)}{'@' + head if head else ''}"
+                f",live:{newer or 'none'}")
     if kind in ("malformed_stored_row",):
         return Decision(True, "malformed_row", key, evidence)
     if kind.startswith("cascade_enqueue_locked_"):
-        if "outbox_reopened=1" in detail:
-            return Decision(False, "auto_replay_outbox", key)
         return Decision(True, "cascade_lock_no_replay", key, evidence)
+    if kind.startswith("lineage_end:"):
+        # lineage_end:<failure> (e.g. cascade_enqueue_failed) is a broken
+        # cascade, never a finished record.
+        return Decision(True, "lineage_end_failure", key, evidence)
     if kind == "lineage_end" and fields.get("status") in ("completed", "cancelled"):
         # A finished lineage is a record. Approved-unmerged PRs are owned by
         # the merge driver (alfred#768) and pr inventory, not by a wake.
@@ -118,10 +143,10 @@ def decide(kind: str, fields: dict, facts: NoticeFacts, *, task_id: str = "",
         return Decision(False, "pr_merged", key)
     if facts.pr_state == "closed":
         return Decision(False, "pr_closed", key)
-    if facts.superseded_by:
-        return Decision(False, f"superseded_by={facts.superseded_by}", key)
+    if facts.superseded_by and kind not in MERGE_PATH_KINDS:
+        return Decision(False, f"superseded_by={newer}", key)
     if facts.duplicate_of:
-        return Decision(False, f"dup_of={facts.duplicate_of}", key)
+        return Decision(False, f"dup_of={dup}", key)
     return Decision(True, "first", key, evidence)
 
 
@@ -138,31 +163,51 @@ def _pr_number(fields: dict, task) -> Optional[int]:
     return value if value > 0 else None
 
 
+def lineage_root_of(task) -> str:
+    ctx = task.context if task is not None and isinstance(task.context, dict) else {}
+    root = ctx.get("lineage_root_task_id")
+    return root if isinstance(root, str) and root else (task.task_id if task else "")
+
+
 def superseding_row(queue, task, pr_number: Optional[int]) -> str:
-    """Newest live row on the same PR or branch created after ``task``."""
+    """Newest live row of the same project and lineage, on the same PR or
+    (non-shared) branch, created after ``task``."""
     if task is None:
         return ""
+    clauses, params = [], []
+    if pr_number:
+        clauses.append("pr_number=?")
+        params.append(pr_number)
+    if task.branch and task.branch not in _SHARED_BRANCHES:
+        clauses.append("branch=?")
+        params.append(task.branch)
+    if not clauses:
+        return ""
+    root = lineage_root_of(task)
     conn = queue._connect()
     try:
-        params: list = [task.task_id, task.task_id]
-        clauses = []
-        if pr_number:
-            clauses.append("pr_number=?")
-            params.append(pr_number)
-        if task.branch:
-            clauses.append("branch=?")
-            params.append(task.branch)
-        if not clauses:
-            return ""
         marks = ",".join("?" for _ in _LIVE_STATUSES)
-        row = conn.execute(
-            f"SELECT task_id FROM tasks WHERE task_id<>? "
+        rows = conn.execute(
+            f"SELECT task_id, context FROM tasks WHERE task_id<>? AND project=? "
             f"AND created_at>(SELECT created_at FROM tasks WHERE task_id=?) AND ({' OR '.join(clauses)}) "
-            f"AND status IN ({marks}) ORDER BY created_at DESC LIMIT 1",
-            (*params, *_LIVE_STATUSES)).fetchone()
-        return str(row[0]) if row else ""
+            f"AND status IN ({marks}) ORDER BY created_at DESC LIMIT 50",
+            (task.task_id, getattr(task, "project", "") or "", task.task_id,
+             *params, *_LIVE_STATUSES)).fetchall()
     finally:
         conn.close()
+    for task_id, raw in rows:
+        try:
+            ctx = json.loads(raw) if raw else {}
+        except (TypeError, ValueError):
+            continue
+        ctx = ctx if isinstance(ctx, dict) else {}
+        # Same lineage only: a row rooted where this task is rooted, or one
+        # that names this task as its predecessor or replacement target.
+        links = {ctx.get("lineage_root_task_id"), ctx.get("prev_task_id"),
+                 ctx.get("replaces_task_id")}
+        if root in links or task.task_id in links:
+            return str(task_id)
+    return ""
 
 
 def earlier_wake(queue, key: str, *, now: float, ttl: float) -> str:
@@ -179,7 +224,17 @@ def earlier_wake(queue, key: str, *, now: float, ttl: float) -> str:
 
 def _default_pr_lookup(pr_number: int, repo: str) -> dict:
     from agent_crew.github import pr_landing_metadata
-    return pr_landing_metadata(pr_number, repo=repo or None, timeout=5.0)
+    return pr_landing_metadata(pr_number, repo=repo, timeout=5.0)
+
+
+def _on_event_loop() -> bool:
+    """Notices are also emitted from async dispatcher paths; a blocking
+    GitHub call there would stall the loop, so the lookup is skipped."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
 
 
 def settled_without_facts(kind: str, fields: dict, detail: str) -> bool:
@@ -202,9 +257,13 @@ def gather_facts(queue, task, kind: str, fields: dict, task_id: str, detail: str
         return NoticeFacts()
     pr_number = _pr_number(fields, task)
     state, head = "unknown", ""
-    if pr_number and (pr_lookup is not None or pr_lookup_enabled()):
+    repo = fields.get("repo") or ""
+    # Only an explicit owner/repo is looked up: an empty repo would fall back
+    # to the server cwd's repo, which can be another project's PR.
+    if pr_number and "/" in repo and (
+            pr_lookup is not None or (pr_lookup_enabled() and not _on_event_loop())):
         try:
-            meta = (pr_lookup or _default_pr_lookup)(pr_number, fields.get("repo") or "")
+            meta = (pr_lookup or _default_pr_lookup)(pr_number, repo)
             state = str(meta.get("state") or "unknown")
             head = str(meta.get("head_sha") or "")
         except Exception:
@@ -238,6 +297,13 @@ def annotate(queue, task, task_id: str, kind: str, message: str, detail: str, *,
         return message, None
     try:
         fields = parse_fields(message)
+        # Identity from the stored row, so bodies without a PR do not share a key.
+        if task is not None:
+            fields.setdefault("_project", getattr(task, "project", "") or "")
+            pr = _pr_number({}, task)
+            if pr:
+                fields.setdefault("_pr", str(pr))
+            fields.setdefault("_lineage", lineage_root_of(task))
         facts = gather_facts(queue, task, kind, fields, task_id, detail, pr_lookup=pr_lookup)
         decision = decide(kind, fields, facts, task_id=task_id, detail=detail)
         tag = decision.tag()

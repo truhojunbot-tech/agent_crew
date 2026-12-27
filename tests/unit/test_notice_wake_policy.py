@@ -98,7 +98,8 @@ def test_failed_delivery_records_no_wake_key(tmp_path):
 def test_newer_live_row_on_same_branch_supersedes(tmp_path):
     queue = TaskQueue(str(tmp_path / "tasks.db"))
     _task(queue, "impl-old", branch="agent/x", task_type="implement")
-    _task(queue, "impl-new", branch="agent/x", task_type="implement")
+    _task(queue, "impl-new", branch="agent/x", task_type="implement",
+          replaces_task_id="impl-old")
     sent = _send(queue, "impl-old", "work_intent_stalled", "no progress 2h")
     assert sent[0].endswith("wake=none why=superseded_by=impl-new")
     # The newest row itself still wakes.
@@ -186,36 +187,96 @@ def _outbox_state(queue, parent):
         conn.close()
 
 
-def test_cascade_lock_dry_run_by_default_still_wakes(tmp_path, monkeypatch):
-    monkeypatch.delenv("AGENT_CREW_AUTO_CASCADE_LOCK_REPLAY", raising=False)
+def test_locked_cascade_wakes_and_leaves_the_outbox(tmp_path, monkeypatch):
+    # PR 1452 review: an outbox reopen re-presents an accepted result, which
+    # the CEA result gate refuses, so the crew never auto-replays here.
+    monkeypatch.setenv("AGENT_CREW_AUTO_CASCADE_LOCK_REPLAY", "1")
     queue = TaskQueue(str(tmp_path / "tasks.db"))
     parent = _impl_parent(queue)
     before = _outbox_state(queue, parent)
     sent = _locked_cascade(queue, monkeypatch)
-    assert len(sent) == 1 and "auto_replay=dry_run" in sent[0]
+    assert len(sent) == 1 and "auto_replay" not in sent[0]
     assert "wake=coordinator why=cascade_lock_no_replay" in sent[0]
     assert _outbox_state(queue, parent) == before
-    assert "cascade_lock_reopens" not in queue.get_task(parent).context
 
 
-def test_cascade_lock_replay_reopens_outbox_and_does_not_wake(tmp_path, monkeypatch):
-    monkeypatch.setenv("AGENT_CREW_AUTO_CASCADE_LOCK_REPLAY", "1")
-    queue = TaskQueue(str(tmp_path / "tasks.db"))
-    parent = _impl_parent(queue)
+def test_spoofed_replay_text_still_wakes():
+    d = policy.decide("cascade_enqueue_locked_review", {},
+                      policy.NoticeFacts(), detail="successor=a=outbox_reopened=1")
+    assert d.wake
+
+
+# ── PR 1452 review regressions ───────────────────────────────────────────
+
+def _row(queue, task_id, *, pr, status="pending", **context):
+    """A row on PR ``pr`` without the enqueue gates (sibling rules are not under test)."""
+    _task(queue, task_id, task_type="implement", **context)
     conn = queue._connect()
-    conn.execute("UPDATE cascade_outbox SET state='applied' WHERE parent_task_id=?", (parent,))
+    conn.execute("UPDATE tasks SET pr_number=?, status=? WHERE task_id=?", (pr, status, task_id))
     conn.commit()
     conn.close()
-    sent = _locked_cascade(queue, monkeypatch)
-    assert "auto_replay=reopened outbox_reopened=1" in sent[0]
-    assert sent[0].endswith("wake=none why=auto_replay_outbox")
-    assert _outbox_state(queue, parent) == "pending"
-    assert queue.get_task(parent).context["cascade_lock_reopens"] == 1
 
 
-def test_cascade_lock_replay_is_capped(tmp_path, monkeypatch):
-    monkeypatch.setenv("AGENT_CREW_AUTO_CASCADE_LOCK_REPLAY", "1")
+@pytest.mark.parametrize("kind", sorted(policy.MERGE_PATH_KINDS))
+def test_merge_path_notice_is_never_superseded(kind):
+    d = policy.decide(kind, {"pr_number": "7"}, policy.NoticeFacts(superseded_by="newer"))
+    assert d.wake
+
+
+def test_completed_descendant_does_not_supersede(tmp_path):
     queue = TaskQueue(str(tmp_path / "tasks.db"))
-    parent = _impl_parent(queue, cascade_lock_reopens=3)
-    sent = _locked_cascade(queue, monkeypatch)
-    assert "auto_replay=cap" in sent[0] and "wake=coordinator" in sent[0]
+    _row(queue, "old", pr=7)
+    _row(queue, "new", pr=7, status="completed", prev_task_id="old")
+    assert policy.superseding_row(queue, queue.get_task("old"), 7) == ""
+
+
+def test_unrelated_row_on_main_or_other_lineage_does_not_supersede(tmp_path):
+    queue = TaskQueue(str(tmp_path / "tasks.db"))
+    _row(queue, "old", pr=7, branch="main")
+    _row(queue, "stranger", pr=None, branch="main")
+    _row(queue, "other-lineage", pr=7, branch="main", lineage_root_task_id="someone-else")
+    assert policy.superseding_row(queue, queue.get_task("old"), 7) == ""
+    _row(queue, "successor", pr=7, branch="main", prev_task_id="old")
+    assert policy.superseding_row(queue, queue.get_task("old"), 7) == "successor"
+
+
+def test_wake_key_uses_the_stored_pr_when_the_body_has_none(tmp_path):
+    queue = TaskQueue(str(tmp_path / "tasks.db"))
+    _row(queue, "a", pr=1, branch="main")
+    _row(queue, "b", pr=2, branch="main")
+    keys = [policy.annotate(queue, queue.get_task(t), t, "pool_refused", "x reason=r", "r",
+                            pr_lookup=lambda *a: {"state": "open"})[1].key for t in ("a", "b")]
+    assert keys[0] != keys[1]
+
+
+def test_no_pr_lookup_without_explicit_repo(tmp_path):
+    queue = TaskQueue(str(tmp_path / "tasks.db"))
+    _task(queue, "a", pr_number=1)
+    calls = []
+    policy.gather_facts(queue, queue.get_task("a"), "pool_refused", {"pr_number": "1"}, "a", "r",
+                        pr_lookup=lambda *a: calls.append(a) or {"state": "merged"})
+    assert calls == []
+
+
+def test_no_default_pr_lookup_on_event_loop(tmp_path, monkeypatch):
+    import asyncio
+    queue = TaskQueue(str(tmp_path / "tasks.db"))
+    _task(queue, "a", pr_number=1)
+    monkeypatch.setattr(policy, "_default_pr_lookup",
+                        lambda *a: pytest.fail("blocking lookup on the loop"))
+
+    async def run():
+        return policy.gather_facts(queue, queue.get_task("a"), "pool_refused",
+                                   {"pr_number": "1", "repo": "o/r"}, "a", "r")
+    assert asyncio.run(run()).pr_state == "unknown"
+
+
+def test_lineage_end_failure_kind_wakes():
+    d = policy.decide("lineage_end:cascade_enqueue_failed:review", {"status": "completed"},
+                      policy.NoticeFacts())
+    assert d.wake and d.why == "lineage_end_failure"
+
+
+def test_tag_ids_are_sanitized():
+    d = policy.decide("pool_refused", {}, policy.NoticeFacts(superseded_by="x wake=coordinator"))
+    assert d.tag().count("wake=") == 1 and "x wake" not in d.tag()
