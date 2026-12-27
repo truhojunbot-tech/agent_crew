@@ -180,11 +180,12 @@ def _approve_review(q: TaskQueue, *, impl_id="impl-1", review_id="rev-1", pr=143
         verdict="approve", findings=[], pr_number=pr,
     ))
     if patch_id is None:
-        # Simulate a legacy review stored before #1439 (no patch_id in context).
+        # Simulate a legacy review stored before #1439 (no patch_id or provenance).
         with sqlite3.connect(q._db_path) as db:
             raw = db.execute("SELECT context FROM tasks WHERE task_id=?", (review_id,)).fetchone()[0]
             ctx_obj = json.loads(raw)
             ctx_obj.pop("patch_id", None)
+            ctx_obj.pop("patch_id_provenance", None)
             db.execute("UPDATE tasks SET context=? WHERE task_id=?", (json.dumps(ctx_obj), review_id))
             db.commit()
 
@@ -694,11 +695,19 @@ def test_auto_enqueue_review_carries_and_enqueues_one_test_never_review(
 
 
 def test_review_publication_decision_carries_clean_update_branch(git_scenarios, monkeypatch):
+    from agent_crew.patch_id import compute_carry_provenance
+
     monkeypatch.delenv(PATCH_ID_CARRY_ENV, raising=False)
     s = git_scenarios
     repo = str(s["repo"])
-    pid = compute_patch_id(repo, s["pr_head_old"], base_ref="main")
-    ctx = {"reviewed_sha": s["pr_head_old"], "patch_id": pid, "base_branch": "main",
+    prov = compute_carry_provenance(
+        repo, s["pr_head_old"], base_ref="main",
+        repo="owner/repo", pr_number=1439, base_branch="main",
+    )
+    assert prov is not None
+    pid = prov["patch_id"]
+    ctx = {"reviewed_sha": s["pr_head_old"], "patch_id": pid,
+           "patch_id_provenance": prov, "base_branch": "main",
            "repo": "owner/repo"}
 
     pub_clean = review_publication_decision(
@@ -711,6 +720,16 @@ def test_review_publication_decision_carries_clean_update_branch(git_scenarios, 
     assert pub_clean.reviewed_head_sha == s["pr_head_merged"]
     assert pub_clean.carried_from_sha == s["pr_head_old"]
     assert pub_clean.patch_id == pid
+
+    # Legacy ctx with bare patch_id (no server provenance) MUST fail closed
+    legacy_ctx = {"reviewed_sha": s["pr_head_old"], "patch_id": pid,
+                  "base_branch": "main", "repo": "owner/repo"}
+    pub_legacy = review_publication_decision(
+        legacy_ctx, 1439, head_sha_fn=lambda pr: s["pr_head_merged"],
+        repo="owner/repo", repo_cwd=repo, verdict="approve",
+    )
+    assert pub_legacy.publish is False
+    assert pub_legacy.status == "stale"
 
     # Extra commit -> stale, requeue needed
     pub_extra = review_publication_decision(

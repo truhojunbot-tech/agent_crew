@@ -1466,6 +1466,30 @@ _DDL_MIGRATE_WORK_INTENT_TARGET = (
     "ALTER TABLE work_intents ADD COLUMN target_issue INTEGER",
 )
 
+_DDL_CARRIED_TEST_OBLIGATIONS = """
+CREATE TABLE IF NOT EXISTS carried_test_obligations (
+    obligation_id TEXT PRIMARY KEY,
+    survivor_review_id TEXT NOT NULL,
+    project TEXT NOT NULL DEFAULT '',
+    pr_number INTEGER,
+    repo TEXT NOT NULL DEFAULT '',
+    base_branch TEXT NOT NULL DEFAULT 'main',
+    old_head_sha TEXT NOT NULL,
+    carried_head_sha TEXT NOT NULL,
+    patch_id TEXT NOT NULL,
+    merge_base_sha TEXT NOT NULL DEFAULT '',
+    head_tree_sha TEXT NOT NULL DEFAULT '',
+    no_tester INTEGER NOT NULL DEFAULT 0,
+    source_site TEXT NOT NULL DEFAULT '',
+    source_task_id TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'pending',
+    test_task_id TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL DEFAULT 0
+)
+"""
+
 # Performance indexes for common queries
 _DDL_INDEXES = """
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
@@ -1475,6 +1499,7 @@ CREATE INDEX IF NOT EXISTS idx_tasks_priority ON tasks(priority DESC, created_at
 CREATE INDEX IF NOT EXISTS idx_tasks_project_pr_context_valid ON tasks(project, COALESCE(pr_number, CASE WHEN json_valid(context) THEN json_extract(context,'$.pr_number') END));
 CREATE INDEX IF NOT EXISTS idx_checkpoints_task_num ON checkpoints(task_id, checkpoint_num DESC);
 CREATE INDEX IF NOT EXISTS idx_gates_status ON gates(status);
+CREATE INDEX IF NOT EXISTS idx_carried_test_obligations_state ON carried_test_obligations(state, created_at);
 """
 
 
@@ -1693,6 +1718,7 @@ class _AdmissionSnapshot:
     inherit: Optional[dict] = None
     review_rows: Optional[list] = None
     review_contexts: dict = dataclass_field(default_factory=dict)
+    verified_carry: Optional[dict] = None
 
     def consistent(self, conn, started: int) -> bool:
         """Whether no other connection committed since ``started``."""
@@ -1859,6 +1885,7 @@ class TaskQueue:
         conn.execute(_DDL_CASCADE_OUTBOX)
         conn.execute(_DDL_EXTERNAL_OP)
         conn.execute(_DDL_WORK_INTENTS)
+        conn.execute(_DDL_CARRIED_TEST_OBLIGATIONS)
         for _stmt in _DDL_MIGRATE_WORK_INTENT_TARGET:
             try:
                 conn.execute(_stmt)
@@ -3049,7 +3076,17 @@ class TaskQueue:
         the private object capability may retain them.
         """
         context = self._enqueue_context(task)
+        from agent_crew.patch_id import SERVER_OWNED_CARRY_KEYS, valid_carry_provenance
         if successor_provenance is _CEA_SYSTEM_SUCCESSOR_PROVENANCE:
+            context.pop("duplicate_review_carried", None)
+            if task.task_type == "review":
+                prov = valid_carry_provenance(context.get("patch_id_provenance"))
+                if prov is None:
+                    context.pop("patch_id", None)
+                    context.pop("patch_id_provenance", None)
+                else:
+                    context["patch_id_provenance"] = prov
+                    context["patch_id"] = prov["patch_id"]
             if "risk_tier" in context and (
                     type(context["risk_tier"]) is not int
                     or not 0 <= context["risk_tier"] <= 3):
@@ -3070,6 +3107,12 @@ class TaskQueue:
         if dropped:
             logger.warning("cea: dropped untrusted lineage keys for task %s: %s",
                            task.task_id, ", ".join(dropped))
+        dropped_carry = [key for key in sorted(SERVER_OWNED_CARRY_KEYS) if key in context]
+        for key in dropped_carry:
+            context.pop(key, None)
+        if dropped_carry:
+            logger.warning("carry: dropped caller-supplied server-owned keys for task %s: %s",
+                           task.task_id, ", ".join(dropped_carry))
 
         # ``task://`` is a derived anchor, not a portable handle to somebody
         # else's receipt. Every caller anchor is canonicalised *before* this
@@ -3638,7 +3681,6 @@ class TaskQueue:
     def _read_admission_snapshot(
             self, conn, task: TaskRequest, context: dict, *, scope: str,
             verified_owner: bool, resolved_review_sha: str, capacity_predecessor: str,
-            resolved_patch_id: str = "",
             work_intent=None, admitted_receipt=None, comment_records=None,
             pr_states=None, current_pr_head: str = "", allow_pr_state_lookup: bool = False,
             previous: Optional["_AdmissionSnapshot"] = None) -> Optional["_AdmissionSnapshot"]:
@@ -3694,11 +3736,16 @@ class TaskQueue:
                     return snapshot.taken(conn, started)
             if task.task_type in ("review", "test"):
                 snapshot.review_rows = self._duplicate_review_rows(conn, task)
+                effective_sha = self._effective_review_sha(context, resolved_review_sha)
+                if task.task_type == "review" and effective_sha:
+                    snapshot.verified_carry = self._verify_review_carry_against_rows(
+                        task, context, effective_sha,
+                        snapshot.review_rows, snapshot.review_contexts)
                 duplicate_id = self._duplicate_review_in_txn(
                     conn, task, context, now=time.time(),
                     ttl=self.review_reservation_ttl(), expired=[],
                     resolved_sha=resolved_review_sha,
-                    resolved_patch_id=resolved_patch_id,
+                    verified_carry=snapshot.verified_carry,
                     ignore_active_task_id=capacity_predecessor,
                     rows=snapshot.review_rows, contexts=snapshot.review_contexts)
                 if duplicate_id and context.get("allow_duplicate_review") is not True:
@@ -3870,19 +3917,24 @@ class TaskQueue:
         ):
             resolved_review_sha = self._resolve_review_head(task, context)
             unknown_review_head = not resolved_review_sha
-        resolved_patch_id = ""
         if task.task_type == "review":
-            from agent_crew.patch_id import valid_patch_id
             pinned_review_sha = next(
                 (context[key].strip().lower() for key in ("reviewed_sha", "expected_head_sha", "head_sha")
                  if isinstance(context.get(key), str) and _CEA_COMMIT_RE.fullmatch(context[key].strip())),
                 "",
             )
             effective_review_sha = resolved_review_sha or pinned_review_sha
-            if effective_review_sha and not valid_patch_id(context.get("patch_id")):
-                resolved_patch_id = self._resolve_review_patch_id(task, context, effective_review_sha)
-                if resolved_patch_id and pinned_review_sha:
-                    context["patch_id"] = resolved_patch_id
+            if effective_review_sha and callable(self.repo_path_resolver):
+                prov = self._resolve_review_provenance(task, context, effective_review_sha)
+                if prov and pinned_review_sha:
+                    context["patch_id"] = prov["patch_id"]
+                    context["patch_id_provenance"] = prov
+                else:
+                    context.pop("patch_id", None)
+                    context.pop("patch_id_provenance", None)
+            elif not pinned_review_sha:
+                context.pop("patch_id", None)
+                context.pop("patch_id_provenance", None)
         resolved_implement_head = ""
         if task.task_type == "implement" and any(
             k in context for k in ("prev_task_id", "technical_extra_round", "replaces_task_id")
@@ -3898,7 +3950,6 @@ class TaskQueue:
             # as the former locked fallback, with the same data_version fence.
             reads = dict(scope=scope or "", verified_owner=verified_owner,
                          resolved_review_sha=resolved_review_sha,
-                         resolved_patch_id=resolved_patch_id,
                          capacity_predecessor=_capacity_predecessor,
                          work_intent=_work_intent, admitted_receipt=receipt,
                          comment_records=comment_records, pr_states=pr_states,
@@ -3988,7 +4039,7 @@ class TaskQueue:
             duplicate_id = self._duplicate_review_in_txn(
                 conn, task, context, now=admit_at, ttl=reservation_ttl,
                 expired=expired_reservations, resolved_sha=resolved_review_sha,
-                resolved_patch_id=resolved_patch_id,
+                verified_carry=snapshot.verified_carry,
                 carried=carried_review,
                 ignore_active_task_id=_capacity_predecessor,
                 rows=snapshot.review_rows,
@@ -4012,6 +4063,24 @@ class TaskQueue:
                             refused_task_id=task.task_id,
                             pr_number=carried_review.get("pr_number"),
                             site="duplicate_review_enqueue")
+                        obligation_id = self._record_carried_test_obligation_in_txn(
+                            conn,
+                            survivor_review_id=duplicate_id,
+                            project=task.project,
+                            pr_number=carried_review.get("pr_number"),
+                            repo=carried_review.get("repo") or "",
+                            base_branch=carried_review.get("base_branch") or "main",
+                            old_head_sha=carried_review["old_head"],
+                            carried_head_sha=carried_review["new_head"],
+                            patch_id=carried_review["patch_id"],
+                            merge_base_sha=carried_review.get("new_merge_base") or "",
+                            head_tree_sha=carried_review.get("expected_tree") or "",
+                            no_tester=bool(carried_review.get("no_tester") or context.get("no_tester")),
+                            source_site="duplicate_review_enqueue",
+                            source_task_id=task.task_id,
+                            now=admit_at,
+                        )
+                        carried_review["obligation_id"] = obligation_id
                     elif task.task_type == "review":
                         # This review has no row to mark blocked: admission
                         # refused it before the survivor's eventual verdict.
@@ -4523,27 +4592,315 @@ class TaskQueue:
         return (sha.strip().lower() if isinstance(sha, str)
                 and _CEA_COMMIT_RE.fullmatch(sha.strip()) else "")
 
-    def _resolve_review_patch_id(self, task: TaskRequest, context: dict, sha: str) -> str:
-        """Compute stable patch-id outside the SQLite write lock (#1439)."""
-        from agent_crew.patch_id import compute_patch_id
-        if not sha or not _CEA_COMMIT_RE.fullmatch(sha):
-            return ""
-        resolver = self.repo_path_resolver
-        if not callable(resolver):
-            return ""
+    @staticmethod
+    def carried_test_obligation_id(survivor_review_id: str, carried_head_sha: str) -> str:
+        return f"carry:{survivor_review_id}:{str(carried_head_sha or '').strip().lower()}"
+
+    @classmethod
+    def _record_carried_test_obligation_in_txn(
+        cls,
+        conn,
+        *,
+        survivor_review_id: str,
+        project: str = "",
+        pr_number: Optional[int] = None,
+        repo: str = "",
+        base_branch: str = "main",
+        old_head_sha: str,
+        carried_head_sha: str,
+        patch_id: str,
+        merge_base_sha: str = "",
+        head_tree_sha: str = "",
+        no_tester: bool = False,
+        source_site: str = "",
+        source_task_id: str = "",
+        now: Optional[float] = None,
+    ) -> str:
+        """Atomically persist an idempotent carried-test obligation inside an active txn."""
+        ts = float(now if now is not None else time.time())
+        head = str(carried_head_sha or "").strip().lower()
+        old = str(old_head_sha or "").strip().lower()
+        ob_id = cls.carried_test_obligation_id(survivor_review_id, head)
+        conn.execute(
+            "INSERT INTO carried_test_obligations "
+            "(obligation_id, survivor_review_id, project, pr_number, repo, base_branch, "
+            "old_head_sha, carried_head_sha, patch_id, merge_base_sha, head_tree_sha, "
+            "no_tester, source_site, source_task_id, state, test_task_id, reason, "
+            "created_at, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending','','',?,?) "
+            "ON CONFLICT(obligation_id) DO NOTHING",
+            (
+                ob_id,
+                survivor_review_id,
+                project or "",
+                _normalize_pr_number(pr_number),
+                str(repo or "").strip(),
+                str(base_branch or "main").strip() or "main",
+                old,
+                head,
+                str(patch_id or "").strip().lower(),
+                str(merge_base_sha or "").strip().lower(),
+                str(head_tree_sha or "").strip().lower(),
+                1 if no_tester else 0,
+                source_site or "",
+                source_task_id or "",
+                ts,
+                ts,
+            ),
+        )
+        return ob_id
+
+    def record_carried_test_obligation(
+        self,
+        *,
+        survivor_review_id: str,
+        project: str = "",
+        pr_number: Optional[int] = None,
+        repo: str = "",
+        base_branch: str = "main",
+        old_head_sha: str,
+        carried_head_sha: str,
+        patch_id: str,
+        merge_base_sha: str = "",
+        head_tree_sha: str = "",
+        no_tester: bool = False,
+        source_site: str = "",
+        source_task_id: str = "",
+    ) -> str:
+        """Durably record an idempotent carried-test obligation in SQLite."""
+        conn = self._connect()
         try:
-            repo_cwd = str(resolver() or "").strip()
+            conn.execute("BEGIN IMMEDIATE")
+            ob_id = self._record_carried_test_obligation_in_txn(
+                conn,
+                survivor_review_id=survivor_review_id,
+                project=project,
+                pr_number=pr_number,
+                repo=repo,
+                base_branch=base_branch,
+                old_head_sha=old_head_sha,
+                carried_head_sha=carried_head_sha,
+                patch_id=patch_id,
+                merge_base_sha=merge_base_sha,
+                head_tree_sha=head_tree_sha,
+                no_tester=no_tester,
+                source_site=source_site,
+                source_task_id=source_task_id,
+            )
+            conn.commit()
+            return ob_id
         except Exception:
-            return ""
-        if not repo_cwd:
-            return ""
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def get_carried_test_obligation(self, obligation_id: str) -> Optional[dict]:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT * FROM carried_test_obligations WHERE obligation_id=?",
+                (obligation_id,),
+            ).fetchone()
+            return dict(row) if row is not None else None
+        finally:
+            conn.close()
+
+    def list_pending_carried_test_obligations(self, project: str = "") -> list[dict]:
+        conn = self._connect()
+        try:
+            if project:
+                rows = conn.execute(
+                    "SELECT * FROM carried_test_obligations "
+                    "WHERE state='pending' AND (project=? OR project='') "
+                    "ORDER BY created_at ASC, obligation_id ASC",
+                    (project,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM carried_test_obligations "
+                    "WHERE state='pending' ORDER BY created_at ASC, obligation_id ASC",
+                ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+    def resolve_carried_test_obligation(
+        self,
+        obligation_id: str,
+        *,
+        state: str,
+        test_task_id: str = "",
+        reason: str = "",
+    ) -> bool:
+        if state not in ("satisfied", "superseded", "refused"):
+            raise ValueError(f"invalid carried_test_obligation state: {state!r}")
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.execute(
+                "UPDATE carried_test_obligations "
+                "SET state=?, test_task_id=?, reason=?, updated_at=? "
+                "WHERE obligation_id=? AND state='pending'",
+                (state, test_task_id or "", reason or "", time.time(), obligation_id),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _effective_review_sha(context: dict, resolved_sha: str = "") -> str:
+        raw = (context.get("reviewed_sha") or context.get("expected_head_sha")
+               or context.get("head_sha") or resolved_sha)
+        if isinstance(raw, str) and _CEA_COMMIT_RE.fullmatch(raw.strip()):
+            return raw.strip().lower()
+        return ""
+
+    @staticmethod
+    def _latest_completed_review_row(rows: list, contexts: dict, task: TaskRequest,
+                                     context: dict, pr: Optional[int]) -> tuple[Optional[object], Optional[dict]]:
+        latest_row = None
+        latest_key = None
+        latest_ctx = None
+        for row in rows:
+            if row["status"] != "completed":
+                continue
+            old = contexts.get(row["task_id"])
+            if old is None:
+                old = contexts[row["task_id"]] = _stored_context(
+                    row["context"], row["task_id"])
+            old_pr = _normalize_pr_number(old.get("pr_number"))
+            if old_pr is None:
+                old_pr = _normalize_pr_number(row["pr_number"])
+            if pr is not None:
+                if old_pr != pr:
+                    continue
+            elif (old_pr is not None or row["branch"] != task.branch
+                  or old.get("prev_task_id") != context.get("prev_task_id")):
+                continue
+            row_keys = row.keys() if hasattr(row, "keys") else ()
+            changed_at = float(
+                (row["status_changed_at"] if "status_changed_at" in row_keys else 0.0)
+                or row["last_activity_at"]
+                or row["created_at"]
+                or 0.0
+            )
+            key = (changed_at, float(row["created_at"] or 0.0), row["task_id"])
+            if latest_key is None or key > latest_key:
+                latest_key = key
+                latest_row = row
+                latest_ctx = old
+        return latest_row, latest_ctx
+
+    def _resolve_review_provenance(
+        self, task: TaskRequest, context: dict, sha: str, *, repo_cwd: str = ""
+    ) -> Optional[dict]:
+        """Compute server-owned carry provenance outside the SQLite write lock (#1439)."""
+        from agent_crew.patch_id import compute_carry_provenance
+        if not sha or not _CEA_COMMIT_RE.fullmatch(sha):
+            return None
+        effective_cwd = repo_cwd
+        if not effective_cwd:
+            resolver = self.repo_path_resolver
+            if not callable(resolver):
+                return None
+            try:
+                effective_cwd = str(resolver() or "").strip()
+            except Exception:
+                return None
+        if not effective_cwd:
+            return None
         base_branch = str(context.get("base_branch") or "main").strip() or "main"
         pr = _normalize_pr_number(context.get("pr_number"))
         if pr is None:
             pr = _normalize_pr_number(task.pr_number)
-        return compute_patch_id(
-            repo_cwd, sha, base_ref=base_branch, pr_number=pr, allow_fetch=True,
-        ) or ""
+        repo = str(context.get("repo") or "").strip()
+        return compute_carry_provenance(
+            effective_cwd, sha, base_ref=base_branch,
+            repo=repo, pr_number=pr, base_branch=base_branch, allow_fetch=True,
+        )
+
+    def _verify_review_carry_against_rows(
+        self,
+        task: TaskRequest,
+        context: dict,
+        sha: str,
+        rows: list,
+        contexts: dict,
+        *,
+        repo_cwd: str = "",
+    ) -> Optional[dict]:
+        """Verify clean-rebase carry proof against the latest completed review
+        OUTSIDE any SQLite write lock (#1439)."""
+        from agent_crew.patch_id import (
+            patch_id_carry_enabled,
+            valid_carry_provenance,
+            verify_clean_rebase_carry,
+        )
+        if task.task_type != "review" or not sha or not patch_id_carry_enabled():
+            return None
+        pr = _normalize_pr_number(context.get("pr_number"))
+        if pr is None:
+            pr = _normalize_pr_number(task.pr_number)
+        latest_row, latest_ctx = self._latest_completed_review_row(rows, contexts, task, context, pr)
+        if latest_row is None or latest_ctx is None:
+            return None
+        row_keys = latest_row.keys() if hasattr(latest_row, "keys") else ()
+        verdict = str((latest_row["verdict"] if "verdict" in row_keys else "") or "").strip().lower()
+        if verdict != "approve":
+            return None
+        old_sha = (latest_ctx.get("reviewed_sha")
+                   or latest_ctx.get("expected_head_sha")
+                   or latest_ctx.get("head_sha"))
+        old_sha = (old_sha.strip().lower() if isinstance(old_sha, str)
+                   and _CEA_COMMIT_RE.fullmatch(old_sha.strip()) else "")
+        if not old_sha or old_sha == sha:
+            return None
+        approved_prov = valid_carry_provenance(latest_ctx.get("patch_id_provenance"))
+        if approved_prov is None:
+            return None
+        effective_cwd = repo_cwd
+        if not effective_cwd:
+            resolver = self.repo_path_resolver
+            if callable(resolver):
+                try:
+                    effective_cwd = str(resolver() or "").strip()
+                except Exception:
+                    effective_cwd = ""
+        if not effective_cwd:
+            return None
+        base_branch = str(context.get("base_branch") or latest_ctx.get("base_branch") or "main").strip() or "main"
+        repo = str(context.get("repo") or "").strip()
+        proof = verify_clean_rebase_carry(
+            effective_cwd,
+            approved_provenance=approved_prov,
+            approved_head=old_sha,
+            current_head=sha,
+            base_ref=base_branch,
+            repo=repo,
+            pr_number=pr,
+            base_branch=base_branch,
+            allow_fetch=True,
+        )
+        if proof is None:
+            return None
+        return {
+            "approved_review_id": latest_row["task_id"],
+            "old_head": proof.old_head,
+            "new_head": proof.new_head,
+            "patch_id": proof.patch_id,
+            "old_merge_base": proof.old_merge_base,
+            "new_merge_base": proof.new_merge_base,
+            "expected_tree": proof.expected_tree,
+            "repo": proof.repo,
+            "pr_number": proof.pr_number,
+            "base_branch": proof.base_branch,
+            "no_tester": bool(latest_ctx.get("no_tester") or context.get("no_tester")),
+        }
 
     @staticmethod
     def _duplicate_review_in_txn(conn, task: TaskRequest, context: dict, *,
@@ -4552,7 +4909,7 @@ class TaskQueue:
                                  ttl: Optional[float] = None,
                                  expired: Optional[list] = None,
                                  resolved_sha: str = "",
-                                 resolved_patch_id: str = "",
+                                 verified_carry: Optional[dict] = None,
                                  carried: Optional[dict] = None,
                                  ignore_active_task_id: str = "",
                                  rows: Optional[list] = None,
@@ -4633,65 +4990,36 @@ class TaskQueue:
             if sha is not None and old_sha == sha:
                 return row["task_id"]
         # #1439: carry an approved review across a clean rebase/update-branch
-        # when patch_id matches. Only reviews carry; tests still run on the new
-        # merge tree.
-        if task.task_type == "review" and sha is not None:
-            from agent_crew.patch_id import patch_id_carry_enabled, valid_patch_id
+        # ONLY when backed by a server-verified clean-replay CarryProof matching
+        # the latest completed review row. Only reviews carry; tests still run
+        # on the current merge tree.
+        if task.task_type == "review" and sha is not None and isinstance(verified_carry, dict):
+            from agent_crew.patch_id import patch_id_carry_enabled, valid_carry_provenance
             if patch_id_carry_enabled():
-                new_pid = valid_patch_id(resolved_patch_id or context.get("patch_id"))
-                if new_pid:
-                    latest_row = None
-                    latest_key = None
-                    latest_ctx = None
-                    for row in rows:
-                        if row["status"] != "completed":
-                            continue
-                        old = contexts.get(row["task_id"])
-                        if old is None:
-                            old = contexts[row["task_id"]] = _stored_context(
-                                row["context"], row["task_id"])
-                        old_pr = _normalize_pr_number(old.get("pr_number"))
-                        if old_pr is None:
-                            old_pr = _normalize_pr_number(row["pr_number"])
-                        if pr is not None:
-                            if old_pr != pr:
-                                continue
-                        elif (old_pr is not None or row["branch"] != task.branch
-                              or old.get("prev_task_id") != context.get("prev_task_id")):
-                            continue
-                        row_keys = row.keys() if hasattr(row, "keys") else ()
-                        changed_at = float(
-                            (row["status_changed_at"] if "status_changed_at" in row_keys else 0.0)
-                            or row["last_activity_at"]
-                            or row["created_at"]
-                            or 0.0
-                        )
-                        key = (changed_at, float(row["created_at"] or 0.0), row["task_id"])
-                        if latest_key is None or key > latest_key:
-                            latest_key = key
-                            latest_row = row
-                            latest_ctx = old
-                    if latest_row is not None and latest_ctx is not None:
-                        row_keys = latest_row.keys() if hasattr(latest_row, "keys") else ()
-                        verdict = str((latest_row["verdict"] if "verdict" in row_keys else "")
-                                      or "").strip().lower()
-                        old_sha = (latest_ctx.get("reviewed_sha")
-                                   or latest_ctx.get("expected_head_sha")
-                                   or latest_ctx.get("head_sha"))
-                        old_sha = (old_sha.strip().lower() if isinstance(old_sha, str)
-                                   and _CEA_COMMIT_RE.fullmatch(old_sha.strip()) else None)
-                        old_pid = valid_patch_id(latest_ctx.get("patch_id"))
-                        if (verdict == "approve" and old_sha and old_sha != sha
-                                and old_pid and old_pid == new_pid):
-                            if carried is not None:
-                                carried.update({
-                                    "old_head": old_sha,
-                                    "new_head": sha,
-                                    "patch_id": new_pid,
-                                    "approved_review_id": latest_row["task_id"],
-                                    "pr_number": pr,
-                                })
-                            return latest_row["task_id"]
+                latest_row, latest_ctx = TaskQueue._latest_completed_review_row(
+                    rows, contexts, task, context, pr)
+                if latest_row is not None and latest_ctx is not None:
+                    row_keys = latest_row.keys() if hasattr(latest_row, "keys") else ()
+                    verdict = str((latest_row["verdict"] if "verdict" in row_keys else "")
+                                  or "").strip().lower()
+                    old_sha = (latest_ctx.get("reviewed_sha")
+                               or latest_ctx.get("expected_head_sha")
+                               or latest_ctx.get("head_sha"))
+                    old_sha = (old_sha.strip().lower() if isinstance(old_sha, str)
+                               and _CEA_COMMIT_RE.fullmatch(old_sha.strip()) else None)
+                    old_prov = valid_carry_provenance(latest_ctx.get("patch_id_provenance"))
+                    if (verdict == "approve"
+                            and latest_row["task_id"] == verified_carry.get("approved_review_id")
+                            and old_sha and old_sha != sha
+                            and old_sha == verified_carry.get("old_head")
+                            and sha == verified_carry.get("new_head")
+                            and old_prov is not None
+                            and old_prov["head_sha"] == old_sha
+                            and old_prov["patch_id"] == verified_carry.get("patch_id")
+                            and old_prov["merge_base_sha"] == verified_carry.get("old_merge_base")):
+                        if carried is not None:
+                            carried.update(verified_carry)
+                        return latest_row["task_id"]
         return None
 
     @staticmethod
@@ -4709,12 +5037,86 @@ class TaskQueue:
             (task.project, task.task_type, task.task_id),
         ).fetchall()
 
-    def record_prepared_review_base(self, task_id: str, base_context: dict) -> bool:
+    def record_prepared_review_base(self, task_id: str, base_context: dict, *,
+                                    repo_cwd: str = "") -> bool:
         """Pin a claimed review/test or end it before delivery if already judged.
 
-        The duplicate lookup, context write and terminal refusal share one
-        SQLite write lock. ``False`` means the server must not push this task.
+        Server-owned carry provenance and clean-rebase carry proof are derived
+        from verified Git objects OUTSIDE the SQLite write lock; stale or
+        unverifiable values are always invalidated (fail closed). The duplicate
+        lookup, context write, durable carried-test obligation, and terminal
+        refusal share one SQLite write lock. ``False`` means the server must
+        not push this task.
         """
+        from agent_crew.patch_id import (
+            PATCH_ID_CARRIED_EVENT,
+            SERVER_OWNED_CARRY_KEYS,
+            compute_carry_provenance,
+        )
+        sanitized_base = {
+            k: v for k, v in (base_context or {}).items()
+            if k not in SERVER_OWNED_CARRY_KEYS
+        }
+        verified_carry: Optional[dict] = None
+        # Pre-lock phase: derive server-owned provenance and carry proof from Git.
+        pre_conn = self._connect()
+        try:
+            pre_row = pre_conn.execute(
+                "SELECT task_type, description, branch, project, pr_number, "
+                "context, status FROM tasks WHERE task_id=?",
+                (task_id,),
+            ).fetchone()
+            if pre_row is None or pre_row["status"] != "in_progress":
+                return False
+            pre_old_ctx = json.loads(pre_row["context"] or "{}")
+            pre_ctx = {**pre_old_ctx, **sanitized_base}
+            prepared_sha = pre_ctx.get("reviewed_sha")
+            prepared_sha = (prepared_sha.strip().lower() if isinstance(prepared_sha, str)
+                            and _CEA_COMMIT_RE.fullmatch(prepared_sha.strip()) else "")
+            effective_cwd = repo_cwd
+            if not effective_cwd and callable(self.repo_path_resolver):
+                try:
+                    effective_cwd = str(self.repo_path_resolver() or "").strip()
+                except Exception:
+                    effective_cwd = ""
+            if pre_row["task_type"] in ("review", "test"):
+                base_branch = str(pre_ctx.get("base_branch") or "main").strip() or "main"
+                pr_num = _normalize_pr_number(pre_ctx.get("pr_number"))
+                if pr_num is None:
+                    pr_num = _normalize_pr_number(pre_row["pr_number"])
+                repo_slug = str(pre_ctx.get("repo") or "").strip()
+                prov = (
+                    compute_carry_provenance(
+                        effective_cwd, prepared_sha, base_ref=base_branch,
+                        repo=repo_slug, pr_number=pr_num, base_branch=base_branch,
+                        allow_fetch=False,
+                    )
+                    if prepared_sha and effective_cwd else None
+                )
+                if prov:
+                    sanitized_base["patch_id"] = prov["patch_id"]
+                    sanitized_base["patch_id_provenance"] = prov
+                else:
+                    # Invalidate any stale/unverifiable carry attributes on
+                    # same-pin git failure, missing worktree, or unknown head.
+                    sanitized_base["patch_id"] = None
+                    sanitized_base["patch_id_provenance"] = None
+            pre_ctx = {**pre_old_ctx, **sanitized_base}
+            if pre_row["task_type"] == "review" and prepared_sha:
+                pre_req = TaskRequest(
+                    task_id=task_id, task_type=pre_row["task_type"],
+                    description=pre_row["description"], branch=pre_row["branch"],
+                    project=pre_row["project"], context=pre_ctx,
+                    pr_number=pre_row["pr_number"],
+                )
+                pre_rows = self._duplicate_review_rows(pre_conn, pre_req)
+                verified_carry = self._verify_review_carry_against_rows(
+                    pre_req, pre_ctx, prepared_sha, pre_rows, {},
+                    repo_cwd=effective_cwd,
+                )
+        finally:
+            pre_conn.close()
+
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -4727,7 +5129,7 @@ class TaskQueue:
                 conn.rollback()
                 return False
             old_context = json.loads(row["context"] or "{}")
-            context = {**old_context, **base_context}
+            context = {**old_context, **sanitized_base}
             request = TaskRequest(
                 task_id=task_id, task_type=row["task_type"],
                 description=row["description"], branch=row["branch"],
@@ -4735,11 +5137,11 @@ class TaskQueue:
             )
             carried: dict = {}
             existing = self._duplicate_review_in_txn(
-                conn, request, context, dispatch=True, carried=carried)
+                conn, request, context, dispatch=True,
+                verified_carry=verified_carry, carried=carried)
             if existing and context.get("allow_duplicate_review") is not True:
                 now = time.time()
                 if carried:
-                    from agent_crew.patch_id import PATCH_ID_CARRIED_EVENT
                     self._append_exec_event_on(
                         conn, existing, PATCH_ID_CARRIED_EVENT, now,
                         old_head=carried["old_head"],
@@ -4748,6 +5150,32 @@ class TaskQueue:
                         refused_task_id=task_id,
                         pr_number=carried.get("pr_number"),
                         site="duplicate_review_dispatch")
+                    obligation_id = self._record_carried_test_obligation_in_txn(
+                        conn,
+                        survivor_review_id=existing,
+                        project=row["project"],
+                        pr_number=carried.get("pr_number"),
+                        repo=carried.get("repo") or "",
+                        base_branch=carried.get("base_branch") or "main",
+                        old_head_sha=carried["old_head"],
+                        carried_head_sha=carried["new_head"],
+                        patch_id=carried["patch_id"],
+                        merge_base_sha=carried.get("new_merge_base") or "",
+                        head_tree_sha=carried.get("expected_tree") or "",
+                        no_tester=bool(carried.get("no_tester") or context.get("no_tester")),
+                        source_site="duplicate_review_dispatch",
+                        source_task_id=task_id,
+                        now=now,
+                    )
+                    context["duplicate_review_carried"] = {
+                        "obligation_id": obligation_id,
+                        "survivor_id": existing,
+                        "old_head": carried["old_head"],
+                        "new_head": carried["new_head"],
+                        "patch_id": carried["patch_id"],
+                        "pr_number": carried.get("pr_number"),
+                        "repo": carried.get("repo") or "",
+                    }
                     summary = (
                         f"DUPLICATE_REVIEW: existing task {existing} approved this patch_id "
                         f"(carried from {carried['old_head'][:9]} to {carried['new_head'][:9]})"
@@ -6324,7 +6752,12 @@ class TaskQueue:
             self._cea_transition_in_txn(conn, engine, gate.receipt_id, "HELD", note=note)
         elif gate.outcome is _CeaOutcome.RE_ADMIT:
             self._cea_transition_in_txn(conn, engine, gate.receipt_id, "SUPERSEDED", note=note)
-        self.patch_context_in_txn(conn, task_id, {"cea_requeue": gate.as_record()})
+        self.patch_context_in_txn(conn, task_id, {
+            "cea_requeue": gate.as_record(),
+            "patch_id": None,
+            "patch_id_provenance": None,
+            "duplicate_review_carried": None,
+        })
         return True, gate
 
     # ── one-shot PR announcements (#250 review) ───────────────────────

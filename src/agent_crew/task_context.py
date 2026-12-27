@@ -123,6 +123,7 @@ TASK_CONTEXT_KEYS = frozenset({
     'delta_review',
     'directive',
     'dispatch_timeout_s',
+    'duplicate_review_carried',
     'duplicate_review_lineage_from',
     'duplicate_review_survivor',
     'evidence',
@@ -171,7 +172,9 @@ TASK_CONTEXT_KEYS = frozenset({
     'original_task_id',
     'owner_conflict',
     'parent_receipt_id',
+    # Server-owned clean-rebase carry proof (#1439): reserved at admission.
     'patch_id',
+    'patch_id_provenance',
     'paths',
     'perspective',
     'portable_core',

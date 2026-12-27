@@ -66,6 +66,7 @@ from agent_crew.pipeline import (
     auto_enqueue_fix as _pipeline_auto_enqueue_fix,
     auto_enqueue_review as _pipeline_auto_enqueue_review,
     auto_enqueue_test as _pipeline_auto_enqueue_test,
+    fulfill_carried_test_obligation as _pipeline_fulfill_carried_test_obligation,
     reresolve_pending_rounds_caps as _pipeline_reresolve_pending_rounds_caps,
     auto_fallback_failed_task as _pipeline_auto_fallback_failed_task,
     successor_context as _successor_context,
@@ -4536,6 +4537,14 @@ def create_app(
     def _cascade_completed_duplicate_survivor(blocked_id: str) -> None:
         """Close the race where the standing verdict predates the handoff."""
         blocked_ctx = q().get_task_context(blocked_id) or {}
+        carried_info = blocked_ctx.get("duplicate_review_carried")
+        if isinstance(carried_info, dict) and carried_info.get("obligation_id"):
+            try:
+                _fulfill_carried_test_obligation(str(carried_info["obligation_id"]))
+            except _PausedError:
+                logger.warning("carried duplicate review %s deferred by STOP (obligation=%s)",
+                               blocked_id, carried_info["obligation_id"])
+            return
         survivor_id = blocked_ctx.get("duplicate_review_survivor")
         if not isinstance(survivor_id, str):
             return
@@ -4626,22 +4635,17 @@ def create_app(
                         "sync_base_status": record.get("status", "unknown"),
                     })
             if role in ("reviewer", "tester"):
-                from agent_crew.patch_id import compute_patch_id
                 wt = (worktree_path or (worktree_map.get(role) if worktree_map else "")
                       or _any_worktree_path())
-                base_branch = str((task.context or {}).get("base_branch") or "main").strip() or "main"
-                if prepared_sha and wt:
-                    pid = compute_patch_id(wt, prepared_sha, base_ref=base_branch)
-                    if pid:
-                        base_context["patch_id"] = pid
-                    elif (task.context or {}).get("reviewed_sha") != prepared_sha:
-                        base_context["patch_id"] = None
-                elif not prepared_sha:
-                    base_context["patch_id"] = None
-                if not retry_on_sqlite_lock(q().record_prepared_review_base, task.task_id, base_context):
+                if not retry_on_sqlite_lock(
+                        q().record_prepared_review_base, task.task_id, base_context, repo_cwd=wt):
                     if role == "reviewer":
                         _cascade_completed_duplicate_survivor(task.task_id)
                     return False
+                refreshed_ctx = q().get_task_context(task.task_id)
+                if isinstance(refreshed_ctx, dict):
+                    task.context = refreshed_ctx
+                    return True
             else:
                 retry_on_sqlite_lock(q().patch_context, task.task_id, base_context)
             task.context = {**(task.context or {}), **base_context}
@@ -8250,6 +8254,28 @@ def create_app(
               and parent.context.get("review_retry_task_id")):
             _try_push_next("implementer")
 
+    def _fulfill_carried_test_obligation(
+        obligation_id: str,
+        *,
+        expected_receipt: Optional[dict] = None,
+    ) -> Optional[str]:
+        """HTTP-side wrapper around the single durable carry-to-test transition."""
+        test_id = _pipeline_fulfill_carried_test_obligation(
+            q(),
+            obligation_id,
+            pane_map=pane_map,
+            server_project=project,
+            repo_cwd=_any_worktree_path(),
+            tester_agent=_DISPATCH_ROLE_TO_AGENT.get("tester"),
+            coordinator_notify_fn=coordinator_notify_fn,
+            expected_receipt=expected_receipt,
+            state_path=state_path,
+            merge_attempt_cap=_MAX_MERGE_ATTEMPTS,
+        )
+        if test_id and not _REPLAYING.get():
+            _try_push_next("tester")
+        return test_id
+
     def _auto_enqueue_test(review_task_id: str, repo: str = "", *,
                            carried_head_sha: str = "",
                            carried_patch_id: str = "") -> None:
@@ -8758,6 +8784,10 @@ def create_app(
                             _successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE)
             except _TAE:
                 logger.info(f"_auto_retry_failed_task: {retry_req.task_id} 이미 존재 — 멱등 skip")
+            except DuplicateReviewError as exc:
+                if exc.carried and exc.carried.get("obligation_id"):
+                    _fulfill_carried_test_obligation(str(exc.carried["obligation_id"]))
+                return True
             else:
                 if isinstance(retry_risk, dict):
                     try:
@@ -9104,12 +9134,28 @@ def create_app(
             if not head_sha:
                 raise _MergeBookkeepingError("pr_head_unknown")
             if pinned != head_sha:
-                from agent_crew.patch_id import compute_patch_id, patch_ids_match
+                from agent_crew.patch_id import verify_clean_rebase_carry
                 _wt = _any_worktree_path()
-                _pinned_pid = compute_patch_id(_wt, pinned, allow_fetch=False) if _wt else None
-                _head_pid = (compute_patch_id(_wt, head_sha, pr_number=int(pr_number), allow_fetch=True)
-                             if _wt and _pinned_pid else None)
-                if not patch_ids_match(_pinned_pid, _head_pid):
+                _rev_for_replay = mq.get_eligible_task(review_task_id) if review_task_id else None
+                _rev_ctx = (_rev_for_replay.context
+                            if _rev_for_replay and isinstance(_rev_for_replay.context, dict) else {})
+                _rev_sha = str(_rev_ctx.get("reviewed_sha") or "").strip().lower()
+                _rev_base = str(_rev_ctx.get("base_branch") or "main").strip() or "main"
+                _proof = (
+                    verify_clean_rebase_carry(
+                        _wt,
+                        approved_provenance=_rev_ctx.get("patch_id_provenance"),
+                        approved_head=_rev_sha,
+                        current_head=head_sha,
+                        base_ref=_rev_base,
+                        repo=_merge_repo,
+                        pr_number=int(pr_number),
+                        base_branch=_rev_base,
+                        allow_fetch=True,
+                    )
+                    if _wt and _rev_sha else None
+                )
+                if _proof is None:
                     progress["refusal"] = "head_changed"
                     return
 
@@ -9256,22 +9302,38 @@ def create_app(
         progress["stage"] = "test_pass_for_head"
         if not test_pass_for_head(mq, review_task_id, int(pr_number), head,
                                   expected=expected, refusal=refusal,
-                                  head_only=head_only):
+                                  head_only=head_only, repo=_merge_repo):
             reason = ("structured test PASS for reviewed head missing" if head_only
                       else refusal.get("reason") or "receipt_missing")
             # #1439: when the approval carried across a clean rebase/update-branch
-            # but no PASS covers the current merge tree yet, run one test on the
-            # new head instead of creating a new review.
+            # but no PASS covers the current merge tree yet, run the durable
+            # idempotent carry-to-test transition instead of creating a new review.
             from agent_crew.patch_id import patch_id_carry_enabled
-            _review_sha = ((review_task.context or {}).get("reviewed_sha")
-                           if review_task and isinstance(review_task.context, dict) else "")
-            if (patch_id_carry_enabled() and _review_sha and _review_sha.lower() != head.lower()
-                    and not mq.list_test_tasks_for_pr(int(pr_number), approved_review_id, head)):
-                _auto_enqueue_test(
-                    approved_review_id, repo=_merge_repo,
+            _review_ctx = (review_task.context
+                           if review_task and isinstance(review_task.context, dict) else {})
+            _review_sha = str(_review_ctx.get("reviewed_sha") or "").strip().lower()
+            if patch_id_carry_enabled() and _review_sha and _review_sha != head.lower():
+                _ob_id = retry_on_sqlite_lock(
+                    mq.record_carried_test_obligation,
+                    survivor_review_id=approved_review_id,
+                    project=_server_identity()["project"],
+                    pr_number=int(pr_number),
+                    repo=_merge_repo,
+                    base_branch=str(_review_ctx.get("base_branch") or "main").strip() or "main",
+                    old_head_sha=_review_sha,
                     carried_head_sha=head,
-                    carried_patch_id=(expected.get("patch_id", "") if isinstance(expected, dict) else ""),
+                    patch_id=(expected.get("patch_id", "") if isinstance(expected, dict)
+                              else str(_review_ctx.get("patch_id") or "")),
+                    merge_base_sha=(expected.get("merge_base_sha", "") if isinstance(expected, dict) else ""),
+                    head_tree_sha=(expected.get("tree_hash", "") if isinstance(expected, dict) else ""),
+                    no_tester=bool(_review_ctx.get("no_tester")),
+                    source_site="auto_merge_test_missing",
+                    source_task_id=test_task_id or approved_review_id,
                 )
+                try:
+                    _fulfill_carried_test_obligation(_ob_id, expected_receipt=expected)
+                except _PausedError:
+                    logger.warning("_auto_merge_pr: carried test obligation %s deferred by STOP", _ob_id)
             if expected is not None:
                 from agent_crew.github import defer_receipt_publication
                 invalidation = defer_receipt_publication(_merge_repo, int(pr_number), expected)
@@ -9296,26 +9358,44 @@ def create_app(
                     and boundary.get("current_head_sha")):
                 from agent_crew.patch_id import (
                     patch_id_carry_enabled,
-                    patch_ids_match,
                     record_patch_id_carried,
+                    verify_clean_rebase_carry,
                 )
                 new_head = str(boundary["current_head_sha"]).strip()
-                if patch_id_carry_enabled() and new_head and new_head != head:
+                _review_ctx = (review_task.context
+                               if review_task and isinstance(review_task.context, dict) else {})
+                _review_sha = str(_review_ctx.get("reviewed_sha") or "").strip().lower()
+                if patch_id_carry_enabled() and new_head and new_head != head and _review_sha:
+                    _wt_path = _any_worktree_path()
                     try:
                         _, fetched_head = _script_tester.resolve_refs(
-                            _any_worktree_path(), base_branch=base_branch,
+                            _wt_path, base_branch=base_branch,
                             pr_number=int(pr_number), head_sha=new_head)
                     except Exception:
                         fetched_head = new_head
+                    _target_head = fetched_head or new_head
+                    _carry_proof = verify_clean_rebase_carry(
+                        _wt_path,
+                        approved_provenance=_review_ctx.get("patch_id_provenance"),
+                        approved_head=_review_sha,
+                        current_head=_target_head,
+                        base_ref=expected["base_sha"],
+                        repo=_merge_repo,
+                        pr_number=int(pr_number),
+                        base_branch=base_branch,
+                        allow_fetch=True,
+                    )
                     try:
-                        carried_expected = _script_tester.expected_receipt(
-                            _any_worktree_path(), expected["base_sha"],
-                            fetched_head or new_head, receipt_state)
+                        carried_expected = (
+                            _script_tester.expected_receipt(
+                                _wt_path, expected["base_sha"],
+                                _target_head, receipt_state)
+                            if _carry_proof is not None else None
+                        )
                     except Exception:
                         carried_expected = None
-                    if (isinstance(carried_expected, dict)
-                            and patch_ids_match(expected.get("patch_id"),
-                                                carried_expected.get("patch_id"))
+                    if (_carry_proof is not None
+                            and isinstance(carried_expected, dict)
                             and carried_expected.get("tree_hash") == expected.get("tree_hash")
                             and carried_expected.get("suite_command") == expected.get("suite_command")
                             and carried_expected.get("env_fingerprint") == expected.get("env_fingerprint")):
@@ -9324,7 +9404,7 @@ def create_app(
                             record_patch_id_carried(
                                 mq, approved_review_id,
                                 old_head=head, new_head=new_head,
-                                patch_id=carried_expected["patch_id"],
+                                patch_id=_carry_proof.patch_id,
                                 pr_number=int(pr_number),
                                 site="same_base_publication_boundary",
                             )
@@ -9738,6 +9818,13 @@ def create_app(
             # cannot declare or spoof its own.
             raise HTTPException(status_code=422,
                                 detail="reserved_context_key:admission_head_sha")
+        from agent_crew.patch_id import SERVER_OWNED_CARRY_KEYS
+        for _carry_key in sorted(SERVER_OWNED_CARRY_KEYS):
+            if _carry_key in ctx:
+                # #1439: carry provenance is strictly server-owned; clients
+                # cannot forge or pre-seed patch_id / carry proof.
+                raise HTTPException(status_code=422,
+                                    detail=f"reserved_context_key:{_carry_key}")
         if "model_escalation" in ctx:
             # #1216: a per-task model is valid only as an RCA's corrective
             # strategy. Refused here for every task type; the lineage gate
@@ -9874,7 +9961,19 @@ def create_app(
         except TaskAlreadyExistsError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except DuplicateReviewError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
+            detail: dict = {"error": exc.code, "existing_task_id": exc.existing_task_id}
+            if exc.carried:
+                carried_meta = dict(exc.carried)
+                if carried_meta.get("obligation_id"):
+                    try:
+                        carried_test_id = _fulfill_carried_test_obligation(
+                            str(carried_meta["obligation_id"]))
+                        if carried_test_id:
+                            carried_meta["carried_test_task_id"] = carried_test_id
+                    except _PausedError:
+                        carried_meta["carried_test_deferred_by_stop"] = True
+                detail["patch_id_carried"] = carried_meta
+            raise HTTPException(status_code=409, detail=detail) from exc
         except PausedError as exc:
             raise HTTPException(status_code=423, detail=str(exc)) from exc
         except WorkIntentTargetConflict as exc:
@@ -10051,7 +10150,16 @@ def create_app(
         except DuplicateReviewError as e:
             detail = {"error": e.code, "existing_task_id": e.existing_task_id}
             if e.carried:
-                detail["patch_id_carried"] = e.carried
+                carried_meta = dict(e.carried)
+                if carried_meta.get("obligation_id"):
+                    try:
+                        carried_test_id = _fulfill_carried_test_obligation(
+                            str(carried_meta["obligation_id"]))
+                        if carried_test_id:
+                            carried_meta["carried_test_task_id"] = carried_test_id
+                    except _PausedError:
+                        carried_meta["carried_test_deferred_by_stop"] = True
+                detail["patch_id_carried"] = carried_meta
             raise HTTPException(
                 status_code=409,
                 detail=detail,
@@ -10822,26 +10930,17 @@ def create_app(
                 _review_pr = result.pr_number or (ctx.get("pr_number") if isinstance(ctx, dict) else None)
                 _review_repo, _reviewer_wt = _review_repository(ctx)
                 _review_verdict = _resolve_verdict(result)
-                # #1439: ensure patch_id is stored on every review verdict next to reviewed_sha.
+                # #1439: recompute or invalidate server-owned carry provenance on
+                # every completed review verdict (never preserving stale/forged IDs).
                 if (isinstance(ctx, dict) and result.status == "completed"
                         and _review_verdict in ("approve", "request_changes")):
-                    from agent_crew.patch_id import compute_patch_id, valid_patch_id
-                    _rev_sha = ctx.get("reviewed_sha")
-                    if _rev_sha and not valid_patch_id(ctx.get("patch_id")):
-                        _wt_for_pid = _reviewer_wt or _any_worktree_path()
-                        if _wt_for_pid:
-                            _base_b = str(ctx.get("base_branch") or "main").strip() or "main"
-                            _pid = compute_patch_id(
-                                _wt_for_pid, _rev_sha, base_ref=_base_b,
-                                pr_number=int(_review_pr) if _review_pr else None,
-                                allow_fetch=False,
-                            )
-                            if _pid:
-                                try:
-                                    retry_on_sqlite_lock(q().patch_context, task_id, {"patch_id": _pid})
-                                    ctx = {**ctx, "patch_id": _pid}
-                                except Exception:
-                                    logger.exception("could not persist patch_id on review %s", task_id)
+                    from agent_crew.patch_id import refresh_review_carry_provenance
+                    ctx = refresh_review_carry_provenance(
+                        q(), task_id, ctx,
+                        pr_number=_review_pr,
+                        repo=_review_repo,
+                        repo_cwd=_reviewer_wt or _any_worktree_path(),
+                    )
                 # #304: a verdict describes the commit that was READ. If the PR
                 # head has moved since this review was prepared, posting it
                 # attributes a judgement to code the reviewer never saw — a
@@ -10912,13 +11011,28 @@ def create_app(
                 if review_ctx.get("no_tester"):
                     logger.warning("POST /tasks/%s/result: no_tester prevents automatic merge",
                                    task_id)
+                elif _pub is not None and _pub.status == "carried":
+                    logger.info(f"POST /tasks/{task_id}/result: review carried, fulfilling durable test obligation")
+                    _ob_id = retry_on_sqlite_lock(
+                        q().record_carried_test_obligation,
+                        survivor_review_id=task_id,
+                        project=_server_identity()["project"],
+                        pr_number=_review_pr,
+                        repo=_pub.repo or _review_repo,
+                        base_branch=_pub.base_branch or str((ctx or {}).get("base_branch") or "main"),
+                        old_head_sha=_pub.carried_from_sha,
+                        carried_head_sha=_pub.reviewed_head_sha,
+                        patch_id=_pub.patch_id,
+                        merge_base_sha=_pub.merge_base_sha,
+                        head_tree_sha=_pub.expected_tree,
+                        no_tester=bool(isinstance(ctx, dict) and ctx.get("no_tester")),
+                        source_site="http_review_publication",
+                        source_task_id=task_id,
+                    )
+                    _fulfill_carried_test_obligation(_ob_id)
                 else:
                     logger.info(f"POST /tasks/{task_id}/result: review task approved, auto-enqueueing test")
-                    _carried_head = _pub.reviewed_head_sha if (_pub is not None and _pub.status == "carried") else ""
-                    _carried_pid = _pub.patch_id if (_pub is not None and _pub.status == "carried") else ""
-                    _auto_enqueue_test(task_id, repo=_review_repo,
-                                       carried_head_sha=_carried_head,
-                                       carried_patch_id=_carried_pid)
+                    _auto_enqueue_test(task_id, repo=_review_repo)
             # #244: review requested changes → auto-enqueue the fix. The
             # rejection path used to just end here, so every extra review round
             # needed an operator to hand-enqueue the fix with the findings
@@ -11105,6 +11219,18 @@ def create_app(
                 mq.outbox_finish_claim(parent, owner, state="pending")
             finally:
                 _REPLAYING.reset(_rtok)
+        for ob in mq.list_pending_carried_test_obligations(project=_server_identity()["project"]):
+            ob_id = ob.get("obligation_id")
+            if not ob_id:
+                continue
+            try:
+                enqueued_test = _fulfill_carried_test_obligation(ob_id)
+                if enqueued_test:
+                    done.append(enqueued_test)
+            except _PausedError:
+                break
+            except Exception:
+                logger.exception("replay-suppressed: carried test obligation %s failed", ob_id)
         return {"status": "ok", "replayed": done,
                 "pending_remaining": len(q().outbox_pending(include_replaying=False))}
 

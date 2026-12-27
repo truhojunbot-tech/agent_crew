@@ -1096,13 +1096,9 @@ def independent_review_for_head(queue, pr_number: int, repo: str,
     carried_patch_id = None
     if reviewed_sha.lower() != head.lower():
         from agent_crew.patch_id import (
-            compute_patch_id,
             patch_id_carry_enabled,
-            patch_ids_match,
-            record_patch_id_carried,
-            valid_patch_id,
+            verify_clean_rebase_carry,
         )
-        approved_pid = valid_patch_id((latest.context or {}).get("patch_id"))
         effective_cwd = repo_cwd
         if not effective_cwd:
             resolver = getattr(queue, "repo_path_resolver", None)
@@ -1111,18 +1107,25 @@ def independent_review_for_head(queue, pr_number: int, repo: str,
                     effective_cwd = str(resolver() or "").strip()
                 except Exception:
                     effective_cwd = ""
-        if patch_id_carry_enabled() and approved_pid and effective_cwd:
+        if patch_id_carry_enabled() and effective_cwd:
             effective_base = (
                 base_branch
                 or str((latest.context or {}).get("base_branch") or "main").strip()
                 or "main"
             )
-            current_pid = compute_patch_id(
-                effective_cwd, head, base_ref=effective_base,
-                pr_number=pr_number, allow_fetch=True,
+            proof = verify_clean_rebase_carry(
+                effective_cwd,
+                approved_provenance=(latest.context or {}).get("patch_id_provenance"),
+                approved_head=reviewed_sha,
+                current_head=head,
+                base_ref=effective_base,
+                repo=repo,
+                pr_number=pr_number,
+                base_branch=effective_base,
+                allow_fetch=True,
             )
-            if patch_ids_match(approved_pid, current_pid):
-                carried_patch_id = approved_pid
+            if proof is not None:
+                carried_patch_id = proof.patch_id
         if not carried_patch_id:
             return "", "", "", f"PR head {head[:7]} differs from reviewed SHA {reviewed_sha[:7]}"
     reviewer = queue.get_attribution(latest.task_id) or {}

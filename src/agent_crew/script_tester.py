@@ -37,7 +37,11 @@ from agent_crew.process_cleanup import kill_session
 from agent_crew.protocol import TaskResult
 from agent_crew.auto_batch import BatchHandoff
 from agent_crew.host_suite import HostSuiteAbandoned, HostSuiteDeferred, host_suite_slot
-from agent_crew.patch_id import compute_patch_id, patch_ids_match
+from agent_crew.patch_id import (
+    compute_carry_provenance,
+    patch_ids_match,
+    valid_patch_id,
+)
 from agent_crew.script_test_selection import selection_plan
 
 logger = logging.getLogger(__name__)
@@ -1048,9 +1052,11 @@ def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional
                     "project": project, "task_id": task_id, "priority": priority,
                     "base_sha": base_sha, "head_sha": head_sha, "rebased": True,
                     "pre_existing": [], "new_failures": [], "flaky": [], "reruns": {}}
-    patch_id = compute_patch_id(repo, head_sha, base_ref=base_sha)
-    if patch_id:
-        record["patch_id"] = patch_id
+    prov = compute_carry_provenance(repo, head_sha, base_ref=base_sha)
+    if prov:
+        record["patch_id"] = prov["patch_id"]
+        record["merge_base_sha"] = prov["merge_base_sha"]
+        record["patch_id_provenance"] = prov
     try:
         with Checkout(repo, base_sha, head_sha) as checkout:
             config = resolve_test_config(state, checkout)
@@ -1447,6 +1453,8 @@ def run_script_test(*args, **kwargs) -> dict:
         "head_sha", "base_sha", "tree_hash", "suite_command", "env_fingerprint", "outcome")}
     if record.get("patch_id"):
         receipt["patch_id"] = record["patch_id"]
+    if record.get("merge_base_sha"):
+        receipt["merge_base_sha"] = record["merge_base_sha"]
     counts = record.get("counts") or {}
     receipt["counts"] = {"passed": counts.get("passed", 0),
                          "failed": counts.get("failed", 0),
@@ -1468,9 +1476,15 @@ def validate_receipt(record, expected: Mapping) -> str:
     if not expected_head:
         return "head_changed"
     if receipt.get("head_sha") != expected_head:
-        # #1439: a carried receipt counts only when patch_id matches AND the
-        # tested merge tree, base, command, and environment all match below.
+        # #1439: a carried receipt counts only when carry is enabled, server
+        # patch_id matches, merge_base strictly advanced (no legacy receipt or
+        # same-base rewrite), AND the tested merge tree, base, command, and
+        # environment all match below.
         if not patch_ids_match(receipt.get("patch_id"), expected.get("patch_id")):
+            return "head_changed"
+        rec_mb = valid_patch_id(receipt.get("merge_base_sha"))
+        exp_mb = valid_patch_id(expected.get("merge_base_sha"))
+        if not rec_mb or not exp_mb or rec_mb == exp_mb:
             return "head_changed"
     for key, reason in (("base_sha", "base_changed"),
                         ("tree_hash", "tree_hash_mismatch"),
@@ -1500,7 +1514,9 @@ def expected_receipt(repo: str, base_sha: str, head_sha: str, state: Mapping) ->
         result = {"head_sha": head_sha, "base_sha": base_sha,
                   "tree_hash": _git(checkout, "write-tree").stdout.strip(),
                   "suite_command": launched, "env_fingerprint": environment_fingerprint(env, checkout)}
-        patch_id = compute_patch_id(repo, head_sha, base_ref=base_sha)
-        if patch_id:
-            result["patch_id"] = patch_id
+        prov = compute_carry_provenance(repo, head_sha, base_ref=base_sha)
+        if prov:
+            result["patch_id"] = prov["patch_id"]
+            result["merge_base_sha"] = prov["merge_base_sha"]
+            result["patch_id_provenance"] = prov
         return result

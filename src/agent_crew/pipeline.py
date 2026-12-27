@@ -120,8 +120,10 @@ def successor_context(parent_context: object) -> dict:
     """
     if not isinstance(parent_context, dict):
         return {}
+    from agent_crew.patch_id import SERVER_OWNED_CARRY_KEYS
     return {key: value for key, value in parent_context.items()
-            if not key.startswith("cea_") and key != "rebase_restored_from"}
+            if not key.startswith("cea_") and key != "rebase_restored_from"
+            and key not in SERVER_OWNED_CARRY_KEYS}
 
 
 _LINEAGE_INTENT_FIELDS = (
@@ -1112,9 +1114,13 @@ class ReviewPublication:
     requeue_head: str = ""
     #: The verified PR head for a current, pinned review.
     reviewed_head_sha: str = ""
-    #: #1439: original reviewed SHA and matching patch_id when carried across a clean rebase.
+    #: #1439: original reviewed SHA and verified carry metadata on clean rebase.
     carried_from_sha: str = ""
     patch_id: str = ""
+    merge_base_sha: str = ""
+    expected_tree: str = ""
+    base_branch: str = ""
+    repo: str = ""
 
 
 def review_publication_decision(
@@ -1152,31 +1158,39 @@ def review_publication_decision(
     if status == "stale":
         if verdict == "approve" and head and repo_cwd:
             from agent_crew.patch_id import (
-                compute_patch_id,
                 patch_id_carry_enabled,
-                patch_ids_match,
-                valid_patch_id,
+                verify_clean_rebase_carry,
             )
             ctx = review_ctx if isinstance(review_ctx, dict) else {}
             reviewed = str(ctx.get("reviewed_sha") or "").strip().lower()
-            approved_pid = valid_patch_id(ctx.get("patch_id"))
-            if patch_id_carry_enabled() and approved_pid and reviewed:
+            if patch_id_carry_enabled() and reviewed:
                 base_branch = str(ctx.get("base_branch") or "main").strip() or "main"
-                current_pid = compute_patch_id(
-                    repo_cwd, head, base_ref=base_branch,
+                effective_repo = repo or str(ctx.get("repo") or "").strip()
+                proof = verify_clean_rebase_carry(
+                    repo_cwd,
+                    approved_provenance=ctx.get("patch_id_provenance"),
+                    approved_head=reviewed,
+                    current_head=head,
+                    base_ref=base_branch,
+                    repo=effective_repo,
                     pr_number=int(pr_number) if pr_number else None,
+                    base_branch=base_branch,
                     allow_fetch=True,
                 )
-                if patch_ids_match(approved_pid, current_pid):
+                if proof is not None:
                     return ReviewPublication(
                         publish=True,
                         status="carried",
                         reason=(f"reviewed {reviewed[:9]} carried to {head[:9]} "
-                                f"via patch_id {approved_pid[:12]}"),
+                                f"via verified clean replay (patch_id {proof.patch_id[:12]})"),
                         requeue_head="",
                         reviewed_head_sha=head,
                         carried_from_sha=reviewed,
-                        patch_id=approved_pid,
+                        patch_id=proof.patch_id,
+                        merge_base_sha=proof.new_merge_base,
+                        expected_tree=proof.expected_tree,
+                        base_branch=proof.base_branch,
+                        repo=proof.repo,
                     )
         return ReviewPublication(publish=False, status=status, reason=why,
                                  requeue_head=head)
@@ -3274,14 +3288,16 @@ def auto_enqueue_review(
         if _pushed_commit:
             review_context["reviewed_sha"] = _pushed_commit
             if repo_cwd:
-                from agent_crew.patch_id import compute_patch_id
+                from agent_crew.patch_id import compute_carry_provenance
                 _base_branch = str(impl_ctx.get("base_branch") or "main").strip() or "main"
-                _pid = compute_patch_id(
+                _prov = compute_carry_provenance(
                     repo_cwd, _pushed_commit, base_ref=_base_branch,
-                    pr_number=pr_number, allow_fetch=False,
+                    repo=_impl_repo, pr_number=pr_number,
+                    base_branch=_base_branch, allow_fetch=False,
                 )
-                if _pid:
-                    review_context["patch_id"] = _pid
+                if _prov:
+                    review_context["patch_id"] = _prov["patch_id"]
+                    review_context["patch_id_provenance"] = _prov
 
         if impl_ctx.get("auto_rebase_of"):
             review_context["instructions"] += (
@@ -3343,17 +3359,20 @@ def auto_enqueue_review(
             # 이미 생성됨(replay 재실행/중복 cascade) → 멱등 no-op.
             logger.info(f"auto_enqueue_review: {review_id} 이미 존재 — 멱등 skip")
         except DuplicateReviewError as exc:
-            if exc.carried and not impl_ctx.get("no_tester"):
+            if exc.carried:
                 # #1439: approval carried across a clean rebase/update-branch;
-                # run at most one test on the new head, never a new review.
-                auto_enqueue_test(
-                    queue, exc.existing_task_id,
-                    pane_map=pane_map, server_project=server_project,
-                    pr_state_fn=pr_state_fn, repo=_impl_repo, repo_cwd=repo_cwd,
-                    coordinator_notify_fn=coordinator_notify_fn,
-                    carried_head_sha=exc.carried.get("new_head", ""),
-                    carried_patch_id=exc.carried.get("patch_id", ""),
-                )
+                # run the single durable idempotent carry-to-test transition.
+                ob_id = exc.carried.get("obligation_id")
+                if ob_id:
+                    fulfill_carried_test_obligation(
+                        queue,
+                        ob_id,
+                        pane_map=pane_map,
+                        server_project=server_project,
+                        pr_state_fn=pr_state_fn,
+                        repo_cwd=repo_cwd,
+                        coordinator_notify_fn=coordinator_notify_fn,
+                    )
             return exc.existing_task_id
         return review_id
     except PausedError:
@@ -3384,6 +3403,233 @@ def auto_enqueue_review(
         record_cascade_enqueue_failure(queue, impl_task_id, "review", e,
                                        coordinator_notify_fn)
         return None
+
+
+def fulfill_carried_test_obligation(
+    queue: TaskQueue,
+    obligation_id: str,
+    *,
+    pane_map: Optional[dict] = None,
+    server_project: str = "",
+    pr_state_fn=None,
+    head_sha_fn=None,
+    repo_cwd: str = "",
+    tester_agent: Optional[str] = None,
+    coordinator_notify_fn=None,
+    expected_receipt: Optional[dict] = None,
+    expected_receipt_fn=None,
+    state_path: Optional[str] = None,
+    merge_attempt_cap: int = 3,
+) -> Optional[str]:
+    """Single durable, idempotent carry-to-test transition across all boundaries (#1439).
+
+    Consumes a pending ``carried_test_obligations`` row recorded atomically at
+    admission, dispatch/prepare, result publication, or merge gate, and ensures
+    EXACTLY ONE current-merge-tree test runs when needed — never duplicating an
+    already-valid current-tree PASS or existing test, honoring ``no_tester``,
+    terminal PR state, changed head before enqueue, merge protection/cap,
+    rollback flag ``AGENT_CREW_PATCH_ID_CARRY=0``, and surviving crash/restart/STOP.
+    """
+    from agent_crew.conformance_gate import test_pass_for_head
+    from agent_crew.github import pr_head_sha
+    from agent_crew.patch_id import (
+        patch_id_carry_enabled,
+        verify_clean_rebase_carry,
+    )
+    from agent_crew.queue import merge_receipt_stop
+
+    ob = queue.get_carried_test_obligation(obligation_id)
+    if ob is None:
+        return None
+    if ob.get("state") != "pending":
+        return ob.get("test_task_id") or None
+
+    if not patch_id_carry_enabled():
+        queue.resolve_carried_test_obligation(
+            obligation_id, state="refused", reason="patch_id_carry_disabled")
+        return None
+
+    survivor_id = ob["survivor_review_id"]
+    survivor = queue.get_task(survivor_id)
+    review_result = queue.get_result(survivor_id) if survivor is not None else None
+    if (survivor is None or survivor.status != "completed"
+            or survivor.task_type != "review"
+            or review_result is None or _resolve_verdict(review_result) != "approve"):
+        queue.resolve_carried_test_obligation(
+            obligation_id, state="refused", reason="survivor_not_approved")
+        return None
+
+    if queue.has_superseding_review(survivor_id):
+        queue.resolve_carried_test_obligation(
+            obligation_id, state="superseded", reason="survivor_superseded")
+        return None
+
+    surv_ctx = survivor.context if isinstance(survivor.context, dict) else {}
+    if ob.get("no_tester") or surv_ctx.get("no_tester"):
+        logger.warning("carried review %s has no_tester; merge remains blocked", survivor_id)
+        queue.resolve_carried_test_obligation(
+            obligation_id, state="refused", reason="no_tester")
+        return None
+
+    pr_number = ob.get("pr_number")
+    if pr_number is None:
+        pr_number = surv_ctx.get("pr_number")
+    effective_repo = str(ob.get("repo") or surv_ctx.get("repo") or "").strip()
+    base_branch = str(ob.get("base_branch") or surv_ctx.get("base_branch") or "main").strip() or "main"
+    carried_head = str(ob.get("carried_head_sha") or "").strip().lower()
+    old_head = str(ob.get("old_head_sha") or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{40}", carried_head):
+        queue.resolve_carried_test_obligation(
+            obligation_id, state="refused", reason="invalid_carried_head")
+        return None
+
+    effective_cwd = repo_cwd
+    if not effective_cwd:
+        resolver = getattr(queue, "repo_path_resolver", None)
+        if callable(resolver):
+            try:
+                effective_cwd = str(resolver() or "").strip()
+            except Exception:
+                effective_cwd = ""
+
+    # Terminal PR check (merged / closed).
+    if (pr_stop := _skip_terminal_pr(queue, "fulfill_carried_test_obligation",
+                                     survivor_id, pr_number,
+                                     pr_state_fn=pr_state_fn, repo=effective_repo,
+                                     repo_cwd=effective_cwd)):
+        queue.resolve_carried_test_obligation(
+            obligation_id, state="superseded", reason=f"pr_{pr_stop}")
+        return None
+
+    # Live head check: if the PR moved away from carried_head before enqueue,
+    # never enqueue a stale test for the superseded head.
+    if pr_number is not None:
+        live_head = ""
+        try:
+            if callable(head_sha_fn):
+                live_head = str(head_sha_fn(int(pr_number)) or "").strip().lower()
+            elif pr_state_fn is None and effective_repo:
+                live_head = str(pr_head_sha(int(pr_number), repo=effective_repo, timeout=5.0) or "").strip().lower()
+        except Exception:
+            live_head = ""
+        if live_head and re.fullmatch(r"[0-9a-f]{40}", live_head) and live_head != carried_head:
+            queue.resolve_carried_test_obligation(
+                obligation_id, state="superseded", reason="head_changed_before_enqueue")
+            return None
+
+    # Existing merge protection & attempt cap check.
+    if pr_number is not None:
+        op = queue.external_op_get(f"merge:pr:{int(pr_number)}")
+        stop = merge_receipt_stop(op, carried_head, merge_attempt_cap)
+        if stop:
+            queue.resolve_carried_test_obligation(
+                obligation_id, state="refused", reason=f"merge_stop:{stop}")
+            return None
+
+    # Re-verify carry proof against local Git objects when available.
+    if effective_cwd:
+        proof = verify_clean_rebase_carry(
+            effective_cwd,
+            approved_provenance=surv_ctx.get("patch_id_provenance"),
+            approved_head=old_head,
+            current_head=carried_head,
+            base_ref=base_branch,
+            repo=effective_repo,
+            pr_number=int(pr_number) if pr_number is not None else None,
+            base_branch=base_branch,
+            allow_fetch=False,
+        )
+        if proof is None:
+            queue.resolve_carried_test_obligation(
+                obligation_id, state="refused", reason="carry_proof_invalid")
+            return None
+
+    # Matching current merge tree check: if an earlier PASS already tested the
+    # exact current merge tree, no new test is required.
+    resolved_expected = expected_receipt
+    if resolved_expected is None and pr_number is not None:
+        if callable(expected_receipt_fn):
+            try:
+                resolved_expected = expected_receipt_fn(
+                    int(pr_number), effective_repo, base_branch, carried_head)
+            except Exception:
+                resolved_expected = None
+        elif state_path and effective_cwd and os.path.exists(state_path):
+            try:
+                from agent_crew import script_tester as _st
+                with open(state_path) as stream:
+                    receipt_state = json.load(stream)
+                base_sha = ""
+                for ref in (f"origin/{base_branch}", base_branch):
+                    proc = subprocess.run(
+                        ["git", "-C", effective_cwd, "rev-parse", f"{ref}^{{commit}}"],
+                        capture_output=True, text=True, timeout=15,
+                    )
+                    if proc.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}", proc.stdout.strip().lower()):
+                        base_sha = proc.stdout.strip().lower()
+                        break
+                if base_sha:
+                    resolved_expected = _st.expected_receipt(
+                        effective_cwd, base_sha, carried_head, receipt_state)
+            except Exception:
+                resolved_expected = None
+
+    if resolved_expected is not None and pr_number is not None:
+        if test_pass_for_head(
+            queue, survivor_id, int(pr_number), carried_head,
+            expected=resolved_expected, repo_cwd=effective_cwd, repo=effective_repo,
+        ):
+            queue.resolve_carried_test_obligation(
+                obligation_id, state="satisfied", reason="matching_merge_tree_pass")
+            return None
+
+    # Idempotency check: if a test task already exists for this carried head
+    # under this survivor review, reuse it without creating a duplicate.
+    deterministic_id = f"test-{survivor_id}-{carried_head[:12]}"
+    existing_det = queue.get_task(deterministic_id)
+    if existing_det is not None:
+        queue.resolve_carried_test_obligation(
+            obligation_id, state="satisfied",
+            test_task_id=existing_det.task_id, reason="existing_test_for_head")
+        return existing_det.task_id
+    if pr_number is not None:
+        for cand in queue.list_test_tasks_for_pr(int(pr_number), survivor_id, carried_head):
+            if cand.status in ("pending", "in_progress", "completed"):
+                queue.resolve_carried_test_obligation(
+                    obligation_id, state="satisfied",
+                    test_task_id=cand.task_id, reason="existing_test_for_head")
+                return cand.task_id
+
+    # Enqueue ONE test task bound to carried_head via auto_enqueue_test.
+    # PausedError propagates untouched while the obligation remains pending in
+    # SQLite so replay_suppressed recovers it after resume.
+    test_id = auto_enqueue_test(
+        queue,
+        survivor_id,
+        pane_map=pane_map,
+        server_project=server_project,
+        pr_state_fn=pr_state_fn,
+        repo=effective_repo,
+        repo_cwd=effective_cwd,
+        tester_agent=tester_agent,
+        coordinator_notify_fn=coordinator_notify_fn,
+        carried_head_sha=carried_head,
+        carried_patch_id=str(ob.get("patch_id") or ""),
+    )
+    if test_id:
+        queue.resolve_carried_test_obligation(
+            obligation_id, state="satisfied",
+            test_task_id=test_id, reason="enqueued")
+        return test_id
+
+    # If a Tier 3 approval gate holds this transition, keep the obligation
+    # pending so approving the gate/replaying can complete it.
+    gate_id = f"risk-tier3-test-{survivor_id}"
+    if any(g.id == gate_id and g.status == "pending" for g in queue.list_gates()):
+        return None
+    queue.resolve_carried_test_obligation(
+        obligation_id, state="refused", reason="test_enqueue_refused")
+    return None
 
 
 def auto_enqueue_test(

@@ -41,6 +41,7 @@ from agent_crew.pipeline import (
     auto_enqueue_fix,
     auto_enqueue_review,
     auto_enqueue_test,
+    fulfill_carried_test_obligation,
     fix_task_id,
     auto_fallback_failed_task,    hold_mismatched_pr_result,
     artifact_gate_applies, declared_artifact_kind, dispatch_base_absent_hold, no_artifact_result,
@@ -519,57 +520,94 @@ def build_mcp_server(
             # that never contained the work.
             auto_enqueue_review(queue, task_id, pr_number=result.pr_number,
                                 result=result)
-        elif task_type == "review" and _resolve_verdict(result) == "approve":
-            # #887: the #304 head gate HTTP applies before acting on an
-            # approval. A verdict about a head that has moved neither spends a
-            # tester nor reaches a merge.
+        elif task_type == "review" and _resolve_verdict(result) in ("approve", "request_changes"):
             _ctx = _task_ctx if isinstance(_task_ctx, dict) else {}
             _review_pr = result.pr_number or _ctx.get("pr_number")
-            _pub = review_publication_decision(
-                _ctx, _review_pr, repo=_ctx.get("repo") or "",
-                repo_cwd=os.getcwd(), verdict="approve") if _review_pr else None
-            if _pub is not None and _pub.status == "carried":
-                from agent_crew.patch_id import record_patch_id_carried
-                record_patch_id_carried(
-                    queue, task_id,
-                    old_head=_pub.carried_from_sha,
-                    new_head=_pub.reviewed_head_sha,
-                    patch_id=_pub.patch_id,
-                    pr_number=_review_pr,
-                    site="review_publication",
-                )
-            if _pub is not None and not _pub.publish:
-                logger.warning("MCP submit_result: approval NOT acted on for %s — %s (#304)",
-                               task_id, _pub.reason)
+            _review_verdict = _resolve_verdict(result)
+            _resolver = getattr(queue, "repo_path_resolver", None)
+            _resolved_wt = ""
+            if callable(_resolver):
                 try:
-                    retry_on_sqlite_lock(queue.patch_context, task_id, {
-                        "review_publication": _pub.status,
-                        "review_publication_reason": _pub.reason,
-                    })
+                    _resolved_wt = str(_resolver() or "").strip()
                 except Exception:
-                    logger.exception("MCP submit_result: could not record the suppressed "
-                                     "approval for %s", task_id)
-                if _pub.requeue_head:
-                    # #887: HTTP requeues a review anchored on the new head;
-                    # without it this transport stranded the lineage.
-                    requeue_review_at_head(
-                        queue, task_id, _review_pr, _pub.requeue_head, _ctx,
-                        project=_successor_project(queue, queue.get_task(task_id)))
+                    _resolved_wt = ""
+            _mcp_cwd = str(_ctx.get("artifact_repo_path") or _resolved_wt or os.getcwd())
+            # #1439: recompute or invalidate server-owned carry provenance on every
+            # completed review result (same authority rule as HTTP).
+            if result.status == "completed":
+                from agent_crew.patch_id import refresh_review_carry_provenance
+                _ctx = refresh_review_carry_provenance(
+                    queue, task_id, _ctx,
+                    pr_number=_review_pr,
+                    repo=str(_ctx.get("repo") or ""),
+                    repo_cwd=_mcp_cwd,
+                )
+            if _review_verdict == "approve":
+                # #887: the #304 head gate HTTP applies before acting on an
+                # approval. A verdict about a head that has moved neither spends a
+                # tester nor reaches a merge.
+                _pub = review_publication_decision(
+                    _ctx, _review_pr, repo=_ctx.get("repo") or "",
+                    repo_cwd=_mcp_cwd, verdict="approve") if _review_pr else None
+                if _pub is not None and _pub.status == "carried":
+                    from agent_crew.patch_id import record_patch_id_carried
+                    record_patch_id_carried(
+                        queue, task_id,
+                        old_head=_pub.carried_from_sha,
+                        new_head=_pub.reviewed_head_sha,
+                        patch_id=_pub.patch_id,
+                        pr_number=_review_pr,
+                        site="review_publication",
+                    )
+                if _pub is not None and not _pub.publish:
+                    logger.warning("MCP submit_result: approval NOT acted on for %s — %s (#304)",
+                                   task_id, _pub.reason)
+                    try:
+                        retry_on_sqlite_lock(queue.patch_context, task_id, {
+                            "review_publication": _pub.status,
+                            "review_publication_reason": _pub.reason,
+                        })
+                    except Exception:
+                        logger.exception("MCP submit_result: could not record the suppressed "
+                                         "approval for %s", task_id)
+                    if _pub.requeue_head:
+                        # #887: HTTP requeues a review anchored on the new head;
+                        # without it this transport stranded the lineage.
+                        requeue_review_at_head(
+                            queue, task_id, _review_pr, _pub.requeue_head, _ctx,
+                            project=_successor_project(queue, queue.get_task(task_id)))
+                elif _pub is not None and _pub.status == "carried":
+                    ob_id = retry_on_sqlite_lock(
+                        queue.record_carried_test_obligation,
+                        survivor_review_id=task_id,
+                        project=_successor_project(queue, queue.get_task(task_id)),
+                        pr_number=_review_pr,
+                        repo=_pub.repo or str(_ctx.get("repo") or ""),
+                        base_branch=_pub.base_branch or str(_ctx.get("base_branch") or "main"),
+                        old_head_sha=_pub.carried_from_sha,
+                        carried_head_sha=_pub.reviewed_head_sha,
+                        patch_id=_pub.patch_id,
+                        merge_base_sha=_pub.merge_base_sha,
+                        head_tree_sha=_pub.expected_tree,
+                        no_tester=bool(_ctx.get("no_tester")),
+                        source_site="mcp_review_publication",
+                        source_task_id=task_id,
+                    )
+                    fulfill_carried_test_obligation(
+                        queue, ob_id, repo_cwd=_mcp_cwd,
+                    )
+                else:
+                    auto_enqueue_test(queue, task_id)
             else:
-                _carried_head = _pub.reviewed_head_sha if (_pub is not None and _pub.status == "carried") else ""
-                _carried_pid = _pub.patch_id if (_pub is not None and _pub.status == "carried") else ""
-                auto_enqueue_test(queue, task_id, carried_head_sha=_carried_head,
-                                  carried_patch_id=_carried_pid)
-        elif task_type == "review" and _resolve_verdict(result) == "request_changes":
-            # #244: the rejection path must cascade on this transport too,
-            # otherwise an MCP-only crew stalls on every request_changes.
-            # canonical-repo-identity remediation: this transport has no
-            # worktree-map concept, so the review task's own explicit
-            # context.repo (if any) is the only signal available here —
-            # unlike the HTTP wrapper, there is no process-cwd fallback to
-            # avoid, only "use what the task context already names."
-            auto_enqueue_fix(queue, task_id, repo=(_task_ctx or {}).get("repo") or "",
-                             require_repo_default=True)
+                # #244: the rejection path must cascade on this transport too,
+                # otherwise an MCP-only crew stalls on every request_changes.
+                # canonical-repo-identity remediation: this transport has no
+                # worktree-map concept, so the review task's own explicit
+                # context.repo (if any) is the only signal available here —
+                # unlike the HTTP wrapper, there is no process-cwd fallback to
+                # avoid, only "use what the task context already names."
+                auto_enqueue_fix(queue, task_id, repo=_ctx.get("repo") or "",
+                                 require_repo_default=True)
         actionable_test_failure = (task_type == "test"
                                    and handle_test_result(result) == "failed")
         if actionable_test_failure:

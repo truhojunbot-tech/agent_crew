@@ -97,7 +97,7 @@ def _registry_capability_for_paths(project: str, paths: set[str], registry_path:
 def test_pass_for_head(queue, review_task_id: str, pr_number: int,
                        head_sha: str, *, expected=None, refusal=None,
                        head_only: bool = False, repo_cwd: str = "",
-                       current_patch_id: str = "") -> bool:
+                       repo: str = "") -> bool:
     """Require a persisted, structured test PASS for the approved PR revision.
 
     ``head_only`` is the pre-receipt rule for destinations outside the receipt
@@ -106,11 +106,9 @@ def test_pass_for_head(queue, review_task_id: str, pr_number: int,
     """
     from collections.abc import Mapping
     from agent_crew.patch_id import (
-        compute_patch_id,
         patch_id_carry_enabled,
-        patch_ids_match,
         record_patch_id_carried,
-        valid_patch_id,
+        verify_clean_rebase_carry,
     )
     from agent_crew.script_tester import validate_receipt, RECEIPT_ROLLBACK_ENV
     rollback = head_only or os.getenv(RECEIPT_ROLLBACK_ENV) == "1"
@@ -136,35 +134,37 @@ def test_pass_for_head(queue, review_task_id: str, pr_number: int,
                 or getattr(review, "status", None) != "completed"
                 or getattr(review, "verdict", None) != "approve"):
             return False
-        review_pid = valid_patch_id(review_ctx.get("patch_id"))
-        if not review_pid:
+        effective_cwd = repo_cwd
+        if not effective_cwd:
+            resolver = getattr(queue, "repo_path_resolver", None)
+            if callable(resolver):
+                try:
+                    effective_cwd = str(resolver() or "").strip()
+                except Exception:
+                    effective_cwd = ""
+        if not effective_cwd:
             return False
-        target_pid = valid_patch_id(current_patch_id)
-        if not target_pid and isinstance(expected, Mapping):
-            target_pid = valid_patch_id(expected.get("patch_id"))
-        if not target_pid:
-            effective_cwd = repo_cwd
-            if not effective_cwd:
-                resolver = getattr(queue, "repo_path_resolver", None)
-                if callable(resolver):
-                    try:
-                        effective_cwd = str(resolver() or "").strip()
-                    except Exception:
-                        effective_cwd = ""
-            if effective_cwd:
-                base_ref = (
-                    (expected.get("base_sha") if isinstance(expected, Mapping) else "")
-                    or str(review_ctx.get("base_branch") or "main").strip()
-                    or "main"
-                )
-                target_pid = compute_patch_id(
-                    effective_cwd, head_sha, base_ref=base_ref,
-                    pr_number=pr_number, allow_fetch=True,
-                )
-        if not patch_ids_match(review_pid, target_pid):
+        base_branch = str(review_ctx.get("base_branch") or "main").strip() or "main"
+        base_ref = (
+            (expected.get("base_sha") if isinstance(expected, Mapping) else "")
+            or base_branch
+        )
+        effective_repo = repo or str(review_ctx.get("repo") or "").strip()
+        proof = verify_clean_rebase_carry(
+            effective_cwd,
+            approved_provenance=review_ctx.get("patch_id_provenance"),
+            approved_head=str(review_sha or ""),
+            current_head=head_sha,
+            base_ref=base_ref,
+            repo=effective_repo,
+            pr_number=pr_number,
+            base_branch=base_branch,
+            allow_fetch=True,
+        )
+        if proof is None:
             return False
         review_carried = True
-        carried_patch_id = review_pid
+        carried_patch_id = proof.patch_id
     candidates = queue.list_test_tasks_for_pr(
         pr_number, review_task_id, None if review_carried else head_sha
     )
