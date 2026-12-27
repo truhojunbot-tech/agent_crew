@@ -336,3 +336,30 @@ def test_merge_bookkeeping_failure_wakes_on_a_merged_pr(state):
     d = policy.decide("merge_bookkeeping_failed", {"pr_number": "7"},
                       policy.NoticeFacts(pr_state=state))
     assert d.wake
+
+
+def test_long_ids_sharing_a_prefix_do_not_dedup(tmp_path):
+    # Codex PR 1452 r4 P1-2: the key holds the whole id, not a 120-char cut.
+    queue = TaskQueue(str(tmp_path / "tasks.db"))
+    a, b = "r" * 130 + "-a", "r" * 130 + "-b"
+    _row(queue, a, pr=7, branch="main")
+    _row(queue, b, pr=7, branch="main", lineage_root_task_id=a)
+    keys = [policy.annotate(queue, queue.get_task(t), t, "needs_human", "x reason=r", "r",
+                            pr_lookup=lambda *x: {"state": "open"})[1].key for t in (a, b)]
+    assert keys[0] != keys[1]
+
+
+def test_boolean_pr_names_no_pr():
+    # Codex PR 1452 r4 P1-3: True is not PR 1 (protocol.normalize_pr_number).
+    assert policy._pr_number({"pr_number": True}, None) is None
+
+
+def test_sibling_on_another_pr_or_only_sharing_a_root_does_not_supersede(tmp_path):
+    # Codex PR 1452 r4 P1-5.
+    queue = TaskQueue(str(tmp_path / "tasks.db"))
+    _row(queue, "rev", pr=1090, branch="feat")
+    _row(queue, "other-pr", pr=1091, branch="feat", lineage_root_task_id="rev")
+    _row(queue, "same-root", pr=1090, branch="feat", lineage_root_task_id="rev")
+    assert policy.superseding_row(queue, queue.get_task("rev"), 1090) == ""
+    _row(queue, "fix", pr=1090, branch="feat", prev_task_id="rev")
+    assert policy.superseding_row(queue, queue.get_task("rev"), 1090) == "fix"

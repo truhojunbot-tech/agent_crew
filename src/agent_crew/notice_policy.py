@@ -76,6 +76,12 @@ class Decision:
         return f" wake=coordinator why={self.why}" + (f" ev={self.evidence}" if self.evidence else "")
 
 
+def _id_digest(value: str) -> str:
+    """Whole stored id in the dedupe key; _safe_id truncates (Codex PR 1452 r4 P1-2)."""
+    import hashlib
+    return hashlib.sha256(str(value or "").encode("utf-8", "surrogatepass")).hexdigest()[:24]
+
+
 def _safe_id(value: str) -> str:
     """Stored ids go into the tag after the body sanitizer; they must not
     carry spaces or ``=`` that would read as another field."""
@@ -122,11 +128,11 @@ def wake_key(kind: str, fields: dict, task_id: str, detail: str) -> str:
         return f"pool_hold_parked|{reason_class(fields.get('reason', '') + ' ' + detail)}"
     if kind == "lineage_end" or kind.startswith("lineage_end:"):
         reason = f"{fields.get('task_type', '')}:{fields.get('status', '')}:{fields.get('reason_code', '')}"
-        return (f"lineage_end|{item_of(fields, task_id)}|{_safe_id(task_id)}|{reason}"
+        return (f"lineage_end|{item_of(fields, task_id)}|{_id_digest(task_id)}|{reason}"
                 f"|{reason_class(detail)}")
     # The raw row id is part of the key: dedupe is one row repeating one
     # notice, never two rows whose ids differ only in numbers (PR 1452 r3).
-    return f"{kind}|{item_of(fields, task_id)}|{_safe_id(task_id)}|{reason_class(detail)}"
+    return f"{kind}|{item_of(fields, task_id)}|{_id_digest(task_id)}|{reason_class(detail)}"
 
 
 def decide(kind: str, fields: dict, facts: NoticeFacts, *, task_id: str = "",
@@ -173,11 +179,9 @@ def _pr_number(fields: dict, task) -> Optional[int]:
     raw = fields.get("pr_number") or (getattr(task, "pr_number", None) if task else None)
     if raw in (None, "") and task is not None and isinstance(task.context, dict):
         raw = task.context.get("pr_number")
-    try:
-        value = int(raw)
-    except (TypeError, ValueError):
-        return None
-    return value if value > 0 else None
+    from agent_crew.protocol import normalize_pr_number
+    value = normalize_pr_number(raw)
+    return value if value and value > 0 else None
 
 
 def lineage_root_of(task) -> str:
@@ -191,16 +195,14 @@ def superseding_row(queue, task, pr_number: Optional[int]) -> str:
     (non-shared) branch, created after ``task``."""
     if task is None:
         return ""
-    clauses, params = [], []
+    # A known PR binds: a row on another PR never supersedes this one, even
+    # on the same branch (Codex PR 1452 r4 P1-5).
     if pr_number:
-        clauses.append("pr_number=?")
-        params.append(pr_number)
-    if task.branch and task.branch not in _SHARED_BRANCHES:
-        clauses.append("branch=?")
-        params.append(task.branch)
-    if not clauses:
+        clauses, params = ["pr_number=?"], [pr_number]
+    elif task.branch and task.branch not in _SHARED_BRANCHES:
+        clauses, params = ["branch=?"], [task.branch]
+    else:
         return ""
-    root = lineage_root_of(task)
     conn = queue._connect()
     try:
         marks = ",".join("?" for _ in _LIVE_STATUSES)
@@ -218,11 +220,9 @@ def superseding_row(queue, task, pr_number: Optional[int]) -> str:
         except (TypeError, ValueError):
             continue
         ctx = ctx if isinstance(ctx, dict) else {}
-        # Same lineage only: a row rooted where this task is rooted, or one
-        # that names this task as its predecessor or replacement target.
-        links = {ctx.get("lineage_root_task_id"), ctx.get("prev_task_id"),
-                 ctx.get("replaces_task_id")}
-        if root in links or task.task_id in links:
+        # Only a row that continues or replaces this one: sharing a root is
+        # not evidence the newer row covers this row's decision.
+        if task.task_id in (ctx.get("prev_task_id"), ctx.get("replaces_task_id")):
             return str(task_id)
     return ""
 

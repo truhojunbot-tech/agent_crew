@@ -3594,6 +3594,18 @@ class TaskQueue:
             # never passes one gate and fails the next.
             if conn.execute("SELECT 1 FROM tasks WHERE task_id=?", (task.task_id,)).fetchone():
                 return "task_id_exists"
+            # Work-intent binding and lineage resolution are not on this
+            # read-only path, so no hint for any request or lineage that a
+            # work intent touches (Codex PR 1452 r4 P1-1).
+            if work_intent or candidate.get("external_operation_id"):
+                return "work_intent_bound"
+            linked = {candidate.get("prev_task_id"), candidate.get("lineage_root_task_id")} - {None, ""}
+            for (raw,) in conn.execute("SELECT task_ids FROM work_intents WHERE project=?", (scope,)):
+                try:
+                    if linked & set(json.loads(raw or "[]")):
+                        return "work_intent_bound"
+                except (TypeError, ValueError):
+                    return "work_intent_bound"
             try:
                 admit(candidate, receipt)
                 admit_superseding_root(

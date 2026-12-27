@@ -207,7 +207,8 @@ def next_admissible_for_refusal(conn, *, project, reason, task_id, context,
         drop = (["context.replaces_task_id"] if "replaces_task_id" in context else []) + (
             ["context.technical_extra_round.replaces_task_id"]
             if "replaces_task_id" in grant else [])
-        for candidate in _refused_unused(conn, rows, root):
+        # Newest few only: each candidate costs one full admission evaluation.
+        for candidate in [c for c in _refused_unused(conn, rows, root) if c != prev][:3]:
             if candidate == prev:
                 continue
             hint = _repost({"context.prev_task_id": candidate}, drop,
