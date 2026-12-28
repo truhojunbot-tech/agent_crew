@@ -3345,13 +3345,17 @@ def _landing_checks(root, row, *, superseded_by, tainted_roots, **index):
 
     The superseding leaves stand in for a replaced root. A superseded root can
     also qualify by its own landing, which a later declaration cannot undo (#1495).
+    A tainted, cyclic or too deep supersession graph is no evidence on any route.
     """
     if root is None or root in tainted_roots:
         return []
-    routes = [_superseding_leaves(root, superseded_by=superseded_by, tainted_roots=tainted_roots)]
+    leaves = _superseding_leaves(root, superseded_by=superseded_by, tainted_roots=tainted_roots)
+    if not leaves:
+        return []
+    routes = [leaves]
     if root in superseded_by:
         routes.append({root})
-    checks = (_leaf_checks(root, row, leaves, **index) for leaves in routes if leaves)
+    checks = (_leaf_checks(root, row, leaves, **index) for leaves in routes)
     return [found for found in checks if found]
 
 
