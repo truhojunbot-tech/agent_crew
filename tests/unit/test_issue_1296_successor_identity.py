@@ -1,6 +1,7 @@
 """Successor slots require the same PR and signed, single-use named grants."""
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 import pytest
 from fastapi.testclient import TestClient
@@ -251,6 +252,15 @@ def test_signed_once(q, tmp_path, monkeypatch):
     failed_child(q, monkeypatch)
     queue = signed_queue(q, tmp_path, binding=BINDING, principals=["alfred"])
 
+    # Race the grant after all four queues have committed their receipts.
+    # Otherwise setup writes can exhaust the admission snapshot retries.
+    ready = Barrier(4, timeout=30)
+    enqueue_with_receipt = TaskQueue.enqueue_with_receipt
+
+    def race(self, *args, **kwargs):
+        ready.wait()
+        return enqueue_with_receipt(self, *args, **kwargs)
+
     def attempt(_):
         local = TaskQueue(q.db_path, cea_providers=queue._cea_providers)
         try:
@@ -258,7 +268,8 @@ def test_signed_once(q, tmp_path, monkeypatch):
         except gate.LineageHumanGateError as exc:
             return exc.reason
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=4) as pool:
+        patch.setattr(TaskQueue, "enqueue_with_receipt", race)
         results = list(pool.map(attempt, range(4)))
     assert results.count("rep") == 1
     assert results.count("replaces_task_id_already_used") == 3
