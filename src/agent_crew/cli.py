@@ -17,8 +17,9 @@ from click.core import ParameterSource
 from agent_crew import setup as setup_module
 from agent_crew.cea_launch import client_command, parse_env_file, resolve_cea_file
 from agent_crew.conformance_gate import (
-    ConformancePersistenceFailure, _conformance_gate_allows_merge, _registry_capability_for_paths,
-    test_pass_for_head,
+    ConformancePersistenceFailure, _conformance_gate_allows_merge,
+    _registry_capability_for_paths, _review_design_conformance_allows_merge,
+    resolve_merge_lineage, test_pass_for_head,
 )
 from agent_crew.pipeline import ARTIFACT_KINDS
 from agent_crew.protocol import normalize_pr_number
@@ -48,6 +49,181 @@ def _merge_held(pr_number: int, repo: str) -> bool:
         click.echo(f"  Not merging PR #{pr_number} — {hold} "
                    f"(label {github.COORDINATOR_HOLD_LABEL}); merge left to coordinator.")
     return bool(hold)
+
+
+def _auto_merge_pr(
+    pr_number: int | None,
+    repo_url: str,
+    *,
+    queue,
+    review_id: str,
+    review_only: bool = False,
+    impl_id: str = "",
+    project: str = "",
+    task: str = "",
+    issue: int | None = None,
+    db: str = "",
+) -> bool:
+    """Run the CLI auto-merge gates for an implement-rooted or review-rooted lineage (#1456)."""
+    from agent_crew import github, script_tester
+    from agent_crew.loop import _adapter_project
+
+    if not pr_number:
+        click.echo("  Note: no PR number in results — skipping auto-merge")
+        return False
+    if not github.check_gh_installed():
+        click.echo("Warning: gh CLI not installed, skipping auto-merge")
+        return False
+    resolved_repo = repo_url or github.get_repo()
+    if not resolved_repo:
+        click.echo("Warning: cannot auto-merge — repo not determined")
+        return False
+
+    is_review_rooted = False
+    gate_task_id = impl_id
+    lineage = None
+    review_head = ""
+    if hasattr(queue, "get_eligible_task") and review_id:
+        def _fetch_head() -> str:
+            nonlocal review_head
+            review_head = github.pr_head_sha(pr_number, repo=resolved_repo) or ""
+            return review_head
+
+        lineage = resolve_merge_lineage(
+            queue, review_id, int(pr_number), head_sha_fn=_fetch_head)
+        if lineage.error or lineage.kind not in ("implement", "review"):
+            reason = lineage.error or f"conformance gate lineage unresolved for review {review_id}"
+            click.echo(f"Warning: cannot auto-merge PR #{pr_number} — {reason}")
+            return False
+        is_review_rooted = lineage.kind == "review"
+        gate_task_id = (lineage.review_task.task_id if is_review_rooted
+                        else (impl_id or lineage.root_task.task_id))
+    elif not impl_id:
+        click.echo(f"Warning: cannot auto-merge PR #{pr_number} — "
+                   f"conformance gate lineage unresolved for review {review_id}")
+        return False
+
+    if review_only:
+        if not is_review_rooted:
+            click.echo("--review-id requires a review-rooted lineage.")
+            return False
+        for ancestor in lineage.ancestors.values():
+            declared = ancestor.context.get("repo")
+            if declared and (not isinstance(declared, str)
+                             or github._repo_slug(declared).lower() != resolved_repo.lower()):
+                click.echo(f"Review {ancestor.task_id} specifies a different repository.")
+                return False
+
+    if is_review_rooted:
+        decision = _review_design_conformance_allows_merge(
+            queue, lineage, pr_number=int(pr_number), head_sha=review_head)
+        if isinstance(decision, ConformancePersistenceFailure):
+            click.echo(f"Warning: could not record conformance gate receipt: {decision.error} "
+                       f"— not merging PR #{pr_number}.")
+            return False
+        if not decision:
+            gate_record = queue.get_task_context(gate_task_id).get("conformance_gate", {})
+            reason = gate_record.get("error") or f"conformance gate BLOCK on PR #{pr_number}"
+            click.echo(f"  Conformance gate BLOCK — not merging PR #{pr_number}: {reason}")
+            return False
+        if queue.get_task_context(gate_task_id).get("conformance") == "external_pr_no_implement":
+            click.echo(f"  Conformance: external_pr_no_implement (review {gate_task_id})")
+    else:
+        receipt_dir = os.path.join(
+            os.path.dirname(os.path.abspath(db)), "conformance_receipts") if db else ""
+        decision = _conformance_gate_allows_merge(
+            queue, gate_task_id, project=_adapter_project(queue, project),
+            pr_number=pr_number, title=task.split('\n')[0][:72], task_desc=task,
+            issue=issue, repo=resolved_repo, receipt_dir=receipt_dir)
+        if isinstance(decision, ConformancePersistenceFailure):
+            click.echo(f"Warning: could not record conformance gate receipt: {decision.error} "
+                       f"— not merging PR #{pr_number}.")
+            return False
+        if not decision:
+            click.echo(f"  Conformance gate BLOCK — not merging PR #{pr_number}; "
+                       f"task {gate_task_id} needs_human.")
+            return False
+
+    head, reviewer_agent, approved_review_id, reason = github.independent_review_for_head(
+        queue, pr_number, resolved_repo, review_id)
+    if not head:
+        click.echo(f"Warning: cannot auto-merge PR #{pr_number} — {reason}")
+        return False
+    expected, refusal, head_only = None, {}, True
+    if os.getenv(script_tester.RECEIPT_ROLLBACK_ENV) != "1":
+        destination = github.receipt_destination(resolved_repo, pr_number)
+        head_only = github.receipt_destination_head_only(destination)
+        if destination["reason"] and not head_only:
+            queue.patch_context(gate_task_id, {"receipt_destination": destination})
+            click.echo(f"Warning: cannot auto-merge PR #{pr_number} — {destination['reason']}")
+            return False
+        if head_only:
+            # Proven outside-scope destination: pre-receipt path.
+            queue.patch_context(gate_task_id, {"receipt_destination": destination})
+            click.echo(f"  Receipt path not used for PR #{pr_number} — "
+                       f"{destination['reason']}")
+    if not head_only:
+        try:
+            with open(os.path.join(os.path.dirname(os.path.abspath(db)),
+                                   "state.json")) as stream:
+                receipt_state = json.load(stream)
+            receipt_base_branch = script_tester.pr_base_branch(pr_number, resolved_repo)
+            if not receipt_base_branch:
+                raise ValueError("base branch unavailable")
+            receipt_base, current_head = script_tester.resolve_refs(
+                os.getcwd(), base_branch=receipt_base_branch, pr_number=pr_number)
+            if current_head != head:
+                raise ValueError("head_changed")
+            expected = script_tester.expected_receipt(
+                os.getcwd(), receipt_base, head, receipt_state)
+        except Exception as exc:
+            click.echo(f"Warning: cannot auto-merge PR #{pr_number} — receipt_inputs_unavailable: {exc}")
+            return False
+    if not test_pass_for_head(queue, review_id, pr_number, head,
+                              expected=expected, refusal=refusal,
+                              head_only=head_only):
+        reason = ("structured test PASS for reviewed head missing" if head_only
+                  else refusal.get("reason") or "receipt_missing")
+        if expected is not None:
+            invalidation = github.defer_receipt_publication(resolved_repo, pr_number, expected)
+            queue.patch_context(gate_task_id, {"receipt_status_invalidation": invalidation})
+        gate_extra = {"merge_test_gate": {"error": reason,
+                                          "pr_number": pr_number,
+                                          "head_sha": head}}
+        if is_review_rooted:
+            queue.patch_context(gate_task_id, gate_extra)
+        else:
+            queue.mark_needs_human(gate_task_id, reason, gate_extra)
+        click.echo(f"Warning: cannot auto-merge PR #{pr_number} — "
+                   f"{reason}")
+        return False
+    if expected is not None:
+        boundary = github.receipt_boundary(resolved_repo, pr_number, expected)
+        if boundary["reason"]:
+            github.defer_receipt_publication(resolved_repo, pr_number, expected)
+            boundary_extra = {"merge_test_gate": {"error": boundary["reason"],
+                                                  "pr_number": pr_number, **boundary}}
+            if is_review_rooted:
+                queue.patch_context(gate_task_id, boundary_extra)
+            else:
+                queue.mark_needs_human(gate_task_id, boundary["reason"], boundary_extra)
+            click.echo(f"Warning: cannot publish or merge PR #{pr_number} — {boundary['reason']}")
+            return False
+    if not github.publish_independent_review_status(
+            resolved_repo, head, approved_review_id, reviewer_agent,
+            pr_number=pr_number, expected=expected, refusal=refusal):
+        click.echo(f"Warning: cannot auto-merge PR #{pr_number} — "
+                   f"{refusal.get('reason') or 'independent-review status failed'}")
+        return False
+    if _merge_held(pr_number, resolved_repo):  # #1082: re-read last
+        return False
+    if github.merge_pr(pr_number, repo=resolved_repo, delete_branch=True,
+                       **({"expected": expected, "refusal": refusal}
+                          if expected is not None else {})):
+        click.echo(f"  Auto-merged PR #{pr_number}.")
+        return True
+    click.echo(f"Warning: auto-merge failed: {refusal.get('reason') or 'gh pr merge failed'}")
+    return False
 
 
 def _proj_dir(base: str, project: str) -> str:
@@ -2645,8 +2821,63 @@ def _require_run_admission(repo: str, issue) -> dict:
     return verdict
 
 
+def _open_run_queue(db: str, project: str, allow_cross_project: bool, base: str, *,
+                    require_panes: bool):
+    """Resolve the same project and verify server identity for both run modes."""
+    if not db:
+        project = _select_project(base, project, allow_cross_project)
+        state = _read_state(base, project)
+        if state is None:
+            raise click.ClickException(f"project {project!r} not found in {os.path.expanduser(base)}/")
+        db = state["db"]
+
+    # Pane liveness check — if any required pane is dead, refuse to run.
+    # A dead pane means tasks will be pushed but silently lost; the user must
+    # run 'crew recover' first to restore the panes.
+    if project and require_panes:
+        _st = _read_state(base, project)
+        if _st:
+            _pane_ids = _st.get("pane_ids") or []
+            _dead = [p for p in _pane_ids if not _pane_alive(p)]
+            if _dead:
+                raise click.ClickException(
+                    f"Dead panes detected — run crew recover first "
+                    f"(dead: {', '.join(_dead)})"
+                )
+
+    # A live port can have been recycled for another project. Verify before
+    # opening the queue or enqueuing work into the wrong server (#362).
+    if project:
+        _identity_state = _read_state(base, project)
+        _identity_port = (_identity_state or {}).get("port")
+        if _identity_port:
+            _verify_project_server(_identity_port, project)
+
+    queue = _writable_queue(db, base=base, project=project)
+    return queue, db, project
+
+
+def _merge_existing_review(queue, db: str, review_id: str, repo: str) -> None:
+    """Use the stored review's PR binding without creating or adopting tasks."""
+    from agent_crew import github
+
+    review = queue.get_eligible_task(review_id)
+    if review is None or review.task_type != "review":
+        raise click.ClickException(f"No eligible review with ID {review_id!r}")
+    pr_number = normalize_pr_number(review.pr_number or review.context.get("pr_number"))
+    if not pr_number:
+        raise click.ClickException(f"Review {review_id} has no valid PR number")
+    target = repo or review.context.get("repo")
+    slug = github._repo_slug(target) if isinstance(target, str) else ""
+    if not slug:
+        raise click.ClickException(f"Review {review_id} needs a valid repository (owner/repo or --repo)")
+    if not _auto_merge_pr(pr_number, slug, queue=queue, review_id=review_id,
+                          review_only=True, db=db):
+        raise click.exceptions.Exit(1)
+
+
 @crew.command("run")
-@click.argument("task")
+@click.argument("task", required=False)
 @click.option("--db", default="", help="SQLite DB path (standalone)")
 @click.option("--project", default="", help="Project name (reads DB from state)")
 @click.option("--allow-cross-project", is_flag=True, help="Allow targeting a different cwd project")
@@ -2666,14 +2897,29 @@ def _require_run_admission(repo: str, issue) -> dict:
 @click.option("--repo", default="", help="GitHub repo (owner/repo format)")
 @click.option("--implementer", default="", help="Agent for implementation (claude/codex/gemini)")
 @click.option("--reviewer", default="", help="Agent for review (claude/codex/gemini)")
-@click.option("--auto-merge", is_flag=True, help="Auto-merge PR via gh when loop completes successfully")
-def run_cmd(task: str, db: str, project: str, allow_cross_project: bool, base: str,
+@click.option("--auto-merge", is_flag=True, help="Auto-merge PR via gh after review and test gates pass")
+@click.option("--review-id", metavar="ID",
+              help="With --auto-merge, use an existing external PR review and its test evidence. Omit TASK.")
+def run_cmd(task: str | None, db: str, project: str, allow_cross_project: bool, base: str,
             max_iter: int, no_tester: bool, branch: str, risk_tier: int | None,
             issue: int | None, artifact_kind: str | None, timeout: int,
             create_issue: bool, create_pr: bool, repo: str,
-            implementer: str, reviewer: str, auto_merge: bool):
-    """Run TASK through the code-review loop."""
+            implementer: str, reviewer: str, auto_merge: bool, review_id: str | None):
+    """Run TASK through the code-review loop or merge an existing external review."""
     import urllib.error
+    if review_id is not None:
+        if not review_id.strip() or not auto_merge or task is not None:
+            raise click.UsageError("Use --review-id ID with --auto-merge and without TASK")
+        ctx = click.get_current_context()
+        for option in ("create_issue", "create_pr", "issue", "artifact_kind", "branch",
+                       "max_iter", "no_tester", "implementer", "reviewer", "timeout", "risk_tier"):
+            if ctx.get_parameter_source(option) == ParameterSource.COMMANDLINE:
+                raise click.UsageError(f"--{option.replace('_', '-')} cannot be used with --review-id")
+        queue, db, project = _open_run_queue(db, project, allow_cross_project, base, require_panes=False)
+        return _merge_existing_review(queue, db, review_id, repo)
+
+    if task is None:
+        raise click.MissingParameter(param_hint="TASK", param_type="argument")
     try:
         return _run_loop(task, db, project, allow_cross_project, base, max_iter, no_tester,
                          branch, risk_tier, issue, artifact_kind, timeout, create_issue,
@@ -2717,26 +2963,7 @@ def _run_loop(task: str, db: str, project: str, allow_cross_project: bool, base:
     # #762: the server cwd is another repo; carry --repo on the task itself.
     repo_context = {"repo": repo} if repo else {}
 
-    if not db:
-        project = _select_project(base, project, allow_cross_project)
-        state = _read_state(base, project)
-        if state is None:
-            raise click.ClickException(f"project {project!r} not found in {os.path.expanduser(base)}/")
-        db = state["db"]
-
-    # Pane liveness check — if any required pane is dead, refuse to run.
-    # A dead pane means tasks will be pushed but silently lost; the user must
-    # run 'crew recover' first to restore the panes.
-    if project:
-        _st = _read_state(base, project)
-        if _st:
-            _pane_ids = _st.get("pane_ids") or []
-            _dead = [p for p in _pane_ids if not _pane_alive(p)]
-            if _dead:
-                raise click.ClickException(
-                    f"Dead panes detected — run crew recover first "
-                    f"(dead: {', '.join(_dead)})"
-                )
+    queue, db, project = _open_run_queue(db, project, allow_cross_project, base, require_panes=True)
 
     from agent_crew.loop import (
         DEFAULT_MAX_ITER,
@@ -2753,16 +2980,6 @@ def _run_loop(task: str, db: str, project: str, allow_cross_project: bool, base:
 
     if max_iter <= 0:
         max_iter = DEFAULT_MAX_ITER
-
-    # A live port can have been recycled for another project. Verify before
-    # opening the queue or enqueuing work into the wrong server (#362).
-    if project:
-        _identity_state = _read_state(base, project)
-        _identity_port = (_identity_state or {}).get("port")
-        if _identity_port:
-            _verify_project_server(_identity_port, project)
-
-    queue = _writable_queue(db, base=base, project=project)
 
     wait_timeout = float(timeout)
 
@@ -2890,7 +3107,7 @@ def _run_loop(task: str, db: str, project: str, allow_cross_project: bool, base:
             f"Inspect with `crew status {project}` and re-dispatch if needed."
         )
 
-    def _auto_merge_pr(pr_number: int | None, repo_url: str) -> None:
+    def _run_auto_merge_pr(pr_number: int | None, repo_url: str) -> None:
         if not pr_number:
             click.echo("  Note: no PR number in results — skipping auto-merge")
             return
@@ -2900,6 +3117,15 @@ def _run_loop(task: str, db: str, project: str, allow_cross_project: bool, base:
         resolved_repo = repo_url or github.get_repo()
         if not resolved_repo:
             click.echo("Warning: cannot auto-merge — repo not determined")
+            return
+        # Implementation runs need the targeted receipt inputs below. Delegate
+        # other lineages to the shared gate for head and conformance checks.
+        if (hasattr(queue, "get_eligible_task") and review_id
+                and resolve_merge_lineage(queue, review_id, pr_number).kind != "implement"):
+            _auto_merge_pr(
+                pr_number, repo_url, queue=queue, review_id=review_id,
+                impl_id=impl_id, project=project, task=task, issue=issue, db=db,
+            )
             return
         decision = _conformance_gate_allows_merge(
             queue, impl_id, project=_adapter_project(queue, project),
@@ -3262,7 +3488,7 @@ def _run_loop(task: str, db: str, project: str, allow_cross_project: bool, base:
                     if create_pr:
                         _create_and_report_pr(branch, repo, task)
                     if auto_merge:
-                        _auto_merge_pr(_loop_pr_number, repo)
+                        _run_auto_merge_pr(_loop_pr_number, repo)
                     if _run_worktrees:
                         _sync_worktrees_to_main(
                             _run_worktrees, base_branch=branch,
@@ -3293,7 +3519,7 @@ def _run_loop(task: str, db: str, project: str, allow_cross_project: bool, base:
                 if create_pr:
                     _create_and_report_pr(branch, repo, task)
                 if auto_merge:
-                    _auto_merge_pr(_loop_pr_number, repo)
+                    _run_auto_merge_pr(_loop_pr_number, repo)
                 if _run_worktrees:
                     _sync_worktrees_to_main(
                         _run_worktrees, base_branch=branch,

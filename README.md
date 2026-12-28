@@ -82,6 +82,7 @@ detached commit with `git push origin HEAD:refs/heads/<branch>`.
 |---------|-------------|
 | `crew setup <project>` | Start server, create git worktrees, launch agent panes |
 | `crew run "<task>"` | Run implementer → reviewer → tester pipeline |
+| `crew run --auto-merge --review-id <id>` | Check an existing review and test results for an externally built PR, then merge if all gates pass |
 | `crew discuss "<topic>"` | Send same topic to all agents for discussion |
 | `crew triage` | Auto-select and assign GitHub issues (one-shot) |
 | `crew triage --watch` | **Unattended manager mode** — poll, claim, enqueue |
@@ -89,6 +90,14 @@ detached commit with `git push origin HEAD:refs/heads/<branch>`.
 | `crew status [project]` | Show queue / in-progress / completed tasks |
 | `crew recover <project>` | Restart server/panes after crash |
 | `crew teardown <project>` | Clean up worktrees, panes, and database |
+
+For an externally built PR, pass the latest approved review task ID, including
+the round suffix if applicable. Select the queue with `--project` or `--db`.
+The command reads the PR number from the review. Supply `--repo owner/name`
+if the review omits the repository. This mode creates no tasks and requires
+both approval and a test PASS for the current PR head. A repeated `verdict`
+or `conforms` key in a Design conformance JSON block prevents status
+publication and merge, even when the values agree.
 
 ## Polling tasks
 

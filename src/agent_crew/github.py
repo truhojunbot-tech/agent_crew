@@ -1093,16 +1093,25 @@ def independent_review_for_head(queue, pr_number: int, repo: str,
         return "", "", "", f"review {latest.task_id} lacks reviewed_sha"
     if reviewed_sha.lower() != head:
         return "", "", "", f"PR head {head[:7]} differs from reviewed SHA {reviewed_sha[:7]}"
+    from agent_crew.conformance_gate import _task_bound_to_pr
+
     reviewer = queue.get_attribution(latest.task_id) or {}
     author = {}
     current = latest
     seen = {latest.task_id}
+    visited_contexts = []
+    review_chain_bound = (current.task_type == "review" and _task_bound_to_pr(current, pr_number))
+    reached_review_root = False
     for _ in range(10):
         context = current.context if isinstance(current.context, dict) else {}
+        visited_contexts.append(context)
         parent_id = next((context[key] for key in
                           ("prev_task_id", "retry_of", "original_task_id")
                           if isinstance(context.get(key), str) and context[key]), None)
-        if not parent_id or parent_id in seen:
+        if not parent_id:
+            reached_review_root = review_chain_bound and current.task_type == "review"
+            break
+        if parent_id in seen:
             break
         seen.add(parent_id)
         parent = queue.get_task(parent_id, compact=True)
@@ -1111,10 +1120,45 @@ def independent_review_for_head(queue, pr_number: int, repo: str,
         if parent.task_type == "implement":
             author = queue.get_attribution(parent_id) or {}
             break
+        if parent.task_type != "review" or not _task_bound_to_pr(parent, pr_number):
+            review_chain_bound = False
         current = parent
     reviewer_agent, author_agent = reviewer.get("agent"), (author or {}).get("agent")
-    if not reviewer_agent or not author_agent:
+    if not reviewer_agent:
         return "", "", "", "author or reviewer attribution unavailable"
+    if not author_agent:
+        if not reached_review_root:
+            return "", "", "", "author or reviewer attribution unavailable"
+        declared_families: set[str] = set()
+        for ctx in visited_contexts:
+            if "implementer_agent" not in ctx or ctx["implementer_agent"] is None:
+                continue
+            raw_author = ctx["implementer_agent"]
+            if not isinstance(raw_author, str):
+                return "", "", "", "invalid declared implementer_agent"
+            cleaned = raw_author.strip()
+            if not cleaned:
+                continue
+            family = provider_family(cleaned)
+            if not family:
+                return "", "", "", "invalid declared implementer_agent"
+            declared_families.add(family)
+        reviewer_family = provider_family(reviewer_agent)
+        matches_reviewer = bool(reviewer_family and reviewer_family in declared_families)
+        has_conflict = len(declared_families) > 1
+        if matches_reviewer and has_conflict:
+            families = ", ".join(sorted(declared_families))
+            return (
+                "", "", "",
+                f"reviewer agent equals implementer agent ({reviewer_agent}); "
+                f"conflicting declared implementer_agent families ({families})",
+            )
+        if matches_reviewer:
+            return "", "", "", f"reviewer agent equals implementer agent ({reviewer_agent})"
+        if has_conflict:
+            families = ", ".join(sorted(declared_families))
+            return "", "", "", f"conflicting declared implementer_agent families ({families})"
+        return head, reviewer_agent, latest.task_id, "independent approval"
     if provider_family(reviewer_agent) == provider_family(author_agent):
         return "", "", "", f"reviewer agent equals implementer agent ({reviewer_agent})"
     return head, reviewer_agent, latest.task_id, "independent approval"
