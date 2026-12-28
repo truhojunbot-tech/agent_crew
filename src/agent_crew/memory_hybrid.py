@@ -25,7 +25,6 @@ from .memory_runtime import (
     _retrieval_rank, procedural_row_servable, procedural_servable_sql,
 )
 
-from .memory_readonly import connect_read_only
 from .memory_vectors import (
     OnnxMiniLMEmbedder, EndpointEmbedder, StorageRole, VectorAuthority,
     ensure_vector_schema, vector_targets_for_row, registry_for, decode,
@@ -399,8 +398,9 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
     instance gives; SERVING is refused because its lease is a lock file that
     would contend with the live owner. A missing or not yet migrated store is
     not an error: ``retrieve_ranked`` returns PARTIAL ``schema_incomplete``.
-    A store that cannot be proven current without touching its files is PARTIAL
-    too; ``retrieve``, which has no status, raises ``MemoryReadUnproven``.
+    One that cannot be opened is PARTIAL ``error``; ``retrieve``, which has no
+    status, raises ``sqlite3.OperationalError`` as in default mode. SQLite may
+    create or map its own ``-wal``/``-shm``, as for any ``mode=ro`` reader.
     """
 
     def __init__(self, path: str, *, embedder=_UNSET,
@@ -439,8 +439,14 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
     def _connect(self, target, **kwargs) -> sqlite3.Connection:
         if not self.read_only:
             return super()._connect(target, **kwargs)
-        kwargs.pop("uri", None)  # The target is always this store, opened its own way.
-        return connect_read_only(self.path, **kwargs)
+        kwargs["uri"] = True  # Every target is this store, by path or by URI.
+        db = sqlite3.connect(Path(self.path).resolve().as_uri() + "?mode=ro", **kwargs)
+        try:
+            db.execute("PRAGMA query_only=ON")
+        except BaseException:
+            db.close()
+            raise
+        return db
 
     def _read_only_gap(self, deadline) -> str:
         """Why this store cannot be ranked as is; empty when it can.

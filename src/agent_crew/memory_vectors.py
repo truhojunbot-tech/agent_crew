@@ -463,7 +463,7 @@ class VectorAuthority:
     def _db_change_token(self):
         """Cheap O(1) DB mutation token via PRAGMA data_version on a persistent RO handle."""
         import sqlite3
-        if self.read_only:  # Only maintenance needs it; a held handle would pin the store.
+        if self.read_only:  # Only maintenance, which writes, needs it.
             return None
         pid = os.getpid()
         with self._change_lock:
