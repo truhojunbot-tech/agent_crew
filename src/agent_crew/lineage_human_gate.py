@@ -2957,16 +2957,64 @@ def _unreviewed_fix(members, pr_by_id, latest_pr, ancestors, external):
 
 # A completed fix that recorded no commit: nothing proves a later merge contains it.
 _UNIDENTIFIED_FIX = object()
-# Declared implement results that deliver no fix commit.
-_NO_FIX_ARTIFACT_KINDS = frozenset({"report", "review"})
 
 
-def _settled_results(entries, pr):
+def _accepted_result(conn, row):
+    """``(result, unclear)`` as accepted for ``row``, from the queue's result outbox.
+
+    The outbox row commits with the result; context metadata can change later.
+    The outbox keeps a task's first result, so a resent result has no record of
+    its own. For a cancelled or timed-out row such an older record is unclear if
+    it completed or judged anything.
+    """
+    try:
+        stored = conn.execute(
+            "SELECT created_at, task_type, result_json FROM cascade_outbox "
+            "WHERE parent_task_id=?", (row["task_id"],)).fetchone()
+    except sqlite3.Error:
+        return None, True
+    if stored is None:
+        return None, False
+    result = _parse_context(stored[2])
+    if result.get("task_id") != row["task_id"] or stored[1] != row["task_type"]:
+        return None, True
+    recorded = result.get("status") == "completed" or bool(result.get("verdict"))
+    if stored[0] != row["result_posted_at"]:
+        return None, recorded and row["status"] in ("cancelled", "timed_out")
+    return result, row["status"] == "completed" and result.get("status") != "completed"
+
+
+def _proven_no_fix(ctx, accepted, pr):
+    """Whether the accepted result shows an implement task delivered no fix commit.
+
+    The declared kind, the kind verified on acceptance and the accepted artifact
+    must all agree. ``artifact_kind`` alone is mutable and proves nothing.
+    """
+    verified = ctx.get("result_artifact")
+    if not accepted or accepted.get("commit") or not isinstance(verified, dict):
+        return False
+    kind = verified.get("kind")
+    if kind != ctx.get("artifact_kind") or verified.get("commit"):
+        return False
+    if kind == "review":
+        return (accepted.get("verdict") in ("approve", "request_changes")
+                and accepted.get("pr_number") == pr and not accepted.get("artifact"))
+    artifact = accepted.get("artifact")
+    if kind != "report" or not isinstance(artifact, dict):
+        return False
+    body, sha = artifact.get("body"), artifact.get("sha256")
+    return (isinstance(body, str) and bool(body.strip()) and isinstance(sha, str)
+            and not artifact.get("path") and not artifact.get("commit")
+            and hashlib.sha256(body.encode("utf-8", "replace")).hexdigest() == sha.strip().lower()
+            and f"sha256={sha.strip().lower()} " in str(verified.get("detail")))
+
+
+def _settled_results(entries, pr, conn):
     """``(time, commit or None)`` of every result on ``pr``; ``None`` if active or unclear.
 
     A completed fix and an approval name a commit the merge must contain; a fix
-    that recorded none is ``_UNIDENTIFIED_FIX``. A recorded adverse verdict counts
-    even when its row was cancelled. A row without a PR may be on ``pr``.
+    that recorded none is ``_UNIDENTIFIED_FIX``. Cancelling a row does not erase
+    the verdict or completed result it recorded. A row without a PR may be on ``pr``.
     """
     results = []
     for row, ctx, _, repo_err, row_pr, pr_err in entries:
@@ -2977,24 +3025,35 @@ def _settled_results(entries, pr):
             return None
         if row_pr not in (None, pr) or status in _ACTIVE_TASK_STATUSES:
             continue
-        adverse = row["verdict"] in _FAILED_VERDICTS
-        if status == "cancelled" and not adverse:
-            continue
-        if kind == "review" and status == "timed_out" and not row["verdict"]:
-            continue  # It judged nothing.
-        at = _terminal_result_at(row, require_posted=status == "completed" or adverse)
-        sha = None
-        conflict = at is None
-        if status == "completed" and kind == "implement":
-            sha, conflict_sha = _implement_sha(ctx)
-            conflict = conflict or conflict_sha
-            if sha is None and ctx.get("artifact_kind") not in _NO_FIX_ARTIFACT_KINDS:
-                sha = _UNIDENTIFIED_FIX
-        elif status == "completed" and kind == "review" and row["verdict"] == "approve":
-            sha = _checked_review_sha(ctx, expected_pr=pr)
-            conflict = conflict or sha is None or row_pr is None
-        if conflict:
+        accepted, unclear = _accepted_result(conn, row)
+        if unclear:
             return None
+        accepted = accepted or {}
+        verdicts = {row["verdict"], accepted.get("verdict")} - {None, ""}
+        if len(verdicts) > 1 or accepted.get("pr_number") not in (None, row_pr):
+            return None
+        verdict = next(iter(verdicts), None)
+        completed = status == "completed" or (
+            status in ("cancelled", "timed_out") and accepted.get("status") == "completed")
+        if not completed and not verdict and (
+                status == "cancelled" or (kind == "review" and status == "timed_out")):
+            continue  # It recorded no result.
+        at = _terminal_result_at(row, require_posted=completed or bool(verdict))
+        if at is None:
+            return None
+        sha = None
+        if kind == "implement" and completed:
+            sha, conflict = _implement_sha(ctx)
+            if not conflict:
+                sha, conflict = _checked_shas((sha, accepted.get("commit")))
+            if conflict:
+                return None
+            if sha is None and not _proven_no_fix(ctx, accepted, pr):
+                sha = _UNIDENTIFIED_FIX
+        if verdict == "approve" and (kind == "review" or (kind == "implement" and sha is None)):
+            sha = _checked_review_sha(ctx, expected_pr=pr)
+            if sha is None or row_pr is None or _checked_shas((sha, accepted.get("commit")))[1]:
+                return None
         results.append((at, sha))
     return results
 
@@ -3067,9 +3126,9 @@ def _build_landed_index(by_id, parsed, intents=(), *, landing_conn=None):
       only by cancelled reviews or no review. Actual result chronology and
       external rows on the same (repo, PR) must support that evidence.
 
-    The last element maps ``(root, pr)`` to that PR's repo and recorded results,
-    unless its work is active or ambiguous. GitHub's merge of the PR can then
-    prove landing without any crew approval (#1495).
+    The last element maps ``(root, pr)`` to that PR's repo and every row that may
+    be on it. GitHub's merge of the PR can then prove landing without any crew
+    approval, if :func:`_settled_results` accepts those rows (#1495).
     """
     roots_by_id = {}
     members_by_root = {}
@@ -3266,7 +3325,7 @@ def _build_landed_index(by_id, parsed, intents=(), *, landing_conn=None):
 
     # Compute per-root landed candidates.
     candidates = {}
-    settled_prs = {}
+    merge_rows = {}
     for root, members in members_by_root.items():
         if root in tainted_roots:
             continue
@@ -3310,9 +3369,8 @@ def _build_landed_index(by_id, parsed, intents=(), *, landing_conn=None):
         for pr in distinct_prs:
             related = {t for t, p in pr_by_id.items() if p in (None, pr)}
             related.update(t for t in rows_by_pr[pr] if row_meta[t][2] in (None, lineage_repo))
-            results = _settled_results([row_meta[t] for t in related if roots_by_id[t]], pr)
-            if results is not None and all(roots_by_id[t] for t in related):
-                settled_prs[root, pr] = lineage_repo, results
+            if all(roots_by_id[t] for t in related):
+                merge_rows[root, pr] = lineage_repo, [row_meta[t] for t in related]
         sink_prs = {p for p in distinct_prs if not pr_edges.get(p)}
         if len(sink_prs) != 1:
             continue
@@ -3445,7 +3503,7 @@ def _build_landed_index(by_id, parsed, intents=(), *, landing_conn=None):
 
         candidates[root] = (lineage_repo, latest_pr, approved_sha, approve_at, True)
 
-    return roots_by_id, candidates, superseded_by, tainted_roots, root_prs, settled_prs
+    return roots_by_id, candidates, superseded_by, tainted_roots, root_prs, merge_rows
 
 
 def _lineage_chain_roots(root, *, superseded_by):
@@ -3543,7 +3601,7 @@ class _LandingCheck(NamedTuple):
         ) if ancestor != descendant}
 
 
-def _landing_checks(root, row, *, superseded_by, tainted_roots, settled_prs, **index):
+def _landing_checks(root, row, *, superseded_by, tainted_roots, merge_rows, **index):
     """Alternative check lists, any one of which proves ``row``'s lineage landed.
 
     The superseding leaves stand in for a replaced root. A superseded root can
@@ -3560,7 +3618,7 @@ def _landing_checks(root, row, *, superseded_by, tainted_roots, settled_prs, **i
     if root in superseded_by:
         routes.append({root})
     checks = [_leaf_checks(root, row, leaves, **index) for leaves in routes]
-    checks.append(_merge_checks(root, row, settled_prs, by_id=index["by_id"],
+    checks.append(_merge_checks(root, row, merge_rows, conn=index["conn"], by_id=index["by_id"],
                                 target_repo=index["target_repo"]))
     return [found for found in checks if found]
 
@@ -3572,7 +3630,7 @@ def _blocking_sha(row, ctx):
     return _checked_test_sha(ctx)[0]
 
 
-def _merge_checks(root, row, settled_prs, *, by_id, target_repo):
+def _merge_checks(root, row, merge_rows, *, conn, by_id, target_repo):
     """Check that GitHub merged the PR a failed review or test row judged (#1495).
 
     The merge may have happened outside the crew, or the approvals may be separate
@@ -3584,11 +3642,14 @@ def _merge_checks(root, row, settled_prs, *, by_id, target_repo):
     at = _terminal_result_at(row, require_posted=False)
     sha = _blocking_sha(row, ctx)
     pr = _checked_row_pr(row, ctx)[0]
-    settled = settled_prs.get((root, pr))
+    settled = merge_rows.get((root, pr))
     if row["task_type"] not in ("review", "test") or not settled or at is None or not sha:
         return None
-    repo, results = settled
+    repo, entries = settled
     if target_repo and repo != target_repo:
+        return None
+    results = _settled_results(entries, pr, conn)
+    if results is None:
         return None
     later = {pin for pinned_at, pin in results if pin and pinned_at >= at}
     if _UNIDENTIFIED_FIX in later:
@@ -3830,8 +3891,8 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
         return pr_states
     by_id = {row['task_id']: (row, ctx) for row, ctx, *_ in parsed}
     (roots_by_id, candidates, superseded_by, tainted_roots, root_prs,
-     settled_prs) = _build_landed_index(by_id, parsed, intents=intents, landing_conn=conn)
-    if not candidates and not settled_prs:
+     merge_rows) = _build_landed_index(by_id, parsed, intents=intents, landing_conn=conn)
+    if not candidates and not merge_rows:
         return pr_states
     bound_roots = {roots_by_id.get(node) for node in bound}
     if bound and (None in bound_roots or len(bound_roots) != 1):
@@ -3885,7 +3946,7 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
                 continue
         routes.append(_landing_checks(
             row_root, row, conn=conn, by_id=by_id, roots_by_id=roots_by_id, candidates=candidates,
-            superseded_by=superseded_by, tainted_roots=tainted_roots, settled_prs=settled_prs,
+            superseded_by=superseded_by, tainted_roots=tainted_roots, merge_rows=merge_rows,
             target_repo=target[0]))
 
     from agent_crew.github import (
@@ -4045,7 +4106,7 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
                     retire_index = _root_retirement_index(parsed, landed_index[0])
                     stamped = retire_index["stamped_successors"]
                 (roots_by_id, candidates, superseded_by, tainted_roots, root_prs,
-                 settled_prs) = landed_index
+                 merge_rows) = landed_index
                 row_root = roots_by_id.get(row['task_id'])
                 row_pr, _ = _checked_row_pr(row, ctx)
                 chain_roots = _lineage_chain_roots(row_root, superseded_by=stamped)
@@ -4078,7 +4139,7 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
                         options = _landing_checks(
                             row_root, row, conn=conn, by_id=by_id, roots_by_id=roots_by_id, candidates=candidates,
                             superseded_by=superseded_by, tainted_roots=tainted_roots,
-                            settled_prs=settled_prs, target_repo=target[0])
+                            merge_rows=merge_rows, target_repo=target[0])
                         if any(_is_landed_with_metadata(checks, pr_states, context.get("base_branch") or None)
                                for checks in options):
                             continue

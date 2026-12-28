@@ -1,5 +1,6 @@
 """#1495 — landed roots hidden by a later supersession or an intermediate branch."""
 # ruff: noqa: F811  # Imported pytest fixtures
+import hashlib
 import json
 import subprocess
 
@@ -330,8 +331,7 @@ def test_merge_must_follow_every_recorded_verdict_on_the_pr(
     ({}, 950, True),    # the failed review came after it
     ({'result_commit': LATER[1714]}, 2000, False),
     ({'artifact_kind': 'commit'}, 1500, False),
-    ({'artifact_kind': 'report'}, 1500, True),
-    ({'artifact_kind': 'report'}, 2000, False),
+    ({'artifact_kind': 'report'}, 1500, False),  # declared, never proven
 ])
 def test_merge_must_contain_every_later_completed_fix(
         q, monkeypatch, trace, fix, at, admitted, linked):
@@ -339,7 +339,8 @@ def test_merge_must_contain_every_later_completed_fix(
     _row(q, 'later-fix', 'implement', 1468, at, issue=1465 if linked else 999,
          **({'prev_task_id': BLOCKER} if linked else {}), **fix)
     # A linked completed fix is still landed by its own merge without a commit (#1194).
-    by_latest_fix = linked and at == 1500 and fix in ({}, {'artifact_kind': 'commit'})
+    by_latest_fix = linked and at == 1500 and fix in (
+        {}, {'artifact_kind': 'commit'}, {'artifact_kind': 'report'})
     _admits(q, request, admitted or by_latest_fix)
 
 
@@ -353,3 +354,144 @@ def test_lineage_result_without_a_pr_may_be_on_the_merged_pr(
     request = _settled_athena(q, monkeypatch, trace)
     _row(q, 'unbound', kind, None, at, issue=999, prev_task_id=BLOCKER, **fields)
     _admits(q, request, admitted)
+
+
+BODY = 'No fix was needed: the finding does not reproduce.'
+BODY_SHA = hashlib.sha256(BODY.encode()).hexdigest()
+REPORT = {'kind': 'report',
+          'detail': f'report {len(BODY)} chars sha256={BODY_SHA} (inline body)'}
+INLINE = {'body': BODY, 'sha256': BODY_SHA}
+NO_FIX = {'artifact_kind': 'report', 'result_artifact': REPORT}
+
+
+def _accept(q, name, kind, at, *, raw=None, **fields):
+    """The queue's own record of an accepted result, committed with it at ``at``."""
+    result = dict(task_id=name, status='completed', verdict=None, findings=[],
+                  pr_number=1468, commit='', artifact=None)
+    result.update(fields)
+    with q._connect() as conn:
+        conn.execute("""
+            INSERT INTO cascade_outbox (parent_task_id, task_type, result_json, created_at)
+            VALUES (?, ?, ?, ?)
+        """, (name, kind, json.dumps(result) if raw is None else raw, at))
+
+
+def _in_phase(monkeypatch, phase, insert):
+    if phase == 'prefetch':
+        insert()
+    else:
+        _insert_after_prefetch(monkeypatch, insert)
+
+
+@pytest.mark.parametrize('phase', ['prefetch', 'write'])
+@pytest.mark.parametrize('context,accepted,at,admitted', [
+    (NO_FIX, {'artifact': INLINE}, 1500, True),
+    (NO_FIX, {'artifact': INLINE}, 2000, False),  # tied with the merge
+    # No accepted record, as on rows older than the outbox.
+    (NO_FIX, None, 1500, False),
+    # Declared and verified kinds disagree.
+    ({'artifact_kind': 'report', 'result_artifact': {'kind': 'commit', 'detail': ''}},
+     {'artifact': INLINE}, 1500, False),
+    # The context was edited after a commit result.
+    ({'artifact_kind': 'report'}, {}, 1500, False),
+    (NO_FIX, {}, 1500, False),
+    ({'result_artifact': REPORT}, {'artifact': INLINE}, 1500, False),
+    # The result names a commit: only a merge that contains it will do.
+    (NO_FIX, {'artifact': INLINE, 'commit': LATER[1714]}, 1500, True),
+    (NO_FIX, {'artifact': INLINE, 'commit': LATER[1716]}, 1500, False),
+    ({'result_commit': LATER[1714]}, {'commit': LATER[1716]}, 1500, False),
+    # Malformed artifacts.
+    (NO_FIX, {'artifact': dict(INLINE, sha256='0' * 64)}, 1500, False),
+    (NO_FIX, {'artifact': dict(INLINE, body='')}, 1500, False),
+    (NO_FIX, {'artifact': dict(INLINE, commit=LATER[1716])}, 1500, False),
+    (NO_FIX, {'artifact': 'report'}, 1500, False),
+    (dict(NO_FIX, result_artifact='report'), {'artifact': INLINE}, 1500, False),
+    (dict(NO_FIX, result_artifact=dict(REPORT, detail='report')),
+     {'artifact': INLINE}, 1500, False),
+    (NO_FIX, {'raw': '{'}, 1500, False),
+    (NO_FIX, {'artifact': INLINE, 'task_id': 'other'}, 1500, False),
+    (NO_FIX, {'artifact': INLINE, 'pr_number': 999}, 1500, False),
+    (NO_FIX, {'artifact': INLINE, 'status': 'failed'}, 1500, False),
+    # A review deliverable is proven by its verdict on this PR.
+    ({'artifact_kind': 'review', 'result_artifact': {'kind': 'review', 'detail': ''}},
+     {'verdict': 'request_changes'}, 1500, True),
+    ({'artifact_kind': 'review', 'result_artifact': {'kind': 'review', 'detail': ''}},
+     {}, 1500, False),
+    # An approving one also needs the head it approved.
+    ({'artifact_kind': 'review', 'result_artifact': {'kind': 'review', 'detail': ''}},
+     {'verdict': 'approve'}, 1500, False),
+])
+def test_only_an_accepted_result_proves_a_later_implement_delivered_no_fix(
+        q, monkeypatch, trace, phase, context, accepted, at, admitted):
+    request = _settled_athena(q, monkeypatch, trace, contained=[LATER[1714]])
+
+    def insert():
+        _row(q, 'later', 'implement', 1468, at, issue=999, **context)
+        if accepted is not None:
+            _accept(q, 'later', 'implement', at, **accepted)
+    _in_phase(monkeypatch, phase, insert)
+    _admits(q, request, admitted)
+
+
+@pytest.mark.parametrize('phase', ['prefetch', 'write'])
+def test_a_resent_result_does_not_prove_no_fix_from_the_first_one(q, monkeypatch, trace, phase):
+    request = _settled_athena(q, monkeypatch, trace)
+
+    def insert():
+        _row(q, 'later', 'implement', 1468, 1500, issue=999, **NO_FIX)
+        _accept(q, 'later', 'implement', 1400, artifact=INLINE)
+    _in_phase(monkeypatch, phase, insert)
+    denied(q, request, REFUSAL)
+
+
+PINNED = {'reviewed_sha': LATER[1714]}
+
+
+@pytest.mark.parametrize('phase', ['prefetch', 'write'])
+@pytest.mark.parametrize('status', ['cancelled', 'timed_out'])
+@pytest.mark.parametrize('kind,verdict,context,accepted,at,admitted', [
+    # The approval is on the row, in the accepted result, or in both.
+    ('review', 'approve', PINNED, None, 1500, True),
+    ('review', 'approve', PINNED, {'verdict': 'approve'}, 1500, True),
+    ('review', None, PINNED, {'verdict': 'approve'}, 1500, True),
+    ('review', 'approve', PINNED, None, 2000, False),
+    ('review', 'approve', PINNED, None, 3000, False),
+    ('review', None, PINNED, {'verdict': 'approve'}, 3000, False),
+    ('review', 'approve', PINNED, None, None, False),  # its time is unknown
+    ('review', 'approve', PINNED, {'verdict': 'approve', 'at': 1400}, 1500, False),
+    ('review', 'approve', {'reviewed_sha': LATER[1716]}, None, 1500, False),  # not merged
+    ('review', 'approve', {}, None, 1500, False),
+    ('review', 'approve', {'reviewed_sha': 'abc'}, None, 1500, False),
+    ('review', 'approve', PINNED, {'verdict': 'approve', 'commit': LATER[1716]}, 1500, False),
+    ('review', 'approve', PINNED, {'verdict': 'request_changes'}, 1500, False),
+    ('review', 'approve', PINNED, {'raw': '[]'}, 1500, False),
+    # A completed fix survives its row's cancellation too.
+    ('implement', None, {}, {'commit': LATER[1714]}, 1500, True),
+    ('implement', None, {}, {'commit': LATER[1716]}, 1500, False),
+    ('implement', None, {}, {}, 1500, False),
+    # Nothing was recorded.
+    ('review', None, {}, None, 3000, True),
+    ('review', None, {}, {'status': 'needs_human'}, 3000, True),
+])
+def test_ending_a_row_keeps_the_result_it_recorded(
+        q, monkeypatch, trace, phase, status, kind, verdict, context, accepted, at, admitted):
+    request = _settled_athena(q, monkeypatch, trace, contained=[LATER[1714]])
+
+    def insert():
+        _row(q, 'ended', kind, 1468, at or 1500, issue=999, status=status,
+             verdict=verdict, **context)
+        if accepted is not None:
+            _accept(q, 'ended', kind, **{'at': at, **accepted})
+        if at is None:
+            with q._connect() as conn:
+                conn.execute("UPDATE tasks SET result_posted_at=NULL WHERE task_id='ended'")
+    _in_phase(monkeypatch, phase, insert)
+    _admits(q, request, admitted)
+
+
+@pytest.mark.parametrize('phase', ['prefetch', 'write'])
+def test_a_cancelled_implement_without_a_result_is_ignored(q, monkeypatch, trace, phase):
+    request = _settled_athena(q, monkeypatch, trace)
+    _in_phase(monkeypatch, phase, lambda: _row(
+        q, 'ended', 'implement', 1468, 3000, issue=999, status='cancelled'))
+    _admits(q, request, True)
