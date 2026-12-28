@@ -395,7 +395,10 @@ or promote procedural candidates. Live reconstruction includes only
 authoritative, checkpoint, and procedural layers; captured episodic, decision,
 and failure evidence remains in shadow retrieval. Capture batches its writes
 and retains at most 900 task/episode rows per project. Rejected captures and
-their latency appear as `shadow_memory_capture` context events.
+their latency appear as `shadow_memory_capture` context events. A server always
+accepts its own project name; other names must be in the project catalog.
+`/health` reports `memory_capture.refused_24h` and the last refusal's reason and
+time; `truncated: true` means the count is a lower bound.
 
 To import historical evidence, run
 `PYTHONPATH=src python3 scripts/import_shadow_memory.py DB --episodes-jsonl FILE --project PROJECT`,
