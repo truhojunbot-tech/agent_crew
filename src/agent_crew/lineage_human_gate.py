@@ -3740,7 +3740,6 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
         sorted(unresolved_target_intent_ids)[0]
         if (is_fresh_root and all(target) and unresolved_target_intent_ids) else None
     )
-    prior_checked = False
     if is_fresh_root and all(target) and (prior_target_rows or unresolved_target_intent_ids):
         if retired_records is None:
             retired_records = _retired_lineage_records(conn, project=project)
@@ -3756,7 +3755,6 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
             )
         )
         if need_prior_check:
-            prior_checked = True
             if landed_index is None:
                 landed_index = _build_landed_index(by_id, parsed, intents=intents)
                 resolved_roots = {landed_index[0].get(node) for node in resolved_ids} - {None}
@@ -3889,28 +3887,25 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
             blocker = (unresolved_prior_task
                        or (sorted(nonterminal_prior_roots)[0] if nonterminal_prior_roots else task_id))
             raise LineageHumanGateError(blocker, 'continuation_of_not_terminal')
-    has_prior_terminal_or_failure = bool(
-        failed_ids or terminal_prior_roots or unresolved_prior_task is not None
-    )
-    live_nonterminal_roots = (
-        sorted(nonterminal_prior_roots)
-        if (is_fresh_root and prior_checked and not all_prior_terminal
-            and has_prior_terminal_or_failure) else []
-    )
+    # Only a mixed terminal/live history expands the independence proof to
+    # clean live roots (#1414). Otherwise compare against the actual failed
+    # corrections below. Unrelated issue rows still participate in the shared
+    # receipt and canary checks in admit_lineage_extra_round (#1081cr).
+    live_nonterminal_roots = sorted(nonterminal_prior_roots) if terminal_prior_roots else []
     if not failed:
-        if is_fresh_root and all_prior_terminal and (terminal_prior_roots or declared_terminal_roots):
-            context = {
+        if all_prior_terminal:
+            return {
                 **context,
                 'continuation_of': sorted(terminal_prior_roots | declared_terminal_roots),
             }
-            return context
-        if is_fresh_root and prior_checked and not all_prior_terminal:
-            if unresolved_prior_task is not None:
-                raise LineageHumanGateError(
-                    unresolved_prior_task, 'UNKNOWN_LINEAGE:work_intent_binding')
-            if not live_nonterminal_roots:
-                return context
-        else:
+        # A broken legacy component prevents terminal certification, but
+        # alone it is not a work-intent binding. Actual predecessor cycles
+        # are checked against the request's own component by the cap gate.
+        if unresolved_prior_task is not None and (
+                unresolved_target_intent_ids or terminal_prior_roots or failed_ids):
+            raise LineageHumanGateError(
+                unresolved_prior_task, 'UNKNOWN_LINEAGE:work_intent_binding')
+        if not live_nonterminal_roots:
             return context
     if failed and not error and resolved_ids.intersection(failed):
         return context
@@ -3986,7 +3981,7 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
             raise LineageHumanGateError(nodes[0], 'UNKNOWN_LINEAGE:correction_scope_unrecorded')
         if own_scope & other_scope:
             raise LineageHumanGateError(nodes[0], 'UNKNOWN_LINEAGE:independence_unproven')
-    if is_fresh_root and prior_checked and unresolved_prior_task is not None:
+    if unresolved_prior_task is not None:
         raise LineageHumanGateError(
             unresolved_prior_task, 'UNKNOWN_LINEAGE:work_intent_binding')
     if continuation_refs:
