@@ -343,6 +343,9 @@ def test_runtime_shadow_flag_off_makes_no_retrieval_and_keeps_message_identical(
         "episodic", "episode-1", {"topic": "prior result"}, MemoryScope(project="project-a"),
     ))
     monkeypatch.setenv("AGENT_CREW_SHADOW_MEMORY_DB", storage.path)
+    # Retrieval is under test. Since #1504 this server also stores its own
+    # project's outcomes, which would be recalled next to the seeded row.
+    monkeypatch.setenv("AGENT_CREW_SHADOW_MEMORY_CAPTURE_ENABLED", "0")
     monkeypatch.delenv("AGENT_CREW_ADR001_MEMORY_ENABLED", raising=False)
     calls = []
     original_retrieve = RuntimeMemoryProvider.retrieve
