@@ -19,7 +19,8 @@ import time
 from typing import Literal, NamedTuple
 
 from agent_crew.protocol import (
-    _VALID_RESULT_STATUSES, RESULT_COMMIT_CONTEXT_KEY, normalize_pr_number,
+    _VALID_RESULT_STATUSES, RESULT_BRANCH_CONTEXT_KEY, RESULT_COMMIT_CONTEXT_KEY,
+    normalize_pr_number,
 )
 from agent_crew.risk_tier import risk_declaration
 from agent_crew.role_mapping import PANE_PROVIDERS, provider_family
@@ -2951,138 +2952,101 @@ def _unreviewed_fix(members, pr_by_id, latest_pr, ancestors, external):
         if (other["task_type"] == "implement" and other["status"] != "cancelled"
                 and pr_by_id[tid] in (None, latest_pr) and tid not in ancestors[fix_id]):
             return None
-    sha, conflict = _implement_sha(ctx)
+    commits = [ctx.get(key) for key in _COMMIT_KEYS]
+    artifact = ctx.get("result_artifact")
+    if isinstance(artifact, dict):
+        commits.append(artifact.get("commit"))
+    sha, conflict = _checked_shas(commits)
     if conflict:
         return None
     return sha, at
 
 
-# A completed fix that recorded no commit, or an ended row whose posted result is
-# unreadable: nothing proves a later merge contains what it delivered.
-_UNIDENTIFIED_FIX = object()
+def _recorded_results(entries, pr, judged_id, conn):
+    """``(time, commits)`` of every result recorded on ``pr``; ``None`` if any is unclear.
 
-
-def _accepted_result(conn, row):
-    """``(result, unclear)`` as accepted for ``row``, from the queue's result outbox.
-
-    The outbox row commits with the result; context metadata can change later.
-    The outbox keeps a task's first result, so a resent result has no record of
-    its own. For a cancelled or timed-out row such an older record is unclear if
-    it completed or judged anything. ``(None, False)`` means only that no record
-    is usable, not that no result was posted.
-    """
-    try:
-        stored = conn.execute(
-            "SELECT created_at, task_type, result_json FROM cascade_outbox "
-            "WHERE parent_task_id=?", (row["task_id"],)).fetchone()
-    except sqlite3.Error:
-        return None, True
-    if stored is None:
-        return None, False
-    result = _parse_context(stored[2])
-    if result.get("task_id") != row["task_id"] or stored[1] != row["task_type"]:
-        return None, True
-    outcome, verdict = result.get("status"), result.get("verdict")
-    if (not isinstance(outcome, str) or outcome not in _VALID_RESULT_STATUSES
-            or not isinstance(verdict, (str, type(None)))):
-        return None, True
-    recorded = outcome == "completed" or bool(verdict)
-    if stored[0] != row["result_posted_at"]:
-        return None, recorded and row["status"] in ("cancelled", "timed_out")
-    return result, row["status"] == "completed" and outcome != "completed"
-
-
-def _proven_no_fix(ctx, accepted, pr):
-    """Whether the accepted result shows an implement task delivered no fix commit.
-
-    The declared kind, the kind verified on acceptance and the accepted artifact
-    must all agree. ``artifact_kind`` alone is mutable and proves nothing.
-    """
-    verified = ctx.get("result_artifact")
-    if not accepted or accepted.get("commit") or not isinstance(verified, dict):
-        return False
-    kind = verified.get("kind")
-    if kind != ctx.get("artifact_kind") or verified.get("commit"):
-        return False
-    if kind == "review":
-        return (accepted.get("verdict") in ("approve", "request_changes")
-                and accepted.get("pr_number") == pr and not accepted.get("artifact"))
-    artifact = accepted.get("artifact")
-    if kind != "report" or not isinstance(artifact, dict):
-        return False
-    body, sha = artifact.get("body"), artifact.get("sha256")
-    return (isinstance(body, str) and bool(body.strip()) and isinstance(sha, str)
-            and not artifact.get("path") and not artifact.get("commit")
-            and hashlib.sha256(body.encode("utf-8", "replace")).hexdigest() == sha.strip().lower()
-            and f"sha256={sha.strip().lower()} " in str(verified.get("detail")))
-
-
-def _settled_results(entries, pr, conn):
-    """``(time, commit or None)`` of every result on ``pr``; ``None`` if active or unclear.
-
-    A completed fix and an approval name a commit the merge must contain; a fix
-    that recorded none is ``_UNIDENTIFIED_FIX``. Cancelling a row does not erase
-    the verdict, commit or completed result it recorded, and a posted result
-    without a usable record is unknown, not absent. A row without a PR may be on ``pr``.
+    A task's result is recorded in its row and context, and its first result also
+    in the outbox. None is preferred: each record adds its time and every commit
+    it names, and ``None`` among the commits marks a result that should name one
+    but does not. Only a row without any record is skipped (#1495).
     """
     results = []
     for row, ctx, _, repo_err, row_pr, pr_err in entries:
-        kind, status = row["task_type"], row["status"]
-        if repo_err or pr_err:
-            return None
-        if kind in ("implement", "review") and status in _ACTIVE_TASK_STATUSES:
-            return None
-        if row_pr not in (None, pr) or status in _ACTIVE_TASK_STATUSES:
+        kind, status, posted_at = row["task_type"], row["status"], row["result_posted_at"]
+        if row["task_id"] == judged_id:
             continue
-        accepted, unclear = _accepted_result(conn, row)
-        if unclear:
+        if repo_err or pr_err or (
+                kind in ("implement", "review") and status in _ACTIVE_TASK_STATUSES):
             return None
+        try:
+            stored = conn.execute(
+                "SELECT created_at, task_type, result_json FROM cascade_outbox "
+                "WHERE parent_task_id=?", (row["task_id"],)).fetchone()
+        except sqlite3.Error:
+            return None
+        verified = ctx.get("result_artifact") or {}
+        named = [ctx.get(key) for key in _COMMIT_KEYS]
+        if (stored is None and posted_at is None and status != "completed" and not (
+                verified or row["verdict"] or ctx.get(RESULT_BRANCH_CONTEXT_KEY) or any(named))):
+            continue
+        first = {} if stored is None else _parse_context(stored[2])
+        artifact = first.get("artifact") or {}
+        request = ctx.get("chatgpt_request_artifact") or {}
+        said = (row["verdict"], first.get("status"), first.get("verdict"))
+        if not all(isinstance(value, dict) for value in (verified, artifact, request)) or not all(
+                value is None or isinstance(value, str) for value in said):
+            return None
+        # An ended row hides how its posted result ended, unless that is the first one.
+        same = stored is not None and stored[0] == posted_at
         ended = status in ("cancelled", "timed_out")
-        lost = ended and accepted is None and (
-            row["result_posted_at"] is not None or bool(ctx.get("result_artifact")))
-        accepted = accepted or {}
-        verdicts = {row["verdict"], accepted.get("verdict")} - {None, ""}
-        if len(verdicts) > 1 or accepted.get("pr_number") not in (None, row_pr):
-            return None
-        verdict = next(iter(verdicts), None)
-        completed = status == "completed" or (ended and accepted.get("status") == "completed")
-        commit, conflict = None, False
-        if kind == "implement":
-            commit, conflict = _implement_sha(ctx)
-            if not conflict:
-                commit, conflict = _checked_shas((commit, accepted.get("commit")))
-        delivered = kind == "implement" and (
-            completed or lost or (ended and (conflict or commit is not None)))
-        posted = completed or lost or delivered or bool(verdict)
-        if not posted and (status == "cancelled" or (kind == "review" and status == "timed_out")):
-            continue  # It recorded no result.
-        at = _terminal_result_at(row, require_posted=posted)
-        if at is None:
-            return None
-        sha = None
-        if delivered:
-            if conflict:
+        outcome = (first.get("status") if same else "completed") if ended else status
+        records = [(posted_at, outcome, [*named, verified.get("commit")])]
+        if stored is not None:
+            if first.get("task_id") != row["task_id"] or stored[1] != kind or (
+                    same and first.get("status") != outcome):
                 return None
-            sha = commit
-            if sha is None and not _proven_no_fix(ctx, accepted, pr):
-                sha = _UNIDENTIFIED_FIX
-        elif kind == "review" and lost and not verdict:
-            sha = _UNIDENTIFIED_FIX  # It may have approved a commit.
-        if verdict == "approve" and (kind == "review" or (kind == "implement" and sha is None)):
-            sha = _checked_review_sha(ctx, expected_pr=pr)
-            if sha is None or row_pr is None or _checked_shas((sha, accepted.get("commit")))[1]:
+            commits = [first.get("commit"), artifact.get("commit")]
+            if same:  # Two copies of one result.
+                records[0][2].extend(commits)
+            else:
+                records.append((stored[0], first.get("status"), commits))
+        times = [_terminal_result_at({"result_posted_at": at}) for at, *_ in records]
+        verdicts = {row["verdict"], first.get("verdict")} - {None}
+        prs = [row_pr, first.get("pr_number"), request.get("pr_number")]
+        if (None in times or times[-1] > times[0] or len(verdicts) > 1
+                or any(value not in (None, pr) for value in prs)
+                or not verdicts <= {"approve", "request_changes"}
+                or any(state not in _VALID_RESULT_STATUSES for _, state, _ in records)):
+            return None
+        judged = _checked_review_sha(ctx, expected_pr=pr)
+        no_fix = same and _declares_no_fix(ctx, verified, first, artifact)
+        for at, (_, state, commits) in zip(times, records):
+            pins = {_checked_shas([commit]) for commit in commits if commit}
+            if any(malformed for _, malformed in pins):
                 return None
-        results.append((at, sha))
+            pins = {sha for sha, _ in pins}
+            if state == "completed" and not (
+                    verdicts if kind == "review" else pins or no_fix or kind != "implement"):
+                pins.add(None)
+            if verdicts and (judged or ctx.get("reviewed_sha") or "approve" in verdicts):
+                pins.add(judged)
+            results.append((at, pins))
     return results
 
 
-def _implement_sha(ctx):
-    """``(sha or None, has_conflict)`` recorded by an implementation result."""
-    commits = [ctx.get(key) for key in _COMMIT_KEYS]
-    artifact = ctx.get("result_artifact")
-    if isinstance(artifact, dict):
-        commits.append(artifact.get("commit"))
-    return _checked_shas(commits)
+def _declares_no_fix(ctx, verified, first, artifact):
+    """Whether every record of an implement result declares the same report or review."""
+    kind = ctx.get("artifact_kind")
+    if verified.get("kind") != kind:
+        return False
+    if kind == "review":
+        return bool(first.get("verdict")) and not artifact
+    body = artifact.get("body")
+    if kind != "report" or not isinstance(body, str) or not body.strip():
+        return False
+    sha = hashlib.sha256(body.encode("utf-8", "replace")).hexdigest()
+    return (str(artifact.get("sha256")).strip().lower() == sha
+            and f"sha256={sha} " in str(verified.get("detail")))
 
 
 def _contradicts_fix(row, fix_at, *, descendant=False):
@@ -3146,7 +3110,7 @@ def _build_landed_index(by_id, parsed, intents=(), *, landing_conn=None):
 
     The last element maps ``(root, pr)`` to that PR's repo and every row that may
     be on it. GitHub's merge of the PR can then prove landing without any crew
-    approval, if :func:`_settled_results` accepts those rows (#1495).
+    approval, if :func:`_recorded_results` accepts those rows (#1495).
     """
     roots_by_id = {}
     members_by_root = {}
@@ -3344,6 +3308,13 @@ def _build_landed_index(by_id, parsed, intents=(), *, landing_conn=None):
     # Compute per-root landed candidates.
     candidates = {}
     merge_rows = {}
+    posted_by_pr = {}  # A resent result can drop the PR its first one named.
+    if landing_conn is not None:
+        for tid, number in landing_conn.execute(
+                "SELECT parent_task_id, json_extract(result_json, '$.pr_number') "
+                "FROM cascade_outbox WHERE json_valid(result_json)"):
+            if tid in row_meta:
+                posted_by_pr.setdefault(number, []).append(tid)
     for root, members in members_by_root.items():
         if root in tainted_roots:
             continue
@@ -3386,7 +3357,8 @@ def _build_landed_index(by_id, parsed, intents=(), *, landing_conn=None):
             continue
         for pr in distinct_prs:
             related = {t for t, p in pr_by_id.items() if p in (None, pr)}
-            related.update(t for t in rows_by_pr[pr] if row_meta[t][2] in (None, lineage_repo))
+            related.update(t for t in (*rows_by_pr[pr], *posted_by_pr.get(pr, ()))
+                           if row_meta[t][2] in (None, lineage_repo))
             if all(roots_by_id[t] for t in related):
                 merge_rows[root, pr] = lineage_repo, [row_meta[t] for t in related]
         sink_prs = {p for p in distinct_prs if not pr_edges.get(p)}
@@ -3652,9 +3624,9 @@ def _merge_checks(root, row, merge_rows, *, conn, by_id, target_repo):
     """Check that GitHub merged the PR a failed review or test row judged (#1495).
 
     The merge may have happened outside the crew, or the approvals may be separate
-    roots. It must follow every result on that PR and contain each later fix or
-    approval; a later fix that recorded no commit refuses. A failure on another PR
-    of the lineage is judged by that PR.
+    roots. It must follow every result recorded on that PR and contain each commit
+    recorded at or after the failure. A failure on another PR of the lineage is
+    judged by that PR.
     """
     ctx = by_id[row["task_id"]][1]
     at = _terminal_result_at(row, require_posted=False)
@@ -3666,15 +3638,15 @@ def _merge_checks(root, row, merge_rows, *, conn, by_id, target_repo):
     repo, entries = settled
     if target_repo and repo != target_repo:
         return None
-    results = _settled_results(entries, pr, conn)
+    results = _recorded_results(entries, pr, row["task_id"], conn)
     if results is None:
         return None
-    later = {pin for pinned_at, pin in results if pin and pinned_at >= at}
-    if _UNIDENTIFIED_FIX in later:
+    pins = {pin for pinned_at, commits in results if pinned_at >= at for pin in commits}
+    if None in pins:
         return None
-    pins = tuple(sorted(later))
     latest = max([at, *(result_at for result_at, _ in results)])
-    return [_LandingCheck(repo, pr, None, latest, at, row["task_type"], sha, (), pins)]
+    return [_LandingCheck(repo, pr, None, latest, at, row["task_type"], sha, (),
+                          tuple(sorted(pins)))]
 
 
 def _superseding_leaves(root, *, superseded_by, tainted_roots):

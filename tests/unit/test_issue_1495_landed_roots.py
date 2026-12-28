@@ -281,94 +281,31 @@ def _admits(q, request, admitted):
 def _insert_after_prefetch(monkeypatch, insert):
     """Record a row after the GitHub reads and before the write transaction."""
     read = gate.read_landed_pr_states
+    pending = [insert]
 
     def late(*args, **kwargs):
         states = read(*args, **kwargs)
-        insert()
+        while pending:  # A changed row makes admission read again.
+            pending.pop()()
         return states
     monkeypatch.setattr(gate, 'read_landed_pr_states', late)
 
 
-@pytest.mark.parametrize('phase', ['prefetch', 'write'])
-@pytest.mark.parametrize('status,verdict,at,admitted', [
-    ('cancelled', 'request_changes', 1500, True),   # early: the merge followed it
-    ('cancelled', 'request_changes', 2000, False),  # equal
-    ('cancelled', 'request_changes', 3000, False),  # late
-    ('cancelled', 'request_changes', None, False),  # its time is unknown
-    ('cancelled', None, None, True),  # it never posted a result
-    ('timed_out', None, None, True),
-    ('cancelled', None, 1500, False),  # its posted result has no record
-    ('timed_out', None, 1500, False),
-    ('cancelled', None, 950, True),    # the failed review came after it
-    ('timed_out', 'request_changes', 3000, False),
-    ('completed', 'request_changes', 1500, True),
-    ('completed', 'request_changes', 3000, False),
-])
-def test_merge_must_follow_every_recorded_verdict_on_the_pr(
-        q, monkeypatch, trace, phase, status, verdict, at, admitted):
-    """A recorded verdict on the same PR counts from any issue and any row status."""
-    request = _settled_athena(q, monkeypatch, trace)
-
-    def insert():
-        _row(q, 'other-issue-review', 'review', 1468, at or 3000, issue=999,
-             reviewed_sha=BLOCKED, status=status, verdict=verdict)
-        if at is None:
-            with q._connect() as conn:
-                conn.execute("UPDATE tasks SET result_posted_at=NULL "
-                             "WHERE task_id='other-issue-review'")
-    if phase == 'prefetch':
-        insert()
-    else:
-        _insert_after_prefetch(monkeypatch, insert)
-    _admits(q, request, admitted)
-
-
-@pytest.mark.parametrize('linked', [True, False])
-@pytest.mark.parametrize('fix,at,admitted', [
-    ({'result_commit': LATER[1714]}, 1500, True),
-    ({'result_artifact': {'kind': 'commit', 'commit': LATER[1714]}}, 1500, True),
-    ({'result_commit': LATER[1716]}, 1500, False),  # not in the merged head
-    ({'result_commit': LATER[1714], 'commit': LATER[1716]}, 1500, False),
-    ({}, 1500, False),
-    ({}, 1000, False),  # tied with the failure
-    ({}, 950, True),    # the failed review came after it
-    ({'result_commit': LATER[1714]}, 2000, False),
-    ({'artifact_kind': 'commit'}, 1500, False),
-    ({'artifact_kind': 'report'}, 1500, False),  # declared, never proven
-])
-def test_merge_must_contain_every_later_completed_fix(
-        q, monkeypatch, trace, fix, at, admitted, linked):
-    request = _settled_athena(q, monkeypatch, trace, contained=[LATER[1714]])
-    _row(q, 'later-fix', 'implement', 1468, at, issue=1465 if linked else 999,
-         **({'prev_task_id': BLOCKER} if linked else {}), **fix)
-    # A linked completed fix is still landed by its own merge without a commit (#1194).
-    by_latest_fix = linked and at == 1500 and fix in (
-        {}, {'artifact_kind': 'commit'}, {'artifact_kind': 'report'})
-    _admits(q, request, admitted or by_latest_fix)
-
-
-@pytest.mark.parametrize('kind,at,fields,admitted', [
-    ('review', 3000, {'verdict': 'request_changes', 'reviewed_sha': BLOCKED}, False),
-    ('implement', 1500, {}, False),
-    ('implement', 950, {}, True),
-])
-def test_lineage_result_without_a_pr_may_be_on_the_merged_pr(
-        q, monkeypatch, trace, kind, at, fields, admitted):
-    request = _settled_athena(q, monkeypatch, trace)
-    _row(q, 'unbound', kind, None, at, issue=999, prev_task_id=BLOCKER, **fields)
-    _admits(q, request, admitted)
-
-
+IN, OUT = LATER.values()  # In the merged head, and not.
+IN_FIX, OUT_FIX = ({'result_artifact': {'kind': 'commit', 'commit': sha}} for sha in (IN, OUT))
+PINNED, BLOCKING = {'reviewed_sha': IN}, {'reviewed_sha': BLOCKED}
 BODY = 'No fix was needed: the finding does not reproduce.'
 BODY_SHA = hashlib.sha256(BODY.encode()).hexdigest()
 REPORT = {'kind': 'report',
           'detail': f'report {len(BODY)} chars sha256={BODY_SHA} (inline body)'}
 INLINE = {'body': BODY, 'sha256': BODY_SHA}
 NO_FIX = {'artifact_kind': 'report', 'result_artifact': REPORT}
+UNBOUND = {'pr': None, 'prev_task_id': BLOCKER}  # In the lineage, naming no PR.
+REVIEWED = {'artifact_kind': 'review', 'result_artifact': {'kind': 'review', 'detail': ''}}
 
 
 def _accept(q, name, kind, at, *, raw=None, **fields):
-    """The queue's own record of an accepted result, committed with it at ``at``."""
+    """The queue's own record of a task's first accepted result, committed with it at ``at``."""
     result = dict(task_id=name, status='completed', verdict=None, findings=[],
                   pr_number=1468, commit='', artifact=None)
     result.update(fields)
@@ -379,149 +316,166 @@ def _accept(q, name, kind, at, *, raw=None, **fields):
         """, (name, kind, json.dumps(result) if raw is None else raw, at))
 
 
-def _in_phase(monkeypatch, phase, insert):
+# (kind, row status, posted time, row and context fields, first accepted result, admitted).
+# The failure is at 1000 and the merge at 2000. ``posted`` None: no posted time.
+# An accepted result has the posted time unless it names its own ``at``.
+RECORDED = [
+    # Round 1 (c8164053280): cancelled verdicts and fixes without a commit.
+    ('review', 'cancelled', 1500, dict(BLOCKING, verdict='request_changes'), None, True),
+    ('review', 'cancelled', 2000, dict(BLOCKING, verdict='request_changes'), None, False),
+    ('review', 'cancelled', 3000, dict(BLOCKING, verdict='request_changes'), None, False),
+    ('review', 'cancelled', None, dict(BLOCKING, verdict='request_changes'), None, False),
+    ('review', 'timed_out', 3000, dict(BLOCKING, verdict='request_changes'), None, False),
+    ('review', 'completed', 1500, dict(BLOCKING, verdict='request_changes'), None, True),
+    ('review', 'completed', 3000, dict(BLOCKING, verdict='request_changes'), None, False),
+    ('implement', 'completed', 1500, {'result_commit': IN}, None, True),
+    ('implement', 'completed', 1500, IN_FIX, None, True),
+    ('implement', 'completed', 1500, {'result_commit': OUT}, None, False),
+    ('implement', 'completed', 1500, {'result_commit': IN, 'commit': OUT}, None, False),
+    ('implement', 'completed', 2000, {'result_commit': IN}, None, False),
+    ('implement', 'completed', 1500, {}, None, False),
+    ('implement', 'completed', 1000, {}, None, False),  # tied with the failure
+    ('implement', 'completed', 1000, {'result_commit': OUT}, None, False),
+    ('implement', 'completed', 950, {}, None, True),  # the failed review came after it
+    ('implement', 'completed', 950, {'result_commit': OUT}, None, True),
+    ('implement', 'completed', 1500, {'artifact_kind': 'commit'}, None, False),
+    ('implement', 'completed', 1500, {'artifact_kind': 'report'}, None, False),
+    # A result that names no PR may be on this one; one on another PR is judged there.
+    ('review', 'completed', 3000, dict(BLOCKING, verdict='request_changes', **UNBOUND), None, False),
+    ('implement', 'completed', 1500, UNBOUND, None, False),
+    ('implement', 'completed', 950, UNBOUND, None, True),
+    ('implement', 'completed', 1500, {'pr': 999}, None, True),
+    # Round 2 (c8164721863): only accepted records of one kind prove no fix.
+    ('implement', 'completed', 1500, NO_FIX, {'artifact': INLINE}, True),
+    ('implement', 'completed', 2000, NO_FIX, {'artifact': INLINE}, False),
+    ('implement', 'completed', 1500, NO_FIX, None, False),
+    ('implement', 'completed', 1500, NO_FIX, {}, False),
+    ('implement', 'completed', 1500, {'artifact_kind': 'report'}, {}, False),
+    ('implement', 'completed', 1500, {'result_artifact': REPORT}, {'artifact': INLINE}, False),
+    ('implement', 'completed', 1500, dict(IN_FIX, artifact_kind='report'),
+     {'artifact': INLINE, 'commit': IN}, True),  # it names a commit, in the merge
+    ('implement', 'completed', 1500, {'artifact_kind': 'report', 'result_artifact': {
+        'kind': 'commit', 'detail': ''}}, {'artifact': INLINE}, False),
+    ('implement', 'completed', 1500, NO_FIX, {'artifact': INLINE, 'commit': IN}, True),
+    ('implement', 'completed', 1500, NO_FIX, {'artifact': INLINE, 'commit': OUT}, False),
+    ('implement', 'completed', 1500, NO_FIX, {'artifact': dict(INLINE, commit=OUT)}, False),
+    ('implement', 'completed', 1500, {'result_commit': IN}, {'commit': OUT}, False),
+    ('implement', 'completed', 1500, NO_FIX, {'artifact': dict(INLINE, sha256='0' * 64)}, False),
+    ('implement', 'completed', 1500, NO_FIX, {'artifact': dict(INLINE, body='')}, False),
+    ('implement', 'completed', 1500, NO_FIX, {'artifact': 'report'}, False),
+    ('implement', 'completed', 1500, dict(NO_FIX, result_artifact='report'),
+     {'artifact': INLINE}, False),
+    ('implement', 'completed', 1500, dict(NO_FIX, result_artifact=dict(REPORT, detail='report')),
+     {'artifact': INLINE}, False),
+    ('implement', 'completed', 1500, NO_FIX, {'raw': '{'}, False),
+    ('implement', 'completed', 1500, NO_FIX, {'artifact': INLINE, 'task_id': 'other'}, False),
+    ('implement', 'completed', 1500, NO_FIX, {'artifact': INLINE, 'pr_number': 999}, False),
+    ('implement', 'completed', 1500, NO_FIX, {'artifact': INLINE, 'status': 'failed'}, False),
+    ('implement', 'completed', 1500, NO_FIX, {'artifact': INLINE, 'at': 1400}, False),
+    ('implement', 'completed', 1500, REVIEWED, {'verdict': 'request_changes'}, True),
+    ('implement', 'completed', 1500, REVIEWED, {}, False),
+    ('implement', 'completed', 1500, REVIEWED, {'verdict': 'approve'}, False),  # of which head?
+    # Round 3 (c8165635980): ending a row keeps the approval or fix it recorded.
+    *((kind, status, *case) for status in ('cancelled', 'timed_out') for kind, *case in [
+        ('review', 1500, dict(PINNED, verdict='approve'), None, True),
+        ('review', 1500, dict(PINNED, verdict='approve'), {'verdict': 'approve'}, True),
+        ('review', 1500, PINNED, {'verdict': 'approve'}, True),
+        ('review', 1500, dict(PINNED, verdict='approve'), {'verdict': 'approve', 'at': 1400}, True),
+        ('review', 2000, dict(PINNED, verdict='approve'), None, False),
+        ('review', 3000, PINNED, {'verdict': 'approve'}, False),
+        ('review', None, dict(PINNED, verdict='approve'), None, False),
+        ('review', 1500, {'reviewed_sha': OUT, 'verdict': 'approve'}, None, False),
+        ('review', 1500, {'verdict': 'approve'}, None, False),
+        ('review', 1500, {'reviewed_sha': 'abc', 'verdict': 'approve'}, None, False),
+        ('review', 1500, dict(PINNED, verdict='approve'),
+         {'verdict': 'approve', 'commit': OUT}, False),
+        ('review', 1500, dict(PINNED, verdict='approve'), {'verdict': 'request_changes'}, False),
+        ('review', 1500, dict(PINNED, verdict='approve'), {'raw': '[]'}, False),
+        ('review', 1500, PINNED, None, False),  # posted, but nothing says what
+        ('implement', 1500, {}, {'commit': IN}, True),
+        ('implement', 1500, {}, {'commit': OUT}, False),
+        ('implement', 1500, {}, {}, False),
+        ('implement', 1500, {}, {'status': 'needs_human'}, True),
+        ('implement', 1500, {}, {'status': 'needs_human', 'commit': OUT}, False),
+        ('review', 1500, {}, {'status': 'needs_human'}, True),
+        ('review', 3000, {}, {'status': 'needs_human'}, False),  # every time counts
+        # Round 4 (c8166127033): the first record may be missing, older or malformed.
+        ('implement', 1500, IN_FIX, None, True),
+        ('implement', 1500, OUT_FIX, None, False),
+        ('implement', 1500, {'result_commit': OUT}, None, False),
+        ('implement', 1500, dict(OUT_FIX, verdict='request_changes'), None, False),
+        ('implement', 1500, dict(IN_FIX, commit=OUT), None, False),
+        ('implement', 2000, IN_FIX, None, False),
+        ('implement', None, IN_FIX, None, False),
+        ('implement', None, NO_FIX, None, False),
+        ('implement', None, {'result_branch': 'b'}, None, False),
+        ('implement', 1500, {}, None, False),
+        ('implement', 950, {}, None, True),
+        ('implement', 1500, {}, {'status': 'failed', 'at': 1400}, False),
+        ('implement', 1500, OUT_FIX, {'status': 'needs_human'}, False),
+        ('implement', 1500, IN_FIX, {'status': 'unknown'}, False),
+        ('implement', 1500, {}, {'status': None}, False),
+        ('implement', 1500, {}, {'status': []}, False),
+        ('implement', 1500, {}, {'status': 'needs_human', 'verdict': []}, False),
+        ('implement', 1500, {}, {'status': 'needs_human', 'task_id': 'other'}, False),
+        ('review', 1500, PINNED, {'status': 'unknown'}, False),
+        ('implement', None, {}, None, True),  # it never posted a result
+        ('review', None, {}, None, True),
+    ]),
+    # This round: an older record counts beside the later one; neither is chosen.
+    *(('implement', status, 1500, IN_FIX, {'status': first, 'commit': commit, 'at': at}, ok)
+      for status in ('completed', 'cancelled') for first in ('needs_human', 'failed', 'completed')
+      for commit, at, ok in [(IN, 1400, True), (OUT, 1400, False), (OUT, 1000, False),
+                             (OUT, 950, True), (IN, 1600, False), (IN, 0, False)]),
+    ('implement', 'needs_human', 1500, IN_FIX, {'status': 'completed', 'commit': OUT, 'at': 1400},
+     False),
+    ('implement', 'completed', 2000, IN_FIX, {'commit': IN, 'at': 1400}, False),
+    ('implement', 'completed', None, IN_FIX, {'commit': IN, 'at': 1400}, False),
+    ('implement', 'completed', None, {}, None, False),  # completed is itself a record
+    ('implement', 'failed', None, {}, None, True),
+    ('implement', 'failed', 1500, {'result_commit': OUT}, None, False),
+    ('implement', 'cancelled', 1500, IN_FIX, {'verdict': 'unrecognized', 'commit': IN}, False),
+    ('review', 'completed', 1500, dict(PINNED, verdict='unrecognized'), None, False),
+    ('implement', 'orphaned', 1500, IN_FIX, None, False),
+    # A resent result dropped or changed the PR its first record names.
+    ('implement', 'completed', 1500, {'pr': None, **OUT_FIX}, {'commit': OUT, 'at': 1400}, False),
+    ('implement', 'completed', 1500, {'pr': 999, **IN_FIX}, {'commit': IN, 'at': 1400}, False),
+]
+
+
+@pytest.mark.parametrize('phase', ['prefetch', 'write'])
+@pytest.mark.parametrize('kind,status,posted,fields,accepted,admitted', RECORDED)
+def test_merge_covers_every_recorded_result(
+        q, monkeypatch, trace, phase, kind, status, posted, fields, accepted, admitted):
+    """Every record of every other row on the PR counts, from any issue and any row status."""
+    request = _settled_athena(q, monkeypatch, trace, contained=[IN])
+    fields = dict(fields)
+    pr = fields.pop('pr', 1468)
+
+    def insert():
+        _row(q, 'recorded', kind, pr, posted or 1500, issue=999, status=status,
+             posted=posted is not None, **fields)
+        if accepted is not None:
+            _accept(q, 'recorded', kind, **{'at': posted, **accepted})
     if phase == 'prefetch':
         insert()
     else:
         _insert_after_prefetch(monkeypatch, insert)
-
-
-@pytest.mark.parametrize('phase', ['prefetch', 'write'])
-@pytest.mark.parametrize('context,accepted,at,admitted', [
-    (NO_FIX, {'artifact': INLINE}, 1500, True),
-    (NO_FIX, {'artifact': INLINE}, 2000, False),  # tied with the merge
-    # No accepted record, as on rows older than the outbox.
-    (NO_FIX, None, 1500, False),
-    # Declared and verified kinds disagree.
-    ({'artifact_kind': 'report', 'result_artifact': {'kind': 'commit', 'detail': ''}},
-     {'artifact': INLINE}, 1500, False),
-    # The context was edited after a commit result.
-    ({'artifact_kind': 'report'}, {}, 1500, False),
-    (NO_FIX, {}, 1500, False),
-    ({'result_artifact': REPORT}, {'artifact': INLINE}, 1500, False),
-    # The result names a commit: only a merge that contains it will do.
-    (NO_FIX, {'artifact': INLINE, 'commit': LATER[1714]}, 1500, True),
-    (NO_FIX, {'artifact': INLINE, 'commit': LATER[1716]}, 1500, False),
-    ({'result_commit': LATER[1714]}, {'commit': LATER[1716]}, 1500, False),
-    # Malformed artifacts.
-    (NO_FIX, {'artifact': dict(INLINE, sha256='0' * 64)}, 1500, False),
-    (NO_FIX, {'artifact': dict(INLINE, body='')}, 1500, False),
-    (NO_FIX, {'artifact': dict(INLINE, commit=LATER[1716])}, 1500, False),
-    (NO_FIX, {'artifact': 'report'}, 1500, False),
-    (dict(NO_FIX, result_artifact='report'), {'artifact': INLINE}, 1500, False),
-    (dict(NO_FIX, result_artifact=dict(REPORT, detail='report')),
-     {'artifact': INLINE}, 1500, False),
-    (NO_FIX, {'raw': '{'}, 1500, False),
-    (NO_FIX, {'artifact': INLINE, 'task_id': 'other'}, 1500, False),
-    (NO_FIX, {'artifact': INLINE, 'pr_number': 999}, 1500, False),
-    (NO_FIX, {'artifact': INLINE, 'status': 'failed'}, 1500, False),
-    # A review deliverable is proven by its verdict on this PR.
-    ({'artifact_kind': 'review', 'result_artifact': {'kind': 'review', 'detail': ''}},
-     {'verdict': 'request_changes'}, 1500, True),
-    ({'artifact_kind': 'review', 'result_artifact': {'kind': 'review', 'detail': ''}},
-     {}, 1500, False),
-    # An approving one also needs the head it approved.
-    ({'artifact_kind': 'review', 'result_artifact': {'kind': 'review', 'detail': ''}},
-     {'verdict': 'approve'}, 1500, False),
-])
-def test_only_an_accepted_result_proves_a_later_implement_delivered_no_fix(
-        q, monkeypatch, trace, phase, context, accepted, at, admitted):
-    request = _settled_athena(q, monkeypatch, trace, contained=[LATER[1714]])
-
-    def insert():
-        _row(q, 'later', 'implement', 1468, at, issue=999, **context)
-        if accepted is not None:
-            _accept(q, 'later', 'implement', at, **accepted)
-    _in_phase(monkeypatch, phase, insert)
     _admits(q, request, admitted)
 
 
-@pytest.mark.parametrize('phase', ['prefetch', 'write'])
-def test_a_resent_result_does_not_prove_no_fix_from_the_first_one(q, monkeypatch, trace, phase):
-    request = _settled_athena(q, monkeypatch, trace)
-
-    def insert():
-        _row(q, 'later', 'implement', 1468, 1500, issue=999, **NO_FIX)
-        _accept(q, 'later', 'implement', 1400, artifact=INLINE)
-    _in_phase(monkeypatch, phase, insert)
-    denied(q, request, REFUSAL)
-
-
-PINNED = {'reviewed_sha': LATER[1714]}
-FIX, LOST_FIX = ({'kind': 'commit', 'commit': sha} for sha in LATER.values())
-
-
-@pytest.mark.parametrize('phase', ['prefetch', 'write'])
-@pytest.mark.parametrize('status', ['cancelled', 'timed_out'])
-@pytest.mark.parametrize('kind,verdict,context,accepted,at,admitted', [
-    # The approval is on the row, in the accepted result, or in both.
-    ('review', 'approve', PINNED, None, 1500, True),
-    ('review', 'approve', PINNED, {'verdict': 'approve'}, 1500, True),
-    ('review', None, PINNED, {'verdict': 'approve'}, 1500, True),
-    ('review', 'approve', PINNED, None, 2000, False),
-    ('review', 'approve', PINNED, None, 3000, False),
-    ('review', None, PINNED, {'verdict': 'approve'}, 3000, False),
-    ('review', 'approve', PINNED, None, None, False),  # its time is unknown
-    ('review', 'approve', PINNED, {'verdict': 'approve', 'at': 1400}, 1500, False),
-    ('review', 'approve', {'reviewed_sha': LATER[1716]}, None, 1500, False),  # not merged
-    ('review', 'approve', {}, None, 1500, False),
-    ('review', 'approve', {'reviewed_sha': 'abc'}, None, 1500, False),
-    ('review', 'approve', PINNED, {'verdict': 'approve', 'commit': LATER[1716]}, 1500, False),
-    ('review', 'approve', PINNED, {'verdict': 'request_changes'}, 1500, False),
-    ('review', 'approve', PINNED, {'raw': '[]'}, 1500, False),
-    # A completed fix survives its row's cancellation too.
-    ('implement', None, {}, {'commit': LATER[1714]}, 1500, True),
-    ('implement', None, {}, {'commit': LATER[1716]}, 1500, False),
-    ('implement', None, {}, {}, 1500, False),
-    # Posted before the outbox existed: only its context can still name the commit.
-    ('implement', None, {'result_artifact': FIX}, None, 1500, True),
-    ('implement', None, {'result_artifact': LOST_FIX}, None, 1500, False),
-    ('implement', None, {'result_commit': LATER[1716]}, None, 1500, False),
-    ('implement', 'request_changes', {'result_artifact': LOST_FIX}, None, 1500, False),
-    ('implement', None, {'result_artifact': FIX, 'commit': LATER[1716]}, None, 1500, False),
-    ('implement', None, {'result_artifact': FIX}, None, 2000, False),
-    ('implement', None, {'result_artifact': FIX}, None, None, False),  # its time is unknown
-    ('implement', None, NO_FIX, None, None, False),
-    ('implement', None, {}, None, 1500, False),
-    ('implement', None, {}, None, 950, True),  # the failed review came after it
-    ('review', None, PINNED, None, 1500, False),
-    # An older record of another result does not describe the posted one.
-    ('implement', None, {}, {'status': 'failed', 'at': 1400}, 1500, False),
-    # A malformed record is not an absent one.
-    ('implement', None, {'result_artifact': LOST_FIX}, {'status': 'unknown'}, 1500, False),
-    ('implement', None, {'result_artifact': FIX}, {'status': 'unknown'}, 1500, False),
-    ('implement', None, {}, {'status': None}, 1500, False),
-    ('implement', None, {}, {'status': []}, 1500, False),
-    ('implement', None, {}, {'status': 'needs_human', 'verdict': []}, 1500, False),
-    ('implement', None, {}, {'status': 'needs_human', 'task_id': 'other'}, 1500, False),
-    ('review', None, PINNED, {'status': 'unknown'}, 1500, False),
-    # An accepted result that did not complete delivers nothing, unless it names a commit.
-    ('review', None, {}, {'status': 'needs_human'}, 3000, True),
-    ('implement', None, {}, {'status': 'needs_human'}, 1500, True),
-    ('implement', None, {}, {'status': 'needs_human', 'commit': LATER[1716]}, 1500, False),
-    ('implement', None, {'result_artifact': LOST_FIX}, {'status': 'needs_human'}, 1500, False),
-    # Nothing was posted.
-    ('review', None, {}, None, None, True),
+@pytest.mark.parametrize('fields,at,admitted', [
+    ({'result_commit': IN}, 1500, True),
+    ({'result_commit': OUT}, 1500, False),
+    ({'result_commit': IN}, 2000, False),
+    # A linked completed fix is still landed by its own merge without a commit (#1194).
+    ({}, 1500, True),
+    ({'artifact_kind': 'report'}, 1500, True),
+    ({}, 1000, False),
+    ({}, 950, True),
 ])
-def test_ending_a_row_keeps_the_result_it_recorded(
-        q, monkeypatch, trace, phase, status, kind, verdict, context, accepted, at, admitted):
-    request = _settled_athena(q, monkeypatch, trace, contained=[LATER[1714]])
-
-    def insert():
-        _row(q, 'ended', kind, 1468, at or 1500, issue=999, status=status,
-             verdict=verdict, **context)
-        if accepted is not None:
-            _accept(q, 'ended', kind, **{'at': at, **accepted})
-        if at is None:
-            with q._connect() as conn:
-                conn.execute("UPDATE tasks SET result_posted_at=NULL WHERE task_id='ended'")
-    _in_phase(monkeypatch, phase, insert)
+def test_a_linked_later_fix_keeps_its_own_landing_route(
+        q, monkeypatch, trace, fields, at, admitted):
+    request = _settled_athena(q, monkeypatch, trace, contained=[IN])
+    _row(q, 'later-fix', 'implement', 1468, at, issue=1465, prev_task_id=BLOCKER, **fields)
     _admits(q, request, admitted)
-
-
-@pytest.mark.parametrize('phase', ['prefetch', 'write'])
-def test_a_cancelled_implement_without_a_result_is_ignored(q, monkeypatch, trace, phase):
-    request = _settled_athena(q, monkeypatch, trace)
-    _in_phase(monkeypatch, phase, lambda: _row(
-        q, 'ended', 'implement', 1468, 3000, issue=999, status='cancelled', posted=False))
-    _admits(q, request, True)

@@ -158,6 +158,15 @@ def _record_fix_commits(q, commit=HEAD_A):
                      "WHERE task_type='implement' AND status='completed'", (commit,))
 
 
+def _backdate_accepted(conn):
+    """A result's outbox record commits with it, so it moves with its posted time."""
+    conn.execute("""
+        UPDATE cascade_outbox SET created_at=(
+            SELECT result_posted_at FROM tasks WHERE task_id=parent_task_id)
+        WHERE parent_task_id IN (SELECT task_id FROM tasks WHERE result_posted_at IS NOT NULL)
+    """)
+
+
 def _lands_only_by_merge(q, monkeypatch, name='impl-new-root'):
     """Without usable crew evidence, only GitHub's merge of the judged head lands (#1495)."""
     _record_fix_commits(q)
@@ -406,6 +415,7 @@ def test_cancelled_rereview_requires_unambiguous_fix_time(q, monkeypatch, timest
         at = conn.execute("SELECT result_posted_at FROM tasks WHERE task_id='l1-root'").fetchone()[0]
         conn.execute("UPDATE tasks SET result_posted_at=? WHERE task_id=?",
                      (None if timestamp == 'missing' else at, fix))
+        _backdate_accepted(conn)
     if timestamp == 'tied':
         _lands_only_by_merge(q, monkeypatch)
         return
@@ -579,15 +589,15 @@ def test_f1_approve_without_reviewed_sha_or_with_conflicting_sha_is_refused(q, m
 
 
 def test_f1_approve_with_absent_pr_identity_is_refused(q, monkeypatch):
-    """A completed approve row with no PR is NOT accepted even with 1 distinct PR in lineage."""
+    """An approve row with no PR is not approval evidence, even with 1 distinct PR in lineage.
+
+    It still counts as a result on that PR, so only GitHub's merge lands it (#1495).
+    """
     _, last = _live_lineage(q, approve=False, rounds=1, pr_number=PR_LANDED)
     q.enqueue(_athena_task('l1-no-pr-approve', 'review', pr_number=None,
                            prev_task_id=last, reviewed_sha=HEAD_A))
     _complete(q, 'l1-no-pr-approve', pr_number=None, verdict='approve')
-    _record_fix_commits(q)
-    calls = _mock_pr_metadata(monkeypatch, {(ATHENA_REPO, PR_LANDED): _merged(HEAD_A)})
-    denied(q, _new_root('no-pr-approve'), 'UNKNOWN_LINEAGE:work_intent_unresolved')
-    assert calls == []
+    _lands_only_by_merge(q, monkeypatch, 'no-pr-approve')
 
 
 def test_f1_approve_with_conflicting_pr_identity_is_refused(q, monkeypatch):
@@ -620,6 +630,7 @@ def test_f1_reversed_result_order_rc_after_approve_refuses_even_if_created_earli
                      "WHERE task_id='l1-rc'")
         conn.execute("UPDATE tasks SET created_at=20, result_posted_at=30, status_changed_at=30 "
                      "WHERE task_id='l1-ap'")
+        _backdate_accepted(conn)
     for merged_at in (35, 40):
         _mock_pr_metadata(monkeypatch, {(ATHENA_REPO, PR_LANDED): _merged(merged_at=merged_at)})
         denied(q, _new_root('late-rc-wins'), 'UNKNOWN_LINEAGE:work_intent_unresolved')
@@ -867,6 +878,7 @@ def _approved_successor(q):
         for tid, at in [('old-root', 20), ('old-rev', 30), ('super-root', 32), ('super-approve', 40)]:
             conn.execute("UPDATE tasks SET result_posted_at=?, status_changed_at=? WHERE task_id=?",
                          (at, at, tid))
+        _backdate_accepted(conn)
 
 
 @pytest.mark.parametrize('merged_at', [35, 40, 50])
