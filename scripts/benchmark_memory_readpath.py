@@ -7,7 +7,6 @@ or writes. "first" is the first observed run, not a guaranteed OS-cold cache.
 """
 import argparse
 import json
-import re
 import sqlite3
 import statistics
 import sys
@@ -16,7 +15,8 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_crew.memory_hybrid import HybridMemoryStorage
+from agent_crew.memory_hybrid import (MIDDLE_CANDIDATE_LIMIT, HybridMemoryStorage, _applicable_scopes,
+                                      _effective_sql, _scope_sql)
 from agent_crew.memory_runtime import MemoryScope, SQLiteMemoryStorage
 
 
@@ -49,22 +49,32 @@ def queries(path, project, term, columns):
     scope = MemoryScope(project=project)
     capture = Capture()
     HybridMemoryStorage.__new__(HybridMemoryStorage)._candidates(capture, scope, term)
-    # Only the ranked reads; _candidates also looks up the FTS DDL (#1160).
-    hybrid = [(sql, params) for sql, params in capture.statements if "adr001_memory" in sql]
     runtime = Capture(columns)
     with patch("agent_crew.memory_runtime.sqlite3.connect", return_value=runtime):
         SQLiteMemoryStorage.existing(str(path)).retrieve(scope, layers={"failure_pattern"})
     failure = next((sql, params) for sql, params in runtime.statements
                    if sql.startswith("SELECT layer,key,value,scope,version"))
     result = []
-    for name, (sql, params) in zip(("fts", "recent"), hybrid):
-        old = sql.replace("SELECT m.rowid FROM", "SELECT m.rowid,m.layer,m.key,m.value,m.scope,m.version,m.created FROM")
-        # Before = no layer bound, no NOT in the MATCH, project index usable.
-        old = re.sub(r"m\.layer IN \([^)]*\) AND ", "", old).replace("+COALESCE(", "COALESCE(")
-        old_params = [value[1:-len(_NOT_CHECKPOINT)]
-                      if isinstance(value, str) and value.endswith(_NOT_CHECKPOINT) else value
-                      for value in params]
-        result.append((name, (old, old_params), (sql, params), True))
+    # Before = no layer bound, no NOT in the MATCH, project index usable, and
+    # payloads read while ranking (alfred#564).
+    clause, scope_params = _scope_sql(scope)
+    select = "SELECT m.rowid,m.layer,m.key,m.value,m.scope,m.version,m.created FROM adr001_memory m "
+    where = clause.replace("+COALESCE(", "COALESCE(") + " AND " + _effective_sql()
+    fts = next((statement for statement in capture.statements
+                if "adr001_fts MATCH" in statement[0]), None)
+    if fts:
+        expression = next(value for value in fts[1]
+                          if isinstance(value, str) and value.endswith(_NOT_CHECKPOINT))
+        old = (select + "JOIN adr001_fts ON adr001_fts.rowid=m.rowid WHERE " + where +
+               " AND adr001_fts MATCH ? ORDER BY bm25(adr001_fts) LIMIT ?")
+        result.append(("fts", (old, [*scope_params, expression[1:-len(_NOT_CHECKPOINT)],
+                                     MIDDLE_CANDIDATE_LIMIT]), fts, True))
+    # The recent read merges one index walk per scope, so it is not one statement.
+    result.append(("recent",
+                   (select + "WHERE " + where + " ORDER BY m.created DESC,m.rowid DESC LIMIT ?",
+                    [*scope_params, MIDDLE_CANDIDATE_LIMIT]),
+                   lambda db: [(row["rowid"],) for row in HybridMemoryStorage._recent_rows(
+                       db, _applicable_scopes(scope))[0]], True))
     sql, params = failure
     result.insert(1, ("failure_pattern",
                      (sql.replace("layer IN (?) AND ", ""), params[1:]), failure, False))
@@ -72,7 +82,7 @@ def queries(path, project, term, columns):
 
 
 def run_query(db, statement, fetch_payloads):
-    rows = db.execute(*statement).fetchall()
+    rows = statement(db) if callable(statement) else db.execute(*statement).fetchall()
     if fetch_payloads and rows:
         ids = [row[0] for row in rows]
         payloads = {row[0]: row for row in db.execute(

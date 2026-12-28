@@ -14,7 +14,9 @@ import math
 import os
 import re
 import sqlite3
+import subprocess
 import time
+from typing import Literal, NamedTuple
 
 from agent_crew.protocol import RESULT_COMMIT_CONTEXT_KEY, normalize_pr_number
 from agent_crew.risk_tier import risk_declaration
@@ -32,6 +34,21 @@ _RESULT_OR_COMMIT_EVENTS = frozenset({
 })
 _PREDISPATCH_TERMINAL_EVENTS = frozenset({
     "force_failed", "dispatcher_failed", "pre_dispatch_refused", "failed",
+})
+# Only these task transitions can prove an uninterrupted dispatcher history.
+# A quota hold ends the attempt, and resumption requires a fresh claim.
+_ROOT_EXECUTION_NEXT = {
+    None: {"claimed"},
+    "claimed": {"dispatched", "requeued", "dispatcher_failed"},
+    "dispatched": {"codex_quota_parked", "requeued", "dispatcher_failed"},
+    "codex_quota_parked": {"codex_quota_resumed"},
+    "codex_quota_resumed": {"claimed"},
+    "requeued": {"claimed"},
+}
+_NOTICE_EVENTS = frozenset({
+    "coordinator_notice_pending", "coordinator_notice", "notice_wake_key",
+    "coordinator_notice_failed", "coordinator_notice_ack_pending",
+    "coordinator_notice_delivered", "coordinator_notice_unresolved", "coordinator_notice_gave_up",
 })
 _NAMED_REPLACEABLE_TIMEOUT_KINDS = frozenset({
     "timeout", "dispatcher_idle_timeout",
@@ -845,27 +862,91 @@ def _replacement_refusal(conn, child, *, named, review_ctx, current_pr_head):
     reason = _replacement_head_refusal(ctx, current_pr_head, named=named, review_ctx=review_ctx)
     if reason:
         return reason
+    return _replacement_execution_refusal(conn, row, ctx, mode="named" if named else "void")
 
+
+def _root_snapshot_refusal(snapshot, claim, dispatch, windows, attempts, posted):
+    """Refuse a task snapshot that its complete no-work history doesn't explain.
+
+    Snapshot columns can commit after their event insert failed (#1489), so a
+    history alone can't prove that nothing else happened. ``claim`` and
+    ``dispatch`` are the last such events as (time, fields); ``windows`` holds
+    the (start, end) of each dispatched attempt.
+    """
+    # The allowed history has no push. A recorded one is unexplained.
+    if snapshot["push_at"] not in (None, 0) or snapshot["dispatch_pane_id"] not in (None, ""):
+        return "unproved_push"
+    claimed_at, claimed = claim
+    if (snapshot["claimed_at"] != claimed_at or snapshot["last_activity_at"] != claimed_at
+            or any(snapshot[column] != claimed.get(field) for column, field in (
+                ("claimed_by_role", "role"), ("claimed_by_agent", "agent"),
+                ("claimed_via", "via")))):
+        return "unproved_claim"
+    dispatched_at, dispatched = dispatch
+    target = dispatched.get("target")
+    # The dispatcher binds the subprocess pid after recording the dispatch.
+    bound = (target == f"{dispatched.get('agent')}:pending"
+             and isinstance(snapshot["dispatch_target"], str)
+             and re.fullmatch(r"pid:[1-9][0-9]*", snapshot["dispatch_target"]))
+    if (snapshot["dispatched_at"] != dispatched_at
+            or snapshot["dispatch_attempt"] != (attempts or None)
+            or snapshot["dispatch_channel"] != dispatched.get("channel")
+            or snapshot["dispatch_agent"] != dispatched.get("agent")
+            or (snapshot["dispatch_target"] != target and not bound)
+            or (snapshot["nonce"] and not attempts)):
+        return "unproved_dispatch"
+    # Heartbeats have no event. Accept only the dispatcher's own observation
+    # of the subprocess, made while one of the recorded attempts was running.
+    heartbeat = snapshot["last_heartbeat_at"]
+    if heartbeat is None:
+        if snapshot["last_heartbeat_source"] is not None:
+            return "unproved_heartbeat"
+    elif (_valid_epoch(heartbeat) is None
+          or snapshot["last_heartbeat_source"] not in ("output_progress", "process_alive")
+          or not any(start <= heartbeat <= end for start, end in windows)):
+        return "unproved_heartbeat"
+    changed = _valid_epoch(snapshot["status_changed_at"])
+    if (changed is None or not claimed_at <= changed <= posted
+            or snapshot["lease_owner"] is not None or snapshot["lease_expires_at"] is not None):
+        return "unproved_terminal"
+    return None
+
+
+def _replacement_execution_refusal(conn, row, ctx, *, mode: Literal["named", "void", "root"]):
+    """Check for worker output before applying the grant-specific requirements."""
+    if mode == "root" and (row["task_type"] != "implement" or row["status"] != "failed"
+                           or row["pr_number"] is not None or ctx.get("pr_number") is not None):
+        return "unproved_failure"
     evidence = conn.execute(
         "SELECT error_info, summary, dispatched_at, dispatch_channel, dispatch_agent, "
         "dispatch_target, dispatch_attempt, push_at, dispatch_pane_id, last_heartbeat_at, "
+        "last_heartbeat_source, claimed_at, claimed_by_role, claimed_by_agent, claimed_via, "
+        "last_activity_at, lease_owner, lease_expires_at, status_changed_at, "
         "EXISTS(SELECT 1 FROM dispatch_nonces WHERE receipt_id=tasks.receipt_id) AS nonce "
         "FROM tasks WHERE task_id=?", (row["task_id"],),
     ).fetchone()
+    if evidence is None or not isinstance(evidence["summary"] or "", str):
+        return "unproved_failure"
     try:
         error = json.loads(evidence["error_info"] or "{}")
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return "invalid_error_info"
     if not isinstance(error, dict):
         return "invalid_error_info"
     if row["status"] == "timed_out" and error.get("final") is not False:
         return "final_timeout"
-    if any(ctx.get(k) for k in _COMMIT_KEYS) or _SUMMARY_COMMIT_RE.search(evidence["summary"] or ""):
+    if (any(ctx.get(k) for k in _COMMIT_KEYS)
+            or (mode == "root" and any(error.get(k) for k in _COMMIT_KEYS))
+            or _SUMMARY_COMMIT_RE.search(evidence["summary"] or "")):
         return "commit_recorded"
 
     events = set()
     posted = row["result_posted_at"]
     dispatcher_failed = False
+    previous = None
+    claim = dispatch = (None, {})
+    windows = []
+    previous_at = attempts = 0
     timeout_result = None
     legacy_timeout_notice = False
     for event in conn.execute(
@@ -875,16 +956,11 @@ def _replacement_refusal(conn, child, *, named, review_ctx, current_pr_head):
         events.add(ev_name)
         try:
             fields = json.loads(event["fields"])
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             return "invalid_event_fields"
         if not isinstance(fields, dict) or any(fields.get(k) for k in _COMMIT_KEYS):
             return "invalid_or_commit_event"
-        # _record_end_on writes both timestamps from the exact same value.
-        if (ev_name == "dispatcher_failed" and fields.get("status") == "failed"
-                and event["at"] == posted):
-            dispatcher_failed = True
-            continue
-        if (named and row["status"] == "timed_out" and ev_name == "result"
+        if (mode == "named" and row["status"] == "timed_out" and ev_name == "result"
                 and fields.get("outcome") == "timed_out"
                 and fields.get("status") in (None, "timed_out")
                 and posted is not None and event["at"] == posted
@@ -893,6 +969,37 @@ def _replacement_refusal(conn, child, *, named, review_ctx, current_pr_head):
             continue
         if ev_name in _RESULT_OR_COMMIT_EVENTS:
             return "worker_result_or_commit"
+        if mode == "root":
+            # A matching historic end is insufficient. Only notice bookkeeping
+            # may follow it, and every earlier attempt must be accounted for.
+            at = _valid_epoch(event["at"])
+            if at is None or at < previous_at:
+                return "invalid_event_time"
+            previous_at = at
+            if dispatcher_failed and ev_name in _NOTICE_EVENTS:
+                continue
+            if ev_name not in _ROOT_EXECUTION_NEXT.get(previous, ()):
+                return "unproved_execution"
+            if previous == "dispatched":
+                windows.append((dispatch[0], at))
+            previous = ev_name
+            if ev_name == "claimed":
+                claim = (event["at"], fields)
+            if ev_name == "dispatched":
+                attempts += 1
+                if type(fields.get("attempt")) is not int or fields["attempt"] != attempts:
+                    return "invalid_dispatch_attempt"
+                dispatch = (event["at"], fields)
+        # _record_end_on writes both timestamps from the exact same value.
+        if (ev_name == "dispatcher_failed" and fields.get("status") == "failed"
+                and event["at"] == posted):
+            if mode == "root" and (
+                    fields.get("result_origin", "dispatcher") != "dispatcher"
+                    or fields.get("outcome", "failed") not in (
+                        "failed", "not_run", f"failed:{error.get('reason')}")):
+                return "invalid_dispatch_outcome"
+            dispatcher_failed = True
+            continue
         # Older dispatchers claimed this notice only after _fail_if_active
         # successfully ended the attempt. A worker POST didn't claim it.
         if (ev_name == "coordinator_notice" and timeout_result is not None
@@ -909,9 +1016,16 @@ def _replacement_refusal(conn, child, *, named, review_ctx, current_pr_head):
     elif posted is not None and not dispatcher_failed:
         return "worker_result_or_commit"
 
-    if named:
-        tags = {v.strip().lower() for v in (error.get("kind"), error.get("reason"))
-                if isinstance(v, str)}
+    tags = {v.strip().lower() for v in (error.get("kind"), error.get("reason"))
+            if isinstance(v, str) and v.strip()}
+    if mode == "root":
+        # A dispatch (even an earlier attempt) is not proof of worker output.
+        # Require the dispatcher's matching end record and a readable failure.
+        if not dispatcher_failed or not tags:
+            return "unproved_failure"
+        return _root_snapshot_refusal(evidence, claim, dispatch, windows, attempts, posted)
+
+    if mode == "named":
         # Before #1403 the dispatcher left exhausted 429s typed as transient.
         legacy_exhausted_429 = (
             dispatcher_failed
@@ -1272,16 +1386,17 @@ def _reachable_nodes(seeds, edges):
     return seen
 
 
-def _replacement_root_count(by_id, declared, context):
+def _replacement_root_count(conn, parsed, by_id, declared, context):
     """Count admitted implement roots across the issue and its replacement graph.
 
     Walk the same stamped root_task_ids as the landing check in both directions.
     This includes forks off an older PR and links across issue renumbering.
-    Count each new PR supersession stamp. A successor reusing an existing
-    declaration receives no new stamp.
+    Keep even unspent stamps in the graph so they cannot disconnect history.
+    A successor reusing an existing declaration receives no new stamp.
     """
     edges = {}
     replacements = set()
+    candidates = set()
 
     def connect(a, b):
         edges.setdefault(a, set()).add(b)
@@ -1298,6 +1413,9 @@ def _replacement_root_count(by_id, declared, context):
             continue
         if history.get("pr_numbers"):
             replacements.add(node)
+            if (row["status"] == "failed" and row["pr_number"] is None
+                    and ctx.get("pr_number") is None):
+                candidates.add(node)
         # A later declaration resolves the PR to its stored lineage root.
         # Keep a stamped node reachable even when it has another parent.
         resolved = _parsed_root(by_id, node)
@@ -1317,24 +1435,51 @@ def _replacement_root_count(by_id, declared, context):
     seeds = set(declared)
     if key := issue_key(context):
         seeds.add(key)
-    return len(replacements & _reachable_nodes(seeds, edges))
+    reachable = replacements & _reachable_nodes(seeds, edges)
+    candidates &= reachable
+    if not candidates:
+        return len(reachable)
+
+    # A new stamp starts a separate admission. Unstamped successors share
+    # their ancestor's slot, including retries that have yet to reach review.
+    children = {}
+    for row, _, links, _ in parsed:
+        for parent in links:
+            children.setdefault(parent, set()).add(row["task_id"])
+    for node in candidates:
+        members = _reachable_nodes({node}, children)
+        # Descendants of a newer stamp can also carry the older root ID.
+        # Exclude their entire branch, including those redundant links.
+        nested = (members & replacements) - {node}
+        members -= _reachable_nodes(nested, children)
+        try:
+            if node in members and all(
+                    _parsed_root(by_id, member) is not None
+                    and _replacement_execution_refusal(conn, *by_id[member], mode="root") is None
+                    for member in members):
+                reachable.remove(node)
+        except sqlite3.Error:
+            # Unreadable execution evidence cannot release a slot.
+            continue
+    return len(reachable)
 
 
-def admit_superseding_root(conn, *, project, description, task_context, task_id,
-                           parsed=None):
-    """#1216: a root that supersedes an exhausted lineage needs the same RCA.
+class _Supersession(NamedTuple):
+    parsed: list
+    by_id: dict
+    prs: set
+    declared: set
+    named: set
+    owner: str | None
+    evidence: str
 
-    Returns ``None`` for an ordinary root, or the context fields the admitted
-    superseding root is stamped with (``cap_inherited_from``). Ordinary fixes
-    still inherit usage. #1420 bounds replacement roots separately from
-    their local technical and corrective grants.
-    Refusals raise :class:`LineageHumanGateError` with a typed reason.
 
-    Stored predecessors still undergo supersession resolution. Only an exact
-    target already inherited by the predecessor's stored root reuses that
-    root's admission; unrelated stored predecessors confer no authority.
+def _resolve_supersession(conn, *, project, description, context, task_id, parsed):
+    """Resolve the declaration and RCA links for admission and stamped replay.
+
+    On replay the caller supplies the stamped history and checks retirement
+    against the full graph separately. Never spend or recompute a grant here.
     """
-    context = task_context or {}
     def deny(reason):
         raise LineageHumanGateError(task_id, reason)
 
@@ -1361,9 +1506,10 @@ def admit_superseding_root(conn, *, project, description, task_context, task_id,
         parsed = _project_rows(conn, project)
     by_id = {row["task_id"]: (row, ctx) for row, ctx, *_ in parsed}
     declared, unresolved = resolve_lineage_roots(parsed, by_id, prs, roots)
-    retired_records, corrupt_retired = _load_retired_lineages(conn, project=project)
-    if any(r in retired_records or r in corrupt_retired for r in declared):
-        return deny("UNKNOWN_LINEAGE:retired_lineage_superseded")
+    if project is not None:
+        retired_records, corrupt_retired = _load_retired_lineages(conn, project=project)
+        if any(r in retired_records or r in corrupt_retired for r in declared):
+            return deny("UNKNOWN_LINEAGE:retired_lineage_superseded")
     prev_root = _parsed_root(by_id, context.get("prev_task_id"))
     if prev_root is not None and not unresolved:
         inherited = by_id[prev_root][1].get("cap_inherited_from")
@@ -1395,19 +1541,41 @@ def admit_superseding_root(conn, *, project, description, task_context, task_id,
         return deny("invalid_failure_rca:lineage_unresolved:" + ",".join(unresolved))
     if not linked <= declared:
         return deny("invalid_failure_rca:lineage_mismatch")
-    if any(r in retired_records for r in (declared | linked)):
-        return deny("UNKNOWN_LINEAGE:retired_lineage_superseded")
     if pr_ok:
         prs.add(link_pr)
-    history, members = superseded_cap_history(conn, parsed, by_id, declared | linked,
-                                              pr_numbers=prs)
-    if not _evidence_ref_resolves(conn, members, declared | linked, rca["evidence_ref"]):
-        return deny("invalid_failure_rca:evidence_ref_unresolved")
-    reason = model_escalation_refusal(context, rca)
+    named = {_parsed_root(by_id, node) for node in roots}
+    owner = _parsed_root(by_id, link_root.strip()) if root_ok else None
+    return _Supersession(parsed, by_id, prs, declared, named, owner, rca["evidence_ref"])
+
+
+def admit_superseding_root(conn, *, project, description, task_context, task_id,
+                           parsed=None):
+    """#1216: a root that supersedes an exhausted lineage needs the same RCA.
+
+    Returns ``None`` for an ordinary root, or the context fields the admitted
+    superseding root is stamped with (``cap_inherited_from``). Ordinary fixes
+    still inherit usage. #1420 bounds replacement roots separately from
+    their local technical and corrective grants.
+    Refusals raise :class:`LineageHumanGateError` with a typed reason.
+
+    Stored predecessors still undergo supersession resolution. Only an exact
+    target already inherited by the predecessor's stored root reuses that
+    root's admission; unrelated stored predecessors confer no authority.
+    """
+    context = task_context or {}
+    resolved = _resolve_supersession(conn, project=project, description=description,
+                                     context=context, task_id=task_id, parsed=parsed)
+    if resolved is None:
+        return None
+    parsed, by_id, prs, declared = resolved.parsed, resolved.by_id, resolved.prs, resolved.declared
+    history, members = superseded_cap_history(conn, parsed, by_id, declared, pr_numbers=prs)
+    if not _evidence_ref_resolves(conn, members, declared, resolved.evidence):
+        raise LineageHumanGateError(task_id, "invalid_failure_rca:evidence_ref_unresolved")
+    reason = model_escalation_refusal(context, context["failure_rca"])
     if reason:
-        return deny(reason)
-    if prs and _replacement_root_count(by_id, declared, context) >= 2:
-        return deny("replacement_roots_exhausted:design_round_required")
+        raise LineageHumanGateError(task_id, reason)
+    if prs and _replacement_root_count(conn, parsed, by_id, declared, context) >= 2:
+        raise LineageHumanGateError(task_id, "replacement_roots_exhausted:design_round_required")
     return {"cap_inherited_from": history}
 
 
@@ -2076,7 +2244,10 @@ def _lookup_pr_metadata(repo, pr_number):
             return {"state": "unknown", "head_sha": "", "merged_at": None}
     except Exception:
         return {"state": "unknown", "head_sha": "", "merged_at": None}
-    return _normalize_pr_metadata(meta)
+    result = _normalize_pr_metadata(meta)
+    if isinstance(meta, dict):
+        result["pull"] = meta.get("pull")
+    return result
 
 
 #: Append-only authority event in ``task_exec_events`` retiring a failed
@@ -2336,6 +2507,7 @@ def _root_retirement_index(parsed, roots_by_id):
     members_by_root = {}
     rows_by_pr = {}
     row_info = {}
+    stamped_successors = {}
     for row, ctx, *_ in parsed:
         tid = row["task_id"]
         root = roots_by_id.get(tid)
@@ -2356,6 +2528,13 @@ def _root_retirement_index(parsed, roots_by_id):
                     rows_by_pr.setdefault(value, []).append(tid)
         if root is None:
             continue
+        # Retirement and same-lineage exclusions must see the entire cap
+        # history, even when a declaration cannot prove a landing edge.
+        history = ctx.get("cap_inherited_from")
+        if isinstance(history, dict) and isinstance(history.get("root_task_ids"), list):
+            for prior in history["root_task_ids"]:
+                if isinstance(prior, str) and prior in roots_by_id:
+                    stamped_successors.setdefault(prior, set()).add(root)
         members_by_root.setdefault(root, []).append(tid)
         if row["status"] in _ACTIVE_TASK_STATUSES:
             root_active.add(root)
@@ -2367,6 +2546,7 @@ def _root_retirement_index(parsed, roots_by_id):
         "members_by_root": members_by_root,
         "rows_by_pr": rows_by_pr,
         "row_info": row_info,
+        "stamped_successors": stamped_successors,
     }
 
 
@@ -2790,7 +2970,39 @@ def _contradicts_fix(row, fix_at, *, descendant=False):
     return descendant or row["status"] in _ACTIVE_TASK_STATUSES or at is None or at >= fix_at
 
 
-def _build_landed_index(by_id, parsed, intents=()):
+def _landing_declaration(conn, tid, ctx, description, priors, members_by_root, entries):
+    """Replay admission over the stamped rows, binding evidence to the named owner.
+
+    A PR stamp can include discussion rows and unrelated historical artifacts.
+    Extra claimants outside the stamp are checked against the full index below.
+    """
+    if not isinstance(description, str):
+        return None
+    history = [entries[row["task_id"]] for p in priors for row, _ in members_by_root[p]]
+    try:
+        resolved = _resolve_supersession(conn, project=None, description=description,
+                                         context=ctx, task_id=tid, parsed=history)
+        if resolved is None or resolved.declared != priors:
+            return None
+        owner, named = resolved.owner, resolved.named
+        if owner and named and owner not in named:
+            return None
+        if owner and not named:
+            # An RCA link alone cannot pick between competing PR artifacts.
+            if any(row["pr_number"] in resolved.prs for p in priors - {owner}
+                   for row, _ in members_by_root[p]):
+                return None
+            named = {owner}
+        evidence_roots = {owner} if owner else named or priors
+        members = [pair for p in evidence_roots for pair in members_by_root[p]]
+        if not _evidence_ref_resolves(conn, members, evidence_roots, resolved.evidence):
+            return None
+        return resolved.prs, named
+    except (LineageHumanGateError, sqlite3.Error, TypeError, ValueError):
+        return None
+
+
+def _build_landed_index(by_id, parsed, intents=(), *, landing_conn=None):
     """Index resolved lineage roots, landing candidates, and superseding edges (#1092).
 
     A single lineage root qualifies as a landed candidate only when:
@@ -2900,6 +3112,18 @@ def _build_landed_index(by_id, parsed, intents=()):
     # including malformed/unresolved rows so missing/broken successors taint
     # the roots they claim to supersede.
     superseded_by = {}
+    # Fetch only stamped descriptions, including on a projection-cache hit.
+    # The cached project projection does not track description edits.
+    entries = {entry[0]["task_id"]: entry for entry in parsed}
+    stamped = [tid for tid, (_, ctx) in by_id.items() if "cap_inherited_from" in ctx]
+    descriptions = {}
+    if landing_conn is not None and stamped:
+        try:
+            descriptions = dict(landing_conn.execute(
+                "SELECT task_id, description FROM tasks WHERE task_id IN "
+                "(SELECT value FROM json_each(?))", (json.dumps(stamped),)))
+        except sqlite3.Error:
+            pass  # Missing declarations taint all referenced roots below.
     for row, ctx, *_ in parsed:
         if "cap_inherited_from" not in ctx:
             continue
@@ -2929,33 +3153,50 @@ def _build_landed_index(by_id, parsed, intents=()):
                         tainted_roots.update(owners)
 
         valid = (
-            my_root is not None
-            and my_root == tid
-            and my_root not in tainted_roots
+            my_root == tid and my_root not in tainted_roots and my_repo is not None
             and _valid_cap_history(inherited)
-            and my_repo is not None
-            and isinstance(raw_prs, list)
-            and isinstance(raw_priors, list)
-            and len(raw_priors) > 0
-            and all(isinstance(p, str) and p and p != my_root
-                    and p in members_by_root and roots_by_id.get(p) == p
-                    and root_repos.get(p) == {my_repo}
-                    for p in raw_priors)
+            and isinstance(raw_prs, list) and all(type(n) is int and n > 0 for n in raw_prs)
+            and isinstance(raw_priors, list) and bool(raw_priors)
+            and all(isinstance(p, str) and p != tid and roots_by_id.get(p) == p
+                    and root_repos.get(p, set()) <= {my_repo} for p in raw_priors)
         )
+        priors = set(raw_priors) if valid else set()
+        named = set()
+        declared = set()
+        if valid and landing_conn is not None:
+            declaration = _landing_declaration(
+                landing_conn, tid, ctx, descriptions.get(tid), priors, members_by_root, entries)
+            if declaration is None:
+                valid = False
+            else:
+                declared, named = declaration
+                valid = (len(priors) == len(raw_priors) and len(set(raw_prs)) == len(raw_prs)
+                         and (not raw_prs or set(raw_prs) == declared))
         if valid:
-            prior_set = set(raw_priors)
-            for p_num in raw_prs:
-                if type(p_num) is not int or p_num <= 0:
-                    valid = False
-                    break
+            declared_owners = set()
+            for p_num in raw_prs or declared:
                 owners, unresolved = _roots_owning_pr(p_num, my_repo)
-                if unresolved or len(owners) != 1 or not owners <= prior_set:
+                declared_owners.update(owners)
+                if named:
+                    # Legacy rows with no repo may be in cap history, but
+                    # cannot supply a replacement edge or resolve a blocker.
+                    claims = {roots_by_id[t] for t in rows_by_pr.get(p_num, ())
+                              if row_meta[t][2] in (None, my_repo)}
+                    if (not claims <= priors or not claims & named
+                            or claims & tainted_roots):
+                        valid = False
+                        break
+                elif unresolved or len(owners) != 1 or not owners <= priors:
                     valid = False
                     break
+            if landing_conn is not None and not named and priors != declared_owners:
+                valid = False
+            priors = named or priors
+            valid = valid and all(root_repos.get(p) == {my_repo} for p in priors)
         if not valid:
             _taint_supersession_refs()
             continue
-        for prior in raw_priors:
+        for prior in priors:
             superseded_by.setdefault(prior, set()).add(my_root)
 
     # Ambiguous work_intent membership (e.g. a resolved root grouped with an
@@ -3036,6 +3277,9 @@ def _build_landed_index(by_id, parsed, intents=()):
 
         fix = _unreviewed_fix(members, pr_by_id, latest_pr, ancestors, external)
         if fix is not None:
+            # A superseding root needs its own approval to discharge prior work.
+            if "cap_inherited_from" in by_id[root][1]:
+                continue
             expected_sha, fix_at = fix
             candidates[root] = (lineage_repo, latest_pr, expected_sha, fix_at, False)
             continue
@@ -3158,10 +3402,90 @@ def _lineage_prs(root, *, superseded_by, root_prs):
     return prs
 
 
-def _landing_checks(root, row, *, candidates, superseded_by, tainted_roots, target_repo):
+def _recovered_stash(db, repo, head, task, stash):
+    """Prove a dispatcher stash was committed intact in the approved source.
+
+    Match a single-parent commit on the same base by path, mode and blob IDs,
+    including the stash's separate untracked tree. No checkout or index writes.
+    """
+    from agent_crew.github import get_repo
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "--no-replace-objects", *args], cwd=path,
+            stderr=subprocess.DEVNULL, timeout=5, text=True)
+
+    def changes(*refs):
+        return set(git("diff-tree", "--no-commit-id", "--no-renames", "--no-abbrev",
+                       "-r", "--root", *refs).splitlines())
+
+    try:
+        with open(os.path.join(os.path.dirname(db), "state.json")) as stream:
+            state = json.load(stream)
+        path = state["repo_path"]
+        if not path or not db or not os.path.samefile(state["db"], db) or get_repo(path) != repo:
+            return False
+        parents, subject = git("show", "-s", "--format=%P%n%s", stash).splitlines()
+        parents = parents.split()
+        if len(parents) not in (2, 3) or not subject.endswith(": agent_crew wip " + task):
+            return False
+        base = parents[0]
+        saved = changes(base, stash)
+        if len(parents) == 3:
+            saved.update(changes(parents[2]))
+        history = git("rev-list", "--parents", "--ancestry-path", "--max-count=256",
+                      base + ".." + head)
+        children = [parts[0] for line in history.splitlines()
+                    if (parts := line.split())[1:] == [base]]
+        return bool(saved and len(children) == 1 and changes(base, children[0]) == saved)
+    except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
+        return False
+
+
+def _saved_work(conn, failed, successor, by_id, roots_by_id):
+    """Require affirmative work evidence for a failed leaf, never infer a retry."""
+    row, ctx = by_id[failed]
+    later, _ = by_id[successor]
+    at = _terminal_result_at(row, require_posted=True)
+    created = _valid_epoch(later["created_at"])
+    if (not at or not created or at >= created or row["status"] != "failed"
+            or row["task_type"] != "implement" or _checked_row_pr(row, ctx) != (None, False)
+            or ctx.get("result_artifact") or any(ctx.get(k) for k in _COMMIT_KEYS)
+            or any(root == failed and tid != failed for tid, root in roots_by_id.items())):
+        return None
+    record = conn.execute("SELECT error_info FROM tasks WHERE task_id=?", (failed,)).fetchone()
+    info = _parse_context(record[0]) if record else {}
+    if info.get("reason") == "wip_restore_conflict" and info.get("final") is True:
+        return _norm_sha(info.get("wip_stash"))
+    return None
+
+
+class _LandingCheck(NamedTuple):
+    repo: str
+    pr: int
+    expected_sha: str | None
+    evidence_at: float
+    row_at: float
+    row_type: str
+    blocking_sha: str
+    saved_work: tuple
+
+    def comparisons(self, head):
+        """Prove both pins through the verified source, including a squash.
+
+        A downstream merge of two unrelated branches cannot show that the
+        reviewed disposition itself included the blocking commit.
+        """
+        disposition = self.expected_sha or head
+        return {(ancestor, descendant) for ancestor, descendant in (
+            (self.blocking_sha, disposition), (disposition, head), (self.blocking_sha, head)
+        ) if ancestor != descendant}
+
+
+def _landing_checks(root, row, *, conn, by_id, roots_by_id, candidates, superseded_by,
+                    tainted_roots, target_repo):
     """Leaf checks required for ``row``'s lineage to count as landed, else ``None``.
 
-    Each returned item is ``(repo, pr_number, expected_sha, evidence_at, row_at, task_type)``.
     Returns ``None`` whenever the lineage cannot qualify (unresolved or tainted
     root/successor, cyclic supersession, missing result timestamp, no strictly
     later approval or completed fix on the authoritative PR, or cross-repo mismatch).
@@ -3171,15 +3495,17 @@ def _landing_checks(root, row, *, candidates, superseded_by, tainted_roots, targ
     if root not in superseded_by:
         leaves = {root}
     else:
-        active, finished, leaves = set(), set(), set()
+        active, finished, leaves = set(), {}, set()
         stack = [(root, False)]
         while stack:
             node, leaving = stack.pop()
             if leaving:
                 active.remove(node)
-                finished.add(node)
+                finished[node] = 1 + max((finished[c] for c in superseded_by.get(node, ())), default=0)
+                if finished[node] > 256:
+                    return None
                 continue
-            if node in active or node in tainted_roots:
+            if node in active or node in tainted_roots or len(active) >= 256:
                 return None
             if node in finished:
                 continue
@@ -3195,11 +3521,25 @@ def _landing_checks(root, row, *, candidates, superseded_by, tainted_roots, targ
     row_at = _terminal_result_at(row, require_posted=False)
     if row_at is None:
         return None
+    ctx = by_id[row["task_id"]][1]
+    if row["task_type"] == "review":
+        blocking_sha = _checked_review_sha(ctx, expected_pr=_checked_row_pr(row, ctx)[0])
+    else:
+        blocking_sha, _ = _checked_test_sha(ctx)
+    if not blocking_sha:
+        return None
     required = []
-    for leaf in sorted(leaves):
-        cand = candidates.get(leaf)
-        if cand is None:
+    saved_work = []
+    proven = leaves & candidates.keys()
+    for failed in sorted(leaves - proven):
+        if len(proven) != 1 or failed == root:
             return None
+        stash = _saved_work(conn, failed, next(iter(proven)), by_id, roots_by_id)
+        if not stash:
+            return None
+        saved_work.append((failed, stash))
+    for leaf in sorted(proven):
+        cand = candidates[leaf]
         leaf_repo, leaf_pr, expected_sha, evidence_at, approved = cand
         if target_repo and leaf_repo != target_repo:
             return None
@@ -3208,27 +3548,35 @@ def _landing_checks(root, row, *, candidates, superseded_by, tainted_roots, targ
                 return None
         elif row_at >= evidence_at and root != leaf:
             return None
-        required.append((leaf_repo, leaf_pr, expected_sha, evidence_at, row_at, row["task_type"]))
+        required.append(_LandingCheck(leaf_repo, leaf_pr, expected_sha, evidence_at,
+                                      row_at, row["task_type"], blocking_sha, tuple(saved_work)))
     return required
 
 
-def _is_landed_with_metadata(checks, pr_states):
-    """Require a later merge for every leaf, matching its head whenever recorded."""
+def _is_landed_with_metadata(checks, pr_states, branch):
+    """Recheck the exact evidence prefetched outside the write transaction."""
     if not checks or not pr_states:
         return False
-    for leaf_repo, leaf_pr, expected_sha, evidence_at, row_at, row_type in checks:
-        meta = _normalize_pr_metadata(pr_states.get((leaf_repo, leaf_pr)))
-        if meta["state"] != "merged":
+    for check in checks:
+        raw = pr_states.get((check.repo, check.pr))
+        meta = _normalize_pr_metadata(raw)
+        if meta["state"] not in ("merged", "closed") or raw.get("base_branch") != branch:
             return False
-        if expected_sha is not None and meta["head_sha"] != expected_sha:
+        if not meta["head_sha"] or (meta["state"] == "closed" and check.expected_sha != meta["head_sha"]):
             return False
-        merged_at = meta["merged_at"]
-        if merged_at is None or merged_at <= evidence_at:
+        if check.row_at >= check.evidence_at and check.expected_sha != meta["head_sha"]:
             return False
-        if row_type == "test" and row_at >= evidence_at:
-            if merged_at < row_at:
+        if not check.comparisons(meta["head_sha"]).issubset(raw.get("comparisons", ())):
+            return False
+        if not set(check.saved_work).issubset(raw.get("recovered", ())):
+            return False
+        merged_at = _valid_epoch(raw.get("landed_at"))
+        if merged_at is None or merged_at <= check.evidence_at:
+            return False
+        if check.row_type == "test" and check.row_at >= check.evidence_at:
+            if merged_at < check.row_at:
                 return False
-        elif merged_at <= row_at:
+        elif merged_at <= check.row_at:
             return False
     return True
 
@@ -3366,7 +3714,7 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
         return pr_states
     by_id = {row['task_id']: (row, ctx) for row, ctx, *_ in parsed}
     roots_by_id, candidates, superseded_by, tainted_roots, root_prs = _build_landed_index(
-        by_id, parsed, intents=intents)
+        by_id, parsed, intents=intents, landing_conn=conn)
     if not candidates:
         return pr_states
     bound_roots = {roots_by_id.get(node) for node in bound}
@@ -3379,9 +3727,10 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
     resolved_ids = {row['task_id'] for row, _ in resolved}
     resolved_roots = {roots_by_id.get(node) for node in resolved_ids} - {None}
     retired_records = None
-    retire_index = None
+    retire_index = _root_retirement_index(parsed, roots_by_id)
+    stamped = retire_index["stamped_successors"]
     retired_check_cache = {}
-    needed = set()
+    needed = {}
     eligible = []
     for row, ctx, *_ in parsed:
         same_target = bool(target[0] and target[1] and target == (
@@ -3393,10 +3742,10 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
         if not (same_target or same_pr or in_target_roots or in_bound):
             continue
         row_pr, _ = _checked_row_pr(row, ctx)
-        chain_roots = _lineage_chain_roots(row_root, superseded_by=superseded_by)
+        chain_roots = _lineage_chain_roots(row_root, superseded_by=stamped)
         bound_by_pr = pr is not None and (
             same_pr or row_pr == pr
-            or pr in _lineage_prs(row_root, superseded_by=superseded_by, root_prs=root_prs))
+            or pr in _lineage_prs(row_root, superseded_by=stamped, root_prs=root_prs))
         if (bound_by_pr or in_bound or bool(chain_roots & bound_roots)
                 or row['task_id'] in resolved_ids or bool(chain_roots & resolved_roots)):
             continue
@@ -3408,27 +3757,46 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
         row_root = roots_by_id.get(row['task_id'])
         if retired_records is None:
             retired_records = _retired_lineage_records(conn, project=project)
-            if retired_records:
-                retire_index = _root_retirement_index(parsed, roots_by_id)
         if retired_records:
             if row_root not in retired_check_cache:
                 retired_check_cache[row_root] = _is_retired_root(
                     row_root, conn=conn, retired_records=retired_records,
-                    superseded_by=superseded_by, tainted_roots=tainted_roots,
+                    superseded_by=stamped, tainted_roots=tainted_roots,
                     root_prs=root_prs, retire_index=retire_index,
                     target_repo=target[0],
                 )
             if retired_check_cache[row_root]:
                 continue
         checks = _landing_checks(
-            row_root, row, candidates=candidates,
+            row_root, row, conn=conn, by_id=by_id, roots_by_id=roots_by_id, candidates=candidates,
             superseded_by=superseded_by, tainted_roots=tainted_roots,
             target_repo=target[0])
-        if checks:
-            needed.update((item[0], item[1]) for item in checks)
-    for repo, pr_num in sorted(needed):
-        if (repo, pr_num) not in pr_states:
-            pr_states[(repo, pr_num)] = _lookup_pr_metadata(repo, pr_num)
+        for check in checks or ():
+            needed.setdefault((check.repo, check.pr), []).append(check)
+
+    from agent_crew.github import commit_contains, landing_base_tip, verified_landing_at
+    branch = context.get("base_branch", "main")
+    tips = {}
+    for key, checks in sorted(needed.items()):
+        repo, pr_num = key
+        if key in pr_states and pr_states[key].get("base_branch") == branch:
+            continue
+        meta = pr_states[key] = _lookup_pr_metadata(repo, pr_num)
+        meta["base_branch"] = branch
+        head = meta["head_sha"]
+        if not head or meta["state"] not in ("merged", "closed"):
+            continue
+        if repo not in tips:
+            tips[repo] = landing_base_tip(repo, branch)
+        meta["landed_at"] = verified_landing_at(repo, pr_num, meta, branch, tips[repo])
+        meta.pop("pull", None)
+        work = {item for check in checks for item in check.saved_work}
+        if work and meta["landed_at"]:
+            db = conn.execute("PRAGMA database_list").fetchone()[2]
+            meta["recovered"] = {item for item in work if _recovered_stash(db, repo, head, *item)}
+        if meta["landed_at"]:
+            required = {pair for check in checks for pair in check.comparisons(head)}
+            meta["comparisons"] = {(a, b) for a, b in required if commit_contains(repo, b, a)}
     return pr_states
 
 
@@ -3543,22 +3911,23 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
             can_skip_retired = bool(retired_records)
             if (can_skip_landed or can_skip_retired) and not error and not same_pr and not in_bound:
                 if landed_index is None:
-                    landed_index = _build_landed_index(by_id, parsed, intents=intents)
+                    landed_index = _build_landed_index(by_id, parsed, intents=intents, landing_conn=conn)
                     resolved_roots = {landed_index[0].get(node) for node in resolved_ids} - {None}
                     retire_index = _root_retirement_index(parsed, landed_index[0])
+                    stamped = retire_index["stamped_successors"]
                 roots_by_id, candidates, superseded_by, tainted_roots, root_prs = landed_index
                 row_root = roots_by_id.get(row['task_id'])
                 row_pr, _ = _checked_row_pr(row, ctx)
-                chain_roots = _lineage_chain_roots(row_root, superseded_by=superseded_by)
+                chain_roots = _lineage_chain_roots(row_root, superseded_by=stamped)
                 bound_by_pr = pr is not None and (
                     row_pr == pr
-                    or pr in _lineage_prs(row_root, superseded_by=superseded_by, root_prs=root_prs))
+                    or pr in _lineage_prs(row_root, superseded_by=stamped, root_prs=root_prs))
                 if (not bound_by_pr and not (chain_roots & roots)
                         and row['task_id'] not in resolved_ids
                         and not (chain_roots & resolved_roots)):
                     if can_skip_retired and _retired_reappeared_in_supersession(
                         row_root, retired_records=retired_records,
-                        superseded_by=superseded_by,
+                        superseded_by=stamped,
                     ):
                         raise LineageHumanGateError(
                             row['task_id'], 'UNKNOWN_LINEAGE:retired_lineage_superseded')
@@ -3567,7 +3936,7 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
                             retired_check_cache[row_root] = _is_retired_root(
                                 row_root, conn=conn,
                                 retired_records=retired_records,
-                                superseded_by=superseded_by,
+                                superseded_by=stamped,
                                 tainted_roots=tainted_roots,
                                 root_prs=root_prs,
                                 retire_index=retire_index,
@@ -3577,10 +3946,10 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
                             continue
                     if can_skip_landed:
                         checks = _landing_checks(
-                            row_root, row, candidates=candidates,
+                            row_root, row, conn=conn, by_id=by_id, roots_by_id=roots_by_id, candidates=candidates,
                             superseded_by=superseded_by, tainted_roots=tainted_roots,
                             target_repo=target[0])
-                        if _is_landed_with_metadata(checks, pr_states):
+                        if _is_landed_with_metadata(checks, pr_states, context.get("base_branch", "main")):
                             continue
             failed.append(row['task_id'])
     if not failed:
