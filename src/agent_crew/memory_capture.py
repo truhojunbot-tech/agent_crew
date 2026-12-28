@@ -83,7 +83,7 @@ def _project_catalog() -> tuple[frozenset[str], dict[str, str], dict[str, frozen
                                                        for value in values)
         return projects, mapped, choices
     except (KeyError, TypeError, ValueError) as exc:
-        logger.warning("invalid AGENT_CREW_MEMORY_PROJECTS_JSON; using defaults: %s", exc)
+        _warn_failure("invalid AGENT_CREW_MEMORY_PROJECTS_JSON; using defaults", exc)
         return defaults
 
 
@@ -107,18 +107,31 @@ class ProjectRefused(ValueError):
     """A capture's project name was refused. The text is safe to publish: it
     names only a plain project name and never the repository value (#1504)."""
 
+    code = "unknown or ambiguous memory project"
+
     def __init__(self, name: object) -> None:
-        reason, text = "unknown or ambiguous memory project", str(name or "")
+        reason, text = self.code, str(name or "")
         if re.fullmatch(r"[\w./ -]{0,64}", text, re.ASCII) and not _SECRET.search(text):
             reason += f": {text!r}"
         super().__init__(reason)
         self.reason = reason
 
 
-def _failure_reason(exc: Exception) -> str:
-    """What logs and events may say about a failed capture: never the text of
-    an arbitrary exception, which can hold caller data."""
-    return exc.reason if isinstance(exc, ProjectRefused) else type(exc).__name__
+def _failure(exc: Exception, task_id: str = "") -> dict[str, str]:
+    """All that a log line or event in this module may say about a failure.
+
+    Exception text, tracebacks and repository values can hold caller data, so
+    only a fixed code or the exception class and the redacted task id remain.
+    """
+    return {"task_id": _redact(task_id),
+            "reason": exc.code if isinstance(exc, ProjectRefused) else type(exc).__name__}
+
+
+def _warn_failure(what: str, exc: Exception, task_id: str = "") -> None:
+    """The only log call of this module (enforced by a source test)."""
+    failure = _failure(exc, task_id)
+    subject = f"{what} for {failure['task_id']}" if task_id else what
+    logger.warning("%s: %s", subject, failure["reason"])
 
 
 class ProjectRefusals:
@@ -172,8 +185,11 @@ def _resolve_project(name: str, *, repo: str = "", own_project: str = "") -> str
     if token in aliases:
         return aliases[token]
     if token in disambiguation:
-        parts = [part.lower().removesuffix(".git")
-                 for part in urlparse(str(repo or "")).path.split("/") if part]
+        try:
+            path = urlparse(str(repo or "")).path
+        except ValueError:
+            path = ""  # An unparsable repository identifies no project.
+        parts = [part.lower().removesuffix(".git") for part in path.split("/") if part]
         matches = {part for part in parts if part in disambiguation[token]}
         if len(matches) == 1:
             return matches.pop()
@@ -422,8 +438,7 @@ def backfill_task_outcomes(storage: SQLiteMemoryStorage,
                     heads = storage._family_rows(memory, record.key, layer=record.layer,
                                                  project=project, meta=meta)
                 except ValueError as exc:
-                    logger.warning("task outcome backfill skipped %s: %s", _redact(task_id),
-                                   _failure_reason(exc))
+                    _warn_failure("task outcome backfill skipped", exc, task_id)
                     continue
                 if not heads or json.loads(heads[0][2]) != record.value:
                     changed += 1
@@ -695,7 +710,7 @@ def capture_result_best_effort(db_path: str, task_id: str, result, *,
         capture_task_outcome_record(SQLiteMemoryStorage.existing(str(path)),
                                     db_path, task_id, own_project=own_project)
         record_context_event(events_path, "shadow_memory_capture",
-                             task_id=task_id, outcome="stored",
+                             task_id=_redact(task_id), outcome="stored",
                              layers=[record.layer for record in records],
                              latency_ms=round((perf_counter() - started) * 1000, 3),
                              over_budget=(perf_counter() - started) > timeout_seconds)
@@ -703,19 +718,17 @@ def capture_result_best_effort(db_path: str, task_id: str, result, *,
         unknown = isinstance(exc, ProjectRefused)
         warning_key = row[0] if unknown and "row" in locals() and row else ""
         if not unknown or warning_key not in _WARNED_UNKNOWN_PROJECTS:
-            logger.warning("shadow memory capture failed for %s: %s", _redact(task_id),
-                           _failure_reason(exc))
+            _warn_failure("shadow memory capture failed", exc, task_id)
             if unknown:
                 _WARNED_UNKNOWN_PROJECTS.add(warning_key)
         try:
             if events_path:
                 record_context_event(events_path, "shadow_memory_capture",
-                                     task_id=_redact(task_id), outcome="rejected",
+                                     **_failure(exc, task_id), outcome="rejected",
                                      error_type=type(exc).__name__,
-                                     reason=_failure_reason(exc),
                                      latency_ms=round((perf_counter() - started) * 1000, 3))
-        except Exception:
-            logger.exception("shadow memory capture telemetry failed for %s", _redact(task_id))
+        except Exception as event_exc:
+            _warn_failure("shadow memory capture telemetry failed", event_exc, task_id)
 
 
 def capture_merge_best_effort(db_path: str, review_task_id: str, *,
@@ -730,5 +743,5 @@ def capture_merge_best_effort(db_path: str, review_task_id: str, *,
             return
         capture_task_outcome_record(SQLiteMemoryStorage.existing(str(Path(shadow_db).expanduser())),
                                     db_path, review_task_id, own_project=own_project)
-    except Exception:
-        logger.exception("shadow merge outcome capture failed for %s", _redact(review_task_id))
+    except Exception as exc:
+        _warn_failure("shadow merge outcome capture failed", exc, review_task_id)
