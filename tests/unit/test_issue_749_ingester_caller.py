@@ -167,8 +167,7 @@ def test_lifespan_only_starts_valid_schedule(tmp_path, monkeypatch, caplog, mode
     started = threading.Event()
     calls = []
 
-    async def periodic(path, interval, *, own_project, events_path):
-        assert events_path == str(tmp_path / "context_events.jsonl")
+    async def periodic(path, interval, *, own_project):
         calls.append((path, interval, own_project))
         started.set()
         await asyncio.Event().wait()
@@ -189,7 +188,7 @@ def test_lifespan_only_starts_valid_schedule(tmp_path, monkeypatch, caplog, mode
 def test_periodic_caller_logs_failed_tick_and_retries(monkeypatch, caplog):
     calls = []
 
-    def fail(path, *, own_project, events_path):
+    def fail(path, *, own_project):
         calls.append(path)
         raise RuntimeError("ingest failure")
 
@@ -227,11 +226,10 @@ def test_server_merge_refreshes_published_doc_unless_disabled(tmp_path, monkeypa
         pass
 
     monkeypatch.setattr(memory_ingest, "periodic_ingest", no_tick)
-    workers, launched = [], []
+    workers = []
     launch = memory_ingest.launch_postmerge_ingest
     monkeypatch.setattr(memory_ingest, "launch_postmerge_ingest",
-                        lambda path, **kwargs: (launched.append(kwargs),
-                                                workers.append(launch(path, **kwargs))))
+                        lambda path, **kwargs: workers.append(launch(path, **kwargs)))
     _, calls = _submit_test(tmp_path, monkeypatch, title="add widget",
                             change_type="modify", pr_status="merged" if status == "merged" else "open")
     for worker in workers:
@@ -239,7 +237,6 @@ def test_server_merge_refreshes_published_doc_unless_disabled(tmp_path, monkeypa
         assert not worker.is_alive()
     assert ("merge" in calls) == (status != "merged")
     assert len(workers) == int(status != "unset")
-    assert all(Path(kwargs["events_path"]).name == "context_events.jsonl" for kwargs in launched)
     with sqlite3.connect(tmp_path / "memory.db") as db:
         keys = [r[0] for r in db.execute("SELECT key FROM adr001_memory")]
     assert (f"doc:{CORE}:docs/context-economics.md@{revised}" in keys) == (status != "unset")

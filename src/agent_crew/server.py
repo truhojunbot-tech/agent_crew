@@ -44,7 +44,7 @@ from agent_crew.memory import (
     shadow_telemetry,
 )
 from agent_crew import memory_ingest as _memory_ingest
-from agent_crew.memory_capture import CaptureRefusals, capture_result_best_effort, capture_merge_best_effort, task_lineage
+from agent_crew.memory_capture import capture_result_best_effort, capture_merge_best_effort, project_refusals, task_lineage
 from agent_crew.memory_runtime import (CHECKPOINT_RETENTION_ENV,
                                        SHADOW_MEMORY_DEFAULT_TIMEOUT_SECONDS,
                                        SHADOW_RETRIEVAL_MAX_ROWS,
@@ -4186,8 +4186,7 @@ def create_app(
                 background_tasks.append(asyncio.create_task(
                     _memory_ingest.periodic_ingest(
                         ingest_config, interval,
-                        own_project=_server_identity()["project"],
-                        events_path=_context_events_path)))
+                        own_project=_server_identity()["project"])))
             except Exception:
                 logger.exception("memory ingest schedule configuration invalid")
         if _ranked_memory is not None:
@@ -5852,7 +5851,7 @@ def create_app(
     # #202: append-only context lifecycle event stream, separate from
     # attribution.jsonl (see context_identity.record_context_event).
     _context_events_path = os.path.join(os.path.dirname(db_path), "context_events.jsonl")
-    _capture_refusals = CaptureRefusals(_context_events_path)
+    project_refusals.reset()  # /health counts from this server's start (#1504).
     _attr_jsonl_path = os.path.join(os.path.dirname(db_path), "attribution.jsonl")
     # context_key → seen since this process started. A resume that's read
     # from a context_state row already present in the DB (i.e. NOT created
@@ -9397,8 +9396,7 @@ def create_app(
             if ingest_config:
                 try:
                     _memory_ingest.launch_postmerge_ingest(
-                        ingest_config, own_project=own_project,
-                        events_path=_context_events_path)
+                        ingest_config, own_project=own_project)
                 except Exception:
                     logger.exception("memory ingest launch failed after merge")
 
@@ -9852,10 +9850,6 @@ def create_app(
             _notices_gave_up = q().coordinator_notices_gave_up_24h()
         except Exception:
             _notices_gave_up = None
-        try:
-            _capture_out = _capture_refusals.snapshot()
-        except Exception as exc:
-            _capture_out = {"refused_24h": None, "error": f"{type(exc).__name__}: {exc}"}
         return {
             "status": "ok",
             "coordinator_notice_sink": coordinator_notice_sink(),
@@ -9873,7 +9867,7 @@ def create_app(
                               "startup_fallback_count": _ranked_startup_fallback_count,
                               **ranked_health(_ranked_memory),
                               **({"vectors": _ranked_memory.cached_vector_status()} if _ranked_memory else {})},
-            "memory_capture": _capture_out,
+            "memory_capture": project_refusals.snapshot(),
             "dispatcher_tick_age_s": (
                 max(0.0, time.monotonic() - app.state.dispatcher_last_tick_monotonic)
                 if app.state.dispatcher_last_tick_monotonic is not None else None
