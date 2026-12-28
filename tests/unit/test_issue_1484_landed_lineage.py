@@ -6,6 +6,7 @@ import subprocess
 import pytest
 
 from agent_crew import github
+from agent_crew import lineage_human_gate as gate
 from tests.unit.test_issue_1081cr_lineage_admission import denied, q  # noqa: F401
 from tests.unit.test_issue_1092_landed_lineage import ATHENA_REPO as REPO
 from tests.unit.test_issue_1092_landed_lineage import _new_root
@@ -16,13 +17,18 @@ BATCH_HEAD = 'c265e9a67b877550581a2f8720383541bee1c906'
 MERGE = '3e7c68f5e3d501f3a058ac0d319efa1aea35eacf'
 R0 = 'ca5bc25fcd73b7423bc4584fe4042b570208b6c9'
 FINAL = '5cb3f3698c1ec32fb0097d1c09ded400210282e0'
+TIP = '13a3d46675975d48de38a3e5a0a8dde95228fce8'
+DIRECT = '2addee936ae75f6b7867fca9d4c18c1cc727ab3b'
+ALPHA = 'truhojun/alpha_engine'
+SUCCESSOR = '35bb1ca1acdf9dc6482fb92f1d41557ed50e5160'
+LANDED = 'e433dc05cf09e166d379b19abaec6d9925b6b6a5'
 BLOCKER = 'review-impl-athena1382-okx-ta-gate-r0'
 NEW = 'design-1651-1382-integrity-cx'
 REFUSAL = 'UNKNOWN_LINEAGE:work_intent_unresolved'
 
 
 def _row(q, name, kind, pr, at, *, issue=1382, status='completed', verdict=None, **context):
-    ctx = dict(repo=REPO, issue=issue, pr_number=pr, **context)
+    ctx = dict(repo=context.pop('repo', REPO), issue=issue, pr_number=pr, **context)
     with q._connect() as conn:
         conn.execute("""
             INSERT INTO tasks (task_id, task_type, description, branch, priority, context,
@@ -30,15 +36,17 @@ def _row(q, name, kind, pr, at, *, issue=1382, status='completed', verdict=None,
                 project, pr_number, receipt_id)
             VALUES (?, ?, 'd', 'b', 1, ?, ?, ?, ?, ?, ?, 'agent_crew', ?, ?)
         """, (name, kind, json.dumps(ctx), status, verdict, at - 1, at, at,
-              pr if kind != 'review' else None, 'r-' + name))
+              pr if kind == 'implement' else None, 'r-' + name))
 
 
 def _pull(number, head, merged_at=None, **extra):
+    extra.setdefault('merge_commit_sha', DIRECT if merged_at else None)
     return dict(number=number, state='closed', head={'sha': head}, merged=bool(merged_at),
-                base={'repo': {'full_name': REPO}}, merged_at=merged_at, **extra)
+                base={'repo': {'full_name': extra.pop('repo', REPO)}, 'ref': 'main'}, merged_at=merged_at, **extra)
 
 
-def _api(monkeypatch, trace, pulls, *, associated=(), ancestors=()):
+def _api(monkeypatch, trace, pulls, *, associated=(), ancestors=(), repo=REPO,
+         tip=TIP, reverse=None, branch='main'):
     calls = []
     real = subprocess.run
 
@@ -46,13 +54,19 @@ def _api(monkeypatch, trace, pulls, *, associated=(), ancestors=()):
         if args[:2] != ['gh', 'api']:
             return real(args, *a, **kw)
         assert not trace.write_open()
-        path = args[2].split('?')[0].removeprefix(f'repos/{REPO}/')
+        path = args[2].split('?')[0].removeprefix(f'repos/{repo}/')
         calls.append(path)
         if path == f'commits/{LEAF}/pulls':
             data = associated
+        elif path == f'branches/{branch}':
+            data = {'name': branch, 'commit': {'sha': tip}} if tip else None
+        elif path.startswith('commits/') and path.endswith('/pulls'):
+            data = [p for p in pulls if p.get('merge_commit_sha') == path.split('/')[1]]
+            if reverse is not None:
+                data = reverse
         elif path.startswith('compare/'):
             base, head = path[8:].split('...')
-            ahead = (base, head) in ancestors
+            ahead = (base, head) in ancestors or (base in (DIRECT, MERGE, LANDED) and head == TIP)
             data = {'status': 'ahead' if ahead else 'diverged', 'base_commit': {'sha': base},
                     'merge_base_commit': {'sha': base if ahead else 'f' * 40}}
         else:
@@ -102,10 +116,42 @@ def test_direct_merge_same_head(q, monkeypatch, trace):
     _direct(q)
     calls = _api(monkeypatch, trace, [_pull(1396, FINAL, '2026-12-19T05:29:39Z')])
     assert q.enqueue(_new_root(NEW, issue=1382)) == NEW
-    assert calls == ['pulls/1396']
+    assert f'compare/{DIRECT}...{TIP}' in calls
 
 
-@pytest.mark.parametrize('case', ['landed', 'unrelated', 'second_owner', 'prior_artifact', 'overlap'])
+@pytest.mark.parametrize('case', ['wrong_base', 'reset', 'unreadable', 'missing_binding',
+                                  'wrong_head', 'wrong_commit', 'wrong_repo', 'wrong_time',
+                                  'missing_commit', 'custom_base'])
+def test_direct_landing_proof(q, monkeypatch, trace, case):
+    _direct(q)
+    pull = _pull(1396, FINAL, '2026-12-19T05:29:39Z')
+    if case in ('wrong_base', 'custom_base'):
+        pull['base']['ref'] = 'release'
+    if case == 'missing_commit':
+        pull['merge_commit_sha'] = None
+    binding = json.loads(json.dumps(pull))
+    if case == 'wrong_head':
+        binding['head']['sha'] = R0
+    if case == 'wrong_commit':
+        binding['merge_commit_sha'] = MERGE
+    if case == 'wrong_repo':
+        binding['base']['repo']['full_name'] = 'other/repo'
+    if case == 'wrong_time':
+        binding['merged_at'] = '2026-12-20T05:29:39Z'
+    branch = 'release' if case == 'custom_base' else 'main'
+    _api(monkeypatch, trace, [pull], branch=branch,
+         tip={'reset': R0, 'unreadable': None}.get(case, TIP),
+         reverse=[] if case == 'missing_binding' else [binding])
+    request = _new_root(NEW, issue=1382, base_branch=branch)
+    if case == 'custom_base':
+        assert q.enqueue(request) == NEW
+    else:
+        denied(q, request, REFUSAL)
+
+
+@pytest.mark.parametrize('case', [
+    'landed', 'unverified_work', 'unrecovered', 'unrelated', 'second_owner', 'prior_artifact', 'overlap',
+])
 def test_1382_recorded_successor_and_read_only_rca(q, monkeypatch, trace, case):
     # At #1396 merge time the old PR was also referenced by an RCA discussion.
     # The first replacement failed without a PR before the successful retry.
@@ -117,9 +163,25 @@ def test_1382_recorded_successor_and_read_only_rca(q, monkeypatch, trace, case):
     _row(q, old, 'implement', 1384, 1797594076)
     _row(q, BLOCKER, 'review', 1384, 1797594191, prev_task_id=old, reviewed_sha=R0, status='failed')
     _row(q, rca, 'implement' if case == 'second_owner' else 'discuss', 1384, 1797595561)
-    _row(q, retry[:-3], 'implement', None, 1797606065 if case == 'overlap' else 1797604638,
-         status='failed', cap_inherited_from=stamp, commit=R0 if case == 'prior_artifact' else None)
-    _row(q, retry, 'implement', 1396, 1797606065, cap_inherited_from=stamp)
+    declaration = {'supersedes': 1384, 'failure_rca': {'lineage_root_task_id': old,
+                       'superseded_pr': 1384, 'evidence_ref': BLOCKER}}
+    failed = retry[:-3]
+    _row(q, failed, 'implement', None, 1797606065 if case == 'overlap' else 1797604638,
+         status='failed', cap_inherited_from=stamp, **declaration,
+         commit=R0 if case == 'prior_artifact' else None)
+    stash = '71fada61a224b8950f4d11e998f536608d4be7de'
+    if case != 'unverified_work':
+        with q._connect() as conn:
+            conn.execute('UPDATE tasks SET error_info=? WHERE task_id=?', (json.dumps({
+                'reason': 'wip_restore_conflict', 'final': True, 'wip_stash': stash}), failed))
+
+    def recovered(db, repo, head, task, oid):
+        assert not trace.write_open()
+        assert (repo, head, task, oid) == (REPO, FINAL, failed, stash)
+        return case != 'unrecovered'
+
+    monkeypatch.setattr(gate, '_recovered_stash', recovered)
+    _row(q, retry, 'implement', 1396, 1797606065, cap_inherited_from=stamp, **declaration)
     _row(q, 'review-athena1382-pr1396-claude-5cb3f369', 'review', 1396, 1797658117,
          prev_task_id=retry, reviewed_sha=FINAL, verdict='approve')
     _api(monkeypatch, trace, [_pull(1396, FINAL, '2026-12-19T05:29:39Z')],
@@ -127,13 +189,19 @@ def test_1382_recorded_successor_and_read_only_rca(q, monkeypatch, trace, case):
     if case != 'landed':
         assert denied(q, _new_root(NEW, issue=1382), REFUSAL).blocking_task_id == BLOCKER
         return
+    with q._connect() as conn:
+        parsed = gate._project_rows(conn, 'agent_crew')
+    ids = {r['task_id']: (r, x) for r, x, *_ in parsed}
+    graph = gate._build_landed_index(ids, parsed, for_landing=True)[2]
+    assert graph[old] == {failed, retry}
+    assert failed not in graph
     assert q.enqueue(_new_root(NEW, issue=1382)) == NEW
     assert 'cap_inherited_from' not in q.get_task(NEW).context
 
 
 @pytest.mark.parametrize('case', [
     'landed', 'wrong_sha', 'short_sha', 'unmerged', 'no_line', 'no_batch',
-    'other_repo', 'diverged', 'early', 'open_leaf', 'unrecorded', 'wrong_leaf',
+    'other_repo', 'diverged', 'squash', 'mismatch', 'reset', 'non_target', 'early', 'open_leaf', 'unrecorded', 'wrong_leaf',
 ])
 def test_batch_landing(q, monkeypatch, trace, case):
     old = 'review-cont-athena1468-verify-cx-r0'
@@ -154,16 +222,126 @@ def test_batch_landing(q, monkeypatch, trace, case):
                   body=f'Refs #1468@{LEAF}' if case == 'no_line' else body)
     if case == 'other_repo':
         batch['base']['repo']['full_name'] = 'other/repo'
-    # The positive control models an ancestor-preserving merge. A squash whose
-    # source contains LEAF but whose merge commit diverged is insufficient.
-    ancestors = {(LEAF, BATCH_HEAD)} if case == 'diverged' else {(LEAF, MERGE)}
+    if case == 'non_target':
+        batch['base']['ref'] = 'staging'
+    # The actual squash diverges from LEAF. Only its reviewed source contains LEAF.
+    ancestors = set() if case == 'diverged' else {(LEAF, BATCH_HEAD)}
+    if case == 'landed':
+        ancestors.add((LEAF, MERGE))
     calls = _api(monkeypatch, trace, [leaf, batch], ancestors=ancestors,
+                 tip=R0 if case == 'reset' else TIP,
+                 reverse=[dict(batch, head={'sha': R0})] if case == 'mismatch' else None,
                  associated=[] if case == 'no_batch' else [batch])
-    if case != 'landed':
+    if case not in ('landed', 'squash'):
         denied(q, _new_root(issue=1465), REFUSAL)
         return
     for name in ('design-1465a-read-first-cx', 'design-1465b-exit-state-cx',
                  'design-1465c-lesson-match-cx', 'design-1465d-kr-inputs-cx'):
         assert q.enqueue(_new_root(name, issue=1465)) == name
         assert 'cap_inherited_from' not in q.get_task(name).context
-    assert f'compare/{LEAF}...{MERGE}' in calls
+    assert f'compare/{LEAF}...{BATCH_HEAD}' in calls
+    assert f'commits/{MERGE}/pulls' in calls
+    assert f'compare/{MERGE}...{TIP}' in calls
+
+
+def _stamp(root, pr):
+    return {'root_task_ids': [root], 'pr_numbers': [pr], 'fix_rounds': 1, 'extra_rounds': 0,
+                'corrective_rounds': 0, 'exhausted': True}
+
+
+@pytest.mark.parametrize('case', [
+    'ordinary', 'historical', 'unmerged', 'missing_approval', 'changed_head', 'no_declaration',
+    'ambiguous', 'other_repo', 'missing_prior', 'stamp_only', 'unstamped', 'wrong_prior', 'early', 'cycle', 'deep', 'recursive',
+])
+def test_replacement(q, monkeypatch, trace, case):
+    root = 'impl-7181a07b'
+    successor = 'impl-4810-horizon-unknown-r0'
+    request = 'impl-4810-okx-crypto-names-r0'
+    rc = '90568f3c3ecfbbb1f8eae7370466aa42f08c4b1e'
+    target = {'repo': ALPHA, 'issue': 4810}
+    _row(q, root, 'implement', 6121, 1793202766, **target)
+    _row(q, 'review-impl-7181a07b-r0', 'review', 6121, 1793203350, prev_task_id=root,
+         reviewed_sha=rc, verdict='request_changes', **target)
+    _row(q, 'fix', 'implement', 6121, 1793206496, prev_task_id='review-impl-7181a07b-r0',
+         result_commit='b8bae2eb6a88fc43ab518b1236d7571b28cb0357', **target)
+    _row(q, 'last-review', 'review', 6121, 1793206546, status='cancelled',
+         prev_task_id='fix', **target)
+    prior, number = root, 6121
+    for i in range({'recursive': 2, 'deep': 256}.get(case, 0)):
+        name = f'intermediate-{i}'
+        _row(q, name, 'implement', 7000+i, 1793300000+i*10, supersedes=number,
+             cap_inherited_from=_stamp(prior, number), **target)
+        prior, number = name, 7000+i
+    stamp = _stamp(prior, number)
+    declaration = {'cap_inherited_from': stamp, 'supersedes': number}
+    if case in ('historical', 'ambiguous'):
+        _row(q, 'impl-62a4d5f3', 'implement', 6121, 1793216505, **target)
+        stamp['root_task_ids'].append('impl-62a4d5f3')
+        if case == 'historical':
+            declaration['supersedes'] = {'pr_number': 6121, 'lineage_root_task_id': root}
+            _row(q, 'impl-be0ac9b3', 'implement', 6121, 1793247058, status='failed',
+                 repo=None, issue=4810)
+            stamp['root_task_ids'].append('impl-be0ac9b3')
+    if case == 'no_declaration':
+        declaration.clear()
+    if case == 'stamp_only':
+        del declaration['supersedes']
+    if case == 'unstamped':
+        del declaration['cap_inherited_from']
+    if case == 'wrong_prior':
+        declaration['supersedes'] = 9999
+    if case == 'missing_prior':
+        stamp['root_task_ids'].append('missing')
+    if case == 'cycle':
+        with q._connect() as conn:
+            conn.execute("UPDATE tasks SET context=? WHERE task_id=?", (json.dumps(dict(
+                target, supersedes=6340, cap_inherited_from=_stamp(successor, 6340))), root))
+    dest = dict(target, repo='other/repo') if case == 'other_repo' else target
+    _row(q, successor, 'implement', 6340, 1798089740, **dest, **declaration)
+    if case != 'missing_approval':
+        _row(q, 'approve', 'review', 6340, 1798090004, prev_task_id=successor,
+             reviewed_sha=R0 if case == 'changed_head' else SUCCESSOR, verdict='approve', **dest)
+    at = {'early': '2026-10-30T08:51:57Z', 'unmerged': None}.get(case, '2026-12-24T08:51:57Z')
+    pull = _pull(6340, SUCCESSOR, at, merge_commit_sha=LANDED, repo=ALPHA)
+    calls = _api(monkeypatch, trace, [pull], repo=ALPHA,
+                 ancestors={(R0, SUCCESSOR), (rc, SUCCESSOR)})
+    if case in ('ordinary', 'historical', 'recursive'):
+        assert q.enqueue(_new_root(request, **target)) == request
+        assert 'cap_inherited_from' not in q.get_task(request).context
+        assert 'pulls/6121' not in calls
+    else:
+        denied(q, _new_root(request, **target), REFUSAL)
+
+
+def test_recovered_stash_requires_exact_tracked_and_untracked_objects(tmp_path):
+    db = tmp_path / 'tasks.db'
+    db.touch()
+    work = tmp_path / 'repo'
+    work.mkdir()
+    (tmp_path / 'state.json').write_text(json.dumps({'db': str(db), 'repo_path': str(work)}))
+
+    def git(*args):
+        return subprocess.check_output(['git', '-C', str(work), *args], text=True).strip()
+
+    git('init', '-q')
+    git('config', 'user.name', 'Crew')
+    git('config', 'user.email', 'crew@example.com')
+    git('remote', 'add', 'origin', f'https://github.com/{REPO}.git')
+    tracked = work / 'tracked'
+    tracked.write_text('old')
+    git('add', 'tracked')
+    git('commit', '-qm', 'base')
+    tracked.write_text('saved')
+    (work / 'extra').write_text('new')
+    git('stash', 'push', '-u', '-m', 'agent_crew wip failed')
+    stash = git('rev-parse', 'refs/stash')
+    git('stash', 'apply', stash)
+    git('commit', '-qam', 'only tracked')
+    assert not gate._recovered_stash(str(db), REPO, git('rev-parse', 'HEAD'), 'failed', stash)
+    git('add', 'extra')
+    git('commit', '--amend', '-qm', 'recover both')
+    git('commit', '--allow-empty', '-qm', 'reviewed')
+    head = git('rev-parse', 'HEAD')
+    assert gate._recovered_stash(str(db), REPO, head, 'failed', stash)
+    assert not gate._recovered_stash(str(db), REPO, head, 'other', stash)
+    assert not gate._recovered_stash(str(db), 'other/repo', head, 'failed', stash)

@@ -126,6 +126,11 @@ def _new_root(name='impl-new-root', *, repo=ATHENA_REPO, issue=UMBRELLA_ISSUE, *
     return _athena_task(name, repo=repo, issue=issue, pr_number=None, **context)
 
 
+def _mock_target_landing(monkeypatch):
+    monkeypatch.setattr(github, 'landing_base_tip', lambda *_: SQUASH_SHA)
+    monkeypatch.setattr(github, 'verified_landing_at', lambda repo, pr, meta, *_: meta['merged_at'])
+
+
 def _mock_pr_metadata(monkeypatch, records):
     calls = []
 
@@ -137,7 +142,7 @@ def _mock_pr_metadata(monkeypatch, records):
         return value
 
     monkeypatch.setattr(github, 'pr_landing_metadata', fake_pr_landing_metadata)
-    monkeypatch.setattr(github, 'batch_merged_at', lambda *args: None)
+    _mock_target_landing(monkeypatch)
     monkeypatch.setattr(github, 'commit_contains', lambda *args: False)
     return calls
 
@@ -1060,6 +1065,7 @@ def test_pr_metadata_lookup_runs_outside_write_lock_even_on_refresh(
         observed.append((repo, int(pr_number), trace.write_open()))
         return _merged(HEAD_A)
 
+    _mock_target_landing(monkeypatch)
     monkeypatch.setattr(github, 'pr_landing_metadata', guarded_pr_metadata)
 
     # 1. Normal path: lookup runs before BEGIN IMMEDIATE, never inside it.

@@ -14,6 +14,7 @@ import math
 import os
 import re
 import sqlite3
+import subprocess
 import time
 from typing import NamedTuple
 
@@ -2077,7 +2078,10 @@ def _lookup_pr_metadata(repo, pr_number):
             return {"state": "unknown", "head_sha": "", "merged_at": None}
     except Exception:
         return {"state": "unknown", "head_sha": "", "merged_at": None}
-    return _normalize_pr_metadata(meta)
+    result = _normalize_pr_metadata(meta)
+    if isinstance(meta, dict):
+        result["pull"] = meta.get("pull")
+    return result
 
 
 #: Append-only authority event in ``task_exec_events`` retiring a failed
@@ -2337,6 +2341,7 @@ def _root_retirement_index(parsed, roots_by_id):
     members_by_root = {}
     rows_by_pr = {}
     row_info = {}
+    stamped_successors = {}
     for row, ctx, *_ in parsed:
         tid = row["task_id"]
         root = roots_by_id.get(tid)
@@ -2357,6 +2362,13 @@ def _root_retirement_index(parsed, roots_by_id):
                     rows_by_pr.setdefault(value, []).append(tid)
         if root is None:
             continue
+        # Retirement and same-lineage exclusions must see the entire cap
+        # history, even when a declaration cannot prove a landing edge.
+        history = ctx.get("cap_inherited_from")
+        if isinstance(history, dict) and isinstance(history.get("root_task_ids"), list):
+            for prior in history["root_task_ids"]:
+                if isinstance(prior, str) and prior in roots_by_id:
+                    stamped_successors.setdefault(prior, set()).add(root)
         members_by_root.setdefault(root, []).append(tid)
         if row["status"] in _ACTIVE_TASK_STATUSES:
             root_active.add(root)
@@ -2368,6 +2380,7 @@ def _root_retirement_index(parsed, roots_by_id):
         "members_by_root": members_by_root,
         "rows_by_pr": rows_by_pr,
         "row_info": row_info,
+        "stamped_successors": stamped_successors,
     }
 
 
@@ -2901,7 +2914,6 @@ def _build_landed_index(by_id, parsed, intents=(), *, for_landing=False):
     # including malformed/unresolved rows so missing/broken successors taint
     # the roots they claim to supersede.
     superseded_by = {}
-    retry_groups = {}
     for row, ctx, *_ in parsed:
         if "cap_inherited_from" not in ctx:
             continue
@@ -2931,68 +2943,65 @@ def _build_landed_index(by_id, parsed, intents=(), *, for_landing=False):
                         tainted_roots.update(owners)
 
         valid = (
-            my_root is not None
-            and my_root == tid
-            and my_root not in tainted_roots
+            my_root == tid and my_root not in tainted_roots and my_repo is not None
             and _valid_cap_history(inherited)
-            and my_repo is not None
-            and isinstance(raw_prs, list)
-            and isinstance(raw_priors, list)
-            and len(raw_priors) > 0
-            and all(isinstance(p, str) and p and p != my_root
-                    and p in members_by_root and roots_by_id.get(p) == p
-                    and root_repos.get(p) == {my_repo}
-                    for p in raw_priors)
+            and isinstance(raw_prs, list) and all(type(n) is int and n > 0 for n in raw_prs)
+            and isinstance(raw_priors, list) and bool(raw_priors)
+            and all(isinstance(p, str) and p != tid and roots_by_id.get(p) == p
+                    and root_repos.get(p, set()) <= {my_repo} for p in raw_priors)
         )
-        has_discussion = False
+        priors = set(raw_priors) if valid else set()
+        named = set()
+        if valid and for_landing:
+            # The cap stamp includes every historical claimant of a PR.
+            # Only an explicit, stamped identity may disambiguate ownership.
+            declared, named, error = superseded_targets("", ctx)
+            rca = ctx.get("failure_rca")
+            if isinstance(rca, dict) and rca.get("lineage_root_task_id"):
+                owner = rca["lineage_root_task_id"]
+                evidence = rca.get("evidence_ref")
+                if (not isinstance(owner, str) or (named and owner not in named)
+                        or not isinstance(evidence, str) or roots_by_id.get(evidence) != owner
+                        or type(rca.get("superseded_pr")) is not int
+                        or rca["superseded_pr"] not in declared):
+                    valid = False
+                elif not named:
+                    # A PR-only declaration cannot choose among competing
+                    # artifacts. Context-only references still carry cap.
+                    if any(r["pr_number"] in declared for p in priors - {owner}
+                           for r, _ in members_by_root[p]):
+                        valid = False
+                    named.add(owner)
+            valid = (valid and not error and bool(declared or named)
+                     and len(priors) == len(raw_priors)
+                     and named <= priors and len(set(raw_prs)) == len(raw_prs)
+                     and (not raw_prs or not declared or set(raw_prs) == declared))
         if valid:
-            prior_set = set(raw_priors)
-            for p_num in raw_prs:
-                if type(p_num) is not int or p_num <= 0:
-                    valid = False
-                    break
+            declared_owners = set()
+            for p_num in raw_prs or (declared if for_landing else ()):
                 owners, unresolved = _roots_owning_pr(p_num, my_repo)
-                # A standalone, completed RCA discussion may be stamped
-                # alongside the implementation it inspected (#1484). It
-                # references that PR without owning a second artifact.
-                if for_landing and len(owners) > 1 and owners <= prior_set:
-                    has_discussion = True
-                    owners = {owner for owner in owners if not (
-                        len(members_by_root[owner]) == 1
-                        and by_id[owner][0]["task_type"] == "discuss"
-                        and by_id[owner][0]["status"] == "completed"
-                        and owner not in tainted_roots)}
-                if unresolved or len(owners) != 1 or not owners <= prior_set:
+                declared_owners.update(owners)
+                if named:
+                    # Legacy rows with no repo may be in cap history, but
+                    # cannot supply a replacement edge or resolve a blocker.
+                    claims = {roots_by_id[t] for t in rows_by_pr.get(p_num, ())
+                              if row_meta[t][2] in (None, my_repo)}
+                    if (not claims <= priors or not claims & named
+                            or claims & tainted_roots):
+                        valid = False
+                        break
+                elif unresolved or len(owners) != 1 or not owners <= priors:
                     valid = False
                     break
+            if for_landing and not named and priors != declared_owners:
+                valid = False
+            priors = named or priors
+            valid = valid and all(root_repos.get(p) == {my_repo} for p in priors)
         if not valid:
             _taint_supersession_refs()
             continue
-        for prior in raw_priors:
+        for prior in priors:
             superseded_by.setdefault(prior, set()).add(my_root)
-
-        if has_discussion and row["task_type"] == "implement":
-            key = (my_repo, tuple(sorted(raw_priors)), tuple(sorted(raw_prs)))
-            retry_groups.setdefault(key, []).append((row, ctx))
-
-    # A failed attempt with no artifact is not a parallel leaf when the
-    # identical replacement was subsequently retried and produced a PR.
-    # Retain both roots and every edge for cap and same-PR binding.
-    for group in retry_groups.values():
-        for row, ctx in group:
-            tid = row["task_id"]
-            if (row["status"] != "failed" or len(members_by_root[tid]) != 1
-                    or root_prs.get(tid) or tid in superseded_by or ctx.get("result_artifact")
-                    or any(ctx.get(k) for k in _COMMIT_KEYS)):
-                continue
-            failed_at = _terminal_result_at(row, require_posted=True)
-            for later, later_ctx in group:
-                created = _valid_epoch(later["created_at"])
-                if (failed_at and created and failed_at < created and later["status"] == "completed"
-                        and row_meta[later["task_id"]][4] is not None
-                        and ctx.get("issue") == later_ctx.get("issue")
-                        and ctx["cap_inherited_from"] == later_ctx["cap_inherited_from"]):
-                    superseded_by.setdefault(tid, set()).add(later["task_id"])
 
     # Ambiguous work_intent membership (e.g. a resolved root grouped with an
     # unresolved task or an unrelated root) taints those roots.
@@ -3194,6 +3203,64 @@ def _lineage_prs(root, *, superseded_by, root_prs):
     return prs
 
 
+def _recovered_stash(db, repo, head, task, stash):
+    """Prove a dispatcher stash was committed intact in the approved source.
+
+    Match a single-parent commit on the same base by path, mode and blob IDs,
+    including the stash's separate untracked tree. No checkout or index writes.
+    """
+    from agent_crew.github import get_repo
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "--no-replace-objects", *args], cwd=path,
+            stderr=subprocess.DEVNULL, timeout=5, text=True)
+
+    def changes(*refs):
+        return set(git("diff-tree", "--no-commit-id", "--no-renames", "--no-abbrev",
+                       "-r", "--root", *refs).splitlines())
+
+    try:
+        with open(os.path.join(os.path.dirname(db), "state.json")) as stream:
+            state = json.load(stream)
+        path = state["repo_path"]
+        if not path or not db or not os.path.samefile(state["db"], db) or get_repo(path) != repo:
+            return False
+        parents, subject = git("show", "-s", "--format=%P%n%s", stash).splitlines()
+        parents = parents.split()
+        if len(parents) not in (2, 3) or not subject.endswith(": agent_crew wip " + task):
+            return False
+        base = parents[0]
+        saved = changes(base, stash)
+        if len(parents) == 3:
+            saved.update(changes(parents[2]))
+        history = git("rev-list", "--parents", "--ancestry-path", "--max-count=256",
+                      base + ".." + head)
+        children = [parts[0] for line in history.splitlines()
+                    if (parts := line.split())[1:] == [base]]
+        return bool(saved and len(children) == 1 and changes(base, children[0]) == saved)
+    except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
+        return False
+
+
+def _saved_work(conn, failed, successor, by_id, roots_by_id):
+    """Require affirmative work evidence for a failed leaf, never infer a retry."""
+    row, ctx = by_id[failed]
+    later, _ = by_id[successor]
+    at = _terminal_result_at(row, require_posted=True)
+    created = _valid_epoch(later["created_at"])
+    if (not at or not created or at >= created or row["status"] != "failed"
+            or row["task_type"] != "implement" or _checked_row_pr(row, ctx) != (None, False)
+            or ctx.get("result_artifact") or any(ctx.get(k) for k in _COMMIT_KEYS)
+            or any(root == failed and tid != failed for tid, root in roots_by_id.items())):
+        return None
+    record = conn.execute("SELECT error_info FROM tasks WHERE task_id=?", (failed,)).fetchone()
+    info = _parse_context(record[0]) if record else {}
+    if info.get("reason") == "wip_restore_conflict" and info.get("final") is True:
+        return _norm_sha(info.get("wip_stash"))
+    return None
+
+
 class _LandingCheck(NamedTuple):
     repo: str
     pr: int
@@ -3202,18 +3269,22 @@ class _LandingCheck(NamedTuple):
     row_at: float
     row_type: str
     blocking_sha: str | None
-    require_ancestry: bool
+    replacement: bool
+    saved_work: tuple
 
     def ancestors(self, head):
         """Only a later disposition can resolve a different recorded head."""
-        if not self.require_ancestry and self.expected_sha in (None, head):
+        if self.expected_sha in (None, head):
+            if self.saved_work:
+                return {self.blocking_sha} - {head} if self.blocking_sha else None
             return set()
-        if not self.blocking_sha or not self.expected_sha or self.row_at >= self.evidence_at:
+        if self.replacement or not self.blocking_sha or self.row_at >= self.evidence_at:
             return None
         return {self.blocking_sha, self.expected_sha} - {head}
 
 
-def _landing_checks(root, row, *, by_id, candidates, superseded_by, tainted_roots, target_repo):
+def _landing_checks(root, row, *, conn, by_id, roots_by_id, candidates, superseded_by,
+                    tainted_roots, target_repo):
     """Leaf checks required for ``row``'s lineage to count as landed, else ``None``.
 
     Returns ``None`` whenever the lineage cannot qualify (unresolved or tainted
@@ -3225,15 +3296,17 @@ def _landing_checks(root, row, *, by_id, candidates, superseded_by, tainted_root
     if root not in superseded_by:
         leaves = {root}
     else:
-        active, finished, leaves = set(), set(), set()
+        active, finished, leaves = set(), {}, set()
         stack = [(root, False)]
         while stack:
             node, leaving = stack.pop()
             if leaving:
                 active.remove(node)
-                finished.add(node)
+                finished[node] = 1 + max((finished[c] for c in superseded_by.get(node, ())), default=0)
+                if finished[node] > 256:
+                    return None
                 continue
-            if node in active or node in tainted_roots:
+            if node in active or node in tainted_roots or len(active) >= 256:
                 return None
             if node in finished:
                 continue
@@ -3251,10 +3324,17 @@ def _landing_checks(root, row, *, by_id, candidates, superseded_by, tainted_root
         return None
     blocking_sha, _ = _checked_test_sha(by_id[row["task_id"]][1])
     required = []
-    for leaf in sorted(leaves):
-        cand = candidates.get(leaf)
-        if cand is None:
+    saved_work = []
+    proven = leaves & candidates.keys()
+    for failed in sorted(leaves - proven):
+        if len(proven) != 1 or failed == root:
             return None
+        stash = _saved_work(conn, failed, next(iter(proven)), by_id, roots_by_id)
+        if not stash:
+            return None
+        saved_work.append((failed, stash))
+    for leaf in sorted(proven):
+        cand = candidates[leaf]
         leaf_repo, leaf_pr, expected_sha, evidence_at, approved = cand
         if target_repo and leaf_repo != target_repo:
             return None
@@ -3263,36 +3343,31 @@ def _landing_checks(root, row, *, by_id, candidates, superseded_by, tainted_root
                 return None
         elif row_at >= evidence_at and root != leaf:
             return None
-        inherited = by_id[leaf][1].get("cap_inherited_from", {})
-        # When a discussion also references the predecessor PR, require
-        # Git ancestry in addition to the server-stamped replacement edge.
-        shared_pr = root != leaf and any(
-            by_id[p][0]["task_type"] == "discuss"
-            and _checked_row_pr(*by_id[p])[0] in inherited["pr_numbers"]
-            for p in inherited.get("root_task_ids", ()))
+        replacement = "cap_inherited_from" in by_id[leaf][1]
+        if replacement and (not approved or not expected_sha):
+            return None
         required.append(_LandingCheck(leaf_repo, leaf_pr, expected_sha, evidence_at,
-                                      row_at, row["task_type"], blocking_sha, shared_pr))
+                                      row_at, row["task_type"], blocking_sha, replacement, tuple(saved_work)))
     return required
 
 
-def _is_landed_with_metadata(checks, pr_states):
+def _is_landed_with_metadata(checks, pr_states, branch):
     """Recheck the exact evidence prefetched outside the write transaction."""
     if not checks or not pr_states:
         return False
     for check in checks:
         raw = pr_states.get((check.repo, check.pr))
         meta = _normalize_pr_metadata(raw)
-        if meta["state"] == "closed":
-            if check.require_ancestry or not check.expected_sha or meta["head_sha"] != check.expected_sha:
-                return False
-            merged_at = _valid_epoch(raw.get("batch_merged_at"))
-        elif meta["state"] == "merged":
-            required = check.ancestors(meta["head_sha"])
-            if required is None or not required.issubset(raw.get("ancestors", ())):
-                return False
-            merged_at = meta["merged_at"]
-        else:
+        if meta["state"] not in ("merged", "closed") or raw.get("base_branch") != branch:
             return False
+        if not meta["head_sha"] or (meta["state"] == "closed" and check.expected_sha != meta["head_sha"]):
+            return False
+        required = check.ancestors(meta["head_sha"])
+        if required is None or not required.issubset(raw.get("ancestors", ())):
+            return False
+        if not set(check.saved_work).issubset(raw.get("recovered", ())):
+            return False
+        merged_at = _valid_epoch(raw.get("landed_at"))
         if merged_at is None or merged_at <= check.evidence_at:
             return False
         if check.row_type == "test" and check.row_at >= check.evidence_at:
@@ -3449,7 +3524,8 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
     resolved_ids = {row['task_id'] for row, _ in resolved}
     resolved_roots = {roots_by_id.get(node) for node in resolved_ids} - {None}
     retired_records = None
-    retire_index = None
+    retire_index = _root_retirement_index(parsed, roots_by_id)
+    stamped = retire_index["stamped_successors"]
     retired_check_cache = {}
     needed = {}
     eligible = []
@@ -3463,10 +3539,10 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
         if not (same_target or same_pr or in_target_roots or in_bound):
             continue
         row_pr, _ = _checked_row_pr(row, ctx)
-        chain_roots = _lineage_chain_roots(row_root, superseded_by=superseded_by)
+        chain_roots = _lineage_chain_roots(row_root, superseded_by=stamped)
         bound_by_pr = pr is not None and (
             same_pr or row_pr == pr
-            or pr in _lineage_prs(row_root, superseded_by=superseded_by, root_prs=root_prs))
+            or pr in _lineage_prs(row_root, superseded_by=stamped, root_prs=root_prs))
         if (bound_by_pr or in_bound or bool(chain_roots & bound_roots)
                 or row['task_id'] in resolved_ids or bool(chain_roots & resolved_roots)):
             continue
@@ -3478,38 +3554,46 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
         row_root = roots_by_id.get(row['task_id'])
         if retired_records is None:
             retired_records = _retired_lineage_records(conn, project=project)
-            if retired_records:
-                retire_index = _root_retirement_index(parsed, roots_by_id)
         if retired_records:
             if row_root not in retired_check_cache:
                 retired_check_cache[row_root] = _is_retired_root(
                     row_root, conn=conn, retired_records=retired_records,
-                    superseded_by=superseded_by, tainted_roots=tainted_roots,
+                    superseded_by=stamped, tainted_roots=tainted_roots,
                     root_prs=root_prs, retire_index=retire_index,
                     target_repo=target[0],
                 )
             if retired_check_cache[row_root]:
                 continue
         checks = _landing_checks(
-            row_root, row, by_id=by_id, candidates=candidates,
+            row_root, row, conn=conn, by_id=by_id, roots_by_id=roots_by_id, candidates=candidates,
             superseded_by=superseded_by, tainted_roots=tainted_roots,
             target_repo=target[0])
         for check in checks or ():
             needed.setdefault((check.repo, check.pr), []).append(check)
 
-    from agent_crew.github import batch_merged_at, commit_contains
+    from agent_crew.github import commit_contains, landing_base_tip, verified_landing_at
+    branch = context.get("base_branch", "main")
+    tips = {}
     for key, checks in sorted(needed.items()):
-        if key in pr_states:
-            continue
         repo, pr_num = key
+        if key in pr_states and pr_states[key].get("base_branch") == branch:
+            continue
         meta = pr_states[key] = _lookup_pr_metadata(repo, pr_num)
+        meta["base_branch"] = branch
         head = meta["head_sha"]
-        if meta["state"] == "closed" and head and any(c.expected_sha == head for c in checks):
-            meta["batch_merged_at"] = batch_merged_at(repo, pr_num, head)
-        elif meta["state"] == "merged":
+        if not head or meta["state"] not in ("merged", "closed"):
+            continue
+        if repo not in tips:
+            tips[repo] = landing_base_tip(repo, branch)
+        meta["landed_at"] = verified_landing_at(repo, pr_num, meta, branch, tips[repo])
+        meta.pop("pull", None)
+        work = {item for check in checks for item in check.saved_work}
+        if work and meta["landed_at"]:
+            db = conn.execute("PRAGMA database_list").fetchone()[2]
+            meta["recovered"] = {item for item in work if _recovered_stash(db, repo, head, *item)}
+        if meta["landed_at"]:
             required = {sha for check in checks for sha in check.ancestors(head) or ()}
-            if required:
-                meta["ancestors"] = {sha for sha in required if commit_contains(repo, head, sha)}
+            meta["ancestors"] = {sha for sha in required if commit_contains(repo, head, sha)}
     return pr_states
 
 
@@ -3627,19 +3711,20 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
                     landed_index = _build_landed_index(by_id, parsed, intents=intents, for_landing=True)
                     resolved_roots = {landed_index[0].get(node) for node in resolved_ids} - {None}
                     retire_index = _root_retirement_index(parsed, landed_index[0])
+                    stamped = retire_index["stamped_successors"]
                 roots_by_id, candidates, superseded_by, tainted_roots, root_prs = landed_index
                 row_root = roots_by_id.get(row['task_id'])
                 row_pr, _ = _checked_row_pr(row, ctx)
-                chain_roots = _lineage_chain_roots(row_root, superseded_by=superseded_by)
+                chain_roots = _lineage_chain_roots(row_root, superseded_by=stamped)
                 bound_by_pr = pr is not None and (
                     row_pr == pr
-                    or pr in _lineage_prs(row_root, superseded_by=superseded_by, root_prs=root_prs))
+                    or pr in _lineage_prs(row_root, superseded_by=stamped, root_prs=root_prs))
                 if (not bound_by_pr and not (chain_roots & roots)
                         and row['task_id'] not in resolved_ids
                         and not (chain_roots & resolved_roots)):
                     if can_skip_retired and _retired_reappeared_in_supersession(
                         row_root, retired_records=retired_records,
-                        superseded_by=superseded_by,
+                        superseded_by=stamped,
                     ):
                         raise LineageHumanGateError(
                             row['task_id'], 'UNKNOWN_LINEAGE:retired_lineage_superseded')
@@ -3648,7 +3733,7 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
                             retired_check_cache[row_root] = _is_retired_root(
                                 row_root, conn=conn,
                                 retired_records=retired_records,
-                                superseded_by=superseded_by,
+                                superseded_by=stamped,
                                 tainted_roots=tainted_roots,
                                 root_prs=root_prs,
                                 retire_index=retire_index,
@@ -3658,10 +3743,10 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
                             continue
                     if can_skip_landed:
                         checks = _landing_checks(
-                            row_root, row, by_id=by_id, candidates=candidates,
+                            row_root, row, conn=conn, by_id=by_id, roots_by_id=roots_by_id, candidates=candidates,
                             superseded_by=superseded_by, tainted_roots=tainted_roots,
                             target_repo=target[0])
-                        if _is_landed_with_metadata(checks, pr_states):
+                        if _is_landed_with_metadata(checks, pr_states, context.get("base_branch", "main")):
                             continue
             failed.append(row['task_id'])
     if not failed:
