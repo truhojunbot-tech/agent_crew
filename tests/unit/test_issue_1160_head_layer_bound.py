@@ -13,6 +13,7 @@ predicate from the executed SQL and shows the same check then fails.
 """
 import json
 import sqlite3
+import threading
 import time
 from contextlib import closing, contextmanager
 
@@ -25,6 +26,7 @@ from agent_crew.memory_runtime import LAYERS, MemoryRecord, MemoryScope
 CHECKPOINT_ROWS = 80_000
 SCOPE = MemoryScope(project="alfred")
 LAYER_INDEX = "USING INDEX sqlite_autoindex_adr001_memory_1 (layer=?)"
+PRINCIPLE_INDEX = "USING INDEX idx_adr001_owner_principle (layer=?)"
 ROWID_LOOKUP = "USING INTEGER PRIMARY KEY (rowid=?)"
 #: #716 rejoin: a family probe seeks one logical key inside one layer, which
 #: is strictly narrower than LAYER_INDEX.
@@ -184,7 +186,8 @@ def test_render_head_is_under_budget_and_layer_indexed_on_80k_checkpoints(big_st
     plans = _plans(big_store.path, state["seen"])
     assert len(plans) == 2
     for sql, detail in plans:
-        assert _memory_access(detail) == ["SEARCH m " + LAYER_INDEX], (sql, detail)
+        index = PRINCIPLE_INDEX if "owner_principle" in sql else LAYER_INDEX
+        assert _memory_access(detail) == ["SEARCH m " + index], (sql, detail)
     assert state["steps"] < BOUNDED_STEPS, state["steps"]
 
 
@@ -225,7 +228,7 @@ def test_retrieve_ranked_reads_are_layer_or_rowid_bounded(big_store, monkeypatch
         if sql == MAX_ROWID_SQL:
             assert access == ["SEARCH adr001_memory"], (sql, detail)
             continue
-        assert access and all(line.endswith((LAYER_INDEX, LAYER_KEY_RANGE, ROWID_LOOKUP))
+        assert access and all(line.endswith((LAYER_INDEX, PRINCIPLE_INDEX, LAYER_KEY_RANGE, ROWID_LOOKUP))
                               for line in access), (sql, detail)
     # FTS reads are not in the plans above; the step count bounds them too.
     # Unbounded, the FTS walk alone visits every checkpoint posting.
@@ -291,3 +294,121 @@ def test_standing_decision_outside_decision_layer_is_not_in_head(tmp_path, layer
     head = store.render_head("alfred")
     keys = [row["key"] for row in head["records"] + head["standing_overflow"]]
     assert keys == ["standing:served"]
+
+
+# #1485: a layer-only seek still reads every procedural payload.
+def test_principle_index_on_already_migrated_store(tmp_path, monkeypatch):
+    path = str(tmp_path / "memory.db")
+    store = HybridMemoryStorage(path, embedder=None)
+    _seed_signal_rows(store)
+    store.close()
+    with sqlite3.connect(path) as db:
+        db.execute("DROP INDEX IF EXISTS idx_adr001_owner_principle")
+        db.executemany(
+            "INSERT INTO adr001_memory(layer,key,value,scope,version,created) "
+            "VALUES('procedural',?,'{}',?,1,1)",
+            ((f"other:{i}", '{"project":"alfred"}') for i in range(1000)))
+        before = db.execute("SELECT rowid,* FROM adr001_memory ORDER BY rowid").fetchall()
+    monkeypatch.setattr(memory_hybrid, "ensure_index_schema", lambda db: pytest.fail("backfill"))
+    store = HybridMemoryStorage(path, embedder=None)
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT rowid,* FROM adr001_memory ORDER BY rowid").fetchall() == before
+    with _instrumented(monkeypatch) as state:
+        head = store.render_head("alfred")
+    plans = _plans(path, state["seen"])
+    assert [_memory_access(detail) for _, detail in plans] == [
+        ["SEARCH m " + PRINCIPLE_INDEX], ["SEARCH m " + LAYER_INDEX]]
+    assert state["steps"] < 5
+    assert [r["key"] for r in head["records"][:2]] == ["owner_principle:review", "principle:by-kind"]
+    result = store.retrieve_ranked(SCOPE, "signal", "bot", 30, 16000)
+    assert result["mode"] == "lexical_only" and result["status"] == "COMPLETE"
+    assert result["head"] == head["records"] and result["middle"]
+
+
+def test_principle_membership_and_effectiveness(tmp_path):
+    store = HybridMemoryStorage(str(tmp_path / "memory.db"), embedder=None)
+    kind = {"kind": "owner_principle"}
+    for key, value in [
+        ("by-kind", kind), ("owner_principle:prefix", {}), ("owner_principle:both", kind),
+        ("plain", {}), ("ownerXprinciple:unrelated", {}), ("invalid", kind),
+        ("owner_principle:retired", {}),
+    ]:
+        _put(store, "procedural", key, value)
+    _put(store, "procedural", "foreign", kind, MemoryScope(project="other"))
+    _put(store, "decision", "owner_principle:elsewhere", kind)
+    expired = {"lifecycle": {"status": "active", "adoption_receipt": {},
+                             "procedure": {"state": "active", "expires_at": 1, "procedure_id": "x",
+                                           "version": 1, "title": "old", "rule": "expired"}}}
+    with sqlite3.connect(store.path) as db:
+        db.execute("INSERT INTO adr001_memory(layer,key,value,scope,version,created) "
+                   "VALUES('procedural','owner_principle:expired',?,?,1,1)",
+                   (json.dumps(expired), '{"project":"alfred"}'))
+        db.execute("UPDATE adr001_memory SET invalidated_at=1 WHERE key='invalid'")
+        db.execute("UPDATE adr001_memory SET superseded_by='new' WHERE key='owner_principle:retired'")
+    assert [r["key"] for r in store.render_head("alfred")["records"]] == [
+        "by-kind", "owner_principle:both", "owner_principle:prefix"]
+
+
+@pytest.mark.parametrize("stop", ["cancel", "spent", "principles", "standing"])
+def test_head_budget_stops_before_publishing_partial_rows(tmp_path, monkeypatch, stop):
+    now = [0.0]
+    store = HybridMemoryStorage(str(tmp_path / "memory.db"), embedder=None, clock=lambda: now[0])
+    _seed_signal_rows(store)
+    cancel = threading.Event()
+    state = {}
+
+    def interrupt(sql, params):
+        if "owner_principle" in sql and stop == "principles":
+            now[0] += .160  # More than half the budget, less than the whole.
+        if "standing_decision" in sql:
+            if stop == "cancel":
+                cancel.set()
+            if stop == "standing":
+                now[0] += .160
+        return sql, params
+
+    with _instrumented(monkeypatch, interrupt) as trace:
+        result = store.retrieve_ranked(SCOPE, "signal", "bot", 30, 16000, fallback_marker=cancel,
+                                       deadline=0 if stop == "spent" else None, response_state=state)
+    assert result["mode"] == "fallback" and result["status"] == "PARTIAL"
+    assert result["head_verification"] == "unverified"
+    assert result["head"] == result["middle"] == []
+    assert "head_snapshot" not in state
+    if stop == "spent":
+        assert not trace["seen"]
+    if stop == "principles":
+        assert not any("standing_decision" in sql for sql, _ in trace["seen"])
+
+
+def test_progress_interrupt_discards_principles(tmp_path, monkeypatch):
+    store = HybridMemoryStorage(str(tmp_path / "memory.db"), embedder=None)
+    _put(store, "procedural", "owner_principle:one", {})
+    with sqlite3.connect(store.path) as db:
+        db.executemany(
+            "INSERT INTO adr001_memory(layer,key,value,scope,version,created) "
+            "VALUES('decision',?,'{}',?,1,1)",
+            ((f"decision:{i}", '{"project":"alfred"}') for i in range(100)))
+    cancel = threading.Event()
+
+    def interrupt(sql, params):
+        if "standing_decision" in sql:
+            cancel.set()
+        return sql, params
+
+    with _instrumented(monkeypatch, interrupt) as trace:
+        head = store.render_head("alfred", cancel=cancel)
+    assert trace["steps"] > 0
+    assert head["mode"] == "fallback" and head["reason"] == "cancelled"
+    assert head["records"] == head["standing_overflow"] == []
+
+
+@pytest.mark.parametrize("stop", ["cancel", "spent"])
+def test_render_head_checks_even_below_progress_interval(tmp_path, stop):
+    store = HybridMemoryStorage(str(tmp_path / "memory.db"), embedder=None)
+    _put(store, "procedural", "owner_principle:one", {})
+    cancel = threading.Event()
+    if stop == "cancel":
+        cancel.set()
+    head = store.render_head("alfred", cancel=cancel, deadline=0 if stop == "spent" else None)
+    assert head["mode"] == "fallback" and head["status"] == "PARTIAL"
+    assert head["records"] == head["standing_overflow"] == []
