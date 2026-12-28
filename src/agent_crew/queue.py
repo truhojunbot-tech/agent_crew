@@ -10777,7 +10777,7 @@ class TaskQueue:
         wip_stash: Optional[str] = None,
         wip_stash_error: Optional[str] = None,
         wip_worktree: Optional[str] = None,
-        release: bool = True,
+        release: Optional[bool] = None,
     ) -> dict:
         """Atomically persist immutable caller-bound worktree evidence and release once if eligible.
 
@@ -10786,6 +10786,13 @@ class TaskQueue:
         transaction so delayed cleanup from an earlier attempt, active rows,
         future/reversed timestamps, and competing terminal results fail closed.
         """
+        if not isinstance(worktree_clean, bool):
+            return {"recorded": False, "released": False, "reason": "invalid_worktree_clean"}
+        if not isinstance(release, bool):
+            return {"recorded": False, "released": False, "reason": "invalid_release"}
+        if (type(observed_at) not in (int, float)
+                or (isinstance(observed_at, float) and not math.isfinite(observed_at))):
+            return {"recorded": False, "released": False, "reason": "invalid_observed_at"}
         is_dirty_stash = bool(wip_stash or wip_stash_error)
         if type(expected_attempt) is not int or expected_attempt < 1:
             return {"recorded": False, "released": False, "reason": "invalid_expected_attempt"}
@@ -10818,12 +10825,7 @@ class TaskQueue:
                 conn.rollback()
                 return {"recorded": False, "released": False, "reason": "receipt_mismatch"}
 
-            write_now = time.time()
-            obs = write_now if observed_at is None else observed_at
-            if not isinstance(obs, (int, float)) or isinstance(obs, bool) or not math.isfinite(obs):
-                conn.rollback()
-                return {"recorded": False, "released": False, "reason": "invalid_observed_at"}
-            if obs > write_now:
+            if observed_at > time.time():
                 conn.rollback()
                 return {"recorded": False, "released": False, "reason": "future_observed_at"}
 
@@ -10834,7 +10836,7 @@ class TaskQueue:
                 if row["result_posted_at"] != expected_result_posted_at:
                     conn.rollback()
                     return {"recorded": False, "released": False, "reason": "posted_at_mismatch"}
-                if obs < expected_result_posted_at:
+                if observed_at < expected_result_posted_at:
                     conn.rollback()
                     return {"recorded": False, "released": False, "reason": "stale_observed_at"}
                 events = conn.execute(
@@ -10872,7 +10874,7 @@ class TaskQueue:
                             or row["result_posted_at"] != expected_result_posted_at):
                         conn.rollback()
                         return {"recorded": False, "released": False, "reason": "posted_at_mismatch"}
-                    if obs < expected_result_posted_at:
+                    if observed_at < expected_result_posted_at:
                         conn.rollback()
                         return {"recorded": False, "released": False, "reason": "stale_observed_at"}
                 if expected_failure_event_id is not None:
@@ -10935,7 +10937,7 @@ class TaskQueue:
                     info["worktree_evidence_posted_at"] = expected_result_posted_at
                 if expected_failure_event_id is not None:
                     info["worktree_evidence_failure_event_id"] = expected_failure_event_id
-                info["worktree_evidence_observed_at"] = obs
+                info["worktree_evidence_observed_at"] = observed_at
                 info["worktree_evidence_state"] = "recorded"
                 conn.execute(
                     "UPDATE tasks SET error_info=? WHERE task_id=?",
@@ -11023,9 +11025,11 @@ class TaskQueue:
                     continue
                 tid = obligation["task_id"]
                 try:
+                    # Preserve missing and malformed values for the setter to reject.
+                    # Startup marks the pending attempt unobserved_lost in phase 3.
                     rec = self.record_failed_worktree_evidence(
                         tid,
-                        worktree_clean=bool(obligation.get("worktree_clean")),
+                        worktree_clean=obligation.get("worktree_clean"),
                         expected_attempt=obligation.get("expected_attempt"),
                         expected_receipt_id=obligation.get("expected_receipt_id"),
                         expected_result_posted_at=obligation.get("expected_result_posted_at"),
@@ -11035,7 +11039,7 @@ class TaskQueue:
                         wip_stash=obligation.get("wip_stash"),
                         wip_stash_error=obligation.get("wip_stash_error"),
                         wip_worktree=obligation.get("wip_worktree"),
-                        release=bool(obligation.get("release", True)),
+                        release=obligation.get("release"),
                     )
                 except sqlite3.Error:
                     # DB fault persists — keep the durable obligation file for the next tick/restart.

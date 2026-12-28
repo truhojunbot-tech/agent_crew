@@ -122,6 +122,7 @@ def _fail_dispatched(
                 expected_receipt_id=binding["receipt_id"],
                 expected_result_posted_at=binding["result_posted_at"],
                 expected_failure_event_id=binding["failure_event_id"],
+                observed_at=time.time(),
                 head_sha=(worktree_head_sha if worktree_head_sha is not None else head_sha),
                 release=False,
             )
@@ -736,6 +737,7 @@ def test_f1_f4_restart_observation_before_and_after_worktree_evidence(
         expected_receipt_id=binding["receipt_id"],
         expected_result_posted_at=binding["result_posted_at"],
         expected_failure_event_id=binding["failure_event_id"],
+        observed_at=time.time(),
         head_sha=HEAD_A, release=True,
     )
     assert lost_attempt == {"recorded": False, "released": False, "reason": "obligation_lost"}
@@ -766,6 +768,7 @@ def test_f1_f4_restart_recovers_persisted_evidence_missing_release(
         expected_receipt_id=binding["receipt_id"],
         expected_result_posted_at=binding["result_posted_at"],
         expected_failure_event_id=binding["failure_event_id"],
+        observed_at=time.time(),
         head_sha=HEAD_A, release=False,
     )
     assert rec == {"recorded": True, "released": False}
@@ -1110,6 +1113,7 @@ def test_f4_reconcile_recovers_config_error_without_named_target_and_skips_named
         expected_receipt_id=b2["receipt_id"],
         expected_result_posted_at=b2["result_posted_at"],
         expected_failure_event_id=b2["failure_event_id"],
+        observed_at=time.time(),
         wip_stash=HEAD_C, wip_worktree="/tmp/wt", release=False,
     )
     # Second call attempting to flip dirty -> clean must NOT overwrite immutable evidence.
@@ -1119,6 +1123,7 @@ def test_f4_reconcile_recovers_config_error_without_named_target_and_skips_named
         expected_receipt_id=b2["receipt_id"],
         expected_result_posted_at=b2["result_posted_at"],
         expected_failure_event_id=b2["failure_event_id"],
+        observed_at=time.time(),
         head_sha=HEAD_A, release=True,
     )
     assert res["released"] is False
@@ -1271,6 +1276,7 @@ def test_r1_f1_late_cleanup_from_attempt1_rejected_against_in_progress_attempt2(
         "term1", worktree_clean=True,
         expected_attempt=1, expected_receipt_id=b1["receipt_id"],
         expected_result_posted_at=time.time(), expected_failure_event_id=1,
+        observed_at=time.time(),
         head_sha=HEAD_A, release=True,
     )
     assert res1["recorded"] is False and res1["released"] is False
@@ -1279,6 +1285,7 @@ def test_r1_f1_late_cleanup_from_attempt1_rejected_against_in_progress_attempt2(
         "term1", worktree_clean=True,
         expected_attempt=2, expected_receipt_id=b2["receipt_id"],
         expected_result_posted_at=time.time(), expected_failure_event_id=1,
+        observed_at=time.time(),
         head_sha=HEAD_A, release=True,
     )
     assert res2 == {"recorded": False, "released": False, "reason": "non_terminal_or_completed"}
@@ -1324,6 +1331,7 @@ def test_r1_f1_stale_future_reversed_timestamps_stale_receipt_and_competing_term
         expected_attempt=b["dispatch_attempt"], expected_receipt_id="stale-receipt-id",
         expected_result_posted_at=b["result_posted_at"],
         expected_failure_event_id=b["failure_event_id"],
+        observed_at=time.time(),
         head_sha=HEAD_A, release=True,
     )
     assert r_rcpt == {"recorded": False, "released": False, "reason": "receipt_mismatch"}
@@ -1334,6 +1342,7 @@ def test_r1_f1_stale_future_reversed_timestamps_stale_receipt_and_competing_term
         expected_attempt=b["dispatch_attempt"], expected_receipt_id=b["receipt_id"],
         expected_result_posted_at=b["result_posted_at"],
         expected_failure_event_id=b["failure_event_id"] + 999,
+        observed_at=time.time(),
         head_sha=HEAD_A, release=True,
     )
     assert r_ev == {"recorded": False, "released": False, "reason": "failure_event_mismatch"}
@@ -1344,6 +1353,7 @@ def test_r1_f1_stale_future_reversed_timestamps_stale_receipt_and_competing_term
         expected_attempt=b["dispatch_attempt"], expected_receipt_id=b["receipt_id"],
         expected_result_posted_at=b["result_posted_at"],
         expected_failure_event_id=b["failure_event_id"],
+        observed_at=time.time(),
         head_sha=HEAD_A, release=False,
     )
     assert r_ok == {"recorded": True, "released": False}
@@ -1837,3 +1847,104 @@ def test_r1_f5_dirty_worktree_db_fault_refuses_reset_and_recovers_dirty_no_relea
     assert q.get_task("term1").error_info["worktree_clean"] is False
     assert q.get_task("term1").error_info.get("wip_stash")
     denied(q, terminal("term1b", model="strong"), "terminal_rounds_exhausted")
+
+
+@pytest.fixture
+def pending_worktree_obligation(spent, monkeypatch):
+    monkeypatch.setattr(TaskQueue, "_resolve_review_head", lambda *a: HEAD_A)
+    assert spent.enqueue(terminal("term1", model="strong")) == "term1"
+    _fail_dispatched(spent, "term1", model="strong", record_worktree_evidence=False)
+    binding = spent.get_failed_attempt_binding("term1")
+    assert binding is not None
+    return {
+        "task_id": "term1",
+        "expected_attempt": binding["dispatch_attempt"],
+        "expected_receipt_id": binding["receipt_id"],
+        "expected_result_posted_at": binding["result_posted_at"],
+        "expected_failure_event_id": binding["failure_event_id"],
+        "head_sha": HEAD_A,
+        "observed_at": binding["result_posted_at"],
+        "worktree_clean": True,
+        "release": True,
+    }
+
+
+@pytest.mark.parametrize("patch, omit", [
+    ({"worktree_clean": "false"}, None),
+    ({"release": "false"}, None),
+    ({"worktree_clean": 1}, None),
+    ({"release": 1}, None),
+    ({}, "worktree_clean"),
+    ({}, "release"),
+    ({}, "observed_at"),
+    ({"observed_at": None}, None),
+    ({"observed_at": float("nan")}, None),
+    ({"observed_at": float("inf")}, None),
+    ({"observed_at": True}, None),
+    ({"observed_at": 0}, None),
+    ({"observed_at": 10**12}, None),
+    ({"worktree_clean": "false", "release": "false"}, "observed_at"),
+], ids=[
+    "clean-string", "release-string", "clean-int", "release-int",
+    "missing-clean", "missing-release", "missing-time", "null-time",
+    "nan", "infinity", "bool-time", "stale", "future", "combined",
+])
+def test_restart_holds_malformed_worktree_obligation(
+    spent, pending_worktree_obligation, tmp_path, patch, omit
+):
+    obligation = {**pending_worktree_obligation, **patch}
+    if omit:
+        del obligation[omit]
+    assert spent.persist_worktree_evidence_obligation(obligation)
+
+    restarted = TaskQueue(spent.db_path)
+    assert restarted.reconcile_provider_no_work_releases(mark_lost_obligations=True) == []
+    info = restarted.get_task("term1").error_info
+    assert info["worktree_evidence_state"] == "unobserved_lost"
+    assert "worktree_clean" not in info
+    assert "worktree_evidence_observed_at" not in info
+    assert restarted.reconcile_provider_no_work_releases(mark_lost_obligations=True) == []
+    assert restarted.release_provider_no_work_failure("term1") is False
+    assert _releases(restarted) == []
+    denied(restarted, terminal("term1b"), "terminal_rounds_exhausted")
+    signed = _signed_for_replace(
+        restarted, tmp_path, review_id="review5", finding="555", replaces="term1", task_id="term1b"
+    )
+    denied(signed, _named_terminal("term1b", "term1"), "worktree_edits_recorded")
+
+
+@pytest.mark.parametrize("clean", [True, False])
+def test_restart_replays_valid_worktree_obligation_once(spent, pending_worktree_obligation, clean):
+    obligation = {**pending_worktree_obligation, "worktree_clean": clean}
+    assert spent.persist_worktree_evidence_obligation(obligation)
+    restarted = TaskQueue(spent.db_path)
+    released = restarted.reconcile_provider_no_work_releases(mark_lost_obligations=True)
+    assert released == (["term1"] if clean else [])
+    info = restarted.get_task("term1").error_info
+    assert info["worktree_clean"] is clean
+    assert info["worktree_evidence_observed_at"] == obligation["observed_at"]
+    assert restarted.reconcile_provider_no_work_releases(mark_lost_obligations=True) == []
+    if clean:
+        assert len(_releases(restarted)) == 1
+        assert restarted.enqueue(terminal("term1b")) == "term1b"
+    else:
+        assert _releases(restarted) == []
+        denied(restarted, terminal("term1b"), "terminal_rounds_exhausted")
+
+
+@pytest.mark.parametrize("field, reason", [
+    ("worktree_clean", "invalid_worktree_clean"),
+    ("release", "invalid_release"),
+    ("observed_at", "invalid_observed_at"),
+])
+def test_setter_rejects_malformed_worktree_evidence(spent, pending_worktree_obligation, field, reason):
+    obligation = pending_worktree_obligation.copy()
+    if field == "observed_at":
+        del obligation[field]
+    else:
+        obligation[field] = "false"
+    assert spent.record_failed_worktree_evidence(**obligation) == {
+        "recorded": False, "released": False, "reason": reason,
+    }
+    assert spent.get_task("term1").error_info["worktree_evidence_state"] == "pending"
+    assert _releases(spent) == []
