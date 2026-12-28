@@ -83,12 +83,16 @@ def legacy(monkeypatch):
 @pytest.mark.parametrize("query", ["owner statement decision", "decision", "checkpoint", "signal", "", "!!!"])
 @pytest.mark.parametrize("layer", ["episodic", "procedural"])
 def test_byte_parity(snapshot, monkeypatch, query, layer):
+    # A worker pause can exhaust the 250 ms production deadline on just one
+    # read. Compare completed reads here and exercise expiry in test_deadline.
+    monkeypatch.setenv("AGENT_CREW_SHADOW_MEMORY_TIMEOUT_SECONDS", "10")
     before = Path(snapshot.path).read_bytes()
     actual = read(snapshot, query, layer)
     with monkeypatch.context() as patch:
         legacy(patch)
         expected = read(snapshot, query, layer)
-    assert actual["status"] == "AVAILABLE"
+    assert actual["status"] == "AVAILABLE", actual["reason"]
+    assert expected["status"] == "AVAILABLE", expected["reason"]
     assert serialized(actual) == serialized(expected)
     assert Path(snapshot.path).read_bytes() == before
 
