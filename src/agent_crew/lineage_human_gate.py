@@ -34,6 +34,21 @@ _RESULT_OR_COMMIT_EVENTS = frozenset({
 _PREDISPATCH_TERMINAL_EVENTS = frozenset({
     "force_failed", "dispatcher_failed", "pre_dispatch_refused", "failed",
 })
+# Only these task transitions can prove an uninterrupted dispatcher history.
+# A quota hold ends the attempt, and resumption requires a fresh claim.
+_ROOT_EXECUTION_NEXT = {
+    None: {"claimed"},
+    "claimed": {"dispatched", "requeued", "dispatcher_failed"},
+    "dispatched": {"codex_quota_parked", "requeued", "dispatcher_failed"},
+    "codex_quota_parked": {"codex_quota_resumed"},
+    "codex_quota_resumed": {"claimed"},
+    "requeued": {"claimed"},
+}
+_NOTICE_EVENTS = frozenset({
+    "coordinator_notice_pending", "coordinator_notice", "notice_wake_key",
+    "coordinator_notice_failed", "coordinator_notice_ack_pending",
+    "coordinator_notice_delivered", "coordinator_notice_unresolved", "coordinator_notice_gave_up",
+})
 _NAMED_REPLACEABLE_TIMEOUT_KINDS = frozenset({
     "timeout", "dispatcher_idle_timeout",
 })
@@ -851,12 +866,17 @@ def _replacement_refusal(conn, child, *, named, review_ctx, current_pr_head):
 
 def _replacement_execution_refusal(conn, row, ctx, *, mode: Literal["named", "void", "root"]):
     """Check for worker output before applying the grant-specific requirements."""
+    if mode == "root" and (row["task_type"] != "implement" or row["status"] != "failed"
+                           or row["pr_number"] is not None or ctx.get("pr_number") is not None):
+        return "unproved_failure"
     evidence = conn.execute(
         "SELECT error_info, summary, dispatched_at, dispatch_channel, dispatch_agent, "
         "dispatch_target, dispatch_attempt, push_at, dispatch_pane_id, last_heartbeat_at, "
         "EXISTS(SELECT 1 FROM dispatch_nonces WHERE receipt_id=tasks.receipt_id) AS nonce "
         "FROM tasks WHERE task_id=?", (row["task_id"],),
     ).fetchone()
+    if evidence is None or not isinstance(evidence["summary"] or "", str):
+        return "unproved_failure"
     try:
         error = json.loads(evidence["error_info"] or "{}")
     except (TypeError, ValueError, RecursionError):
@@ -873,6 +893,8 @@ def _replacement_execution_refusal(conn, row, ctx, *, mode: Literal["named", "vo
     events = set()
     posted = row["result_posted_at"]
     dispatcher_failed = False
+    previous = last_dispatch = None
+    previous_at = attempts = 0
     timeout_result = None
     legacy_timeout_notice = False
     for event in conn.execute(
@@ -886,11 +908,6 @@ def _replacement_execution_refusal(conn, row, ctx, *, mode: Literal["named", "vo
             return "invalid_event_fields"
         if not isinstance(fields, dict) or any(fields.get(k) for k in _COMMIT_KEYS):
             return "invalid_or_commit_event"
-        # _record_end_on writes both timestamps from the exact same value.
-        if (ev_name == "dispatcher_failed" and fields.get("status") == "failed"
-                and event["at"] == posted):
-            dispatcher_failed = True
-            continue
         if (mode == "named" and row["status"] == "timed_out" and ev_name == "result"
                 and fields.get("outcome") == "timed_out"
                 and fields.get("status") in (None, "timed_out")
@@ -900,6 +917,33 @@ def _replacement_execution_refusal(conn, row, ctx, *, mode: Literal["named", "vo
             continue
         if ev_name in _RESULT_OR_COMMIT_EVENTS:
             return "worker_result_or_commit"
+        if mode == "root":
+            # A matching historic end is insufficient. Only notice bookkeeping
+            # may follow it, and every earlier attempt must be accounted for.
+            at = _valid_epoch(event["at"])
+            if at is None or at < previous_at:
+                return "invalid_event_time"
+            previous_at = at
+            if dispatcher_failed and ev_name in _NOTICE_EVENTS:
+                continue
+            if ev_name not in _ROOT_EXECUTION_NEXT.get(previous, ()):
+                return "unproved_execution"
+            previous = ev_name
+            if ev_name == "dispatched":
+                attempts += 1
+                if type(fields.get("attempt")) is not int or fields["attempt"] != attempts:
+                    return "invalid_dispatch_attempt"
+                last_dispatch = at
+        # _record_end_on writes both timestamps from the exact same value.
+        if (ev_name == "dispatcher_failed" and fields.get("status") == "failed"
+                and event["at"] == posted):
+            if mode == "root" and (
+                    fields.get("result_origin", "dispatcher") != "dispatcher"
+                    or fields.get("outcome", "failed") not in (
+                        "failed", "not_run", f"failed:{error.get('reason')}")):
+                return "invalid_dispatch_outcome"
+            dispatcher_failed = True
+            continue
         # Older dispatchers claimed this notice only after _fail_if_active
         # successfully ended the attempt. A worker POST didn't claim it.
         if (ev_name == "coordinator_notice" and timeout_result is not None
@@ -921,8 +965,12 @@ def _replacement_execution_refusal(conn, row, ctx, *, mode: Literal["named", "vo
     if mode == "root":
         # A dispatch (even an earlier attempt) is not proof of worker output.
         # Require the dispatcher's matching end record and a readable failure.
-        if not dispatcher_failed or not tags:
+        if (not dispatcher_failed or not tags or last_dispatch != evidence["dispatched_at"]
+                or attempts != (evidence["dispatch_attempt"] or 0)):
             return "unproved_failure"
+        heartbeat = evidence["last_heartbeat_at"]
+        if heartbeat is not None and (_valid_epoch(heartbeat) is None or heartbeat > posted):
+            return "invalid_event_time"
         return None
 
     if mode == "named":
@@ -1340,15 +1388,23 @@ def _replacement_root_count(conn, parsed, by_id, declared, context):
     if not candidates:
         return len(reachable)
 
-    # Walk stored ancestry upwards only. A review of a sibling or a superseded
-    # PR is not evidence of work below this stamp.
-    reviewed_or_tested = _reachable_nodes(
-        (row["task_id"] for row, *_ in parsed if row["task_type"] in ("review", "test")),
-        {row["task_id"]: links for row, _, links, _ in parsed},
-    )
-    for node in candidates - reviewed_or_tested:
+    # A new stamp starts a separate admission. Unstamped successors share
+    # their ancestor's slot, including retries that have yet to reach review.
+    children = {}
+    for row, _, links, _ in parsed:
+        for parent in links:
+            children.setdefault(parent, set()).add(row["task_id"])
+    for node in candidates:
+        members = _reachable_nodes({node}, children)
+        # Descendants of a newer stamp can also carry the older root ID.
+        # Exclude their entire branch, including those redundant links.
+        nested = (members & replacements) - {node}
+        members -= _reachable_nodes(nested, children)
         try:
-            if _replacement_execution_refusal(conn, *by_id[node], mode="root") is None:
+            if node in members and all(
+                    _parsed_root(by_id, member) is not None
+                    and _replacement_execution_refusal(conn, *by_id[member], mode="root") is None
+                    for member in members):
                 reachable.remove(node)
         except sqlite3.Error:
             # Unreadable execution evidence cannot release a slot.
