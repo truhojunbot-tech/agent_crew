@@ -126,12 +126,16 @@ def _new_root(name='impl-new-root', *, repo=ATHENA_REPO, issue=UMBRELLA_ISSUE, *
     return _athena_task(name, repo=repo, issue=issue, pr_number=None, **context)
 
 
-def _mock_target_landing(monkeypatch):
+def _mock_target_landing(monkeypatch, ancestors=()):
+    # The synthetic review rounds in _live_lineage precede HEAD_A.
+    graph = {(f'{prefix}{i:039x}', HEAD_A) for prefix in ('0', '1') for i in range(3)}
+    graph.update(ancestors)
+    monkeypatch.setattr(github, 'commit_contains', lambda repo, head, base: (base, head) in graph)
     monkeypatch.setattr(github, 'landing_base_tip', lambda *_: SQUASH_SHA)
     monkeypatch.setattr(github, 'verified_landing_at', lambda repo, pr, meta, *_: meta['merged_at'])
 
 
-def _mock_pr_metadata(monkeypatch, records):
+def _mock_pr_metadata(monkeypatch, records, *, ancestors=()):
     calls = []
 
     def fake_pr_landing_metadata(pr_number, repo=None, timeout=20.0, cwd=None):
@@ -142,8 +146,7 @@ def _mock_pr_metadata(monkeypatch, records):
         return value
 
     monkeypatch.setattr(github, 'pr_landing_metadata', fake_pr_landing_metadata)
-    _mock_target_landing(monkeypatch)
-    monkeypatch.setattr(github, 'commit_contains', lambda *args: False)
+    _mock_target_landing(monkeypatch, ancestors)
     return calls
 
 
@@ -434,6 +437,7 @@ def test_3e_bound_requests_to_landed_lineage_keep_durable_cap_history(q, monkeyp
     q.enqueue(task('root'))
     review(q, 'root', 'review', verdict='request_changes')
     refuse(q, 'review')
+    q.patch_context('review', {'reviewed_sha': '0' * 40})
     # Extra round admitted on L1, then merged.
     assert q.enqueue(extra('extra1', parent='review', finding='c7207904048')) == 'extra1'
     if cancelled:
@@ -763,7 +767,7 @@ def test_f2_multi_pr_same_root_older_closed_newer_merged_after_approve_is_landed
     calls = _mock_pr_metadata(monkeypatch, {
         (ATHENA_REPO, 1298): _closed(HEAD_A),
         (ATHENA_REPO, 1299): _merged(HEAD_B),
-    })
+    }, ancestors={(HEAD_A, HEAD_B)})
     assert q.enqueue(_new_root('after-pr2-merged')) == 'after-pr2-merged'
     assert calls == [(ATHENA_REPO, 1299)]
 
@@ -809,7 +813,7 @@ def test_f2_superseding_root_reversed_completion_order_refuses(q, monkeypatch):
     _mock_pr_metadata(monkeypatch, {
         (ATHENA_REPO, 1298): _closed(HEAD_A),
         (ATHENA_REPO, 1299): _merged(HEAD_B, merged_at=50.0),
-    })
+    }, ancestors={(HEAD_A, HEAD_B)})
     denied(q, _new_root('super-earlier-result-refused'), 'UNKNOWN_LINEAGE:work_intent_unresolved')
 
 
@@ -836,7 +840,8 @@ def _approved_successor(q):
 @pytest.mark.parametrize('merged_at', [35, 40, 50])
 def test_successor_merge_must_follow_approval(q, monkeypatch, merged_at):
     _approved_successor(q)
-    calls = _mock_pr_metadata(monkeypatch, {(ATHENA_REPO, 1299): _merged(HEAD_B, merged_at)})
+    calls = _mock_pr_metadata(monkeypatch, {(ATHENA_REPO, 1299): _merged(HEAD_B, merged_at)},
+                              ancestors={(HEAD_A, HEAD_B)})
     if merged_at > 40:
         assert q.enqueue(_new_root('after-approval')) == 'after-approval'
     else:
@@ -859,7 +864,8 @@ def test_successor_requires_each_declared_predecessor_pr(q, monkeypatch, prs, va
     ctx['cap_inherited_from']['pr_numbers'] = prs
     with q._connect() as conn:
         conn.execute("UPDATE tasks SET context=? WHERE task_id='super-root'", (json.dumps(ctx),))
-    calls = _mock_pr_metadata(monkeypatch, {(ATHENA_REPO, 1299): _merged(HEAD_B, 50)})
+    calls = _mock_pr_metadata(monkeypatch, {(ATHENA_REPO, 1299): _merged(HEAD_B, 50)},
+                              ancestors={(HEAD_A, HEAD_B)})
     if valid:
         assert q.enqueue(_new_root('valid-pr')) == 'valid-pr'
         assert calls == [(ATHENA_REPO, 1299)]
@@ -908,7 +914,7 @@ def test_f2_superseding_root_older_failed_newer_merged_after_approve_is_landed(q
     _mock_pr_metadata(monkeypatch, {
         (ATHENA_REPO, 1298): _closed(HEAD_A),
         (ATHENA_REPO, 1299): _merged(HEAD_B),
-    })
+    }, ancestors={(HEAD_A, HEAD_B)})
     # A request bound to the superseding lineage (by prev_task_id or same PR) still does
     # NOT take the unbound new-root exception.
     denied(q, _new_root('bound-to-super-prev', prev_task_id='super-approve'),
@@ -925,7 +931,7 @@ def test_f2_unresolved_member_or_contradictory_supersession_binding_fails_closed
     _mock_pr_metadata(monkeypatch, {
         (ATHENA_REPO, 1298): _merged(HEAD_A),
         (ATHENA_REPO, 1299): _merged(HEAD_B),
-    })
+    }, ancestors={(HEAD_A, HEAD_B)})
 
     # 1. Unresolved/malformed child attached to l1-root taints l1-root.
     with q._connect() as conn:
