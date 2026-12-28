@@ -864,6 +864,53 @@ def _replacement_refusal(conn, child, *, named, review_ctx, current_pr_head):
     return _replacement_execution_refusal(conn, row, ctx, mode="named" if named else "void")
 
 
+def _root_snapshot_refusal(snapshot, claim, dispatch, windows, attempts, posted):
+    """Refuse a task snapshot that its complete no-work history doesn't explain.
+
+    Snapshot columns can commit after their event insert failed (#1489), so a
+    history alone can't prove that nothing else happened. ``claim`` and
+    ``dispatch`` are the last such events as (time, fields); ``windows`` holds
+    the (start, end) of each dispatched attempt.
+    """
+    # The allowed history has no push. A recorded one is unexplained.
+    if snapshot["push_at"] not in (None, 0) or snapshot["dispatch_pane_id"] not in (None, ""):
+        return "unproved_push"
+    claimed_at, claimed = claim
+    if (snapshot["claimed_at"] != claimed_at or snapshot["last_activity_at"] != claimed_at
+            or any(snapshot[column] != claimed.get(field) for column, field in (
+                ("claimed_by_role", "role"), ("claimed_by_agent", "agent"),
+                ("claimed_via", "via")))):
+        return "unproved_claim"
+    dispatched_at, dispatched = dispatch
+    target = dispatched.get("target")
+    # The dispatcher binds the subprocess pid after recording the dispatch.
+    bound = (target == f"{dispatched.get('agent')}:pending"
+             and isinstance(snapshot["dispatch_target"], str)
+             and re.fullmatch(r"pid:[1-9][0-9]*", snapshot["dispatch_target"]))
+    if (snapshot["dispatched_at"] != dispatched_at
+            or snapshot["dispatch_attempt"] != (attempts or None)
+            or snapshot["dispatch_channel"] != dispatched.get("channel")
+            or snapshot["dispatch_agent"] != dispatched.get("agent")
+            or (snapshot["dispatch_target"] != target and not bound)
+            or (snapshot["nonce"] and not attempts)):
+        return "unproved_dispatch"
+    # Heartbeats have no event. Accept only the dispatcher's own observation
+    # of the subprocess, made while one of the recorded attempts was running.
+    heartbeat = snapshot["last_heartbeat_at"]
+    if heartbeat is None:
+        if snapshot["last_heartbeat_source"] is not None:
+            return "unproved_heartbeat"
+    elif (_valid_epoch(heartbeat) is None
+          or snapshot["last_heartbeat_source"] not in ("output_progress", "process_alive")
+          or not any(start <= heartbeat <= end for start, end in windows)):
+        return "unproved_heartbeat"
+    changed = _valid_epoch(snapshot["status_changed_at"])
+    if (changed is None or not claimed_at <= changed <= posted
+            or snapshot["lease_owner"] is not None or snapshot["lease_expires_at"] is not None):
+        return "unproved_terminal"
+    return None
+
+
 def _replacement_execution_refusal(conn, row, ctx, *, mode: Literal["named", "void", "root"]):
     """Check for worker output before applying the grant-specific requirements."""
     if mode == "root" and (row["task_type"] != "implement" or row["status"] != "failed"
@@ -872,6 +919,8 @@ def _replacement_execution_refusal(conn, row, ctx, *, mode: Literal["named", "vo
     evidence = conn.execute(
         "SELECT error_info, summary, dispatched_at, dispatch_channel, dispatch_agent, "
         "dispatch_target, dispatch_attempt, push_at, dispatch_pane_id, last_heartbeat_at, "
+        "last_heartbeat_source, claimed_at, claimed_by_role, claimed_by_agent, claimed_via, "
+        "last_activity_at, lease_owner, lease_expires_at, status_changed_at, "
         "EXISTS(SELECT 1 FROM dispatch_nonces WHERE receipt_id=tasks.receipt_id) AS nonce "
         "FROM tasks WHERE task_id=?", (row["task_id"],),
     ).fetchone()
@@ -893,7 +942,9 @@ def _replacement_execution_refusal(conn, row, ctx, *, mode: Literal["named", "vo
     events = set()
     posted = row["result_posted_at"]
     dispatcher_failed = False
-    previous = last_dispatch = None
+    previous = None
+    claim = dispatch = (None, {})
+    windows = []
     previous_at = attempts = 0
     timeout_result = None
     legacy_timeout_notice = False
@@ -928,12 +979,16 @@ def _replacement_execution_refusal(conn, row, ctx, *, mode: Literal["named", "vo
                 continue
             if ev_name not in _ROOT_EXECUTION_NEXT.get(previous, ()):
                 return "unproved_execution"
+            if previous == "dispatched":
+                windows.append((dispatch[0], at))
             previous = ev_name
+            if ev_name == "claimed":
+                claim = (event["at"], fields)
             if ev_name == "dispatched":
                 attempts += 1
                 if type(fields.get("attempt")) is not int or fields["attempt"] != attempts:
                     return "invalid_dispatch_attempt"
-                last_dispatch = at
+                dispatch = (event["at"], fields)
         # _record_end_on writes both timestamps from the exact same value.
         if (ev_name == "dispatcher_failed" and fields.get("status") == "failed"
                 and event["at"] == posted):
@@ -965,13 +1020,9 @@ def _replacement_execution_refusal(conn, row, ctx, *, mode: Literal["named", "vo
     if mode == "root":
         # A dispatch (even an earlier attempt) is not proof of worker output.
         # Require the dispatcher's matching end record and a readable failure.
-        if (not dispatcher_failed or not tags or last_dispatch != evidence["dispatched_at"]
-                or attempts != (evidence["dispatch_attempt"] or 0)):
+        if not dispatcher_failed or not tags:
             return "unproved_failure"
-        heartbeat = evidence["last_heartbeat_at"]
-        if heartbeat is not None and (_valid_epoch(heartbeat) is None or heartbeat > posted):
-            return "invalid_event_time"
-        return None
+        return _root_snapshot_refusal(evidence, claim, dispatch, windows, attempts, posted)
 
     if mode == "named":
         # Before #1403 the dispatcher left exhausted 429s typed as transient.
