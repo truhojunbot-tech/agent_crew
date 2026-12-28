@@ -28,6 +28,9 @@ def memory_db(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENT_CREW_CEA_MODE", "shadow")
     monkeypatch.setenv("AGENT_CREW_WORKTREE_SYNC_DISABLED", "1")
     monkeypatch.delenv("AGENT_CREW_MEMORY_PROJECTS_JSON", raising=False)
+    # An inherited ingest schedule would make TestClient startup ingest into
+    # the configured store and count its refusals here (review of a707fbed).
+    monkeypatch.delenv("AGENT_CREW_MEMORY_INGEST_CONFIG", raising=False)
     project_refusals.reset()
     return path
 
