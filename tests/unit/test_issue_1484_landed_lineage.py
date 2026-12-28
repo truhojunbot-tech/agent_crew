@@ -159,7 +159,8 @@ def test_direct_landing_proof(q, monkeypatch, trace, case):
         binding['merged_at'] = '2026-12-20T05:29:39Z'
     branch = 'release' if case == 'custom_base' else 'main'
     _api(monkeypatch, trace, [pull], branch=branch,
-         tip={'reset': R0, 'unreadable': None}.get(case, TIP),
+         # wrong_base: merged into release, and main does not contain that merge.
+         tip={'reset': R0, 'wrong_base': R0, 'unreadable': None}.get(case, TIP),
          reverse=[] if case == 'missing_binding' else [binding])
     request = _new_root(NEW, issue=1382, base_branch=branch)
     if case == 'custom_base':

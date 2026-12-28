@@ -388,19 +388,20 @@ def landing_base_tip(repo, branch, *, timeout=5.0):
     return commit.get("sha") if isinstance(commit, dict) else None
 
 
-def _pull_identity(pull, repo, number, branch):
+def _pull_identity(pull, repo, number):
     if (not isinstance(pull, dict) or pull.get("number") != number
             or pull.get("state") != "closed"):
         return None
     base, head = pull.get("base"), pull.get("head")
     target = base.get("repo") if isinstance(base, dict) else None
     if (not isinstance(target, dict) or target.get("full_name") != repo
-            or base.get("ref") != branch or not isinstance(head, dict)):
+            or not isinstance(base.get("ref"), str) or not base["ref"]
+            or not isinstance(head, dict)):
         return None
     source = head.get("sha")
     if not isinstance(source, str) or not re.fullmatch("[0-9a-f]{40}", source):
         return None
-    return source, pull.get("merge_commit_sha"), pull.get("merged_at")
+    return source, pull.get("merge_commit_sha"), pull.get("merged_at"), base["ref"]
 
 
 def verified_landing_at(repo, number, meta, branch, tip, *, timeout=5.0):
@@ -409,16 +410,20 @@ def verified_landing_at(repo, number, meta, branch, tip, *, timeout=5.0):
     A squash has no parent edge to its source. Require GitHub's association
     *from the landed commit* to agree with the pull snapshot on the complete
     source/target binding. A trailer only selects a possible containing pull.
+    A direct merge into another branch lands once its merge commit is in the
+    requested branch's history (#1495); ``tip`` pins that branch. A batch must
+    still target ``branch``, as must the leaf pull it carries.
     """
     slug = _repo_slug(repo)
     leaf = meta.get("pull")
-    identity = _pull_identity(leaf, slug, number, branch)
+    identity = _pull_identity(leaf, slug, number)
     if not slug or not tip or not identity or identity[0] != meta["head_sha"]:
         return None
     sha = identity[0]
     if meta["state"] == "merged":
         pull = leaf
-    elif meta["state"] == "closed" and leaf.get("merged") is False:
+    elif (meta["state"] == "closed" and leaf.get("merged") is False
+            and identity[3] == branch):
         associated = _landing_api(f"repos/{slug}/commits/{sha}/pulls", timeout)
         if not isinstance(associated, list):
             return None
@@ -430,8 +435,9 @@ def verified_landing_at(repo, number, meta, branch, tip, *, timeout=5.0):
         if type(carrier) is not int or carrier <= 0 or carrier == number:
             return None
         pull = _landing_api(f"repos/{slug}/pulls/{carrier}", timeout)
-        identity = _pull_identity(pull, slug, carrier, branch)
-        if (not identity or identity != _pull_identity(matches[0], slug, carrier, branch)
+        identity = _pull_identity(pull, slug, carrier)
+        if (not identity or identity[3] != branch
+                or identity != _pull_identity(matches[0], slug, carrier)
                 or not _integration_lists(pull.get("body"), number, sha)
                 or not commit_contains(slug, identity[0], sha, timeout=timeout)):
             return None
@@ -439,7 +445,7 @@ def verified_landing_at(repo, number, meta, branch, tip, *, timeout=5.0):
     else:
         return None
 
-    _, landed, timestamp = identity
+    _, landed, timestamp, _ = identity
     at = _parse_github_iso_timestamp(timestamp)
     if (pull.get("merged") is not True or not at
             or not isinstance(landed, str) or not re.fullmatch("[0-9a-f]{40}", landed)):
@@ -449,7 +455,7 @@ def verified_landing_at(repo, number, meta, branch, tip, *, timeout=5.0):
         return None
     bindings = [p for p in introduced if isinstance(p, dict) and p.get("number") == number]
     if (len(bindings) != 1 or bindings[0].get("merged", True) is not True
-            or _pull_identity(bindings[0], slug, number, branch) != identity):
+            or _pull_identity(bindings[0], slug, number) != identity):
         return None
     return at if commit_contains(slug, tip, landed, timeout=timeout) else None
 
