@@ -337,6 +337,74 @@ def pr_landing_metadata(pr_number: int, repo: Optional[str] = None,
     return unknown
 
 
+def _landing_api(path, timeout):
+    try:
+        result = subprocess.run(["gh", "api", path], capture_output=True, text=True,
+                                timeout=timeout, check=True)
+        return json.loads(result.stdout) if result.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+        return None
+
+
+def commit_contains(repo, head, ancestor, *, timeout=5.0):
+    """Verify the direction of a comparison between two immutable GitHub commits."""
+    slug = _repo_slug(repo)
+    if not slug or not all(isinstance(s, str) and re.fullmatch("[0-9a-f]{40}", s)
+                           for s in (ancestor, head)):
+        return False
+    if head == ancestor:
+        return True
+    data = _landing_api(f"repos/{slug}/compare/{ancestor}...{head}?per_page=1", timeout)
+    if not isinstance(data, dict) or data.get("status") != "ahead":
+        return False
+    return all(isinstance(data.get(key), dict) and data[key].get("sha") == ancestor
+               for key in ("base_commit", "merge_base_commit"))
+
+
+def _integration_lists(body, number, sha):
+    """Accept the auto_batch trailer only with a single, unambiguous leaf binding."""
+    if not isinstance(body, str):
+        return False
+    lines = [line for line in body.splitlines() if line.startswith("Integration-of:")]
+    if len(lines) != 1:
+        return False
+    entries = lines[0].removeprefix("Integration-of:").split()
+    if not all(re.fullmatch(r"#[1-9][0-9]*@[0-9a-fA-F]{40}", token) for token in entries):
+        return False
+    prefix = f"#{number}@"
+    return [token.lower() for token in entries if token.startswith(prefix)] == [prefix + sha]
+
+
+def batch_merged_at(repo, number, sha, *, timeout=5.0):
+    """Find the merge introducing this exact closed leaf via a same-repo batch."""
+    slug = _repo_slug(repo)
+    if not slug or not isinstance(sha, str) or not re.fullmatch("[0-9a-f]{40}", sha):
+        return None
+    # The associated-PR endpoint identifies the PR introducing a commit on
+    # the default branch. Its list items omit the explicit 'merged' boolean.
+    pulls = _landing_api(f"repos/{slug}/commits/{sha}/pulls", timeout)
+    if not isinstance(pulls, list):
+        return None
+    for item in pulls:
+        if not isinstance(item, dict) or not _integration_lists(item.get("body"), number, sha):
+            continue
+        batch = item.get("number")
+        if type(batch) is not int or batch <= 0 or batch == number:
+            continue
+        pr = _landing_api(f"repos/{slug}/pulls/{batch}", timeout)
+        if (not isinstance(pr, dict) or pr.get("number") != batch or pr.get("state") != "closed"
+                or pr.get("merged") is not True or not _integration_lists(pr.get("body"), number, sha)):
+            continue
+        base = pr.get("base")
+        target = base.get("repo") if isinstance(base, dict) else None
+        if not isinstance(target, dict) or target.get("full_name") != slug:
+            continue
+        at = _parse_github_iso_timestamp(pr.get("merged_at"))
+        if at and commit_contains(slug, pr.get("merge_commit_sha"), sha, timeout=timeout):
+            return at
+    return None
+
+
 def pr_closure_metadata(pr_number: int, repo: Optional[str] = None,
                         timeout: float = 20.0, cwd: Optional[str] = None) -> dict:
     """Return ``{"state": ..., "merged": ..., "closed_at": ...}`` for a PR (#1290).

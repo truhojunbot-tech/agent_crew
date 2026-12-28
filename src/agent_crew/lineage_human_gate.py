@@ -15,6 +15,7 @@ import os
 import re
 import sqlite3
 import time
+from typing import NamedTuple
 
 from agent_crew.protocol import RESULT_COMMIT_CONTEXT_KEY, normalize_pr_number
 from agent_crew.risk_tier import risk_declaration
@@ -2790,7 +2791,7 @@ def _contradicts_fix(row, fix_at, *, descendant=False):
     return descendant or row["status"] in _ACTIVE_TASK_STATUSES or at is None or at >= fix_at
 
 
-def _build_landed_index(by_id, parsed, intents=()):
+def _build_landed_index(by_id, parsed, intents=(), *, for_landing=False):
     """Index resolved lineage roots, landing candidates, and superseding edges (#1092).
 
     A single lineage root qualifies as a landed candidate only when:
@@ -2900,6 +2901,7 @@ def _build_landed_index(by_id, parsed, intents=()):
     # including malformed/unresolved rows so missing/broken successors taint
     # the roots they claim to supersede.
     superseded_by = {}
+    retry_groups = {}
     for row, ctx, *_ in parsed:
         if "cap_inherited_from" not in ctx:
             continue
@@ -2942,6 +2944,7 @@ def _build_landed_index(by_id, parsed, intents=()):
                     and root_repos.get(p) == {my_repo}
                     for p in raw_priors)
         )
+        has_discussion = False
         if valid:
             prior_set = set(raw_priors)
             for p_num in raw_prs:
@@ -2949,6 +2952,16 @@ def _build_landed_index(by_id, parsed, intents=()):
                     valid = False
                     break
                 owners, unresolved = _roots_owning_pr(p_num, my_repo)
+                # A standalone, completed RCA discussion may be stamped
+                # alongside the implementation it inspected (#1484). It
+                # references that PR without owning a second artifact.
+                if for_landing and len(owners) > 1 and owners <= prior_set:
+                    has_discussion = True
+                    owners = {owner for owner in owners if not (
+                        len(members_by_root[owner]) == 1
+                        and by_id[owner][0]["task_type"] == "discuss"
+                        and by_id[owner][0]["status"] == "completed"
+                        and owner not in tainted_roots)}
                 if unresolved or len(owners) != 1 or not owners <= prior_set:
                     valid = False
                     break
@@ -2957,6 +2970,29 @@ def _build_landed_index(by_id, parsed, intents=()):
             continue
         for prior in raw_priors:
             superseded_by.setdefault(prior, set()).add(my_root)
+
+        if has_discussion and row["task_type"] == "implement":
+            key = (my_repo, tuple(sorted(raw_priors)), tuple(sorted(raw_prs)))
+            retry_groups.setdefault(key, []).append((row, ctx))
+
+    # A failed attempt with no artifact is not a parallel leaf when the
+    # identical replacement was subsequently retried and produced a PR.
+    # Retain both roots and every edge for cap and same-PR binding.
+    for group in retry_groups.values():
+        for row, ctx in group:
+            tid = row["task_id"]
+            if (row["status"] != "failed" or len(members_by_root[tid]) != 1
+                    or root_prs.get(tid) or tid in superseded_by or ctx.get("result_artifact")
+                    or any(ctx.get(k) for k in _COMMIT_KEYS)):
+                continue
+            failed_at = _terminal_result_at(row, require_posted=True)
+            for later, later_ctx in group:
+                created = _valid_epoch(later["created_at"])
+                if (failed_at and created and failed_at < created and later["status"] == "completed"
+                        and row_meta[later["task_id"]][4] is not None
+                        and ctx.get("issue") == later_ctx.get("issue")
+                        and ctx["cap_inherited_from"] == later_ctx["cap_inherited_from"]):
+                    superseded_by.setdefault(tid, set()).add(later["task_id"])
 
     # Ambiguous work_intent membership (e.g. a resolved root grouped with an
     # unresolved task or an unrelated root) taints those roots.
@@ -3158,10 +3194,28 @@ def _lineage_prs(root, *, superseded_by, root_prs):
     return prs
 
 
-def _landing_checks(root, row, *, candidates, superseded_by, tainted_roots, target_repo):
+class _LandingCheck(NamedTuple):
+    repo: str
+    pr: int
+    expected_sha: str | None
+    evidence_at: float
+    row_at: float
+    row_type: str
+    blocking_sha: str | None
+    require_ancestry: bool
+
+    def ancestors(self, head):
+        """Only a later disposition can resolve a different recorded head."""
+        if not self.require_ancestry and self.expected_sha in (None, head):
+            return set()
+        if not self.blocking_sha or not self.expected_sha or self.row_at >= self.evidence_at:
+            return None
+        return {self.blocking_sha, self.expected_sha} - {head}
+
+
+def _landing_checks(root, row, *, by_id, candidates, superseded_by, tainted_roots, target_repo):
     """Leaf checks required for ``row``'s lineage to count as landed, else ``None``.
 
-    Each returned item is ``(repo, pr_number, expected_sha, evidence_at, row_at, task_type)``.
     Returns ``None`` whenever the lineage cannot qualify (unresolved or tainted
     root/successor, cyclic supersession, missing result timestamp, no strictly
     later approval or completed fix on the authoritative PR, or cross-repo mismatch).
@@ -3195,6 +3249,7 @@ def _landing_checks(root, row, *, candidates, superseded_by, tainted_roots, targ
     row_at = _terminal_result_at(row, require_posted=False)
     if row_at is None:
         return None
+    blocking_sha, _ = _checked_test_sha(by_id[row["task_id"]][1])
     required = []
     for leaf in sorted(leaves):
         cand = candidates.get(leaf)
@@ -3208,27 +3263,42 @@ def _landing_checks(root, row, *, candidates, superseded_by, tainted_roots, targ
                 return None
         elif row_at >= evidence_at and root != leaf:
             return None
-        required.append((leaf_repo, leaf_pr, expected_sha, evidence_at, row_at, row["task_type"]))
+        inherited = by_id[leaf][1].get("cap_inherited_from", {})
+        # When a discussion also references the predecessor PR, require
+        # Git ancestry in addition to the server-stamped replacement edge.
+        shared_pr = root != leaf and any(
+            by_id[p][0]["task_type"] == "discuss"
+            and _checked_row_pr(*by_id[p])[0] in inherited["pr_numbers"]
+            for p in inherited.get("root_task_ids", ()))
+        required.append(_LandingCheck(leaf_repo, leaf_pr, expected_sha, evidence_at,
+                                      row_at, row["task_type"], blocking_sha, shared_pr))
     return required
 
 
 def _is_landed_with_metadata(checks, pr_states):
-    """Require a later merge for every leaf, matching its head whenever recorded."""
+    """Recheck the exact evidence prefetched outside the write transaction."""
     if not checks or not pr_states:
         return False
-    for leaf_repo, leaf_pr, expected_sha, evidence_at, row_at, row_type in checks:
-        meta = _normalize_pr_metadata(pr_states.get((leaf_repo, leaf_pr)))
-        if meta["state"] != "merged":
-            return False
-        if expected_sha is not None and meta["head_sha"] != expected_sha:
-            return False
-        merged_at = meta["merged_at"]
-        if merged_at is None or merged_at <= evidence_at:
-            return False
-        if row_type == "test" and row_at >= evidence_at:
-            if merged_at < row_at:
+    for check in checks:
+        raw = pr_states.get((check.repo, check.pr))
+        meta = _normalize_pr_metadata(raw)
+        if meta["state"] == "closed":
+            if check.require_ancestry or not check.expected_sha or meta["head_sha"] != check.expected_sha:
                 return False
-        elif merged_at <= row_at:
+            merged_at = _valid_epoch(raw.get("batch_merged_at"))
+        elif meta["state"] == "merged":
+            required = check.ancestors(meta["head_sha"])
+            if required is None or not required.issubset(raw.get("ancestors", ())):
+                return False
+            merged_at = meta["merged_at"]
+        else:
+            return False
+        if merged_at is None or merged_at <= check.evidence_at:
+            return False
+        if check.row_type == "test" and check.row_at >= check.evidence_at:
+            if merged_at < check.row_at:
+                return False
+        elif merged_at <= check.row_at:
             return False
     return True
 
@@ -3366,7 +3436,7 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
         return pr_states
     by_id = {row['task_id']: (row, ctx) for row, ctx, *_ in parsed}
     roots_by_id, candidates, superseded_by, tainted_roots, root_prs = _build_landed_index(
-        by_id, parsed, intents=intents)
+        by_id, parsed, intents=intents, for_landing=True)
     if not candidates:
         return pr_states
     bound_roots = {roots_by_id.get(node) for node in bound}
@@ -3381,7 +3451,7 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
     retired_records = None
     retire_index = None
     retired_check_cache = {}
-    needed = set()
+    needed = {}
     eligible = []
     for row, ctx, *_ in parsed:
         same_target = bool(target[0] and target[1] and target == (
@@ -3421,14 +3491,25 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
             if retired_check_cache[row_root]:
                 continue
         checks = _landing_checks(
-            row_root, row, candidates=candidates,
+            row_root, row, by_id=by_id, candidates=candidates,
             superseded_by=superseded_by, tainted_roots=tainted_roots,
             target_repo=target[0])
-        if checks:
-            needed.update((item[0], item[1]) for item in checks)
-    for repo, pr_num in sorted(needed):
-        if (repo, pr_num) not in pr_states:
-            pr_states[(repo, pr_num)] = _lookup_pr_metadata(repo, pr_num)
+        for check in checks or ():
+            needed.setdefault((check.repo, check.pr), []).append(check)
+
+    from agent_crew.github import batch_merged_at, commit_contains
+    for key, checks in sorted(needed.items()):
+        if key in pr_states:
+            continue
+        repo, pr_num = key
+        meta = pr_states[key] = _lookup_pr_metadata(repo, pr_num)
+        head = meta["head_sha"]
+        if meta["state"] == "closed" and head and any(c.expected_sha == head for c in checks):
+            meta["batch_merged_at"] = batch_merged_at(repo, pr_num, head)
+        elif meta["state"] == "merged":
+            required = {sha for check in checks for sha in check.ancestors(head) or ()}
+            if required:
+                meta["ancestors"] = {sha for sha in required if commit_contains(repo, head, sha)}
     return pr_states
 
 
@@ -3543,7 +3624,7 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
             can_skip_retired = bool(retired_records)
             if (can_skip_landed or can_skip_retired) and not error and not same_pr and not in_bound:
                 if landed_index is None:
-                    landed_index = _build_landed_index(by_id, parsed, intents=intents)
+                    landed_index = _build_landed_index(by_id, parsed, intents=intents, for_landing=True)
                     resolved_roots = {landed_index[0].get(node) for node in resolved_ids} - {None}
                     retire_index = _root_retirement_index(parsed, landed_index[0])
                 roots_by_id, candidates, superseded_by, tainted_roots, root_prs = landed_index
@@ -3577,7 +3658,7 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
                             continue
                     if can_skip_landed:
                         checks = _landing_checks(
-                            row_root, row, candidates=candidates,
+                            row_root, row, by_id=by_id, candidates=candidates,
                             superseded_by=superseded_by, tainted_roots=tainted_roots,
                             target_repo=target[0])
                         if _is_landed_with_metadata(checks, pr_states):

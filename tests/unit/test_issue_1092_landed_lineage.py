@@ -137,6 +137,8 @@ def _mock_pr_metadata(monkeypatch, records):
         return value
 
     monkeypatch.setattr(github, 'pr_landing_metadata', fake_pr_landing_metadata)
+    monkeypatch.setattr(github, 'batch_merged_at', lambda *args: None)
+    monkeypatch.setattr(github, 'commit_contains', lambda *args: False)
     return calls
 
 
