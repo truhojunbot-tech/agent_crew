@@ -4186,7 +4186,8 @@ def create_app(
                 background_tasks.append(asyncio.create_task(
                     _memory_ingest.periodic_ingest(
                         ingest_config, interval,
-                        own_project=_server_identity()["project"])))
+                        own_project=_server_identity()["project"],
+                        events_path=_context_events_path)))
             except Exception:
                 logger.exception("memory ingest schedule configuration invalid")
         if _ranked_memory is not None:
@@ -9396,7 +9397,8 @@ def create_app(
             if ingest_config:
                 try:
                     _memory_ingest.launch_postmerge_ingest(
-                        ingest_config, own_project=own_project)
+                        ingest_config, own_project=own_project,
+                        events_path=_context_events_path)
                 except Exception:
                     logger.exception("memory ingest launch failed after merge")
 

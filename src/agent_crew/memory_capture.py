@@ -13,12 +13,12 @@ import re
 import sqlite3
 import subprocess
 import threading
-from collections import deque
 from contextlib import closing, nullcontext
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from fnmatch import fnmatchcase
 from pathlib import Path
 from time import perf_counter
+from typing import NamedTuple
 from urllib.parse import urlparse
 
 from agent_crew.context_identity import record_context_event
@@ -262,6 +262,7 @@ def capture_task_outcome_record(storage: SQLiteMemoryStorage, db_path: str,
             return None
         context = _task_context(row["context"])
         lineage = [row]
+        refused: ValueError | None = None
         seen = {task_id}
         parent = context.get("prev_task_id")
         while isinstance(parent, str) and parent and parent not in seen:
@@ -270,10 +271,17 @@ def capture_task_outcome_record(storage: SQLiteMemoryStorage, db_path: str,
                 "SELECT task_id,task_type,description,context,status,project,summary,"
                 "verdict,findings,pr_number FROM tasks WHERE task_id=?", (parent,),
             ).fetchone()
-            if previous is None or canonical_project(
-                    previous["project"] or Path(db_path).parent.name,
-                    own_project=own_project) != canonical_project(
-                    row["project"] or Path(db_path).parent.name, own_project=own_project):
+            if previous is None:
+                break
+            names = [item["project"] or Path(db_path).parent.name for item in (previous, row)]
+            try:
+                same = (canonical_project(names[0], own_project=own_project) ==
+                        canonical_project(names[1], own_project=own_project))
+            except ValueError as exc:
+                # Refuse only below, once the row is known to be eligible.
+                refused = refused or exc
+                same = names[0] == names[1]
+            if not same:
                 break
             lineage.append(previous)
             parent = _task_context(previous["context"]).get("prev_task_id")
@@ -299,6 +307,8 @@ def capture_task_outcome_record(storage: SQLiteMemoryStorage, db_path: str,
                 pass  # Older crew databases have no merge receipts.
         if row["task_type"] != "review" and merge_state != "merged":
             return None
+        if refused is not None:
+            raise refused
     project = canonical_project(row["project"] or Path(db_path).parent.name,
                                 repo=str(context.get("repo") or ""), own_project=own_project)
     try:
@@ -332,13 +342,26 @@ _BACKFILL_WRITE_SECONDS = 4.5
 
 def backfill_task_outcomes(storage: SQLiteMemoryStorage,
                            task_dbs: list[str], *, batch_size: int = 100,
-                           own_project: str = "") -> int:
-    """Replay terminal tasks from explicit crew DB paths; return changed rows."""
+                           own_project: str = "", events_path: str = "") -> int:
+    """Replay terminal tasks from explicit crew DB paths; return changed rows.
+
+    With ``events_path``, eligible rows that could not be stored are reported
+    there (#1504). A failed write also ends the source, as before.
+    """
     storage._require_writable("backfill_task_outcomes")
     changed = 0
+
+    def put(batch: list[MemoryRecord], refusals: IngestRefusals) -> None:
+        try:
+            storage.put_many_shadow(batch, write_budget_seconds=_BACKFILL_WRITE_SECONDS)
+        except Exception as exc:
+            refusals.add(exc, len(batch))
+            raise
+
     for db_path in task_dbs:
         uri = Path(db_path).resolve().as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(uri, uri=True)) as db, closing(
+        with IngestRefusals(events_path, str(Path(db_path).resolve())) as refusals, closing(
+                sqlite3.connect(uri, uri=True)) as db, closing(
                 sqlite3.connect(storage.path)) as memory:
             storage._ensure_revision_columns(memory)
             storage._revision_columns = True
@@ -360,18 +383,20 @@ def backfill_task_outcomes(storage: SQLiteMemoryStorage,
                     heads = storage._family_rows(memory, record.key, layer=record.layer,
                                                  project=project, meta=meta)
                 except ValueError as exc:
-                    logger.warning("task outcome backfill skipped %s: %s", _redact(task_id), exc)
+                    logger.warning("task outcome backfill skipped %s: %s", _redact(task_id),
+                                   _redact(str(exc)))
+                    refusals.add(exc)
                     continue
                 if not heads or json.loads(heads[0][2]) != record.value:
                     changed += 1
                     batch = batches.setdefault(record.scope.project, [])
                     batch.append(record)
                     if len(batch) >= batch_size:
-                        storage.put_many_shadow(batch, write_budget_seconds=_BACKFILL_WRITE_SECONDS)
+                        put(batch, refusals)
                         batch.clear()
             for batch in batches.values():
                 if batch:
-                    storage.put_many_shadow(batch, write_budget_seconds=_BACKFILL_WRITE_SECONDS)
+                    put(batch, refusals)
     return changed
 
 
@@ -582,91 +607,255 @@ def capture_episode(storage: SQLiteMemoryStorage, episode: dict, *, project: str
     return records
 
 
+_UNKNOWN_PROJECT = "unknown or ambiguous memory project"
+_PROJECT_IN_REASON = re.compile(_UNKNOWN_PROJECT + r": '([\w./ -]{1,64})'", re.ASCII)
+_REASON_CODE = re.compile(r"([A-Z]{2,32}(?:_[A-Z]{2,32}){1,5})(?::|$)")
+_ERROR_TYPE = re.compile(r"[A-Z][A-Za-z]{2,63}")
+_URL_CREDENTIALS = re.compile(r"://[^/\s@]+@")
+# Fixed messages that carry no caller data, so they can be shown as they are.
+_PLAIN_REASONS = (
+    _UNKNOWN_PROJECT, "secret in task identity", "secret in document identity",
+    "task outcome requires a terminal task id and status", "database is locked",
+    "database disk image is malformed", "attempt to write a readonly database",
+    "shadow batch write deadline exceeded",
+)
+
+
+def _safe_reason(reason: object, error_type: object = "") -> str:
+    """Reduce refusal text to what ``/health`` may publish.
+
+    Log rows from before #1504 hold raw exception text cut at 200 characters, so
+    a pattern match alone could miss half a token. Only a known message, an
+    upper-case reason code or an exception class name passes; the one caller
+    value kept is a complete, plain project name.
+    """
+    text = reason if isinstance(reason, str) else ""
+    named = _PROJECT_IN_REASON.match(text)
+    if named and not _SECRET.search(named.group(1)):
+        return named.group(0)
+    for plain in _PLAIN_REASONS:
+        if text.startswith(plain):
+            return plain
+    code = _REASON_CODE.match(text)
+    if code:
+        return code.group(1)
+    if isinstance(error_type, str) and _ERROR_TYPE.fullmatch(error_type):
+        return error_type
+    return "unspecified"
+
+
 def _record_refusal(events_path: str, task_id: str, exc: Exception, started: float,
                     **fields) -> None:
+    reason = _URL_CREDENTIALS.sub("://[REDACTED]@", _redact(str(exc)))[:200]
     record_context_event(events_path, "shadow_memory_capture",
-                         task_id=task_id, outcome="rejected",
-                         error_type=type(exc).__name__, reason=_redact(str(exc))[:200],
+                         task_id=_redact(task_id), outcome="rejected",
+                         error_type=type(exc).__name__, reason=reason,
                          latency_ms=round((perf_counter() - started) * 1000, 3), **fields)
+
+
+class IngestRefusals:
+    """Refused rows of one ingest source, written as one event per reason (#1504).
+
+    Every tick replays the whole source, so a row that stays refused is refused
+    again each time. That must neither grow the count nor flood the log: an
+    event carries the number of rows (``refused``) and a ``refusal_key`` for the
+    source and reason, and ``CaptureRefusals`` counts a key once per window.
+    Scheduled and post-merge runs share the key. Rows that are not eligible or
+    have not changed are never added.
+    """
+
+    MAX_REASONS = 20
+
+    def __init__(self, events_path: str, source: str) -> None:
+        self._events_path = events_path
+        self._source = source
+        self._rows: dict[tuple[str, str], int] = {}
+
+    def add(self, exc: Exception, rows: int = 1) -> None:
+        error_type = type(exc).__name__
+        reason = _safe_reason(str(exc), error_type)
+        if (reason, error_type) not in self._rows and len(self._rows) >= self.MAX_REASONS:
+            reason = "other"
+        key = (reason, error_type)
+        self._rows[key] = self._rows.get(key, 0) + rows
+
+    def __enter__(self) -> IngestRefusals:
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        """Write also when the source failed part way.
+
+        Best effort: telemetry must not fail the source or hide its error.
+        """
+        if not self._events_path:
+            return
+        try:
+            for (reason, error_type), rows in self._rows.items():
+                identity = f"{self._source}\0{reason}\0{error_type}"
+                record_context_event(
+                    self._events_path, "shadow_memory_capture", task_id="",
+                    outcome="rejected", operation="ingest", error_type=error_type,
+                    reason=reason, refused=rows,
+                    refusal_key=hashlib.sha256(identity.encode()).hexdigest()[:16])
+        except Exception:
+            logger.exception("shadow memory ingest telemetry failed")
+
+
+class _Refusal(NamedTuple):
+    at: datetime
+    order: int
+    key: object
+    rows: int
+    reason: str
 
 
 class CaptureRefusals:
     """Refused captures of the last 24 h, read from the context event log (#1504).
 
     The log, not process memory, is the source: it survives a server swap and
-    also holds refusals from the separate stdio MCP process. Each call reads
-    only the bytes appended since the previous one, and never more than
-    ``tail_bytes``. ``truncated`` means older bytes that may belong to the
-    window were skipped, so the count is then a lower bound.
+    also holds refusals from the separate stdio MCP process. Several processes
+    append to it, so an event's own timestamp decides whether it is in the
+    window and which refusal is last, never its position.
+
+    What counts: each refused result or merge capture is one refusal, including
+    a retry. Ingest rows count once per window however often a tick replays
+    them (see ``IngestRefusals``).
+
+    Each call reads on from where the last one stopped, at most about
+    ``scan_bytes``, and skips nothing. ``truncated`` means the numbers are a
+    lower bound: part of the log is still unread, or within the last 24 h the
+    log was replaced, a refusal had no usable timestamp (unreadable or in the
+    future), or more than ``max_refusals`` had to be held. An edit in the
+    middle of the log that arrives together with an append is not detected.
     """
 
     WINDOW = timedelta(hours=24)
+    _ANCHOR_BYTES = 4096
 
-    def __init__(self, events_path: str, *, tail_bytes: int = 8 * 1024 * 1024,
-                 max_refusals: int = 10_000) -> None:
+    def __init__(self, events_path: str, *, scan_bytes: int = 64 * 1024 * 1024,
+                 max_line_bytes: int = 1024 * 1024, max_refusals: int = 10_000) -> None:
         self._path = events_path
-        self._tail_bytes = tail_bytes
-        self._refusals: deque[tuple[datetime, str]] = deque(maxlen=max_refusals)
-        self._offset = 0
-        self._gap_until: datetime | None = None
+        self._scan_bytes = scan_bytes
+        self._max_line_bytes = max_line_bytes
+        self._max_refusals = max_refusals
+        self._gap_until = datetime.min
+        self._order = 0
         self._lock = threading.Lock()
+        self._restart()
+
+    def _restart(self) -> None:
+        self._refusals: list[_Refusal] = []
+        self._offset = 0
+        self._stat: os.stat_result | None = None
+        self._anchor = (b"", b"")
+        self._in_long_line = False
+        self._unread = False
+
+    def _mark_gap(self, at: datetime | None = None) -> None:
+        """Something at or before ``at`` (default: now) could not be counted."""
+        now = datetime.utcnow()
+        self._gap_until = max(self._gap_until, min(at or now, now))
+
+    def _read_anchor(self, fd: int) -> tuple[bytes, bytes]:
+        """The first and last bytes of the part already read."""
+        size = min(self._ANCHOR_BYTES, self._offset)
+        return os.pread(fd, size, 0), os.pread(fd, size, self._offset - size)
+
+    def _replaced(self, fd: int, now: os.stat_result) -> bool:
+        old = self._stat
+        if old is None:
+            return False
+        return ((now.st_dev, now.st_ino) != (old.st_dev, old.st_ino)
+                or now.st_size < max(old.st_size, self._offset)
+                # An append always changes the size; a rewrite may not.
+                or (now.st_size == old.st_size and now.st_mtime_ns != old.st_mtime_ns)
+                or self._read_anchor(fd) != self._anchor)
 
     def _read_new(self) -> None:
         try:
             handle = open(self._path, "rb")
         except FileNotFoundError:
+            if self._stat is not None:
+                self._restart()
+                self._mark_gap()
             return
         with handle:
-            size = os.fstat(handle.fileno()).st_size
-            if size < self._offset:  # Rotated or truncated: this is a new log.
-                self._offset = 0
-            start = max(self._offset, size - self._tail_bytes)
-            skipped = start > self._offset
-            handle.seek(start)
-            data = handle.read(size - start)
-        # A concurrent writer may have flushed only part of the last line.
-        end = data.rfind(b"\n") + 1
-        self._offset = start + end
-        lines = data[:end].splitlines()
-        if skipped:
-            lines = lines[1:]  # The cut usually lands inside a line.
-            # Everything skipped is older than the first event that was kept.
-            self._gap_until = datetime.utcnow()
-            for line in lines:
-                try:
-                    self._gap_until = datetime.fromisoformat(json.loads(line)["ts"])
-                    break
-                except (KeyError, TypeError, ValueError):
-                    continue
-        for line in lines:
-            if b'"shadow_memory_capture"' not in line or b'"rejected"' not in line:
-                continue
-            try:
-                event = json.loads(line)
-                if (event["event_type"] == "shadow_memory_capture"
-                        and event["outcome"] == "rejected"):
-                    self._append(datetime.fromisoformat(event["ts"]),
-                                 str(event.get("reason") or event.get("error_type") or ""))
-            except (KeyError, TypeError, ValueError):
-                continue
+            fd = handle.fileno()
+            stat = os.fstat(fd)
+            if self._replaced(fd, stat):
+                # Refusals of the old log are gone, some perhaps never read.
+                self._restart()
+                self._mark_gap()
+            self._stat = stat
+            handle.seek(self._offset)
+            budget = self._scan_bytes
+            while budget > 0:
+                line = handle.readline(self._max_line_bytes)
+                complete = line.endswith(b"\n")
+                too_long = not complete and len(line) >= self._max_line_bytes
+                if not line or not (complete or too_long or self._in_long_line):
+                    break  # The end, or a line another process is still writing.
+                self._offset += len(line)
+                budget -= len(line)
+                if too_long or self._in_long_line:
+                    self._mark_gap()
+                    self._in_long_line = not complete
+                elif b"shadow_memory_capture" in line:
+                    self._add(line)
+            self._anchor = self._read_anchor(fd)
+            self._unread = os.fstat(fd).st_size > self._offset
 
-    def _append(self, at: datetime, reason: str) -> None:
-        if len(self._refusals) == self._refusals.maxlen:
-            self._gap_until = max(self._gap_until or datetime.min, self._refusals[0][0])
-        self._refusals.append((at, reason))
+    def _add(self, line: bytes) -> None:
+        try:
+            event = json.loads(line)
+            if (event.get("event_type") != "shadow_memory_capture"
+                    or event.get("outcome") != "rejected"):
+                return
+            stamp = event["ts"]
+            at = datetime.fromisoformat(stamp[:-1] + "+00:00" if stamp.endswith("Z") else stamp)
+            if at.tzinfo is not None:
+                at = at.astimezone(timezone.utc).replace(tzinfo=None)
+        except (AttributeError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
+            self._mark_gap()  # Perhaps a refusal, but it cannot be placed in time.
+            return
+        rows = event.get("refused", 1)
+        if type(rows) is not int or not 1 <= rows <= 10_000_000:
+            rows = 1
+            self._mark_gap(at)
+        if at > datetime.utcnow():
+            self._mark_gap()  # Wrong clock: held back until its time, not counted now.
+        self._order += 1
+        key = event.get("refusal_key")
+        self._refusals.append(_Refusal(
+            at, self._order, key[:64] if isinstance(key, str) and key else self._order, rows,
+            _safe_reason(event.get("reason"), event.get("error_type"))))
+        if len(self._refusals) >= 2 * self._max_refusals:
+            self._trim(datetime.utcnow() - self.WINDOW)
+
+    def _trim(self, cutoff: datetime) -> None:
+        """Drop expired refusals, then the oldest ones above the limit."""
+        self._refusals = sorted(item for item in self._refusals if item.at >= cutoff)
+        excess = len(self._refusals) - self._max_refusals
+        if excess > 0:
+            self._mark_gap(self._refusals[excess - 1].at)
+            del self._refusals[:excess]
 
     def snapshot(self) -> dict:
         """``refused_24h``, the last reason and time, and ``truncated``."""
         with self._lock:
             self._read_new()
-            cutoff = datetime.utcnow() - self.WINDOW
-            while self._refusals and self._refusals[0][0] < cutoff:
-                self._refusals.popleft()
-            last = self._refusals[-1] if self._refusals else None
-            return {"refused_24h": len(self._refusals),
-                    "last_refusal_reason": last[1] if last else None,
-                    "last_refusal_at": last[0].isoformat() + "Z" if last else None,
-                    "truncated": self._gap_until is not None and self._gap_until >= cutoff}
+            now = datetime.utcnow()
+            cutoff = now - self.WINDOW
+            self._trim(cutoff)
+            current = [item for item in self._refusals if item.at <= now]
+            rows: dict[object, int] = {}
+            for item in current:
+                rows[item.key] = max(item.rows, rows.get(item.key, 0))
+            last = current[-1] if current else None
+            return {"refused_24h": sum(rows.values()),
+                    "last_refusal_reason": last.reason if last else None,
+                    "last_refusal_at": last.at.isoformat() + "Z" if last else None,
+                    "truncated": self._unread or self._gap_until >= cutoff}
 
 
 def capture_result_best_effort(db_path: str, task_id: str, result, *,

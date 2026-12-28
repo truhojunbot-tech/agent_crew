@@ -13,7 +13,8 @@ import threading
 from contextlib import closing, contextmanager
 from pathlib import Path
 
-from agent_crew.memory_capture import backfill_document_pointers, backfill_task_outcomes
+from agent_crew.memory_capture import (IngestRefusals, backfill_document_pointers,
+                                       backfill_task_outcomes)
 from agent_crew.memory_runtime import SQLiteMemoryStorage
 
 logger = logging.getLogger(__name__)
@@ -68,7 +69,7 @@ def load_config(path: str) -> dict:
 
 
 def _ingest_sources(storage: SQLiteMemoryStorage, config: dict, *,
-                    own_project: str = "") -> tuple[int, int]:
+                    own_project: str = "", events_path: str = "") -> tuple[int, int]:
     batch_size = config.get("batch_size", 100)
     task_changed = doc_changed = 0
     failed_task_dbs, failed_repos = [], []
@@ -76,7 +77,7 @@ def _ingest_sources(storage: SQLiteMemoryStorage, config: dict, *,
         try:
             task_changed += backfill_task_outcomes(
                 storage, [str(Path(db).expanduser())], batch_size=batch_size,
-                own_project=own_project)
+                own_project=own_project, events_path=events_path)
         except Exception:
             failed_task_dbs.append(db)
             logger.exception("memory ingest: task DB %s failed", db)
@@ -100,7 +101,13 @@ def _ingest_sources(storage: SQLiteMemoryStorage, config: dict, *,
                 storage, [(repo, root)], explicit, historic,
                 doc_patterns=config.get("doc_patterns"), batch_size=batch_size,
                 own_project=own_project)
-        except Exception:
+        except Exception as exc:
+            # A refused document ends its repository, so this counts one. Git
+            # and file errors are source failures: nothing was refused.
+            if (isinstance(exc, (ValueError, sqlite3.Error, TimeoutError))
+                    and not isinstance(exc, UnicodeError)):
+                with IngestRefusals(events_path, f"repo:{repo}") as refusals:
+                    refusals.add(exc)
             failed_repos.append(repo)
             logger.exception("memory ingest: repo %s failed", repo)
     logger.info("memory ingest: tasks=%s documents=%s failed_task_dbs=%s failed_repos=%s",
@@ -108,8 +115,13 @@ def _ingest_sources(storage: SQLiteMemoryStorage, config: dict, *,
     return task_changed, doc_changed
 
 
-def run_configured_ingest(path: str, *, own_project: str = "") -> tuple[int, int] | None:
-    """Skip overlapping ticks. A bad destination is fatal, a bad source is isolated."""
+def run_configured_ingest(path: str, *, own_project: str = "",
+                          events_path: str = "") -> tuple[int, int] | None:
+    """Skip overlapping ticks. A bad destination is fatal, a bad source is isolated.
+
+    Refused captures are reported in ``events_path``, the calling server's
+    context event log, which its ``/health`` reads (#1504).
+    """
     config = load_config(path)
     memory_db = Path(config["memory_db"]).expanduser().resolve()
     storage = SQLiteMemoryStorage.existing(str(memory_db))
@@ -119,29 +131,31 @@ def run_configured_ingest(path: str, *, own_project: str = "") -> tuple[int, int
         db.execute("SELECT layer,key,value,scope FROM adr001_memory LIMIT 0")
     try:
         with ingest_lock(str(memory_db) + ".ingest.lock"):
-            return _ingest_sources(storage, config, own_project=own_project)
+            return _ingest_sources(storage, config, own_project=own_project,
+                                   events_path=events_path)
     except BlockingIOError:
         logger.info("memory ingest: another server owns the lock")
         return None
 
 
-def _run_best_effort(path: str, own_project: str = "") -> None:
+def _run_best_effort(path: str, own_project: str = "", events_path: str = "") -> None:
     try:
-        run_configured_ingest(path, own_project=own_project)
+        run_configured_ingest(path, own_project=own_project, events_path=events_path)
     except Exception:
         logger.exception("memory ingest failed; next scheduled run may retry")
 
 
 async def periodic_ingest(path: str, interval_seconds: float, *,
-                          own_project: str = "") -> None:
+                          own_project: str = "", events_path: str = "") -> None:
     while True:
-        await asyncio.to_thread(_run_best_effort, path, own_project)
+        await asyncio.to_thread(_run_best_effort, path, own_project, events_path)
         await asyncio.sleep(interval_seconds)
 
 
-def launch_postmerge_ingest(path: str, *, own_project: str = "") -> threading.Thread:
-    worker = threading.Thread(target=_run_best_effort, args=(path, own_project), daemon=True,
-                              name="agent-crew-memory-ingest")
+def launch_postmerge_ingest(path: str, *, own_project: str = "",
+                            events_path: str = "") -> threading.Thread:
+    worker = threading.Thread(target=_run_best_effort, args=(path, own_project, events_path),
+                              daemon=True, name="agent-crew-memory-ingest")
     worker.start()
     return worker
 
@@ -149,11 +163,14 @@ def launch_postmerge_ingest(path: str, *, own_project: str = "") -> threading.Th
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True)
+    parser.add_argument("--events", default="",
+                        help="crew context_events.jsonl that receives refused captures")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     try:
         run_configured_ingest(args.config,
-                              own_project=os.getenv("AGENT_CREW_PROJECT", ""))
+                              own_project=os.getenv("AGENT_CREW_PROJECT", ""),
+                              events_path=args.events)
     except (ValueError, OSError, sqlite3.Error, RuntimeError) as exc:
         parser.error(str(exc))
 

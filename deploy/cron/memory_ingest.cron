@@ -1,2 +1,3 @@
 # Optional user cron alternative to the server schedule. Keep disabled during fleet STOP.
+# Add --events <crew dir>/context_events.jsonl to show refusals on that server's /health.
 # */15 * * * * python -m agent_crew.memory_ingest --config /etc/agent-crew/memory_ingest.json
