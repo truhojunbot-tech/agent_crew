@@ -93,7 +93,7 @@ DYNAMIC_ALLOWLIST = {
     ("memory_hybrid.py", "read"): (
         1, "the same FTS SELECT in _fts_rows' worker, on a mode=ro connection"),
     ("memory_hybrid.py", "backfill"): (
-        2, "index DDL on adr001_memory from module constants (#1485)"),
+        1, "index DDL on adr001_memory from module constants (#1485)"),
     # #741 v6 removes _lazy_embed's dynamic read and _rank_middle's two
     # dynamic reads: vector reads now share _universe; lexical FTS is literal.
     ("memory_vectors.py", "_universe"): (
@@ -803,7 +803,7 @@ def test_every_dynamic_allowlist_entry_has_a_reason_and_exact_count(schema):
     assert {w: len(locs) for w, locs in dynamic.items()} == {
         w: n for w, (n, _) in DYNAMIC_ALLOWLIST.items()}
     assert all(why.strip() for _, why in DYNAMIC_ALLOWLIST.values())
-    assert sum(n for n, _ in DYNAMIC_ALLOWLIST.values()) == 52
+    assert sum(n for n, _ in DYNAMIC_ALLOWLIST.values()) == 51
 
 
 

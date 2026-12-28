@@ -463,6 +463,8 @@ class VectorAuthority:
     def _db_change_token(self):
         """Cheap O(1) DB mutation token via PRAGMA data_version on a persistent RO handle."""
         import sqlite3
+        if self.read_only:  # Only maintenance, which writes, needs it.
+            return None
         pid = os.getpid()
         with self._change_lock:
             try:
@@ -476,7 +478,7 @@ class VectorAuthority:
                 self._close_change_db_locked()
                 try:
                     uri = Path(self.path).resolve().as_uri() + '?mode=ro'
-                    self._change_db = sqlite3.connect(
+                    self._change_db = self._connect(
                         uri, uri=True, timeout=.05, check_same_thread=False)
                     self._change_db_inode = inode
                     self._change_db_pid = pid
@@ -602,7 +604,7 @@ class VectorAuthority:
         import sqlite3
         now = self._budget_clock().clock if hasattr(self, '_budget_clock') else time.monotonic
         remaining = .05 if deadline is None else max(0, deadline - now())
-        db = sqlite3.connect(self.path, timeout=min(.05, remaining))
+        db = self._connect(self.path, timeout=min(.05, remaining))
         db.row_factory = sqlite3.Row
         return db
 
@@ -671,6 +673,7 @@ class VectorAuthority:
 
     def _stage_batch(self, batch):
         """Count retained payload and incoming data in one serialized transaction."""
+        self._require_writable('_stage_batch')
         import sqlite3
         from contextlib import closing
         batch = list({tuple(row[:4]): row for row in batch}.values())
@@ -716,6 +719,7 @@ class VectorAuthority:
                          missing_vec_only=False, order=None, use_cursor=False,
                          scan_limit=None, **kwargs):
         """Produce bounded durable staging only, even when called by an owner."""
+        self._require_writable('backfill_vectors')
         from contextlib import closing
         import uuid
         import sqlite3
@@ -988,6 +992,7 @@ class VectorAuthority:
         return set(checked) - live_checked, checked_all
 
     def ingest_vectors(self, *, batch_size=32, reconcile_live_limit=None):
+        self._require_writable('ingest_vectors')
         from contextlib import closing
         import sqlite3
         stats = dict(status='OK', admitted=0, materialized_unpublished=0, refused=0,
@@ -1449,6 +1454,7 @@ class VectorAuthority:
 
     def _prune_change_log(self):
         """Delete one ordered chunk, never crossing the consumed boundary."""
+        self._require_writable('_prune_change_log')
         from contextlib import closing
         import sqlite3
         if not self._has_pending_prune():
@@ -1693,6 +1699,7 @@ class VectorAuthority:
         rechecks observed boundaries before latching tokens, bounds examined work
         across both live and bulk paths, and preserves immediate revocation.
         """
+        self._require_writable('maintain_vectors')
         now = self._monotonic()
         effective_scan_limit = (
             scan_limit if (scan_limit is not None and scan_limit > 0)

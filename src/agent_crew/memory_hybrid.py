@@ -21,7 +21,7 @@ from typing import Callable, Optional
 
 from .memory_runtime import (
     MemoryRecord, MemoryScope, MemoryStorage, SQLiteMemoryStorage,
-    LAYERS, EffectiveHeadAmbiguous, _canonical_scope_json,
+    LAYERS, EffectiveHeadAmbiguous, MemoryStoreReadOnly, _canonical_scope_json,
     _layer_first_fts_safe, _logical_revision_key, _scope_from_json,
     _retrieval_rank, procedural_row_servable, procedural_servable_sql,
     procedural_servable_until_sql,
@@ -153,6 +153,11 @@ _CANDIDATE_ORDER = ("SELECT m.created,m.rowid FROM adr001_memory m WHERE " + _CA
                     " AND " + _CANDIDATE_CLASS_M + "=0 ORDER BY m.created DESC,m.rowid DESC LIMIT ?")
 _CANDIDATE_UNEXPIRED = (_CANDIDATE_SELECT + _CANDIDATE_IN_SCOPE + " AND " + _CANDIDATE_CLASS_M +
                         "=1 AND " + procedural_servable_until_sql("m") + ">? LIMIT ?")
+#: The indexes the bounded reads need. ``backfill`` creates them from this
+#: tuple and a read-only instance checks the store against it (#1493). An index
+#: whose definition changes needs a new name; the old one is retired below.
+_BOUNDED_READ_INDEXES = (_OWNER_PRINCIPLE_INDEX, _STANDING_INDEX, _CANDIDATE_SCOPE_INDEX,
+                         _CANDIDATE_ORDER_INDEX, _CANDIDATE_EXPIRY_INDEX)
 #: Index entries of superseded designs, dropped when a store is opened.
 _RETIRED_INDEXES = ("idx_adr001_standing_decision", "idx_adr001_candidate_scope")
 #: Part of the remaining budget one FTS read may take (#1485). Cold postings
@@ -563,16 +568,34 @@ def configured_embedder():
         return _LOCAL_EMBEDDERS[key]
 
 
-
 class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
-    """Scope in SQLite first; rank only those rowids with FTS5 and cosine."""
+    """Scope in SQLite first; rank only those rowids with FTS5 and cosine.
+
+    ``read_only=True`` (#1493) never writes the store: no schema, migration,
+    backfill or vector work, and every write method raises
+    :class:`MemoryStoreReadOnly`. Ranking is the lexical one a default WORKER
+    instance gives; SERVING is refused because its lease is a lock file that
+    would contend with the live owner. A missing or not yet migrated store is
+    not an error: ``retrieve_ranked`` returns PARTIAL ``schema_incomplete``.
+    One that cannot be opened is PARTIAL ``error``; ``retrieve``, which has no
+    status, raises ``sqlite3.OperationalError`` as in default mode. SQLite may
+    create or map its own ``-wal``/``-shm``, as for any ``mode=ro`` reader.
+    """
 
     def __init__(self, path: str, *, embedder=_UNSET,
                  role: StorageRole = StorageRole.WORKER,
                  clock: Optional[Callable[[], float]] = None,
                  sleep: Optional[Callable[[float], None]] = None,
-                 budget_clock: Optional[RetrievalBudgetClock] = None):
-        super().__init__(path, busy_timeout_seconds=30.0)
+                 budget_clock: Optional[RetrievalBudgetClock] = None,
+                 read_only: bool = False):
+        self.read_only = bool(read_only)
+        if self.read_only:
+            if StorageRole(role) == StorageRole.SERVING:
+                raise MemoryStoreReadOnly("the serving role owns a lease file")
+            self.path = path
+            self._busy_timeout_seconds = 30.0
+        else:
+            super().__init__(path, busy_timeout_seconds=30.0)
         if budget_clock is not None:
             self._budget_clock_override = budget_clock
         elif clock is not None or sleep is not None:
@@ -582,7 +605,8 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
             )
         else:
             self._budget_clock_override = None
-        self.backfill(startup=True)
+        if not self.read_only:
+            self.backfill(startup=True)
         self.embedder = configured_embedder() if embedder is _UNSET else embedder
         self.model_id = str(getattr(self.embedder, "model_id", "")) if self.embedder else ""
         self._init_vectors(role)
@@ -590,6 +614,50 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
         self.budget_retry_count = 0
         self._fallback_lock = threading.Lock()
         self.last_retrieval_mode = "lexical_only"
+
+    def _connect(self, target, **kwargs) -> sqlite3.Connection:
+        if not self.read_only:
+            return super()._connect(target, **kwargs)
+        kwargs["uri"] = True  # Every target is this store, by path or by URI.
+        db = sqlite3.connect(Path(self.path).resolve().as_uri() + "?mode=ro", **kwargs)
+        try:
+            db.execute("PRAGMA query_only=ON")
+        except BaseException:
+            db.close()
+            raise
+        return db
+
+    def _read_only_gap(self, deadline) -> str:
+        """Why this store cannot be ranked as is; empty when it can.
+
+        Read-only mode cannot run the migration, so it demands the marker the
+        default constructor would have left: an index without it may be stale.
+        The marker is older than the bounded-read indexes, so those are compared
+        with their definitions. Without one a read would still answer, by a scan.
+        """
+        now = self._budget_clock().clock
+        try:
+            with closing(self._connect(self.path, timeout=max(0, deadline - now()))) as db:
+                tables = {row[0] for row in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'")}
+                if not {"adr001_memory", "adr001_fts", "adr001_migrations"} <= tables:
+                    return "schema_incomplete"
+                columns = {row[1] for row in db.execute("PRAGMA table_info(adr001_memory)")}
+                if not {"superseded_by", "invalidated_at", "incarnation"} <= columns:
+                    return "schema_incomplete"
+                if db.execute("SELECT 1 FROM adr001_migrations "
+                              "WHERE name='hybrid_index_v1'").fetchone() is None:
+                    return "schema_incomplete"
+                indexes = {row[0] for row in db.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='index'")}
+                # SQLite stores the statement as written, minus IF NOT EXISTS.
+                if not {ddl.replace("IF NOT EXISTS ", "", 1)
+                        for ddl in _BOUNDED_READ_INDEXES} <= indexes:
+                    return "schema_incomplete"
+        except sqlite3.Error as exc:
+            logger.warning("memory read-only open failed: %s", exc)
+            return "error"
+        return ""
 
     def _budget_clock(self) -> RetrievalBudgetClock:
         return budget_clock(self)
@@ -604,7 +672,8 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
             self.fallback_count = getattr(self, "fallback_count", 0) + 1
 
     def backfill(self, *, startup: bool = False) -> None:
-        with closing(sqlite3.connect(self.path, timeout=30.0)) as db:
+        self._require_writable("backfill")
+        with closing(self._connect(self.path, timeout=30.0)) as db:
             if startup:
                 # Bump this marker when a future schema/backfill change needs
                 # to run on already provisioned databases.
@@ -616,9 +685,7 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
             db.commit()
             # Also provision stores already marked hybrid_index_v1, without
             # replaying the legacy migration or rebuilding FTS.
-            db.execute(_OWNER_PRINCIPLE_INDEX)
-            for ddl in (_STANDING_INDEX, _CANDIDATE_SCOPE_INDEX, _CANDIDATE_ORDER_INDEX,
-                        _CANDIDATE_EXPIRY_INDEX,
+            for ddl in (*_BOUNDED_READ_INDEXES,
                         *(f"DROP INDEX IF EXISTS {name}" for name in _RETIRED_INDEXES)):
                 db.execute(ddl)
             vector_schema_started = time.perf_counter()
@@ -639,7 +706,7 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
         clause, params = _scope_sql(scope)
         ids = [row["rowid"] for row in rows]
         remaining = .05 if deadline is None else max(0, deadline - now())
-        with closing(sqlite3.connect(self.path, timeout=min(.05, remaining))) as db:
+        with closing(self._connect(self.path, timeout=min(.05, remaining))) as db:
             if deadline is not None:
                 db.set_progress_handler(lambda: int(now() >= deadline), 100)
             effective = {row[0] for row in db.execute(
@@ -670,7 +737,7 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
         def read():
             try:
                 uri = Path(self.path).resolve().as_uri() + "?mode=ro"
-                with closing(sqlite3.connect(uri, uri=True, timeout=max(0, until - now()))) as own:
+                with closing(self._connect(uri, uri=True, timeout=max(0, until - now()))) as own:
                     own.set_progress_handler(lambda: now() >= until, 1000)
                     output.append(own.execute(sql, params).fetchall())
             except Exception as exc:
@@ -777,7 +844,7 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
     def _payload_db(self, deadline: float, cancel: Optional[threading.Event]):
         now = self._budget_clock().clock
         uri = Path(self.path).resolve().as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(uri, uri=True, timeout=max(0, deadline - now()))) as db:
+        with closing(self._connect(uri, uri=True, timeout=max(0, deadline - now()))) as db:
             db.set_progress_handler(lambda: now() >= deadline
                                     or (cancel is not None and cancel.is_set()), 1000)
             yield db
@@ -943,8 +1010,12 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
             return result
         return self._complete(db, result)
 
-    def render_head(self, project: str, fleet: str = "", *, deadline=None, cancel=None) -> dict:
-        """Deterministic SQL view used by both dispatch and the HTTP hook."""
+    def render_head(self, project: str, fleet: str = "", *, deadline=None, cancel=None,
+                    store_checked: bool = False) -> dict:
+        """Deterministic SQL view used by both dispatch and the HTTP hook.
+
+        A read-only instance checks the store first, unless the caller did.
+        """
         now = self._budget_clock().clock
         started = now()
         deadline = deadline if deadline is not None else started + LATENCY_BUDGET_SECONDS
@@ -956,19 +1027,24 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
         def stopped():
             return now() >= query_deadline or (cancel is not None and cancel.is_set())
 
-        def fallback():
+        def fallback(reason=""):
             return {"records": [], "standing_overflow": [], "standing_trimmed": 0,
                     "head_hash": "", "mode": "fallback", "status": "PARTIAL",
-                    "reason": "cancelled" if cancel is not None and cancel.is_set() else "deadline"}
+                    "reason": reason or ("cancelled" if cancel is not None and cancel.is_set()
+                                         else "deadline")}
 
         if stopped():
             return fallback()
+        if self.read_only and not store_checked:
+            gap = self._read_only_gap(query_deadline)
+            if gap:
+                return fallback(gap)
         clause, params = _scope_sql(MemoryScope(project=project, fleet=fleet))
         prefix = ("SELECT m.rowid,m.layer,m.key,m.value,m.scope,m.version,m.created,m.incarnation "
                   "FROM adr001_memory m WHERE " + clause + " AND " + _effective_sql())
         try:
             uri = Path(self.path).resolve().as_uri() + "?mode=ro"
-            with closing(sqlite3.connect(uri, uri=True, timeout=share)) as db:
+            with closing(self._connect(uri, uri=True, timeout=share)) as db:
                 db.set_progress_handler(stopped, 1000)
                 principles = _servable([_row_record(row) for row in db.execute(
                     prefix + " AND " + _OWNER_PRINCIPLE_SQL + " ORDER BY m.key", params)])
@@ -1046,7 +1122,7 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
         # A MATCH that already overran its share would only overrun again.
         skip = getattr(getattr(self, '_local', None), 'lexical_unavailable', '')
         if ids and terms and not skip:
-            with closing(sqlite3.connect(Path(self.path).resolve().as_uri() + "?mode=ro", uri=True, timeout=.05)) as db:
+            with closing(self._connect(Path(self.path).resolve().as_uri() + "?mode=ro", uri=True, timeout=.05)) as db:
                 expression = " OR ".join('"' + term + '"' for term in terms)
                 expression, weight = self._rank_expression(db, candidates, query, terms, expression)
                 found = self._fts_rows(
@@ -1191,7 +1267,7 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
         receipts = []
         uri = Path(self.path).resolve().as_uri() + "?mode=ro"
         stat = Path(self.path).stat()
-        with closing(sqlite3.connect(uri, uri=True, timeout=max(0, deadline-started))) as db:
+        with closing(self._connect(uri, uri=True, timeout=max(0, deadline-started))) as db:
             db.set_progress_handler(lambda: now() >= deadline or cancel.is_set(), 1000)
             db.execute("BEGIN")
             snapshot_wall = time.time()
@@ -1344,7 +1420,14 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
         started = now()
         deadline = started + budget_seconds
         budget_ms = budget_seconds * 1000
-        head = self.render_head(scope.project, scope.fleet, deadline=deadline, cancel=fallback_marker)
+        gap = self._read_only_gap(deadline) if self.read_only else ""
+        if gap:
+            self._record_fallback(fallback_marker)
+            return {**partial_response(gap, started, model_id=self.model_id, clock=now),
+                    "head_verification": "unverified", "vector_used": False,
+                    "vector_unavailable": self._local.reason}
+        head = self.render_head(scope.project, scope.fleet, deadline=deadline, cancel=fallback_marker,
+                                store_checked=True)
         if head.get("mode") == "fallback":
             self._record_fallback(fallback_marker)
             result = partial_response(head["reason"], started, model_id=self.model_id, clock=now)
@@ -1362,7 +1445,7 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
         try:
             if now() >= deadline:
                 raise RetrievalBudgetExceeded("head exceeded retrieval budget")
-            with closing(sqlite3.connect(self.path, timeout=max(0, deadline - now()))) as db:
+            with closing(self._connect(self.path, timeout=max(0, deadline - now()))) as db:
                 db.set_progress_handler(lambda: now() >= deadline
                                         or (fallback_marker is not None and fallback_marker.is_set()), 1000)
                 candidates = self._candidates(db, scope, query)

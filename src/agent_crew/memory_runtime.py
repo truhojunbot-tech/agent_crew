@@ -644,6 +644,13 @@ class MemoryWriteRefused(ValueError):
         self.reason = reason
 
 
+class MemoryStoreReadOnly(MemoryWriteRefused):
+    """A write, or a role that writes, was asked of a read-only instance (#1493)."""
+
+    def __init__(self, detail: str = ""):
+        super().__init__("READ_ONLY_STORE", detail)
+
+
 class EffectiveHeadMismatch(MemoryWriteRefused):
     """A CAS/recheck target is missing, superseded, invalidated or stale (#1170)."""
 
@@ -966,6 +973,17 @@ class MemoryWriter:
 
 class SQLiteMemoryStorage:
     """Local-first POC; callers depend only on :class:`MemoryStorage`."""
+    #: Only HybridMemoryStorage(read_only=True) sets this (#1493).
+    read_only = False
+
+    def _connect(self, target, **kwargs) -> sqlite3.Connection:
+        """Every instance connection opens here, so read-only mode has one seam."""
+        return sqlite3.connect(target, **kwargs)
+
+    def _require_writable(self, operation: str) -> None:
+        if self.read_only:
+            raise MemoryStoreReadOnly(operation)
+
     def __init__(self, path: str, *, busy_timeout_seconds: float = 5.0):
         self.path = path
         self._busy_timeout_seconds = busy_timeout_seconds
@@ -1008,7 +1026,7 @@ class SQLiteMemoryStorage:
         """
         key = f"task:{task_id}:decision"
         uri = Path(self.path).resolve().as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(uri, uri=True,
+        with closing(self._connect(uri, uri=True,
                                      timeout=shadow_sqlite_timeout_seconds())) as db:
             rows = self._family_rows(db, key, layer="decision", project=project)
             return any(_scope_from_json(r[4]).task_id == task_id
@@ -1208,8 +1226,9 @@ class SQLiteMemoryStorage:
             raise ValueError("memory revision changed concurrently")
 
     def put(self, record: MemoryRecord) -> None:
+        self._require_writable("put")
         if record.layer not in LAYERS: raise ValueError("unknown memory layer")
-        with closing(sqlite3.connect(self.path)) as db:
+        with closing(self._connect(self.path)) as db:
             db.execute("BEGIN IMMEDIATE")
             self._ensure_revision_columns(db)
             scope = _canonical_scope_json(record.scope)
@@ -1249,6 +1268,7 @@ class SQLiteMemoryStorage:
         Conflicts roll back every insertion; ``inserted`` counts committed rows.
         ``exists`` counts matching heads encountered, including earlier batch rows.
         """
+        self._require_writable("put_many")
         result = {"inserted": 0, "exists": 0, "conflicts": []}
         if not records:
             return result
@@ -1257,7 +1277,7 @@ class SQLiteMemoryStorage:
             raise ValueError("memory batch requires one project")
         if any(record.layer not in LAYERS for record in records):
             raise ValueError("unknown memory layer")
-        with closing(sqlite3.connect(self.path, timeout=self._busy_timeout_seconds)) as db:
+        with closing(self._connect(self.path, timeout=self._busy_timeout_seconds)) as db:
             db.execute("BEGIN IMMEDIATE")
             columns = {row[1] for row in db.execute("PRAGMA table_info(adr001_memory)")}
             if "incarnation" not in columns:
@@ -1297,6 +1317,7 @@ class SQLiteMemoryStorage:
                         supersede_keys: tuple[str, ...] = (),
                         write_budget_seconds: float | None = None) -> None:
         """Batch derived evidence in one bounded transaction, pruning old captures."""
+        self._require_writable("put_many_shadow")
         if not records:
             return
         project = records[0].scope.project
@@ -1305,7 +1326,7 @@ class SQLiteMemoryStorage:
             raise ValueError("shadow batch requires one project and derived layers")
         if supersede_keys and len(records) != 1:
             raise ValueError("supersession requires a single replacement")
-        with closing(sqlite3.connect(self.path, timeout=shadow_sqlite_timeout_seconds(capture=True))) as db:
+        with closing(self._connect(self.path, timeout=shadow_sqlite_timeout_seconds(capture=True))) as db:
             db.execute("BEGIN IMMEDIATE")
             if write_budget_seconds is not None:
                 deadline = time.monotonic() + write_budget_seconds
@@ -1394,7 +1415,7 @@ class SQLiteMemoryStorage:
 
         try:
             uri = Path(self.path).resolve().as_uri() + "?mode=ro"
-            with closing(sqlite3.connect(uri, uri=True, timeout=timeout)) as db:
+            with closing(self._connect(uri, uri=True, timeout=timeout)) as db:
                 db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
                 columns = {r[1] for r in db.execute("PRAGMA table_info(adr001_memory)")}
                 clauses, params = ["m.layer=?"], [layer]
@@ -1513,7 +1534,7 @@ class SQLiteMemoryStorage:
             predicate, arguments = _family_sql(exact_key)
             clauses.append(predicate)
             params.extend(arguments)
-        with closing(sqlite3.connect(Path(self.path).resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        with closing(self._connect(Path(self.path).resolve().as_uri() + "?mode=ro", uri=True)) as db:
             columns = {row[1] for row in db.execute("PRAGMA table_info(adr001_memory)")}
             if "invalidated_at" in columns:
                 clauses.append("invalidated_at IS NULL")
@@ -1579,9 +1600,10 @@ class SQLiteMemoryStorage:
         effective stored prior values under the lock and may return None to
         give up.
         """
+        self._require_writable("compare_and_set")
         if not callable(writes) and not writes:
             return True
-        with closing(sqlite3.connect(self.path, timeout=self._busy_timeout_seconds)) as db:
+        with closing(self._connect(self.path, timeout=self._busy_timeout_seconds)) as db:
             db.execute("BEGIN IMMEDIATE")
             columns = {row[1] for row in db.execute("PRAGMA table_info(adr001_memory)")}
             has_superseded = "superseded_by" in columns
@@ -1677,7 +1699,7 @@ class SQLiteMemoryStorage:
         uri = Path(self.path).resolve().as_uri() + "?mode=ro"
         connect_started = time.perf_counter()
         try:
-            db_connection = sqlite3.connect(
+            db_connection = self._connect(
                 uri, uri=True, timeout=shadow_sqlite_timeout_seconds())
         finally:
             if timing is not None:
