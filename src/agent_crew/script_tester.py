@@ -39,6 +39,7 @@ from agent_crew.process_cleanup import kill_session
 from agent_crew.protocol import TaskResult
 from agent_crew.auto_batch import BatchHandoff
 from agent_crew.host_suite import HostSuiteAbandoned, HostSuiteDeferred, host_suite_slot
+from agent_crew.memory_capture import _redact
 from agent_crew import script_testmon
 from agent_crew.script_test_selection import selection_plan, shared_configuration_changed
 
@@ -57,6 +58,9 @@ SKIPPED_NO_TEST_COMMAND = "SKIPPED_NO_TEST_COMMAND"
 SETUP_ERROR = "SETUP_ERROR"
 
 _OUTPUT_TAIL_CHARS = 4000
+_FAILURE_TEXT_NODES = 20
+_FAILURE_TEXT_BYTES = 2000
+_FAILURE_TOTAL_BYTES = 32 * 1024
 _ID_RE = re.compile(r"^(?:FAILED|ERROR) (.+)$")
 _COUNT_RE = re.compile(
     r"(\d+) (passed|failed|errors?|skipped|xfailed|xpassed|deselected)\b")
@@ -406,14 +410,17 @@ class RunOutcome:
     # Transient evidence from the pytest controller, including under xdist.
     collected: int | None = None
     testmon_mode: str | None = None
+    # Diagnostics belong to head and rerun records only, never the base cache.
+    failure_diagnostics: dict = field(default_factory=dict)
 
     @property
     def clean(self) -> bool:
         return self.exit_code == 0 and not self.timed_out and not self.failing_ids
 
-    def to_dict(self) -> dict:
+    def to_dict(self, *, diagnostics: bool = True) -> dict:
         return {"exit_code": self.exit_code, "counts": dict(self.counts),
                 "failing_ids": list(self.failing_ids), "timed_out": self.timed_out,
+                **(self.failure_diagnostics if diagnostics else {}),
                 "unsafe_nodeids": list(self.unsafe_nodeids),
                 "duration_s": round(self.duration_s, 3),
                 "observed_workers": self.observed_workers,
@@ -576,6 +583,13 @@ def _isolated_rerun_command(command: str, node_id: str) -> Optional[str]:
         word = words[index]
         if word in {"-q", "-v", "-x", "--disable-warnings"}:
             index += 1
+        elif word == "-n" and index + 1 < len(words) and re.fullmatch(
+                r"[0-9]+|auto|logical", words[index + 1]):
+            words[index + 1] = "0"
+            index += 2
+        elif re.fullmatch(r"-n[0-9]+", word):
+            words[index:index + 1] = ["-n", "0"]
+            index += 2
         elif word == "-p" and index + 1 < len(words):
             index += 2
         elif word == "--timeout" and index + 1 < len(words) and re.fullmatch(
@@ -588,10 +602,11 @@ def _isolated_rerun_command(command: str, node_id: str) -> Optional[str]:
             index += 1
         else:
             return None
-    if target_index is not None:
+    if target_index is None:
+        words.append(node_id)
+    else:
         words[target_index] = node_id
-        return shlex.join(words)
-    return f"{command} {shlex.quote(node_id)}"
+    return shlex.join(words)
 
 
 def test_environment(checkout: str, state: Optional[Mapping]) -> dict[str, str]:
@@ -817,16 +832,31 @@ def pytest_runtest_makereport(item, call):
 
 def read_junit_outcomes(path: str) -> tuple[Optional[dict], Optional[str]]:
     """Exact report identities, never reconstructed from JUnit display names."""
-    outcomes, error, _, unsafe = _read_junit_evidence(path)
+    root, _ = _load_junit(path)
+    outcomes, error, _, unsafe = _read_junit_evidence(root)
     if unsafe:
         return None, NODEID_NOT_JUNIT_SAFE
     return outcomes, error
 
 
-def _read_junit_evidence(path: str):
+def _load_junit(path: str):
     try:
-        root = ElementTree.parse(path).getroot()
-    except (OSError, ElementTree.ParseError):
+        return ElementTree.parse(path).getroot(), None
+    except OSError:
+        return None, "junit_missing"
+    except (ElementTree.ParseError, LookupError, ValueError):
+        return None, "junit_invalid"
+
+
+def _junit_node_id(props):
+    identities = [prop.get("value") for prop in props if prop.get("name") == _NODEID_PROPERTY]
+    if len(identities) == 1 and identities[0] and "::" in identities[0]:
+        return identities[0]
+    return None
+
+
+def _read_junit_evidence(root):
+    if root is None:
         return None, BASE_OUTCOMES_MISSING, None, []
     outcomes, phases = {}, {}
     unsafe = set()
@@ -842,11 +872,9 @@ def _read_junit_evidence(path: str):
         outcome = ("error" if "error" in kinds else "failed" if "failure" in kinds
                    else "skipped" if "skipped" in kinds else "passed")
         props = case.findall("properties/property")
-        identities = [prop.get("value") for prop in props
-                      if prop.get("name") == _NODEID_PROPERTY]
-        if len(identities) != 1 or not identities[0] or "::" not in identities[0]:
+        key = _junit_node_id(props)
+        if key is None:
             return None, BASE_OUTCOMES_MISSING, None, []
-        key = identities[0]
         if any(prop.get("name") == "agent_crew_nodeid_unsafe" for prop in props):
             unsafe.add(key)
         phase = [prop.get("value") for prop in props
@@ -861,6 +889,42 @@ def _read_junit_evidence(path: str):
         if rank[outcome] >= rank.get(outcomes.get(key), -1):
             outcomes[key] = outcome
     return outcomes, None, counts, sorted(unsafe)
+
+
+def _failure_excerpt(parts: list[str], limit: int) -> str:
+    # Redact before cutting through a token. Keep the message and traceback tail.
+    text = _redact("\n".join(parts))
+    data = text.encode()
+    if len(data) <= limit:
+        return text
+    marker = "\n[truncated]\n"
+    half = (limit - len(marker)) // 2
+    return data[:half].decode(errors="ignore") + marker + data[-half:].decode(errors="ignore")
+
+
+def _failure_diagnostics(root, error, failing_ids: list[str]) -> dict:
+    """Read only diagnostic text, after the report has been judged independently."""
+    if error:
+        return {"failure_text_error": error}
+    if not failing_ids:
+        return {}
+    parts = {node: [] for node in failing_ids[:_FAILURE_TEXT_NODES]}
+    for case in root.iter("testcase"):
+        if case.find("failure") is None and case.find("error") is None:
+            continue
+        node = _junit_node_id(case.findall("properties/property"))
+        if node in parts:
+            for child in case:
+                if child.tag in ("failure", "error"):
+                    parts[node].extend(filter(None, (child.get("message"), child.text)))
+    limit = min(_FAILURE_TEXT_BYTES, _FAILURE_TOTAL_BYTES // len(parts))
+    excerpts = {node: _failure_excerpt(values, limit) for node, values in parts.items() if values}
+    result = {"failure_text": excerpts} if excerpts else {}
+    if len(excerpts) < len(parts):
+        result["failure_text_error"] = "junit_incomplete"
+    if len(failing_ids) > _FAILURE_TEXT_NODES:
+        result["failure_text_truncated"] = len(failing_ids) - _FAILURE_TEXT_NODES
+    return result
 
 
 def _use_report_failures(run: RunOutcome) -> None:
@@ -913,10 +977,17 @@ def run_recording_nodes(runner: Callable, command: str, cwd: str, timeout_s: flo
                 outcome.collected, outcome.testmon_mode = collected, mode
         except (OSError, TypeError, ValueError):
             pass
+        root, error = _load_junit(path)
         if outcome.node_outcomes is None and outcome.node_outcomes_error is None:
             (outcome.node_outcomes, outcome.node_outcomes_error,
-             outcome.node_failure_counts, outcome.unsafe_nodeids) = _read_junit_evidence(path)
+             outcome.node_failure_counts, outcome.unsafe_nodeids) = _read_junit_evidence(root)
         _use_report_failures(outcome)
+        if outcome.failing_ids or outcome.exit_code:
+            try:
+                outcome.failure_diagnostics = _failure_diagnostics(root, error, outcome.failing_ids)
+            except Exception:
+                # Optional diagnostics must never replace a verdict or leak unredacted text.
+                outcome.failure_diagnostics = {"failure_text_error": "extraction_failed"}
         return outcome
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -1080,7 +1151,7 @@ def base_outcome(repo: str, base_sha: str, command: str, timeout_s: float,
         os.makedirs(cache_dir, exist_ok=True)
         tmp = f"{path}.{os.getpid()}.tmp"
         with open(tmp, "w") as f:
-            json.dump({**outcome.to_dict(), "cache_format": BASE_CACHE_FORMAT}, f)
+            json.dump({**outcome.to_dict(diagnostics=False), "cache_format": BASE_CACHE_FORMAT}, f)
         os.replace(tmp, path)
     return outcome, False
 
@@ -1155,6 +1226,46 @@ def rerun_passed(run: RunOutcome, node_id: str) -> bool:
             and node_outcome(run.node_outcomes, node_id) == "passed")
 
 
+@dataclass
+class _SuitePlan:
+    selection: dict
+    head_env: dict
+    cap: int
+    command: str
+    env: dict
+    injection: dict
+    snapshot: script_testmon.Snapshot | None = None
+    digest: str | None = None
+
+    def receipt_inputs(self, checkout: str) -> dict:
+        return {"suite_command": self.command,
+                "env_fingerprint": environment_fingerprint(self.env, checkout),
+                "selection_mode": "testmon" if self.digest else "full",
+                "datafile_digest": self.digest}
+
+
+def _plan_suite(checkout: str, base_sha: str, config: TestConfig, state: Mapping | None,
+                cache_dir: str, *, project: str, force_full: bool) -> _SuitePlan:
+    """Resolve the exact launch on the staged squash, before collection or reuse."""
+    head_env = test_environment(checkout, state)
+    plan = selection_plan(checkout, config.command, lambda: pr_test_paths(checkout, base_sha)[1],
+                          project=project, force_full=force_full)
+    # An empty selection cannot pass. Only a previous plain full run can publish.
+    command = plan["command"] or config.command
+    cap = max_workers()
+    launched, env, injection = cap_xdist_workers(command, head_env, cap, cwd=checkout)
+    suite = _SuitePlan(plan, head_env, cap, launched, env, injection)
+    if (cache_dir and not plan.get("force_full") and not plan.get("collection_command")
+            and not plan.get("scope_fallback")):
+        candidate = script_testmon.Snapshot.for_suite(
+            cache_dir, base_sha, command, _test_environment_identity(state, config.timeout_s))
+        digest = _selection_digest(candidate, checkout, command, env)
+        if digest:
+            suite.snapshot, suite.digest = candidate, digest
+            plan["effective_test_scope"] = "targeted"
+    return suite
+
+
 def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional[Mapping],
                     cache_dir: str, runner: Callable = run_command,
                     load_gate: Optional[HostLoadGate] = None, project: str = "",
@@ -1179,29 +1290,13 @@ def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional
                 record["outcome"] = SKIPPED_NO_TEST_COMMAND
                 return record
             record["tree_hash"] = _git(checkout, "write-tree").stdout.strip()
-            head_env = test_environment(checkout, state)
-            plan = selection_plan(checkout, command, lambda: pr_test_paths(checkout, base_sha)[1],
-                                  project=project, force_full=force_full)
+            suite = _plan_suite(checkout, base_sha, config, state, cache_dir,
+                                project=project, force_full=force_full)
+            plan, head_env, cap = suite.selection, suite.head_env, suite.cap
             record.update({k: v for k, v in plan.items() if k not in {"command", "rerun_prefix"}})
-            # Resolve the actual launch before even a targeted --collect-only.
-            # Empty selections still require collection and cannot pass.
-            cap = max_workers()
-            snapshot = None
             if plan["command"]:
                 command = record["command"] = plan["command"]
-                suite_command, suite_env, injection = cap_xdist_workers(
-                    command, head_env, cap, cwd=checkout)
-                record["suite_command"] = suite_command
-                record["env_fingerprint"] = environment_fingerprint(suite_env, checkout)
-                if (not plan.get("force_full") and not plan.get("collection_command")
-                        and not plan.get("scope_fallback")):
-                    candidate = script_testmon.Snapshot.for_suite(
-                        cache_dir, base_sha, command, _test_environment_identity(state, timeout_s))
-                    digest = _selection_digest(candidate, checkout, command, suite_env)
-                    if digest:
-                        snapshot = candidate
-                        record.update(selection_mode="testmon", datafile_digest=digest,
-                                      effective_test_scope="targeted")
+                record.update(suite.receipt_inputs(checkout))
                 if receipt_lookup and _reuse_suite_receipt(record, receipt_lookup):
                     return record
             collection_duration = 0.0
@@ -1232,15 +1327,15 @@ def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional
             _admit_full_suite(load_gate, record)
             with _full_suite_slot(load_gate, record):
                 head, selected = _suite_run(
-                    runner, suite_command, checkout, timeout_s - collection_duration, suite_env,
-                    snapshot=snapshot, selection_digest=record["datafile_digest"])
-            if snapshot and not selected:
+                    runner, suite.command, checkout, timeout_s - collection_duration,
+                    suite.env, snapshot=suite.snapshot, selection_digest=suite.digest)
+            if suite.snapshot and not selected:
                 record.update(selection_mode="full", datafile_digest=None,
                               effective_test_scope="full_suite", scope_fallback="testmon_unavailable")
             record["selected_node_count"] = (
                 head.collected if head.collected is not None else len(head.node_outcomes or {})
                 or sum(n for k, n in head.counts.items() if k != "deselected"))
-            record["worker_cap"] = worker_cap_receipt(injection, suite_command, head)
+            record["worker_cap"] = worker_cap_receipt(suite.injection, suite.command, head)
             record["head"] = head.to_dict()
             record["counts"] = dict(head.counts)
             record["duration_s"] = head.duration_s + collection_duration
@@ -1257,7 +1352,7 @@ def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional
                                             cache_dir, state, runner,
                                             load_gate=load_gate, record=record,
                                             worker_cap=cap)
-                record["base"] = {**base.to_dict(), "cached": cached}
+                record["base"] = {**base.to_dict(diagnostics=False), "cached": cached}
                 if base.node_outcomes is not None:
                     # The full map lives in the base cache; the record keeps its size.
                     record["base"]["node_outcomes"] = len(base.node_outcomes)
@@ -1478,10 +1573,18 @@ def _pr_requires_full(repo: str, pr_number: int | None) -> bool:
         return True
 
 
+def _has_snapshot(cache_dir: str, base_sha: str) -> bool:
+    return bool(cache_dir) and script_testmon.enabled() and any(
+        (Path(cache_dir) / "testmon").glob(f"{base_sha}-*.json"))
+
+
+def _requires_full(repo: str, project: str, has_snapshot: bool, pr_number: int | None) -> bool:
+    return _scope_requires_full(repo, project, has_snapshot) or _pr_requires_full(repo, pr_number)
+
+
 def integration_test_task(task, repo: str, project: str, has_snapshot: bool = False) -> bool:
     """Check scope and metadata before selecting from the squashed PR diff."""
-    return (_scope_requires_full(repo, project, has_snapshot)
-            or _pr_requires_full(repo, (task.context or {}).get("pr_number")))
+    return _requires_full(repo, project, has_snapshot, (task.context or {}).get("pr_number"))
 
 
 def execute_test_task(task, *, repo: str, state: Optional[Mapping], cache_dir: str,
@@ -1510,8 +1613,7 @@ def execute_test_task(task, *, repo: str, state: Optional[Mapping], cache_dir: s
         if ctx.get("test_scope") not in (None, ""):
             logger.warning("script test: ingress test_scope ignored (§7.2) task_id=%s requested=%r",
                            task.task_id, ctx.get("test_scope"))
-        has_snapshot = script_testmon.enabled() and any(
-            (Path(cache_dir) / "testmon").glob(f"{base_sha}-*.json"))
+        has_snapshot = _has_snapshot(cache_dir, base_sha)
         force_full = integration_test_task(task, repo, project, has_snapshot)
         record = run_script_test(repo, base_sha=base_sha, head_sha=head_sha, state=state,
                                  cache_dir=cache_dir, runner=runner, load_gate=load_gate,
@@ -1612,6 +1714,13 @@ def validate_receipt(record, expected: Mapping, *, task=None) -> str:
     payload = {k: v for k, v in receipt.items() if k != "digest"}
     if receipt.get("version") != 1 or receipt.get("digest") != _receipt_digest(payload):
         return "receipt_corrupt"
+    # Publication may supply a second exact launch for the configured full suite.
+    # Dispatch passes only its own launch. Neither alternative changes the squash.
+    full = expected.get("full_launch")
+    if (isinstance(full, Mapping) and receipt.get("selection_mode", "full") == "full"
+            and receipt.get("suite_command") == full.get("suite_command")):
+        expected = {**expected, "suite_command": full.get("suite_command"),
+                    "env_fingerprint": full.get("env_fingerprint")}
     for key, reason in (("head_sha", "head_changed"), ("base_sha", "base_changed"),
                         ("tree_hash", "tree_hash_mismatch"),
                         ("suite_command", "command_mismatch"),
@@ -1680,27 +1789,19 @@ def _reuse_suite_receipt(record: dict, lookup: ReceiptLookup) -> bool:
 def expected_receipt(repo: str, base_sha: str, head_sha: str, state: Mapping,
                      cache_dir: str = "", pr_number: int | None = None, project: str = "") -> dict:
     """Reconstruct current inputs without running a suite."""
+    force_full = _requires_full(repo, project, _has_snapshot(cache_dir, base_sha), pr_number)
     with Checkout(repo, base_sha, head_sha) as checkout:
         config = resolve_test_config(state, checkout)
-        command = config.command
-        if not command:
+        if not config.command:
             raise ValueError("no test command configured")
-        launched, env, _ = cap_xdist_workers(command, test_environment(checkout, state),
-                                             max_workers(), cwd=checkout)
-        digest = None
-        # Dispatch checks the project worktree and selection checks the squash.
-        # A full-suite requirement in either location vetoes a selected PASS.
-        if (cache_dir and not _scope_requires_full(repo, project, has_snapshot=True)
-                and not _scope_requires_full(checkout, project, has_snapshot=True)):
-            snapshot = script_testmon.Snapshot.for_suite(
-                cache_dir, base_sha, command, _test_environment_identity(state, config.timeout_s))
-            digest = _selection_digest(snapshot, checkout, command, env)
-            if digest and _pr_requires_full(repo, pr_number):
-                digest = None
-        # Publication can also accept the plain run after a cold start or a
-        # plugin failure. Dispatch reuse always requires the exact mode.
-        return {"head_sha": head_sha, "base_sha": base_sha,
-                "selection_mode": "testmon" if digest else "full",
-                "datafile_digest": digest, "allow_full_fallback": bool(digest),
-                "tree_hash": _git(checkout, "write-tree").stdout.strip(),
-                "suite_command": launched, "env_fingerprint": environment_fingerprint(env, checkout)}
+        tree_hash = _git(checkout, "write-tree").stdout.strip()
+        suite = _plan_suite(checkout, base_sha, config, state, cache_dir,
+                            project=project, force_full=force_full)
+        expected = {"head_sha": head_sha, "base_sha": base_sha, "tree_hash": tree_hash,
+                    **suite.receipt_inputs(checkout), "allow_full_fallback": bool(suite.digest)}
+        if suite.selection["command"] and suite.selection["command"] != config.command:
+            launched, env, _ = cap_xdist_workers(
+                config.command, suite.head_env, suite.cap, cwd=checkout)
+            expected["full_launch"] = {"suite_command": launched,
+                                       "env_fingerprint": environment_fingerprint(env, checkout)}
+        return expected

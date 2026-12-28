@@ -734,7 +734,7 @@ _TYPE_TO_ROLE = {
 
 # Bump when tasks.db DDL or CLI write semantics change. The CLI and server
 # compare this protocol version before the CLI opens a served DB for writing.
-QUEUE_SCHEMA_VERSION = 15
+QUEUE_SCHEMA_VERSION = 16
 
 _DDL_GATES = """
 CREATE TABLE IF NOT EXISTS gates (
@@ -1467,12 +1467,21 @@ _DDL_MIGRATE_WORK_INTENT_TARGET = (
     "ALTER TABLE work_intents ADD COLUMN target_issue INTEGER",
 )
 
-# Performance indexes for common queries
+# #1476: keep the exact LIKE prefilters in partial indexes. SQLite updates
+# membership on every write, including legacy writers and malformed JSON.
+# Scanning the cloud index backwards preserves idx_tasks_priority's rowid
+# order for ties while also sorting created_at ascending.
+# Index only eligible reasons and states: after ANALYZE, their low cardinality
+# otherwise makes SQLite prefer a table scan on the dispatcher database.
 _DDL_INDEXES = """
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_tasks_type_status ON tasks(task_type, status);
 CREATE INDEX IF NOT EXISTS idx_completed_review_parent ON tasks(CASE WHEN json_valid(context) THEN json_extract(context, '$.prev_task_id') END, created_at DESC, task_id DESC) WHERE task_type='review' AND status='completed';
 CREATE INDEX IF NOT EXISTS idx_tasks_priority ON tasks(priority DESC, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_tasks_codex_quota_hold ON tasks(created_at, task_id) WHERE error_info LIKE '%"codex_quota_hold"%';
+CREATE INDEX IF NOT EXISTS idx_tasks_cloud_context ON tasks(priority DESC, created_at DESC) WHERE quarantine_field='' AND context LIKE '%"cloud\\_%' ESCAPE '\\';
+CREATE INDEX IF NOT EXISTS idx_shadow_canary_reason ON tokenomics_shadow_receipts(canary_applied) WHERE canary_reason IN ('switch_off:pending_reresolve', 'switch_on:pending_reresolve', 'switch_on:fresh_reresolved', 'contract_wait_timeout');
+CREATE INDEX IF NOT EXISTS idx_outbox_state ON cascade_outbox(created_at) WHERE state IN ('pending','replaying');
 CREATE INDEX IF NOT EXISTS idx_tasks_project_pr_context_valid ON tasks(project, COALESCE(pr_number, CASE WHEN json_valid(context) THEN json_extract(context,'$.pr_number') END));
 CREATE INDEX IF NOT EXISTS idx_checkpoints_task_num ON checkpoints(task_id, checkpoint_num DESC);
 CREATE INDEX IF NOT EXISTS idx_gates_status ON gates(status);
@@ -8649,14 +8658,12 @@ class TaskQueue:
         """처리 대기(pending) + (옵션)회수 대상 replaying 행 목록."""
         conn = self._connect()
         try:
-            if include_replaying:
-                rows = conn.execute(
-                    "SELECT * FROM cascade_outbox WHERE state IN ('pending','replaying') "
-                    "ORDER BY created_at ASC").fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM cascade_outbox WHERE state='pending' ORDER BY created_at ASC"
-                ).fetchall()
+            # Both modes must imply the partial index predicate.
+            rows = conn.execute(
+                "SELECT * FROM cascade_outbox WHERE state IN ('pending','replaying') "
+                "AND (? OR state='pending') ORDER BY created_at ASC, rowid ASC",
+                (bool(include_replaying),),
+            ).fetchall()
             return [dict(r) for r in rows]
         finally:
             conn.close()
@@ -11756,14 +11763,21 @@ class TaskQueue:
         ``list_tasks()`` sorted the whole table through a temp file each time and
         held the read lock for seconds (#830).
         """
-        escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         conn = self._connect()
         try:
-            rows = self._task_rows(
-                conn, "WHERE quarantine_field='' AND context LIKE ? ESCAPE '\\' "
-                "ORDER BY priority ASC, created_at ASC",
-                (f'%"{escaped}%',),
-            ).fetchall()
+            if prefix == "cloud_":
+                # SQLite needs the literal LIKE to recognize the partial index.
+                rows = self._task_rows(
+                    conn, "WHERE quarantine_field='' AND context LIKE '%\"cloud\\_%' ESCAPE '\\' "
+                    "ORDER BY priority ASC, created_at ASC, rowid DESC",
+                ).fetchall()
+            else:
+                escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                rows = self._task_rows(
+                    conn, "WHERE quarantine_field='' AND context LIKE ? ESCAPE '\\' "
+                    "ORDER BY priority ASC, created_at ASC",
+                    (f'%"{escaped}%',),
+                ).fetchall()
             return [self._task_from_row(r) for r in rows]
         finally:
             conn.close()
@@ -12777,11 +12791,12 @@ class TaskQueue:
         """Return pending switch-off observations and switch-on cascades."""
         conn = self._connect()
         try:
+            # Preserve table scan order across the four indexed reasons.
             rows = conn.execute(
                 "SELECT task_id, canary_counterfactual FROM tokenomics_shadow_receipts "
                 "WHERE canary_reason IN ('switch_off:pending_reresolve', "
                 "'switch_on:pending_reresolve', 'switch_on:fresh_reresolved', "
-                "'contract_wait_timeout') AND canary_applied=0"
+                "'contract_wait_timeout') AND canary_applied=0 ORDER BY rowid"
             ).fetchall()
             pending = []
             for row in rows:

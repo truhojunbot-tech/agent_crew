@@ -33,7 +33,8 @@ def store_run(queue, record, **overrides):
             db.execute(f"UPDATE tasks SET {fields} WHERE task_id=?", (*overrides.values(), task_id))
 
 
-def test_server_publishes_reused_receipt(merge_case, run_case, tmp_path, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("targeted", [False, True])
+def test_server_publishes_reused_receipt(merge_case, run_case, tmp_path, monkeypatch, targeted):  # noqa: F811
     queue, app, head, merges, _ = merge_case
     monkeypatch.delenv(st.RECEIPT_ROLLBACK_ENV)
     monkeypatch.setenv("AGENT_CREW_AUTO_MERGE", "1")
@@ -48,6 +49,13 @@ def test_server_publishes_reused_receipt(merge_case, run_case, tmp_path, monkeyp
     monkeypatch.setattr(st, "resolve_refs", lambda *a, **kw: ("base", head["sha"]))
     monkeypatch.setattr(st, "head_has_workflows", lambda *a: False)
     (tmp_path / "tests").mkdir()
+    if targeted:
+        monkeypatch.delenv("AGENT_CREW_TEST_SCOPE", raising=False)
+        monkeypatch.setenv("AGENT_CREW_BASE", str(tmp_path))
+        (tmp_path / "project/test_scope.json").write_text('{"full_suite": false}')
+        (tmp_path / "tests/test_a.py").write_text("def test_a(): pass")
+        monkeypatch.setattr(st, "pr_test_paths", lambda *a: (set(), {"tests/test_a.py"}))
+        monkeypatch.setattr(st, "_pr_requires_full", lambda repo, number: number != 959)
     first = st.run_script_test("repo", head_sha=head["sha"], base_sha="base", state={},
                                project="project", task_id="first", cache_dir=str(tmp_path),
                                runner=green)
@@ -67,6 +75,8 @@ def test_server_publishes_reused_receipt(merge_case, run_case, tmp_path, monkeyp
     record = result.error_info["script_test"]
     assert record["outcome"] == st.PASSED
     assert record["task_id"] == "test-959"
+    if targeted:
+        assert record["selected_test_files"] == ["tests/test_a.py"]
     assert record["counts"] == first["counts"]
     assert record["reused_receipt"] == {"task_id": "first", "digest": first["receipt"]["digest"]}
     assert queue.get_task_context("test-959")["script_test"] == record
