@@ -1,9 +1,11 @@
 """#1495 — landed roots hidden by a later supersession or an intermediate branch."""
 # ruff: noqa: F811  # Imported pytest fixtures
 import json
+import subprocess
 
 import pytest
 
+from agent_crew import github
 from agent_crew import lineage_human_gate as gate
 from tests.unit.test_issue_1081cr_lineage_admission import RCA, denied, q  # noqa: F401
 from tests.unit.test_issue_1092_landed_lineage import _new_root
@@ -108,7 +110,7 @@ def test_own_landing_cannot_excuse_an_invalid_supersession_graph(q, monkeypatch,
     with q._connect() as conn:
         parsed = gate._project_rows(conn, 'agent_crew')
         ids = {r['task_id']: (r, x) for r, x, *_ in parsed}
-        _, candidates, graph, tainted, _ = gate._build_landed_index(
+        _, candidates, graph, tainted, *_ = gate._build_landed_index(
             ids, parsed, intents=gate._read_work_intents(conn, 'agent_crew'), landing_conn=conn)
     # ROOT itself is sound with its own evidence; only the graph past it is not.
     assert ROOT in candidates and ROOT not in tainted and graph[ROOT] == {'chain-1'}
@@ -146,3 +148,111 @@ def test_merge_through_dev_lands_when_main_contains_it(q, monkeypatch, trace, ca
         denied(q, request, REFUSAL)
     if case in ('in_main', 'dev_only'):
         assert f'compare/{DEV_MERGE}...{TIP}' in calls
+
+
+ALFRED = 'truhojunbot-tech/alfred'
+HEAD_834 = 'c600396200000000000000000000000000000000'
+MERGE_834 = '3d744cbc00000000000000000000000000000000'
+JUDGED = [f'{n}' * 40 for n in '5678']
+MERGED_834 = '2026-12-28T14:34:57Z'  # 1798468497
+
+
+def _alfred834(q):
+    """alfred#561 PR 834: each review is its own root and only the last one approved."""
+    target = {'repo': ALFRED, 'issue': 561}
+    name = 'review-design-561-one-work-path-cx'
+    _row(q, name, 'review', 834, 1798465830, reviewed_sha=JUDGED[0],
+         verdict='request_changes', **target)
+    _row(q, f'fix-{name}-r1', 'implement', 834, 1798465900, prev_task_id=name,
+         status='cancelled', **target)
+    _row(q, f'{name}-v2', 'review', 834, 1798466181, reviewed_sha=JUDGED[1],
+         verdict='request_changes', **target)
+    _row(q, f'fix-{name}-v2-r1', 'implement', 834, 1798466512, prev_task_id=f'{name}-v2', **target)
+    _row(q, f'review-fix-{name}-v2-r1-r1', 'review', 834, 1798466774, reviewed_sha=JUDGED[2],
+         prev_task_id=f'fix-{name}-v2-r1', verdict='request_changes', **target)
+    _row(q, f'{name}-v6', 'review', 834, 1798468440, reviewed_sha=HEAD_834,
+         verdict='approve', **target)
+    return target
+
+
+@pytest.mark.parametrize('base', ['master', None])
+@pytest.mark.parametrize('case', [
+    'landed', 'closed', 'open', 'not_in_base', 'other_head', 'later_approval_not_in_head',
+    'merged_before_failure', 'active_fix', 'pull_unreadable', 'tip_unreadable',
+    'binding_unreadable', 'timeout', 'default_unreadable',
+])
+def test_merged_pr_lands_without_a_crew_approval_on_the_lineage(q, monkeypatch, trace, case, base):
+    target = _alfred834(q)
+    if case == 'active_fix':
+        _row(q, 'working', 'implement', 834, 1798466800, status='in_progress',
+             prev_task_id='review-design-561-one-work-path-cx-v2', **target)
+    if case == 'later_approval_not_in_head':
+        _row(q, 'rebased', 'review', 834, 1798468450, reviewed_sha='e' * 40,
+             verdict='approve', **target)
+    merged_at = {'closed': None, 'open': None,
+                 'merged_before_failure': '2026-12-28T14:00:00Z'}.get(case, MERGED_834)
+    pull = _pull(834, HEAD_834, merged_at, merge_commit_sha=MERGE_834, repo=ALFRED)
+    pull['base']['ref'] = 'dev' if case == 'not_in_base' else 'master'
+    if case == 'open':
+        pull['state'] = 'open'
+    ancestors = {(sha, HEAD_834) for sha in JUDGED[:2 if case == 'other_head' else 3]}
+    if case != 'not_in_base':
+        ancestors.add((MERGE_834, TIP))
+    _api(monkeypatch, trace, [] if case == 'pull_unreadable' else [pull], ancestors=ancestors,
+         repo=ALFRED, branch='master', tip=None if case == 'tip_unreadable' else TIP,
+         reverse=[] if case == 'binding_unreadable' else None,
+         default=None if case == 'default_unreadable' else 'master')
+    if case == 'timeout':
+        answer = subprocess.run
+
+        def run(args, *a, **kw):
+            if args[:2] == ['gh', 'api'] and '/compare/' in args[2]:
+                raise subprocess.TimeoutExpired(args, 5)
+            return answer(args, *a, **kw)
+        monkeypatch.setattr(subprocess, 'run', run)
+    request = _new_root('impl-alfred561-search-latency-cl', **target,
+                        **({'base_branch': base} if base else {}))
+    if case == 'landed' or (case == 'default_unreadable' and base):
+        assert q.enqueue(request) == request.task_id
+    else:
+        denied(q, request, REFUSAL)
+
+
+@pytest.mark.parametrize('case', ['landed', 'review_timed_out', 'late_verdict', 'unpinned',
+                                  'sibling_unmerged'])
+def test_outside_merge_lands_each_failed_row_by_its_own_pr(q, monkeypatch, trace, case):
+    """alpha_engine#4810: PRs merged to main outside the crew, several under one root."""
+    target = {'repo': ALPHA, 'issue': 4810}
+    _row(q, 'impl-root', 'implement', None, 1792540000, **target)
+    pulls, ancestors = [], set()
+    for i, number in enumerate((6273, 6279)):
+        judged, head, merge = (f'{c}{i}' * 20 for c in 'abc')
+        _row(q, f'impl-{number}', 'implement', number, 1792541000, prev_task_id='impl-root', **target)
+        pin = {} if case == 'unpinned' and i else {'reviewed_sha': judged}
+        _row(q, f'review-{number}', 'review', number, 1792542000, prev_task_id=f'impl-{number}',
+             verdict='request_changes', **pin, **target)
+        merged = None if case == 'sibling_unmerged' and i else '2026-10-21T03:55:47Z'
+        pulls.append(_pull(number, head, merged, merge_commit_sha=merge, repo=ALPHA))
+        ancestors |= {(judged, head), (merge, TIP)}
+    if case in ('review_timed_out', 'late_verdict'):
+        late = {'status': 'timed_out'} if case == 'review_timed_out' else {
+            'verdict': 'request_changes'}
+        _row(q, 'late', 'review', 6279, 1792999999, prev_task_id='impl-6279',
+             reviewed_sha='b1' * 20, **late, **target)
+    _api(monkeypatch, trace, pulls, ancestors=ancestors, repo=ALPHA)
+    request = _new_root('impl-4810-okx-crypto-names-r0', **target)
+    if case in ('landed', 'review_timed_out'):
+        assert q.enqueue(request) == request.task_id
+    else:
+        denied(q, request, REFUSAL)
+
+
+@pytest.mark.parametrize('data,expected', [
+    ({'full_name': ALFRED, 'default_branch': 'master'}, 'master'),
+    ({'full_name': 'other/repo', 'default_branch': 'master'}, None),
+    ({'full_name': ALFRED, 'default_branch': ''}, None), ({'full_name': ALFRED}, None),
+    ([], None), (None, None),
+])
+def test_repo_default_branch_is_never_assumed(monkeypatch, data, expected):
+    monkeypatch.setattr(github, '_landing_api', lambda path, timeout: data)
+    assert github.repo_default_branch(ALFRED) == expected

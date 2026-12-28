@@ -388,6 +388,16 @@ def landing_base_tip(repo, branch, *, timeout=5.0):
     return commit.get("sha") if isinstance(commit, dict) else None
 
 
+def repo_default_branch(repo, *, timeout=5.0):
+    """The repository's default branch per GitHub, else ``None`` (never assumed)."""
+    slug = _repo_slug(repo)
+    data = _landing_api(f"repos/{slug}", timeout) if slug else None
+    if not isinstance(data, dict) or data.get("full_name") != slug:
+        return None
+    branch = data.get("default_branch")
+    return branch if isinstance(branch, str) and branch else None
+
+
 def _pull_identity(pull, repo, number):
     if (not isinstance(pull, dict) or pull.get("number") != number
             or pull.get("state") != "closed"):
