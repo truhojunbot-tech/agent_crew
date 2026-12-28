@@ -2955,10 +2955,18 @@ def _unreviewed_fix(members, pr_by_id, latest_pr, ancestors, external):
     return sha, at
 
 
+# A completed fix that recorded no commit: nothing proves a later merge contains it.
+_UNIDENTIFIED_FIX = object()
+# Declared implement results that deliver no fix commit.
+_NO_FIX_ARTIFACT_KINDS = frozenset({"report", "review"})
+
+
 def _settled_results(entries, pr):
     """``(time, commit or None)`` of every result on ``pr``; ``None`` if active or unclear.
 
-    Only a completed fix and an approval name a commit the merge must contain.
+    A completed fix and an approval name a commit the merge must contain; a fix
+    that recorded none is ``_UNIDENTIFIED_FIX``. A recorded adverse verdict counts
+    even when its row was cancelled. A row without a PR may be on ``pr``.
     """
     results = []
     for row, ctx, _, repo_err, row_pr, pr_err in entries:
@@ -2967,19 +2975,24 @@ def _settled_results(entries, pr):
             return None
         if kind in ("implement", "review") and status in _ACTIVE_TASK_STATUSES:
             return None
-        if row_pr != pr or status == "cancelled" or status in _ACTIVE_TASK_STATUSES:
+        if row_pr not in (None, pr) or status in _ACTIVE_TASK_STATUSES:
+            continue
+        adverse = row["verdict"] in _FAILED_VERDICTS
+        if status == "cancelled" and not adverse:
             continue
         if kind == "review" and status == "timed_out" and not row["verdict"]:
             continue  # It judged nothing.
-        at = _terminal_result_at(row, require_posted=status == "completed")
+        at = _terminal_result_at(row, require_posted=status == "completed" or adverse)
         sha = None
         conflict = at is None
         if status == "completed" and kind == "implement":
             sha, conflict_sha = _implement_sha(ctx)
             conflict = conflict or conflict_sha
+            if sha is None and ctx.get("artifact_kind") not in _NO_FIX_ARTIFACT_KINDS:
+                sha = _UNIDENTIFIED_FIX
         elif status == "completed" and kind == "review" and row["verdict"] == "approve":
             sha = _checked_review_sha(ctx, expected_pr=pr)
-            conflict = conflict or sha is None
+            conflict = conflict or sha is None or row_pr is None
         if conflict:
             return None
         results.append((at, sha))
@@ -3266,13 +3279,6 @@ def _build_landed_index(by_id, parsed, intents=(), *, landing_conn=None):
         distinct_prs = {p for p in pr_by_id.values() if p is not None}
         if not distinct_prs:
             continue
-        for pr in distinct_prs:
-            related = {t for t, p in pr_by_id.items() if p in (None, pr)}
-            related.update(t for t in rows_by_pr[pr] if row_meta[t][2] in (None, lineage_repo))
-            results = _settled_results([row_meta[t] for t in related if roots_by_id[t]], pr)
-            if results is not None and all(roots_by_id[t] for t in related):
-                settled_prs[root, pr] = lineage_repo, results
-
         # Build verified ancestor sets inside this root's DAG and condense to
         # the PR precedence graph to identify the unique authoritative PR.
         ancestors = {}
@@ -3301,6 +3307,12 @@ def _build_landed_index(by_id, parsed, intents=(), *, landing_conn=None):
                     pr_edges.setdefault(p_a, set()).add(p_u)
         if _has_directed_cycle(distinct_prs, pr_edges):
             continue
+        for pr in distinct_prs:
+            related = {t for t, p in pr_by_id.items() if p in (None, pr)}
+            related.update(t for t in rows_by_pr[pr] if row_meta[t][2] in (None, lineage_repo))
+            results = _settled_results([row_meta[t] for t in related if roots_by_id[t]], pr)
+            if results is not None and all(roots_by_id[t] for t in related):
+                settled_prs[root, pr] = lineage_repo, results
         sink_prs = {p for p in distinct_prs if not pr_edges.get(p)}
         if len(sink_prs) != 1:
             continue
@@ -3565,7 +3577,8 @@ def _merge_checks(root, row, settled_prs, *, by_id, target_repo):
 
     The merge may have happened outside the crew, or the approvals may be separate
     roots. It must follow every result on that PR and contain each later fix or
-    approval. A failure on another PR of the lineage is judged by that PR.
+    approval; a later fix that recorded no commit refuses. A failure on another PR
+    of the lineage is judged by that PR.
     """
     ctx = by_id[row["task_id"]][1]
     at = _terminal_result_at(row, require_posted=False)
@@ -3577,7 +3590,10 @@ def _merge_checks(root, row, settled_prs, *, by_id, target_repo):
     repo, results = settled
     if target_repo and repo != target_repo:
         return None
-    pins = tuple(sorted({pin for pinned_at, pin in results if pin and pinned_at >= at}))
+    later = {pin for pinned_at, pin in results if pin and pinned_at >= at}
+    if _UNIDENTIFIED_FIX in later:
+        return None
+    pins = tuple(sorted(later))
     latest = max([at, *(result_at for result_at, _ in results)])
     return [_LandingCheck(repo, pr, None, latest, at, row["task_type"], sha, (), pins)]
 

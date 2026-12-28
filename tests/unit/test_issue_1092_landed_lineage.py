@@ -151,8 +151,16 @@ def _mock_pr_metadata(monkeypatch, records, *, ancestors=()):
     return calls
 
 
+def _record_fix_commits(q, commit=HEAD_A):
+    """Give every completed implement row the commit its result would have recorded."""
+    with q._connect() as conn:
+        conn.execute("UPDATE tasks SET context=json_set(context, '$.result_commit', ?) "
+                     "WHERE task_type='implement' AND status='completed'", (commit,))
+
+
 def _lands_only_by_merge(q, monkeypatch, name='impl-new-root'):
     """Without usable crew evidence, only GitHub's merge of the judged head lands (#1495)."""
+    _record_fix_commits(q)
     for meta in (_open(), _closed(), _merged(HEAD_B), _merged(merged_at=1.0)):
         _mock_pr_metadata(monkeypatch, {(ATHENA_REPO, PR_LANDED): meta})
         denied(q, _new_root(name), 'UNKNOWN_LINEAGE:work_intent_unresolved')
@@ -570,13 +578,16 @@ def test_f1_approve_without_reviewed_sha_or_with_conflicting_sha_is_refused(q, m
     assert calls == []
 
 
-def test_f1_approve_with_absent_pr_identity_is_no_evidence(q, monkeypatch):
+def test_f1_approve_with_absent_pr_identity_is_refused(q, monkeypatch):
     """A completed approve row with no PR is NOT accepted even with 1 distinct PR in lineage."""
     _, last = _live_lineage(q, approve=False, rounds=1, pr_number=PR_LANDED)
     q.enqueue(_athena_task('l1-no-pr-approve', 'review', pr_number=None,
                            prev_task_id=last, reviewed_sha=HEAD_A))
     _complete(q, 'l1-no-pr-approve', pr_number=None, verdict='approve')
-    _lands_only_by_merge(q, monkeypatch)
+    _record_fix_commits(q)
+    calls = _mock_pr_metadata(monkeypatch, {(ATHENA_REPO, PR_LANDED): _merged(HEAD_A)})
+    denied(q, _new_root('no-pr-approve'), 'UNKNOWN_LINEAGE:work_intent_unresolved')
+    assert calls == []
 
 
 def test_f1_approve_with_conflicting_pr_identity_is_refused(q, monkeypatch):
@@ -740,22 +751,37 @@ def test_f2_later_old_pr_approve_cannot_hide_newer_open_rc_same_root(q, monkeypa
     denied(q, _new_root('hidden-by-old-pr-approve'), 'UNKNOWN_LINEAGE:work_intent_unresolved')
 
 
-def test_f2_cyclic_pr_backlink_from_newer_open_pr_to_old_merged_pr_refuses(q, monkeypatch):
-    """A late approve on old PR 1298 linking prev_task_id to PR 1299 forms a PR cycle -> refused."""
+@pytest.mark.parametrize('second_merged', [False, True])
+@pytest.mark.parametrize('cyclic', [True, False])
+def test_f2_cyclic_pr_backlink_from_newer_open_pr_to_old_merged_pr_refuses(
+        q, monkeypatch, cyclic, second_merged):
+    """A late approve on old PR 1298 linking prev_task_id to PR 1299 forms a PR cycle -> refused.
+
+    That holds when GitHub merged both PRs (#1495). Without the backlink each
+    failed row lands by its own PR.
+    """
     _, approve_id = _live_lineage(q, approve=True, rounds=1, pr_number=1298, approved_sha=HEAD_A)
     q.enqueue(_athena_task('l1-pr2-impl', prev_task_id=approve_id, pr_number=1299))
     _complete(q, 'l1-pr2-impl', pr_number=1299)
     q.enqueue(_athena_task('l1-pr2-rev', 'review', prev_task_id='l1-pr2-impl',
                            pr_number=1299, reviewed_sha=HEAD_B))
     _complete(q, 'l1-pr2-rev', pr_number=1299, verdict='request_changes')
-    q.enqueue(_athena_task('l1-back-approve', 'review', prev_task_id='l1-pr2-rev',
-                           pr_number=1298, reviewed_sha=HEAD_A, allow_duplicate_review=True))
-    _complete(q, 'l1-back-approve', pr_number=1298, verdict='approve')
+    if cyclic:
+        q.enqueue(_athena_task('l1-back-approve', 'review', prev_task_id='l1-pr2-rev',
+                               pr_number=1298, reviewed_sha=HEAD_A, allow_duplicate_review=True))
+        _complete(q, 'l1-back-approve', pr_number=1298, verdict='approve')
+    with q._connect() as conn:  # Every fix commit is contained in its merged head.
+        for pr, head in ((1298, HEAD_A), (1299, HEAD_B)):
+            conn.execute("UPDATE tasks SET context=json_set(context, '$.result_commit', ?) "
+                         "WHERE task_type='implement' AND pr_number=?", (head, pr))
     _mock_pr_metadata(monkeypatch, {
         (ATHENA_REPO, 1298): _merged(HEAD_A),
-        (ATHENA_REPO, 1299): _open(HEAD_B),
+        (ATHENA_REPO, 1299): _merged(HEAD_B) if second_merged else _open(HEAD_B),
     })
-    denied(q, _new_root('cyclic-pr-refused'), 'UNKNOWN_LINEAGE:work_intent_unresolved')
+    if second_merged and not cyclic:
+        assert q.enqueue(_new_root('acyclic-landed')) == 'acyclic-landed'
+    else:
+        denied(q, _new_root('cyclic-pr-refused'), 'UNKNOWN_LINEAGE:work_intent_unresolved')
 
 
 def test_f2_multi_pr_same_root_older_closed_newer_merged_after_approve_is_landed(q, monkeypatch):

@@ -167,7 +167,8 @@ def _alfred834(q):
          status='cancelled', **target)
     _row(q, f'{name}-v2', 'review', 834, 1798466181, reviewed_sha=JUDGED[1],
          verdict='request_changes', **target)
-    _row(q, f'fix-{name}-v2-r1', 'implement', 834, 1798466512, prev_task_id=f'{name}-v2', **target)
+    _row(q, f'fix-{name}-v2-r1', 'implement', 834, 1798466512, prev_task_id=f'{name}-v2',
+         result_commit=JUDGED[2], **target)
     _row(q, f'review-fix-{name}-v2-r1-r1', 'review', 834, 1798466774, reviewed_sha=JUDGED[2],
          prev_task_id=f'fix-{name}-v2-r1', verdict='request_changes', **target)
     _row(q, f'{name}-v6', 'review', 834, 1798468440, reviewed_sha=HEAD_834,
@@ -256,3 +257,99 @@ def test_outside_merge_lands_each_failed_row_by_its_own_pr(q, monkeypatch, trace
 def test_repo_default_branch_is_never_assumed(monkeypatch, data, expected):
     monkeypatch.setattr(github, '_landing_api', lambda path, timeout: data)
     assert github.repo_default_branch(ALFRED) == expected
+
+
+def _settled_athena(q, monkeypatch, trace, *, contained=()):
+    """PR 1468: a failed review at t=1000 judged BLOCKED; GitHub merged LEAF at t=2000."""
+    _row(q, ROOT, 'implement', 1468, 900, issue=1465)
+    _row(q, BLOCKER, 'review', 1468, 1000, issue=1465, prev_task_id=ROOT,
+         reviewed_sha=BLOCKED, verdict='request_changes')
+    pull = _pull(1468, LEAF, '1970-01-01T00:33:20Z', merge_commit_sha=MERGE)
+    _api(monkeypatch, trace, [pull],
+         ancestors={(BLOCKED, LEAF), (MERGE, TIP), *((sha, LEAF) for sha in contained)})
+    return _new_root('impl-fresh', repo=REPO, issue=1465)
+
+
+def _admits(q, request, admitted):
+    if admitted:
+        assert q.enqueue(request) == request.task_id
+    else:
+        denied(q, request, REFUSAL)
+
+
+def _insert_after_prefetch(monkeypatch, insert):
+    """Record a row after the GitHub reads and before the write transaction."""
+    read = gate.read_landed_pr_states
+
+    def late(*args, **kwargs):
+        states = read(*args, **kwargs)
+        insert()
+        return states
+    monkeypatch.setattr(gate, 'read_landed_pr_states', late)
+
+
+@pytest.mark.parametrize('phase', ['prefetch', 'write'])
+@pytest.mark.parametrize('status,verdict,at,admitted', [
+    ('cancelled', 'request_changes', 1500, True),   # early: the merge followed it
+    ('cancelled', 'request_changes', 2000, False),  # equal
+    ('cancelled', 'request_changes', 3000, False),  # late
+    ('cancelled', 'request_changes', None, False),  # its time is unknown
+    ('cancelled', None, 3000, True),
+    ('timed_out', None, 3000, True),
+    ('timed_out', 'request_changes', 3000, False),
+    ('completed', 'request_changes', 1500, True),
+    ('completed', 'request_changes', 3000, False),
+])
+def test_merge_must_follow_every_recorded_verdict_on_the_pr(
+        q, monkeypatch, trace, phase, status, verdict, at, admitted):
+    """A recorded verdict on the same PR counts from any issue and any row status."""
+    request = _settled_athena(q, monkeypatch, trace)
+
+    def insert():
+        _row(q, 'other-issue-review', 'review', 1468, at or 3000, issue=999,
+             reviewed_sha=BLOCKED, status=status, verdict=verdict)
+        if at is None:
+            with q._connect() as conn:
+                conn.execute("UPDATE tasks SET result_posted_at=NULL "
+                             "WHERE task_id='other-issue-review'")
+    if phase == 'prefetch':
+        insert()
+    else:
+        _insert_after_prefetch(monkeypatch, insert)
+    _admits(q, request, admitted)
+
+
+@pytest.mark.parametrize('linked', [True, False])
+@pytest.mark.parametrize('fix,at,admitted', [
+    ({'result_commit': LATER[1714]}, 1500, True),
+    ({'result_artifact': {'kind': 'commit', 'commit': LATER[1714]}}, 1500, True),
+    ({'result_commit': LATER[1716]}, 1500, False),  # not in the merged head
+    ({'result_commit': LATER[1714], 'commit': LATER[1716]}, 1500, False),
+    ({}, 1500, False),
+    ({}, 1000, False),  # tied with the failure
+    ({}, 950, True),    # the failed review came after it
+    ({'result_commit': LATER[1714]}, 2000, False),
+    ({'artifact_kind': 'commit'}, 1500, False),
+    ({'artifact_kind': 'report'}, 1500, True),
+    ({'artifact_kind': 'report'}, 2000, False),
+])
+def test_merge_must_contain_every_later_completed_fix(
+        q, monkeypatch, trace, fix, at, admitted, linked):
+    request = _settled_athena(q, monkeypatch, trace, contained=[LATER[1714]])
+    _row(q, 'later-fix', 'implement', 1468, at, issue=1465 if linked else 999,
+         **({'prev_task_id': BLOCKER} if linked else {}), **fix)
+    # A linked completed fix is still landed by its own merge without a commit (#1194).
+    by_latest_fix = linked and at == 1500 and fix in ({}, {'artifact_kind': 'commit'})
+    _admits(q, request, admitted or by_latest_fix)
+
+
+@pytest.mark.parametrize('kind,at,fields,admitted', [
+    ('review', 3000, {'verdict': 'request_changes', 'reviewed_sha': BLOCKED}, False),
+    ('implement', 1500, {}, False),
+    ('implement', 950, {}, True),
+])
+def test_lineage_result_without_a_pr_may_be_on_the_merged_pr(
+        q, monkeypatch, trace, kind, at, fields, admitted):
+    request = _settled_athena(q, monkeypatch, trace)
+    _row(q, 'unbound', kind, None, at, issue=999, prev_task_id=BLOCKER, **fields)
+    _admits(q, request, admitted)
