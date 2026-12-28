@@ -3340,16 +3340,23 @@ class _LandingCheck(NamedTuple):
         ) if ancestor != descendant}
 
 
-def _landing_checks(root, row, *, conn, by_id, roots_by_id, candidates, superseded_by,
-                    tainted_roots, target_repo):
-    """Leaf checks required for ``row``'s lineage to count as landed, else ``None``.
+def _landing_checks(root, row, *, superseded_by, tainted_roots, **index):
+    """Alternative check lists, any one of which proves ``row``'s lineage landed.
 
-    Returns ``None`` whenever the lineage cannot qualify (unresolved or tainted
-    root/successor, cyclic supersession, missing result timestamp, no strictly
-    later approval or completed fix on the authoritative PR, or cross-repo mismatch).
+    The superseding leaves stand in for a replaced root. A superseded root can
+    also qualify by its own landing, which a later declaration cannot undo (#1495).
     """
     if root is None or root in tainted_roots:
-        return None
+        return []
+    routes = [_superseding_leaves(root, superseded_by=superseded_by, tainted_roots=tainted_roots)]
+    if root in superseded_by:
+        routes.append({root})
+    checks = (_leaf_checks(root, row, leaves, **index) for leaves in routes if leaves)
+    return [found for found in checks if found]
+
+
+def _superseding_leaves(root, *, superseded_by, tainted_roots):
+    """Final replacements of ``root``; ``None`` if tainted, cyclic or too deep."""
     if root not in superseded_by:
         leaves = {root}
     else:
@@ -3374,8 +3381,15 @@ def _landing_checks(root, row, *, conn, by_id, roots_by_id, candidates, supersed
                 stack.extend((child, False) for child in children)
             else:
                 leaves.add(node)
-        if not leaves:
-            return None
+    return leaves
+
+
+def _leaf_checks(root, row, leaves, *, conn, by_id, roots_by_id, candidates, target_repo):
+    """Checks required for ``leaves`` to prove ``row`` landed, else ``None``.
+
+    Returns ``None`` for a missing result timestamp, no strictly later approval
+    or completed fix on the authoritative PR, or a cross-repo mismatch.
+    """
     row_at = _terminal_result_at(row, require_posted=False)
     if row_at is None:
         return None
@@ -3588,7 +3602,7 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
     retire_index = _root_retirement_index(parsed, roots_by_id)
     stamped = retire_index["stamped_successors"]
     retired_check_cache = {}
-    needed = {}
+    routes = []
     eligible = []
     for row, ctx, *_ in parsed:
         same_target = bool(target[0] and target[1] and target == (
@@ -3625,36 +3639,47 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
                 )
             if retired_check_cache[row_root]:
                 continue
-        checks = _landing_checks(
+        routes.append(_landing_checks(
             row_root, row, conn=conn, by_id=by_id, roots_by_id=roots_by_id, candidates=candidates,
             superseded_by=superseded_by, tainted_roots=tainted_roots,
-            target_repo=target[0])
-        for check in checks or ():
-            needed.setdefault((check.repo, check.pr), []).append(check)
+            target_repo=target[0]))
 
     from agent_crew.github import commit_contains, landing_base_tip, verified_landing_at
     branch = context.get("base_branch", "main")
     tips = {}
-    for key, checks in sorted(needed.items()):
-        repo, pr_num = key
-        if key in pr_states and pr_states[key].get("base_branch") == branch:
-            continue
-        meta = pr_states[key] = _lookup_pr_metadata(repo, pr_num)
-        meta["base_branch"] = branch
-        head = meta["head_sha"]
-        if not head or meta["state"] not in ("merged", "closed"):
-            continue
-        if repo not in tips:
-            tips[repo] = landing_base_tip(repo, branch)
-        meta["landed_at"] = verified_landing_at(repo, pr_num, meta, branch, tips[repo])
-        meta.pop("pull", None)
-        work = {item for check in checks for item in check.saved_work}
-        if work and meta["landed_at"]:
-            db = conn.execute("PRAGMA database_list").fetchone()[2]
-            meta["recovered"] = {item for item in work if _recovered_stash(db, repo, head, *item)}
-        if meta["landed_at"]:
-            required = {pair for check in checks for pair in check.comparisons(head)}
-            meta["comparisons"] = {(a, b) for a, b in required if commit_contains(repo, b, a)}
+    # A row's next route is read only when its earlier one did not prove landing.
+    while routes:
+        needed = {}
+        for options in routes:
+            for check in options[0] if options else ():
+                needed.setdefault((check.repo, check.pr), []).append(check)
+        for key, checks in sorted(needed.items()):
+            repo, pr_num = key
+            meta = pr_states.get(key)
+            if meta is None or meta.get("base_branch") != branch:
+                meta = pr_states[key] = _lookup_pr_metadata(repo, pr_num)
+                meta["base_branch"] = branch
+                if meta["head_sha"] and meta["state"] in ("merged", "closed"):
+                    if repo not in tips:
+                        tips[repo] = landing_base_tip(repo, branch)
+                    meta["landed_at"] = verified_landing_at(repo, pr_num, meta, branch, tips[repo])
+                meta.pop("pull", None)
+            if not meta.get("landed_at"):
+                continue
+            head = meta["head_sha"]
+            # Another route may need more evidence from a PR that was already read.
+            tried = meta.setdefault("tried", set())
+            work = {item for check in checks for item in check.saved_work} - tried
+            if work:
+                db = conn.execute("PRAGMA database_list").fetchone()[2]
+                meta.setdefault("recovered", set()).update(
+                    item for item in work if _recovered_stash(db, repo, head, *item))
+            pairs = {pair for check in checks for pair in check.comparisons(head)} - tried
+            meta.setdefault("comparisons", set()).update(
+                (a, b) for a, b in pairs if commit_contains(repo, b, a))
+            tried |= work | pairs
+        routes = [options[1:] for options in routes if len(options) > 1
+                  and not _is_landed_with_metadata(options[0], pr_states, branch)]
     return pr_states
 
 
@@ -3803,11 +3828,12 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
                         if retired_check_cache[row_root]:
                             continue
                     if can_skip_landed:
-                        checks = _landing_checks(
+                        options = _landing_checks(
                             row_root, row, conn=conn, by_id=by_id, roots_by_id=roots_by_id, candidates=candidates,
                             superseded_by=superseded_by, tainted_roots=tainted_roots,
                             target_repo=target[0])
-                        if _is_landed_with_metadata(checks, pr_states, context.get("base_branch", "main")):
+                        if any(_is_landed_with_metadata(checks, pr_states, context.get("base_branch", "main"))
+                               for checks in options):
                             continue
             failed.append(row['task_id'])
     if not failed:
