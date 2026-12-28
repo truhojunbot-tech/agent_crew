@@ -445,19 +445,19 @@ def procedural_row_servable(layer: str, value: dict,
 _PROCEDURE_MAX_EXPIRES = 1e308
 
 
-def procedural_servable_sql(alias: str = "") -> str:
-    """Coarse SQL prefilter for :func:`procedural_row_servable` (#716).
+def _procedural_terms(alias: str) -> tuple[str, str, str]:
+    """SQL shared by the two functions below: (held, admissible, expiry).
 
-    It never admits a row the Python check rejects on the fields it covers, but
-    it does not check nested scope shape or every field type: SQL readers must
-    still filter their rows with :func:`procedural_row_servable`, which is the
-    authority.
+    ``held`` is a procedural row under the lifecycle contract, ``admissible``
+    is every check on it that does not depend on the clock.
     """
     a = f"{alias}." if alias else ""
     v = f"{a}value"
-    return (f"NOT ({a}layer='procedural' AND ("
+    expiry = f"json_extract({v},'$.lifecycle.procedure.expires_at')"
+    held = (f"{a}layer='procedural' AND ("
             f"COALESCE(json_extract({v},'$.kind'),'')='{PROCEDURE_CANDIDATE_KIND}' "
-            f"OR COALESCE(json_type({v},'$.lifecycle'),'null')<>'null') AND NOT ("
+            f"OR COALESCE(json_type({v},'$.lifecycle'),'null')<>'null')")
+    admissible = (
             f"json_type({v},'$.lifecycle') IS 'object' "
             f"AND json_extract({v},'$.lifecycle.status') IS '{_PROCEDURE_ACTIVE}' "
             f"AND json_type({v},'$.lifecycle.procedure') IS 'object' "
@@ -469,10 +469,32 @@ def procedural_servable_sql(alias: str = "") -> str:
             f"AND json_type({v},'$.lifecycle.procedure.title') IS 'text' "
             f"AND json_type({v},'$.lifecycle.procedure.rule') IS 'text' "
             f"AND json_type({v},'$.lifecycle.procedure.expires_at') IN ('integer','real') "
-            f"AND json_extract({v},'$.lifecycle.procedure.expires_at') "
-            f"> (julianday('now') - 2440587.5) * 86400.0 "
-            f"AND json_extract({v},'$.lifecycle.procedure.expires_at') "
-            f"< {_PROCEDURE_MAX_EXPIRES!r}))")
+            f"AND {expiry} < {_PROCEDURE_MAX_EXPIRES!r}")
+    return held, admissible, expiry
+
+
+def procedural_servable_sql(alias: str = "") -> str:
+    """Coarse SQL prefilter for :func:`procedural_row_servable` (#716).
+
+    It never admits a row the Python check rejects on the fields it covers, but
+    it does not check nested scope shape or every field type: SQL readers must
+    still filter their rows with :func:`procedural_row_servable`, which is the
+    authority.
+    """
+    held, admissible, expiry = _procedural_terms(alias)
+    return (f"NOT ({held} AND NOT ({admissible} "
+            f"AND {expiry} > (julianday('now') - 2440587.5) * 86400.0))")
+
+
+def procedural_servable_until_sql(alias: str = "") -> str:
+    """The same prefilter as one clock-free value an index can store (#1485).
+
+    NULL: no expiry applies. Otherwise the row passes
+    :func:`procedural_servable_sql` while the value is ahead of the clock;
+    ``-1e999`` marks a row that never passes.
+    """
+    held, admissible, expiry = _procedural_terms(alias)
+    return f"CASE WHEN {held} THEN CASE WHEN {admissible} THEN {expiry} ELSE -1e999 END END"
 
 
 def _scope_from_json(scope: str) -> MemoryScope:

@@ -16,7 +16,7 @@ import re
 import sqlite3
 import subprocess
 import time
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 from agent_crew.protocol import RESULT_COMMIT_CONTEXT_KEY, normalize_pr_number
 from agent_crew.risk_tier import risk_declaration
@@ -34,6 +34,21 @@ _RESULT_OR_COMMIT_EVENTS = frozenset({
 })
 _PREDISPATCH_TERMINAL_EVENTS = frozenset({
     "force_failed", "dispatcher_failed", "pre_dispatch_refused", "failed",
+})
+# Only these task transitions can prove an uninterrupted dispatcher history.
+# A quota hold ends the attempt, and resumption requires a fresh claim.
+_ROOT_EXECUTION_NEXT = {
+    None: {"claimed"},
+    "claimed": {"dispatched", "requeued", "dispatcher_failed"},
+    "dispatched": {"codex_quota_parked", "requeued", "dispatcher_failed"},
+    "codex_quota_parked": {"codex_quota_resumed"},
+    "codex_quota_resumed": {"claimed"},
+    "requeued": {"claimed"},
+}
+_NOTICE_EVENTS = frozenset({
+    "coordinator_notice_pending", "coordinator_notice", "notice_wake_key",
+    "coordinator_notice_failed", "coordinator_notice_ack_pending",
+    "coordinator_notice_delivered", "coordinator_notice_unresolved", "coordinator_notice_gave_up",
 })
 _NAMED_REPLACEABLE_TIMEOUT_KINDS = frozenset({
     "timeout", "dispatcher_idle_timeout",
@@ -847,27 +862,91 @@ def _replacement_refusal(conn, child, *, named, review_ctx, current_pr_head):
     reason = _replacement_head_refusal(ctx, current_pr_head, named=named, review_ctx=review_ctx)
     if reason:
         return reason
+    return _replacement_execution_refusal(conn, row, ctx, mode="named" if named else "void")
 
+
+def _root_snapshot_refusal(snapshot, claim, dispatch, windows, attempts, posted):
+    """Refuse a task snapshot that its complete no-work history doesn't explain.
+
+    Snapshot columns can commit after their event insert failed (#1489), so a
+    history alone can't prove that nothing else happened. ``claim`` and
+    ``dispatch`` are the last such events as (time, fields); ``windows`` holds
+    the (start, end) of each dispatched attempt.
+    """
+    # The allowed history has no push. A recorded one is unexplained.
+    if snapshot["push_at"] not in (None, 0) or snapshot["dispatch_pane_id"] not in (None, ""):
+        return "unproved_push"
+    claimed_at, claimed = claim
+    if (snapshot["claimed_at"] != claimed_at or snapshot["last_activity_at"] != claimed_at
+            or any(snapshot[column] != claimed.get(field) for column, field in (
+                ("claimed_by_role", "role"), ("claimed_by_agent", "agent"),
+                ("claimed_via", "via")))):
+        return "unproved_claim"
+    dispatched_at, dispatched = dispatch
+    target = dispatched.get("target")
+    # The dispatcher binds the subprocess pid after recording the dispatch.
+    bound = (target == f"{dispatched.get('agent')}:pending"
+             and isinstance(snapshot["dispatch_target"], str)
+             and re.fullmatch(r"pid:[1-9][0-9]*", snapshot["dispatch_target"]))
+    if (snapshot["dispatched_at"] != dispatched_at
+            or snapshot["dispatch_attempt"] != (attempts or None)
+            or snapshot["dispatch_channel"] != dispatched.get("channel")
+            or snapshot["dispatch_agent"] != dispatched.get("agent")
+            or (snapshot["dispatch_target"] != target and not bound)
+            or (snapshot["nonce"] and not attempts)):
+        return "unproved_dispatch"
+    # Heartbeats have no event. Accept only the dispatcher's own observation
+    # of the subprocess, made while one of the recorded attempts was running.
+    heartbeat = snapshot["last_heartbeat_at"]
+    if heartbeat is None:
+        if snapshot["last_heartbeat_source"] is not None:
+            return "unproved_heartbeat"
+    elif (_valid_epoch(heartbeat) is None
+          or snapshot["last_heartbeat_source"] not in ("output_progress", "process_alive")
+          or not any(start <= heartbeat <= end for start, end in windows)):
+        return "unproved_heartbeat"
+    changed = _valid_epoch(snapshot["status_changed_at"])
+    if (changed is None or not claimed_at <= changed <= posted
+            or snapshot["lease_owner"] is not None or snapshot["lease_expires_at"] is not None):
+        return "unproved_terminal"
+    return None
+
+
+def _replacement_execution_refusal(conn, row, ctx, *, mode: Literal["named", "void", "root"]):
+    """Check for worker output before applying the grant-specific requirements."""
+    if mode == "root" and (row["task_type"] != "implement" or row["status"] != "failed"
+                           or row["pr_number"] is not None or ctx.get("pr_number") is not None):
+        return "unproved_failure"
     evidence = conn.execute(
         "SELECT error_info, summary, dispatched_at, dispatch_channel, dispatch_agent, "
         "dispatch_target, dispatch_attempt, push_at, dispatch_pane_id, last_heartbeat_at, "
+        "last_heartbeat_source, claimed_at, claimed_by_role, claimed_by_agent, claimed_via, "
+        "last_activity_at, lease_owner, lease_expires_at, status_changed_at, "
         "EXISTS(SELECT 1 FROM dispatch_nonces WHERE receipt_id=tasks.receipt_id) AS nonce "
         "FROM tasks WHERE task_id=?", (row["task_id"],),
     ).fetchone()
+    if evidence is None or not isinstance(evidence["summary"] or "", str):
+        return "unproved_failure"
     try:
         error = json.loads(evidence["error_info"] or "{}")
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return "invalid_error_info"
     if not isinstance(error, dict):
         return "invalid_error_info"
     if row["status"] == "timed_out" and error.get("final") is not False:
         return "final_timeout"
-    if any(ctx.get(k) for k in _COMMIT_KEYS) or _SUMMARY_COMMIT_RE.search(evidence["summary"] or ""):
+    if (any(ctx.get(k) for k in _COMMIT_KEYS)
+            or (mode == "root" and any(error.get(k) for k in _COMMIT_KEYS))
+            or _SUMMARY_COMMIT_RE.search(evidence["summary"] or "")):
         return "commit_recorded"
 
     events = set()
     posted = row["result_posted_at"]
     dispatcher_failed = False
+    previous = None
+    claim = dispatch = (None, {})
+    windows = []
+    previous_at = attempts = 0
     timeout_result = None
     legacy_timeout_notice = False
     for event in conn.execute(
@@ -877,16 +956,11 @@ def _replacement_refusal(conn, child, *, named, review_ctx, current_pr_head):
         events.add(ev_name)
         try:
             fields = json.loads(event["fields"])
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             return "invalid_event_fields"
         if not isinstance(fields, dict) or any(fields.get(k) for k in _COMMIT_KEYS):
             return "invalid_or_commit_event"
-        # _record_end_on writes both timestamps from the exact same value.
-        if (ev_name == "dispatcher_failed" and fields.get("status") == "failed"
-                and event["at"] == posted):
-            dispatcher_failed = True
-            continue
-        if (named and row["status"] == "timed_out" and ev_name == "result"
+        if (mode == "named" and row["status"] == "timed_out" and ev_name == "result"
                 and fields.get("outcome") == "timed_out"
                 and fields.get("status") in (None, "timed_out")
                 and posted is not None and event["at"] == posted
@@ -895,6 +969,37 @@ def _replacement_refusal(conn, child, *, named, review_ctx, current_pr_head):
             continue
         if ev_name in _RESULT_OR_COMMIT_EVENTS:
             return "worker_result_or_commit"
+        if mode == "root":
+            # A matching historic end is insufficient. Only notice bookkeeping
+            # may follow it, and every earlier attempt must be accounted for.
+            at = _valid_epoch(event["at"])
+            if at is None or at < previous_at:
+                return "invalid_event_time"
+            previous_at = at
+            if dispatcher_failed and ev_name in _NOTICE_EVENTS:
+                continue
+            if ev_name not in _ROOT_EXECUTION_NEXT.get(previous, ()):
+                return "unproved_execution"
+            if previous == "dispatched":
+                windows.append((dispatch[0], at))
+            previous = ev_name
+            if ev_name == "claimed":
+                claim = (event["at"], fields)
+            if ev_name == "dispatched":
+                attempts += 1
+                if type(fields.get("attempt")) is not int or fields["attempt"] != attempts:
+                    return "invalid_dispatch_attempt"
+                dispatch = (event["at"], fields)
+        # _record_end_on writes both timestamps from the exact same value.
+        if (ev_name == "dispatcher_failed" and fields.get("status") == "failed"
+                and event["at"] == posted):
+            if mode == "root" and (
+                    fields.get("result_origin", "dispatcher") != "dispatcher"
+                    or fields.get("outcome", "failed") not in (
+                        "failed", "not_run", f"failed:{error.get('reason')}")):
+                return "invalid_dispatch_outcome"
+            dispatcher_failed = True
+            continue
         # Older dispatchers claimed this notice only after _fail_if_active
         # successfully ended the attempt. A worker POST didn't claim it.
         if (ev_name == "coordinator_notice" and timeout_result is not None
@@ -911,9 +1016,16 @@ def _replacement_refusal(conn, child, *, named, review_ctx, current_pr_head):
     elif posted is not None and not dispatcher_failed:
         return "worker_result_or_commit"
 
-    if named:
-        tags = {v.strip().lower() for v in (error.get("kind"), error.get("reason"))
-                if isinstance(v, str)}
+    tags = {v.strip().lower() for v in (error.get("kind"), error.get("reason"))
+            if isinstance(v, str) and v.strip()}
+    if mode == "root":
+        # A dispatch (even an earlier attempt) is not proof of worker output.
+        # Require the dispatcher's matching end record and a readable failure.
+        if not dispatcher_failed or not tags:
+            return "unproved_failure"
+        return _root_snapshot_refusal(evidence, claim, dispatch, windows, attempts, posted)
+
+    if mode == "named":
         # Before #1403 the dispatcher left exhausted 429s typed as transient.
         legacy_exhausted_429 = (
             dispatcher_failed
@@ -1274,16 +1386,17 @@ def _reachable_nodes(seeds, edges):
     return seen
 
 
-def _replacement_root_count(by_id, declared, context):
+def _replacement_root_count(conn, parsed, by_id, declared, context):
     """Count admitted implement roots across the issue and its replacement graph.
 
     Walk the same stamped root_task_ids as the landing check in both directions.
     This includes forks off an older PR and links across issue renumbering.
-    Count each new PR supersession stamp. A successor reusing an existing
-    declaration receives no new stamp.
+    Keep even unspent stamps in the graph so they cannot disconnect history.
+    A successor reusing an existing declaration receives no new stamp.
     """
     edges = {}
     replacements = set()
+    candidates = set()
 
     def connect(a, b):
         edges.setdefault(a, set()).add(b)
@@ -1300,6 +1413,9 @@ def _replacement_root_count(by_id, declared, context):
             continue
         if history.get("pr_numbers"):
             replacements.add(node)
+            if (row["status"] == "failed" and row["pr_number"] is None
+                    and ctx.get("pr_number") is None):
+                candidates.add(node)
         # A later declaration resolves the PR to its stored lineage root.
         # Keep a stamped node reachable even when it has another parent.
         resolved = _parsed_root(by_id, node)
@@ -1319,7 +1435,33 @@ def _replacement_root_count(by_id, declared, context):
     seeds = set(declared)
     if key := issue_key(context):
         seeds.add(key)
-    return len(replacements & _reachable_nodes(seeds, edges))
+    reachable = replacements & _reachable_nodes(seeds, edges)
+    candidates &= reachable
+    if not candidates:
+        return len(reachable)
+
+    # A new stamp starts a separate admission. Unstamped successors share
+    # their ancestor's slot, including retries that have yet to reach review.
+    children = {}
+    for row, _, links, _ in parsed:
+        for parent in links:
+            children.setdefault(parent, set()).add(row["task_id"])
+    for node in candidates:
+        members = _reachable_nodes({node}, children)
+        # Descendants of a newer stamp can also carry the older root ID.
+        # Exclude their entire branch, including those redundant links.
+        nested = (members & replacements) - {node}
+        members -= _reachable_nodes(nested, children)
+        try:
+            if node in members and all(
+                    _parsed_root(by_id, member) is not None
+                    and _replacement_execution_refusal(conn, *by_id[member], mode="root") is None
+                    for member in members):
+                reachable.remove(node)
+        except sqlite3.Error:
+            # Unreadable execution evidence cannot release a slot.
+            continue
+    return len(reachable)
 
 
 class _Supersession(NamedTuple):
@@ -1432,7 +1574,7 @@ def admit_superseding_root(conn, *, project, description, task_context, task_id,
     reason = model_escalation_refusal(context, context["failure_rca"])
     if reason:
         raise LineageHumanGateError(task_id, reason)
-    if prs and _replacement_root_count(by_id, declared, context) >= 2:
+    if prs and _replacement_root_count(conn, parsed, by_id, declared, context) >= 2:
         raise LineageHumanGateError(task_id, "replacement_roots_exhausted:design_round_required")
     return {"cap_inherited_from": history}
 
