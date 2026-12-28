@@ -12,12 +12,15 @@ from types import SimpleNamespace
 import pytest
 
 from agent_crew import memory_hybrid, memory_readonly
-
 from agent_crew.memory_capture import backfill_document_pointers, backfill_task_outcomes
 from agent_crew.memory_hybrid import HybridMemoryStorage
 from agent_crew.memory_readonly import MemoryReadUnproven
 from agent_crew.memory_runtime import (
-    MemoryRecord, MemoryScope, MemoryStoreReadOnly, MemoryWriteRefused, SQLiteMemoryStorage,
+    MemoryRecord,
+    MemoryScope,
+    MemoryStoreReadOnly,
+    MemoryWriteRefused,
+    SQLiteMemoryStorage,
 )
 from agent_crew.memory_vectors import StorageRole
 
@@ -608,7 +611,7 @@ def test_reads_racing_writer_lifecycles_are_current_or_refused(source):
         try:
             while not stop.is_set():
                 db = sqlite3.connect(source, timeout=10)
-                db.execute("PRAGMA user_version=%d" % (committed[0] + 1))
+                db.execute(f"PRAGMA user_version={committed[0] + 1}")
                 db.commit()
                 committed[0] += 1
                 db.close()
