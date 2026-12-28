@@ -319,6 +319,7 @@ _BACKFILL_WRITE_SECONDS = 4.5
 def backfill_task_outcomes(storage: SQLiteMemoryStorage,
                            task_dbs: list[str], *, batch_size: int = 100) -> int:
     """Replay terminal tasks from explicit crew DB paths; return changed rows."""
+    storage._require_writable("backfill_task_outcomes")
     changed = 0
     for db_path in task_dbs:
         uri = Path(db_path).resolve().as_uri() + "?mode=ro"
@@ -430,6 +431,7 @@ def backfill_document_pointers(storage: SQLiteMemoryStorage,
     content keeps its existing pointer across unrelated commits. Sources are
     only read.
     """
+    storage._require_writable("backfill_document_pointers")
     changed = 0
     with closing(sqlite3.connect(storage.path)) as memory:
         storage._ensure_revision_columns(memory)

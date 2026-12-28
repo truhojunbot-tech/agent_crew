@@ -20,7 +20,7 @@ from typing import Callable, Optional
 
 from .memory_runtime import (
     MemoryRecord, MemoryScope, MemoryStorage, SQLiteMemoryStorage,
-    LAYERS, EffectiveHeadAmbiguous, _canonical_scope_json,
+    LAYERS, EffectiveHeadAmbiguous, MemoryStoreReadOnly, _canonical_scope_json,
     _layer_first_fts_safe, _logical_revision_key, _scope_from_json,
     _retrieval_rank, procedural_row_servable, procedural_servable_sql,
 )
@@ -390,15 +390,83 @@ def configured_embedder():
 
 
 
+# One descriptor per store file, deliberately never closed: closing any
+# descriptor of a file drops every POSIX lock this process holds on it, which
+# would silently unlock a SQLite writer running in another thread.
+_HEADER_FDS: dict[tuple[int, int], int] = {}
+_HEADER_FDS_LOCK = threading.Lock()
+
+
+def _is_wal_file(path: str) -> bool:
+    """Read the journal format from the file header, without SQLite."""
+    with _HEADER_FDS_LOCK:
+        stat = os.stat(path)
+        fd = _HEADER_FDS.get((stat.st_dev, stat.st_ino))
+        if fd is None:
+            fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+            stat = os.fstat(fd)
+            _HEADER_FDS[(stat.st_dev, stat.st_ino)] = fd
+        return os.pread(fd, 2, 18) == b"\x02\x02"
+
+
+def _read_only_uri(path: str) -> str:
+    """URI that reads ``path`` without creating or resizing any file (#1493).
+
+    ``mode=ro`` alone still creates missing ``-wal``/``-shm`` files beside a WAL
+    store, so it is used only when both exist. (``readonly_shm`` is no way out:
+    SQLite shares that mapping process-wide, so it breaks an in-process writer.)
+    A store with no log to read (cleanly closed) needs ``immutable``. That skips
+    locking for one short connection; if a writer opens the store meanwhile, the
+    final authority rejoin sees its log and rechecks every row.
+    A log without its index cannot be read without creating the index: refused,
+    and the caller gets the typed fallback.
+    """
+    resolved = Path(path).resolve()
+    uri = resolved.as_uri() + "?mode=ro"
+
+    def size(suffix):
+        try:
+            return os.stat(str(resolved) + suffix).st_size
+        except FileNotFoundError:
+            return None
+    try:
+        if not _is_wal_file(str(resolved)):
+            return uri
+        log, index = size("-wal"), size("-shm")
+    except OSError:
+        return uri  # Missing or unreadable: SQLite reports its own typed error.
+    if log is None or (log == 0 and index is None):
+        return uri + "&immutable=1"
+    if index is None:
+        raise sqlite3.OperationalError("WAL index is missing; reading would create it")
+    return uri
+
+
 class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
-    """Scope in SQLite first; rank only those rowids with FTS5 and cosine."""
+    """Scope in SQLite first; rank only those rowids with FTS5 and cosine.
+
+    ``read_only=True`` (#1493) never writes the store: no schema, migration,
+    backfill or vector work, and every write method raises
+    :class:`MemoryStoreReadOnly`. Ranking is the lexical one a default WORKER
+    instance gives; SERVING is refused because its lease is a lock file that
+    would contend with the live owner. A missing or not yet migrated store is
+    not an error: ``retrieve_ranked`` returns PARTIAL ``schema_incomplete``.
+    """
 
     def __init__(self, path: str, *, embedder=_UNSET,
                  role: StorageRole = StorageRole.WORKER,
                  clock: Optional[Callable[[], float]] = None,
                  sleep: Optional[Callable[[float], None]] = None,
-                 budget_clock: Optional[RetrievalBudgetClock] = None):
-        super().__init__(path, busy_timeout_seconds=30.0)
+                 budget_clock: Optional[RetrievalBudgetClock] = None,
+                 read_only: bool = False):
+        self.read_only = bool(read_only)
+        if self.read_only:
+            if StorageRole(role) == StorageRole.SERVING:
+                raise MemoryStoreReadOnly("the serving role owns a lease file")
+            self.path = path
+            self._busy_timeout_seconds = 30.0
+        else:
+            super().__init__(path, busy_timeout_seconds=30.0)
         if budget_clock is not None:
             self._budget_clock_override = budget_clock
         elif clock is not None or sleep is not None:
@@ -408,7 +476,8 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
             )
         else:
             self._budget_clock_override = None
-        self.backfill(startup=True)
+        if not self.read_only:
+            self.backfill(startup=True)
         self.embedder = configured_embedder() if embedder is _UNSET else embedder
         self.model_id = str(getattr(self.embedder, "model_id", "")) if self.embedder else ""
         self._init_vectors(role)
@@ -416,6 +485,42 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
         self.budget_retry_count = 0
         self._fallback_lock = threading.Lock()
         self.last_retrieval_mode = "lexical_only"
+
+    def _connect(self, target, **kwargs) -> sqlite3.Connection:
+        if not self.read_only:
+            return super()._connect(target, **kwargs)
+        kwargs["uri"] = True
+        db = sqlite3.connect(_read_only_uri(self.path), **kwargs)
+        try:
+            db.execute("PRAGMA query_only=ON")
+        except BaseException:
+            db.close()
+            raise
+        return db
+
+    def _read_only_gap(self, deadline) -> str:
+        """Why this store cannot be ranked as is; empty when it can.
+
+        Read-only mode cannot run the migration, so it demands the marker the
+        default constructor would have left: an index without it may be stale.
+        """
+        now = self._budget_clock().clock
+        try:
+            with closing(self._connect(self.path, timeout=max(0, deadline - now()))) as db:
+                tables = {row[0] for row in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'")}
+                if not {"adr001_memory", "adr001_fts", "adr001_migrations"} <= tables:
+                    return "schema_incomplete"
+                columns = {row[1] for row in db.execute("PRAGMA table_info(adr001_memory)")}
+                if not {"superseded_by", "invalidated_at", "incarnation"} <= columns:
+                    return "schema_incomplete"
+                if db.execute("SELECT 1 FROM adr001_migrations "
+                              "WHERE name='hybrid_index_v1'").fetchone() is None:
+                    return "schema_incomplete"
+        except sqlite3.Error as exc:
+            logger.warning("memory read-only open failed: %s", exc)
+            return "error"
+        return ""
 
     def _budget_clock(self) -> RetrievalBudgetClock:
         return budget_clock(self)
@@ -430,7 +535,8 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
             self.fallback_count = getattr(self, "fallback_count", 0) + 1
 
     def backfill(self, *, startup: bool = False) -> None:
-        with closing(sqlite3.connect(self.path, timeout=30.0)) as db:
+        self._require_writable("backfill")
+        with closing(self._connect(self.path, timeout=30.0)) as db:
             if startup:
                 # Bump this marker when a future schema/backfill change needs
                 # to run on already provisioned databases.
@@ -458,7 +564,7 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
         clause, params = _scope_sql(scope)
         ids = [row["rowid"] for row in rows]
         remaining = .05 if deadline is None else max(0, deadline - now())
-        with closing(sqlite3.connect(self.path, timeout=min(.05, remaining))) as db:
+        with closing(self._connect(self.path, timeout=min(.05, remaining))) as db:
             if deadline is not None:
                 db.set_progress_handler(lambda: int(now() >= deadline), 100)
             effective = {row[0] for row in db.execute(
@@ -526,7 +632,7 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
         prefix = ("SELECT m.rowid,m.layer,m.key,m.value,m.scope,m.version,m.created,m.incarnation "
                   "FROM adr001_memory m WHERE " + clause + " AND " + _effective_sql())
         deadline = deadline if deadline is not None else now() + LATENCY_BUDGET_SECONDS
-        with closing(sqlite3.connect(Path(self.path).resolve().as_uri() + "?mode=ro", uri=True,
+        with closing(self._connect(Path(self.path).resolve().as_uri() + "?mode=ro", uri=True,
                                      timeout=max(0, deadline - now()))) as db:
             db.set_progress_handler(lambda: now() >= deadline
                                     or (cancel is not None and cancel.is_set()), 1000)
@@ -587,7 +693,7 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
         terms = re.findall(r"[\w]+", query)
         bm25 = {}
         if ids and terms:
-            with closing(sqlite3.connect(Path(self.path).resolve().as_uri() + "?mode=ro", uri=True, timeout=.05)) as db:
+            with closing(self._connect(Path(self.path).resolve().as_uri() + "?mode=ro", uri=True, timeout=.05)) as db:
                 expression = " OR ".join('"' + term + '"' for term in terms)
                 expression, weight = self._rank_expression(db, candidates, query, terms, expression)
                 scored = [(score, rowid) for rowid, score in db.execute(
@@ -729,7 +835,7 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
         receipts = []
         uri = Path(self.path).resolve().as_uri() + "?mode=ro"
         stat = Path(self.path).stat()
-        with closing(sqlite3.connect(uri, uri=True, timeout=max(0, deadline-started))) as db:
+        with closing(self._connect(uri, uri=True, timeout=max(0, deadline-started))) as db:
             db.set_progress_handler(lambda: now() >= deadline or cancel.is_set(), 1000)
             db.execute("BEGIN")
             snapshot_wall = time.time()
@@ -878,6 +984,12 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
         started = now()
         deadline = started + budget_seconds
         budget_ms = budget_seconds * 1000
+        gap = self._read_only_gap(deadline) if self.read_only else ""
+        if gap:
+            self._record_fallback(fallback_marker)
+            return {**partial_response(gap, started, model_id=self.model_id, clock=now),
+                    "head_verification": "unverified", "vector_used": False,
+                    "vector_unavailable": self._local.reason}
         head = self.render_head(scope.project, scope.fleet, deadline=deadline, cancel=fallback_marker)
         if response_state is not None:
             # Immutable handoff: render-time filtering below must never mutate it.
@@ -890,7 +1002,7 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
         try:
             if now() >= deadline:
                 raise RetrievalBudgetExceeded("head exceeded retrieval budget")
-            with closing(sqlite3.connect(self.path, timeout=max(0, deadline - now()))) as db:
+            with closing(self._connect(self.path, timeout=max(0, deadline - now()))) as db:
                 db.set_progress_handler(lambda: now() >= deadline
                                         or (fallback_marker is not None and fallback_marker.is_set()), 1000)
                 candidates = self._candidates(db, scope, query)
