@@ -84,7 +84,10 @@ DYNAMIC_ALLOWLIST = {
     ("memory_hybrid.py", "_load_rows"): (
         1, "read-only SELECT on adr001_memory: payload load with IN (?, ...)"),
     ("memory_hybrid.py", "_recent_rows"): (
-        1, "read-only SELECT on adr001_memory: one index walk per scope"),
+        3, "read-only SELECTs on adr001_memory from module constants: ordered rowids, "
+        "their index facts with IN (?, ...), unexpired rows (#1485)"),
+    ("memory_hybrid.py", "walk"): (
+        1, "read-only SELECT on adr001_memory: _recent_rows' bounded index walk (#1485)"),
     ("memory_hybrid.py", "_fts_rows"): (
         1, "read-only FTS SELECT built by _candidates/_lexical_middle, read inline"),
     ("memory_hybrid.py", "read"): (
@@ -800,7 +803,7 @@ def test_every_dynamic_allowlist_entry_has_a_reason_and_exact_count(schema):
     assert {w: len(locs) for w, locs in dynamic.items()} == {
         w: n for w, (n, _) in DYNAMIC_ALLOWLIST.items()}
     assert all(why.strip() for _, why in DYNAMIC_ALLOWLIST.values())
-    assert sum(n for n, _ in DYNAMIC_ALLOWLIST.values()) == 51
+    assert sum(n for n, _ in DYNAMIC_ALLOWLIST.values()) == 54
 
 
 

@@ -71,6 +71,10 @@ def _drop_hybrid_schema(path: Path, *, apply: bool = False) -> dict:
             # Their predicates name the two columns dropped below (#1485).
             db.execute("DROP INDEX IF EXISTS idx_adr001_standing_decision")
             db.execute("DROP INDEX IF EXISTS idx_adr001_candidate_scope")
+            db.execute("DROP INDEX IF EXISTS idx_adr001_standing_scope")
+            db.execute("DROP INDEX IF EXISTS idx_adr001_candidate_facts")
+            db.execute("DROP INDEX IF EXISTS idx_adr001_candidate_order")
+            db.execute("DROP INDEX IF EXISTS idx_adr001_candidate_expiry")
             db.execute("DROP TABLE IF EXISTS adr001_fts")
             db.execute("DROP TABLE IF EXISTS adr001_vec")
             db.execute("DROP TABLE IF EXISTS adr001_vec_gloss")

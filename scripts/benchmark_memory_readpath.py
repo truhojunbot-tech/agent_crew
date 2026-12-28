@@ -74,7 +74,7 @@ def queries(path, project, term, columns):
                    (select + "WHERE " + where + " ORDER BY m.created DESC,m.rowid DESC LIMIT ?",
                     [*scope_params, MIDDLE_CANDIDATE_LIMIT]),
                    lambda db: [(row["rowid"],) for row in HybridMemoryStorage._recent_rows(
-                       db, _applicable_scopes(scope))], True))
+                       db, _applicable_scopes(scope))[0]], True))
     sql, params = failure
     result.insert(1, ("failure_pattern",
                      (sql.replace("layer IN (?) AND ", ""), params[1:]), failure, False))

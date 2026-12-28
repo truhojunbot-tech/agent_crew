@@ -28,10 +28,11 @@ SCOPE = MemoryScope(project="alfred")
 LAYER_INDEX = "USING INDEX sqlite_autoindex_adr001_memory_1 (layer=?)"
 PRINCIPLE_INDEX = "USING INDEX idx_adr001_owner_principle (layer=?)"
 #: #1485: standing decisions only, already in head order.
-STANDING_INDEX = "USING INDEX idx_adr001_standing_decision (layer=?)"
+STANDING_INDEX = "USING INDEX idx_adr001_standing_scope (" + " AND ".join(["<expr>=?"] * 7) + ")"
 #: #1485: one complete normalized scope, newest first; narrower than LAYER_INDEX.
-_CANDIDATE_SCOPE = "INDEX idx_adr001_candidate_scope (" + " AND ".join(["<expr>=?"] * 7) + ")"
-CANDIDATE_SCOPE_INDEX = ("USING " + _CANDIDATE_SCOPE, "USING COVERING " + _CANDIDATE_SCOPE)
+CANDIDATE_SCOPE_INDEX = tuple(
+    f"USING INDEX idx_adr001_candidate_{name} (" + " AND ".join(["<expr>=?"] * terms) + ")"
+    for name, terms in (("facts", 8), ("order", 7)))
 ROWID_LOOKUP = "USING INTEGER PRIMARY KEY (rowid=?)"
 #: #716 rejoin: a family probe seeks one logical key inside one layer, which
 #: is strictly narrower than LAYER_INDEX.
@@ -46,7 +47,9 @@ MAX_ROWID_SQL = "SELECT max(rowid) FROM adr001_memory"
 #: The counts are deterministic for a fixed fixture, unlike wall time.
 PROGRESS_STEP = 1000
 BOUNDED_STEPS = 50
-UNBOUNDED_STEPS = 1000
+#: #1485: replaying the old layer predicate in today's candidate SQL costs ~850,
+#: because it tests cheap terms first; still far from what a bounded read may use.
+UNBOUNDED_STEPS = 10 * BOUNDED_STEPS
 # Cost checks must finish counting even under host load. Keep the production
 # deadline handlers active, but give these reads ample time to finish; the
 # separate wall-time check below still exercises the default latency budget.
@@ -139,7 +142,17 @@ def _instrumented(monkeypatch, rewrite=lambda sql, params: (sql, params)):
 
 
 def _strip_standing_layer(sql, params):
-    return sql.replace(" AND m.layer='decision'", ""), params
+    """The standing read before #1160: any layer, scope checked row by row."""
+    if "'$.verb'" not in sql:
+        return sql, params
+    # The parameters are one complete scope per applicable scope.
+    clause, params = memory_hybrid._scope_sql(
+        MemoryScope(project=max(params[0::7]), fleet=max(params[1::7])))
+    return ("SELECT m.rowid,m.layer,m.key,m.value,m.scope,m.version,m.created,m.incarnation "
+            f"FROM adr001_memory m WHERE {clause} AND {memory_hybrid._effective_sql()} "
+            "AND json_extract(m.value,'$.kind')='standing_decision' "
+            "ORDER BY json_extract(m.value,'$.verb'),json_extract(m.value,'$.subject'),"
+            "json_extract(m.value,'$.source_message_id')"), params
 
 
 CANDIDATE_IN = "m.layer IN ('authoritative','decision','episodic','failure_pattern','procedural')"
@@ -215,18 +228,18 @@ def test_negative_control_head_without_layer_predicate_scans_checkpoints(big_sto
 
 
 def test_negative_control_old_standing_plan_fails_the_plan_check(tmp_path, monkeypatch):
-    """#1485: without its index the read visits and sorts the whole layer."""
+    """#1485: without its index the read sorts what a wider index gives it."""
     store = HybridMemoryStorage(str(tmp_path / "memory.db"), embedder=None)
     _seed_signal_rows(store)
     with _instrumented(monkeypatch) as state:
         expected = store.render_head("alfred")
     assert _standing_plan(store.path, state["seen"]) == ["SEARCH m " + STANDING_INDEX]
     with sqlite3.connect(store.path) as db:
-        db.execute("DROP INDEX idx_adr001_standing_decision")
+        db.execute("DROP INDEX idx_adr001_standing_scope")
     with _instrumented(monkeypatch) as state:
         assert store.render_head("alfred") == expected
     old = _standing_plan(store.path, state["seen"])
-    assert old == ["SEARCH m " + LAYER_INDEX, "USE TEMP B-TREE FOR ORDER BY"]
+    assert old[0] != "SEARCH m " + STANDING_INDEX and old[1:] == ["USE TEMP B-TREE FOR ORDER BY"]
 
 
 # ── F3: every head / candidate read of adr001_memory is bounded ────────────
@@ -333,7 +346,7 @@ def test_principle_index_on_already_migrated_store(tmp_path, monkeypatch):
     store.close()
     with sqlite3.connect(path) as db:
         db.execute("DROP INDEX IF EXISTS idx_adr001_owner_principle")
-        db.execute("DROP INDEX IF EXISTS idx_adr001_standing_decision")
+        db.execute("DROP INDEX IF EXISTS idx_adr001_standing_scope")
         db.executemany(
             "INSERT INTO adr001_memory(layer,key,value,scope,version,created) "
             "VALUES('procedural',?,'{}',?,1,1)",

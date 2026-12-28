@@ -10,8 +10,9 @@ import pytest
 
 from agent_crew import memory_hybrid
 from agent_crew.memory_hybrid import (CANDIDATE_LAYERS, MIDDLE_CANDIDATE_LIMIT, HybridMemoryStorage,
-                                      _bytes, _effective_sql, _row_record, _scope_sql, _value_size)
-from agent_crew.memory_runtime import LAYERS, MemoryScope, procedural_row_servable, procedural_servable_sql
+                                      _bytes, _effective_sql, _row_record, _scope_sql, _value_facts)
+from agent_crew.memory_runtime import (_PROCEDURE_ACTIVE, LAYERS, MemoryScope,
+                                       procedural_row_servable, procedural_servable_sql)
 
 READ = MemoryScope(project="alfred", fleet="fleet")
 READS = {
@@ -56,8 +57,8 @@ def _insert(db, key, *, layer="episodic", value=None, scope='{"project":"alfred"
 
 
 def _expired():
-    return {"lifecycle": {"status": "active", "adoption_receipt": {}, "procedure": {
-        "state": "active", "expires_at": 1, "procedure_id": "x", "version": 1,
+    return {"lifecycle": {"status": _PROCEDURE_ACTIVE, "adoption_receipt": {}, "procedure": {
+        "state": _PROCEDURE_ACTIVE, "expires_at": 1, "procedure_id": "x", "version": 1,
         "title": "old", "rule": "signal expired"}}}
 
 
@@ -162,14 +163,13 @@ def test_recent_read_cost_is_independent_of_the_row_count(tmp_path):
         store._recent_rows(db, scopes)
         db.set_trace_callback(None)
         walks = [sql for sql in seen if "ORDER BY m.created DESC" in sql]
-        assert len(walks) == len(scopes) == 3
+        assert len(walks) == 2 * len(scopes) == 6
         for sql in walks:
             plan = [row[3] for row in db.execute("EXPLAIN QUERY PLAN " + sql)]
-            # Only runs of equal timestamps are sorted, never the scope.
-            assert plan[1:] == ["USE TEMP B-TREE FOR RIGHT PART OF ORDER BY"]
-            assert "INDEX idx_adr001_candidate_scope (" in plan[0]
-            assert plan[0].count("<expr>=?") == 7
-    bounded = _recent_steps(store.path, lambda db: store._recent_rows(db, scopes))
+            assert plan[1:] == []
+            assert "INDEX idx_adr001_candidate_facts (" in plan[0]
+            assert plan[0].count("<expr>=?") == 8
+    bounded = _recent_steps(store.path, lambda db: store._recent_rows(db, scopes)[0])
     # Negative control: the old query visits every candidate row.
     unbounded = _recent_steps(store.path, lambda db: _legacy_recent(db, READ))
     assert bounded * 20 < unbounded, (bounded, unbounded)
@@ -179,12 +179,12 @@ def test_index_is_added_to_a_migrated_store_without_rewriting_rows(tmp_path):
     path = str(tmp_path / "memory.db")
     with sqlite3.connect(HybridMemoryStorage(path, embedder=None).path) as db:
         _insert(db, "a")
-        db.execute("DROP INDEX idx_adr001_candidate_scope")
+        db.execute("DROP INDEX idx_adr001_candidate_facts")
         before = db.execute("SELECT rowid,* FROM adr001_memory").fetchall()
     HybridMemoryStorage(path, embedder=None)
     with closing(sqlite3.connect(path)) as db:
         assert db.execute("SELECT rowid,* FROM adr001_memory").fetchall() == before
-        assert db.execute("SELECT 1 FROM sqlite_master WHERE name='idx_adr001_candidate_scope'"
+        assert db.execute("SELECT 1 FROM sqlite_master WHERE name='idx_adr001_candidate_facts'"
                           ).fetchone()
 
 
@@ -330,22 +330,59 @@ def varied(tmp_path_factory):
 def test_rendered_rows_and_order_match_reading_every_payload(varied, k, byte_budget):
     result = varied.retrieve_ranked(READ, "", "bot", k, byte_budget,
                                     deadline=varied._budget_clock().clock() + 60)
-    assert result["status"] == "COMPLETE", result
+    # Dropping a long repeated value takes a payload read. Past the limit the
+    # answer says so, and still equals the eager one if all were repeats.
+    assert result["reason"] == ("PAYLOAD_PROBE_LIMIT" if (k, byte_budget) == (96, 65536) else "")
     assert json.dumps(result["middle"]) == json.dumps(_eager_middle(varied, READ, k, byte_budget))
 
 
-def test_index_columns_agree_with_the_rows(varied):
-    with closing(sqlite3.connect(varied.path)) as db:
-        rows = db.execute(
-            "SELECT m.rowid,m.layer,m.key,m.value,m.scope,m.version,m.created,m.incarnation,"
-            + memory_hybrid._value_size_sql("m") + "," + procedural_servable_sql("m") + ","
-            + memory_hybrid.procedural_servable_until_sql("m") + " FROM adr001_memory m").fetchall()
-    assert any(row[10] is not None for row in rows)
-    for *stored, size, servable, until in rows:
-        record = _row_record(tuple(stored))
-        assert size == _value_size(record)
-        assert size + memory_hybrid._RECORD_OVERHEAD + len(record["layer"]) <= _bytes(record)
-        assert bool(servable) == (until is None or until > memory_hybrid.time.time())
+def _assert_facts(store):
+    """The index facts of every candidate equal what Python says about the row."""
+    with closing(sqlite3.connect(store.path)) as db:
+        rows = [(row, exact) for (exact,) in db.execute(
+                    "SELECT DISTINCT json_array(" + memory_hybrid._SCOPE_COLUMNS + ") FROM adr001_memory")
+                for row in db.execute(memory_hybrid._CANDIDATE_SELECT + memory_hybrid._CANDIDATE_IN_SCOPE,
+                                      json.loads(exact))]
+        assert rows
+        for row, exact in rows:
+            fact = memory_hybrid._candidate_record(row, tuple(json.loads(exact)))
+            stored = _row_record(db.execute(
+                "SELECT rowid,layer,key,value,scope,version,created,incarnation FROM adr001_memory "
+                "WHERE rowid=?", (fact["rowid"],)).fetchone())
+            assert fact["facts"] == _value_facts(stored["value"])
+            assert fact["size"] == _bytes(stored)
+            assert {k: fact[k] for k in ("layer", "key", "created")} == {
+                k: stored[k] for k in ("layer", "key", "created")}
+            if fact["short"] is not None:
+                assert json.loads(fact["short"]) == stored["value"]
+            until = row[2]
+            servable = db.execute("SELECT " + procedural_servable_sql("m") + " FROM adr001_memory m "
+                                  "WHERE rowid=?", (fact["rowid"],)).fetchone()[0]
+            assert bool(servable) == (until is None or until > memory_hybrid.time.time())
+    return rows
+
+
+def test_index_facts_agree_with_the_rows(varied):
+    assert any(row[2] is not None for row, _ in _assert_facts(varied))
+
+
+def test_index_facts_agree_for_either_json_escaping(tmp_path):
+    """Alfred's writer stores raw UTF-8, this repository's writes ASCII escapes."""
+    store = HybridMemoryStorage(str(tmp_path / "memory.db"), embedder=None)
+    chars = ['"', "\\", "/", "\n", "\r", "\t", "\b", "\f", "\x00", "\x01", "\x1f", "\x7f", "~", "'",
+             "\u2028", "\ud55c", "\U0001f600", "\\u0041", "\\n", " ", "0", "9", "e", "{", ":", ","]
+    rng = random.Random(3)
+    values = [{"text": char} for char in chars] + [
+        {"".join(rng.choices(chars, k=3)): ["".join(rng.choices(chars, k=rng.choice([5, 90, 400]))),
+                                            rng.random(), None, True, {}, []]} for _ in range(200)]
+    with sqlite3.connect(store.path) as db:
+        for i, value in enumerate(values):
+            for ascii_only in (True, False):
+                db.execute("INSERT INTO adr001_memory(layer,key,value,scope,version,created,incarnation)"
+                           " VALUES('episodic',?,?,?,1,?,?)",
+                           (f"k{i}{ascii_only}", json.dumps(value, ensure_ascii=ascii_only),
+                            '{"project":"alfred"}', i + .5, "a" * 32 if i % 2 else None))
+    _assert_facts(store)
 
 
 def _pages(read):
@@ -368,11 +405,11 @@ def test_rows_that_are_not_rendered_cost_no_table_page(tmp_path):
     def fill(byte_budget, eager=False):
         with closing(sqlite3.connect(store.path)) as db:
             seen = []
-            rows = store._recent_rows(db, scopes)
+            rows, _ = store._recent_rows(db, scopes)
             db.set_trace_callback(seen.append)
             if eager:
                 rows = store._complete(db, rows)
-            selected, _ = store._fill_middle(db, rows, rows, [], 30, byte_budget, float("inf"))
+            selected, _, _ = store._fill_middle(db, rows, rows, [], 30, byte_budget, float("inf"))
             return len(selected), sum("adr001_memory" in sql for sql in seen)
 
     (rendered, reads), none = _pages(lambda: fill(10_000))
@@ -396,3 +433,246 @@ def test_deadline_spent_during_payload_reads_is_a_typed_fallback(tmp_path, monke
     assert result["mode"] == "fallback" and result["status"] == "PARTIAL"
     # Time is left on the real deadline, so the fallback still answers in full.
     assert all("value" in row for row in result["middle"])
+
+
+# ── bounds that do not depend on what the store holds (review of PR #1492) ──
+
+
+def _ranked(store, k=30, byte_budget=16000):
+    """A response with time to spare: these tests are about content."""
+    return store.retrieve_ranked(READ, "", "bot", k, byte_budget,
+                                 deadline=store._budget_clock().clock() + 60)
+
+
+def _active(expires_at):
+    """A procedure served until ``expires_at``."""
+    value = _expired()
+    value["lifecycle"]["procedure"]["expires_at"] = expires_at
+    return value
+
+
+def _cost(store, read):
+    """(result, VM steps in hundreds, 4 KiB pages) of a read on a new connection."""
+    steps = [0]
+
+    def tick():
+        steps[0] += 1
+
+    with closing(sqlite3.connect(store.path)) as db:
+        db.set_progress_handler(tick, 100)
+        result, pages = _pages(lambda: read(db))
+    return result, steps[0], pages
+
+
+def _recent(store, scope=READ):
+    return lambda db: store._recent_rows(db, memory_hybrid._applicable_scopes(scope))
+
+
+def _cohort(tmp_path, name, count):
+    """100 ordinary rows plus ``count`` rows of one adverse kind."""
+    store = HybridMemoryStorage(str(tmp_path / f"{name}{count}.db"), embedder=None)
+    now = memory_hybrid.time.time()
+    with sqlite3.connect(store.path) as db:
+        for i in range(100):
+            _insert(db, f"live{i}", created=i)
+        # Recent and old rows that still are served, next to the expired ones.
+        for i in range(5):
+            _insert(db, f"valid{i}", layer="procedural", value=_active(now + 3600 + i),
+                    created=[2.5, 50, 99.5, 10**6, 10**7][i])
+        for i in range(count):
+            if name == "expired":
+                _insert(db, f"x{i}", layer="procedural", value=_active(now - 1 - i), created=1000 + i)
+            elif name == "never served":
+                _insert(db, f"x{i}", layer="procedural", created=1000 + i,
+                        value={"lifecycle": {"status": "proposed"}})
+            elif name == "tied":
+                _insert(db, f"x{i}", created=1000)
+            elif name == "tied expiring":
+                _insert(db, f"x{i}", layer="procedural", value=_active(now - 1), created=1000)
+            elif name == "foreign":
+                _insert(db, f"x{i}", scope='{"project":"other"}', created=1000 + i)
+    return store
+
+
+@pytest.mark.parametrize("name", ["expired", "never served", "tied", "tied expiring", "foreign"])
+def test_recent_read_is_bounded_for_growing_cohorts(tmp_path, name):
+    costs = []
+    for count in (1_000, 8_000):
+        store = _cohort(tmp_path, name, count)
+        (rows, incomplete), steps, pages = _cost(store, _recent(store))
+        with closing(sqlite3.connect(store.path)) as db:
+            assert [row["rowid"] for row in rows] == _legacy_recent(db, READ)
+        assert len(rows) == MIDDLE_CANDIDATE_LIMIT and incomplete == ""
+        with closing(sqlite3.connect(store.path)) as db:
+            kinds = dict(db.execute("SELECT " + memory_hybrid._CANDIDATE_CLASS +
+                                    ",count(*) FROM adr001_memory GROUP BY 1"))
+        # The cohort is of the eligibility class it is meant to test.
+        assert kinds[{"expired": 1, "tied expiring": 1, "never served": 2}.get(name, 0)] >= count
+        costs.append((steps, pages))
+    (few_steps, few_pages), (steps, pages) = costs
+    # Eight times the rows: the same work, up to deeper b-trees.
+    assert steps <= few_steps * 1.1 + 2 and pages <= few_pages * 1.1 + 40, costs
+    # Negative control: the old query grows with the cohort.
+    _, unbounded, _ = _cost(store, lambda db: _legacy_recent(db, READ))
+    assert name == "foreign" or unbounded > steps, (unbounded, steps)
+
+
+def test_recent_read_at_the_limits_and_expiry_boundaries(tmp_path, monkeypatch):
+    """Tied runs around both limits, NULL timestamps, and expiry equal to the clock."""
+    now = 2_000_000_000.0
+    monkeypatch.setattr(memory_hybrid.time, "time", lambda: now)
+    limit, walk = MIDDLE_CANDIDATE_LIMIT, memory_hybrid.CANDIDATE_WALK_LIMIT
+    for case, (newer, tied) in enumerate([
+            (0, limit), (0, limit + 1), (1, limit), (limit - 1, 5), (limit, 5), (3, walk - 3),
+            (3, walk - 2), (0, walk), (0, walk + 1), (limit - 1, walk + 5), (0, 0)]):
+        store = HybridMemoryStorage(str(tmp_path / f"b{case}.db"), embedder=None)
+        expected = []
+        with sqlite3.connect(store.path) as db:
+            def add(key, created, **more):
+                expected.append((created is not None, created or 0, _insert(db, key, created=created, **more)))
+            for i in range(tied):
+                add(f"t{i}", 10)
+            for i in range(newer):
+                add(f"n{i}", 11 + i)
+            for i in range(30):
+                add(f"null{i}", None)
+            for name, until, served in (("before", now - .5, False), ("at", now, False),
+                                        ("after", now + .5, True)):
+                rowid = _insert(db, name, layer="procedural", value=_active(until), created=10)
+                if served:
+                    expected.append((True, 10, rowid))
+        (rows, incomplete), _, _ = _cost(store, _recent(store))
+        assert [row["rowid"] for row in rows] == [
+            rowid for _, _, rowid in sorted(expected, reverse=True)[:limit]], (newer, tied)
+        assert incomplete == ""
+
+
+def test_too_many_expiring_rows_are_reported_not_hidden(tmp_path):
+    now = memory_hybrid.time.time()
+    store = HybridMemoryStorage(str(tmp_path / "memory.db"), embedder=None)
+    with sqlite3.connect(store.path) as db:
+        _insert(db, "old", created=0)
+        for i in range(500):
+            _insert(db, f"valid{i}", layer="procedural", value=_active(now + 3600), created=1)
+        for i in range(500):
+            _insert(db, f"x{i}", layer="procedural", value=_expired(), created=2)
+    result = _ranked(store)
+    assert (result["status"], result["reason"], result["middle_incomplete"]) == (
+        "PARTIAL", "EXPIRING_ROWS_LIMIT", "EXPIRING_ROWS_LIMIT")
+    # Not a fallback: what is returned is proven, and says when.
+    assert result["mode"] == "lexical_only" and result["as_of"]
+    assert [row["key"] for row in result["middle"]] == ["old"]
+    # The cut does not matter once enough newer rows are known.
+    with sqlite3.connect(store.path) as db:
+        for i in range(MIDDLE_CANDIDATE_LIMIT):
+            _insert(db, f"new{i}", created=3 + i)
+    result = _ranked(store)
+    assert (result["status"], result["reason"], result["middle_incomplete"]) == ("COMPLETE", "", "")
+
+
+def test_standing_read_never_visits_foreign_scopes(tmp_path):
+    costs = []
+    for count in (0, 1_000, 8_000):
+        store = HybridMemoryStorage(str(tmp_path / f"s{count}.db"), embedder=None)
+        with sqlite3.connect(store.path) as db:
+            def standing(key, verb, scope):
+                _insert(db, key, layer="decision", scope=scope,
+                        value={"kind": "standing_decision", "verb": verb, "subject": "s"})
+            for i in range(3):
+                standing(f"mine{i}", f"v{i}", '{"project":"alfred"}')
+                standing(f"fleet{i}", f"v{i}", '{"fleet":"fleet"}')
+            for i in range(count):
+                standing(f"x{i}", f"a{i}", json.dumps({"project": f"other{i % 7}"}))
+        steps = [0]
+        connect = sqlite3.connect
+
+        def counting(*args, **kwargs):
+            db = connect(*args, **kwargs)
+            db.set_progress_handler(lambda: steps.__setitem__(0, steps[0] + 1), 100)
+            return db
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(memory_hybrid.sqlite3, "connect", counting)
+            head, pages = _pages(lambda: store.render_head("alfred", "fleet"))
+        with closing(sqlite3.connect(store.path)) as db:
+            assert [r["rowid"] for r in head["records"] + head["standing_overflow"]] == (
+                _legacy_standing(db, "alfred", "fleet"))
+            _, unbounded, _ = _cost(store, lambda db: _legacy_standing(db, "alfred", "fleet"))
+        costs.append((steps[0], pages, unbounded))
+    assert costs[2][0] <= costs[0][0] + 2 and costs[2][1] <= costs[0][1] + 25, costs
+    assert costs[2][2] > 100 * (costs[2][0] + 1), costs
+
+
+def _loads(store, k=30, byte_budget=16000):
+    """A response and the rowids whose payload was read for it."""
+    read, original = [], HybridMemoryStorage._load_rows
+
+    def spy(db, rowids):
+        read.extend(rowids)
+        return original(db, rowids)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(store, "_load_rows", spy)
+        return _ranked(store, k, byte_budget), read
+
+
+def _same_size(i, size=3000):
+    return {"text": f"{i:04d}" + "x" * size}
+
+
+def test_same_size_decisions_are_not_read(tmp_path):
+    store = HybridMemoryStorage(str(tmp_path / "memory.db"), embedder=None)
+    with sqlite3.connect(store.path) as db:
+        for i in range(95):
+            _insert(db, f"d{i}", layer="decision", value=_same_size(i), created=i)
+        episode = _insert(db, "episode", value=_same_size(8888), created=1000)
+    result, read = _loads(store, k=1)
+    assert [row["rowid"] for row in result["middle"]] == read == [episode]
+    for byte_budget in (0, 100, 3_500, 7_000, 16_000, 65_536):
+        result, read = _loads(store, k=96, byte_budget=byte_budget)
+        assert [row["rowid"] for row in result["middle"]] == read, byte_budget
+        assert len(read) == min(96, byte_budget // len(json.dumps(result["middle"][0])) if read else 0)
+
+
+@pytest.mark.parametrize("size", [10, 3000])
+def test_an_episode_repeating_a_decision_is_dropped(tmp_path, size):
+    store = HybridMemoryStorage(str(tmp_path / "memory.db"), embedder=None)
+    with sqlite3.connect(store.path) as db:
+        value = {**_same_size(1, size), "n": 1}
+        decision = _insert(db, "decision", layer="decision", value=value, created=1)
+        episode = _insert(db, "episode", value=dict(reversed(value.items())), created=9)
+        # The same facts but another value: a permutation of the same digits.
+        other = _insert(db, "other", value={"text": "1000" + "x" * size, "n": 1}, created=8)
+    result, read = _loads(store)
+    assert result["status"] == "COMPLETE"
+    assert [row["rowid"] for row in result["middle"]] == [other, decision]
+    # A short value settles in the index. A long one takes one read per side.
+    assert sorted(read) == sorted([other, decision] + ([episode] if size > 200 else []))
+
+
+def test_a_key_the_head_shows_is_not_read_again(tmp_path):
+    store = HybridMemoryStorage(str(tmp_path / "memory.db"), embedder=None)
+    with sqlite3.connect(store.path) as db:
+        other = _insert(db, "other", layer="decision", created=1, value=_same_size(1))
+        _insert(db, "standing", layer="decision", created=98, scope='{"fleet":"fleet"}',
+                value=_same_size(77))
+        _insert(db, "standing", layer="decision", created=99, value={
+            "kind": "standing_decision", "verb": "v", "subject": "s"})
+    result, read = _loads(store)
+    assert [row["key"] for row in result["head"]] == ["standing"], result
+    assert [row["rowid"] for row in result["middle"]] == read == [other]
+
+
+def test_payload_probes_are_limited_and_the_cut_is_reported(tmp_path):
+    store = HybridMemoryStorage(str(tmp_path / "memory.db"), embedder=None)
+    with sqlite3.connect(store.path) as db:
+        for i in range(30):
+            _insert(db, f"d{i}", layer="decision", value=_same_size(i), created=i)
+            _insert(db, f"echo{i}", value=_same_size(i), created=100 + i)
+        plain = _insert(db, "plain", value={"text": "plain"}, created=50)
+    result, read = _loads(store)
+    rendered = [row["rowid"] for row in result["middle"]]
+    assert (result["status"], result["reason"]) == ("PARTIAL", "PAYLOAD_PROBE_LIMIT")
+    assert rendered[0] == plain and not any(row["key"].startswith("echo") for row in result["middle"])
+    assert len(set(read)) == len(read)
+    assert len(set(read) - set(rendered)) <= memory_hybrid.PAYLOAD_PROBE_LIMIT
