@@ -108,6 +108,40 @@ def test_foreign_name_is_refused_and_health_counts_it_until_restart(tmp_path, me
         assert api.get("/health").json()["memory_capture"] == NONE_REFUSED
 
 
+def test_refusal_event_warning_and_health_hold_no_repo_or_secret(tmp_path, memory_db, caplog,
+                                                                 monkeypatch):
+    monkeypatch.setattr(memory_capture, "_WARNED_UNKNOWN_PROJECTS", set())
+    db, token = str(tmp_path / "tasks.db"), "ghp_" + "a1B2" * 9
+    foreign = f"foreign-{token}"
+    _add_review(db, foreign, "stranger")
+    _add_review(db, "own", "athena")
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE tasks SET context=?",
+                     (json.dumps({"repo": "https://user:hunter2@host.invalid/o/r"}),))
+    storage = SQLiteMemoryStorage.existing(str(memory_db))
+    with TestClient(_app(tmp_path)) as api:
+        capture_result_best_effort(db, foreign, RESULT, own_project="athena")
+        health = api.get("/health")
+        capture_merge_best_effort(db, foreign, own_project="athena")
+        assert backfill_task_outcomes(storage, [db], own_project="athena") == 1
+        capture_result_best_effort(db, "own", RESULT, own_project="athena")
+    log = (tmp_path / "context_events.jsonl").read_text()
+    reason = f"{UNKNOWN}: 'stranger'"
+    refused, stored = [event for event in map(json.loads, log.splitlines())
+                       if event["event_type"] == "shadow_memory_capture"]
+    assert (refused["outcome"], refused["reason"], refused["task_id"]) == (
+        "rejected", reason, "foreign-[REDACTED]")
+    assert stored["outcome"] == "stored"
+    assert health.json()["memory_capture"] == STRANGER_REFUSED
+    assert f"capture failed for foreign-[REDACTED]: {reason}" in caplog.text
+    assert f"backfill skipped foreign-[REDACTED]: {reason}" in caplog.text
+    assert "merge outcome capture failed for foreign-[REDACTED]" in caplog.text
+    for text in (log, caplog.text, health.text):
+        for private in ("hunter2", "host.invalid", token):
+            assert private not in text
+    assert {"task:own:episodic", "task_outcome:athena:own"} <= _keys(memory_db)
+
+
 def test_mcp_passes_the_queue_project(tmp_path, memory_db):
     (tmp_path / "state.json").write_text(json.dumps({"project": "athena"}))
     db = str(tmp_path / "tasks.db")

@@ -103,6 +103,24 @@ def _optional_issue(value) -> str:
     return str(value).strip()
 
 
+class ProjectRefused(ValueError):
+    """A capture's project name was refused. The text is safe to publish: it
+    names only a plain project name and never the repository value (#1504)."""
+
+    def __init__(self, name: object) -> None:
+        reason, text = "unknown or ambiguous memory project", str(name or "")
+        if re.fullmatch(r"[\w./ -]{0,64}", text, re.ASCII) and not _SECRET.search(text):
+            reason += f": {text!r}"
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _failure_reason(exc: Exception) -> str:
+    """What logs and events may say about a failed capture: never the text of
+    an arbitrary exception, which can hold caller data."""
+    return exc.reason if isinstance(exc, ProjectRefused) else type(exc).__name__
+
+
 class ProjectRefusals:
     """Captures refused for their project name since this server started (#1504).
 
@@ -118,14 +136,9 @@ class ProjectRefusals:
         with self._lock:
             self._count, self._reason = 0, None
 
-    def add(self, name: object) -> None:
-        """Count one refusal. ``/health`` publishes the reason, so it names only
-        a plain project name and never the repository value."""
-        reason, text = "unknown or ambiguous memory project", str(name or "")
-        if re.fullmatch(r"[\w./ -]{0,64}", text, re.ASCII) and not _SECRET.search(text):
-            reason += f": {text!r}"
+    def add(self, refusal: ProjectRefused) -> None:
         with self._lock:
-            self._count, self._reason = self._count + 1, reason
+            self._count, self._reason = self._count + 1, refusal.reason
 
     def snapshot(self) -> dict:
         with self._lock:
@@ -139,8 +152,8 @@ def canonical_project(name: str, *, repo: str = "", own_project: str = "") -> st
     """Resolve the project of a capture, or refuse the capture and count it."""
     try:
         return _resolve_project(name, repo=repo, own_project=own_project)
-    except ValueError:
-        project_refusals.add(name)
+    except ProjectRefused as exc:
+        project_refusals.add(exc)
         raise
 
 
@@ -166,7 +179,7 @@ def _resolve_project(name: str, *, repo: str = "", own_project: str = "") -> str
             return matches.pop()
     elif token and token == str(own_project or "").strip().lower():
         return token
-    raise ValueError(f"unknown or ambiguous memory project: {name!r} (repo={repo!r})")
+    raise ProjectRefused(name)
 
 
 def capture_task_outcome(storage: SQLiteMemoryStorage, *, project: str, repo: str,
@@ -409,7 +422,8 @@ def backfill_task_outcomes(storage: SQLiteMemoryStorage,
                     heads = storage._family_rows(memory, record.key, layer=record.layer,
                                                  project=project, meta=meta)
                 except ValueError as exc:
-                    logger.warning("task outcome backfill skipped %s: %s", _redact(task_id), exc)
+                    logger.warning("task outcome backfill skipped %s: %s", _redact(task_id),
+                                   _failure_reason(exc))
                     continue
                 if not heads or json.loads(heads[0][2]) != record.value:
                     changed += 1
@@ -686,21 +700,22 @@ def capture_result_best_effort(db_path: str, task_id: str, result, *,
                              latency_ms=round((perf_counter() - started) * 1000, 3),
                              over_budget=(perf_counter() - started) > timeout_seconds)
     except Exception as exc:
-        unknown = isinstance(exc, ValueError) and "unknown or ambiguous memory project" in str(exc)
+        unknown = isinstance(exc, ProjectRefused)
         warning_key = row[0] if unknown and "row" in locals() and row else ""
         if not unknown or warning_key not in _WARNED_UNKNOWN_PROJECTS:
-            logger.warning("shadow memory capture failed for %s: %s", task_id, exc)
+            logger.warning("shadow memory capture failed for %s: %s", _redact(task_id),
+                           _failure_reason(exc))
             if unknown:
                 _WARNED_UNKNOWN_PROJECTS.add(warning_key)
         try:
             if events_path:
                 record_context_event(events_path, "shadow_memory_capture",
-                                     task_id=task_id, outcome="rejected",
+                                     task_id=_redact(task_id), outcome="rejected",
                                      error_type=type(exc).__name__,
-                                     reason=_redact(str(exc))[:200],
+                                     reason=_failure_reason(exc),
                                      latency_ms=round((perf_counter() - started) * 1000, 3))
         except Exception:
-            logger.exception("shadow memory capture telemetry failed for %s", task_id)
+            logger.exception("shadow memory capture telemetry failed for %s", _redact(task_id))
 
 
 def capture_merge_best_effort(db_path: str, review_task_id: str, *,
@@ -716,4 +731,4 @@ def capture_merge_best_effort(db_path: str, review_task_id: str, *,
         capture_task_outcome_record(SQLiteMemoryStorage.existing(str(Path(shadow_db).expanduser())),
                                     db_path, review_task_id, own_project=own_project)
     except Exception:
-        logger.exception("shadow merge outcome capture failed for %s", review_task_id)
+        logger.exception("shadow merge outcome capture failed for %s", _redact(review_task_id))
