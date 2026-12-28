@@ -13,7 +13,7 @@ import sqlite3
 import threading
 import time
 from array import array
-from contextlib import closing
+from contextlib import closing, contextmanager
 from concurrent.futures import ThreadPoolExecutor
 import asyncio
 from dataclasses import asdict, dataclass
@@ -25,6 +25,7 @@ from .memory_runtime import (
     LAYERS, EffectiveHeadAmbiguous, _canonical_scope_json,
     _layer_first_fts_safe, _logical_revision_key, _scope_from_json,
     _retrieval_rank, procedural_row_servable, procedural_servable_sql,
+    procedural_servable_until_sql,
 )
 
 from .memory_vectors import (
@@ -51,18 +52,44 @@ _OWNER_PRINCIPLE_SQL = ("layer='procedural' AND (key GLOB 'owner_principle:*' "
                         "OR json_extract(value,'$.kind')='owner_principle')")
 _OWNER_PRINCIPLE_INDEX = ("CREATE INDEX IF NOT EXISTS idx_adr001_owner_principle "
                           "ON adr001_memory(layer,key,scope) WHERE " + _OWNER_PRINCIPLE_SQL)
+# Standing decisions in head order (#1485). ``scope`` lets the reader reject
+# another project's row without reading the table; ``key,scope`` is the order
+# in which the old sort met ties.
+_STANDING_INDEX = (
+    "CREATE INDEX IF NOT EXISTS idx_adr001_standing_decision ON adr001_memory(layer,"
+    "json_extract(value,'$.verb'),json_extract(value,'$.subject'),"
+    "json_extract(value,'$.source_message_id'),key,scope) WHERE layer='decision' "
+    "AND json_extract(value,'$.kind')='standing_decision' "
+    "AND superseded_by IS NULL AND invalidated_at IS NULL")
 # One entry per candidate row, keyed by its complete normalized scope (#1485).
 # A reader enumerates the few scopes that apply to it and walks each newest
-# first, so it never visits a row of another scope. ``created`` ascends so the
-# backward walk also yields equal timestamps in rowid DESC order.
+# first, so it never visits a row of another scope. The trailing columns decide
+# servability and fit, so a row that is not rendered is never read from the
+# table. They stand between ``created`` and the rowid, so SQLite sorts each run
+# of equal timestamps by rowid; it still stops after the last run it needs.
 _SCOPE_DIMENSIONS = ("project", "fleet", "worktree", "issue", "task_id",
                      "context_generation", "provider_session")
 _CANDIDATE_LAYER_SQL = ("layer IN ('authoritative','decision','episodic','failure_pattern',"
                         "'procedural')")
+
+
+def _value_size_sql(alias: str = "") -> str:
+    """Least UTF-8 size of a stored value once rendered.
+
+    Rendering decodes ``\\uXXXX``, which saves at most four bytes per escape,
+    and never writes less than minified JSON. Equal values written by the
+    store have equal sizes, whatever their key order.
+    """
+    v = f"json({alias + '.' if alias else ''}value)"
+    return (f"length(CAST({v} AS BLOB))-4*((length({v})-"
+            f"length(replace({v},'\\u','')))/2)")
+
+
 _CANDIDATE_SCOPE_INDEX = (
     "CREATE INDEX IF NOT EXISTS idx_adr001_candidate_scope ON adr001_memory(" +
     ",".join(f"COALESCE(json_extract(scope,'$.{name}'),'')" for name in _SCOPE_DIMENSIONS) +
-    ",created) WHERE " + _CANDIDATE_LAYER_SQL +
+    ",created,layer," + procedural_servable_until_sql() + "," + _value_size_sql() +
+    ") WHERE " + _CANDIDATE_LAYER_SQL +
     " AND superseded_by IS NULL AND invalidated_at IS NULL")
 _SCOPE_EXACT_SQL = " AND ".join(
     f"COALESCE(json_extract(m.scope,'$.{name}'),'')=?" for name in _SCOPE_DIMENSIONS)
@@ -407,8 +434,24 @@ def _servable(rows: list[dict]) -> list[dict]:
             if procedural_row_servable(row["layer"], row["value"], key=row["key"])]
 
 
+def _value_size(record: dict) -> int:
+    """:func:`_value_size_sql` for a loaded record."""
+    text = json.dumps(record["value"], separators=(",", ":"))
+    return len(text) - 4 * text.count("\\u")
+
+
+def _value_digest(record: dict) -> str:
+    return hashlib.sha256(json.dumps(record["value"], sort_keys=True).encode()).hexdigest()
+
+
 def _bytes(record: dict) -> int:
     return len(json.dumps(record, sort_keys=True, ensure_ascii=False).encode())
+
+
+#: Rendered bytes of a record around its value and layer name, at the least.
+_RECORD_OVERHEAD = _bytes({
+    "rowid": 1, "layer": "", "key": "", "value": 0, "scope": asdict(MemoryScope()),
+    "version": 1, "created": 0, "incarnation": ""}) - 1
 
 
 def configured_embedder():
@@ -485,6 +528,7 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
             # Also provision stores already marked hybrid_index_v1, without
             # replaying the legacy migration or rebuilding FTS.
             db.execute(_OWNER_PRINCIPLE_INDEX)
+            db.execute(_STANDING_INDEX)
             db.execute(_CANDIDATE_SCOPE_INDEX)
             vector_schema_started = time.perf_counter()
             self._run_migration_once(db, "hybrid_vec_contract_v1", ensure_vector_schema)
@@ -554,30 +598,101 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
         return output[0]
 
     @staticmethod
-    def _recent_rowids(db: sqlite3.Connection, scopes: list[tuple]) -> list[int]:
+    def _recent_rows(db: sqlite3.Connection, scopes: list[tuple]) -> list[dict]:
         """The newest effective candidates, by created DESC then rowid DESC.
 
-        Each scope is an index-only walk, merged lazily, so table rows are
-        read only for the newest rows overall (#1485).
+        Each scope is an index-only walk, merged lazily: this reads no table
+        row at all (#1485). The rows carry no payload, only what
+        ``_load_rows`` callers need to decide whether to read it.
         """
-        walk = ("SELECT m.created,m.rowid FROM adr001_memory m WHERE m." + _CANDIDATE_LAYER_SQL +
+        walk = ("SELECT m.created,m.rowid,m.layer," + procedural_servable_until_sql("m") + "," +
+                _value_size_sql("m") + " FROM adr001_memory m WHERE m." + _CANDIDATE_LAYER_SQL +
                 " AND m.superseded_by IS NULL AND m.invalidated_at IS NULL AND " +
                 _SCOPE_EXACT_SQL + " ORDER BY m.created DESC,m.rowid DESC")
         # SQL order: a NULL created sorts last when descending.
         newest = heapq.merge(*(db.execute(walk, exact) for exact in scopes), reverse=True,
                              key=lambda row: (row[0] is not None, row[0] or 0, row[1]))
-        recent = []
-        while len(recent) < MIDDLE_CANDIDATE_LIMIT:
-            # Only the shortfall: every extra row is a cold table read.
-            batch = [row[1] for row in itertools.islice(
-                newest, MIDDLE_CANDIDATE_LIMIT - len(recent))]
-            if not batch:
+        clock = time.time()
+        return [{"rowid": rowid, "layer": layer, "size": size}
+                for _, rowid, layer, _, size in itertools.islice(
+                    (row for row in newest if row[3] is None or row[3] > clock),
+                    MIDDLE_CANDIDATE_LIMIT)]
+
+    @staticmethod
+    def _load_rows(db: sqlite3.Connection, ids: list[int]) -> dict[int, dict]:
+        """Servable records by rowid."""
+        if not ids:
+            return {}
+        return {row["rowid"]: row for row in _servable([_row_record(row) for row in db.execute(
+            "SELECT rowid,layer,key,value,scope,version,created,incarnation FROM adr001_memory "
+            "WHERE rowid IN (" + ",".join("?" for _ in ids) + ")", ids)])}
+
+    def _complete(self, db: sqlite3.Connection, rows: list[dict]) -> list[dict]:
+        """``rows`` in order with every payload, minus episodes repeating a decision."""
+        loaded = self._load_rows(db, [row["rowid"] for row in rows if "value" not in row])
+        rows = [loaded.get(row["rowid"], row) for row in rows]
+        rows = [row for row in rows if "value" in row]
+        decisions = {_value_digest(row) for row in rows if row["layer"] == "decision"}
+        return [row for row in rows if row["layer"] != "episodic" or
+                _value_digest(row) not in decisions]
+
+    @contextmanager
+    def _payload_db(self, deadline: float, cancel: Optional[threading.Event]):
+        now = self._budget_clock().clock
+        uri = Path(self.path).resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=max(0, deadline - now()))) as db:
+            db.set_progress_handler(lambda: now() >= deadline
+                                    or (cancel is not None and cancel.is_set()), 1000)
+            yield db
+
+    def _fill_middle(self, db, middle, candidates, head_records, k, byte_budget, deadline):
+        """Select rows for rendering, reading a payload only if it can still fit.
+
+        ``trimmed`` counts an unread row at its least rendered size.
+        """
+        decisions = {}
+
+        def repeats_decision(row, size):
+            # Equal values have equal sizes, so other decisions stay unread.
+            if size not in decisions:
+                same = [r for r in candidates if r["layer"] == "decision" and
+                        ("value" in r or r["size"] == size)]
+                loaded = self._load_rows(db, [r["rowid"] for r in same if "value" not in r])
+                decisions[size] = {_value_digest(r) for r in (
+                    r if "value" in r else loaded.get(r["rowid"]) for r in same) if r}
+            return _value_digest(row) in decisions[size]
+
+        selected, used, trimmed = [], 0, 0
+        emitted = {(r["layer"], r["key"]) for r in head_records}
+        for row in middle:
+            if len(selected) >= max(0, k):
                 break
-            effective = {row[0] for row in db.execute(
-                "SELECT m.rowid FROM adr001_memory m WHERE m.rowid IN (" +
-                ",".join("?" for _ in batch) + ") AND " + _effective_sql(), batch)}
-            recent.extend(rowid for rowid in batch if rowid in effective)
-        return recent
+            if "value" not in row:
+                least = row["size"] + _RECORD_OVERHEAD + len(row["layer"])
+                if used + least > max(0, byte_budget):
+                    trimmed += least
+                    continue
+                # A one-row read is too short for the progress handler to stop.
+                if self._budget_clock().clock() >= deadline:
+                    raise RetrievalBudgetExceeded("payload reads exceeded retrieval budget")
+                size = row["size"]
+                row = self._load_rows(db, [row["rowid"]]).get(row["rowid"])
+                if row is None:
+                    continue
+            else:
+                size = _value_size(row)
+            if row["layer"] == "episodic" and repeats_decision(row, size):
+                continue
+            if (row["layer"], row["key"]) in emitted:
+                continue
+            size = _bytes(row)
+            if used + size <= max(0, byte_budget):
+                selected.append(row)
+                used += size
+                emitted.add((row["layer"], row["key"]))
+            else:
+                trimmed += size
+        return selected, trimmed
 
     def _candidates(self, db: sqlite3.Connection, scope: MemoryScope,
                     query: str = "") -> list[dict]:
@@ -617,24 +732,20 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
                 # Recent rows still answer; _assemble_ranked reports the miss.
                 self._local.lexical_unavailable = "FTS_BUDGET_EXCEEDED"
                 rows = []
+        # The MATCH already read these rows to check them, so their payloads
+        # cost no further seek. IN does not preserve rank order.
+        loaded = self._load_rows(db, [row[0] for row in rows])
+        result = [loaded[row[0]] for row in rows if row[0] in loaded]
         if len(rows) < MIDDLE_CANDIDATE_LIMIT:
             seen = {row[0] for row in rows}
-            rows.extend((rowid,) for rowid in self._recent_rowids(db, scopes) if rowid not in seen)
-            rows = rows[:MIDDLE_CANDIDATE_LIMIT]
-        # Rank only rowids, then load bounded payloads. IN does not preserve
-        # rank order, so reconstruct it explicitly from the first-pass rows.
-        ids = [row[0] for row in rows]
-        payloads = {row[0]: row for row in db.execute(
-            "SELECT rowid,layer,key,value,scope,version,created,incarnation FROM adr001_memory "
-            "WHERE rowid IN (" + ",".join("?" for _ in ids) + ")", ids,
-        )} if ids else {}
-        result = _servable([_row_record(payloads[rowid]) for rowid in ids
-                            if rowid in payloads])
-        decisions = {hashlib.sha256(json.dumps(row["value"], sort_keys=True).encode()).hexdigest()
-                     for row in result if row["layer"] == "decision"}
-        return [row for row in result if row["layer"] != "episodic" or
-                hashlib.sha256(json.dumps(row["value"], sort_keys=True).encode()).hexdigest()
-                not in decisions]
+            result.extend([row for row in self._recent_rows(db, scopes) if row["rowid"] not in seen]
+                          [:MIDDLE_CANDIDATE_LIMIT - len(rows)])
+        # A ranked request without vectors reads the other payloads while it
+        # fills the response (_fill_middle). Vector ranking reads every
+        # candidate row anyway, and direct callers expect complete records.
+        if hasattr(getattr(self, "_local", None), "deadline") and self.embedder is None:
+            return result
+        return self._complete(db, result)
 
     def render_head(self, project: str, fleet: str = "", *, deadline=None, cancel=None) -> dict:
         """Deterministic SQL view used by both dispatch and the HTTP hook."""
@@ -1063,17 +1174,9 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
             overflow_ids = {r["rowid"] for r in head["standing_overflow"]}
             middle = head["standing_overflow"] + [r for r in middle
                                                     if r["rowid"] not in overflow_ids]
-            selected, used, trimmed = [], 0, 0
-            emitted_keys = {(r['layer'], r['key']) for r in head['records']}
-            for row in middle:
-                if len(selected) >= max(0, k): break
-                if (row["layer"], row["key"]) in emitted_keys:
-                    continue
-                size = _bytes(row)
-                if used + size <= max(0, byte_budget):
-                    selected.append(row); used += size; emitted_keys.add((row["layer"], row["key"]))
-                else:
-                    trimmed += size
+            with self._payload_db(deadline, fallback_marker) as db:
+                selected, trimmed = self._fill_middle(
+                    db, middle, candidates, head["records"], k, byte_budget, deadline)
             captured_middle = list(selected)
             # Refresh effectiveness at the point of rendering, after ranking.
             selected = self.effective_rows(selected, scope)
@@ -1087,6 +1190,14 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
             logger.warning("memory retrieval fallback: %s: %s", type(exc).__name__, exc)
             self._record_fallback(fallback_marker)
             terms = set(query.lower().replace("-", " ").split())
+            try:
+                if now() < deadline:
+                    with self._payload_db(deadline, fallback_marker) as db:
+                        candidates = self._complete(db, candidates)
+                candidates = [r for r in candidates if "value" in r]
+            except sqlite3.Error:
+                # Out of time: answer with the payloads already read.
+                candidates = [r for r in candidates if "value" in r]
             selected = [r for r in candidates
                         if r["rowid"] not in {h["rowid"] for h in head["records"]}]
             selected.sort(key=lambda r: _retrieval_rank(

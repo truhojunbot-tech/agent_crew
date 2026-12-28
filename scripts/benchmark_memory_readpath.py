@@ -73,7 +73,7 @@ def queries(path, project, term, columns):
     result.append(("recent",
                    (select + "WHERE " + where + " ORDER BY m.created DESC,m.rowid DESC LIMIT ?",
                     [*scope_params, MIDDLE_CANDIDATE_LIMIT]),
-                   lambda db: [(rowid,) for rowid in HybridMemoryStorage._recent_rowids(
+                   lambda db: [(row["rowid"],) for row in HybridMemoryStorage._recent_rows(
                        db, _applicable_scopes(scope))], True))
     sql, params = failure
     result.insert(1, ("failure_pattern",

@@ -68,7 +68,8 @@ def _drop_hybrid_schema(path: Path, *, apply: bool = False) -> dict:
                        "COALESCE(invalidated_at,created)) WHERE superseded_by IS NOT NULL")
             # Incarnation is not a hybrid index: preserve identity on rollback.
             db.execute("DROP INDEX IF EXISTS idx_adr001_family_v1")
-            # Its predicate names the two columns dropped below (#1485).
+            # Their predicates name the two columns dropped below (#1485).
+            db.execute("DROP INDEX IF EXISTS idx_adr001_standing_decision")
             db.execute("DROP INDEX IF EXISTS idx_adr001_candidate_scope")
             db.execute("DROP TABLE IF EXISTS adr001_fts")
             db.execute("DROP TABLE IF EXISTS adr001_vec")

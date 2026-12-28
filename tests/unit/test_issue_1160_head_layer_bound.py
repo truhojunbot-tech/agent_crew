@@ -27,6 +27,8 @@ CHECKPOINT_ROWS = 80_000
 SCOPE = MemoryScope(project="alfred")
 LAYER_INDEX = "USING INDEX sqlite_autoindex_adr001_memory_1 (layer=?)"
 PRINCIPLE_INDEX = "USING INDEX idx_adr001_owner_principle (layer=?)"
+#: #1485: standing decisions only, already in head order.
+STANDING_INDEX = "USING INDEX idx_adr001_standing_decision (layer=?)"
 #: #1485: one complete normalized scope, newest first; narrower than LAYER_INDEX.
 _CANDIDATE_SCOPE = "INDEX idx_adr001_candidate_scope (" + " AND ".join(["<expr>=?"] * 7) + ")"
 CANDIDATE_SCOPE_INDEX = ("USING " + _CANDIDATE_SCOPE, "USING COVERING " + _CANDIDATE_SCOPE)
@@ -164,6 +166,12 @@ def _plans(path, seen):
     return plans
 
 
+def _standing_plan(path, seen):
+    """The whole plan of the standing read, sorter steps included."""
+    [plan] = [detail for sql, detail in _plans(path, seen) if "standing_decision" in sql]
+    return plan
+
+
 def _memory_access(detail):
     return [line for line in detail if line.startswith(("SEARCH m ", "SCAN m", "SEARCH adr001_memory",
                                                         "SCAN adr001_memory"))]
@@ -189,8 +197,10 @@ def test_render_head_is_under_budget_and_layer_indexed_on_80k_checkpoints(big_st
     plans = _plans(big_store.path, state["seen"])
     assert len(plans) == 2
     for sql, detail in plans:
-        index = PRINCIPLE_INDEX if "owner_principle" in sql else LAYER_INDEX
+        index = PRINCIPLE_INDEX if "owner_principle" in sql else STANDING_INDEX
         assert _memory_access(detail) == ["SEARCH m " + index], (sql, detail)
+    # One SEARCH: no scan and no temp b-tree.
+    assert _standing_plan(big_store.path, state["seen"]) == ["SEARCH m " + STANDING_INDEX]
     assert state["steps"] < BOUNDED_STEPS, state["steps"]
 
 
@@ -200,8 +210,23 @@ def test_negative_control_head_without_layer_predicate_scans_checkpoints(big_sto
         big_store.render_head("alfred", deadline=time.monotonic() + STEP_COUNT_BUDGET_SECONDS)
     standing = [detail for sql, detail in _plans(big_store.path, state["seen"])
                 if "standing_decision" in sql]
-    assert standing and "SEARCH m " + LAYER_INDEX not in _memory_access(standing[0])
+    assert standing and "SEARCH m " + STANDING_INDEX not in _memory_access(standing[0])
     assert state["steps"] > UNBOUNDED_STEPS, state["steps"]
+
+
+def test_negative_control_old_standing_plan_fails_the_plan_check(tmp_path, monkeypatch):
+    """#1485: without its index the read visits and sorts the whole layer."""
+    store = HybridMemoryStorage(str(tmp_path / "memory.db"), embedder=None)
+    _seed_signal_rows(store)
+    with _instrumented(monkeypatch) as state:
+        expected = store.render_head("alfred")
+    assert _standing_plan(store.path, state["seen"]) == ["SEARCH m " + STANDING_INDEX]
+    with sqlite3.connect(store.path) as db:
+        db.execute("DROP INDEX idx_adr001_standing_decision")
+    with _instrumented(monkeypatch) as state:
+        assert store.render_head("alfred") == expected
+    old = _standing_plan(store.path, state["seen"])
+    assert old == ["SEARCH m " + LAYER_INDEX, "USE TEMP B-TREE FOR ORDER BY"]
 
 
 # ── F3: every head / candidate read of adr001_memory is bounded ────────────
@@ -231,7 +256,7 @@ def test_retrieve_ranked_reads_are_layer_or_rowid_bounded(big_store, monkeypatch
         if sql == MAX_ROWID_SQL:
             assert access == ["SEARCH adr001_memory"], (sql, detail)
             continue
-        assert access and all(line.endswith((LAYER_INDEX, PRINCIPLE_INDEX, LAYER_KEY_RANGE, ROWID_LOOKUP,
+        assert access and all(line.endswith((LAYER_INDEX, PRINCIPLE_INDEX, STANDING_INDEX, LAYER_KEY_RANGE, ROWID_LOOKUP,
                                                  *CANDIDATE_SCOPE_INDEX))
                               for line in access), (sql, detail)
     # FTS reads are not in the plans above; the step count bounds them too.
@@ -308,6 +333,7 @@ def test_principle_index_on_already_migrated_store(tmp_path, monkeypatch):
     store.close()
     with sqlite3.connect(path) as db:
         db.execute("DROP INDEX IF EXISTS idx_adr001_owner_principle")
+        db.execute("DROP INDEX IF EXISTS idx_adr001_standing_decision")
         db.executemany(
             "INSERT INTO adr001_memory(layer,key,value,scope,version,created) "
             "VALUES('procedural',?,'{}',?,1,1)",
@@ -321,7 +347,7 @@ def test_principle_index_on_already_migrated_store(tmp_path, monkeypatch):
         head = store.render_head("alfred")
     plans = _plans(path, state["seen"])
     assert [_memory_access(detail) for _, detail in plans] == [
-        ["SEARCH m " + PRINCIPLE_INDEX], ["SEARCH m " + LAYER_INDEX]]
+        ["SEARCH m " + PRINCIPLE_INDEX], ["SEARCH m " + STANDING_INDEX]]
     assert state["steps"] < 5
     assert [r["key"] for r in head["records"][:2]] == ["owner_principle:review", "principle:by-kind"]
     result = store.retrieve_ranked(SCOPE, "signal", "bot", 30, 16000)
@@ -390,7 +416,7 @@ def test_progress_interrupt_discards_principles(tmp_path, monkeypatch):
     with sqlite3.connect(store.path) as db:
         db.executemany(
             "INSERT INTO adr001_memory(layer,key,value,scope,version,created) "
-            "VALUES('decision',?,'{}',?,1,1)",
+            "VALUES('decision',?,'{\"kind\":\"standing_decision\"}',?,1,1)",
             ((f"decision:{i}", '{"project":"alfred"}') for i in range(100)))
     cancel = threading.Event()
 
