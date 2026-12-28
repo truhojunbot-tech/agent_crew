@@ -27,7 +27,8 @@ NEW = 'design-1651-1382-integrity-cx'
 REFUSAL = 'UNKNOWN_LINEAGE:work_intent_unresolved'
 
 
-def _row(q, name, kind, pr, at, *, issue=1382, status='completed', verdict=None, **context):
+def _row(q, name, kind, pr, at, *, issue=1382, status='completed', verdict=None,
+         posted=True, **context):
     ctx = dict(repo=context.pop('repo', REPO), issue=issue, pr_number=pr, **context)
     with q._connect() as conn:
         conn.execute("""
@@ -35,7 +36,8 @@ def _row(q, name, kind, pr, at, *, issue=1382, status='completed', verdict=None,
                 status, verdict, created_at, result_posted_at, status_changed_at,
                 project, pr_number, receipt_id)
             VALUES (?, ?, 'd', 'b', 1, ?, ?, ?, ?, ?, ?, 'agent_crew', ?, ?)
-        """, (name, kind, json.dumps(ctx), status, verdict, at - 1, at, at,
+        """, (name, kind, json.dumps(ctx), status, verdict, at - 1,
+              at if posted else None, at,
               pr if kind == 'implement' else None, 'r-' + name))
 
 

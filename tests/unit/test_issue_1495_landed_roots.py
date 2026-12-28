@@ -165,7 +165,7 @@ def _alfred834(q):
     _row(q, name, 'review', 834, 1798465830, reviewed_sha=JUDGED[0],
          verdict='request_changes', **target)
     _row(q, f'fix-{name}-r1', 'implement', 834, 1798465900, prev_task_id=name,
-         status='cancelled', **target)
+         status='cancelled', posted=False, **target)
     _row(q, f'{name}-v2', 'review', 834, 1798466181, reviewed_sha=JUDGED[1],
          verdict='request_changes', **target)
     _row(q, f'fix-{name}-v2-r1', 'implement', 834, 1798466512, prev_task_id=f'{name}-v2',
@@ -237,7 +237,7 @@ def test_outside_merge_lands_each_failed_row_by_its_own_pr(q, monkeypatch, trace
         pulls.append(_pull(number, head, merged, merge_commit_sha=merge, repo=ALPHA))
         ancestors |= {(judged, head), (merge, TIP)}
     if case in ('review_timed_out', 'late_verdict'):
-        late = {'status': 'timed_out'} if case == 'review_timed_out' else {
+        late = {'status': 'timed_out', 'posted': False} if case == 'review_timed_out' else {
             'verdict': 'request_changes'}
         _row(q, 'late', 'review', 6279, 1792999999, prev_task_id='impl-6279',
              reviewed_sha='b1' * 20, **late, **target)
@@ -295,8 +295,11 @@ def _insert_after_prefetch(monkeypatch, insert):
     ('cancelled', 'request_changes', 2000, False),  # equal
     ('cancelled', 'request_changes', 3000, False),  # late
     ('cancelled', 'request_changes', None, False),  # its time is unknown
-    ('cancelled', None, 3000, True),
-    ('timed_out', None, 3000, True),
+    ('cancelled', None, None, True),  # it never posted a result
+    ('timed_out', None, None, True),
+    ('cancelled', None, 1500, False),  # its posted result has no record
+    ('timed_out', None, 1500, False),
+    ('cancelled', None, 950, True),    # the failed review came after it
     ('timed_out', 'request_changes', 3000, False),
     ('completed', 'request_changes', 1500, True),
     ('completed', 'request_changes', 3000, False),
@@ -445,6 +448,7 @@ def test_a_resent_result_does_not_prove_no_fix_from_the_first_one(q, monkeypatch
 
 
 PINNED = {'reviewed_sha': LATER[1714]}
+FIX, LOST_FIX = ({'kind': 'commit', 'commit': sha} for sha in LATER.values())
 
 
 @pytest.mark.parametrize('phase', ['prefetch', 'write'])
@@ -469,9 +473,35 @@ PINNED = {'reviewed_sha': LATER[1714]}
     ('implement', None, {}, {'commit': LATER[1714]}, 1500, True),
     ('implement', None, {}, {'commit': LATER[1716]}, 1500, False),
     ('implement', None, {}, {}, 1500, False),
-    # Nothing was recorded.
-    ('review', None, {}, None, 3000, True),
+    # Posted before the outbox existed: only its context can still name the commit.
+    ('implement', None, {'result_artifact': FIX}, None, 1500, True),
+    ('implement', None, {'result_artifact': LOST_FIX}, None, 1500, False),
+    ('implement', None, {'result_commit': LATER[1716]}, None, 1500, False),
+    ('implement', 'request_changes', {'result_artifact': LOST_FIX}, None, 1500, False),
+    ('implement', None, {'result_artifact': FIX, 'commit': LATER[1716]}, None, 1500, False),
+    ('implement', None, {'result_artifact': FIX}, None, 2000, False),
+    ('implement', None, {'result_artifact': FIX}, None, None, False),  # its time is unknown
+    ('implement', None, NO_FIX, None, None, False),
+    ('implement', None, {}, None, 1500, False),
+    ('implement', None, {}, None, 950, True),  # the failed review came after it
+    ('review', None, PINNED, None, 1500, False),
+    # An older record of another result does not describe the posted one.
+    ('implement', None, {}, {'status': 'failed', 'at': 1400}, 1500, False),
+    # A malformed record is not an absent one.
+    ('implement', None, {'result_artifact': LOST_FIX}, {'status': 'unknown'}, 1500, False),
+    ('implement', None, {'result_artifact': FIX}, {'status': 'unknown'}, 1500, False),
+    ('implement', None, {}, {'status': None}, 1500, False),
+    ('implement', None, {}, {'status': []}, 1500, False),
+    ('implement', None, {}, {'status': 'needs_human', 'verdict': []}, 1500, False),
+    ('implement', None, {}, {'status': 'needs_human', 'task_id': 'other'}, 1500, False),
+    ('review', None, PINNED, {'status': 'unknown'}, 1500, False),
+    # An accepted result that did not complete delivers nothing, unless it names a commit.
     ('review', None, {}, {'status': 'needs_human'}, 3000, True),
+    ('implement', None, {}, {'status': 'needs_human'}, 1500, True),
+    ('implement', None, {}, {'status': 'needs_human', 'commit': LATER[1716]}, 1500, False),
+    ('implement', None, {'result_artifact': LOST_FIX}, {'status': 'needs_human'}, 1500, False),
+    # Nothing was posted.
+    ('review', None, {}, None, None, True),
 ])
 def test_ending_a_row_keeps_the_result_it_recorded(
         q, monkeypatch, trace, phase, status, kind, verdict, context, accepted, at, admitted):
@@ -493,5 +523,5 @@ def test_ending_a_row_keeps_the_result_it_recorded(
 def test_a_cancelled_implement_without_a_result_is_ignored(q, monkeypatch, trace, phase):
     request = _settled_athena(q, monkeypatch, trace)
     _in_phase(monkeypatch, phase, lambda: _row(
-        q, 'ended', 'implement', 1468, 3000, issue=999, status='cancelled'))
+        q, 'ended', 'implement', 1468, 3000, issue=999, status='cancelled', posted=False))
     _admits(q, request, True)

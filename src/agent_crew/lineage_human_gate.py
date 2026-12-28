@@ -18,7 +18,9 @@ import subprocess
 import time
 from typing import Literal, NamedTuple
 
-from agent_crew.protocol import RESULT_COMMIT_CONTEXT_KEY, normalize_pr_number
+from agent_crew.protocol import (
+    _VALID_RESULT_STATUSES, RESULT_COMMIT_CONTEXT_KEY, normalize_pr_number,
+)
 from agent_crew.risk_tier import risk_declaration
 from agent_crew.role_mapping import PANE_PROVIDERS, provider_family
 
@@ -2955,7 +2957,8 @@ def _unreviewed_fix(members, pr_by_id, latest_pr, ancestors, external):
     return sha, at
 
 
-# A completed fix that recorded no commit: nothing proves a later merge contains it.
+# A completed fix that recorded no commit, or an ended row whose posted result is
+# unreadable: nothing proves a later merge contains what it delivered.
 _UNIDENTIFIED_FIX = object()
 
 
@@ -2965,7 +2968,8 @@ def _accepted_result(conn, row):
     The outbox row commits with the result; context metadata can change later.
     The outbox keeps a task's first result, so a resent result has no record of
     its own. For a cancelled or timed-out row such an older record is unclear if
-    it completed or judged anything.
+    it completed or judged anything. ``(None, False)`` means only that no record
+    is usable, not that no result was posted.
     """
     try:
         stored = conn.execute(
@@ -2978,10 +2982,14 @@ def _accepted_result(conn, row):
     result = _parse_context(stored[2])
     if result.get("task_id") != row["task_id"] or stored[1] != row["task_type"]:
         return None, True
-    recorded = result.get("status") == "completed" or bool(result.get("verdict"))
+    outcome, verdict = result.get("status"), result.get("verdict")
+    if (not isinstance(outcome, str) or outcome not in _VALID_RESULT_STATUSES
+            or not isinstance(verdict, (str, type(None)))):
+        return None, True
+    recorded = outcome == "completed" or bool(verdict)
     if stored[0] != row["result_posted_at"]:
         return None, recorded and row["status"] in ("cancelled", "timed_out")
-    return result, row["status"] == "completed" and result.get("status") != "completed"
+    return result, row["status"] == "completed" and outcome != "completed"
 
 
 def _proven_no_fix(ctx, accepted, pr):
@@ -3014,7 +3022,8 @@ def _settled_results(entries, pr, conn):
 
     A completed fix and an approval name a commit the merge must contain; a fix
     that recorded none is ``_UNIDENTIFIED_FIX``. Cancelling a row does not erase
-    the verdict or completed result it recorded. A row without a PR may be on ``pr``.
+    the verdict, commit or completed result it recorded, and a posted result
+    without a usable record is unknown, not absent. A row without a PR may be on ``pr``.
     """
     results = []
     for row, ctx, _, repo_err, row_pr, pr_err in entries:
@@ -3028,28 +3037,37 @@ def _settled_results(entries, pr, conn):
         accepted, unclear = _accepted_result(conn, row)
         if unclear:
             return None
+        ended = status in ("cancelled", "timed_out")
+        lost = ended and accepted is None and (
+            row["result_posted_at"] is not None or bool(ctx.get("result_artifact")))
         accepted = accepted or {}
         verdicts = {row["verdict"], accepted.get("verdict")} - {None, ""}
         if len(verdicts) > 1 or accepted.get("pr_number") not in (None, row_pr):
             return None
         verdict = next(iter(verdicts), None)
-        completed = status == "completed" or (
-            status in ("cancelled", "timed_out") and accepted.get("status") == "completed")
-        if not completed and not verdict and (
-                status == "cancelled" or (kind == "review" and status == "timed_out")):
+        completed = status == "completed" or (ended and accepted.get("status") == "completed")
+        commit, conflict = None, False
+        if kind == "implement":
+            commit, conflict = _implement_sha(ctx)
+            if not conflict:
+                commit, conflict = _checked_shas((commit, accepted.get("commit")))
+        delivered = kind == "implement" and (
+            completed or lost or (ended and (conflict or commit is not None)))
+        posted = completed or lost or delivered or bool(verdict)
+        if not posted and (status == "cancelled" or (kind == "review" and status == "timed_out")):
             continue  # It recorded no result.
-        at = _terminal_result_at(row, require_posted=completed or bool(verdict))
+        at = _terminal_result_at(row, require_posted=posted)
         if at is None:
             return None
         sha = None
-        if kind == "implement" and completed:
-            sha, conflict = _implement_sha(ctx)
-            if not conflict:
-                sha, conflict = _checked_shas((sha, accepted.get("commit")))
+        if delivered:
             if conflict:
                 return None
+            sha = commit
             if sha is None and not _proven_no_fix(ctx, accepted, pr):
                 sha = _UNIDENTIFIED_FIX
+        elif kind == "review" and lost and not verdict:
+            sha = _UNIDENTIFIED_FIX  # It may have approved a commit.
         if verdict == "approve" and (kind == "review" or (kind == "implement" and sha is None)):
             sha = _checked_review_sha(ctx, expected_pr=pr)
             if sha is None or row_pr is None or _checked_shas((sha, accepted.get("commit")))[1]:
