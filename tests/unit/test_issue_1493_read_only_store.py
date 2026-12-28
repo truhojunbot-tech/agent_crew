@@ -643,28 +643,34 @@ def test_file_swapped_out_and_back_is_never_read(source, tmp_path, boundary, mon
     assert os.listdir(other.parent) == ["memory.db"]
 
 
-def test_replacement_just_before_a_live_wal_open_is_refused_unopened(
-        source, tmp_path, monkeypatch):
+@WHEN
+@AT
+def test_live_store_moved_away_with_its_sidecars(source, tmp_path, boundary, monkeypatch,
+                                                 at, when):
+    """Nothing is left at the path to join: SQLite would create it all anew."""
     make_wal(source)
     other = make_wal(copy(source, tmp_path, "other"))
     writer = open_writer(source)
     writer.execute(NEW_ROW)
     writer.commit()
-    pin = memory_readonly._pin
+    aside = tmp_path / "aside" / "memory.db"
+    aside.parent.mkdir()
+    before, replacement = files(source), files(other)
 
-    def replaced(*args):
-        held = pin(*args)
+    def replace():
+        for suffix in ("", "-wal", "-shm"):
+            os.rename(f"{source}{suffix}", f"{aside}{suffix}")
         os.replace(other, source)
-        return held
-    monkeypatch.setattr(memory_readonly, "_pin", replaced)
-    monkeypatch.setattr(memory_readonly, "sqlite3", SimpleNamespace())  # Any open fails.
+    store = HybridMemoryStorage(str(source), embedder=None, read_only=True)
+    arm(boundary, store, monkeypatch, at, when, replace)
     try:
-        before = files(source)
-        with pytest.raises(MemoryReadUnproven, match="replaced"):
-            memory_readonly.connect_read_only(str(source))
-        after = files(source)
-        assert {k: v for k, v in after.items() if k != "memory.db"} == {
-            k: v for k, v in before.items() if k != "memory.db"}
+        if at == "first":
+            with pytest.raises(MemoryReadUnproven, match="replaced"):
+                store.retrieve(SCOPE, "signal")
+        else:
+            assert hybrid(store)["status"] == "PARTIAL"
+        assert boundary.fired == 1
+        assert files(source) == replacement and files(aside) == before
     finally:
         writer.close()
 

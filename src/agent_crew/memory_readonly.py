@@ -26,7 +26,8 @@ create that file's sidecars. SQLite cannot be handed a descriptor (it resolves
 ``/proc/self/fd/N`` back to the name and opens with ``O_NOFOLLOW``), so it gets a
 private mapping of it as an in-memory database (``sqlite3_deserialize``). Where
 that is unavailable the read is refused. Only the live-writer case opens the name,
-because the log is found by name; the name is compared with the pin just before.
+because the log is found by name; the name is compared with the pin just before,
+and the log is attached at once.
 
 A refusal, on open or on close, is :class:`MemoryReadUnproven`. It is a
 ``sqlite3.OperationalError``, so ranked retrieval degrades to its typed PARTIAL.
@@ -378,7 +379,11 @@ class _PinnedConnection(sqlite3.Connection):
 
     def __init__(self, pin: _Pin, *args, **kwargs):
         if pin.image is None:
+            pin.same_file()  # The last thing before SQLite opens the name.
             super().__init__(*args, **kwargs)
+            # SQLite looks for the log at the first read. Read now, not whenever
+            # the caller does: from here on it holds both files open.
+            self.execute("PRAGMA schema_version").fetchall()
         else:
             try:
                 with _HandleOfNextOpen() as opened:
@@ -426,7 +431,6 @@ def connect_read_only(path: str, *, timeout: float = 5.0, **kwargs) -> sqlite3.C
                       factory=lambda *a, **k: _PinnedConnection(pin, *a, **k))
         if pin.by_name:
             uri = Path(pin.path).as_uri() + "?mode=ro"
-            pin.same_file()
             db = sqlite3.connect(uri, **kwargs)
         else:
             db = sqlite3.connect(":memory:", **kwargs)
