@@ -1,24 +1,52 @@
 """#1456: allow review-rooted lineages (externally built PRs) in auto-merge gates."""
 
 import json
-import sqlite3
 import subprocess
+from contextlib import nullcontext
+from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
 from fastapi.testclient import TestClient
 
-from agent_crew import cli, conformance_gate, github
+from agent_crew import cli, github, loop
+from agent_crew import script_tester as st
 from agent_crew.protocol import TaskRequest, TaskResult
 from agent_crew.queue import TaskQueue
 from agent_crew.server import create_app
 from tests.dispatch_provenance import record_dispatch_provenance
-
+from tests.unit.test_issue_1453_change_selection import mock_pr
 
 HEAD = "05497256ebee4dd3bd4b434b4b357b98e50b4be3"
 OLD_HEAD = "e72c16f0bbc5fd990c90e947aaba87e30d112926"
 OTHER_HEAD = "b" * 40
 REPO = "truhojunbot-tech/agent_crew"
+BASE = "a" * 40
+STATE = {"test_command": "pytest tests"}
+
+
+@pytest.fixture(autouse=True)
+def strict_receipts(tmp_path, monkeypatch):
+    """Keep receipt planning and validation real, with local Git and suite doubles."""
+    monkeypatch.delenv(st.RECEIPT_ROLLBACK_ENV, raising=False)
+    monkeypatch.delenv("AGENT_CREW_TEST_SCOPE", raising=False)
+    monkeypatch.setenv("AGENT_CREW_BASE", str(tmp_path))
+    (tmp_path / "state.json").write_text(json.dumps(STATE))
+    monkeypatch.setattr(st, "pr_base_branch", lambda pr, repo: "main" if repo == REPO else "")
+    monkeypatch.setattr(st, "resolve_refs", lambda *a, **kw: (BASE, HEAD))
+    monkeypatch.setattr(st, "Checkout", lambda *a: nullcontext(str(tmp_path)))
+    monkeypatch.setattr(st, "_git", lambda *a: subprocess.CompletedProcess(a, 0, "tree"))
+    monkeypatch.setattr(st, "_suite_run", lambda *a, **kw: (
+        st.RunOutcome(0, counts={"passed": 1}), bool(kw["selection_digest"])))
+
+
+def _pass_record(db, *, head_sha=HEAD, force_full=True):
+    record = st.run_script_test(
+        str(Path(db).parent), base_sha=BASE, head_sha=head_sha, state=STATE,
+        cache_dir=str(Path(db).parent / "script_test_cache"), project="agent_crew",
+        force_full=force_full, runner=lambda *a, **kw: st.RunOutcome(0, counts={"passed": 1}))
+    assert record["outcome"] == st.PASSED, record
+    return record
 
 
 def _patch_github(monkeypatch, *, head=HEAD, calls=None, published=None):
@@ -28,8 +56,9 @@ def _patch_github(monkeypatch, *, head=HEAD, calls=None, published=None):
     monkeypatch.setattr(github, "check_gh_installed", lambda: True)
     monkeypatch.setattr(github, "pr_state", lambda *a, **k: "open")
     monkeypatch.setattr(github, "pr_head_sha", lambda *a, **k: head)
-    monkeypatch.setattr(github, "receipt_destination",
-                        lambda *a, **k: {"reason": "destination_not_strict"})
+    monkeypatch.setattr(github, "receipt_destination", lambda *a: {"reason": ""})
+    monkeypatch.setattr(github, "receipt_boundary", lambda *a: {"reason": ""})
+    monkeypatch.setattr(github, "defer_receipt_publication", lambda *a: {"reason": "invalid"})
     monkeypatch.setattr(github, "head_checks_state", lambda *a, **k: ("none", ""))
     monkeypatch.setattr(github, "pr_hold_reason", lambda *a, **k: "")
     monkeypatch.setattr(github, "pr_label_names", lambda *a, **k: set())
@@ -61,23 +90,24 @@ def _complete_review(queue: TaskQueue, task_id: str, *, verdict: str,
 
 def _submit_server_test(tmp_path, queue: TaskQueue, test_id: str, *,
                         pr_number: int = 1452, head_sha: str = HEAD,
-                        outcome: str = "PASSED", test_record=None) -> None:
+                        test_record=None) -> None:
     app = create_app(
         str(tmp_path / "tasks.db"),
         pane_map={},
+        state_path=str(tmp_path / "state.json") if (tmp_path / "state.json").exists() else None,
+        worktree_map={"tester": str(tmp_path)},
         project="agent_crew",
         push_fn=lambda *a, **k: None,
         watchdog_disabled=True,
         anomaly_disabled=True,
     )
-    record = ({"outcome": outcome, "head_sha": head_sha}
-              if test_record is None else test_record)
+    record = _pass_record(queue.db_path, head_sha=head_sha) if test_record is None else test_record
     with TestClient(app) as client:
         record_dispatch_provenance(queue, test_id)
         resp = client.post(f"/tasks/{test_id}/result", json={
             "task_id": test_id,
             "status": "completed",
-            "summary": f"test {outcome}",
+            "summary": "script test",
             "pr_number": pr_number,
             "error_info": {"script_test": record},
         })
@@ -284,7 +314,7 @@ def test_server_review_rooted_missing_test_pass_refused(tmp_path, monkeypatch, r
     assert calls == []
     op = queue.external_op_get("merge:pr:1452")
     assert op["state"] == "failed"
-    assert "structured test PASS" in op["last_error"]
+    assert "receipt_missing" in op["last_error"]
     # Completed review status must stay intact so a later rerun PASS can succeed.
     assert queue.get_task_status("review-1452-nopass") == "completed"
 
@@ -470,10 +500,10 @@ def test_server_implement_root_path_unchanged(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 def _complete_test_pass(queue: TaskQueue, task_id: str, *, pr_number: int,
-                        head_sha: str = HEAD, outcome: str = "PASSED") -> None:
+                        head_sha: str = HEAD) -> None:
     queue.submit_result(task_id, TaskResult(
-        task_id, "completed", f"test {outcome}", pr_number=pr_number,
-        error_info={"script_test": {"outcome": outcome, "head_sha": head_sha}},
+        task_id, "completed", "test PASSED", pr_number=pr_number,
+        error_info={"script_test": _pass_record(queue.db_path, head_sha=head_sha)},
     ))
 
 
@@ -528,7 +558,7 @@ def test_cli_review_rooted_approve_and_pass_publishes_and_merges(tmp_path, monke
 @pytest.mark.parametrize("case,reason", [
     ("rc", "request_changes"),
     ("head_mismatch", "differs from reviewed SHA"),
-    ("missing_pass", "structured test PASS"),
+    ("missing_pass", "receipt_missing"),
     ("dc_block", "Conformance gate BLOCK"),
     ("wrong_repo", "repository"),
 ])
@@ -1106,3 +1136,112 @@ def test_consistent_allowing_conformance_across_chain_and_sources_merges(tmp_pat
     assert "conformance" not in saved
     assert saved["conformance_gate"]["merge_allowed"] is True
 
+
+
+def _strict_case_record(tmp_path, monkeypatch, case):
+    # The explicit project differs from the DB directory name. Only that
+    # project's operator scope can select this file.
+    if case == "targeted":
+        (tmp_path / "agent_crew").mkdir()
+        (tmp_path / "agent_crew/test_scope.json").write_text('{"full_suite": false}')
+        (tmp_path / "tests").mkdir()
+        (tmp_path / "tests/test_one.py").write_text("def test_one(): pass")
+        monkeypatch.setattr(st, "pr_test_paths", lambda *a: (set(), {"tests/test_one.py"}))
+    else:
+        snapshots = tmp_path / "script_test_cache/testmon"
+        snapshots.mkdir(parents=True)
+        (snapshots / f"{BASE}-suite.json").touch()
+        monkeypatch.setattr(st.script_testmon, "enabled", lambda: True)
+        monkeypatch.setattr(st, "_selection_digest", lambda *a: "1" * 64)
+    record = _pass_record(tmp_path / "tasks.db", force_full=case == "full_fallback")
+    if case == "targeted":
+        assert record["selected_test_files"] == ["tests/test_one.py"]
+    elif case == "full_fallback":
+        assert record["selection_mode"] == "full"
+    else:
+        assert record["selection_mode"] == "testmon"
+
+    return record
+
+
+@pytest.mark.parametrize("entry", ["inline", "review-id", "helper", "server"])
+@pytest.mark.parametrize("case,refusal", [
+    ("targeted", ""),
+    ("testmon", ""),
+    ("full_fallback", ""),
+    ("base", "base_changed"),
+    ("head", "head_changed"),
+    ("snapshot_digest", "datafile_digest_mismatch"),
+    ("receipt_digest", "receipt_corrupt"),
+    ("missing_metadata", "selection_mode_mismatch"),
+    ("missing_base", "receipt_inputs_unavailable"),
+])
+def test_strict_merge_receipt(tmp_path, monkeypatch, capsys, entry, case, refusal):
+    calls, _ = _patch_github(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".git").mkdir()
+    db = tmp_path / "tasks.db"
+    queue = TaskQueue(str(db))
+    ctx = {"repo": REPO, "pr_number": 7, "reviewed_sha": HEAD}
+    if entry == "inline":
+        queue.enqueue(TaskRequest("impl", "implement", "Build", branch="main"))
+        queue.submit_result("impl", TaskResult("impl", "completed", "done", pr_number=7))
+        queue.record_attribution("impl", agent="gemini", task_type="implement")
+        ctx["prev_task_id"] = "impl"
+        monkeypatch.setattr(cli, "_require_run_admission", lambda *a: None)
+        monkeypatch.setattr(loop, "enqueue_implement", lambda *a, **kw: "impl")
+        monkeypatch.setattr(cli, "_conformance_gate_allows_merge", lambda *a, **kw: True)
+    queue.enqueue(TaskRequest("review", "review", "Review", branch="main", context=ctx))
+    _complete_review(queue, "review", verdict="approve", pr_number=7)
+    queue.enqueue(TaskRequest("test", "test", "Test", branch="main",
+                              context={**ctx, "prev_task_id": "review"}))
+
+    record = _strict_case_record(tmp_path, monkeypatch, case)
+    mock_pr(monkeypatch, "unknown" if case == "missing_metadata" else "ordinary")
+
+    def current_refs(repo, *, base_branch, pr_number):
+        assert (repo, base_branch, pr_number) == (str(tmp_path), "main", 7)
+        return (OLD_HEAD if case == "base" else BASE, OTHER_HEAD if case == "head" else HEAD)
+
+    monkeypatch.setattr(st, "resolve_refs", current_refs)
+    if case == "full_fallback":
+        def check_fallback(repo, pr, expected):
+            assert expected["selection_mode"] == "testmon"
+            assert expected["allow_full_fallback"]
+            return {"reason": ""}
+
+        monkeypatch.setattr(github, "receipt_boundary", check_fallback)
+    elif case == "snapshot_digest":
+        monkeypatch.setattr(st, "_selection_digest", lambda *a: "2" * 64)
+    elif case == "receipt_digest":
+        record["receipt"]["digest"] = "corrupt"
+    elif case == "missing_base":
+        monkeypatch.setattr(st, "pr_base_branch", lambda *a: "")
+
+    if entry == "server":
+        _submit_server_test(tmp_path, queue, "test", pr_number=7, test_record=record)
+        op = queue.external_op_get("merge:pr:7")
+        assert op["state"] == ("failed" if refusal else "done"), op
+        output = op["last_error"] or ""
+    else:
+        queue.submit_result("test", TaskResult("test", "completed", "PASS", pr_number=7,
+                                               error_info={"script_test": record}))
+        options = ["--project", "agent_crew", "--base", str(tmp_path)]
+        if entry == "helper":
+            merged = cli._auto_merge_pr(7, REPO, queue=queue, review_id="review",
+                                        project="agent_crew", db=str(db))
+            output = capsys.readouterr().out
+            assert merged == (not refusal), output
+        elif entry == "review-id":
+            monkeypatch.setattr(TaskQueue, "enqueue", lambda *a, **kw: pytest.fail("enqueue"))
+            result = _run_review_merge(db, "review", *options)
+            output = result.output
+            assert result.exit_code == int(bool(refusal)), output
+        else:
+            result = CliRunner().invoke(cli.crew, [
+                "run", "Build", "--db", str(db), "--auto-merge", "--repo", REPO, *options])
+            output = result.output
+            assert result.exit_code == 0, output
+    if refusal:
+        assert refusal in output
+    assert calls == ([] if refusal else ["status", "merge"]), output

@@ -9561,22 +9561,13 @@ def create_app(
                             pr_number, destination["reason"])
         if not head_only:
             try:
-                receipt_state = {}
-                if state_path:
-                    with open(state_path) as stream:
-                        receipt_state = json.load(stream)
-                base_branch = _script_tester.pr_base_branch(int(pr_number), _merge_repo)
-                if not base_branch:
-                    raise ValueError("base branch unavailable")
-                base_sha, current_head = _script_tester.resolve_refs(
-                    _any_worktree_path(), base_branch=base_branch, pr_number=int(pr_number))
-                if current_head != head:
-                    fail("head_changed")
-                    return
-                expected = _script_tester.expected_receipt(
-                    _any_worktree_path(), base_sha, head, receipt_state,
-                    os.path.join(os.path.dirname(db_path), "script_test_cache"),
-                    int(pr_number), _server_identity()["project"])
+                expected = _script_tester.expected_merge_receipt(
+                    repo=_any_worktree_path(), repo_slug=_merge_repo, pr_number=int(pr_number),
+                    head_sha=head, project=_server_identity()["project"], db_path=db_path,
+                    state_path=state_path)
+            except _script_tester.ReceiptHeadChanged:
+                fail("head_changed")
+                return
             except Exception:
                 logger.exception("suite receipt inputs unavailable")
                 fail("receipt_inputs_unavailable")
