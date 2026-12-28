@@ -355,7 +355,8 @@ def test_log_without_its_index_is_a_typed_fallback(source, tmp_path):
 
 @pytest.fixture
 def boundary(monkeypatch):
-    """Run ``action`` once at that point: before the open, or before its first read."""
+    """Run ``action`` once at that point: after the last look at the names, before
+    SQLite's open, or before its first read."""
     state = SimpleNamespace(action=None, when="before_open", fired=0)
 
     def fire(when):
@@ -370,6 +371,13 @@ def boundary(monkeypatch):
         fire("before_read")
         return db
     monkeypatch.setattr(memory_readonly, "sqlite3", SimpleNamespace(connect=connect))
+    same_files = memory_readonly._Pin.same_files
+
+    def looked(pin):
+        same_files(pin)
+        if len(pin.names) == 3 and pin.links is None:
+            fire("after_stat")
+    monkeypatch.setattr(memory_readonly._Pin, "same_files", looked)
     return state
 
 
@@ -643,11 +651,9 @@ def test_file_swapped_out_and_back_is_never_read(source, tmp_path, boundary, mon
     assert os.listdir(other.parent) == ["memory.db"]
 
 
-@WHEN
-@AT
-def test_live_store_moved_away_with_its_sidecars(source, tmp_path, boundary, monkeypatch,
-                                                 at, when):
-    """Nothing is left at the path to join: SQLite would create it all anew."""
+@pytest.fixture
+def live(source, tmp_path):
+    """A store with a live writer, and how to replace it, sidecars and all."""
     make_wal(source)
     other = make_wal(copy(source, tmp_path, "other"))
     writer = open_writer(source)
@@ -656,23 +662,117 @@ def test_live_store_moved_away_with_its_sidecars(source, tmp_path, boundary, mon
     aside = tmp_path / "aside" / "memory.db"
     aside.parent.mkdir()
     before, replacement = files(source), files(other)
+    assert set(before) == {"memory.db", "memory.db-wal", "memory.db-shm"}
 
     def replace():
         for suffix in ("", "-wal", "-shm"):
             os.rename(f"{source}{suffix}", f"{aside}{suffix}")
         os.replace(other, source)
-    store = HybridMemoryStorage(str(source), embedder=None, read_only=True)
-    arm(boundary, store, monkeypatch, at, when, replace)
-    try:
-        if at == "first":
-            with pytest.raises(MemoryReadUnproven, match="replaced"):
-                store.retrieve(SCOPE, "signal")
+
+    def assert_untouched(replaced=True):
+        if replaced:
+            assert files(source) == replacement and files(aside) == before
         else:
-            assert hybrid(store)["status"] == "PARTIAL"
-        assert boundary.fired == 1
-        assert files(source) == replacement and files(aside) == before
-    finally:
-        writer.close()
+            assert files(source) == before
+        assert not any(file.pins for file in memory_readonly._FILES.values())
+    yield SimpleNamespace(replace=replace, assert_untouched=assert_untouched, writer=writer)
+    writer.close()
+
+
+LIVE_WHEN = pytest.mark.parametrize("when", ["after_stat", "before_open", "before_read"])
+
+
+@LIVE_WHEN
+@pytest.mark.parametrize("at", ["first", "read", "rejoin"])
+def test_live_store_moved_away_with_its_sidecars(source, live, boundary, monkeypatch, at, when):
+    """Nothing is left at the path to join: SQLite would create it all anew."""
+    store = HybridMemoryStorage(str(source), embedder=None, read_only=True)
+    arm(boundary, store, monkeypatch, "rejoin" if at == "rejoin" else "first", when, live.replace)
+    if at == "read":
+        with pytest.raises(MemoryReadUnproven, match="replaced"):
+            store.retrieve(SCOPE, "signal")
+    else:
+        assert hybrid(store)["status"] == "PARTIAL"
+    assert boundary.fired == 1
+    live.assert_untouched()
+
+
+@LIVE_WHEN
+def test_live_read_stays_on_the_pinned_files(source, live, boundary, when):
+    boundary.when, boundary.action = when, live.replace
+    db = memory_readonly.connect_read_only(str(source))
+    assert boundary.fired == 1
+    assert db.execute("SELECT count(*) FROM adr001_memory WHERE key='late'").fetchone() == (1,)
+    with pytest.raises(MemoryReadUnproven, match="replaced"):
+        db.close()
+    live.assert_untouched()
+
+
+def test_live_read_never_opens_the_stores_own_name(source, live, monkeypatch):
+    opened, real = [], sqlite3.connect
+    monkeypatch.setattr(memory_readonly, "sqlite3", SimpleNamespace(
+        connect=lambda name, **kwargs: opened.append(name) or real(name, **kwargs)))
+    db = memory_readonly.connect_read_only(str(source))
+    (_, _, name), = db.execute("PRAGMA database_list").fetchall()
+    assert len(opened) == 1 and "/.memory.db.read-only-" in opened[0]
+    assert os.path.samefile(name, source) and name != str(source)
+    assert sorted(os.listdir(os.path.dirname(name))) == ["store", "store-shm", "store-wal"]
+    db.close()
+    live.assert_untouched(replaced=False)  # The private names are gone too.
+
+
+@pytest.mark.parametrize("failure", [
+    FileNotFoundError(2, "no /proc"), OSError(18, "EXDEV"), PermissionError(1, "EPERM"),
+    NotImplementedError("linkat")])
+@pytest.mark.parametrize("after", [0, 1, 2])
+def test_unlinkable_live_store_is_refused_before_any_open(source, live, monkeypatch, failure, after):
+    real, calls, opened = os.link, [], []
+
+    def link(*args, **kwargs):
+        calls.append(args)
+        if len(calls) > after:
+            raise failure
+        return real(*args, **kwargs)
+    monkeypatch.setattr(os, "link", link)
+    monkeypatch.setattr(memory_readonly, "sqlite3", SimpleNamespace(
+        connect=lambda *args, **kwargs: opened.append(args)))
+    with pytest.raises(MemoryReadUnproven, match="cannot link"):
+        memory_readonly.connect_read_only(str(source))
+    assert len(calls) == after + 1 and opened == []
+    live.assert_untouched(replaced=False)
+
+
+def test_unwritable_directory_refuses_a_live_read(source, live, monkeypatch):
+    def refuse(**kwargs):
+        raise PermissionError(13, "read-only directory")
+    monkeypatch.setattr(memory_readonly.tempfile, "mkdtemp", refuse)
+    with pytest.raises(MemoryReadUnproven):
+        memory_readonly.connect_read_only(str(source))
+    live.assert_untouched(replaced=False)
+
+
+def test_links_of_a_killed_reader_are_removed_those_in_use_are_not(source, live):
+    code = ("import os,sys\nfrom agent_crew.memory_readonly import connect_read_only\n"
+            "db=connect_read_only(sys.argv[1])\nos._exit(0)\n")
+    package = os.path.dirname(os.path.dirname(memory_readonly.__file__))
+    subprocess.run([sys.executable, "-c", code, str(source)], check=True, timeout=30,
+                   env={**os.environ, "PYTHONPATH": package})
+
+    def private():
+        return {name for name in os.listdir(source.parent) if ".read-only-" in name}
+    left = private()
+    assert len(left) == 1
+    read_once(source)
+    assert private() == left  # Too young to tell from one that is being made.
+    held = memory_readonly.connect_read_only(str(source))
+    used = private() - left
+    for name in private():
+        os.utime(source.parent / name, (0, 0))
+    read_once(source)
+    assert private() == used and len(used) == 1
+    assert held.execute("SELECT count(*) FROM adr001_memory").fetchone()[0]
+    held.close()
+    live.assert_untouched(replaced=False)
 
 
 @pytest.mark.parametrize("wal", [True, False])
@@ -756,21 +856,82 @@ def read_once(path):
 
 
 @pytest.mark.parametrize("wal", [True, False])
-@pytest.mark.parametrize("aside", [True, False])
-def test_replacements_do_not_pile_up_descriptors(source, tmp_path, wal, aside):
+def test_replacements_do_not_pile_up_descriptors(source, wal):
     if wal:
         make_wal(source)
-    for turn in range(100):
+    for _ in range(100):
         assert read_once(source)
         fresh = source.parent / "fresh"
         shutil.copy(source, fresh)
-        if aside:
-            os.rename(source, source.parent / f"old{turn}")
         os.replace(fresh, source)
         assert len(descriptors(source)) <= 1
     read_once(source)
     assert len(descriptors(source)) == 1
     assert not any(file.pins for file in memory_readonly._FILES.values())
+
+
+def test_replaced_files_stay_cached_while_they_have_a_name(source):
+    for turn in range(5):
+        read_once(source)
+        fresh = source.parent / "fresh"
+        shutil.copy(source, fresh)
+        os.rename(source, source.parent / f"old{turn}")
+        os.replace(fresh, source)
+    read_once(source)
+    assert len(descriptors(source)) == 6
+    for turn in range(5):
+        os.unlink(source.parent / f"old{turn}")
+    read_once(source)
+    assert len(descriptors(source)) == 1
+
+
+def test_retirement_never_drops_the_lock_of_a_concurrent_open(source, monkeypatch):
+    """A writer opens the old file by its new name right after the descriptor count."""
+    fresh, aside = source.parent / "fresh", source.parent / "old.db"
+    shutil.copy(source, fresh)
+    read_once(source)
+    inode = os.stat(source).st_ino
+    os.rename(source, aside)
+    os.replace(fresh, source)
+    writers, looks, real = [], [], (memory_readonly._descriptors, os.fstat)
+
+    def begin():
+        if not writers:
+            writers.append(sqlite3.connect(aside, timeout=0))
+            writers[0].execute("BEGIN IMMEDIATE")
+            writers[0].execute("UPDATE adr001_memory SET created=created+1")
+
+    def count(identity):
+        result = real[0](identity)
+        if identity[1] == inode:
+            begin()
+        return result
+
+    def fstat(fd):
+        result = real[1](fd)
+        if result.st_ino == inode and not looks:
+            looks.append(fd)
+            begin()
+        return result
+    monkeypatch.setattr(memory_readonly, "_descriptors", count)
+    monkeypatch.setattr(os, "fstat", fstat)
+
+    def probe():
+        code = ("import sqlite3,sys\ndb=sqlite3.connect(sys.argv[1],timeout=0)\n"
+                "try:\n db.execute('BEGIN IMMEDIATE'); print('free')\n"
+                "except sqlite3.OperationalError: print('locked')\n")
+        return subprocess.run([sys.executable, "-c", code, str(aside)], capture_output=True,
+                              text=True, timeout=30).stdout.strip()
+    try:
+        read_once(source)
+        assert writers and probe() == "locked"
+        read_once(source)
+        assert probe() == "locked"
+        writers[0].rollback()
+        assert probe() == "free"
+    finally:
+        for writer in writers:
+            writer.close()
 
 
 @pytest.mark.parametrize("wal", [True, False])
@@ -806,7 +967,28 @@ def test_replacement_keeps_a_live_writers_locks(source, tmp_path, wal):
         writer.rollback()
     finally:
         writer.close()
-    read_once(source)  # The writer is gone, so nothing holds the old file any more.
+    read_once(source)
+    assert any(key[2] == inode for key in memory_readonly._FILES)  # It still has a name.
+    os.unlink(aside)
+    read_once(source)
+    assert not any(key[2] == inode for key in memory_readonly._FILES)
+
+
+def test_unlinked_file_with_a_live_writer_keeps_its_descriptor(source):
+    """No name is left, but the writer's connection from before still has its locks."""
+    fresh = source.parent / "fresh"
+    shutil.copy(source, fresh)
+    read_once(source)
+    inode = os.stat(source).st_ino
+    writer = sqlite3.connect(source, timeout=0)
+    try:
+        writer.execute("BEGIN IMMEDIATE")
+        os.replace(fresh, source)
+        read_once(source)
+        assert any(key[2] == inode for key in memory_readonly._FILES)
+    finally:
+        writer.close()
+    read_once(source)
     assert not any(key[2] == inode for key in memory_readonly._FILES)
 
 

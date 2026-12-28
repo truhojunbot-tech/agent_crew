@@ -16,18 +16,20 @@ can appear but never disappear, which leaves four cases:
 * no index and no log content: the pinned file alone, then *sealed* on close.
   Every WAL connection creates the index before it can change anything, so an
   index that is still absent proves nobody wrote; one that appeared voids the read.
-* log and index in use by a live connection: ``mode=ro``. The attachment is
-  pinned too, so SQLite joins the index instead of truncating it.
+* log and index in use by a live connection: ``mode=ro`` on hard links to the
+  pinned files. The attachment is pinned too, so SQLite joins the index instead
+  of truncating it.
 * anything else (a crashed writer's leftovers, a log without its index): refused.
 
-"The pinned file alone" is read through the pinned descriptor, never by name: the
-name may lead to another file by the time SQLite opens it, and SQLite would then
-create that file's sidecars. SQLite cannot be handed a descriptor (it resolves
-``/proc/self/fd/N`` back to the name and opens with ``O_NOFOLLOW``), so it gets a
-private mapping of it as an in-memory database (``sqlite3_deserialize``). Where
-that is unavailable the read is refused. Only the live-writer case opens the name,
-because the log is found by name; the name is compared with the pin just before,
-and the log is attached at once.
+SQLite never opens the store's own name: that may lead to another file by the
+time it does, and SQLite would then create that file's sidecars. It cannot be
+handed a descriptor either (it resolves ``/proc/self/fd/N`` back to the name and
+opens with ``O_NOFOLLOW``). So "the pinned file alone" is a private mapping of the
+descriptor, read as an in-memory database (``sqlite3_deserialize``). A live log
+needs names, so the three pinned descriptors are hard-linked into a private
+directory beside the store (see :class:`_Links`): whatever happens to the
+original names, those links are the pinned files. Where either is unavailable the
+read is refused before SQLite opens anything.
 
 A refusal, on open or on close, is :class:`MemoryReadUnproven`. It is a
 ``sqlite3.OperationalError``, so ranked retrieval degrades to its typed PARTIAL.
@@ -35,6 +37,11 @@ A refusal, on open or on close, is :class:`MemoryReadUnproven`. It is a
 The pin is a normal reader to other connections. A WAL writer is never blocked;
 if it is the last to close, it leaves its sidecars for the next writer, as it
 does beside any open reader. A rollback writer waits for it to commit.
+
+SQLite shares one WAL index per process and removes it by the name it was first
+opened under. If that was one of our links, a writer that joined it in this process
+and is the last to close leaves the ``-shm`` behind. Nothing is lost: reads are
+refused until the next writer, which rebuilds it.
 """
 from __future__ import annotations
 
@@ -44,8 +51,10 @@ import errno
 import fcntl
 import mmap
 import os
+import shutil
 import sqlite3
 import struct
+import tempfile
 import threading
 import time
 import weakref
@@ -59,6 +68,7 @@ _ATTACHED = (128, 1)
 _FLOCK = struct.Struct("hhqqi0q")
 _INDEX_HEADER = 48  # Two copies, back to back; they differ during an update.
 _POLL_SECONDS = .001
+_STALE_LINKS_SECONDS = 60
 
 
 class MemoryReadUnproven(sqlite3.OperationalError):
@@ -74,14 +84,13 @@ class _LockFile:
 
     Closing any descriptor of a file drops all POSIX locks the process holds on
     it, which would silently unlock a SQLite writer in another thread. So it
-    stays open while ``path`` names the file (see :func:`_retire`), and the lock
+    stays open while the file has any name (see :func:`_retire`), and the lock
     is an open-file-description one: independent of SQLite's own, yet in conflict
     with them even inside this process.
     """
 
-    def __init__(self, fd: int, path: str):
+    def __init__(self, fd: int):
         self.fd = fd
-        self.path = path
         self.fds = [fd]  # More than one only after a lost race in _lock_file.
         self.pins = 0
 
@@ -118,8 +127,8 @@ _FILES: dict[tuple[int, int, int], _LockFile] = {}
 _GUARD = threading.RLock()  # Reentrant: a finalizer may run while it is held.
 
 
-def _identity(path: str) -> tuple[int, int]:
-    stat = os.stat(path)
+def _identity(file: str | int) -> tuple[int, int]:
+    stat = os.stat(file)
     return stat.st_dev, stat.st_ino
 
 
@@ -138,20 +147,16 @@ def _descriptors(identity: tuple[int, int]):
 
 
 def _retire() -> None:
-    """Close unpinned files their path no longer names, so replacements do not pile up.
+    """Close unpinned files that have no name left, so replacements do not pile up.
 
-    One that another descriptor of this process also refers to stays: that may be
-    a SQLite connection whose locks the close would drop. It goes once that has.
+    Counting descriptors alone cannot make the close safe: a connection could open
+    the file, and lock it, right after the count. Without a name nothing can open it
+    any more, so the count, taken afterwards, can only fall. A connection that is
+    already there keeps ours open too, because the close would drop its locks. A
+    replaced file that still has a name (moved aside, linked elsewhere) stays cached.
     """
     for key, file in list(_FILES.items()):
-        if key[0] != os.getpid() or file.pins:
-            continue
-        try:
-            if _identity(file.path) == key[1:]:
-                continue
-        except FileNotFoundError:
-            pass
-        except OSError:
+        if key[0] != os.getpid() or file.pins or os.fstat(file.fd).st_nlink:
             continue
         if _descriptors(key[1:]) == len(file.fds):
             del _FILES[key]
@@ -159,21 +164,18 @@ def _retire() -> None:
                 os.close(fd)
 
 
-def _lock_file(path: str) -> _LockFile:
+def _lock_file(path: str, kind=_LockFile) -> _LockFile:
     _retire()
     # Keyed by process: a forked child shares the parent's lock description.
     key = (os.getpid(), *_identity(path))
     if key not in _FILES:
         fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
-        stat = os.fstat(fd)
-        key = (os.getpid(), stat.st_dev, stat.st_ino)
+        key = (os.getpid(), *_identity(fd))
         if key in _FILES:  # The path was swapped back to a file already cached.
             _FILES[key].fds.append(fd)
         else:
-            _FILES[key] = _LockFile(fd, path)
-    file = _FILES[key]
-    file.path = path  # Where it was found last, should it have been renamed.
-    return file
+            _FILES[key] = kind(fd)
+    return _FILES[key]
 
 
 class _IndexFile(_LockFile):
@@ -182,14 +184,6 @@ class _IndexFile(_LockFile):
         header = os.pread(self.fd, 2 * _INDEX_HEADER, 0)
         return (len(header) == 2 * _INDEX_HEADER and header[12] != 0
                 and header[:_INDEX_HEADER] == header[_INDEX_HEADER:])
-
-
-def _index_file(path: str) -> _IndexFile:
-    key = (os.getpid(), *_identity(path))
-    if key not in _FILES:
-        # No replacement race here: the caller's pin keeps the index in place.
-        _FILES[key] = _IndexFile(os.open(path, os.O_RDONLY | os.O_CLOEXEC), path)
-    return _FILES[key]
 
 
 def _size(path: str):
@@ -248,6 +242,61 @@ class _Image:
             self._libc.munmap(address, self.size)
 
 
+class _Links:
+    """Private names for the pinned store, log and index.
+
+    The directory is beside the store because hard links cannot cross file systems.
+    Its lock tells a directory in use from one left by a killed process; a later
+    read removes the latter.
+    """
+
+    def __init__(self, path: str, store: int, log: int, index: int):
+        parent, name = os.path.split(path)
+        prefix = f".{name}.read-only-"
+        self._sweep(parent, prefix)
+        self.directory = tempfile.mkdtemp(prefix=prefix, dir=parent)
+        self.fd = None
+        try:
+            self.fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for fd, suffix in ((store, ""), (log, "-wal"), (index, "-shm")):
+                # linkat(AT_SYMLINK_FOLLOW): links the open file itself, not its name.
+                os.link(f"/proc/self/fd/{fd}", "store" + suffix,
+                        dst_dir_fd=self.fd, follow_symlinks=True)
+        except BaseException as exc:
+            self.remove()
+            if isinstance(exc, (OSError, NotImplementedError)):
+                raise MemoryReadUnproven(f"cannot link the pinned store: {exc}") from exc
+            raise
+        self.store = os.path.join(self.directory, "store")
+
+    @staticmethod
+    def _sweep(parent: str, prefix: str) -> None:
+        for name in os.listdir(parent):
+            if not name.startswith(prefix):
+                continue
+            try:
+                fd = os.open(os.path.join(parent, name),
+                             os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            except OSError:
+                continue
+            try:
+                # The age spares one that was just made and is about to be locked.
+                if time.time() - os.fstat(fd).st_mtime > _STALE_LINKS_SECONDS:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    shutil.rmtree(os.path.join(parent, name), ignore_errors=True)
+            except OSError:
+                pass  # In use.
+            finally:
+                os.close(fd)
+
+    def remove(self) -> None:
+        shutil.rmtree(self.directory, ignore_errors=True)
+        fd, self.fd = self.fd, None
+        if fd is not None:
+            os.close(fd)
+
+
 def _starts_nonzero(path: str) -> bool:
     """SQLite's own test for a journal that still counts."""
     try:
@@ -265,7 +314,8 @@ class _Pin:
         self.locks: list[tuple[_LockFile, tuple[int, int]]] = []
         self.sealed = False
         self.image = None
-        self.by_name = False  # Whether SQLite has to open the path itself.
+        self.links = None
+        self.names: dict[str, tuple[int, int]] = {}  # What each name must still lead to.
         with _GUARD:
             try:
                 self._take()
@@ -282,8 +332,8 @@ class _Pin:
         if store.held(fcntl.F_RDLCK, _PENDING):
             raise _Busy("a writer is waiting for readers to leave")  # Do not starve it.
         self._hold(store, _SHARED)
-        self.identity = (os.fstat(store.fd).st_dev, os.fstat(store.fd).st_ino)
-        self.same_file()
+        self.names[self.path] = _identity(store.fd)
+        self.same_files()
         log, index = _size(self.path + "-wal"), _size(self.path + "-shm")
         if os.pread(store.fd, 2, 18) != b"\x02\x02":
             if log is not None:
@@ -298,7 +348,7 @@ class _Pin:
             return
         if log is None:
             raise MemoryReadUnproven("WAL log is missing; reading would create it")
-        attachment = _index_file(self.path + "-shm")
+        attachment = _lock_file(self.path + "-shm", _IndexFile)
         # Only join an attachment that exists. Pinning one that does not would
         # make the next writer trust a stale index instead of recovering it.
         if not attachment.pins and not attachment.held(fcntl.F_WRLCK, _ATTACHED):
@@ -306,25 +356,38 @@ class _Pin:
         self._hold(attachment, _ATTACHED)
         if not attachment.ready():
             raise _Busy("WAL index is being updated")
-        self.by_name = True
+        self._no_crashed_journal(store)
+        # SQLite never locks the log, so this descriptor may be closed again.
+        log_fd = os.open(self.path + "-wal", os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            self.names[self.path + "-wal"] = _identity(log_fd)
+            self.names[self.path + "-shm"] = _identity(attachment.fd)
+            self.same_files()  # The three were opened one by one: they belong together.
+            self.links = _Links(self.path, store.fd, log_fd, attachment.fd)
+        finally:
+            os.close(log_fd)
 
     def _alone(self, store: _LockFile) -> None:
-        """Read the pinned descriptor by itself, unless it needs its journal undone."""
+        """Read the pinned descriptor by itself."""
+        self._no_crashed_journal(store)
+        self.image = _Image(store.fd)
+
+    def _no_crashed_journal(self, store: _LockFile) -> None:
         journal = self.path + "-journal"
         # A live writer's journal is harmless: it cannot touch the file while pinned.
         if (_starts_nonzero(journal) and not store.held(fcntl.F_RDLCK, _RESERVED)
                 and _starts_nonzero(journal)):
             raise MemoryReadUnproven("a crashed writer's journal must be rolled back first")
-        self.image = _Image(store.fd)
 
-    def same_file(self) -> None:
-        if _identity(self.path) != self.identity:
-            raise MemoryReadUnproven("the store file was replaced")
+    def same_files(self) -> None:
+        for name, identity in self.names.items():
+            if _identity(name) != identity:
+                raise MemoryReadUnproven(f"{os.path.basename(name)} was replaced")
 
     def verify(self) -> None:
         """Raise unless everything read under this pin was the current store."""
         try:
-            self.same_file()
+            self.same_files()
             if self.sealed and (_size(self.path + "-shm") is not None
                                 or _size(self.path + "-wal")):
                 raise MemoryReadUnproven("a writer opened the store during the read")
@@ -338,6 +401,9 @@ class _Pin:
                 file.unpin(span)
             if self.image is not None:
                 self.image.free()
+            if self.links is not None:
+                self.links.remove()
+                self.links = None
 
 
 class _HandleOfNextOpen:
@@ -379,11 +445,7 @@ class _PinnedConnection(sqlite3.Connection):
 
     def __init__(self, pin: _Pin, *args, **kwargs):
         if pin.image is None:
-            pin.same_file()  # The last thing before SQLite opens the name.
             super().__init__(*args, **kwargs)
-            # SQLite looks for the log at the first read. Read now, not whenever
-            # the caller does: from here on it holds both files open.
-            self.execute("PRAGMA schema_version").fetchall()
         else:
             try:
                 with _HandleOfNextOpen() as opened:
@@ -421,7 +483,7 @@ def _pin(path: str, timeout: float) -> _Pin:
 
 
 def connect_read_only(path: str, *, timeout: float = 5.0, **kwargs) -> sqlite3.Connection:
-    """A connection that reads ``path`` as it is now and changes no file.
+    """A connection that reads ``path`` as it is now and changes none of its files.
 
     Keep it short-lived, and use the rows only once ``close()`` has returned.
     """
@@ -429,8 +491,8 @@ def connect_read_only(path: str, *, timeout: float = 5.0, **kwargs) -> sqlite3.C
     try:
         kwargs.update(uri=True, timeout=timeout,
                       factory=lambda *a, **k: _PinnedConnection(pin, *a, **k))
-        if pin.by_name:
-            uri = Path(pin.path).as_uri() + "?mode=ro"
+        if pin.links is not None:
+            uri = Path(pin.links.store).as_uri() + "?mode=ro"
             db = sqlite3.connect(uri, **kwargs)
         else:
             db = sqlite3.connect(":memory:", **kwargs)
