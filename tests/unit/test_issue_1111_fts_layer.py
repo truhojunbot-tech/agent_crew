@@ -16,6 +16,12 @@ SCOPE = runtime.MemoryScope(project="athena")
 CONNECT = sqlite3.connect
 
 
+@pytest.fixture(autouse=True)
+def parity_read_timeout(monkeypatch):
+    # Compare results even when a busy worker pauses during a read.
+    monkeypatch.setenv("AGENT_CREW_SHADOW_MEMORY_TIMEOUT_SECONDS", "10")
+
+
 class LegacyConnection(sqlite3.Connection):
     """Run the pre-1111 MATCH and rank while retaining every other clause."""
 
@@ -128,6 +134,7 @@ def test_fallback(snapshot, tmp_path, monkeypatch, fts):
 
 
 def test_deadline(snapshot, monkeypatch):
+    monkeypatch.setenv("AGENT_CREW_SHADOW_MEMORY_TIMEOUT_SECONDS", "0.25")
     ticks = iter([0, 0, 1])
     monkeypatch.setattr(runtime.time, "monotonic", lambda: next(ticks, 1))
     assert read(snapshot) == {"status": "UNKNOWN", "reason": "deadline",
@@ -198,7 +205,6 @@ def test_layer_match_and_row_scan(tmp_path, monkeypatch):
         db.executemany("INSERT INTO adr001_memory(layer,key,value,scope,version,created) VALUES(?,?,?,?,?,?)", rows)
         db.execute("CREATE VIRTUAL TABLE adr001_fts USING fts5(layer,key,body)")
         db.execute("INSERT INTO adr001_fts(rowid,layer,key,body) SELECT rowid,layer,key,value FROM adr001_memory")
-    monkeypatch.setenv("AGENT_CREW_SHADOW_MEMORY_TIMEOUT_SECONDS", "10")
     actual, sql, match, after_rows, after_steps = counted_read(
         store, monkeypatch, CountingConnection, "owner")
     expected, legacy_sql, legacy_match, before_rows, before_steps = counted_read(

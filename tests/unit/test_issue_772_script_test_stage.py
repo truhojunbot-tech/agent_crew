@@ -158,6 +158,7 @@ def test_new_failure_fails_with_test_ids(project, tmp_path):
     record = result.error_info["script_test"]
     assert result.status == "failed"
     assert record["new_failures"] == ["tests/test_b.py::test_two"]
+    assert "assert False" in record["head"]["failure_text"]["tests/test_b.py::test_two"]
     assert record["pre_existing"] == []
     assert record["counts"] == {"failed": 1, "passed": 1}
     assert "new failure: tests/test_b.py::test_two" in result.findings
