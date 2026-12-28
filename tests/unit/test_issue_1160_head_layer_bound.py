@@ -27,6 +27,9 @@ CHECKPOINT_ROWS = 80_000
 SCOPE = MemoryScope(project="alfred")
 LAYER_INDEX = "USING INDEX sqlite_autoindex_adr001_memory_1 (layer=?)"
 PRINCIPLE_INDEX = "USING INDEX idx_adr001_owner_principle (layer=?)"
+#: #1485: one complete normalized scope, newest first; narrower than LAYER_INDEX.
+_CANDIDATE_SCOPE = "INDEX idx_adr001_candidate_scope (" + " AND ".join(["<expr>=?"] * 7) + ")"
+CANDIDATE_SCOPE_INDEX = ("USING " + _CANDIDATE_SCOPE, "USING COVERING " + _CANDIDATE_SCOPE)
 ROWID_LOOKUP = "USING INTEGER PRIMARY KEY (rowid=?)"
 #: #716 rejoin: a family probe seeks one logical key inside one layer, which
 #: is strictly narrower than LAYER_INDEX.
@@ -228,7 +231,8 @@ def test_retrieve_ranked_reads_are_layer_or_rowid_bounded(big_store, monkeypatch
         if sql == MAX_ROWID_SQL:
             assert access == ["SEARCH adr001_memory"], (sql, detail)
             continue
-        assert access and all(line.endswith((LAYER_INDEX, PRINCIPLE_INDEX, LAYER_KEY_RANGE, ROWID_LOOKUP))
+        assert access and all(line.endswith((LAYER_INDEX, PRINCIPLE_INDEX, LAYER_KEY_RANGE, ROWID_LOOKUP,
+                                                 *CANDIDATE_SCOPE_INDEX))
                               for line in access), (sql, detail)
     # FTS reads are not in the plans above; the step count bounds them too.
     # Unbounded, the FTS walk alone visits every checkpoint posting.

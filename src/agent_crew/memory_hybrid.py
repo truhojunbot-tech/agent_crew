@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import hashlib
+import heapq
+import itertools
 import json
 import logging
 import math
@@ -49,6 +51,24 @@ _OWNER_PRINCIPLE_SQL = ("layer='procedural' AND (key GLOB 'owner_principle:*' "
                         "OR json_extract(value,'$.kind')='owner_principle')")
 _OWNER_PRINCIPLE_INDEX = ("CREATE INDEX IF NOT EXISTS idx_adr001_owner_principle "
                           "ON adr001_memory(layer,key,scope) WHERE " + _OWNER_PRINCIPLE_SQL)
+# One entry per candidate row, keyed by its complete normalized scope (#1485).
+# A reader enumerates the few scopes that apply to it and walks each newest
+# first, so it never visits a row of another scope. ``created`` ascends so the
+# backward walk also yields equal timestamps in rowid DESC order.
+_SCOPE_DIMENSIONS = ("project", "fleet", "worktree", "issue", "task_id",
+                     "context_generation", "provider_session")
+_CANDIDATE_LAYER_SQL = ("layer IN ('authoritative','decision','episodic','failure_pattern',"
+                        "'procedural')")
+_CANDIDATE_SCOPE_INDEX = (
+    "CREATE INDEX IF NOT EXISTS idx_adr001_candidate_scope ON adr001_memory(" +
+    ",".join(f"COALESCE(json_extract(scope,'$.{name}'),'')" for name in _SCOPE_DIMENSIONS) +
+    ",created) WHERE " + _CANDIDATE_LAYER_SQL +
+    " AND superseded_by IS NULL AND invalidated_at IS NULL")
+_SCOPE_EXACT_SQL = " AND ".join(
+    f"COALESCE(json_extract(m.scope,'$.{name}'),'')=?" for name in _SCOPE_DIMENSIONS)
+#: Part of the remaining budget one FTS read may take (#1485). Cold postings
+#: have no index bound; the rest is kept for the recent rows and the rejoin.
+FTS_BUDGET_SHARE = 1 / 3
 MIDDLE_CANDIDATE_LIMIT = 96
 #: Every layer but ``checkpoint`` (#1160). The SQL spells the same set as a
 #: literal IN list so the (layer,key,scope) index serves the candidate reads;
@@ -60,6 +80,7 @@ _CANDIDATE_LAYER_MATCH = "layer:(" + " OR ".join(f'"{layer}"' for layer in CANDI
 RANKED_WORKERS = max(1, int(os.getenv("AGENT_CREW_RANKED_WORKERS", "4")))
 _RANKED_EXECUTOR = ThreadPoolExecutor(max_workers=RANKED_WORKERS, thread_name_prefix="memory-ranked")
 _RANKED_SLOTS = threading.BoundedSemaphore(RANKED_WORKERS)
+_FTS_SLOTS = threading.BoundedSemaphore(RANKED_WORKERS)
 _RANKED_GAUGE_LOCK = threading.Lock()
 _RANKED_GAUGES = {"ranked_abandoned_inflight": 0, "ranked_abandoned_overrun_ms": 0.0}
 
@@ -356,6 +377,21 @@ def _scope_sql(scope: MemoryScope) -> tuple[str, list]:
     return " AND ".join(clauses), params
 
 
+def _applicable_scopes(scope: MemoryScope) -> list[tuple]:
+    """Every normalized scope ``_scope_sql`` admits, in index column order.
+
+    A narrow dimension the query leaves unset admits only unset rows, so the
+    usual project + fleet read has three scopes.
+    """
+    owners = [(scope.project, ""), (scope.project, scope.fleet), ("", scope.fleet)]
+    if not scope.fleet:
+        owners = owners[:1]
+    narrow = [("",) if getattr(scope, name) in ("", None) else ("", getattr(scope, name))
+              for name in _SCOPE_DIMENSIONS[2:]]
+    return list(dict.fromkeys(owner + rest for owner in owners
+                              for rest in itertools.product(*narrow)))
+
+
 def _row_record(row) -> dict:
     rowid, layer, key, value, scope, version, created = row[:7]
     incarnation = row[7] if len(row) > 7 else None
@@ -449,6 +485,7 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
             # Also provision stores already marked hybrid_index_v1, without
             # replaying the legacy migration or rebuilding FTS.
             db.execute(_OWNER_PRINCIPLE_INDEX)
+            db.execute(_CANDIDATE_SCOPE_INDEX)
             vector_schema_started = time.perf_counter()
             self._run_migration_once(db, "hybrid_vec_contract_v1", ensure_vector_schema)
             db.commit()
@@ -476,14 +513,79 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
                 " AND " + _effective_sql(), [*ids, *params])}
         return _servable([row for row in rows if row["rowid"] in effective])
 
+    def _fts_rows(self, db: sqlite3.Connection, sql: str, params) -> Optional[list]:
+        """All rows of one FTS read, or None once it has used its budget share.
+
+        A cold MATCH reads postings inside a single VM instruction, where a
+        progress handler never fires (#1485). A ranked request therefore waits
+        for the read on another thread and abandons it at the share. Slots
+        bound the abandoned reads. Direct callers have no deadline and read
+        inline.
+        """
+        deadline = getattr(getattr(self, "_local", None), "deadline", None)
+        if deadline is None:
+            return db.execute(sql, params).fetchall()
+        bc = self._budget_clock()
+        now = bc.clock
+        until = now() + max(0, deadline - now()) * FTS_BUDGET_SHARE
+        if now() >= until or not _FTS_SLOTS.acquire(blocking=False):
+            return None
+        finished, output = bc.make_event(), []
+
+        def read():
+            try:
+                uri = Path(self.path).resolve().as_uri() + "?mode=ro"
+                with closing(sqlite3.connect(uri, uri=True, timeout=max(0, until - now()))) as own:
+                    own.set_progress_handler(lambda: now() >= until, 1000)
+                    output.append(own.execute(sql, params).fetchall())
+            except Exception as exc:
+                output.append(exc)
+            finally:
+                _FTS_SLOTS.release()
+                finished.set()
+
+        bc.spawn(read)
+        if not bc.wait_event(finished, max(0, until - now())):
+            return None
+        if isinstance(output[0], Exception):
+            if isinstance(output[0], sqlite3.OperationalError) and now() >= until:
+                return None
+            raise output[0]
+        return output[0]
+
+    @staticmethod
+    def _recent_rowids(db: sqlite3.Connection, scopes: list[tuple]) -> list[int]:
+        """The newest effective candidates, by created DESC then rowid DESC.
+
+        Each scope is an index-only walk, merged lazily, so table rows are
+        read only for the newest rows overall (#1485).
+        """
+        walk = ("SELECT m.created,m.rowid FROM adr001_memory m WHERE m." + _CANDIDATE_LAYER_SQL +
+                " AND m.superseded_by IS NULL AND m.invalidated_at IS NULL AND " +
+                _SCOPE_EXACT_SQL + " ORDER BY m.created DESC,m.rowid DESC")
+        # SQL order: a NULL created sorts last when descending.
+        newest = heapq.merge(*(db.execute(walk, exact) for exact in scopes), reverse=True,
+                             key=lambda row: (row[0] is not None, row[0] or 0, row[1]))
+        recent = []
+        while len(recent) < MIDDLE_CANDIDATE_LIMIT:
+            # Only the shortfall: every extra row is a cold table read.
+            batch = [row[1] for row in itertools.islice(
+                newest, MIDDLE_CANDIDATE_LIMIT - len(recent))]
+            if not batch:
+                break
+            effective = {row[0] for row in db.execute(
+                "SELECT m.rowid FROM adr001_memory m WHERE m.rowid IN (" +
+                ",".join("?" for _ in batch) + ") AND " + _effective_sql(), batch)}
+            recent.extend(rowid for rowid in batch if rowid in effective)
+        return recent
+
     def _candidates(self, db: sqlite3.Connection, scope: MemoryScope,
                     query: str = "") -> list[dict]:
-        clause, params = _scope_sql(scope)
         prefix = "SELECT m.rowid FROM adr001_memory m "
         # #1160: must equal CANDIDATE_LAYERS (pinned by a test); a literal so
-        # the layer index can serve it.
-        clause = ("m.layer IN ('authoritative','decision','episodic','failure_pattern',"
-                  "'procedural') AND " + clause)
+        # the partial index can serve it.
+        clause = "m." + _CANDIDATE_LAYER_SQL + " AND " + _effective_sql()
+        scopes = _applicable_scopes(scope)
         terms = re.findall(r"[\w]+", query)[:12]
         rows = []
         if terms:
@@ -500,18 +602,24 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
                 expression = _CANDIDATE_LAYER_MATCH + " AND (" + expression + ")"
             else:
                 expression = "(" + expression + ') NOT layer:"checkpoint"'
-            rows = db.execute(
-                prefix + "JOIN adr001_fts ON adr001_fts.rowid=m.rowid WHERE " +
-                clause + " AND " + _effective_sql() + " AND adr001_fts MATCH ? ORDER BY " +
+            # Scope comes from the index, so a match outside it costs no table
+            # row. The unary + keeps the MATCH, not the rowid list, driving.
+            in_scope = " UNION ALL ".join(
+                prefix + "WHERE m." + _CANDIDATE_LAYER_SQL + " AND m.superseded_by IS NULL "
+                "AND m.invalidated_at IS NULL AND " + _SCOPE_EXACT_SQL for _ in scopes)
+            rows = self._fts_rows(
+                db, prefix + "JOIN adr001_fts ON adr001_fts.rowid=m.rowid WHERE " +
+                clause + " AND (+adr001_fts.rowid) IN (" + in_scope + ") AND adr001_fts MATCH ? "
+                "ORDER BY " +
                 ("bm25(adr001_fts,0.0,1.0,1.0)" if layer_first else "bm25(adr001_fts)") +
-                " LIMIT ?", [*params, expression, MIDDLE_CANDIDATE_LIMIT],
-            ).fetchall()
+                " LIMIT ?", [*itertools.chain(*scopes), expression, MIDDLE_CANDIDATE_LIMIT])
+            if rows is None:
+                # Recent rows still answer; _assemble_ranked reports the miss.
+                self._local.lexical_unavailable = "FTS_BUDGET_EXCEEDED"
+                rows = []
         if len(rows) < MIDDLE_CANDIDATE_LIMIT:
             seen = {row[0] for row in rows}
-            recent = db.execute(prefix + "WHERE " + clause + " AND " + _effective_sql() +
-                                " ORDER BY m.created DESC,m.rowid DESC LIMIT ?",
-                                [*params, MIDDLE_CANDIDATE_LIMIT]).fetchall()
-            rows.extend(row for row in recent if row[0] not in seen)
+            rows.extend((rowid,) for rowid in self._recent_rowids(db, scopes) if rowid not in seen)
             rows = rows[:MIDDLE_CANDIDATE_LIMIT]
         # Rank only rowids, then load bounded payloads. IN does not preserve
         # rank order, so reconstruct it explicitly from the first-pass rows.
@@ -621,13 +729,18 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
         ids = {r["rowid"] for r in candidates}
         terms = re.findall(r"[\w]+", query)
         bm25 = {}
-        if ids and terms:
+        # A MATCH that already overran its share would only overrun again.
+        skip = getattr(getattr(self, '_local', None), 'lexical_unavailable', '')
+        if ids and terms and not skip:
             with closing(sqlite3.connect(Path(self.path).resolve().as_uri() + "?mode=ro", uri=True, timeout=.05)) as db:
                 expression = " OR ".join('"' + term + '"' for term in terms)
                 expression, weight = self._rank_expression(db, candidates, query, terms, expression)
-                scored = [(score, rowid) for rowid, score in db.execute(
-                    "SELECT rowid,bm25(adr001_fts,?,10,1) FROM adr001_fts WHERE adr001_fts MATCH ?",
-                    (weight, expression)) if rowid in ids]
+                found = self._fts_rows(
+                    db, "SELECT rowid,bm25(adr001_fts,?,10,1) FROM adr001_fts WHERE adr001_fts MATCH ?",
+                    (weight, expression))
+                if found is None:
+                    self._local.lexical_unavailable = "FTS_BUDGET_EXCEEDED"
+                scored = [(score, rowid) for rowid, score in found or () if rowid in ids]
                 bm25 = {rowid: rank for rank, (_, rowid) in enumerate(sorted(scored), 1)}
         order = {r['rowid']: i for i, r in enumerate(candidates)}
         lexical = sorted(candidates, key=lambda r: (bm25.get(r['rowid'], float('inf')), order[r['rowid']]))
@@ -875,12 +988,14 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
             self._local.reason = self._denial(pin)
             self._local.snapshot = None
             self._local.lexical = []
+            self._local.lexical_unavailable = ''
             try:
                 return self._assemble_ranked(scope, query, role, k, byte_budget,
                     min(budget_seconds, LATENCY_BUDGET_SECONDS), retry_allowed=False,
                     fallback_marker=fallback_marker, response_state=response_state)
             finally:
                 self._local.response_pin = None
+                self._local.lexical_unavailable = ''
                 del self._local.deadline
 
     def _select_middle(self, middle, head, scope, k, byte_budget):
@@ -1029,6 +1144,7 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
         result = {"head": head["records"], "middle": selected, "mode": mode,
                 "head_verification": head_verification,
                 "vector_unavailable": self._local.reason, "vector_used": mode == "hybrid",
+                "lexical_unavailable": self._local.lexical_unavailable,
                 "pending_vectors": pending, "latency_ms": elapsed,
                 "trimmed_bytes": trimmed, "standing_trimmed": head["standing_trimmed"],
                 "model_id": self.model_id, "head_hash": head["head_hash"],
