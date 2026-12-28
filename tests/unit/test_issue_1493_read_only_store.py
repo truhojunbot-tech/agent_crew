@@ -75,6 +75,7 @@ def make_wal(path):
     assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
     db.close()
     assert os.listdir(path.parent) == ["memory.db"]
+    return path
 
 
 def files(path):
@@ -571,14 +572,286 @@ def test_rollback_store_cannot_turn_into_wal_during_a_read(source, boundary, mon
     make_wal(source)  # Only the read held it off.
 
 
-def test_replaced_store_file_voids_the_read(source, tmp_path, boundary, monkeypatch):
-    make_wal(source)
-    other = copy(source, tmp_path, "other")
+@WHEN
+@pytest.mark.parametrize("kind", ["rollback", "clean-wal", "active-wal"])
+@pytest.mark.parametrize("path", ["first", "read", "rejoin"])
+def test_replaced_store_file_voids_the_read(source, tmp_path, boundary, monkeypatch,
+                                            when, kind, path):
+    """The pinned file is read or refused; neither file ever gains a sidecar."""
+    other = make_wal(copy(source, tmp_path, "other"))
+    writer = None
+    if kind != "rollback":
+        make_wal(source)
+    if kind == "active-wal":
+        writer = open_writer(source)
+        writer.execute(NEW_ROW)
+        writer.commit()
+    aside = tmp_path / "aside"
+    aside.mkdir()
+    before, replacement = files(source), files(other)
+    pinned = os.stat(source).st_ino
+
+    def replace():
+        os.link(source, aside / "memory.db")  # Keeps the pinned file inspectable.
+        os.replace(other, source)
     store = HybridMemoryStorage(str(source), embedder=None, read_only=True)
-    arm(boundary, store, monkeypatch, "first", "before_open", lambda: os.replace(other, source))
+    arm(boundary, store, monkeypatch, "rejoin" if path == "rejoin" else "first", when, replace)
+    try:
+        if path == "read":
+            with pytest.raises(MemoryReadUnproven):
+                store.retrieve(SCOPE, "signal")
+        else:
+            result = hybrid(store)
+            assert result["status"] == "PARTIAL" and result["as_of"] is None
+        assert boundary.fired == 1
+        after = files(source)
+        assert after.pop("memory.db") == replacement["memory.db"]
+        assert os.stat(aside / "memory.db").st_ino == pinned
+        assert files(aside / "memory.db") == {"memory.db": before.pop("memory.db")}
+        assert after == before  # No sidecar added, resized or rewritten.
+        assert os.listdir(other.parent) == []
+    finally:
+        if writer is not None:
+            writer.close()
+
+
+@WHEN
+def test_file_swapped_out_and_back_is_never_read(source, tmp_path, boundary, monkeypatch, when):
+    """A check of the path afterwards cannot see this; the binding must hold."""
+    other = make_wal(copy(source, tmp_path, "other"))
+    db = sqlite3.connect(other)
+    db.execute(SUPERSEDE)
+    db.commit()
+    db.close()
+    store = HybridMemoryStorage(str(source), embedder=None, read_only=True)
+    aside = tmp_path / "aside.db"
+
+    def out():
+        os.rename(source, aside)
+        os.rename(other, source)
+    arm(boundary, store, monkeypatch, "first", when, out)
+    verify = memory_readonly._Pin.verify
+
+    def back(pin):
+        if aside.exists():
+            os.rename(source, other)
+            os.rename(aside, source)
+        verify(pin)
+    monkeypatch.setattr(memory_readonly._Pin, "verify", back)
+    assert "k1" in [r.key for r in store.retrieve(SCOPE, "signal")]
+    assert os.listdir(source.parent) == ["memory.db"]
+    assert os.listdir(other.parent) == ["memory.db"]
+
+
+def test_replacement_just_before_a_live_wal_open_is_refused_unopened(
+        source, tmp_path, monkeypatch):
+    make_wal(source)
+    other = make_wal(copy(source, tmp_path, "other"))
+    writer = open_writer(source)
+    writer.execute(NEW_ROW)
+    writer.commit()
+    pin = memory_readonly._pin
+
+    def replaced(*args):
+        held = pin(*args)
+        os.replace(other, source)
+        return held
+    monkeypatch.setattr(memory_readonly, "_pin", replaced)
+    monkeypatch.setattr(memory_readonly, "sqlite3", SimpleNamespace())  # Any open fails.
+    try:
+        before = files(source)
+        with pytest.raises(MemoryReadUnproven, match="replaced"):
+            memory_readonly.connect_read_only(str(source))
+        after = files(source)
+        assert {k: v for k, v in after.items() if k != "memory.db"} == {
+            k: v for k, v in before.items() if k != "memory.db"}
+    finally:
+        writer.close()
+
+
+@pytest.mark.parametrize("wal", [True, False])
+@pytest.mark.parametrize("missing", ["sqlite3_deserialize", "sqlite3_auto_extension"])
+def test_unbindable_descriptor_is_refused(source, monkeypatch, wal, missing):
+    if wal:
+        make_wal(source)
+    before, real = files(source), memory_readonly._library
+
+    class Without:
+        def __init__(self, library):
+            self._library = library
+
+        def __getattr__(self, name):
+            if name == missing:
+                raise AttributeError(name)
+            return getattr(self._library, name)
+    monkeypatch.setattr(memory_readonly, "_library",
+                        lambda path=None: Without(real(path)) if path else real())
     with pytest.raises(MemoryReadUnproven):
-        store.retrieve(SCOPE, "signal")
-    assert store.retrieve(SCOPE, "signal")
+        memory_readonly.connect_read_only(str(source))
+    assert files(source) == before
+    assert not any(file.pins for file in memory_readonly._FILES.values())
+    assert_writable(source)
+
+
+def test_crashed_rollback_writer_is_refused_a_live_one_is_not(source, tmp_path):
+    writer = sqlite3.connect(source)
+    target = tmp_path / "crashed" / "memory.db"
+    target.parent.mkdir()
+    try:
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute("UPDATE adr001_memory SET created=created+1")
+        assert os.path.getsize(f"{source}-journal")
+        store = HybridMemoryStorage(str(source), embedder=None, read_only=True)
+        assert store.retrieve(SCOPE, "signal")
+        shutil.copy(source, target)
+        journal = bytearray((source.parent / "memory.db-journal").read_bytes())
+        journal[:8] = bytes.fromhex("d9d505f920a163d7")  # Written out only at the commit.
+        (target.parent / "memory.db-journal").write_bytes(journal)
+        writer.commit()
+    finally:
+        writer.close()
+    before = files(target)
+    with pytest.raises(MemoryReadUnproven, match="journal"):
+        HybridMemoryStorage(str(target), embedder=None, read_only=True).retrieve(SCOPE, "signal")
+    assert files(target) == before
+
+
+def test_persistent_journal_of_a_finished_writer_is_harmless(source):
+    writer = sqlite3.connect(source)
+    writer.execute("PRAGMA journal_mode=PERSIST")
+    writer.execute("UPDATE adr001_memory SET created=created+1")
+    writer.commit()
+    writer.close()
+    assert os.path.getsize(f"{source}-journal")
+    before = files(source)
+    assert HybridMemoryStorage(str(source), embedder=None, read_only=True).retrieve(SCOPE, "signal")
+    assert files(source) == before
+
+
+# --- Descriptors of replaced files ---
+
+def descriptors(path):
+    """Descriptors of this process for the store, its replacements and its sidecars."""
+    found = []
+    for name in os.listdir("/proc/self/fd"):
+        try:
+            found.append(os.readlink(f"/proc/self/fd/{name}"))
+        except FileNotFoundError:
+            pass
+    return [name for name in found if name.startswith(str(path.parent))]
+
+
+def read_once(path):
+    db = memory_readonly.connect_read_only(str(path))
+    try:
+        return db.execute("SELECT count(*) FROM adr001_memory").fetchone()[0]
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("wal", [True, False])
+@pytest.mark.parametrize("aside", [True, False])
+def test_replacements_do_not_pile_up_descriptors(source, tmp_path, wal, aside):
+    if wal:
+        make_wal(source)
+    for turn in range(100):
+        assert read_once(source)
+        fresh = source.parent / "fresh"
+        shutil.copy(source, fresh)
+        if aside:
+            os.rename(source, source.parent / f"old{turn}")
+        os.replace(fresh, source)
+        assert len(descriptors(source)) <= 1
+    read_once(source)
+    assert len(descriptors(source)) == 1
+    assert not any(file.pins for file in memory_readonly._FILES.values())
+
+
+@pytest.mark.parametrize("wal", [True, False])
+def test_replacement_keeps_a_live_writers_locks(source, tmp_path, wal):
+    """Closing our descriptor would drop them: another process could then write too."""
+    if wal:
+        make_wal(source)
+    fresh = source.parent / "fresh"
+    shutil.copy(source, fresh)  # Now: a copy made later would itself drop the locks.
+    read_once(source)
+    writer = sqlite3.connect(source, timeout=0)
+    aside = source.parent / "aside.db"
+    try:
+        writer.execute("BEGIN IMMEDIATE")
+        # In WAL the store file itself carries only the shared lock: probe that one.
+        probe = ("import sqlite3,sys\ndb=sqlite3.connect(sys.argv[1],timeout=0)\n"
+                 "try:\n db.execute(sys.argv[2]).fetchall();"
+                 " print(db.execute('PRAGMA journal_mode').fetchone()[0])\n"
+                 "except sqlite3.OperationalError: print('locked')\n")
+        ask = "PRAGMA journal_mode=DELETE" if wal else "BEGIN IMMEDIATE"
+        if wal:  # Its sidecars move along, so the probe meets the same log.
+            for suffix in ("-wal", "-shm"):
+                os.rename(f"{source}{suffix}", f"{aside}{suffix}")
+        os.rename(source, aside)
+        os.replace(fresh, source)
+        for _ in range(3):
+            read_once(source)
+        inode = os.stat(aside).st_ino
+        assert any(key[2] == inode for key in memory_readonly._FILES)
+        done = subprocess.run([sys.executable, "-c", probe, str(aside), ask],
+                              capture_output=True, text=True, timeout=30)
+        assert done.stdout.strip() == "locked", done.stderr
+        writer.rollback()
+    finally:
+        writer.close()
+    read_once(source)  # The writer is gone, so nothing holds the old file any more.
+    assert not any(key[2] == inode for key in memory_readonly._FILES)
+
+
+def test_reads_leave_other_threads_connections_alone(source):
+    """The hook that reports our own connection runs in every thread's opens."""
+    make_wal(source)
+    stop, errors = threading.Event(), []
+
+    def churn():
+        try:
+            while not stop.is_set():
+                db = sqlite3.connect(":memory:")
+                assert db.execute("SELECT count(*) FROM sqlite_master").fetchone() == (0,)
+                db.close()
+        except Exception as exc:
+            errors.append(exc)
+
+    def read():
+        try:
+            for _ in range(200):
+                assert read_once(source)
+        except Exception as exc:
+            errors.append(exc)
+    churners = [threading.Thread(target=churn) for _ in range(2)]
+    readers = [threading.Thread(target=read) for _ in range(3)]
+    for thread in churners + readers:
+        thread.start()
+    for thread in readers:
+        thread.join(60)
+    stop.set()
+    for thread in churners:
+        thread.join(30)
+    assert errors == []
+    assert_writable(source)
+
+
+def test_close_from_the_wrong_thread_keeps_the_pin(source):
+    db = memory_readonly.connect_read_only(str(source))
+    raised = []
+
+    def close():
+        try:
+            db.close()
+        except sqlite3.ProgrammingError as exc:
+            raised.append(exc)
+    thread = threading.Thread(target=close)
+    thread.start()
+    thread.join(30)
+    assert raised
+    assert db.execute("SELECT count(*) FROM adr001_memory").fetchone()[0]
+    db.close()
 
 
 def test_exclusive_writer_is_a_typed_fallback(source):
