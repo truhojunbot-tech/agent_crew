@@ -25,6 +25,7 @@ from .memory_runtime import (
     _retrieval_rank, procedural_row_servable, procedural_servable_sql,
 )
 
+from .memory_readonly import connect_read_only
 from .memory_vectors import (
     OnnxMiniLMEmbedder, EndpointEmbedder, StorageRole, VectorAuthority,
     ensure_vector_schema, vector_targets_for_row, registry_for, decode,
@@ -389,59 +390,6 @@ def configured_embedder():
         return _LOCAL_EMBEDDERS[key]
 
 
-
-# One descriptor per store file, deliberately never closed: closing any
-# descriptor of a file drops every POSIX lock this process holds on it, which
-# would silently unlock a SQLite writer running in another thread.
-_HEADER_FDS: dict[tuple[int, int], int] = {}
-_HEADER_FDS_LOCK = threading.Lock()
-
-
-def _is_wal_file(path: str) -> bool:
-    """Read the journal format from the file header, without SQLite."""
-    with _HEADER_FDS_LOCK:
-        stat = os.stat(path)
-        fd = _HEADER_FDS.get((stat.st_dev, stat.st_ino))
-        if fd is None:
-            fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
-            stat = os.fstat(fd)
-            _HEADER_FDS[(stat.st_dev, stat.st_ino)] = fd
-        return os.pread(fd, 2, 18) == b"\x02\x02"
-
-
-def _read_only_uri(path: str) -> str:
-    """URI that reads ``path`` without creating or resizing any file (#1493).
-
-    ``mode=ro`` alone still creates missing ``-wal``/``-shm`` files beside a WAL
-    store, so it is used only when both exist. (``readonly_shm`` is no way out:
-    SQLite shares that mapping process-wide, so it breaks an in-process writer.)
-    A store with no log to read (cleanly closed) needs ``immutable``. That skips
-    locking for one short connection; if a writer opens the store meanwhile, the
-    final authority rejoin sees its log and rechecks every row.
-    A log without its index cannot be read without creating the index: refused,
-    and the caller gets the typed fallback.
-    """
-    resolved = Path(path).resolve()
-    uri = resolved.as_uri() + "?mode=ro"
-
-    def size(suffix):
-        try:
-            return os.stat(str(resolved) + suffix).st_size
-        except FileNotFoundError:
-            return None
-    try:
-        if not _is_wal_file(str(resolved)):
-            return uri
-        log, index = size("-wal"), size("-shm")
-    except OSError:
-        return uri  # Missing or unreadable: SQLite reports its own typed error.
-    if log is None or (log == 0 and index is None):
-        return uri + "&immutable=1"
-    if index is None:
-        raise sqlite3.OperationalError("WAL index is missing; reading would create it")
-    return uri
-
-
 class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
     """Scope in SQLite first; rank only those rowids with FTS5 and cosine.
 
@@ -451,6 +399,8 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
     instance gives; SERVING is refused because its lease is a lock file that
     would contend with the live owner. A missing or not yet migrated store is
     not an error: ``retrieve_ranked`` returns PARTIAL ``schema_incomplete``.
+    A store that cannot be proven current without touching its files is PARTIAL
+    too; ``retrieve``, which has no status, raises ``MemoryReadUnproven``.
     """
 
     def __init__(self, path: str, *, embedder=_UNSET,
@@ -489,14 +439,8 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
     def _connect(self, target, **kwargs) -> sqlite3.Connection:
         if not self.read_only:
             return super()._connect(target, **kwargs)
-        kwargs["uri"] = True
-        db = sqlite3.connect(_read_only_uri(self.path), **kwargs)
-        try:
-            db.execute("PRAGMA query_only=ON")
-        except BaseException:
-            db.close()
-            raise
-        return db
+        kwargs.pop("uri", None)  # The target is always this store, opened its own way.
+        return connect_read_only(self.path, **kwargs)
 
     def _read_only_gap(self, deadline) -> str:
         """Why this store cannot be ranked as is; empty when it can.
