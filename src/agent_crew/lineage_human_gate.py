@@ -15,6 +15,7 @@ import os
 import re
 import sqlite3
 import time
+from typing import Literal
 
 from agent_crew.protocol import RESULT_COMMIT_CONTEXT_KEY, normalize_pr_number
 from agent_crew.risk_tier import risk_declaration
@@ -845,7 +846,11 @@ def _replacement_refusal(conn, child, *, named, review_ctx, current_pr_head):
     reason = _replacement_head_refusal(ctx, current_pr_head, named=named, review_ctx=review_ctx)
     if reason:
         return reason
+    return _replacement_execution_refusal(conn, row, ctx, mode="named" if named else "void")
 
+
+def _replacement_execution_refusal(conn, row, ctx, *, mode: Literal["named", "void", "root"]):
+    """Check for worker output before applying the grant-specific requirements."""
     evidence = conn.execute(
         "SELECT error_info, summary, dispatched_at, dispatch_channel, dispatch_agent, "
         "dispatch_target, dispatch_attempt, push_at, dispatch_pane_id, last_heartbeat_at, "
@@ -854,13 +859,15 @@ def _replacement_refusal(conn, child, *, named, review_ctx, current_pr_head):
     ).fetchone()
     try:
         error = json.loads(evidence["error_info"] or "{}")
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return "invalid_error_info"
     if not isinstance(error, dict):
         return "invalid_error_info"
     if row["status"] == "timed_out" and error.get("final") is not False:
         return "final_timeout"
-    if any(ctx.get(k) for k in _COMMIT_KEYS) or _SUMMARY_COMMIT_RE.search(evidence["summary"] or ""):
+    if (any(ctx.get(k) for k in _COMMIT_KEYS)
+            or (mode == "root" and any(error.get(k) for k in _COMMIT_KEYS))
+            or _SUMMARY_COMMIT_RE.search(evidence["summary"] or "")):
         return "commit_recorded"
 
     events = set()
@@ -875,7 +882,7 @@ def _replacement_refusal(conn, child, *, named, review_ctx, current_pr_head):
         events.add(ev_name)
         try:
             fields = json.loads(event["fields"])
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             return "invalid_event_fields"
         if not isinstance(fields, dict) or any(fields.get(k) for k in _COMMIT_KEYS):
             return "invalid_or_commit_event"
@@ -884,7 +891,7 @@ def _replacement_refusal(conn, child, *, named, review_ctx, current_pr_head):
                 and event["at"] == posted):
             dispatcher_failed = True
             continue
-        if (named and row["status"] == "timed_out" and ev_name == "result"
+        if (mode == "named" and row["status"] == "timed_out" and ev_name == "result"
                 and fields.get("outcome") == "timed_out"
                 and fields.get("status") in (None, "timed_out")
                 and posted is not None and event["at"] == posted
@@ -909,9 +916,16 @@ def _replacement_refusal(conn, child, *, named, review_ctx, current_pr_head):
     elif posted is not None and not dispatcher_failed:
         return "worker_result_or_commit"
 
-    if named:
-        tags = {v.strip().lower() for v in (error.get("kind"), error.get("reason"))
-                if isinstance(v, str)}
+    tags = {v.strip().lower() for v in (error.get("kind"), error.get("reason"))
+            if isinstance(v, str) and v.strip()}
+    if mode == "root":
+        # A dispatch (even an earlier attempt) is not proof of worker output.
+        # Require the dispatcher's matching end record and a readable failure.
+        if not dispatcher_failed or not tags:
+            return "unproved_failure"
+        return None
+
+    if mode == "named":
         # Before #1403 the dispatcher left exhausted 429s typed as transient.
         legacy_exhausted_429 = (
             dispatcher_failed
@@ -1272,16 +1286,17 @@ def _reachable_nodes(seeds, edges):
     return seen
 
 
-def _replacement_root_count(by_id, declared, context):
+def _replacement_root_count(conn, parsed, by_id, declared, context):
     """Count admitted implement roots across the issue and its replacement graph.
 
     Walk the same stamped root_task_ids as the landing check in both directions.
     This includes forks off an older PR and links across issue renumbering.
-    Count each new PR supersession stamp. A successor reusing an existing
-    declaration receives no new stamp.
+    Keep even unspent stamps in the graph so they cannot disconnect history.
+    A successor reusing an existing declaration receives no new stamp.
     """
     edges = {}
     replacements = set()
+    candidates = set()
 
     def connect(a, b):
         edges.setdefault(a, set()).add(b)
@@ -1298,6 +1313,9 @@ def _replacement_root_count(by_id, declared, context):
             continue
         if history.get("pr_numbers"):
             replacements.add(node)
+            if (row["status"] == "failed" and row["pr_number"] is None
+                    and ctx.get("pr_number") is None):
+                candidates.add(node)
         # A later declaration resolves the PR to its stored lineage root.
         # Keep a stamped node reachable even when it has another parent.
         resolved = _parsed_root(by_id, node)
@@ -1317,7 +1335,25 @@ def _replacement_root_count(by_id, declared, context):
     seeds = set(declared)
     if key := issue_key(context):
         seeds.add(key)
-    return len(replacements & _reachable_nodes(seeds, edges))
+    reachable = replacements & _reachable_nodes(seeds, edges)
+    candidates &= reachable
+    if not candidates:
+        return len(reachable)
+
+    # Walk stored ancestry upwards only. A review of a sibling or a superseded
+    # PR is not evidence of work below this stamp.
+    reviewed_or_tested = _reachable_nodes(
+        (row["task_id"] for row, *_ in parsed if row["task_type"] in ("review", "test")),
+        {row["task_id"]: links for row, _, links, _ in parsed},
+    )
+    for node in candidates - reviewed_or_tested:
+        try:
+            if _replacement_execution_refusal(conn, *by_id[node], mode="root") is None:
+                reachable.remove(node)
+        except sqlite3.Error:
+            # Unreadable execution evidence cannot release a slot.
+            continue
+    return len(reachable)
 
 
 def admit_superseding_root(conn, *, project, description, task_context, task_id,
@@ -1406,7 +1442,7 @@ def admit_superseding_root(conn, *, project, description, task_context, task_id,
     reason = model_escalation_refusal(context, rca)
     if reason:
         return deny(reason)
-    if prs and _replacement_root_count(by_id, declared, context) >= 2:
+    if prs and _replacement_root_count(conn, parsed, by_id, declared, context) >= 2:
         return deny("replacement_roots_exhausted:design_round_required")
     return {"cap_inherited_from": history}
 

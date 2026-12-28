@@ -1,4 +1,6 @@
 """#1420 replacement budgets through the queue's admission and refusal writers."""
+import time
+
 import pytest
 
 from agent_crew.protocol import TaskResult
@@ -152,6 +154,77 @@ def test_distinct_pr_chains_on_the_same_issue_share_the_limit(q):
             q.enqueue(request)
         else:
             denied(q, request, EXHAUSTED)
+
+
+def fail_second_replacement(q, *, dispatcher=True, reason='wip_restore_conflict'):
+    exhausted(q)
+    q.enqueue(replacement('r1', OLD_PR, 'review'))
+    review_of(q, 'r1', 'rc1', NEW_PR)
+    q.enqueue(replacement('r2', NEW_PR, 'rc1'))
+    assert q.dequeue(agent='codex', role='implementer', claimed_via='dispatcher').task_id == 'r2'
+    q.record_dispatch('r2', channel='subprocess', agent='codex', target='pid:1489')
+    now = time.time()
+    assert q.park_codex_quota('r2', failed_at=now, reset_at=None, account_fingerprint=None)
+    assert q.resume_codex_quota('r2', probe=False, now=now)
+    assert q.dequeue(agent='codex', role='implementer', claimed_via='dispatcher').task_id == 'r2'
+    q.submit_result('r2', TaskResult(
+        task_id='r2', status='failed', summary=reason,
+        error_info={'kind': 'agent_failed', 'reason': reason, 'final': True}),
+        expected_status='in_progress', dispatcher_failed=dispatcher)
+
+
+@pytest.mark.parametrize('reason', ['wip_restore_conflict', 'another_dispatcher_failure'])
+def test_dispatcher_failure_without_work_leaves_one_replacement(q, reason):
+    fail_second_replacement(q, reason=reason)
+    assert q.enqueue(replacement('retry', NEW_PR, 'rc1')) == 'retry'
+    denied(q, replacement('third', NEW_PR, 'rc1'), EXHAUSTED)
+
+
+def test_worker_failure_spends_replacement_even_with_same_error(q):
+    fail_second_replacement(q, dispatcher=False)
+    denied(q, replacement('third', NEW_PR, 'rc1'), EXHAUSTED)
+
+
+@pytest.mark.parametrize('evidence', [
+    'review', 'test', 'indirect_review', 'pr', 'context_pr',
+    'commit', 'context_commit', 'error_commit', 'late_result',
+])
+def test_dispatcher_failure_with_work_spends_replacement(q, evidence):
+    fail_second_replacement(q)
+    if evidence in ('review', 'test'):
+        q.enqueue(task('child', evidence, prev_task_id='r2', pr_number=None))
+    elif evidence == 'indirect_review':
+        q.enqueue(task('middle', 'discuss', parent_task_id='r2', pr_number=None))
+        q.enqueue(task('child', 'review', prev_task_id='middle', pr_number=None))
+    elif evidence == 'pr':
+        with q._connect() as conn:
+            conn.execute("UPDATE tasks SET pr_number=? WHERE task_id='r2'", (NEW_PR + 1,))
+    elif evidence == 'context_pr':
+        q.patch_context('r2', {'pr_number': NEW_PR + 1})
+    elif evidence == 'context_commit':
+        q.patch_context('r2', {'commit': 'a' * 40})
+    elif evidence == 'error_commit':
+        q.annotate_error_info('r2', {'commit': 'a' * 40})
+    else:
+        q.record_exec_event('r2', evidence)
+    denied(q, replacement('third', NEW_PR, 'rc1'), EXHAUSTED)
+
+
+@pytest.mark.parametrize('corrupt', [
+    "UPDATE tasks SET error_info=NULL WHERE task_id='r2'",
+    "UPDATE tasks SET error_info='{}' WHERE task_id='r2'",
+    "UPDATE tasks SET error_info='{' WHERE task_id='r2'",
+    "UPDATE tasks SET error_info=CAST(x'FF' AS TEXT) WHERE task_id='r2'",
+    "UPDATE task_exec_events SET fields='[' WHERE task_id='r2' AND event='claimed'",
+    "UPDATE task_exec_events SET event='unknown' WHERE task_id='r2' AND event='dispatcher_failed'",
+    "UPDATE task_exec_events SET at=at-1 WHERE task_id='r2' AND event='dispatcher_failed'",
+    "DELETE FROM task_exec_events WHERE task_id='r2'",
+])
+def test_unknown_execution_evidence_spends_replacement(q, corrupt):
+    fail_second_replacement(q)
+    with q._connect() as conn:
+        conn.execute(corrupt)
+    denied(q, replacement('third', NEW_PR, 'rc1'), EXHAUSTED)
 
 
 def test_rca_naming_stored_pr_alone_cannot_bypass_replacement_limit(q):
