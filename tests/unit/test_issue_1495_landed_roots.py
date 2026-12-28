@@ -1,8 +1,11 @@
 """#1495 — landed roots hidden by a later supersession or an intermediate branch."""
 # ruff: noqa: F811  # Imported pytest fixtures
+import ast
 import hashlib
 import json
+import re
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -440,6 +443,43 @@ RECORDED = [
     # A resent result dropped or changed the PR its first record names.
     ('implement', 'completed', 1500, {'pr': None, **OUT_FIX}, {'commit': OUT, 'at': 1400}, False),
     ('implement', 'completed', 1500, {'pr': 999, **IN_FIX}, {'commit': IN, 'at': 1400}, False),
+    # Corrective round (c8167203936): a test or review head binding is a recorded
+    # commit with or without a verdict (pipeline.py hands the review's head to the test).
+    *((kind, status, *case) for status in ('failed', 'completed', 'cancelled') for kind, *case in [
+        ('test', 1500, {'expected_head_sha': OUT}, None, False),
+        ('test', 1500, {'expected_head_sha': IN}, None, True),
+        ('test', 1500, {'reviewed_sha': OUT}, None, False),
+        ('test', 1500, {'head_sha': OUT}, None, False),
+        ('test', 1500, {'reviewed_sha': IN, 'expected_head_sha': OUT}, None, False),
+        ('test', 1500, {'reviewed_sha': IN, 'expected_head_sha': IN}, None, True),
+        ('test', 1500, {'expected_head_sha': 'abc'}, None, False),
+        ('test', 1500, {'expected_head_sha': OUT}, {'status': 'failed'}, False),
+        ('test', 950, {'expected_head_sha': OUT}, None, True),  # before the failure
+        ('test', 2000, {'expected_head_sha': IN}, None, False),  # not before the merge
+        ('review', 1500, {'expected_head_sha': OUT, 'verdict': 'request_changes'}, None, False),
+        ('review', 1500, {'expected_head_sha': IN, 'verdict': 'request_changes'}, None, True),
+        ('review', 1500, {'expected_head_sha': OUT}, None, False),
+        ('review', 1500, {'head_sha': OUT}, None, False),
+        ('review', 1500, {'reviewed_sha': IN, 'expected_head_sha': OUT,
+                          'verdict': 'request_changes'}, None, False),
+        ('review', 1500, {'reviewed_sha': IN, 'head_sha': OUT}, None, False),
+        ('review', 1500, {'reviewed_sha': IN, 'expected_head_sha': IN,
+                          'verdict': 'request_changes'}, None, True),
+        ('review', 1500, dict(PINNED, chatgpt_request_artifact={'sha': OUT}), None, False),
+        ('review', 1500, dict(PINNED, verdict='request_changes',
+                              chatgpt_request_artifact={'sha': OUT}), None, False),
+        ('review', 1500, dict(PINNED, verdict='request_changes',
+                              chatgpt_request_artifact={'sha': IN}), None, True),
+        ('review', 1500, dict(PINNED, verdict='request_changes', approved_sha=OUT), None,
+         True),  # the head a delta re-review had approved before
+    ]),
+    ('review', 'failed', 1500, dict(PINNED, chatgpt_request_artifact={'sha': IN}), None, True),
+    ('review', 'completed', 1500, PINNED, None, False),  # completed, yet no verdict
+    # Dispatch binds the head before any result; a row that never posted one is still skipped.
+    ('test', 'failed', None, {'expected_head_sha': OUT}, None, True),
+    ('test', 'cancelled', None, {'reviewed_sha': OUT}, None, True),
+    ('review', 'cancelled', None, {'expected_head_sha': OUT}, None, True),
+    ('review', 'failed', None, {'reviewed_sha': OUT}, None, True),
 ]
 
 
@@ -462,6 +502,38 @@ def test_merge_covers_every_recorded_result(
     else:
         _insert_after_prefetch(monkeypatch, insert)
     _admits(q, request, admitted)
+
+
+#: Commit-valued names the runtime writes that are not a result's commit: the base a
+#: row was dispatched on, the head an earlier round judged, a receipt, a stage label.
+NOT_A_RESULT_COMMIT = {
+    'admission_head_sha', 'approved_sha', 'base_sha', 'chatgpt_request_pending_sha',
+    'chatgpt_review_missing_pinned_pr_or_sha', 'checkout_commit', 'claim_build_commit',
+    'commit_short', 'contract_sha', 'pr_head_sha', 'rebase_onto_floor_sha', 'rebase_onto_sha',
+    'rebase_source_sha', 'reviewed_head_sha', 'shadow_contract_sha', 'sync_base_sha',
+    'worktree_base_sha',
+}
+RUNTIME_WRITERS = ('queue', 'pipeline', 'server')
+
+
+def _commit_valued_names(module):
+    """Every string literal naming a sha or commit in a runtime module."""
+    source = Path(gate.__file__).with_name(f'{module}.py').read_text()
+    return {node.value for node in ast.walk(ast.parse(source))
+            if isinstance(node, ast.Constant) and isinstance(node.value, str)
+            and re.fullmatch(r'(?:[a-z]+_)*(?:sha|commit)(?:_[a-z]+)*', node.value)}
+
+
+def test_the_collector_knows_every_commit_field_the_runtime_records():
+    """A new commit-valued field in submit_result or the pipeline must be sorted here first."""
+    collected = {*gate._COMMIT_KEYS, *gate._RESULT_HEAD_KEYS, 'sha'}  # artifact / request sha
+    written = set().union(*(_commit_valued_names(module) for module in RUNTIME_WRITERS))
+    assert written - collected - NOT_A_RESULT_COMMIT == set()
+    assert collected & NOT_A_RESULT_COMMIT == set()
+    assert NOT_A_RESULT_COMMIT <= written  # no name on the list has gone stale
+    assert gate._recorded_heads('review', dict(PINNED, head_sha=IN), {'sha': IN}) == [IN, None, IN, IN]
+    assert gate._recorded_heads('test', {'expected_head_sha': IN}, {'sha': OUT}) == [None, IN, None]
+    assert gate._recorded_heads('implement', PINNED, {'sha': IN}) == ()
 
 
 @pytest.mark.parametrize('fields,at,admitted', [

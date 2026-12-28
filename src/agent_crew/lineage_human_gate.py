@@ -29,6 +29,12 @@ from agent_crew.role_mapping import PANE_PROVIDERS, provider_family
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _SUMMARY_COMMIT_RE = re.compile(r"\b[0-9a-fA-F]{7,64}\b")
 _COMMIT_KEYS = ("commit", "commit_sha", RESULT_COMMIT_CONTEXT_KEY)
+#: Every field a test or review row binds the head it judged in. Dispatch records
+#: them before any result (``pipeline.py`` hands a review's head to its test and to
+#: a stale re-review), so a row that never posted a result is still skipped, but a
+#: recorded result binds every one of them (#1495 c8167203936). On an implement row
+#: the same names bind the head it was dispatched to fix, not the commit it made.
+_RESULT_HEAD_KEYS = ("reviewed_sha", "expected_head_sha", "head_sha")
 _PREDISPATCH_BLOCKING_EVENTS = frozenset({
     "dispatched", "pushed", "started", "heartbeat",
 })
@@ -2968,7 +2974,9 @@ def _recorded_results(entries, pr, judged_id, conn):
     A task's result is recorded in its row and context, and its first result also
     in the outbox. None is preferred: each record adds its time and every commit
     it names, and ``None`` among the commits marks a result that should name one
-    but does not. Only a row without any record is skipped (#1495).
+    but does not. A test or review result also names every head its row is bound
+    to (:data:`_RESULT_HEAD_KEYS` and the review request artifact); bindings that
+    disagree are unclear. Only a row without any record is skipped (#1495).
     """
     results = []
     for row, ctx, _, repo_err, row_pr, pr_err in entries:
@@ -3018,7 +3026,9 @@ def _recorded_results(entries, pr, judged_id, conn):
                 or not verdicts <= {"approve", "request_changes"}
                 or any(state not in _VALID_RESULT_STATUSES for _, state, _ in records)):
             return None
-        judged = _checked_review_sha(ctx, expected_pr=pr)
+        head, conflict = _checked_shas(_recorded_heads(kind, ctx, request))
+        if conflict:
+            return None
         no_fix = same and _declares_no_fix(ctx, verified, first, artifact)
         for at, (_, state, commits) in zip(times, records):
             pins = {_checked_shas([commit]) for commit in commits if commit}
@@ -3028,10 +3038,20 @@ def _recorded_results(entries, pr, judged_id, conn):
             if state == "completed" and not (
                     verdicts if kind == "review" else pins or no_fix or kind != "implement"):
                 pins.add(None)
-            if verdicts and (judged or ctx.get("reviewed_sha") or "approve" in verdicts):
-                pins.add(judged)
+            if head or "approve" in verdicts:  # An approval must say of which head.
+                pins.add(head)
             results.append((at, pins))
     return results
+
+
+def _recorded_heads(kind, ctx, request):
+    """Every head binding a test or review row records; nothing for other rows."""
+    if kind not in ("review", "test"):
+        return ()
+    heads = [ctx.get(key) for key in _RESULT_HEAD_KEYS]
+    if kind == "review":
+        heads.append(request.get("sha"))
+    return heads
 
 
 def _declares_no_fix(ctx, verified, first, artifact):
