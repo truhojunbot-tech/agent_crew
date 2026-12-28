@@ -193,6 +193,75 @@ def test_incomplete_store_is_a_typed_fallback_not_a_migration(source, tmp_path, 
     assert_only_sqlite_files(path)
 
 
+INDEXES = ("idx_adr001_owner_principle", "idx_adr001_standing_scope", "idx_adr001_candidate_facts",
+           "idx_adr001_candidate_order", "idx_adr001_candidate_expiry")
+
+
+def change_indexes(path, names, replacement=""):
+    """Drop indexes; ``replacement`` columns recreate them under the same name."""
+    with sqlite3.connect(path) as db:
+        for name in names:
+            db.execute(f"DROP INDEX {name}")
+            if replacement:
+                db.execute(f"CREATE INDEX {name} ON adr001_memory({replacement})")
+    db.close()
+
+
+@pytest.mark.parametrize("names,replacement", [
+    (INDEXES, ""), *(((name,), "") for name in INDEXES), *(((name,), "layer,key") for name in INDEXES)])
+def test_store_without_the_bounded_read_indexes_is_incomplete(source, tmp_path, names, replacement):
+    """``hybrid_index_v1`` predates these indexes, so the marker does not prove them."""
+    path = copy(source, tmp_path, "ro")
+    change_indexes(path, names, replacement)
+    before = content(path, tmp_path)
+    store = HybridMemoryStorage(str(path), embedder=Embedder(), read_only=True)
+    result = hybrid(store)
+    assert (result["status"], result["reason"], rows(result)) == ("PARTIAL", "schema_incomplete", [])
+    head = store.render_head("alfred")
+    assert (head["mode"], head["status"], head["reason"], head["records"]) == (
+        "fallback", "PARTIAL", "schema_incomplete", [])
+    assert content(path, tmp_path) == before
+    assert_only_sqlite_files(path)
+    HybridMemoryStorage(str(path), embedder=None)  # The default mode provisions what is missing.
+    assert hybrid(store)["status"] == ("PARTIAL" if replacement else "COMPLETE")
+
+
+def test_provisioned_store_is_ready_and_other_indexes_do_not_matter(source, tmp_path):
+    path = copy(source, tmp_path, "ro")
+    with sqlite3.connect(path) as db:
+        present = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+        db.execute("CREATE INDEX idx_adr001_candidate_scope ON adr001_memory(layer)")  # Retired.
+    db.close()
+    assert set(INDEXES) <= present and len(memory_hybrid._BOUNDED_READ_INDEXES) == len(INDEXES)
+    default = HybridMemoryStorage(str(source), embedder=None)
+    store = HybridMemoryStorage(str(path), embedder=None, read_only=True)
+    assert store.render_head("alfred") == default.render_head("alfred")
+    result = hybrid(store)
+    assert result["status"] == "COMPLETE"
+    assert rows(result) and rows(result) == rows(hybrid(default))
+
+
+def test_one_request_checks_the_store_once(source, monkeypatch):
+    store = HybridMemoryStorage(str(source), embedder=None, read_only=True)
+    checks, check = [], store._read_only_gap
+    monkeypatch.setattr(store, "_read_only_gap", lambda deadline: checks.append(1) or check(deadline))
+    assert hybrid(store)["status"] == "COMPLETE" and len(checks) == 1
+    assert store.render_head("alfred").get("mode") != "fallback" and len(checks) == 2
+
+
+def test_fts_payload_and_rejoin_reads_share_the_read_only_connection(source, monkeypatch):
+    """The reads that rely on the checked indexes all open through ``_connect``."""
+    store = HybridMemoryStorage(str(source), embedder=None, read_only=True)
+    callers, connect = [], store._connect
+
+    def recorded(target, **kwargs):
+        callers.append(sys._getframe(1).f_code.co_name)
+        return connect(target, **kwargs)
+    monkeypatch.setattr(store, "_connect", recorded)
+    assert rows(hybrid(store))
+    assert {"_read_only_gap", "render_head", "read", "_payload_db", "effective_rows"} <= set(callers)
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory modes")
 def test_store_sqlite_cannot_open_is_a_typed_fallback(source, tmp_path):
     """A WAL store needs its index, which this directory does not let SQLite create."""
