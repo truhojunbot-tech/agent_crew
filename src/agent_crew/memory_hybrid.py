@@ -130,8 +130,8 @@ _CANDIDATE_SCOPE_INDEX = (
     "CREATE INDEX IF NOT EXISTS idx_adr001_candidate_facts ON adr001_memory(" +
     _SCOPE_COLUMNS + "," + _CANDIDATE_CLASS + ",created," + procedural_servable_until_sql() +
     "," + ",".join(_CANDIDATE_FACTS) + ") WHERE " + _CANDIDATE_LAYER_SQL + _CANDIDATE_LIVE_SQL)
-# SQLite appends the rowid only after the last column, so the index above
-# cannot order rows of one timestamp by rowid. This one can.
+# Scope and time only, so it is narrow: the cheapest source for the rowids in
+# scope that the FTS read is checked against.
 _CANDIDATE_ORDER_INDEX = (
     "CREATE INDEX IF NOT EXISTS idx_adr001_candidate_order ON adr001_memory(" +
     _SCOPE_COLUMNS + ",created) WHERE " + _CANDIDATE_LAYER_SQL + _CANDIDATE_LIVE_SQL +
@@ -159,12 +159,14 @@ _RETIRED_INDEXES = ("idx_adr001_standing_decision", "idx_adr001_candidate_scope"
 #: have no index bound; the rest is kept for the recent rows and the rejoin.
 FTS_BUDGET_SHARE = 1 / 3
 MIDDLE_CANDIDATE_LIMIT = 96
-#: Index entries one walk may visit per scope before it changes strategy (#1485).
+#: Index entries one walk may visit per scope and per timestamp of rows that
+#: never expire, or per scope for rows that do, before it stops (#1485).
 CANDIDATE_WALK_LIMIT = 4 * MIDDLE_CANDIDATE_LIMIT
 #: Payloads one response may read without rendering them (#1485).
 PAYLOAD_PROBE_LIMIT = 8
 #: ``middle_incomplete`` reasons: eligible rows may be missing from the middle.
 EXPIRING_ROWS_LIMIT = "EXPIRING_ROWS_LIMIT"
+TIED_ROWS_LIMIT = "TIED_ROWS_LIMIT"
 PAYLOAD_PROBES_SPENT = "PAYLOAD_PROBE_LIMIT"
 #: Every layer but ``checkpoint`` (#1160). The SQL spells the same set as a
 #: literal IN list so the (layer,key,scope) index serves the candidate reads;
@@ -691,9 +693,10 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
         """The newest effective candidates, by created DESC then rowid DESC.
 
         Returns records without payload and why the list may be incomplete
-        (``""`` if it is not). Work is bounded per scope, whatever the store
-        holds: rows that are expired, of another scope or of one timestamp are
-        not walked past ``CANDIDATE_WALK_LIMIT`` entries (#1485).
+        (``""`` if it is not). Everything comes from index entries, never from
+        a table row. Work is bounded per scope, whatever the store holds: rows
+        that are expired, of another scope or of one timestamp are not walked
+        past ``CANDIDATE_WALK_LIMIT`` entries (#1485).
         """
         clock, found, cuts = time.time(), [], []
 
@@ -713,7 +716,9 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
                         rows, run = rows + run, []
                         if len(rows) >= MIDDLE_CANDIDATE_LIMIT:
                             return rows, None
-                    if visited >= CANDIDATE_WALK_LIMIT:
+                    # Fewer than MIDDLE_CANDIDATE_LIMIT rows precede a run of
+                    # rows that never expire, so counting the run is a bound.
+                    if (visited if eligibility else len(run)) >= CANDIDATE_WALK_LIMIT:
                         return rows, row[:1]
                     previous = row[0]
                     if row[2] is None or row[2] > clock:
@@ -723,17 +728,10 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
         for exact in scopes:
             rows, cut = walk(exact, 0)
             if cut:
-                # Many rows share a timestamp: let the order index pick them.
-                # Only here are the picked rows, at most the candidate limit,
-                # described from the table.
-                known = {row[1]: row for row in rows}
-                order = [rowid for _, rowid in db.execute(
-                    _CANDIDATE_ORDER, [*exact, MIDDLE_CANDIDATE_LIMIT])]
-                unknown = [rowid for rowid in order if rowid not in known]
-                known.update((row[1], row) for row in db.execute(
-                    _CANDIDATE_SELECT + "m.rowid IN (" + ",".join("?" for _ in unknown) + ")",
-                    unknown))
-                rows = [known[rowid] for rowid in order if rowid in known]
+                # The index holds one timestamp in no useful order, so the
+                # newest rowids of a longer run are unknown. Describing them
+                # would read table rows that may never be rendered.
+                cuts.append((cut, TIED_ROWS_LIMIT))
             expiring, cut = walk(exact, 1)
             if cut:
                 # Mostly expired rows: read the unexpired ones by expiry. With
@@ -744,7 +742,7 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
                     expiring = unexpired
                 else:
                     # Known down to the last whole timestamp of the walk.
-                    cuts.append(cut)
+                    cuts.append((cut, EXPIRING_ROWS_LIMIT))
             found.extend((row, exact) for row in rows + expiring)
         found.sort(key=lambda item: newest_first(item[0]), reverse=True)
         found = found[:MIDDLE_CANDIDATE_LIMIT]
@@ -753,9 +751,9 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
             return created is not None, created or 0
 
         # A cut only matters if a row at or below it could have been returned.
-        missing = any(len(found) < MIDDLE_CANDIDATE_LIMIT or
-                      time_of(found[-1][0][0]) <= time_of(cut[0]) for cut in cuts)
-        return [_candidate_record(*item) for item in found], EXPIRING_ROWS_LIMIT if missing else ""
+        missing = [reason for cut, reason in cuts if len(found) < MIDDLE_CANDIDATE_LIMIT or
+                   time_of(found[-1][0][0]) <= time_of(cut[0])]
+        return [_candidate_record(*item) for item in found], missing[0] if missing else ""
 
     @staticmethod
     def _load_rows(db: sqlite3.Connection, ids: list[int]) -> dict[int, dict]:

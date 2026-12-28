@@ -349,8 +349,9 @@ def test_principle_index_on_already_migrated_store(tmp_path, monkeypatch):
         db.execute("DROP INDEX IF EXISTS idx_adr001_standing_scope")
         db.executemany(
             "INSERT INTO adr001_memory(layer,key,value,scope,version,created) "
-            "VALUES('procedural',?,'{}',?,1,1)",
-            ((f"other:{i}", '{"project":"alfred"}') for i in range(1000)))
+            "VALUES('procedural',?,'{}',?,1,?)",
+            # Distinct times: a longer run of one time is a PARTIAL answer (#1485).
+            ((f"other:{i}", '{"project":"alfred"}', i / 1000) for i in range(1000)))
         before = db.execute("SELECT rowid,* FROM adr001_memory ORDER BY rowid").fetchall()
     monkeypatch.setattr(memory_hybrid, "ensure_index_schema", lambda db: pytest.fail("backfill"))
     store = HybridMemoryStorage(path, embedder=None)

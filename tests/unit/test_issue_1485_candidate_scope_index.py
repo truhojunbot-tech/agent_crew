@@ -422,6 +422,47 @@ def test_rows_that_are_not_rendered_cost_no_table_page(tmp_path):
     assert none < 30 and two < none + 30 and eager > MIDDLE_CANDIDATE_LIMIT * 5, (none, two, eager)
 
 
+@pytest.mark.parametrize("tied", [96, 383, 384, 385, 1000])
+def test_large_rows_of_one_timestamp_cost_no_table_page(tmp_path, tied):
+    """Ties, large values and none or one that fits, together (review of PR #1492)."""
+    store = HybridMemoryStorage(str(tmp_path / "memory.db"), embedder=None)
+    with sqlite3.connect(store.path) as db:
+        for i in range(tied):
+            _insert(db, f"k{i}", created=5, value={"text": "x" * 20_000, "n": i})
+    cut = tied > memory_hybrid.CANDIDATE_WALK_LIMIT
+    # The whole read, on one new connection: every table row it touches is at
+    # least five pages, and a describing read touched 96 of them.
+    (rows, incomplete), _, pages = _cost(store, _recent(store))
+    assert incomplete == ("TIED_ROWS_LIMIT" if cut else "")
+    with closing(sqlite3.connect(store.path)) as db:
+        assert [row["rowid"] for row in rows] == ([] if cut else _legacy_recent(db, READ))
+        ids = _legacy_recent(db, READ)
+    _, _, described = _cost(store, lambda db: db.execute(
+        memory_hybrid._CANDIDATE_SELECT + "m.rowid IN (" + ",".join(map(str, ids)) + ")").fetchall())
+    # Negative control: describing the same rows from the table, as before.
+    assert pages < 60 and described > MIDDLE_CANDIDATE_LIMIT * 5, (pages, described)
+    for k, byte_budget, fitting in ((30, 10_000, 0), (0, 65_536, 0), (1, 65_536, 1),
+                                    (96, 25_000, 1), (96, 65_536, 3)):
+        result, read = _loads(store, k, byte_budget)
+        rendered = [row["rowid"] for row in result["middle"]]
+        assert read == rendered == ([] if cut else ids[:fitting]), (k, byte_budget)
+        assert (result["status"], result["reason"], result["middle_incomplete"]) == (
+            ("PARTIAL", "TIED_ROWS_LIMIT", "TIED_ROWS_LIMIT") if cut else ("COMPLETE", "", ""))
+
+
+def test_a_cut_tied_run_does_not_matter_behind_enough_newer_rows(tmp_path):
+    store = HybridMemoryStorage(str(tmp_path / "memory.db"), embedder=None)
+    with sqlite3.connect(store.path) as db:
+        for i in range(1000):
+            _insert(db, f"k{i}", created=5, value={"text": "x" * 5_000, "n": i})
+        for i in range(MIDDLE_CANDIDATE_LIMIT):
+            _insert(db, f"n{i}", created=6 + i, scope='{"fleet":"fleet"}')
+    (rows, incomplete), _, _ = _cost(store, _recent(store))
+    with closing(sqlite3.connect(store.path)) as db:
+        assert [row["rowid"] for row in rows] == _legacy_recent(db, READ)
+    assert incomplete == "" and _ranked(store)["status"] == "COMPLETE"
+
+
 def test_deadline_spent_during_payload_reads_is_a_typed_fallback(tmp_path, monkeypatch):
     store = HybridMemoryStorage(str(tmp_path / "memory.db"), embedder=None)
     with sqlite3.connect(store.path) as db:
@@ -501,8 +542,17 @@ def test_recent_read_is_bounded_for_growing_cohorts(tmp_path, name):
         store = _cohort(tmp_path, name, count)
         (rows, incomplete), steps, pages = _cost(store, _recent(store))
         with closing(sqlite3.connect(store.path)) as db:
-            assert [row["rowid"] for row in rows] == _legacy_recent(db, READ)
-        assert len(rows) == MIDDLE_CANDIDATE_LIMIT and incomplete == ""
+            expected = _legacy_recent(db, READ)
+            if name == "tied":
+                # The run is over the walk limit: only the rows newer than it
+                # and those of other walks are known, and the result says so.
+                assert incomplete == "TIED_ROWS_LIMIT"
+                assert [row["key"] for row in rows] == [
+                    "valid4", "valid3", "valid2", "valid1", "valid0"]
+                assert [row["rowid"] for row in rows[:2]] == expected[:2]
+            else:
+                assert [row["rowid"] for row in rows] == expected
+                assert len(rows) == MIDDLE_CANDIDATE_LIMIT and incomplete == ""
         with closing(sqlite3.connect(store.path)) as db:
             kinds = dict(db.execute("SELECT " + memory_hybrid._CANDIDATE_CLASS +
                                     ",count(*) FROM adr001_memory GROUP BY 1"))
@@ -524,7 +574,8 @@ def test_recent_read_at_the_limits_and_expiry_boundaries(tmp_path, monkeypatch):
     limit, walk = MIDDLE_CANDIDATE_LIMIT, memory_hybrid.CANDIDATE_WALK_LIMIT
     for case, (newer, tied) in enumerate([
             (0, limit), (0, limit + 1), (1, limit), (limit - 1, 5), (limit, 5), (3, walk - 3),
-            (3, walk - 2), (0, walk), (0, walk + 1), (limit - 1, walk + 5), (0, 0)]):
+            (3, walk - 2), (0, walk), (limit - 1, walk), (0, walk + 1), (limit - 1, walk + 5),
+            (limit, walk + 5), (0, 0)]):
         store = HybridMemoryStorage(str(tmp_path / f"b{case}.db"), embedder=None)
         expected = []
         with sqlite3.connect(store.path) as db:
@@ -542,9 +593,13 @@ def test_recent_read_at_the_limits_and_expiry_boundaries(tmp_path, monkeypatch):
                 if served:
                     expected.append((True, 10, rowid))
         (rows, incomplete), _, _ = _cost(store, _recent(store))
+        cut = tied > walk and newer < limit
+        if cut:
+            # Neither the run nor older rows of that walk; the expiring row stays.
+            expected = [row for row in expected if row[1] > 10] + expected[-1:]
         assert [row["rowid"] for row in rows] == [
             rowid for _, _, rowid in sorted(expected, reverse=True)[:limit]], (newer, tied)
-        assert incomplete == ""
+        assert incomplete == ("TIED_ROWS_LIMIT" if cut else ""), (newer, tied)
 
 
 def test_too_many_expiring_rows_are_reported_not_hidden(tmp_path):
