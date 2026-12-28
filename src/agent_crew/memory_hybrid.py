@@ -43,6 +43,12 @@ LAZY_EMBED_BATCH = 2
 RRF_K = 60
 HEAD_PRINCIPLE_BYTES = 3600
 HEAD_STANDING_BYTES = 2000
+# Keep the partial index and read predicates identical (#1485). GLOB treats
+# the underscore in the key prefix literally. A row matching both occurs once.
+_OWNER_PRINCIPLE_SQL = ("layer='procedural' AND (key GLOB 'owner_principle:*' "
+                        "OR json_extract(value,'$.kind')='owner_principle')")
+_OWNER_PRINCIPLE_INDEX = ("CREATE INDEX IF NOT EXISTS idx_adr001_owner_principle "
+                          "ON adr001_memory(layer,key,scope) WHERE " + _OWNER_PRINCIPLE_SQL)
 MIDDLE_CANDIDATE_LIMIT = 96
 #: Every layer but ``checkpoint`` (#1160). The SQL spells the same set as a
 #: literal IN list so the (layer,key,scope) index serves the candidate reads;
@@ -440,6 +446,9 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
                 db.execute("BEGIN IMMEDIATE")
                 ensure_index_schema(db)
             db.commit()
+            # Also provision stores already marked hybrid_index_v1, without
+            # replaying the legacy migration or rebuilding FTS.
+            db.execute(_OWNER_PRINCIPLE_INDEX)
             vector_schema_started = time.perf_counter()
             self._run_migration_once(db, "hybrid_vec_contract_v1", ensure_vector_schema)
             db.commit()
@@ -522,27 +531,51 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
     def render_head(self, project: str, fleet: str = "", *, deadline=None, cancel=None) -> dict:
         """Deterministic SQL view used by both dispatch and the HTTP hook."""
         now = self._budget_clock().clock
+        started = now()
+        deadline = deadline if deadline is not None else started + LATENCY_BUDGET_SECONDS
+        # Neither read may consume the other one's half of the remaining
+        # budget. Check small reads too: they may never fire the VM handler.
+        share = (deadline - started) / 2
+        query_deadline = started + share
+
+        def stopped():
+            return now() >= query_deadline or (cancel is not None and cancel.is_set())
+
+        def fallback():
+            return {"records": [], "standing_overflow": [], "standing_trimmed": 0,
+                    "head_hash": "", "mode": "fallback", "status": "PARTIAL",
+                    "reason": "cancelled" if cancel is not None and cancel.is_set() else "deadline"}
+
+        if stopped():
+            return fallback()
         clause, params = _scope_sql(MemoryScope(project=project, fleet=fleet))
         prefix = ("SELECT m.rowid,m.layer,m.key,m.value,m.scope,m.version,m.created,m.incarnation "
                   "FROM adr001_memory m WHERE " + clause + " AND " + _effective_sql())
-        deadline = deadline if deadline is not None else now() + LATENCY_BUDGET_SECONDS
-        with closing(sqlite3.connect(Path(self.path).resolve().as_uri() + "?mode=ro", uri=True,
-                                     timeout=max(0, deadline - now()))) as db:
-            db.set_progress_handler(lambda: now() >= deadline
-                                    or (cancel is not None and cancel.is_set()), 1000)
-            principles = _servable([_row_record(row) for row in db.execute(
-                prefix + " AND m.layer='procedural' AND "
-                "(m.key LIKE 'owner_principle:%' OR json_extract(m.value,'$.kind')='owner_principle') "
-                "ORDER BY m.key", params)])
-            # Standing decisions live in layer='decision' only: its one writer
-            # (alfred owner_channel.write_standing_decision) puts them there.
-            # Without the layer the kind test ran json_extract on every row in
-            # scope, checkpoints included (#1160).
-            standing = [_row_record(row) for row in db.execute(
-                prefix + " AND m.layer='decision' AND "
-                "json_extract(m.value,'$.kind')='standing_decision' "
-                "ORDER BY json_extract(m.value,'$.verb'),json_extract(m.value,'$.subject'),"
-                "json_extract(m.value,'$.source_message_id')", params)]
+        try:
+            uri = Path(self.path).resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=share)) as db:
+                db.set_progress_handler(stopped, 1000)
+                principles = _servable([_row_record(row) for row in db.execute(
+                    prefix + " AND " + _OWNER_PRINCIPLE_SQL + " ORDER BY m.key", params)])
+                if stopped():
+                    return fallback()
+                query_deadline = min(deadline, now() + share)
+                # Standing decisions live in layer='decision' only: its one writer
+                # (alfred owner_channel.write_standing_decision) puts them there.
+                # Without the layer the kind test ran json_extract on every row in
+                # scope, checkpoints included (#1160).
+                standing = [_row_record(row) for row in db.execute(
+                    prefix + " AND m.layer='decision' AND "
+                    "json_extract(m.value,'$.kind')='standing_decision' "
+                    "ORDER BY json_extract(m.value,'$.verb'),json_extract(m.value,'$.subject'),"
+                    "json_extract(m.value,'$.source_message_id')", params)]
+        except sqlite3.OperationalError:
+            if not stopped():
+                raise
+            return fallback()
+        if stopped():
+            return fallback()
+        query_deadline = deadline
         head, overflow, seen = [], [], set()
         for group, cap, force_overflow in ((principles, HEAD_PRINCIPLE_BYTES, False),
                                            (standing, HEAD_STANDING_BYTES, True)):
@@ -557,6 +590,8 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
                 elif force_overflow:
                     overflow.append(record)
         rendered = json.dumps(head, sort_keys=True, ensure_ascii=False).encode()
+        if stopped():
+            return fallback()
         return {"records": head, "standing_overflow": overflow,
                 "standing_trimmed": len([r for r in overflow if r in standing]),
                 "head_hash": hashlib.sha256(rendered).hexdigest()}
@@ -780,7 +815,7 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
         state = response_state if response_state is not None else {}
         deadline = min(started + .295, deadline) if deadline is not None else started + .295
         k, byte_budget = min(96, max(0, k)), min(65536, max(0, byte_budget))
-        entered = not marker.is_set() and self._retrieve_slot.acquire(blocking=False)
+        entered = started < deadline and not marker.is_set() and self._retrieve_slot.acquire(blocking=False)
         if entered:
             def work():
                 try:
@@ -879,6 +914,12 @@ class HybridMemoryStorage(VectorAuthority, SQLiteMemoryStorage, MemoryStorage):
         deadline = started + budget_seconds
         budget_ms = budget_seconds * 1000
         head = self.render_head(scope.project, scope.fleet, deadline=deadline, cancel=fallback_marker)
+        if head.get("mode") == "fallback":
+            self._record_fallback(fallback_marker)
+            result = partial_response(head["reason"], started, model_id=self.model_id, clock=now)
+            result.update(head_verification="unverified", vector_used=False,
+                          vector_unavailable=self._local.reason or "VECTOR_BUDGET_EXCEEDED")
+            return result
         if response_state is not None:
             # Immutable handoff: render-time filtering below must never mutate it.
             response_state['head_snapshot'] = json.dumps(head, sort_keys=True,
