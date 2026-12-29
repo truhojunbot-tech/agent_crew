@@ -46,6 +46,24 @@ def test_first_hybrid_open_provisions_index_with_revision_columns(tmp_path):
         assert INDEX in indexes(db)
 
 
+def test_project_layer_index_follows_hybrid_rollback_and_reopen(tmp_path):
+    from scripts.drop_hybrid_memory import drop_hybrid_schema
+
+    path = tmp_path / "hybrid.db"
+    HybridMemoryStorage(str(path), embedder=None).close()
+    drop_hybrid_schema(path, apply=False)
+    with sqlite3.connect(path) as db:
+        assert INDEX in indexes(db)
+
+    drop_hybrid_schema(path, apply=True)
+    with sqlite3.connect(path) as db:
+        assert INDEX not in indexes(db)
+
+    HybridMemoryStorage(str(path), embedder=None).close()
+    with sqlite3.connect(path) as db:
+        assert INDEX in indexes(db)
+
+
 def test_writable_open_creates_index_once(revision_db):
     SQLiteMemoryStorage(revision_db)
     with sqlite3.connect(revision_db) as db:
