@@ -36,10 +36,16 @@ def main(argv=None):
             # As in queue admission, never hold a read lock across GitHub.
             # On a racing commit, decide again with only the cached evidence.
             version = conn.execute('PRAGMA data_version').fetchone()[0]
-            _, fields = admit_lineage_extra_round(conn, **admission, allow_pr_state_lookup=True)
+            refusal = None
+            try:
+                _, fields = admit_lineage_extra_round(conn, **admission, allow_pr_state_lookup=True)
+            except LineageHumanGateError as exc:
+                refusal = exc
             if conn.execute('PRAGMA data_version').fetchone()[0] != version:
                 conn.execute('BEGIN')
-                _, fields = admit_lineage_extra_round(conn, **admission)
+                _, fields = admit_lineage_extra_round(conn, **admission, allow_pr_state_lookup=False)
+            elif refusal is not None:
+                raise refusal
             print(fields['design_decision_id'])
     except (OSError, sqlite3.Error, LineageHumanGateError, KeyError, ValueError, TypeError) as exc:
         parser.error(str(exc))

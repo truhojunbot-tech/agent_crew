@@ -182,6 +182,7 @@ def rollback_journal(monkeypatch):
     ('spent', 'extra_rounds_exhausted'),
     ('corrective', None),
     ('design', None),
+    ('design-torn-refusal', None),
     ('design-rebuild', None),
 ])
 def test_authority_age_stops_only_at_verified_other_pr(
@@ -216,7 +217,8 @@ def test_authority_age_stops_only_at_verified_other_pr(
 
     refused_review('build', 'review')
     request = grant(extra('x1'))
-    if case in ('design', 'corrective', 'spent'):
+    is_design = case in ('design', 'design-torn-refusal')
+    if is_design or case in ('corrective', 'spent'):
         q.enqueue(request)
         refused_review('x1', 'review2')
         q.enqueue(grant(extra('x2', 'review2', 'c222')))
@@ -224,7 +226,7 @@ def test_authority_age_stops_only_at_verified_other_pr(
         request = grant(extra('x3', 'review3', 'c333'))
         if case == 'corrective':
             request = grant(corrective(model_escalation={'claude': 'claude-fable-5-1'}))
-        if case == 'design':
+        if is_design:
             request = grant(design('third', 'review3'))
             binding = (ATHENA_REPO, '618', root, 'review3', '333', 'third', '7671297929')
             q = signed_queue(q, tmp_path, binding=binding)
@@ -250,6 +252,8 @@ def test_authority_age_stops_only_at_verified_other_pr(
         request.context['base_branch'] = 'release'
     if case == 'cold-fallback':
         monkeypatch.setattr(TaskQueue, '_admission_precheck', lambda *a, **kw: None)
+    if case == 'design-torn-refusal':
+        q.patch_context(root, {'owner_gate': 'HOLD'})
 
     # Exercise verified_landing_at, including the merge association and pinned base.
     old = pull(old_pr, HEAD_A, 'agent/618', merged=case not in ('open', 'closed'))
@@ -266,21 +270,28 @@ def test_authority_age_stops_only_at_verified_other_pr(
 
     def read(pr, repo, **kwargs):
         calls.append((repo, pr, trace.write_open()))
-        if case == 'design' and len(calls) == 1:
+        if is_design and len(calls) == 1:
             # A writer can commit during the CLI lookup. The refreshed
             # decision must reuse this verified landing.
             with sqlite3.connect(q.db_path, timeout=0) as other:
-                other.execute("INSERT INTO task_exec_events (task_id, event, at, fields) "
-                              "VALUES ('elsewhere', 'probe', 0, '{}')")
+                if case == 'design-torn-refusal':
+                    # The unlocked pass still sees HOLD in its parsed rows.
+                    other.execute("UPDATE tasks SET context=json_remove(context, '$.owner_gate') "
+                                  "WHERE task_id=?", (root,))
+                else:
+                    other.execute("INSERT INTO task_exec_events (task_id, event, at, fields) "
+                                  "VALUES ('elsewhere', 'probe', 0, '{}')")
         return metadata(pr, repo=repo, **kwargs)
 
     monkeypatch.setattr(github, 'pr_landing_metadata', read)
-    if case == 'design':
+    if is_design:
         from agent_crew.design_decision_id import main
         path = tmp_path / 'request.json'
         path.write_text(json.dumps(asdict(request)))
+        trace.statements.clear()
         main([str(q.db_path), str(path)])
         assert calls == [(ATHENA_REPO, 619, False)]
+        assert 'BEGIN' in trace.statements
     if refusal:
         denied(q, request, refusal)
     else:
@@ -289,6 +300,58 @@ def test_authority_age_stops_only_at_verified_other_pr(
         assert calls == [(ATHENA_REPO, 619, False)]
     if case in ('same-pr', 'cold-fallback', 'old-after-landing', 'conflicting-pr'):
         assert calls == []
+
+
+@pytest.mark.parametrize('history, parents, destination, allowed', [
+    pytest.param([('root', 100, 20, None), ('build', 100, 40, 'root'),
+                  ('sibling', 200, 41, 'root')], ['build'], 100, False, id='merged-sibling'),
+    pytest.param([('prior', 619, 21, None), ('build', 1754, 22, 'prior'),
+                  ('sibling', 1800, 40, 'prior')], ['build'], 1754, False, id='sibling-after-landing'),
+    pytest.param([('root', 1754, 20, None), ('child', 619, 21, 'root')],
+                 ['root'], 1754, False, id='merged-child'),
+    pytest.param([('root', 1754, 20, None), ('mid', 620, 40, 'root')],
+                 ['mid'], 1754, False, id='return-to-old-pr'),
+    pytest.param([('z-approval', 619, 21, None), ('a-build', 1754, 21, 'z-approval')],
+                 ['a-build'], 1754, False, id='tied-child'),
+    pytest.param([('prior', 619, 21, None), ('post619', 619, 22, 'prior')],
+                 ['post619'], 1754, False, id='after-merge'),
+    pytest.param([('root', 100, 20, None), ('child', 619, 21, 'root')],
+                 ['root'], 1754, False, id='child-of-unmerged-ancestor'),
+    pytest.param([('root', 100, 20, None), ('left', 619, 21, 'root'),
+                  ('right', 101, 20, 'root')], ['left', 'right'], 1754, False, id='uncovered-parent'),
+    pytest.param([('root', 100, 20, None), ('left', 619, 21, 'root'),
+                  ('right', 620, 40, 'root')], ['left', 'right'], 1754, True, id='both-landed'),
+    pytest.param([('root', 100, 20, None), ('at-merge', 619, 21, 'root')],
+                 ['at-merge'], 1754, True, id='exact-merge-time'),
+])
+def test_age_requires_a_landing_on_each_parent_path(
+        q, monkeypatch, history, parents, destination, allowed):
+    """Days count from Nov 1. Only 619 (Nov 21) and the December side PRs landed."""
+    def day(n):
+        return datetime(2026, 11, 1, tzinfo=timezone.utc).timestamp() + (n - 1) * 86400
+
+    for name, pr, _, parent in history:
+        links = {'prev_task_id': parent} if parent else {}
+        q.enqueue(task(name, pr_number=pr, **links))
+        _complete(q, name, pr_number=pr)
+    links = dict(zip(('prev_task_id', 'parent_task_id'), parents))
+    q.enqueue(task('review', 'review', pr_number=destination, **links))
+    _complete(q, 'review', pr_number=destination, verdict='request_changes')
+    refuse(q, 'review')
+    with q._connect() as conn:
+        conn.executemany('UPDATE tasks SET created_at=? WHERE task_id=?',
+                         [(day(created), name) for name, _, created, _ in history])
+    calls = _mock_pr_metadata(monkeypatch, {
+        (REPO, pr): _merged(merged_at=day(21 if pr == 619 else 42))
+        for pr in (619, 620, 200, 1800)
+    })
+    request = extra('x1', pr_number=destination)
+    if allowed:
+        assert q.enqueue(request) == 'x1'
+        assert {number for _, number in calls} == {pr for _, pr, _, _ in history if pr != 100}
+    else:
+        denied(q, request, 'nonretroactive_lineage')
+    assert all(number not in (200, 1800, destination) for _, number in calls)
 
 
 # ── PR metadata helper unit tests (squash merge source head, fail-closed) ─────

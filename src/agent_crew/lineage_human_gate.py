@@ -4666,23 +4666,25 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         pr_states = {}
     tips = {} if allow_pr_state_lookup and not record else None
 
-    def landed_other_pr(number):
-        if rebuild_round:
-            # A validated rebuild has a new branch with no PR. Its design
-            # landing was verified against this base by _design_rebuild_refusal.
-            if number == rebuild_facts["subject"]["design_pr"]:
-                return True
-        elif number == pr or successor_pr_identity(pr, context) != (repo, pr):
+    def landed_other_pr(number, created):
+        if not rebuild_round and (number == pr or successor_pr_identity(pr, context) != (repo, pr)):
             return False
-        meta = _landing_metadata(
-            pr_states, repo, number, context.get("base_branch", "main"), tips=tips)
-        return _valid_epoch(meta.get("landed_at")) is not None
+        if rebuild_round and number == rebuild_facts["subject"]["design_pr"]:
+            # A validated rebuild starts a new branch without a PR. Its
+            # design landing was already verified against this base.
+            facts = rebuild_facts
+        else:
+            facts = _landing_metadata(
+                pr_states, repo, number, context.get("base_branch", "main"), tips=tips)
+        landed_at = _valid_epoch(facts.get("landed_at"))
+        return landed_at is not None and created <= landed_at
 
     if rebuild_round:
         refused_roots, reason = _design_rebuild_refusal(
             conn, parsed, context, pr=pr, branch=branch, facts=rebuild_facts)
         reason = f"{DESIGN_REBUILD_ROUND}:{reason}" if reason else _lineage_rows_refusal(
-            context, shared_rows, rows, repo=repo, issue=issue, landed_other_pr=landed_other_pr)
+            context, shared_rows, by_id, repo=repo, issue=issue, pr=pr,
+            seeds=own_seeds, landed_other_pr=landed_other_pr)
         if reason:
             return deny(reason)
         fields = {key: grant[key] for key in (*expected, "grant_kind", "authorizer")}
@@ -5064,7 +5066,8 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
             return deny("review_not_from_previous_round")
 
     reason = _lineage_rows_refusal(
-        context, shared_rows, rows, repo=repo, issue=issue, landed_other_pr=landed_other_pr)
+        context, shared_rows, by_id, repo=repo, issue=issue, pr=pr,
+        seeds=own_seeds, landed_other_pr=landed_other_pr)
     if reason:
         return deny(reason)
     # Only the derived identifier may enter the one-use ledger.
@@ -5105,13 +5108,14 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     record_lineage_extra_round(conn, admission)
 
 
-def _lineage_rows_refusal(context, shared_rows, rows, *, repo, issue, landed_other_pr):
+def _lineage_rows_refusal(context, shared_rows, by_id, *, repo, issue, pr, seeds, landed_other_pr):
     """The per-row issue, repo, age and technical checks every grant passes."""
     for row, ctx in shared_rows:
         row_issue = ctx.get("issue", ctx.get("issue_number"))
         if row_issue is not None and row_issue != issue:
             return "conflicting_lineage_issue"
-    for row, ctx in rows:
+    old = set()
+    for node, (row, ctx) in by_id.items():
         if ctx.get("repo") != repo:
             return "unknown_capability:repo"
         row_issue = ctx.get("issue", ctx.get("issue_number"))
@@ -5120,18 +5124,31 @@ def _lineage_rows_refusal(context, shared_rows, rows, *, repo, issue, landed_oth
         created = row["created_at"]
         if not isinstance(created, (int, float)) or not math.isfinite(created):
             return "nonretroactive_lineage"
-    # Only a landing at or newer than the first pre-authority row can
-    # exempt it. Defer lookups until then so modern chains need none.
-    candidates = {}
-    for row, ctx in sorted(rows, key=lambda pair: _sqlite_desc_key(pair[0]), reverse=True):
-        number, _ = _checked_row_pr(row, ctx)
-        if number is not None:
-            candidates[number] = None
-        if row["created_at"] < _TECHNICAL_AUTHORITY_START:
-            if not any(landed_other_pr(number) for number in candidates):
+        if created < _TECHNICAL_AUTHORITY_START:
+            # Returning to the same PR through a landed intermediate PR
+            # cannot erase its own history, even with conflicting PR sources.
+            if pr is not None and pr in (row["pr_number"], ctx.get("pr_number")):
                 return "nonretroactive_lineage"
-            break
-    for ctx in [context] + [ctx for _, ctx in rows]:
+            old.add(node)
+    # _resolved_chain also contains siblings and descendants. Only walk
+    # parent links from the request. A landing cuts just that path, so a
+    # shared ancestor reached on an uncovered path still needs checking.
+    if old:
+        pending = list(seeds)
+        seen = set()
+        while pending:
+            node = pending.pop()
+            if node in seen or node not in by_id:
+                continue
+            seen.add(node)
+            row, ctx = by_id[node]
+            number, _ = _checked_row_pr(row, ctx)
+            if number is not None and landed_other_pr(number, row["created_at"]):
+                continue
+            if node in old:
+                return "nonretroactive_lineage"
+            pending.extend(_lineage_links(ctx)[0])
+    for ctx in [context] + [ctx for _, ctx in by_id.values()]:
         reason = _technical_refusal(ctx)
         if reason:
             return reason
