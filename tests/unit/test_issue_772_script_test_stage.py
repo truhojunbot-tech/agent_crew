@@ -118,6 +118,8 @@ def waive_any_failure(monkeypatch):
         use_reports(run)
 
     monkeypatch.setattr(script_tester, "_use_report_failures", supply_mock_reports)
+    monkeypatch.setattr(script_tester, "pr_test_paths",
+                        lambda *a: ({"tests/test_a.py", "tests/test_b.py"}, set()))
     monkeypatch.setattr(script_tester, "no_waiver_reasons", lambda *a: {})
     monkeypatch.setattr(script_tester, "base_pass_vetoes", lambda *a: {})
     monkeypatch.setattr(script_tester, "rerun_passed",
@@ -559,7 +561,8 @@ def test_timeout_fails_the_stage(tmp_path):
 
 @pytest.mark.parametrize("timeout_on", ["head", "base"])
 def test_timeout_is_incomplete_with_duration_and_no_verdict(project, tmp_path, timeout_on):
-    repo, head_sha = project(GREEN, {"tests/test_b.py": "def test_two():\n    assert False\n"})
+    repo, head_sha = project({"tests/test_b.py": "def test_two(): pass\n"},
+                             {"tests/test_b.py": "def test_two():\n    assert False\n"})
     base_sha, _ = script_tester.resolve_refs(
         repo, base_branch="main", pr_number=PR, head_sha=head_sha, branch="feature")
     calls = []

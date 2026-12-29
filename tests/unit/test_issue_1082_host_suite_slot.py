@@ -181,7 +181,7 @@ def test_head_base_take_slot_after_load_rerun_and_cached_base_do_not(tmp_path, m
     assert record["host_suite_contended"] is False
     _, cached = script_tester.base_outcome(str(tmp_path), "base", "python3 -m pytest -q",
         record["timeout_s"], str(tmp_path / "cache"), {"test_command": "python3 -m pytest -q"},
-        runner=runner, load_gate=gate, worker_cap=4)
+        runner=runner, load_gate=gate, worker_cap=4, node_ids=("tests/test_a.py::test_a",))
     assert cached and len(events) == 5
 
 
