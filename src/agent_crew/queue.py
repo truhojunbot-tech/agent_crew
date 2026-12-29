@@ -3949,7 +3949,8 @@ class TaskQueue:
         ):
             resolved_implement_head = self._resolve_implement_head(task, context)
         from agent_crew.lineage_human_gate import (
-            read_comment_design_records, read_design_rebuild_facts,
+            read_comment_design_records,
+            read_design_rebuild_facts,
         )
         comment_records = read_comment_design_records(context)
         pr_states: dict[tuple[str, int], dict] = {}

@@ -9,6 +9,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+from fastapi.testclient import TestClient
 
 from agent_crew import chatgpt_review, github
 from agent_crew.lineage_human_gate import (
@@ -18,12 +19,16 @@ from agent_crew.lineage_human_gate import (
 )
 from agent_crew.pipeline import hold_mismatched_pr_result, lineage_fix_round_grant
 from agent_crew.protocol import TaskRequest, TaskResult
-from agent_crew.queue import TaskQueue
+from agent_crew.server import create_app
 from tests.unit.test_issue_1081cr_lineage_admission import GRANT, RCA, denied
 from tests.unit.test_issue_1081cr_lineage_admission import (
     q as q,  # noqa: PLC0414 - pytest fixture
 )
-from tests.unit.test_issue_1216_supersede_rca_gate import CORRECTIVE_RCA, _post, fix_after
+from tests.unit.test_issue_1216_supersede_rca_gate import (
+    CORRECTIVE_RCA,
+    _post,
+    fix_after,
+)
 
 REPO = 'truhojunbot-tech/agent_crew'
 ISSUE = 1081
@@ -203,7 +208,8 @@ def test_a_client_cannot_write_the_stamp(q, gh, tmp_db):
     chain(q)
     response = _post(tmp_db, rebuild(cap_inherited_from={
         'design_rebuild_event_id': 1, 'root_task_ids': []}).__dict__)
-    assert response.status_code in (400, 409, 422), response.text
+    assert response.status_code == 422, response.text
+    assert 'reserved_context_key:cap_inherited_from' in response.text
     assert q.get_task('rebuild') is None
 
 
@@ -372,6 +378,25 @@ def test_result_on_a_lineage_pr_is_held(q, gh):
     assert result.status == 'completed' and mismatch is None
 
 
+def test_result_on_a_lineage_pr_is_held_through_the_server(q, gh, tmp_db):
+    chain(q)
+    q.enqueue(rebuild())
+    assert q.dequeue(role='implementer').task_id == 'rebuild'
+    q.record_dispatch('rebuild', agent='claude', channel='api', raise_on_error=True)
+    app = create_app(tmp_db, project='agent_crew', pane_map={}, worktree_map={},
+                     watchdog_disabled=True, anomaly_disabled=True)
+    with TestClient(app) as client:
+        response = client.post(
+            '/tasks/rebuild/result', headers={'X-Agent-Crew-Project': 'agent_crew'},
+            json={'task_id': 'rebuild', 'status': 'completed', 'summary': 'built the design',
+                  'findings': [], 'pr_number': REFUSED_PR, 'branch': NEW_BRANCH,
+                  'commit': '1' * 40})
+    assert response.status_code == 200, response.text
+    stored = q.get_result('rebuild')
+    assert stored.status == 'needs_human' and '#1515' in stored.summary
+    assert not q.has_successor('rebuild')
+
+
 # --- condition 4: one per issue and per refused roots -------------------------------
 
 def test_renumbered_issue_reusing_the_refused_roots_is_refused(q, gh):
@@ -388,7 +413,7 @@ def test_renumbered_issue_reusing_the_refused_roots_is_refused(q, gh):
         assert _design_rebuild_spent(conn, by_id, set(), other) is None
     request = rebuild('renumbered', 'agent/renumbered', issue=2002)
     request.context['technical_extra_round']['issue'] = f'{REPO}#2002'
-    denied(q, request)
+    denied(q, request, 'design_rebuild_round:slot_spent')
     assert len(admissions(q)) == 1
 
 
@@ -397,21 +422,21 @@ def test_renumbered_issue_reusing_the_refused_roots_is_refused(q, gh):
 @pytest.mark.parametrize('gate', ['HOLD', 'STOP', 'HUMAN_GATE'])
 def test_owner_gate_in_the_chain_refuses(q, gh, gate):
     chain(q, build={'owner_gate': gate})
-    denied(q, rebuild())
+    denied(q, rebuild(), 'owner_gate')
     assert admissions(q) == []
 
 
 def test_owner_gate_or_risk_tag_on_the_row_refuses(q, gh):
     chain(q)
-    denied(q, rebuild(owner_gate='HOLD'))
-    denied(q, rebuild(capability_tags=['orders']))
+    denied(q, rebuild(owner_gate='HOLD'), 'owner_gate')
+    denied(q, rebuild(capability_tags=['orders']), 'excluded_or_unknown_capability:orders')
     assert admissions(q) == []
 
 
 def test_grant_authority_fields_are_still_checked(q, gh):
     chain(q)
     for key in ('issue', 'source', 'authority_version', 'authorizer'):
-        denied(q, rebuild(grant={key: 'invalid'}))
+        denied(q, rebuild(grant={key: 'invalid'}), f'invalid_technical_extra_round:{key}')
     assert admissions(q) == []
 
 
@@ -456,10 +481,14 @@ def test_normal_rounds_after_the_build_then_nothing(q, gh):
                   'implementer_agent': 'claude', 'reviewer_agent': 'codex'}
     denied(q, later('corr', 'n4', 444, 'corrective_round', **escalation),
            'corrective_rounds_exhausted')
-    denied(q, later('last', 'n4', 555, 'terminal_cause_round', **escalation))
+    last = later('last', 'n4', 555, 'terminal_cause_round', **escalation)
+    last.context['technical_extra_round'].update(
+        authorizer='agent-crew', reason='The corrective round is spent.')
+    last.context['technical_extra_round']['failure_rca'].update(triager_family='gemini')
+    denied(q, last, 'terminal_rounds_exhausted')
     replacement = row('again', branch='agent/again', supersedes=NEW_PR, failure_rca={
         **RCA, 'superseded_pr': NEW_PR, 'evidence_ref': 'n4'})
-    denied(q, replacement, 'replacement_roots_exhausted')
+    denied(q, replacement, 'replacement_roots_exhausted:design_rebuild_spent')
     denied(q, rebuild('second', 'agent/second'), 'design_rebuild_round:slot_spent')
     assert len(admissions(q)) == 1
 
@@ -477,4 +506,4 @@ def test_released_admission_frees_the_slot(q, gh):
     q.enqueue(rebuild())
     q.cancel('rebuild')
     assert q.enqueue(rebuild('retry', 'agent/retry')) == 'retry'
-    assert isinstance(q, TaskQueue) and len(admissions(q)) == 2
+    assert len(admissions(q)) == 2

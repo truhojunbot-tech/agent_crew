@@ -36,7 +36,9 @@ from agent_crew.fallback import (
 )
 from agent_crew.failure_kind import FailureKind, exception_failure_kind
 from agent_crew.lineage_human_gate import (
-    DESIGN_ARTIFACT_KIND, LineageHumanGateError, design_rebuild_stamp,
+    DESIGN_ARTIFACT_KIND,
+    LineageHumanGateError,
+    design_rebuild_stamp,
 )
 from agent_crew.loop import _resolve_verdict, handle_test_result
 from agent_crew.role_mapping import default_agent_for_role as baseline_agent_for_role
