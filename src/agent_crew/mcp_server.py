@@ -360,7 +360,7 @@ def build_mcp_server(
         # transport, because a guard on one transport is a guard an agent walks
         # around by changing how it reports (#123 exists for this reason).
         _task_ctx = queue.get_task_context(task_id)
-        result, mismatch = hold_mismatched_pr_result(task_id, result, _task_ctx)
+        result, mismatch = hold_mismatched_pr_result(task_id, result, _task_ctx, queue)
         _artifact_held = None
         _task = queue.get_task(task_id)
         # #1025: same discuss worktree capture as the HTTP transport.
