@@ -1059,8 +1059,17 @@ def _ensure_role_protocol(
         # server already owns the authoritative bound port.
         if not os.path.exists(port_file):
             require_project_port(port, project)
-            with open(port_file, "w") as f:
-                f.write(f"{port}\n")
+            # Concurrent workers may all recover the same bound port. Publish
+            # only after close so instructions.write never reads an empty file.
+            fd, staged = tempfile.mkstemp(dir=os.path.dirname(port_file), prefix=".port-")
+            try:
+                with os.fdopen(fd, "w", encoding="ascii") as f:
+                    f.write(f"{port}\n")
+                os.replace(staged, port_file)
+            except BaseException:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(staged)
+                raise
         created = instructions.write(
             role, worktree_path, project, port_file, agent=agent, delivery="dispatcher",
             base_branch=base_branch,

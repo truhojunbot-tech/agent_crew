@@ -278,6 +278,32 @@ def test_health_carries_the_build(tmp_db):
     assert b["checkout_moved_since_start"] is False
 
 
+def test_health_reports_unknown_commit_until_git_and_tree_recover(tmp_db, tmp_path, monkeypatch):
+    repo, pkg = _repo(tmp_path)
+    monkeypatch.setattr(prov, "source_root", lambda: str(pkg))
+    git = prov._git
+    monkeypatch.setattr(prov, "_git", lambda *args: "")
+    with _client(tmp_db) as client:
+        missing = client.get("/health").json()["build"]
+        assert missing["commit"] is None
+        assert missing["commit_short"] == "?"
+        assert missing["commit_unknown"] == "rev-parse HEAD unavailable"
+
+        monkeypatch.setattr(prov, "_git", git)
+        with monkeypatch.context() as transient:
+            transient.setattr(prov, "fingerprint_commit_tree", lambda *args: ("", 0))
+            unverified = client.get("/health").json()["build"]
+            assert unverified["commit"] is None
+            assert unverified["commit_short"] == "?"
+            assert unverified["commit_unknown"] == "package fingerprint unavailable"
+
+        recovered = client.get("/health").json()["build"]
+        assert recovered["commit"] == _head(repo)
+        assert recovered["commit_short"] == recovered["commit"][:9]
+        assert "commit_unknown" not in recovered
+        assert recovered["code_fingerprint"] == missing["code_fingerprint"]
+
+
 def test_provenance_endpoint_grades_against_an_expected_ref(tmp_db):
     with _client(tmp_db) as c:
         snap = c.get("/provenance").json()
@@ -781,3 +807,33 @@ def test_missing_startup_commit_requires_the_loaded_tree(tmp_path, monkeypatch, 
         assert recovered["commit"].startswith(recovered["commit_short"])
         assert "commit_unknown" not in recovered
         assert prov.build() == recovered
+
+
+def test_rejected_commit_scanned_once_and_matching_head_can_recover(tmp_path, monkeypatch):
+    repo, pkg = _repo(tmp_path)
+    original = _head(repo)
+    monkeypatch.setattr(prov, "source_root", lambda: str(pkg))
+    with monkeypatch.context() as startup:
+        startup.setattr(prov, "_git", lambda *args: "")
+        assert prov.build()["commit"] is None
+
+    (pkg / "__init__.py").write_text("VERSION = 2\n")
+    _run("git", "commit", "-qam", "different tree", cwd=repo)
+    changed = _head(repo)
+    scans = []
+    fingerprint = prov.fingerprint_commit_tree
+
+    def track_scan(repo_root, commit, rel_root):
+        scans.append(commit)
+        return fingerprint(repo_root, commit, rel_root)
+
+    monkeypatch.setattr(prov, "fingerprint_commit_tree", track_scan)
+    for _ in range(3):
+        build = prov.build()
+        assert build["commit"] is None
+        assert build["commit_unknown"] == "loaded package fingerprint mismatch"
+    assert scans == [changed]
+
+    _run("git", "checkout", "-q", "--detach", original, cwd=repo)
+    assert prov.build()["commit"] == original
+    assert scans == [changed, original]

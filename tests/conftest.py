@@ -108,6 +108,7 @@ def _agent_crew_process_state():
     originals = [(table, table.copy()) for table in tables]
     with pytest.MonkeyPatch.context() as isolate:
         isolate.setattr(provenance, "_BUILD", None)
+        isolate.setattr(provenance, "_REJECTED_COMMIT", None)
         isolate.setattr(engine, "_ENGINE", None)
         # P6 fixtures resume runtimes as a precondition of the behavior under
         # test. Keep their granting verifier local to each test, too.

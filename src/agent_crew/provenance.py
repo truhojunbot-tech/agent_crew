@@ -65,6 +65,7 @@ STALE = "stale"
 UNKNOWN = "unknown"
 
 _BUILD: Optional[dict] = None
+_REJECTED_COMMIT: Optional[str] = None
 _BUILD_LOCK = threading.Lock()
 
 
@@ -230,26 +231,32 @@ def _valid_commit(value) -> bool:
 
 def _recover_commit(frozen: dict) -> dict:
     """Only a commit containing the originally loaded package can fill the gap."""
+    global _REJECTED_COMMIT
     repo = frozen["repo_root"]
     commit = _git(["rev-parse", "HEAD"], repo)
     if not _valid_commit(commit):
         return {**frozen, "commit_unknown": "rev-parse HEAD unavailable"}
-    rel = os.path.relpath(frozen["source_root"], repo)
-    tree, count = fingerprint_commit_tree(repo, commit, rel)
-    if not tree or not count or not frozen["code_fingerprint"]:
-        return {**frozen, "commit_unknown": "package fingerprint unavailable"}
-    if tree != frozen["code_fingerprint"]:
-        return {**frozen, "commit_unknown": "loaded package fingerprint mismatch"}
-    recovered = dict(frozen, commit=commit, commit_short=commit[:9])
-    recovered.pop("commit_unknown", None)
-    return recovered
+    # Both trees are immutable for this build. Cache only a proven mismatch,
+    # leaving failed git reads retryable even when HEAD hasn't moved.
+    if commit != _REJECTED_COMMIT:
+        rel = os.path.relpath(frozen["source_root"], repo)
+        tree, count = fingerprint_commit_tree(repo, commit, rel)
+        if not tree or not count or not frozen["code_fingerprint"]:
+            return {**frozen, "commit_unknown": "package fingerprint unavailable"}
+        if tree == frozen["code_fingerprint"]:
+            recovered = dict(frozen, commit=commit, commit_short=commit[:9])
+            recovered.pop("commit_unknown", None)
+            return recovered
+        _REJECTED_COMMIT = commit
+    return {**frozen, "commit_unknown": "loaded package fingerprint mismatch"}
 
 
 def build() -> dict:
     """Freeze startup evidence once, retrying only an unverified commit."""
-    global _BUILD
+    global _BUILD, _REJECTED_COMMIT
     with _BUILD_LOCK:
         if _BUILD is None:
+            _REJECTED_COMMIT = None
             _BUILD = capture()
             if not _valid_commit(_BUILD["commit"]):
                 _BUILD.update(commit=None, commit_short="?",
