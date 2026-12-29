@@ -9,8 +9,9 @@ import click
 import pytest
 from click.testing import CliRunner
 
-from agent_crew import cli
-from agent_crew.queue import QUEUE_SCHEMA_VERSION
+from agent_crew import cli, cli_source
+from agent_crew.protocol import TaskRequest
+from agent_crew.queue import QUEUE_SCHEMA_VERSION, TaskQueue
 
 SERVER_SHA = "b" * 40
 
@@ -144,3 +145,51 @@ def test_conflicting_project_cannot_bypass_the_db_schema_guard(tmp_path, monkeyp
         with pytest.raises(click.ClickException, match="other"):
             cli._writable_queue(str(db), base=str(tmp_path), project="other")
         queue.assert_not_called()
+
+
+@pytest.mark.parametrize("command", [
+    "task cancel pending",
+    "task expire-stale",
+    "task expire-stale --dry-run",
+    "run job --timeout 0 --risk-tier 1",
+    "discuss topic --nowait --risk-tier 1",
+    "triage --repo org/repo",
+    "triage --repo org/repo --watch --max-cycles 1",
+    "claims",
+    "poll --repo org/repo --cycles 1",
+    "enqueue implement job --risk-tier 1",
+])
+@pytest.mark.parametrize("selectors", ["matching", "conflicting", "standalone"])
+def test_explicit_db_selectors(tmp_path, monkeypatch, command, selectors):
+    """Check both launcher routing and direct Click writers with real SQLite files."""
+    base = tmp_path / "projects"
+    owner = base / "sample"
+    owner.mkdir(parents=True)
+    registered = owner / "tasks.db"
+    (owner / "state.json").write_text(json.dumps({"project": "sample", "db": str(registered)}))
+    db = registered if selectors == "matching" else tmp_path / "tasks.db"
+    args = [*command.split(), "--base", str(base), "--db", str(db)]
+    if selectors != "standalone":
+        args += ["--project", "sample"]
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("agent_crew.triage.run", lambda *a, **kw: None)
+    monkeypatch.setattr("agent_crew.watch.GhCli.list_issues", lambda self, repo: [])
+    if selectors == "conflicting":
+        with pytest.raises(cli_source.SourceRefused, match="conflicts with --db"):
+            cli_source._target(args)
+        result = CliRunner().invoke(cli.crew, args)
+        assert result.exit_code == 1 and "outside project" in result.output, result.output
+        assert not db.exists() and not registered.exists()
+        return
+
+    expected = ("sample", owner, registered) if selectors == "matching" else None
+    assert cli_source._target(args) == expected
+    # Seed a task for adoption or cancellation, and a schema for the dry run.
+    if command.startswith(("run ", "task ")):
+        queue = TaskQueue(str(db))
+        queue.enqueue(TaskRequest("pending", "implement", "job", branch="main",
+                                  project=queue.project_identity, context={"risk_tier": 1}))
+    result = CliRunner().invoke(cli.crew, args)
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert db.is_file()

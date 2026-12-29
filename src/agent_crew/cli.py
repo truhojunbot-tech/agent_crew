@@ -226,14 +226,11 @@ def _read_state(base: str, project: str) -> dict | None:
     return state
 
 
-def _writable_queue(db: str, *, base: str = "", project: str = ""):
-    """Open a project DB only when its live server uses this queue schema."""
-    import urllib.error
-    import urllib.request
-
+def _db_owner_state(db: str, *, base: str, project: str) -> tuple[str, dict]:
+    """Check the selected directory and registered DB before opening SQLite."""
     db_path = os.path.realpath(db)
     directory = os.path.dirname(db_path)
-    if project and base and os.path.realpath(_proj_dir(base, project)) != directory:
+    if project and os.path.realpath(_proj_dir(base, project)) != directory:
         raise click.ClickException(
             f"Refusing writable access to {db!r}: outside project {project!r}.")
     state_path = os.path.join(directory, "state.json")
@@ -242,11 +239,22 @@ def _writable_queue(db: str, *, base: str = "", project: str = ""):
             state = json.load(stream)
     except (OSError, ValueError):
         state = None
-    registered_db = state.get("db") if isinstance(state, dict) else None
+    if not isinstance(state, dict):
+        return state_path, {}
+    registered_db = state.get("db")
     if registered_db and os.path.realpath(str(registered_db)) != db_path:
         raise click.ClickException(
             f"Refusing writable access to {db!r}: {state_path} names {registered_db!r}.")
-    if registered_db and state.get("port"):
+    return state_path, state
+
+
+def _writable_queue(db: str, *, base: str = "", project: str = ""):
+    """Open a project DB only when its live server uses this queue schema."""
+    import urllib.error
+    import urllib.request
+
+    state_path, state = _db_owner_state(db, base=base, project=project)
+    if state.get("db") and state.get("port"):
         try:
             port = setup_module.require_project_port(
                 state["port"], str(state.get("project") or ""))
@@ -1885,9 +1893,9 @@ def task_expire_stale(project: str, allow_cross_project: bool, base: str, db: st
         db = state["db"]
     if dry_run:
         cutoff = _t.time() - older_than
-        import sqlite3 as _sq
-        conn = _sq.connect(db)
-        conn.row_factory = _sq.Row
+        _db_owner_state(db, base=base, project=project)
+        conn = sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
         rows = conn.execute(
             "SELECT task_id, task_type, last_activity_at FROM tasks "
             "WHERE status = 'in_progress' AND last_activity_at < ?", (cutoff,)
@@ -3899,6 +3907,8 @@ def claims(repo: str, db: str, project: str, base: str, release_issue: int,
 
     from agent_crew import watch as watch_module
 
+    # ClaimLedger creates its table even when only listing claims.
+    _db_owner_state(db, base=base, project=project)
     ledger = watch_module.ClaimLedger(db)
 
     if release_issue:

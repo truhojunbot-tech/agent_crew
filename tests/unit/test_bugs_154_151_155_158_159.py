@@ -237,7 +237,7 @@ class TestCrewRunTimeoutPendingTask:
         assert q.get_task_status("gs2") == "in_progress"
 
     @pytest.mark.usefixtures("admit_crew_run")
-    def test_wait_exits_gracefully_when_task_still_pending(self, tmp_db, tmp_path, unused_tcp_port):
+    def test_wait_exits_gracefully_when_task_still_pending(self, tmp_path, unused_tcp_port):
         """
         When crew run --timeout N expires and the task is still pending
         (no agent picked it up), the tool must exit WITHOUT auto-failing the
@@ -250,6 +250,7 @@ class TestCrewRunTimeoutPendingTask:
         # Create minimal project state
         proj_dir = tmp_path / "myproj"
         proj_dir.mkdir()
+        tmp_db = str(proj_dir / "tasks.db")
         state = {
             "project": "myproj",
             "port": unused_tcp_port,
