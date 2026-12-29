@@ -1295,9 +1295,9 @@ def requeue_review_at_head(queue: TaskQueue, review_task_id: str, pr_number, hea
       on one commit. A head that moves again is a genuinely different review
       and gets its own id.
 
-    Returns the successor id, or ``None`` if it could not be enqueued. A work
-    intent that is missing or closed refuses the successor, with the reason
-    recorded on the predecessor. A STOP
+    Returns the successor id, or ``None`` if it could not be enqueued. The
+    successor joins the work intent the predecessor has at enqueue; if that is
+    unbound, missing or closed, it is refused and the predecessor records why. A STOP
     reopens the parent's outbox and re-raises, so replay restores it.
     """
     new_id = stale_review_task_id(pr_number, head)
@@ -1312,6 +1312,8 @@ def requeue_review_at_head(queue: TaskQueue, review_task_id: str, pr_number, hea
     binding = context.pop("independent_review_binding", None)
     if isinstance(binding, dict) and binding.get("replaced") == "chatgpt":
         context["independent_review_binding"] = binding
+    # ``ctx`` may predate a rebind; enqueue reads the predecessor's own intent.
+    context.pop("external_operation_id", None)
     context.update({"pr_number": int(pr_number), "superseded_review": review_task_id,
                     "reviewed_sha": head, "expected_head_sha": head,
                     "prev_task_id": review_task_id})
@@ -1346,7 +1348,7 @@ def requeue_review_at_head(queue: TaskQueue, review_task_id: str, pr_number, hea
             # it supersedes.
             project=project,
         ),
-                      ingress="watchdog.stale_review",
+                      ingress="watchdog.stale_review", _intent_from=review_task_id,
                       _successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE)
         logger.info(
             f"requeue_review_at_head: enqueued {new_id} for PR #{pr_number} at "
@@ -1363,7 +1365,7 @@ def requeue_review_at_head(queue: TaskQueue, review_task_id: str, pr_number, hea
         # a review without its intent would bypass that decision (#1509).
         _record_successor_refused(
             queue, review_task_id, exc.reason,
-            f"external_operation_id={context.get('external_operation_id')} "
+            f"external_operation_id={exc.op_id} "
             f"pr_number={pr_number} head_sha={head}", coordinator_notify_fn)
         return None
     except PausedError:

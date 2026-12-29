@@ -159,31 +159,75 @@ def test_closed_or_missing_intent_refuses_the_successor(bound, state, reason):
         assert bound.get_work_intent("op:1")["task_ids"] == ["prior"]
 
 
-def test_intent_closed_just_before_enqueue_leaves_no_unbound_review(bound, monkeypatch):
-    enqueue, notices = bound.enqueue, []
+def before_enqueue(queue, monkeypatch, change):
+    """Run ``change`` after the caller captured the context, before the write."""
+    enqueue = queue.enqueue_with_receipt
 
-    def close_then_enqueue(*args, **kwargs):
-        set_intent(bound, "REJECTED")
+    def changed_first(*args, **kwargs):
+        change()
         return enqueue(*args, **kwargs)
 
-    monkeypatch.setattr(bound, "enqueue", close_then_enqueue)
-    assert requeue(bound, notices) is None
-    assert_refused(bound, "work_intent_terminal", notices)
+    monkeypatch.setattr(queue, "enqueue_with_receipt", changed_first)
 
 
-def test_explicit_rebind_lets_a_refused_requeue_continue(bound):
-    # The source intent must keep one task, so give it a finished sibling.
+def unbind_prior(queue, rebind_to=None):
+    queue.unbind_work_intent("op:1", ["prior"], reason="r", authority="a", rebind_to=rebind_to)
+
+
+@pytest.fixture
+def movable(bound):
+    """``bound`` plus a finished sibling, so op:1 may give up ``prior``."""
     bound.enqueue(TaskRequest(
         task_id="other", task_type="review", description="review", branch="agent/o", project="p",
         context={"pr_number": 9, "repo": "o/r", "issue": 1382, "risk_tier": 2,
                  "reviewed_sha": OLD, "external_operation_id": "op:1"}))
     bound.cancel("other")
     admit(bound, "op:2")
-    set_intent(bound, "SUPERSEDED")
-    assert requeue(bound, []) is None
-    bound.unbind_work_intent("op:1", ["prior"], reason="r", authority="a", rebind_to="op:2")
-    new_id = requeue(bound)
-    assert bound.get_work_intent("op:2")["task_ids"] == ["prior", new_id]
+    return bound
+
+
+def test_intent_closed_just_before_enqueue_leaves_no_unbound_review(bound, monkeypatch):
+    before_enqueue(bound, monkeypatch, lambda: set_intent(bound, "REJECTED"))
+    notices = []
+    assert requeue(bound, notices) is None
+    assert_refused(bound, "work_intent_terminal", notices)
+
+
+def test_rebind_just_before_enqueue_binds_the_new_intent(movable, monkeypatch):
+    before_enqueue(movable, monkeypatch, lambda: unbind_prior(movable, "op:2"))
+    new_id = requeue(movable)
+    assert movable.get_work_intent("op:2")["task_ids"] == ["prior", new_id]
+    assert movable.get_work_intent("op:1")["task_ids"] == ["other"]
+    context = movable.get_task_context(new_id)
+    assert context["external_operation_id"] == "op:2"
+    assert context["reviewed_sha"] == NEW
+
+
+def test_unbind_just_before_enqueue_refuses_the_successor(movable, monkeypatch):
+    before_enqueue(movable, monkeypatch, lambda: unbind_prior(movable))
+    notices = []
+    assert requeue(movable, notices) is None
+    assert_refused(movable, "work_intent_missing", notices)
+    assert movable.get_work_intent("op:1")["task_ids"] == ["other"]
+
+
+def test_unbind_before_the_context_was_read_refuses_too(movable):
+    unbind_prior(movable)
+    notices = []
+    assert [requeue(movable, notices), requeue(movable, notices)] == [None, None]
+    assert_refused(movable, "work_intent_missing", notices)
+
+
+def test_review_that_never_had_an_intent_is_requeued_without_one(queue):
+    assert "external_operation_id" not in rereview(queue).context
+
+
+def test_explicit_rebind_lets_a_refused_requeue_continue(movable):
+    set_intent(movable, "SUPERSEDED")
+    assert requeue(movable, []) is None
+    unbind_prior(movable, "op:2")
+    new_id = requeue(movable)
+    assert movable.get_work_intent("op:2")["task_ids"] == ["prior", new_id]
 
 
 # One test per kind of run state that is dropped: each one, inherited, breaks
