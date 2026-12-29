@@ -3609,6 +3609,7 @@ class TaskQueue:
                 issue_number=task_context.get("issue", task_context.get("issue_number")),
                 task_context=task_context, task_id=task.task_id,
                 verified_owner=verified_owner, parsed=parsed, record=False,
+                pr_states=pr_states, allow_pr_state_lookup=allow_pr_state_lookup,
                 comment_records=comment_records,
                 verify_execute_start=_cea_store.consumed_by_execute_start,
                 current_pr_head=current_pr_head, admitted_receipt=receipt,
