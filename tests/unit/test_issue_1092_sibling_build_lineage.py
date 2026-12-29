@@ -26,7 +26,8 @@ def store(q, name, kind, parent, pr, verdict=None, *, column=True, **context):
     """One finished row, in creation order, as the pipeline leaves it."""
     q.enqueue(task(name, 'review', pr_number=pr, issue=ISSUE))
     ctx = {'repo': REPO, 'issue': ISSUE, 'pr_number': pr, 'risk_tier': 1, 'fix_round_grant': 0,
-           **({'prev_task_id': parent} if parent else {}), **context}
+           **({'prev_task_id': parent} if parent else {}),
+           **({'reviewed_sha': f'{pr:040x}'} if kind == 'review' else {}), **context}
     with q._connect() as conn:
         at = 1_797_000_000 + conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] * 10
         conn.execute(
@@ -159,3 +160,99 @@ def test_a_separate_build_gets_its_ordinary_fix_rounds(athena, parent):
     store(athena, 'impl-new', 'implement', parent, SIBLING)
     store(athena, 'review-new', 'review', 'impl-new', SIBLING, 'request_changes')
     assert athena.enqueue(row('review-new', pr=SIBLING, branch=BRANCHES[SIBLING])) == 'new-row'
+
+
+def refused_sibling(q):
+    """The refused build spent its round; the sibling now has its own refusal."""
+    approve_build(q)
+    store(q, 'impl-new', 'implement', APPROVED_DESIGN, SIBLING)
+    store(q, 'review-new', 'review', 'impl-new', SIBLING, 'request_changes')
+    refuse(q, 'review-new')
+
+
+def test_uniqueness_still_spans_sibling_builds(athena):
+    """Only the spent-round tally is per build; one finding, one review and one
+    replacement target are still single-use across the whole chain."""
+    refused_sibling(athena)
+    denied(athena, grant('new-x1', 'review-new', SIBLING), 'extra_round_finding_reused')
+    stolen = grant('new-x1', 'review-new', SIBLING, 'c222')
+    stolen.context['replaces_task_id'] = 'fix-6a-x1'
+    denied(athena, stolen, 'invalid_replaces_task_id')
+    assert athena.enqueue(grant('new-x1', 'review-new', SIBLING, 'c222')) == 'new-x1'
+    denied(athena, grant('new-x2', 'review-new', SIBLING, 'c333'), 'review_already_used')
+
+
+def test_a_terminal_round_closes_only_its_own_build(athena):
+    refused_sibling(athena)
+    with athena._connect() as conn:
+        conn.execute("UPDATE task_exec_events SET fields=json_set(fields, '$.grant_kind', "
+                     "'terminal_cause_round') WHERE event='lineage_extra_round_admitted'")
+    denied(athena, grant('fix-6a-x2', REFUSED, BUILD, 'c222'), 'terminal_rounds_exhausted')
+    # The finding stays used even though the sibling does not owe that round.
+    denied(athena, grant('new-x1', 'review-new', SIBLING), 'extra_round_finding_reused')
+    assert athena.enqueue(grant('new-x1', 'review-new', SIBLING, 'c222')) == 'new-x1'
+
+
+def patch_row(q, name, columns=None, context=None):
+    with q._connect() as conn:
+        for key, value in (columns or {}).items():
+            conn.execute(f'UPDATE tasks SET {key}=? WHERE task_id=?', (value, name))
+        for key, value in (context or {}).items():
+            conn.execute("UPDATE tasks SET context=json_set(context, '$.' || ?, ?) WHERE task_id=?",
+                         (key, value, name))
+
+
+def refused_at(q):
+    with q._connect() as conn:
+        return conn.execute('SELECT result_posted_at FROM tasks WHERE task_id=?',
+                            (REFUSED,)).fetchone()[0]
+
+
+@pytest.mark.parametrize('columns, context', [
+    ({'result_posted_at': None}, {}),
+    ({'result_posted_at': 'later'}, {}),
+    ({'result_posted_at': 0}, {}),
+    ({'result_posted_at': -1}, {}),
+    ({}, {'reviewed_sha': None}),
+    ({}, {'reviewed_sha': 'abc'}),
+    ({}, {'head_sha': 'f' * 40}),
+    ({}, {'repo': None}),
+    ({}, {'pr_number': SIBLING}),
+    ({'status': 'failed'}, {}),
+    ({'verdict': 'request_changes'}, {}),
+], ids=['no result time', 'malformed result time', 'tied', 'earlier', 'no sha', 'malformed sha',
+        'conflicting sha', 'no repo', 'conflicting PR', 'failed', 'not an approval'])
+def test_unproven_approval_keeps_the_refusal(athena, columns, context):
+    approve_build(athena)
+    at = columns.get('result_posted_at')
+    if type(at) is int:  # offset from the refused review's own result
+        columns = {'result_posted_at': refused_at(athena) + at}
+    patch_row(athena, APPROVAL, columns, context)
+    denied(athena, row(APPROVAL), BUDGET)
+    denied(athena, row(APPROVAL, pr=BUILD), BUDGET)
+
+
+def test_unknown_refusal_time_keeps_the_refusal(athena):
+    approve_build(athena)
+    patch_row(athena, REFUSED, {'result_posted_at': None, 'status_changed_at': None})
+    denied(athena, row(APPROVAL), BUDGET)
+
+
+def test_an_approval_of_another_pr_clears_nothing(athena):
+    store(athena, 'impl-new', 'implement', APPROVED_DESIGN, SIBLING)
+    store(athena, 'approve-new', 'review', 'impl-new', SIBLING, 'approve')
+    denied(athena, row('approve-new', pr=BUILD), BUDGET)
+    denied(athena, row('approve-new', branch=BRANCHES[BUILD]), BUDGET)
+
+
+@pytest.mark.parametrize('created, allowed', [(-1, False), (0, False), (1, True)])
+def test_a_parallel_approval_must_start_after_the_refusal(athena, created, allowed):
+    """An approval that does not descend from the refused review may be of an older head."""
+    store(athena, 'approve-6a-parallel', 'review', 'impl-6a', BUILD, 'approve')
+    at = refused_at(athena)
+    patch_row(athena, 'approve-6a-parallel',
+              {'created_at': at + created, 'result_posted_at': at + 50})
+    if allowed:
+        assert athena.enqueue(row('approve-6a-parallel')) == 'new-row'
+    else:
+        denied(athena, row('approve-6a-parallel'), BUDGET)
