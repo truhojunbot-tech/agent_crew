@@ -16,6 +16,7 @@ from click.core import ParameterSource
 
 from agent_crew import setup as setup_module
 from agent_crew.cea_launch import client_command, parse_env_file, resolve_cea_file
+from agent_crew.cli_project import _git_repo_identity, _matching_projects, _state_path
 from agent_crew.conformance_gate import (
     ConformancePersistenceFailure, _conformance_gate_allows_merge, _registry_capability_for_paths,
     test_pass_for_head,
@@ -159,10 +160,6 @@ def _tmux_snapshot(session: str) -> str:
     return r.stdout.strip().replace("\n", " | ") if r.returncode == 0 else "(session gone)"
 
 
-def _state_path(base: str, project: str) -> str:
-    return os.path.join(base, project, "state.json")
-
-
 def _tokenomics_policy_path(proj_dir: str, state: dict | None = None) -> str:
     """Durable project-local location for the external shadow contract."""
     configured = (state or {}).get("tokenomics_policy_path")
@@ -234,16 +231,22 @@ def _writable_queue(db: str, *, base: str = "", project: str = ""):
     import urllib.error
     import urllib.request
 
-    state_path = (_state_path(base, project) if base and project else
-                  os.path.join(os.path.dirname(os.path.abspath(db)), "state.json"))
+    db_path = os.path.realpath(db)
+    directory = os.path.dirname(db_path)
+    if project and base and os.path.realpath(_proj_dir(base, project)) != directory:
+        raise click.ClickException(
+            f"Refusing writable access to {db!r}: outside project {project!r}.")
+    state_path = os.path.join(directory, "state.json")
     try:
         with open(state_path) as stream:
             state = json.load(stream)
     except (OSError, ValueError):
         state = None
-    if (isinstance(state, dict)
-            and os.path.realpath(str(state.get("db") or "")) == os.path.realpath(db)
-            and state.get("port")):
+    registered_db = state.get("db") if isinstance(state, dict) else None
+    if registered_db and os.path.realpath(str(registered_db)) != db_path:
+        raise click.ClickException(
+            f"Refusing writable access to {db!r}: {state_path} names {registered_db!r}.")
+    if registered_db and state.get("port"):
         try:
             port = setup_module.require_project_port(
                 state["port"], str(state.get("project") or ""))
@@ -305,86 +308,6 @@ def _verify_project_server(port: int, project: str) -> None:
         verify_server_identity(f"http://127.0.0.1:{port}", project)
     except ProjectIdentityError as exc:
         raise click.ClickException(str(exc)) from exc
-
-
-
-
-
-def _git_repo_identity(path: str) -> tuple[str, str] | None:
-    """Return real top-level and common Git directory for a repository path."""
-    if not os.path.isdir(path) or not setup_module.validate_git_repo(path):
-        return None
-    try:
-        top = subprocess.run(["git", "-C", path, "rev-parse", "--show-toplevel"],
-                             capture_output=True, text=True, check=True).stdout.strip()
-        common = subprocess.run(["git", "-C", path, "rev-parse", "--git-common-dir"],
-                                capture_output=True, text=True, check=True).stdout.strip()
-    except (OSError, subprocess.CalledProcessError):
-        return None
-    return os.path.realpath(top), os.path.realpath(os.path.join(path, common))
-
-
-def _matching_projects(base: str) -> list[str]:
-    cwd_identity = _git_repo_identity(os.getcwd())
-    root = os.path.expanduser(base)
-    if cwd_identity is None or not os.path.isdir(root):
-        return []
-    cwd = os.path.realpath(os.getcwd())
-    top = cwd_identity[0]
-    # The nearest marker is authoritative, including when several crews share
-    # a Git repository. Never silently fall back from a broken marker.
-    directory = cwd
-    while True:
-        marker = os.path.join(directory, ".crew-project")
-        if os.path.exists(marker):
-            try:
-                with open(marker) as stream:
-                    lines = stream.read().splitlines()
-            except OSError as exc:
-                raise click.ClickException(f"Cannot read {marker}: {exc}") from exc
-            if (len(lines) != 1 or not lines[0] or lines[0] != lines[0].strip()
-                    or lines[0] in (".", "..") or os.sep in lines[0]):
-                raise click.ClickException(f"Invalid .crew-project marker at {marker}: expected one project name.")
-            project = lines[0]
-            if not os.path.isfile(_state_path(root, project)):
-                raise click.ClickException(f".crew-project marker at {marker} names {project!r}, which is not registered.")
-            return [project]
-        if directory == top:
-            break
-        directory = os.path.dirname(directory)
-    # A bot instance inherits its parent's Git identity but is not necessarily
-    # the parent's crew project. Require an explicit project in this subtree.
-    if "instances" in os.path.relpath(cwd, top).split(os.sep):
-        return []
-    exact_matches = []
-    common_matches = []
-    try:
-        entries = sorted(os.listdir(root))
-    except OSError:
-        return []
-    for entry in entries:
-        state_path = _state_path(root, entry)
-        if not os.path.isfile(state_path):
-            continue
-        try:
-            with open(state_path) as stream:
-                state = json.load(stream)
-            if not isinstance(state, dict):
-                continue
-            repo_path = state.get("repo_path")
-            paths = ([repo_path] if isinstance(repo_path, str) and repo_path else [])
-            worktrees = state.get("worktrees")
-            if isinstance(worktrees, dict):
-                paths.extend(path for path in worktrees.values() if isinstance(path, str))
-            identities = [identity for path in paths
-                          if (identity := _git_repo_identity(path)) is not None]
-            if any(identity[0] == cwd_identity[0] for identity in identities):
-                exact_matches.append(entry)
-            elif any(identity[1] == cwd_identity[1] for identity in identities):
-                common_matches.append(entry)
-        except (OSError, ValueError, TypeError) as exc:
-            logger.warning("Skipping invalid project state %s: %s", state_path, exc)
-    return exact_matches if exact_matches else common_matches
 
 
 def _auto_detect_project(base: str) -> str | None:
@@ -1918,13 +1841,13 @@ def task_cancel(task_id: str, project: str, allow_cross_project: bool, base: str
         click.echo(f"Server for {project!r} unreachable on port {port}; "
                    "cancelling DB-direct (server-owned workers are not signalled)",
                    err=True)
-    state_path = os.path.join(os.path.dirname(os.path.abspath(db)), "state.json")
+    directory = os.path.dirname(os.path.realpath(db))
+    state_path = os.path.join(directory, "state.json")
     try:
         result = cancel_task_with_signal(
             _writable_queue(db, base=base, project=project), task_id,
             state_path=state_path, pane_map=None,
-            events_path=os.path.join(os.path.dirname(os.path.abspath(db)),
-                                     "context_events.jsonl"),
+            events_path=os.path.join(directory, "context_events.jsonl"),
             reason=reason, out_of_process=True,
         )
     except ValueError as exc:

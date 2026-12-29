@@ -3,15 +3,14 @@
 import io
 import json
 import sqlite3
+from unittest.mock import patch
 
 import click
 import pytest
 from click.testing import CliRunner
-from unittest.mock import patch
 
 from agent_crew import cli
 from agent_crew.queue import QUEUE_SCHEMA_VERSION
-
 
 SERVER_SHA = "b" * 40
 
@@ -131,3 +130,17 @@ def test_expire_dry_run_remains_read_only_on_schema_mismatch(tmp_path, monkeypat
     assert result.exit_code == 0, result.output
     assert "No stale tasks found" in result.output
     assert _triggers(db) == []
+
+
+def test_conflicting_project_cannot_bypass_the_db_schema_guard(tmp_path, monkeypatch):
+    db, state = _project(tmp_path)
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "state.json").write_text(json.dumps({
+        **state, "project": "other", "db": str(other / "tasks.db"), "port": 19996,
+    }))
+    _health(monkeypatch, SERVER_SHA, QUEUE_SCHEMA_VERSION + 1)
+    with patch("agent_crew.queue.TaskQueue") as queue:
+        with pytest.raises(click.ClickException, match="other"):
+            cli._writable_queue(str(db), base=str(tmp_path), project="other")
+        queue.assert_not_called()

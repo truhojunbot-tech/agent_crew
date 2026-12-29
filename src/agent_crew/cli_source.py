@@ -12,91 +12,159 @@ usage errors, ``setup``, ``recover``, a fleet listing (``status`` or
 """
 from __future__ import annotations
 
-import importlib
 import json
 import os
 import sys
 import urllib.request
+from pathlib import Path
+
+from agent_crew.port_validation import require_project_port
 
 OVERRIDE = "AGENT_CREW_CLI_SRC"
 OWN_SRC = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 HEALTH_TIMEOUT_S = 10
 _NO_SERVER = {"setup", "recover"}
-_FLEET_WITHOUT_PROJECT = {"status", "provenance"}
 
 
 class SourceRefused(Exception):
     """The CLI source for this command cannot be established."""
 
 
-def _parse(argv: list[str]):
-    """Return (leaf command name, params, required-missing) using crew's own parser.
-
-    The name is None when argv names no runnable command. Parsing is lenient: the
-    served CLI, not this one, validates options, and may know newer ones.
-    """
-    import click
-    from agent_crew.cli import crew
-
-    command, name, args, parent = crew, "crew", list(argv), None
-    params: dict = {}
-    while True:
-        parent = command.make_context(name, args, parent=parent,
-                                      resilient_parsing=True, ignore_unknown_options=True)
-        params.update(parent.params)
-        if not isinstance(command, click.Group):
-            missing = any(p.required and params.get(p.name) is None
-                          for p in command.params if p.name == "project")
-            return name, params, missing
-        # click 8.2 renamed protected_args; both hold the subcommand name.
-        rest = [*(getattr(parent, "_protected_args", None)
-                  or getattr(parent, "protected_args", [])), *parent.args]
-        command = command.get_command(parent, rest[0]) if rest else None
-        if command is None:
-            return None, params, False
-        name, args = rest[0], rest[1:]
+# Only these command families take a positional project. In other commands
+# (including new subcommands) task names, descriptions and option values must
+# never be interpreted as project names.
+_POSITIONAL = {"status", "provenance", "roles", "pause", "resume", "teardown"}
+_SELECTORS = {"--project", "--base", "--db", "--scope"}
+# Skip positional-command option values and free-form strings that Click can
+# consume even when they look like a selector, "--" or "--help".
+_VALUE_OPTIONS = {
+    "--preview", "--expect", "--reason", "--source", "--incident", "--generation",
+    "--decision-id", "--branch", "--repo", "--implementer", "--reviewer", "--agents",
+    "--perspectives", "--output", "--github-discussion", "--post-to", "--merge-history",
+    "--interval", "--reviewed-sha", "--prev-task-id", "--task-id", "--state",
+}
 
 
-def _target(argv: list[str]) -> tuple[str, str] | None:
-    """Return (project, state directory), or None when no single server is involved."""
-    options = argv[:argv.index("--")] if "--" in argv else argv
-    if "--help" in options:
+def _selectors(args: list[str], *, positional: bool) -> dict[str, str]:
+    """Read routing options only. Leave command validation to the selected CLI."""
+    found = {}
+    tokens = iter(args)
+    for token in tokens:
+        if token == "--":
+            if positional:
+                found["positional"] = next(tokens, "")
+            break
+        if token == "--help":
+            return {"--help": "yes"}
+        key, equals, value = token.partition("=")
+        if key in _SELECTORS or key in _VALUE_OPTIONS:
+            if not equals:
+                value = next(tokens, "")
+            if key in _SELECTORS:
+                if not value or key in found:
+                    raise SourceRefused(f"missing or ambiguous {key} selector")
+                found[key] = value
+        elif positional and not token.startswith("-"):
+            found["positional"] = token
+            positional = False
+        elif positional and not equals and token not in {"--json", "--allow-unreachable"}:
+            # Unknown option arity before PROJECT. Its value could itself
+            # name a different valid project.
+            raise SourceRefused(f"ambiguous project after {token!r}; put PROJECT first "
+                                "or use --option=value")
+    return found
+
+
+def _target(argv: list[str]) -> tuple[str, Path, Path | None] | None:
+    """Find the project, state directory and any explicitly selected DB."""
+    # Click groups consume their own "--" before passing on the leaf argv.
+    if argv[:1] == ["--"]:
+        argv = argv[1:]
+    if not argv or argv[0] in _NO_SERVER or argv[0] == "--help":
         return None
-    name, params, missing = _parse(argv)
-    if name is None or name in _NO_SERVER or missing or params.get("scope") == "global":
+    command, *args = argv
+    if command in {"roles", "task"} and args[:1] == ["--"]:
+        args = args[1:]
+    positional_project = command in _POSITIONAL
+    if command == "roles":
+        positional_project = bool(args) and args[0] in {"show", "set"}
+        if positional_project:
+            args = args[1:]
+    params = _selectors(args, positional=positional_project)
+    if "--help" in params:
         return None
-    project, base = params.get("project") or "", os.path.expanduser(params["base"])
-    if not project and name in _FLEET_WITHOUT_PROJECT:
+    if command in {"pause", "resume"} and params.get("--scope") == "global":
         return None
-    if not project and params.get("db"):
-        directory = os.path.dirname(os.path.realpath(params["db"]))
-        if not os.path.exists(os.path.join(directory, "port")):
+    base = Path(params.get("--base", Path.home() / ".agent_crew"))
+    project = params.get("--project", "")
+    if positional := params.get("positional"):
+        if project and project != positional:
+            raise SourceRefused("conflicting positional project and --project")
+        project = positional
+    if "--db" in params:
+        db = Path(params["--db"]).resolve()
+        directory = db.parent
+        if project and (base / project).resolve() != directory:
+            raise SourceRefused(f"--project {project!r} conflicts with --db {db}")
+        # A missing port or state file in a project is an error, never
+        # permission to open its DB with the launcher's local schema.
+        if (not project and directory.parent != base.resolve()
+                and not (directory / "port").exists() and not (directory / "state.json").exists()):
             return None
-        return os.path.basename(directory), directory
+        return project or directory.name, directory, db
     if not project:
-        from agent_crew.cli import _select_project
-        project = _select_project(base, "", False)
-    return project, os.path.join(base, project)
+        if command in {"pause", "resume"}:
+            raise SourceRefused(f"{command} requires PROJECT or --scope global")
+        if command in _POSITIONAL or command in {"intent", "claims", "poll", "triage", "enqueue"}:
+            return None  # Fleet listing or missing required selector.
+        from agent_crew.cli_project import _matching_projects
+        matches = _matching_projects(str(base))
+        if not matches and command not in {"run", "task", "discuss"}:
+            return None  # No target for an unknown command. Let Click report usage.
+        if len(matches) != 1:
+            raise SourceRefused(f"current repository matches {len(matches)} projects; specify --project")
+        project = matches[0]
+    return project, base / project, None
 
 
-def served_source(project: str, directory: str) -> str:
+def _check_state(project: str, directory: Path, port: int, db: Path | None) -> None:
+    path = directory / "state.json"
+    if db is None and not path.exists():
+        return
+    try:
+        state = json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        raise SourceRefused(f"project {project!r}: cannot read {path}: {exc}") from exc
+    if (not isinstance(state, dict) or state.get("project") != project
+            or type(state.get("port")) is not int or state["port"] != port):
+        raise SourceRefused(f"project {project!r} on port {port} disagrees with {path}")
+    registered = state.get("db")
+    if db is not None or registered:
+        if not isinstance(registered, str) or not registered:
+            raise SourceRefused(f"project {project!r}: missing database in {path}")
+        canonical = Path(registered).resolve()
+        if canonical.parent != directory.resolve() or (db is not None and db != canonical):
+            raise SourceRefused(f"project {project!r}: database conflicts with {path}")
+
+
+def served_source(project: str, directory: str | Path, db: Path | None = None) -> str:
     """Return the ``src`` directory of the build serving PROJECT, or refuse."""
     port_file = os.path.join(directory, "port")
     try:
         with open(port_file) as stream:
             port = int(stream.read().strip())
-        if not 0 < port <= 65535:
-            raise ValueError(f"port {port} out of range")
+        require_project_port(port, project)
     except (OSError, ValueError) as exc:
         raise SourceRefused(f"project {project!r}: cannot read server port from "
                             f"{port_file}: {exc}") from exc
+    _check_state(project, Path(directory), port, db)
     where = f"project {project!r} on port {port}"
     # A proxy from the environment must not answer for a loopback server.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         with opener.open(f"http://127.0.0.1:{port}/health", timeout=HEALTH_TIMEOUT_S) as reply:
             health = json.loads(reply.read())
-    except Exception as exc:  # noqa: BLE001 - every unreadable reply is the same refusal
+    except Exception as exc:
         raise SourceRefused(f"{where}: /health is unreachable or unreadable: {exc}") from exc
     if not isinstance(health, dict) or health.get("project") != project:
         reported = health.get("project") if isinstance(health, dict) else None
@@ -108,6 +176,7 @@ def served_source(project: str, directory: str) -> str:
     # source_root is the package directory itself, <checkout>/src/agent_crew
     # (provenance.source_root), so its parent is the import path.
     if (not os.path.isabs(root) or os.path.basename(root) != "agent_crew"
+            or not os.path.isfile(os.path.join(root, "__init__.py"))
             or not os.path.isfile(os.path.join(root, "cli.py"))):
         raise SourceRefused(f"{where}: build.source_root is not an agent_crew "
                             f"package directory: {root}")
@@ -118,22 +187,22 @@ def resolve_source(argv: list[str]) -> str:
     """Return the ``src`` directory whose CLI must run ARGV."""
     override = os.environ.get(OVERRIDE)
     if override:
-        if not os.path.isdir(os.path.join(override, "agent_crew")):
+        if not os.path.isfile(os.path.join(override, "agent_crew", "__init__.py")):
             raise SourceRefused(f"{OVERRIDE} has no agent_crew package: {override}")
         return override
     target = _target(argv)
     return served_source(*target) if target else OWN_SRC
 
 
-def _load_cli(source: str):
-    """Import agent_crew.cli from SOURCE, leaving no module of this checkout behind."""
-    if os.path.realpath(source) != OWN_SRC:
-        for name in [n for n in sys.modules if n.split(".")[0] == "agent_crew"]:
-            del sys.modules[name]
-        sys.path[:] = [p for p in sys.path if not p or os.path.realpath(p) != OWN_SRC]
-    sys.path.insert(0, source)
-    importlib.invalidate_caches()
-    return importlib.import_module("agent_crew.cli").crew
+# Pass paths and arguments as data. A fresh interpreter also discards imports
+# made by the wrapper or by cwd resolution, including agent_crew itself.
+_EXEC_CLI = """
+import sys
+sys.path = [sys.argv[1], *(p for p in sys.path if p)]
+sys.argv = sys.argv[2:]
+from agent_crew.cli import crew
+sys.exit(crew(args=sys.argv[1:]))
+"""
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -150,4 +219,4 @@ def main(argv: list[str] | None = None) -> int:
     except click.ClickException as exc:
         exc.show()
         return exc.exit_code
-    return _load_cli(source)(args=argv)
+    os.execv(sys.executable, [sys.executable, "-c", _EXEC_CLI, source, sys.argv[0], *argv])
