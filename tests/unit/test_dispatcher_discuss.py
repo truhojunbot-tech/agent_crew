@@ -65,6 +65,10 @@ def test_u_dd01_dispatcher_loop_picks_up_discuss_tasks(
     state_file = tmp_path / "state.json"
     state_file.write_text(json.dumps(state))
 
+    # Production setup writes the shared port before workers start. Otherwise
+    # one protocol writer can read another's just-created, still empty file.
+    (tmp_path / "port").write_text(f"{unused_tcp_port}\n")
+
     # Track which agents were dispatched
     dispatched_agents: list[str] = []
 

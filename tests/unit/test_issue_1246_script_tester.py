@@ -57,7 +57,7 @@ def _case(node, text, tag="failure"):
 
 @pytest.fixture(autouse=True)
 def unchanged_test_files(monkeypatch):
-    monkeypatch.setattr(st, "pr_test_paths", lambda *args: ({"tests/test_fts.py"}, set()))
+    monkeypatch.setattr(st, "pr_test_paths", lambda *args: ({"tests/test_fts.py", "tests/test_x.py"}, set()))
 
 
 def test_head_and_each_recheck_keep_separate_redacted_excerpts(run_case):

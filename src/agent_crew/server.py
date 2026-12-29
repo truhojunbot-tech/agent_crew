@@ -9879,6 +9879,7 @@ def create_app(
             "build": {
                 "commit": snap["commit"],
                 "commit_short": snap["commit_short"],
+                **({"commit_unknown": snap["commit_unknown"]} if "commit_unknown" in snap else {}),
                 "ref": snap["ref"],
                 "dirty": snap["dirty"],
                 "code_fingerprint": snap["code_fingerprint"],

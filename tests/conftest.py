@@ -90,6 +90,61 @@ def legacy_gemini_tester_policy(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _agent_crew_process_state():
+    """Keep a test's git, provider and policy doubles inside that test (#1522).
+
+    Use a private patch stack so a test calling monkeypatch.undo() cannot
+    restore a previous test's caches. Keep aliases to policy tables intact.
+    """
+    from agent_crew import (
+        claude_cloud, context_pack, memory_capture, memory_hybrid, memory_runtime,
+        memory_vectors, pane_submit, provenance, queue, role_mapping, server,
+        tokenomics_shadow, worktree_default_branch,
+    )
+    from agent_crew.cea import engine, schema
+
+    tables = (role_mapping.DEFAULT_ROLE_TO_AGENT, role_mapping.LEGACY_AGENT_TO_ROLE,
+              role_mapping.TASK_TYPE_TO_ROLE, role_mapping.ROLE_PROVIDER_POLICY)
+    originals = [(table, table.copy()) for table in tables]
+    with pytest.MonkeyPatch.context() as isolate:
+        isolate.setattr(provenance, "_BUILD", None)
+        isolate.setattr(engine, "_ENGINE", None)
+        # P6 fixtures resume runtimes as a precondition of the behavior under
+        # test. Keep their granting verifier local to each test, too.
+        isolate.setattr(queue, "_DEFAULT_RUNTIME_AUTHORITY", granting_authority())
+        for module, names in (
+            (server, ("_AGENT_SLOTS_PARSED", "_AGENT_SLOTS_FILE_CACHE",
+                      "_AGENT_SLOTS_FILE_WARNED", "_AGENT_SLOTS_EFFECTIVE",
+                      "_PANE_BUSY_LAST", "_unclaimed_lock_notices", "_notice_inflight")),
+            (claude_cloud, ("_DISPATCH_PROBE_CACHE", "_DISPATCH_PROBE_WARNING_AT")),
+            (worktree_default_branch, ("_DEFAULT_BRANCHES",)),
+            (tokenomics_shadow, ("_policies",)),
+            (pane_submit, ("_thread_locks",)),
+            (context_pack, ("_FORGE_LOGGED_URLS",)),
+            (memory_capture, ("_WARNED_UNKNOWN_PROJECTS",)),
+            (memory_runtime, ("_UNSERVABLE_LOGGED",)),
+            (memory_hybrid, ("_LOCAL_EMBEDDERS",)),
+            (memory_vectors, ("_REGISTRIES",)),
+        ):
+            for name in names:
+                isolate.setattr(module, name, type(getattr(module, name))())
+        isolate.setattr(memory_hybrid, "_RANKED_GAUGES", memory_hybrid._RANKED_GAUGES.copy())
+        isolate.setattr(engine, "_HARNESS_SESSIONS", engine._HARNESS_SESSIONS.copy())
+        reset = (schema.load_schema.cache_clear, tokenomics_shadow._resolved_path.cache_clear,
+                 memory_capture.project_refusals.reset)
+        for clear in reset:
+            clear()
+        try:
+            yield
+        finally:
+            for clear in reset:
+                clear()
+            for table, saved in originals:
+                table.clear()
+                table.update(saved)
+
+
+@pytest.fixture(autouse=True)
 def _gemini_allowed_everywhere_unless_policy_test(monkeypatch, request):
     """#924c: let generic dispatch tests run gemini on tmp non-athena projects.
 
@@ -191,6 +246,7 @@ def _isolate_shadow_memory_environment(monkeypatch, tmp_path):
     cannot bring an inherited key back mid-test.
     """
     scrub = pytest.MonkeyPatch()
+    scrub.delenv("AGENT_CREW_MEMORY_INGEST_CONFIG", raising=False)
     for key in tuple(os.environ):
         if key.startswith(("AGENT_CREW_SHADOW_MEMORY_", "AGENT_CREW_ADR001_",
                            "AGENT_CREW_CHECKPOINT_RETENTION",
@@ -852,24 +908,6 @@ def granting_authority(**kw):
     from agent_crew.queue import SnapshotLooseningAuthority
     build = kw.pop("build_commit", TEST_BUILD_COMMIT)
     return SnapshotLooseningAuthority(signed_snapshot(**kw), build_commit=build)
-
-
-@pytest.fixture(autouse=True)
-def _p6_runtime_authority():
-    """Install the granting verifier for the duration of each test.
-
-    Autouse because 54 `TaskQueue(...)` call sites across the suites resume a
-    runtime as a *precondition* of what they actually test; without a verifier
-    every one of them would be refused, which would test the refusal 54 times and
-    the thing they are about zero times.
-    """
-    from agent_crew import queue as _queue
-
-    _queue.set_default_runtime_authority(granting_authority())
-    try:
-        yield
-    finally:
-        _queue.set_default_runtime_authority(None)
 
 
 @pytest.fixture
