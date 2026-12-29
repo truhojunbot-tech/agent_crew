@@ -3459,15 +3459,27 @@ class TaskQueue:
             self._cea_engine_cache[key] = cached
         return cached
 
-    def _design_request(self, task, context, scope):
+    def _signed_round_request(self, task, context, scope):
         extra = (context or {}).get("technical_extra_round")
+        tier3 = "tier3_decision_id" in (context or {})
         if (task.task_type != "implement" or not isinstance(extra, dict)
-                or not ("design_reconciliation" in extra or "replaces_task_id" in extra)):
+                or not (tier3 or "design_reconciliation" in extra or "replaces_task_id" in extra)):
             return False
+        if tier3:
+            # Inheritance and the enqueue cascade replace these fields. An
+            # explicit refusal on the submitted row must survive both steps.
+            submitted = task.context or {}
+            cascade = submitted.get("cea_cascade")
+            if isinstance(cascade, dict) and cascade.get("human_gate_required") is True:
+                raise LineageHumanGateError(task.task_id, "owner_gate")
+            risk = submitted.get("risk_declaration")
+            if "risk_declaration" in submitted and (
+                    not isinstance(risk, dict) or risk.get("declaration_source") != "explicit"):
+                raise LineageHumanGateError(task.task_id, "unknown_capability")
         config = self.cea_config(scope)
         if config.endpoint or config.broker_socket:
-            from agent_crew.lineage_human_gate import LineageHumanGateError
-            raise LineageHumanGateError(task.task_id, "design_authority:unverified")
+            authority = "tier3" if tier3 else "design"
+            raise LineageHumanGateError(task.task_id, f"{authority}_authority:unverified")
         return True
 
     def authorize_task(self, task: TaskRequest, *, context: Optional[dict] = None,
@@ -3493,7 +3505,7 @@ class TaskQueue:
         # it with. A task with no project resolves the process-wide mode and is
         # refused PROJECT_REQUIRED by the engine — a BLOCK receipt, not a raise.
         scope = self._admission_project(task)
-        self._design_request(task, task.context if context is None else context, scope)
+        self._signed_round_request(task, task.context if context is None else context, scope)
         engine = self.cea_engine(scope)
         caller = _cea_in_process_caller(provenance)
         intent = intent_for_task(task, context=context, queue_identity=scope)
@@ -3511,7 +3523,7 @@ class TaskQueue:
             conn.close()
         return auth
 
-    def _design_policy_version(self):
+    def _round_policy_version(self):
         """Detect snapshot replacement or a high-water mark advance while waiting."""
         reader = self._cea_providers.get("snapshots")
         version = []
@@ -3524,10 +3536,9 @@ class TaskQueue:
                     version.append(None)
         return version
 
-    def _design_snapshot(self, task, context, scope):
-        """Read current producer authority after the precheck, even in CEA OFF."""
+    def _round_snapshot(self, task, context, scope):
+        """Read current producer authority outside the write lock, even in CEA OFF."""
         from agent_crew.cea.input_providers.snapshot import CanonicalPolicySnapshotReader
-        from agent_crew.cea.providers import SignatureStatus
 
         reader = self._cea_providers.get("snapshots")
         if (not isinstance(reader, CanonicalPolicySnapshotReader)
@@ -3535,13 +3546,9 @@ class TaskQueue:
             return None
         intent = intent_for_task(task, context=context, queue_identity=scope)
         try:
-            policy = reader.current(intent)
+            return reader.current(intent)
         except Exception:
             return None
-        if (policy.available and not policy.rollback_status
-                and policy.signature is SignatureStatus.VALID):
-            return policy
-        return None
 
     def _stop_state_readonly(self, conn) -> Optional[str]:
         """:meth:`_runtime_state_in_txn` when answering it writes nothing.
@@ -3603,7 +3610,12 @@ class TaskQueue:
             task_id=task.task_id, pr=pr_number, work_intent=work_intent,
             admitted_receipt=admitted_receipt, verify_receipt=self.cea_engine(scope).verify,
             inherited_roots=inherited_roots, pr_states=pr_states)
+
         def admit(task_context, receipt=admitted_receipt):
+            # A tier-3 preview must prove the exception before lifting any
+            # labels. The writer reads the current policy again after precheck.
+            preview = (self._round_snapshot(task, task_context, scope)
+                       if "tier3_decision_id" in task_context else None)
             return admit_lineage_extra_round(
                 conn, project=scope, pr_number=pr_number,
                 issue_number=task_context.get("issue", task_context.get("issue_number")),
@@ -3613,7 +3625,7 @@ class TaskQueue:
                 comment_records=comment_records,
                 verify_execute_start=_cea_store.consumed_by_execute_start,
                 current_pr_head=current_pr_head, admitted_receipt=receipt,
-                branch=task.branch, rebuild_facts=rebuild_facts)
+                branch=task.branch, rebuild_facts=rebuild_facts, verified_snapshot=preview)
 
         def dry_run(candidate):
             # The gate itself judges the hint; nothing is recorded (record=False).
@@ -3907,9 +3919,9 @@ class TaskQueue:
                            and receipt.get("decision") in ("ALLOW", "REVIEW")
                            and reuse.get("approver_identity_verified") is True
                            and bool(reuse.get("approved_by")))
-        design = self._design_request(task, context, scope)
+        signed_round = self._signed_round_request(task, context, scope)
         verified = False
-        if enqueue_config.recording or (owner_candidate and not design):
+        if enqueue_config.recording or (owner_candidate and not signed_round):
             current = _cea_callsites.current_inputs(engine, receipt)
             gate = _cea_callsites.gate_enqueue(
                 receipt, task_id=task.task_id, current=current,
@@ -3919,7 +3931,7 @@ class TaskQueue:
             verified = (current.signature_verification is True
                         and gate.outcome is _CeaOutcome.PROCEED
                         and receipt.get("decision") in ("ALLOW", "REVIEW"))
-        verified_owner = owner_candidate and verified and not design
+        verified_owner = owner_candidate and verified and not signed_round
         if not enqueue_config.recording:
             # Off-mode records no verdict. Never use gate_off as authority.
             gate = _cea_callsites.gate_off(_cea_validator.ValidationPoint.ENQUEUE, receipt)
@@ -4008,12 +4020,12 @@ class TaskQueue:
                 if snapshot is None or snapshot.data_version is None:
                     continue
                 policy = None
-                if design and snapshot.grant and not snapshot.survivor:
-                    policy_version = self._design_policy_version()
-                    policy = self._design_snapshot(task, context, scope)
+                if signed_round and snapshot.grant and not snapshot.survivor:
+                    policy_version = self._round_policy_version()
+                    policy = self._round_snapshot(task, context, scope)
                 conn.execute("BEGIN IMMEDIATE")
                 if snapshot.unchanged(conn) and (
-                        policy is None or policy_version == self._design_policy_version()):
+                        policy is None or policy_version == self._round_policy_version()):
                     break
                 conn.rollback()
             else:
