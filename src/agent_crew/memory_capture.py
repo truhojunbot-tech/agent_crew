@@ -591,15 +591,19 @@ def backfill_document_pointers(storage: SQLiteMemoryStorage,
                     # unrelated commit must not create another pointer to
                     # identical bytes, and changed bytes replace the old
                     # working-file pointer rather than accumulating forever.
+                    # All working revisions share doc:<repo>:<path>@. Seek
+                    # that range in (layer,key,scope) before decoding JSON.
+                    prefix = f"doc:{repo}:{path}@"
                     previous = memory.execute(
                         "SELECT key,value FROM adr001_memory "
-                        "WHERE json_extract(value,'$.kind')='doc_pointer' "
+                        "WHERE layer='episodic' AND key>=? AND key<? "
+                        "AND json_extract(value,'$.kind')='doc_pointer' "
                         "AND json_extract(value,'$.source_state')='working_file' "
                         "AND json_extract(scope,'$.project')=? "
                         "AND json_extract(value,'$.repo')=? "
                         "AND json_extract(value,'$.path')=? "
                         "AND superseded_by IS NULL",
-                        (project, repo, path)).fetchall()
+                        (prefix, prefix + "\uffff", project, repo, path)).fetchall()
                     if any(json.loads(value).get("content_sha256") ==
                            record.value["content_sha256"] for _, value in previous):
                         continue
