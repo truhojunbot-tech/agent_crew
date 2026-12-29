@@ -623,3 +623,91 @@ def test_released_admission_frees_the_slot(q, gh):
     q.cancel('rebuild')
     assert q.enqueue(rebuild('retry', 'agent/retry')) == 'retry'
     assert len(admissions(q)) == 2
+
+
+# --- the work_intent it binds to (PR 1517 r3) -------------------------------------------
+
+LINEAGE = ('design-1', PRIOR, 'design-2', 'build', REFUSED, APPROVED)
+
+
+def intent(q, name, ids=()):
+    """A ``work_intents`` row for the athena lineage, bound to ``ids``."""
+    record = dict(external_operation_id=name, project='athena', repo=REPO, issue=ISSUE,
+                  coordinator_identity='coordinator', coordinator_session='session',
+                  priority=1, risk_tier=1, execution_slo_s=300)
+    with q._connect() as conn:
+        q._insert_work_intent_on(conn, record, None, 1)
+        for node in ids:
+            q._bind_work_intent_on(conn, name, node, 2, project='athena')
+
+
+def events_of(q, name):
+    with q._connect() as conn:
+        return [r['event'] for r in conn.execute(
+            'SELECT event FROM task_exec_events WHERE task_id=?', (name,))]
+
+
+@pytest.mark.parametrize('bound', [LINEAGE, ('build',), (APPROVED,)],
+                         ids=['whole-chain', 'refused-build', 'approved-review'])
+def test_rebuild_may_not_join_an_intent_holding_another_root(q, gh, bound):
+    """The reviewer's repro: op-1634 holds the refused lineage, the rebuild carries it."""
+    chain(q)
+    intent(q, 'op-1634', bound)
+    before = q.get_work_intent('op-1634')
+    refused(q, 'work_intent_bound_to_other_root', rebuild(external_operation_id='op-1634'))
+    assert q.get_work_intent('op-1634') == before
+    assert before['task_ids'] == list(bound)
+    assert events_of(q, 'rebuild') == []
+    # The slot is still free: the same request without the binding is admitted.
+    assert q.enqueue(rebuild()) == 'rebuild'
+    assert q.get_work_intent('op-1634') == before
+
+
+def test_rebuild_may_not_join_an_intent_whose_binding_is_unreadable(q, gh):
+    chain(q)
+    intent(q, 'op-1634')
+    with q._connect() as conn:
+        conn.execute("UPDATE work_intents SET task_ids='{' WHERE external_operation_id='op-1634'")
+    # _intent_lineage refuses the unreadable binding first; the gate's own
+    # check fails closed on it as well, so no reading order admits the row.
+    denied(q, rebuild(external_operation_id='op-1634'), 'UNKNOWN_LINEAGE:work_intent_binding')
+    assert admissions(q) == []
+    with q._connect() as conn:
+        from agent_crew.lineage_human_gate import _rebuild_intent_holds_other_root
+        assert _rebuild_intent_holds_other_root(conn, {'external_operation_id': 'op-1634'})
+        assert not _rebuild_intent_holds_other_root(conn, {'external_operation_id': 'op-none'})
+        assert not _rebuild_intent_holds_other_root(conn, {'external_operation_id': ''})
+
+
+def test_rebuild_on_a_fresh_intent_binds_and_runs_its_rounds(q, gh):
+    chain(q)
+    intent(q, 'op-new')
+    assert q.enqueue(rebuild(external_operation_id='op-new')) == 'rebuild'
+    assert q.get_work_intent('op-new')['task_ids'] == ['rebuild']
+    stored = q.get_task('rebuild').context
+    assert stored['external_operation_id'] == 'op-new'
+    assert stored['lineage_root_task_id'] == 'rebuild' and 'prev_task_id' not in stored
+    review_new(q, 'rebuild', 'n1')
+    fix = fix_after(q, 'n1')
+    assert fix is not None and q.get_task(fix).context['fix_round'] == 1
+    review_new(q, fix, 'n2')
+    assert fix_after(q, 'n2') is None
+    assert q.enqueue(later('x1', 'n2', 111)) == 'x1'
+    review_new(q, 'x1', 'n3')
+    assert fix_after(q, 'n3') is None
+    assert q.enqueue(later('x2', 'n3', 222)) == 'x2'
+    review_new(q, 'x2', 'n4')
+    assert fix_after(q, 'n4') is None
+    denied(q, later('x3', 'n4', 333), 'extra_rounds_exhausted')
+    assert len(admissions(q)) == 1
+    assert q.get_work_intent('op-new')['task_ids'] == ['rebuild']
+
+
+def test_rebuild_on_a_fresh_intent_can_be_cancelled_and_retried(q, gh):
+    chain(q)
+    intent(q, 'op-new')
+    assert q.enqueue(rebuild(external_operation_id='op-new')) == 'rebuild'
+    q.cancel('rebuild')
+    assert q.enqueue(rebuild('retry', 'agent/retry')) == 'retry'
+    assert len(admissions(q)) == 2
+    assert q.get_work_intent('op-new')['task_ids'] == ['rebuild']

@@ -1624,6 +1624,27 @@ def read_design_rebuild_facts(conn, *, project, context, branch):
     return {**facts, "subject": subject, "branch": branch.strip()}
 
 
+def _rebuild_intent_holds_other_root(conn, context):
+    """An admitted rebuild is persisted as its own root (queue.py), so every
+    task already bound to the ``work_intents`` row its ``external_operation_id``
+    names belongs to another root. Binding there would give the intent two
+    roots and refuse every later round as ``UNKNOWN_LINEAGE`` (PR 1517 r3).
+    A missing row (the request may create it) or an empty one binds normally;
+    an unreadable binding is refused like a bound one."""
+    op = context.get("external_operation_id")
+    if not isinstance(op, str) or not op:
+        return False
+    row = conn.execute("SELECT task_ids FROM work_intents WHERE external_operation_id=?",
+                       (op,)).fetchone()
+    if row is None:
+        return False
+    try:
+        ids = json.loads(row["task_ids"])
+    except (TypeError, ValueError):
+        return True
+    return not isinstance(ids, list) or bool(ids)
+
+
 def _design_rebuild_refusal(conn, parsed, context, *, pr, branch, facts):
     """Judge the owner's rule: ``(refused roots, reason)``, writing nothing."""
     grant = context["technical_extra_round"]
@@ -1641,6 +1662,8 @@ def _design_rebuild_refusal(conn, parsed, context, *, pr, branch, facts):
         return None, "superseded_pr"
     if _design_rebuild_spent(conn, by_id, roots, context):
         return None, "slot_spent"
+    if _rebuild_intent_holds_other_root(conn, context):
+        return None, "work_intent_bound_to_other_root"
     subject, reason = _design_rebuild_subject(conn, parsed, context)
     if reason:
         return None, reason

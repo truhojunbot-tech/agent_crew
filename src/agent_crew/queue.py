@@ -4034,6 +4034,9 @@ class TaskQueue:
                     if fields["grant_kind"] == "design_rebuild_round":
                         # #1515: the event retains the design review as evidence.
                         # Persist a new root so ordinary rounds see only its own chain.
+                        # The gate refused any external_operation_id naming an intent
+                        # that already holds tasks, so the bind below adds the
+                        # first task of this root to its intent, never a second root.
                         for key in _LINEAGE_LINK_KEYS:
                             context.pop(key, None)
                         inherit["lineage_root_task_id"] = task.task_id
