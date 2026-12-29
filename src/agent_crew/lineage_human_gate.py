@@ -4000,6 +4000,26 @@ def _landed_prefetch_needed(conn, parsed, *, task_id, pr, seeds, bound, target, 
                for row in eligible)
 
 
+def _landing_metadata(pr_states, repo, pr, branch, *, tips):
+    """Share verified PR facts across landing checks. With no tips, read only the cache."""
+    from agent_crew.github import landing_base_tip, verified_landing_at
+
+    key = (repo, pr)
+    meta = pr_states.get(key)
+    if meta is not None and meta.get("base_branch") == branch:
+        return meta
+    if tips is None:
+        return {}
+    meta = pr_states[key] = _lookup_pr_metadata(repo, pr)
+    meta["base_branch"] = branch
+    if meta["head_sha"] and meta["state"] in ("merged", "closed"):
+        if repo not in tips:
+            tips[repo] = landing_base_tip(repo, branch)
+        meta["landed_at"] = verified_landing_at(repo, pr, meta, branch, tips[repo])
+    meta.pop("pull", None)
+    return meta
+
+
 def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
                           work_intent=None, inherited_roots=(), pr_states=None):
     """Fetch PR merge metadata for candidate landed lineages before entering the write lock.
@@ -4112,7 +4132,7 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
             superseded_by=superseded_by, tainted_roots=tainted_roots,
             target_repo=target[0]))
 
-    from agent_crew.github import commit_contains, landing_base_tip, verified_landing_at
+    from agent_crew.github import commit_contains
     branch = context.get("base_branch", "main")
     tips = {}
     # A row's next route is read only when its earlier one did not prove landing.
@@ -4121,17 +4141,8 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
         for options in routes:
             for check in options[0] if options else ():
                 needed.setdefault((check.repo, check.pr), []).append(check)
-        for key, checks in sorted(needed.items()):
-            repo, pr_num = key
-            meta = pr_states.get(key)
-            if meta is None or meta.get("base_branch") != branch:
-                meta = pr_states[key] = _lookup_pr_metadata(repo, pr_num)
-                meta["base_branch"] = branch
-                if meta["head_sha"] and meta["state"] in ("merged", "closed"):
-                    if repo not in tips:
-                        tips[repo] = landing_base_tip(repo, branch)
-                    meta["landed_at"] = verified_landing_at(repo, pr_num, meta, branch, tips[repo])
-                meta.pop("pull", None)
+        for (repo, pr_num), checks in sorted(needed.items()):
+            meta = _landing_metadata(pr_states, repo, pr_num, branch, tips=tips)
             if not meta.get("landed_at"):
                 continue
             head = meta["head_sha"]
@@ -4418,14 +4429,15 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                              task_context, task_id, verified_owner=False,
                              parsed=None, record=True, comment_records=None,
                              current_pr_head=None, verify_execute_start=None,
-                             admitted_receipt=None, branch=None, rebuild_facts=None):
+                             admitted_receipt=None, branch=None, rebuild_facts=None,
+                             pr_states=None, allow_pr_state_lookup=False):
     """Check and record admission under the task writer's BEGIN IMMEDIATE.
 
     #1194: ``parsed`` is :func:`_project_rows` already read for ``project``.
     With ``record=False`` nothing is written: a refusal still raises, and an
     admitted extra round is returned for :func:`record_lineage_extra_round`,
     so the decision can be taken before the write lock and only its one row
-    written under it.
+    written under it. Only a read-only precheck may enable PR lookups.
     """
     context = task_context or {}
     grant = context.get("technical_extra_round")
@@ -4646,11 +4658,33 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     legacy_coordinator = authorizer == "coordinator" and authorizers != {"alfred"}
     if not authorized and (terminal_round or not legacy_coordinator):
         return deny("invalid_technical_extra_round:authorizer")
+
+    # The landed index for independent roots deliberately excludes our own
+    # chain and considers only its terminal PR. Age needs earlier PRs in that
+    # chain, using the same verified facts and cache before the write lock.
+    if pr_states is None:
+        pr_states = {}
+    tips = {} if allow_pr_state_lookup and not record else None
+
+    def landed_other_pr(number, created):
+        if not rebuild_round and (number == pr or successor_pr_identity(pr, context) != (repo, pr)):
+            return False
+        if rebuild_round and number == rebuild_facts["subject"]["design_pr"]:
+            # A validated rebuild starts a new branch without a PR. Its
+            # design landing was already verified against this base.
+            facts = rebuild_facts
+        else:
+            facts = _landing_metadata(
+                pr_states, repo, number, context.get("base_branch", "main"), tips=tips)
+        landed_at = _valid_epoch(facts.get("landed_at"))
+        return landed_at is not None and created <= landed_at
+
     if rebuild_round:
         refused_roots, reason = _design_rebuild_refusal(
             conn, parsed, context, pr=pr, branch=branch, facts=rebuild_facts)
         reason = f"{DESIGN_REBUILD_ROUND}:{reason}" if reason else _lineage_rows_refusal(
-            context, shared_rows, rows, repo=repo, issue=issue)
+            context, shared_rows, by_id, repo=repo, issue=issue, pr=pr,
+            seeds=own_seeds, landed_other_pr=landed_other_pr)
         if reason:
             return deny(reason)
         fields = {key: grant[key] for key in (*expected, "grant_kind", "authorizer")}
@@ -5031,7 +5065,9 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                 and admissions[-1].get("review_task_id") == review_id):
             return deny("review_not_from_previous_round")
 
-    reason = _lineage_rows_refusal(context, shared_rows, rows, repo=repo, issue=issue)
+    reason = _lineage_rows_refusal(
+        context, shared_rows, by_id, repo=repo, issue=issue, pr=pr,
+        seeds=own_seeds, landed_other_pr=landed_other_pr)
     if reason:
         return deny(reason)
     # Only the derived identifier may enter the one-use ledger.
@@ -5072,23 +5108,47 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     record_lineage_extra_round(conn, admission)
 
 
-def _lineage_rows_refusal(context, shared_rows, rows, *, repo, issue):
+def _lineage_rows_refusal(context, shared_rows, by_id, *, repo, issue, pr, seeds, landed_other_pr):
     """The per-row issue, repo, age and technical checks every grant passes."""
     for row, ctx in shared_rows:
         row_issue = ctx.get("issue", ctx.get("issue_number"))
         if row_issue is not None and row_issue != issue:
             return "conflicting_lineage_issue"
-    for row, ctx in rows:
+    old = set()
+    for node, (row, ctx) in by_id.items():
         if ctx.get("repo") != repo:
             return "unknown_capability:repo"
         row_issue = ctx.get("issue", ctx.get("issue_number"))
         if row_issue is not None and row_issue != issue:
             return "conflicting_lineage_issue"
         created = row["created_at"]
-        if (not isinstance(created, (int, float)) or not math.isfinite(created)
-                or created < _TECHNICAL_AUTHORITY_START):
+        if not isinstance(created, (int, float)) or not math.isfinite(created):
             return "nonretroactive_lineage"
-    for ctx in [context] + [ctx for _, ctx in rows]:
+        if created < _TECHNICAL_AUTHORITY_START:
+            # Returning to the same PR through a landed intermediate PR
+            # cannot erase its own history, even with conflicting PR sources.
+            if pr is not None and pr in (row["pr_number"], ctx.get("pr_number")):
+                return "nonretroactive_lineage"
+            old.add(node)
+    # _resolved_chain also contains siblings and descendants. Only walk
+    # parent links from the request. A landing cuts just that path, so a
+    # shared ancestor reached on an uncovered path still needs checking.
+    if old:
+        pending = list(seeds)
+        seen = set()
+        while pending:
+            node = pending.pop()
+            if node in seen or node not in by_id:
+                continue
+            seen.add(node)
+            row, ctx = by_id[node]
+            number, _ = _checked_row_pr(row, ctx)
+            if number is not None and landed_other_pr(number, row["created_at"]):
+                continue
+            if node in old:
+                return "nonretroactive_lineage"
+            pending.extend(_lineage_links(ctx)[0])
+    for ctx in [context] + [ctx for _, ctx in by_id.values()]:
         reason = _technical_refusal(ctx)
         if reason:
             return reason
