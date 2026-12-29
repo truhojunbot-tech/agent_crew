@@ -131,6 +131,7 @@ def _mock_target_landing(monkeypatch, ancestors=()):
     graph = {(f'{prefix}{i:039x}', HEAD_A) for prefix in ('0', '1') for i in range(3)}
     graph.update(ancestors)
     monkeypatch.setattr(github, 'commit_contains', lambda repo, head, base: (base, head) in graph)
+    monkeypatch.setattr(github, 'git_object_type', lambda *_: None)
     monkeypatch.setattr(github, 'repo_default_branch', lambda *_: 'main')
     monkeypatch.setattr(github, 'landing_base_tip', lambda *_: SQUASH_SHA)
     monkeypatch.setattr(github, 'verified_landing_at', lambda repo, pr, meta, *_: meta['merged_at'])

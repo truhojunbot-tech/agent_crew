@@ -1,6 +1,7 @@
 """#1484 — admission replays with GitHub REST snapshots and recorded task edges."""
 # ruff: noqa: F811  # Imported pytest fixtures
 import json
+import re
 import subprocess
 
 import pytest
@@ -48,7 +49,7 @@ def _pull(number, head, merged_at=None, **extra):
 
 
 def _api(monkeypatch, trace, pulls, *, associated=(), ancestors=(), repo=REPO,
-         tip=TIP, reverse=None, branch='main', default='main'):
+         tip=TIP, reverse=None, branch='main', default='main', trees=(), unknown=()):
     calls = []
     real = subprocess.run
 
@@ -58,7 +59,12 @@ def _api(monkeypatch, trace, pulls, *, associated=(), ancestors=(), repo=REPO,
         assert not trace.write_open()
         path = args[2].split('?')[0].removeprefix(f'repos/{repo}/')
         calls.append(path)
-        if path == f'repos/{repo}':
+        if path == 'graphql':
+            sha = re.search('oid:"([0-9a-f]{40})"', args[4])[1]
+            found = None if sha in unknown else {
+                '__typename': 'Tree' if sha in trees else 'Commit', 'oid': sha}
+            data = {'data': {'repository': {'object': found}}}
+        elif path == f'repos/{repo}':
             data = {'full_name': repo, 'default_branch': default} if default else None
         elif path == f'commits/{LEAF}/pulls':
             data = associated

@@ -1,16 +1,23 @@
 """#1495 — landed roots hidden by a later supersession or an intermediate branch."""
 # ruff: noqa: F811  # Imported pytest fixtures
-import ast
+import copy
+import functools
 import hashlib
 import json
 import re
 import subprocess
-from pathlib import Path
+from datetime import datetime, timezone
 
 import pytest
+from fastapi.testclient import TestClient
 
-from agent_crew import github
+from agent_crew import conformance_gate, github, script_tester
 from agent_crew import lineage_human_gate as gate
+from agent_crew.protocol import TaskRequest
+from agent_crew.queue import TaskQueue
+from agent_crew.server import create_app
+from tests.dispatch_provenance import record_dispatch_provenance
+from tests.unit.test_issue_772_script_test_stage import GREEN, PR, PYTEST, project  # noqa: F401
 from tests.unit.test_issue_1081cr_lineage_admission import RCA, denied, q  # noqa: F401
 from tests.unit.test_issue_1092_landed_lineage import _new_root
 from tests.unit.test_issue_1194_lock_hold_r2 import trace  # noqa: F401
@@ -263,14 +270,14 @@ def test_repo_default_branch_is_never_assumed(monkeypatch, data, expected):
     assert github.repo_default_branch(ALFRED) == expected
 
 
-def _settled_athena(q, monkeypatch, trace, *, contained=()):
+def _settled_athena(q, monkeypatch, trace, *, contained=(), **git):
     """PR 1468: a failed review at t=1000 judged BLOCKED; GitHub merged LEAF at t=2000."""
     _row(q, ROOT, 'implement', 1468, 900, issue=1465)
     _row(q, BLOCKER, 'review', 1468, 1000, issue=1465, prev_task_id=ROOT,
          reviewed_sha=BLOCKED, verdict='request_changes')
     pull = _pull(1468, LEAF, '1970-01-01T00:33:20Z', merge_commit_sha=MERGE)
     _api(monkeypatch, trace, [pull],
-         ancestors={(BLOCKED, LEAF), (MERGE, TIP), *((sha, LEAF) for sha in contained)})
+         ancestors={(BLOCKED, LEAF), (MERGE, TIP), *((sha, LEAF) for sha in contained)}, **git)
     return _new_root('impl-fresh', repo=REPO, issue=1465)
 
 
@@ -471,8 +478,30 @@ RECORDED = [
         ('review', 1500, dict(PINNED, verdict='request_changes',
                               chatgpt_request_artifact={'sha': IN}), None, True),
         ('review', 1500, dict(PINNED, verdict='request_changes', approved_sha=OUT), None,
-         True),  # the head a delta re-review had approved before
+         False),  # no name is an exception
     ]),
+    # Last round (c8168008314): a commit counts wherever a record keeps it (c8167917403).
+    *(('test', status, 1500, fields, accepted, ok)
+      for status in ('failed', 'completed', 'cancelled') for fields, accepted, ok in [
+        ({'script_test': {'head_sha': OUT}}, None, False),
+        ({'script_test': {'head_sha': OUT}}, {'status': 'failed'}, False),
+        ({'expected_head_sha': IN, 'script_test': {'head_sha': OUT}}, None, False),
+        ({'expected_head_sha': IN}, {'status': 'failed', 'error_info': {
+            'script_test': {'head_sha': OUT}}, 'at': 1400}, False),
+        ({'expected_head_sha': IN, 'script_test': {'head_sha': IN}},
+         {'status': 'failed', 'error_info': {'script_test': {'head_sha': IN}}, 'at': 1400}, True),
+        ({'expected_head_sha': IN, 'script_test': {'head_sha': IN, 'base_sha': OUT}}, None, False),
+        ({'expected_head_sha': IN, 'script_test': {'head_sha': IN[:12]}}, None, False),
+        ({'expected_head_sha': IN}, {'status': 'failed', 'error_info': {
+            'script_test': {'head_sha': 'abc'}}, 'at': 1400}, False),
+        ({'expected_head_sha': IN.upper()}, None, True),
+    ]),
+    ('test', 'failed', None, {'script_test': {'head_sha': OUT}}, None, True),  # never posted
+    ('implement', 'completed', 1500, {'result_commit': IN[:12]}, None, False),
+    ('implement', 'completed', 1500, {'worktree_base_sha': IN}, None, False),  # not its commit
+    ('implement', 'completed', 1500, dict(IN_FIX, worktree_base_sha=OUT), None, False),
+    # Two different heads are no refusal when the merge contains both.
+    ('test', 'failed', 1500, {'reviewed_sha': IN, 'expected_head_sha': BLOCKED}, None, True),
     ('review', 'failed', 1500, dict(PINNED, chatgpt_request_artifact={'sha': IN}), None, True),
     ('review', 'completed', 1500, PINNED, None, False),  # completed, yet no verdict
     # Dispatch binds the head before any result; a row that never posted one is still skipped.
@@ -504,36 +533,201 @@ def test_merge_covers_every_recorded_result(
     _admits(q, request, admitted)
 
 
-#: Commit-valued names the runtime writes that are not a result's commit: the base a
-#: row was dispatched on, the head an earlier round judged, a receipt, a stage label.
-NOT_A_RESULT_COMMIT = {
-    'admission_head_sha', 'approved_sha', 'base_sha', 'chatgpt_request_pending_sha',
-    'chatgpt_review_missing_pinned_pr_or_sha', 'checkout_commit', 'claim_build_commit',
-    'commit_short', 'contract_sha', 'pr_head_sha', 'rebase_onto_floor_sha', 'rebase_onto_sha',
-    'rebase_source_sha', 'reviewed_head_sha', 'shadow_contract_sha', 'sync_base_sha',
-    'worktree_base_sha',
-}
-RUNTIME_WRITERS = ('queue', 'pipeline', 'server')
+@pytest.mark.parametrize('phase', ['prefetch', 'write'])
+@pytest.mark.parametrize('contained,trees,unknown,admitted', [
+    ([IN, OUT], (), (), True),
+    ([IN], [OUT], (), True),  # script_test records the tree it tested
+    ([IN], (), (), False),  # a commit, but not in the merge
+    ([IN], (), [OUT], False),
+])
+def test_git_alone_decides_about_a_recorded_sha(
+        q, monkeypatch, trace, phase, contained, trees, unknown, admitted):
+    """The field name says nothing here: only what git knows about the value counts."""
+    request = _settled_athena(q, monkeypatch, trace, contained=contained, trees=trees, unknown=unknown)
+
+    def insert():
+        _row(q, 'recorded', 'test', 1468, 1500, issue=999, expected_head_sha=IN,
+             made_up={'later': [json.dumps({'field': OUT.upper()})]})
+    if phase == 'prefetch':
+        insert()
+    else:
+        _insert_after_prefetch(monkeypatch, insert)
+    if admitted:
+        assert q.enqueue(request) == request.task_id
+        return
+    refused = denied(q, request, 'recorded:context.made_up.later')
+    assert refused.uncontained == ((OUT, 'recorded:context.made_up.later[0].field'),)
+    assert refused.reason == REFUSAL
 
 
-def _commit_valued_names(module):
-    """Every string literal naming a sha or commit in a runtime module."""
-    source = Path(gate.__file__).with_name(f'{module}.py').read_text()
-    return {node.value for node in ast.walk(ast.parse(source))
-            if isinstance(node, ast.Constant) and isinstance(node.value, str)
-            and re.fullmatch(r'(?:[a-z]+_)*(?:sha|commit)(?:_[a-z]+)*', node.value)}
+def test_a_tree_only_the_project_clone_has_is_read_there(monkeypatch, tmp_path):
+    """GitHub never receives the merge a script test makes in the project's clone."""
+    clone = tmp_path / 'clone'
+    subprocess.run(['git', 'init', '-q', str(clone)], check=True)
+    tree = subprocess.run(['git', '-C', str(clone), 'write-tree'], check=True,
+                          capture_output=True, text=True).stdout.strip()
+    db = tmp_path / 'tasks.db'
+    db.touch()
+    (tmp_path / 'state.json').write_text(json.dumps({'repo_path': str(clone), 'db': str(db)}))
+    monkeypatch.setattr(github, 'get_repo', lambda *a, **kw: REPO)
+    monkeypatch.setattr(github, 'git_object_type', lambda *a, **kw: None)
+    assert gate._known_trees(str(db), REPO, {tree, OUT}) == {tree}
+    assert gate._known_trees(str(db), 'other/repo', {tree}) == set()
 
 
-def test_the_collector_knows_every_commit_field_the_runtime_records():
-    """A new commit-valued field in submit_result or the pipeline must be sorted here first."""
-    collected = {*gate._COMMIT_KEYS, *gate._RESULT_HEAD_KEYS, 'sha'}  # artifact / request sha
-    written = set().union(*(_commit_valued_names(module) for module in RUNTIME_WRITERS))
-    assert written - collected - NOT_A_RESULT_COMMIT == set()
-    assert collected & NOT_A_RESULT_COMMIT == set()
-    assert NOT_A_RESULT_COMMIT <= written  # no name on the list has gone stale
-    assert gate._recorded_heads('review', dict(PINNED, head_sha=IN), {'sha': IN}) == [IN, None, IN, IN]
-    assert gate._recorded_heads('test', {'expected_head_sha': IN}, {'sha': OUT}) == [None, IN, None]
-    assert gate._recorded_heads('implement', PINNED, {'sha': IN}) == ()
+@pytest.mark.parametrize('data,expected', [
+    ({'data': {'repository': {'object': {'__typename': 'Tree', 'oid': IN}}}}, 'tree'),
+    ({'data': {'repository': {'object': {'__typename': 'Commit', 'oid': IN}}}}, 'commit'),
+    ({'data': {'repository': {'object': {'__typename': 'Tree', 'oid': OUT}}}}, None),
+    ({'data': {'repository': {'object': None}}}, None), ({'data': {'repository': None}}, None),
+    ({'data': None}, None), ([], None), (None, None),
+])
+def test_an_object_type_needs_a_positive_answer(monkeypatch, data, expected):
+    monkeypatch.setattr(github, '_landing_api', lambda *a: data)
+    assert github.git_object_type(REPO, IN) == expected
+    assert github.git_object_type(REPO, IN[:12]) is None
+
+
+@pytest.mark.parametrize('sha,trees,admitted', [
+    (IN, (), True), (OUT, (), False), (OUT, [OUT], True),
+])
+def test_the_failed_test_itself_is_read_like_every_other_row(
+        q, monkeypatch, trace, sha, trees, admitted):
+    _row(q, ROOT, 'implement', 1468, 900, issue=1465)
+    _row(q, 'failed-test', 'test', 1468, 1000, issue=1465, status='failed', prev_task_id=ROOT,
+         reviewed_sha=BLOCKED, script_test={'head_sha': BLOCKED, 'base_sha': sha})
+    _api(monkeypatch, trace, [_pull(1468, LEAF, '1970-01-01T00:33:20Z', merge_commit_sha=MERGE)],
+         ancestors={(BLOCKED, LEAF), (IN, LEAF), (MERGE, TIP)}, trees=trees)
+    _admits(q, _new_root('impl-fresh', repo=REPO, issue=1465), admitted)
+
+
+@pytest.mark.parametrize('column', ['context', 'error_info', 'findings'])
+def test_a_stored_record_that_cannot_be_read_refuses(q, monkeypatch, trace, column):
+    request = _settled_athena(q, monkeypatch, trace, contained=[IN])
+    _row(q, 'recorded', 'implement', 1468, 1500, issue=999, result_commit=IN)
+    with q._connect() as conn:
+        conn.execute(f"UPDATE tasks SET {column}='{{' WHERE task_id='recorded'")
+    denied(q, request)
+
+
+@pytest.mark.parametrize('pin,admitted', [(IN, True), (OUT, False)])
+def test_a_setup_that_did_not_run_adds_no_head(q, monkeypatch, trace, tmp_path, pin, admitted):
+    """The script tester's own setup error names no SHA; only the row's dispatch pin counts."""
+    request = _settled_athena(q, monkeypatch, trace, contained=[IN])
+    q.enqueue(TaskRequest(
+        task_id='setup', task_type='test', description='test the PR', branch='b',
+        project='agent_crew', context={'repo': REPO, 'pr_number': 1468, 'issue': 999,
+                                       'base_branch': 'main', 'expected_head_sha': pin}))
+    task = q.dequeue(role='tester')
+    result = script_tester.execute_test_task(task, repo='', state={}, cache_dir=str(tmp_path))
+    record = result.error_info['script_test']
+    assert record['outcome'] == script_tester.SETUP_ERROR
+    assert gate._recorded_shas(record, '') == []
+    q.submit_result('setup', result)
+    with q._connect() as conn:  # The merge in this fixture is at 2000.
+        conn.execute("UPDATE tasks SET result_posted_at=1500 WHERE task_id='setup'")
+        conn.execute("UPDATE cascade_outbox SET created_at=1500 WHERE parent_task_id='setup'")
+    _admits(q, request, admitted)
+
+
+CELLS = [('tasks', 'task_id', name) for name in ('context', 'error_info', 'findings', 'summary')
+         ] + [('cascade_outbox', 'parent_task_id', 'result_json')]
+
+
+def _sha_places(value, path=()):
+    """Every place of a 40-hex value, found without the gate's own walker."""
+    if isinstance(value, str):
+        return [path] if re.fullmatch('[0-9a-fA-F]{40}', value) else []
+    items = value.items() if isinstance(value, dict) else (
+        enumerate(value) if isinstance(value, list) else ())
+    return [place for key, item in items for place in _sha_places(item, (*path, key))]
+
+
+@pytest.fixture
+def written_rows(project, tmp_path, monkeypatch, github_writes):  # noqa: F811
+    """One PR taken through the server: fix result, script test and approval."""
+    monkeypatch.setenv('AGENT_CREW_DISPATCHER', '0')
+    monkeypatch.setenv('AGENT_CREW_CEA_MODE', 'off')
+    repo, head = project(GREEN, {'tests/test_b.py': 'def test_two():\n    assert True\n'})
+    for name, value in {'merge_pr': False, 'pr_head_sha': head, 'pr_state': 'open'}.items():
+        monkeypatch.setattr(github, name, lambda *a, value=value, **kw: value)
+    monkeypatch.setattr(conformance_gate, '_conformance_gate_allows_merge', lambda *a, **kw: True)
+    state, db = tmp_path / 'state.json', str(tmp_path / 'tasks.db')
+    state.write_text(json.dumps({'project': 'agent_crew', 'test_command': PYTEST}))
+    app = create_app(db, pane_map={'tester': '%9'}, project='agent_crew',
+                     push_fn=lambda *a: None, watchdog_disabled=True, anomaly_disabled=True,
+                     state_path=str(state), worktree_map={'implementer': repo, 'reviewer': repo})
+    queue = TaskQueue(db)
+    target = {'repo': REPO, 'issue': 999, 'pr_number': PR, 'base_branch': 'main'}
+    queue.enqueue(TaskRequest(task_id='impl', task_type='implement', description='fix it',
+                              branch='feature', project='agent_crew', context=target))
+    posts = {'implement': {'commit': head, 'branch': 'feature', 'verdict': None},
+             'review': {'verdict': 'approve'}}
+    done = set()
+    with TestClient(app) as client:
+        for _ in range(4):
+            app.state.drain_script_tests()
+            waiting = [t for t in queue.list_tasks() if t.task_type in posts and t.task_id not in done]
+            for task in waiting:
+                assert queue.dequeue(role={'implement': 'implementer'}.get(task.task_type, 'reviewer'))
+                record_dispatch_provenance(queue, task.task_id)
+                answer = client.post(
+                    f'/tasks/{task.task_id}/result', headers={'X-Agent-Crew-Project': 'agent_crew'},
+                    json={'task_id': task.task_id, 'status': 'completed', 'findings': [],
+                          'summary': 'Done: the change is small and is covered by its tests.',
+                          'pr_number': PR, **posts[task.task_type]})
+                assert answer.status_code == 200, answer.text
+                done.add(task.task_id)
+    return queue
+
+
+@pytest.mark.parametrize('phase', ['prefetch', 'write'])
+def test_no_place_of_a_written_record_escapes(written_rows, monkeypatch, trace, phase):
+    """An uncontained commit in any one place the real writers put a SHA refuses."""
+    q = written_rows
+    with q._connect() as conn:
+        rows = [tuple(row) for row in conn.execute(
+            'SELECT task_id, task_type, status, result_posted_at FROM tasks')]
+        assert {(kind, status) for _, kind, status, _ in rows} == {
+            ('implement', 'completed'), ('review', 'completed'), ('test', 'completed')}, rows
+        cells = [(cell, tid, json.loads(text)) for cell in CELLS for tid, *_ in rows
+                 for text, in conn.execute(f'SELECT {cell[2]} FROM {cell[0]} WHERE {cell[1]}=?', (tid,))
+                 if text and text[0] in '{[']
+    places = [(cell, tid, record, place) for cell, tid, record in cells for place in _sha_places(record)]
+    names = {(cell[2], *place) for cell, _, _, place in places}
+    assert {('context', 'script_test', 'head_sha'), ('context', 'script_test', 'receipt', 'base_sha'),
+            ('error_info', 'script_test', 'tree_hash'), ('context', 'result_commit'),
+            ('result_json', 'error_info', 'script_test', 'head_sha'),
+            ('result_json', 'commit')} <= names
+    first, last = min(at for *_, at in rows), max(at for *_, at in rows)
+    _row(q, 'blocker', 'review', PR, first - 5, issue=1465, reviewed_sha=BLOCKED,
+         verdict='request_changes')
+    known = {gate._norm_sha(functools.reduce(lambda v, k: v[k], place, record))
+             for _, _, record, place in places}
+    trees = {gate._norm_sha(record['script_test']['tree_hash'])
+             for _, _, record, place in places if place == ('script_test', 'tree_hash')}
+    merged = datetime.fromtimestamp(last + 60, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    _api(monkeypatch, trace, [_pull(PR, LEAF, merged, merge_commit_sha=MERGE)], trees=trees,
+         ancestors={(BLOCKED, LEAF), (MERGE, TIP), *((sha, LEAF) for sha in known - trees)})
+    request = _new_root('impl-fresh', repo=REPO, issue=1465)
+
+    def store(cell, tid, record):
+        with q._connect() as conn:
+            conn.execute(f'UPDATE {cell[0]} SET {cell[2]}=? WHERE {cell[1]}=?', (json.dumps(record), tid))
+
+    for cell, tid, record, place in places:
+        changed = copy.deepcopy(record)
+        functools.reduce(lambda v, k: v[k], place[:-1], changed)[place[-1]] = OUT
+        with monkeypatch.context() as patch:
+            if phase == 'prefetch':
+                store(cell, tid, changed)
+            else:
+                _insert_after_prefetch(patch, lambda: store(cell, tid, changed))
+            refused = denied(q, request, REFUSAL)
+        store(cell, tid, record)
+        where = 'outbox' if cell[0] == 'cascade_outbox' else cell[2]
+        assert (OUT, f'{tid}:{where}.' + '.'.join(map(str, place))) in refused.uncontained
+    assert q.enqueue(request) == request.task_id  # Unchanged, the same rows are landed.
 
 
 @pytest.mark.parametrize('fields,at,admitted', [

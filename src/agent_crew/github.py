@@ -338,9 +338,9 @@ def pr_landing_metadata(pr_number: int, repo: Optional[str] = None,
     return unknown
 
 
-def _landing_api(path, timeout):
+def _landing_api(path, timeout, *fields):
     try:
-        result = subprocess.run(["gh", "api", path], capture_output=True, text=True,
+        result = subprocess.run(["gh", "api", path, *fields], capture_output=True, text=True,
                                 timeout=timeout, check=True)
         return json.loads(result.stdout) if result.returncode == 0 else None
     except (OSError, subprocess.SubprocessError, ValueError, TypeError):
@@ -360,6 +360,22 @@ def commit_contains(repo, head, ancestor, *, timeout=5.0):
         return False
     return all(isinstance(data.get(key), dict) and data[key].get("sha") == ancestor
                for key in ("base_commit", "merge_base_commit"))
+
+
+def git_object_type(repo, sha, *, timeout=5.0):
+    """``"commit"``, ``"tree"``, ... as GitHub types ``sha``; ``None`` if it does not know it."""
+    slug = _repo_slug(repo)
+    if not slug or not isinstance(sha, str) or not re.fullmatch("[0-9a-f]{40}", sha):
+        return None
+    owner, name = slug.split("/")
+    query = (f'query={{repository(owner:"{owner}",name:"{name}")'
+             f'{{object(oid:"{sha}"){{__typename oid}}}}}}')
+    data = _landing_api("graphql", timeout, "-f", query)
+    try:
+        found = data["data"]["repository"]["object"]
+        return found["__typename"].lower() if found["oid"] == sha else None
+    except (KeyError, TypeError, AttributeError):
+        return None
 
 
 def _integration_lists(body, number, sha):

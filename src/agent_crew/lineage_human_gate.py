@@ -7,6 +7,7 @@ No status, outbox, or round-disposition inference belongs in this gate.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import functools
 import hashlib
 import json
 import logging
@@ -28,13 +29,6 @@ from agent_crew.role_mapping import PANE_PROVIDERS, provider_family
 
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _SUMMARY_COMMIT_RE = re.compile(r"\b[0-9a-fA-F]{7,64}\b")
-_COMMIT_KEYS = ("commit", "commit_sha", RESULT_COMMIT_CONTEXT_KEY)
-#: Every field a test or review row binds the head it judged in. Dispatch records
-#: them before any result (``pipeline.py`` hands a review's head to its test and to
-#: a stale re-review), so a row that never posted a result is still skipped, but a
-#: recorded result binds every one of them (#1495 c8167203936). On an implement row
-#: the same names bind the head it was dispatched to fix, not the commit it made.
-_RESULT_HEAD_KEYS = ("reviewed_sha", "expected_head_sha", "head_sha")
 _PREDISPATCH_BLOCKING_EVENTS = frozenset({
     "dispatched", "pushed", "started", "heartbeat",
 })
@@ -91,14 +85,23 @@ def lineage_authorizers(project: str) -> set[str]:
 class LineageHumanGateError(Exception):
     code = "LINEAGE_HUMAN_GATE"
 
-    def __init__(self, blocking_task_id, reason, admitted_task_id=None, next_admissible=None):
+    def __init__(self, blocking_task_id, reason, admitted_task_id=None, next_admissible=None,
+                 uncontained=()):
         self.blocking_task_id = blocking_task_id
         self.reason = reason
         self.admitted_task_id = admitted_task_id
         # Advisory repost fields for mechanical refusals (agent_crew.next_admissible).
         self.next_admissible = next_admissible
-        super().__init__(f"{self.code}: {reason}; blocking_task_id={blocking_task_id}"
-                         f"; admitted_task_id={admitted_task_id}")
+        # ``(sha, path)`` of recorded commits that kept a merged PR from being evidence.
+        self.uncontained = tuple(dict.fromkeys(uncontained))
+        message = (f"{self.code}: {reason}; blocking_task_id={blocking_task_id}"
+                   f"; admitted_task_id={admitted_task_id}")
+        if self.uncontained:
+            message += "; not in the merged head: " + ", ".join(
+                f"{path}={sha}" for sha, path in self.uncontained[:5])
+            if len(self.uncontained) > 5:
+                message += f" and {len(self.uncontained) - 5} more"
+        super().__init__(message)
 
 
 
@@ -670,7 +673,7 @@ def _proved_argv_refusal(conn, row):
             or error.get("kind") != "config_error" or error.get("final") is not True
             or error.get("launch_state") != "not_launched"
             or error.get("provider_launched") is not False or error.get("not_run") is not True
-            or any(ctx.get(k) or error.get(k) for k in _COMMIT_KEYS)):
+            or _states_commit(ctx) or _states_commit(error)):
         return False
     # The decimal byte count can itself look like a short commit SHA.
     expected = f"prompt_too_large_for_argv (size={error.get('size')}, limit={error.get('limit')})"
@@ -689,7 +692,7 @@ def _proved_argv_refusal(conn, row):
             fields = json.loads(event["fields"])
         except (TypeError, ValueError):
             return False
-        if (not isinstance(fields, dict) or any(fields.get(k) for k in _COMMIT_KEYS)
+        if (not isinstance(fields, dict) or _states_commit(fields)
                 or name in _RESULT_OR_COMMIT_EVENTS
                 or fields.get("provider_launched", False) is not False
                 or fields.get("launch_state", "not_launched") != "not_launched"):
@@ -844,6 +847,16 @@ def _norm_sha(value) -> str | None:
     return sha if _COMMIT_SHA_RE.fullmatch(sha) else None
 
 
+def _states_commit(record):
+    """Whether a context, error or event says its own attempt made a commit.
+
+    Any value counts, even a short one. This never decides which commits a merge
+    must contain; :func:`_recorded_shas` walks every stored value for that.
+    """
+    return bool(record.get("commit") or record.get("commit_sha")
+                or record.get(RESULT_COMMIT_CONTEXT_KEY))
+
+
 def _replacement_head_refusal(ctx, current_pr_head, *, named=False, review_ctx=None):
     live = _norm_sha(current_pr_head)
     if not live:
@@ -944,8 +957,7 @@ def _replacement_execution_refusal(conn, row, ctx, *, mode: Literal["named", "vo
         return "invalid_error_info"
     if row["status"] == "timed_out" and error.get("final") is not False:
         return "final_timeout"
-    if (any(ctx.get(k) for k in _COMMIT_KEYS)
-            or (mode == "root" and any(error.get(k) for k in _COMMIT_KEYS))
+    if (_states_commit(ctx) or (mode == "root" and _states_commit(error))
             or _SUMMARY_COMMIT_RE.search(evidence["summary"] or "")):
         return "commit_recorded"
 
@@ -967,7 +979,7 @@ def _replacement_execution_refusal(conn, row, ctx, *, mode: Literal["named", "vo
             fields = json.loads(event["fields"])
         except (TypeError, ValueError, RecursionError):
             return "invalid_event_fields"
-        if not isinstance(fields, dict) or any(fields.get(k) for k in _COMMIT_KEYS):
+        if not isinstance(fields, dict) or _states_commit(fields):
             return "invalid_or_commit_event"
         if (mode == "named" and row["status"] == "timed_out" and ev_name == "result"
                 and fields.get("outcome") == "timed_out"
@@ -2958,7 +2970,7 @@ def _unreviewed_fix(members, pr_by_id, latest_pr, ancestors, external):
         if (other["task_type"] == "implement" and other["status"] != "cancelled"
                 and pr_by_id[tid] in (None, latest_pr) and tid not in ancestors[fix_id]):
             return None
-    commits = [ctx.get(key) for key in _COMMIT_KEYS]
+    commits = [ctx.get("commit"), ctx.get("commit_sha"), ctx.get(RESULT_COMMIT_CONTEXT_KEY)]
     artifact = ctx.get("result_artifact")
     if isinstance(artifact, dict):
         commits.append(artifact.get("commit"))
@@ -2968,34 +2980,58 @@ def _unreviewed_fix(members, pr_by_id, latest_pr, ancestors, external):
     return sha, at
 
 
-def _recorded_results(entries, pr, judged_id, conn):
-    """``(time, commits)`` of every result recorded on ``pr``; ``None`` if any is unclear.
+def _recorded_shas(record, path):
+    """``(sha, path)`` of every value in a stored record that is, as a whole, 40 hex digits.
+
+    Walks nested objects, lists and JSON text. No key name decides what is read,
+    so a field a writer adds later is found as well (#1495 alfred#51 c8168008314).
+    """
+    found, stack = [], [(record, path)]
+    while stack:
+        value, at = stack.pop()
+        if isinstance(value, dict):
+            stack.extend((item, f"{at}.{key}") for key, item in value.items())
+        elif isinstance(value, list):
+            stack.extend((item, f"{at}[{i}]") for i, item in enumerate(value))
+        elif isinstance(value, str):
+            sha = _norm_sha(value)
+            if sha:
+                found.append((sha, at))
+            elif value.lstrip().startswith(("{", "[", '"')):
+                try:
+                    stack.append((json.loads(value), at))
+                except ValueError:  # Prose that only starts like JSON.
+                    pass
+    return found
+
+
+def _recorded_results(entries, pr, conn):
+    """``(time, pins)`` of every result recorded on ``pr``; ``None`` if any is unclear.
 
     A task's result is recorded in its row and context, and its first result also
-    in the outbox. None is preferred: each record adds its time and every commit
-    it names, and ``None`` among the commits marks a result that should name one
-    but does not. A test or review result also names every head its row is bound
-    to (:data:`_RESULT_HEAD_KEYS` and the review request artifact); bindings that
-    disagree are unclear. Only a row without any record is skipped (#1495).
+    in the outbox. None is preferred: each record adds its time and, as pins, the
+    ``(sha, path)`` of every SHA stored in it. ``None`` among the pins marks a
+    result that should name a commit but does not. Which pins the merge must
+    contain is for git to say, not for the names they are stored under. Only a
+    row without any record is skipped (#1495).
     """
     results = []
     for row, ctx, _, repo_err, row_pr, pr_err in entries:
-        kind, status, posted_at = row["task_type"], row["status"], row["result_posted_at"]
-        if row["task_id"] == judged_id:
-            continue
+        tid, kind, status, posted_at = (
+            row["task_id"], row["task_type"], row["status"], row["result_posted_at"])
         if repo_err or pr_err or (
                 kind in ("implement", "review") and status in _ACTIVE_TASK_STATUSES):
             return None
         try:
             stored = conn.execute(
                 "SELECT created_at, task_type, result_json FROM cascade_outbox "
-                "WHERE parent_task_id=?", (row["task_id"],)).fetchone()
+                "WHERE parent_task_id=?", (tid,)).fetchone()
         except sqlite3.Error:
             return None
         verified = ctx.get("result_artifact") or {}
-        named = [ctx.get(key) for key in _COMMIT_KEYS]
+        result_commit = ctx.get(RESULT_COMMIT_CONTEXT_KEY)
         if (stored is None and posted_at is None and status != "completed" and not (
-                verified or row["verdict"] or ctx.get(RESULT_BRANCH_CONTEXT_KEY) or any(named))):
+                verified or row["verdict"] or ctx.get(RESULT_BRANCH_CONTEXT_KEY) or result_commit)):
             continue
         first = {} if stored is None else _parse_context(stored[2])
         artifact = first.get("artifact") or {}
@@ -3008,50 +3044,63 @@ def _recorded_results(entries, pr, judged_id, conn):
         same = stored is not None and stored[0] == posted_at
         ended = status in ("cancelled", "timed_out")
         outcome = (first.get("status") if same else "completed") if ended else status
-        records = [(posted_at, outcome, [*named, verified.get("commit")])]
+        fixes = [result_commit, verified.get("commit")]
+        first_fixes = [first.get("commit"), artifact.get("commit")]
+        try:
+            # The admission projection leaves out part of the context and the result columns.
+            *records, summary = conn.execute(
+                "SELECT context, error_info, findings, summary FROM tasks WHERE task_id=?",
+                (tid,)).fetchone()
+            row_pins = _recorded_shas(summary, f"{tid}:summary")
+            for name, text in zip(("context", "error_info", "findings"), records):
+                row_pins += _recorded_shas(json.loads(text or "null"), f"{tid}:{name}")
+            first_pins = _recorded_shas(first, f"{tid}:outbox")
+        except (sqlite3.Error, TypeError, ValueError, RecursionError):
+            return None
+        records = [(posted_at, outcome, fixes, row_pins)]
         if stored is not None:
-            if first.get("task_id") != row["task_id"] or stored[1] != kind or (
+            if first.get("task_id") != tid or stored[1] != kind or (
                     same and first.get("status") != outcome):
                 return None
-            commits = [first.get("commit"), artifact.get("commit")]
             if same:  # Two copies of one result.
-                records[0][2].extend(commits)
+                fixes += first_fixes
+                row_pins += first_pins
             else:
-                records.append((stored[0], first.get("status"), commits))
+                records.append((stored[0], first.get("status"), first_fixes, first_pins))
         times = [_terminal_result_at({"result_posted_at": at}) for at, *_ in records]
         verdicts = {row["verdict"], first.get("verdict")} - {None}
         prs = [row_pr, first.get("pr_number"), request.get("pr_number")]
         if (None in times or times[-1] > times[0] or len(verdicts) > 1
                 or any(value not in (None, pr) for value in prs)
                 or not verdicts <= {"approve", "request_changes"}
-                or any(state not in _VALID_RESULT_STATUSES for _, state, _ in records)):
-            return None
-        head, conflict = _checked_shas(_recorded_heads(kind, ctx, request))
-        if conflict:
+                or any(state not in _VALID_RESULT_STATUSES for _, state, *_ in records)
+                or _malformed_commit(ctx, request, first, [*fixes, *first_fixes])):
             return None
         no_fix = same and _declares_no_fix(ctx, verified, first, artifact)
-        for at, (_, state, commits) in zip(times, records):
-            pins = {_checked_shas([commit]) for commit in commits if commit}
-            if any(malformed for _, malformed in pins):
-                return None
-            pins = {sha for sha, _ in pins}
-            if state == "completed" and not (
-                    verdicts if kind == "review" else pins or no_fix or kind != "implement"):
-                pins.add(None)
-            if head or "approve" in verdicts:  # An approval must say of which head.
-                pins.add(head)
+        for at, (_, state, made, pins) in zip(times, records):
+            named = (verdicts if kind == "review" else
+                     any(made) or no_fix or kind != "implement") or state != "completed"
+            # An approval must say of which head.
+            if not named or ("approve" in verdicts and not ctx.get("reviewed_sha")):
+                pins = [*pins, None]
             results.append((at, pins))
     return results
 
 
-def _recorded_heads(kind, ctx, request):
-    """Every head binding a test or review row records; nothing for other rows."""
-    if kind not in ("review", "test"):
-        return ()
-    heads = [ctx.get(key) for key in _RESULT_HEAD_KEYS]
-    if kind == "review":
-        heads.append(request.get("sha"))
-    return heads
+def _malformed_commit(ctx, request, first, fixes):
+    """Whether a typed commit field of a result is present but is no full SHA.
+
+    Such a value cannot be looked up, so no merge can be shown to contain it. This
+    only ever refuses: which commits count is :func:`_recorded_shas`'s answer.
+    """
+    tested = []
+    for record in (ctx, first.get("error_info")):
+        script = record.get("script_test") if isinstance(record, dict) else None
+        if isinstance(script, dict):
+            tested.append(script.get("head_sha"))
+    return any(_checked_shas([value])[1] for value in (
+        *fixes, ctx.get("commit"), ctx.get("commit_sha"), ctx.get("reviewed_sha"),
+        ctx.get("expected_head_sha"), ctx.get("head_sha"), request.get("sha"), *tested))
 
 
 def _declares_no_fix(ctx, verified, first, artifact):
@@ -3128,8 +3177,8 @@ def _build_landed_index(by_id, parsed, intents=(), *, landing_conn=None):
       only by cancelled reviews or no review. Actual result chronology and
       external rows on the same (repo, PR) must support that evidence.
 
-    The last element maps ``(root, pr)`` to that PR's repo and every row that may
-    be on it. GitHub's merge of the PR can then prove landing without any crew
+    The last element maps ``(root, pr)`` to that PR's repo and a reader of every
+    result recorded on it, run once when first needed. GitHub's merge of the PR can then prove landing without any crew
     approval, if :func:`_recorded_results` accepts those rows (#1495).
     """
     roots_by_id = {}
@@ -3380,7 +3429,8 @@ def _build_landed_index(by_id, parsed, intents=(), *, landing_conn=None):
             related.update(t for t in (*rows_by_pr[pr], *posted_by_pr.get(pr, ()))
                            if row_meta[t][2] in (None, lineage_repo))
             if all(roots_by_id[t] for t in related):
-                merge_rows[root, pr] = lineage_repo, [row_meta[t] for t in related]
+                merge_rows[root, pr] = lineage_repo, functools.cache(functools.partial(
+                    _recorded_results, [row_meta[t] for t in related], pr, landing_conn))
         sink_prs = {p for p in distinct_prs if not pr_edges.get(p)}
         if len(sink_prs) != 1:
             continue
@@ -3529,14 +3579,52 @@ def _lineage_prs(root, *, superseded_by, root_prs):
     return prs
 
 
+def _project_checkout(db, repo):
+    """The project's own clone of ``repo`` per its state file, else ``None``."""
+    from agent_crew.github import get_repo
+
+    try:
+        with open(os.path.join(os.path.dirname(db), "state.json")) as stream:
+            state = json.load(stream)
+        path = state["repo_path"]
+        if path and db and os.path.samefile(state["db"], db) and get_repo(path) == repo:
+            return path
+    except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def _known_trees(db, repo, shas):
+    """Those of ``shas`` that git holds as a tree, never one it does not know.
+
+    A script test records the tree of a merge it made in the project's clone, which
+    GitHub may never have received. An object's type follows from its SHA, so either
+    source can prove it.
+    """
+    from agent_crew.github import git_object_type
+
+    path = _project_checkout(db, repo)
+    trees = set()
+    for sha in sorted(shas):
+        kind = None
+        if path:
+            try:
+                kind = subprocess.check_output(
+                    ["git", "--no-replace-objects", "cat-file", "-t", sha], cwd=path,
+                    stderr=subprocess.DEVNULL, timeout=5, text=True).strip()
+            except (OSError, subprocess.SubprocessError):
+                pass
+        if (kind or git_object_type(repo, sha)) == "tree":
+            trees.add(sha)
+    return trees
+
+
 def _recovered_stash(db, repo, head, task, stash):
     """Prove a dispatcher stash was committed intact in the approved source.
 
     Match a single-parent commit on the same base by path, mode and blob IDs,
     including the stash's separate untracked tree. No checkout or index writes.
     """
-    from agent_crew.github import get_repo
-
     def git(*args):
         return subprocess.check_output(
             ["git", "--no-replace-objects", *args], cwd=path,
@@ -3547,10 +3635,8 @@ def _recovered_stash(db, repo, head, task, stash):
                        "-r", "--root", *refs).splitlines())
 
     try:
-        with open(os.path.join(os.path.dirname(db), "state.json")) as stream:
-            state = json.load(stream)
-        path = state["repo_path"]
-        if not path or not db or not os.path.samefile(state["db"], db) or get_repo(path) != repo:
+        path = _project_checkout(db, repo)
+        if not path:
             return False
         parents, subject = git("show", "-s", "--format=%P%n%s", stash).splitlines()
         parents = parents.split()
@@ -3577,7 +3663,7 @@ def _saved_work(conn, failed, successor, by_id, roots_by_id):
     created = _valid_epoch(later["created_at"])
     if (not at or not created or at >= created or row["status"] != "failed"
             or row["task_type"] != "implement" or _checked_row_pr(row, ctx) != (None, False)
-            or ctx.get("result_artifact") or any(ctx.get(k) for k in _COMMIT_KEYS)
+            or ctx.get("result_artifact") or _states_commit(ctx)
             or any(root == failed and tid != failed for tid, root in roots_by_id.items())):
         return None
     record = conn.execute("SELECT error_info FROM tasks WHERE task_id=?", (failed,)).fetchone()
@@ -3596,7 +3682,7 @@ class _LandingCheck(NamedTuple):
     row_type: str
     blocking_sha: str
     saved_work: tuple
-    pins: tuple | None = None  # Set when GitHub's merge is the evidence: commits it must contain.
+    pins: tuple | None = None  # Set when GitHub's merge is the evidence: recorded (sha, path).
 
     def comparisons(self, head):
         """Prove both pins through the verified source, including a squash.
@@ -3607,8 +3693,14 @@ class _LandingCheck(NamedTuple):
         disposition = self.expected_sha or head
         return {(ancestor, descendant) for ancestor, descendant in (
             (self.blocking_sha, disposition), (disposition, head), (self.blocking_sha, head),
-            *((pin, head) for pin in self.pins or ())
         ) if ancestor != descendant}
+
+    def outside(self, raw):
+        """Every pin git does not show to be a tree or a commit in the merged head."""
+        head, contained, trees = (
+            raw["head_sha"], raw.get("comparisons", ()), raw.get("trees", ()))
+        return [(sha, path) for sha, path in self.pins or ()
+                if sha != head and (sha, head) not in contained and sha not in trees]
 
 
 def _landing_checks(root, row, *, superseded_by, tainted_roots, merge_rows, **index):
@@ -3628,7 +3720,7 @@ def _landing_checks(root, row, *, superseded_by, tainted_roots, merge_rows, **in
     if root in superseded_by:
         routes.append({root})
     checks = [_leaf_checks(root, row, leaves, **index) for leaves in routes]
-    checks.append(_merge_checks(root, row, merge_rows, conn=index["conn"], by_id=index["by_id"],
+    checks.append(_merge_checks(root, row, merge_rows, by_id=index["by_id"],
                                 target_repo=index["target_repo"]))
     return [found for found in checks if found]
 
@@ -3640,13 +3732,13 @@ def _blocking_sha(row, ctx):
     return _checked_test_sha(ctx)[0]
 
 
-def _merge_checks(root, row, merge_rows, *, conn, by_id, target_repo):
+def _merge_checks(root, row, merge_rows, *, by_id, target_repo):
     """Check that GitHub merged the PR a failed review or test row judged (#1495).
 
     The merge may have happened outside the crew, or the approvals may be separate
-    roots. It must follow every result recorded on that PR and contain each commit
-    recorded at or after the failure. A failure on another PR of the lineage is
-    judged by that PR.
+    roots. It must follow every result recorded on that PR, the judged one too, and
+    contain each commit recorded at or after the failure. A failure on another PR of
+    the lineage is judged by that PR.
     """
     ctx = by_id[row["task_id"]][1]
     at = _terminal_result_at(row, require_posted=False)
@@ -3655,13 +3747,13 @@ def _merge_checks(root, row, merge_rows, *, conn, by_id, target_repo):
     settled = merge_rows.get((root, pr))
     if row["task_type"] not in ("review", "test") or not settled or at is None or not sha:
         return None
-    repo, entries = settled
+    repo, recorded = settled
     if target_repo and repo != target_repo:
         return None
-    results = _recorded_results(entries, pr, row["task_id"], conn)
+    results = recorded()
     if results is None:
         return None
-    pins = {pin for pinned_at, commits in results if pinned_at >= at for pin in commits}
+    pins = {pin for pinned_at, found in results if pinned_at >= at for pin in found}
     if None in pins:
         return None
     latest = max([at, *(result_at for result_at, _ in results)])
@@ -3735,10 +3827,11 @@ def _leaf_checks(root, row, leaves, *, conn, by_id, roots_by_id, candidates, tar
     return required
 
 
-def _is_landed_with_metadata(checks, pr_states, branch):
+def _is_landed_with_metadata(checks, pr_states, branch, uncontained=None):
     """Recheck the exact evidence prefetched outside the write transaction.
 
     ``branch`` is the request's base, ``None`` for the repo's default branch.
+    Recorded commits outside the merged head are added to ``uncontained``.
     """
     if not checks or not pr_states:
         return False
@@ -3753,6 +3846,10 @@ def _is_landed_with_metadata(checks, pr_states, branch):
                 and check.expected_sha != meta["head_sha"]):
             return False
         if not check.comparisons(meta["head_sha"]).issubset(raw.get("comparisons", ())):
+            return False
+        if outside := check.outside(raw):
+            if uncontained is not None:
+                uncontained.extend(outside)
             return False
         if not set(check.saved_work).issubset(raw.get("recovered", ())):
             return False
@@ -3991,10 +4088,15 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
                 db = conn.execute("PRAGMA database_list").fetchone()[2]
                 meta.setdefault("recovered", set()).update(
                     item for item in work if _recovered_stash(db, repo, head, *item))
+            pinned = {(sha, head) for check in checks for sha, _ in check.outside(meta)} - tried
             pairs = {pair for check in checks for pair in check.comparisons(head)} - tried
-            meta.setdefault("comparisons", set()).update(
-                (a, b) for a, b in pairs if commit_contains(repo, b, a))
-            tried |= work | pairs
+            contained = {(a, b) for a, b in pairs | pinned if commit_contains(repo, b, a)}
+            meta.setdefault("comparisons", set()).update(contained)
+            unplaced = {sha for sha, _ in pinned - contained}
+            if unplaced:
+                db = conn.execute("PRAGMA database_list").fetchone()[2]
+                meta.setdefault("trees", set()).update(_known_trees(db, repo, unplaced))
+            tried |= work | pairs | pinned
         routes = [options[1:] for options in routes if len(options) > 1
                   and not _is_landed_with_metadata(options[0], pr_states, branch)]
     return pr_states
@@ -4091,6 +4193,7 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
     retire_index = None
     retired_check_cache = {}
     failed = []
+    uncontained = []
     eligible = []
     for row, ctx, *_ in parsed:
         same_target = target[0] and target[1] and target == (
@@ -4150,7 +4253,8 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
                             row_root, row, conn=conn, by_id=by_id, roots_by_id=roots_by_id, candidates=candidates,
                             superseded_by=superseded_by, tainted_roots=tainted_roots,
                             merge_rows=merge_rows, target_repo=target[0])
-                        if any(_is_landed_with_metadata(checks, pr_states, context.get("base_branch") or None)
+                        if any(_is_landed_with_metadata(checks, pr_states,
+                                                        context.get("base_branch") or None, uncontained)
                                for checks in options):
                             continue
             failed.append(row['task_id'])
@@ -4193,7 +4297,8 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
         # or several failed roots to choose among. Nothing here can prove
         # independence, so nothing here admits a root (rev3.1 D1-a, the
         # counterexample of c7668038759).
-        raise LineageHumanGateError(next(iter(failed)), 'UNKNOWN_LINEAGE:work_intent_unresolved')
+        raise LineageHumanGateError(next(iter(failed)), 'UNKNOWN_LINEAGE:work_intent_unresolved',
+                                    uncontained=uncontained)
 
     def lineage_scope(task_ids):
         """Union of every member's recorded scope, or ``None`` when any member
