@@ -2646,6 +2646,16 @@ def auto_enqueue_fix(
             f"new PR. Reproduce each finding before fixing it, and say so if one "
             f"does not reproduce."
         )
+        # #1518: fix the cause, not only the listed lines.
+        parts.append(
+            "\nFix the shared cause, not only the listed lines:\n"
+            "1. Name the shared cause behind the findings in one line.\n"
+            "2. List EVERY place in the changed code (the PR diff) with the same "
+            "cause, and mark each one safe (with why) or fixed.\n"
+            "3. Cover the list with ONE table-driven test, one row per place, "
+            "instead of one test per finding.\n"
+            "4. Put that list (place / safe or fixed / test row) in the PR body."
+        )
         # #1040: the root's acceptance and test gate ride along verbatim and
         # untruncated. Every round reads the ROOT, so r2+ do not duplicate it.
         root_task = _lineage_root_implement(queue, review_task, tasks_by_id)
