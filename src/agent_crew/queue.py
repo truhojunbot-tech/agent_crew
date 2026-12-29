@@ -4032,10 +4032,12 @@ class TaskQueue:
                     event_id = record_lineage_extra_round(conn, grant, verified_snapshot=policy)
                     fields = grant[1]
                     if fields["grant_kind"] == "design_rebuild_round":
-                        # #1515: the row names the event that admitted it.
-                        inherit = {**inherit, "cap_inherited_from": {
-                            **inherit["cap_inherited_from"],
-                            "design_rebuild_event_id": event_id}}
+                        # #1515: the event retains the design review as evidence.
+                        # Persist a new root so ordinary rounds see only its own chain.
+                        for key in _LINEAGE_LINK_KEYS:
+                            context.pop(key, None)
+                        inherit["lineage_root_task_id"] = task.task_id
+                        inherit["cap_inherited_from"]["design_rebuild_event_id"] = event_id
                     if "corrective_design_task_id" in fields:
                         binding = {
                             "grant_kind": fields["grant_kind"], "grant_task_id": task.task_id,

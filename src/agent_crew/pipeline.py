@@ -1535,9 +1535,6 @@ def lineage_fix_round_grant(tasks_by_id: dict, task) -> Optional[int]:
                 raise MalformedStoredRow(
                     f"malformed {FIX_ROUND_GRANT_KEY} for task {current.task_id}")
             grant = raw if grant is None else min(grant, raw)
-        # #1515: a design rebuild has the rounds of a new root.
-        if design_rebuild_stamp(ctx):
-            break
         prev = ctx.get("prev_task_id")
         current = tasks_by_id.get(prev) if isinstance(prev, str) else None
     return grant

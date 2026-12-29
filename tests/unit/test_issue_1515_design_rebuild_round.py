@@ -17,33 +17,52 @@ from agent_crew.lineage_human_gate import (
     LineageHumanGateError,
     design_rebuild_stamp,
 )
-from agent_crew.pipeline import hold_mismatched_pr_result, lineage_fix_round_grant
+from agent_crew.pipeline import (
+    auto_enqueue_fix,
+    hold_mismatched_pr_result,
+    lineage_fix_round_grant,
+)
 from agent_crew.protocol import TaskRequest, TaskResult
 from agent_crew.queue import TaskQueue
 from agent_crew.server import create_app
-from tests.unit.test_issue_1081cr_lineage_admission import GRANT, RCA, denied
+from tests.unit.test_issue_1081cr_lineage_admission import GRANT as BASE_GRANT
+from tests.unit.test_issue_1081cr_lineage_admission import RCA, denied
 from tests.unit.test_issue_1081cr_lineage_admission import (
     q as q,  # noqa: PLC0414 - pytest fixture
 )
-from tests.unit.test_issue_1216_supersede_rca_gate import (
-    CORRECTIVE_RCA,
-    _post,
-    fix_after,
-)
+from tests.unit.test_issue_1216_supersede_rca_gate import CORRECTIVE_RCA
 
-REPO = 'truhojunbot-tech/agent_crew'
-ISSUE = 1081
+REPO = 'truhojunbot-tech/athena'
+ISSUE = 1634
+GRANT = {**BASE_GRANT, 'issue': f'{REPO}#{ISSUE}', 'authorizer': 'athena-ops'}
 DESIGN_PR, REFUSED_PR, NEW_PR = 1730, 1732, 1740
-OLD_HEAD, NEW_HEAD, MERGE, TIP = 'a' * 40, 'b' * 40, 'c' * 40, 'd' * 40
+OLD_HEAD, TIP = 'a' * 40, 'd' * 40
+NEW_HEAD = '9a69639afa1b44b29d2eb115627adcd81789db90'
+MERGE = 'cb83d477b7d44b83eb4a04e75b134aec840416be'
+REFUSED_AT = 1798506823  # 2026-12-29T01:13:43Z
 PATH = 'docs/design/1634b-same-setup-outcomes.md'
 FILES = f'pulls/{DESIGN_PR}/files?per_page=100&page='
-REFUSED_BRANCH, NEW_BRANCH = 'agent/refused-build', 'agent/rebuild'
-PRIOR, REFUSED, APPROVED = 'design-review-1', 'code-review', 'design-review-2'
+REFUSED_BRANCH, NEW_BRANCH = 'agent/athena1634p2-same-setup-join', 'agent/rebuild'
+PRIOR, REFUSED = 'design-review-1', 'review-fix-1732-x4-cl-r0'
+APPROVED = 'review-1730-1634-v314-line-rule-gpt-c'
+
+
+def fix_after(q, review):
+    return auto_enqueue_fix(q, review, repo=REPO, pr_state_fn=lambda _: 'open',
+                            comment_fn=lambda *a: None, already_announced_fn=lambda *a: False,
+                            coordinator_notify_fn=lambda *a: True)
+
+
+def _post(db, payload):
+    app = create_app(db, project='athena', pane_map={}, worktree_map={},
+                     watchdog_disabled=True, anomaly_disabled=True)
+    with TestClient(app) as client:
+        return client.post('/tasks', headers={'X-Agent-Crew-Project': 'athena'}, json=payload)
 
 
 def row(name, kind='implement', branch='agent/x', **context):
     return TaskRequest(task_id=name, task_type=kind, description='bounded queue fix',
-                       project='agent_crew', branch=branch,
+                       project='athena', branch=branch,
                        context={'repo': REPO, 'issue': ISSUE, 'risk_tier': 1,
                                 'crew_run_branch': True, 'fix_round_grant': 0, **context})
 
@@ -76,11 +95,6 @@ def design_review(q, name, parent, head, *, path=PATH, dispatched=None, accepted
           verdict=verdict, artifact=artifact, reply_comment_id=1)
 
 
-def refused_at(q, name=REFUSED):
-    return [e['at'] for e in q.get_exec_state(name)['events']
-            if e['event'] == 'successor_refused'][-1]
-
-
 def chain(q, *, design2=None, build=None, before=None):
     """Design v1 approved -> build refused at its cap -> design v2 approved."""
     q.enqueue(row('design-1', branch='docs/design', **({'prev_task_id': before} if before else {})))
@@ -95,7 +109,11 @@ def chain(q, *, design2=None, build=None, before=None):
     finish(q, REFUSED, REFUSED_PR, 'request_changes')
     q.patch_context(REFUSED, {'chatgpt_reply_comment_id': 8170083688})
     assert fix_after(q, REFUSED) is None
-    times = design2(refused_at(q)) if design2 else {}
+    with q._connect() as conn:
+        conn.execute("UPDATE task_exec_events SET at=? WHERE task_id=? AND event='successor_refused'",
+                     (REFUSED_AT, REFUSED))
+    times = design2(REFUSED_AT) if design2 else {
+        'dispatched': REFUSED_AT + 10, 'accepted': REFUSED_AT + 20}
     design_review(q, APPROVED, 'design-2', NEW_HEAD, **times)
 
 
@@ -115,13 +133,9 @@ def entry(**fields):
     return {'filename': PATH, 'status': 'modified', 'additions': 230, 'deletions': 3, **fields}
 
 
-def at_iso(offset):
-    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() + offset))
-
-
 def pull(number, head, ref, *, merged):
     return {'number': number, 'state': 'closed' if merged else 'open', 'merged': merged,
-            'merged_at': at_iso(3600) if merged else None,
+            'merged_at': '2026-12-29T02:35:06Z' if merged else None,
             'merge_commit_sha': MERGE if merged else None,
             'head': {'sha': head, 'ref': ref},
             'base': {'ref': 'main', 'repo': {'full_name': REPO}}}
@@ -186,7 +200,10 @@ def test_live_shape_is_admitted_once_with_one_event(q, gh):
     facts = fields['design_rebuild_facts']
     assert facts['landed_at'] > facts['subject']['refused_at'] and facts['text_changed'] is True
     assert facts['subject']['refused_review'] == REFUSED
-    stamp = design_rebuild_stamp(q.get_task('rebuild').context)
+    ctx = q.get_task('rebuild').context
+    assert 'prev_task_id' not in ctx
+    assert ctx['lineage_root_task_id'] == 'rebuild'
+    stamp = design_rebuild_stamp(ctx)
     assert (stamp['fix_rounds'], stamp['extra_rounds'], stamp['corrective_rounds'],
             stamp['terminal_rounds']) == (0, 0, 1, 1)
     with q._connect() as conn:
@@ -321,7 +338,7 @@ def test_review_not_newer_than_the_last_code_refusal(q, gh, times):
 def test_design_merged_before_the_last_code_refusal(q, gh):
     chain(q)
     old = pull(DESIGN_PR, NEW_HEAD, 'docs/design', merged=True)
-    old['merged_at'] = at_iso(-3600)
+    old['merged_at'] = '2026-12-29T01:13:42Z'
     gh[f'{gh["root"]}/pulls/{DESIGN_PR}'] = old
     gh[f'{gh["root"]}/commits/{MERGE}/pulls'] = [old]
     refused(q, 'design_merge_not_newer')
@@ -339,7 +356,8 @@ def test_design_pr_that_does_not_change_the_design(q, gh, listed):
 
 
 @pytest.mark.parametrize('listed', [
-    {'message': 'x'}, ['x'], [entry(additions=None)], [entry(deletions=-1)], [entry(status=None)],
+    {'message': 'x'}, ['x'], [entry(additions=None)], [entry(deletions=-1)],
+    [entry(status=None)], [entry(status='')], [entry(status='weird')],
 ])
 def test_malformed_design_diff_is_unreadable(q, gh, listed):
     chain(q)
@@ -347,12 +365,13 @@ def test_malformed_design_diff_is_unreadable(q, gh, listed):
     refused(q, 'github_unreadable:design_files')
 
 
-def test_design_diff_is_read_past_its_first_page(q, gh):
+@pytest.mark.parametrize('status', ['added', 'modified', 'renamed', 'copied', 'changed'])
+def test_design_diff_is_read_past_its_first_page(q, gh, status):
     chain(q)
     page = f'{gh["root"]}/{FILES}'
     gh[f'{page}1'] = [entry(filename=f'src/{n}.py') for n in range(100)]
     refused(q, 'github_unreadable:design_files')
-    gh[f'{page}2'] = [entry()]
+    gh[f'{page}2'] = [entry(status=status)]
     assert q.enqueue(rebuild()) == 'rebuild'
 
 
@@ -379,9 +398,13 @@ def test_binding_patched_onto_a_code_review_does_not_hide_its_refusal(q, gh):
     refused(q, 'design_review_not_newer')
 
 
-def test_admitted_after_a_restart(q, gh, tmp_db):
+def test_new_root_replaces_incoming_links_and_survives_restart(q, gh, tmp_db):
     chain(q)
-    assert TaskQueue(tmp_db).enqueue(rebuild()) == 'rebuild'
+    request = rebuild(lineage_root_task_id='design-1', parent_task_id=APPROVED)
+    assert TaskQueue(tmp_db).enqueue(request) == 'rebuild'
+    stored = TaskQueue(tmp_db).get_task('rebuild').context
+    assert stored['lineage_root_task_id'] == 'rebuild'
+    assert 'prev_task_id' not in stored and 'parent_task_id' not in stored
 
 
 # --- condition 3: a new PR that names the refused one ------------------------------
@@ -432,11 +455,11 @@ def test_result_on_a_lineage_pr_is_held_through_the_server(q, gh, tmp_db):
     q.enqueue(rebuild())
     assert q.dequeue(role='implementer').task_id == 'rebuild'
     q.record_dispatch('rebuild', agent='claude', channel='api', raise_on_error=True)
-    app = create_app(tmp_db, project='agent_crew', pane_map={}, worktree_map={},
+    app = create_app(tmp_db, project='athena', pane_map={}, worktree_map={},
                      watchdog_disabled=True, anomaly_disabled=True)
     with TestClient(app) as client:
         response = client.post(
-            '/tasks/rebuild/result', headers={'X-Agent-Crew-Project': 'agent_crew'},
+            '/tasks/rebuild/result', headers={'X-Agent-Crew-Project': 'athena'},
             json={'task_id': 'rebuild', 'status': 'completed', 'summary': 'built the design',
                   'findings': [], 'pr_number': REFUSED_PR, 'branch': NEW_BRANCH,
                   'commit': '1' * 40})
@@ -453,7 +476,7 @@ def test_renumbered_issue_reusing_the_refused_roots_is_refused(q, gh):
     chain(q)
     q.enqueue(rebuild())
     with q._connect() as conn:
-        parsed = _project_rows(conn, 'agent_crew')
+        parsed = _project_rows(conn, 'athena')
         by_id = {r['task_id']: (r, ctx) for r, ctx, *_ in parsed}
         (fields,) = admissions(q)
         roots = set(fields['refused_root_task_ids'])
@@ -491,11 +514,11 @@ def test_grant_authority_fields_are_still_checked(q, gh):
 
 # --- the rounds after it ---------------------------------------------------------------
 
-def review_new(q, parent, name):
+def review_new(q, parent, name, branch=NEW_BRANCH):
     finish(q, parent, NEW_PR)
     q.enqueue(TaskRequest(
-        task_id=name, task_type='review', description='review', project='agent_crew',
-        branch=NEW_BRANCH, context={
+        task_id=name, task_type='review', description='review', project='athena',
+        branch=branch, context={
             'repo': REPO, 'issue': ISSUE, 'risk_tier': 1, 'pr_number': NEW_PR,
             'prev_task_id': parent,
             'fix_round': q.get_task(parent).context.get('fix_round', 0)}))
@@ -524,15 +547,23 @@ def test_normal_rounds_after_the_build_then_nothing(q, gh):
     assert q.enqueue(later('x2', 'n3', 222)) == 'x2'
     review_new(q, 'x2', 'n4')
     assert fix_after(q, 'n4') is None
+    events = q.get_exec_state('rebuild')['events']
+    assert [e['admitted_task_id'] for e in events
+            if e['event'] == 'lineage_extra_round_admitted'] == ['x1', 'x2']
 
     denied(q, later('x3', 'n4', 333), 'extra_rounds_exhausted')
+    other = later('x3', 'n4', 333)
+    other.branch = 'agent/other'
+    denied(q, other, 'extra_rounds_exhausted')
+    other.context['pr_number'] = 1799
+    denied(q, other, 'extra_rounds_exhausted')
     escalation = {'model_escalation': {'claude': 'claude-fable-5-1'},
                   'implementer_agent': 'claude', 'reviewer_agent': 'codex'}
     denied(q, later('corr', 'n4', 444, 'corrective_round', **escalation),
            'corrective_rounds_exhausted')
     last = later('last', 'n4', 555, 'terminal_cause_round', **escalation)
     last.context['technical_extra_round'].update(
-        authorizer='agent-crew', reason='The corrective round is spent.')
+        authorizer='athena-ops', reason='The corrective round is spent.')
     last.context['technical_extra_round']['failure_rca'].update(triager_family='gemini')
     denied(q, last, 'terminal_rounds_exhausted')
     replacement = row('again', branch='agent/again', supersedes=NEW_PR, failure_rca={
@@ -542,31 +573,40 @@ def test_normal_rounds_after_the_build_then_nothing(q, gh):
     assert len(admissions(q)) == 1
 
 
-@pytest.mark.parametrize('state', ['pending', 'cancelled', 'completed'])
-def test_other_children_of_the_rebuild_are_refused(q, gh, tmp_db, state):
-    chain(q)
-    q.enqueue(rebuild())
-    if state == 'cancelled':
-        q.cancel('rebuild')
-    elif state == 'completed':
-        finish(q, 'rebuild', NEW_PR)
-    for branch, extra in (('agent/other', {}), (NEW_BRANCH, {'pr_number': NEW_PR}),
-                          ('agent/other', {'pr_number': 1799})):
-        child = row('another', branch=branch, prev_task_id='rebuild', **extra)
-        denied(q, child, 'fix_budget_exhausted')
-        assert _post(tmp_db, child.__dict__).status_code == 409
+def follow_ups(q, db, moved_review):
+    branch = 'agent/other' if moved_review else NEW_BRANCH
+    review_new(q, 'rebuild', 'n1', branch)
+    if not moved_review:
+        fix = fix_after(q, 'n1')
+        assert fix is not None
+        finish(q, fix, NEW_PR)
+    outcomes = []
+    for i, target in enumerate((branch, NEW_BRANCH)):
+        child = row(f'again-{i}', branch=target, prev_task_id='n1', pr_number=NEW_PR)
+        response = _post(db, child.__dict__)
+        outcomes.append(response.status_code)
+        if response.status_code == 201:
+            finish(q, child.task_id, NEW_PR)
+    return outcomes
 
 
-def test_child_of_a_rebuild_review_must_stay_on_its_pr_and_branch(q, gh):
+@pytest.mark.parametrize('moved_review', [True, False], ids=['moved-review', 'repeated-builds'])
+def test_follow_ups_use_the_ordinary_root_rules(q, gh, tmp_path, tmp_db, moved_review):
+    """#1515 x2: compare the r2 requests with an ordinary root, including manual rows."""
+    db = str(tmp_path / 'ordinary.db')
+    ordinary = TaskQueue(db)
+    root = row('rebuild', branch=NEW_BRANCH, lineage_root_task_id='rebuild')
+    del root.context['fix_round_grant']
+    ordinary.enqueue(root)
     chain(q)
     q.enqueue(rebuild())
-    review_new(q, 'rebuild', 'n1')
-    for branch, extra in (('agent/other', {}), (NEW_BRANCH, {}),
-                          ('agent/other', {'pr_number': NEW_PR}),
-                          (NEW_BRANCH, {'pr_number': 1799})):
-        denied(q, row('another', branch=branch, prev_task_id='n1', **extra),
-               'fix_budget_exhausted')
-    assert fix_after(q, 'n1') is not None
+    expected = follow_ups(ordinary, db, moved_review)
+    assert set(expected) <= {201, 409}
+    assert follow_ups(q, tmp_db, moved_review) == expected
+    assert len(admissions(q)) == 1
+    assert 'prev_task_id' not in q.get_task('rebuild').context
+    assert not any(e['event'] == 'lineage_extra_round_admitted'
+                   for e in q.get_exec_state('rebuild')['events'])
 
 
 def test_grant_walk_stops_at_the_rebuild_row(q, gh):

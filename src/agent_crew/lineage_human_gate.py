@@ -1490,54 +1490,15 @@ def design_rebuild_stamp(context):
     return None
 
 
-def _design_rebuild_of_round(conn, by_id, context, *, pr, branch=None):
-    """The rebuild row whose follow-up round this request is, or ``None``.
-
-    Only a completed rebuild has rounds of its own, and only for a request that
-    answers a review or test of the rebuild's PR, on that PR and branch. Every
-    other child is judged on the whole lineage, like a row without a rebuild.
-    The oldest stamped row wins: a successor that copied its parent's context,
-    stamp included, does not start the rounds again.
-    """
-    prev = task_id = context.get("prev_task_id")
-    seen, found = set(), None
-    while isinstance(task_id, str) and task_id in by_id and task_id not in seen:
-        seen.add(task_id)
-        ctx = by_id[task_id][1]
-        if design_rebuild_stamp(ctx):
-            found = task_id
-        task_id = ctx.get("prev_task_id")
-    if found is None or pr is None or by_id[found][0]["status"] != "completed":
-        return None
-    if (by_id[prev][0]["task_type"] not in ("review", "test") or any(
-            _checked_row_pr(*by_id[node]) != (pr, False) for node in (prev, found))):
-        return None
-    if branch is not None and conn.execute(
-            "SELECT branch FROM tasks WHERE task_id=?", (prev,)).fetchone()["branch"] != branch:
-        return None
-    return found
-
-
-def _design_rebuild_scope(parsed, rebuild_id):
-    """The rebuild row and every stored row descending from it."""
-    children = {}
-    for row, _, links, _ in parsed:
-        for parent in links:
-            children.setdefault(parent, set()).add(row["task_id"])
-    return _reachable_nodes({rebuild_id}, children)
-
-
 def design_rebuild_prior_prs(conn, *, project, task_id):
     """PRs the lineage already had before the rebuild row: none may be its result."""
     parsed = _project_rows(conn, project)
-    by_id = {row["task_id"]: (row, ctx) for row, ctx, *_ in parsed}
-    stamp = design_rebuild_stamp(by_id[task_id][1]) if task_id in by_id else None
+    stamp = next((design_rebuild_stamp(ctx) for row, ctx, *_ in parsed
+                  if row["task_id"] == task_id), None)
     if stamp is None:
         return set()
-    own = _design_rebuild_scope(parsed, task_id)
-    rows, _ = _resolved_chain(parsed, {task_id, *stamp["root_task_ids"]},
-                              validate_cycles=False)
-    return {number for row, ctx in rows if row["task_id"] not in own
+    rows, _ = _resolved_chain(parsed, set(stamp["root_task_ids"]), validate_cycles=False)
+    return {number for row, ctx in rows
             for number in (normalize_pr_number(row["pr_number"]),
                            normalize_pr_number(ctx.get("pr_number"))) if number}
 
@@ -1761,10 +1722,7 @@ def _resolve_supersession(conn, *, project, description, context, task_id, parse
         retired_records, corrupt_retired = _load_retired_lineages(conn, project=project)
         if any(r in retired_records or r in corrupt_retired for r in declared):
             return deny("UNKNOWN_LINEAGE:retired_lineage_superseded")
-    # #1515: rounds after a rebuild answer to its stamp, not the old root's.
-    prev_root = (_design_rebuild_of_round(conn, by_id, context,
-                                          pr=normalize_pr_number(context.get("pr_number")))
-                 or _parsed_root(by_id, context.get("prev_task_id")))
+    prev_root = _parsed_root(by_id, context.get("prev_task_id"))
     if prev_root is not None and not unresolved:
         inherited = by_id[prev_root][1].get("cap_inherited_from")
         if (isinstance(inherited, dict)
@@ -4480,15 +4438,6 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     if any(context.get("repo") and ctx.get("repo")
            and context["repo"] != ctx["repo"] for _, ctx in rows):
         metadata_error = "conflicting_lineage_repo"
-    # #1515: the rounds after a rebuild are the rebuild row's own. The refusals
-    # it was admitted over stay in the wider chain, which still decides holds,
-    # reuse and the per-row checks.
-    chain_rows = rows
-    rebuild_id = _design_rebuild_of_round(
-        conn, {row["task_id"]: (row, ctx) for row, ctx in rows}, context, pr=pr, branch=branch)
-    if rebuild_id is not None:
-        scope = _design_rebuild_scope(parsed, rebuild_id)
-        rows = [(row, ctx) for row, ctx in rows if row["task_id"] in scope]
     # Exhaustion stays component-scoped, but shared exhaustion tells us when
     # isolation has made an ordinary request newly eligible. That path still
     # owes the shared owner/canary checks that guarded it before isolation.
@@ -4595,7 +4544,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         refused_roots, reason = _design_rebuild_refusal(
             conn, parsed, context, pr=pr, branch=branch, facts=rebuild_facts)
         reason = f"{DESIGN_REBUILD_ROUND}:{reason}" if reason else _lineage_rows_refusal(
-            context, shared_rows, chain_rows, repo=repo, issue=issue)
+            context, shared_rows, rows, repo=repo, issue=issue)
         if reason:
             return deny(reason)
         fields = {key: grant[key] for key in (*expected, "grant_kind", "authorizer")}
@@ -4667,8 +4616,6 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         if root in ancestors:
             return deny("cyclic_lineage")
         ancestors.add(root)
-        if root == rebuild_id:
-            break
         parent = by_id[root][1].get("prev_task_id")
         if not parent:
             break
@@ -4974,7 +4921,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                 and admissions[-1].get("review_task_id") == review_id):
             return deny("review_not_from_previous_round")
 
-    reason = _lineage_rows_refusal(context, shared_rows, chain_rows, repo=repo, issue=issue)
+    reason = _lineage_rows_refusal(context, shared_rows, rows, repo=repo, issue=issue)
     if reason:
         return deny(reason)
     # Only the derived identifier may enter the one-use ledger.

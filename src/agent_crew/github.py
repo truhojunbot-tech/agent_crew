@@ -470,10 +470,14 @@ def _pull_changes_text(slug, number, path, timeout):
         entry = next((f for f in files if f.get("filename") == path), None)
         if entry is not None:
             counts = entry.get("additions"), entry.get("deletions")
-            if (not isinstance(entry.get("status"), str)
-                    or any(type(n) is not int or n < 0 for n in counts)):
+            if any(type(n) is not int or n < 0 for n in counts):
                 return None
-            return entry["status"] != "removed" and sum(counts) > 0
+            status = entry.get("status")
+            if status == "removed":
+                return False
+            if status not in ("added", "modified", "renamed", "copied", "changed"):
+                return None
+            return sum(counts) > 0
         if len(files) < 100:
             return False
     return None
