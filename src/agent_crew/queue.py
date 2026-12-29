@@ -10577,15 +10577,16 @@ class TaskQueue:
                               now: Optional[float] = None) -> Optional[int]:
         """Spend one dispatch of ``grant`` on ``task_id`` (#1047): append one
         ``pool_grant_used`` event and return the use number, or ``None`` when
-        the cap is already reached. Count and insert share one write lock, so
-        two dispatchers cannot both take the last use."""
-        now = time.time() if now is None else now
+        the grant has expired or reached its cap. Count and insert share one
+        write lock, so two dispatchers cannot both take the last use."""
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
             used = int(conn.execute(self._POOL_GRANT_USES_SQL,
                                     (grant["grant_id"],)).fetchone()[0])
-            if used >= grant["max_dispatches"]:
+            # The grant can expire while waiting for the writer or counting uses.
+            now = time.time() if now is None else now
+            if grant["expires_at"] <= now or used >= grant["max_dispatches"]:
                 conn.rollback()
                 return None
             # Direct insert: ``task_id`` is also a field of this event.
