@@ -35,7 +35,11 @@ from agent_crew.fallback import (
     default_agent_for_role,
 )
 from agent_crew.failure_kind import FailureKind, exception_failure_kind
-from agent_crew.lineage_human_gate import DESIGN_ARTIFACT_KIND, LineageHumanGateError
+from agent_crew.lineage_human_gate import (
+    DESIGN_ARTIFACT_KIND,
+    LineageHumanGateError,
+    design_rebuild_stamp,
+)
 from agent_crew.loop import _resolve_verdict, handle_test_result
 from agent_crew.role_mapping import default_agent_for_role as baseline_agent_for_role
 from agent_crew.protocol import (
@@ -866,8 +870,25 @@ def pr_number_mismatch(reported, requested) -> Optional[tuple]:
     return None if a == b else (a, b)
 
 
+def _hold_rebuild_on_lineage_pr(task_id: str, result: TaskResult, ctx: Optional[dict],
+                                queue) -> tuple:
+    """#1515: a design rebuild builds a new PR, never one its lineage already had."""
+    reported = _as_pr_number(result.pr_number)
+    if queue is None or reported is None or design_rebuild_stamp(ctx) is None:
+        return (result, None)
+    if reported not in queue.design_rebuild_prior_prs(task_id):
+        return (result, None)
+    note = (f"{PR_MISMATCH_MARKER}: this design rebuild must open a new PR, but the result "
+            f"reports PR #{reported}, which is already in its lineage. The reported status "
+            f"was {result.status!r}; held for a human (#1515).")
+    logger.error("task %s: %s", task_id, note)
+    return (replace(result, status="needs_human",
+                    summary=f"{note}\n\n{result.summary or ''}".rstrip()),
+            (None, reported))
+
+
 def hold_mismatched_pr_result(task_id: str, result: TaskResult,
-                              ctx: Optional[dict]) -> tuple:
+                              ctx: Optional[dict], queue=None) -> tuple:
     """``(result, mismatch)`` — swap in a held result when the PRs disagree.
 
     The result is **stored, never rejected**. A 4xx would leave the row to time
@@ -883,7 +904,7 @@ def hold_mismatched_pr_result(task_id: str, result: TaskResult,
     mismatch = pr_number_mismatch(result.pr_number,
                                   (ctx or {}).get("pr_number") if isinstance(ctx, dict) else None)
     if mismatch is None:
-        return (result, None)
+        return _hold_rebuild_on_lineage_pr(task_id, result, ctx, queue)
     requested, reported = mismatch
     logger.error(
         f"{PR_MISMATCH_MARKER}: task {task_id} was dispatched for PR #{requested} "

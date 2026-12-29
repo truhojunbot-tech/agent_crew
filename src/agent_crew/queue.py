@@ -3561,7 +3561,7 @@ class TaskQueue:
                                    scope: str, verified_owner: bool, parsed,
                                    work_intent=None, admitted_receipt=None, comment_records=None,
                                    pr_states=None, allow_pr_state_lookup: bool = False,
-                                   current_pr_head: str = ""):
+                                   current_pr_head: str = "", rebuild_facts=None):
         """The implement gates' decision, writing nothing:
         (grant, survivor, inherit).
 
@@ -3606,7 +3606,8 @@ class TaskQueue:
                 verified_owner=verified_owner, parsed=parsed, record=False,
                 comment_records=comment_records,
                 verify_execute_start=_cea_store.consumed_by_execute_start,
-                current_pr_head=current_pr_head, admitted_receipt=receipt)
+                current_pr_head=current_pr_head, admitted_receipt=receipt,
+                branch=task.branch, rebuild_facts=rebuild_facts)
 
         def dry_run(candidate):
             # The gate itself judges the hint; nothing is recorded (record=False).
@@ -3721,7 +3722,8 @@ class TaskQueue:
             self, conn, task: TaskRequest, context: dict, *, scope: str,
             verified_owner: bool, resolved_review_sha: str, capacity_predecessor: str,
             work_intent=None, admitted_receipt=None, comment_records=None,
-            pr_states=None, current_pr_head: str = "", allow_pr_state_lookup: bool = False,
+            pr_states=None, current_pr_head: str = "", rebuild_facts=None,
+            allow_pr_state_lookup: bool = False,
             previous: Optional["_AdmissionSnapshot"] = None) -> Optional["_AdmissionSnapshot"]:
         """#1194: decide admission from one consistent state, before the lock.
 
@@ -3770,7 +3772,7 @@ class TaskQueue:
                         work_intent=work_intent, admitted_receipt=admitted_receipt,
                         comment_records=comment_records, pr_states=pr_states,
                         allow_pr_state_lookup=allow_pr_state_lookup,
-                        current_pr_head=current_pr_head))
+                        current_pr_head=current_pr_head, rebuild_facts=rebuild_facts))
                 if snapshot.survivor:
                     return snapshot.taken(conn, started)
             if task.task_type in ("review", "test"):
@@ -3960,7 +3962,10 @@ class TaskQueue:
             k in context for k in ("prev_task_id", "technical_extra_round", "replaces_task_id")
         ):
             resolved_implement_head = self._resolve_implement_head(task, context)
-        from agent_crew.lineage_human_gate import read_comment_design_records
+        from agent_crew.lineage_human_gate import (
+            read_comment_design_records,
+            read_design_rebuild_facts,
+        )
         comment_records = read_comment_design_records(context)
         pr_states: dict[tuple[str, int], dict] = {}
         conn = self._connect()
@@ -3974,6 +3979,11 @@ class TaskQueue:
                          work_intent=_work_intent, admitted_receipt=receipt,
                          comment_records=comment_records, pr_states=pr_states,
                          current_pr_head=resolved_implement_head)
+            if task.task_type == "implement":
+                # #1515: GitHub is read here, outside any transaction. The gate
+                # refuses facts that no longer match the rows it decides on.
+                reads["rebuild_facts"] = read_design_rebuild_facts(
+                    conn, project=scope or "", context=context, branch=task.branch)
             snapshot = None
             for attempt in range(_ADMISSION_SNAPSHOT_ATTEMPTS + 1):
                 read = (self._admission_precheck if attempt < _ADMISSION_SNAPSHOT_ATTEMPTS
@@ -4033,8 +4043,18 @@ class TaskQueue:
                 if parent_id := _cea_lineage_parent_from_ctx(context):
                     binding = check_design_route(conn, parent_id, context, context.get("agent_override"))
                 if grant is not None:
-                    record_lineage_extra_round(conn, grant, verified_snapshot=policy)
+                    event_id = record_lineage_extra_round(conn, grant, verified_snapshot=policy)
                     fields = grant[1]
+                    if fields["grant_kind"] == "design_rebuild_round":
+                        # #1515: the event retains the design review as evidence.
+                        # Persist a new root so ordinary rounds see only its own chain.
+                        # The gate refused any external_operation_id naming an intent
+                        # that already holds tasks, so the bind below adds the
+                        # first task of this root to its intent, never a second root.
+                        for key in _LINEAGE_LINK_KEYS:
+                            context.pop(key, None)
+                        inherit["lineage_root_task_id"] = task.task_id
+                        inherit["cap_inherited_from"]["design_rebuild_event_id"] = event_id
                     if "corrective_design_task_id" in fields:
                         binding = {
                             "grant_kind": fields["grant_kind"], "grant_task_id": task.task_id,
@@ -11412,6 +11432,14 @@ class TaskQueue:
             "ELSE context END AS context, "
             "CASE WHEN json_valid(error_info) THEN json_remove(error_info, '$.script_test.head.node_outcomes') "
             "ELSE error_info END AS error_info FROM tasks " + clause, params)
+
+    def design_rebuild_prior_prs(self, task_id: str) -> set:
+        """PRs a design rebuild row's lineage had before it (#1515)."""
+        from agent_crew.lineage_human_gate import design_rebuild_prior_prs
+        with contextlib.closing(self._connect()) as conn:
+            row = conn.execute("SELECT project FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            return (design_rebuild_prior_prs(conn, project=row["project"], task_id=task_id)
+                    if row is not None else set())
 
     def get_task_context(self, task_id: str, *, compact: bool = False) -> dict:
         """Return stored context, optionally excluding the per-node test map."""

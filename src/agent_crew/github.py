@@ -460,6 +460,57 @@ def verified_landing_at(repo, number, meta, branch, tip, *, timeout=5.0):
     return at if commit_contains(slug, tip, landed, timeout=timeout) else None
 
 
+def _pull_changes_text(slug, number, path, timeout):
+    """Whether a pull's own diff changes text of ``path``; ``None`` when unreadable."""
+    for page in range(1, 31):  # GitHub lists at most 3000 files
+        files = _landing_api(
+            f"repos/{slug}/pulls/{number}/files?per_page=100&page={page}", timeout)
+        if not isinstance(files, list) or not all(isinstance(f, dict) for f in files):
+            return None
+        entry = next((f for f in files if f.get("filename") == path), None)
+        if entry is not None:
+            counts = entry.get("additions"), entry.get("deletions")
+            if any(type(n) is not int or n < 0 for n in counts):
+                return None
+            status = entry.get("status")
+            if status == "removed":
+                return False
+            if status not in ("added", "modified", "renamed", "copied", "changed"):
+                return None
+            return sum(counts) > 0
+        if len(files) < 100:
+            return False
+    return None
+
+
+def design_rebuild_facts(repo, *, design_pr, artifact_path, refused_pr, branch,
+                         base_branch="main", timeout=20.0):
+    """The GitHub reads a design rebuild round is judged on (#1515).
+
+    Called before the queue takes its write lock. A read that failed is
+    ``None`` (``design_state`` ``"unknown"``); the gate refuses on it.
+    """
+    facts = {"design_state": "unknown", "design_head": "", "landed_at": None,
+             "text_changed": None, "refused_ref": None, "branch_has_pr": None}
+    slug = _repo_slug(repo)
+    if not slug:
+        return facts
+    meta = pr_landing_metadata(design_pr, slug, timeout=timeout)
+    facts["design_state"], facts["design_head"] = meta["state"], meta["head_sha"]
+    if meta["state"] == "merged":
+        tip = landing_base_tip(slug, base_branch, timeout=timeout)
+        facts["landed_at"] = verified_landing_at(
+            slug, design_pr, meta, base_branch, tip, timeout=timeout)
+    facts["text_changed"] = _pull_changes_text(slug, design_pr, artifact_path, timeout)
+    refused = _landing_api(f"repos/{slug}/pulls/{refused_pr}", timeout)
+    head = refused.get("head") if isinstance(refused, dict) else None
+    if isinstance(head, dict) and refused.get("number") == refused_pr:
+        ref = head.get("ref")
+        facts["refused_ref"] = ref if isinstance(ref, str) and ref else None
+    facts["branch_has_pr"] = branch_has_pr(branch, slug)
+    return facts
+
+
 def pr_closure_metadata(pr_number: int, repo: Optional[str] = None,
                         timeout: float = 20.0, cwd: Optional[str] = None) -> dict:
     """Return ``{"state": ..., "merged": ..., "closed_at": ...}`` for a PR (#1290).
