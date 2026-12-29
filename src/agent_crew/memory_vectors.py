@@ -392,7 +392,6 @@ class VectorAuthority:
         self._maintenance = threading.Lock()
         self._coverage_refresh_lock = threading.Lock()
         self._coverage_cache = None
-        self._last_coverage_refresh_monotonic = 0.0
         self._change_lock = threading.Lock()
         self._change_db = None
         self._change_db_inode = None
@@ -618,7 +617,9 @@ class VectorAuthority:
         projection = 'm.rowid' if rowids_only else 'm.rowid,m.layer,m.key,m.scope,m.value,f.body'
         use_stream = (stream or after_rowid is not None or max_rowid is not None
                       or order is not None or limit is not None or missing_vec_for is not None)
-        if use_stream and rowids is None:
+        # With a multi-ID IN list SQLite can prefer the (layer,key,scope)
+        # index and walk every eligible layer. Drive FTS from rowid seeks.
+        if use_stream or rowids is not None:
             sql = ('SELECT ' + projection + ' FROM adr001_memory m NOT INDEXED '
                    'CROSS JOIN adr001_fts f ON f.rowid=m.rowid ')
         else:
@@ -1308,10 +1309,60 @@ class VectorAuthority:
             # Age includes the scan duration; the pre-scan authority snapshot
             # conservatively rejects any intervening authority change.
             self._coverage_cache = (dict(coverage), as_of, observed, snapshot)
-            self._last_coverage_refresh_monotonic = observed
             return self.cached_vector_status()
         finally:
             self._coverage_refresh_lock.release()
+
+    def _confirm_tracked_coverage(self, model, token, ingest_result):
+        """Advance a verified complete baseline after processing logged changes.
+
+        Each admitted identity represents one target (including glosses).
+        Changes revoke stale identities before scheduling replacements. Only
+        when all such work is drained does the admission count give coverage.
+        Startup, a new model/DB or an incomplete baseline still need an audit.
+        """
+        if self._coverage_cache is None:
+            return None
+        previous, _, _, previous_snapshot = self._coverage_cache
+        if (not self._baseline_ready or self._change_seq is None
+                or token is None or self._last_maintenance_token is None
+                or token[:2] != self._last_maintenance_token[:2]
+                or not previous['finished'] or previous['total'] != len(previous_snapshot[3])
+                or previous_snapshot[:2] != (id(self.embedder), model)
+                or self._has_pending_live_work() or self._retry_rows
+                or self._pending_staged_rowids or self._has_expired_procedural()
+                or (ingest_result and ingest_result.get('status') != 'OK')):
+            return None
+
+        # Save the pre-probe token, never a newer unexamined data_version.
+        # A cleanup write needs a fresh boundary check for racing arrivals.
+        self._last_maintenance_token = token
+        if self._has_pending_prune():
+            self._finalize_tick_token(model)
+        if self._has_pending_live_work() or self._last_maintenance_token is None:
+            return {'action': 'live', 'worked': True, 'bulk_worked': False,
+                     'in_progress': True, 'missing': None, 'status': 'OK'}
+
+        snapshot = self._snapshot(model)
+        if snapshot != previous_snapshot:
+            if not self._coverage_refresh_lock.acquire(blocking=False):
+                return {'action': 'backoff', 'worked': False, 'bulk_worked': False,
+                         'in_progress': True, 'missing': None, 'status': 'LOCKED'}
+            try:
+                with self._vector_pin() as pin, self._publication_guard(pin, snapshot) as denial:
+                    if denial:
+                        return {'action': 'denied', 'worked': False, 'bulk_worked': False,
+                                 'in_progress': False, 'missing': None, 'status': denial}
+                    count = len(snapshot[3])
+                    coverage = {'status': 'KNOWN', 'covered': count, 'total': count,
+                                 'missing': 0, 'finished': True}
+                    self._coverage_cache = (coverage, time.time(), self._monotonic(), snapshot)
+            finally:
+                self._coverage_refresh_lock.release()
+        if ingest_result is None:
+            self._maintenance_idle_marker = (self._last_maintenance_token, snapshot)
+        return {'action': 'refreshed', 'worked': True, 'bulk_worked': False,
+                 'in_progress': False, 'missing': 0, 'status': 'KNOWN'}
 
     def _reset_catchup_state(self, *, clear_baseline=False):
         self._backfill_in_progress = False
@@ -1698,6 +1749,8 @@ class VectorAuthority:
         outstanding live ranges and dirty rowids independently of token equality,
         rechecks observed boundaries before latching tokens, bounds examined work
         across both live and bulk paths, and preserves immediate revocation.
+        coverage_refresh_interval is retained for caller compatibility. Full
+        audits run at baseline boundaries rather than on a wall-clock timer.
         """
         self._require_writable('maintain_vectors')
         now = self._monotonic()
@@ -2077,9 +2130,9 @@ class VectorAuthority:
             # bounded by scan_limit so examined rows stay O(scan_limit) per poll.
             if not self._bulk_scan_done and budget > 0:
                 did_db_work = True
-                if (self._coverage_cache is None
-                        or now - self._last_coverage_refresh_monotonic >= coverage_refresh_interval):
-                    self.refresh_vector_status()
+                # Keep the startup observation until the final audit. Even a
+                # single missing tail row can take minutes of paced slices;
+                # refreshing on a timer walks the entire corpus each minute.
                 stage_result = self.backfill_vectors(
                     limit=budget, scan_limit=effective_scan_limit,
                     after_rowid=self._backfill_cursor,
@@ -2292,7 +2345,10 @@ class VectorAuthority:
                         'in_progress': False, 'missing': None, 'status': 'LOCKED'}
             if max_rowid is not None and (self._observed_max_rowid is None or max_rowid > self._observed_max_rowid):
                 self._observed_max_rowid = max_rowid
-            if probed_seq is not None and probed_seq > self._observed_change_seq:
+            if probed_seq is None:
+                # A lost change log invalidates the incremental baseline.
+                self._change_seq = None
+            elif probed_seq > self._observed_change_seq:
                 self._observed_change_seq = probed_seq
             if has_staged:
                 self._staging_drain_pending = True
@@ -2405,6 +2461,11 @@ class VectorAuthority:
                     self._finalize_tick_token(model)
                     return {'action': 'live', 'worked': True, 'bulk_worked': False,
                             'in_progress': True, 'missing': None, 'status': 'OK'}
+
+        if denial is None:
+            confirmed = self._confirm_tracked_coverage(model, token_before, ingest_result)
+            if confirmed is not None:
+                return confirmed
 
         # Capture baseline boundary BEFORE full coverage/initial scan so concurrent writes survive.
         _, init_max_rowid, init_max_seq, init_probe_err = self._probe_live_state(model)

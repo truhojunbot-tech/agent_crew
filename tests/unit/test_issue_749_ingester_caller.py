@@ -188,7 +188,7 @@ def test_lifespan_only_starts_valid_schedule(tmp_path, monkeypatch, caplog, mode
 def test_periodic_caller_logs_failed_tick_and_retries(monkeypatch, caplog):
     calls = []
 
-    def fail(path, *, own_project):
+    def fail(path, *, own_project, task_stamps):
         calls.append(path)
         raise RuntimeError("ingest failure")
 
