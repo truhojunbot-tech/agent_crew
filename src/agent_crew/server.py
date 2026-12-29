@@ -10704,7 +10704,7 @@ def create_app(
         # disagreement, not a clean `completed` that quietly renamed its
         # target. Both numbers survive: `requested` in the context, `reported`
         # on the row.
-        result, _pr_mismatch = hold_mismatched_pr_result(task_id, result, ctx)
+        result, _pr_mismatch = hold_mismatched_pr_result(task_id, result, ctx, q())
         # #1025: copy the discuss worktree's uncommitted files into findings
         # before the row is written; the next dispatch prep wipes them.
         _discuss_missing: list = []
