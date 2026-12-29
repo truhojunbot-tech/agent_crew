@@ -1,0 +1,168 @@
+"""#1509: a head-moved re-review keeps its predecessor's inputs and pins."""
+
+import time
+
+import pytest
+
+from agent_crew import chatgpt_review, claude_cloud
+from agent_crew.cea.cascade_contract import record_shadow
+from agent_crew.lineage_human_gate import _checked_review_sha
+from agent_crew.notice_policy import lineage_wake_fields
+from agent_crew.pipeline import (
+    requeue_review_at_head,
+    stale_review_task_id,
+    verify_design_artifact,
+)
+from agent_crew.protocol import TaskRequest, TaskResult
+from agent_crew.queue import TaskQueue
+from agent_crew.server import notify_lineage_end
+
+OLD, NEW = "a" * 40, "b" * 40
+PR = 1651
+BRANCH = "docs/1382-report"
+BINDING = {"kind": "pr", "pr_number": PR, "head_sha": OLD, "artifact_path": "docs/design/x.md"}
+
+
+@pytest.fixture
+def queue(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
+    return TaskQueue(str(tmp_path / "tasks.db"))
+
+
+def rereview(queue, run_state=None, *, branch=BRANCH, **inputs):
+    """Requeue ``prior`` at NEW; ``run_state`` is what its own run recorded."""
+    context = {"pr_number": PR, "repo": "o/r", "risk_tier": 2, "reviewed_sha": OLD, **inputs}
+    queue.enqueue(TaskRequest(
+        task_id="prior", task_type="review", description="review", branch=branch,
+        context={k: v for k, v in context.items() if v is not None}))
+    if run_state:
+        queue.patch_context("prior", run_state)
+    context = queue.get_task_context("prior")
+    queue.cancel("prior")
+    task_id = requeue_review_at_head(queue, "prior", PR, NEW, context, project="")
+    assert task_id == stale_review_task_id(PR, NEW)
+    return queue.get_task(task_id)
+
+
+def test_design_review_keeps_its_contract_and_moves_its_pins(queue):
+    task = rereview(queue, {
+        TaskQueue.FROZEN_REQUEST_KEY: {"task_id": "prior", "sha": OLD, "kind": "design",
+                                       "pr_number": PR, "scope": {"design_binding": BINDING}},
+        "chatgpt_request_pending_sha": OLD, "chatgpt_request_comment_id": 5,
+        "chatgpt_reposted_at": 1.0,
+    }, artifact_kind="design", design_binding=BINDING, agent_override="chatgpt",
+        reviewer_agent="chatgpt", issue=1382)
+
+    assert chatgpt_review._pinned(task) == (PR, NEW)
+    assert task.branch == BRANCH
+    assert task.context["artifact_kind"] == "design"
+    assert task.context["design_binding"] == {**BINDING, "head_sha": NEW}
+    assert task.context["issue"] == 1382
+    assert task.context["superseded_review"] == task.context["prev_task_id"] == "prior"
+    # The frozen request of the old head would refuse the new verdict.
+    result = TaskResult(task.task_id, "completed", "ok", verdict="approve", pr_number=PR)
+    assert verify_design_artifact(task, result)[0]
+    # The predecessor row still describes the head it reviewed.
+    assert queue.get_task_context("prior")["design_binding"] == BINDING
+
+
+@pytest.mark.parametrize("old_pin", [OLD, None])
+def test_code_review_is_pinned_to_the_new_head_on_its_own_branch(queue, old_pin):
+    task = rereview(queue, branch="agent/x", reviewed_sha=old_pin)
+    assert task.branch == "agent/x"
+    assert task.context["reviewed_sha"] == task.context["expected_head_sha"] == NEW
+
+
+def test_old_head_sha_does_not_conflict_with_the_new_pin(queue):
+    task = rereview(queue, head_sha=OLD)
+    assert _checked_review_sha(task.context) == NEW
+
+
+def test_same_head_seen_twice_makes_one_successor(queue):
+    task = rereview(queue)
+    again = requeue_review_at_head(queue, "prior", PR, NEW, queue.get_task_context("prior"),
+                                   project="")
+    assert again == task.task_id
+    assert [t.task_id for t in queue.list_tasks(status="pending")] == [task.task_id]
+
+
+@pytest.mark.parametrize("closed", [False, True])
+def test_work_intent_carries_over_only_while_it_is_open(queue, closed):
+    queue.admit_work_intent({
+        "external_operation_id": "op:1", "project": "p", "repo": "o/r", "issue": 1382,
+        "coordinator_identity": "coord", "coordinator_session": "s", "priority": 3,
+        "risk_tier": 2, "execution_slo_s": 60})
+    queue.enqueue(TaskRequest(
+        task_id="prior", task_type="review", description="review", branch=BRANCH, project="p",
+        context={"pr_number": PR, "repo": "o/r", "issue": 1382, "risk_tier": 2,
+                 "reviewed_sha": OLD, "external_operation_id": "op:1"}))
+    if closed:
+        queue.decide_work_intent("op:1", "REJECTED", reason="r", authority="a")
+    context = queue.get_task_context("prior")
+    queue.cancel("prior")
+    new_id = requeue_review_at_head(queue, "prior", PR, NEW, context, project="p")
+    assert new_id == stale_review_task_id(PR, NEW)
+    assert (new_id in queue.get_work_intent("op:1")["task_ids"]) is not closed
+
+
+# One test per kind of run state that is dropped: each one, inherited, breaks
+# the successor.
+
+
+def test_cloud_cost_of_the_predecessor_does_not_settle_the_successor(queue, monkeypatch):
+    task = rereview(queue, {"cloud_cost_finalized_at": 1.0, "cloud_cost_pending_at": 1.0})
+    recorded = []
+    monkeypatch.setattr(queue, "record_cloud_cost", lambda *a, **k: recorded.append(a[0]))
+    claude_cloud._record_reconciled_cloud_cost(queue, task)
+    assert recorded == [task.task_id]
+
+
+def test_push_deferral_does_not_hide_the_successor(queue):
+    task = rereview(queue, {"push_not_before": time.time() + 3600, "push_refusals": {"x": 4},
+                            "push_refusal_reason": "integration_review"})
+    claimable = chatgpt_review._claimable(queue, time.time())
+    assert [t.task_id for t in claimable] == [task.task_id]
+
+
+def test_capacity_streak_starts_over(queue):
+    task = rereview(queue, {"provider_capacity_count": 4, "provider_capacity_since": 1.0})
+    queue.dequeue(role="reviewer")
+    outcome = queue.defer_provider_capacity(task.task_id, delay_s=60, provider_tag="codex_capacity",
+                                            blocked_after_s=3600)
+    assert (outcome["count"], outcome["blocked"]) == (1, False)
+
+
+def test_spent_retries_do_not_block_the_successors_first_retry(queue):
+    task = rereview(queue, {"retry_attempt": 99})
+    queue.cancel(task.task_id)
+    claude_cloud._enqueue_cloud_retry_once(queue, task, "submit failed")
+    assert queue.get_task(f"retry-{task.task_id}-a1") is not None
+
+
+def test_unpublished_verdict_mark_is_not_inherited(queue):
+    task = rereview(queue, {"review_publication": "stale", "review_publication_reason": "moved"})
+    assert lineage_wake_fields(queue, task, "lineage_end") == {}
+    assert "review_publication_reason" not in task.context
+
+
+@pytest.mark.parametrize("key", ["cascade_outcome", "lineage_terminal_reason"])
+def test_predecessors_refusal_does_not_silence_the_successors_end(queue, key):
+    task = rereview(queue, {key: "successor_refused: fix_rounds_exhausted"})
+    queue.cancel(task.task_id)
+    notices = []
+    notify_lineage_end(queue, task.task_id,
+                       notify_fn=lambda *a, **k: notices.append(a) or True)
+    assert notices
+
+
+def test_predecessors_result_is_not_reported_as_the_successors(queue):
+    task = rereview(queue, {"result_branch": "old", "result_commit": OLD})
+    queue.submit_result(task.task_id, TaskResult(task.task_id, "completed", "ok", verdict="approve",
+                                                 pr_number=PR))
+    assert (queue.get_result(task.task_id).branch, queue.get_result(task.task_id).commit) == ("", "")
+
+
+def test_risk_receipts_start_over(queue):
+    task = rereview(queue, {"risk_tier_shadow": [{"task_id": "prior"}]})
+    record_shadow(queue, task, "test_enqueued")
+    assert len(queue.get_task_context(task.task_id)["risk_tier_shadow"]) == 1

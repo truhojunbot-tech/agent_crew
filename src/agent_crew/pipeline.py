@@ -41,6 +41,8 @@ from agent_crew.role_mapping import default_agent_for_role as baseline_agent_for
 from agent_crew.protocol import (
     DefaultPriority,
     GateRequest,
+    RESULT_BRANCH_CONTEXT_KEY,
+    RESULT_COMMIT_CONTEXT_KEY,
     TaskRequest,
     TaskResult,
     normalize_pr_number,
@@ -1268,6 +1270,16 @@ def _review_round_cap(queue: TaskQueue, predecessor: TaskRequest, review_id: str
     return outcome
 
 
+# What one review row records about its own run. A re-review that inherits it
+# misbehaves (tests/unit/test_issue_1509_rereview_keeps_pins.py).
+_REVIEW_RUN_STATE_PREFIXES = ("chatgpt_", "cloud_", "provider_capacity_", "push_")
+_REVIEW_RUN_STATE_KEYS = frozenset({
+    RESULT_BRANCH_CONTEXT_KEY, RESULT_COMMIT_CONTEXT_KEY, "retry_attempt",
+    "risk_tier_shadow", "review_publication", "review_publication_reason",
+    "lineage_terminal_reason", "cascade_outcome",
+})
+
+
 def requeue_review_at_head(queue: TaskQueue, review_task_id: str, pr_number, head: str,
                            ctx, *, project: str, reviewer_provider: str = "",
                            coordinator_notify_fn=None) -> str | ReviewRoundCapReached | None:
@@ -1287,19 +1299,24 @@ def requeue_review_at_head(queue: TaskQueue, review_task_id: str, pr_number, hea
     """
     new_id = stale_review_task_id(pr_number, head)
     base = ctx if isinstance(ctx, dict) else {}
-    context = {k: v for k, v in base.items()
-               if k in ("pr_number", "repo", "project", "no_tester",
-                        "coordinator_managed", "checklist_layers",
-                        "findings_only", "agent_override", "reviewer_agent", "implementer_agent",
-                        "lineage_root_task_id")}
+    # #1509: every input carries over; only the predecessor's own run state is
+    # dropped. The old include list lost each field nobody had added to it.
+    context = {k: v for k, v in successor_context(base).items()
+               if k not in _REVIEW_RUN_STATE_KEYS
+               and not k.startswith(_REVIEW_RUN_STATE_PREFIXES)}
     # Keep the origin of a temporary Codex preference so the dispatcher can
     # revisit it at the new head instead of treating it as an explicit pin.
-    binding = base.get("independent_review_binding")
+    binding = context.pop("independent_review_binding", None)
     if isinstance(binding, dict) and binding.get("replaced") == "chatgpt":
         context["independent_review_binding"] = binding
     context.update({"pr_number": int(pr_number), "superseded_review": review_task_id,
-                    "expected_head_sha": head, "prev_task_id": review_task_id})
-    inherited_tier = base.get("risk_tier")
+                    "reviewed_sha": head, "expected_head_sha": head,
+                    "prev_task_id": review_task_id})
+    if "head_sha" in context:  # an old head here conflicts with reviewed_sha
+        context["head_sha"] = head
+    if isinstance(context.get("design_binding"), dict):
+        context["design_binding"] = {**context["design_binding"], "head_sha": head}
+    inherited_tier = context.pop("risk_tier", None)
     if (isinstance(inherited_tier, int) and not isinstance(inherited_tier, bool)
             and 0 <= inherited_tier <= 3):
         context["risk_tier"] = inherited_tier
@@ -1315,12 +1332,17 @@ def requeue_review_at_head(queue: TaskQueue, review_task_id: str, pr_number, hea
                                     pr_number, head, coordinator_notify_fn)
         if blocked is not None:
             return blocked
+        op_id = context.get("external_operation_id")
+        if op_id:  # enqueue refuses to bind a task to a closed or missing intent
+            intent = queue.get_work_intent(op_id)
+            if intent is None or intent["state"] in ("REJECTED", "SUPERSEDED", "SUCCESS"):
+                del context["external_operation_id"]
         queue.enqueue(TaskRequest(
             task_id=new_id,
             task_type="review",
             description=f"Review PR #{pr_number} at {head[:12]} "
                         f"(re-dispatched: {review_task_id} reviewed an older head)",
-            branch=base.get("branch") or "main",
+            branch=predecessor.branch or "main",
             context=context,
             # s4j: a re-dispatched review is the same project as the review
             # it supersedes.
