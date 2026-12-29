@@ -106,7 +106,7 @@ from agent_crew.queue import (AdmissionRefused, CompletedReviewRejected, Duplica
                               retry_on_sqlite_lock,
                               PoolRoute, TaskQueue, WorkIntentTargetConflict, QUEUE_SCHEMA_VERSION,
                               _CEA_SYSTEM_SUCCESSOR_PROVENANCE,
-                              validate_http_root_risk, validate_local_inputs,
+                              task_issue_number, validate_http_root_risk, validate_local_inputs,
                               claim_lease_seconds,
                               _ROLE_TO_TYPE, _TYPE_TO_ROLE,
                               RequestSqliteTiming, request_sqlite_timing)
@@ -4505,9 +4505,9 @@ def create_app(
         """#1047: the Quota grant that lets this gated round through a
         verified explicit hold, else ``None`` (never on UNKNOWN or an invalid
         ``admissions_effective``). Matched on the server identity (never ``task.project``),
-        the round's pool, the row id or (``include_lineage``) its lineage
-        root, expiry and the ``pool_grant_used`` count. Any failure is no
-        grant: the hold stays in force."""
+        the round's pool, the row id, (``include_lineage``) its lineage
+        root or its context issue (#1506), expiry and the ``pool_grant_used``
+        count. Any failure is no grant: the hold stays in force."""
         if not _pool_signal.grant_may_apply(signal):
             return None
         try:
@@ -4520,7 +4520,8 @@ def create_app(
                 grants, project=_server_identity()["project"], pool=pool,
                 task_id=task.task_id,
                 lineage_root=root if isinstance(root, str) and root else None,
-                uses=q().count_pool_grant_uses)
+                uses=q().count_pool_grant_uses,
+                issue_ref=_pool_signal.issue_ref(ctx.get("repo"), task_issue_number(task)))
         except Exception:
             logger.exception("pool grant lookup failed for %s; no grant", task.task_id)
             return None
