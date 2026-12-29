@@ -571,7 +571,7 @@ def _isolated_rerun_command(command: str, node_id: str) -> Optional[str]:
     # Only consume values for known options. In particular, never drop a
     # selector or interpret an unknown option's argument as a suite path.
     value_options = {
-        "--dist", "--maxprocesses", "--timeout", "--timeout-method", "-p",
+        "--dist", "--numprocesses", "--maxprocesses", "--timeout", "--timeout-method", "-p",
         "--rootdir", "-c", "--basetemp", "-o", "--tb", "--color", "-W", "--capture",
     }
     start = 3 if _pytest_launcher(words, 0) == "module" else 1
@@ -579,14 +579,17 @@ def _isolated_rerun_command(command: str, node_id: str) -> Optional[str]:
     args = iter(words[start:])
     targets = []
     has_dist = False
+    worker_count = None
+    worker_pattern = r"[0-9]+|auto|logical"
     for word in args:
         option, equals, value = word.partition("=")
         if word in {"-q", "-v", "-x", "--disable-warnings"}:
             options.append(word)
         elif word == "-n" or re.fullmatch(r"-n[0-9]+", word):
-            if word == "-n" and not re.fullmatch(r"[0-9]+|auto|logical", next(args, "")):
+            if word == "-n" and not re.fullmatch(worker_pattern, next(args, "")):
                 return None
             options.extend(["-n", "0"])
+            worker_count = "0"
         elif option in value_options:
             options.append(word)
             if not equals:
@@ -598,6 +601,11 @@ def _isolated_rerun_command(command: str, node_id: str) -> Optional[str]:
                 return None
             if option == "--maxprocesses" and not value.isdecimal():
                 return None
+            if option == "--numprocesses":
+                if not re.fullmatch(worker_pattern, value):
+                    return None
+                # Preserve the configured long form. The last worker option wins.
+                worker_count = value
             if option == "--dist":
                 has_dist = True
         else:
@@ -612,7 +620,7 @@ def _isolated_rerun_command(command: str, node_id: str) -> Optional[str]:
         return None
     if targets and not any(node_path.is_relative_to(target) for target in targets):
         return None
-    if has_dist and "-n" not in options:
+    if has_dist and worker_count != "0":
         options.extend(["-n", "0"])
     return shlex.join([*options, node_id])
 

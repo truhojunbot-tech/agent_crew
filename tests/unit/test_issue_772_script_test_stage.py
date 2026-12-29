@@ -64,6 +64,11 @@ PR = 7
         "pytest --dist loadfile -n 0 tests/test_x.py::test_y",
     ),
     (
+        "pytest -n 4 --numprocesses=8 --dist loadfile tests",
+        "tests/test_x.py::test_y",
+        "pytest -n 0 --numprocesses=8 --dist loadfile -n 0 tests/test_x.py::test_y",
+    ),
+    (
         "python3 -m pytest -q -p no:cacheprovider tools cases --maxprocesses=4",
         "tools/test_x.py::test_y",
         "python3 -m pytest -q -p no:cacheprovider --maxprocesses=4 tools/test_x.py::test_y",
@@ -100,6 +105,7 @@ def test_isolated_rerun_command(command, node_id, expected):
 
 
 @pytest.mark.parametrize("option", [
+    "--numprocesses=8", "--numprocesses 8", "--numprocesses auto", "--numprocesses=logical",
     "--maxprocesses 4", "--timeout 2.5", "--timeout-method thread", "-p no:cacheprovider",
     "--rootdir .", "-c pytest.ini", "--basetemp tmp", "-o cache_dir=tmp", "--tb short",
     "--color no", "-W error::UserWarning", "--capture no",
@@ -113,6 +119,7 @@ def test_isolated_rerun_preserves_option_values(option):
 @pytest.mark.parametrize("option", [
     "-m smoke", "--lf", "--deselect tests/test_x.py", "--deselect=tests/test_x.py",
     "--ignore tests", "--ignore=tests", "--unknown value", "--unknown=value",
+    "--numprocesses", "--numprocesses=", "--numprocesses many", "--numprocesses -k smoke",
     "--dist", "--dist=", "--dist -k smoke", "--timeout invalid", "--maxprocesses many",
     "@args.txt", "$TARGETS", "cases/*.py",
 ])
