@@ -86,23 +86,104 @@ def test_same_head_seen_twice_makes_one_successor(queue):
     assert [t.task_id for t in queue.list_tasks(status="pending")] == [task.task_id]
 
 
-@pytest.mark.parametrize("closed", [False, True])
-def test_work_intent_carries_over_only_while_it_is_open(queue, closed):
+def admit(queue, op_id):
     queue.admit_work_intent({
-        "external_operation_id": "op:1", "project": "p", "repo": "o/r", "issue": 1382,
+        "external_operation_id": op_id, "project": "p", "repo": "o/r", "issue": 1382,
         "coordinator_identity": "coord", "coordinator_session": "s", "priority": 3,
         "risk_tier": 2, "execution_slo_s": 60})
+
+
+def set_intent(queue, state):
+    """Move op:1 to ``state``; ``None`` removes it."""
+    if state in ("REJECTED", "SUPERSEDED"):
+        queue.decide_work_intent("op:1", state, reason="r", authority="a")
+        return
+    conn = queue._connect()
+    try:
+        if state is None:
+            conn.execute("DELETE FROM work_intents WHERE external_operation_id='op:1'")
+        else:
+            conn.execute("UPDATE work_intents SET state=? WHERE external_operation_id='op:1'",
+                         (state,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+@pytest.fixture
+def bound(queue):
+    """A finished review ``prior`` bound to the open intent op:1."""
+    admit(queue, "op:1")
     queue.enqueue(TaskRequest(
         task_id="prior", task_type="review", description="review", branch=BRANCH, project="p",
         context={"pr_number": PR, "repo": "o/r", "issue": 1382, "risk_tier": 2,
                  "reviewed_sha": OLD, "external_operation_id": "op:1"}))
-    if closed:
-        queue.decide_work_intent("op:1", "REJECTED", reason="r", authority="a")
-    context = queue.get_task_context("prior")
     queue.cancel("prior")
-    new_id = requeue_review_at_head(queue, "prior", PR, NEW, context, project="p")
-    assert new_id == stale_review_task_id(PR, NEW)
-    assert (new_id in queue.get_work_intent("op:1")["task_ids"]) is not closed
+    return queue
+
+
+def requeue(queue, notices=None):
+    notify = None if notices is None else lambda message: notices.append(message) or True
+    return requeue_review_at_head(queue, "prior", PR, NEW, queue.get_task_context("prior"),
+                                  project="p", coordinator_notify_fn=notify)
+
+
+def assert_refused(queue, reason, notices):
+    assert queue.get_task(stale_review_task_id(PR, NEW)) is None
+    assert queue.list_tasks(status="pending") == []
+    assert queue.get_task_context("prior")["cascade_outcome"] == f"successor_refused: {reason}"
+    assert len(notices) == 1
+    assert reason in notices[0] and "op:1" in notices[0]
+
+
+def test_open_intent_gets_exactly_one_bound_successor(bound):
+    new_id = stale_review_task_id(PR, NEW)
+    assert [requeue(bound), requeue(bound)] == [new_id, new_id]
+    assert bound.get_work_intent("op:1")["task_ids"] == ["prior", new_id]
+    assert bound.get_task_context(new_id)["external_operation_id"] == "op:1"
+    # A replay after the decision still finds the successor it already made.
+    set_intent(bound, "REJECTED")
+    assert requeue(bound) == new_id
+    assert "cascade_outcome" not in bound.get_task_context("prior")
+
+
+@pytest.mark.parametrize("state,reason", [
+    ("REJECTED", "work_intent_terminal"), ("SUPERSEDED", "work_intent_terminal"),
+    ("SUCCESS", "work_intent_terminal"), (None, "work_intent_missing")])
+def test_closed_or_missing_intent_refuses_the_successor(bound, state, reason):
+    set_intent(bound, state)
+    notices = []
+    assert [requeue(bound, notices), requeue(bound, notices)] == [None, None]
+    assert_refused(bound, reason, notices)
+    if state:
+        assert bound.get_work_intent("op:1")["task_ids"] == ["prior"]
+
+
+def test_intent_closed_just_before_enqueue_leaves_no_unbound_review(bound, monkeypatch):
+    enqueue, notices = bound.enqueue, []
+
+    def close_then_enqueue(*args, **kwargs):
+        set_intent(bound, "REJECTED")
+        return enqueue(*args, **kwargs)
+
+    monkeypatch.setattr(bound, "enqueue", close_then_enqueue)
+    assert requeue(bound, notices) is None
+    assert_refused(bound, "work_intent_terminal", notices)
+
+
+def test_explicit_rebind_lets_a_refused_requeue_continue(bound):
+    # The source intent must keep one task, so give it a finished sibling.
+    bound.enqueue(TaskRequest(
+        task_id="other", task_type="review", description="review", branch="agent/o", project="p",
+        context={"pr_number": 9, "repo": "o/r", "issue": 1382, "risk_tier": 2,
+                 "reviewed_sha": OLD, "external_operation_id": "op:1"}))
+    bound.cancel("other")
+    admit(bound, "op:2")
+    set_intent(bound, "SUPERSEDED")
+    assert requeue(bound, []) is None
+    bound.unbind_work_intent("op:1", ["prior"], reason="r", authority="a", rebind_to="op:2")
+    new_id = requeue(bound)
+    assert bound.get_work_intent("op:2")["task_ids"] == ["prior", new_id]
 
 
 # One test per kind of run state that is dropped: each one, inherited, breaks

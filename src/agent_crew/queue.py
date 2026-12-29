@@ -1566,6 +1566,14 @@ class WorkIntentTargetConflict(ValueError):
     """A replay tried to replace a work intent's already recorded target."""
 
 
+class WorkIntentBindingError(ValueError):
+    """A task named a work intent it may not be bound to."""
+
+    def __init__(self, reason: str, message: str):
+        self.reason = reason
+        super().__init__(message)
+
+
 def validate_http_root_risk(context: dict | None) -> None:
     """Require a declared tier before any task is admitted."""
     context = context if isinstance(context, dict) else {}
@@ -4822,11 +4830,12 @@ class TaskQueue:
         row = conn.execute("SELECT task_ids, state, project FROM work_intents WHERE external_operation_id=?",
                            (op_id,)).fetchone()
         if row is None:
-            raise ValueError("work intent does not exist")
+            raise WorkIntentBindingError("work_intent_missing", "work intent does not exist")
         if project is not None and row["project"] != project:
-            raise ValueError("task project differs from work intent")
+            raise WorkIntentBindingError("work_intent_project_mismatch",
+                                         "task project differs from work intent")
         if row["state"] in ("REJECTED", "SUPERSEDED", "SUCCESS"):
-            raise ValueError("work intent is terminal")
+            raise WorkIntentBindingError("work_intent_terminal", "work intent is terminal")
         ids = json.loads(row["task_ids"])
         if task_id not in ids:
             ids.append(task_id)

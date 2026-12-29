@@ -47,7 +47,8 @@ from agent_crew.protocol import (
     TaskResult,
     normalize_pr_number,
 )
-from agent_crew.queue import (TaskQueue, PausedError, TaskAlreadyExistsError, ResultBeforeCommit,
+from agent_crew.queue import (TaskQueue, PausedError, TaskAlreadyExistsError, WorkIntentBindingError,
+                              ResultBeforeCommit,
                               DuplicateReviewError, MalformedStoredRow, AdmissionRefused,
                               _CEA_SYSTEM_SUCCESSOR_PROVENANCE,
                               retry_on_sqlite_lock, risk_declaration)
@@ -1294,7 +1295,9 @@ def requeue_review_at_head(queue: TaskQueue, review_task_id: str, pr_number, hea
       on one commit. A head that moves again is a genuinely different review
       and gets its own id.
 
-    Returns the successor id, or ``None`` if it could not be enqueued. A STOP
+    Returns the successor id, or ``None`` if it could not be enqueued. A work
+    intent that is missing or closed refuses the successor, with the reason
+    recorded on the predecessor. A STOP
     reopens the parent's outbox and re-raises, so replay restores it.
     """
     new_id = stale_review_task_id(pr_number, head)
@@ -1332,11 +1335,6 @@ def requeue_review_at_head(queue: TaskQueue, review_task_id: str, pr_number, hea
                                     pr_number, head, coordinator_notify_fn)
         if blocked is not None:
             return blocked
-        op_id = context.get("external_operation_id")
-        if op_id:  # enqueue refuses to bind a task to a closed or missing intent
-            intent = queue.get_work_intent(op_id)
-            if intent is None or intent["state"] in ("REJECTED", "SUPERSEDED", "SUCCESS"):
-                del context["external_operation_id"]
         queue.enqueue(TaskRequest(
             task_id=new_id,
             task_type="review",
@@ -1359,6 +1357,15 @@ def requeue_review_at_head(queue: TaskQueue, review_task_id: str, pr_number, hea
             f"requeue_review_at_head: {new_id} already exists — another result "
             f"observed the same head; not duplicating it (#304)")
         return new_id
+    except WorkIntentBindingError as exc:
+        # The predecessor's admission no longer covers new work. Only an
+        # explicit rebind (TaskQueue.unbind_work_intent) may move the lineage;
+        # a review without its intent would bypass that decision (#1509).
+        _record_successor_refused(
+            queue, review_task_id, exc.reason,
+            f"external_operation_id={context.get('external_operation_id')} "
+            f"pr_number={pr_number} head_sha={head}", coordinator_notify_fn)
+        return None
     except PausedError:
         # #314 §4 P0: STOP race — reopen the parent (review) outbox so a
         # result-carrying replay after resume recovers this re-dispatch.
