@@ -1490,20 +1490,31 @@ def design_rebuild_stamp(context):
     return None
 
 
-def _design_rebuild_ancestor(by_id, task_id):
-    """The design rebuild row on the stored ``prev_task_id`` walk, or ``None``.
+def _design_rebuild_of_round(conn, by_id, context, *, pr, branch=None):
+    """The rebuild row whose follow-up round this request is, or ``None``.
 
+    Only a completed rebuild has rounds of its own, and only for a request that
+    answers a review or test of the rebuild's PR, on that PR and branch. Every
+    other child is judged on the whole lineage, like a row without a rebuild.
     The oldest stamped row wins: a successor that copied its parent's context,
     stamp included, does not start the rounds again.
     """
-    seen = set()
-    found = None
+    prev = task_id = context.get("prev_task_id")
+    seen, found = set(), None
     while isinstance(task_id, str) and task_id in by_id and task_id not in seen:
         seen.add(task_id)
         ctx = by_id[task_id][1]
         if design_rebuild_stamp(ctx):
             found = task_id
         task_id = ctx.get("prev_task_id")
+    if found is None or pr is None or by_id[found][0]["status"] != "completed":
+        return None
+    if (by_id[prev][0]["task_type"] not in ("review", "test") or any(
+            _checked_row_pr(*by_id[node]) != (pr, False) for node in (prev, found))):
+        return None
+    if branch is not None and conn.execute(
+            "SELECT branch FROM tasks WHERE task_id=?", (prev,)).fetchone()["branch"] != branch:
+        return None
     return found
 
 
@@ -1560,49 +1571,6 @@ def _design_rebuild_spent(conn, by_id, declared, context):
     return None
 
 
-def _bound_design(conn, parsed, by_id, refused_review, *, repo, issue):
-    """The approved design the refused build descended from: ``(head, path)``.
-
-    Nearest first on the refused review's stored ancestry: a corrective row
-    names its design review in the RCA; otherwise it is the design review the
-    build was chained to. A row's ``design_binding`` can be patched after its
-    approval, so it counts only as the artifact the review was dispatched with
-    and its reply accepted (:func:`_review_state`). A nearest design without
-    that proof is unknown, never skipped for an older one.
-    """
-    node, seen = refused_review, set()
-    while isinstance(node, str) and node in by_id and node not in seen:
-        seen.add(node)
-        row, ctx = by_id[node]
-        rca = task_failure_rca(ctx) if row["task_type"] == "implement" else None
-        ref = rca.get("design_review_ref") if isinstance(rca, dict) else None
-        named = rca.get("design_binding") if ref is not None else None
-        if ref is None and row["task_type"] == "review" and (
-                "design_binding" in ctx or _reviewed_design(conn, node, ctx)):
-            ref = node
-        if ref is not None:
-            review, rctx = by_id.get(ref, (None, {})) if isinstance(ref, str) else (None, {})
-            binding = rctx.get("design_binding")
-            if (review is None or review["task_type"] != "review"
-                    or not isinstance(binding, dict) or named not in (None, binding)
-                    or rctx.get("repo") != repo
-                    or rctx.get("issue", rctx.get("issue_number")) != issue
-                    or not isinstance(binding.get("artifact_path"), str)
-                    or _review_state(parsed, ref, issue=issue, repo=repo, binding=binding,
-                                     conn=conn) != "approve"):
-                return None
-            return binding["head_sha"], binding["artifact_path"]
-        node = ctx.get("prev_task_id")
-    return None
-
-
-def _reviewed_design(conn, task_id, ctx):
-    """Whether a review was dispatched or accepted as a design review."""
-    artifacts = [ctx.get("chatgpt_request_artifact")]
-    artifacts += [f.get("artifact") for f in _accepted_review_replies(conn, task_id)]
-    return any(isinstance(a, dict) and a.get("kind") == DESIGN_ARTIFACT_KIND for a in artifacts)
-
-
 def _design_rebuild_subject(conn, parsed, context):
     """What a rebuild request is about, from stored rows only: ``(subject, reason)``.
 
@@ -1641,7 +1609,10 @@ def _design_rebuild_subject(conn, parsed, context):
     code_reviews = {}
     for row, ctx in chain:
         number, conflict = _checked_row_pr(row, ctx)
-        if (row["task_type"] == "review" and "design_binding" not in ctx
+        # The dispatched artifact is frozen; a binding patched in later is not.
+        artifact = ctx.get("chatgpt_request_artifact")
+        design = isinstance(artifact, dict) and artifact.get("kind") == DESIGN_ARTIFACT_KIND
+        if (row["task_type"] == "review" and not design
                 and number != binding["pr_number"]):
             code_reviews[row["task_id"]] = None if conflict else number
     last = conn.execute(
@@ -1667,14 +1638,9 @@ def _design_rebuild_subject(conn, parsed, context):
     if not all(at and min(at) > last["at"] for at in times.values()):
         return None, "design_review_not_newer"
 
-    bound = _bound_design(conn, parsed, by_id, last["task_id"], repo=repo, issue=issue)
-    if bound is None:
-        return None, "refused_design_unknown"
-    if bound[1] != binding["artifact_path"]:
-        return None, "design_path_mismatch"
-    return {"repo": repo, "design_pr": binding["pr_number"], "bound_head": bound[0],
-            "approved_head": binding["head_sha"], "artifact_path": bound[1],
-            "refused_pr": refused_pr, "refused_review": last["task_id"],
+    return {"repo": repo, "design_pr": binding["pr_number"],
+            "approved_head": binding["head_sha"], "artifact_path": binding["artifact_path"],
+            "refused_pr": refused_pr, "refused_review": last["task_id"], "refused_at": last["at"],
             "base_branch": context.get("base_branch") or "main"}, None
 
 
@@ -1692,8 +1658,8 @@ def read_design_rebuild_facts(conn, *, project, context, branch):
     from agent_crew.github import design_rebuild_facts
     facts = design_rebuild_facts(
         subject["repo"], branch=branch.strip(),
-        **{key: subject[key] for key in ("design_pr", "bound_head", "approved_head",
-                                         "artifact_path", "refused_pr", "base_branch")})
+        **{key: subject[key] for key in ("design_pr", "artifact_path", "refused_pr",
+                                         "base_branch")})
     return {**facts, "subject": subject, "branch": branch.strip()}
 
 
@@ -1731,10 +1697,12 @@ def _design_rebuild_refusal(conn, parsed, context, *, pr, branch, facts):
         return None, "design_not_merged"
     if facts["design_head"] != subject["approved_head"]:
         return None, "merged_head_mismatch"
-    if facts["landed"] is not True:
+    if not facts["landed_at"]:
         return None, "design_not_on_base"
+    if facts["landed_at"] <= subject["refused_at"]:
+        return None, "design_merge_not_newer"
     if facts["text_changed"] is None:
-        return None, "github_unreadable:compare"
+        return None, "github_unreadable:design_files"
     if facts["text_changed"] is not True:
         return None, "design_text_unchanged"
     if not facts["refused_ref"]:
@@ -1794,7 +1762,8 @@ def _resolve_supersession(conn, *, project, description, context, task_id, parse
         if any(r in retired_records or r in corrupt_retired for r in declared):
             return deny("UNKNOWN_LINEAGE:retired_lineage_superseded")
     # #1515: rounds after a rebuild answer to its stamp, not the old root's.
-    prev_root = (_design_rebuild_ancestor(by_id, context.get("prev_task_id"))
+    prev_root = (_design_rebuild_of_round(conn, by_id, context,
+                                          pr=normalize_pr_number(context.get("pr_number")))
                  or _parsed_root(by_id, context.get("prev_task_id")))
     if prev_root is not None and not unresolved:
         inherited = by_id[prev_root][1].get("cap_inherited_from")
@@ -4515,8 +4484,8 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     # it was admitted over stay in the wider chain, which still decides holds,
     # reuse and the per-row checks.
     chain_rows = rows
-    rebuild_id = _design_rebuild_ancestor(
-        {row["task_id"]: (row, ctx) for row, ctx in rows}, context.get("prev_task_id"))
+    rebuild_id = _design_rebuild_of_round(
+        conn, {row["task_id"]: (row, ctx) for row, ctx in rows}, context, pr=pr, branch=branch)
     if rebuild_id is not None:
         scope = _design_rebuild_scope(parsed, rebuild_id)
         rows = [(row, ctx) for row, ctx in rows if row["task_id"] in scope]

@@ -36,7 +36,7 @@ ISSUE = 1081
 DESIGN_PR, REFUSED_PR, NEW_PR = 1730, 1732, 1740
 OLD_HEAD, NEW_HEAD, MERGE, TIP = 'a' * 40, 'b' * 40, 'c' * 40, 'd' * 40
 PATH = 'docs/design/1634b-same-setup-outcomes.md'
-OLD_BLOB, NEW_BLOB, BASE_BLOB = '1' * 40, '2' * 40, '3' * 40
+FILES = f'pulls/{DESIGN_PR}/files?per_page=100&page='
 REFUSED_BRANCH, NEW_BRANCH = 'agent/refused-build', 'agent/rebuild'
 PRIOR, REFUSED, APPROVED = 'design-review-1', 'code-review', 'design-review-2'
 
@@ -111,13 +111,17 @@ def rebuild(name='rebuild', branch=NEW_BRANCH, rca=None, grant=None, **context):
     return request
 
 
-def blob(sha, **fields):
-    return {'type': 'file', 'path': PATH, 'sha': sha, 'size': 9, 'encoding': 'base64', **fields}
+def entry(**fields):
+    return {'filename': PATH, 'status': 'modified', 'additions': 230, 'deletions': 3, **fields}
+
+
+def at_iso(offset):
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() + offset))
 
 
 def pull(number, head, ref, *, merged):
     return {'number': number, 'state': 'closed' if merged else 'open', 'merged': merged,
-            'merged_at': '2026-12-29T02:35:06Z' if merged else None,
+            'merged_at': at_iso(3600) if merged else None,
             'merge_commit_sha': MERGE if merged else None,
             'head': {'sha': head, 'ref': ref},
             'base': {'ref': 'main', 'repo': {'full_name': REPO}}}
@@ -135,11 +139,7 @@ def gh(monkeypatch):
         f'{root}/commits/{MERGE}/pulls': [copy.deepcopy(design)],
         f'{root}/compare/{MERGE}...{TIP}?per_page=1': {
             'status': 'ahead', 'base_commit': {'sha': MERGE}, 'merge_base_commit': {'sha': MERGE}},
-        f'{root}/compare/{OLD_HEAD}...{NEW_HEAD}': {'files': [
-            {'filename': PATH, 'status': 'modified', 'additions': 31, 'deletions': 1,
-             'sha': NEW_BLOB}]},
-        f'{root}/contents/{PATH}?ref={OLD_HEAD}': blob(OLD_BLOB),
-        f'{root}/contents/{PATH}?ref={NEW_HEAD}': blob(NEW_BLOB),
+        f'{root}/{FILES}1': [entry()],
         'branch_has_pr': False, 'reads': 0,
     }
 
@@ -184,7 +184,7 @@ def test_live_shape_is_admitted_once_with_one_event(q, gh):
     assert fields['admitted_task_id'] == 'rebuild' and fields['review_task_id'] == APPROVED
     assert fields['issue'] == f'{REPO}#{ISSUE}'
     facts = fields['design_rebuild_facts']
-    assert facts['landed'] is True and facts['text_changed'] is True
+    assert facts['landed_at'] > facts['subject']['refused_at'] and facts['text_changed'] is True
     assert facts['subject']['refused_review'] == REFUSED
     stamp = design_rebuild_stamp(q.get_task('rebuild').context)
     assert (stamp['fix_rounds'], stamp['extra_rounds'], stamp['corrective_rounds'],
@@ -261,9 +261,7 @@ def test_merge_commit_not_on_the_base_branch(q, gh):
     (f'pulls/{DESIGN_PR}', 'github_unreadable:design_pr'),
     ('branches/main', 'design_not_on_base'),
     (f'commits/{MERGE}/pulls', 'design_not_on_base'),
-    (f'compare/{OLD_HEAD}...{NEW_HEAD}', 'github_unreadable:compare'),
-    (f'contents/{PATH}?ref={OLD_HEAD}', 'github_unreadable:compare'),
-    (f'contents/{PATH}?ref={NEW_HEAD}', 'github_unreadable:compare'),
+    (f'{FILES}1', 'github_unreadable:design_files'),
     (f'pulls/{REFUSED_PR}', 'github_unreadable:refused_pr'),
 ])
 def test_unreadable_github_refuses(q, gh, path, reason):
@@ -320,172 +318,70 @@ def test_review_not_newer_than_the_last_code_refusal(q, gh, times):
     refused(q, 'design_review_not_newer')
 
 
-def test_design_path_differs_from_the_refused_builds(q, gh):
-    chain(q, design2=lambda at: {'path': 'docs/design/other.md'})
-    refused(q, 'design_path_mismatch')
-
-
-def compared(gh, *files, new=None):
-    """Serve another comparison; ``new`` replaces the file at the approved head."""
-    gh[f'{gh["root"]}/compare/{OLD_HEAD}...{NEW_HEAD}'] = {'files': list(files)}
-    if new is not None:
-        gh[f'{gh["root"]}/contents/{PATH}?ref={NEW_HEAD}'] = new
-
-
-def entry(sha=NEW_BLOB, **fields):
-    return {'filename': PATH, 'status': 'modified', 'additions': 3, 'deletions': 1,
-            'sha': sha, **fields}
-
-
-@pytest.mark.parametrize('listed, new', [
-    (entry(filename='src/x.py'), None),
-    (entry(additions=0, deletions=0), None),
-    # After a rebase the comparison starts at the merge base and lists text the
-    # old head already had: the two blobs are the same.
-    (entry(OLD_BLOB), blob(OLD_BLOB)),
-], ids=['not_listed', 'zero_lines', 'same_blob_rebase'])
-def test_comparison_that_changes_no_design_text(q, gh, listed, new):
+def test_design_merged_before_the_last_code_refusal(q, gh):
     chain(q)
-    compared(gh, listed, new=new)
+    old = pull(DESIGN_PR, NEW_HEAD, 'docs/design', merged=True)
+    old['merged_at'] = at_iso(-3600)
+    gh[f'{gh["root"]}/pulls/{DESIGN_PR}'] = old
+    gh[f'{gh["root"]}/commits/{MERGE}/pulls'] = [old]
+    refused(q, 'design_merge_not_newer')
+
+
+@pytest.mark.parametrize('listed', [
+    [], [entry(filename='src/x.py')], [entry(additions=0, deletions=0)],
+    [entry(status='removed', additions=0)],
+    [entry(filename='docs/design/moved.md', status='renamed', previous_filename=PATH)],
+], ids=['no_files', 'other_file', 'zero_lines', 'removed', 'renamed_away'])
+def test_design_pr_that_does_not_change_the_design(q, gh, listed):
+    chain(q)
+    gh[f'{gh["root"]}/{FILES}1'] = listed
     refused(q, 'design_text_unchanged')
 
 
-@pytest.mark.parametrize('status', ['modified', 'added'])
-def test_diverged_history_with_a_new_text_is_admitted(q, gh, status):
-    """A squash or rebase: both heads hold the file, with different blobs."""
+@pytest.mark.parametrize('listed', [
+    {'message': 'x'}, ['x'], [entry(additions=None)], [entry(deletions=-1)], [entry(status=None)],
+])
+def test_malformed_design_diff_is_unreadable(q, gh, listed):
     chain(q)
-    compared(gh, entry(status=status))
+    gh[f'{gh["root"]}/{FILES}1'] = listed
+    refused(q, 'github_unreadable:design_files')
+
+
+def test_design_diff_is_read_past_its_first_page(q, gh):
+    chain(q)
+    page = f'{gh["root"]}/{FILES}'
+    gh[f'{page}1'] = [entry(filename=f'src/{n}.py') for n in range(100)]
+    refused(q, 'github_unreadable:design_files')
+    gh[f'{page}2'] = [entry()]
     assert q.enqueue(rebuild()) == 'rebuild'
 
 
-@pytest.mark.parametrize('listed, new', [
-    # Diverged deletion: GitHub reports the merge base's blob for a removed file.
-    (entry(BASE_BLOB, status='removed', additions=0, deletions=40), {}),
-    (entry(BASE_BLOB, status='removed', additions=0, deletions=40), blob(NEW_BLOB)),
-    (entry(filename='docs/design/moved.md', status='renamed', previous_filename=PATH), {}),
-    (entry(), {}),
-    (entry(), [blob(NEW_BLOB)]),
-    (entry(), blob(NEW_BLOB, type='symlink')),
-    (entry(), blob(NEW_BLOB, path='docs/design/other.md')),
-    (entry(), blob('new-blob')),
-    (entry(), blob(None)),
-    (entry(BASE_BLOB), None),
-    (entry(status=None), None),
-], ids=['removed', 'removed_but_served', 'renamed_away', 'missing_file', 'directory',
-        'not_a_file', 'other_path', 'malformed_sha', 'no_sha', 'entry_is_another_blob',
-        'no_status'])
-def test_design_file_not_proved_at_the_approved_head_refuses(q, gh, listed, new):
-    chain(q)
-    compared(gh, listed, new=new)
-    refused(q, 'github_unreadable:compare')
-
-
-# --- the refused build's design is the revision its reply accepted ----------------
-
-def patch_binding(q, name, **fields):
-    q.patch_context(name, {'design_binding': {
-        **q.get_task(name).context['design_binding'], **fields}})
-
-
-def test_old_design_head_substituted_after_approval(q, gh):
-    chain(q)
-    other = 'f' * 40
-    patch_binding(q, PRIOR, head_sha=other)
-    # Valid GitHub facts for the substitute: only the stored proof can refuse it.
-    gh[f'{gh["root"]}/compare/{other}...{NEW_HEAD}'] = {'files': [entry()]}
-    gh[f'{gh["root"]}/contents/{PATH}?ref={other}'] = blob(BASE_BLOB)
-    refused(q, 'refused_design_unknown')
-
-
-def test_old_design_path_substituted_after_approval(q, gh):
-    other = 'docs/design/other.md'
-    chain(q, design2=lambda at: {'path': other})
-    patch_binding(q, PRIOR, artifact_path=other)
-    gh[f'{gh["root"]}/compare/{OLD_HEAD}...{NEW_HEAD}'] = {'files': [entry(filename=other)]}
-    for head, sha in ((OLD_HEAD, OLD_BLOB), (NEW_HEAD, NEW_BLOB)):
-        gh[f'{gh["root"]}/contents/{other}?ref={head}'] = blob(sha, path=other)
-    refused(q, 'refused_design_unknown')
-
-
-def test_old_design_binding_removed_after_approval(q, gh):
-    """The accepted design is not skipped for an older one further up the chain."""
-    older = 'f' * 40
+@pytest.mark.parametrize('changes', [True, False])
+def test_rca_naming_another_approved_review_has_no_effect(q, gh, changes):
+    """The review's repro: the build's stored RCA is patched to an older design."""
     q.enqueue(row('design-0', branch='docs/design'))
     finish(q, 'design-0', DESIGN_PR)
-    design_review(q, 'design-review-0', 'design-0', older)
+    design_review(q, 'design-review-0', 'design-0', 'f' * 40)
     chain(q, before='design-review-0')
-    gh[f'{gh["root"]}/compare/{older}...{NEW_HEAD}'] = {'files': [entry()]}
-    gh[f'{gh["root"]}/contents/{PATH}?ref={older}'] = blob(BASE_BLOB)
-    with q._connect() as conn:
-        conn.execute("UPDATE tasks SET context=json_remove(context, '$.design_binding') "
-                     "WHERE task_id=?", (PRIOR,))
-        conn.commit()
-    refused(q, 'refused_design_unknown')
-
-
-@pytest.mark.parametrize('change', [
-    lambda f: None,
-    lambda f: {**f, 'artifact': {**f['artifact'], 'sha': 'f' * 40}},
-    lambda f: {**f, 'verdict': 'request_changes'},
-    lambda f: {**f, 'artifact': None},
-], ids=['absent', 'another_head', 'another_verdict', 'no_artifact'])
-def test_old_design_acceptance_absent_or_conflicting(q, gh, change):
-    chain(q)
-    with q._connect() as conn:
-        where = (PRIOR, REVIEW_REPLY_ACCEPTED_EVENT)
-        fields = change(json.loads(conn.execute(
-            'SELECT fields FROM task_exec_events WHERE task_id=? AND event=?',
-            where).fetchone()[0]))
-        if fields is None:
-            conn.execute('DELETE FROM task_exec_events WHERE task_id=? AND event=?', where)
-        else:
-            conn.execute('UPDATE task_exec_events SET fields=? WHERE task_id=? AND event=?',
-                         (json.dumps(fields), *where))
-        conn.commit()
-    refused(q, 'refused_design_unknown')
-
-
-def test_build_that_names_its_design_review_is_judged_on_that_revision(q, gh):
-    """A corrective build's RCA names the review; its binding must agree."""
-    chain(q)
-    binding = q.get_task(PRIOR).context['design_binding']
-    rca = {**CORRECTIVE_RCA, 'design_review_ref': PRIOR, 'design_binding': binding}
     q.patch_context('build', {'failure_rca': {
-        **rca, 'design_binding': {**binding, 'head_sha': 'f' * 40}}})
-    refused(q, 'refused_design_unknown')
-    q.patch_context('build', {'failure_rca': rca})
-    assert q.enqueue(rebuild()) == 'rebuild'
+        **CORRECTIVE_RCA, 'design_review_ref': 'design-review-0',
+        'design_binding': q.get_task('design-review-0').context['design_binding']}})
+    if changes:
+        assert q.enqueue(rebuild()) == 'rebuild'
+    else:
+        gh[f'{gh["root"]}/{FILES}1'] = [entry(filename='src/x.py')]
+        refused(q, 'design_text_unchanged')
 
 
-def test_old_design_never_dispatched_with_an_artifact(q, gh):
-    chain(q)
-    with q._connect() as conn:  # the queue refuses this patch: a row that never had one
-        conn.execute("UPDATE tasks SET context=json_remove(context, '$.chatgpt_request_artifact') "
-                     'WHERE task_id=?', (PRIOR,))
-        conn.commit()
-    refused(q, 'refused_design_unknown')
+def test_binding_patched_onto_a_code_review_does_not_hide_its_refusal(q, gh):
+    chain(q, design2=lambda at: {'dispatched': at - 20, 'accepted': at - 10})
+    q.patch_context(REFUSED, {'design_binding': q.get_task(PRIOR).context['design_binding']})
+    refused(q, 'design_review_not_newer')
 
 
-def test_old_design_proof_survives_a_restart(q, gh, tmp_db):
+def test_admitted_after_a_restart(q, gh, tmp_db):
     chain(q)
     assert TaskQueue(tmp_db).enqueue(rebuild()) == 'rebuild'
-    (fields,) = admissions(q)
-    assert fields['design_rebuild_facts']['subject']['bound_head'] == OLD_HEAD
-
-
-def test_substituted_old_design_is_refused_after_a_restart(q, gh, tmp_db):
-    chain(q)
-    patch_binding(q, PRIOR, head_sha='f' * 40)
-    denied(TaskQueue(tmp_db), rebuild(), 'design_rebuild_round:refused_design_unknown')
-    assert admissions(q) == []
-
-
-def test_truncated_comparison_is_unknown(q, gh):
-    chain(q)
-    gh[f'{gh["root"]}/compare/{OLD_HEAD}...{NEW_HEAD}'] = {'files': [
-        {'filename': f'src/{n}.py', 'additions': 1, 'deletions': 0, 'sha': 's'}
-        for n in range(300)]}
-    refused(q, 'github_unreadable:compare')
 
 
 # --- condition 3: a new PR that names the refused one ------------------------------
@@ -644,6 +540,33 @@ def test_normal_rounds_after_the_build_then_nothing(q, gh):
     denied(q, replacement, 'replacement_roots_exhausted:design_rebuild_spent')
     denied(q, rebuild('second', 'agent/second'), 'design_rebuild_round:slot_spent')
     assert len(admissions(q)) == 1
+
+
+@pytest.mark.parametrize('state', ['pending', 'cancelled', 'completed'])
+def test_other_children_of_the_rebuild_are_refused(q, gh, tmp_db, state):
+    chain(q)
+    q.enqueue(rebuild())
+    if state == 'cancelled':
+        q.cancel('rebuild')
+    elif state == 'completed':
+        finish(q, 'rebuild', NEW_PR)
+    for branch, extra in (('agent/other', {}), (NEW_BRANCH, {'pr_number': NEW_PR}),
+                          ('agent/other', {'pr_number': 1799})):
+        child = row('another', branch=branch, prev_task_id='rebuild', **extra)
+        denied(q, child, 'fix_budget_exhausted')
+        assert _post(tmp_db, child.__dict__).status_code == 409
+
+
+def test_child_of_a_rebuild_review_must_stay_on_its_pr_and_branch(q, gh):
+    chain(q)
+    q.enqueue(rebuild())
+    review_new(q, 'rebuild', 'n1')
+    for branch, extra in (('agent/other', {}), (NEW_BRANCH, {}),
+                          ('agent/other', {'pr_number': NEW_PR}),
+                          (NEW_BRANCH, {'pr_number': 1799})):
+        denied(q, row('another', branch=branch, prev_task_id='n1', **extra),
+               'fix_budget_exhausted')
+    assert fix_after(q, 'n1') is not None
 
 
 def test_grant_walk_stops_at_the_rebuild_row(q, gh):

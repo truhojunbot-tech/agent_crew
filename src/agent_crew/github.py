@@ -460,48 +460,33 @@ def verified_landing_at(repo, number, meta, branch, tip, *, timeout=5.0):
     return at if commit_contains(slug, tip, landed, timeout=timeout) else None
 
 
-def _file_blob(slug, path, head, timeout):
-    """Blob SHA of the regular file ``path`` at ``head``; ``None`` when not proved."""
-    data = _landing_api(f"repos/{slug}/contents/{quote(path)}?ref={head}", timeout)
-    if not isinstance(data, dict) or data.get("type") != "file" or data.get("path") != path:
-        return None
-    sha = data.get("sha")
-    return sha if isinstance(sha, str) and re.fullmatch("[0-9a-f]{40}", sha) else None
+def _pull_changes_text(slug, number, path, timeout):
+    """Whether a pull's own diff changes text of ``path``; ``None`` when unreadable."""
+    for page in range(1, 31):  # GitHub lists at most 3000 files
+        files = _landing_api(
+            f"repos/{slug}/pulls/{number}/files?per_page=100&page={page}", timeout)
+        if not isinstance(files, list) or not all(isinstance(f, dict) for f in files):
+            return None
+        entry = next((f for f in files if f.get("filename") == path), None)
+        if entry is not None:
+            counts = entry.get("additions"), entry.get("deletions")
+            if (not isinstance(entry.get("status"), str)
+                    or any(type(n) is not int or n < 0 for n in counts)):
+                return None
+            return entry["status"] != "removed" and sum(counts) > 0
+        if len(files) < 100:
+            return False
+    return None
 
 
-def _design_text_changed(slug, old_head, new_head, path, timeout):
-    """Whether ``path`` differs between two design heads; ``None`` when not proved.
-
-    The three-dot comparison starts at the merge base, so after a rebase it can
-    list text the old head already had, and for a removed file it reports the
-    merge base's blob. The file at each head settles both: it must exist there.
-    """
-    old, new = (_file_blob(slug, path, head, timeout) for head in (old_head, new_head))
-    if old is None or new is None:
-        return None
-    data = _landing_api(f"repos/{slug}/compare/{old_head}...{new_head}", timeout)
-    files = data.get("files") if isinstance(data, dict) else None
-    if not isinstance(files, list):
-        return None
-    entry = next((f for f in files if isinstance(f, dict) and f.get("filename") == path), None)
-    if entry is None:
-        # GitHub lists at most 300 files: an absent path is unknown there.
-        return None if len(files) >= 300 else False
-    counts = entry.get("additions"), entry.get("deletions")
-    if (any(type(n) is not int or n < 0 for n in counts) or entry.get("sha") != new
-            or entry.get("status") not in ("added", "modified", "renamed", "copied", "changed")):
-        return None
-    return sum(counts) > 0 and old != new
-
-
-def design_rebuild_facts(repo, *, design_pr, bound_head, approved_head, artifact_path,
-                         refused_pr, branch, base_branch="main", timeout=20.0):
+def design_rebuild_facts(repo, *, design_pr, artifact_path, refused_pr, branch,
+                         base_branch="main", timeout=20.0):
     """The GitHub reads a design rebuild round is judged on (#1515).
 
     Called before the queue takes its write lock. A read that failed is
     ``None`` (``design_state`` ``"unknown"``); the gate refuses on it.
     """
-    facts = {"design_state": "unknown", "design_head": "", "landed": False,
+    facts = {"design_state": "unknown", "design_head": "", "landed_at": None,
              "text_changed": None, "refused_ref": None, "branch_has_pr": None}
     slug = _repo_slug(repo)
     if not slug:
@@ -510,10 +495,9 @@ def design_rebuild_facts(repo, *, design_pr, bound_head, approved_head, artifact
     facts["design_state"], facts["design_head"] = meta["state"], meta["head_sha"]
     if meta["state"] == "merged":
         tip = landing_base_tip(slug, base_branch, timeout=timeout)
-        facts["landed"] = verified_landing_at(
-            slug, design_pr, meta, base_branch, tip, timeout=timeout) is not None
-    facts["text_changed"] = _design_text_changed(
-        slug, bound_head, approved_head, artifact_path, timeout)
+        facts["landed_at"] = verified_landing_at(
+            slug, design_pr, meta, base_branch, tip, timeout=timeout)
+    facts["text_changed"] = _pull_changes_text(slug, design_pr, artifact_path, timeout)
     refused = _landing_api(f"repos/{slug}/pulls/{refused_pr}", timeout)
     head = refused.get("head") if isinstance(refused, dict) else None
     if isinstance(head, dict) and refused.get("number") == refused_pr:
