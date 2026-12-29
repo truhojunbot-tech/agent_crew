@@ -132,50 +132,6 @@ def verify_swap_decision(project: str, sha: str, decision_id: str,
         raise RuntimeError(f"swap T0 decision refused: {verdict.reason}")
 
 
-def repoint_cli_source(home: Path, source: Path, sha: str) -> bool:
-    """Point cli_src at the checkout only after every configured crew serves it."""
-    root = home / ".agent_crew"
-    problems = []
-    state_paths = sorted(root.glob("*/state.json"))
-    for state_path in state_paths:
-        project = state_path.parent.name
-        try:
-            port = int(json.loads(state_path.read_text())["port"])
-            if not 0 < port <= 65535:
-                raise ValueError("invalid port")
-        except (OSError, ValueError, KeyError, TypeError):
-            problems.append((str(state_path), "unreadable state or port"))
-            continue
-        try:
-            health = api(port, "/health", project)
-            if not isinstance(health, dict) or not isinstance(health.get("build"), dict):
-                problems.append((str(port), "malformed health"))
-            elif health.get("project") != project or health["build"].get("commit") != sha:
-                problems.append((str(port), "build differs"))
-        except Exception:  # noqa: BLE001 — an optional CLI update cannot fail a verified post
-            problems.append((str(port), "health unavailable"))
-    if not state_paths:
-        problems.append((str(root), "no crew state files"))
-    if problems:
-        for label, reason in problems:
-            print(f"CLI source unchanged: {label}: {reason}")
-        return False
-    target = root / "cli_src"
-    temporary = root / f".cli_src-{os.getpid()}"
-    try:
-        temporary.unlink(missing_ok=True)
-        temporary.symlink_to(source)
-        os.replace(temporary, target)
-    except Exception:  # noqa: BLE001 — symlink failure is non-fatal after verified post
-        print("CLI source unchanged: cli_src: update failed")
-        try:
-            temporary.unlink(missing_ok=True)
-        except OSError:
-            pass
-        return False
-    return True
-
-
 def project_env_files(directory: Path) -> tuple[Path, Path]:
     fleet_file = directory / "fleet.env"
     if not fleet_file.is_file() or fleet_file.resolve() != directory.resolve() / "fleet.env":
@@ -1288,10 +1244,6 @@ def _run_step(args, home: Path, directory: Path) -> int:
     # The captured environment can carry provider tokens. It is needed only
     # until a verified post; retain its digest, not its secret contents.
     scrub_captured_env(evidence)
-    try:
-        repoint_cli_source(home, checkout / "src", args.sha)
-    except Exception:  # noqa: BLE001 — verified post remains successful
-        print("CLI source unchanged: cli_src: update unavailable")
     print_carried_leases(carried_leases)
     print(f"POST_OK evidence={evidence}")
     return 0

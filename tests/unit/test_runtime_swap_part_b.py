@@ -1,4 +1,4 @@
-"""#940: swap authority, locking and CLI source are checked without live ports."""
+"""#940: swap authority and locking are checked without live ports."""
 import json
 import hashlib
 import hmac
@@ -28,32 +28,6 @@ def test_go_requires_decision_id():
     assert runtime_swap.parse_args([
         "demo", "a" * 40, "go", "--decision-id", "T0-1", "--actor", "hojun"
     ]).decision_id == "T0-1"
-
-
-def test_partial_roll_keeps_cli_source_and_names_port(tmp_path, monkeypatch, capsys):
-    root = tmp_path / ".agent_crew"
-    root.mkdir()
-    target = tmp_path / "checkout" / "src"
-    target.mkdir(parents=True)
-    old = tmp_path / "old-src"
-    old.mkdir()
-    (root / "cli_src").symlink_to(old)
-    for project, port in (("alpha", 8105), ("beta", 8106)):
-        directory = root / project
-        directory.mkdir()
-        (directory / "state.json").write_text(json.dumps({"port": port}))
-    monkeypatch.setattr(runtime_swap, "api", lambda port, path, project: {
-        "build": {"commit": "a" * 40 if port == 8105 else "b" * 40},
-        "project": project,
-    })
-    assert runtime_swap.repoint_cli_source(tmp_path, target, "a" * 40) is False
-    assert (root / "cli_src").resolve() == old
-    assert "8106" in capsys.readouterr().out
-    monkeypatch.setattr(runtime_swap, "api", lambda port, path, project: {
-        "build": {"commit": "a" * 40}, "project": project,
-    })
-    assert runtime_swap.repoint_cli_source(tmp_path, target, "a" * 40) is True
-    assert (root / "cli_src").resolve() == target
 
 
 def test_expired_signed_decision_refuses(tmp_path, monkeypatch):
