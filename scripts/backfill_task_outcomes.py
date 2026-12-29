@@ -3,11 +3,13 @@
 
 Pass copies of crew databases when evaluating a live corpus. The command
 never writes a task DB or an eval set; only --memory-db is writable.
+AGENT_CREW_PROJECT names the one project accepted without a catalog entry.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sqlite3
 from pathlib import Path
@@ -83,7 +85,9 @@ def main() -> None:
     parser.add_argument("--eval-set", required=True, help="frozen eval JSON (read only)")
     args = parser.parse_args()
     storage = SQLiteMemoryStorage.existing(args.memory_db)
-    changed = backfill_task_outcomes(storage, args.tasks_db) if args.tasks_db else 0
+    own_project = os.getenv("AGENT_CREW_PROJECT", "")
+    changed = (backfill_task_outcomes(storage, args.tasks_db, own_project=own_project)
+               if args.tasks_db else 0)
     repos = []
     for spec in args.repo:
         slug, separator, root = spec.partition("=")
@@ -104,7 +108,8 @@ def main() -> None:
             parser.error("--historic requires OWNER/REPO:PATH@REV and a matching --repo")
         historic_files.setdefault(slug, []).append((path, revision))
     doc_changed = backfill_document_pointers(
-        storage, repos, explicit_files, historic_files) if repos else 0
+        storage, repos, explicit_files, historic_files,
+        own_project=own_project) if repos else 0
     hits, total, missing = count_available_refs(args.memory_db, args.eval_set)
     print(f"task_changed={changed} doc_changed={doc_changed} expected refs available={hits}/{total}")
     for case_id, refs in missing:

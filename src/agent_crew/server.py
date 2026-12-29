@@ -44,7 +44,7 @@ from agent_crew.memory import (
     shadow_telemetry,
 )
 from agent_crew import memory_ingest as _memory_ingest
-from agent_crew.memory_capture import capture_result_best_effort, capture_merge_best_effort, task_lineage
+from agent_crew.memory_capture import capture_result_best_effort, capture_merge_best_effort, project_refusals, task_lineage
 from agent_crew.memory_runtime import (CHECKPOINT_RETENTION_ENV,
                                        SHADOW_MEMORY_DEFAULT_TIMEOUT_SECONDS,
                                        SHADOW_RETRIEVAL_MAX_ROWS,
@@ -4184,7 +4184,9 @@ def create_app(
             try:
                 interval = _memory_ingest.load_config(ingest_config).get("interval_seconds", 900)
                 background_tasks.append(asyncio.create_task(
-                    _memory_ingest.periodic_ingest(ingest_config, interval)))
+                    _memory_ingest.periodic_ingest(
+                        ingest_config, interval,
+                        own_project=_server_identity()["project"])))
             except Exception:
                 logger.exception("memory ingest schedule configuration invalid")
         if _ranked_memory is not None:
@@ -5849,6 +5851,7 @@ def create_app(
     # #202: append-only context lifecycle event stream, separate from
     # attribution.jsonl (see context_identity.record_context_event).
     _context_events_path = os.path.join(os.path.dirname(db_path), "context_events.jsonl")
+    project_refusals.reset()  # /health counts from this server's start (#1504).
     _attr_jsonl_path = os.path.join(os.path.dirname(db_path), "attribution.jsonl")
     # context_key → seen since this process started. A resume that's read
     # from a context_state row already present in the DB (i.e. NOT created
@@ -5958,7 +5961,8 @@ def create_app(
                 elif status == "failed":
                     _lineage_end_notice(task_id)
                 capture_result_best_effort(db_path, task_id, TaskResult(
-                    task_id=task_id, status=status, summary=summary))
+                    task_id=task_id, status=status, summary=summary),
+                    own_project=_server_identity()["project"])
                 _attr = q().get_attribution(task_id)
                 record_context_event(
                     _context_events_path,
@@ -9386,11 +9390,13 @@ def create_app(
             return close_superseded(mq, _batch_task, _any_worktree_path())
 
         def capture_merged():
-            capture_merge_best_effort(db_path, review_task_id)
+            own_project = _server_identity()["project"]
+            capture_merge_best_effort(db_path, review_task_id, own_project=own_project)
             ingest_config = os.getenv("AGENT_CREW_MEMORY_INGEST_CONFIG", "").strip()
             if ingest_config:
                 try:
-                    _memory_ingest.launch_postmerge_ingest(ingest_config)
+                    _memory_ingest.launch_postmerge_ingest(
+                        ingest_config, own_project=own_project)
                 except Exception:
                     logger.exception("memory ingest launch failed after merge")
 
@@ -9861,6 +9867,7 @@ def create_app(
                               "startup_fallback_count": _ranked_startup_fallback_count,
                               **ranked_health(_ranked_memory),
                               **({"vectors": _ranked_memory.cached_vector_status()} if _ranked_memory else {})},
+            "memory_capture": project_refusals.snapshot(),
             "dispatcher_tick_age_s": (
                 max(0.0, time.monotonic() - app.state.dispatcher_last_tick_monotonic)
                 if app.state.dispatcher_last_tick_monotonic is not None else None
@@ -10774,7 +10781,8 @@ def create_app(
                 credit_result(q(), task_id, _nonce)
             except Exception:
                 logger.exception("dispatcher: delivery credit failed for %s", task_id)
-            capture_result_best_effort(db_path, task_id, result)
+            capture_result_best_effort(db_path, task_id, result,
+                                       own_project=_server_identity()["project"])
             # #750: quota-core's configured atomic publisher runs off-thread.
             # A failed or slow emitter cannot change result admission or latency.
             try:

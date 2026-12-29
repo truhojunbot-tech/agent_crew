@@ -67,14 +67,16 @@ def load_config(path: str) -> dict:
     return config
 
 
-def _ingest_sources(storage: SQLiteMemoryStorage, config: dict) -> tuple[int, int]:
+def _ingest_sources(storage: SQLiteMemoryStorage, config: dict, *,
+                    own_project: str = "") -> tuple[int, int]:
     batch_size = config.get("batch_size", 100)
     task_changed = doc_changed = 0
     failed_task_dbs, failed_repos = [], []
     for db in config.get("task_dbs", []):
         try:
             task_changed += backfill_task_outcomes(
-                storage, [str(Path(db).expanduser())], batch_size=batch_size)
+                storage, [str(Path(db).expanduser())], batch_size=batch_size,
+                own_project=own_project)
         except Exception:
             failed_task_dbs.append(db)
             logger.exception("memory ingest: task DB %s failed", db)
@@ -96,7 +98,8 @@ def _ingest_sources(storage: SQLiteMemoryStorage, config: dict) -> tuple[int, in
                                capture_output=True, timeout=30, check=True)
             doc_changed += backfill_document_pointers(
                 storage, [(repo, root)], explicit, historic,
-                doc_patterns=config.get("doc_patterns"), batch_size=batch_size)
+                doc_patterns=config.get("doc_patterns"), batch_size=batch_size,
+                own_project=own_project)
         except Exception:
             failed_repos.append(repo)
             logger.exception("memory ingest: repo %s failed", repo)
@@ -105,7 +108,7 @@ def _ingest_sources(storage: SQLiteMemoryStorage, config: dict) -> tuple[int, in
     return task_changed, doc_changed
 
 
-def run_configured_ingest(path: str) -> tuple[int, int] | None:
+def run_configured_ingest(path: str, *, own_project: str = "") -> tuple[int, int] | None:
     """Skip overlapping ticks. A bad destination is fatal, a bad source is isolated."""
     config = load_config(path)
     memory_db = Path(config["memory_db"]).expanduser().resolve()
@@ -116,27 +119,28 @@ def run_configured_ingest(path: str) -> tuple[int, int] | None:
         db.execute("SELECT layer,key,value,scope FROM adr001_memory LIMIT 0")
     try:
         with ingest_lock(str(memory_db) + ".ingest.lock"):
-            return _ingest_sources(storage, config)
+            return _ingest_sources(storage, config, own_project=own_project)
     except BlockingIOError:
         logger.info("memory ingest: another server owns the lock")
         return None
 
 
-def _run_best_effort(path: str) -> None:
+def _run_best_effort(path: str, own_project: str = "") -> None:
     try:
-        run_configured_ingest(path)
+        run_configured_ingest(path, own_project=own_project)
     except Exception:
         logger.exception("memory ingest failed; next scheduled run may retry")
 
 
-async def periodic_ingest(path: str, interval_seconds: float) -> None:
+async def periodic_ingest(path: str, interval_seconds: float, *,
+                          own_project: str = "") -> None:
     while True:
-        await asyncio.to_thread(_run_best_effort, path)
+        await asyncio.to_thread(_run_best_effort, path, own_project)
         await asyncio.sleep(interval_seconds)
 
 
-def launch_postmerge_ingest(path: str) -> threading.Thread:
-    worker = threading.Thread(target=_run_best_effort, args=(path,), daemon=True,
+def launch_postmerge_ingest(path: str, *, own_project: str = "") -> threading.Thread:
+    worker = threading.Thread(target=_run_best_effort, args=(path, own_project), daemon=True,
                               name="agent-crew-memory-ingest")
     worker.start()
     return worker
@@ -148,7 +152,8 @@ def main() -> None:
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     try:
-        run_configured_ingest(args.config)
+        run_configured_ingest(args.config,
+                              own_project=os.getenv("AGENT_CREW_PROJECT", ""))
     except (ValueError, OSError, sqlite3.Error, RuntimeError) as exc:
         parser.error(str(exc))
 

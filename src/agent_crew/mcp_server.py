@@ -410,7 +410,8 @@ def build_mcp_server(
                 validate_review=True,
                 # #1050: the worker-facing entry point.
                 worker_entry=True)
-            capture_result_best_effort(queue.db_path, task_id, result)
+            capture_result_best_effort(queue.db_path, task_id, result,
+                                       own_project=queue.queue_project)
         except RebaseRestoreError as exc:
             return {"acknowledged": False, "error": str(exc)}
         except AdmissionRefused as exc:
