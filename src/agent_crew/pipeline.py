@@ -45,11 +45,14 @@ from agent_crew.role_mapping import default_agent_for_role as baseline_agent_for
 from agent_crew.protocol import (
     DefaultPriority,
     GateRequest,
+    RESULT_BRANCH_CONTEXT_KEY,
+    RESULT_COMMIT_CONTEXT_KEY,
     TaskRequest,
     TaskResult,
     normalize_pr_number,
 )
-from agent_crew.queue import (TaskQueue, PausedError, TaskAlreadyExistsError, ResultBeforeCommit,
+from agent_crew.queue import (TaskQueue, PausedError, TaskAlreadyExistsError, WorkIntentBindingError,
+                              ResultBeforeCommit,
                               DuplicateReviewError, MalformedStoredRow, AdmissionRefused,
                               _CEA_SYSTEM_SUCCESSOR_PROVENANCE,
                               retry_on_sqlite_lock, risk_declaration)
@@ -1289,6 +1292,16 @@ def _review_round_cap(queue: TaskQueue, predecessor: TaskRequest, review_id: str
     return outcome
 
 
+# What one review row records about its own run. A re-review that inherits it
+# misbehaves (tests/unit/test_issue_1509_rereview_keeps_pins.py).
+_REVIEW_RUN_STATE_PREFIXES = ("chatgpt_", "cloud_", "provider_capacity_", "push_")
+_REVIEW_RUN_STATE_KEYS = frozenset({
+    RESULT_BRANCH_CONTEXT_KEY, RESULT_COMMIT_CONTEXT_KEY, "retry_attempt",
+    "risk_tier_shadow", "review_publication", "review_publication_reason",
+    "lineage_terminal_reason", "cascade_outcome",
+})
+
+
 def requeue_review_at_head(queue: TaskQueue, review_task_id: str, pr_number, head: str,
                            ctx, *, project: str, reviewer_provider: str = "",
                            coordinator_notify_fn=None) -> str | ReviewRoundCapReached | None:
@@ -1303,24 +1316,33 @@ def requeue_review_at_head(queue: TaskQueue, review_task_id: str, pr_number, hea
       on one commit. A head that moves again is a genuinely different review
       and gets its own id.
 
-    Returns the successor id, or ``None`` if it could not be enqueued. A STOP
+    Returns the successor id, or ``None`` if it could not be enqueued. The
+    successor joins the work intent the predecessor has at enqueue; if that is
+    unbound, missing or closed, it is refused and the predecessor records why. A STOP
     reopens the parent's outbox and re-raises, so replay restores it.
     """
     new_id = stale_review_task_id(pr_number, head)
     base = ctx if isinstance(ctx, dict) else {}
-    context = {k: v for k, v in base.items()
-               if k in ("pr_number", "repo", "project", "no_tester",
-                        "coordinator_managed", "checklist_layers",
-                        "findings_only", "agent_override", "reviewer_agent", "implementer_agent",
-                        "lineage_root_task_id")}
+    # #1509: every input carries over; only the predecessor's own run state is
+    # dropped. The old include list lost each field nobody had added to it.
+    context = {k: v for k, v in successor_context(base).items()
+               if k not in _REVIEW_RUN_STATE_KEYS
+               and not k.startswith(_REVIEW_RUN_STATE_PREFIXES)}
     # Keep the origin of a temporary Codex preference so the dispatcher can
     # revisit it at the new head instead of treating it as an explicit pin.
-    binding = base.get("independent_review_binding")
+    binding = context.pop("independent_review_binding", None)
     if isinstance(binding, dict) and binding.get("replaced") == "chatgpt":
         context["independent_review_binding"] = binding
+    # ``ctx`` may predate a rebind; enqueue reads the predecessor's own intent.
+    context.pop("external_operation_id", None)
     context.update({"pr_number": int(pr_number), "superseded_review": review_task_id,
-                    "expected_head_sha": head, "prev_task_id": review_task_id})
-    inherited_tier = base.get("risk_tier")
+                    "reviewed_sha": head, "expected_head_sha": head,
+                    "prev_task_id": review_task_id})
+    if "head_sha" in context:  # an old head here conflicts with reviewed_sha
+        context["head_sha"] = head
+    if isinstance(context.get("design_binding"), dict):
+        context["design_binding"] = {**context["design_binding"], "head_sha": head}
+    inherited_tier = context.pop("risk_tier", None)
     if (isinstance(inherited_tier, int) and not isinstance(inherited_tier, bool)
             and 0 <= inherited_tier <= 3):
         context["risk_tier"] = inherited_tier
@@ -1341,13 +1363,13 @@ def requeue_review_at_head(queue: TaskQueue, review_task_id: str, pr_number, hea
             task_type="review",
             description=f"Review PR #{pr_number} at {head[:12]} "
                         f"(re-dispatched: {review_task_id} reviewed an older head)",
-            branch=base.get("branch") or "main",
+            branch=predecessor.branch or "main",
             context=context,
             # s4j: a re-dispatched review is the same project as the review
             # it supersedes.
             project=project,
         ),
-                      ingress="watchdog.stale_review",
+                      ingress="watchdog.stale_review", _intent_from=review_task_id,
                       _successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE)
         logger.info(
             f"requeue_review_at_head: enqueued {new_id} for PR #{pr_number} at "
@@ -1358,6 +1380,15 @@ def requeue_review_at_head(queue: TaskQueue, review_task_id: str, pr_number, hea
             f"requeue_review_at_head: {new_id} already exists — another result "
             f"observed the same head; not duplicating it (#304)")
         return new_id
+    except WorkIntentBindingError as exc:
+        # The predecessor's admission no longer covers new work. Only an
+        # explicit rebind (TaskQueue.unbind_work_intent) may move the lineage;
+        # a review without its intent would bypass that decision (#1509).
+        _record_successor_refused(
+            queue, review_task_id, exc.reason,
+            f"external_operation_id={exc.op_id} "
+            f"pr_number={pr_number} head_sha={head}", coordinator_notify_fn)
+        return None
     except PausedError:
         # #314 §4 P0: STOP race — reopen the parent (review) outbox so a
         # result-carrying replay after resume recovers this re-dispatch.
