@@ -460,6 +460,61 @@ def verified_landing_at(repo, number, meta, branch, tip, *, timeout=5.0):
     return at if commit_contains(slug, tip, landed, timeout=timeout) else None
 
 
+def _design_text_changed(slug, old_head, new_head, path, timeout):
+    """Whether ``path`` differs between two design heads; ``None`` when unreadable.
+
+    The three-dot comparison starts at the merge base, so after a rebase it can
+    list text the old head already had. The blob at the old head settles that.
+    """
+    data = _landing_api(f"repos/{slug}/compare/{old_head}...{new_head}", timeout)
+    files = data.get("files") if isinstance(data, dict) else None
+    if not isinstance(files, list):
+        return None
+    entry = next((f for f in files if isinstance(f, dict) and f.get("filename") == path), None)
+    if entry is None:
+        # GitHub lists at most 300 files: an absent path is unknown there.
+        return None if len(files) >= 300 else False
+    counts = entry.get("additions"), entry.get("deletions")
+    if any(type(n) is not int or n < 0 for n in counts):
+        return None
+    if sum(counts) == 0:
+        return False
+    old = _landing_api(f"repos/{slug}/contents/{quote(path)}?ref={old_head}", timeout)
+    blobs = (old.get("sha") if isinstance(old, dict) else None), entry.get("sha")
+    if any(not isinstance(b, str) or not b for b in blobs):
+        return None
+    return blobs[0] != blobs[1]
+
+
+def design_rebuild_facts(repo, *, design_pr, bound_head, approved_head, artifact_path,
+                         refused_pr, branch, base_branch="main", timeout=20.0):
+    """The GitHub reads a design rebuild round is judged on (#1515).
+
+    Called before the queue takes its write lock. A read that failed is
+    ``None`` (``design_state`` ``"unknown"``); the gate refuses on it.
+    """
+    facts = {"design_state": "unknown", "design_head": "", "landed": False,
+             "text_changed": None, "refused_ref": None, "branch_has_pr": None}
+    slug = _repo_slug(repo)
+    if not slug:
+        return facts
+    meta = pr_landing_metadata(design_pr, slug, timeout=timeout)
+    facts["design_state"], facts["design_head"] = meta["state"], meta["head_sha"]
+    if meta["state"] == "merged":
+        tip = landing_base_tip(slug, base_branch, timeout=timeout)
+        facts["landed"] = verified_landing_at(
+            slug, design_pr, meta, base_branch, tip, timeout=timeout) is not None
+    facts["text_changed"] = _design_text_changed(
+        slug, bound_head, approved_head, artifact_path, timeout)
+    refused = _landing_api(f"repos/{slug}/pulls/{refused_pr}", timeout)
+    head = refused.get("head") if isinstance(refused, dict) else None
+    if isinstance(head, dict) and refused.get("number") == refused_pr:
+        ref = head.get("ref")
+        facts["refused_ref"] = ref if isinstance(ref, str) and ref else None
+    facts["branch_has_pr"] = branch_has_pr(branch, slug)
+    return facts
+
+
 def pr_closure_metadata(pr_number: int, repo: Optional[str] = None,
                         timeout: float = 20.0, cwd: Optional[str] = None) -> dict:
     """Return ``{"state": ..., "merged": ..., "closed_at": ...}`` for a PR (#1290).
